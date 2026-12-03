@@ -3231,7 +3231,7 @@ class ScoutIsland(Skill):
 
 
 class _WoodDigs:
-    """Recover a single cut without leaving its footing; share failures across a wood trip."""
+    """Confirm a single cut, retry only from its original footing, and share trip failures."""
 
     def __init__(self, ex: Executor, state: State, memo: WorldResourceMemo, vc):
         self.ex, self.state, self.memo, self.vc = ex, state, memo, vc
@@ -3269,23 +3269,46 @@ class _WoodDigs:
         hp, hurt_at = state.hp, state.last_hurt_at
         was_wet = nav._wet(state.st)
         dim = _dim_of(state.st)
+        logs_before = state.count(name) if collect else 0
 
-        def check(status):
-            cur = status.get("pos")
+        unsafe_stance = "补木挖掘后站位或安全状态变化，停止恢复"
+
+        def check_safety(status):
             if (ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent"
                     or state.world_scope() != scope or status.get("server") != server
                     or not status.get("ready") or not status.get("alive", True) or state.in_safe_mode
                     or state.hp < hp or state.last_hurt_at > hurt_at
-                    or not _is_valid_pos3(cur) or block_cell(cur) != site
-                    or nav._wet(status) != was_wet
-                    or (not was_wet and status.get("on_ground") is False)
+                    or not _is_valid_pos3(status.get("pos")) or nav._wet(status) != was_wet
                     or any(status.get(flag) for flag in ("in_lava", "in_vehicle", "on_fire"))):
-                raise Replan("补木挖掘后站位或安全状态变化，停止恢复")
+                raise Replan(unsafe_stance)
+
+        def check(status, *, allow_shift=False):
+            check_safety(status)
+            settling = not was_wet and status.get("on_ground") is False
+            if settling:
+                status = settle_dry_landing(ex, state)
+                check_safety(status)
+                if status.get("on_ground") is not True:
+                    raise Replan(unsafe_stance)
+            landing = block_cell(status["pos"])
+            if landing != site:
+                dx, dy, dz = (land - start for land, start in zip(landing, site))
+                if (not allow_shift or was_wet or status.get("on_ground") is not True
+                        or dx * dx + dz * dz > 4 or abs(dy) > 1
+                        or not _safe_footing(_footing(ex, landing, force=True), SOLID_SUPPORT, allow_cover=True)):
+                    raise Replan(unsafe_stance)
             if check_stance is not None:
                 check_stance(status)
+            if landing != site:
+                card_hit("C-761", "单块补木自动拾取后短移，已确认新脚格干燥承重")
+            if settling:
+                card_hit("C-761", "补木短暂离地后已安全落地，使用落地状态恢复")
+            return status
 
         def check_retry(status):
-            check(status)
+            status = check(status, allow_shift=collect)
+            if block_cell(status["pos"]) != site:
+                raise Replan("补木 dig_unconfirmed 后已离开原脚格，跳过回中") from ApiError("dig_unconfirmed")
             if (was_wet or status.get("on_ground") is not True or status.get("sneaking")
                     or _is_under_feet(status["pos"], pos) or _is_protected(pos, state=state)
                     or not _safe_footing(footing := _footing(ex, site, force=True), SOLID_SUPPORT, allow_cover=True)
@@ -3293,6 +3316,7 @@ class _WoodDigs:
                 raise Replan("补木 dig_unconfirmed 后无法安全补挖") from ApiError("dig_unconfirmed")
             if not _safe_footing(footing, SOLID_SUPPORT):
                 card_hit("C-668", "补木未确认后放行脚下有实底的干燥地被，继续回中补挖")
+            return status
 
         def realign():
             check_retry(state.st)
@@ -3306,25 +3330,27 @@ class _WoodDigs:
                     raise
                 check(state.refresh_status(ex.client, max_age_s=0))
                 raise Replan("补木 dig_unconfirmed 回中失败") from ApiError("dig_unconfirmed")
-            status = state.refresh_status(ex.client, max_age_s=0)
-            check_retry(status)
+            status = check_retry(state.refresh_status(ex.client, max_age_s=0))
             if math.dist(status["pos"], home) > 0.15:
                 raise Replan("补木 dig_unconfirmed 回中未到位") from ApiError("dig_unconfirmed")
 
         try:
             result = yield from nav.dig_with_recovery(
                 ex, state, pos, target_name=name, collect=collect, stop_on=("hurt", "death"),
-                allow_step=False, check_stance=check, before_retry=realign,
+                allow_step=False, check_stance=lambda status: check(status, allow_shift=collect), before_retry=realign,
             )
         except Replan as exc:
             code, _ = failure(exc)
             previous, self.unconfirmed_site = self.unconfirmed_site, None
             if code not in _WOOD_LOCAL_DIG_FAILURES or "抢占" in str(exc):
                 raise
-            check(state.refresh_status(ex.client, max_age_s=0))
+            status = check(state.refresh_status(ex.client, max_age_s=0),
+                           allow_shift=collect and code == "dig_unconfirmed")
             self._cool(block_cell(pos), name, dim, site, code)
             if code == "out_of_reach":
                 yield rec("dig", pos=pos, error_code=code)
+            elif block_cell(status["pos"]) != site:
+                card_hit("C-761", "拾取短移后跳过原脚格回中补挖，只冷却未确认的原木")
             else:
                 self.last_unconfirmed = exc
                 self.unconfirmed_site = (dim, site)
@@ -3336,6 +3362,21 @@ class _WoodDigs:
         if "remaining_block" in result:
             self.memo.mark_depleted(pos, dimension=dim, category="wood")
             card_hit("C-601", "鲜读确认原木已变化，继续补木而不回中重挖")
+            if collect and state.count(name) <= logs_before:
+                # A late block update confirms the cut, not that /dig finished picking up.
+                center = block_center(pos)
+                drops = ex.client.get_entities(radius=4, types=["item"]).get("entities") or ()
+                nearby = [drop for drop in drops
+                          if type(drop.get("id")) is int and _is_valid_pos3(p := drop.get("pos"))
+                          and math.dist(p, center) <= 1.5]
+                if nearby:
+                    check(state.refresh_status(ex.client, max_age_s=0), allow_shift=True)
+                    gained = yield from collect_drops(ex, state, name, radius=4, max_targets=1, observed=nearby)
+                    check_safety(state.st)
+                    if check_stance is not None:
+                        check_stance(state.st)
+                    if gained:
+                        card_hit("C-761", "原木鲜读确认已碎，补拾掉落物并确认入包")
         return result
 
 
