@@ -17,12 +17,13 @@ from .items import (
     bare, is_clear_space, is_safe_solid_floor, pick_placeable, total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick, recenter_for_dig
-from .mining_terrain import has_mining_view, mining_blocks
+from .mining_terrain import has_mining_view, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
 from .night_shelter import hostile_clear
 from .ore_ledger import required_picks_for_ore
 from .shelter_terrain import needs_dry_state
 from .sightline import DIG_EYE_REACH, Cell, block_cell, can_reach_block, feet_pos
+from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
 from .voxel_cache import get_block_snapshot
 
 STOP_ON = ("hurt", "death")
@@ -45,6 +46,7 @@ MIN_PILLAR_RISE = 3
 MAX_PILLAR_RISE = 24
 CUT_PILLAR_MIN_RISE = 6
 CUT_PILLAR_RESERVE = 8
+_PILLAR_READ_LAYERS = 4
 _MIN_ASCENT_RUN = 3
 _MAX_ASCENT_RUN = 4
 LEVEL_BYPASS_HOPS = 8
@@ -304,10 +306,30 @@ def cut_pillar_limit(state, origin, stock):
                _pillar_pick_uses(stock) - PICK_RESERVE, 316 - origin[1])
 
 
+def _pillar_cut_blocked(cell, height, block):
+    if name(block) in AIR:  # The caller has already established dryness.
+        return is_protected_cell(cell)
+    return height < 2 or not _can_cut(cell, block)
+
+
+def _pillar_band_stop(origin, columns, band, snapshot):
+    """Cut off the unsafe suffix without discarding lower verified landings."""
+    for h in band:
+        if any(not _pillar_dry(block) for column in columns
+               if (block := snapshot.get(above(column, h))) is not None):
+            return h
+        cell = above(origin, h)
+        if (block := snapshot.get(cell)) is not None and _pillar_cut_blocked(cell, h, block):
+            # The dry roof cell at h need not be cut for a landing at h-3.
+            return h + 1
+    return None
+
+
 def cut_pillar_landings(ex, origin, limit, stock):
     """Inspect the column and four walls up to the first viable rim or old tread."""
     x, y, z = origin
     sides = tuple((x + dx, y, z + dz) for dx, dz in CARDINALS)
+    columns = (origin, *sides)
     support = above(origin, -1)
     blocks = mining_blocks(ex, (support,))
     if not floor(blocks[support]):
@@ -315,32 +337,51 @@ def cut_pillar_landings(ex, origin, limit, stock):
     allowed = STONE_OR_BETTER_PICKS
     cuts = 0
     cut_top = None
-    # Section occlusion is not proof of dry, stable rock. Use the normal block
-    # fallback for missing evidence, and revalidate the local envelope before cuts.
+    first_landing_h = CUT_PILLAR_MIN_RISE + 3
     for lo in range(y // 16 * 16, y + limit + 4, 16):
         band = range(max(y, lo) - y, min(lo + 16, y + limit + 4) - y)
-        blocks.update(mining_blocks(ex, (above(p, h) for h in band for p in (origin, *sides))))
-        for h in band:
-            p = above(origin, h)
-            block = blocks.get(p, {})
-            if not _pillar_dry(block) or not all(_pillar_dry(blocks.get(above(side, h), {})) for side in sides):
-                return
-            rise = h - 3  # Last takeoff needs y+rise+2 clear; inspect one roof cell higher.
-            if rise >= CUT_PILLAR_MIN_RISE and cut_top is not None:
-                if _pillar_pick_uses(stock, allowed) < max(rise, cuts) + PICK_RESERVE:
+        # Include stateful names such as water, but keep static diggability metadata.
+        snapshot = section_mining_blocks(
+            ex, (above(column, h) for h in band for column in columns),
+            force=False, need_props=lambda _: False,
+        )
+        stop = _pillar_band_stop(origin, columns, band, snapshot) if snapshot else None
+        if stop is not None and (stop < band.stop or stop <= first_landing_h):
+            card_hit("C-749", "区块段已发现搭柱阻断格，跳过其后的逐格读取")
+        if stop is not None and stop <= first_landing_h:
+            return
+        # Names may rule out a route, but waterlogging and collision still need real properties.
+        snapshot = {cell: block for cell, block in snapshot.items()
+                    if "properties" in block or not WATERLOGGABLE_OR_SNOW_PROPS(name(block))}
+        end = band.stop if stop is None else stop
+        for start in range(band.start, end, _PILLAR_READ_LAYERS):
+            hi = min(start + _PILLAR_READ_LAYERS, end)
+            cells = tuple(above(column, h) for h in range(start, hi) for column in columns)
+            if hi < end and any(cell not in snapshot for cell in cells):
+                card_hit("C-749", "搭柱只复核当前四层，更高层按需读取")
+            # Masked solids still require exact observations before passing any layer.
+            blocks.update(mining_blocks(ex, cells, snapshot=snapshot))
+            for h in range(start, hi):
+                p = above(origin, h)
+                block = blocks.get(p, {})
+                if not all(_pillar_dry(blocks.get(above(column, h), {})) for column in columns):
                     return
-                for side in sides:
-                    if footing(dest := above(side, rise), blocks):
-                        yield dest, cut_top
-            if not _pillar_air(block):
-                if h < 2 or not _can_cut(p, block):
+                rise = h - 3  # Last takeoff needs y+rise+2 clear; inspect one roof cell higher.
+                if h >= first_landing_h and cut_top is not None:
+                    if _pillar_pick_uses(stock, allowed) < max(rise, cuts) + PICK_RESERVE:
+                        return
+                    for side in sides:
+                        if footing(dest := above(side, rise), blocks):
+                            yield dest, cut_top
+                if _pillar_cut_blocked(p, h, block):
                     return
-                cuts += 1
-                cut_top = p[1]
-                if tier := required_picks_for_ore(name(block)):
-                    allowed = allowed.intersection(tier)
-            elif is_protected_cell(p):
-                return
+                if name(block) not in AIR:
+                    cuts += 1
+                    cut_top = p[1]
+                    if tier := required_picks_for_ore(name(block)):
+                        allowed = allowed.intersection(tier)
+        if stop is not None:
+            return
 
 
 def pillar_threat_clear(st):

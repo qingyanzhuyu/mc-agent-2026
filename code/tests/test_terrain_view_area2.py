@@ -10,7 +10,10 @@ from mcagent.runtime import Executor, State
 from mcagent.skills.diamond_site import _safe_excavation, _standing
 from mcagent.skills.iron import _prospect_columns
 from mcagent.skills.iron_lava import _observed_route
-from mcagent.skills.mine_return import _has_solid_mine_ceiling
+from mcagent.skills.mine_exit_steps import cut_pillar_landings
+from mcagent.skills.mine_return import (
+    _has_solid_mine_ceiling, _natural_mine_roof, _surface_reached, has_open_mine_ceiling,
+)
 from mcagent.skills.mining import dry_footing, mine_step, safe_mine_column
 from mcagent.skills.mining_terrain import MINING_PROBE_MAX_AGE_S, mining_blocks
 from mcagent.skills.ore_ledger import _exposed_neighbors, _pickup_site, mine_reachable_ores_and_record
@@ -278,6 +281,105 @@ class TerrainViewMiningTests(unittest.TestCase):
         self.assertTrue(_has_solid_mine_ceiling(single, stance))
         self.assertTrue(_has_solid_mine_ceiling(section, stance))
         self.assertFalse(gateway.reads)
+
+    def test_named_roof_resolves_ceiling_checks_without_reading_buried_rock(self):
+        for y in (40, 64):
+            with self.subTest(y=y):
+                stance = (5, y, 5)
+                gateway = _Gateway()
+                gateway.position = list(stance)
+                for x, z in ((5, 5), (3, 5), (7, 5), (5, 3), (5, 7)):
+                    gateway.blocks[x, y + 2, z] = "stone"
+                    for h in range(4, 21):
+                        cell = (x, y + h, z)
+                        gateway.blocks[cell] = "stone"
+                        gateway.section_names[cell] = "occluded"
+                section, _ = self.paths(gateway)
+
+                self.assertIs(_natural_mine_roof(section, stance), True)
+                self.assertFalse(has_open_mine_ceiling(section, stance))
+                self.assertFalse(_surface_reached(section, stance, y))
+                self.assertFalse(gateway.reads)
+
+    def test_unresolved_ceiling_reads_only_first_four_missing_cells_to_find_roof(self):
+        stance = (5, 40, 5)
+        gateway = _Gateway()
+        gateway.position = list(stance)
+        buried = [(5, y, 5) for y in range(44, 61)]
+        gateway.blocks.update(dict.fromkeys(buried, "stone"))
+        gateway.section_names.update(dict.fromkeys(buried, "occluded"))
+        section, _ = self.paths(gateway)
+
+        self.assertIs(_natural_mine_roof(section, stance), True)
+        self.assertFalse(has_open_mine_ceiling(section, stance))
+        self.assertFalse(_surface_reached(section, stance, stance[1]))
+        self.assertEqual(gateway.reads, Counter(buried[:4]))
+
+    def test_unloaded_ceiling_does_not_confirm_rock_or_surface(self):
+        stance, missing = (5, 40, 5), (5, 44, 5)
+        gateway = _Gateway()
+        gateway.position = list(stance)
+        gateway.section_names[missing] = "occluded"
+        gateway.unloaded.add(missing)
+        section, _ = self.paths(gateway)
+
+        self.assertIsNone(_natural_mine_roof(section, stance))
+        self.assertFalse(has_open_mine_ceiling(section, stance))
+        self.assertFalse(_surface_reached(section, stance, stance[1]))
+        self.assertEqual(set(gateway.reads), {missing})
+
+    def test_cut_pillar_prunes_visible_blockers_before_hidden_block_reads(self):
+        origin = (5, 64, 5)
+        for blocker, material in (((6, 66, 5), "water"), ((5, 66, 5), "bedrock"), ((5, 66, 5), "chest")):
+            with self.subTest(material=material):
+                gateway = _MiningGateway()
+                gateway.position = list(origin)
+                gateway.blocks.update({(5, 63, 5): "stone", blocker: material})
+                for y in range(68, 80):
+                    cell = (5, y, 5)
+                    gateway.blocks[cell] = "stone"
+                    gateway.section_names[cell] = "occluded"
+                section, _ = self.paths(gateway)
+
+                self.assertEqual(list(cut_pillar_landings(section, origin, 12, [("stone_pickaxe", 30)])), [])
+                self.assertFalse(gateway.reads)
+
+    def test_cut_pillar_checks_hidden_fluid_before_probing_higher_layers(self):
+        origin, wet = (5, 64, 5), (6, 66, 5)
+        gateway = _MiningGateway()
+        gateway.position = list(origin)
+        gateway.blocks.update({(5, 63, 5): "stone", wet: "oak_slab"})
+        gateway.properties[wet] = {"waterlogged": True}
+        for y in range(68, 80):
+            cell = (5, y, 5)
+            gateway.blocks[cell] = "stone"
+            gateway.section_names[cell] = "occluded"
+        section, _ = self.paths(gateway)
+
+        self.assertEqual(list(cut_pillar_landings(section, origin, 12, [("stone_pickaxe", 30)])), [])
+        self.assertEqual(gateway.reads, {wet: 1})
+
+    def test_cut_pillar_first_landing_does_not_read_later_microbands(self):
+        origin, rim = (5, 64, 5), (6, 70, 5)
+        for blocker, material in ((None, ""), ((6, 78, 5), "water"), ((5, 73, 5), "bedrock")):
+            with self.subTest(material=material):
+                gateway = _Gateway()
+                gateway.position = list(origin)
+                gateway.blocks.update({(5, 63, 5): "stone", (6, 69, 5): "stone", (5, 66, 5): "stone"})
+                for y in range(67, 80):
+                    cell = (5, y, 5)
+                    gateway.blocks[cell] = "stone"
+                    gateway.section_names[cell] = "occluded"
+                if blocker is not None:
+                    gateway.blocks[blocker] = material
+                    gateway.section_names.pop(blocker, None)
+                section, _ = self.paths(gateway)
+
+                plans = cut_pillar_landings(section, origin, 12, [("stone_pickaxe", 30)])
+                self.assertEqual(next(plans, None), (rim, 72))
+                read_end = 73 if material == "bedrock" else 76
+                self.assertEqual(gateway.reads, Counter((5, y, 5) for y in range(67, read_end)))
+                plans.close()
 
     def test_buried_vein_neighborhood_needs_no_point_reads(self):
         center = (5, 65, 5)

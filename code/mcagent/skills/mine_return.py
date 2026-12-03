@@ -94,6 +94,7 @@ _NATURAL_MINE_CEILING = (_SOFT_HAND_DIG | SOLID_SUPPORT | {"bedrock"}) - {
 _MAX_CLIMB_ABOVE_TARGET = 16
 _SURFACE_ANCHOR_RADIUS = 96.0  # 水平距离，井深不影响地表锚点是否在附近。
 _CEILING_SIDES = ((2, 0), (-2, 0), (0, 2), (0, -2))
+_CEILING_POINT_BATCH = 4
 _TRAIL_MOVE_TIMEOUT_S = 10.0
 _TRAIL_ENTRY_COOLDOWN_S = 30.0
 _TRAIL_VOID_REENTRY_COOLDOWN_S = 60.0
@@ -495,45 +496,69 @@ def _ceiling_cells(cx: int, cy: int, cz: int) -> list[Cell]:
     return [(cx, cy + dy, cz) for dy in range(2, 21)]
 
 
-def _ceiling_names(
-    ex: Executor, pos: Sequence[float | int], *, opaque_roof: bool = False,
-) -> Generator[str, None, None]:
-    """观察正上方 2..20 格；接口 §3.4 不直接返回开放天空标记。"""
-    cells = _ceiling_cells(*block_cell(pos))
-    if has_mining_view(ex) or has_batch_get_blocks(ex.client):
-        names = mining_names(ex, cells, opaque=cells if opaque_roof else ())
-        yield from (names[c] for c in cells)
-    else:
-        yield from (_probe_name(ex, c) for c in cells)
+def _section_ceiling_names(ex: Executor, cells: Iterable[Cell], *, opaque_roof: bool = False) -> dict[Cell, str]:
+    st = getattr(getattr(ex, "state", None), "st", None)
+    dim = (st.get("dimension") or "overworld") if isinstance(st, Mapping) else None
+    return ex.client.terrain_view.prefetch_names(cells, dimension=dim, opaque=opaque_roof)
 
 
-def _has_solid_mine_ceiling(ex: Executor, pos: Sequence[float | int]) -> bool:
-    # Masked solids count here only; natural roof and open sky still require exact names.
-    return any(n and not is_clear_space(n) and not n.endswith(("_leaves", "_log"))
-               for n in _ceiling_names(ex, pos, opaque_roof=True))
-
-
-def _natural_ceiling(names: Iterable[str]) -> bool | None:
-    """A missing block observation is not evidence of an open column."""
+def _match_ceiling_names(names: Iterable[str], matches: Callable[[str], bool]) -> bool | None:
     complete = True
     for name in names:
-        if name in _NATURAL_MINE_CEILING:
+        if not name or name in ("occluded", "unknown"):
+            complete = False
+        elif matches(name):
             return True
-        if not name:
+    return False if complete else None
+
+
+def _ceiling_has(
+    ex: Executor, cells: Sequence[Cell], matches: Callable[[str], bool], *,
+    visible: Mapping[Cell, str] | None = None, opaque_roof: bool = False,
+) -> bool | None:
+    """Find a witness; absence is conclusive only for a fully identified column."""
+    if visible is None and has_mining_view(ex):
+        visible = _section_ceiling_names(ex, cells, opaque_roof=opaque_roof)
+    if visible is not None:
+        if any(matches(visible[c]) for c in cells if c in visible):
+            if any(c not in visible for c in cells):
+                card_hit("C-749", "区块段已足以判断顶板，跳过该列缺失格的逐格读取")
+            return True
+        missing = [c for c in cells if c not in visible]
+    elif has_batch_get_blocks(ex.client):
+        missing = cells
+    else:
+        return _match_ceiling_names((_probe_name(ex, c) for c in cells), matches)
+
+    complete = True
+    for lo in range(0, len(missing), _CEILING_POINT_BATCH):
+        hi = lo + _CEILING_POINT_BATCH
+        names = mining_names(ex, missing[lo:hi], snapshot={})
+        result = _match_ceiling_names(names.values(), matches)
+        if result is True:
+            if hi < len(missing):
+                card_hit("C-749", "顶板逐格复核已得到结论，跳过更高层")
+            return True
+        if result is None:
             complete = False
     return False if complete else None
 
 
+def _blocks_open_ceiling(name: str) -> bool:
+    return not is_clear_space(name) and not name.endswith(("_leaves", "_log"))
+
+
+def _has_solid_mine_ceiling(ex: Executor, pos: Sequence[float | int]) -> bool:
+    # Masked solids count here only; natural roof and open sky still require exact names.
+    return _ceiling_has(ex, _ceiling_cells(*block_cell(pos)), _blocks_open_ceiling, opaque_roof=True) is True
+
 def _has_broad_natural_ceiling(ex: Executor, cell: Cell) -> bool | None:
     cx, cy, cz = cell
-    if has_mining_view(ex) or has_batch_get_blocks(ex.client):
-        columns = [_ceiling_cells(cx + dx, cy, cz + dz) for dx, dz in _CEILING_SIDES]
-        names = mining_names(ex, [c for column in columns for c in column])
-        results = (_natural_ceiling(names[c] for c in column) for column in columns)
-    else:
-        results = (_natural_ceiling(_ceiling_names(ex, (cx + dx, cy, cz + dz))) for dx, dz in _CEILING_SIDES)
+    columns = [_ceiling_cells(cx + dx, cy, cz + dz) for dx, dz in _CEILING_SIDES]
+    visible = _section_ceiling_names(ex, chain.from_iterable(columns)) if has_mining_view(ex) else None
     complete = True
-    for result in results:
+    for column in columns:
+        result = _ceiling_has(ex, column, _NATURAL_MINE_CEILING.__contains__, visible=visible)
         if result is False:
             return False
         if result is None:
@@ -542,11 +567,12 @@ def _has_broad_natural_ceiling(ex: Executor, cell: Cell) -> bool | None:
 
 
 def _natural_mine_roof(ex: Executor, pos: Sequence[float]) -> bool | None:
-    center = _natural_ceiling(_ceiling_names(ex, pos))
+    cell = block_cell(pos)
+    center = _ceiling_has(ex, _ceiling_cells(*cell), _NATURAL_MINE_CEILING.__contains__)
     if center is not True or pos[1] <= 56.0:
         return center
     # 高处的单列岩土可能是悬檐；四侧也要有天然顶板的正证据。
-    return _has_broad_natural_ceiling(ex, block_cell(pos))
+    return _has_broad_natural_ceiling(ex, cell)
 
 
 def record_scout_mine_return(
@@ -592,7 +618,7 @@ def observe_pre_mine_surface(ex: Executor, state: State) -> bool | None:
 
 def has_open_mine_ceiling(ex: Executor, pos: Sequence[float]) -> bool:
     """Require known clear skyward blocks; unloaded columns are not exit evidence."""
-    return all(is_clear_space(n) or n.endswith(("_leaves", "_log")) for n in _ceiling_names(ex, pos))
+    return _ceiling_has(ex, _ceiling_cells(*block_cell(pos)), _blocks_open_ceiling) is False
 
 
 def _surface_reached(
@@ -602,7 +628,7 @@ def _surface_reached(
     if min_target_y is not None:
         return pos[1] >= min_target_y and not _has_solid_mine_ceiling(ex, pos)
     if reference_y is not None and pos[1] >= reference_y:
-        return all(n and n not in _NATURAL_MINE_CEILING for n in _ceiling_names(ex, pos))
+        return _ceiling_has(ex, _ceiling_cells(*block_cell(pos)), _NATURAL_MINE_CEILING.__contains__) is False
     if pos[1] < 60.0:
         # 井口寻路可落在相邻的低一级露天台阶，不必再翻山去营地。
         if shaft_entry is None:
