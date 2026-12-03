@@ -109,6 +109,12 @@ class _Gateway:
             return {"username": "TerrainBot", "server": "test", "dimension": self.dimension,
                     "pos": list(self.position), "health": 20, "food": 20, "ready": True, "alive": True,
                     **self.motion}
+        if route == "events":
+            return {"events": [], "last_seq": 0}
+        if route == "stop":
+            return {"stopped": True, "action": None}
+        if route == "inventory":
+            return {"items": []}
         if route == "get_block":
             cell = self._cell(body)
             with self.lock:
@@ -489,6 +495,77 @@ class TerrainViewTests(unittest.TestCase):
         self.assertIn("脚下连续空气", state.get_support()["risk"])
         self.assertEqual(gateway.sections, {_section_of(landing): 2})
         self.assertEqual(gateway.reads, {landing: 1})
+
+    def test_monitor_reuses_recent_section_while_moving_then_refreshes(self):
+        client, _, gateway, clock = self.make_client(status=False)
+        state = State()
+        monitor = SafetyMonitor(client, state, Executor(client, state))
+        gateway.position = [4.5, 63.0, 4.5]
+        gateway.motion = {"on_ground": False, "velocity": [4.0, 0.0, 0.0]}
+        gateway.blocks[(4, 62, 4)] = "stone"
+        under_next = (5, 62, 4)
+        section = _section_of(under_next)
+
+        self.assertIsNone(monitor.tick(force_status=True))
+        self.assertEqual(gateway.sections, {section: 1})
+        clock.advance(0.25)
+        gateway.position = [5.5, 63.0, 4.5]
+        self.assertIsNone(monitor.tick(force_status=True))
+        self.assertEqual(state.get_support()["block"]["name"], "air")
+        self.assertEqual(gateway.sections, {section: 1})
+
+        clock.advance(0.25)
+        gateway.blocks[under_next] = "stone"
+        self.assertIsNone(monitor.tick(force_status=True))
+        self.assertEqual(state.get_support()["block"]["name"], "stone")
+        self.assertEqual(gateway.sections, {section: 2})
+        self.assertFalse(gateway.reads)
+
+    def test_monitor_refreshes_every_probe_after_switching_to_risky_state(self):
+        for risk in ("void_guard", "near_void", "confirmed_fall"):
+            with self.subTest(risk=risk):
+                client, _, gateway, clock = self.make_client(status=False)
+                state = State()
+                monitor = SafetyMonitor(client, state, Executor(client, state, log=lambda _: None))
+                gateway.position = [4.5, 63.0, 4.5]
+                gateway.motion = {"on_ground": False, "velocity": [1.0, 0.0, 0.0]}
+                under = (4, 62, 4)
+                section = _section_of(under)
+                gateway.blocks[under] = "stone"
+                self.assertIsNone(monitor.tick(force_status=True))
+                self.assertEqual(gateway.sections, {section: 1})
+
+                del gateway.blocks[under]  # External change: no local invalidation.
+                if risk == "confirmed_fall":
+                    gateway.motion["velocity"] = [0.0, -0.3, 0.0]
+                else:
+                    state.set_risk_context(**{risk: True})
+                for count in (2, 3):
+                    clock.advance(0.25)
+                    self.assertEqual((monitor.tick(force_status=True) or {}).get("kind"), "void_risk")
+                    self.assertEqual(gateway.sections, {section: count})
+
+    def test_monitor_sees_local_dig_and_place_inside_the_section_window(self):
+        client, _, gateway, clock = self.make_client(status=False)
+        state = State()
+        ex = Executor(client, state)
+        monitor = SafetyMonitor(client, state, ex)
+        gateway.position = [4.5, 63.0, 4.5]
+        gateway.motion = {"on_ground": False, "velocity": [1.0, 0.0, 0.0]}
+        under = (4, 62, 4)
+        gateway.blocks[under] = "stone"
+        monitor.tick(force_status=True)
+        self.assertEqual(state.get_support()["block"]["name"], "stone")
+
+        clock.advance(0.125)
+        ex.dig(under, collect=False)
+        monitor.tick(force_status=True)
+        self.assertEqual(state.get_support()["block"]["name"], "air")
+
+        clock.advance(0.125)
+        ex.place("stone", under)
+        monitor.tick(force_status=True)
+        self.assertEqual(state.get_support()["block"]["name"], "stone")
 
     def test_replay_with_no_section_does_not_consume_the_per_cell_response(self):
         gateway = _Gateway()

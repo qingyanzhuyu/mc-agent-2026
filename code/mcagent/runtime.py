@@ -139,6 +139,7 @@ def _locked(method):
 
 
 _SUPPORT_CACHE_TTL_S = 1.5
+_SUPPORT_SECTION_REUSE_S = 0.35
 _ACTIVE_RISK_ACTIONS = frozenset({"move_to", "control", "attack", "shoot", "dismount"})
 CONTACT_FIRE_BLOCKS = frozenset({"fire", "soul_fire"})
 _CONTACT_FIRE_HURT_S = 4.0
@@ -2801,10 +2802,15 @@ class SafetyMonitor:
                 evidence.update(block=block, at=cached["at"])
                 s._publish_support(revision, evidence)
                 return
-        # Support decisions can trigger an emergency stop. Reuse a section only
-        # within this probe, never from an older route plan or dig/place receipt.
+        # Guard and confirmed falls reuse sections only within this probe.
+        # Ordinary airborne probes can reuse a recent section; edits still invalidate it.
         view = s.terrain_view
-        support_since = view.now() if view is not None and self.client.cfg.block_cache_ttl_s > 0 else None
+        support_since = None
+        if view is not None and self.client.cfg.block_cache_ttl_s > 0:
+            support_since = view.now()
+            if not guard and not confirmed_fall:
+                support_since -= _SUPPORT_SECTION_REUSE_S
+                card_hit("C-565", "常规离地支撑复查启用 0.35 秒区块段复用窗")
         try:
             try:
                 block = self._get_block_uncached(under, support_since=support_since)
