@@ -219,6 +219,30 @@ class MineStairRetreatTests(unittest.TestCase):
             drive(move_local(ex, state, previous, require_move=True), ex)
         self.assertNotIn("move_to", ex.acts)
 
+    def test_prospect_backtracks_into_previous_stair_cell(self):
+        previous = (0.5, 41.0, 0.5)
+        lower = (0.5, 40.0, 1.5)
+        world = IronWorld(blocks={(0, 40, 0): "stone", (0, 39, 1): "stone", (0, 40, 1): "stone"})
+        world.st["pos"] = list(previous)
+        ex, state = world.session()
+        move = world.move_to
+        retreat_ranges = []
+
+        def move_with_early_stop(*args, pos, rng, **kwargs):
+            if tuple(pos) == previous and tuple(world.st["pos"]) == lower:
+                retreat_ranges.append(rng)
+                if rng >= 1:
+                    # seg/C-347/seg-003: gateway reports success one cell short.
+                    pos = (lower[0], previous[1], lower[2])
+            return move(*args, pos=pos, rng=rng, **kwargs)
+
+        with patch.object(world, "move_to", move_with_early_stop):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
+        self.assertEqual(blocked.exception.missing_predicate, "exposed_iron")
+        self.assertEqual(retreat_ranges, [0.4])
+        self.assertEqual(block_cell(state.pos), (0, 41, 0))
+
 
 class MineObservationTests(unittest.TestCase):
     class CountingWorld(IronWorld):

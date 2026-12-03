@@ -2979,7 +2979,9 @@ class SmeltIron(Skill):
                             break
                         prev = waypoints[-2]
                         remember_trail()
-                        status = yield from move_local(ex, state, prev, require_move=True)
+                        # §4.1: range=1 可在邻格停步，这里必须落回上一阶的脚格。
+                        card_hit("C-537", "探铁受阻，改用精确移动回退到上一阶")
+                        status = yield from move_local(ex, state, prev, rng=0.4, require_move=True)
                         if tuple(map(math.floor, status.get("pos") or state.pos)) != tuple(map(math.floor, prev)):
                             raise Replan("未确认退到上一阶，保留原阶梯轨迹供退出")
                         backtracks += 1
