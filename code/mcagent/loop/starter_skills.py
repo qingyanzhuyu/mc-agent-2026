@@ -841,19 +841,6 @@ def _is_valid_pos3(pos: object) -> bool:
     )
 
 
-def _forget_stale_table(state: "State", table: object) -> None:
-    if not _is_valid_pos3(table):
-        return
-    _forget_known_table(table)
-    dim = _dim_of(state.st)
-    memo_for(state).mark_unreachable(
-        table, dimension=dim, category="station", error_code="no_window", block="crafting_table",
-    )
-    vc = _voxel_cache(state)
-    if vc is not None:
-        vc.invalidate(table, dimension=dim)
-
-
 class CraftTableStanceBlocked(EnvBlocked):
     """A timed worksite suspension, not evidence that the table is missing."""
 
@@ -1116,9 +1103,6 @@ def _craft_with_space(
                         continue
                 card_hit("C-189", "合成卡停无法安全换位或补试已失败，挂起三阶合成工位")
                 raise CraftTableStanceBlocked(failed_until) from None
-            if code == "no_window":
-                table = extra.get("table")
-                _forget_stale_table(state, table if _is_valid_pos3(table) else table_pos)
             yield rec("craft", item=item, count=1, retry=retry, error_code=code, **fields)
             if code != "inventory_full" or retried_for_space or retry:
                 raise

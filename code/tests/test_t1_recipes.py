@@ -9,7 +9,7 @@ from mcagent.client import ApiError
 from mcagent.loop.starter_skills import KNOWN_TABLES, CraftGear, _craft_with_space, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.mining import try_craft_spare_stone_pick
-from mcagent.skills.recipes import craft_recipe
+from mcagent.skills.recipes import _table_position, craft_recipe, craft_table_cooling
 from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -313,6 +313,59 @@ class CraftRecipeTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(Replan, "no_window"):
             self.run_recipe(world_no_win, "iron_pickaxe")
+
+    def test_no_window_cools_explicit_table_and_selects_backup(self):
+        table, backup = (1, 64, 0), (0, 64, 2)
+        self.addCleanup(KNOWN_TABLES.__setitem__, slice(None), KNOWN_TABLES[:])
+        for reported in (None, (0, 64, -2)):
+            with self.subTest(reported=reported):
+                tables = [table, backup]
+                extra = {"eye_dist": 1.5}
+                if reported is not None:
+                    tables.append(reported)
+                    extra["table"] = list(reported)
+                KNOWN_TABLES[:] = tables
+                world = CraftWorld(
+                    items={"copper_ingot": 3, "stick": 2},
+                    tables=tables,
+                    crafts=[(ApiError("no_window", "server ignored the click", extra), {}),
+                            ({"gained": 1}, {"copper_pickaxe": 1, "copper_ingot": -3, "stick": -2})],
+                )
+                ex, state = world.session()
+
+                with self.assertRaisesRegex(Replan, "no_window"):
+                    drive(craft_recipe(ex, state, "copper_pickaxe", table_pos=table), ex)
+                self.assertTrue(craft_table_cooling(state, table))
+                self.assertNotIn(table, KNOWN_TABLES)
+                if reported is not None:
+                    self.assertTrue(craft_table_cooling(state, reported))
+                    self.assertNotIn(reported, KNOWN_TABLES)
+                self.assertIn(backup, KNOWN_TABLES)
+
+                with self.assertRaises(EnvBlocked):
+                    drive(craft_recipe(ex, state, "copper_pickaxe", table_pos=table), ex)
+                self.assertEqual(ex.acts, ["craft"])
+
+                def choose_and_craft():
+                    chosen = yield from _table_position(ex, state)
+                    self.assertEqual(tuple(chosen), backup)
+                    yield from craft_recipe(ex, state, "copper_pickaxe", table_pos=chosen)
+
+                drive(choose_and_craft(), ex)
+                self.assertEqual(state.count("copper_pickaxe"), 1)
+
+    def test_inventory_craft_no_window_does_not_cool_a_table(self):
+        table = (1, 64, 0)
+        world = CraftWorld(
+            items={"iron_ingot": 2},
+            tables=[table],
+            crafts=[(ApiError("no_window", "window did not open", {"table": list(table)}), {})],
+        )
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, "no_window"):
+            drive(craft_recipe(ex, state, "shears", table_pos=table), ex)
+        self.assertFalse(craft_table_cooling(state, table))
 
 
 class EmptyCraftRecoveryTests(unittest.TestCase):

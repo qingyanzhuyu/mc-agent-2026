@@ -18,7 +18,8 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .items import bare, block_name
-from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .sightline import Cell, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
 
@@ -491,6 +492,33 @@ def craft_table_cooling(state: State, pos: Sequence[float]) -> bool:
     )
 
 
+def _cool_craft_table(state: State, cell: Cell, dimension: str) -> None:
+    memo_for(state).mark_unreachable(
+        cell, dimension=dimension, category="station", error_code="window_timeout", block="crafting_table",
+    )
+    KNOWN_TABLES[:] = [pos for pos in KNOWN_TABLES if block_cell(pos) != cell]
+
+
+def _cool_no_window_tables(
+    state: State, table_pos: Sequence[int] | None, error: ApiError, dimension: str,
+) -> None:
+    # §4.8: the server chooses the table. Cool both the attempted worksite and
+    # the table actually clicked if the server reports a different one.
+    candidate = block_cell(table_pos) if table_pos is not None else None
+    try:
+        clicked = block_cell(error.extra.get("table"))
+    except Replan:
+        clicked = None
+    if candidate is None and clicked is None:
+        return
+    vc = voxel_cache_for(state)
+    for cell in (candidate, clicked if clicked != candidate else None):
+        if cell is not None:
+            _cool_craft_table(state, cell, dimension)
+            vc.invalidate(cell, dimension=dimension)
+    card_hit("C-768", "工作台返回 no_window，冷却失败台位并移出已知工作台")
+
+
 def craft_once(
     ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int], *,
     table_pos: Sequence[int] | None = None,
@@ -509,6 +537,15 @@ def craft_once(
     try:
         receipt = ex.craft(item, 1)
     except Replan as exc:
+        error = exc.__cause__
+        if isinstance(error, ApiError) and error.code == "no_window" and str(exc) == str(error):
+            state.refresh_status(ex.client, max_age_s=0)
+            state.invalidate_inventory()
+            state.refresh_inventory(ex.client)
+            if (not inventory_window and state.world_scope() == scope
+                    and state.connection_epoch == connection_epoch):
+                _cool_no_window_tables(state, table_pos, error, scope[0])
+            raise
         if not _is_craft_window_timeout(exc):
             raise
         try:
@@ -527,12 +564,7 @@ def craft_once(
             state, window, debit_chunk=chunk if spent else None, station_only=station_only,
         )
         if station_only:
-            cell = block_cell(table_pos)
-            memo_for(state).mark_unreachable(
-                cell, dimension=scope[0], category="station", error_code="window_timeout", block="crafting_table",
-            )
-            if cell in KNOWN_TABLES:
-                KNOWN_TABLES.remove(cell)
+            _cool_craft_table(state, block_cell(table_pos), scope[0])
             card_hit("C-307", "工作台合成超时且无库存变化，冷却该台坐标")
         detail = "背包材料减少但成品未确认" if spent else "未观测到扣料或产出，但无法确认动作未提交"
         if spent and inventory_window:
@@ -718,6 +750,9 @@ def craft_recipe(
                 guard_nonstackable_output or not shelter_only
             ):
                 table = list(table_pos)
+                if craft_table_cooling(state, table):
+                    card_hit("C-307", "拒绝使用仍在冷却的指定工作台")
+                    raise crafting_table_unavailable()
                 table_dimension = current_status.get("dimension")
             if recipe.requires_table and table is None:
                 if shelter_only:
@@ -797,11 +832,10 @@ def craft_recipe(
                         f"合成 {item} 时背包已满（inventory_full，现持 {after}/{goal_qty}），请先清理杂物"
                     ) from exc
                 yield rec("craft", item=item, count=1, retry=retry, error_code=code)
-                if code == "no_window":
-                    state.refresh_status(ex.client, max_age_s=0)
-                    state.refresh_inventory(ex.client)
+                if code == "no_window" and str(exc) == str(exc.__cause__):
+                    hint = "请换用可达工作台" if table is not None else "请重新核实合成窗口"
                     raise Replan(
-                        f"合成 {item} 时工作台窗口未打开（no_window，eye_dist={extra.get('eye_dist')}），请重新贴近无遮挡工作台"
+                        f"合成 {item} 时窗口未打开（no_window，eye_dist={extra.get('eye_dist')}），{hint}"
                     ) from exc
                 raise
             yield rec("craft", receipt, item=item, count=1, retry=retry)
