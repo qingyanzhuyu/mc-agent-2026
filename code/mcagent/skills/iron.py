@@ -772,6 +772,54 @@ def stations_for_item(item: str) -> tuple[str, ...]:
     return ("furnace",)
 
 
+def _nearby_smelting_stations(ex: "Executor", kinds: tuple[str, ...]) -> list[dict]:
+    return ex.client.find_blocks(types=list(kinds), radius=16, limit=8).get("blocks") or []
+
+
+def _missing_iron_furnace() -> EnvBlocked:
+    return EnvBlocked(
+        "背包缺熔炉，附近及台账没有可用的熔炉",
+        missing_predicate="station_ready:furnace",
+        searched_volume="半径 16 格内最多 8 个暴露炉位、半径 32 格内的工作站台账及背包",
+        wake_on="cell_or_inventory_changed",
+    )
+
+
+def _require_prospect_furnace(ex: "Executor", state: "State", nearby: list[dict] | None) -> None:
+    # Only furnaces that can process raw iron count; the memo's furnace family also includes smokers.
+    kinds = stations_for_item("raw_iron")
+    if any(state.count(kind) for kind in kinds):
+        return
+    pos, scope = state.pos, state.world_scope()
+    dim, origin = scope[0], block_cell(pos)
+    memo, book = memo_for(state), lease_book_for(state)
+
+    def available(cell: Cell) -> bool:
+        if (memo.is_blocked(cell, dimension=dim, category="station")
+                or _furnace_cell_blocked(state, "window_view", cell)
+                or book.iron_approach_deferred(cell, dimension=dim, origin=origin)
+                or book.unleased_iron_window_retry_mode(cell, origin, scope=scope) == "deferred"):
+            return False
+        lease = book.get_lease(cell, dimension=dim)
+        return lease is None or lease.consumer == COPPER_BATCH
+
+    for cell in memo.stations("furnace", dimension=dim):
+        if (math.dist(pos, block_center(cell)) <= 32 and available(cell)
+                and mining_name(ex, cell, dimension=dim, max_age_s=MINING_PROBE_MAX_AGE_S) in kinds):
+            return
+    if nearby is None:
+        nearby = _nearby_smelting_stations(ex, kinds)
+    for row in nearby:
+        cell = row.get("pos")
+        if (bare(row.get("name")) in kinds and isinstance(cell, list) and len(cell) == 3
+                and available(block_cell(cell))):
+            return
+    if is_underground_in_mine(ex, state):
+        return  # This gate prevents leaving the surface, not resuming an underground working.
+    card_hit("C-864", "开挖前未确认可用铁炉，先让位补炉")
+    raise _missing_iron_furnace()
+
+
 def _reach_mod():
     try:
         from . import reach
@@ -4939,7 +4987,7 @@ class SmeltIron(Skill):
 
         stance = st if st.get("pos") is not None else state.pos
         origin = block_cell(st.get("pos") or state.pos)
-        found = ex.client.find_blocks(types=list(valid_stations), radius=16, limit=8).get("blocks") or []
+        found = _nearby_smelting_stations(ex, valid_stations)
         valid_pos_list = [
             pos for b in found
             if isinstance(pos := b.get("pos"), list) and len(pos) == 3 and available(pos, origin)
@@ -4994,12 +5042,7 @@ class SmeltIron(Skill):
                 return pos
         station_item = next((kind for kind in valid_stations if state.count(kind) >= 1), None)
         if station_item is None:
-            raise EnvBlocked(
-                "背包缺熔炉，附近及台账没有可用的熔炉",
-                missing_predicate="station_ready:furnace",
-                searched_volume="半径 16 格内最多 8 个暴露炉位、半径 32 格内的工作站台账及背包",
-                wake_on="cell_or_inventory_changed",
-            )
+            raise _missing_iron_furnace()
         st = _furnace_stance(ex, state, dim)
         shaft = memo.get_mine_shaft(dimension=dim) or {}
         camp = memo.get_camp(dimension=dim) or {}
@@ -5169,12 +5212,11 @@ class SmeltIron(Skill):
         )
         return result["view"]
 
-    def _recover_placed_furnace(self, ex: "Executor", state: "State") -> Iterator[dict]:
+    def _recover_placed_furnace(self, ex: "Executor", state: "State", found: list[dict]) -> Iterator[dict]:
         """抢占或重连后若粗铁与熔炉均已离手，先检查附近已放熔炉回收在途铁锭，避免重复下矿。"""
-        dim = _station_dimension(state.refresh_status(ex.client, max_age_s=0))
+        dim = state.world_scope()[0]
         valid_stations = stations_for_item("raw_iron")
         book = lease_book_for(state)
-        found = ex.client.find_blocks(types=list(valid_stations), radius=16, limit=8).get("blocks") or []
         for b in found:
             pos = b.get("pos")
             if (not isinstance(pos, list) or len(pos) != 3
@@ -5305,10 +5347,13 @@ class SmeltIron(Skill):
             return
         if self.args["collect_only"]:
             raise Replan("附近没有到期的铁锭熔炉租约")
+        nearby = None
         if (not self.has_iron_input(state)
                 and not any(state.count(s) >= 1 for s in stations_for_item("raw_iron"))):
+            scan_pos = state.refresh_status(ex.client, max_age_s=0).get("pos")
             scope = state.world_scope()
-            recovered = yield from self._recover_placed_furnace(ex, state)
+            nearby = _nearby_smelting_stations(ex, stations_for_item("raw_iron"))
+            recovered = yield from self._recover_placed_furnace(ex, state, nearby)
             reached_goal = state.count("iron_ingot") - start_ingots >= target_count
             if recovered is not None:
                 pos, kind, dim, view, burn_fuel = recovered
@@ -5323,6 +5368,8 @@ class SmeltIron(Skill):
                 yield from reclaim_empty_furnace(ex, state, kind, pos, scope=scope, view=view)
             if reached_goal:
                 return
+            if state.world_scope() != scope or state.pos != scan_pos:
+                nearby = None
         reason, surface_only = self._start_check(state)
         if reason:
             if state.count("iron_ingot") > start_ingots:
@@ -5348,10 +5395,10 @@ class SmeltIron(Skill):
         )
         long_trip = (self._long_trip and not surface_only and not local_only and not state.is_in_sealed_shelter()
                      and state.world_scope()[0] == "overworld")
-        if long_trip and (yield from self._run_long_trip(
-            ex, state, target=remaining_goal if restoring_pick else target_count,
-        )):
-            return
+        if long_trip:
+            _require_prospect_furnace(ex, state, nearby)
+            if (yield from self._run_long_trip(ex, state, target=remaining_goal if restoring_pick else target_count)):
+                return
         pick_target = remaining_goal if restoring_pick else None
         has_input = self.has_iron_input(state)
         if has_input:
@@ -5362,6 +5409,8 @@ class SmeltIron(Skill):
             restoring_pick and not surface_only and not local_only and not long_trip
             and state.count("raw_iron") < remaining_goal and not _iron_work_block(state, state.st)
         ):
+            if not (long_trip or surface_only):
+                _require_prospect_furnace(ex, state, nearby)
             self._furnace_phase = False
             yield from self._collect(ex, state, pick_target=pick_target)
             if not restoring_pick and self.has_iron_input(state):

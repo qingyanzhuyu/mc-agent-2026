@@ -1405,14 +1405,16 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_expands_exposed_ore_search_before_digging_stairs(self):
-        world = IronWorld(blocks={**dict.fromkeys(((x, 63, 0) for x in range(42)), "stone"),
-                                  (40, 64, 0): "iron_ore", (41, 64, 0): "furnace"},
+        ore, furnace = (34, 64, 0), (31, 64, 1)
+        world = IronWorld(items={"stone_pickaxe": 1, "coal": 1},
+                          blocks={**dict.fromkeys(((x, 63, z) for x in range(36) for z in (0, 1)), "stone"),
+                                  ore: "iron_ore", furnace: "furnace"},
                           views=[view(), view(output=1), view()])
         hops = []
         move = world.move_to
 
         def record_move(*args, pos, rng, timeout, **kwargs):
-            if (40, 64, 0) in world.blocks:
+            if ore in world.blocks:
                 hops.append((tuple(world.st["pos"]), tuple(pos), timeout))
                 if rng >= 1:
                     # Range 2 stops on the near side of the solid ore.
@@ -1420,15 +1422,54 @@ class SmeltIronTests(unittest.TestCase):
             return move(*args, pos=pos, rng=rng, timeout=timeout, **kwargs)
 
         world.move_to = record_move
-        _, _, state = self.run_skill(world, count=1, camp_furnace=(41, 64, 0))
+        _, _, state = self.run_skill(world, count=1, camp_furnace=furnace)
         self.assertGreater(len(hops), 1)
         for start, end, timeout in hops:
             self.assertLessEqual(math.dist(start, end), 10)
             self.assertLessEqual(timeout, 12)
-        scans = [args["radius"] for op, args in world.calls if op == "find_blocks"]
+        scans = [args["radius"] for op, args in world.calls
+                 if op == "find_blocks" and "iron_ore" in (args["types"] or ())]
         self.assertEqual(scans[:2], [32, 64])
-        self.assertEqual([args["pos"] for op, args in world.calls if op == "dig"], [[40, 64, 0]])
+        self.assertEqual([args["pos"] for op, args in world.calls if op == "dig"], [list(ore)])
         self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_prospecting_can_use_an_unrecorded_nearby_furnace(self):
+        world = IronWorld(items={"stone_pickaxe": 1, "coal": 1},
+                          blocks={(2, 64, 0): "iron_ore", (1, 64, 2): "furnace"},
+                          views=[view(), view(), view(output=1), view()])
+        _, _, state = self.run_skill(world, count=1)
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertFalse(any(op == "place" for op, _ in world.calls))
+
+    def test_prospecting_without_an_iron_furnace_stops_before_the_first_cut(self):
+        for count, station in ((3, None), (12, None), (3, "smoker"), (3, "cooled_furnace")):
+            with self.subTest(count=count, station=station):
+                items = {"stone_pickaxe": 1, "coal": 1}
+                blocks = {(1, 62, 0): "stone", (2, 63, 0): "iron_ore",
+                          (2, 62, 0): "stone", (2, 64, 0): "stone"}
+                furnace = (3, 64, 0)
+                if station == "smoker":
+                    items["smoker"] = 1
+                    blocks[furnace] = "smoker"
+                elif station == "cooled_furnace":
+                    blocks[furnace] = "furnace"
+                world = ProspectingWorld(items=items, blocks=blocks,
+                                         exposed_after={(2, 63, 0): (1, 63, 0)})
+                ex, state = world.session()
+                if station == "smoker":
+                    memo_for(state).record_station("smoker", furnace)
+                elif station == "cooled_furnace":
+                    memo_for(state).record_station("furnace", furnace)
+                    lease_book_for(state).record_unleased_iron_window_timeout(
+                        furnace, block_cell(state.pos), scope=state.world_scope(),
+                    )
+
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(SmeltIron(count=count), ex, state)
+
+                self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
+                self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+                self.assertEqual(ex.acts, [])
 
     def test_empty_scan_prospects_then_smelts_newly_exposed_iron(self):
         # INC-003 的空扫描前缀；以下可安全揭露的矿是合成回归夹具，不是原磁带证据。
