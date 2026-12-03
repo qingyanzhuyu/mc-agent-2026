@@ -142,14 +142,10 @@ class _CraftWindowBackoff:
 _CRAFT_WINDOW_DEADLINES: WeakKeyDictionary[State, dict[str, _CraftWindowBackoff]] = WeakKeyDictionary()
 KNOWN_TABLES: list[tuple[float, float, float]] = []
 EDIBLE_FOODS: tuple[str, ...] = (
-    "rabbit_stew", "cooked_beef", "cooked_porkchop", "golden_carrot",
-    "cooked_mutton", "cooked_salmon", "pumpkin_pie", "cooked_chicken", "mushroom_stew", "beetroot_soup",
-    "cooked_rabbit", "cooked_cod", "bread", "baked_potato", "honey_bottle", "carrot", "apple",
-    "beef", "porkchop", "melon_slice", "mutton", "rabbit", "salmon", "cod",
-    "sweet_berries", "glow_berries", "cookie", "potato", "beetroot", "dried_kelp", "chicken",
+    "cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken", "cooked_cod", "cooked_salmon",
+    "bread", "baked_potato", "golden_carrot", "apple", "carrot", "melon_slice", "sweet_berries",
+    "glow_berries", "beef", "porkchop", "mutton", "chicken",
 )
-EMERGENCY_HEAL_FOODS = ("golden_apple", "enchanted_golden_apple")
-LAST_RESORT_FOODS = ("rotten_flesh",)
 
 _CRAFT_EXTRA_DROP_RESERVES = {
     "birch_leaves": 0, "spruce_leaves": 0, "jungle_leaves": 0, "acacia_leaves": 0,
@@ -249,9 +245,7 @@ def ensure_craft_slot(
     food = next(
         (
             name for row in rows
-            if (name := bare(row.get("name"))) in EDIBLE_FOODS
-            # Stews and honey leave a container in the slot; raw chicken risks hunger.
-            and name not in {"chicken", "rabbit_stew", "mushroom_stew", "beetroot_soup", "honey_bottle"}
+            if (name := bare(row.get("name"))) in EDIBLE_FOODS and name != "chicken"
             and row.get("count") == 1 and state.count(row["name"]) == 1
             and not row.get("custom_name") and not row.get("enchantments")
         ),
