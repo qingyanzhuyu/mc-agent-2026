@@ -330,8 +330,9 @@ def _ore_evidence(
     faces = tuple(_neighbors(cell))
     if not has_mining_view(ex):
         return faces, mining_blocks(ex, (cell, *faces), force=True), {}
+    # Shared snapshot: only the visibility and clearance checks consume opaque markers.
     snapshot = section_mining_blocks(
-        ex, chain(faces, probe_cells), dimension=dimension, max_age_s=MINING_PROBE_MAX_AGE_S,
+        ex, chain(faces, probe_cells), dimension=dimension, max_age_s=MINING_PROBE_MAX_AGE_S, opaque=True,
     )
     if snapshot:
         card_hit("C-532", "矿面、站位与矿石视线共用一次短龄地形预读")
@@ -581,7 +582,7 @@ def _floor(pos: Point3) -> set[Cell]:
 
 
 def _dry(block: Mapping[str, Any]) -> bool:
-    return _name(block) not in ("", "void_air") and not matches_fluid(block, _HAZARD_FLUIDS)
+    return _name(block) not in ("", "void_air", OCCLUDED) and not matches_fluid(block, _HAZARD_FLUIDS)
 
 
 def _open(block: Mapping[str, Any]) -> bool:
@@ -629,6 +630,12 @@ def _check_dry_edge(
     force: bool, snapshot: Mapping[Cell, dict] | None,
 ) -> set[Cell] | None:
     body, floor, shell = geometry
+    if snapshot and any(
+        c not in evidence and (block := snapshot.get(c)) is not None and block.get("name") == OCCLUDED
+        for c in body
+    ):
+        card_hit("C-716", "矿道净空被遮蔽格阻挡，跳过逐格复核")
+        return None
     volume = body | floor
     _fill(ex, evidence, volume, force=force, snapshot=snapshot)
     if (any(_name(evidence.get(c, {})) not in _OPEN_AIR for c in body)
@@ -648,7 +655,7 @@ def _dry_edge(
     snapshot = None
     if has_mining_view(ex):
         cells = set.union(*geometry) - evidence.keys()
-        snapshot = section_mining_blocks(ex, cells, force=force, max_age_s=MINING_PROBE_MAX_AGE_S)
+        snapshot = section_mining_blocks(ex, cells, force=force, max_age_s=MINING_PROBE_MAX_AGE_S, opaque=geometry[0])
     return _check_dry_edge(ex, geometry, evidence, force=force, snapshot=snapshot)
 
 
@@ -734,10 +741,14 @@ def _reach(
     if snapshot is None:
         snapshot = section_mining_blocks(
             ex, (c for c in sight_envelope(st, cell) if c not in evidence),
-            dimension=dim, max_age_s=MINING_PROBE_MAX_AGE_S,
+            dimension=dim, max_age_s=MINING_PROBE_MAX_AGE_S, opaque=True,
         )
 
     def read_block(c: Cell) -> dict:
+        if (block := snapshot.get(c)) is not None and block.get("name") == OCCLUDED:
+            card_hit("C-716", "矿石视线遇到遮蔽格，跳过逐格复核")
+            # Keep the marker out of evidence shared with later safety checks.
+            return {"name": OCCLUDED, "partial": True}
         try:
             return mining_block(ex, c, dimension=dim, max_age_s=MINING_PROBE_MAX_AGE_S, strict=True, snapshot=snapshot)
         except ApiError as exc:
@@ -818,7 +829,8 @@ def _plan_route(
         snapshot = None
         if use_view and corridors:
             cells = {c for _, _, geometry in corridors for part in geometry for c in part} - evidence.keys()
-            snapshot = section_mining_blocks(ex, cells, max_age_s=MINING_PROBE_MAX_AGE_S)
+            body_cells = {c for _, _, geometry in corridors for c in geometry[0]}
+            snapshot = section_mining_blocks(ex, cells, max_age_s=MINING_PROBE_MAX_AGE_S, opaque=body_cells)
         for dest, guess, geometry in corridors:
             floor = _check_dry_edge(ex, geometry, evidence, force=False, snapshot=snapshot)
             if floor is not None and forbidden_floor not in floor:

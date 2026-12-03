@@ -8,7 +8,7 @@ from ..client import ApiError, Client
 from .items import bare
 from .observations import observe_block
 from .sightline import block_cell
-from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
+from .terrain_scan import OCCLUDED, WATERLOGGABLE_OR_SNOW_PROPS
 from .voxel_cache import get_block_snapshot, get_cached_blocks
 
 
@@ -29,7 +29,7 @@ def _dimension(ex, state, dimension):
 
 def section_mining_blocks(ex, cells, *, state=None, dimension=None, force=False, need_props=True, opaque=(),
                           max_age_s: float | None = None):
-    """Prefetch a probe-local snapshot; by default require water/collision states."""
+    """Prefetch a probe-local snapshot; ``opaque`` opts into geometry-only blockers."""
     if not has_mining_view(ex):
         return {}
     view = ex.client.terrain_view
@@ -37,14 +37,16 @@ def section_mining_blocks(ex, cells, *, state=None, dimension=None, force=False,
     if need_props is not False:
         default_props = need_props is True
         props = WATERLOGGABLE_OR_SNOW_PROPS if default_props else need_props
+        if opaque is True:
+            cells = opaque = tuple(cells)
         blocks = view.blocks(cells, need_props=props, need_harvest=False,
-                             max_age_s=0 if force else max_age_s, dimension=dim)
+                             solid_only=opaque or (), max_age_s=0 if force else max_age_s, dimension=dim)
         if blocks:
             for block in blocks.values():
                 # Reach/harvest metadata must come from an actual single-block read.
                 block.pop("harvest_tool_ok", None)
                 # The view still omits properties on named blocks with irrelevant states.
-                if default_props and "properties" not in block:
+                if default_props and "properties" not in block and block["name"] != OCCLUDED:
                     card_hit("C-666", "采矿包络复用明确实名的无关状态方块，免逐格读取")
                     default_props = False
             card_hit("C-487", "采矿安全包络复用区块段快照，缺少所需状态时逐格复核")
@@ -64,13 +66,18 @@ def _section_names(view, cells, dim, force, opaque, max_age_s):
 
 def mining_blocks(ex, cells, *, state=None, dimension=None, force=False, need_props=True, opaque=(), snapshot=None,
                   max_age_s: float | None = None):
+    """Resolve occluded cells when the caller needs safety state, even in a shared snapshot."""
     cells = tuple(cells)
     if not has_mining_view(ex):
         return get_cached_blocks(ex, cells, state=state, dimension=dimension, force=force or max_age_s is not None)
     blocks = (
         section_mining_blocks(ex, cells, state=state, dimension=dimension, force=force,
-                              need_props=need_props, opaque=opaque, max_age_s=max_age_s)
-        if snapshot is None else {cell: snapshot[cell] for cell in cells if cell in snapshot}
+                              need_props=need_props, opaque=opaque if need_props is False else (),
+                              max_age_s=max_age_s)
+        if snapshot is None else {
+            cell: block for cell in cells if (block := snapshot.get(cell)) is not None
+            and (need_props is False or block.get("name") != OCCLUDED)
+        }
     )
     missing = [cell for cell in cells if cell not in blocks]
     if missing:

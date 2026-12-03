@@ -15,8 +15,11 @@ from mcagent.skills.mine_return import (
     _has_solid_mine_ceiling, _natural_mine_roof, _surface_reached, has_open_mine_ceiling,
 )
 from mcagent.skills.mining import dry_footing, mine_step, safe_mine_column
-from mcagent.skills.mining_terrain import MINING_PROBE_MAX_AGE_S, mining_blocks
-from mcagent.skills.ore_ledger import _exposed_neighbors, _pickup_site, mine_reachable_ores_and_record
+from mcagent.skills.mining_terrain import MINING_PROBE_MAX_AGE_S, mining_blocks, section_mining_blocks
+from mcagent.skills.ore_ledger import (
+    _check_dry_edge, _dry_edge, _edge_geometry, _exposed_neighbors, _ore_evidence, _pickup_site,
+    _reach, mine_reachable_ores_and_record,
+)
 from mcagent.skills.testing import CountingExecutor, drive
 from test_terrain_view import _Clock, _Gateway
 
@@ -270,6 +273,69 @@ class TerrainViewMiningTests(unittest.TestCase):
         self.assertFalse(dry_footing(section, stance, floors))
         self.assertEqual(gateway.sections, {(0, 4, 0): 2})
         self.assertEqual(gateway.reads[stance], 1)
+
+    def test_ore_reach_rejects_occluded_ray_without_point_reads(self):
+        for target, hidden, reachable in (
+            ((8, 66, 5), (6, 66, 5), False),
+            ((8, 66, 8), (5, 66, 8), True),
+        ):
+            with self.subTest(target=target, hidden=hidden):
+                gateway = _MiningGateway()
+                gateway.blocks[hidden] = "stone"
+                gateway.section_names[hidden] = "occluded"
+                section, _ = self.paths(gateway)
+
+                self.assertEqual(_reach(section, (5.5, 65, 5.5), target, 5, {}), reachable)
+                self.assertFalse(gateway.reads)
+
+    def test_ore_edge_rejects_occluded_headroom_before_point_reads(self):
+        gateway = _MiningGateway()
+        head, floor = (6, 66, 5), (6, 64, 5)
+        gateway.blocks.update({head: "stone", floor: "stone", (5, 64, 5): "stone"})
+        gateway.section_names.update({head: "occluded", floor: "occluded"})
+        section, _ = self.paths(gateway)
+
+        self.assertIsNone(_dry_edge(section, (5.5, 65, 5.5), (6.5, 65, 5.5), {}))
+        self.assertFalse(gateway.reads)
+
+    def test_ore_edge_reads_occluded_floor_and_shell_after_clearance(self):
+        pos = (5.5, 65, 5.5)
+        floor, shell = (5, 64, 5), (6, 65, 5)
+        for support, waterlogged, expected, reads in (
+            ("stone", False, {floor}, {floor: 1, shell: 1}),
+            ("air", False, None, {floor: 1}),
+            ("stone", True, None, {floor: 1, shell: 1}),
+        ):
+            with self.subTest(support=support, waterlogged=waterlogged):
+                gateway = _MiningGateway()
+                gateway.blocks.update({floor: support, shell: "oak_slab"})
+                gateway.properties[shell] = {"waterlogged": waterlogged}
+                gateway.section_names.update({floor: "occluded", shell: "occluded"})
+                section, _ = self.paths(gateway)
+
+                geometry = _edge_geometry(pos, pos)
+                # A shared prefetch can include blockers for other rays or edges.
+                snapshot = section_mining_blocks(
+                    section, set.union(*geometry), force=True, opaque={floor, shell},
+                )
+
+                self.assertEqual(_check_dry_edge(section, geometry, {}, force=True, snapshot=snapshot), expected)
+                self.assertEqual(gateway.reads, reads)
+
+    def test_ore_evidence_reads_occluded_target_and_hazard_faces(self):
+        ore, above, side = (7, 65, 5), (7, 66, 5), (6, 65, 5)
+        gateway = _MiningGateway()
+        gateway.blocks.update({ore: "diamond_ore", above: "sand", side: "oak_slab"})
+        gateway.properties[side] = {"waterlogged": True}
+        gateway.section_names.update(dict.fromkeys((ore, above, side), "occluded"))
+        section, _ = self.paths(gateway)
+
+        _, evidence, _ = _ore_evidence(section, ore, "overworld", (above, side))
+
+        self.assertEqual(evidence[ore]["name"], "diamond_ore")
+        self.assertEqual(evidence[above]["name"], "sand")
+        self.assertTrue(evidence[side]["properties"]["waterlogged"])
+        self.assertEqual(gateway.reads, {ore: 1, above: 1, side: 1})
 
     def test_occluded_roof_counts_as_geometry_without_reading_its_identity(self):
         stance = (5, 64, 5)
