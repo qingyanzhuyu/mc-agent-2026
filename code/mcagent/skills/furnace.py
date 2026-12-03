@@ -2,19 +2,14 @@
 
 from __future__ import annotations
 
-import time
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from math import inf
+from collections.abc import Callable, Collection, Generator, Mapping
 
 from ..cardhit import card_hit
-from ..client import _is_falling_block
-from ..runtime import Executor, Replan, State, _dry_grounded
+from ..runtime import Executor, Replan, State
 from .base import failure, rec
 from .camp_plan import empty_slot_count
 from .declutter import _PLAIN_FIELDS, select_junk
-from .items import AIR, STONE_OR_BETTER_PICKS, bare
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block
-from .voxel_cache import Cell, get_cached_blocks
+from .items import bare
 from .windows import (
     _output_take_scope, _positive_count, _put, _take, window_amount, window_section, window_view,
 )
@@ -255,83 +250,3 @@ def collect_furnace(
         "count": min(gained, amount) if inv_full else amount,
         "inventory_full": inv_full,
     }
-
-
-def _blocks_shaft(state: State, dimension: str, cell: Cell, *, capped: bool) -> bool:
-    from .mine_shaft import shaft_waypoints
-    from .world_memo import memo_for
-
-    shaft = memo_for(state).get_mine_shaft(dimension=dimension)
-    if shaft is None:
-        return False
-    entry, low = block_cell(shaft["entry"]), block_cell(shaft["lowest_pos"])
-    x, y, z = cell
-    for sx, sy, sz in (*shaft_waypoints(state, shaft, target_y=low[1]), entry, low):
-        lateral = abs(sx - x) + abs(sz - z)
-        if lateral == 0 and sy - 1 <= y <= sy + 1:
-            return True  # Footing or closure.
-        if capped and lateral == 1 and sy <= y <= sy + 1:
-            return True  # Preserve the side wall of a capped stairway.
-    return False
-
-
-def reclaim_empty_furnace(
-    ex: Executor, state: State, kind: str, pos: Sequence[int], *,
-    scope: tuple[str, int, int], view: dict | None = None, newly_placed: bool = False,
-) -> Generator[dict, None, bool]:
-    """Supply furnace window and shaft-safety evidence to the shared reclaim primitive."""
-    # The lease book and navigation modules also use the furnace helpers.
-    from .field import _support_cells
-    from .mining import CARDINALS, matches_fluid
-    from .workstations import reclaim_field_station
-
-    dim, cell, epoch = scope[0], block_cell(pos), ex._preempt_epoch
-
-    def still_safe() -> bool:
-        intent = state.safety_intent or {}
-        return (state.world_scope() == scope and ex._preempt_epoch == epoch
-                and not state.in_safe_mode and not state.get_recent_hurt()
-                and not (intent.get("severity") == "urgent" and time.monotonic() < intent.get("expires_at", inf)))
-
-    def safe_stance(st: dict) -> bool:
-        return (bool(st.get("pos")) and st.get("ready") is not False
-                and _dry_grounded(st) and not st.get("on_fire") and cell not in _support_cells(st["pos"]))
-
-    def before_dig() -> Generator[dict, None, bool]:
-        observed = view
-        if observed is None:
-            st = state.refresh_status(ex.client, max_age_s=0)
-            if not still_safe() or not safe_stance(st) or not can_reach_block(
-                ex, st, cell, reach=STATION_EYE_REACH, reject_waterlogged=True,
-            ):
-                return False
-            observed = yield from window_view(ex, {"pos": list(cell)}, retries=0)
-        if (observed.get("interrupted_by") or observed.get("dimension_changed")
-                or bare(observed.get("window")) != kind
-                or not isinstance(sections := observed.get("sections"), dict)
-                or any(sections.get(slot) != [] for slot in ("input", "fuel", "output"))):
-            return False
-
-        st = state.refresh_status(ex.client, max_age_s=0)
-        if not still_safe() or not safe_stance(st):
-            return False
-        x, y, z = cell
-        above = (x, y + 1, z)
-        neighbors = (cell, above, (x, y - 1, z), *((x + dx, y, z + dz) for dx, dz in CARDINALS))
-        nearby = get_cached_blocks(ex, neighbors, dimension=dim, force=True)
-        head = bare(nearby.get(above, {}).get("name"))
-        if (bare(nearby.get(cell, {}).get("name")) != kind
-                or any(bare(nearby.get(p, {}).get("name")) in ("", "unknown", "void_air")
-                       or matches_fluid(nearby[p]) for p in neighbors)
-                or _is_falling_block(head) or _blocks_shaft(state, dim, cell, capped=head not in AIR)
-                or not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH, reject_waterlogged=True, cache=nearby)):
-            return False
-        state.drain(ex.client)
-        return still_safe() and state.pos == st["pos"]
-
-    if not still_safe():
-        return False
-    return (yield from reclaim_field_station(
-        ex, state, kind, cell, dimension=dim, newly_placed=newly_placed, before_dig=before_dig,
-        allow_registered_field=True, min_picks=STONE_OR_BETTER_PICKS, exact_remove=True, skip_equip=True, dig_retries=0,
-    ))
