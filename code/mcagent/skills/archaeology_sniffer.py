@@ -18,9 +18,11 @@ from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, bloc
                         block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist)
 from .site_terrain import find_archaeology_approach_cell, find_sniffer_place_site
 from .t_common import (
+    approach_entity as _approach_entity,
     cell_overlaps as _overlaps,
     cell_point as _pt,
     chunk_env_blocked as _env_blocked,
+    inv_dict_entries as _inv_entries,
     require_scan_ready as _ready,
     skill_dim as _dim,
 )
@@ -41,9 +43,6 @@ def _gate(state: State, ok: bool, msg: str) -> str:
     if state.st.get("alive") is False: return "角色已死亡，暂无法执行当前技能"
     return "" if ok else msg
 def _obs_name(ex: Executor, pos: Sequence[int]) -> str: return SkillTerrain(ex, (pos,)).name(pos)
-def _inv_entries(state: State) -> list[dict]:
-    inv = state.inventory or {}
-    return [r for r in (inv.get("items") or ()) if isinstance(r, dict)] + [inv[k] for k in ("held", "offhand") if isinstance(inv.get(k), dict)]
 def _sherd_count(state: State) -> int:
     return sum(state.count(n) for n in {bare(r.get("name")) for r in _inv_entries(state) if bare(r.get("name")).endswith("_pottery_sherd")})
 def _can_craft_brush(state: State) -> bool:
@@ -76,11 +75,6 @@ def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *,
         raise Replan(f"接近目标方块 {list(target)} 后仍超出眼距或视线被遮挡")
     return st
 
-def _approach_entity(ex: Executor, state: State, ent: dict, *, reach: float = ENTITY_EYE_REACH) -> Generator[dict, None, dict]:
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_point_dist(st, ent["pos"]) <= reach: return st
-    dest = [float(v) for v in ent["pos"]]; yield rec("move_to", ex.move_to(pos=dest, rng=2), pos=dest)
-    return state.refresh_status(ex.client, max_age_s=0)
 
 def _ensure_oxygen(ex: Executor, state: State) -> Generator[dict, None, dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
