@@ -666,12 +666,12 @@ def recheck_empty_craft(
     return inventory, after, True
 
 
-def crafting_table_unavailable() -> EnvBlocked:
+def crafting_table_unavailable(*, supplies_can_wake: bool = False) -> EnvBlocked:
     return EnvBlocked(
         "没有找到已核实可达的工作台，请先在安全位置放工作台或换区块找台",
         missing_predicate="station_ready:crafting_table",
         searched_volume=f"半径 {_TABLE_RADIUS} 格内最多 {_TABLE_LIMIT} 个暴露工作台",
-        wake_on="chunk_moved",
+        wake_on="cell_or_inventory_changed" if supplies_can_wake else "chunk_moved",
     )
 
 

@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mcagent.loop.draft_scores import ADVANCEMENT_SCORES_V2
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, GOALS, is_goal_achieved, is_prereq_satisfied, resolve_active_goals
-from mcagent.loop.policy import CampaignPlanner
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import State
+from mcagent.skills import base
 from mcagent.skills import REGISTRY, bind_args, make
+from mcagent.skills.recipes import crafting_table_unavailable
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 try:
     from test_enchant import EnchantWorld
     from test_loop_soak import RichGridWorld
@@ -73,15 +77,73 @@ class LedgerContractTests(unittest.TestCase):
         self.assertTrue(is_prereq_satisfied(goal, state))
 
     def test_iron_chain_converts_wood_instead_of_repeating_wood_gather(self):
-        world = RichGridWorld(items={"iron_ingot": 3, "oak_log": 1})
+        for sticks in (0, 1):
+            with self.subTest(sticks=sticks), patch.dict(base._COOLDOWN, clear=True):
+                world = RichGridWorld(items={"iron_ingot": 3, "oak_log": 2, "stick": sticks})
+                world.st.update(is_day=True, time_of_day=1000, dimension="overworld")
+                ex, state = world.session()
+                planner = CampaignPlanner(target_goal="iron_tools")
+                planner.rules.completed_advancements.add("minecraft:story/smelt_iron")
+                action = planner.select(state, []).skill
+                self.assertEqual((action.name, action.args["item"]), ("craft_gear", "stick"))
+                drive(action, ex, state)
+                self.assertEqual(state.count("stick"), sticks + 4)
+                next_skill = planner.select(state, []).skill
+                self.assertEqual((next_skill.name, next_skill.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
+
+    def test_iron_chain_makes_payable_table_after_confirmed_workbench_failure(self):
+        world = RichGridWorld(items={"iron_ingot": 3, "stick": 2, "oak_planks": 4})
+        world.st.update(is_day=True, time_of_day=1000, dimension="overworld")
         ex, state = world.session()
-        planner = CampaignPlanner(target_goal="iron_tools")
-        action = planner.select(state, []).skill
-        self.assertEqual((action.name, action.args["item"]), ("craft_gear", "stick"))
-        self.assertEqual([step["op"] for step in drive(action, ex, state)], ["craft", "craft"])
-        self.assertEqual(state.count("stick"), 4)
-        next_skill = planner.select(state, []).skill
-        self.assertEqual((next_skill.name, next_skill.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
+        with patch.dict(base._COOLDOWN, clear=True):
+            planner = RulePlanner(target_goal="iron_tools")
+            planner.completed_advancements.add("minecraft:story/smelt_iron")
+            pick = make_goal("iron_tools")
+            planner.record_environment_block(pick, crafting_table_unavailable(supplies_can_wake=True), state)
+            for rules in (planner, planner.for_objective("iron_tools")):
+                skill, reason = rules.expand_objective_skill(state)
+                self.assertEqual((skill.name, skill.args["item"]), ("craft_gear", "crafting_table"), reason)
+            choice = planner.choose(state)
+            self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_gear", "crafting_table"))
+            drive(choice.skill, ex, state)
+            self.assertEqual(state.count("crafting_table"), 1)
+            choice = planner.choose(state)
+            self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
+
+    def test_first_pick_stops_dry_scouts_across_chunks_but_does_not_hold_local_work(self):
+        now = 0.0
+        world = RichGridWorld(items={"iron_ingot": 3, "stone_pickaxe": 1, "stick": 1})
+        world.st.update(is_day=True, time_of_day=1000, dimension="overworld")
+        _, state = world.session()
+        registry = {name: REGISTRY[name] for name in ("craft_gear", "craft_iron_gear", "scout_island")}
+        with patch.dict(base._COOLDOWN, clear=True):
+            planner = RulePlanner(registry=registry, gate_first_iron=True, clock=lambda: now)
+            planner.completed_advancements.add("minecraft:story/smelt_iron")
+
+            def scout_rounds():
+                for _ in range(5):
+                    choice = planner.choose(state)
+                    self.assertEqual(choice.skill.name, "scout_island")
+                    self.assertIn("木棍不足（1/2）", choice.reason)
+                    world.st["pos"][0] += 16
+                    state.set_status(world.status())
+
+            scout_rounds()
+            choice = planner.choose(state)
+            self.assertIsNone(choice.skill)
+            self.assertEqual((choice.blocked_goal_id, choice.cooldown_remaining_s), ("iron_tools", 60.0))
+            now = 59.0
+            self.assertIsNone(planner.choose(state).skill)
+            now = 60.0
+            self.assertEqual(planner.choose(state).skill.name, "scout_island")
+            self.assertIsNone(planner.choose(state).skill)
+            memo_for(state).record_landmark("village", world.st["pos"])
+            scout_rounds()
+            self.assertIsNone(planner.choose(state).skill)
+            world.items["oak_log"] = 2
+            state.set_inventory(world.inventory())
+            choice = planner.choose(state)
+            self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_gear", "stick"))
 
 
 class ReservationIntegrationTests(unittest.TestCase):

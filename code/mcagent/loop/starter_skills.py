@@ -4360,7 +4360,7 @@ class CraftGear(Skill):
     params = {
         "item": Param(
             str,
-            "stick 限无棍且有2木板/2竹子（原木可拆）；石镐缺棍缺木先 gather_wood",
+            "stick 限不足两根且有2木板/2竹子（原木可拆）；石镐缺棍缺木先 gather_wood",
             choices=("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "stone_axe", "stone_sword", "furnace", "stick",
                      "crafting_table"),
             default="wooden_pickaxe",
@@ -4431,7 +4431,9 @@ class CraftGear(Skill):
                 return cls._OWNED_REASON
             if state.count("iron_ingot") < IRON_PICK_INGOTS:
                 return f"铁锭不足（需 {IRON_PICK_INGOTS} 块）"
-        elif state.count(target) >= 1 or (target == "wooden_pickaxe" and best_pickaxe(state) is not None):
+        elif state.count(target) >= (2 if target == "stick" else 1) or (
+            target == "wooden_pickaxe" and best_pickaxe(state) is not None
+        ):
             return cls._OWNED_REASON
         if target == "crafting_table":
             return _gear_craft_backoff(state, target) if can_afford_gear(state, target) else "缺少四块同种木板"
@@ -4517,6 +4519,8 @@ class CraftGear(Skill):
                 yield from _prepare_recipe_planks(ex, state, 2, "stick", check_safety=check_safety)
             if check_safety is not None:
                 check_safety()
+            if before_target == 1:
+                card_hit("C-789", "仅剩一根木棍，执行补棍合成")
             yield from craft_recipe(ex, state, "stick", goal_qty=state.count("stick") + 1)
             return
         if target == "crafting_table":

@@ -36,7 +36,7 @@ from ..skills.escape import open_water_surface_cooling
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import FurnaceLease, best_fuel_for
 from ..skills.iron import SmeltIron, departure_iron_lease, has_active_iron_lease, has_ready_iron_lease
-from ..skills.iron_gear import EARLY_IRON_GEAR, IRON_ARMOR
+from ..skills.iron_gear import EARLY_IRON_GEAR, IRON_ARMOR, CraftIronGear
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
 from ..skills.landmark_nav import landmark_travel_ready
 from ..skills.mine_return import (
@@ -595,6 +595,13 @@ def _goal_uses_skill(goal: GoalSpec, skill_name: str) -> bool:
     return goal.skill == skill_name or any(
         fallback == skill_name for _, fallback, _ in goal.gather_fallbacks
     )
+
+
+def _can_prep_iron_table(goal: GoalSpec, state: State, block: EnvBlocked | None) -> bool:
+    return (goal.id == "iron_tools" and goal.skill == CraftIronGear.name
+            and block is not None and block.missing_predicate == "station_ready:crafting_table"
+            and not state.inventory_dirty and not state.count("crafting_table")
+            and can_afford_gear(state, "crafting_table"))
 
 
 def _nether_blast_blocks(state: State) -> int:
@@ -1210,6 +1217,7 @@ class RulePlanner:
         self._last_observed_pos: tuple[str, float, float] = ("overworld", 0.0, 0.0)
         self._fallback_explore_turn: int = 0
         self._routine_explore = RoutineExploreBudget()
+        self._iron_pick_explore = RoutineExploreBudget(iron_pick=True)
         self._routine_explore_candidate: tuple[Skill, str] | None = None
         self._night_wood_attempted = False
         self._night_diamond_wait_until: float | None = None
@@ -2050,7 +2058,11 @@ class RulePlanner:
         inst = (cls.for_pickaxe_prep(**bound, local=local_prep, stone_plus=stone_plus)
                 if (pickaxe_prep or local_prep) and name == goal.skill and issubclass(cls, CraftGear)
                 else cls(**bound))
-        return self.environment_block(inst.cooldown_key(state))
+        block = self.environment_block(inst.cooldown_key(state))
+        # A failed 3×3 worksite does not rule out making the table in the 2×2 grid.
+        if name == goal.skill and _can_prep_iron_table(goal, state, block):
+            return None
+        return block
 
     def blocked_targets(self, state: State, target_goals: Any, *, refresh: bool = True) -> dict[str, EnvBlocked]:
         if refresh:
@@ -2183,6 +2195,13 @@ class RulePlanner:
             return self._diagnose_skill(goal.skill, args, state, pickaxe_prep=True)
         if goal.id == "upgrade_tools":
             return self._diagnose_skill(goal.skill, args, state, stone_plus=True)
+        if goal.id == "iron_tools" and _can_prep_iron_table(
+            goal, state, self.environment_block(CraftIronGear.goal.format(item="iron_pickaxe")),
+        ):
+            table, reason, remaining = self._diagnose_skill("craft_gear", {"item": "crafting_table"}, state)
+            if table is not None:
+                return table, "craft_iron_gear 缺可达工作台，先合成工作台", None
+            return None, f"craft_iron_gear 缺可达工作台；补台受阻：{reason}", remaining
         return self._diagnose_skill(goal.skill, args, state)
 
     def _choose_ocean_departure(self, state: State, *, allow_islet_recovery: bool = False) -> Optional[PlanDecision]:
@@ -2468,7 +2487,7 @@ class RulePlanner:
                     self._last_selected_goal_id = g.id
                     if inst.name == ReturnToOverworld.name:
                         return inst, f"先经下界门返回主世界，再推进 {g.id}"
-                    return inst, f"推进目标 {g.id}（{g.title}）"
+                    return inst, why_not or f"推进目标 {g.id}（{g.title}）"
                 if remaining is None and not needs_return:
                     rec_inst, rec_why = self._recover_blocked_skill_prereq(g.skill, state)
                     if rec_inst is not None:
@@ -3494,6 +3513,8 @@ class RulePlanner:
         if (decision.goal_work_for is not None and decision.skill is not None
                 and decision.skill.name not in (SurveyIsland.name, ScoutIsland.name, OverworldExpedition.name)):
             self._goal_routine_explore_streak.pop(decision.goal_work_for, None)
+            if decision.goal_work_for == "iron_tools":
+                self._iron_pick_explore.reset()
 
     def record_skill_outcome(
         self,
@@ -4203,6 +4224,15 @@ class RulePlanner:
         if preference:
             card_hit("C-435", preference)
 
+    def _iron_pick_explore_wait(self, state: State, goal_id: str | None, reason: str) -> Optional[PlanDecision]:
+        if goal_id == "iron_tools":
+            remaining = self._iron_pick_explore.admit(state, self._clock())
+            if remaining is not None:
+                return PlanDecision(None, "idle", f"{reason}：连续外迁无新地标，暂缓",
+                                    blocked_goal_id=goal_id, cooldown_remaining_s=remaining,
+                                    idle_wake_on=ROUTINE_EXPLORE_WAKE)
+        return None
+
     def _campaign_explore_decision(
         self, state: State, skill: Optional[Skill], reason: str, target: Optional[tuple[str, EnvBlocked]],
         *, ranked_goal_id: Optional[str] = None,
@@ -4223,6 +4253,8 @@ class RulePlanner:
             if skill is None:
                 return None
             if iron_rush:
+                if (wait := self._iron_pick_explore_wait(state, ranked_goal_id, reason)) is not None:
+                    return wait
                 card_hit("C-372", "首镐主轴无可启动步骤，仅派附近脱困")
                 return PlanDecision(skill, "rule", reason, environment_recovery=True)
             if ranked_goal_id is not None:
@@ -4234,7 +4266,12 @@ class RulePlanner:
                         state, None, ranked_goal_id=ranked_goal_id, routine_explore_exhausted=True,
                     )
             alternating = candidate if candidate is not None and skill is candidate[0] else None
-            if alternating is not None or ranked_goal_id is None:
+            if ranked_goal_id == "iron_tools":
+                if (wait := self._iron_pick_explore_wait(state, ranked_goal_id, reason)) is not None:
+                    return wait
+                if alternating is not None:
+                    self._record_explore_fallback_dispatch(alternating[1])
+            elif alternating is not None or ranked_goal_id is None:
                 remaining = self._routine_explore.admit(state, self._clock())
                 if remaining is not None:
                     if alternating is None:
@@ -4246,7 +4283,8 @@ class RulePlanner:
                     self._record_explore_fallback_dispatch(alternating[1])
             if ranked_goal_id is not None:
                 self._routine_explore_counts[key] = attempts + 1
-                self._goal_routine_explore_streak[ranked_goal_id] = streak + 1
+                if ranked_goal_id != "iron_tools":
+                    self._goal_routine_explore_streak[ranked_goal_id] = streak + 1
             return PlanDecision(skill, "rule", reason, routine_fallback=True)
         cell = self._env_recovery_cell(state)
         attempts = self._env_recovery_counts.get(cell, 0)
@@ -4272,6 +4310,8 @@ class RulePlanner:
             return stall
         if skill is None:
             return None
+        if (wait := self._iron_pick_explore_wait(state, target[0], reason)) is not None:
+            return wait
         self._env_recovery_counts[cell] = attempts + 1
         if candidate is not None and skill is candidate[0]:
             self._record_explore_fallback_dispatch(candidate[1])
@@ -4311,7 +4351,10 @@ class RulePlanner:
     def _goal_decision(self, skill: Skill, reason: str, *, for_goal_id: str | None = None) -> PlanDecision:
         if self._last_selected_goal_id == FULL_DIAMOND_ARMOR:
             card_hit("C-475", f"全套钻甲阶段派发 {skill.name} {skill.args}")
-        return PlanDecision(skill, "rule", reason, goal_work_for=for_goal_id or self._last_selected_goal_id)
+        goal_id = for_goal_id or self._last_selected_goal_id
+        if goal_id == "iron_tools" and skill.name == "craft_gear" and skill.args.get("item") == "crafting_table":
+            card_hit("C-789", "铁镐缺可达工作台，派 craft_gear 就地合台")
+        return PlanDecision(skill, "rule", reason, goal_work_for=goal_id)
 
     def _choose_goal_or_fallback(
         self, state: State, idle_since: Optional[tuple[tuple[str, int, int, int], float]],
@@ -4342,6 +4385,7 @@ class RulePlanner:
             cooling_goal_id: Optional[str] = None
             shortest_cooldown = None
             mine_retry = None
+            iron_pick_rejection = ""
             for step in ranked:
                 g = step.step_goal
                 if iron_rush and (kit := self._opening_kit_step(g.id, state)) is not None:
@@ -4350,6 +4394,10 @@ class RulePlanner:
                     return self._goal_decision(kit, "一次备齐开局石器与熔炉")
                 ready = all(check_item_expr(state, expr) for expr in g.prereq_items)
                 needs_return = overworld_return_needed(g, state)
+                funded_pick = (g.id == "iron_tools" and g.skill == CraftIronGear.name
+                               and state.count("iron_ingot") >= IRON_PICK_INGOTS and not needs_return)
+                if funded_pick and not ready and (sticks := state.count("stick")) < 2:
+                    iron_pick_rejection = f"craft_iron_gear 木棍不足（{sticks}/2）"
                 if ready or needs_return:
                     rem_inst, rem_why, eff_args = self._apply_nether_preflight(state, g.skill, g.args_dict)
                     if rem_inst is not None:
@@ -4357,7 +4405,7 @@ class RulePlanner:
                         return self._goal_decision(rem_inst, rem_why)
                     if g.id == "prep_wood" and (ocean := self._choose_ocean_departure(state)) is not None:
                         return ocean
-                    inst, _, remaining = self._diagnose_goal_skill(g, eff_args, state)
+                    inst, why_not, remaining = self._diagnose_goal_skill(g, eff_args, state)
                     if inst is not None:
                         self._last_selected_goal_id = g.id
                         if inst.name == ReturnToOverworld.name:
@@ -4365,7 +4413,9 @@ class RulePlanner:
                             return self._goal_decision(inst, f"先经下界门返回主世界，再推进 {g.id}")
                         if iron_cooling and g.id not in FIRST_IRON_GOALS:
                             card_hit("C-372", f"首镐环境冷却，推进支线 {g.id}")
-                        return self._goal_decision(inst, f"推进目标 {g.id}（{g.title}）")
+                        return self._goal_decision(inst, why_not or f"推进目标 {g.id}（{g.title}）")
+                    if funded_pick:
+                        iron_pick_rejection = why_not
                     if remaining is not None:
                         cooling_goal_id = cooling_goal_id or g.id
                         shortest_cooldown = min(shortest_cooldown or remaining, remaining)
@@ -4378,6 +4428,8 @@ class RulePlanner:
                             if iron_cooling and owner not in FIRST_IRON_GOALS:
                                 card_hit("C-372", f"首镐环境冷却，为支线 {owner} 补料")
                             return self._goal_decision(inst, why, for_goal_id=g.id)
+                        if funded_pick and why and iron_pick_rejection:
+                            iron_pick_rejection += f"；补料受阻：{why}"
                         if remaining is not None:
                             cooling_goal_id = cooling_goal_id or owner
                             shortest_cooldown = min(shortest_cooldown or remaining, remaining)
@@ -4394,6 +4446,8 @@ class RulePlanner:
             top_goal_id = ranked[0].step_goal.id if ranked else None
             if top_goal_id:
                 explore_reason = f"目标 {top_goal_id} 未找到可启动技能"
+                if top_goal_id == "iron_tools" and iron_pick_rejection:
+                    explore_reason += f"（{iron_pick_rejection}）"
             elif not explore_reason:
                 explore_reason = "首镐主轴无可启动步骤"
             env_target = self._blocked_recovery_target(state)
@@ -4402,6 +4456,8 @@ class RulePlanner:
             if env_target is not None:
                 env_goal_id, error = env_target
                 explore_reason = f"目标 {env_goal_id} 因环境挂起（{error.missing_predicate}）"
+                if env_goal_id == "iron_tools" and state.count("iron_ingot") >= IRON_PICK_INGOTS:
+                    explore_reason = f"目标 iron_tools 的 craft_iron_gear 受阻（{error}）"
                 chunk_wake = iron_rush and any(
                     (failure := block.active_failure) is not None and failure.error is error and failure.regional
                     for block in self._environment_blocks.values()
@@ -4421,7 +4477,9 @@ class RulePlanner:
                     if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                         return recovery
                     return PlanDecision(
-                        None, "idle", f"目标 {cooling_goal_id} 处于失败冷却期",
+                        None, "idle",
+                        iron_pick_rejection if cooling_goal_id == "iron_tools" and iron_pick_rejection
+                        else f"目标 {cooling_goal_id} 处于失败冷却期",
                         cooldown_blocked=True, blocked_goal_id=cooling_goal_id,
                         cooldown_remaining_s=shortest_cooldown,
                     )
@@ -4457,7 +4515,7 @@ class RulePlanner:
                 None,
                 "idle",
                 f"目标 {top_goal_id} 无符合 verified={self.min_verified} 且可启动的技能"
-                if top_goal_id else explore_reason,
+                if top_goal_id and not (top_goal_id == "iron_tools" and iron_pick_rejection) else explore_reason,
                 cooldown_blocked=shortest_cooldown is not None,
                 blocked_goal_id=cooling_goal_id or env_goal_id or top_goal_id,
                 cooldown_remaining_s=shortest_cooldown,
@@ -4479,8 +4537,15 @@ class RulePlanner:
                 if self._env_recovery_counts.get(cell, 0) < self._max_env_recovery_per_cell:
                     scout = self._try_make("scout_island", {"radius": 36}, state)
                     if scout is not None:
+                        reason = "聚焦目标因环境挂起，外迁重新观察"
+                        if "iron_tools" in blocked and state.count("iron_ingot") >= IRON_PICK_INGOTS:
+                            reason = f"目标 iron_tools 的 craft_iron_gear 受阻（{blocked['iron_tools']}），外迁探索"
+                        if (wait := self._iron_pick_explore_wait(
+                            state, "iron_tools" if "iron_tools" in blocked else None, reason,
+                        )) is not None:
+                            return wait
                         self._env_recovery_counts[cell] = self._env_recovery_counts.get(cell, 0) + 1
-                        return PlanDecision(scout, "rule", "聚焦目标因环境挂起，外迁重新观察", environment_recovery=True)
+                        return PlanDecision(scout, "rule", reason, environment_recovery=True)
                 if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                     return recovery
                 return PlanDecision(None, "idle", "等待聚焦目标的环境条件变化")

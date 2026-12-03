@@ -11,7 +11,10 @@ _RETRY_DELAY_S = 45.0
 
 
 class RoutineExploreBudget:
-    def __init__(self) -> None:
+    def __init__(self, *, iron_pick: bool = False) -> None:
+        self._iron_pick = iron_pick
+        self._limit = 5 if iron_pick else _DRY_ATTEMPT_LIMIT
+        self._delay_s = 60.0 if iron_pick else _RETRY_DELAY_S
         self._evidence: tuple[tuple[str, int, int], int] | None = None
         self.reset()
 
@@ -25,12 +28,15 @@ class RoutineExploreBudget:
         if evidence != self._evidence:
             self._evidence = evidence
             self.reset()
-        if self._attempts < _DRY_ATTEMPT_LIMIT:
+        if self._attempts < self._limit:
             self._attempts += 1
             return None
         if self._retry_at is None:
-            self._retry_at = now + _RETRY_DELAY_S
-            card_hit("C-657", "常规探图未发现新地标且未推进目标，暂停交替派发")
+            self._retry_at = now + self._delay_s
+            if self._iron_pick:
+                card_hit("C-789", "iron_tools 连续外迁未发现新地标，暂停 60 秒")
+            else:
+                card_hit("C-657", "常规探图未发现新地标且未推进目标，暂停交替派发")
         if now < self._retry_at:
             return self._retry_at - now
         self._retry_at = None  # One trial, not a new burst, unless evidence changes.

@@ -295,7 +295,9 @@ class CraftIronGear(_ExactGear):
                     ex, state, reserve_planks=(6 if item == "shield" else 0),
                 )
                 if ready_pos is None:
-                    raise crafting_table_unavailable()
+                    raise crafting_table_unavailable(
+                        supplies_can_wake=item == "iron_pickaxe" and not state.count("crafting_table"),
+                    )
         goal_qty = 1
         if item == "iron_pickaxe" and not _has_gear(item, state):
             goal_qty += state.count(item)
