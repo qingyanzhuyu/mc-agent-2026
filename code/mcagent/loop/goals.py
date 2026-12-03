@@ -32,8 +32,8 @@ from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, eye_to_block_dist, feet_pos
 from ..skills.string_gather import string_source_observed
 from ..skills.survival_camp import (
-    _can_sleep_now, bed_planks_available, dusk_bed_target, has_existing_bed, known_bed_for_sleep, needs_wool_for_bed,
-    plan_wool_dyeing, same_color_wool_count,
+    _can_sleep_now, bed_planks_available, can_shear_for_bed, dusk_bed_target, has_existing_bed,
+    known_bed_for_sleep, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count,
 )
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
@@ -275,7 +275,7 @@ def _day_bed_wool_opportunity(state: State, status: Mapping[str, Any]):
 def day_bed_prep_ready(state: State, status: Mapping[str, Any], completed_advs: Collection[str]) -> bool:
     if state.inventory_dirty or wool_hunt_blocker(state, status, dedicated=True) or has_existing_bed(state):
         return False
-    if needs_wool_for_bed(state, accept_shears=False):
+    if needs_wool_for_bed(state):
         if (opportunity := _day_bed_wool_opportunity(state, status)) is not None:
             if opportunity.flock is not None:
                 card_hit("C-430", "白天备床按 64 格内已知羊群放行")
@@ -2325,12 +2325,7 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         need = 1
 
     if lhs == "@bed_wool_source":
-        needs_wool = needs_wool_for_bed(state)
-        if (not needs_wool and state.count("shears") and needs_wool_for_bed(state, accept_shears=False)
-                and _day_bed_wool_opportunity(state, state.snapshot()) is not None):
-            # Shears are a night-time fallback, not already collected wool for a daytime hunt.
-            needs_wool = True
-        cur = int(not needs_wool)
+        cur = int(not needs_wool_for_bed(state) or can_shear_for_bed(state, state.snapshot()))
         return cur >= need, cur, need, f"床或羊毛来源 ({cur}/{need})"
     if lhs == "@bed_wood":
         cur = need if has_existing_bed(state) else bed_planks_available(state)

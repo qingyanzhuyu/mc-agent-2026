@@ -141,8 +141,15 @@ _HAY_GOAL = "survival:gather_hay"
 WOOL_GATHER_GOAL = "survival:gather_bed_wool"
 
 
-def wool_weapon(state):
+def wool_weapon(state, *, allow_shears=True):
+    if allow_shears and state.count("shears"):
+        return "shears"
     return next((item for item in _WEAPONS if state.count(item)), None)
+
+
+def _healthy_unarmed(state, st):
+    return (float(st.get("food", 20)) >= 18 and float(st.get("health", 20)) >= 18
+            and not wool_weapon(state, allow_shears=False))
 
 
 def _is_food_prey(row: dict) -> bool:
@@ -604,9 +611,9 @@ class GatherFood(Skill):
             return not self.args["shelter_only"] and not self.args["for_wool"] and _nearby_hay_seen(state, st)
         if self.args["for_wool"]:
             return bool(self.args["hunt"] and not self.args["shelter_only"] and not state.inventory_dirty
-                        and (wool_weapon(state) or state.count("shears"))
+                        and wool_weapon(state)
                         and (nearby_wool_top_up(state, st) or (
-                            needs_wool_for_bed(state, accept_shears=False)
+                            needs_wool_for_bed(state)
                             and wool_opportunity(state, st, allow_landmark=True)
                         )))
         if self.args["target_cooked"] and self._ready_food_stock(state) >= self._target:
@@ -631,6 +638,8 @@ class GatherFood(Skill):
         if is_night_shelter_window(st):
             card_hit("C-725", "夜间窗口拒绝混合狩猎补粮，仅允许单独烹煮或取炉")
             return False
+        if _healthy_unarmed(state, st) and not has_cookable_food(state):
+            return False
         if self._food_stock(state) < self._target:
             return True
         if self.args["cook"] and (
@@ -642,7 +651,7 @@ class GatherFood(Skill):
 
     @staticmethod
     def _can_top_up_wool(state, st):
-        return bool(not state.inventory_dirty and wool_weapon(state) and needs_wool_for_bed(state)
+        return bool(not state.inventory_dirty and wool_weapon(state, allow_shears=False) and needs_wool_for_bed(state)
                     and wool_opportunity(state, st, dedicated=False))
 
     @classmethod
@@ -662,12 +671,13 @@ class GatherFood(Skill):
         if is_night_shelter_window(st):
             # This class-level check is shared by cook-only; can_start gates the bound hunt flag.
             return "" if has_cookable else "夜晚停止地表狩猎补粮"
-        has_weapon = any(state.count(w) > 0 for w in _WEAPONS)
-        if (not has_weapon and not has_cookable and float(st.get("food", 20)) >= 18
-                and float(st.get("health", 20)) >= 18 and not _nearby_hay_seen(state, st)
+        if (not has_cookable and _healthy_unarmed(state, st) and not _nearby_hay_seen(state, st)
                 and not (state.count("wheat_seeds") or can_fish_for_food(state)
                          or (st.get("pos") and local_food_seen(state, feet_pos(st), stable_only=True)))):
-            return "空手且满状态时先备武器或待饥饿/受伤再补粮"
+            if not (state.count("shears") and not state.inventory_dirty and needs_wool_for_bed(state)
+                    and (nearby_wool_top_up(state, st) or wool_opportunity(state, st, allow_landmark=True))):
+                return "空手且满状态时先备武器或待饥饿/受伤再补粮"
+            card_hit("C-639", "白天无武器但持剪刀且有羊毛来源，开放备床补毛")
         if not has_cookable and not food_hunt_stance_ready(st):
             card_hit("C-357", "站位未干燥落地且不能仅烹煮或取炉，屏蔽补粮候选")
             return "等待干燥落地再外出补粮"
@@ -1280,7 +1290,7 @@ class GatherFood(Skill):
         if self._can_top_up_wool(state, st):
             excluded = (attempted or set()) | _hunt_prey_cooldowns(state).keys()
             yield from gather_bed_wool(
-                ex, state, st, deadline, dedicated=False, weapon=wool_weapon(state),
+                ex, state, st, deadline, dedicated=False, weapon=wool_weapon(state, allow_shears=False),
                 settle_hop=self._settle_hunt_hop, attempted=excluded,
                 max_failures=MAX_HUNT_ATTEMPTS - (len(attempted or ()) - hunted),
                 max_kills=_BASE_HUNT_ANIMALS - hunted,
@@ -1537,10 +1547,10 @@ class GatherFood(Skill):
             return
         self._before_wool = wool_total(state)
         if dedicated:
-            weapon = wool_weapon(state)
+            weapon = wool_weapon(state, allow_shears=False)
             if not self.args["hunt"] or self.args["shelter_only"] or not (weapon or state.count("shears")):
                 raise Replan("专程备羊毛需要启用狩猎、携带武器或剪刀且不在避难所内")
-            if needs_wool_for_bed(state, accept_shears=False) or nearby_wool_top_up(state, st):
+            if needs_wool_for_bed(state) or nearby_wool_top_up(state, st):
                 yield from gather_bed_wool(ex, state, st, deadline, dedicated=True, weapon=weapon,
                                            settle_hop=self._settle_hunt_hop)
             return
@@ -1725,7 +1735,7 @@ class GatherFood(Skill):
         if self.args["hay_only"]:
             return "" if _hay_restore(state) > self._before_hay_restore else "未确认干草入包"
         if self.args["for_wool"]:
-            return "" if (not needs_wool_for_bed(state, accept_shears=False)
+            return "" if (not needs_wool_for_bed(state)
                           or wool_total(state) > self._before_wool) else "未拾到羊毛"
         if self._planted_wheat:
             return ""

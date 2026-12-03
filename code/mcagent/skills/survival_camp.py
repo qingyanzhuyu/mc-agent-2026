@@ -303,9 +303,16 @@ def same_color_wool_count(state):
     return max((state.count(item) for item in _WOOLS), default=0)
 
 
-def needs_wool_for_bed(state, *, accept_shears=True):
-    return not (has_existing_bed(state) or same_color_wool_count(state) >= 3
-                or (accept_shears and state.count("shears")) or plan_wool_dyeing(state))
+def needs_wool_for_bed(state):
+    return not (has_existing_bed(state) or same_color_wool_count(state) >= 3 or plan_wool_dyeing(state))
+
+
+def can_shear_for_bed(state, status):
+    if not state.count("shears") or _can_sleep_now(status) is not True:
+        return False
+    from .wool_surface import nearby_shearable_sheep
+
+    return nearby_shearable_sheep(state, status, radius=8)
 
 
 def bed_planks_available(state):
@@ -866,13 +873,19 @@ class SleepInBed(Skill):
             return "缺少已就绪的主世界状态"
         if status.get("is_sleeping") is True or bed_reclaim_ready(state, status):
             return ""
-        if not needs_wool_for_bed(state):
+        needs_wool = needs_wool_for_bed(state)
+        if needs_wool and state.count("shears") and _can_sleep_now(status) is True:
+            if can_shear_for_bed(state, status):
+                needs_wool = False
+            else:
+                card_hit("C-639", "夜间仅持剪刀且未观测到 8 格内可剪的羊，不派睡眠")
+        if not needs_wool:
             if (reason := _bed_craft_blocker(state, status)) and not (
                     _held_bed(state) or _nearby_known_bed(state, status) or nearby_village_bed(state)):
                 card_hit("C-451", f"睡眠候选让位于避险/其他工作：{reason}")
                 return reason
             return ""
-        return "既无床、又无 3 块同色/可染羊毛、又无剪刀，且记忆中无已知床位"
+        return "尚无床或足够羊毛，也未确认夜间可在附近剪毛"
 
     def can_start(self, state):
         st = state.snapshot()

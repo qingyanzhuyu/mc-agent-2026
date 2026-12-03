@@ -54,6 +54,17 @@ def recent_sheep_scan(state, *, max_age_s=WOOL_SIGHTING_S):
                 if not s.types or s.types & {"sheep", "animal"}), key=lambda s: s.observed_at, default=None)
 
 
+def nearby_shearable_sheep(state, st, *, radius):
+    scan = recent_sheep_scan(state)
+    if scan is None:
+        return False
+    try:
+        here = feet_pos(st)
+    except Replan:
+        return False
+    return any(wool_sheep(row) and dist(here, row["pos"]) <= radius for row in scan.rows)
+
+
 def wool_hunt_blocker(state, st, *, dedicated, require_ground=True):
     if st.get("ready") is not True or st.get("alive") is not True:
         return "not_ready_or_alive"

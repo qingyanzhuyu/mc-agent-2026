@@ -10,6 +10,7 @@ from .base import failure, rec
 from .combat_control import check_interrupted, check_preempted
 from .field import _drop_name
 from .food_forage import FOOD_MOVE_FAILURES, collect_visible_drops, forage_move
+from .interaction import use_item_on
 from .items import AIR, PASSABLE_COVER, bare
 from .mine_return import is_in_known_mine
 from .sightline import ENTITY_EYE_REACH, block_cell, eye_pos, eye_to_point_dist, feet_pos, point3, ray_clear_to_point
@@ -23,6 +24,7 @@ from .wool_surface import (
 _STOP_ON = ("hurt", "death")
 _TOP_UP_RADIUS = 32
 _ATTACK_FAILURES = FOOD_MOVE_FAILURES | {"not_found", "no_such_entity", "blocked_by_wall"}
+_SHEAR_UNAVAILABLE = frozenset({"missing_item", "unsupported_api"})
 _SWING_CLEAR = AIR | PASSABLE_COVER
 _SHEEP_COOLDOWN_S = 90.0
 _SHEEP_COOLDOWNS: WeakKeyDictionary[State, tuple[tuple[str, int, int], dict[int, float]]] = WeakKeyDictionary()
@@ -184,35 +186,48 @@ def _blocked():
 def _take_wool(ex, state, eid, pos, deadline, observed_at, *, shear, mode, validate, refresh):
     remaining = deadline - monotonic()
     if remaining < 0.05 or monotonic() - observed_at >= WOOL_SIGHTING_S:
-        return False
+        return False, None
     validate(state.snapshot())
+    if shear:
+        try:
+            card_hit("C-639", "白天备床优先剪羊毛而非击杀")
+            evidence = yield from use_item_on(ex, state, eid, "shears", stop_on=_STOP_ON)
+        except Replan as exc:
+            code, extra = failure(exc)
+            if extra.get("cause") in _STOP_ON or "抢占" in str(exc):
+                raise
+            if code == "replan" and not state.count("shears"):
+                code = "missing_item"
+            if code not in _SHEAR_UNAVAILABLE and code not in _ATTACK_FAILURES and code != "cannot_interact":
+                raise
+            yield rec("interact", entity_id=eid, pos=pos, item="shears", error_code=code, mode=mode)
+            refresh()
+            return False, code
+        check_interrupted(evidence["receipt"])
+        validate(evidence["after"]["status"])
+        card_hit("C-639", "白天使用剪刀交互已返回，核实羊毛拾取")
+        return True, None
+
     result, code = None, None
     try:
-        if shear:
-            card_hit("C-430", "白天备床优先剪羊毛而非击杀")
-            result = ex.interact(entity_id=eid, item="shears", stop_on=_STOP_ON)
-        else:
-            state.foraging_passive = True
-            result = ex.attack(eid, timeout_ms=min(2500, int(remaining * 1000)), chase=False, stop_on=_STOP_ON)
+        state.foraging_passive = True
+        result = ex.attack(eid, timeout_ms=min(2500, int(remaining * 1000)), chase=False, stop_on=_STOP_ON)
     except Replan as exc:
         code, extra = failure(exc)
-        if ((code not in _ATTACK_FAILURES and not (shear and code == "cannot_interact"))
-                or extra.get("cause") in _STOP_ON or "抢占" in str(exc)):
+        if code not in _ATTACK_FAILURES or extra.get("cause") in _STOP_ON or "抢占" in str(exc):
             raise
     finally:
         state.foraging_passive = False
-    if shear:
-        yield rec("interact", result, entity_id=eid, pos=pos, item="shears", error_code=code, mode=mode)
-    else:
-        yield rec("attack", result, entity_id=eid, pos=pos, error_code=code, mode=mode)
+    yield rec("attack", result, entity_id=eid, pos=pos, error_code=code, mode=mode)
     check_interrupted(result or {})
     refresh()
-    return result is not None if shear else bool(result and result.get("killed") is True)
+    return bool(result and result.get("killed") is True), code
 
 
 def _harvest_sheep(ex, state, eid, anchor, deadline, *, shear, mode, dedicated, validate, refresh, move, radius):
     hops, swings = 2, 3
     reason = "time_budget"
+    code = None
     while monotonic() < deadline:
         st = refresh()
         if reason := wool_hunt_blocker(state, st, dedicated=dedicated):
@@ -257,11 +272,12 @@ def _harvest_sheep(ex, state, eid, anchor, deadline, *, shear, mode, dedicated, 
         if not ray_clear_to_point(ex, eye_pos(st), aim, passable=_SWING_CLEAR, reject_waterlogged=True):
             reason = "blocked_by_wall"
             break
-        if (yield from _take_wool(ex, state, eid, pos, deadline, observed_at,
-                                  shear=shear, mode=mode, validate=validate, refresh=refresh)):
+        taken, code = yield from _take_wool(ex, state, eid, pos, deadline, observed_at,
+                                          shear=shear, mode=mode, validate=validate, refresh=refresh)
+        if taken:
             if shear and radius == _TOP_UP_RADIUS:
                 card_hit("C-510", "白天在已核实的安全羊群旁用剪刀备床料")
-            return pos
+            return pos, None
         swings -= 1
         if shear:
             reason = "not_sheared"
@@ -270,7 +286,7 @@ def _harvest_sheep(ex, state, eid, anchor, deadline, *, shear, mode, dedicated, 
             reason = "not_killed"
             break
     yield rec("wool_hunt_blocked", entity_id=eid, reason=reason or "time_budget", mode=mode)
-    return None
+    return None, code
 
 
 def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, attempted=None,
@@ -333,12 +349,27 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
 
     anchor = None if dedicated else here
     attempted = set() if attempted is None else attempted
+    shear = dedicated and state.count("shears") > 0
+    shear_attempted = set(attempted) if shear else None
+    shear_tries = 0
+    rejected = unavailable = False
     failed = harvested = gained = 0
     followed_flock = None
     rescan_range = None
-    while (monotonic() < deadline and failed < max_failures
-           and (max_kills is None or harvested < max_kills)
-           and needs_wool_for_bed(state, accept_shears=not dedicated)):
+
+    def fall_back():
+        nonlocal shear, failed
+        if not (shear and weapon and (rejected or unavailable or not state.count("shears"))):
+            return False
+        shear, failed = False, 0
+        card_hit("C-639", "剪刀不可用或交互被拒，改用武器收毛")
+        return True
+
+    while (monotonic() < deadline and (max_kills is None or harvested < max_kills)
+           and needs_wool_for_bed(state)):
+        if failed >= max_failures or (shear and (unavailable or not state.count("shears") or shear_tries >= 4)):
+            if not fall_back():
+                break
         st = refresh()
         if wool_hunt_blocker(state, st, dedicated=dedicated):
             break
@@ -356,7 +387,7 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                                    scan_origin=scan_origin)
             rescan_range = None
         choices = [(*sheep_priority(state, e), distance, e["id"]) for distance, e in sheep
-                   if e["id"] not in attempted
+                   if e["id"] not in (shear_attempted if shear else attempted)
                    and (anchor is None or dist(anchor, e["pos"]) <= radius)
                    and not hostile_near_segment(rows, here, e["pos"])]
         if not choices:
@@ -367,6 +398,8 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                 if rescan_range is not None:
                     followed_flock = flock
                     continue
+            if fall_back():
+                continue
             break
         cooldowns = sheep_cooldowns(state)
         # Fresh targets win; if all are cooling, try the oldest failure first.
@@ -376,11 +409,14 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
         eid = choice[-1]
         if top_up is not None and choice[-2] > WOOL_RADIUS:
             card_hit("C-510", "在 24–32 格内现场复核同色羊，提前补齐床料")
-        attempted.add(eid)
+        if shear:
+            shear_attempted.add(eid)
+            shear_tries += 1
+        else:
+            attempted.add(eid)
         if failed:
             card_hit("C-023", "前一只羊失败，改试另一只观测到的羊")
         inv = state.refresh_inventory(ex.client)
-        shear = dedicated and state.count("shears") > 0
         if not shear and weapon and bare((inv.get("held") or {}).get("name")) != weapon:
             if monotonic() >= deadline:
                 break
@@ -389,13 +425,19 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
             yield rec("equip", result, item=weapon, mode=mode)
             check_interrupted(result)
         before = wool_total(state)
-        harvested_at = yield from _harvest_sheep(ex, state, eid, anchor, deadline, shear=shear, mode=mode,
-                                                dedicated=dedicated, validate=validate, refresh=refresh, move=move,
-                                                radius=radius)
+        harvested_at, code = yield from _harvest_sheep(
+            ex, state, eid, anchor, deadline, shear=shear, mode=mode, dedicated=dedicated,
+            validate=validate, refresh=refresh, move=move, radius=radius,
+        )
         if harvested_at is None:
+            if shear:
+                rejected |= code == "cannot_interact"
+                unavailable |= code in _SHEAR_UNAVAILABLE
             cool_sheep(cooldowns, eid)
             failed += 1
             continue
+        if shear:
+            attempted.add(eid)  # Never attack a successfully sheared sheep on fallback.
         cooldowns.pop(eid, None)
         harvested += 1
         # Only inventory deltas count as progress, for both shearing and standing attacks (§4.4/§4.6).
@@ -427,9 +469,11 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                 got = wool_total(state) - before
         if got > 0:
             gained += got
+            if shear:
+                card_hit("C-639", "白天剪羊后已核实羊毛入包")
             yield wool_pickup(state, got, eid, "wool_shear" if shear else mode)
         else:
             failed += 1
             yield rec("wool_hunt_blocked", entity_id=eid, reason="wool_not_collected", mode=mode)
-    if dedicated and not gained and (top_up is not None or needs_wool_for_bed(state, accept_shears=False)):
+    if dedicated and not gained and (top_up is not None or needs_wool_for_bed(state)):
         raise _blocked()
