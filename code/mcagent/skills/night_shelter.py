@@ -1514,13 +1514,17 @@ def _safe_surface_target(
 
 
 class NightShelterSiteBlocked(EnvBlocked):
-    """预检挂起时保留脚下方块，供夜间策略判断能否原地驻留。"""
+    """选址或移位挂起时保留脚下方块，供夜间策略判断能否原地驻留。"""
 
-    def __init__(self, message: str, *, floor: str, searched_volume: str, retry_after_s: float = 0.0) -> None:
+    def __init__(
+        self, message: str, *, floor: str, searched_volume: str, retry_after_s: float = 0.0,
+        route_blocked: bool = False,
+    ) -> None:
         self.floor = floor
         super().__init__(
-            message, missing_predicate="safe_night_shelter_site",
-            searched_volume=searched_volume, wake_on="cooldown" if retry_after_s else "cell_or_inventory_changed",
+            message, missing_predicate="reachable_night_shelter_route" if route_blocked else "safe_night_shelter_site",
+            searched_volume=searched_volume,
+            wake_on="chunk_moved" if route_blocked else ("cooldown" if retry_after_s else "cell_or_inventory_changed"),
             retry_after_s=retry_after_s,
         )
 
@@ -1815,11 +1819,15 @@ class NightShelter(Skill):
         return self._ground_cell(self._settle(ex, state)) == step
 
     @staticmethod
-    def _route_blocked(stage: str, targets: Sequence[tuple[int, int, int]]) -> EnvBlocked:
+    def _route_blocked(stage: str, targets: Sequence[Cell], *, floor: str | None = None) -> EnvBlocked:
+        message = f"{stage}寻路受阻，已排除落脚格 {list(targets)}"
+        volume = "当前站位及避难所近场路线"
+        if floor is not None:
+            return NightShelterSiteBlocked(message, floor=floor, searched_volume=volume, route_blocked=True)
         return EnvBlocked(
-            f"{stage}寻路受阻，已排除落脚格 {list(targets)}",
+            message,
             missing_predicate="reachable_night_shelter_route",
-            searched_volume="当前站位及避难所近场路线",
+            searched_volume=volume,
             wake_on="chunk_moved",
         )
 
@@ -2016,10 +2024,14 @@ class NightShelter(Skill):
                         failed.append(target)
 
         _, here = observe_stance()
-        if failed and not landing_rejected:
-            raise self._route_blocked("树冠/悬空避难所移位", failed)
         column = [_block_name(site_snap.get((here[0], here[1] - d, here[2]))) if site == here else ""
                   for d in range(1, 5)]
+        if not column[0]:
+            support = (here[0], here[1] - 1, here[2])
+            column[0] = _block_name(vc.get_blocks_batch(ex.client, (support,), dimension=dim, force=True).get(support))
+        if failed and not landing_rejected:
+            card_hit("C-454", f"树冠移位受阻，记录实际站位的脚下方块 {column[0] or '?'}")
+            raise self._route_blocked("树冠/悬空避难所移位", failed, floor=column[0])
         detail = "候选观测不全" if incomplete else "有界预检无可确认方案"
         raise NightShelterSiteBlocked(
             f"未确认可封口的避难落脚格：{detail}（脚下 y-1..y-4={','.join(b or '?' for b in column)}）",

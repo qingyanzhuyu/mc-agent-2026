@@ -1843,6 +1843,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 blocks = self._canopy_terrain()
                 if not clear:
                     blocks[(-3, 66, 0)] = "oak_leaves"  # above the tread, in the swept corridor
+                    blocks[(-2, 64, 0)] = "birch_leaves"  # actual support after the failed move
                 w = ControlShelterWorld(blocks=blocks, pos=(0.5, 70, 0.5), tod_seq=[18000] * 15 + [23600])
                 ex, state = w.session()
                 original_move = w.move_to
@@ -1870,11 +1871,56 @@ class NightShelterSkillTests(unittest.TestCase):
                         self.assertIn([-3, 63, 0], [s["pos"] for s in steps if s["op"] == "place"])
                         self.assertEqual(ex.acts[:5], ["move_to", "move_to", "control", "control", "dig"])
                     else:
-                        with self.assertRaises(EnvBlocked) as failed:
+                        with self.assertRaises(NightShelterSiteBlocked) as failed:
                             drive(NightShelter(poll_interval_s=0), ex, state)
                         self.assertEqual(failed.exception.wake_on, "chunk_moved")
+                        self.assertEqual(failed.exception.floor, "birch_leaves")
                         self.assertEqual(ex.acts, ["move_to", "move_to"])
                 w.assert_exhausted()
+
+    def test_low_hp_canopy_route_failure_dispatches_short_scout_or_local_recovery(self) -> None:
+        w = self._paired_canopy_world()
+        w.blocks[(0, 69, 0)] = "spruce_leaves"
+        w.st.update(health=4.3, food=17, nearest_hostile=None)
+        ex, state = w.session()
+        registry = {name: REGISTRY[name] for name in ("night_shelter", "scout_island")}
+        now = 100.0
+        planner = CampaignPlanner(ledger=(), clock=lambda: now, registry=registry)
+        shelter = planner.select(state, []).skill
+        self.assertIsInstance(shelter, NightShelter)
+        with patch.object(w, "find_blocks", return_value=self._landing_scan((2, 64, 0))), \
+                patch.object(w, "move_to", side_effect=ApiError("path_not_found")), \
+                self.assertRaises(NightShelterSiteBlocked) as failed:
+            drive(shelter, ex, state)
+        self.assertEqual(failed.exception.floor, "spruce_leaves")
+        self.assertEqual(failed.exception.wake_on, "chunk_moved")
+        self.assertEqual(failed.exception.missing_predicate, "reachable_night_shelter_route")
+        self.assertIn("已排除落脚格 [(2, 64, 0)]", str(failed.exception))
+
+        legacy = EnvBlocked(
+            str(failed.exception), missing_predicate=failed.exception.missing_predicate,
+            searched_volume=failed.exception.searched_volume, wake_on="chunk_moved",
+        )
+        for error in (failed.exception, legacy):
+            with self.subTest(error_type=type(error).__name__):
+                planner = CampaignPlanner(ledger=(), clock=lambda: now, registry=registry)
+                planner.record_environment_block(shelter, error, state)
+                state.set_status({**state.snapshot(), "nearest_hostile": {"name": "zombie", "dist": 11.0}})
+                self.assertIsNone(planner.select(state, []).skill)
+                state.set_status({**state.snapshot(), "nearest_hostile": None})
+                decision = planner.select(state, [])
+                self.assertIsNotNone(decision.skill, decision.reason)
+                self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
+
+                planner.record_environment_block(decision.skill, EnvBlocked(
+                    "近场陆地路线受阻", missing_predicate="safe_scout_route",
+                    searched_volume="近场陆地", wake_on="cell_or_inventory_changed",
+                ), state)
+                self.assertIsNone(planner.select(state, []).skill)
+                now += 45
+                recovery = planner.select(state, [])
+                self.assertTrue(recovery.environment_recovery, recovery.reason)
+                self.assertEqual((recovery.skill.name, recovery.skill.args["radius"]), ("scout_island", 12))
 
     def test_canopy_relocation_retries_after_cooldown_then_wakes_shelter_on_new_cell(self) -> None:
         # ep-000062: two leaf layers over air, and a neighboring leaf wall with no roof.

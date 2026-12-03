@@ -774,7 +774,8 @@ class _EnvironmentBlock:
             return failure if gear_table_block(state, error.item) is error else None
         if isinstance(error, CraftTableStanceBlocked) and self.clock() >= error.retry_at:
             return None
-        if isinstance(error, NightShelterSiteBlocked) and not is_night_shelter_window(status):
+        if (isinstance(error, NightShelterSiteBlocked) and wake_on != "chunk_moved"
+                and not is_night_shelter_window(status)):
             return None
         if isinstance(error, NightStarterStoneBlocked) and shelter_at_stance(state, status) is not None:
             return None  # The exposed scan does not describe a newly sealed worksite.
@@ -2151,8 +2152,7 @@ class RulePlanner:
             if (craft := self._choose_night_pickaxe(state, st)) is not None:
                 return craft
             if (reason := _night_shelter_reason(state)) is not None:
-                if (decision := self._night_surface_guard(state, st, reason)) is not None:
-                    return decision
+                return self._night_surface_guard(state, st, reason)
             return PlanDecision(None, "idle", "夜间险情，停止推进")
         bunker = self._choose_nether_landing_bunker(state)
         if bunker is not None:
@@ -2231,8 +2231,7 @@ class RulePlanner:
             if (craft := self._choose_night_pickaxe(state, st)) is not None:
                 return craft
             if (reason := _night_shelter_reason(state)) is not None:
-                if (decision := self._night_surface_guard(state, st, reason)) is not None:
-                    return decision
+                return self._night_surface_guard(state, st, reason)
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "夜间险情，停止推进")
         if (not state.in_safe_mode and st.get("on_ground") is not False
                 and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))
@@ -2746,7 +2745,8 @@ class RulePlanner:
         blocked_site = self.environment_block(NightShelter.goal)
         floor = blocked_site.floor if isinstance(blocked_site, NightShelterSiteBlocked) else ""
         sealed = state.is_in_sealed_shelter()
-        canopy_site = floor in AIR or floor.endswith("_leaves")
+        canopy_route_blocked = blocked_site is not None and str(blocked_site).startswith("树冠/悬空避难所移位")
+        canopy_site = floor in AIR or floor.endswith("_leaves") or (not floor and canopy_route_blocked)
         # Plain EnvBlocked carries no floor; the spawn-specific failure still identifies the exposed stance.
         spawn_exposed = blocked_site is not None and str(blocked_site).startswith("出生点附近禁止垂直挖坑")
         exposed_ground = spawn_exposed or floor in ("sand", "red_sand", "gravel")
@@ -2758,10 +2758,11 @@ class RulePlanner:
             and st.get("on_ground") is True
             and isinstance(self.environment_block(MineStone.goal), NightStarterStoneBlocked)
         )
-        if (
-            blocked_site and not sealed and st.get("on_ground") is not False
+        relocation_safe = (
+            blocked_site is not None and not sealed and st.get("on_ground") is not False
             and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site or blocked_ground else 16.0)
-        ):
+        )
+        if relocation_safe:
             cell = self._env_recovery_cell(state)
             attempts = self._env_recovery_counts.get(cell, 0)
             # Exposed sites can still use the short scout, subject to its own route suspension and cooldown.
@@ -2781,8 +2782,13 @@ class RulePlanner:
                     if exposed_ground and not canopy_site and (state.hp < 16.0 or (attempts > 0 and not extra_shore_scout)):
                         site = "出生点禁挖" if spawn_exposed else f"脚下 {floor}"
                         card_hit("C-352", f"{site} 无遮蔽，继续派发 12 格短程外迁")
+                    if canopy_route_blocked and (state.hp < 16.0 or (not floor and attempts > 0)):
+                        card_hit("C-454", "树冠移位挂起后，派发 12 格短程外迁")
                     return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
-        if exposed_site:
+        if exposed_site and relocation_safe:
+            # A safe exposed stance may use regular planning and bounded recovery, even at low HP.
+            if canopy_site and (canopy_route_blocked or state.hp < 14.0):
+                card_hit("C-454", "树冠短程外迁未能派发，交还常规规划与近场脱困")
             return None
         if (
             blocked_site is not None and not sealed and not shore_site
