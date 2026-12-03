@@ -28,6 +28,7 @@ class ObjectiveTierGateTests(unittest.TestCase):
         memo_for(self.state).record_objective_entities(self.state.world_scope(), [
             {"id": 1, "name": "cod", "type": "other", "pos": [4, 64, 0]},
             {"id": 2, "name": "zombie", "type": "hostile", "pos": [5, 64, 0], "health": 20},
+            {"id": 3, "name": "skeleton", "type": "hostile", "pos": [0, 64, 12], "health": 20},
         ])
         memo_for(self.state).record_seen("lava_source", "lava", [4, 64, 0])
 

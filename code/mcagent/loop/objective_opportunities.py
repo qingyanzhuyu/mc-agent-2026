@@ -155,8 +155,10 @@ def local_opportunity_reason(
     if goal.id == "deflect_arrow" and goal.skill == DeflectSkeletonArrow.name:
         health = status.get("health")
         if (type(health) in (int, float) and math.isfinite(health) and health >= MIN_COMBAT_HEALTH
-                and state.count("shield") and not _has_skeleton_opportunity(state, status, memo)):
-            card_hit("C-335", "持盾但未观察到骷髅，挂起 deflect_arrow")
+                and not _has_skeleton_opportunity(state, status, memo)):
+            card_hit("C-335", "未观察到骷髅，挂起 deflect_arrow")
+            if not state.count("shield"):
+                card_hit("C-721", "无盾且未观察到骷髅，挂起 deflect_arrow")
             return "附近未观察到骷髅，暂不切入挡箭"
         return ""
 

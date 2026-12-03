@@ -4246,16 +4246,19 @@ class RulePlanner:
         explore_reason = ""
         sleep_wait_reason = ""
         if not ranked:
-            # 驯服和备床等已观测机会，不单为缺动物或材料而盲探。
+            # 驯服、备床和挡箭被动等机会，不为其机会缺失而盲探。
             explore_reason = next(
-                (reason for gid, reason in opportunity_reasons if gid not in ("tame_an_animal", "sleep_in_bed")), "",
+                (reason for gid, reason in opportunity_reasons
+                 if gid not in ("tame_an_animal", "sleep_in_bed", "deflect_arrow")), "",
             )
             if opportunity_reasons and not explore_reason:
                 sleep_wait_reason = next((reason for gid, reason in opportunity_reasons if gid == "sleep_in_bed"), "")
                 if sleep_wait_reason:
                     card_hit("C-704", "睡眠机会不足，不以此触发外迁")
-                else:
-                    card_hit("C-524", "只有驯服机会缺失，不以此触发外迁")
+                elif any(gid == "tame_an_animal" for gid, _ in opportunity_reasons):
+                    card_hit("C-524", "驯服机会缺失，不以此触发外迁")
+                if not iron_rush and any(gid == "deflect_arrow" for gid, _ in opportunity_reasons):
+                    card_hit("C-721", "挡箭机会挂起，不以此触发外迁")
         if ranked or explore_reason or (iron_rush and not self.target_goal):
             cooling_goal_id: Optional[str] = None
             shortest_cooldown = None

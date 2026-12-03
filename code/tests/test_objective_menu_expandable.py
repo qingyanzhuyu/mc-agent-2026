@@ -30,7 +30,7 @@ class ObjectiveMenuExpandableTests(unittest.TestCase):
         self.state.set_inventory({"items": []})
         self.completed_advs = {"minecraft:story/upgrade_tools"}
 
-    def set_health(self, health, *, hostile=None):
+    def set_health(self, health, *, hostile=None, nearby=()):
         status = {
             "ready": True, "alive": True, "health": health, "food": 20, "is_day": True,
             "dimension": "overworld", "on_ground": True, "pos": [0.5, 64, 0.5],
@@ -39,14 +39,15 @@ class ObjectiveMenuExpandableTests(unittest.TestCase):
             status["nearest_hostile"] = {**hostile, "dist": 5}
         self.state.set_status(status)
         if hostile is not None:
-            memo_for(self.state).record_objective_entities(self.state.world_scope(), [hostile])
+            memo_for(self.state).record_objective_entities(self.state.world_scope(), [hostile, *nearby])
 
     def test_missing_wood_does_not_bypass_combat_health_gate(self):
         combat_goals = {"deflect_arrow", "kill_a_mob", "shoot_arrow", "ol_betsy"}
         # Give the ranged goals enough string, but leave the wood preparation unresolved.
         self.state.set_inventory({"items": [{"name": "string", "count": 3}]})
         hostile = dict(id=1, name="spider", type="hostile", pos=[5.5, 64, 0.5], health=16)
-        self.set_health(7.2, hostile=hostile)
+        skeleton = dict(id=2, name="skeleton", type="hostile", pos=[0.5, 64, 12.5], health=20)
+        self.set_health(7.2, hostile=hostile, nearby=(skeleton,))
         eligible, suspended = collect_objective_candidates(self.state, completed_advs=self.completed_advs)
         eligible_ids = {g.goal_id for g in eligible}
         suspended_by_id = {g.goal_id: g for g in suspended}
@@ -56,7 +57,7 @@ class ObjectiveMenuExpandableTests(unittest.TestCase):
         self.assertEqual(suspended_by_id["deflect_arrow"].message, "当前生命不足 14 点，暂不切入挡箭")
         self.assertEqual(suspended_by_id["deflect_arrow"].wake_on, "health>=14")
 
-        self.set_health(14, hostile=hostile)
+        self.set_health(14, hostile=hostile, nearby=(skeleton,))
         eligible, suspended = collect_objective_candidates(self.state, completed_advs=self.completed_advs)
         self.assertTrue(combat_goals <= {g.goal_id for g in eligible})
         self.assertFalse(combat_goals & {g.goal_id for g in suspended})
@@ -64,7 +65,8 @@ class ObjectiveMenuExpandableTests(unittest.TestCase):
     def test_rule_and_model_share_the_health_gate(self):
         planner = CampaignPlanner(target_goal="deflect_arrow")
         choice = {"goal_id": "deflect_arrow"}
-        self.set_health(7.2)
+        skeleton = dict(id=1, name="skeleton", type="hostile", pos=[5.5, 64, 0.5], health=20)
+        self.set_health(7.2, hostile=skeleton)
         rule = planner.rule_objective(self.state)
         self.assertIsNotNone(rule)
         self.assertNotEqual(rule.goal_id, "deflect_arrow")
@@ -72,7 +74,7 @@ class ObjectiveMenuExpandableTests(unittest.TestCase):
         self.assertIsNone(model)
         self.assertIn("当前生命不足 14 点，暂不切入挡箭", " ".join(errors))
 
-        self.set_health(14)
+        self.set_health(14, hostile=skeleton)
         self.assertEqual(planner.rule_objective(self.state).goal_id, "deflect_arrow")
         model, errors = resolve_objective(choice, self.state, focus_goals="deflect_arrow")
         self.assertEqual(errors, [])
@@ -663,6 +665,26 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         self.assert_suspended_for_opportunity(
             "safely_harvest_honey", "site_seen:bee_nest", "未观测到可用蜂巢", ledger=ledger,
         )
+
+    def test_deflect_arrow_without_shield_wakes_on_nearby_skeleton(self):
+        goal = GOAL_MAP["deflect_arrow"]
+        ledger = (goal,)
+        self.inventory(stone_pickaxe=1, oak_planks=8, raw_iron=1, furnace=1)
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        self.assert_suspended_for_opportunity(goal.id, "entity_seen:skeleton", "未观察到骷髅", ledger=ledger)
+
+        self.state.set_status({**self.state.st, "nearest_hostile": {"name": "skeleton", "dist": 12}})
+        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
+        self.assertEqual([row.goal_id for row in eligible], [goal.id])
+
+    def test_deflect_arrow_without_shield_does_not_trigger_daytime_scouting(self):
+        self.inventory(stone_pickaxe=1, oak_planks=8)
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        registry = {name: REGISTRY[name] for name in ("deflect_skeleton_arrow", "mine_stone", "scout_island")}
+        planner = RulePlanner(ledger=(GOAL_MAP["deflect_arrow"],), registry=registry)
+
+        decision = planner.choose(self.state)
+        self.assertEqual(getattr(decision.skill, "name", None), "mine_stone", decision.reason)
 
     def test_deflect_arrow_waits_for_current_nearby_skeleton_evidence(self):
         goal = GOAL_MAP["deflect_arrow"]
