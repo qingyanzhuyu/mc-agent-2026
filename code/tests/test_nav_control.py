@@ -179,7 +179,7 @@ class NavControlTests(unittest.TestCase):
 
     def test_close_stair_face_backs_off_before_forward_jump(self):
         # G-1440/seg-001, translated to a local -X stair with a lower tread behind.
-        for face, after_retreat in ((0.35, 0.51), (0.40, 0.56), (0.45, 0.50), (0.40, 0.46)):
+        for face, after_retreat in ((0.35, 0.51), (0.40, 0.56), (0.45, 0.50), (0.40, 0.40)):
             with self.subTest(face=face, after_retreat=after_retreat):
                 world = ScriptedWorld(pos=(face, 56, 0.5), blocks={
                     (0, 55, 0): "stone", (-1, 56, 0): "stone", (-2, 56, 0): "stone", (1, 54, 0): "stone",
@@ -201,13 +201,60 @@ class NavControlTests(unittest.TestCase):
                     self.assertEqual(len(records), 1)
                     self.assertEqual(world.st["pos"], [after_retreat, 56, 0.5])
 
-    def test_close_stair_face_does_not_back_off_toward_unverified_ground(self):
-        for rear_floor in ("air", "lava"):
+    def test_flush_stair_face_rechecks_and_completes_two_backoff_pulses(self):
+        for rear_floor in ("stone", "lava"):
             with self.subTest(rear_floor=rear_floor):
-                world = ScriptedWorld(pos=(0.45, 56, 0.5), blocks={
+                world = ScriptedWorld(pos=(0.30, 56, 0.5), blocks={
+                    (0, 55, 0): "stone", (-1, 56, 0): "stone", (-2, 56, 0): "stone",
+                    (-3, 56, 0): "stone", (1, 54, 0): "stone",
+                })
+
+                def first_backoff(world, **_):
+                    world.blocks[1, 54, 0] = rear_floor
+                    return at((0.40, 56, 0.5))(world)
+
+                world.queue("control", first_backoff)
+                if rear_floor == "stone":
+                    world.queue("control", at((0.60, 56, 0.5)), at((-0.5, 57, 0.5)), {"released": True})
+
+                ok, records = self.run_flow(world, nav_control.control_climb_stair, (-1, 0))
+
+                backoffs = [r for r in records if r.get("back")]
+                self.assertTrue(all(r["sneak"] and not r.get("jump") for r in backoffs))
+                self.assertEqual([r["ms"] for r in backoffs], [240, 150] if rear_floor == "stone" else [240])
+                self.assertIs(ok, rear_floor == "stone")
+                self.assertEqual([r["ms"] for r in records if r.get("jump")], [375] if ok else [])
+
+    def test_close_stair_face_does_not_back_off_toward_unverified_ground(self):
+        for face, rear_floor in ((0.30, "air"), (0.30, "lava"), (0.45, "air"), (0.45, "lava")):
+            with self.subTest(face=face, rear_floor=rear_floor):
+                world = ScriptedWorld(pos=(face, 56, 0.5), blocks={
                     (0, 55, 0): "stone", (-1, 56, 0): "stone", (-2, 56, 0): "stone", (1, 54, 0): rear_floor,
                 })
                 self.assertEqual(self.run_flow(world, nav_control.control_climb_stair, (-1, 0)), (None, []))
+
+    def test_natural_stair_uses_short_pulse_when_only_the_tread_is_safe(self):
+        for runout, lands_on_tread in (("pit", True), ("trunk", True), ("pit", False)):
+            with self.subTest(runout=runout, lands_on_tread=lands_on_tread):
+                blocks = {(0, 63, 0): "stone", (1, 64, 0): "stone"}
+                if runout == "pit":
+                    blocks[2, 61, 0] = "stone"
+                else:
+                    blocks.update({(2, y, 0): "oak_log" for y in range(65, 68)})
+                world = ScriptedWorld(blocks=blocks)
+                landing = (1.5, 65, 0.5) if lands_on_tread else (0.5, 64, 0.5)
+                world.queue("control", at(landing), {"released": True})
+
+                ok, records = self.run_flow(world, nav_control.control_climb_stair, (1, 0))
+
+                self.assertIs(ok, lands_on_tread)
+                self.assertEqual([r["ms"] for r in records if r.get("jump")], [250])
+
+    def test_natural_stair_short_pulse_still_rejects_an_unsafe_tread(self):
+        for floor_name in ("air", "water"):
+            with self.subTest(floor=floor_name):
+                world = ScriptedWorld(blocks={(0, 63, 0): "stone", (1, 64, 0): floor_name})
+                self.assertEqual(self.run_flow(world, nav_control.control_climb_stair, (1, 0)), (None, []))
 
     def test_g291_off_center_landing_and_close_face_continue_up_staircase(self):
         world = ScriptedWorld(blocks=stairs() | {(5, y, 0): "stone" for y in (66, 67, 68)})

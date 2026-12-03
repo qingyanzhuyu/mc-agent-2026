@@ -298,26 +298,34 @@ def _clear_climb_obstacles(ex, state, obstacles, origin, check, deadline):
     return True
 
 
-def _ascending(ex, state, dest, arrived, check, allow_edits, deadline):
+def _ascending(ex, state, dest, arrived, check, allow_edits, deadline, *, st):
     if not nav_control.available(ex):
         return False
     placed = 0
     cuts_left = 4
-    for climbed in range(7):  # Up to six rises, plus one check from the last landing.
-        st = check()
+    climbed = flat_steps = 0
+    visited = set()
+    dest_y = block_cell(dest)[1]
+    while True:
         if monotonic() >= deadline or st.get("on_ground") is not True or nav._wet(st):
             break
         origin = x, y, z = block_cell(st["pos"])
         if arrived(st):
             return True
-        dest_y = block_cell(dest)[1]
         if y >= dest_y:
-            if y == dest_y and _horizontal(st["pos"], dest) <= _STEP_RANGE:
-                card_hit("C-423", "已爬到目标高度，补一次水平短步")
-                yield from _soft_step(ex, state, dest, check, allow_edits, unstick=False, arrived=arrived)
+            if y == dest_y:
+                horizontal = _horizontal(st["pos"], dest)
+                if horizontal <= _STEP_RANGE:
+                    card_hit("C-423", "已爬到目标高度，补一次水平短步")
+                    yield from _soft_step(ex, state, dest, check, allow_edits, unstick=False, arrived=arrived)
+                elif horizontal <= _CLIMB_APPROACH_RANGE:
+                    card_hit("C-440", "到达目标高度但超出单次短控距离，限时续走")
+                    yield from _step_approach(ex, state, dest, check, allow_edits, arrived=arrived,
+                                              deadline=min(deadline, monotonic() + 4.0))
             break
         if climbed == 6:
             break
+        visited.add(origin)
         steps = []
         for dx, dz in CARDINALS:
             tread = (x + dx, y, z + dz)
@@ -354,8 +362,6 @@ def _ascending(ex, state, dest, arrived, check, allow_edits, deadline):
             if fill and (not allow_edits or placed + len(fill) > 6 or any(_protected(state, p) for p in fill)):
                 continue
             steps.append((len(fill), math.dist(_center(land), dest), (dx, dz), fill, obstacles))
-        if not steps:
-            break
         steps.sort()
         moved = False
         for i, (_, _, direction, fill, obstacles) in enumerate(steps):
@@ -392,14 +398,45 @@ def _ascending(ex, state, dest, arrived, check, allow_edits, deadline):
                 moved = True
                 break
             if fill:
-                return False
+                break  # Don't start building another tread after a failed built step.
             if result is False and i + 1 < len(steps):
                 st = check()
                 if block_cell(st["pos"]) != origin or st.get("on_ground") is not True or nav._wet(st):
                     return False
                 card_hit("C-423", "天然阶梯跳跃失败且回到起跳格，换一个方向")
-        if not moved:
-            break
+        if moved:
+            climbed += 1
+        else:
+            if flat_steps == 2:
+                break
+            # A break in the slope can leave an observed flat cell before the next riser.
+            remaining = _horizontal(_center(origin), dest)
+            neighbors = ((x + dx, y, z + dz) for dx, dz in CARDINALS)
+            ranked = sorted((_horizontal(_center(c), dest), c) for c in neighbors if c not in visited)
+            candidates = [cell for distance, cell in ranked if distance < remaining]
+            tried = False
+            st = check()
+            for cell in candidates[:2]:
+                if (monotonic() >= deadline or block_cell(st["pos"]) != origin
+                        or st.get("on_ground") is not True or nav._wet(st)):
+                    return False
+                dim = str(st.get("dimension") or "overworld")
+                landing = nav._stand_waypoint(ex, state, dim, [cell])
+                if landing is None:
+                    continue
+                if monotonic() >= deadline:
+                    return False
+                if tried:
+                    card_hit("C-440", "首个同层落脚格短控受阻，改试第二个已验站位")
+                if (yield from _soft_step(ex, state, landing, check, False, unstick=False)):
+                    flat_steps += 1
+                    card_hit("C-440", "登阶受阻，走到更近的干燥同层格再找下一阶")
+                    break
+                tried = True
+                st = check()  # Only try the next candidate from the same grounded cell.
+            else:
+                break
+        st = check()
     st = check()
     return st.get("on_ground") is True and not nav._wet(st) and arrived(st)
 
@@ -667,16 +704,30 @@ def move_or_fallback(
         if st.get("on_ground") is True and arrived(st):
             return fallback_result(st, goal)
         for stage in ("climb_approach", "step", "ascend", "descend"):
-            if nav._wet(st) or st.get("on_ground") is not True:
+            if nav._wet(st):
                 break
+            if stage != "ascend" and st.get("on_ground") is not True:
+                continue
             dy = block_cell(goal)[1] - block_cell(st["pos"])[1]
             horizontal = _horizontal(st["pos"], goal)
             if stage == "climb_approach" and not (local_high and 1 <= dy <= 6 and horizontal > _CLIMB_APPROACH_RANGE):
                 continue
             if stage == "step" and not (abs(dy) <= 1 and horizontal <= _CLIMB_APPROACH_RANGE):
                 continue
-            if stage == "ascend" and not (1 <= dy <= 6 and horizontal <= _CLIMB_RANGE):
-                continue
+            if stage == "ascend":
+                if not (1 <= dy <= 6 and horizontal <= _CLIMB_RANGE):
+                    continue
+                st = check()  # The preceding approach can end on a transient grounded sample.
+                if st.get("on_ground") is False and not nav._wet(st):
+                    st = settled(st)
+                    if st.get("on_ground") is True and not nav._wet(st):
+                        card_hit("C-440", "登阶前短等离地状态，落地后重算起跳格")
+                if st.get("on_ground") is not True or nav._wet(st):
+                    break
+                dy = block_cell(goal)[1] - block_cell(st["pos"])[1]
+                horizontal = _horizontal(st["pos"], goal)
+                if not (1 <= dy <= 6 and horizontal <= _CLIMB_RANGE) and not arrived(st):
+                    continue
             if stage == "descend" and not (dy <= -2 and horizontal <= 7 and (not long_move or dy >= -6)):
                 continue
             began = monotonic()
@@ -709,7 +760,7 @@ def move_or_fallback(
                         card_hit("C-405", "短控未到达，允许手动上一个台阶")
                     if horizontal > _CLIMB_APPROACH_RANGE:
                         card_hit("C-423", "水平距超过旧门槛，进入放宽后的手动登阶")
-                    yield from _ascending(ex, state, goal, arrived, check, allow_edits, began + 20.0)
+                    yield from _ascending(ex, state, goal, arrived, check, allow_edits, began + 20.0, st=st)
                 else:
                     if dy >= -3:
                         card_hit("C-405", "两到三格浅高差进入逐格下坡兜底")

@@ -35,7 +35,10 @@ _SWIM_CLEAR = _OPEN | _WATER
 _LAVA_CLEAR = _OPEN | {"lava", "flowing_lava"}
 _WALK_CLEAR = _OPEN | PASSABLE_COVER
 _HALF_WIDTH = 0.31
+_STAIR_BACKOFF_MIN_FACE = 0.18
 _STAIR_TAKEOFF_MARGIN = 0.48
+_SHORT_STAIR_MS = 250
+_SHORT_STAIR_REACH = 1.18
 
 
 def available(ex: Executor) -> bool:
@@ -252,14 +255,14 @@ def stair_face_distance(pos: Pos, start: Cell, direction: tuple[int, int]) -> fl
 
 def _rise_direction(ex: Executor, pos: Pos, target: Cell, *, swim: bool = False, sneak: bool = False,
                     protected_fn: Protect = None, seen: dict[Cell, str] | None = None,
-                    reach: float | None = None) -> tuple[float, float] | None:
+                    reach: float | None = None, min_face_distance: float = _HALF_WIDTH) -> tuple[float, float] | None:
     start = block_cell(pos)
     tx, ty, tz = target
     sx, sz = tx - start[0], tz - start[2]
     if abs(sx) + abs(sz) != 1:
         return None
     dx, dz, dist = _unit(pos, (tx + 0.5, ty, tz + 0.5))
-    if dist > 1.65 or (not swim and stair_face_distance(pos, start, (sx, sz)) < _HALF_WIDTH):
+    if dist > 1.65 or (not swim and stair_face_distance(pos, start, (sx, sz)) < min_face_distance):
         return None
     if not _guard(ex, pos, dx, dz, reach if reach is not None else (2.0 if not sneak else 1.6), landing=target,
                   swim=swim, jump=True, protected_fn=protected_fn, seen=seen):
@@ -301,36 +304,66 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
           swim: bool = False, sneak: bool = False, protected_fn: Protect = None,
           can_press: Callable[[Pos], bool] | None = None,
           confirm_landing: Callable[[], bool] | None = None,
-          reach: float | None = None) -> Generator[dict, None, bool | None]:
+          reach: float | None = None, short_fallback: bool = False) -> Generator[dict, None, bool | None]:
     """None: no safe press. False: attempted, but no verified landing."""
-    heading = _rise_direction(ex, pos, target, swim=swim, sneak=sneak, protected_fn=protected_fn, reach=reach)
+    # Scoped, recorded stairs keep their existing recentering and landing checks.
+    min_face = _STAIR_BACKOFF_MIN_FACE if confirm_landing is None else _HALF_WIDTH
+    seen: dict[Cell, str] = {}
+    heading = _rise_direction(ex, pos, target, swim=swim, sneak=sneak, protected_fn=protected_fn,
+                              reach=reach, min_face_distance=min_face, seen=seen)
+    shortened = heading is None and short_fallback
+    if shortened:
+        reach, ms = _SHORT_STAIR_REACH, _SHORT_STAIR_MS
+        heading = _rise_direction(ex, pos, target, swim=swim, sneak=sneak, protected_fn=protected_fn,
+                                  reach=reach, min_face_distance=min_face, seen=seen)
     if heading is None or (can_press is not None and not can_press(pos)):
         return None
     if not swim:
         start = block_cell(pos)
         x, y, z = start
         sx, sz = direction = (target[0] - x, target[2] - z)
-        if stair_face_distance(pos, start, direction) < _STAIR_TAKEOFF_MARGIN:
-            # One sneak pulse away from the riser, allowing a verified lower tread
-            # behind us, but requiring full support under the current cell.
-            seen: dict[Cell, str] = {}
-            if (not _guard(ex, pos, -sx, -sz, 0.35, unstick=True, protected_fn=protected_fn, seen=seen)
-                    or not _full(seen[x, y - 1, z])):
-                return None
+        face = stair_face_distance(pos, start, direction)
+        if face < _STAIR_TAKEOFF_MARGIN:
             scope = state.world_scope()
-            card_hit("C-408", "贴近干地台阶，先沿已核验的退路潜行微退")
-            if not (yield from _pulse(ex, "stair_backoff", back=True, sneak=True,
-                                      yaw=math.atan2(-sx, -sz), ms=150, stop_on=("hurt", "death"))):
-                return False
-            st, pos = _observe(ex, state)
-            if (pos is None or state.world_scope() != scope or not st.get("on_ground") or not _dry(st)
-                    or block_cell(pos) != start or stair_face_distance(pos, start, direction) < _STAIR_TAKEOFF_MARGIN):
+            yaw = math.atan2(-sx, -sz)
+            for attempt in range(2):
+                # Sneak may overhang a verified lower tread; the current cell still needs full support.
+                flush = face < _HALF_WIDTH
+                backoff_ms, backoff_reach = (240, 0.45) if flush else (150, 0.35)
+                seen.clear()
+                if (not _guard(ex, pos, -sx, -sz, backoff_reach, unstick=True,
+                               protected_fn=protected_fn, seen=seen)
+                        or not _full(seen[x, y - 1, z])):
+                    return False if attempt else None
+                if flush:
+                    card_hit("C-440", "核验贴面退路后用 240ms 潜行拉开起跳距离")
+                if attempt:
+                    if can_press is not None and not can_press(pos):
+                        return False
+                    card_hit("C-440", "首次微退有进展但仍贴阶，复核退路后补退一次")
+                card_hit("C-408", "贴近干地台阶，先沿已核验的退路潜行微退")
+                if not (yield from _pulse(ex, "stair_backoff", back=True, sneak=True,
+                                          yaw=yaw, ms=backoff_ms, stop_on=("hurt", "death"))):
+                    return False
+                st, pos = _observe(ex, state)
+                if (pos is None or state.world_scope() != scope or not st.get("on_ground") or not _dry(st)
+                        or block_cell(pos) != start):
+                    return False
+                next_face = stair_face_distance(pos, start, direction)
+                if next_face >= _STAIR_TAKEOFF_MARGIN:
+                    break
+                if confirm_landing is not None or next_face < _HALF_WIDTH or next_face <= face:
+                    return False
+                face = next_face
+            else:
                 return False
             heading = _rise_direction(ex, pos, target, sneak=sneak, protected_fn=protected_fn, reach=reach)
             if heading is None or (can_press is not None and not can_press(pos)):
                 return False
     dx, dz = heading
     stop = {"stop_on": ("death",)} if swim else {}
+    if shortened:
+        card_hit("C-440", "默认登阶扫区受阻，核验较短扫区后用 250ms 登阶")
     if not (yield from _pulse(ex, reason, forward=True, jump=True, yaw=math.atan2(-dx, -dz), sneak=sneak, ms=ms, **stop)):
         return False
     yield from _release(ex)
@@ -469,11 +502,12 @@ def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *
         if start_cell is not None and (ix, y, iz) != start_cell:
             return None
         start_cell = None
-        # A constructed tread can be only one cell wide; shorten the guarded press,
-        # never permit an unobserved runout. The old stair callers keep their pulse.
+        # Built treads always use the short pulse; natural treads shorten only
+        # when the usual takeoff envelope is blocked, before issuing control.
         result = yield from _rise(
-            ex, state, pos, (ix + dx, y + 1, iz + dz), reason="climb_stair", ms=250 if narrow else 375,
-            can_press=can_press, confirm_landing=confirm_landing, reach=1.18 if narrow else None,
+            ex, state, pos, (ix + dx, y + 1, iz + dz), reason="climb_stair", ms=_SHORT_STAIR_MS if narrow else 375,
+            can_press=can_press, confirm_landing=confirm_landing, reach=_SHORT_STAIR_REACH if narrow else None,
+            short_fallback=not narrow,
         )
         if result is not True:
             return result
