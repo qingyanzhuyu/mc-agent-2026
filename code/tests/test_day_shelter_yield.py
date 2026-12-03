@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from mcagent.loop.goals import GoalSpec
@@ -76,6 +77,53 @@ class DayShelterYieldTests(unittest.TestCase):
     def test_short_failure_does_not_defer(self):
         planner = self.planner()
         self.fail_new_shelter(planner, elapsed=45.0)
+        self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_two_short_failures_yield_to_scoring_goal_for_240_seconds(self):
+        goal = replace(self.goals[0], tier="T1", score=5)
+        planner = CampaignPlanner(registry=self.registry, ledger=(goal,), clock=lambda: self.now)
+        first_end = self.fail_new_shelter(planner, elapsed=5.0, environment=True)
+        self.set_status(pos=[32.5, 64.0, 0.5])  # Clear the first site's local environment block.
+        self.now = first_end + 175.0
+        shelter = self.select(planner)
+        self.assertIsInstance(shelter, BuildSpawnShelter)
+        with patch.object(spawn_shelter, "_terrain_scan_paused", return_value=True):
+            with self.assertRaises(Replan):
+                drive(shelter, self.ex, self.state)
+        self.assertFalse(shelter.started_new_tier1)
+        self.now += 5.0
+        planner.record_skill_outcome(shelter.name, ok=False, elapsed_s=5.0)
+
+        hold = planner.rules._day_shelter
+        self.assertTrue(hold.active(self.state, ()))
+        choice = planner.select(self.state, [])
+        self.assertEqual(choice.goal_work_for, goal.id)
+        self.assertEqual(choice.skill.name, "craft_gear")
+        self.now += 239.9
+        self.assertEqual(self.select(planner).name, "craft_gear")
+        self.now += 0.1
+        self.assertFalse(hold.active(self.state, ()))
+        self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_short_failures_across_states_or_outside_window_do_not_defer(self):
+        for different_state in (False, True):
+            with self.subTest(different_state=different_state):
+                planner = self.planner()
+                self.fail_new_shelter(planner, elapsed=5.0)
+                if different_state:
+                    self.ex, self.state = self.world.session()
+                else:
+                    self.now += 180.0
+                self.fail_new_shelter(planner, elapsed=5.0)
+                self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_success_breaks_daytime_shelter_failure_streak(self):
+        planner = self.planner()
+        self.fail_new_shelter(planner, elapsed=5.0)
+        shelter = self.select(planner)
+        self.assertIsInstance(shelter, BuildSpawnShelter)
+        planner.record_skill_outcome(shelter.name, ok=True)
+        self.fail_new_shelter(planner, elapsed=5.0)
         self.assertIsInstance(self.select(planner), BuildSpawnShelter)
 
     def test_long_environment_failure_remains_deferred_after_local_block_clears(self):

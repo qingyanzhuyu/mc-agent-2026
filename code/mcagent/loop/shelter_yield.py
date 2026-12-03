@@ -1,4 +1,4 @@
-"""Session-local yield after an expensive automatic daytime shelter failure."""
+"""Session-local yield after an expensive or repeated automatic daytime shelter failure."""
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
@@ -27,6 +27,7 @@ class DayShelterYield:
     def __init__(self, clock: Callable[[], float]):
         self._clock = clock
         self._hold: _Hold | None = None
+        self._last_failure: tuple[State, float] | None = None
         self.attempt: tuple[BuildSpawnShelter, State] | None = None
 
     def active(self, state: State, advancements: Collection[str]) -> bool:
@@ -43,16 +44,30 @@ class DayShelterYield:
         goals: Collection[GoalSpec], *, skill: Skill | None = None,
     ) -> None:
         attempt, self.attempt = self.attempt, None
-        if attempt is None or ok or elapsed_s <= 45.0:
+        if attempt is None:
             return
         built, state = attempt
-        if (skill_name != built.name or (skill is not None and skill is not built)
-                or not built.started_new_tier1 or self.active(state, advancements)):
+        if skill_name != built.name or (skill is not None and skill is not built):
             return
+        if ok:
+            self._last_failure = None
+            return
+        if self.active(state, advancements):
+            return
+        now = self._clock()
+        expensive_failure = elapsed_s > 45.0 and built.started_new_tier1
+        if not expensive_failure:
+            last = self._last_failure
+            if last is None or last[0] is not state or now - last[1] > 180.0:
+                self._last_failure = state, now
+                return
+        self._last_failure = None
         self._hold = _Hold(
-            state, self._clock() + 240.0, frozenset(advancements),
+            state, now + 240.0, frozenset(advancements),
             frozenset(g.id for g in goals if is_goal_achieved(g, state, advancements)),
         )
+        if not expensive_failure:
+            card_hit("C-838", "180 秒内同一会话两次白天自动建棚失败，让位 240 秒")
 
     def confirm_goal(self, goal: GoalSpec, skill_name: str, advancements: Collection[str]) -> None:
         hold = self._hold
