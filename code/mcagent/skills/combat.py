@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -31,6 +32,7 @@ _PREFERRED_HUNT_MOBS = frozenset(("spider", "zombie"))
 _SECONDARY_MELEE_MOBS = frozenset(("husk", "drowned", "slime", "silverfish", "endermite", "zombified_piglin"))
 _HUNT_DISTANCE = 10
 _HUNT_ISOLATION = 6.0
+_SHIELD_KNOCKBACK_LIMIT = 2.5
 
 
 @lru_cache(maxsize=1)
@@ -296,6 +298,17 @@ def _shield_pulse(ex, target):
                        ms=1100, stop_on=("hurt", "death"))
 
 
+def _check_shield_stance(state, status, origin):
+    if reason := gate_reason(state, status):
+        raise Replan(reason)
+    x, y, z = _position(status["pos"])
+    ox, oy, oz = _position(origin["pos"])
+    if y < oy:
+        raise Replan("举盾后跌落到低于开战站位的位置，撤离重规划")
+    if math.hypot(x - ox, z - oz) > _SHIELD_KNOCKBACK_LIMIT:
+        raise Replan(f"举盾后水平击退超过 {_SHIELD_KNOCKBACK_LIMIT:g} 格，撤离重规划")
+
+
 def _lower_shield(ex, state, *, suppress_error):
     try:
         if suppress_error and state.st.get("alive") is False:
@@ -344,25 +357,32 @@ class DeflectSkeletonArrow(Skill):
             yield from prepare_loadout(ex, state, plan)
             yield from equip_item(ex, state, "shield", slot="off-hand")
             scene = prepared_scene(ex, state, scene, choose, aimed=True)
+            shield_origin = scene.origin
             try:
                 for _ in range(3):
                     attempted = True
                     receipt = _shield_pulse(ex, scene.target)
                     yield rec("use_item", receipt, item="shield", target=scene.target["id"])
-                    after_pulse = check_after_action(ex, state, scene, stay=False)
+                    if receipt.get("interrupted_by") == "stop":
+                        raise Replan("举盾被 /stop 主动停止（interrupted_by=stop）")
+                    after_pulse = check_after_action(ex, state, scene, stay=False, allow_minor_hurt=True)
+                    _check_shield_stance(state, after_pulse, shield_origin)
                     _fresh_inventory(ex, state)
                     confirmed = bare(DEFLECT) in completed(ex)
                     yield rec("combat_progress", {DEFLECT: confirmed})
                     if confirmed:
                         successful = True
                         break
-                    if receipt.get("interrupted_by") == "stop":
-                        raise Replan("举盾被 /stop 主动停止（interrupted_by=stop）")
-                    if _cell(after_pulse["pos"]) != _cell(scene.origin["pos"]):
-                        raise Replan("交战期间受伤、换维度或离开已核对的站位，撤离重规划")
-                    scene = refresh_encounter(ex, state, scene, aimed=True)
+                    moved = _cell(after_pulse["pos"]) != _cell(scene.origin["pos"])
+                    hurt = after_pulse["health"] < scene.origin["health"]
+                    # Refresh the original target, flank and retreat from the new stance;
+                    # the displacement budget stays tied to the first pulse.
+                    scene = refresh_encounter(ex, state, replace(scene, origin=after_pulse), aimed=True)
+                    _check_shield_stance(state, state.snapshot(), shield_origin)
                     if state.count("shield") == 0:
                         raise Replan("本次举盾后盾牌已不可用")
+                    if moved or hurt:
+                        card_hit("C-621", "举盾后复核落脚、侧敌和退路，放行跨格位移或轻伤")
             finally:
                 if attempted:
                     _lower_shield(ex, state, suppress_error=not successful)

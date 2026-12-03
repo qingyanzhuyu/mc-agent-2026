@@ -2,24 +2,31 @@
 from __future__ import annotations
 
 import math
-from itertools import pairwise
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, failure, rec
-from .field import move_local, scan_blocks
+from .field import LocalMoveMiss, move_local, scan_blocks
 from .interaction import use_item_on
-from .items import AIR, PLACEABLE_BLOCKS, bare
+from .items import AIR, NAV_FAIL_CODES, PLACEABLE_BLOCKS, bare
+from .landmark_nav import available_landmark_anchors, walk_to_landmark_anchor
 from .mining import SOLID_SUPPORT
 from .mining_terrain import mining_name, section_mining_blocks
+from .nav import NavRouteBlocked
 from .observations import completed_advancements, observe_block
 from .registry import register
-from .world_memo import is_lava_bucket_source
+from .sightline import can_reach_block, eye_to_block_dist
+from .world_memo import is_lava_bucket_source, memo_for
 
 
-_RADIUS = 16
+_RADIUS = 32
+_MEMO_RANGE = 64
 _LIMIT = 12
 _MAX_ROUTE = 8
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_SOURCE_OFFSETS = tuple(
+    (dx, dz) for dx in range(-3, 4) for dz in range(-3, 4) if 1 <= dx * dx + dz * dz <= 9
+)
 _SUPPORT = SOLID_SUPPORT | set(PLACEABLE_BLOCKS) | {"bedrock", "obsidian", "blackstone"}
 
 
@@ -46,7 +53,7 @@ def _dry_stance(ex, cell, *, force=False, snapshot=None):
 
 def _grounded_cell(ex, status):
     if (status.get("on_ground") is not True or status.get("alive") is False
-            or any(status.get(flag) for flag in ("in_lava", "in_water", "on_fire", "in_vehicle"))):
+            or any(status.get(flag) for flag in ("in_lava", "in_water", "submerged", "on_fire", "in_vehicle"))):
         raise Replan("先脱离液体或危险状态，再装岩浆")
     cell = tuple(map(math.floor, status["pos"]))
     if not _dry_stance(ex, cell):
@@ -55,7 +62,7 @@ def _grounded_cell(ex, status):
 
 
 def _approach_safe(ex, source, stance, direction, *, force=False):
-    """The source stays two cells away with one observed dry retreat cell and unobstructed §4.4 sightline."""
+    """Conservative two-cell lane used by the diamond descent's lava recorder."""
     dx, dz = direction
     x, y, z = stance
     retreat = (x + dx, y, z + dz)
@@ -72,28 +79,139 @@ def _approach_safe(ex, source, stance, direction, *, force=False):
             and _lava_source(_observe(ex, source)))
 
 
-def _observed_route(ex, start, end):
-    """Allow a short same-level route only if each cell on a two-segment path is dry."""
-    if abs(start[0] - end[0]) + abs(start[2] - end[2]) > _MAX_ROUTE:
+def _stance_snapshot(ex, stances, *, force=False, extra=()):
+    cells, floors = set(extra), set()
+    for cell in stances:
+        floor, feet, head = _stance_cells(cell)
+        floors.add(floor)
+        cells.update((floor, feet, head))
+    return section_mining_blocks(ex, cells, force=force, need_props=False, opaque=cells - floors)
+
+
+def _step_clear(ex, start, end, snapshot, *, force=False):
+    if not _dry_stance(ex, end, snapshot=snapshot, force=force):
         return False
-    routes = []
-    for corner in ((start[0], start[1], end[2]), (end[0], start[1], start[2])):
-        cells = []
-        for first, last in pairwise((start, corner, end)):
-            steps = max(abs(first[0] - last[0]), abs(first[2] - last[2]))
-            if steps:
-                dx = (last[0] - first[0]) // steps
-                dz = (last[2] - first[2]) // steps
-                cells.extend((first[0] + i * dx, first[1], first[2] + i * dz)
-                             for i in range(1, steps + 1))
-        routes.append(cells)
-    columns = [_stance_cells(cell) for cell in dict.fromkeys(cell for route in routes for cell in route)]
-    snapshot = section_mining_blocks(
-        ex, (cell for column in columns for cell in column), need_props=False,
-        opaque={p for _, feet, head in columns for p in (feet, head)}
-               - {floor for floor, _, _ in columns},
-    )
-    return any(all(_dry_stance(ex, cell, snapshot=snapshot) for cell in route) for route in routes)
+    if start[1] == end[1]:
+        return True
+    x, y, z = min((start, end), key=lambda p: p[1])
+    # A one-block step also sweeps the block above the lower stance's head.
+    return mining_name(ex, (x, y + 2, z), snapshot=snapshot, force=force) in AIR
+
+
+def _horizontal_steps(start, end):
+    return abs(start[0] - end[0]) + abs(start[2] - end[2])
+
+
+def _observed_route(ex, start, end):
+    """Short cardinal path on dry ground, with at most one change of elevation."""
+    if start == end:
+        return True
+    if abs(start[1] - end[1]) > 1:
+        return False
+    ys = (start[1], end[1]) if start[1] != end[1] else (start[1],)
+    columns = [(x, z) for x in range(min(start[0], end[0]), max(start[0], end[0]) + 1)
+               for z in range(min(start[2], end[2]), max(start[2], end[2]) + 1)]
+    roofs = ((x, min(ys) + 2, z) for x, z in columns) if len(ys) == 2 else ()
+    snapshot = _stance_snapshot(ex, ((x, y, z) for x, z in columns for y in ys), extra=roofs)
+    pending, reached = [start], {start}
+    while pending:
+        cell = pending.pop()
+        x, y, z = cell
+        for dx, dz in _CARDINALS:
+            nx, nz = x + dx, z + dz
+            if _horizontal_steps((nx, y, nz), end) >= _horizontal_steps(cell, end):
+                continue
+            for ny in ((y, end[1]) if y != end[1] else (y,)):
+                step = (nx, ny, nz)
+                if step not in reached and _step_clear(ex, cell, step, snapshot):
+                    if step == end:
+                        return True
+                    reached.add(step)
+                    pending.append(step)
+    return False
+
+
+def _retreat_safe(ex, source, stance, *, force=False):
+    x, y, z = stance
+    sx, _, sz = source
+    retreats = [(x + dx, y + dy, z + dz)
+                for dx, dz in _CARDINALS if (x - sx) * dx + (z - sz) * dz >= 0
+                for dy in (0, 1, -1)]
+    roofs = ((cx, cy + 2, cz) for cx, cy, cz in (*retreats, stance))
+    snapshot = _stance_snapshot(ex, (stance, *retreats), force=force, extra=roofs)
+    return (_dry_stance(ex, stance, force=force, snapshot=snapshot)
+            and any(_step_clear(ex, stance, retreat, snapshot, force=force) for retreat in retreats))
+
+
+def _foot_center(stance):
+    x, y, z = stance
+    return x + 0.5, y, z + 0.5
+
+
+def _in_local_range(status, stance):
+    return math.dist(status["pos"], _foot_center(stance)) <= _MAX_ROUTE
+
+
+def _choose_approach(ex, status, start, sources, *, rescan=False):
+    options = [
+        (source, (x + dx, start[1] + dy, z + dz))
+        for source in sources for x, y, z in (source,) if -1 <= start[1] - y <= 2
+        for dx, dz in _SOURCE_OFFSETS for dy in (0, 1, -1) if -1 <= start[1] + dy - y <= 2
+    ]
+    options.sort(key=lambda option: math.dist(start, option[1]))
+    for source, stance in options:
+        if rescan and stance == start:
+            continue
+        pose = status if stance == start else {**status, "pos": _foot_center(stance)}
+        if (_retreat_safe(ex, source, stance) and (rescan or can_reach_block(ex, pose, source))
+                and (not _in_local_range(status, stance) or _observed_route(ex, start, stance))):
+            return source, stance
+    return None
+
+
+def _move_to_approach(ex, state, status, source, stance):
+    if _in_local_range(status, stance):
+        yield from move_local(ex, state, _foot_center(stance), rng=0, max_distance=_MAX_ROUTE,
+                              require_move=True, stop_on=("hurt", "death"))
+    else:
+        card_hit("C-621", "岩浆超出原地短路范围，改走已复核的干燥落点")
+        yield from walk_to_landmark_anchor(ex, state, status, source, label="lava", rng=0, approach=stance)
+
+
+def _scan_lava(ex, state):
+    scan = scan_blocks(ex, state, ("lava", "lava_cauldron"), radius=_RADIUS, limit=_LIMIT)
+    if scan.get("ready") is False:
+        raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描岩浆源")
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if status.get("dimension") != scan["dimension"]:
+        raise Replan("维度变化后应重新搜索岩浆源")
+    return scan["blocks"], status, _grounded_cell(ex, status)
+
+
+def _rescan_landmark(ex, state, status, start, observed):
+    memo = memo_for(state)
+    dimension = status["dimension"]
+    anchors = memo.biome_or_landmark_positions("lava|surface_lava", dimension=dimension)
+    candidates = (cell for cell in anchors if cell not in observed
+                  and eye_to_block_dist(status, cell) <= _MEMO_RANGE)
+    for anchor in sorted(available_landmark_anchors(memo, candidates, dimension=dimension),
+                         key=lambda cell: eye_to_block_dist(status, cell)):
+        approach = _choose_approach(ex, status, start, (anchor,), rescan=True)
+        if approach is None:
+            continue
+        _, stance = approach
+        card_hit("C-621", "近场未见岩浆源，走向未冷却地标旁的干燥站位复扫")
+        try:
+            yield from _move_to_approach(ex, state, status, anchor, stance)
+        except Replan as err:
+            code, extra = failure(err)
+            if not extra.get("target_unloaded") and (
+                isinstance(err, (NavRouteBlocked, LocalMoveMiss)) or code in NAV_FAIL_CODES
+            ):
+                memo.mark_unreachable(anchor, dimension=dimension, category="landmark", error_code="route_blocked")
+            raise
+        return anchor
+    return None
 
 
 def _blocked(missing):
@@ -129,44 +247,46 @@ class FillLavaBucket(Skill):
         if reason := self.blocked(state):
             raise Replan(reason)
 
-        scan = scan_blocks(ex, state, ("lava", "lava_cauldron"), radius=_RADIUS, limit=_LIMIT)
-        if scan.get("ready") is False:
-            raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描岩浆源")
-        sources = [tuple(block["pos"]) for block in scan["blocks"] if _lava_source(block)]
+        blocks, status, start = _scan_lava(ex, state)
+        dimension = status["dimension"]
+        sources = [tuple(block["pos"]) for block in blocks if _lava_source(block)]
+        anchor = None
         if not sources:
-            raise _blocked("lava_source")
-        status = state.refresh_status(ex.client, max_age_s=0)
-        if status.get("dimension") != scan["dimension"]:
-            raise Replan("维度变化后应重新搜索岩浆源")
-        start = _grounded_cell(ex, status)
-        options = [
-            (source, (x + 2 * dx, start[1], z + 2 * dz), (dx, dz))
-            for source in sources for x, y, z in (source,) if start[1] - y in (0, 1)
-            for dx, dz in _CARDINALS
-        ]
-        options.sort(key=lambda entry: math.dist(start, entry[1]))
-        choice = next((option for option in options if _observed_route(ex, start, option[1])
-                       and _approach_safe(ex, *option)), None)
-        if choice is None:
-            raise _blocked("safe_lava_access")
-        source, stance, direction = choice
-        if stance != start:
-            dest = (stance[0] + 0.5, stance[1], stance[2] + 0.5)
-            yield from move_local(ex, state, dest, max_distance=_MAX_ROUTE, require_move=True)
+            anchor = yield from _rescan_landmark(ex, state, status, start, {tuple(b["pos"]) for b in blocks})
+            if anchor is not None:
+                blocks, status, start = _scan_lava(ex, state)
+                if status["dimension"] != dimension:
+                    raise Replan("接近岩浆地标时维度变化，应重新搜索")
+                sources = [tuple(block["pos"]) for block in blocks if _lava_source(block)]
 
+        choice = _choose_approach(ex, status, start, sources)
+        if choice is None:
+            if anchor is not None:
+                memo_for(state).mark_unreachable(anchor, dimension=dimension, category="landmark",
+                                                 error_code="no_safe_lava_access")
+            raise _blocked("safe_lava_access" if sources else "lava_source")
+        source, stance = choice
+        if stance != start:
+            yield from _move_to_approach(ex, state, status, source, stance)
         status = state.refresh_status(ex.client, max_age_s=0)
-        if status.get("dimension") != scan["dimension"] or _grounded_cell(ex, status) != stance:
+        if status.get("dimension") != dimension or _grounded_cell(ex, status) != stance:
             raise Replan("未到达预先核对的岩浆装桶站位")
         # Fluid can change while moving even though the client generation did not advance.
         if not _lava_source(_observe(ex, source, force=True)):
             raise _blocked("lava_source")
-        if not _approach_safe(ex, source, stance, direction, force=True):
+        if not _retreat_safe(ex, source, stance, force=True) or not can_reach_block(
+                ex, status, source, read_block=lambda cell: _observe(ex, cell, force=True)):
             raise _blocked("safe_lava_access")
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
         lava_before, empty_before = state.count("lava_bucket"), state.count("bucket")
         if lava_before:
             return
+        sx, sy, sz = source
+        x, y, z = stance
+        if (start[1] != y or not 0 <= y - sy <= 1 or _horizontal_steps(stance, source) != 2
+                or (sx != x and sz != z)):
+            card_hit("C-621", "从新增高差、缓阶或斜向干燥站位装岩浆")
         try:
             evidence = yield from use_item_on(ex, state, source, "bucket")
         except Replan as exc:

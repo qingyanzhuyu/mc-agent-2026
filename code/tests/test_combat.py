@@ -575,12 +575,14 @@ class DeflectTests(CombatTestCase):
             world.shield_pulse()
         self.assert_replan(world, DeflectSkeletonArrow(), "3 次上限", ("use_item", "use_item", "use_item", "move_to"))
 
-    def test_damage_or_loss_releases_and_withdraws(self):
+    def test_unsafe_health_or_target_loss_releases_and_withdraws(self):
         for change in ("damaged", "disappear"):
             with self.subTest(change=change):
                 world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
+                if change == "damaged":
+                    world.st["health"] = 14  # A hit takes health below the existing combat floor.
                 world.shield_pulse(**{change: True})
-                self.assert_replan(world, DeflectSkeletonArrow(), "受伤|离开视野", ("use_item", "move_to"))
+                self.assert_replan(world, DeflectSkeletonArrow(), "生命|离开视野", ("use_item", "move_to"))
                 self.assertFalse(world.st["blocking"])
 
     def test_abort_releases_shield_and_never_restarts_pulse(self):

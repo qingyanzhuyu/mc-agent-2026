@@ -2741,14 +2741,20 @@ class CraftIronGearTests(unittest.TestCase):
 
 class LavaFixture(ScriptedWorld):
     def __init__(self, *, items=None, source=(2, 64, 0), level=0, support=True):
-        terrain = {(x, 63, 0): "stone" for x in range(-2 if support else 0, 3)}
+        terrain = {(x, 63, 0): "stone" for x in (range(-2, 3) if support else (0,))}
         super().__init__(blocks=terrain, items={"bucket": 1} if items is None else items)
         if source:
             self.blocks[source] = "lava"
         self.source = source
         self.level = level
         self.st["dimension"] = "overworld"
-        self.queue("find_blocks", {"blocks": [{"name": "lava", "pos": list(source)}] if source else []})
+        self.queue("find_blocks", self._find_source)
+
+    @staticmethod
+    def _find_source(world, radius, **_):
+        source = world.source
+        return {"blocks": [{"name": "lava", "pos": list(source)}]
+                if source and math.dist(world.st["pos"], source) <= radius else []}
 
     def get_block(self, pos):
         data = super().get_block(pos)
@@ -2807,7 +2813,7 @@ class FillLavaBucketTests(unittest.TestCase):
                 with self.assertRaises(EnvBlocked) as caught:
                     drive(FillLavaBucket(), ex, state)
                 self.assertEqual(caught.exception.missing_predicate, predicate)
-                self.assertIn("半径 16 格内最多 12", caught.exception.searched_volume)
+                self.assertIn("半径 32 格内最多 12", caught.exception.searched_volume)
                 self.assertEqual(caught.exception.wake_on, "chunk_moved")
                 self.assertEqual(ex.acts, [])
                 fixture.assert_exhausted()
@@ -2830,6 +2836,75 @@ class FillLavaBucketTests(unittest.TestCase):
                     self.assertEqual(caught.exception.missing_predicate, "lava_source")
                 self.assertEqual(ex.acts, ["move_to"])
                 world.assert_exhausted()
+
+    def test_fills_source_24_blocks_away_at_a_dry_landing(self):
+        world = LavaFixture(source=(24, 64, 0))
+        world.blocks.update({(x, 63, 0): "stone" for x in range(3, 24)})
+        self._expect_fill(world)
+        ex, state = world.session()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "interact"])
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
+
+    def test_two_below_source_has_diagonal_sightline_from_dry_stance(self):
+        world = LavaFixture(source=(2, 62, 1))
+        self._expect_fill(world)
+        ex, state = world.session()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
+
+    def test_steps_down_one_block_to_diagonal_stance_with_uphill_retreat(self):
+        world = LavaFixture(source=(3, 62, 1))
+        world.blocks = {(0, 63, 0): "stone", (1, 62, 0): "stone", world.source: "lava"}
+        self._expect_fill(world)
+        ex, state = world.session()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "interact"])
+        self.assertEqual(block_cell(state.pos), (1, 63, 0))
+        world.assert_exhausted()
+
+    def test_lava_landmark_approach_rescans_and_skips_cooled_anchors(self):
+        for cooling in (False, True):
+            with self.subTest(cooling=cooling):
+                world = LavaFixture(source=None)
+                anchor = (40, 64, 0)
+                world.blocks.update({(x, 63, 0): "stone" for x in range(3, 42)})
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("lava", anchor)
+                if cooling:
+                    memo.mark_unreachable(anchor, category="landmark")
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(caught.exception.missing_predicate, "lava_source")
+                    self.assertEqual(ex.acts, [])
+                else:
+                    world.source = (39, 64, 1)  # The old anchor itself no longer contains a source.
+                    world.blocks[world.source] = "lava"
+
+                    def rescan(w, **_):
+                        self.assertGreater(w.st["pos"][0], 36)
+                        return {"blocks": [{"name": "lava", "pos": list(w.source)}]}
+
+                    world.queue("find_blocks", rescan)
+                    self._expect_fill(world)
+                    drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(ex.acts, ["move_to", "move_to", "interact"])
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                world.assert_exhausted()
+
+    def _expect_fill(self, world):
+        def collect(w, pos, **_):
+            self.assertEqual(tuple(pos), w.source)
+            self.assertEqual(w.blocks.pop(w.source), "lava")
+            w.items.update(bucket=0, lava_bucket=1)
+            return {"changed": True}
+
+        world.queue("interact", collect)
+        world.queue("advancements", {"ready": True, "advancements": []})
 
     def test_receipt_without_new_lava_bucket_fails(self):
         world = LavaFixture()

@@ -8,16 +8,16 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import RulePlanner, reset_world_memo
-from mcagent.runtime import RuntimeConfig, State
+from mcagent.runtime import Replan, RuntimeConfig, State
 from mcagent.skills.base import _COOLDOWN
-from mcagent.skills.combat import HuntMob
+from mcagent.skills.combat import DeflectSkeletonArrow, HuntMob
 from mcagent.skills.combat_eval import (
     counterattack_hostile,
     decide_combat_or_flee,
     recent_hurt_attacker_id,
     shield_guard_yaw,
 )
-from mcagent.skills.combat_scene import KILL_MOB, crowd_melee_hostiles
+from mcagent.skills.combat_scene import DEFLECT, KILL_MOB, crowd_melee_hostiles
 from mcagent.skills.encounter import pillar_up, weapon_cooldown_s
 from mcagent.skills.escape import _strafe_control_keys, escape_hazard_step
 from mcagent.skills.iron_gear import CraftIronGear
@@ -25,6 +25,7 @@ from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
+from test_combat import CombatWorld, mob, progress_records
 
 
 def _drive_result(gen, ex):
@@ -155,6 +156,59 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
         reset_world_memo()
         reset_all_voxel_caches()
         _COOLDOWN.clear()
+
+    def test_deflect_keeps_shielding_after_safe_cross_cell_knockback(self):
+        world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
+
+        def knocked_back(w, **_):
+            w.st.update(pos=[-1.0, 64.0, 0.5], health=18, blocking=True)
+            return {"used": "shield", "blocked_ms": 1100, "interrupted_by": "hurt"}
+
+        world.queue("use_item", knocked_back)
+        world.shield_pulse(progress=(DEFLECT,))
+        ex, state = world.session()
+        steps = drive(DeflectSkeletonArrow(), ex, state)
+        self.assertEqual(ex.acts, ["use_item", "use_item"])
+        self.assertEqual(progress_records(steps), [{DEFLECT: False}, {DEFLECT: True}])
+        self.assertFalse(world.st["blocking"])
+        world.assert_exhausted()
+
+    def test_deflect_withdraws_on_cumulative_knockback_low_health_fall_or_flank(self):
+        for change, reason in (
+            ("drift", "2.5"), ("health", "生命"), ("fall", "站位"),
+            ("flank", "近战怪贴脸"), ("water", "干燥"),
+        ):
+            with self.subTest(change=change):
+                world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
+
+                def unsafe_pulse(w, **_):
+                    w.st["blocking"] = True
+                    if change == "drift":
+                        w.st["pos"] = [-2.1, 64.0, 0.5]
+                    elif change == "health":
+                        w.st["health"] = 13
+                    elif change == "fall":
+                        w.blocks[(-1, 62, 0)] = "stone"
+                        w.st["pos"] = [-0.5, 63.0, 0.5]
+                    elif change == "flank":
+                        w.entities.append(mob("zombie", identifier=92, pos=(-2.5, 64.0, 0.5)))
+                    else:
+                        w.st["in_water"] = True
+                    return {"used": "shield", "blocked_ms": 1100}
+
+                if change == "drift":
+                    def first_push(w, **_):
+                        w.st["pos"] = [-1.0, 64.0, 0.5]
+                        return {"used": "shield", "blocked_ms": 1100}
+
+                    world.queue("use_item", first_push)
+                world.queue("use_item", unsafe_pulse)
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, reason):
+                    drive(DeflectSkeletonArrow(), ex, state)
+                self.assertEqual(ex.acts.count("use_item"), 2 if change == "drift" else 1)
+                self.assertFalse(world.st["blocking"])
+                world.assert_exhausted()
 
     def test_missing_health_field_works_in_hunt_mob_and_crowd_detection(self):
         # 真实服务端 /get_entities 不带 health 字段，HuntMob 与群怪检测必须正常识别
