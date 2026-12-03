@@ -193,6 +193,26 @@ def _sky_obstruction(ex, cell):
     return None
 
 
+def _edge_footing(ex, st, cell, blocks):
+    """Verify an already grounded stance whose center column has no floor."""
+    support, feet, head = steps.stance_cells(cell)
+    if (steps.name(blocks.get(support) or {}) not in ("air", "cave_air")
+            or not all(steps.clear(blocks.get(p) or {}) for p in (feet, head))):
+        return False
+    x, _, z = feet_pos(st)
+    # Positive overlap with the 0.6-wide box; touching a block face is not support.
+    y = cell[1]
+    neighbors = [(bx, y, bz)
+                 for bx in range(math.floor(x - 0.3), math.ceil(x + 0.3))
+                 for bz in range(math.floor(z - 0.3), math.ceil(z + 0.3))
+                 if (bx, y, bz) != cell]
+    if not neighbors:
+        return False
+    adjacent = steps.read(ex, [p for col in neighbors for p in steps.stance_cells(col)])
+    return (any(steps.footing(col, adjacent, surface=True) for col in neighbors)
+            and all(steps.clear(adjacent.get(p) or {}) for col in neighbors for p in (col, steps.above(col, 1))))
+
+
 def _confirm(state, mine, cell):
     # Retain only the confirmed exit stance, not the previous ascent's exclusions.
     _MINES[state] = _Mine(mine.scope, surface=cell, temporary=mine.temporary)
@@ -240,7 +260,7 @@ def _near_shaft(state, cell):
 
 
 def _hold_changed(ex, state, st, cell, mine, hold):
-    if hold.cell != cell or hold.landing:
+    if hold.cell != cell:
         return True
     observed = steps.read(ex, tuple(hold.blocks))
     if steps.complete(hold.blocks, observed) and any(
@@ -274,10 +294,16 @@ def observe_surface_return(ex, state) -> None:
         mine = _mine(state, create=True)
     hold = mine.hold
     now = monotonic()
+    if hold is not None and hold.landing and (hold.cell != cell or now >= hold.retry_at):
+        # A landing hold has no route/inventory predicate. Retry even when the
+        # probe below still cannot read or verify a dry stance.
+        mine.hold = hold = None
+        mine.next_probe = 0.0
+        card_hit("C-517", "返表落点挂起换格或满45秒，重新允许返表")
     if now < mine.next_probe and mine.probe_cell == cell:
         return
     mine.next_probe, mine.probe_cell = now + _PROBE_S, cell
-    if hold is not None and not (hold.landing or hold.released) and now < hold.retry_at:
+    if hold is not None and not hold.released and now < hold.retry_at:
         mine.next_probe = min(mine.next_probe, hold.retry_at)
     try:
         if unresolved:
@@ -290,10 +316,15 @@ def observe_surface_return(ex, state) -> None:
         if not steps.complete(stance, blocks):
             return
         footing = steps.footing(cell, blocks)
-        if steps.footing(cell, blocks, surface=True) and _sky_obstruction(ex, cell) is None:
+        surface_footing = steps.footing(cell, blocks, surface=True)
+        edge = not surface_footing and _edge_footing(ex, st, cell, blocks)
+        if (surface_footing or edge) and _sky_obstruction(ex, cell) is None:
             fresh = state.refresh_status(ex.client, max_age_s=0)
-            if _rest_cell(fresh) == cell and mine.scope == _scope(state) and not _danger(state, fresh):
+            if (_rest_cell(fresh) == cell and mine.scope == _scope(state) and not _danger(state, fresh)
+                    and (not edge or feet_pos(fresh) == feet_pos(st))):
                 _confirm(state, mine, cell)
+                if edge:
+                    card_hit("C-517", "挂起探测核验边缘邻格承重和露天，解除地下门控")
             return
         if hold is None:
             if not has_usable_pick(state) and footing and not state.inventory_dirty:
@@ -302,14 +333,17 @@ def observe_surface_return(ex, state) -> None:
             return
         if not footing:
             return
+        if hold.landing:
+            mine.hold = None
+            card_hit("C-517", "脚格恢复干燥承重，不等背包刷新即恢复返表")
+            return
         state.invalidate_inventory()
         inv = state.refresh_inventory(ex.client)
         ready_inventory = not state.inventory_dirty and inv.get("ready") is not False and isinstance(inv.get("items"), list)
         if not ready_inventory:
             return
         changed = _hold_changed(ex, state, st, cell, mine, hold)
-        retry = (not (hold.landing or hold.released) and now >= hold.retry_at
-                 and (hold.no_resupply or has_usable_pick(state)))
+        retry = not hold.released and now >= hold.retry_at and (hold.no_resupply or has_usable_pick(state))
     except _MissingVoxels:
         return
     except ApiError as err:
@@ -364,8 +398,12 @@ class _Guard:
             if (cell := _rest_cell(st)) is None:
                 continue
             blocks = steps.read(self.ex, steps.stance_cells(cell))
-            if steps.footing(cell, blocks) or (steps.footing(cell, blocks, surface=True)
-                                               and _sky_obstruction(self.ex, cell) is None):
+            footing = steps.footing(cell, blocks)
+            edge = not footing and _edge_footing(self.ex, st, cell, blocks)
+            if footing or ((edge or steps.footing(cell, blocks, surface=True))
+                           and _sky_obstruction(self.ex, cell) is None):
+                if edge:
+                    card_hit("C-517", "返表落点中心悬空，实测邻格承重且露天")
                 if delay == extended_delay:
                     card_hit("C-452", "原采样窗后确认干燥承重落脚，继续返表")
                 return st, cell
@@ -493,7 +531,7 @@ def surface_return_hold(state) -> EnvBlocked | None:
 
 def _park(mine, hold):
     hold.parked_at = monotonic()
-    if hold.cell == mine.retry_cell:
+    if not hold.landing and hold.cell == mine.retry_cell:
         hold.retry_count = mine.retry_count
     mine.hold, mine.next_probe = hold, hold.parked_at + _PROBE_S
     mine.probe_cell = hold.cell
@@ -530,10 +568,7 @@ class ReturnToSurface(Skill):
         try:
             yield from self._ascend(guard, mine, resuming=resuming)
         except _LandingUnavailable as err:
-            pos = _position(state.st)
-            cell = block_cell(pos) if pos else None
-            blocks = steps.read(ex, steps.stance_cells(cell)) if cell is not None else {}
-            _park(mine, _Hold(cell, str(err), {p: steps.fingerprint(b) for p, b in blocks.items()}, landing=True))
+            _park(mine, _Hold(_rest_cell(state.st), str(err), landing=True))
 
     def _ascend(self, guard, mine, *, resuming):
         ex, state = guard.ex, guard.state

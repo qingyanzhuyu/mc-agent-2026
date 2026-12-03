@@ -378,6 +378,71 @@ class SurfaceReturnTest(unittest.TestCase):
             _, cell = surface_return._Guard(ex, state).landing()
         self.assertEqual(cell, (1, 58, 0))
 
+    def test_return_confirms_open_sky_while_standing_on_neighboring_floor(self):
+        # G-1692 get_section (line 21943): west dirt overlaps the box; east is air.
+        world = ExitWorld({(-25479, 76, -17866): "dirt"}, start=(-25477.9, 77, -17865.5))
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+
+        self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(surface_return.confirmed_surface(state), (-25478, 77, -17866))
+        self.assertFalse(surface_return.is_underground(state))
+        self.assertFalse(world.moves)
+
+    def test_return_rejects_edge_without_verified_open_dry_stance(self):
+        for start, blocks in (
+            ((-25477.9, 77, -17865.5), {(-25477, 76, -17866): "dirt"}),  # East is outside the box.
+            ((0.7, 77, 0.5), {(1, 76, 0): "stone"}),  # Merely touching the neighbor.
+            ((0.9, 77, 0.5), {(1, 76, 0): "water"}),
+            ((0.9, 77, 0.5), {(1, 76, 0): "stone", (1, 78, 0): "stone"}),
+            ((0.9, 77, 0.5), {(1, 76, 0): "stone", (0, 82, 0): "stone"}),
+        ):
+            with self.subTest(start=start, blocks=blocks):
+                world = ExitWorld(blocks, start=start)
+                ex, state = world.session()
+                with patch.object(surface_return.time, "sleep"), self.assertRaisesRegex(EnvBlocked, "落点不稳"):
+                    drive(ReturnToSurface(), ex, state)
+                self.assertIsNone(surface_return.confirmed_surface(state))
+                self.assertFalse(world.moves)
+
+    def test_parked_landing_confirms_surface_when_edge_support_appears(self):
+        world = ExitWorld({}, start=(0.9, 77, 0.5))
+        ex, state = world.session()
+        with patch.object(surface_return.time, "sleep"), self.assertRaisesRegex(EnvBlocked, "落点不稳"):
+            drive(ReturnToSurface(), ex, state)
+        world.blocks[1, 76, 0] = "stone"
+        self.clock.return_value += 15
+        surface_return.observe_surface_return(ex, state)
+
+        self.assertEqual(surface_return.confirmed_surface(state), (0, 77, 0))
+        self.assertIsNone(surface_return.surface_return_hold(state))
+        self.assertFalse(surface_return.is_underground(state))
+
+    def test_parked_landing_allows_retry_without_footing_on_move_or_deadline(self):
+        for moved in (False, True):
+            with self.subTest(moved=moved):
+                self.clock.return_value = 100.0
+                world = ExitWorld({}, start=(0.9, 77, 0.5))
+                ex, state = world.session()
+                rules = RulePlanner(ledger=(), min_verified="live")
+                with patch.object(surface_return.time, "sleep"), self.assertRaisesRegex(EnvBlocked, "落点不稳"):
+                    drive(ReturnToSurface(), ex, state)
+                self.clock.return_value += 1 if moved else 44
+                surface_return.observe_surface_return(ex, state)
+                self.assertIsNotNone(surface_return.surface_return_hold(state))
+                self.assertIsNone(rules.choose(state).skill)
+
+                if moved:
+                    world.st["pos"] = [1.5, 77, 0.5]
+                    state.refresh_status(ex.client, max_age_s=0)
+                else:
+                    self.clock.return_value += 1
+                surface_return.observe_surface_return(ex, state)
+
+                self.assertIsNone(surface_return.surface_return_hold(state))
+                self.assertIsNone(surface_return.confirmed_surface(state))
+                self.assertIsInstance(rules.choose(state).skill, ReturnToSurface)
+
     def test_non_ascent_centers_when_target_borders_drop_or_player_is_drifting(self):
         class ControlWorld(ExitWorld):
             def control(self, *, forward=None, **kwargs):
