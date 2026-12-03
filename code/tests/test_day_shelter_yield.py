@@ -11,6 +11,7 @@ from mcagent.skills import REGISTRY, spawn_shelter
 from mcagent.skills.shelter_site import ShelterTerrainBlocked
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import ShelterWork, memo_for
 
 
 class DayShelterYieldTests(unittest.TestCase):
@@ -58,6 +59,64 @@ class DayShelterYieldTests(unittest.TestCase):
     def set_status(self, **changes):
         self.world.st.update(changes)
         self.state.set_status(self.world.status())
+
+    def test_daytime_equipped_camp_prioritizes_scoring_goal(self):
+        goal = replace(self.goals[0], tier="T1", score=5)
+        for items, armor, slept, has_kit in (
+            ({"shield": 1}, 0, True, True),
+            ({"white_bed": 1}, 6, False, False),
+            ({"white_bed": 1, "iron_helmet": 1}, 0, False, True),
+        ):
+            with self.subTest(items=items, armor=armor, slept=slept, has_kit=has_kit):
+                self.ex, self.state = self.world.session()
+                self.set_status(armor_points=armor)
+                inv = self.world.inventory()
+                inv["items"].extend({"name": item, "count": count} for item, count in items.items())
+                self.state.set_inventory(inv)
+                camp = (4, 64, 0)
+                memo_for(self.state).set_camp(camp, chest=camp if has_kit else None, shelter_tier=0)
+                planner = CampaignPlanner(registry=self.registry, ledger=(goal,), clock=lambda: self.now)
+                if slept:
+                    planner.record_skill_outcome(
+                        "sleep_in_bed", ok=True, completed_advs={"minecraft:adventure/sleep_in_bed"},
+                    )
+                choice = planner.select(self.state, [])
+                self.assertEqual(getattr(choice.skill, "name", None), "craft_gear")
+                self.assertEqual(choice.goal_work_for, goal.id)
+
+    def test_new_shelter_kept_when_daytime_gate_is_not_fully_met(self):
+        for camp, bed, shield, tick in (
+            (False, True, True, 6000),
+            (True, False, True, 6000),
+            (True, True, False, 6000),
+            (True, False, True, 15000),
+        ):
+            with self.subTest(camp=camp, bed=bed, shield=shield, tick=tick):
+                self.world.items.update(white_bed=int(bed), shield=int(shield))
+                self.world.st.update(time_of_day=tick, armor_points=5)
+                self.ex, self.state = self.world.session()
+                if camp:
+                    memo_for(self.state).set_camp((4, 64, 0), chest=(4, 64, 0), shelter_tier=0)
+                self.assertIsInstance(self.select(self.planner()), BuildSpawnShelter)
+
+    def test_daytime_equipped_camp_can_resume_but_not_replace_near_complete_shelter(self):
+        self.world.items.update(shield=1, white_bed=1)
+        self.state.set_inventory(self.world.inventory())
+        memo = memo_for(self.state)
+        memo.set_camp((4, 64, 0), chest=(4, 64, 0), shelter_tier=0)
+        center = (1, 64, 0)
+        bp = spawn_shelter.shelter_blueprint(*center)
+        confirmed = set(bp["wall_cells"] + bp["roof_cells"][1:])
+        scope = {"dimension": "overworld", "server": self.state.st.get("server")}
+        memo.record_shelter_work(ShelterWork(center, (0, 1), confirmed, center, foundation_ready=True), **scope)
+        with patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]):
+            resume = self.select(self.planner())
+            self.assertIsInstance(resume, BuildSpawnShelter)
+            # The remembered site can disappear between selection and execution.
+            memo.clear_shelter_work(center, **scope)
+            with patch.object(spawn_shelter, "select_shelter_site", side_effect=AssertionError("new site search")):
+                with self.assertRaisesRegex(Replan, "近完工避难所已不可续建"):
+                    drive(resume, self.ex, self.state)
 
     def test_long_failure_yields_to_goal_until_240_seconds_even_after_move_and_reconnect(self):
         for strategy in ("legacy", "rule"):

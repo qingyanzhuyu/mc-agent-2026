@@ -3405,7 +3405,7 @@ class RulePlanner:
             and near_surface_for_camp
             and shelter_tier < 1
             and (
-                near_complete_shelter_ready(state)
+                (resume_ready := near_complete_shelter_ready(state))
                 or (total_cobble(state) >= 48 and (
                     (night and (day is False or not has_existing_or_held_bed))
                     or "minecraft:story/smelt_iron" in self.completed_advancements
@@ -3417,8 +3417,20 @@ class RulePlanner:
             if iron_rush:
                 card_hit("C-372", "首镐前推迟 5x5 避难所，保留夜间挖洞")
             else:
-                sh_sk = self._try_make("build_spawn_shelter", {"mode": "tier1_shelter"}, state)
+                resume_only = (
+                    daytime_build and camp is not None and shelter_tier >= 0
+                    and (has_existing_or_held_bed
+                         or "minecraft:adventure/sleep_in_bed" in self.completed_advancements)
+                    and (state.count("shield") > 0 or _armor_points_of(state) >= 6
+                         or any(state.count(piece) for piece in IRON_ARMOR))
+                )
+                if resume_only and not resume_ready:
+                    card_hit("C-881", "营地、床和防具齐备，白天跳过新建 5×5 避难所")
+                    sh_sk = None
+                else:
+                    sh_sk = self._try_make("build_spawn_shelter", {"mode": "tier1_shelter"}, state)
                 if daytime_build and isinstance(sh_sk, BuildSpawnShelter):
+                    sh_sk.near_complete_only = resume_only
                     self._day_shelter.attempt = sh_sk, state
                     if yielding:
                         postponed.append(PlanDecision(sh_sk, "rule", "无其它可推进事项，继续建造出生点 Tier 1 避难所"))
