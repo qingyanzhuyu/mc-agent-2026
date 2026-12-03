@@ -1049,6 +1049,50 @@ def _inspect_station(
     return view
 
 
+def _inspect_iron_window(
+    ex: "Executor", state: "State", target: dict, *, station_kind: str, origin: Cell,
+) -> Generator[dict, None, dict | None]:
+    """Retry no_window once from the same safe stance; return None to skip an open failure."""
+    pos = target["pos"]
+    scope, epoch, hurt_at = state.world_scope(), ex._preempt_epoch, state.last_hurt_at
+    book = lease_book_for(state)
+
+    def context_changed() -> bool:
+        return (state.world_scope() != scope or ex._preempt_epoch != epoch
+                or state.last_hurt_at != hurt_at)
+
+    for attempt in range(2):
+        try:
+            view = yield from _inspect_station(ex, state, target, station_kind=station_kind, retries=0)
+        except Replan as exc:
+            cause = window_open_timeout(exc)
+            if cause is None or context_changed():
+                raise
+            failed = rec("window_view", target=target, error_code=cause.code, error_msg=str(exc))
+            if attempt == 0 and cause.code == "no_window":
+                # no_window is REPLAN in Executor; yield before the explicit second open.
+                yield failed
+                time.sleep(0.3)
+                current = _furnace_stance(ex, state, scope[0])
+                if (context_changed() or block_cell(current["pos"]) != origin
+                        or not _verified_iron_window_stance(ex, state, current, pos)):
+                    raise Replan("旧炉重试前站位不再安全或世界状态已变化") from None
+                card_hit("C-575", "旧炉 no_window 后确认原站位可达并复开一次")
+                continue
+            # A food or copper lease owns its own recovery; don't overwrite it.
+            if book.record_unleased_iron_window_timeout(pos, origin, scope=scope):
+                if cause.code != "window_timeout":
+                    card_hit("C-575", "旧炉开窗失败已按站位退避，继续检查下一炉")
+                card_hit("C-194", "无租约旧炉只读开窗超时，暂缓同站位并继续搜索")
+            yield failed
+            if context_changed():
+                raise Replan("旧炉开窗失败后安全状态已变化，停止换炉") from None
+            return None
+        else:
+            book.clear_unleased_iron_window_backoff(pos, scope=scope)
+            return view
+
+
 def _collect_station(
     ex: "Executor",
     state: "State",
@@ -3883,21 +3927,33 @@ class SmeltIron(Skill):
             return plan
         raise _fuel_shortfall(count, remaining)
 
-    def _furnace(self, ex: "Executor", state: "State", *, item: str = "raw_iron") -> Iterator[dict]:
+    def _furnace(
+        self, ex: "Executor", state: "State", *, item: str = "raw_iron", excluded: Collection[Cell] = (),
+    ) -> Iterator[dict]:
         self._furnace_newly_placed = False
         valid_stations = stations_for_item(item)
         st = state.refresh_status(ex.client, max_age_s=0)
         dim = _station_dimension(st)
+        scope = state.world_scope()
         book = lease_book_for(state)
         vc = voxel_cache_for(state)
 
-        def leased_for_iron(pos):
+        def available(pos: Sequence[float], origin: Cell) -> bool:
+            if tuple(pos) in excluded:
+                return False
+            if book.unleased_iron_window_retry_mode(pos, origin, scope=scope) == "deferred":
+                card_hit("C-648", "选炉时跳过本站位已退避的炉")
+                return False
             lease = book.get_lease(pos, dimension=dim)
-            return lease is not None and lease.expected_output == "iron_ingot"
+            return lease is None or lease.expected_output != "iron_ingot"
 
         stance = st if st.get("pos") is not None else state.pos
+        origin = block_cell(st.get("pos") or state.pos)
         found = ex.client.find_blocks(types=list(valid_stations), radius=16, limit=8).get("blocks") or []
-        valid_pos_list = [b.get("pos") for b in found if isinstance(b.get("pos"), list) and len(b.get("pos")) == 3]
+        valid_pos_list = [
+            pos for b in found
+            if isinstance(pos := b.get("pos"), list) and len(pos) == 3 and available(pos, origin)
+        ]
         names = (mining_names(ex, map(block_cell, valid_pos_list), state=state, dimension=dim)
                  if len(valid_pos_list) > 1 and has_batch_get_blocks(ex.client) else {})
         observed: list[tuple[str, list]] = []
@@ -3908,7 +3964,7 @@ class SmeltIron(Skill):
                 block_name = mining_name(ex, pos, dimension=dim, strict=True)
             else:
                 block_name = bare(vc.get_block(ex.client, pos, dimension=dim, require_snapshot=True).get("name"))
-            if block_name in valid_stations and not leased_for_iron(pos):
+            if block_name in valid_stations:
                 observed.append((block_name, pos))
         observed.sort(key=lambda entry: (valid_stations.index(entry[0]), eye_to_block_dist(stance, entry[1])))
         tried = set()
@@ -3924,11 +3980,12 @@ class SmeltIron(Skill):
 
         # 台账中其余 32 格内的炉，按距离逐个复核。接近失败不是销账证据。
         origin = state.pos
+        origin_cell = block_cell(origin)
         memo = memo_for(state)
         known = sorted(
             (math.dist(origin, block_center(cell)), cell)
             for cell in memo.stations("furnace", dimension=dim)
-            if cell not in tried and not leased_for_iron(cell)
+            if cell not in tried and available(cell, origin_cell)
             and not memo.is_blocked(cell, dimension=dim, category="station")
         )
         for dist, cell in known:
@@ -4135,42 +4192,13 @@ class SmeltIron(Skill):
             if stance is None:
                 continue
             _record_station(state, block_name, pos, dimension=dim)
-            scope = state.world_scope()
             target = {"pos": pos}
             since = _smelt_event_cursor(ex, state)
-            origin = block_cell(stance["pos"])
-            epoch, hurt_at = ex._preempt_epoch, state.last_hurt_at
-            view = None
-            for attempt in range(2):
-                try:
-                    view = yield from _inspect_station(ex, state, target, station_kind=block_name, retries=0)
-                except Replan as exc:
-                    cause = window_open_timeout(exc)
-                    if (cause is None or state.world_scope() != scope
-                            or ex._preempt_epoch != epoch or state.last_hurt_at != hurt_at):
-                        raise
-                    failed = rec("window_view", target=target, error_code=cause.code, error_msg=str(exc))
-                    if attempt == 0 and cause.code == "no_window":
-                        # no_window is REPLAN in Executor; yield before the explicit second open.
-                        yield failed
-                        time.sleep(0.3)
-                        current = _furnace_stance(ex, state, dim)
-                        if (state.world_scope() != scope or ex._preempt_epoch != epoch
-                                or state.last_hurt_at != hurt_at or block_cell(current["pos"]) != origin
-                                or not _verified_iron_window_stance(ex, state, current, pos)):
-                            raise Replan("旧炉重试前站位不再安全或世界状态已变化") from None
-                        card_hit("C-575", "旧炉 no_window 后确认原站位可达并复开一次")
-                        continue
-                    if not book.record_unleased_iron_window_timeout(pos, origin, scope=scope):
-                        raise
-                    if cause.code != "window_timeout":
-                        card_hit("C-575", "旧炉开窗失败已按站位退避，继续检查下一炉")
-                    card_hit("C-194", "无租约旧炉只读开窗超时，暂缓同站位并继续搜索")
-                    yield failed
-                break
+            view = yield from _inspect_iron_window(
+                ex, state, target, station_kind=block_name, origin=block_cell(stance["pos"]),
+            )
             if view is None:
                 continue
-            book.clear_unleased_iron_window_backoff(pos, scope=scope)
             self._station_kind = block_name
             in_raw = window_amount(view, "input", "raw_iron")
             out_ingot = window_amount(view, "output", "iron_ingot")
@@ -4349,29 +4377,40 @@ class SmeltIron(Skill):
             raise _fuel_shortfall(count, remaining)
         if remaining:
             card_hit("C-196", "按现有燃料缩小冶炼批次，余下粗铁留包")
-        pos = yield from self._furnace(ex, state)
-        target = {"pos": pos}
-        station_kind = getattr(self, "_station_kind", "furnace")
-        scope = state.world_scope()
-        dim = scope[0]
         book = lease_book_for(state)
-        existing = book.get_lease(pos, dimension=dim)
-        if existing is not None and existing.expected_output == "iron_ingot":
-            raise Replan(f"熔炉 {pos} 已有活跃铁锭租约，停止开窗和装料")
-        view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
-        book.clear_unleased_iron_window_backoff(pos, scope=scope)
-        took_copper_furnace = _is_copper_furnace(view, existing)
-        if took_copper_furnace:
-            view = yield from give_iron_priority(ex, state, pos, station_kind, view, existing)
-            existing = None
-        if existing is not None:
-            # A finished food batch may share the station; never replace an in-flight batch.
-            if window_section(view, "input"):
-                raise Replan(f"熔炉 {pos} 已有活跃租约，停止装料")
-            yield from collect_leased(ex, state, existing, view=view)
-            if book.get_lease(pos, dimension=dim) is not None:
-                raise Replan(f"熔炉 {pos} 已有活跃租约，停止装料")
-            view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
+        failed_furnaces: set[Cell] = set()
+        while True:
+            pos = yield from self._furnace(ex, state, excluded=failed_furnaces)
+            target = {"pos": pos}
+            station_kind = getattr(self, "_station_kind", "furnace")
+            dim = state.world_scope()[0]
+            existing = book.get_lease(pos, dimension=dim)
+            if existing is not None and existing.expected_output == "iron_ingot":
+                raise Replan(f"熔炉 {pos} 已有活跃铁锭租约，停止开窗和装料")
+            view = yield from _inspect_iron_window(
+                ex, state, target, station_kind=station_kind, origin=block_cell(state.pos),
+            )
+            if view is not None:
+                took_copper_furnace = _is_copper_furnace(view, existing)
+                if took_copper_furnace:
+                    view = yield from give_iron_priority(ex, state, pos, station_kind, view, existing)
+                    existing = None
+                if existing is not None:
+                    # A finished food batch may share the station; never replace an in-flight batch.
+                    if window_section(view, "input"):
+                        raise Replan(f"熔炉 {pos} 已有活跃租约，停止装料")
+                    yield from collect_leased(ex, state, existing, view=view)
+                    if book.get_lease(pos, dimension=dim) is not None:
+                        raise Replan(f"熔炉 {pos} 已有活跃租约，停止装料")
+                    view = yield from _inspect_iron_window(
+                        ex, state, target, station_kind=station_kind, origin=block_cell(state.pos),
+                    )
+                if view is not None:
+                    break
+            if self._furnace_newly_placed:
+                raise Replan(f"本趟新放的熔炉 {pos} 开窗暂缓，停止继续放炉")
+            card_hit("C-648", "装料前开窗恢复失败，跳过炉位重新选炉")
+            failed_furnaces.add(block_cell(pos))
         # 每次只放当前批次原料，避免剩余燃烧时间提前吃掉下一批材料。
         # 只给最后一批开异步租约，免得提前返回时后续粗铁仍留在背包。
         burn_fuel = None

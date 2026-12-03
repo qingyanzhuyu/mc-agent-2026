@@ -2313,6 +2313,86 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual([tuple(data["target"]["pos"]) for op, data in world.calls if op == "window_act"],
                                  destinations * 3)
 
+    def test_loading_retries_no_window_then_switches_and_defers_across_runs(self):
+        old, other = (1, 64, 0), (2, 64, 0)
+        for spare in (False, True):
+            with self.subTest(spare=spare):
+                world = IronWorld(
+                    items={"raw_iron": 1, "coal": 1, "furnace": int(spare)},
+                    blocks={old: "furnace"} if spare else {old: "furnace", other: "furnace"},
+                    views=[view(), view(output=1), view()] * 2,
+                )
+                ex, state = world.session()
+                book = lease_book_for(state)
+                read = world.window_view
+
+                def read_other(target, **kwargs):
+                    if tuple(target["pos"]) == old:
+                        raise ApiError("no_window", "furnace did not open a GUI")
+                    return read(target, **kwargs)
+
+                with (
+                    patch.object(book, "_clock", return_value=100.0),
+                    patch.object(world, "window_view", side_effect=read_other) as opens,
+                ):
+                    drive(SmeltIron(count=1, async_lease=False), ex, state)
+                    self.assertEqual(state.count("iron_ingot"), 1)
+                    self.assertEqual(book.unleased_iron_window_retry_mode(
+                        old, block_cell(state.pos), scope=state.world_scope(),
+                    ), "deferred")
+                    placed = [tuple(data["pos"]) for op, data in world.calls if op == "place"]
+                    self.assertEqual(len(placed), int(spare))
+                    working = placed[0] if spare else other
+                    self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list],
+                                     [old, old, working, working, working])
+
+                    world.items.update(raw_iron=1, coal=1)
+                    opens.reset_mock()
+                    drive(SmeltIron(count=1, async_lease=False), ex, state)
+                    self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [working] * 3)
+                self.assertEqual(state.count("iron_ingot"), 2)
+                self.assertEqual(world.blocks[old], "furnace")
+
+    def test_loading_no_window_does_not_reopen_or_switch_after_leaving_stance(self):
+        old, other = (1, 64, 0), (2, 64, 0)
+        world = IronWorld(items={"raw_iron": 1, "coal": 1}, blocks={old: "furnace", other: "furnace"})
+        ex, state = world.session()
+        origin = block_cell(state.pos)
+        skill = SmeltIron(count=1, async_lease=False)
+        with patch.object(world, "window_view", side_effect=ApiError(
+            "no_window", "furnace did not open a GUI",
+        )) as opens:
+            self.assertFalse(skill.step(ex, state))
+            world.st["pos"] = [-0.5, 64.0, 0.5]
+            with self.assertRaisesRegex(Replan, "站位"):
+                drive(skill, ex, state)
+        opens.assert_called_once()
+        self.assertEqual(lease_book_for(state).unleased_iron_window_retry_mode(
+            old, origin, scope=state.world_scope(),
+        ), "normal")
+        self.assertEqual(state.count("raw_iron"), 1)
+
+    def test_loading_window_timeout_after_food_lease_release_switches_furnace(self):
+        old, other = (1, 64, 0), (2, 64, 0)
+        world = IronWorld(items={"raw_iron": 1, "coal": 1}, blocks={old: "furnace", other: "furnace"})
+        ex, state = world.session()
+        book = lease_book_for(state)
+        book.register_lease(old, input_item="beef", expected_output="cooked_beef", count=1)
+        # The food lease's furnace is empty; its post-release view fails to open.
+        with (
+            patch.object(book, "_clock", return_value=100.0),
+            patch.object(world, "window_view", side_effect=[
+                view(), ApiError("window_timeout", "windowOpen"), view(), view(output=1), view(),
+            ]) as opens,
+        ):
+            drive(SmeltIron(count=1, async_lease=False), ex, state)
+            self.assertEqual(book.unleased_iron_window_retry_mode(
+                old, block_cell(state.pos), scope=state.world_scope(),
+            ), "deferred")
+        self.assertIsNone(book.get_lease(old))
+        self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [old, old, *([other] * 3)])
+        self.assertEqual(state.count("iron_ingot"), 1)
+
     def test_old_furnace_probe_propagates_non_open_errors_and_take_timeout(self):
         old, other = (2, 64, 0), (0, 64, 2)
 
