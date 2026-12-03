@@ -1233,7 +1233,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
         return _can_craft_campfire(state) and _can_craft_glass_bottle(state)
 
     @classmethod
-    def _can_wax_on(cls, state) -> bool:
+    def wax_on_supplied(cls, state) -> bool:
         return state.count("honeycomb") >= 1 or state.count("shears") >= 1 or state.count("iron_ingot") >= 2
 
     @classmethod
@@ -1242,7 +1242,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
 
     @classmethod
     def blocked(cls, state) -> str:
-        ok = cls._can_honey(state) or cls._can_wax_on(state) or cls._can_wax_off(state)
+        ok = cls._can_honey(state) or cls.wax_on_supplied(state) or cls._can_wax_off(state)
         return "" if ok else "缺少蜂巢采蜜或涂蜡/刮蜡所需物品或合成材料"
 
     def can_start(self, state) -> bool:
@@ -1250,7 +1250,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
         if m == "honey":
             return self._can_honey(state)
         if m == "wax_on":
-            return self._can_wax_on(state)
+            return self.wax_on_supplied(state)
         return self._can_wax_off(state)
 
     def _find_full_nest(self, ex, state, radius: int):
@@ -1287,13 +1287,23 @@ class HarvestHoneyAndWax(_OverworldSkill):
     def _shear_honeycomb_from_nest(self, ex, state, radius: int):
         if state.count("honeycomb") >= 1:
             return
-        npos = yield from self._find_full_nest(ex, state, radius)
         if state.count("shears") < 1:
+            card_hit("C-829", "涂蜡仅凭铁锭开工，改为先探巢再合剪刀")
+        npos = yield from self._find_full_nest(ex, state, radius)
+        yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius,
+                             is_block=True, passable=_PASSABLE)
+        if state.count("shears") < 1:
+            if not can_reach_block(ex, state.st, npos, reach=STATION_EYE_REACH, passable=_PASSABLE):
+                raise _blocked("合剪刀前未确认可触及蜂巢", "standable_approach", "目标附近")
+            nest = observe_block(ex, npos, force=True)
+            if (bare(nest.get("name")) not in ("bee_nest", "beehive")
+                    or str((nest.get("properties") or {}).get("honey_level")) != "5"):
+                raise EnvBlocked("合剪刀前未确认满巢(honey_level=5)",
+                                 missing_predicate="full_honey_nest", searched_volume=f"半径 {radius} 格",
+                                 wake_on="cooldown", retry_after_s=60.0)
             result = yield from craft_recipe(ex, state, "shears")
             if result["gained"] > 0:
                 card_hit("C-697", "用 2 个铁锭就地合剪刀以采蜜脾")
-        yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius,
-                             is_block=True, passable=_PASSABLE)
         yield from _ensure_campfire_under_nest(ex, state, npos)
         yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius,
                              is_block=True, passable=_PASSABLE)

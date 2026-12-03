@@ -612,6 +612,80 @@ class AquaticAndTameTests(unittest.TestCase):
 
 
 class HarvestHoneyAndWaxTests(unittest.TestCase):
+    def _plan_wax_on(self, state):
+        planner = RulePlanner(ledger=(GOAL_MAP["prep_wood"], GOAL_MAP["wax_on"]))
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(skill, reason)
+        return skill
+
+    def test_wax_on_accepts_each_complete_supply_and_smelt_iron_for_one_ingot(self):
+        for supply, expected in (
+            ({"honeycomb": 1}, "harvest_honey_wax"),
+            ({"shears": 1}, "harvest_honey_wax"),
+            ({"iron_ingot": 2}, "harvest_honey_wax"),
+            ({"iron_ingot": 1}, "smelt_iron"),
+        ):
+            with self.subTest(supply=supply):
+                items = {"stone_pickaxe": 1, "raw_iron": 2, "furnace": 1, "coal": 1, **supply}
+                _, state = OverworldTestWorld(items=items).session()
+                if "honeycomb" not in supply:
+                    memo_for(state).record_landmark("bee_nest", (10, 66, 0))
+                skill = self._plan_wax_on(state)
+                self.assertEqual(skill.name, expected)
+                if expected == "harvest_honey_wax":
+                    self.assertEqual(skill.args["mode"], "wax_on")
+
+    def test_rule_wax_on_keeps_iron_if_no_reachable_full_nest(self):
+        for nest, level, reason in (
+            ((40, 66, 0), None, "地表暂不可达"),
+            ((10, 66, 0), 4, "蜂巢尚未蓄满"),
+            ((10, 70, 0), 5, "目标附近无安全站位"),
+        ):
+            with self.subTest(nest=nest, level=level):
+                blocks = _flat_floor()
+                if level is not None:
+                    blocks[nest] = "bee_nest"
+                world = OverworldTestWorld(
+                    blocks=blocks, items={"stone_pickaxe": 1, "iron_ingot": 2},
+                    honey_levels={} if level is None else {nest: level},
+                )
+                if level is None:
+                    world.fail_move_to = ApiError("path_not_found", "无路可到蜂巢地标")
+                ex, state = world.session()
+                memo_for(state).record_landmark("bee_nest", nest)
+                skill = self._plan_wax_on(state)
+                self.assertEqual(skill.name, "harvest_honey_wax")
+                with self.assertRaisesRegex(EnvBlocked, reason):
+                    drive(skill, ex, state)
+                self.assertEqual((state.count("iron_ingot"), state.count("shears")), (2, 0))
+                self.assertNotIn("craft", ex.acts)
+
+    def test_rule_wax_on_crafts_shears_only_if_nest_is_still_full_after_travel(self):
+        nest, copper = (10, 65, 0), (10, 64, 2)
+        for still_full in (True, False):
+            with self.subTest(still_full=still_full):
+                world = OverworldTestWorld(
+                    blocks=_flat_floor(x1=14) | {nest: "bee_nest", copper: "copper_block"},
+                    items={"stone_pickaxe": 1, "iron_ingot": 2, "campfire": 1},
+                    honey_levels={nest: 5},
+                )
+                ex, state = world.session()
+                memo_for(state).record_landmark("bee_nest", nest)
+                skill = self._plan_wax_on(state)
+                self.assertEqual(skill.name, "harvest_honey_wax")
+                self.assertFalse(skill.step(ex, state))
+                self.assertEqual(ex.acts, ["move_to"])
+                if not still_full:
+                    world.honey_levels[nest] = 4
+                    with self.assertRaisesRegex(EnvBlocked, "合剪刀前未确认满巢"):
+                        drive(skill, ex, state)
+                    self.assertEqual((state.count("iron_ingot"), state.count("shears")), (2, 0))
+                    self.assertNotIn("craft", ex.acts)
+                else:
+                    drive(skill, ex, state)
+                    self.assertEqual((state.count("iron_ingot"), state.count("shears")), (0, 1))
+                    self.assertEqual(world.blocks[copper], "waxed_copper_block")
+
     def test_unripe_nest_blocks_both_modes_without_moving_and_retries_after_cooldown(self):
         nest = (10, 65, 0)
         for mode in ("honey", "wax_on"):
@@ -1166,7 +1240,7 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
         self.assertEqual(sk_axo.name, "craft_iron_gear")
         self.assertEqual(sk_axo.args["item"], "bucket")
 
-        # wax_on: two surplus ingots (no honeycomb/shears) -> expands to craft_iron_gear(shears)
+        # Wax-on explores the nest before crafting shears, even with surplus iron.
         st_wax = State()
         st_wax.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "dimension": "overworld", "pos": [0.5, 64.0, 0.5]})
         st_wax.set_inventory({"items": [{"name": "iron_ingot", "count": 5, "slot": 0}, {"name": "oak_log", "count": 3, "slot": 1}]})
@@ -1174,8 +1248,8 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
         rp_wax = RulePlanner(REGISTRY, ledger=(replace(GOAL_MAP["wax_on"], stage="graduated"),), include_stages=("graduated",), min_verified="offline")
         sk_wax, _ = rp_wax.expand_objective_skill(st_wax)
         self.assertIsNotNone(sk_wax)
-        self.assertEqual(sk_wax.name, "craft_iron_gear")
-        self.assertEqual(sk_wax.args["item"], "shears")
+        self.assertEqual(sk_wax.name, "harvest_honey_wax")
+        self.assertEqual(sk_wax.args["mode"], "wax_on")
 
         # brush_armadillo & powder_snow: filtered out when lacking items, actionable once materials present
         st_empty = State()

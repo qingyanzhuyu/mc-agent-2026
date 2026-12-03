@@ -38,7 +38,7 @@ from ..skills.survival_camp import (
     known_bed_for_sleep, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count,
 )
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
-from ..skills.t2_overworld import TACTICAL_FISHING_RADIUS, fishing_bucket_ready
+from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, fishing_bucket_ready
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
@@ -69,6 +69,7 @@ PICKAXE_PREP_GOAL = "prep_wooden_pickaxe"
 _IRON_BOOTS_INGOTS = dict(RECIPES["iron_boots"].ingredients)["iron_ingot"]
 _IRON_BOOTS_INPUT = f"iron_ingot>={_IRON_BOOTS_INGOTS}"
 _STONE_PICK_INPUT = "cobblestone|cobbled_deepslate>=3"
+_WAX_ON_READY = "@wax_on_ready"
 
 # These dependencies may back off or relocate but must not be retired for the episode.
 CORE_MAINLINE_GOALS = frozenset({
@@ -1235,12 +1236,9 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="harvest_honey_wax",
         skill_args=(("mode", "wax_on"),),
         prereq_goals=("prep_wood",),
-        prereq_items=("honeycomb|shears>=1",),
+        prereq_items=(_WAX_ON_READY,),
         done_advancements=("minecraft:husbandry/wax_on",),
-        gather_fallbacks=(
-            ("honeycomb|shears|iron_ingot>=2", "smelt_iron", (("count", 2),)),
-            ("honeycomb|shears>=1", "craft_iron_gear", (("item", "shears"),)),
-        ),
+        gather_fallbacks=((_WAX_ON_READY, "smelt_iron", (("count", 2),)),),
         budget_s=240.0,
         max_fails_per_ep=3,
         stop_loss=True,
@@ -2411,6 +2409,9 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
                     )
         cur = 1 if ready else 0
         label = "背包或附近可用熔炉"
+    elif lhs == _WAX_ON_READY:
+        cur = int(HarvestHoneyAndWax.wax_on_supplied(state))
+        label = "蜜脾、剪刀或 2 铁锭"
     elif lhs == "@fishing_bucket_ready":
         cur = int(fishing_bucket_ready(state, state.st, memo_for(state)))
         label = "水桶、空桶或富余铁锭与近场工作台"
