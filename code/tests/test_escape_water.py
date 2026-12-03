@@ -162,6 +162,12 @@ def _covered_basin(roof="stone", *, open_above=False) -> dict:
     return blocks
 
 
+def _deep_covered_basin() -> dict:
+    blocks = _basin_blocks(0, 57, 0, depth=6, radius=2)
+    blocks.update({(x, 63, z): "stone" for x in range(-1, 2) for z in range(-1, 2)})
+    return blocks
+
+
 def _low_east_shore(blocks: dict) -> None:
     # 水道下沉一格后才接到 y=62 干岸；初始脚底 y=64 的普通探岸最低只查 y=63。
     blocks.update({(1, y, 0): "water" for y in range(63, 66)})
@@ -436,6 +442,42 @@ class TestEscapeWater(unittest.TestCase):
         self.assertNotIn("place", ex.acts)
         self.assertTrue(ok)
         self.assertEqual(state.pos, [2.5, 62.0, 0.5])
+
+    def test_submerged_under_deep_water_roof_swims_out_then_surfaces(self) -> None:
+        world = EscapeWorld(pos=(0.5, 61.1, 0.5), blocks=_deep_covered_basin(), in_water=True, submerged=True)
+
+        def swim(req):
+            if req.get("jump"):
+                self.assertFalse(req.get("forward", False))
+                x, y, z = world.st["pos"]
+                self.assertEqual(max(abs(math.floor(x)), abs(math.floor(z))), 2)
+                self.assertEqual(y, 61.1)
+                world.st.update(pos=[x, y + 1, z], submerged=False)
+            else:
+                self.assertTrue(req["forward"])
+                _swim_one_block(world, req)
+
+        world.on_control = swim
+        ex, state = world.session()
+        landed, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
+
+        self.assertEqual(ex.acts, ["control", "control", "control"])
+        self.assertFalse(state.st["submerged"])
+        self.assertTrue(state.st["in_water"])
+        self.assertFalse(landed)  # Surfacing has not put the bot on dry land.
+
+    def test_deep_water_route_rejects_unknown_or_unsafe_water_support(self) -> None:
+        # The third cell below the start or every adjacent lane is not water.
+        for columns in (((0, 0),), ((1, 0), (-1, 0), (0, 1), (0, -1))):
+            for block in (None, "void_air", "lava"):
+                with self.subTest(columns=columns, block=block):
+                    blocks = _deep_covered_basin()
+                    blocks.update({(x, 58, z): block for x, z in columns})
+                    world = EscapeWorld(pos=(0.5, 61.1, 0.5), blocks=blocks, in_water=True, submerged=True)
+                    ex, state = world.session()
+                    with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                        _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
+                    self.assertEqual(ex.acts, [])
 
     def test_submerged_step_needs_dry_feet_and_head_and_cannot_be_placed_at_head_height(self) -> None:
         for feet, head, places in (

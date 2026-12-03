@@ -12,7 +12,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from itertools import groupby, islice
-from typing import TYPE_CHECKING, Any, Callable, Generator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Generator, Literal, Optional
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from ..runtime import Executor, InWallHurt, State
 
 Cell = tuple[int, int, int]
+_CoveredSupport = Literal["floor", "deep_water"]
 PLACE_EYE_REACH: float = DIG_EYE_REACH
 _OBSERVED_HALF_WIDTH = 0.35  # 0.3 player half-width + 0.05 status rounding (§3.1).
 _WATER_BLOCKS = frozenset({"water", "flowing_water", "bubble_column"})
@@ -563,15 +564,15 @@ def _covered_breathing(read: Callable[[Cell], Optional[dict]], feet: Cell) -> bo
     )
 
 
-def _covered_water_floor(read: Callable[[Cell], Optional[dict]], cell: Cell) -> bool:
+def _covered_water_support(read: Callable[[Cell], Optional[dict]], cell: Cell) -> _CoveredSupport | None:
+    """Accept a safe floor or three consecutive observed water blocks below feet."""
     x, y, z = cell
     for below in range(y - 1, y - 4, -1):
         block = read((x, below, z))
-        if _covered_floor(block):
-            return True
-        if _covered_block_name(block) not in _WATER_BLOCKS:
-            break
-    return False
+        if _covered_block_name(block) in _WATER_BLOCKS:
+            continue
+        return "floor" if _covered_floor(block) else None
+    return "deep_water"
 
 
 def _in_covered_bounds(cell: Cell, origin: Cell) -> bool:
@@ -582,35 +583,43 @@ def _in_covered_bounds(cell: Cell, origin: Cell) -> bool:
 
 def _covered_edge(
     read: Callable[[Cell], Optional[dict]], start: Cell, target: Cell, *, headroom: int = 1,
-) -> bool:
+) -> _CoveredSupport | None:
     x, y, z = start
     tx, ty, tz = target
-    if _covered_block_name(read(start)) not in _WATER_BLOCKS or not _covered_water_floor(read, start):
-        return False
+    if _covered_block_name(read(start)) not in _WATER_BLOCKS:
+        return None
+    start_support = _covered_water_support(read, start)
+    # Only level swimming and ascent can rely on deep water instead of a floor.
+    if start_support is None or (ty < y and start_support == "deep_water"):
+        return None
     if any(_covered_block_name(read((x, top, z))) not in _COVERED_CLEAR
            for top in range(y + 1, y + headroom + 1)):
-        return False
+        return None
     head_y = max(y, ty) + headroom
     # A drop crosses into the *upper* part of the receiving column first.
     if any(_covered_block_name(read((tx, top, tz))) not in _COVERED_CLEAR
            for top in range(ty, head_y + 1)):
-        return False
+        return None
     if _covered_block_name(read(target)) in _WATER_BLOCKS:
-        # No unsupported plunge into an unobserved water column.
-        return _covered_water_floor(read, target)
-    if (tx, tz) == (x, z) or not _covered_floor(read((tx, ty - 1, tz))):
-        return False
+        target_support = _covered_water_support(read, target)
+        if target_support is None or (ty < y and target_support == "deep_water"):
+            return None
+        return "deep_water" if start_support == "deep_water" else target_support
+    if start_support != "floor" or (tx, tz) == (x, z) or not _covered_floor(read((tx, ty - 1, tz))):
+        return None
     if _covered_block_name(read((tx, ty + 1, tz))) not in _COVERED_AIR:
-        return False
+        return None
     # A dry landing must have supported runout or a solid backstop. A timed
     # keypress cannot promise to stop before an unobserved or unsupported edge.
     rx, rz = 2 * tx - x, 2 * tz - z
     forward = [read((rx, top, rz)) for top in range(ty, head_y + 1)]
     if all(_covered_floor(blk) for blk in forward):
-        return True
-    return all(_covered_block_name(blk) in _COVERED_CLEAR for blk in forward) and _covered_floor(
+        return "floor"
+    if all(_covered_block_name(blk) in _COVERED_CLEAR for blk in forward) and _covered_floor(
         read((rx, ty - 1, rz))
-    )
+    ):
+        return "floor"
+    return None
 
 
 def _find_covered_water_exit(
@@ -643,7 +652,7 @@ def _find_covered_water_exit(
         for target in neighbors:
             if target in seen or not _in_covered_bounds(target, origin) or (excluded and (cell, target) in excluded):
                 continue
-            if not _covered_edge(read, cell, target, headroom=headroom):
+            if _covered_edge(read, cell, target, headroom=headroom) is None:
                 continue
             first_step = target if cell == start else first
             if _covered_block_name(read(target)) in _COVERED_AIR:
@@ -670,7 +679,7 @@ def _recenter_under_overhang(
     x, y, z = feet
     outer = nav_control._sweep(pos, half_width=_OBSERVED_HALF_WIDTH) - {(x, z)}
     if (not outer or not _clear_water_ascent(read, feet)
-            or _solid_overhead(read, feet, pos=pos) is None or not _covered_water_floor(read, feet)):
+            or _solid_overhead(read, feet, pos=pos) is None or _covered_water_support(read, feet) != "floor"):
         return None
     # Going straight toward the center only shrinks the footprint. Check the
     # already overlapped body space, without requiring clearance above the head.
@@ -752,10 +761,13 @@ def _escape_covered_water(
         # Stay within the verified columns. A vertical pulse cannot clear a side overlap.
         axes = (0, 2) if vertical else ((2,) if start[0] != target[0] else (0,))
         margin = _OBSERVED_HALF_WIDTH if vertical else 0.3
+        headroom = math.floor(pos[1] + 1.8) - start[1]
         if (any(not start[i] + margin <= pos[i] <= start[i] + (1 - margin) for i in axes)
-                or not _covered_edge(fresh, start, target, headroom=math.floor(pos[1] + 1.8) - start[1])):
+                or (support := _covered_edge(fresh, start, target, headroom=headroom)) is None):
             excluded.add((start, target))
             continue
+        if support == "deep_water":
+            card_hit("C-470", "脚下连续三格为已观测水，执行同高横游或上浮")
         steps_left -= 1
         if vertical:
             ok, code = yield from _control_step(ex, jump=True, ms=350)
