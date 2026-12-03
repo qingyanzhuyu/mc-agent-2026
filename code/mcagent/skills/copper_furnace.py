@@ -18,6 +18,7 @@ from .windows import _put, _take, apply_window_ops, window_amount, window_sectio
 from .world_memo import memo_for
 
 COPPER_BATCH = "smelt_copper"
+COPPER_LEASE_RADIUS = 16
 _MAX_INDEPENDENT_BATCH = 8
 _FUEL_SLOT_LIMIT = 64
 _WINDOW_ERRORS = ("not_loaded", "out_of_reach", "no_window", "window_timeout", "section_full", "inventory_full")
@@ -133,9 +134,19 @@ def _can_work(state, st, dim):
     return copper_work_safe(state, st) and not _iron_pending(state, dim, st["pos"])
 
 
+def nearby_copper_lease(state, dim, cell):
+    return any(lease.consumer == COPPER_BATCH and math.dist(cell, lease.pos) <= COPPER_LEASE_RADIUS
+               for lease in lease_book_for(state).active_leases(dimension=dim))
+
+
 def _can_load(ex, state, st, pos, dim):
-    return (not has_outgrown_copper(state) and _can_work(state, st, dim) and _reachable(ex, st, pos)
-            and lease_book_for(state).get_lease(pos, dimension=dim) is None)
+    if (has_outgrown_copper(state) or not _can_work(state, st, dim) or not _reachable(ex, st, pos)
+            or lease_book_for(state).get_lease(pos, dimension=dim) is not None):
+        return False
+    if nearby_copper_lease(state, dim, pos):
+        card_hit("C-602", "目标炉附近已有活跃铜炉租约，不再装第二炉")
+        return False
+    return True
 
 
 def _inspect(ex, state, pos, kind, dim):
@@ -147,7 +158,8 @@ def _inspect(ex, state, pos, kind, dim):
     return view
 
 
-def _load(ex, state, pos, kind, view, *, scope, epoch, minimum, source, burn_fuel=None, iron_handoff=False):
+def _load(ex, state, pos, kind, view, *, scope, epoch, minimum, source, burn_fuel=None, iron_handoff=False,
+          newly_placed=False):
     from ..loop.reserve import reserved_item_counts
 
     dim = scope[0]
@@ -208,8 +220,10 @@ def _load(ex, state, pos, kind, view, *, scope, epoch, minimum, source, burn_fue
                 and state.world_scope() == scope and not receipt.get("dimension_changed")
                 and receipt.get("interrupted_by") != "death"):
             # Record the committed deposit before yielding to Safety.
-            lease = book.register_lease(pos, dimension=dim, station_kind=kind, input_item="raw_copper", count=count,
-                                        consumer=COPPER_BATCH, burn_fuel=known_burn_fuel(view, burn_fuel, queued_fuel))
+            lease = book.register_lease(
+                pos, dimension=dim, station_kind=kind, input_item="raw_copper", count=count, consumer=COPPER_BATCH,
+                burn_fuel=known_burn_fuel(view, burn_fuel, queued_fuel), newly_placed=newly_placed,
+            )
             memo_for(state).record_station(kind, pos, dimension=dim)
             card_hit("C-048", f"{source}：异步装炉 {count} 粗铜")
         yield rec("window_act", receipt, target=target, reason=source)
