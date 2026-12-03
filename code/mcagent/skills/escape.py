@@ -28,6 +28,7 @@ from .items import (
     pick_placeable, total_placeable,
 )
 from .mining import SOLID_SUPPORT
+from .ocean_surface import deep_ocean_surface_keys
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
 from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, voxel_cache_for
 from .world_memo import memo_for
@@ -4161,10 +4162,38 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
     return _confirm_wall_clear(ex, state, current)
 
 
+def _surface_deep_ocean(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
+    if state.terrain_view is None or not nav_control.available(ex):
+        return False
+    scope = state.world_scope()
+    st = _refresh_status(ex, state)
+    for _ in range(10):
+        if (scope[0] != "overworld" or state.world_scope() != scope or st.get("ready") is not True
+                or st.get("alive") is False or st.get("in_lava") or not st.get("submerged")
+                or (pos := _valid_vec3(st.get("pos"))) is None
+                or (keys := deep_ocean_surface_keys(state.terrain_view, pos)) is None):
+            return False
+        if keys.get("forward"):
+            card_hit("C-515", "应急上浮先沿已验证的深水通道横移出顶板")
+        ok, _ = yield from _control_step(ex, **keys)
+        st = _refresh_status(ex, state)
+        if st.get("submerged") is False and st.get("alive") is not False and state.world_scope() == scope:
+            return True
+        after = _valid_vec3(st.get("pos"))
+        if not ok or after is None:
+            return False
+        progress = math.hypot(after[0] - pos[0], after[2] - pos[2]) if keys.get("forward") else after[1] - pos[1]
+        if progress < 0.08:
+            return False
+    return False
+
+
 def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator[dict, None, bool]:
     """按安全意图分派单轮应急脱困流程（遭遇敌怪时先评估双方战力与躲避可行性，决定反杀或规避）。"""
     if intent == "in_wall":
         return (yield from _escape_in_wall(ex, state))
+    if intent == "surface" and state.st.get("submerged") and (yield from _surface_deep_ocean(ex, state)):
+        return True
     if intent in ("surface", "escape_water"):
         return (yield from escape_water_to_shore(ex, state))
     if intent in ("douse", "escape_lava"):

@@ -1695,9 +1695,13 @@ class RulePlanner:
         # Preserve mine-exit handling for physical hazards, not unlimited retries against a close hostile.
         confirmed = relog_reason is not None or (urgent and (fight is None or intent != "flee"))
         floating = intent == "surface" and (why == "in_water_night" or why.startswith("in_water_hostile("))
-        if floating and not (physical_hazard or mine_wait or fight or relog_reason or state.in_safe_mode):
+        after_drowning = (intent == "surface" and why == "in_water_recent_hurt"
+                          and bare((state.get_recent_hurt(max_age_s=6.0) or {}).get("source")) == "drown")
+        if (floating or after_drowning) and not (physical_hazard or mine_wait or fight or relog_reason or state.in_safe_mode):
             if (ocean := self._choose_ocean_departure(state)) is not None:
                 card_hit("C-505", "计划内浮水续航，不折返海中出生石台")
+                if after_drowning:
+                    card_hit("C-515", "确认已浮出水面，旧溺水伤害不再触发折返登岸")
                 return ocean
         defer_surface = floating and self._floating_surface.defers(self._clock())
         esc = None if defer_surface else self._build_emergency_escape(intent, state, confirmed=confirmed)
@@ -1861,7 +1865,7 @@ class RulePlanner:
 
     def _choose_ocean_departure(self, state: State) -> Optional[PlanDecision]:
         skill = self._try_make(DepartOceanSpawn.name, {}, state)
-        if skill is not None and not DepartOceanSpawn.confirmed_block(state, self.station_client):
+        if skill is not None and not DepartOceanSpawn.confirmed_block(state):
             return PlanDecision(skill, "rule", "无木海上落脚点，离岛远游", environment_recovery=True)
         return None
 
@@ -2984,6 +2988,9 @@ class RulePlanner:
                             idle_wake_on="day" if not opening else None)
 
     def _night_surface_guard(self, state: State, st: Mapping[str, Any], reason: str) -> Optional[PlanDecision]:
+        if not state.is_in_sealed_shelter() and (ocean := self._choose_ocean_departure(state)) is not None:
+            card_hit("C-515", "夜间无木海上落脚点已确认，离岛优先于尝试封洞")
+            return ocean
         if (shelter := self._try_make("night_shelter", {}, state)) is not None:
             return PlanDecision(shelter, "rule", f"夜间/黄昏主动挖洞封口避险 ({reason})")
         blocked_site = self.environment_block(NightShelter.goal)
@@ -3007,8 +3014,6 @@ class RulePlanner:
             and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site or blocked_ground else 16.0)
         )
         if relocation_safe:
-            if state.hp >= 16 and (ocean := self._choose_ocean_departure(state)) is not None:
-                return ocean
             cell = self._env_recovery_cell(state)
             attempts = self._env_recovery_counts.get(cell, 0)
             # Exposed sites can still use the short scout, subject to its own route suspension and cooldown.

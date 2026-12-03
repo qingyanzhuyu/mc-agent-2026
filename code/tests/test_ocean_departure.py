@@ -1,10 +1,13 @@
 import math
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError, Client
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.loop.strategy_async import clone_state_for_worker
+from mcagent.planner.skill_choice import resolve_choice
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import ocean_departure
 from mcagent.skills import REGISTRY
@@ -18,7 +21,7 @@ class Ocean(GridWorld):
 
     _block_cache_key = staticmethod(Client._block_cache_key)
 
-    def __init__(self, trees=(), *, land=False, beach=False):
+    def __init__(self, trees=(), *, land=False, beach=False, islet_radius=1):
         super().__init__()
         self.st.update(dimension="overworld", time_of_day=3000, in_water=False, submerged=False, oxygen=20)
         self.trees = dict(trees)
@@ -26,6 +29,7 @@ class Ocean(GridWorld):
         self.drowned = []
         self.land = land
         self.beach = beach
+        self.islet_radius = islet_radius
         self.stall = False
         self.tick = 1.0
         self.view = TerrainView(self, clock=lambda: self.tick)
@@ -59,7 +63,7 @@ class Ocean(GridWorld):
                         idx = 2
                     elif self.beach and x >= 65 and y <= 63:
                         idx = 3
-                    elif y == 63 and abs(x) <= 1 and abs(z) <= 1:
+                    elif y == 63 and max(abs(x), abs(z)) <= self.islet_radius:
                         idx = 2
                     else:
                         idx = 1 if y <= 62 else 0
@@ -144,6 +148,51 @@ class OceanDepartureTests(unittest.TestCase):
             choice, _, _, _ = self.choose(world)
         self.assertNotEqual(choice.skill.name, DepartOceanSpawn.name)
 
+    def test_worker_can_validate_without_live_terrain_and_run_still_rechecks(self):
+        world = Ocean(land=True)
+        ex, state = world.session()
+        snap = clone_state_for_worker(state)
+        self.assertIsNone(snap.terrain_view)
+        choice, errors, _ = resolve_choice(
+            {"skill": DepartOceanSpawn.name, "args": {}}, snap, REGISTRY, "offline",
+        )
+        self.assertFalse(errors)
+        self.assertEqual(choice.name, DepartOceanSpawn.name)
+        self.assertFalse(world.sections)
+        with self.assertRaisesRegex(Replan, "未观测到无林海上落脚点"):
+            drive(choice, ex, state)
+        self.assertFalse(world.calls)
+
+    def test_seafloor_dirt_does_not_veto_or_steer_departure(self):
+        world = Ocean({(-16, 40, -12): "dirt", (8, 45, -16): "dirt"})
+        choice, ex, state, _ = self.choose(world, exhausted=True)
+        self.assertEqual(choice.skill.name, DepartOceanSpawn.name)
+        choice.skill.step(ex, state)
+        self.assertAlmostEqual(state.pos[0], 0.5)
+        self.assertLess(state.pos[2], -20)
+        choice.skill.abort()
+
+    def test_nearby_grass_is_a_heading_not_a_veto_by_day_or_night(self):
+        for tod in (3000, 18000):
+            with self.subTest(tod=tod):
+                world = Ocean({(48, 63, 0): "grass_block", (-12, 40, 0): "dirt"}, islet_radius=0)
+                world.st.update(time_of_day=tod)
+                choice, ex, state, _ = self.choose(world, exhausted=True)
+                self.assertEqual(choice.skill.name, DepartOceanSpawn.name)
+                choice.skill.step(ex, state)
+                self.assertGreater(state.pos[0], 20)
+                self.assertAlmostEqual(state.pos[2], 0.5)
+                choice.skill.abort()
+
+    def test_night_fall_is_routed_to_departure_without_a_prior_dry_probe(self):
+        world = Ocean({(48, 63, 0): "grass_block"})
+        world.st.update(pos=[2.5, 62.8, 0.5], time_of_day=18000, in_water=True, on_ground=False)
+        choice, ex, state, _ = self.choose(world)
+        self.assertEqual(choice.skill.name, DepartOceanSpawn.name)
+        choice.skill.step(ex, state)
+        self.assertGreater(state.pos[0], 20)
+        choice.skill.abort()
+
     def test_no_typed_land_scans_eight_sections_and_steers_to_bank(self):
         world = Ocean(beach=True)
         choice, ex, state, _ = self.choose(world)
@@ -215,9 +264,12 @@ class OceanDepartureTests(unittest.TestCase):
         self.assertLess(state.pos[2], z)
         follow.abort()
 
-    def test_near_tree_prevents_departure_even_with_water_around_feet(self):
-        choice, _, _, _ = self.choose(Ocean({(17, 64, 0): "oak_log"}))
-        self.assertEqual(choice.skill.name, "gather_wood")
+    def test_near_tree_across_water_is_a_destination(self):
+        choice, ex, state, _ = self.choose(Ocean({(17, 64, 0): "oak_log"}))
+        self.assertEqual(choice.skill.name, DepartOceanSpawn.name)
+        choice.skill.step(ex, state)
+        self.assertGreater(state.pos[0], 15)
+        choice.skill.abort()
 
     def test_urgent_drowning_still_preempts_planned_night_swim(self):
         world = Ocean()
@@ -227,6 +279,37 @@ class OceanDepartureTests(unittest.TestCase):
         world.st.update(time_of_day=18000, submerged=True, oxygen=4)
         state.set_status(world.status())
         self.assertEqual(planner.choose(state).skill.name, "emergency_escape")
+
+    def test_drowning_under_the_platform_swims_clear_before_surfacing(self):
+        world = Ocean()
+        world.st.update(pos=[0.5, 60.4, 0.5], time_of_day=18000, in_water=True,
+                        submerged=True, on_ground=False, oxygen=4)
+        choice, ex, state, planner = self.choose(world)
+        self.assertEqual(choice.skill.name, "emergency_escape")
+        self.assertEqual(choice.skill.args["intent"], "surface")
+
+        def control(**keys):
+            world.calls.append(("control", keys))
+            x, y, z = world.st["pos"]
+            if keys.get("forward"):
+                self.assertFalse(keys.get("jump"))
+                yaw = keys["yaw"]
+                world.st.update(pos=[x - 1.0 * math.sin(yaw), y, z - 1.0 * math.cos(yaw)])
+            else:
+                self.assertTrue(keys["jump"])
+                self.assertTrue(x < -1.35 or x > 2.35 or z < -1.35 or z > 2.35)
+                world.st.update(pos=[x, 62.8, z], submerged=False, oxygen=20)
+            return {"pos": world.st["pos"]}
+
+        with patch.object(world, "control", side_effect=control), patch.object(
+            world, "get_block", side_effect=lambda pos, **_: {"name": world.view.name(tuple(pos))},
+        ):
+            drive(choice.skill, ex, state)
+        self.assertFalse(state.st["submerged"])
+        self.assertTrue(state.st["in_water"])
+        state.last_hurt_at = time.monotonic()
+        state.last_hurt_info = {"source": "minecraft:drown"}
+        self.assertEqual(planner.choose(state).skill.name, DepartOceanSpawn.name)
 
     def test_campaign_dispatches_ocean_departure_before_attempting_prep_wood(self):
         world = Ocean()

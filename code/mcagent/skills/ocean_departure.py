@@ -7,12 +7,12 @@ from dataclasses import dataclass, field
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..client import ApiError, FATAL
 from ..runtime import Replan
 from .base import Skill, failure, rec
 from .block_table import BLOCK_TABLE
 from .items import AIR, bare, is_clear_space, is_safe_solid_floor, standing_cells
 from .nav_control import _sweep, is_water_block
+from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
 from .recipes import BOAT_PLANKS
 from .registry import register
 from .sightline import block_cell, eye_to_block_dist, point3
@@ -25,7 +25,7 @@ _LABELS = ("北", "东北", "东", "东南", "南", "西南", "西", "西北")
 _QUARTER_TURNS = (0, 2, 4, 6)
 _LOGS = tuple(name for name in BLOCK_TABLE if name.endswith("_log"))
 _TREES = (*_LOGS, *(name for name in BLOCK_TABLE if name.endswith("_leaves")), "grass_block")
-_LAND = (*_TREES, "dirt", "podzol")
+_SOIL = ("dirt", "podzol")
 _WOOD = (*_LOGS, *BOAT_PLANKS.values(), "warped_planks", "crimson_planks", "wooden_pickaxe",
          "wooden_axe", "wooden_sword", "wooden_shovel", "wooden_hoe")
 _OPEN = AIR - {"void_air"}
@@ -87,18 +87,30 @@ def _standable(names, cell):
             and is_clear_space(names.get((x, y + 1, z))))
 
 
-def _islet(view, pos):
+def _islet(view, pos, *, wet):
     x, fy, z = block_cell(pos)
-    y = min(fy - 1, 63)
+    y = SEA_SURFACE_Y if wet else min(fy - 1, SEA_SURFACE_Y)
     outer = [(x + dx, y, z + dz) for dx in range(-8, 9) for dz in range(-8, 9)
              if 4 <= dx * dx + dz * dz <= 64]
-    names = view.prefetch_names((*outer, *((a, h - 1, c) for a, h, c in outer), (x, fy - 1, z)))
+    footing = (x, fy - 1, z)
+    names = view.prefetch_names((*outer, *((a, h - 1, c) for a, h, c in outer), footing))
     water = [(a, c) for a, h, c in outer if is_water_block(names.get((a, h, c))) or
              names.get((a, h, c)) in _OPEN and is_water_block(names.get((a, h - 1, c)))]
     open_columns = sum(names.get(cell) in _OPEN or is_water_block(names.get(cell)) for cell in outer)
-    return (_floor(names.get((x, fy - 1, z))) and open_columns > len(outer) / 2 and
-            sum(any((a - x) * dx + (c - z) * dz >= 3 for a, c in water)
-                for dx, dz in _DIRECTIONS[::2]) >= 3)
+    # Three wet directions also occur at a continuous coastline.
+    if open_columns <= len(outer) / 2 or not all(
+        any((a - x) * dx + (c - z) * dz >= 3 for a, c in water) for dx, dz in _DIRECTIONS[::2]
+    ):
+        return False
+    if not wet:
+        return _floor(names.get(footing))
+    # Recover an accidental fall (or a reconnect already in water) only beside
+    # a verified floating foothold, not in an arbitrary river or near a bank.
+    nearby = [(x + dx, y + dy, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
+              for dy in (-1, 0, 1)]
+    names = view.prefetch_names(nearby)
+    return any(h == y and _floor(name) and is_water_block(names.get((a, h - 1, b)))
+               and names.get((a, h + 1, b)) in _OPEN for (a, h, b), name in names.items())
 
 
 def _landed(view, pos):
@@ -115,19 +127,28 @@ def _sector(pos, target):
 
 
 def _cues(client, view, st, pos, excluded, *, sections):
-    # Separate beach query so many closer submerged sand blocks cannot hide a far tree.
+    # The typed scan returns exposed seabed as well as shore. A row below the
+    # open ocean's waterline is not a shore cue, even if it is dirt or sand.
     candidates = []
-    for types, limit in ((_TREES, 16), (("sand",), 48)):
-        for row in _rows(client, types, 128, limit):
+    seabed_soil = False
+    for types, radius, limit in ((_TREES, 128, 16), (_SOIL, 64, 16), (("sand",), 128, 48)):
+        for row in _rows(client, types, radius, limit):
             p = _position(row)
-            if (p is not None and math.hypot(p[0] - pos[0], p[2] - pos[2]) > 2
-                    and _sector(pos, p) not in excluded and (types != ("sand",) or p[1] >= 63)):
+            if p is None:
+                continue
+            if p[1] < SEA_SURFACE_Y:
+                seabed_soil |= types == _SOIL
+                continue
+            if math.hypot(p[0] - pos[0], p[2] - pos[2]) > 2 and _sector(pos, p) not in excluded:
                 candidates.append(p)
+    if sections and seabed_soil:
+        card_hit("C-515", "忽略海平面下的泥土，不再误判有岸并取消远游")
     if candidates:
-        return min(candidates, key=lambda p: eye_to_block_dist(st, p)), "远距方块"
+        best = min(candidates, key=lambda p: eye_to_block_dist(st, p))
+        return best, "近处陆地" if math.dist(pos, best) <= 64 else "远距方块"
     if sections:
         cx, _, cz = (v >> 4 for v in block_cell(pos))
-        cells = ((x, 63, z) for dx, dz in _DIRECTIONS
+        cells = ((x, SEA_SURFACE_Y, z) for dx, dz in _DIRECTIONS
                  for bx, bz in ((16 * (cx + round(dx * 7)), 16 * (cz + round(dz * 7))),)
                  for x in range(bx, bx + 16) for z in range(bz, bz + 16))
         names = view.prefetch_names(cells)
@@ -142,7 +163,7 @@ def _lane(view, pos, dx, dz, reach):
     cols = _sweep(pos, dx, dz, reach)
     y = math.floor(pos[1])
     # Read the sea surface first; don't spend section slots on empty sky along the entire lane.
-    surface = min(y, 63)
+    surface = min(y, SEA_SURFACE_Y)
     names = view.prefetch_names((x, h, z) for x, z in cols for h in (surface - 1, surface))
     dry_or_unknown = [(x, z) for x, z in cols
                       if not (is_water_block(names.get((x, surface - 1, z)))
@@ -197,44 +218,48 @@ class DepartOceanSpawn(Skill):
 
     @classmethod
     def blocked(cls, state):
-        st, view = state.st, state.terrain_view
-        if (view is None or state.world_scope()[0] != "overworld" or state.inventory_dirty or state.in_safe_mode
+        # Tactical model snapshots intentionally lack a live terrain observer.
+        # This is only eligibility; confirmed_block verifies the actual site.
+        if state.terrain_view is None and not getattr(state, "_snapshot_has_terrain_view", False):
+            return "当前会话无地形观测"
+        st = state.st
+        if (state.world_scope()[0] != "overworld" or state.inventory_dirty or state.in_safe_mode
                 or st.get("ready") is not True or st.get("alive") is False
                 or any(st.get(k) for k in ("in_lava", "on_fire", "in_vehicle", "is_sleeping"))
                 or any(state.count(item) for item in _WOOD) or (pos := _position(st)) is None):
             return "不是可出发的无木主世界站位"
-        search = _search(state)
-        if len(search.used) == len(_DIRECTIONS):
+        search = _search(state) if state.terrain_view is not None else None
+        if search is not None and len(search.used) == len(_DIRECTIONS):
             return "本次海上搜索已走完八个方位"
-        if search.departed and _wet(st):
-            return ""
-        if st.get("on_ground") is not True or _wet(st) or not 60 <= pos[1] <= 70:
+        if _wet(st):
+            return "" if (search is not None and search.departed) or SEA_SURFACE_Y - 15 <= pos[1] < 64 else "不在海面附近"
+        if st.get("on_ground") is not True or not 60 <= pos[1] <= 70:
             return "未确认海面干地起点"
         return ""
 
     @classmethod
-    def confirmed_block(cls, state, client):
+    def confirmed_block(cls, state):
         if reason := cls.blocked(state):
             return reason
+        view = state.terrain_view
+        reason = "未观测到无林海上落脚点"
+        if view is None:
+            return reason
         search = _search(state)
-        if search.departed and _wet(state.st):
+        wet = _wet(state.st)
+        if search.departed and wet:
             return ""
         pos = point3(state.pos)
-        cell = block_cell(pos)
+        site = block_cell(pos), bool(wet)
         now = time.monotonic()
-        if search.probe is not None and search.probe[0] == cell and now - search.probe[1] < 2:
+        if search.probe is not None and search.probe[0] == site and now - search.probe[1] < 2:
             return search.probe[2]
-        reason = "未观测到无林海上落脚点"
-        if client is None:  # Strategic menu probes have no observer; don't cache a negative sighting.
-            return reason
-        if _islet(state.terrain_view, pos):
-            try:
-                if not _rows(client, _LAND, 64):
-                    reason = ""
-            except ApiError as err:
-                if err.kind == FATAL:
-                    raise
-        search.probe = cell, now, reason
+        if _islet(view, pos, wet=wet):
+            reason = ""
+            if wet:
+                search.departed = True
+                card_hit("C-515", "已观测浮空石台且角色落水，直接接续离岛")
+        search.probe = site, now, reason
         return reason
 
     def run(self, ex, state):
@@ -249,7 +274,7 @@ class DepartOceanSpawn(Skill):
             st = state.refresh_status(ex.client, max_age_s=0)
             start = pos = point3(st.get("pos"))
             search, view = _search(state), state.terrain_view
-            if (blocked := self.confirmed_block(state, ex.client)):
+            if (blocked := self.confirmed_block(state)):
                 raise Replan(blocked)
             if not _wet(st):
                 # Preserve a section slot for the departure footing before the eight distant reads.
@@ -259,6 +284,8 @@ class DepartOceanSpawn(Skill):
                 if lead is not None:
                     search.heading = _sector(pos, lead)
                     card_hit("C-505", f"用{cue_kind}确定离岛航向")
+                    if cue_kind == "近处陆地":
+                        card_hit("C-515", "近处露出水面的陆地用于定向，不再拦截出发")
                 else:
                     first = 0 if search.previous is None else (search.previous + 2) % 8
                     search.heading = next(i for parity in (0, 1) for turn in _QUARTER_TURNS
@@ -284,13 +311,18 @@ class DepartOceanSpawn(Skill):
                         search.finish_leg()
                         card_hit("C-505", "航段预算已用完，记录走过的方向")
                     raise Replan("离岛远游达到 360 秒或 600 格预算")
-                oxygen = st.get("oxygen")
-                surfacing = st.get("submerged") and (oxygen is None or oxygen <= 8)
+                surfacing = bool(st.get("submerged"))
                 if surfacing:
-                    if not _clear_up(view, pos):
-                        raise Replan("氧气不足且无法核验上浮空间")
-                    op, args = "control", {"jump": True, "ms": 600, "stop_on": _STOP}
-                    card_hit("C-505", "头部在水下且氧气不足，暂停前游先换气")
+                    keys = deep_ocean_surface_keys(view, pos)
+                    if keys is None:
+                        if not _clear_up(view, pos):
+                            raise Replan("水下无法核验上浮空间")
+                        keys = {"jump": True, "ms": 600}
+                    if keys.get("forward"):
+                        card_hit("C-515", "离岛途中潜水，先横移出顶板再上浮")
+                    else:
+                        card_hit("C-505", "头部在水下，暂停前游先换气")
+                    op, args = "control", dict(keys, stop_on=("death",))
                 else:
                     if traveled >= rescan_at:
                         lead, _ = _cues(ex.client, view, st, pos, search.used, sections=False)

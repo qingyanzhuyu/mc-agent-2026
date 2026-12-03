@@ -24,6 +24,7 @@ from ..skills.base import _COOLDOWN
 from ..skills.copper_smelt import SmeltCopper
 from ..skills.iron_gear import CraftCopperGear
 from ..skills.night_shelter import is_night_shelter_window
+from ..skills.ocean_departure import DepartOceanSpawn
 from .context import is_daytime
 from .goals import is_goal_achieved
 
@@ -175,6 +176,8 @@ def clone_state_for_worker(state: State) -> State:
     snap.safe_mode_until = state.safe_mode_until
     snap.status_at = state.status_at
     snap.deaths = state.deaths.copy()
+    # TerrainView belongs to the live session; terrain-dependent confirmation stays on the main thread.
+    snap._snapshot_has_terrain_view = state.terrain_view is not None
     return snap
 
 
@@ -471,6 +474,13 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
             chosen_skill = None
             # 物资不足不按恢复条件暂停。
             rejected = False
+        if isinstance(chosen_skill, DepartOceanSpawn):
+            if reason := DepartOceanSpawn.confirmed_block(state):
+                errs.append(reason)
+                chosen_skill = None
+                rejected = False
+            else:
+                card_hit("C-515", "后台模型选中的离岛远游通过现场地形确认")
         if p.on_llm_telemetry is not None:
             cum_p = int(p.llm.stats.get("prompt_tokens", 0)) if p.llm else 0
             cum_c = int(p.llm.stats.get("completion_tokens", 0)) if p.llm else 0
