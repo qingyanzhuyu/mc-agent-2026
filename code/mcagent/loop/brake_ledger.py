@@ -6,16 +6,25 @@ import re
 import time
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..cardhit import card_hit
+from ..runtime import EnvBlocked
+from ..skills.iron import iron_shaft_exhausted
+from ..skills.mine_return import recorded_workings
+from ..skills.surface_return import is_underground
 
 if TYPE_CHECKING:
     from ..runtime import State
+    from ..skills.base import Skill
+    from ..skills.mine_return import Cell
 
 _WINDOW_S = 900.0
 _RADIUS_SQ = 12.0 ** 2
+_MINING_HEIGHT = 8.0
+_MINING_SKILLS = frozenset({"mine_diamond", "smelt_iron", "mine_stone", "resume_mine_trail"})
+_PICK_FAILURES = ("耐久", "补镐", "无所需镐")
 RELOCATION_DISTANCE = 24.0
 _ALWAYS_EXEMPT = frozenset({"emergency_escape", "night_shelter", "eat_food"})
 _UNCOUNTED = frozenset({"completed", "safety_preempted", "session_interrupted"})
@@ -23,7 +32,7 @@ _NUMBER = r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
 _TRIPLE = rf"{_NUMBER}\s*,\s*{_NUMBER}\s*,\s*{_NUMBER}"
 _DYNAMIC_DETAIL = re.compile(rf"\(\s*{_TRIPLE}\s*\)|\[\s*{_TRIPLE}\s*\]|{_TRIPLE}|{_NUMBER}")
 
-Point = tuple[float, float]
+Point = tuple[float, float | None, float]
 Scope = tuple[tuple[str, int, int], str | None, str | None]
 Remedy = tuple[str, dict[str, Any]]
 
@@ -60,14 +69,33 @@ def _scope(state: State, status: dict) -> Scope:
 def position(status: dict) -> Point | None:
     pos = status.get("pos")
     if isinstance(pos, (tuple, list)) and len(pos) == 3:
-        x, _, z = pos
+        x, y, z = pos
         if isinstance(x, (int, float)) and isinstance(z, (int, float)) and math.isfinite(x) and math.isfinite(z):
-            return x, z
+            return x, y if isinstance(y, (int, float)) and math.isfinite(y) else None, z
     return None
 
 
 def _distance_sq(a: Point, b: Point) -> float:
-    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+    return (a[0] - b[0]) ** 2 + (a[2] - b[2]) ** 2
+
+
+def _same_area(name: str, a: Point, b: Point) -> bool:
+    return _distance_sq(a, b) <= _RADIUS_SQ and (
+        name not in _MINING_SKILLS
+        or (a[1] is not None and b[1] is not None and abs(a[1] - b[1]) <= _MINING_HEIGHT)
+    )
+
+
+def _mine_workings(state: State, pos: Point):
+    if pos[1] is None or state.is_in_sealed_shelter() or not is_underground(state):
+        return ()
+    return recorded_workings(state, (pos[0], pos[1], pos[2]))
+
+
+def _pick_replacement(name: str, code: str, message: str) -> str | None:
+    if name in _MINING_SKILLS and (code == "miningtoolunavailable" or any(term in message for term in _PICK_FAILURES)):
+        return "iron_pickaxe" if name == "mine_diamond" else "stone_pickaxe"
+    return None
 
 
 def _exempt(name: str, safety_return: bool) -> bool:
@@ -87,10 +115,15 @@ class Response:
     skill: str
     reason: str
     n: int
-    action: Literal["remedy", "area_ban", "relocate"]
+    action: Literal["remedy", "area_ban", "relocate", "shaft_redirect"]
     until: float
     center: Point
     remedy: Remedy | None = None
+    pick_replacement: bool = False
+    args: dict[str, Any] | None = None
+    retry_error: EnvBlocked | None = None
+    shaft_entry: Cell | None = None
+    after_ascent: bool = False
 
     def payload(self) -> dict:
         return {"skill": self.skill, "reason": self.reason, "n": self.n, "action": self.action, "until": self.until}
@@ -129,25 +162,39 @@ class _Ledger:
 def record_failure(
     state: State, name: str, outcome: str, code: str, message: str, error: BaseException | None,
     *, now: float, safety_return: bool = False, main_path: bool = False,
+    args: dict[str, Any] | None = None, client: object | None = None,
 ) -> Response | None:
     if outcome in _UNCOUNTED:
         return None
     status = state.st
     pos = position(status)
-    if pos is None:
+    if pos is None or (name in _MINING_SKILLS and pos[1] is None):
         return None
     scope = _scope(state, status)
     ledger = getattr(state, "_brake_ledger", None)
     if ledger is None or ledger.scope != scope:
         state._brake_ledger = ledger = _Ledger(scope)
     reason = " ".join(_DYNAMIC_DETAIL.sub("", message).split())[:60]
+    if pick := _pick_replacement(name, code, message):
+        response = Response(name, reason, 1, "remedy", now + _WINDOW_S, pos, ("craft_gear", {"item": pick}),
+                            pick_replacement=True)
+        ledger.pending["remedy"] = response
+        card_hit("C-794", "缺镐类失败只补镐不计外迁")
+        return response
+
     failures = ledger.failures.setdefault(name, deque())
     while failures and now - failures[0].at > _WINDOW_S:
         failures.popleft()
     n = 1
     center = pos
     for entry in reversed(failures):
-        if entry.code == code and entry.reason == reason and _distance_sq(entry.pos, pos) <= _RADIUS_SQ:
+        if entry.code != code or entry.reason != reason:
+            continue
+        if (name in _MINING_SKILLS and _distance_sq(entry.pos, pos) <= _RADIUS_SQ
+                and not _same_area(name, entry.pos, pos)):
+            card_hit("C-794", "挖掘类连撞按三维区域计数")
+            continue
+        if _same_area(name, entry.pos, pos):
             n += 1
             center = entry.pos
     failures.append(_Failure(code, reason, pos, now))
@@ -159,6 +206,15 @@ def record_failure(
         return response
     if n < 3 or _exempt(name, safety_return):
         return None
+    workings = _mine_workings(state, pos) if name in _MINING_SKILLS else ()
+    if workings and n < 5 and not iron_shaft_exhausted(client, state, workings):
+        response = Response(name, reason, n, "shaft_redirect", now + _WINDOW_S, pos, args=args,
+                            retry_error=error if isinstance(error, EnvBlocked) else None, shaft_entry=workings[0])
+        ledger.pending["shaft_redirect"] = response
+        card_hit("C-794", "矿井内第三次失败改井底换向续挖")
+        return response
+    if (queued := ledger.pending.get("shaft_redirect")) is not None and queued.skill == name:
+        del ledger.pending["shaft_redirect"]
     until = now + (600 if n == 3 else 1200 if n == 4 else 1800)
     bans = ledger.bans.setdefault(name, {})
     for key, expiry in tuple(bans.items()):
@@ -167,13 +223,27 @@ def record_failure(
     bans[code, reason, center] = until
     if n == 3:
         card_hit("C-782", "同地同因第三次失败区域禁用")
-    if main_path:
+    if main_path or workings:
         ledger.pending["relocate"] = Response(name, reason, n, "relocate", until, center)
     return Response(name, reason, n, "area_ban", until, center)
 
 
-def defer_relocation(state: State, response: Response) -> None:
+def defer_relocation(state: State, response: Response, *, returning: bool = False) -> None:
+    if returning and not response.after_ascent and response.skill in _MINING_SKILLS:
+        response = replace(response, after_ascent=True)
     state._brake_ledger.pending["relocate"] = response
+
+
+def defer_redirect(state: State, response: Response) -> None:
+    state._brake_ledger.pending["shaft_redirect"] = response
+
+
+def start_redirect(state: State, skill: Skill) -> None:
+    """Consume the hint only when safety and prerequisite gates allow actual dispatch."""
+    ledger = getattr(state, "_brake_ledger", None)
+    if ledger is not None and (response := ledger.pending.get("shaft_redirect")) is not None:
+        if response.skill == skill.name and response.n == skill.shaft_redirect:
+            del ledger.pending["shaft_redirect"]
 
 
 def area_banned(name: str, state: State, *, now: float | None = None, safety_return: bool = False) -> bool:
@@ -184,11 +254,11 @@ def area_banned(name: str, state: State, *, now: float | None = None, safety_ret
     pos = position(status)
     now = time.monotonic() if now is None else now
     return pos is not None and ledger.scope == _scope(state, status) and any(
-        until > now and _distance_sq(center, pos) <= _RADIUS_SQ for (_, _, center), until in bans.items()
+        until > now and _same_area(name, center, pos) for (_, _, center), until in bans.items()
     )
 
 
-def take_response(state: State, *, now: float) -> Response | None:
+def take_response(state: State, *, now: float, pick_only: bool = False) -> Response | None:
     ledger = getattr(state, "_brake_ledger", None)
     if ledger is None or not ledger.pending:
         return None
@@ -196,8 +266,17 @@ def take_response(state: State, *, now: float) -> Response | None:
     pos = position(status)
     if pos is None or ledger.scope != _scope(state, status):
         return None
-    for action in ("remedy", "relocate"):
+    if pick_only and not ((remedy := ledger.pending.get("remedy")) and remedy.pick_replacement):
+        return None
+    for action in ("remedy",) if pick_only else ("remedy", "shaft_redirect", "relocate"):
         response = ledger.pending.pop(action, None)
-        if response is not None and now < response.until and _distance_sq(response.center, pos) <= _RADIUS_SQ:
-            return response
+        if response is None or now >= response.until:
+            continue
+        if not (response.after_ascent or _same_area(response.skill, response.center, pos)):
+            continue
+        if action == "shaft_redirect":
+            workings = _mine_workings(state, pos)
+            if not workings or workings[0] != response.shaft_entry:
+                continue
+        return response
     return None

@@ -1011,6 +1011,26 @@ class DiamondTests(unittest.TestCase):
         self.assertIn(tip, moves[:-1])
         self.assertEqual(moves[-1], lower)
 
+    def test_brake_redirect_crosses_dry_lateral_treads_before_cutting_stairs(self):
+        start = (0.5, 40, 0.5)
+        blocks = {(x, y, z): "bedrock" for x in range(-3, 4) for y in range(37, 44) for z in range(-2, 5)}
+        for x, z in ((0, 0), (0, 1), (0, 2)):
+            blocks[x, 39, z] = blocks[x, 42, z] = "stone"
+            blocks[x, 40, z] = blocks[x, 41, z] = "air"
+        for x, z in ((1, 0), (0, 3)):
+            for y in range(38, 43):
+                blocks[x, y, z] = "stone"
+        world = ProspectWorld(start=start, blocks=blocks, exposures={})
+        ex, state = world.session()
+        record_mine_trail(state, [(-1.5, 42, 0.5), (-0.5, 41, 0.5), start],
+                          scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        skill = MineDiamond(count=1)
+        skill.shaft_redirect = 3
+        with self.assertRaises(EnvBlocked):
+            drive(skill, ex, state)
+        moves = [tuple(map(floor, row["pos"])) for op, row in world.calls if op == "move_to"]
+        self.assertEqual(moves[:3], [(0, 40, 1), (0, 40, 2), (0, 39, 3)])
+
     def _descent_rpc_fixture(self):
         clock, gateway = _Clock(), _MiningGateway()
         origin, landing, side = (15, 70, 8), (16, 69, 8), (17, 71, 8)

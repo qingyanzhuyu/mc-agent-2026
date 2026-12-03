@@ -397,6 +397,39 @@ def recorded_mine_waypoints(state: State, *, shelter: bool = False) -> Iterator[
                 yield trail.waypoints
 
 
+def recorded_workings(state: State, pos: Sequence[float]) -> Sequence[Cell]:
+    """Return the recorded shaft containing this tread, not a nearby or deeper guess."""
+    here = block_cell(pos)
+    for trail in recorded_mine_waypoints(state):
+        if here[1] < trail[0][1] and any(block_cell(wp) == here for wp in trail[1:]):
+            return tuple(map(block_cell, trail))
+    if shaft := memo_for(state).get_mine_shaft(dimension=state.world_scope()[0]):
+        route = checkpoint_iron_route(shaft)
+        if here in route[1:]:
+            return route
+        if here == block_cell(shaft["lowest_pos"]) and here[1] < shaft["entry"][1]:
+            return (block_cell(shaft["entry"]), here)
+    return ()
+
+
+def redirect_directions(
+    route: Sequence[Cell], here: Cell, heading: tuple[int, int], attempt: int,
+) -> tuple[tuple[int, int], ...]:
+    """Try the two orthogonal directions first, starting on the other side at retry four."""
+    try:
+        i = route.index(here)
+    except ValueError:
+        i = 0
+    if i:
+        x, _, z = route[i - 1]
+        incoming = (here[0] - x, here[2] - z)
+        if incoming in CARDINALS:
+            heading = incoming
+    dx, dz = heading if heading in CARDINALS else CARDINALS[0]
+    side = (-dz, dx) if attempt == 3 else (dz, -dx)
+    return side, (-side[0], -side[1]), (-dx, -dz), (dx, dz)
+
+
 def _retire_return_trail(state: State, trail: _MineTrail, *, reason: str) -> None:
     # An uphill shortcut can stall even though the individual steps remain dry downhill.
     if trail.dry_reentry:

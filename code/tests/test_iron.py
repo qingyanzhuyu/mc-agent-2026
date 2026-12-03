@@ -312,6 +312,35 @@ class ProspectPickWorld(ProspectingWorld):
 
 
 class MineStairRetreatTests(unittest.TestCase):
+    def test_brake_retries_take_opposite_first_stairs_from_the_same_working(self):
+        for attempt, expected_z in ((3, 4), (4, 2)):
+            with self.subTest(attempt=attempt):
+                start = (3.5, 40, 3.5)
+                blocks = {(x, y, z): "stone" for x in range(9) for y in range(35, 44) for z in range(9)}
+                for x, y in ((1, 42), (2, 41), (3, 40)):
+                    for dy in (0, 1, 2):
+                        blocks.pop((x, y + dy, 3), None)
+                world = ProspectingWorld(blocks=blocks)
+                world.st["pos"] = list(start)
+                ex, state = world.session()
+                record_mine_trail(state, [(1.5, 42, 3.5), (2.5, 41, 3.5), start],
+                                  scope=state.world_scope(), dry_descent=True, surface_entry=True)
+                skill = SmeltIron(count=1)
+                skill.shaft_redirect = attempt
+
+                def first_landing():
+                    flow = skill._prospect(ex, state, _OreExclusions(), in_reach_only=True)
+                    try:
+                        for step in flow:
+                            yield step
+                            if step["op"] == "move_to":
+                                return
+                    finally:
+                        flow.close()
+
+                drive(first_landing(), ex)
+                self.assertEqual(block_cell(state.pos), (3, 39, expected_z))
+
     def test_ore_pickup_drift_keeps_coal_only_on_known_dry_tread(self):
         coal = (1, 133, 1)
         route = [(0.5, 134.0, 3.5), (0.5, 133.0, 2.5), (0.5, 133.0, 1.5), (0.5, 132.0, 0.5)]

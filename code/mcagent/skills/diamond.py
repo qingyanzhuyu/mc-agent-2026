@@ -30,6 +30,7 @@ from .mine_return import (
     _dry_reentry_cells, _natural_mine_roof, _stair_edge, carve_crafting_table_recess,
     continuing_dry_descent, has_open_mine_ceiling,
     is_in_known_mine, prepare_crafting_table_spot, record_mine_trail, recorded_mine_waypoints,
+    recorded_workings, redirect_directions,
 )
 from .mine_shaft import (
     DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DIAMOND_LAYER_Y, _same_descent_context,
@@ -1008,7 +1009,10 @@ class MineDiamond(Skill):
                                    and _in_primary_workings(state, start_cell, shaft_anchors))
             resume_shallow = bool(not night_work and not bypass_shaft and existing_shaft
                                   and start_cell == _cell(existing_shaft["lowest_pos"]) and start_cell[1] > _MIN_Y)
-            resume_workings = resume_workings or resume_shallow
+            redirect_route = recorded_workings(state, start["pos"]) if self.shaft_redirect and shelter is None else ()
+            if redirect_route and not night_work and start_cell[1] > _MIN_Y:
+                resume_shallow = True
+            resume_workings = resume_workings or resume_shallow or bool(redirect_route)
             if shelter is not None:
                 # Neither branch accounting nor descent may share a sealed fallback's workings.
                 approach_shaft, bypass_shaft = False, True
@@ -1092,6 +1096,7 @@ class MineDiamond(Skill):
         visited_columns = {(path[0][0], path[0][2])}
         if resume_shallow:
             visited_columns.update((x, z) for x, _, z in shaft_route)
+        visited_columns.update((x, z) for x, _, z in redirect_route)
         shelter_columns = _shelter_columns(shelter) if shelter is not None else set()
         shelter_columns.update((x, z) for x, _, z in map(_cell, shelter_trail))
         visited_columns.update(shelter_columns)
@@ -1100,6 +1105,7 @@ class MineDiamond(Skill):
             if (not bypass_shaft and existing_shaft is not None and tuple(existing_shaft["heading"]) in CARDINALS)
             else CARDINALS[0]
         )
+        redirect = self.shaft_redirect if redirect_route else 0
         stairs = 0
         vc = _voxel_cache(state)
         reach_mod = _reach_mod()
@@ -1306,7 +1312,7 @@ class MineDiamond(Skill):
                 raise Replan("下探补洞期间角色状态变化或安全抢占")
             return not night_work and not is_night_shelter_window(status)
 
-        def down_step(origin, heading, *, recover_water=True, ore_hint=None):
+        def down_step(origin, heading, *, recover_water=True, ore_hint=None, directions=None):
             nonlocal mark_shaft_air
             descent_reasons.clear()
             patch_allowed = shelter is None and not night_work and origin[1] > -54
@@ -1321,6 +1327,7 @@ class MineDiamond(Skill):
                 allow_cave_fallback=night_shaft, recover_water=recover_water, ore_hint=ore_hint,
                 reasons=descent_reasons, patch_guard=guard_day_patch if patch_allowed else None,
                 patch_air=patch_air,
+                directions=directions,
             )
             if step and _cell(step)[1] < origin[1] and mark_shaft_air:
                 card_hit("C-585", "夜间复用已知矿道净空后确认下阶落脚")
@@ -1972,12 +1979,26 @@ class MineDiamond(Skill):
                         yield from sweep_lapis(origin)
                         align_descent(status["pos"], origin, before_cut=True)
                     downhill_ore = ore_hint if ore_hint is not None and ore_hint[1] < origin[1] else None
-                    step = None if stop_descent else (
-                        yield from within_budget(
-                            down_step(origin, heading, recover_water=not can_branch, ore_hint=downhill_ore),
+                    step = None
+                    if redirect and origin == path[-1]:
+                        directions = redirect_directions(redirect_route, origin, heading, redirect)
+                        redirect = 0
+                        if not stop_descent and not night_work:
+                            step = yield from within_budget(self._restart_shallow_descent(
+                                ex, state, path, visited_columns, heading, record_advance, down_step,
+                                guard=guard_day_patch, directions=directions,
+                            ), descending=True, preserve_prospect=True)
+                            origin = path[-1]
+                        if stop_descent:
+                            heading = directions[0]  # At the target layer, turn the fishbone instead.
+                    else:
+                        directions = None
+                    if step is None and not stop_descent:
+                        step = yield from within_budget(
+                            down_step(origin, heading, recover_water=not can_branch,
+                                      ore_hint=downhill_ore if directions is None else None, directions=directions),
                             descending=True,
                         )
-                    )
                     if (step is None and can_branch
                             and _cell(_safe_status(ex, state, "overworld")["pos"]) == path[-1] == origin):
                         mark_extended_branch = branches_done >= 2 or origin[1] > -54
@@ -2175,7 +2196,7 @@ class MineDiamond(Skill):
         return None
 
     def _restart_shallow_descent(
-        self, ex, state, path, visited_columns, heading, record_advance, down_step, *, guard,
+        self, ex, state, path, visited_columns, heading, record_advance, down_step, *, guard, directions=None,
     ):
         """Cross two or three already-open, supported treads when cutting a bypass is unsafe."""
         origin = path[-1]
@@ -2186,7 +2207,7 @@ class MineDiamond(Skill):
             return (safe_horizontal_cell(ex, target, solid=_DETOUR_ROCK, force=True, require_observed=True)
                     and _standing(ex, target, force=True))
 
-        for dx, dz in ((-hz, hx), (hz, -hx), heading, (-hx, -hz)):
+        for dx, dz in directions or ((-hz, hx), (hz, -hx), heading, (-hx, -hz)):
             route = []
             for gap in (1, 2, 3):
                 target = (x + gap * dx, y, z + gap * dz)
@@ -2372,9 +2393,10 @@ class MineDiamond(Skill):
         recover_water=True, exit_reserve=None, before_dig=None, ore_preserved=None,
         known_air=None, allow_cave_fallback=False, before_action=None, ore_hint=None,
         reasons=None, patch_guard=None, patch_air=None,
+        directions=None,
     ):
         x, y, z = origin
-        dirs = (heading, *(d for d in CARDINALS if d != heading))
+        dirs = directions or (heading, *(d for d in CARDINALS if d != heading))
         rejected = {}
         if reasons is None:
             reasons = {}

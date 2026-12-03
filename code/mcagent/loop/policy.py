@@ -1761,6 +1761,8 @@ class RulePlanner:
                                                    safety_return=not (has_usable_pick(state) or can_make_local_pick(state))
                                                    or critical_food_shortage(state))
             if not has_usable_pick(state) and not can_make_local_pick(state):
+                if (replacement := self._choose_brake_response(state, pick_only=True)) is not None:
+                    return replacement
                 # A viable goal-local attempt may make mining possible without an ascent.
                 if (allow_pickaxe_prep and mine_pick_prep_item(state) is not None
                         and (goal := self.ledger_map.get(PICKAXE_PREP_GOAL)) is not None
@@ -1854,19 +1856,38 @@ class RulePlanner:
             return self._build_emergency_escape("flee", state)
         return None
 
-    def _choose_brake_response(self, state: State) -> Optional[PlanDecision]:
-        while (response := brake_ledger.take_response(state, now=self._clock())) is not None:
+    def _choose_brake_response(self, state: State, *, pick_only: bool = False) -> Optional[PlanDecision]:
+        while (response := brake_ledger.take_response(state, now=self._clock(), pick_only=pick_only)) is not None:
             if response.remedy is not None:
                 name, args = response.remedy
+                if response.pick_replacement:
+                    cls = self.registry.get(name)
+                    skill = cls.for_mining_pick_restock(args["item"]) if (
+                        cls is not None and issubclass(cls, CraftGear)
+                        and skill_choice.meets_verification(cls, self.min_verified)
+                        and not self.brake_blocks(name, state)
+                    ) else None
+                    if (skill is not None and skill.can_start(state) and not skill.is_cooling(state)
+                            and self._materials_ready(skill, state)):
+                        return PlanDecision(skill, "rule", f"采掘工具不足，就地补镐：{response.skill}")
+                    continue
                 if (skill := self._try_make(name, args, state, brake_remedy=True)) is not None:
                     return PlanDecision(skill, "rule", f"同地同因连撞，补条件：{response.skill}")
                 continue
+            if response.action == "shaft_redirect":
+                brake_ledger.defer_redirect(state, response)
+                skill = self._try_make(response.skill, response.args, state, ignore_cooldown=True,
+                                       retry_error=response.retry_error)
+                if skill is not None:
+                    skill.shaft_redirect = response.n
+                    return PlanDecision(skill, "rule", f"原井底换向续挖：{response.skill}")
+                return None
             if state.is_in_sealed_shelter():
                 brake_ledger.defer_relocation(state, response)
                 return None
             skill = self.make_relocate_skill(state, minimum_distance=brake_ledger.RELOCATION_DISTANCE)
             if is_underground(state):
-                brake_ledger.defer_relocation(state, response)
+                brake_ledger.defer_relocation(state, response, returning=skill is not None)
                 if skill is not None:
                     return PlanDecision(skill, "rule", "连撞外迁前先安全返表", objective_deferred=True)
                 return None
@@ -2170,6 +2191,7 @@ class RulePlanner:
     def _try_make(
         self, name: str, args: Optional[dict], state: State, *, ignore_cooldown: bool = False,
         brake_remedy: bool = False,
+        retry_error: EnvBlocked | None = None,
     ) -> Optional[Skill]:
         if self._requires_surface_skill(name, state) and return_deferred(state):
             return None
@@ -2185,7 +2207,8 @@ class RulePlanner:
         if self.brake_blocks(name, state):
             return None
         inst = cls(**(args or {}))
-        if (self.environment_block(inst.cooldown_key(state))
+        block = self.environment_block(inst.cooldown_key(state))
+        if ((block is not None and block is not retry_error)
                 or (not ignore_cooldown and inst.is_cooling(state))
                 or (not internal_remedy and not inst.can_start(state))
                 or not self._materials_ready(inst, state)):

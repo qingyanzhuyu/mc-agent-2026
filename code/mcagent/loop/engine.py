@@ -914,6 +914,7 @@ class MainLoop:
         response = brake_ledger.record_failure(
             self.state, skill.name, outcome, code, message, error, now=self._clock(),
             main_path=main_path, safety_return=safety_return,
+            args=skill.args, client=self.client,
         )
         if response is not None and self.observer is not None:
             self.observer.on_brake_response(rec("brake_response", response.payload()))
@@ -2265,9 +2266,13 @@ class MainLoop:
                 filled_gap = decision.filler
 
                 active_skill = decision.skill
+                if active_skill.shaft_redirect:
+                    brake_ledger.start_redirect(self.state, active_skill)
                 if isinstance(self.planner, CampaignPlanner) and not decision.filler:
                     self.planner.rules.record_goal_skill_start(decision)
-                main_path = isinstance(self.planner, CampaignPlanner) and self.planner.brake_main_path(decision, self.state)
+                main_path = bool(active_skill.shaft_redirect) or (
+                    isinstance(self.planner, CampaignPlanner) and self.planner.brake_main_path(decision, self.state)
+                )
                 if decision.brake_relocation is not None:
                     response, _ = decision.brake_relocation
                     card_hit("C-782", "连撞后强制外迁 24 格")

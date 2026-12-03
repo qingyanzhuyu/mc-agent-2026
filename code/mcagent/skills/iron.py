@@ -50,10 +50,10 @@ from .items import (
     bare, best_pickaxe, stack_remaining_durability,
 )
 from .mine_return import (
-    IronMineRouteMiss, _dry_reentry_cells, _reference_surface_y, _stair_edge, checkpoint_iron_route,
+    IronMineRouteMiss, MineTrailResume, _dry_reentry_cells, _reference_surface_y, _stair_edge, checkpoint_iron_route,
     continuing_dry_descent, has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine,
-    is_underground_in_mine, record_mine_trail, recorded_mine_waypoints, resume_iron_mine_trail,
-    return_to_surface_from_mine,
+    is_underground_in_mine, record_mine_trail, recorded_mine_waypoints, recorded_workings, redirect_directions,
+    resume_iron_mine_trail, return_to_surface_from_mine,
 )
 from .mine_return import _entry_cooling as trail_entry_cooling
 from .mine_shaft import (
@@ -298,6 +298,17 @@ def _exhausted_shafts_for(client: object, dim: str) -> set[tuple[int, int]]:
         by_dim = {}
         _EXHAUSTED_SHAFTS[client] = by_dim
     return by_dim.setdefault(dim, set())
+
+
+def iron_shaft_exhausted(client: object | None, state: State, route: Sequence[Cell]) -> bool:
+    dim = state.world_scope()[0]
+    by_dim = _EXHAUSTED_SHAFTS.get(client) if client is not None else None
+    if not by_dim or not (exhausted := by_dim.get(dim)):
+        return False
+    x, _, z = block_cell(state.pos)
+    return (x // 16, z // 16) in exhausted or any(
+        (x // 16, z // 16) in exhausted for x, _, z in (route[0], route[-1])
+    )
 
 
 def _shallow_starts_for(client: object, dim: str) -> dict[tuple[int, int], float]:
@@ -1652,6 +1663,10 @@ class _TripRetreat(EnvBlocked):
                          searched_volume="当前干燥矿道与已核验返路", wake_on="cooldown", retry_after_s=30.0)
 
 
+class _IronShaftBlocked(_TripRetreat):
+    """A dry working remains usable even when its next stair does not."""
+
+
 class _IronRibsEmpty(EnvBlocked):
     """A local search miss is not a reason to spend the trip's return budget."""
 
@@ -2497,7 +2512,13 @@ class SmeltIron(Skill):
                 self._furnace_phase = True
                 error = error or err
                 yield rec("iron_trip_smelt_deferred", reason=str(err))
+        local_shaft_failure = (
+            isinstance(error, (_IronShaftBlocked, MiningToolUnavailable))
+            or isinstance(error, MineStepUnsafe) and error.stage == "cut"
+        )
+        keep_working = local_shaft_failure and bool(recorded_workings(state, state.pos))
         if (error is not None and not isinstance(error, (_IronBranchIncomplete, _IronRibsEmpty))
+                and not keep_working
                 and (self._trip_underground or len(self._trip_walked) > 1)
                 and (self._trip_exit_y is None or state.pos[1] < self._trip_exit_y - 4)
                 and not self._trip_interrupted(ex, state) and refresh_worksite(ex, state) is not None):
@@ -3440,6 +3461,13 @@ class SmeltIron(Skill):
             return (x, z) in excluded_starts and y - shaft["lowest_y"] < 6
 
         cur = block_cell(st0.get("pos") or state.pos)
+        redirect_route = (recorded_workings(state, st0["pos"])
+                          if self.shaft_redirect and not new_shaft and iron_reentry_stance_safe(st0) else ())
+        if redirect_route:
+            barred = flooded_chunks | exhausted_shafts
+            if any((x // 16, z // 16) in barred for x, _, z in redirect_route):
+                redirect_route = ()
+        redirect = self.shaft_redirect if redirect_route else 0
         primary_route = None
         if (dim == "overworld" and _near_high_shaft(state, existing_shaft, cur)
                 and not is_excluded_shallow_shaft(existing_shaft)):
@@ -3447,6 +3475,12 @@ class SmeltIron(Skill):
             if all((x // 16, z // 16) not in flooded_chunks and (x // 16, z // 16) not in exhausted_shafts
                    for x, _, z in (entry, bottom)):
                 primary_route = (entry, bottom)
+        if redirect_route:
+            # Already on the recorded route: stay below the entry and choose a new stair.
+            primary_route = primary_route if primary_route and cur == primary_route[1] else None
+            if bypassed_entry == redirect_route[0]:
+                bypassed_entry = None
+                existing_shaft = primary
         anchored_lease = long_trip and self._trip_lease is not None
         if primary_route is not None and anchored_lease and cur != primary_route[1]:
             raise _TripRetreat("先结清当前熔炉，再沿原井续挖")
@@ -3459,7 +3493,9 @@ class SmeltIron(Skill):
         resumed = None
         displaced = None
         ore_walk_radius = 0.0 if in_reach_only else PROSPECT_RADIUS
-        if not new_shaft and (not anchored_lease or primary_route is not None):
+        if redirect_route:
+            resumed = MineTrailResume(st0, None, redirect_route[:redirect_route.index(cur) + 1])
+        elif not new_shaft and (not anchored_lease or primary_route is not None):
             try:
                 resumed = yield from resume_iron_mine_trail(
                     ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
@@ -3644,7 +3680,7 @@ class SmeltIron(Skill):
         if long_trip:
             self._trip_high_shaft = high_shaft
         max_steps = _prospect_step_limit(start_y, long_trip, high_shaft=high_shaft)
-        visited = {(x, z) for x, _, z in resume_route}
+        visited = {(x, z) for x, _, z in redirect_route or resume_route}
         completed_steps = 0
         shaft_start_step = 0
         backtracks = 0
@@ -3877,7 +3913,8 @@ class SmeltIron(Skill):
                     dx, dz = resume_target[0] - x, resume_target[2] - z
                     if dx or dz:
                         preferred = (1 if dx > 0 else -1, 0) if abs(dx) >= abs(dz) else (0, 1 if dz > 0 else -1)
-                dirs = (preferred,) + tuple(d for d in CARDINALS if d != preferred)
+                dirs = (redirect_directions(redirect_route, origin, heading, redirect)
+                        if redirect and not completed_steps else (preferred,) + tuple(d for d in CARDINALS if d != preferred))
                 side_dirs = ()
                 if blocked_heading is not None:
                     blocked_axis = 0 if blocked_heading[0] else 1
@@ -3960,9 +3997,10 @@ class SmeltIron(Skill):
                             water_plug_failures += 1
                         if not can_recover_water or water_plug_failures >= 2:
                             can_backtrack = False
-                    elif not has_water and primary_route is None and not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
+                    elif (not redirect and not has_water and primary_route is None and not sealed
+                          and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
                         start_excluded or skipped_cuts or _has_surface_obstacle(ex, available, surface=surface)
-                    ):
+                    )):
                         if long_trip and self._trip_lease is not None:
                             raise _TripRetreat("浅阶受阻，先结清当前熔炉再换位置")
                         remember_shallow_start(y)
@@ -4031,8 +4069,9 @@ class SmeltIron(Skill):
                         waypoints.pop()
                         continue
                     if has_water:
-                        if long_trip and (self._trip_lease is not None or shaft_steps > 0):
-                            raise _TripRetreat("下一阶未证实干路，保留出口不封堵")
+                        if long_trip and (self._trip_lease is not None or shaft_steps > 0
+                                          or recorded_workings(state, status["pos"])):
+                            raise _IronShaftBlocked("下一阶未证实干路，保留出口不封堵")
                         water_blocked = True
                         flooded_chunks.add((x // 16, z // 16))
                         flooded_chunks.add(start_chunk)
@@ -4226,7 +4265,8 @@ class SmeltIron(Skill):
 
             at_iron_layer = cur_end[1] <= _IRON_BRANCH_MAX_Y
             progress = BranchProgress() if cur_end[1] <= SHALLOW_IRON_Y else None
-            heading_override = None
+            heading_override = (redirect_directions(redirect_route, cur_end, heading, redirect)[0]
+                                if redirect and not completed_steps else None)
             zero_rounds = 0
             round_start = cur_end
             track_shaft = track_primary and cur_end == block_cell(waypoints[-1])

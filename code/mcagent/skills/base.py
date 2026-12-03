@@ -127,6 +127,8 @@ class Skill:
     params: dict[str, Param] = {}
     #: 验证等级；真机跑通后由作者改成 "live"，赛中菜单默认只收 "live"
     verified: str = "offline"
+    #: Internal brake retry (3 or 4), not a model argument.
+    shaft_redirect: int = 0
 
     def __init__(self, **args: Any):
         bound, errs = bind_args(type(self), args)

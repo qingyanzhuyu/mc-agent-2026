@@ -36,11 +36,13 @@ from ..skills.mine_return import (
     backtrack_mine_treads,
     carve_crafting_table_recess, craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
     mine_pick_prep_item, open_crafting_table_spot, prepare_crafting_table_spot, record_mine_trail, record_scout_mine_return,
+    recorded_workings, redirect_directions,
     recover_mine_prep_pick, return_to_surface_from_mine,
 )
 from ..skills.mining import (
     CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable, matches_fluid, prepare_mining_pick,
     _footing, _safe_footing, recenter_for_dig,
+    try_craft_spare_iron_pick, try_craft_spare_stone_pick,
 )
 from ..skills.night_shelter import (
     hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance,
@@ -4374,6 +4376,7 @@ class CraftGear(Skill):
     _mine_exit_recovery = False
     _pickaxe_prep = False
     _stone_plus_prep = False
+    _mining_pick_restock = False
     _PICKAXE_PREP_KEY = "craft:any_pickaxe"
     _STONE_PICK_PREP_KEY = "craft:stone_plus_pickaxe"
     opening_kit: bool = False
@@ -4385,6 +4388,13 @@ class CraftGear(Skill):
             skill.goal = cls._STONE_PICK_PREP_KEY if stone_plus else cls._PICKAXE_PREP_KEY
         skill._pickaxe_prep = True
         skill._stone_plus_prep = stone_plus
+        return skill
+
+    @classmethod
+    def for_mining_pick_restock(cls, item: str) -> "CraftGear":
+        skill = cls(item=item)
+        skill.goal = f"mining_restock:{item}"
+        skill._mining_pick_restock = True
         return skill
 
     @classmethod
@@ -4451,6 +4461,8 @@ class CraftGear(Skill):
         return "缺少木板或原木"
 
     def can_start(self, state: "State") -> bool:
+        if self._mining_pick_restock:
+            return can_afford_gear(state, self.args["item"], assume_no_table=False)
         if self._pickaxe_prep and mine_pick_prep_item(state, stone_plus=self._stone_plus_prep) is not None:
             return True
         return not self._item_blocker(state, str(self.args["item"]))
@@ -4466,6 +4478,12 @@ class CraftGear(Skill):
         return plan
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
+        if self._mining_pick_restock:
+            pick = self.args["item"]
+            craft = try_craft_spare_iron_pick if pick == "iron_pickaxe" else try_craft_spare_stone_pick
+            if not (yield from craft(ex, state, reserved_columns=(), can_carve=False, replace_worn=True)):
+                raise Replan(f"当前站位无法安全就地补造 {pick}")
+            return
         if self._mine_exit_recovery:
             yield from craft_mine_exit_pick(ex, state)
             return
@@ -6083,6 +6101,11 @@ class MineStone(Skill):
         stones: list[list] = []
         scan_origin: tuple[str, float, float] | None = None
         stair_columns: set[tuple[int, int]] = set()
+        route = ()
+        if self.shaft_redirect:
+            route = recorded_workings(state, state.pos)
+            stair_columns.update((x, z) for x, _, z in route)
+            start_local_stair = bool(route)
         tried_approaches: set[tuple[int, int, int]] = set()
         scanned_ores_once = False
         copper_budget = COPPER_DIG_BUDGET
@@ -6194,6 +6217,9 @@ class MineStone(Skill):
                     safe_stair_dirs = list(self._stair_start_dirs(
                         ex, state, stair_cell, vc, dim, memo, stair_columns, protected_fn=protects_camp_shell,
                     ))
+                    if self.shaft_redirect and route and len(safe_stair_dirs) > 1:
+                        directions = redirect_directions(route, cur_cell, CARDINALS[0], self.shaft_redirect)
+                        safe_stair_dirs.sort(key=directions.index)
                     if self.args["night_fallback"] and is_night_pickaxe_window(st):
                         state.refresh_inventory(ex.client)
                         can_open_stair = iron_pick_status(state) == "ok"

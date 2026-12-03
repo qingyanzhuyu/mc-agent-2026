@@ -428,10 +428,12 @@ def _spare_table_spot(ex: Executor, status: dict, reserved: Collection[tuple[int
 def try_craft_spare_stone_pick(
     ex: Executor, state: State, *, reserved_columns: Collection[tuple[int, int]] = (),
     surface_spare: bool = False, can_carve: bool = False, preemptive: bool = False,
+    replace_worn: bool = False,
 ) -> Generator[dict, None, bool]:
     return (yield from _try_craft_spare_pick(
         ex, state, "stone_pickaxe", reserved_columns=reserved_columns, surface_spare=surface_spare,
         can_carve=can_carve, preemptive=preemptive,
+        replace_worn=replace_worn,
     ))
 
 
@@ -447,15 +449,18 @@ def restock_conservation_pick(
 
 def try_craft_spare_iron_pick(
     ex: Executor, state: State, *, reserved_columns: Collection[tuple[int, int]], can_carve: bool,
+    replace_worn: bool = False,
 ) -> Generator[dict, None, bool]:
     return (yield from _try_craft_spare_pick(
         ex, state, "iron_pickaxe", reserved_columns=reserved_columns, can_carve=can_carve,
+        replace_worn=replace_worn,
     ))
 
 
 def _try_craft_spare_pick(
     ex: Executor, state: State, pick: str, *, reserved_columns: Collection[tuple[int, int]],
     surface_spare: bool = False, can_carve: bool = False, preemptive: bool = False,
+    replace_worn: bool = False,
 ) -> Generator[dict, None, bool]:
     """Make one pick without moving or blocking the shaft."""
     from .mine_return import (
@@ -470,10 +475,10 @@ def _try_craft_spare_pick(
     iron = pick == "iron_pickaxe"
     if craft_window_backoff_reason(state, pick):
         return False
-    if not iron and not preemptive and before != int(surface_spare):
+    if not iron and not (preemptive or replace_worn) and before != int(surface_spare):
         return False
     if iron:
-        if state.count("iron_ingot") < IRON_PICK_INGOTS or not is_underground_in_mine(ex, state):
+        if state.count("iron_ingot") < IRON_PICK_INGOTS or not (replace_worn or is_underground_in_mine(ex, state)):
             return False
     elif sum(state.count(item) for item in _STONE_RECIPE_MATERIALS) < 3:
         return False

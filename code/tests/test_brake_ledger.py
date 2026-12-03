@@ -8,14 +8,22 @@ from unittest.mock import patch
 from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, SoakObserver
 from mcagent.loop import brake_ledger
 from mcagent.loop.policy import PlanDecision, RulePlanner
-from mcagent.loop.starter_skills import ScoutIsland, reset_world_memo
+from mcagent.loop.starter_skills import CraftGear, ScoutIsland, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import Skill
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import rec
+from mcagent.skills.iron import _exhausted_shafts_for
+from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.testing import drive
 from test_cooldown_state_machine import _FakeClock, _patch_clock, _StubClient, _StubExecutor
 from tests.test_loop_soak import RichGridWorld
+from tests.test_phase1_mine_return_shelter_death import _MineWorld
+
+
+class _DiamondWork(Skill):
+    name = "mine_diamond"
+    goal = "acq:diamond"
 
 
 class _Work(Skill):
@@ -67,12 +75,103 @@ class BrakeLedgerTests(unittest.TestCase):
         self.state.set_inventory({"items": [{"name": k, "count": v} for k, v in counts.items()]})
 
     def record(self, name=_Work.name, message="站位受阻 (12, 64, -3.5)，共 2 次", *, code="stalled",
-               outcome="replan", error=None, safety_return=False):
+               outcome="replan", error=None, safety_return=False, main_path=False, **kwargs):
         return brake_ledger.record_failure(self.state, name, outcome, code, message, error,
-                                           now=self.clock(), safety_return=safety_return)
+                                           now=self.clock(), safety_return=safety_return, main_path=main_path, **kwargs)
 
     def banned(self, name=_Work.name):
         return brake_ledger.area_banned(name, self.state, now=self.clock())
+
+    def shaft(self):
+        self.move(0.5, 0.5, pos=[0.5, 40, 0.5])
+        record_mine_trail(self.state, [(2.5, 42, 0.5), (1.5, 41, 0.5), (0.5, 40, 0.5)],
+                          scope=self.state.world_scope(), dry_descent=True, surface_entry=True)
+
+    def test_mining_bands_are_separate_but_food_still_uses_horizontal_region(self):
+        for y in (40, 30, 20):
+            self.move(0, pos=[0, y, 0])
+            self.record("mine_diamond", main_path=True)
+            self.record("gather_food")
+        self.assertFalse(self.banned("mine_diamond"))
+        self.assertTrue(self.banned("gather_food"))
+        self.assertIsNone(brake_ledger.take_response(self.state, now=self.clock()))
+
+    def test_mining_ban_height_boundary_is_inclusive(self):
+        for y in (40, 32, 40):
+            self.move(0, pos=[0, y, 0])
+            self.record("smelt_iron")
+        self.move(12, pos=[12, 32, 0])
+        self.assertTrue(self.banned("smelt_iron"))
+        self.move(12, pos=[12, 31, 0])
+        self.assertFalse(self.banned("smelt_iron"))
+
+    def test_dispatch_redirects_blocked_miner_without_banning_it(self):
+        self.shaft()
+        self.registry[_DiamondWork.name] = _DiamondWork
+        error = EnvBlocked("站位受阻", missing_predicate="reachable_diamond", wake_on="chunk_moved",
+                           searched_volume="原井底")
+        skill = _DiamondWork()
+        for n in range(1, 5):
+            self.rules.record_environment_block(skill, error, self.state)
+            response = self.record(skill.name, str(error), error=error, outcome="env_blocked", main_path=True)
+            if n < 3:
+                self.assertIsNone(response)
+                continue
+            self.assertEqual(response.payload()["action"], "shaft_redirect")
+            self.assertFalse(self.banned(skill.name))
+            decision = self.rules._choose_brake_response(self.state)
+            self.assertEqual(decision.skill.name, skill.name)
+            self.assertEqual(decision.skill.shaft_redirect, n)
+
+        self.assertEqual(self.record(skill.name, str(error), error=error, main_path=True).action, "area_ban")
+        self.assertEqual(brake_ledger.take_response(self.state, now=self.clock()).action, "relocate")
+        self.assertTrue(self.banned(skill.name))
+
+    def test_exhausted_current_shaft_skips_redirect_and_relocation_survives_ascent(self):
+        self.shaft()
+        client = _Client()
+        _exhausted_shafts_for(client, "overworld").add((0, 0))
+        for _ in range(3):
+            response = self.record("smelt_iron", client=client, main_path=True)
+        self.assertEqual(response.action, "area_ban")
+        request = brake_ledger.take_response(self.state, now=self.clock())
+        self.assertEqual(request.action, "relocate")
+        brake_ledger.defer_relocation(self.state, request, returning=True)
+        self.move(20)
+        self.assertEqual(brake_ledger.take_response(self.state, now=self.clock()).action, "relocate")
+
+    def test_only_current_recorded_workings_can_redirect(self):
+        self.shaft()
+        self.move(4, pos=[4, 38, 0])
+        for _ in range(3):
+            self.record("mine_diamond", main_path=True)
+        self.assertEqual(brake_ledger.take_response(self.state, now=self.clock()).action, "relocate")
+
+    def test_pick_failures_only_queue_replacement_and_do_not_seed_area_bans(self):
+        self.shaft()
+        for code, message in (("miningtoolunavailable", "tool lost"), ("replan", "耐久不足"),
+                              ("replan", "请补镐"), ("replan", "无所需镐")):
+            for _ in range(3):
+                response = self.record("mine_diamond", message, code=code, main_path=True)
+                self.assertEqual(response.action, "remedy")
+                self.assertEqual(response.remedy, ("craft_gear", {"item": "iron_pickaxe"}))
+            self.assertFalse(self.banned("mine_diamond"))
+            self.assertEqual(brake_ledger.take_response(self.state, now=self.clock()).action, "remedy")
+            self.assertIsNone(brake_ledger.take_response(self.state, now=self.clock()))
+
+    def test_missing_iron_pick_crafts_at_the_shaft_before_surface_return(self):
+        world = _MineWorld(pos=(0.5, 40, 0.5), blocks={(0, 39, 0): "stone", (1, 40, 0): "crafting_table"},
+                           items={"iron_ingot": 3, "stick": 2})
+        ex, state = world.session()
+        record_mine_trail(state, [(2.5, 42, 0.5), (1.5, 41, 0.5), (0.5, 40, 0.5)],
+                          scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        rules = RulePlanner({CraftGear.name: CraftGear, ScoutIsland.name: ScoutIsland}, ledger=(), clock=self.clock)
+        brake_ledger.record_failure(state, "mine_diamond", "replan", "miningtoolunavailable", "无所需镐", None,
+                                   now=self.clock(), main_path=True)
+        decision = rules.choose_survival_or_safe_mode(state)
+        drive(decision.skill, ex, state)
+        self.assertEqual(state.count("iron_pickaxe"), 1)
+        self.assertEqual(ex.acts, ["craft"])
 
     def test_second_failure_resolves_and_dispatches_one_remedy(self):
         error = EnvBlocked("站位受阻", missing_predicate="table", wake_on="cell_or_inventory_changed",
