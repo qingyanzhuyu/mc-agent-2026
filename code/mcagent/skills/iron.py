@@ -2880,12 +2880,10 @@ class SmeltIron(Skill):
             _check_ore_context(ex, state, prospect_epoch, trail_scope)
         resumed = None
         displaced = None
-        ore_walk_radius = 0.0 if in_reach_only else PROSPECT_RADIUS
         if not new_shaft and (not anchored_lease or primary_route is not None):
             try:
                 resumed = yield from resume_iron_mine_trail(
                     ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
-                    exhausted_shafts=exhausted_shafts, ore_walk_radius=ore_walk_radius,
                     excluded_entry=avoid_entry, shaft=primary_route,
                 )
             except IronMineRouteMiss as err:
@@ -3145,15 +3143,6 @@ class SmeltIron(Skill):
             seed_shaft = can_seed_shaft()
             track_primary = seed_shaft or on_primary_route(origin)
             card_hit("C-463", "偏离已走阶梯且不能续接，封存旧段并另记实落起点")
-
-        if resume_route and start_chunk in exhausted_shafts:
-            # A known ore may justify reentry, but not another cut in an exhausted shaft.
-            if resume_target is not None and (yield from walk_dry_ore_route(
-                ex, state, resume_target, reach=MINING_REACH, max_radius=ore_walk_radius,
-            )):
-                card_hit("C-500", "耗尽井只交还干路可达的已知铁矿，不续挖阶梯")
-                return [list(resume_target)]
-            _check_blocked_chunk(start_chunk)
 
         cave_edges = _cave_edges_for(state, trail_scope)
         pickup_attempted = False

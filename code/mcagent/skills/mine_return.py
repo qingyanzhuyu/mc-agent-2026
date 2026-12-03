@@ -49,9 +49,7 @@ from .nav import (
 from .nav_control import available as control_available, control_climb_stair, stair_recenter_target
 from .night_shelter import is_night_pickaxe_window, safe_for_night_work, shelter_at_stance
 from .observations import refresh_inventory as _fresh_inventory
-from .ore_ledger import (
-    IRON_OR_BETTER_PICK_ORDER, can_walk_dry_ore_route, pickaxe_for_ore, record_ore_observations, required_picks_for_ore,
-)
+from .ore_ledger import IRON_OR_BETTER_PICK_ORDER, pickaxe_for_ore, record_ore_observations, required_picks_for_ore
 from .recipes import (
     RECIPES, CraftWindowFault, _ingredient_items, check_craft_window_backoff, craft_recipe, craft_table_cooling,
     craft_window_backoff_reason,
@@ -774,7 +772,6 @@ def _dry_reentry_cells(ex: Executor, entry: Cell, steps: Sequence[Cell]) -> bool
 def resume_iron_mine_trail(
     ex: Executor, state: State, status: dict, *,
     excluded: Collection[Cell], flooded_chunks: Collection[tuple[int, int]],
-    exhausted_shafts: Collection[tuple[int, int]], ore_walk_radius: float = 0.0,
     shaft: tuple[Cell, Cell] | None = None,
     excluded_entry: Cell | None = None,
 ) -> Generator[dict, None, MineTrailResume | None]:
@@ -809,25 +806,13 @@ def resume_iron_mine_trail(
                 or is_hop_cluster_blocked(state, entry, dimension=dim)
                 or any((x // 16, z // 16) in flooded_chunks for x, _, z in map(block_cell, candidate.waypoints))):
             continue
-        ore = None
-        if shaft is None:
-            ore = memo.nearest_iron_for_mine_tail(tail, dimension=dim, radius=_IRON_TAIL_RADIUS,
-                                                 excluded=excluded, reopen_from=cur, min_gain=_IRON_TAIL_GAIN)
-            candidate.ore_target = ore[0] if ore else None
-            if ore is None:
-                continue
-        x, _, z = block_cell(tail)
-        if (x // 16, z // 16) in exhausted_shafts and (
-            ore is None or not can_walk_dry_ore_route(
-                ex, tail, ore[0], reach=DIG_EYE_REACH, max_radius=ore_walk_radius,
-            )
-        ):
-            card_hit("C-500", "候选旧井井底区块已耗尽，且无可直接采到的铁矿，跳过下井")
-            continue
-        if ore is None:
+        if shaft is not None:
             trail = candidate
             break
-        if best is None or (ore[1], entry_dist) < best:
+        ore = memo.nearest_iron_for_mine_tail(tail, dimension=dim, radius=_IRON_TAIL_RADIUS,
+                                             excluded=excluded, reopen_from=cur, min_gain=_IRON_TAIL_GAIN)
+        candidate.ore_target = ore[0] if ore else None
+        if ore is not None and (best is None or (ore[1], entry_dist) < best):
             best, trail = (ore[1], entry_dist), candidate
     if trail is not None:
         return (yield from _follow_iron_mine_trail(ex, state, status, trail, shaft, flooded_chunks, scope, epoch))
@@ -838,10 +823,9 @@ def resume_iron_mine_trail(
     primary = memo.get_mine_shaft(dimension=dim)
     if primary is None or (block_cell(primary["entry"]), block_cell(primary["lowest_pos"])) != shaft:
         return None
-    entry, bottom = shaft
+    entry, _ = shaft
     route = checkpoint_iron_route(primary)
     if (not route or entry == excluded_entry or is_hop_cluster_blocked(state, entry, dimension=dim)
-            or (bottom[0] // 16, bottom[2] // 16) in exhausted_shafts
             or any((x // 16, z // 16) in flooded_chunks for x, _, z in route)):
         return None
     waypoints = [(x + 0.5, float(y), z + 0.5) for x, y, z in route]
