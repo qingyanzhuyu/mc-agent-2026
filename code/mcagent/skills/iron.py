@@ -4055,8 +4055,22 @@ class SmeltIron(Skill):
             yield from self._collect(ex, state)
             if self.has_iron_input(state):
                 yield from self._bonus_copper(ex, state, excluded=_session_excluded_for(ex.client, state).points)
-        self._furnace_phase = True
         count = min(remaining_goal, state.count("raw_iron"))
+        if count <= 0:
+            card_hit("C-586", "采集后无粗铁，跳过燃料规划和放炉")
+            lease = self._phase_lease
+            if (state.count("iron_ingot") > start_ingots or self._trip_smelted > 0
+                    or (lease is not None
+                        and lease_book_for(state).get_lease(lease.pos, dimension=lease.dimension) is lease)):
+                return
+            self._furnace_phase = False
+            raise EnvBlocked(
+                "采集后当前无待冶炼的粗铁，暂挂探铁并换区",
+                missing_predicate="reachable_iron",
+                searched_volume="本趟采矿后 raw_iron=0",
+                wake_on="chunk_moved",
+            )
+        self._furnace_phase = True
         _, shortage = _fuel_batches(state.count, _fuels_for(state), count)
         if (not shortage and (state.count("coal") + state.count("charcoal")) * 8 < count
                 and best_pickaxe(state) in STONE_OR_BETTER_PICKS):
@@ -4078,8 +4092,10 @@ class SmeltIron(Skill):
             yield from self._gather_fuel_wood(ex, state)
             yield from self._prepare_fuel(ex, state, count)
             plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
-            if not plan:
-                raise _fuel_shortfall(count, remaining)
+        if not plan:
+            if not remaining:
+                card_hit("C-586", "燃料计划为空且没有账面缺额，停止放炉")
+            raise _fuel_shortfall(count, remaining)
         if remaining:
             card_hit("C-196", "按现有燃料缩小冶炼批次，余下粗铁留包")
         pos = yield from self._furnace(ex, state)
