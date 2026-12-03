@@ -4,10 +4,11 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Callable, Iterator, Sequence
 
+from ..cardhit import card_hit
 from ..runtime import Replan
 from . import nav
 from .base import failure, rec
-from .items import NAV_FAIL_CODES, bare
+from .items import NAV_FAIL_CODES, bare, stack_remaining_durability
 from .sightline import API_DIG_EYE_REACH, block_center, can_reach_block, eye_pos, ray_clear_to_point
 
 if TYPE_CHECKING:
@@ -64,12 +65,14 @@ def _collect_nearby(
 def batch_dig_and_collect(
     ex: Executor, state: State, positions: Sequence[Pos], *, batch_size: int = 4, collect_radius: float = 6.0,
     check_stance: Callable[[dict], None] | None = None,
+    expected_pick: str | None = None,
 ) -> Iterator[dict]:
     """Dig ordered work-face cells from one stance per group (API §4.2).
 
     Only the tail requests pickup. Try one nearby drop if stopped before that
     collection point; never chase residual drops after a completed tail or on
     safety interruption. The caller checks actual inventory gain.
+    For a budgeted pick, use live status and the dig receipt when both confirm the tool.
     """
     for start in range(0, len(positions), batch_size):
         end = min(start + batch_size, len(positions))
@@ -92,11 +95,26 @@ def batch_dig_and_collect(
             elif st.get("dimension") != origin[0]:
                 raise Replan("批量挖掘时维度变化")
             if (math.dist(cur, origin[1]) > 0.5
-                    or (last_tool and "held" in st and (bare((st["held"] or {}).get("name")) or "hand") != last_tool)
+                    or (expected_pick is None and last_tool and "held" in st
+                        and (bare((st["held"] or {}).get("name")) or "hand") != last_tool)
                     or (pos[0] == math.floor(cur[0]) and pos[2] == math.floor(cur[2]) and pos[1] <= cur[1])
                     or not can_reach_block(ex, st, pos, reach=reach)):
                 stopped = True
                 break
+            if i > start and expected_pick is not None:
+                held = st.get("held") or {}
+                if last_tool in ("", expected_pick) and (
+                    last_tool != expected_pick or bare(held.get("name")) != expected_pick
+                    or ("durability" not in held and "durability_used" not in held)
+                ):
+                    # Incomplete evidence: prefer the actual inventory hand to a stale status name.
+                    held = state.refresh_inventory(ex.client).get("held", held) or {}
+                if (bare(held.get("name")) != expected_pick
+                        or last_tool not in ("", expected_pick)
+                        or (stack_remaining_durability(held) or 0) <= 0):
+                    card_hit("C-493", "采石连挖前复核实持镐，换手或耗尽时结束本批")
+                    stopped = True
+                    break
 
             collect = i == end - 1
             try:

@@ -24,6 +24,7 @@ class ToolChangeWorld(RichGridWorld):
         self.after_equip = after_equip
         self.after_dig = after_dig
         self.dig_tools = []
+        self.stone_drops = []
         self.held = "wooden_pickaxe"
         self.st["held"] = {"name": self.held}
 
@@ -42,9 +43,27 @@ class ToolChangeWorld(RichGridWorld):
     def dig(self, pos, collect=True, *, stop_on=None):
         self.dig_tools.append(self.held)
         result = super().dig(pos, collect=collect, stop_on=stop_on)
+        result["tool"] = self.held or "hand"
         if self.after_dig:
             self.after_dig(self, result)
+        if result.get("dug") == "stone" and not collect and not result.get("warning"):
+            self.stone_drops.append({"id": len(self.stone_drops) + 1, "item": "cobblestonex1",
+                                     "pos": [p + 0.5 for p in pos]})
+        elif result.get("dug") == "stone" and collect:
+            self.items["cobblestone"] += len(self.stone_drops)
+            self.stone_drops.clear()
         return result
+
+    def get_entities(self, radius=32, types=None):
+        return {"entities": self.stone_drops[:] if types == ["item"] else []}
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        if entity_id is not None:
+            drop = next(row for row in self.stone_drops if row["id"] == entity_id)
+            self.stone_drops.remove(drop)
+            self.items["cobblestone"] = self.items.get("cobblestone", 0) + 1
+            return {"pos": list(self.st["pos"])}
+        return super().move_to(x, z, y, entity_id, rng, pos, timeout, stop_on=stop_on)
 
 
 def lose_pick(world):
@@ -137,7 +156,7 @@ class MiningToolsTests(unittest.TestCase):
         ex, state = world.session()
         with self.assertRaisesRegex(Replan, "背包已无镐"):
             drive(make("mine_stone", {"count": 2}), ex, state)
-        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(ex.acts, ["dig", "move_to"])  # Pick up the first drop, never cut again.
         self.assertEqual(state.st["held"]["name"], "wooden_pickaxe")
         self.assertEqual(state.count("cobblestone"), 1)
 
@@ -150,7 +169,8 @@ class MiningToolsTests(unittest.TestCase):
         world.st["held"] = {"name": "stone_pickaxe"}
         ex, state = world.session()
         steps = drive(make("mine_stone", {"count": 2}), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["dig", "equip", "dig"])
+        self.assertEqual([s["op"] for s in steps], ["dig", "move_to", "equip", "dig"])
+        self.assertEqual(steps[1]["reason"], "batch_pickup")
         self.assertEqual(world.dig_tools, ["stone_pickaxe", "wooden_pickaxe"])
         self.assertEqual(state.count("cobblestone"), 2)
 
@@ -158,7 +178,7 @@ class MiningToolsTests(unittest.TestCase):
         world = ToolChangeWorld(after_dig=lambda w, r: setattr(w, "held", "oak_log"))
         ex, state = world.session()
         steps = drive(make("mine_stone", {"count": 2}), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["dig", "equip", "dig"])
+        self.assertEqual([s["op"] for s in steps], ["dig", "move_to", "equip", "dig"])
         self.assertEqual(world.dig_tools, ["wooden_pickaxe", "wooden_pickaxe"])
 
     def test_equip_acknowledgment_without_confirmed_held_pick_stops(self):
