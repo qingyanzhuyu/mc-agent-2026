@@ -354,6 +354,52 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         self.assertEqual(error.missing_predicate, "reachable_landmark:trial_chambers")
         self.assertEqual(error.wake_on, "chunk_moved")
 
+    def test_no_dry_waypoint_cools_the_anchor_and_skips_it_on_retry(self):
+        _, ex, state, memo = self._session(pos=(-12857.5, 75.0, 25705.5))
+        with patch.object(landmark_nav.nav, "_stand_waypoint", return_value=None) as waypoint:
+            with self.assertRaises(landmark_nav.LandmarkRouteBlocked) as caught:
+                drive(walk_to_landmark_anchor(ex, state, state.st, self.cell, label="trial_chambers"), ex)
+            self._assert_parked(caught.exception)
+            self.assertTrue(memo.is_blocked(self.cell, category="landmark", error_code="route_blocked"))
+            drive(landmark_nav.goto_known_landmark_or_biome(ex, state, "trial_chambers"), ex)
+        waypoint.assert_called_once()
+        self.assertEqual(ex.acts, [])
+
+    def test_no_dry_waypoint_allows_alternate_anchor(self):
+        first, alternate = (40, 64, 0), (0, 64, 48)
+        ex, state = GridWorld(blocks={(0, 63, z): "stone" for z in range(49)}).session()
+        memo = memo_for(state)
+        for cell in (first, alternate):
+            memo.record_landmark("trial_chambers", cell)
+        with patch.object(landmark_nav.nav, "_stand_waypoint", side_effect=(None, (0.5, 64, 27.5))):
+            route = landmark_nav.goto_known_landmark_or_biome(
+                ex, state, "trial_chambers", try_alternate_anchors=True,
+            )
+            steps = drive(route, ex)
+        self.assertEqual([step["pos"] for step in steps], [[0.5, 64, 27.5], [0.5, 64, 48.5]])
+        self.assertTrue(memo.is_blocked(first, category="landmark"))
+        self.assertFalse(memo.is_blocked(alternate, category="landmark"))
+
+    def test_no_dry_waypoint_does_not_cool_after_travel_state_changes(self):
+        for status, error, reason in (
+            ({"health": 19}, Replan, "遇险或受伤"),
+            ({"on_ground": False}, EnvBlocked, "安全出行条件不足"),
+            ({"dimension": "the_nether"}, Replan, "世界已变化"),
+        ):
+            with self.subTest(status=status):
+                world, ex, state, memo = self._session(pos=(-12857.5, 75.0, 25705.5))
+
+                def lose_waypoint(*args, **kwargs):
+                    world.st.update(status)
+                    return None
+
+                with patch.object(landmark_nav.nav, "_stand_waypoint", side_effect=lose_waypoint):
+                    with self.assertRaisesRegex(error, reason) as caught:
+                        drive(walk_to_landmark_anchor(ex, state, state.st, self.cell, label="trial_chambers"), ex)
+                self.assertNotIsInstance(caught.exception, landmark_nav.LandmarkRouteBlocked)
+                self.assertFalse(memo.is_blocked(self.cell, category="landmark"))
+                self.assertEqual(ex.acts, [])
+
     def test_deep_final_stall_cools_the_landmark_anchor(self):
         world, ex, state, memo = self._session()
         with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:

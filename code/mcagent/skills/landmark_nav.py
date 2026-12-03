@@ -184,7 +184,6 @@ def _check_landmark_travel(state: State, st: dict) -> None:
 
 def _cool_landmark_route(state: State, cell: Cell, dimension: str, label: str) -> LandmarkRouteBlocked:
     memo_for(state).mark_unreachable(cell, dimension=dimension, category="landmark", error_code="route_blocked")
-    card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
     return LandmarkRouteBlocked(label)
 
 
@@ -220,9 +219,14 @@ def walk_to_landmark_anchor(
         else:
             candidates = _toward_landmark(cur, dest, distance, attempted)
             target = nav._stand_waypoint(ex, state, scope[0], candidates, support=_LANDMARK_SUPPORT)
-            if target is None:
-                raise nav.NavRouteBlocked("向地标无已观察到的干燥航点")
         _check_landmark_interruption(ex, state, scope, epoch)
+        if target is None:
+            after = state.refresh_status(ex.client, max_age_s=0)
+            _check_landmark_interruption(ex, state, scope, epoch)
+            _check_landmark_damage(st, after)
+            _check_landmark_travel(state, after)
+            card_hit("C-518", f"地标 {label} 分段无已观察到的干燥航点，冷却锚点 {cell}")
+            raise _cool_landmark_route(state, cell, scope[0], label)
         if leg == 0 and not final:
             card_hit("C-333", f"远距地标 {label} 改走已核实的干燥航点")
         try:
@@ -239,6 +243,7 @@ def walk_to_landmark_anchor(
                     _check_landmark_interruption(ex, state, scope, epoch)
                     _check_landmark_damage(st, after)
                     _check_landmark_travel(state, after)
+                    card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
                     raise _cool_landmark_route(state, cell, scope[0], label) from err
             raise
         after = state.refresh_status(ex.client, max_age_s=0)
@@ -253,6 +258,7 @@ def walk_to_landmark_anchor(
         if final:
             if deep_final:
                 _check_landmark_travel(state, st)
+                card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
                 raise _cool_landmark_route(state, cell, scope[0], label)
             raise nav.NavRouteBlocked("地标末段未到达接近范围")
         if distance - _horizontal_distance(cur, dest) < 1.0:
@@ -279,7 +285,7 @@ def goto_known_landmark_or_biome(
     - 若最近锚点已在 `min_dist` 格内，不发多余 `move_to`，返回 `False`；
     - 远距使用已确认可站立的航点，每次移动都先 yield，再复查状态。
     - 有可导航锚点但出行门槛不满足时挂起当前目标，而非回报未找到锚点。
-    - 允许备选时，只在高差末段确认受阻后改试其他未冷却锚点。
+    - 分段无干燥航点或高差末段确认受阻时冷却锚点；允许备选时改试其他未冷却锚点。
     """
     st = state.refresh_status(ex.client, max_age_s=0)
     label_check = kinds if isinstance(kinds, str) else ",".join(str(k) for k in kinds)
