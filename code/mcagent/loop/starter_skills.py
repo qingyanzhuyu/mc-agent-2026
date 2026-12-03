@@ -4256,6 +4256,38 @@ class MineStone(Skill):
             )
 
     @classmethod
+    def _refresh_dry_surface_stance(cls, ex: "Executor", state: "State") -> tuple[dict, list[float]]:
+        st, cur = _refresh_stance(ex, state)
+        # move_to 靠近目标即返回，走下一级时第一帧可能仍在空中。
+        if st.get("on_ground") is False:
+            scope, server, epoch = state.world_scope(), st.get("server"), ex._preempt_epoch
+            hp, hurt_at = state.hp, state.last_hurt_at
+            poll_s = 0.1
+            deadline = time.monotonic() + 0.6
+            while (st.get("ready") is True and st.get("alive") is True
+                   and not any(st.get(k) for k in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))):
+                if (ex._preempt_epoch != epoch or state.in_safe_mode
+                        or (state.safety_intent or {}).get("severity") == "urgent"
+                        or state.world_scope() != scope or st.get("server") != server
+                        or state.hp < hp or state.last_hurt_at > hurt_at):
+                    raise Replan("采石等待落地时被抢占、受伤或世界状态变化")
+                if _on_ground(st):
+                    card_hit("C-511", "干地短等确认落地，继续采石")
+                    return st, cur
+                if st.get("on_ground") is not False or time.monotonic() + poll_s >= deadline:
+                    break
+                time.sleep(poll_s)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    st, cur = _refresh_stance(ex, state, timeout_s=remaining)
+                except TimeoutError:
+                    break
+        cls._require_dry_surface_stance(st)
+        return st, cur
+
+    @classmethod
     def _move(cls, ex, pos, *, rng, timeout) -> dict:
         try:
             moved = _bounded_move_to(ex, pos, rng=rng, timeout=timeout)
@@ -4493,8 +4525,7 @@ class MineStone(Skill):
             if remaining <= 0:
                 return
             yield from self._maybe_upgrade_pick(ex, state, remaining)
-            st, cur = _refresh_stance(ex, state)
-            self._require_dry_surface_stance(st)
+            st, cur = self._refresh_dry_surface_stance(ex, state)
             dim = _dim_of(st)
             cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             vc and vc.clear_stance_blacklist_if_moved(cur)
@@ -4788,8 +4819,7 @@ class MineStone(Skill):
             dig_pos, dug_res = target, None
             try:
                 yield from self._prepare_pickaxe(ex, state, ordinary=True)
-                st, cur = _refresh_stance(ex, state)
-                self._require_dry_surface_stance(st)
+                st, cur = self._refresh_dry_surface_stance(ex, state)
                 if _is_under_feet(cur, target) or not can_reach_block(ex, st, target, reach=API_DIG_EYE_REACH):
                     bad_positions.add(t_key)
                     vc and vc.mark_unreachable("mine_stone", t_key, dimension=dim, stance_cell=cur_cell)

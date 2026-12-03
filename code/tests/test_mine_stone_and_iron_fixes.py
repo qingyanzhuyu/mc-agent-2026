@@ -151,9 +151,34 @@ class MineStoneSurfaceStanceTests(unittest.TestCase):
                     self.assertEqual(ex.acts, [])
                     self.assertEqual(world.blocks[target], "stone")
 
+    def test_dry_downstep_settles_after_approach_and_mines_stone(self):
+        target = (6, 64, 0)
+        world = MineStoneGridWorld({target: "stone"})
+        ex, state = world.session()
+        skill = MineStone(count=1)
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(ex.acts, ["move_to"])
+        world.st.update(pos=[4.5, 63.9, 0.5], in_water=False, submerged=False, on_ground=False)
+        frames = iter((63.9, 63.5, 63.0))
+        read_status = world.status
+
+        def status(timeout=10):
+            if (y := next(frames, None)) is not None:
+                world.st.update(pos=[4.5, y, 0.5], on_ground=y == 63.0)
+            return read_status(timeout=timeout)
+
+        with (
+            patch.object(world, "status", side_effect=status),
+            patch("mcagent.loop.starter_skills.time") as clock,
+        ):
+            clock.monotonic.return_value = 0.0
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["move_to", "dig"])
+        self.assertEqual(state.count("cobblestone"), 1)
+
     def test_wet_or_airborne_approach_result_does_not_dig(self):
         target = (6, 64, 0)
-        for status in ({"in_water": True}, {"on_ground": False}):
+        for status in ({"in_water": True}, {"submerged": True}, {"on_ground": False}):
             with self.subTest(status=status):
                 world = MineStoneGridWorld({target: "stone"})
                 ex, state = world.session()
@@ -163,10 +188,43 @@ class MineStoneSurfaceStanceTests(unittest.TestCase):
                 # Even a successful approach can end in water or before landing.
                 world.st.update(pos=[4.5, 64.0, 0.5], **status)
 
-                with self.assertRaises(EnvBlocked):
-                    drive(skill, ex, state)
+                with patch("mcagent.loop.starter_skills.time") as clock:
+                    clock.monotonic.return_value = 0.0
+
+                    def advance(delay):
+                        clock.monotonic.return_value += delay
+
+                    clock.sleep.side_effect = advance
+                    with self.assertRaises(EnvBlocked):
+                        drive(skill, ex, state)
+                    if status.get("on_ground") is False:
+                        self.assertGreater(clock.monotonic.return_value, 0)
+                        self.assertLessEqual(clock.monotonic.return_value, 0.6)
+                    else:
+                        clock.sleep.assert_not_called()
                 self.assertEqual(ex.acts, ["move_to"])
                 self.assertEqual(world.blocks[target], "stone")
+
+    def test_safety_intent_during_landing_wait_stops_surface_mining(self):
+        target = (6, 64, 0)
+        world = MineStoneGridWorld({target: "stone"})
+        ex, state = world.session()
+        skill = MineStone(count=1)
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(ex.acts, ["move_to"])
+        world.st.update(pos=[4.5, 63.9, 0.5], on_ground=False)
+
+        def land_with_hazard(_delay):
+            world.st.update(pos=[4.5, 63.0, 0.5], on_ground=True)
+            state.set_safety_intent({"severity": "urgent"})
+
+        with patch("mcagent.loop.starter_skills.time") as clock:
+            clock.monotonic.return_value = 0.0
+            clock.sleep.side_effect = land_with_hazard
+            with self.assertRaisesRegex(Replan, "抢占"):
+                drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertEqual(world.blocks[target], "stone")
 
     def test_flooding_without_displacement_stops_remaining_batch_cuts(self):
         first, second = (1, 65, 0), (2, 65, 0)
