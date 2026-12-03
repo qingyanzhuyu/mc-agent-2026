@@ -1577,8 +1577,9 @@ def _climb_out_stairs(
     max_steps: int = 64,
     trail: Sequence[Sequence[float]] = (),
     stop_after_pick: Callable[[], bool] | None = None,
+    stop_at_stance: Callable[[dict], bool] | None = None,
 ) -> Generator[dict, None, bool | None]:
-    """在既有矿道不通时开凿有界 1×2 阶梯；None 表示补镐后按调用方目标早停。"""
+    """在既有矿道不通时开凿有界 1×2 阶梯；None 表示按调用方目标早停。"""
     vc = voxel_cache_for(state)
     scope = state.world_scope()
     cells = [block_cell(wp) for wp in trail]
@@ -1627,6 +1628,8 @@ def _climb_out_stairs(
             return False
         if at_surface(cur):
             return True
+        if stop_at_stance is not None and stop_at_stance(st):
+            return None
         if cur[1] >= max_y:
             return False
         state.refresh_inventory(ex.client)
@@ -1887,6 +1890,8 @@ def _climb_out_stairs(
         return False
     if at_surface(cur_end):
         return True
+    if stop_at_stance is not None and stop_at_stance(st):
+        return None
     if interrupted_by_pick_loss is not None:
         raise blocked(*interrupted_by_pick_loss)
     return False
@@ -2111,10 +2116,53 @@ def _try_move_wp(
     return True, _cur_status(ex, state)[1]
 
 
+def backtrack_mine_treads(
+    ex: Executor, state: State, stop_at_stance: Callable[[dict], bool],
+) -> Generator[dict, None, bool]:
+    """Inspect up to three adjacent recorded treads without digging or taking a shortcut."""
+    st = state.snapshot()
+    trail = _return_trail(state, st["pos"])
+    if trail is None or trail.shelter or (end := trail.return_end) is None:
+        return False
+    here = block_cell(st["pos"])
+    wps = trail.waypoints
+    if end == -1:
+        end = len(wps) - 1
+    idx = next((i for i in range(end, 0, -1) if block_cell(wps[i]) == here), 0)
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    health, hurt_at = state.hp, state.last_hurt_at
+    for _ in range(min(idx, 3)):
+        target = block_cell(wps[idx - 1])
+        if not (_stair_edge(target, here) and iron_reentry_stance_safe(st)
+                and _dry_reentry_cells(ex, here, (target,))):
+            return False
+        if target[1] > here[1]:
+            headroom = mining_block(ex, (here[0], here[1] + 2, here[2]), force=True)
+            if not (_dry_block(headroom) and bare(headroom.get("name")) in _IRON_REENTRY_AIR):
+                return False
+        _check_trail_preemption(ex, epoch)
+        ok, pos = yield from _try_move_wp(
+            ex, state, (target[0] + 0.5, float(target[1]), target[2] + 0.5),
+            reason="craft_gear_mine_backtrack", rng=0, timeout=2.0,
+        )
+        st = state.snapshot()
+        _check_trail_preemption(ex, epoch)
+        if (state.world_scope() != scope or not iron_reentry_stance_safe(st)
+                or state.hp < health or state.last_hurt_at > hurt_at):
+            raise Replan("矿道短退期间会话或安全站位变化")
+        if not ok or block_cell(pos) != target:
+            return False
+        if stop_at_stance(st):
+            return True
+        here, idx = target, idx - 1
+    return False
+
+
 def _return_via_anchors(
     ex: Executor, state: State, cur: list[float], dim: str, at_surface: Callable[[Sequence[float]], bool],
     *, retry_entry: Cell | None = None, failed_hops: Collection[Cell] = (), trail_failed: bool = False,
-) -> Generator[dict, None, bool]:
+    stop_at_stance: Callable[[dict], bool] | None = None,
+) -> Generator[dict, None, bool | None]:
     memo = memo_for(state)
     vc = voxel_cache_for(state)
     scope = state.world_scope()
@@ -2159,6 +2207,8 @@ def _return_via_anchors(
                 return False
             if at_surface(cur):
                 return True
+            if stop_at_stance is not None and stop_at_stance(state.st):
+                return None
             if ok and (block_cell(cur) != prev_cell or block_cell(wp) == prev_cell):
                 continue
             if idx < len(wps) - 1 and acell not in failed_hops and math.dist(cur, anchor) <= 64.0:
@@ -2167,6 +2217,8 @@ def _return_via_anchors(
                     return False
                 if at_surface(cur):
                     return True
+                if stop_at_stance is not None and stop_at_stance(state.st):
+                    return None
             break
         # 只冷却未到达的锚点；到达较低锚点但未满足返表高度不等于寻路失败。
         if math.dist(cur, anchor) > 3.0:
@@ -2177,8 +2229,9 @@ def _return_via_anchors(
 def return_to_surface_from_mine(
     ex: Executor, state: State, *, target_y: Optional[float] = None, max_climb_steps: int = 64,
     stop_after_pick: Callable[[], bool] | None = None,
+    stop_at_stance: Callable[[dict], bool] | None = None,
 ) -> Generator[dict, None, bool]:
-    """回溯矿道，再尝试锚点和开阶；若补镐满足早停条件，返回 False 且不清除矿道。"""
+    """回溯矿道，再尝试锚点和开阶；提前到达调用方工位时返回 False 且保留矿道。"""
     st, cur, dim = _cur_status(ex, state)
     scope = state.world_scope()
     trail = _return_trail(state, cur)
@@ -2207,6 +2260,11 @@ def return_to_surface_from_mine(
         if (return_end := trail.return_end) is not None and return_end != -1:
             wps = wps[:return_end + 1]
         last_idx = idx = segment_tail = len(wps) - 1
+        if stop_at_stance is not None and not trail.shelter:
+            # When already on the recorded route, resume from this tread, not its old tail.
+            idx = segment_tail = next(
+                (i - 1 for i in range(last_idx, -1, -1) if block_cell(wps[i]) == block_cell(cur)), idx,
+            )
         if trail.shelter:
             # Resume at the actual recorded tread, not at a farther tail on this fork.
             idx = next(i for i, wp in enumerate(wps) if block_cell(cur) == block_cell(wp)) - 1
@@ -2227,7 +2285,9 @@ def return_to_surface_from_mine(
                 trail_failed = True
                 break
             distance = math.dist(cur, wp)
-            if not trail.shelter and idx > 0 and distance <= (_TRAIL_TAIL_SKIP_RADIUS if idx == last_idx else 8.0):
+            adjacent_tread = stop_at_stance is not None and _stair_edge(block_cell(wp), block_cell(cur))
+            if (not adjacent_tread and not trail.shelter and idx > 0
+                    and distance <= (_TRAIL_TAIL_SKIP_RADIUS if idx == last_idx else 8.0)):
                 # 只有跳过后下一跳仍在就地范围内，才能省掉近邻航点。
                 if _local_waypoint(cur, wps[idx - 1]):
                     idx -= 1
@@ -2242,13 +2302,15 @@ def return_to_surface_from_mine(
             )
             prev_cell = block_cell(cur)
             ok, cur = yield from _try_move_wp(
-                ex, state, wp, reason="return_mine_trail", trail=trail, rng=0 if trail.shelter else 2,
+                ex, state, wp, reason="return_mine_trail", trail=trail, rng=0 if trail.shelter or adjacent_tread else 2,
                 recover_stall=recover_stall if may_recover else None,
             )
             if state.world_scope() != scope or state.st.get("alive") is False:
                 _trail_log(state)
                 return False
             if not _dry_stance(state.st):
+                return False
+            if stop_at_stance is not None and stop_at_stance(state.st):
                 return False
             if not ok or (trail.shelter and block_cell(cur) != block_cell(wp)) or (
                 block_cell(cur) == prev_cell and block_cell(wp) != prev_cell
@@ -2274,12 +2336,13 @@ def return_to_surface_from_mine(
             return True
     if state.is_in_sealed_shelter():
         return False
-    if (yield from _return_via_anchors(
+    anchored = yield from _return_via_anchors(
         ex, state, cur, dim, _at_surface,
         retry_entry=block_cell(trail.waypoints[0]) if trail_failed else None, failed_hops=failed_hops,
-        trail_failed=trail_failed,
-    )):
-        return True
+        trail_failed=trail_failed, stop_at_stance=stop_at_stance,
+    )
+    if anchored is not False:
+        return anchored is True
     if state.world_scope() != scope or not _dry_stance(state.st) or state.is_in_sealed_shelter():
         return False
 
@@ -2294,6 +2357,7 @@ def return_to_surface_from_mine(
             max_steps=max_climb_steps,
             trail=wps if trail is not None else (),
             stop_after_pick=stop_after_pick,
+            stop_at_stance=stop_at_stance,
         )
         if climbed is None:
             return False  # 目标满足但未返表，不按返表成功清理轨迹。
@@ -2465,6 +2529,16 @@ def _find_adjacent_table_spot(
         card_hit("C-358", "常规承托缺失，选用经复查的干燥树叶作临时放台支撑")
         return canopy_spot
     return cover
+
+
+def open_crafting_table_spot(
+    ex: Executor, state: State, st: dict, *, excluded: Collection[Cell], preserve_exit: bool,
+) -> list[int] | None:
+    """Read-only probe using the same route-preserving geometry as actual placement."""
+    found = _find_adjacent_table_spot(
+        ex, state, st, clear_cover=False, preserve_route=True, excluded=excluded, preserve_exit=preserve_exit,
+    )
+    return found[0] if found else None
 
 
 def prepare_crafting_table_spot(

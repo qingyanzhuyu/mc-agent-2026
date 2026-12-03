@@ -33,8 +33,9 @@ from ..skills.items import (
     is_safe_solid_floor, pick_placeable, total_placeable,
 )
 from ..skills.mine_return import (
+    backtrack_mine_treads,
     carve_crafting_table_recess, craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
-    mine_pick_prep_item, prepare_crafting_table_spot, record_mine_trail, record_scout_mine_return,
+    mine_pick_prep_item, open_crafting_table_spot, prepare_crafting_table_spot, record_mine_trail, record_scout_mine_return,
     recover_mine_prep_pick, return_to_surface_from_mine,
 )
 from ..skills.mining import (
@@ -4453,8 +4454,6 @@ class CraftGear(Skill):
             _check_night_starter(state, st, clear_dist=clear_dist)
         memo = memo_for(state)
 
-        nearby_resp = ex.client.find_blocks(types=["crafting_table"], radius=5 if night_starter else 16, limit=5)
-        memo.ingest_find_blocks(nearby_resp, dimension=dim, origin=st, category="station")
         valid_tables: list[dict] = []
         seen_table_cells: set[tuple[int, int, int]] = set()
         skipped_cooled_table = False
@@ -4481,9 +4480,14 @@ class CraftGear(Skill):
             seen_table_cells.add(cell)
             valid_tables.append({"name": "crafting_table", "pos": [cell[0], cell[1], cell[2]], "from_memo": from_memo})
 
-        for b in (nearby_resp.get("blocks") or []):
-            if isinstance(b.get("pos"), list) and len(b["pos"]) == 3:
-                _add_table_cand(b["pos"], from_memo=False)
+        def scan_nearby_tables(radius: int) -> None:
+            nearby_resp = ex.client.find_blocks(types=["crafting_table"], radius=radius, limit=5)
+            memo.ingest_find_blocks(nearby_resp, dimension=dim, origin=st, category="station")
+            for b in nearby_resp.get("blocks") or []:
+                if isinstance(b.get("pos"), list) and len(b["pos"]) == 3:
+                    _add_table_cand(b["pos"], from_memo=False)
+
+        scan_nearby_tables(5 if night_starter else 16)
         if not night_starter:
             for e in memo.query("station", dimension=dim, origin=st):
                 if e.block == "crafting_table" and e.status in ("untested", "reachable"):
@@ -4673,7 +4677,6 @@ class CraftGear(Skill):
                 card_hit("C-221", "矿道就地补镐已确认入包，交还目标规划")
 
         skipped_tables: set[_TableCell] = set()
-        local_table_names = None
 
         def confirm_table(pos: list, *, names=None) -> bool:
             # Scan results and memo entries can be stale; line of sight does not prove block type.
@@ -4690,7 +4693,7 @@ class CraftGear(Skill):
             return (code == "stalled" and str(err) == "stalled_early"
                     and all(extra.get(k) in (None, "stop") for k in ("cause", "interrupted_by")))
 
-        def reuse_local_table(tpos: list, *, approached: bool = False) -> Generator[dict, None, bool]:
+        def reuse_local_table(tpos: list, *, verify_landing: bool = False) -> Generator[dict, None, bool]:
             nonlocal st
             require_materials(assume_no_table=False)
             prepared = False
@@ -4706,37 +4709,44 @@ class CraftGear(Skill):
                     raise Replan("备料期间已离开原工作台会话")
                 if not confirm_table(tpos) or skip_cooled_table(tpos) or not table_reachable(tpos):
                     return False
-            if approached:
-                card_hit("C-183", "短程找台后确认井下工作台可交互，复用而不返表或放台")
+            if verify_landing:
                 yield from craft_at_table(tpos, newly_placed=False)
             else:
                 yield from craft_table_recipe(target, tpos, avoid_on_timeout=True, verify_landing=batch_kit)
             record_table(tpos)
-            if not approached:
+            if not verify_landing:
                 if local_pick is not None and best_pickaxe(state) is not None:
                     card_hit("C-221", "矿道就地补镐已确认入包，交还目标规划")
                 elif batch_kit:
                     yield from finish_gear(tpos, avoid_on_timeout=True)
             return True
 
+        def reachable_local_table(now: dict, *, recovering: bool = False) -> list | None:
+            nearby = sorted(
+                (dist, pos) for row in valid_tables if tuple(pos := row["pos"]) not in skipped_tables
+                and (dist := eye_to_block_dist(now, pos)) <= STATION_EYE_REACH
+            )
+            if not nearby:
+                return None
+            cooled = cooled_tables(now)
+            names = section_names(ex.client, (block_cell(pos) for _, pos in nearby), dimension=dim, force=True,
+                                  reason="工作台就地复用候选")
+            for _, pos in nearby:
+                if tuple(pos) in cooled:
+                    card_hit("C-189", "选台跳过当前站位尚未解禁的工作台")
+                    continue
+                if recovering and memo.is_blocked(pos, dimension=dim, category="station"):
+                    continue
+                if (confirm_table(pos, names=names)
+                        and can_reach_block(ex, now, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)):
+                    return pos
+            return None
+
         # 先复用眼前的台，不让同一批候选里的高处旧台触发返表。
         # 涉水时即使眼距够也不备料，交给下面的接近路径先尝试登岸。
-        for tb in valid_tables:
-            tpos = tb["pos"]
-            if nav._wet(st) or eye_to_block_dist(st, tpos) > STATION_EYE_REACH:
-                break
-            if skip_cooled_table(tpos):
-                continue
-            if local_table_names is None:
-                local_table_names = section_names(
-                    ex.client, (block_cell(row["pos"]) for row in valid_tables
-                                if eye_to_block_dist(st, row["pos"]) <= STATION_EYE_REACH),
-                    dimension=dim, force=True, reason="工作台就地复用候选",
-                )
-            if confirm_table(tpos, names=local_table_names) and table_reachable(tpos):
-                if (yield from reuse_local_table(tpos)):
-                    return
-                break  # 备料后站位可能变了，原有距离顺序已失效。
+        if not nav._wet(st) and (tpos := reachable_local_table(st)) is not None:
+            if (yield from reuse_local_table(tpos)):
+                return
 
         def on_local_level(pos: list) -> bool:
             cur = st.get("pos") or state.pos
@@ -4785,7 +4795,8 @@ class CraftGear(Skill):
                     if not confirm_table(tpos):
                         continue
                 if (not skip_cooled_table(tpos) and table_reachable(tpos) and _craft_floor(ex, st["pos"])
-                        and (yield from reuse_local_table(tpos, approached=True))):
+                        and (yield from reuse_local_table(tpos, verify_landing=True))):
+                    card_hit("C-183", "短程找台后确认井下工作台可交互，复用而不返表或放台")
                     return
                 # Bounded attempt failed; do not retry this table or blacklist it globally.
                 skipped_tables.add(tuple(tpos))
@@ -4795,10 +4806,12 @@ class CraftGear(Skill):
         if skipped_tables:
             valid_tables = [tb for tb in valid_tables if tuple(tb["pos"]) not in skipped_tables]
 
-        # A verified spot is cheaper than returning to the mine entrance or pathing to remote tables.
-        if not night_starter:
-            st = settle_local_table_stance(st)
-        if can_place_local_table(st):
+        def try_place_local_table(*, recovery: str = "") -> Generator[dict, None, bool]:
+            nonlocal st
+            if not night_starter:
+                st = settle_local_table_stance(st)
+            if not can_place_local_table(st):
+                return False
             scope, server, site = placement_site(st)
             mine_worksite = not night_starter and is_underground_in_mine(ex, state)
             health, hurt_at = state.hp, state.last_hurt_at
@@ -4856,13 +4869,70 @@ class CraftGear(Skill):
                         )
                     if spot is not None:
                         table, newly_placed = yield from place_table(spot)
+                        if recovery:
+                            card_hit("C-691", recovery)
                         if skipped_cooled_table:
                             card_hit("C-307", "基础装备跳过超时旧台，改用已安全就地放置的工作台")
                         yield from craft_at_table(table, newly_placed=newly_placed)
-                        return
+                        return True
+            return False
+
+        # A verified spot is cheaper than returning to the mine entrance or pathing to remote tables.
+        if (yield from try_place_local_table()):
+            return
 
         cur_pos_now = st.get("pos") or state.pos
         underground_now = not night_starter and is_underground_in_mine(ex, state)
+        recovery_health, recovery_hurt_at = state.hp, state.last_hurt_at
+        checked_cell = block_cell(cur_pos_now)
+
+        def open_local_spot(now: dict) -> bool:
+            if not can_place_local_table(now):
+                return False
+            excluded = _excluded_table_spots(state, placement_site(now))
+            excluded.update(cooled_tables(now))
+            return open_crafting_table_spot(
+                ex, state, now, excluded=excluded, preserve_exit=is_underground_in_mine(ex, state),
+            ) is not None
+
+        def higher_table_available() -> bool:
+            cooled = cooled_tables(st)
+            return any(tb["pos"][1] > cur_pos_now[1] + 2.0 and tuple(tb["pos"]) not in skipped_tables
+                       and tuple(tb["pos"]) not in cooled and not craft_table_cooling(state, tb["pos"])
+                       for tb in valid_tables)
+
+        def safe_recovery_stance(now: dict) -> bool:
+            return safe_after_approach(now, recovery_health, recovery_hurt_at)
+
+        def try_recovered_worksite(placement_hit: str) -> Generator[dict, None, bool]:
+            nonlocal st
+            st = settle_local_table_stance(st)
+            if not safe_recovery_stance(st):
+                return False
+            scan_nearby_tables(5)
+            tpos = reachable_local_table(st, recovering=True)
+            if tpos is not None and _craft_floor(ex, st["pos"]):
+                if (yield from reuse_local_table(tpos, verify_landing=True)):
+                    card_hit("C-691", "返程落脚后复用已可达的工作台，不再继续返表找台")
+                    return True
+            return (yield from try_place_local_table(recovery=placement_hit))
+
+        if underground_now and can_place_local_table(st) and not higher_table_available():
+            def short_worksite(now: dict) -> bool:
+                return safe_recovery_stance(now) and (
+                    reachable_local_table(now, recovering=True) is not None or open_local_spot(now)
+                )
+
+            found_worksite = yield from backtrack_mine_treads(ex, state, short_worksite)
+            if found_worksite or block_cell(state.pos) != checked_cell:
+                st, cur_pos_now = _refresh_stance(ex, state)
+                if not safe_recovery_stance(st):
+                    raise Replan("矿道短退后无法确认安全作业站位")
+                if (yield from try_recovered_worksite("短退到已验证的矿阶空位，就地放台")):
+                    return
+                checked_cell = block_cell(cur_pos_now)
+                underground_now = is_underground_in_mine(ex, state)
+
         local_level_tables = [tb for tb in valid_tables if on_local_level(tb["pos"])]
         table_names = section_names(
             ex.client, (block_cell(tb["pos"]) for tb in local_level_tables if tb.get("from_memo")),
@@ -4875,7 +4945,7 @@ class CraftGear(Skill):
         if (
             not night_starter
             and ((local_pick is not None and underground_now and not local_level_tables)
-                 or (any(tb["pos"][1] > cur_pos_now[1] + 2.0 for tb in valid_tables)
+                 or (higher_table_available()
                      and ((underground_now and not local_level_tables) or has_return_mine_trail(state, cur_pos_now))))
         ):
             def target_gained() -> bool:
@@ -4883,8 +4953,26 @@ class CraftGear(Skill):
                     return state.world_scope() == table_world[0] and best_pickaxe(state) is not None
                 return state.count(target) > before_target
 
+            def stop_at_worksite(now: dict) -> bool:
+                nonlocal checked_cell
+                if not safe_recovery_stance(now):
+                    return False
+                cell = block_cell(now["pos"])
+                if cell == checked_cell:
+                    return False
+                checked_cell = cell
+                if reachable_local_table(now, recovering=True) is not None and _craft_floor(ex, now["pos"]):
+                    card_hit("C-691", "矿道上升到可原地复用的旧台，停止继续返表")
+                    return True
+                # When the climb needs a pick, leave its existing bootstrapping path intact.
+                if (not craft_pick or best_pickaxe(state) is not None) and open_local_spot(now):
+                    card_hit("C-691", "矿道上升到安全放台空位，停止继续返表")
+                    return True
+                return False
+
             yield from return_to_surface_from_mine(
                 ex, state, stop_after_pick=target_gained if craft_pick else None,
+                stop_at_stance=stop_at_worksite,
             )
             state.refresh_inventory(ex.client)
             if target_gained():
@@ -4893,6 +4981,15 @@ class CraftGear(Skill):
                 card_hit("C-283", "返表后确认目标已入包，结束 craft_gear 不再找台")
                 return
             st, cur_pos_now = _refresh_stance(ex, state)
+            if (_table_world(state, st) != table_world or state.hp < recovery_health
+                    or state.last_hurt_at > recovery_hurt_at or st.get("alive") is False or st.get("ready") is False):
+                raise Replan("矿道返程后会话或安全状态变化")
+            if (yield from try_recovered_worksite("返程落脚后优先在安全空位放随身工作台")):
+                return
+            valid_tables = sorted(
+                (tb for tb in valid_tables if tuple(tb["pos"]) not in skipped_tables),
+                key=lambda tb: eye_to_block_dist(st, tb["pos"]),
+            )
 
         if local_pick is not None and (night_starter or is_underground_in_mine(ex, state)):
             # Do not start another remote workbench approach on the same failed site.
