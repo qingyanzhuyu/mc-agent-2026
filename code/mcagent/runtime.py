@@ -2494,8 +2494,9 @@ class Executor:
         return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on, **options),
                         retries=retries, _block_pos=pos)
 
-    def place(self, item, pos=None, *, stop_on=None) -> dict:
-        return self.act("place", lambda: self.client.place(item, pos, stop_on=stop_on), _block_pos=pos)
+    def place(self, item, pos=None, *, stop_on=None, retries: int = 2) -> dict:
+        return self.act("place", lambda: self.client.place(item, pos, stop_on=stop_on),
+                        retries=retries, _block_pos=pos)
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None) -> dict:
         return self.act("interact", lambda: self.client.interact(pos, entity_id, item, stop_on=stop_on))
@@ -2563,8 +2564,9 @@ class Executor:
     def window_view(self, target, *, stop_on=None, retries: int = 2) -> dict:
         return self.act("window/view", lambda: self.client.window_view(target, stop_on=stop_on), retries=retries)
 
-    def window_act(self, target, ops, *, stop_on=None) -> dict:
-        return self.act("window/act", lambda: self.client.window_act(target, ops, stop_on=stop_on))
+    def window_act(self, target, ops, *, stop_on=None, retries: int = 2) -> dict:
+        return self.act("window/act", lambda: self.client.window_act(target, ops, stop_on=stop_on),
+                        retries=retries)
 
     def equip(self, item, slot="hand", *, stop_on=None) -> dict:
         return self.act("equip", lambda: self.client.equip(item, slot, stop_on=stop_on))

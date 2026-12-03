@@ -3172,6 +3172,11 @@ class RulePlanner:
             elif (sh := self._try_make("craft_iron_gear", {"item": "shield"}, state)) is not None:
                 return PlanDecision(sh, "rule", "铁器底座补齐盾牌防身")
 
+        if (loot := self._try_make("loot_structure", {}, state)) is not None:
+            self._last_selected_goal_id = None
+            card_hit("C-305", "安全地表顺路派发未搜刮的近场结构")
+            return PlanDecision(loot, "rule", "顺路搜刮村庄或废弃传送门")
+
         far_village = self._far_village_to_trade(state, st, memo)
         # 11. 周期勘探沿用同一调度优先级；铁后优先远征，其他情况仍可近场体检。
         if (
