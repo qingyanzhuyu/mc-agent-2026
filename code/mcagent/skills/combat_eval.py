@@ -350,7 +350,7 @@ def _has_relog_stock(ex: "Executor", state: "State") -> bool:
 
 def should_relog_clear_hostiles(
     ex: "Executor", state: "State", target_goal_id: Optional[str], *, target_mob: str = "",
-    escape_failed: bool = False,
+    escape_failed: bool = False, stalled_flee: bool = False,
 ) -> Optional[HostileRelog]:
     """Only spend a reconnect to protect useful stock or avoid a close creeper."""
     if state.is_in_sealed_shelter():
@@ -372,7 +372,8 @@ def should_relog_clear_hostiles(
             active.append(mob)
         hostiles = active
 
-    trigger = _choose_hostile_relog(ex, state, hostiles, target_goal_id, target_mob, escape_failed)
+    trigger = _choose_hostile_relog(ex, state, hostiles, target_goal_id, target_mob, escape_failed,
+                                    stalled_flee=stalled_flee)
     if trigger is not None and not any(
         mob["name"] == "creeper" and mob["dist"] <= _RELOG_CREEPER_RANGE for mob in hostiles
     ) and not _has_relog_stock(ex, state):
@@ -383,7 +384,7 @@ def should_relog_clear_hostiles(
 
 def _choose_hostile_relog(
     ex: "Executor", state: "State", hostiles: list[dict[str, Any]], target_goal_id: Optional[str],
-    target_mob: str, escape_failed: bool,
+    target_mob: str, escape_failed: bool, *, stalled_flee: bool,
 ) -> Optional[HostileRelog]:
     """目标怪仍计入原有宽域合围，个体与近距双怪触发只看非目标怪。"""
     if len(hostiles) >= 3:
@@ -412,6 +413,11 @@ def _choose_hostile_relog(
     if escape_failed:
         for mob in threats:
             if mob["dist"] <= RELOG_ESCAPE_RADIUS:
+                return HostileRelog("escape_failed", hostiles, mob["name"])
+    if stalled_flee and 0 < state.hp <= state.config.hp_crit:
+        for mob in threats:
+            if mob["name"] in RANGED_MOBS and RELOG_ESCAPE_RADIUS < mob["dist"] <= RELOG_HOSTILE_RADIUS:
+                card_hit("C-343", "残血同格脱敌两败，已复核 10–14m 主动远程威胁，允许重连清场")
                 return HostileRelog("escape_failed", hostiles, mob["name"])
 
     if threats and state.hp <= 10.0:

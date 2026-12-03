@@ -324,6 +324,26 @@ class TestEscapeSkill(Skill):
         yield rec("move_to", ex.move_to(pos=[ORIGIN[0] - 25, ORIGIN[1], ORIGIN[2]]))
 
 
+class StalledFlee(Skill):
+    name = "emergency_escape"
+    goal = "safety:{intent}"
+    params = TestEscapeSkill.params
+    cooldown_s = 1.0
+
+    def run(self, ex, state):
+        yield rec("move_to", ex.move_to(pos=state.pos))
+        raise Replan(ex.client.escape_error)
+
+
+class EscapeScout(Skill):
+    name = "scout_island"
+    goal = "explore:island"
+    params = {"radius": Param(int, "radius", default=24)}
+
+    def run(self, ex, state):
+        yield rec("move_to", ex.move_to(pos=[state.pos[0] - 2, *state.pos[1:]]))
+
+
 class RelogLoopTests(unittest.TestCase):
     def setUp(self):
         self.world = RelogWorld()
@@ -386,6 +406,61 @@ class RelogLoopTests(unittest.TestCase):
         self.assertIn("move_to", [name for name, _ in self.world.calls])
         self.assertNotIn("disconnect", [name for name, _ in self.world.calls])
         self.assertFalse(self.event_rows("relog_mob_clear"))
+
+    def run_stalled_flee(self, *, distance=13.5, scout=False, relog=True, error=None):
+        self.world.st["health"] = 0.2
+        self.world.set_mobs([mob("skeleton", 1, distance)])
+        self.world.escape_error = error or "脱离未完成：敌对生物仍处于近战威胁距离，水平位移不足 0.35m"
+        self.state.set_safety_intent({"kind": "flee", "severity": "soft"})
+        self.planner.registry["emergency_escape"] = StalledFlee
+        if scout:
+            self.planner.registry["scout_island"] = EscapeScout
+        self.loop.config.enable_mob_relog = relog
+        # No ordinary cooldown: the next dispatch directly exercises the same-cell backoff.
+        self.loop.config.failure_cooldown_cap_s = 0.0
+        self.loop.config.idle_sleep_s = 0.0
+        return self.loop.run()
+
+    def test_two_zero_progress_failures_switch_to_scout_with_relog_disabled(self):
+        self.run_stalled_flee(scout=True, relog=False)
+        moves = [args["pos"] for name, args in self.world.calls if name == "move_to"]
+        self.assertEqual(moves, [list(ORIGIN), list(ORIGIN), [ORIGIN[0] - 2, *ORIGIN[1:]]])
+        self.assertFalse(self.event_rows("relog_mob_clear"))
+
+    def test_two_zero_progress_failures_hold_safety_when_scout_unavailable(self):
+        result = self.run_stalled_flee(relog=False, error="脱离未完成：未找到可确认的安全退路")
+        self.assertEqual(result.steps, 2)
+        self.assertTrue(result.stop_reason.startswith("idle:"))
+        self.assertNotIn("dig", [name for name, _ in self.world.calls])
+
+        # Repositioning to a different foot block releases this cell's cooldown.
+        self.world.st["pos"][0] -= 1
+        self.state.set_status(self.world.status())
+        decision = self.planner.select(self.state, [])
+        self.assertEqual(decision.skill.name, "emergency_escape")
+
+    def test_no_route_with_real_horizontal_progress_does_not_trigger_backoff(self):
+        move_to = self.world.move_to
+        destinations = iter((ORIGIN[0] + 0.4, ORIGIN[0], ORIGIN[0] + 0.4))
+
+        def sidestep(*args, pos, **kwargs):
+            return move_to(*args, pos=[next(destinations), *pos[1:]], **kwargs)
+
+        with patch.object(self.world, "move_to", side_effect=sidestep):
+            result = self.run_stalled_flee(relog=False, error="脱离未完成：未找到可确认的安全退路")
+        self.assertEqual(result.stop_reason, "max_steps_reached")
+
+    def test_ranged_threat_beyond_relog_radius_does_not_trigger_disconnect(self):
+        result = self.run_stalled_flee(distance=14.5, scout=True)
+        self.assertEqual(result.steps, 3)
+        self.assertNotIn("disconnect", [name for name, _ in self.world.calls])
+
+    def test_two_zero_progress_failures_relog_for_critical_hp_ranged_threat(self):
+        self.run_stalled_flee()
+        actions = [name for name, _ in self.world.calls]
+        self.assertEqual(actions[:actions.index("disconnect")].count("move_to"), 2)
+        clear, = self.event_rows("relog_mob_clear")
+        self.assertEqual((clear["threat"], clear["remaining_hostiles"]), ("skeleton", 0))
 
     def test_relog_needs_nearby_footing_when_airborne_and_no_physical_hazard(self):
         open_ground(self.world)

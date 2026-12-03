@@ -48,6 +48,7 @@ from ..skills.world_memo import (
 from .auditor import SoakObserver
 from .canopy_recovery import CanopyRecovery
 from .diamond_push import has_spare_pick
+from .flee_retry import flee_stall_active, record_flee_result
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
@@ -387,8 +388,10 @@ class MainLoop:
         if pos is None:
             return False
         hostile_id = nearest.get("id")
+        # A newly exhausted flee budget warrants a fresh scan, even with unchanged enemy and position.
+        stalled_flee = not _requires_physical_escape(st) and flee_stall_active(self.state)
         key = (hostile_id, pos[0], round(pos[1], 1), pos[2], st.get("on_ground"),
-               self.state.last_hurt_seq, self.state.world_scope(), self.state.connection_epoch)
+               self.state.last_hurt_seq, self.state.world_scope(), self.state.connection_epoch, stalled_flee)
         hp = self.state.hp
         if self._relog_scan is not None and active_skill is None and not escape_failed and type(hostile_id) is int:
             last_at, last_key, last_dist, last_hp = self._relog_scan
@@ -405,6 +408,7 @@ class MainLoop:
         try:
             trigger = should_relog_clear_hostiles(
                 self.executor, self.state, goal, target_mob=target_mob, escape_failed=escape_failed,
+                stalled_flee=stalled_flee,
             )
             if trigger is None:
                 if escape_failed:
@@ -2107,8 +2111,9 @@ class MainLoop:
                 if callable(verifier) and before_counts is None:
                     before_counts = _inv_fingerprint(self.state.inventory) or {}
                 steps_at_skill_start = steps
-                relog_flee = (self.config.enable_mob_relog and active_skill.name == "emergency_escape"
-                              and active_skill.args.get("intent") == "flee")
+                flee = active_skill.name == "emergency_escape" and active_skill.args.get("intent") == "flee"
+                flee_scope = self.state.world_scope() if flee else None
+                relog_flee = flee and self.config.enable_mob_relog
                 escape_step_hp = None
 
                 died_during_skill = False
@@ -2305,6 +2310,10 @@ class MainLoop:
                             self._unreleased_busy_streak = 0
                         if failed_name == "emergency_escape" or getattr(decision, "safety_escape", False):
                             self._acknowledge_safety_intent(completed=False)
+                        if flee_scope is not None:
+                            record_flee_result(
+                                self.state, flee_scope, skill_start_pos, "" if needs_session_recovery else str(e),
+                            )
                         if relog_flee and not needs_session_recovery and not self._is_dead_now() and (
                             "脱离未完成" in str(e) or "未找到可确认的安全退路" in str(e)
                             or (escape_step_hp is not None and self.state.hp < escape_step_hp)
@@ -2423,6 +2432,10 @@ class MainLoop:
                     ok = not post_err
                     if not in_wall_escape and (finished_name == "emergency_escape" or getattr(decision, "safety_escape", False)):
                         self._acknowledge_safety_intent(completed=ok)
+                    if flee_scope is not None:
+                        record_flee_result(
+                            self.state, flee_scope, skill_start_pos, "" if self._is_dead_now() else post_err,
+                        )
                     if relog_flee:
                         if ok:
                             self._relog_escape_failure = None

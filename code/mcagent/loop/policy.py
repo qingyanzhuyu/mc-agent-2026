@@ -99,6 +99,7 @@ from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, SMALL_GOALS, deep_descent_restock_needed, diamond_departure_supply,
     diamond_push_ready, diamond_survival_ready, has_spare_pick, next_core_gear_upgrade,
 )
+from .flee_retry import flee_stall_active
 from .floating_surface import FloatingSurfaceBudget
 from .gear_table_wait import GearTableBlocked, gear_table_block
 from .goals import (
@@ -1702,7 +1703,8 @@ class RulePlanner:
         if read_block is None:
             read_block = self._read_block
         physical_hazard = _requires_physical_escape(state.st, read_block=read_block)
-        if close_only and fight is None and not physical_hazard:
+        stall_backoff = not physical_hazard and flee_stall_active(state)
+        if close_only and fight is None and not physical_hazard and not stall_backoff:
             return None
         mine_wait = is_underground(state) or mine_exit_recovery_active(state)
         urgent = mine_wait and _is_urgent_escape_hazard(state, read_block=read_block)
@@ -1734,7 +1736,8 @@ class RulePlanner:
                     card_hit("C-515", "确认已浮出水面，旧溺水伤害不再触发折返登岸")
                 return ocean
         defer_surface = floating and self._floating_surface.defers(self._clock())
-        esc = None if defer_surface else self._build_emergency_escape(intent, state, confirmed=confirmed)
+        stalled_flee = intent == "flee" and stall_backoff
+        esc = None if defer_surface or stalled_flee else self._build_emergency_escape(intent, state, confirmed=confirmed)
         if esc is not None:
             if floating:
                 self._floating_surface.dispatch(state)
@@ -1753,11 +1756,13 @@ class RulePlanner:
             radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
             sc = self._try_make("scout_island", {"radius": radius}, state)
             if sc is not None:
+                if stalled_flee:
+                    card_hit("C-343", "同格逃生退避期间改派安全探路脱险")
                 if fight is not None:
                     fight.attempted_escape = True
                 return PlanDecision(sc, "rule", f"安全意图兜底脱险 ({intent}: {why})", safety_escape=True)
         if fight is not None:
-            if intent == "flee" and fight.retry_pending and not fight.retry_used:
+            if intent == "flee" and not stalled_flee and fight.retry_pending and not fight.retry_used:
                 esc = self._build_emergency_escape(intent, state, ignore_cooldown=True)
                 if esc is not None:
                     fight.retry_used = fight.attempted_escape = True
@@ -1765,6 +1770,8 @@ class RulePlanner:
                     return PlanDecision(esc, "rule", f"受击后重建应急脱险 ({why})", safety_escape=True)
             card_hit("C-216", "近敌仍在且无法派发逃生，暂停普通作业")
             return PlanDecision(None, "idle", "近敌仍在，等待下一拍复核退路", safety_escape=True)
+        if stalled_flee:
+            return PlanDecision(None, "idle", "脱敌无位移且无安全兜底，等待下一拍复核退路", safety_escape=True)
         return _wait_for_physical_escape(why) if physical_hazard else None
 
     def _block_for_goal(self, goal: GoalSpec, state: State) -> Optional[EnvBlocked]:
