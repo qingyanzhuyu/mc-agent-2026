@@ -38,8 +38,6 @@ class BatchWorld(RichGridWorld):
         if cell in self.dig_failures:
             raise ApiError(self.dig_failures[cell], "injected dig failure")
         result = super().dig(pos, collect=collect, stop_on=stop_on)
-        if held := self.st.get("held"):
-            result["tool"] = held["name"]
         if collect and cell in self.extra_cobble_on_collect:
             self.items["cobblestone"] += self.extra_cobble_on_collect[cell]
         return result
@@ -129,7 +127,6 @@ class BatchDigAndWoodTests(unittest.TestCase):
         unsafe = [(0, 63, 0), (1, 65, 1)]
         world = BatchWorld({**dict.fromkeys(face + unsafe, "stone"), (1, 64, 1): "lava"},
                            items={"wooden_pickaxe": 1})
-        world.st["held"] = {"name": "wooden_pickaxe", "durability_used": 34}
         world.extra_cobble_on_collect[face[-1]] = 3
         ex, state = world.session()
         drive(MineStone(count=4), ex, state)

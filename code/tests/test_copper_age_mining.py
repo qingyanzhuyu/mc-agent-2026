@@ -144,7 +144,7 @@ class CopperAgeMiningTests(unittest.TestCase):
 
     def test_requires_stone_or_better_spare_swings_and_unmet_gear(self):
         for pick, armor, uses, expected in (
-            ("wooden_pickaxe", 0, 50, 0), ("stone_pickaxe", 0, 2, 0), ("stone_pickaxe", 0, None, 4),
+            ("wooden_pickaxe", 0, 50, 0), ("stone_pickaxe", 0, 2, 0), ("stone_pickaxe", 0, None, 0),
             ("stone_pickaxe", 6, 3, 2), ("iron_pickaxe", 5, 3, 2), ("iron_pickaxe", 6, 10, 0),
         ):
             with self.subTest(pick=pick, armor=armor, uses=uses):

@@ -427,11 +427,7 @@ class State:
 
     @_locked
     def set_inventory(self, inv: dict) -> None:
-        from .skills.items import normalize_inventory_durability
-
-        inv = copy.deepcopy(inv)
-        normalize_inventory_durability(inv)
-        self.inventory = inv
+        self.inventory = copy.deepcopy(inv)
         self.inventory_at = time.monotonic()
         self.inventory_dirty = False
 

@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from itertools import chain
 from math import floor
 from typing import TYPE_CHECKING, Optional
 
@@ -72,71 +71,10 @@ STONE_OR_BETTER_PICKS = frozenset({
     "stone_pickaxe", "copper_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe",
 })
 
-# Vanilla Java 1.21.11 item components (minecraft:max_damage):
-# https://github.com/misode/mcmeta/blob/1.21.11-summary/item_components/data.json
-_MAX_DURABILITY = {
-    **{
-        f"{material}_{tool}": maximum
-        for material, maximum in (
-            ("wooden", 59), ("stone", 131), ("copper", 190), ("iron", 250),
-            ("golden", 32), ("diamond", 1561), ("netherite", 2031),
-        )
-        for tool in ("axe", "hoe", "pickaxe", "shovel", "spear", "sword")
-    },
-    **{
-        f"{material}_{piece}": maximum
-        for material, maxima in (
-            ("leather", (55, 80, 75, 65)), ("golden", (77, 112, 105, 91)),
-            ("chainmail", (165, 240, 225, 195)), ("copper", (121, 176, 165, 143)),
-            ("iron", (165, 240, 225, 195)), ("diamond", (363, 528, 495, 429)),
-            ("netherite", (407, 592, 555, 481)),
-        )
-        for piece, maximum in zip(("helmet", "chestplate", "leggings", "boots"), maxima)
-    },
-    "bow": 384, "brush": 64, "carrot_on_a_stick": 25, "crossbow": 465, "elytra": 432,
-    "fishing_rod": 64, "flint_and_steel": 64, "mace": 500, "shears": 238, "shield": 336,
-    "trident": 250, "turtle_helmet": 275, "warped_fungus_on_a_stick": 100, "wolf_armor": 64,
-}
-
 
 def bare(name: object) -> str:
     """去掉 `minecraft:` 前缀。"""
     return str(name or "").removeprefix("minecraft:")
-
-
-def _remaining_from_used(stack: Mapping, maximum: int) -> int:
-    try:
-        used = int(stack.get("durability_used") or 0)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return max(0, maximum - used) if used >= 0 else 0
-
-
-def stack_remaining_durability(stack: Mapping) -> int | None:
-    """Read remaining uses from either gateway format; None means unknown."""
-    if "durability" in stack:
-        life = stack["durability"]
-        if isinstance(life, (list, tuple)) and len(life) == 2 and type(life[0]) is int:
-            return life[0]
-        return None
-    maximum = _MAX_DURABILITY.get(bare(stack.get("name")))
-    return _remaining_from_used(stack, maximum) if maximum is not None else None
-
-
-def normalize_inventory_durability(inv: dict) -> None:
-    """Normalize an owned /inventory snapshot in place; leave legacy pairs untouched."""
-    armor = inv.get("armor")
-    armor_stacks = armor.values() if isinstance(armor, dict) else ()
-    normalized = False
-    for stack in chain(inv.get("items") or (), (inv.get("held"), inv.get("offhand")), armor_stacks):
-        if not isinstance(stack, dict) or "durability" in stack:
-            continue
-        if (maximum := _MAX_DURABILITY.get(bare(stack.get("name")))) is not None:
-            # v1.3.27 omits durability_used when the stack is undamaged.
-            stack["durability"] = [_remaining_from_used(stack, maximum), maximum]
-            normalized = True
-    if normalized:
-        card_hit("C-493", "背包耐久缺失，按 durability_used 和原版上限补齐")
 
 
 def first_armor_trim_template(state: "State") -> Optional[str]:

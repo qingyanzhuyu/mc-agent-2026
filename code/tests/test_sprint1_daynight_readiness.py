@@ -287,9 +287,8 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             },
             health=20.0,
             is_day=True,
-            pos=(0.5, 8.0, 0.5),  # 一把满耐久铁镐够从这里挖到钻石层，不触发补镐门槛。
         )
-        memo_for(post_pick).record_seen("lava_source", "lava", [3, 8, 0])
+        memo_for(post_pick).record_seen("lava_source", "lava", [3, 64, 0])
         completed_pick = completed | {"minecraft:story/iron_tools"}
         self.assertAlmostEqual(
             survival_readiness_multiplier(GOAL_MAP["obtain_armor"], GOAL_MAP["obtain_armor"], post_pick, completed_pick),
@@ -360,7 +359,6 @@ class TestSurvivalReadinessGates(unittest.TestCase):
                 armor_points=armor_kwargs.get("armor_points"),
                 health=20.0,
                 is_day=True,
-                pos=(0.5, 8.0, 0.5),
             )
             completed_iron = completed_pick | {"minecraft:story/obtain_armor", "minecraft:story/lava_bucket"}
             ranked_geared = rank_actionable_goals(geared, GOALS, completed_advs=completed_iron, is_day=True)

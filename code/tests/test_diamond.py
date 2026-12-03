@@ -273,8 +273,8 @@ class DiamondTests(unittest.TestCase):
         self.assertNotIn("dig", ex.acts)
         world.assert_exhausted()
 
-    def test_copper_or_exhausted_iron_pick_is_insufficient(self):
-        for item, picks in (("copper_pickaxe", {"copper_pickaxe": 10}), (IRON, {IRON: 0})):
+    def test_copper_or_unknown_durability_is_insufficient(self):
+        for item, picks in (("copper_pickaxe", {"copper_pickaxe": 10}), (IRON, {})):
             with self.subTest(item=item):
                 world = DiamondWorld(items={item: 1}, blocks={ORE: "diamond_ore"}, exposed=(ORE,), picks=picks)
                 ex, state = world.session()
