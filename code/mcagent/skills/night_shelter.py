@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 _CARDINAL_DIRS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _BOX_FACES = tuple((dx, 0, dz) for dx, dz in _CARDINAL_DIRS) + ((0, -1, 0), (0, 1, 0))
 _WORK_POLL_S = 15.0
+_WORK_WAIT_MIN_S = 0.2
 _WORK_CREEPER_RADIUS = 8
 _MINING_SAFE_SAMPLE_GAP_S = 4.0
 _SPAWN_PIT_RADIUS = 2
@@ -2682,7 +2683,11 @@ class NightShelter(Skill):
         while True:
             work_due = time.monotonic() >= min(next_work_check, lease_due)
             status_at = state.status_at
-            st = state.refresh_status(ex.client, max_age_s=0 if work_due else min(1.0, interval * 0.5))
+            st = state.refresh_status(
+                ex.client, max_age_s=0 if work_due else min(1.0, interval * 0.5), force_network=work_due,
+            )
+            if work_due:
+                card_hit("C-629", "洞内工位或炉批复核到期，绕过状态复用窗口")
             fresh_work_status = work_due and state.status_at > status_at
             if st.get("alive") is False:
                 return "dead"
@@ -2728,11 +2733,17 @@ class NightShelter(Skill):
             remaining = wake_deadline - now
             if remaining <= 0:
                 return "exit" if dawn else "stay"
+            if not dawn:
+                until_work = min(next_work_check, lease_due) - now
+                if until_work <= 0:
+                    # Retire overdue wakeups; the retry still considers all ready leases.
+                    last_work_check = now
+                    lease_due = math.inf
+                    next_work_check = now + _WORK_WAIT_MIN_S
+                    card_hit("C-629", "到期复核未唤醒，推进炉批游标并短等后重试")
+                remaining = min(remaining, max(_WORK_WAIT_MIN_S, until_work))
             if interval > 0:
-                if not dawn:
-                    remaining = min(remaining, min(next_work_check, lease_due) - now)
-                if remaining > 0:
-                    time.sleep(min(interval, remaining))
+                time.sleep(min(interval, remaining))
             yield rec("shelter_wait", {"mode": info["kind"], "tod": st.get("time_of_day"), "hp": hp})
 
     def _safer_stair_exit(
