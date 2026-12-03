@@ -31,8 +31,8 @@ from .field import (
 )
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import (
-    EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, IRON_LEASE_RADIUS, FurnaceLease, IronWindowDeferred,
-    SMELTING_STATIONS,
+    EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, IRON_LEASE_RADIUS, IRON_LEASE_RETRY_RADIUS,
+    FurnaceLease, IronWindowDeferred, SMELTING_STATIONS,
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
     view_iron_lease, window_open_timeout,
 )
@@ -217,15 +217,12 @@ def _nearby_iron_lease(
 ) -> FurnaceLease | None:
     st = state.snapshot()
     pos = st.get("pos")
-    if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+    try:
+        origin = block_cell(pos)
+    except Replan:
         return None
-    if near_departure:
-        if not _dry_furnace_stance(st):
-            return None
-        try:
-            origin = block_cell(pos)
-        except Replan:
-            return None
+    if near_departure and not _dry_furnace_stance(st):
+        return None
     dim = str(st.get("dimension") or "overworld")
     book = lease_book_for(state)
     leases = (book.active_leases(dimension=dim) if lead_s is None
@@ -234,9 +231,14 @@ def _nearby_iron_lease(
         if lease.expected_output != "iron_ingot":
             continue
         if not near_departure:
-            if math.dist(pos, lease.pos) <= IRON_LEASE_RADIUS:
-                return lease
-            continue
+            distance = math.dist(pos, lease.pos)
+            if distance > IRON_LEASE_RADIUS:
+                continue
+            if lease.pickup_failures and (distance > IRON_LEASE_RETRY_RADIUS
+                    or book.iron_approach_deferred(lease.pos, dimension=lease.dimension, origin=origin)):
+                card_hit("C-759", "跳过回收失败且仍过远或在路线退避中的铁炉租约")
+                continue
+            return lease
         # Field furnaces may be at foot or head height, but not on another mining level.
         if (lease.count > 0 and not lease.pickup_failures and abs(origin[1] - lease.pos[1]) <= 1
                 and math.dist(pos, block_center(lease.pos)) <= 6.0

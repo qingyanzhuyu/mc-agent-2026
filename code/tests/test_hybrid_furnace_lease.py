@@ -144,7 +144,7 @@ class NightDiamondIronPickupTests(unittest.TestCase):
 
         lease = self.lease()
         self.book.record_iron_pickup_failure(lease, origin=(0, 64, 0))
-        self.now += 6  # Backed-off ready_at is now within 12s, but the route still failed.
+        self.now += 110  # The batch is mature, but departure should not wait on the failed route.
         self.assertEqual(self.select().skill.name, "mine_diamond")
 
         self.lease()
@@ -496,7 +496,7 @@ class HybridFurnaceTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 4)
         self.assertEqual(book.active_leases(), [])
 
-    def test_three_stalled_pickups_release_lease_and_stop_priority_dispatch(self):
+    def test_two_stalled_pickups_release_lease_and_stop_priority_dispatch(self):
         world = FurnaceWorld([_station_view()], items={
             "raw_iron": 4, "coal": 1, "iron_ingot": 1, "furnace": 1,
         }, pos=(8.5, 64, 0.5))
@@ -511,22 +511,32 @@ class HybridFurnaceTests(unittest.TestCase):
             # Expire both the lease retry and the Executor's same-origin stall cache.
             executor_clock.monotonic.side_effect = lambda: time.monotonic() + clock.return_value - 100.0
             lease = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=100.0)
-            for attempt in range(3):
+            for attempt in range(2):
                 decision = planner.choose_proactive_survival(state)
                 self.assertIsNotNone(decision)
                 self.assertTrue(decision.skill.args["collect_only"])
                 with self.assertRaisesRegex(Replan, "stalled_early"):
                     drive(decision.skill, ex, state)
-                if attempt < 2:
-                    self.assertIs(book.get_lease(FURNACE), lease)
-                    self.assertEqual(lease.pickup_failures, attempt + 1)
                 self.assertIsNone(planner.choose_proactive_survival(state))
-                clock.return_value += 61.0
+                if attempt == 0:
+                    self.assertIs(book.get_lease(FURNACE), lease)
+                    clock.return_value = 219.9
+                    world.st["pos"] = [9.5, 64, 0.5]
+                    state.set_status(world.status())
+                    self.assertFalse(has_ready_iron_lease(state))
+                    self.assertTrue(SmeltIron().can_start(state))
+                    world.st["pos"] = [8.5, 64, 0.5]
+                    state.set_status(world.status())
+                    clock.return_value = 220.0
             self.assertIsNone(book.get_lease(FURNACE))
             self.assertIsNone(planner.choose_proactive_survival(state))
             self.assertTrue(SmeltIron().can_start(state))
             drive(SmeltIron(count=4), ex, state)
-        self.assertEqual(move.call_count, 3)
+            clock.return_value = 459.9
+            self.assertTrue(book.iron_approach_deferred(FURNACE, dimension="overworld", origin=(8, 64, 0)))
+            clock.return_value = 460.0
+            self.assertFalse(book.iron_approach_deferred(FURNACE, dimension="overworld", origin=(8, 64, 0)))
+        self.assertEqual(move.call_count, 2)
         local, = [tuple(req["pos"]) for op, req in world.calls if op == "place"]
         self.assertNotEqual(local, FURNACE)
         self.assertEqual(world.ops(), [
@@ -748,15 +758,16 @@ class HybridFurnaceTests(unittest.TestCase):
                 with patch.object(world, "move_to", side_effect=ApiError("path_not_found", "no route")):
                     with self.assertRaisesRegex(Replan, "path_not_found"):
                         drive(SmeltIron(collect_only=True), ex, state)
-                clock.return_value += 60.0
 
             miss()
-            miss()
+            clock.return_value = 130.0
+            world.st["pos"] = [3.5, 64, 0.5]
+            state.set_status(world.status())
             drive(SmeltIron(collect_only=True), ex, state)
             self.assertEqual((state.count("iron_ingot"), lease.count), (3, 1))
             world.st["pos"] = list(start)
             state.set_status(world.status())
-            clock.return_value += 60.0
+            clock.return_value = 220.0
             miss()
             self.assertIs(book.get_lease(FURNACE), lease)
 

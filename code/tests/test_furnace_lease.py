@@ -14,7 +14,7 @@ from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.furnace_lease import FurnaceLeaseBook, collect_leased, lease_book_for
-from mcagent.skills.iron import SmeltIron
+from mcagent.skills.iron import SmeltIron, has_ready_iron_lease
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
@@ -165,6 +165,36 @@ class FurnaceLeaseCheckpointTests(unittest.TestCase):
         )
         batch, = restored.active_leases()
         self.assertEqual((batch.pos, batch.count, batch.returns_empty_bucket), (FURNACE, 0, True))
+
+
+class IronPickupRouteBackoffTests(unittest.TestCase):
+    def test_failed_far_lease_does_not_block_local_smelting(self):
+        target = (41, 64, 0)
+        world = FurnaceWorld([], items={"raw_iron": 4, "coal": 1})
+        world.blocks[target] = "furnace"
+        ex, state = world.session()
+        book = lease_book_for(state)
+        planner = RulePlanner(target_goal="iron_tools")
+        with patch.object(book, "_clock", return_value=100.0) as clock:
+            lease = book.register_lease(target, input_item="raw_iron", count=4, ready_at=100.0)
+            pickup = planner.choose_proactive_survival(state).skill
+            self.assertTrue(pickup.args["collect_only"])
+            with (patch.object(world, "move_to", side_effect=ApiError("path_not_found", "旧炉无路")),
+                  self.assertRaisesRegex(EnvBlocked, "path_not_found")):
+                drive(pickup, ex, state)
+
+            for elapsed in (30.0, 60.0, 120.0):
+                with self.subTest(elapsed=elapsed):
+                    clock.return_value = 100.0 + elapsed
+                    self.assertFalse(has_ready_iron_lease(state))
+                    self.assertIsNone(planner.choose_proactive_survival(state))
+                    self.assertTrue(SmeltIron().can_start(state))
+
+            # Beyond the failed origin and within 24 blocks, the old batch can still be collected.
+            world.st["pos"] = [18.5, 64.0, 0.5]
+            state.set_status(world.status())
+            self.assertTrue(has_ready_iron_lease(state))
+            self.assertIs(book.get_lease(target), lease)
 
 
 def open_timeout():

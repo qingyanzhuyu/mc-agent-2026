@@ -28,9 +28,9 @@ SMELTING_STATIONS: tuple[str, ...] = ("furnace", "blast_furnace", "smoker")
 STATION_SECONDS_PER_ITEM: dict[str, float] = {"furnace": 10.0, "blast_furnace": 5.0, "smoker": 5.0}
 IRON_LEASE_PICKUP_LEAD_S = 2.0
 IRON_LEASE_RADIUS = 48.0
+IRON_LEASE_RETRY_RADIUS = 24.0
 _CHECKPOINT_MAX_AGE_S = 2 * 60 * 60
-_IRON_LEASE_PICKUP_RETRY_S = 15.0
-_IRON_LEASE_MAX_PICKUP_FAILURES = 3
+_IRON_LEASE_MAX_PICKUP_FAILURES = 2
 _IRON_WINDOW_RETRY_S = 60.0
 _IRON_WINDOW_REPEAT_RETRY_S = 120.0
 _IRON_APPROACH_RETRY_S = 120.0
@@ -381,26 +381,28 @@ class FurnaceLeaseBook:
             return self._leases.pop(key, None)
 
     def iron_approach_deferred(
-        self, pos: Sequence[int | float], *, dimension: str, origin: tuple[int, int, int],
+        self, pos: Sequence[int | float], *, dimension: str, origin: Cell | None = None,
     ) -> bool:
         dim, cell = _norm_dim(dimension), _norm_pos(pos)
         with self._lock:
             now = self._clock()
             return any(
                 dim == ldim and cell == target and now < until
-                and math.dist(origin, start) < _IRON_APPROACH_ORIGIN_RADIUS
+                and (origin is None or math.dist(origin, start) < _IRON_APPROACH_ORIGIN_RADIUS)
                 for (ldim, target, start), until in self._iron_approach_failures.items()
             )
 
     def record_iron_approach_failure(
-        self, pos: Sequence[int | float], *, dimension: str, origin: tuple[int, int, int],
+        self, pos: Sequence[int | float], *, dimension: str, origin: Cell,
+        retry_s: float = _IRON_APPROACH_RETRY_S,
     ) -> None:
         with self._lock:
             now = self._clock()
             failures = self._iron_approach_failures
             for key in [key for key, until in failures.items() if until <= now]:
                 del failures[key]
-            failures[(_norm_dim(dimension), _norm_pos(pos), origin)] = now + _IRON_APPROACH_RETRY_S
+            key = (_norm_dim(dimension), _norm_pos(pos), origin)
+            failures[key] = max(failures.get(key, now), now + retry_s)
 
     def record_iron_pickup_failure(self, lease: FurnaceLease, *, origin: tuple[int, int, int]) -> None:
         """Defer pickup, then release after repeated failures without forgetting the failed approach."""
@@ -409,22 +411,21 @@ class FurnaceLeaseBook:
             if self._leases.get(key) is not lease:
                 return
             lease.pickup_failures += 1
+            retry_s = _IRON_APPROACH_RETRY_S * 2 ** (lease.pickup_failures - 1)
+            # Route backoff is local to the failed origin, not part of the batch ETA.
+            self.record_iron_approach_failure(lease.pos, dimension=lease.dimension, origin=origin, retry_s=retry_s)
             if lease.pickup_failures >= _IRON_LEASE_MAX_PICKUP_FAILURES:
-                self.record_iron_approach_failure(lease.pos, dimension=lease.dimension, origin=origin)
-                del self._leases[key]
-            else:
-                lease.ready_at = max(
-                    lease.ready_at, self._clock() + IRON_LEASE_PICKUP_LEAD_S + _IRON_LEASE_PICKUP_RETRY_S,
-                )
+                self.complete_lease(lease.pos, dimension=lease.dimension)
+                card_hit("C-759", "两次接近失败后释放铁炉租约，保留路线退避")
 
     def iron_window_deferred(self, lease: FurnaceLease) -> bool:
         with self._lock:
             return lease._window_retry_at is not None and self._clock() < lease._window_retry_at
 
     def iron_pickup_deferred(self, lease: FurnaceLease) -> bool:
-        """Distinguish route retry delay from a batch still smelting."""
+        """Whether a failed pickup has a live route backoff, regardless of origin."""
         with self._lock:
-            return lease.pickup_failures > 0 and lease.ready_at > self._clock() + IRON_LEASE_PICKUP_LEAD_S
+            return lease.pickup_failures > 0 and self.iron_approach_deferred(lease.pos, dimension=lease.dimension)
 
     def record_iron_window_timeout(self, lease: FurnaceLease) -> float:
         """Back off from the failure receipt; zero means the lease is no longer active."""
