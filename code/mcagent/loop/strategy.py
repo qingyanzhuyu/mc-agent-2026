@@ -802,7 +802,11 @@ class StrategyOrchestrator:
         if mine_wait and fallback_skill_decision is not None:
             card_hit("C-318", "已有矿道恢复期限，不采纳异步兜底技能")
         explore_waiting = base_dec.idle_wake_on == ROUTINE_EXPLORE_WAKE
-        if (
+        if base_dec.idle_wake_on == "day":
+            # Leave any safe local work to the idle filler.
+            if p.strategy == "llm":
+                card_hit("C-882", "夜间驻留至天亮，跳过异步技能兜底")
+        elif (
             fallback_skill_decision is not None
             and not base_dec.stop_episode
             and not base_dec.routine_goal_explore_exhausted
@@ -812,7 +816,7 @@ class StrategyOrchestrator:
             and (base_dec.skill is None or base_dec.routine_fallback)
         ):
             return p.rules._gate_surface_dispatch(state, fallback_skill_decision)
-        if p.strategy == "llm" and not (
+        elif p.strategy == "llm" and not (
             base_dec.mine_recovery or explore_waiting or mine_wait or base_dec.routine_goal_explore_exhausted
         ):
             dispatch_async_skill_fallback(self, state, recent_failures, base_dec=base_dec)

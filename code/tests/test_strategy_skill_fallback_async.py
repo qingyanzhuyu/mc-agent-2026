@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.goals import GoalSpec
+from mcagent.loop.policy import PlanDecision
 from mcagent.loop.starter_skills import CraftGear, GatherWood, MineStone, ScoutIsland
 from mcagent.planner import llm as llm_mod
 from mcagent.planner.llm import LLMClient, LLMError
@@ -129,6 +130,34 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.assertEqual((decision.source, decision.skill.name), ("rule", "gather_wood"))
         _wait_worker(planner)
         self.assertEqual(self.prompts, [])
+
+    def _stocked_night_mine(self) -> None:
+        self.state = _fresh_state(pos=[0.5, 23.0, 0.5], on_ground=True, is_day=False, time_of_day=16000)
+        memo_for(self.state).set_mine_shaft((0, 64, 0), lowest_y=23, lowest_pos=(0, 23, 0))
+        self.state.set_inventory({"items": [
+            {"name": "stone_pickaxe", "count": 1, "slot": 0},
+            *({"name": "cobblestone", "count": 64, "slot": slot} for slot in range(1, 5)),
+        ]})
+
+    def test_day_wake_idle_does_not_dispatch_skill_fallback(self) -> None:
+        self._stocked_night_mine()
+        planner = self._planner()
+        for advance in (0, 40):
+            decision = self._select(planner, advance)
+            self.assertIsNone(decision.skill)
+            self.assertEqual(decision.idle_wake_on, "day")
+            self.assertEqual(self.prompts, [])
+
+    def test_day_wake_idle_does_not_adopt_ready_skill_fallback(self) -> None:
+        self._stocked_night_mine()
+        planner = self._planner()
+        with patch.object(planner.rules, "choose", return_value=PlanDecision(None, "idle", "无战术技能")):
+            self.assertIsNone(self._select(planner).skill)
+        self.assertEqual(len(self.prompts), 1)
+
+        decision = self._select(planner)
+        self.assertIsNone(decision.skill)
+        self.assertEqual(decision.idle_wake_on, "day")
 
     def test_shortest_cooldown_of_eligible_gather_fallback_defers_dispatch(self) -> None:
         self._inventory(wooden_pickaxe=1)
