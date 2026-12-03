@@ -111,6 +111,7 @@ from .diamond_push import (
 from .flee_retry import flee_stall_active
 from .floating_surface import FloatingSurfaceBudget
 from .gear_table_wait import GearTableBlocked, gear_table_block
+from .goal_environment import goal_env_hold, record_goal_env_failure
 from .goals import (
     CORE_MAINLINE_GOALS, FIRST_IRON_GOALS, FIRST_IRON_TERMINAL_GOALS,
     DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
@@ -1315,6 +1316,15 @@ class RulePlanner:
             remember_mine_exit_block(state)
         key = skill.attempted_scope
         gid = self._last_selected_goal_id
+        if (gid not in CORE_MAINLINE_GOALS and (goal := self.ledger_map.get(gid)) is not None
+                and _goal_uses_skill(goal.for_state(state), skill.name) and record_goal_env_failure(gid, state, error)):
+            # The goal owns the retry deadline; a second local block must not mask it.
+            self._environment_blocks.pop(key, None)
+            self._environment_blocks.pop(f"goal:{gid}:fast_env", None)
+            self._quick_env_fails.pop(gid, None)
+            self.clear_observation_streak(key)
+            self._last_selected_goal_id = None
+            return
         if (not isinstance(error, BedWindowPause) and gid in SMALL_GOALS and elapsed_s is not None
                 and _goal_uses_skill(self.ledger_map[gid], skill.name)):
             if elapsed_s < 1.0:
@@ -1938,8 +1948,6 @@ class RulePlanner:
     def blocked_targets(self, state: State, target_goals: Any, *, refresh: bool = True) -> dict[str, EnvBlocked]:
         if refresh:
             self.refresh_environment_blocks(state)
-        if not self._environment_blocks:
-            return {}
 
         def blocked_branch(goal: GoalSpec, seen: set[str]) -> Optional[EnvBlocked]:
             if goal.id in seen:
@@ -1951,7 +1959,7 @@ class RulePlanner:
                     block = blocked_branch(prereq, seen)
                     if block is not None:
                         return block
-            return self._block_for_goal(goal, state)
+            return goal_env_hold(goal.id, state) or (self._block_for_goal(goal, state) if self._environment_blocks else None)
 
         targets = {}
         for gid in normalize_goal_ids(target_goals):
@@ -2171,6 +2179,8 @@ class RulePlanner:
                 continue
             if not goal_opportunity_available(parent, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
                 continue
+            if goal_env_hold(parent.id, state):
+                continue
             parent = parent.for_state(state)
             seen.add(parent.id)
             inst, why = self._expand_unmet_prereq_chain(parent, state, seen)
@@ -2271,7 +2281,7 @@ class RulePlanner:
 
         return None, "", eff_args
 
-    def expand_objective_skill(self, state: State) -> tuple[Optional[Skill], str]:
+    def expand_objective_skill(self, state: State, *, record_env_miss: bool = False) -> tuple[Optional[Skill], str]:
         """针对 `target_goal` 展开下一个可启动技能；无法展开时返回 `(None, 明确原因)`。"""
         self._last_selected_goal_id = None
         self._last_expand_cooldown = self._last_expand_mine_retry = None
@@ -2285,7 +2295,7 @@ class RulePlanner:
             if not goal_opportunity_available(goal, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
                 return None, f"目标 {goal.id} 尚缺现场机会或物资"
         opportunity_reasons: list[tuple[str, str]] = []
-        ranked = self._rank(state, opportunity_reasons=opportunity_reasons)
+        ranked = self._rank(state, opportunity_reasons=opportunity_reasons, record_env_miss=record_env_miss)
         if not ranked:
             if opportunity_reasons:
                 return None, "；".join(reason for _, reason in opportunity_reasons[:3])
@@ -3204,7 +3214,7 @@ class RulePlanner:
         urgent = self.choose_survival_or_safe_mode(state)
         if urgent is not None:
             return replace(urgent, objective_deferred=True) if urgent.skill is None else urgent
-        inst, reason = self.expand_objective_skill(state)
+        inst, reason = self.expand_objective_skill(state, record_env_miss=True)
         if inst is not None:
             if inst.name == ReturnToOverworld.name:
                 card_hit("C-609", "主世界战役目标先执行返门，保留原目标")
@@ -3270,6 +3280,7 @@ class RulePlanner:
         self, state: State, *, ignore_mainline_suspensions: bool = False,
         opportunity_reasons: Optional[list[tuple[str, str]]] = None,
         probe_first_iron: bool = False,
+        record_env_miss: bool = False,
     ) -> list[GoalPlanStep]:
         self._extract_pos(state)
         active_goals = self.active_goals
@@ -3295,7 +3306,10 @@ class RulePlanner:
             status, memo = state.snapshot(), memo_for(state)
 
             def chain_available(chain):
-                if miss := chain_opportunity_reason(chain, state, status, memo, completed_advs=self.completed_advancements):
+                if miss := chain_opportunity_reason(
+                    chain, state, status, memo, completed_advs=self.completed_advancements,
+                    record_env_miss=record_env_miss,
+                ):
                     card_hit("C-314", f"规则战术跳过 {miss[1]}")
                     opportunity_reasons.append(miss)
                     return False
@@ -3363,6 +3377,10 @@ class RulePlanner:
         # over another goal that happens to use the same skill.
         matched_goal = self.ledger_map.get(selected) if selected else None
         gid = selected if matched_goal is not None and _goal_uses_skill(matched_goal, skill_name) else None
+        if (not ok and gid is not None and gid not in CORE_MAINLINE_GOALS and self._observed_state is not None
+                and record_goal_env_failure(gid, self._observed_state)):
+            self._last_selected_goal_id = None
+            return gid  # The probe used its final retry, not a second independent stop-loss budget.
 
         if gid is None:
             for g in self.active_goals:
@@ -4093,7 +4111,7 @@ class RulePlanner:
         iron_rush = self.first_iron_rush(state)
         iron_cooling = not iron_rush and self._first_iron_phase(state) and self._first_iron_cooldown(state) is not None
         opportunity_reasons: list[tuple[str, str]] = []
-        ranked = self._rank(state, opportunity_reasons=opportunity_reasons)
+        ranked = self._rank(state, opportunity_reasons=opportunity_reasons, record_env_miss=True)
         explore_reason = ""
         if not ranked:
             # 驯服等已观测机会，不为找驯服物或动物触发定向外迁。

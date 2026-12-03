@@ -304,7 +304,7 @@ class StrategyOrchestrator:
         bootstrap = not self.is_iron_complete(state)
         core_active = not focused and post_iron_core_active(state, rules.completed_advancements)
 
-        def rank_key(c: objective.ObjectiveCandidate) -> tuple[bool, bool, int, bool, float]:
+        def rank_key(c: objective.ObjectiveCandidate) -> tuple[bool, bool, bool, int, bool, float]:
             root = rules.ledger_map[c.goal_id]
             step = rules.ledger_map[c.missing_prereqs[0]] if c.missing_prereqs else root
             is_focused = root.id in focused
@@ -325,6 +325,7 @@ class StrategyOrchestrator:
             if bootstrap and step.id == "prep_wood" and root.id in _STARTUP_MILESTONES:
                 mult *= 1.6
             return (
+                not c.env_retry,
                 is_focused,
                 c.sleep_now,
                 c.progression_priority or (post_iron_core_priority(root.id) if core_active else 0),

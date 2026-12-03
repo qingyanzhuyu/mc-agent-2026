@@ -288,6 +288,7 @@ class MainLoop:
         self._tier3_last_escape_at: float = -math.inf
         self._checkpoint_achieved_goals: set[str] = set()
         self._checkpoint_lease_signature: tuple[tuple, ...] = ()
+        self._checkpoint_goal_env_revision = 0
         self._last_roadside_scan_at: float = float(self._clock())
         self._last_roadside_scan_pos: Optional[tuple[float, float, float]] = self._pos_tuple(self.state.st)
         self._last_roadside_scan_dim: Optional[str] = (
@@ -908,11 +909,14 @@ class MainLoop:
             return
         try:
             leases = []
-            if memo_for(self.state).load_checkpoint(path, furnace_leases_out=leases) and leases:
-                book = lease_book_for(self.state)
-                if book.import_leases(leases):
-                    self._checkpoint_lease_signature = book.checkpoint_signature()
-                    card_hit("C-260", "启动时从检查点恢复熔炉租约")
+            memo = memo_for(self.state)
+            if memo.load_checkpoint(path, furnace_leases_out=leases):
+                self._checkpoint_goal_env_revision = memo.goal_env_revision
+                if leases:
+                    book = lease_book_for(self.state)
+                    if book.import_leases(leases):
+                        self._checkpoint_lease_signature = book.checkpoint_signature()
+                        card_hit("C-260", "启动时从检查点恢复熔炉租约")
         except Exception as e:
             self.log(f"[loop] 加载检查点失败 ({path}): {e}")
 
@@ -924,9 +928,12 @@ class MainLoop:
             book = lease_book_for(self.state)
             signature = book.checkpoint_signature()
             changed = signature != self._checkpoint_lease_signature
-            if only_if_leases_changed and not changed:
+            memo = memo_for(self.state)
+            revision = memo.goal_env_revision
+            if only_if_leases_changed and not changed and revision == self._checkpoint_goal_env_revision:
                 return
-            memo_for(self.state).save_checkpoint(path, furnace_leases=book.export_leases())
+            memo.save_checkpoint(path, furnace_leases=book.export_leases())
+            self._checkpoint_goal_env_revision = revision
             self._checkpoint_lease_signature = signature
             if changed:
                 card_hit("C-260", "活跃熔炉租约变更已写入检查点")
@@ -2071,6 +2078,9 @@ class MainLoop:
                     observe_allay_approach(self.executor, self.state)
                     observe_gear_table_wait(self.executor, self.state)
                     decision = self.planner.select(self.state, list(self.recent_failures))
+                    if (self.config.checkpoint_path and
+                            memo_for(self.state).goal_env_revision != self._checkpoint_goal_env_revision):
+                        self._save_checkpoint_if_configured(only_if_leases_changed=True)
                 if decision.skill is None:
                     if decision.safety_escape:
                         self._end_dispatch_idle("safety_escape")
@@ -2519,6 +2529,9 @@ class MainLoop:
                                     else set(self._server_advancements)
                                 ),
                             )
+                        if (self.config.checkpoint_path and
+                                memo_for(self.state).goal_env_revision != self._checkpoint_goal_env_revision):
+                            self._save_checkpoint_if_configured(only_if_leases_changed=True)
                         active_skill = None
                         if needs_session_recovery:
                             if self.config.stop_on_death and (is_real_death or self._is_dead_now()):

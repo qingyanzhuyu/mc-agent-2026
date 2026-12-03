@@ -20,7 +20,7 @@ from ..cardhit import card_hit
 from ..runtime import State
 from ..skills.combat_scene import MIN_COMBAT_HEALTH
 from ..skills.items import STONE_OR_BETTER_PICKS, best_pickaxe
-from ..skills.world_memo import memo_for
+from ..skills.world_memo import GoalEnvRank, memo_for
 from .llm import LLMClient, LLMError
 
 if TYPE_CHECKING:
@@ -117,6 +117,7 @@ class ObjectiveCandidate:
     unscouted_resource: bool = False
     progression_priority: int = 0
     sleep_now: bool = False
+    env_retry: bool = False
 
 
 @dataclass(frozen=True)
@@ -226,11 +227,13 @@ def _format_hub_suspension_info(goal: "GoalSpec", susp: Any) -> SuspendedGoalInf
 
 def _local_opportunity_suspension(
     goal: "GoalSpec", node: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *,
-    completed_advs=(),
+    completed_advs=(), record_env_miss: bool = False,
 ) -> Optional[SuspendedGoalInfo]:
     from ..loop.objective_opportunities import local_opportunity_reason
 
-    if not (reason := local_opportunity_reason(node, state, status, memo, completed_advs=completed_advs)):
+    if not (reason := local_opportunity_reason(
+        node, state, status, memo, completed_advs=completed_advs, record_env_miss=record_env_miss,
+    )):
         return None
     if node is not goal:
         reason = f"前置「{node.title}」：{reason}"
@@ -278,6 +281,7 @@ def _unscouted_lava_suspension(
 def _objective_suspension(
     probe, state: State, goal: "GoalSpec", chain: Sequence["GoalSpec"], memo: WorldResourceMemo,
     status: dict, hub_suspensions: Mapping[str, Any],
+    *, record_env_miss: bool = False,
 ) -> Optional[SuspendedGoalInfo]:
     from ..loop.objective_opportunities import objective_opportunity_reason
 
@@ -301,13 +305,14 @@ def _objective_suspension(
     for node in reversed(chain):
         if info := _local_opportunity_suspension(
             goal, node, state, status, memo, completed_advs=probe.completed_advancements,
+            record_env_miss=record_env_miss,
         ):
             return info
 
     goals_mod, _ = _loop_modules()
     probe.target_goal = goal.id
     probe.active_goals = goals_mod.resolve_active_goals(probe.ledger, include_stages=probe.include_stages, target_goal=goal.id)
-    skill, reason = probe.expand_objective_skill(state)
+    skill, reason = probe.expand_objective_skill(state, record_env_miss=record_env_miss)
     # A survival-only fallback is not a step that advances this objective.
     if skill is None or probe._last_selected_goal_id is None:
         return cannot_expand(reason)
@@ -400,6 +405,7 @@ def collect_objective_candidates(
     """收集可展开的目标，按当前可行动的核心阶段挂起支线。"""
     from ..loop.context import is_daytime
     from ..loop.diamond_push import diamond_goal_priority, diamond_push_ready, post_iron_core_active, post_iron_core_priority
+    from ..loop.goal_environment import goal_env_rank, goal_env_scope
     from ..loop.objective_opportunities import immediate_opportunity_ready
     from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
 
@@ -418,6 +424,7 @@ def collect_objective_candidates(
         allowed_stage_set = set(eff_stages)
         active_pool = tuple(g for g in all_goals if g.stage in allowed_stage_set and g.id not in tier_exclusions)
     memo = memo_for(state)
+    scope = goal_env_scope(state)
     susp_hub_map = hub_suspensions or {}
     abandoned_set = set(abandoned_goals or ())
     focused = set(goals_mod.normalize_goal_ids(focus_goals))
@@ -477,15 +484,16 @@ def collect_objective_candidates(
             clamp_budget(g.budget_s), marginal_roi=roi, sleep_now=sleep_now,
             progression_priority=(PICK_RESTORE_PRIORITY if restoring else
                                   diamond_goal_priority(g.id, chain[0].id) if diamond_ready else 0),
+            env_retry=any(goal_env_rank(memo, scope, node.id, state) == GoalEnvRank.RETRY_LAST for node in chain),
         ))
-    diamond_active = diamond_ready and any(c.progression_priority for c in eligible)
+    diamond_active = diamond_ready and any(c.progression_priority and not c.env_retry for c in eligible)
     core_active = focus_ids is None and post_iron_core_active(state, completed_advs)
     if diamond_active or core_active or restore_pick:
         def priority(candidate):
             return candidate.progression_priority or (post_iron_core_priority(candidate.goal_id) if core_active else 0)
 
-        core_priority = max((priority(c) for c in eligible if c.progression_priority != PICK_RESTORE_PRIORITY),
-                            default=0)
+        core_priority = max((priority(c) for c in eligible
+                             if c.progression_priority != PICK_RESTORE_PRIORITY and not c.env_retry), default=0)
         if core_priority:
             allowed = []
             for c in eligible:
@@ -506,6 +514,8 @@ def collect_objective_candidates(
             eligible = allowed
         if core_priority or restore_pick:
             eligible.sort(key=lambda c: (c.sleep_now, priority(c)), reverse=True)
+    if any(c.env_retry for c in eligible):
+        eligible.sort(key=lambda c: c.env_retry)
     # Keep recorded wake conditions ahead of transient checks in compact prompts.
     suspended.sort(key=lambda item: not item.wake_on)
     return eligible, suspended
@@ -521,9 +531,10 @@ def format_objective_candidate_line(item: ObjectiveCandidate) -> str:
         prereq_tag = f"前置=缺({short}{more})"
     else:
         prereq_tag = "前置=缺原料"
+    retry_tag = " | 环境退避后末位复查" if item.env_retry else ""
     return (
         f"- {item.goal_id}: {item.title} | {item.score}分 | 预计剩余{item.est_remaining_cost_s:.0f}s "
-        f"| 默认预算{item.default_budget_s:.0f}s | {prereq_tag}"
+        f"| 默认预算{item.default_budget_s:.0f}s | {prereq_tag}{retry_tag}"
     )
 
 
@@ -572,6 +583,7 @@ def resolve_objective(
     exclude_goals: Collection[str] = (),
     source: str = "llm", now: Optional[float] = None,
     check_night_risk: bool = False,
+    record_env_miss: bool = False,
 ) -> tuple[Optional[Objective], list[str]]:
     """校验候选字典并构造 `Objective`；不合法返回 `(None, 错误原文列表)`。"""
     from ..loop.context import is_daytime
@@ -635,7 +647,9 @@ def resolve_objective(
         return None, [f"目标 {goal_id} 依赖尚未探明的地标 {list(unmet)}，请先通过岛体检或探索发现后再选"]
     probe = _make_probe_planner(state, **common_kw)
     probe._allow_diamond_prereqs = bool(focus_goals)
-    if info := _objective_suspension(probe, state, goal, chain, memo, status, hub_suspensions or {}):
+    if info := _objective_suspension(
+        probe, state, goal, chain, memo, status, hub_suspensions or {}, record_env_miss=record_env_miss,
+    ):
         from ..loop.context import scrub_sensitive_text
 
         reason = scrub_sensitive_text(info.message)
