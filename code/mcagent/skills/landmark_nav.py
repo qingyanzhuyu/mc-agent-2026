@@ -17,7 +17,7 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from . import nav
 from .base import failure, rec
 from .buried_landmark import BuriedTravel, FINGERPRINTS, access_route, blocked_access, is_buried, nearby_shaft_route
-from .items import NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare
+from .items import NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, norm_dim
 from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, feet_pos
 from .world_memo import WorldResourceMemo, memo_for
@@ -42,13 +42,12 @@ class LandmarkRouteBlocked(EnvBlocked):
 
 
 def _norm_dim(state: State) -> str:
-    raw = (state.st or {}).get("dimension") or "overworld"
-    dim = bare(str(raw)).strip().lower()
+    dim = norm_dim((state.st or {}).get("dimension")).lower()
     if dim in ("nether", "the_nether"):
         return "the_nether"
     if dim in ("end", "the_end"):
         return "the_end"
-    return dim or "overworld"
+    return dim
 
 
 def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension: str) -> list[tuple[int, int, int]]:

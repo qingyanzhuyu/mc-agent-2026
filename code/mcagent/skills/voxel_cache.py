@@ -19,7 +19,7 @@ from typing import Any, Optional
 from ..cardhit import card_hit
 from ..client import ApiError, Client, _block_update_radius, _is_falling_block, _is_local_block_error, _neighbor_cells
 from .terrain_view import block_name_ttl
-from .items import bare
+from .items import bare, norm_dim
 
 Cell = tuple[int, int, int]
 _MAX_CACHE_ENTRIES = 2048
@@ -42,7 +42,8 @@ def _client_revision(client: Any) -> int:
 
 
 def _norm_dim(dimension: Any) -> str:
-    return str(dimension or "overworld").strip() or "overworld"
+    # Namespaced cache keys must stay distinct from bare keys.
+    return norm_dim(dimension, strip_namespace=False)
 
 
 def _norm_cell(pos: Any) -> Optional[Cell]:

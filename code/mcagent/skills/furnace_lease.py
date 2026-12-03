@@ -18,6 +18,7 @@ from ..runtime import Executor, Replan, State
 from .base import failure, rec
 from .furnace import load_furnace
 from .items import bare
+from .items import norm_dim as _norm_dim
 from .recipes import craft_recipe
 from .sightline import Cell, Point3, block_cell
 from .windows import _positive_count, _take, window_amount, window_section, window_view
@@ -65,10 +66,6 @@ _SMELT_OUTPUTS: dict[str, str] = {
     "kelp": "dried_kelp", "chorus_fruit": "popped_chorus_fruit", "wet_sponge": "sponge",
     "cactus": "green_dye", "sea_pickle": "lime_dye",
 }
-
-
-def _norm_dim(dimension: Any) -> str:
-    return bare(dimension).strip() or "overworld"
 
 
 def _norm_pos(pos: Any) -> tuple[int, int, int]:

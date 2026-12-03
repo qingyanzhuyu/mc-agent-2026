@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import math
 import unittest
+from dataclasses import replace
 from threading import Event
 from unittest.mock import patch
 
 from mcagent.client import FATAL, ApiError
 from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, reset_world_memo
-from mcagent.loop.goals import GoalPlanStep, rank_actionable_goals
+from mcagent.loop.goals import GoalPlanStep, compute_goal_marginal_rois, rank_actionable_goals
 from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.runtime import State
 from mcagent.skills import Skill, base as skill_base
@@ -236,6 +237,29 @@ class SharedSubgraphMarginalRoiTests(unittest.TestCase):
         compat = GoalPlanStep(ledger[0], ledger[0], (ledger[0],), 5, 50.0, 0.1)
         self.assertEqual(compat.shared_dependents, 1)
         self.assertIsNone(compat.marginal_roi)
+
+    def test_shared_prereq_chain_keeps_order_and_skips_completed_nodes_before_stopout(self) -> None:
+        state = self._empty_state()
+        done = "minecraft:story/upgrade_tools"
+        shared = GoalSpec("shared", "shared", "T0_PREP", 0, "gather_wood", est_cost_s=10, done_advancements=(done,))
+        left = replace(shared, id="left", done_advancements=(), prereq_goals=("shared",))
+        right = replace(left, id="right", prereq_goals=("absent", "shared"))
+        root = replace(left, id="root", tier="T2", score=30, prereq_goals=("right", "left"))
+        ledger = (root, left, right, shared)
+
+        for opts, expected_chain, expected_roi in (
+            ({}, (shared, right, left, root), 0.75),
+            ({"completed_advs": {done}, "suspended_goals": {"shared"}}, (right, left, root), 1.0),
+        ):
+            with self.subTest(opts=opts):
+                step = rank_actionable_goals(state, ledger, target_goal=root.id, **opts)[0]
+                self.assertEqual(step.chain, expected_chain)
+                self.assertEqual(step.marginal_roi, expected_roi)
+                self.assertEqual(compute_goal_marginal_rois(state, ledger, **opts)[root.id], expected_roi)
+
+        opts = {"suspended_goals": {"shared"}}
+        self.assertEqual(rank_actionable_goals(state, ledger, **opts), [])
+        self.assertEqual(compute_goal_marginal_rois(state, ledger, **opts), {})
 
 
 class RoadsideIncrementalScanTests(unittest.TestCase):

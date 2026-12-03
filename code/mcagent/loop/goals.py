@@ -2820,6 +2820,46 @@ def compute_hub_goal_ids(
     return frozenset(gid for gid, cnt in counts.items() if cnt >= threshold)
 
 
+def _collect_unmet_chain(
+    root: GoalSpec,
+    state: State,
+    by_id: Mapping[str, GoalSpec],
+    *,
+    completed_advs: Collection[str],
+    ep_goal_fails: Optional[Mapping[str, int]],
+    ep_goal_elapsed: Optional[Mapping[str, float]],
+    suspended_goals: Collection[str],
+    memo: Any,
+    allow_diamond_prereqs: bool = False,
+) -> Optional[list[GoalSpec]]:
+    """Return unmet goals in prerequisite-first order, or None for a blocked chain."""
+    chain: list[GoalSpec] = []
+    seen: set[str] = set()
+
+    def _walk(node: GoalSpec, is_root: bool) -> bool:
+        if node.id in seen:
+            return True
+        if not is_root and is_prereq_satisfied(node, state, completed_advs, memo=memo):
+            return True
+        if node.id in suspended_goals or is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed):
+            return False
+        if not goal_opportunity_available(node, state, memo=memo, allow_diamond_prereqs=allow_diamond_prereqs):
+            return False
+        for pid in node.active_prereqs(state):
+            parent = by_id.get(pid)
+            if parent is not None and not _walk(parent, False):
+                return False
+        seen.add(node.id)
+        chain.append(node)
+        return True
+
+    if not _walk(root, True):
+        return None
+    if len(chain) > 1:
+        card_hit("C-535", "共用遍历构建含未满足前置的目标链")
+    return chain
+
+
 def compute_goal_marginal_rois(
     state: State,
     active_goals: Collection[GoalSpec],
@@ -2838,29 +2878,6 @@ def compute_goal_marginal_rois(
     by_id = {g.id: g for g in goals_tuple}
     target_ids = set(normalize_goal_ids(target_goal))
 
-    def _unmet_chain(root: GoalSpec) -> Optional[list[GoalSpec]]:
-        chain: list[GoalSpec] = []
-        seen: set[str] = set()
-
-        def _walk(node: GoalSpec, is_root: bool) -> bool:
-            if node.id in seen:
-                return True
-            if not is_root and is_prereq_satisfied(node, state, completed_advs, memo=resolved_memo):
-                return True
-            if node.id in suspended_goals or is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed):
-                return False
-            if not goal_opportunity_available(node, state, memo=resolved_memo):
-                return False
-            for pid in node.active_prereqs(state):
-                parent = by_id.get(pid)
-                if parent is not None and not _walk(parent, False):
-                    return False
-            seen.add(node.id)
-            chain.append(node)
-            return True
-
-        return chain if _walk(root, True) else None
-
     chains: list[tuple[GoalSpec, list[GoalSpec]]] = []
     node_dependents: dict[str, set[str]] = {}
     for g in goals_tuple:
@@ -2868,7 +2885,10 @@ def compute_goal_marginal_rois(
             continue
         if g.id not in target_ids and goal_defers_to_smelting(g, state, completed_advs):
             continue
-        chain = _unmet_chain(g)
+        chain = _collect_unmet_chain(
+            g, state, by_id, completed_advs=completed_advs, ep_goal_fails=ep_goal_fails,
+            ep_goal_elapsed=ep_goal_elapsed, suspended_goals=suspended_goals, memo=resolved_memo,
+        )
         if not chain:
             continue
         if (
@@ -3214,36 +3234,6 @@ def rank_actionable_goals(
     diamond_ready = not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day))
     status = state.snapshot() if core_active or diamond_ready else None
 
-    def _unmet_chain(root: GoalSpec) -> Optional[list[GoalSpec]]:
-        chain: list[GoalSpec] = []
-        seen: set[str] = set()
-
-        def _walk(node: GoalSpec, is_root: bool) -> bool:
-            if node.id in seen:
-                return True
-            if not is_root and is_prereq_satisfied(node, state, completed_advs, memo=resolved_memo):
-                return True
-            if node.id in suspended_goals:
-                return False
-            if is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed):
-                return False
-            if not goal_opportunity_available(node, state, memo=resolved_memo,
-                                              allow_diamond_prereqs=allow_diamond_prereqs):
-                return False
-            for pid in node.active_prereqs(state):
-                parent = by_id.get(pid)
-                if parent is None:
-                    continue
-                if not _walk(parent, False):
-                    return False
-            seen.add(node.id)
-            chain.append(node)
-            return True
-
-        if not _walk(root, True):
-            return None
-        return chain
-
     # 第 1 遍：收集所有可执行、未达成、未止损的 (root_goal, chain)，并统计共享子图依赖度
     actionable_chains: list[tuple[GoalSpec, list[GoalSpec]]] = []
     node_dependents: dict[str, set[str]] = {}
@@ -3261,7 +3251,11 @@ def rank_actionable_goals(
             and not all(check_item_expr(state, expr) for expr in g.prereq_items)
         ):
             continue
-        chain = _unmet_chain(g)
+        chain = _collect_unmet_chain(
+            g, state, by_id, completed_advs=completed_advs, ep_goal_fails=ep_goal_fails,
+            ep_goal_elapsed=ep_goal_elapsed, suspended_goals=suspended_goals, memo=resolved_memo,
+            allow_diamond_prereqs=allow_diamond_prereqs,
+        )
         if not chain:
             continue
         if (

@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from itertools import chain
 from math import floor
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
 from ..runtime import Replan
@@ -102,6 +102,16 @@ _MAX_DURABILITY = {
 def bare(name: object) -> str:
     """去掉 `minecraft:` 前缀。"""
     return str(name or "").removeprefix("minecraft:")
+
+
+def norm_dim(dim: Any, *, strip_namespace: bool = True) -> str:
+    """Trim a dimension key and default to overworld without changing its case."""
+    raw = str(dim or "")
+    name = raw.removeprefix("minecraft:") if strip_namespace else raw
+    key = name.strip() or "overworld"
+    if key != raw:
+        card_hit("C-535", "共用维度归一化处理非原样键")
+    return key
 
 
 def _remaining_from_used(stack: Mapping, maximum: int) -> int:

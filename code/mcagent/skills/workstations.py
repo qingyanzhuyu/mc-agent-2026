@@ -21,7 +21,7 @@ from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
 from .furnace_lease import lease_book_for
-from .items import SkillTerrain, bare, best_axe, best_pickaxe
+from .items import SkillTerrain, bare, best_axe, best_pickaxe, norm_dim
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import voxel_cache_for
 from .world_memo import BED_BLOCKS, CATEGORY_BLOCKS, memo_for
@@ -85,10 +85,7 @@ def is_station_block(name: Any) -> bool:
 
 
 def _norm_dim(state: Any, dimension: Optional[str]) -> str:
-    if dimension:
-        return str(dimension).removeprefix("minecraft:").strip().lower() or "overworld"
-    raw = _state_snap(state).get("dimension") or "overworld"
-    return str(raw).removeprefix("minecraft:").strip().lower() or "overworld"
+    return norm_dim(dimension or _state_snap(state).get("dimension")).lower()
 
 
 def record_placed_station(
