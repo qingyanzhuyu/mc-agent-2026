@@ -139,34 +139,6 @@ class FoodAndNightIronTests(unittest.TestCase):
         state.set_status(world.status())
         self.assert_dispatch(planner.select(state, []), "smelt_iron")
 
-    def test_first_iron_combined_wake_uses_relocation_scope(self):
-        for predicate, regional in (
-            ("reachable_iron_route", True),
-            ("exposed_iron", True),
-            ("station_ready:furnace", False),
-        ):
-            with self.subTest(predicate=predicate):
-                _, state = self.ready_stone_world().session()
-                rules = RulePlanner(gate_first_iron=True, clock=lambda: self.now)
-                iron = rules.choose(state)
-                self.assert_dispatch(iron, "smelt_iron")
-                rules.record_environment_block(
-                    iron.skill,
-                    EnvBlocked("当前无可用铁路或工位", missing_predicate=predicate,
-                               searched_volume="nearby", wake_on="cell_or_inventory_changed"),
-                    state,
-                )
-                self.assertTrue(rules.first_iron_rush(state))
-                if not regional:
-                    self.assert_dispatch(rules.choose(state), "scout_island", radius=12)
-                    continue
-                for radius in (32, 36):
-                    self.assert_dispatch(rules.choose(state), "scout_island", radius=radius)
-                self.assert_dispatch(rules.choose(state), "survey_island", sectors=2, radius=48)
-                waiting = rules.choose(state)
-                self.assertIsNone(waiting.skill, waiting.reason)
-                self.assertEqual(waiting.cooldown_remaining_s, 30)
-
     def test_iron_cooldown_dispatches_ready_side_work_or_reports_remaining_time(self):
         names = ("smelt_iron", "craft_iron_gear", "gather_wood", "mine_stone")
         for side_skill in (None, PlantSeed.name, "survey_island"):

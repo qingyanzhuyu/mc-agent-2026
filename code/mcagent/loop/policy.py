@@ -3512,7 +3512,7 @@ class RulePlanner:
         iron_rush: bool = False,
         chunk_wake: bool = False,
     ) -> tuple[Optional[Skill], str, Optional[float]]:
-        """常规交替探图；首镐前仅为活动的区域挂起选择跨区外迁。"""
+        """常规交替探图；夜间树冠受困时只允许安全的短程陆地恢复。"""
         if is_underground(state):
             decision = self.choose_urgent_survival_or_safe_mode(state) or self._choose_surface_return(
                 state, "地下不能用地表探索兜底",
@@ -3762,7 +3762,7 @@ class RulePlanner:
     def _campaign_explore_decision(
         self, state: State, skill: Optional[Skill], reason: str, target: Optional[tuple[str, EnvBlocked]],
         *, ranked_goal_id: Optional[str] = None,
-        iron_rush: bool = False, chunk_wake: bool = False, explore_cooldown: Optional[float] = None,
+        iron_rush: bool = False, explore_cooldown: Optional[float] = None,
     ) -> Optional[PlanDecision]:
         if skill is not None and skill.name not in ("scout_island", "survey_island"):
             return PlanDecision(skill, "rule", reason, objective_deferred=skill.name == ReturnToSurface.name)
@@ -3786,8 +3786,10 @@ class RulePlanner:
             return PlanDecision(skill, "rule", reason, routine_fallback=True)
         cell = self._env_recovery_cell(state)
         attempts = self._env_recovery_counts.get(cell, 0)
-        if chunk_wake and skill is None:
-            if explore_cooldown is not None:
+        if iron_rush and target[1].wake_on == "chunk_moved":
+            if skill is not None:
+                card_hit("C-372", f"首镐换区块脱困：{skill.name} {skill.args['radius']} 格")
+            elif explore_cooldown is not None:
                 return PlanDecision(None, "idle", "等待首镐外迁技能就绪",
                                     cooldown_remaining_s=explore_cooldown)
             elif attempts >= _FIRST_IRON_SURVEY_AFTER:
@@ -3809,10 +3811,6 @@ class RulePlanner:
         if skill is None:
             return None
         self._env_recovery_counts[cell] = attempts + 1
-        if chunk_wake:
-            card_hit("C-372", f"首镐换区块脱困：{skill.name} {skill.args['radius']} 格")
-            if target[1].wake_on == "cell_or_inventory_changed":
-                card_hit("C-610", f"{target[1].missing_predicate} 区域挂起，派发 {skill.name} {skill.args['radius']} 格")
         return PlanDecision(skill, "rule", reason, environment_recovery=True)
 
     def choose(self, state: State, *, shelter_fallback: Optional[PlanDecision] = None) -> PlanDecision:
@@ -3913,14 +3911,9 @@ class RulePlanner:
                 explore_reason = "首镐主轴无可启动步骤"
             env_target = self._blocked_recovery_target(state)
             env_goal_id = None
-            chunk_wake = False
             if env_target is not None:
-                env_goal_id, error = env_target
-                explore_reason = f"目标 {env_goal_id} 因环境挂起（{error.missing_predicate}）"
-                chunk_wake = iron_rush and any(
-                    (failure := block.active_failure) is not None and failure.error is error and failure.regional
-                    for block in self._environment_blocks.values()
-                )
+                env_goal_id, block = env_target
+                explore_reason = f"目标 {env_goal_id} 因环境挂起（{block.missing_predicate}）"
             if env_goal_id is None and not iron_cooling:
                 if SmeltIron.waiting_for_pick_replacement(state):
                     return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
@@ -3942,14 +3935,14 @@ class RulePlanner:
                 survey_reason=f"{explore_reason}，先扇区外扩体检",
                 scout_reason=f"{explore_reason}，外迁探索",
                 iron_rush=iron_rush,
-                chunk_wake=chunk_wake,
+                chunk_wake=env_target is not None and env_target[1].wake_on == "chunk_moved",
             )
             if fb_skill is None and is_underground(state):
                 return self._choose_surface_return(state, "地下不能用地表探索兜底")
             if (
                 decision := self._campaign_explore_decision(
                     state, fb_skill, fb_reason, env_target, ranked_goal_id=top_goal_id,
-                    iron_rush=iron_rush, chunk_wake=chunk_wake, explore_cooldown=fb_cooling,
+                    iron_rush=iron_rush, explore_cooldown=fb_cooling,
                 )
             ) is not None:
                 return decision
