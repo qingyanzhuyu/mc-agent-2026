@@ -1015,6 +1015,7 @@ def dig_with_recovery(
     *,
     collect: bool = True,
     before_retry: Callable[[], Iterator[dict]] | None = None,
+    check_stance: Callable[[dict], None] | None = None,
 ) -> Generator[dict, None, dict]:
     """上游 §4.2：换到安全站位且目标仍在时重挖一次；可在补挖前复查工具。"""
     if has_active_furnace_lease(state, pos):
@@ -1027,6 +1028,8 @@ def dig_with_recovery(
             raise
         yield rec("dig", pos=pos, error_code=code)
         st = state.refresh_status(ex.client, max_age_s=0)
+        if check_stance is not None:
+            check_stance(st)
         cur = st.get("pos")
         if (
             not cur or not st.get("ready") or not st.get("alive", True) or st.get("sneaking")
@@ -1042,6 +1045,8 @@ def dig_with_recovery(
             raise
         yield rec("move_to", ex.move_to(pos=stand, rng=0.35), pos=stand)
         after = state.refresh_status(ex.client, max_age_s=0)
+        if check_stance is not None:
+            check_stance(after)
         arrived = after.get("pos")
         if (
             not arrived or not after.get("ready") or not after.get("alive", True)
