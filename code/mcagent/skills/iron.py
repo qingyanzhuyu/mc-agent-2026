@@ -3244,18 +3244,23 @@ class SmeltIron(Skill):
                     # 水路绕行可能在身体高度拆掉同一封堵格。
                     has_water = (not sealed and not start_excluded and not cooled_cuts
                                  and any(column_has_water(ex, cut) for cut in available))
-                    if has_water:
-                        if long_trip and (self._trip_lease is not None or shaft_steps > 0):
-                            raise _TripRetreat("下一阶未证实干路，保留出口不封堵")
-                        # Long trips without a shaft or lease mark the wet start rather than sealing it.
+                    retreat_limit = 4 if blocked_heading is not None else 2
+                    can_backtrack = len(waypoints) >= 2 and backtracks < retreat_limit
+                    if has_water and blocked_heading is None:
                         can_recover_water = not long_trip and (
                             shaft_steps > 0
                             or existing_shaft is not None
                             or mining_name(ex, (x, y + 2, z), dimension=dim, strict=True) in SOLID_SUPPORT
                         )
                         if can_recover_water and water_plug_failures < 2:
+                            now = time.monotonic()
+                            # Only plugs within the horizontal passage's floor-to-roof span matter here.
+                            excluded_cols = {
+                                (px, pz) for (px, py, pz), expires in cave_edges.values()
+                                if y - 1 <= py <= y + 2 and expires > now
+                            }
                             recovered, new_heading = yield from plug_or_detour_water(
-                                ex, state, (x, y, z), heading,
+                                ex, state, origin, heading, visited=visited, excluded_cols=excluded_cols,
                             )
                             if recovered:
                                 heading = new_heading
@@ -3267,14 +3272,9 @@ class SmeltIron(Skill):
                                     visited.add((nx, nz))
                                 continue
                             water_plug_failures += 1
-                        if not can_recover_water or water_plug_failures >= 2 or len(waypoints) < 2 or backtracks >= 2:
-                            water_blocked = True
-                            flooded_chunks.add((x // 16, z // 16))
-                            flooded_chunks.add(start_chunk)
-                            if long_trip:
-                                card_hit("C-676", "长趟无租约且首阶遇水，标记积水区块等待换区")
-                            break
-                    elif primary_route is None and not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
+                        if not can_recover_water or water_plug_failures >= 2:
+                            can_backtrack = False
+                    elif not has_water and primary_route is None and not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
                         start_excluded or cooled_cuts or _has_surface_obstacle(ex, available, surface=surface)
                     ):
                         if long_trip and self._trip_lease is not None:
@@ -3321,10 +3321,7 @@ class SmeltIron(Skill):
                     ):
                         break  # Search this dry level before backing out of the iron band.
                     # 沿已验证的阶梯后退一级尝试侧向分支。
-                    retreat_limit = 4 if blocked_heading is not None else 2
-                    if len(waypoints) >= 2 and backtracks < retreat_limit:
-                        if blocked_heading is not None and origin != block_cell(waypoints[-1]):
-                            break
+                    if can_backtrack and (blocked_heading is None or origin == block_cell(waypoints[-1])):
                         prev = waypoints[-2]
                         remember_trail()
                         # §4.1: range=1 可在邻格停步，这里必须落回上一阶的脚格。
@@ -3333,6 +3330,8 @@ class SmeltIron(Skill):
                         previous_cell = block_cell(prev)
                         if block_cell(status.get("pos") or state.pos) != previous_cell:
                             raise Replan("未确认退到上一阶，保留原阶梯轨迹供退出")
+                        if has_water and blocked_heading is not None:
+                            card_hit("C-751", "已封洞口回退途中遇水，不再横绕并确认退回上一矿阶路点")
                         backtracks += 1
                         if backtracks > 2:
                             card_hit("C-574", "已封自然洞口受阻，确认回退到第三级或第四级")
@@ -3345,6 +3344,16 @@ class SmeltIron(Skill):
                         preserve_bottom()
                         waypoints.pop()
                         continue
+                    if has_water:
+                        if long_trip and (self._trip_lease is not None or shaft_steps > 0):
+                            raise _TripRetreat("下一阶未证实干路，保留出口不封堵")
+                        water_blocked = True
+                        flooded_chunks.add((x // 16, z // 16))
+                        flooded_chunks.add(start_chunk)
+                        if blocked_heading is not None:
+                            card_hit("C-751", "洞口回退止于积水方向，按水路受阻退出")
+                        if long_trip:
+                            card_hit("C-676", "长趟无租约且首阶遇水，标记积水区块等待换区")
                     break
                 visited.add((pos[0], pos[2]))
                 budget = {}
@@ -3507,7 +3516,7 @@ class SmeltIron(Skill):
         branch_empty = False
         incomplete_branch = False
         branch_top = _IRON_BAND_TOP if high_shaft else _IRON_BRANCH_MAX_Y
-        cave_limited = blocked_heading is not None
+        cave_limited = not water_blocked and blocked_heading is not None
         searched_layer = not (water_blocked or local_blocked or cave_limited) and cur_end[1] <= branch_top
         if searched_layer:
             def skip_target(cell) -> bool:

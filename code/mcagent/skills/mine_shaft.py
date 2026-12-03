@@ -910,8 +910,9 @@ def _detour_check(
 def plug_or_detour_water(
     ex: Executor, state: State, origin: Sequence[int], heading: tuple[int, int], *,
     solid: frozenset[str] = SOLID_SUPPORT, allowed_picks: frozenset[str] = STONE_OR_BETTER_PICKS,
+    visited: Collection[tuple[int, int]] = (), excluded_cols: Collection[tuple[int, int]] = (),
 ) -> Generator[dict, None, tuple[bool, tuple[int, int]]]:
-    """遇水主动 1 格封堵，失败则侧向 90° 开凿 1–2 格水平绕行。"""
+    """遇水先封堵，失败则侧向开凿 1–2 格，避开已走或已封堵的 (x, z) 列。"""
     ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
     dx, dz = int(heading[0]), int(heading[1])
     fwd_col = [ox + dx, oy - 1, oz + dz]
@@ -941,6 +942,10 @@ def plug_or_detour_water(
         nx, ny, nz = ox, oy, oz
         for step_num in (1, 2):
             nxt = (nx + pdx, ny, nz + pdz)
+            col = (nxt[0], nxt[2])
+            if col in visited or col in excluded_cols:
+                card_hit("C-751", "水路水平绕行跳过已访问列或已封洞口列")
+                break
             if not safe_horizontal_cell(ex, nxt, solid=solid):
                 break
             try:

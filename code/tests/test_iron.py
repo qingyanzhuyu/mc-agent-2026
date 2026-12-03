@@ -32,6 +32,7 @@ from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
     branch_mine_level, column_has_water, horizontal_step, navigate_to_shaft, safe_horizontal_cell,
+    plug_or_detour_water,
     shaft_entry_cooling, shaft_entry_recently_blocked,
 )
 from mcagent.skills.mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
@@ -428,6 +429,65 @@ class MineStairRetreatTests(unittest.TestCase):
                 self.assertEqual(moves, east + east[-2::-1][:retreat_count] + (side if bypass else []))
                 if sealed:
                     self.assertEqual(world.blocks[plug], "cobblestone")
+
+    def test_prospect_retires_wet_detour_after_sealed_cave(self):
+        start = (0, 42, 0)
+        stairs = [(1, 41, 0), (2, 40, 0), (3, 39, 0)]
+        detour = (3, 39, 1)
+        blocked_cut, plug = (4, 38, 1), (4, 40, 1)
+        fork, fork_head = (1, 40, 1), (1, 42, 1)
+        water = (3, 37, -1)
+        for bypass in (True, False):
+            with self.subTest(bypass=bypass):
+                blocks = {(x, y + dy, z): "stone" for x, y, z in stairs for dy in (-1, 0, 1, 2)}
+                blocks.update({
+                    (0, 41, 0): "stone", (3, 38, 1): "stone", (3, 40, 1): "stone",
+                    (4, 37, 1): "stone", plug: "cobblestone", water: "water",
+                })
+                if bypass:
+                    blocks.update({(1, 39, 1): "stone", fork: "iron_ore", fork_head: "stone"})
+                else:
+                    blocks[(0, 44, 1)] = "water"  # Wet alternative at the final retreat stance.
+                world = ProspectingWorld(blocks=blocks, exposed_after={fork: fork_head})
+                world.st["pos"] = [0.5, 42.0, 0.5]
+                ex, state = world.session()
+                _cave_edges_for(state, state.world_scope())[(detour, blocked_cut)] = (plug, math.inf)
+                flow = SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False)
+
+                if bypass:
+                    drive(flow, ex)
+                    self.assertEqual(state.count("raw_iron"), 1)
+                    self.assertFalse(_flooded_chunks_for(world, "overworld"))
+                else:
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(flow, ex)
+                    self.assertEqual(blocked.exception.missing_predicate, "dry_iron_shaft")
+                    self.assertEqual(_flooded_chunks_for(world, "overworld"), {(0, 0)})
+
+                moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves, stairs + [detour] + stairs[::-1] + [fork if bypass else start])
+                self.assertEqual(world.blocks[plug], "cobblestone")
+                self.assertEqual(world.blocks[water], "water")
+
+    def test_water_detour_skips_visited_and_sealed_columns(self):
+        for excluded in ("visited", "excluded_cols"):
+            with self.subTest(excluded=excluded):
+                blocks = {(x, y, z): "stone" for x in range(-1, 3) for y in range(27, 34)
+                          for z in range(-2, 3)}
+                blocks.update({(0, 30, 0): "air", (0, 31, 0): "air", (1, 30, 0): "water"})
+                world = GridWorld(blocks=blocks, pos=[0.5, 30.0, 0.5], items={"stone_pickaxe": 1})
+                ex, state = world.session()
+
+                def flow():
+                    recovered, _ = yield from plug_or_detour_water(
+                        ex, state, (0, 30, 0), (1, 0), **{excluded: {(0, 1)}},
+                    )
+                    self.assertTrue(recovered)
+
+                drive(flow(), ex)
+                moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves, [(0, 30, -1)])
+                self.assertEqual(world.blocks[(0, 30, 1)], "stone")
 
     def test_prospect_prefers_side_cut_over_viable_collinear_cut_after_cave_retreat(self):
         approach, fork, tip = (1, 25, -1), (1, 24, 0), (2, 23, 0)
