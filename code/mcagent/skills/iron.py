@@ -2910,6 +2910,7 @@ class SmeltIron(Skill):
                 _IRON_EARLY_STALLS.pop(state, None)
         else:
             resume_target, resume_route = None, ()
+        resumed_shaft = (resume_route[0], resume_route[-1]) if resume_route else None
         cur0 = st0.get("pos") or state.pos
         start = block_cell(cur0)
         start_y = start[1]
@@ -3023,6 +3024,8 @@ class SmeltIron(Skill):
                 existing_shaft = approached_shaft
                 primary_entry = block_cell(approached_shaft["entry"])
                 saved_route = saved_shaft_route(approached_shaft)
+                if start[1] < primary_entry[1] and start == block_cell(approached_shaft["lowest_pos"]):
+                    resumed_shaft = primary_entry, start
             if _batch_footing(st0) and start[1] < start_y:
                 _IRON_EARLY_STALLS.pop(state, None)
             start_y = start[1]
@@ -3748,8 +3751,23 @@ class SmeltIron(Skill):
                 wake_on="chunk_moved",
             )
         shaft_steps = completed_steps - shaft_start_step
-        incomplete_high = high_shaft and not searched_layer and (shaft_steps > 0 or primary_route is not None)
-        if incomplete_high:
+        incomplete_high = False
+        # Reaching the old tail is not progress on a new stair. Keep the exit trail,
+        # but do not let a surface chunk change send prospecting back to this dead end.
+        if (resumed_shaft is not None and start == end == resumed_shaft[1]
+                and shaft_steps == 0 and not (searched_layer or local_blocked)
+                and iron_reentry_stance_safe(state.st)):
+            _check_ore_context(ex, state, prospect_epoch, trail_scope)
+            shaft_entry = resumed_shaft[0]
+            cool_shaft_entry(state, shaft_entry, dimension=dim)
+            _cool_iron_route(state, shaft_entry, dim)
+            card_hit("C-770", "续探旧井底零推进，冷却已走井口")
+            if end[1] <= _IRON_BAND_TOP + 4:
+                exhausted_shafts.update((start_chunk, (end[0] // 16, end[2] // 16),
+                                         (shaft_entry[0] // 16, shaft_entry[2] // 16)))
+                card_hit("C-770", "铁带附近旧井底无法下探或开支道，标记井口和井底区块耗尽")
+        elif high_shaft and not searched_layer and (shaft_steps > 0 or primary_route is not None):
+            incomplete_high = True
             local_blocked = True
             if primary_route is None:
                 remember_shallow_start(end[1])
