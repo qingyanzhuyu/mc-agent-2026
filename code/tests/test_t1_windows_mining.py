@@ -344,22 +344,25 @@ class MineStepTests(unittest.TestCase):
         self.assertEqual(world.calls, [("equip", {"item": "iron_pickaxe", "slot": "hand"})])
 
     def test_observed_column_leaves_floor_and_reaches_landing(self):
-        world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks={(1, y, 0): "stone" for y in range(62, 66)})
+        world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks={
+            (0, 63, 0): "stone", **{(1, y, 0): "stone" for y in range(62, 66)},
+        })
         ex, state = world.session()
         drive(mine_step(ex, state, (1, 63, 0)), ex)
         self.assertEqual(state.pos, [1.5, 63.0, 0.5])
-        self.assertEqual(world.blocks, {(1, 62, 0): "stone"})
+        self.assertEqual(world.blocks, {(0, 63, 0): "stone", (1, 62, 0): "stone"})
         self.assertEqual([op for op, _ in world.calls if op != "equip"], ["dig", "dig", "dig", "move_to"])
 
     def test_dangerous_observed_roof_fails_before_any_action(self):
-        world = ScriptedWorld(blocks={(1, 62, 0): "stone", (1, 66, 0): "gravel"})
+        world = ScriptedWorld(blocks={(0, 63, 0): "stone", (1, 62, 0): "stone", (1, 66, 0): "gravel"})
         ex, state = world.session()
         with self.assertRaises(MineStepUnsafe):
             drive(mine_step(ex, state, (1, 63, 0)), ex)
         self.assertEqual(ex.acts, [])
 
     def test_mine_step_persistent_dig_unconfirmed_raises_cut_unsafe_unless_moved(self):
-        world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks={(1, y, 0): "stone" for y in range(62, 66)})
+        blocks = {(0, 63, 0): "stone", **{(1, y, 0): "stone" for y in range(62, 66)}}
+        world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks=blocks)
         world.queue("equip", {"equipped": "iron_pickaxe"})
         world.queue("dig", ApiError("dig_unconfirmed", "first attempt unconfirmed"),
                     ApiError("dig_unconfirmed", "retry unconfirmed"))
@@ -369,7 +372,7 @@ class MineStepTests(unittest.TestCase):
         self.assertEqual(caught.exception.stage, "cut")
         world.assert_exhausted()
 
-        moved_world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks={(1, y, 0): "stone" for y in range(62, 66)})
+        moved_world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks=blocks)
         moved_world.queue("equip", {"equipped": "iron_pickaxe"})
 
         def walk_and_fail(w, **kwargs):

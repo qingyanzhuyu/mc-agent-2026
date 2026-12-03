@@ -1100,6 +1100,10 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     def grounded_at(status: dict, cell: Cell) -> bool:
         return status.get("on_ground") is True and cell_at(status) == cell and dry_same_world(status)
 
+    def centered(status: dict) -> bool:
+        px, _, pz = status["pos"]
+        return math.hypot(px - (cx + 0.5), pz - (cz + 0.5)) <= 0.35
+
     def guarded_status_ok(status: dict) -> bool:
         return (dry_same_world(status) and not status.get("on_fire")
                 and ex._preempt_epoch == cut_epoch and (state.safety_intent or {}).get("severity") != "urgent")
@@ -1265,10 +1269,34 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
 
     if not dry_same_world(start):
         raise Replan(f"探矿阶梯开工状态不安全: {diagnostic('前置', origin, start)}")
-    column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
+    # on_ground can mean the player's collision box rests on a neighboring tread.
+    # Keep passable entry cover (including verified thin snow); only surface cuts admit full snow as floor.
+    footing = _footing(ex, origin, max_age_s=MINING_PROBE_MAX_AGE_S, surface=True)
+    stance_solid = solid | {"snow_block"} if surface else solid
+    if not _safe_footing(footing, stance_solid, allow_cover=True):
+        card_hit("C-858", "脚格缺少干燥实底或净空，开挖前拒绝起步")
+        detail = diagnostic("前置", origin, start, footing)
+        raise MineStepUnsafe("stance", f"探矿阶梯起点未确认安全支撑: {detail}")
     if y != cy - 1 or abs(x - cx) + abs(z - cz) != 1:
-        detail = diagnostic("前置", landing, start, column[0])
+        detail = diagnostic("前置", landing, start)
         raise MineStepUnsafe("stance", f"阶梯落点须位于现场站位相邻方向且低一格: {detail}")
+    if not centered(start):
+        current = state.st
+        if not guarded_status_ok(current):
+            raise Replan(f"探矿阶梯回中前状态不安全: {diagnostic('前置', origin, current)}")
+        if not grounded_at(current, origin):
+            raise MineStepUnsafe("stance", f"探矿阶梯回中前未确认站稳: {diagnostic('前置', origin, current)}")
+        card_hit("C-858", "起点有实底但偏离中心，先回中再开凿")
+        current = yield from _recenter_stance(ex, state, [cx + 0.5, float(cy), cz + 0.5])
+        if not guarded_status_ok(current):
+            raise Replan(f"探矿阶梯回中后状态不安全: {diagnostic('回中后', origin, current)}")
+        if not (grounded_at(current, origin) and centered(current)):
+            raise MineStepUnsafe("stance", f"探矿阶梯回中未确认安全站位: {diagnostic('回中后', origin, current)}")
+        footing = _footing(ex, origin, force=True, surface=True)
+        if not _safe_footing(footing, stance_solid, allow_cover=True):
+            detail = diagnostic("回中后", origin, current, footing)
+            raise MineStepUnsafe("stance", f"探矿阶梯回中未确认安全支撑: {detail}")
+    column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
     if restricted and any(name not in _CLEAR_AIR for name in column[0][2:]):
         state.refresh_inventory(ex.client)
         for dy, name in zip((2, 1, 0), column[0][2:]):

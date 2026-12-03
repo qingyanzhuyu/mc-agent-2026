@@ -194,6 +194,7 @@ class Soak5hSeg01FixesTests(unittest.TestCase):
         """mine_step 站位失配应抛出 MineStepUnsafe(stage='stance')（仍兼容 Replan）。"""
         world = GridWorld(
             pos=(-53.5, 20.0, 18.3),
+            blocks={(-54, 19, 18): "stone"},
             items={"stone_pickaxe": 1},
         )
         ex, state = world.session()

@@ -13,10 +13,11 @@ from mcagent.skills.testing import drive
 class MineStepRecoveryTests(unittest.TestCase):
     target = (1, 65, 0)
     landing = (1, 63, 0)
+    origin_floor = (0, 63, 0)
 
     def setUp(self):
         self.world = ScriptedWorld(
-            blocks={(1, 62, 0): "stone", self.target: "grass_block"},
+            blocks={self.origin_floor: "stone", (1, 62, 0): "stone", self.target: "grass_block"},
             items={"stone_pickaxe": 1},
         )
         self.ex, self.state = self.world.session()
@@ -28,6 +29,55 @@ class MineStepRecoveryTests(unittest.TestCase):
 
     def run_step(self, **kwargs):
         return drive(mine_step(self.ex, self.state, self.landing, before_dig=self.allow_cut, **kwargs), self.ex)
+
+    def test_supported_edge_recenters_before_cutting(self):
+        self.world.st["pos"] = [0.5, 64.0, 0.95]
+
+        steps = self.run_step()
+
+        self.assertEqual(steps[0]["op"], "move_to")
+        self.assertEqual(steps[0]["result"]["pos"], [0.5, 64.0, 0.5])
+        self.assertNotIn(self.target, self.world.blocks)
+        self.assertEqual(self.state.pos, [1.5, 63.0, 0.5])
+
+    def test_ground_contact_on_neighbor_cannot_support_origin(self):
+        self.world.st["pos"] = [0.5, 64.0, 0.95]
+        del self.world.blocks[self.origin_floor]
+        self.world.blocks[(0, 63, 1)] = "stone"
+
+        with self.assertRaises(MineStepUnsafe) as caught:
+            self.run_step()
+
+        self.assertEqual(caught.exception.stage, "stance")
+        self.assertEqual(self.ex.acts, [])
+        self.assertEqual(self.world.blocks[self.target], "grass_block")
+
+    def test_recenter_receipt_without_actual_motion_does_not_allow_cut(self):
+        self.world.st["pos"] = [0.5, 64.0, 0.95]
+        self.world.queue("move_to", {"pos": [0.5, 64.0, 0.5]})
+
+        with self.assertRaises(MineStepUnsafe) as caught:
+            self.run_step()
+
+        self.assertEqual(caught.exception.stage, "stance")
+        self.assertEqual(self.ex.acts, ["move_to"])
+        self.assertEqual(self.world.blocks[self.target], "grass_block")
+
+    def test_recenter_rechecks_floor_before_cutting(self):
+        self.world.st["pos"] = [0.5, 64.0, 0.95]
+
+        def recenter_and_lose_floor(world, *, pos, **_):
+            world.st["pos"] = list(pos)
+            world.blocks.pop(self.origin_floor)
+            return {"pos": pos}
+
+        self.world.queue("move_to", recenter_and_lose_floor)
+        with self.assertRaises(MineStepUnsafe) as caught:
+            self.run_step()
+
+        self.assertEqual(caught.exception.stage, "stance")
+        self.assertEqual(self.ex.acts, ["move_to"])
+        self.assertEqual(self.world.blocks[self.target], "grass_block")
 
     def test_late_air_confirmation_continues_without_second_dig(self):
         def late_break(world, *, pos, **_):
@@ -62,7 +112,7 @@ class MineStepRecoveryTests(unittest.TestCase):
 
         self.assertEqual(self.ex.acts, ["equip", "dig", "dig", "move_to"])
         self.assertEqual(self.state.pos, [1.5, 63.0, 0.5])
-        self.assertEqual(self.world.blocks, {(1, 62, 0): "stone"})
+        self.assertEqual(self.world.blocks, {self.origin_floor: "stone", (1, 62, 0): "stone"})
 
     def test_preemption_during_wait_leaves_block_untouched(self):
         self.world.queue("dig", ApiError("dig_unconfirmed", "block remained"))

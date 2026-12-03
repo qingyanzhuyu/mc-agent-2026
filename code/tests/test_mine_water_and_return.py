@@ -51,8 +51,10 @@ class MineWaterAndReturnTests(unittest.TestCase):
         ):
             for batched in (False, True):
                 with self.subTest(cell=cell, name=name, batched=batched):
-                    world = GridWorld(blocks={(1, y, 0): "stone" for y in range(62, 67)},
-                                      items={"stone_pickaxe": 1})
+                    world = GridWorld(
+                        blocks={(0, 63, 0): "stone", **{(1, y, 0): "stone" for y in range(62, 67)}},
+                        items={"stone_pickaxe": 1},
+                    )
                     get_block = world.get_block
                     world.get_block = lambda pos: ({"name": name, "properties": props}
                                                    if tuple(pos) == cell else get_block(pos))
@@ -65,8 +67,10 @@ class MineWaterAndReturnTests(unittest.TestCase):
                     self.assertNotIn("dig", ex.acts)
 
     def test_prospect_on_y105_plateau_cuts_without_a_lower_site(self):
-        world = _PlateauWorld(pos=(0.5, 105, 0.5), items={"stone_pickaxe": 1},
-                              blocks={(1, y, 0): "stone" for y in range(103, 106)})
+        world = _PlateauWorld(
+            pos=(0.5, 105, 0.5), items={"stone_pickaxe": 1},
+            blocks={(0, 104, 0): "stone", **{(1, y, 0): "stone" for y in range(103, 106)}},
+        )
         ex, state = world.session()
         with closing(SmeltIron(count=1)._prospect(ex, state, _OreExclusions(), in_reach_only=False)) as prospect:
             def first_cut():

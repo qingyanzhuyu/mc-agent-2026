@@ -2458,6 +2458,7 @@ class SmeltIronTests(unittest.TestCase):
         start_y = 26
         blocks = {(x, y, 0): "stone" for x in range(1, 12)
                   for y in range(start_y - 1 - x, start_y)}
+        blocks[0, start_y - 1, 0] = "stone"
         world = IronWorld(blocks=blocks)
         world.st["pos"][1] = float(start_y)
         ex, state = world.session()
