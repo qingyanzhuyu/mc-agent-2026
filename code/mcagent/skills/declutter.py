@@ -1,7 +1,7 @@
 """Relieve inventory pressure in place without spending useful or reserved stock."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from math import dist
 from time import monotonic
 from typing import NamedTuple, TYPE_CHECKING
@@ -166,7 +166,7 @@ class DropUnconfirmed(Replan):
     """A drop returned, but the bag did not confirm losing the requested items."""
 
 
-def drop_junk_in_place(ex: Executor, state: State, *, target_slots: int):
+def drop_junk_in_place(ex: Executor, state: State, *, target_slots: int, protected: Collection[str] = ()):
     """Use the same allowlist, reservations and pickup backoff from any safe worksite."""
     scope, epoch = state.world_scope(), ex._preempt_epoch
     refresh_inventory(ex, state)
@@ -177,7 +177,9 @@ def drop_junk_in_place(ex: Executor, state: State, *, target_slots: int):
     while slots is not None and slots < target_slots:
         if state.world_scope() != scope or ex._preempt_epoch != epoch:
             raise Replan("就地清包被安全状态或世界变更中断")
-        plan = _pickup_backoff(state, [row for row in select_junk(state) if row[0] not in attempted])
+        plan = _pickup_backoff(state, [
+            row for row in select_junk(state) if row[0] not in attempted and row[0] not in protected
+        ])
         if not plan:
             return
         item, count = plan[0]
