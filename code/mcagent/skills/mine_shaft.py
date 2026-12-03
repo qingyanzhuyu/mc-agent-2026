@@ -15,6 +15,7 @@ from typing import Any
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State, _move_coordinate, safety_proximity_hostile
 from .base import failure, rec
+from .block_table import NAV_STATE_BLOCKS
 from .field import settle_local_status
 from .iron_trip import _trip_hostile_position
 from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, pick_placeable
@@ -648,6 +649,54 @@ def safe_horizontal_cell(
     return ok
 
 
+def _open_corridor_prefix(
+    ex: Executor, origin: Cell, direction: tuple[int, int], limit: int, *,
+    dimension: str, solid: frozenset[str], targets: set[str], ignored_targets: set[Cell],
+    visited: set[tuple[int, int]],
+) -> list[Cell]:
+    """Prove a narrow dry tunnel from names alone; unobserved or open side faces end the proof."""
+    x, y, z = origin
+    dx, dz = direction
+    # Don't fetch the rest of the corridor for a solid digging face.
+    ahead = ((x + dx, y, z + dz), (x + dx, y + 1, z + dz))
+    peek = section_mining_blocks(
+        ex, ahead, dimension=dimension, need_props=False, max_age_s=MINING_PROBE_MAX_AGE_S,
+    )
+    if any(bare(peek.get(cell, {}).get("name")) != "air" for cell in ahead):
+        return []
+    axis = [(x + dx * i, y, z + dz * i) for i in range(1, limit + 2)]
+    probes = {cell for foot in axis[:-1] for cells in _horizontal_cells(foot) for cell in cells}
+    blocks = section_mining_blocks(
+        ex, probes, dimension=dimension, need_props=False, max_age_s=MINING_PROBE_MAX_AGE_S,
+    )
+    names = {cell: bare(block.get("name")) for cell, block in blocks.items()}
+    walls = (solid | _SOLID_ENCLOSURE) - NAV_STATE_BLOCKS
+    prefix: list[Cell] = []
+    for foot, front in pairwise(axis):
+        fx, _, fz = foot
+        head = (fx, y + 1, fz)
+        if (fx, fz) in visited or names.get(foot) != "air" or names.get(head) != "air":
+            break
+        floor = (fx, y - 1, fz)
+        shell = [(fx, y + 2, fz), *(
+            (fx + sign * dz, by, fz - sign * dx) for sign in (-1, 1) for by in (y, y + 1)
+        )]
+        if (names.get(floor) not in solid or names[floor] in NAV_STATE_BLOCKS
+                or any(names.get(cell) not in walls for cell in shell)
+                or any(name != "air" and name not in walls
+                       for name in (names.get(front), names.get((front[0], y + 1, front[2]))))):
+            break
+        # A target that is also the floor must be inspected from the preceding cell.
+        if names[floor] in targets and floor not in ignored_targets:
+            break
+        prefix.append(foot)
+        # Stop alongside the first visible ore face, even outside the current /find_blocks
+        # radius. The landing scan can then apply stance-dependent skip_target rules.
+        if any(names[cell] in targets and cell not in ignored_targets for cell in shell):
+            break
+    return prefix
+
+
 def _cut_reachable(ex: Executor, status: Mapping[str, Any], cell: Cell) -> bool:
     if not has_mining_view(ex):
         return can_reach_block(ex, status, cell, reject_waterlogged=True)
@@ -1063,10 +1112,11 @@ def branch_mine_level(
     周期扫矿始终记账；允许顺采时才收伴生矿。一旦发现目标矿立即返回坐标。
     每组两翼完成后从下一脊柱节点续挖；无法安全推进时不重复同一组。
     excluded_bonus_ores 只过滤顺手采掘，不影响观察记账或主目标。
-    提供 prepare_picks 时由调用方检查具体开凿格；返回 None 时停止当前通道，不走隐式水绕行。
+    提供 prepare_picks 时由调用方检查具体开凿格；批量复用已挖通的空巷不需备镐。
+    返回 None 时停止当前通道；备镐/耐久守卫启用时不走隐式水绕行。
     observe_stance 在确认步进/回到主干道后记录落脚点，不接受近似回程或换站重试。
     before_dig(cell) 返回 False 时抛 MineStepUnsafe("budget")，不另开支道。
-    on_landing(origin, dest) 仅报告确认的向外步进，不报告顺采绕行或返回主干道。
+    on_landing(origin, dest) 仅报告确认的向外步进（批量移动只报告实际抵达前的相邻边）。
     独立备用矿道传 track_primary_shaft=False，不读写主井档案。
     progress 跨轮复用已核验的矿道空气；只有确实挖开且踏入的新格计入 cut_cells。
     advanced 记录本轮是否完成过水平步进，包括走过已开凿的格。
@@ -1111,6 +1161,8 @@ def branch_mine_level(
         (x, y + dy, z) for x, y, z in shaft_waypoints(state, shaft, target_y=shaft["lowest_y"])
         for dy in (-1, 0, 1, 2)
     } if memo is not None and (collect_bonus or before_dig is not None) else set()
+    ignored_faces = excluded_set | protected_shaft if before_dig is not None else excluded_set
+    strict_walk = any(hook is not None for hook in (observe_stance, before_dig, on_landing, progress))
     last_empty_scan = None
 
     def _scan() -> Generator[dict, None, list[list[int]]]:
@@ -1143,18 +1195,71 @@ def branch_mine_level(
         nonlocal last_empty_scan
         steps_done, last_scanned = 0, -1
         corridor_visited: set[tuple[int, int]] = set()
-        for step_idx in range(steps_budget):
-            if step_idx % stride == 0:
-                last_scanned = step_idx
+        scan_after_walk = False
+        while steps_done < steps_budget:
+            scanned_here = scan_after_walk or steps_done % stride == 0
+            if scanned_here:
+                last_scanned = steps_done
+                scan_after_walk = False
                 if (hits := (yield from _scan())):
                     return hits
-            _, cur_cell = _cur_cell(ex, state)
+            start, cur_cell = _cur_cell(ex, state)
             corridor_visited.add((cur_cell[0], cur_cell[2]))
             known_air_cells.add((cur_cell[0], cur_cell[1], cur_cell[2]))
             known_air_cells.add((cur_cell[0], cur_cell[1] + 1, cur_cell[2]))
             next_cell = (cur_cell[0] + direction[0], cur_cell[1], cur_cell[2] + direction[1])
             if (next_cell[0], next_cell[2]) in corridor_visited:
                 break
+            ahead_cells = (next_cell, (next_cell[0], next_cell[1] + 1, next_cell[2]))
+            remaining = steps_budget - steps_done
+            if scanned_here and remaining >= 3 and start.get("alive") is not False and _grounded_dry(start):
+                # Prove the whole segment after _scan, whose optional side work may move or dig.
+                scope, epoch = state.world_scope(), ex._preempt_epoch
+                prefix = _open_corridor_prefix(
+                    ex, cur_cell, direction, remaining, dimension=dimension, solid=solid,
+                    targets=target_set, ignored_targets=ignored_faces, visited=corridor_visited,
+                )
+                if len(prefix) >= 3:
+                    current, here = _cur_cell(ex, state)
+                    hostile = current.get("nearest_hostile")
+                    distance = hostile.get("dist") if isinstance(hostile, Mapping) else None
+                    if (here != cur_cell or not _same_world(start, current) or not _grounded_dry(current)
+                            or (before_dig is not None and (
+                                (type(distance) in (int, float) and distance < 8.0)
+                                or not dry_footing(ex, cur_cell, solid)
+                            ))):
+                        raise MineStepUnsafe("move", "支道空巷移步前站位或处境变化")
+                    if (state.world_scope() != scope or ex._preempt_epoch != epoch
+                            or (state.safety_intent or {}).get("severity") == "urgent"):
+                        raise Replan("interrupted: 支道空巷移步前被抢占")
+                    x, y, z = prefix[-1]
+                    dest = [x + 0.5, float(y), z + 0.5]
+                    card_hit("C-694", "沿批量核验的干燥支道空巷直行")
+                    res = _bounded_move_to(ex, dest, rng=0.5 if strict_walk else 1, timeout=20.0)
+                    yield rec("move_to", res, pos=dest, reason="herringbone_open_corridor")
+                    landed, here = _cur_cell(ex, state)
+                    if (here not in prefix or (strict_walk and here != prefix[-1])
+                            or not _same_world(start, landed) or not _grounded_dry(landed)
+                            or res.get("interrupted_by") or res.get("dimension_changed")
+                            or state.world_scope() != scope or ex._preempt_epoch != epoch
+                            or (state.safety_intent or {}).get("severity") == "urgent"
+                            or not dry_footing(ex, here, solid)):
+                        raise MineStepUnsafe("move", "支道空巷直行未确认安全落脚")
+                    walked = prefix.index(here) + 1
+                    for cell in prefix[:walked]:
+                        cx, cy, cz = cell
+                        corridor_visited.add((cx, cz))
+                        known_air_cells.update((cell, (cx, cy + 1, cz)))
+                        if on_landing is not None:
+                            on_landing(cur_cell, cell)
+                        cur_cell = cell
+                    steps_done += walked
+                    if progress is not None:
+                        progress.advanced = True
+                    if observe_stance is not None:
+                        observe_stance()
+                    scan_after_walk = True
+                    continue
             if not safe_horizontal_cell(
                 ex, next_cell, solid=solid, avoid_caves=True, known_air=known_air_cells, player_cell=cur_cell,
             ):
@@ -1182,9 +1287,8 @@ def branch_mine_level(
                     )
                 if not recovered_straight:
                     break
-            ahead = [cell for dy in (0, 1)
-                     if (cell := (next_cell[0], next_cell[1] + dy, next_cell[2])) not in excluded_set
-                     and (before_dig is None or cell not in protected_shaft)]
+                ahead_cells = (next_cell, (next_cell[0], next_cell[1] + 1, next_cell[2]))
+            ahead = [cell for cell in ahead_cells if cell not in ignored_faces]
             names = section_mining_blocks(ex, ahead, dimension=dimension, need_props=False)
             ahead_hits = [
                 list(cell) for cell in ahead
@@ -1230,7 +1334,7 @@ def branch_mine_level(
                 break
             known_air_cells.add((next_cell[0], next_cell[1], next_cell[2]))
             known_air_cells.add((next_cell[0], next_cell[1] + 1, next_cell[2]))
-            steps_done = step_idx + 1
+            steps_done += 1
             if progress is not None:
                 progress.advanced = True
                 progress.cut_cells += cut

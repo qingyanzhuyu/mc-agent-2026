@@ -1,14 +1,17 @@
-"""矿井水平步进与顺采失败的离线回归。"""
+"""矿井水平步进、鱼骨支道与顺采失败的离线回归。"""
 from __future__ import annotations
 
 import math
 import time
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
+from mcagent.skills import mine_shaft
 from mcagent.skills.base import failure
-from mcagent.skills.mine_shaft import branch_mine_level, horizontal_step
+from mcagent.skills.mine_shaft import BranchProgress, branch_mine_level, horizontal_step
+from mcagent.skills.mining import MineStepUnsafe
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 
@@ -76,6 +79,91 @@ class CoalDetourWorld(GridWorld):
                 self.on_failure()
             raise self.error
         return super().move_to(*args, pos=pos, **kwargs)
+
+
+class OpenCorridorWorld(GridWorld):
+    def __init__(self, changes):
+        blocks = {
+            (x, y, z): "stone"
+            for x in (-1, 0, 1)
+            for y in range(63, 68)
+            for z in range(18)
+            if (x, y, z) != (1, 63, 0)
+        }
+        blocks.update({(0, y, z): "air" for y in (64, 65) for z in range(9)})
+        blocks.update(changes)
+        super().__init__(blocks=blocks, items={"stone_pickaxe": 1})
+
+    def find_blocks(self, *, types, radius, limit):
+        return {"blocks": [
+            {"name": name, "pos": list(cell)} for cell, name in self.blocks.items()
+            if name in types and math.dist(self.st["pos"], cell) <= radius
+        ][:limit]}
+
+    def section_blocks(self, _ex, cells, **kwargs):
+        return {cell: self.get_block(cell) for cell in cells}
+
+
+class BranchTravelTests(unittest.TestCase):
+    def run_branch(self, world, **kwargs):
+        ex, state = world.session()
+        hits = []
+
+        def search():
+            hits.extend((yield from branch_mine_level(
+                ex, state, level_y=64, target_ores=("iron_ore",), scan_radius=3,
+                collect_bonus=False, track_primary_shaft=False, **kwargs,
+            )))
+
+        with patch.object(mine_shaft, "section_mining_blocks", side_effect=world.section_blocks):
+            steps = drive(search(), ex)
+        return hits, steps
+
+    def test_reuses_eight_open_cells_then_cuts_each_new_cell(self):
+        world, progress = OpenCorridorWorld({}), BranchProgress()
+        edges = []
+        hits, steps = self.run_branch(world, progress=progress, on_landing=lambda a, b: edges.append((a, b)))
+        moves = [block_cell(step["pos"]) for step in steps if step["op"] == "move_to"]
+        digs = [tuple(step["pos"]) for step in steps if step["op"] == "dig"]
+        self.assertEqual(hits, [])
+        self.assertEqual(moves, [(0, 64, z) for z in (*range(8, 17), 0)])
+        self.assertEqual(digs, [(0, y, z) for z in range(9, 17) for y in (65, 64)])
+        self.assertEqual(progress.cut_cells, 8)
+        self.assertEqual(edges, [((0, 64, z - 1), (0, 64, z)) for z in range(1, 17)])
+
+    def test_stops_alongside_exposed_ore_outside_the_initial_scan(self):
+        ore = (1, 65, 5)
+        world = OpenCorridorWorld({ore: "iron_ore"})
+        hits, steps = self.run_branch(world)
+        self.assertEqual(hits, [list(ore)])
+        self.assertEqual([block_cell(step["pos"]) for step in steps], [(0, 64, 5)])
+        self.assertEqual(block_cell(world.status()["pos"]), (0, 64, 5))
+
+    def test_stops_before_missing_floor_water_or_cave_at_fourth_cell(self):
+        for cell, name in (((0, 63, 4), "air"), ((1, 64, 4), "water"), ((1, 65, 4), "cave_air")):
+            with self.subTest(cell=cell, name=name):
+                world, progress = OpenCorridorWorld({cell: name}), BranchProgress()
+                hits, steps = self.run_branch(world, progress=progress)
+                self.assertEqual(hits, [])
+                self.assertEqual([(step["op"], block_cell(step["pos"])) for step in steps],
+                                 [("move_to", (0, 64, 3)), ("move_to", (0, 64, 0))])
+                self.assertTrue(progress.advanced)
+                self.assertEqual(progress.cut_cells, 0)
+                self.assertIn((0, 65, 3), progress.known_air)
+                self.assertNotIn((0, 64, 4), progress.known_air)
+
+    def test_does_not_record_an_unconfirmed_batch_landing(self):
+        class ShortLanding(OpenCorridorWorld):
+            def move_to(self, *args, pos, **kwargs):
+                return super().move_to(*args, pos=[pos[0], pos[1], pos[2] - 1], **kwargs)
+
+        world, progress = ShortLanding({}), BranchProgress()
+        edges = []
+        with self.assertRaises(MineStepUnsafe):
+            self.run_branch(world, progress=progress, on_landing=lambda a, b: edges.append((a, b)))
+        self.assertEqual(edges, [])
+        self.assertNotIn((0, 64, 8), progress.known_air)
+        self.assertFalse(any(op == "dig" for op, _ in world.calls))
 
 
 class MineShaftTests(unittest.TestCase):
