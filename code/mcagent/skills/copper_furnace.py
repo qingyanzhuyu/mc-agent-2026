@@ -10,7 +10,7 @@ from .base import failure, rec
 from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_RADIUS, RAW_LOG_FUELS, checked_smelting_station, collect_leased, lease_book_for,
 )
-from .iron_gear import copper_ingot_demand, copper_work_safe, has_outgrown_copper
+from .iron_gear import copper_ingot_demand, copper_work_safe
 from .items import bare
 from .sightline import STATION_EYE_REACH, can_reach_block
 from .windows import _put, _take, apply_window_ops, window_amount, window_section, window_view
@@ -122,7 +122,7 @@ def _can_work(state, st, dim):
 
 
 def _can_load(ex, state, st, pos, dim):
-    return (not has_outgrown_copper(state) and _can_work(state, st, dim) and _reachable(ex, st, pos)
+    return (_can_work(state, st, dim) and _reachable(ex, st, pos)
             and lease_book_for(state).get_lease(pos, dimension=dim) is None)
 
 
@@ -215,9 +215,6 @@ def reuse_iron_furnace_for_copper(ex, state, pos, kind, *, dimension, view=None,
     scope, epoch = state.world_scope(), ex._preempt_epoch
     st = _fresh_stance(ex, state, scope, epoch)
     source = "铁料清空后复用同炉"
-    if has_outgrown_copper(state):
-        card_hit("C-473", "已有铁镐或铁甲，收铁后不再转装铜炉")
-        return None
     if (scope[0] != bare(dimension) or not _can_load(ex, state, st, pos, scope[0])
             or not _load_deficit(state, source)):
         return None

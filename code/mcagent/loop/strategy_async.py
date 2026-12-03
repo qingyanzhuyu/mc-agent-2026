@@ -21,8 +21,6 @@ from ..planner.objective import Objective
 from ..runtime import State, _inv_fingerprint, _move_position
 from ..skills import Skill
 from ..skills.base import _COOLDOWN
-from ..skills.copper_smelt import SmeltCopper
-from ..skills.iron_gear import CraftCopperGear
 from ..skills.night_shelter import is_night_shelter_window
 from .context import is_daytime
 from .goals import is_goal_achieved
@@ -120,11 +118,9 @@ class SkillFallbackRetry:
 
 
 def _unblocked_registry(planner: "CampaignPlanner", state: State) -> dict[str, type[Skill]]:
-    copper_managed_by_rules = bool(planner.rules.copper_target_goals())
     return {
         name: cls for name, cls in planner.registry.items()
-        if (not copper_managed_by_rules or name not in (SmeltCopper.name, CraftCopperGear.name))
-        and planner.rules.environment_block(cls.failure_scope(cls.goal, state)) is None
+        if planner.rules.environment_block(cls.failure_scope(cls.goal, state)) is None
     }
 
 

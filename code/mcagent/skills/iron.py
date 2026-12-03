@@ -1219,16 +1219,8 @@ class SmeltIron(Skill):
     goal = "acq:iron_ingot"
     verified = "live"
     furnace_scope = f"{goal}:furnace"
-    allow_copper_handoff = True
     _furnace_phase = False
     _copper_budget = COPPER_DIG_BUDGET
-
-    def _handoff_to_copper(self, ex, state, pos, kind, **kwargs):
-        if not self.allow_copper_handoff:
-            if not state.inventory_dirty and state.count("raw_copper"):
-                card_hit("C-473", "主目标推进中，收铁后不转装铜炉")
-            return None
-        return (yield from reuse_iron_furnace_for_copper(ex, state, pos, kind, **kwargs))
 
     @staticmethod
     def has_iron_input(state: "State") -> bool:
@@ -1737,7 +1729,7 @@ class SmeltIron(Skill):
             yield from self._trip_upgrade(ex, state, excluded)
         if (self._trip_lease is None and gained and not resume and not retreat
                 and not self._trip_took_copper_furnace):
-            yield from self._handoff_to_copper(
+            yield from reuse_iron_furnace_for_copper(
                 ex, state, lease.pos, lease.station_kind, dimension=lease.dimension, burn_fuel=lease.burn_fuel,
             )
         if (self._trip_lease is None and self._trip_portable == lease.pos
@@ -3546,7 +3538,7 @@ class SmeltIron(Skill):
             self._phase_lease = ready
             self._picked_up_bucket = had_bucket and not ready.returns_empty_bucket
             if collected and lease_book_for(state).get_lease(ready.pos, dimension=ready.dimension) is None:
-                yield from self._handoff_to_copper(
+                yield from reuse_iron_furnace_for_copper(
                     ex, state, ready.pos, ready.station_kind, dimension=ready.dimension, burn_fuel=ready.burn_fuel,
                 )
             return
@@ -3558,7 +3550,7 @@ class SmeltIron(Skill):
             if state.count("iron_ingot") - start_ingots >= self.args["count"]:
                 if recovered is not None:
                     pos, kind, dim, view, burn_fuel = recovered
-                    yield from self._handoff_to_copper(
+                    yield from reuse_iron_furnace_for_copper(
                         ex, state, pos, kind, dimension=dim, view=view, burn_fuel=burn_fuel,
                     )
                 return
@@ -3671,7 +3663,7 @@ class SmeltIron(Skill):
                         "returns_empty_bucket": lease.returns_empty_bucket,
                     })
                 elif collected and not took_copper_furnace:
-                    yield from self._handoff_to_copper(
+                    yield from reuse_iron_furnace_for_copper(
                         ex, state, pos, station_kind, dimension=dim, burn_fuel=burn_fuel,
                     )
                 return
@@ -3692,7 +3684,7 @@ class SmeltIron(Skill):
                 reuse_view = None  # Fuel slot changed; reobserve before reusing.
                 if bucket_res.get("view") is not None:
                     view = bucket_res["view"]
-        if not took_copper_furnace and (yield from self._handoff_to_copper(
+        if not took_copper_furnace and (yield from reuse_iron_furnace_for_copper(
             ex, state, pos, station_kind, dimension=dim, view=reuse_view, burn_fuel=burn_fuel,
         )):
             return

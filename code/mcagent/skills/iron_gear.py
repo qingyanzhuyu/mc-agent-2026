@@ -22,7 +22,6 @@ from .night_shelter import (
     hostile_clear, is_night_shelter_window, safe_for_shelter_work, shelter_at_stance, shelter_static_allowed,
 )
 from .observations import observe_block, refresh_inventory
-from .pick_budget import iron_pick_count
 from .recipes import (
     RECIPES,
     EmptyCraftReceipt,
@@ -45,7 +44,6 @@ _GEAR = (
     "iron_pickaxe", "iron_boots", "iron_helmet", "iron_chestplate", "iron_leggings",
     "bucket", "shield", "iron_sword", "flint_and_steel", "shears", "compass",
 )
-IRON_ARMOR = ("iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots")
 _COPPER_AUTO_GEAR = ("copper_pickaxe", "copper_chestplate", "copper_helmet", "copper_boots")
 _COPPER_GEAR = (*_COPPER_AUTO_GEAR, "copper_axe", "copper_leggings")
 _STICK_TOOLS = frozenset({"iron_pickaxe", "copper_pickaxe", "copper_axe"})
@@ -298,10 +296,6 @@ def copper_work_safe(state: State, st: Mapping[str, Any], *, local_table: bool =
     ))
 
 
-def has_outgrown_copper(state: State) -> bool:
-    return bool(iron_pick_count(state) or any(state.count(piece) for piece in IRON_ARMOR))
-
-
 def _copper_pick_needed(state):
     return not any(state.count(item) for item in (
         "copper_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe",
@@ -416,10 +410,6 @@ def _disposable_stack(state: State) -> tuple[str, int] | None:
 
 
 def _copper_recipe_ready(item, state, st, *, check_space=True):
-    if has_outgrown_copper(state):
-        if state.count(item) or state.count("copper_ingot") >= dict(RECIPES[item].ingredients)["copper_ingot"]:
-            card_hit("C-473", "已有铁镐或铁甲，跳过铜器合成与换装")
-        return False
     slot = armor_equip_slot_for(item)
     if slot is not None and not _armor_slot_empty(state, slot):
         return False

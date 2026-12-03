@@ -34,7 +34,6 @@ from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_le
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
-from ..skills.iron_gear import IRON_ARMOR
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
 from ..skills.landmark_nav import landmark_travel_ready
 from ..skills.mine_return import (
@@ -129,8 +128,9 @@ _PRE_MINE_LOG_EQUIV = 10
 _PRE_MINE_WOOD_SKILLS = frozenset({"mine_stone", "smelt_iron", "mine_diamond"})
 _PRE_MINE_WOOD_MAX_BACKOFF_S = 30.0
 _LOW_HP_SHIELD_THRESHOLD = 12.0
+_IRON_ARMOR = ("iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots")
 _IRON_RESERVE_COSTS = {
-    item: dict(RECIPES[item].ingredients)["iron_ingot"] for item in (*IRON_ARMOR, "shield")
+    item: dict(RECIPES[item].ingredients)["iron_ingot"] for item in (*_IRON_ARMOR, "shield")
 }
 DEFAULT_HUB_COOLDOWN_S: float = 180.0
 DEFAULT_HUB_WAKE_MOVE_DIST: float = 32.0
@@ -998,7 +998,6 @@ class RulePlanner:
         default_stages = OFFICIAL_CAMPAIGN_STAGES if min_verified == "live" else DEFAULT_CAMPAIGN_STAGES
         self.include_stages: tuple[str, ...] = tuple(default_stages if include_stages is None else include_stages)
         self.target_goal: Optional[str] = target_goal
-        self._campaign_copper_targets: Callable[[], tuple[str, ...]] | None = None
         self._gate_campaign_tiers = gate_campaign_tiers
         self._allow_diamond_prereqs = bool(target_goal)
         self.telemetry: dict[str, Any] = dict(telemetry) if telemetry else {}
@@ -2001,7 +2000,7 @@ class RulePlanner:
         if "iron_armor" in missing:
             if (wood := self._choose_iron_pick_wood(state, st)) is not None:
                 return wood, "下界行前检查：先补铁镐所需木料，保留首批铁锭", eff_args
-            for piece in IRON_ARMOR:
+            for piece in _IRON_ARMOR:
                 if state.count("iron_ingot") >= _IRON_RESERVE_COSTS[piece]:
                     cand, _, _ = self._diagnose_skill("craft_iron_gear", {"item": piece}, state)
                     if cand is not None:
@@ -2366,7 +2365,6 @@ class RulePlanner:
                 scout.wood_descent = wood_block
                 card_hit("C-209", "同冠两簇受阻，交给 ScoutIsland 安全短降")
                 return PlanDecision(scout, "rule", "补木受阻，从旧树冠安全短降", environment_recovery=True)
-        # 聚焦模式只保留候选器允许的原地收铜，不展开后续主动生存任务。
         if self.target_goal:
             return self._choose_copper_work(state, st)
 
@@ -2664,7 +2662,6 @@ class RulePlanner:
             read_block=self._read_block,
             station_client=self.station_client,
         )
-        tactical._campaign_copper_targets = self.copper_target_goals
         tactical._allow_diamond_prereqs = self._allow_diamond_prereqs
         tactical._floating_surface = self._floating_surface
         tactical.hub_goal_ids = self.hub_goal_ids
@@ -2816,17 +2813,8 @@ class RulePlanner:
         self._last_selected_goal_id = None
         return gid
 
-    def copper_target_goals(self) -> tuple[str, ...]:
-        targets = normalize_goal_ids(self.target_goal)
-        if self._campaign_copper_targets is not None:
-            targets += tuple(goal for goal in self._campaign_copper_targets() if goal not in targets)
-        return targets
-
-    def _copper_candidates(self, state: State, st: Mapping[str, Any]):
-        return copper_work_candidates(state, st, target_goals=self.copper_target_goals())
-
     def _choose_copper_work(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
-        for name, args in self._copper_candidates(state, st):
+        for name, args in copper_work_candidates(state, st):
             if (skill := self._try_make(name, args, state)) is not None:
                 return PlanDecision(skill, "rule", "安全时补铜器或就地处理铜炉")
         return None
@@ -2834,7 +2822,7 @@ class RulePlanner:
     def _shelter_work_ready(self, state: State, info: dict, now: float) -> Optional[str]:
         if self._environment_blocks:
             self.refresh_environment_blocks(state)
-        candidates = chain(shelter_work_candidates(state, info, now=now), self._copper_candidates(state, state.snapshot()))
+        candidates = chain(shelter_work_candidates(state, info, now=now), copper_work_candidates(state, state.snapshot()))
         return next((name for name, args in candidates if self._try_make(name, args, state) is not None), None)
 
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
@@ -2845,7 +2833,7 @@ class RulePlanner:
             if shelter_hazard(state, st) and (escape := self._choose_safety_escape(state)) is not None:
                 return escape
         else:
-            for name, args in chain(shelter_work_candidates(state, info), self._copper_candidates(state, st)):
+            for name, args in chain(shelter_work_candidates(state, info), copper_work_candidates(state, st)):
                 if (skill := self._try_make(name, args, state)) is not None:
                     if name == "craft_gear" and args.get("item") == "iron_pickaxe":
                         card_hit("C-328", "封口避难所内派发备用铁镐")
@@ -3521,7 +3509,6 @@ class CampaignPlanner:
         self.reserve_provider = self._reservation_snapshot if reserve_provider is None else reserve_provider
         self._last_selected_goal_id: Optional[str] = None
         self._strategy: StrategyOrchestrator = StrategyOrchestrator(self, clock=self._clock)
-        self.rules._campaign_copper_targets = lambda: (obj.goal_id,) if (obj := self.current_objective) else ()
 
     @property
     def scheduler(self) -> Optional[DecisionScheduler]: return self._strategy.scheduler
@@ -3831,8 +3818,6 @@ class CampaignPlanner:
         # 异步技能可替换 routine_fallback；只给实际选中的补库存实例记账。
         if (pending := self.rules._wood_stock_pending) is not None and choice.skill is not pending[0]:
             self.rules._wood_stock_pending = None
-        if isinstance(choice.skill, SmeltIron):
-            choice.skill.allow_copper_handoff = not self.rules.copper_target_goals()
         if choice.skill is None or not (plan := _material_plan(choice.skill, state)):
             return choice
         consumer = f"{self._last_selected_goal_id or 'skill'}:{choice.skill.goal}"
