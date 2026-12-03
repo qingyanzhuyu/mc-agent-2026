@@ -764,8 +764,8 @@ class DropPickupUnconfirmed(Replan):
     """尝试靠近现场掉落物后，背包未确认收齐。"""
 
 
-def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed=None):
-    """§3.2、§3.5、§4.1：局部拾取。传入本批实体快照时不重扫，返回实际拾取量（可为 0）。"""
+def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed=None, walk_to_drop=None):
+    """§3.2、§3.5、§4.1：局部拾取，返回实收量；walk_to_drop 自行验证并执行整条干路。"""
     _bounded(count, 1, 64, "本批拾取数量")
     _bounded(radius, 1, 16, "掉落物搜索半径")
     _bounded(max_targets, 1, 8, "掉落物移动预算")
@@ -785,12 +785,14 @@ def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed
             candidates = observed
         names = None
         dim = _state_dim(state)
-        if isinstance(candidates, (list, tuple)):
+        if walk_to_drop is None and isinstance(candidates, (list, tuple)):
             names = _support_snapshot(ex, _drop_stance_cells(candidates, attempted, item), dimension=dim)
         for target in candidates:
             if target["id"] in attempted or _drop_name(target) != item:
                 continue
             pos = target["pos"]
+            if walk_to_drop is not None:
+                break
             landing = None
             if not _standable_cell(ex, pos, names=names):
                 landing = _drop_landing(ex, pos, names=names, dimension=dim)
@@ -800,7 +802,9 @@ def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed
         else:
             break
         attempted.add(target["id"])
-        if landing is not None:
+        if walk_to_drop is not None:
+            yield from walk_to_drop(pos)
+        elif landing is not None:
             def check_start(status):
                 if not _grounded(ex, status):
                     raise Replan("尝试拾取前未确认安全落脚")

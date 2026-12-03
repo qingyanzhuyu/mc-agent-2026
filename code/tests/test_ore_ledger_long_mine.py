@@ -7,6 +7,7 @@ from mcagent.runtime import EnvBlocked
 from mcagent.skills import iron
 from mcagent.skills.furnace_lease import IronWindowDeferred, lease_book_for
 from mcagent.skills.iron_trip import craft_trip_gear, dry_trip_status, trip_picks
+from mcagent.skills.ore_ledger import mine_reachable_ores_and_record
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -84,6 +85,107 @@ class TripWorld(ProspectingWorld):
             self.items[drop] = self.items.get(drop, 0) + 1
             result['gained'] = {drop: 1}
         return result
+
+
+class OrePickupWorld(TripWorld):
+    def __init__(self, ore, pickup, *, gained=None, fill_after_dig=None, failed_step=None):
+        super().__init__(y=16, items={'stone_pickaxe': 1})
+        self.blocks[ore] = 'iron_ore'
+        self.pickup = pickup
+        self.incidental = gained or {}
+        self.fill_after_dig = fill_after_dig
+        self.failed_step = failed_step
+        self.drop = False
+        self.drop_pos = None
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        assert not collect
+        receipt = GridWorld.dig(self, pos, collect=False, stop_on=stop_on)
+        self.drop = True
+        if self.fill_after_dig is not None:
+            self.blocks[tuple(pos)] = self.fill_after_dig
+        self.items.update(self.incidental)
+        return {**receipt, 'gained': self.incidental}
+
+    def get_entities(self, *, radius, types):
+        return {'entities': [{'id': 1, 'name': 'item', 'item': 'raw_ironx1', 'pos': self.drop_pos}]
+                if self.drop and self.drop_pos is not None else []}
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        cell = block_cell(pos)
+        if cell == self.failed_step:
+            raise ApiError('path_not_found')
+        receipt = super().move_to(pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
+        if self.drop and cell == self.pickup:
+            self.drop = False
+            self.items['raw_iron'] = self.items.get('raw_iron', 0) + 1
+        return receipt
+
+
+class OreSweepPickupTests(unittest.TestCase):
+    def sweep(self, world, ore):
+        ex, state = world.session()
+        start = tuple(state.pos)
+        steps = drive(mine_reachable_ores_and_record(
+            ex, state, blocks=[{'name': 'iron_ore', 'pos': ore}], allow_step=True, max_mine=1,
+        ), ex)
+        self.assertEqual(tuple(state.pos), start)
+        self.assertEqual([tuple(step['pos']) for step in steps if step['op'] == 'dig'], [ore])
+        return state.count('raw_iron'), steps
+
+    def test_incidental_rock_does_not_mask_missing_iron(self):
+        ore = (1, 16, 0)
+        for item in ('andesite', 'coal'):
+            with self.subTest(item=item):
+                world = OrePickupWorld(ore, ore, gained={item: 1})
+                raw, steps = self.sweep(world, ore)
+                self.assertEqual(raw, 1)
+                self.assertTrue(any(step.get('reason') == 'ore_sweep_pickup' for step in steps))
+
+    def test_high_wall_ore_picks_up_from_dry_neighbor_not_the_shelf(self):
+        for y in (17, 18):
+            with self.subTest(y=y):
+                ore, stance = (-1, y, 0), (0, 16, 0)
+                world = OrePickupWorld(ore, stance)
+                world.st['pos'] = [0.5, 16.0, 1.5]
+                world.blocks[(-1, 16, 1)] = 'stone'
+                for by in range(16, y):
+                    world.blocks[(-1, by, 0)] = 'stone'
+                raw, steps = self.sweep(world, ore)
+                self.assertEqual(raw, 1)
+                self.assertEqual([block_cell(s['pos']) for s in steps if s['op'] == 'move_to'],
+                                 [stance, (0, 16, 1)])
+
+    def test_high_ore_already_adjacent_allows_passive_pickup_delay(self):
+        ore, stance = (-1, 17, 0), (0, 16, 0)
+        world = OrePickupWorld(ore, stance)
+        world.blocks[(-1, 16, 0)] = 'stone'
+        with patch('mcagent.skills.ore_ledger.time.sleep', side_effect=lambda _: world.items.update(raw_iron=1)):
+            raw, steps = self.sweep(world, ore)
+        self.assertEqual(raw, 1)
+        self.assertFalse(any(step['op'] == 'move_to' for step in steps))
+
+    def test_fallback_follows_observed_drop_only_on_verified_dry_ground(self):
+        landing = (1, 16, 1)
+        for mode in ('no_site', 'missed_step', 'wet_ore', 'unsafe_route'):
+            with self.subTest(mode=mode):
+                # Flooding the ore must veto fallback even outside the origin's safety shell.
+                ore = (2, 16, 0) if mode == 'wet_ore' else (1, 16, 0)
+                world = OrePickupWorld(ore, landing, fill_after_dig='water' if mode == 'wet_ore' else None,
+                                       failed_step=ore if mode == 'missed_step' else None)
+                world.drop_pos = [1.5, 16.0, 1.5]
+                if mode != 'missed_step':
+                    world.blocks[(ore[0], 15, ore[2])] = 'air'
+                if mode == 'unsafe_route':
+                    for foot in ((0, 15, 1), (2, 15, 1), (1, 15, 2)):
+                        world.blocks[foot] = 'air'
+                raw, steps = self.sweep(world, ore)
+                safe = mode in ('no_site', 'missed_step')
+                self.assertEqual(raw, int(safe))
+                self.assertEqual(any(s['op'] == 'move_to' and block_cell(s['pos']) == landing
+                                     for s in steps), safe)
+                if mode == 'missed_step':
+                    self.assertEqual(sum(s.get('error_code') == 'path_not_found' for s in steps), 1)
 
 
 class LongIronTripTests(unittest.TestCase):

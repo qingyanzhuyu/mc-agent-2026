@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections import ChainMap
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from heapq import heappop, heappush
@@ -112,6 +113,14 @@ _ORE_PRIORITY: dict[str, int] = {
 _BLOCK_TO_ORE_CAT: dict[str, str] = {
     b: cat for cat in ORE_CATEGORIES for b in CATEGORY_BLOCKS.get(cat, ())
 }
+_ORE_PRODUCTS: dict[str, str] = {
+    "iron_ore": "raw_iron", "copper_ore": "raw_copper", "gold_ore": "raw_gold",
+    "coal_ore": "coal", "diamond_ore": "diamond", "emerald_ore": "emerald",
+    "lapis_ore": "lapis_lazuli", "redstone_ore": "redstone",
+    "nether_gold_ore": "gold_nugget", "nether_quartz_ore": "quartz", "ancient_debris": "ancient_debris",
+    "raw_iron_block": "raw_iron_block", "raw_copper_block": "raw_copper_block", "raw_gold_block": "raw_gold_block",
+}
+_ANY_ORE_DROPS = frozenset(_ORE_PRODUCTS.values()) | _BLOCK_TO_ORE_CAT.keys()
 _HAZARD_FLUIDS = MINE_FLUIDS | {"kelp", "kelp_plant", "seagrass", "tall_seagrass"}
 _OPEN_AIR = AIR - {"void_air"}
 _DRY_SUPPORT = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | frozenset(_BLOCK_TO_ORE_CAT) | {
@@ -723,7 +732,7 @@ def _mining_reach(
 def _plan_route(
     ex: "Executor", st: dict, goal: Callable[[dict, dict[Cell, dict]], bool], *, origin: Point3,
     radius: float, steps: int, aim: Cell, reach: float = 0.0, forbidden_floor: Cell | None = None,
-    evidence: dict[Cell, dict] | None = None,
+    evidence: dict[Cell, dict] | None = None, blocked_step: Cell | None = None,
 ) -> list[Point3] | None:
     """Find a shortest supported level route within the cardinal step budget."""
     start = feet_pos(st)
@@ -760,6 +769,8 @@ def _plan_route(
         corridors = []
         for dx, dz in CARDINALS:
             dest = x + dx, y, z + dz
+            if here == src and dest == blocked_step:
+                continue
             guess = estimate(dest)
             if depth + 1 + guess > steps or depth + 1 >= depths.get(dest, steps + 1):
                 continue
@@ -984,17 +995,46 @@ def _exposed_neighbors(ex: "Executor", cell: Cell, evidence: dict[Cell, dict]) -
 
 
 def _pickup_site(ex: "Executor", cell: Cell, y: int, evidence: dict[Cell, dict]) -> Cell | None:
+    """Project the drop down its open column, stopping at the first dry support."""
     x, top, z = cell
     if not 0 <= top - y < 4:
         return None
     column = tuple((x, by, z) for by in range(top, y - 2, -1))
     probe = ChainMap({}, evidence)
     _post_dig_blocks(ex, probe, column, "矿石拾取列遮蔽，不查埋藏方块", need_props=_DRY_SUPPORT.__contains__)
-    floor = probe.get(column[-1], {})
-    if (all(_open(probe.get(c, {})) for c in column[:-1])
-            and _name(floor) in _DRY_SUPPORT and _dry(floor)):
-        return x, y, z
+    for landing, support in zip(column, column[1:]):
+        if not _open(probe.get(landing, {})):
+            return None
+        floor = probe.get(support, {})
+        if _name(floor) in _DRY_SUPPORT and _dry(floor):
+            return landing if landing[1] - y <= 2 else None
     return None
+
+
+def _pickup_route(
+    ex: "Executor", st: dict, cell: Cell, *, origin: Point3, radius: float, steps: int,
+    evidence: dict[Cell, dict], blocked_step: Cell | None = None,
+) -> list[Point3] | None:
+    y = block_cell(st["pos"])[1]
+    site = _pickup_site(ex, cell, y, evidence)
+    if site is None:
+        return None
+    center = _center(site)
+    high = site[1] > y
+    exact = not high and _dry_edge(ex, center, center, evidence) is not None
+
+    def pickup(stance: dict, _: dict[Cell, dict]) -> bool:
+        here = block_cell(stance["pos"])
+        if exact:
+            return here == site
+        return (abs(here[0] - site[0]) + abs(here[2] - site[2]) == 1
+                and math.hypot(stance["pos"][0] - center[0], stance["pos"][2] - center[2]) <= 1.5)
+
+    path = _plan_route(ex, st, pickup, origin=origin, radius=radius, steps=steps,
+                       aim=site, reach=0.0 if exact else 1.0, evidence=evidence, blocked_step=blocked_step)
+    if high and path is not None:
+        card_hit("C-753", "壁面高矿从已确认连通的同层干燥邻格拾取")
+    return path
 
 
 def _held_pick(inv: Mapping[str, Any], st: Mapping[str, Any], equipped: str) -> str:
@@ -1150,6 +1190,36 @@ def mine_reachable_ores_and_record(
                 return False
         return True
 
+    def collect_observed(cell: Cell, src: Cell, drops: Collection[str], blocked_step: Cell | None):
+        if remaining <= 0 or not callable(getattr(ex.client, "get_entities", None)):
+            return
+        from .field import _drop_name, collect_drops, scan_entities
+
+        foot = src[0], src[1] - 1, src[2]
+        blocks = mining_blocks(ex, (foot, cell), dimension=dim, force=True, snapshot={})
+        support = blocks.get(foot, {})
+        if _name(support) not in _DRY_SUPPORT or not _dry(support) or not _open(blocks.get(cell, {})):
+            return
+        scan = scan_entities(ex, state, "item", radius=5)
+        for entity in scan["entities"]:
+            item = _drop_name(entity)
+            landed = _cell(entity["pos"])
+            if (item not in drops or landed is None
+                    or math.dist(block_center(cell), entity["pos"]) > 4):
+                continue
+            path = _pickup_route(ex, st, landed, origin=origin, radius=radius, steps=remaining,
+                                 evidence={}, blocked_step=blocked_step)
+            if not path:
+                continue
+
+            def walk_to_drop(_pos):
+                yield from follow(path, "ore_sweep_collect_drop")
+
+            card_hit("C-753", "拾取点缺失或未收到矿产，沿核验干路补捡观测到的矿物")
+            yield from collect_drops(ex, state, item, max_targets=1, observed=(entity,),
+                                     walk_to_drop=walk_to_drop)
+            return
+
     def remember(cell: Cell, name: str) -> None:
         memo.record_seen(_BLOCK_TO_ORE_CAT[name], name, cell, dimension=dim, dist=eye_to_block_dist(st, cell))
 
@@ -1275,6 +1345,11 @@ def mine_reachable_ores_and_record(
 
         attempted.add(cell)
         cat = _BLOCK_TO_ORE_CAT[name]
+        drops: Collection[str] = ()
+        if allow_step and collect_in_place:
+            product = _ORE_PRODUCTS.get(name.removeprefix("deepslate_"))
+            drops = (product, name) if product and product != name else (name,) if product else _ANY_ORE_DROPS
+        drop_before = sum(state.count(item) for item in drops)
         pos = list(cell)
         try:
             with track_local_mutation(ex, state, cell, dimension=dim):
@@ -1328,22 +1403,29 @@ def mine_reachable_ores_and_record(
             continue
 
         pickup_missed = False
-        if allow_step and collect_in_place and remaining > 0 and not dug.get("gained"):
-            site = _pickup_site(ex, cell, src[1], post_edit)
-            if site is not None:
-                center = _center(site)
-                exact = _dry_edge(ex, center, center, post_edit) is not None
-
-                def pickup(stance: dict, _: dict[Cell, dict]) -> bool:
-                    here = block_cell(stance["pos"])
-                    return here == site if exact else abs(here[0] - site[0]) + abs(here[2] - site[2]) == 1
-
-                path = _plan_route(
-                    ex, st, pickup, origin=origin, radius=radius, steps=remaining,
-                    aim=site, reach=0.0 if exact else 1.0, evidence=post_edit,
-                )
-                if path:
-                    pickup_missed = not (yield from follow(path, "ore_sweep_pickup"))
+        gained = dug.get("gained") or {}
+        if (drops and not any(gained.get(item, 0) > 0 for item in drops)
+                and sum(state.count(item) for item in drops) <= drop_before):
+            if gained:
+                card_hit("C-753", "挖掘回执含杂物但没有目标矿产，仍检查掉落")
+            path = _pickup_route(ex, st, cell, origin=origin, radius=radius, steps=remaining,
+                                 evidence=post_edit)
+            blocked_step = None
+            if path:
+                budget = remaining
+                pickup_missed = not (yield from follow(path, "ore_sweep_pickup"))
+                if pickup_missed:
+                    blocked_step = block_cell(path[budget - remaining - 1])
+            if sum(state.count(item) for item in drops) <= drop_before:
+                if path is not None and not pickup_missed:
+                    # A drop can still be in its vanilla pickup delay when we reach the stance.
+                    time.sleep(0.5)
+                    state.invalidate_inventory()
+                    if not refresh(trail[-1]):
+                        break
+                if sum(state.count(item) for item in drops) <= drop_before:
+                    yield from collect_observed(cell, src, drops, blocked_step)
+                    pickup_missed = pickup_missed and sum(state.count(item) for item in drops) <= drop_before
         if after_mine is not None:
             stance = feet_pos(st)
             if _preempted(ex, state, epoch):
