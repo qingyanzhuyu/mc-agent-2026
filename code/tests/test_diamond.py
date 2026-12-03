@@ -937,6 +937,63 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(state.count("diamond"), 1)
         world.assert_exhausted()
 
+    def test_descent_keeps_its_staircase_when_memo_ore_is_unreachable_or_gone(self):
+        for chase in ("filtered", "timeout", "depleted", "return_missed"):
+            with self.subTest(chase=chase):
+                start_y = 0 if chase == "filtered" else -47
+                start = (0.5, start_y, 0.5)
+                landings = [(x, start_y - x, 0) for x in range(1, start_y + 59)]
+                tip, bottom = landings[0], landings[-1]
+                old_ore = (-24, tip[1], 0)
+                arrival = (-23.5, tip[1], 2.5)
+                ore = (bottom[0], -57, 1)
+                blocks = {(x, y + dy, z): "deepslate" for x, y, z in landings for dy in (-1, 0, 1, 2)}
+                blocks.update({(0, start_y - 1, 0): "deepslate", (-24, tip[1] - 1, 2): "deepslate",
+                               ore: "deepslate_diamond_ore"})
+                world = ProspectWorld(start=start, blocks=blocks, exposures={bottom: (ore,)})
+                ex, state = world.session()
+                memo = memo_for(state)
+                move_to = world.move_to
+                moves = []
+
+                def move(*args, pos, **kwargs):
+                    cell = tuple(map(floor, pos))
+                    moves.append(cell)
+                    if cell == tip and len(moves) == 1:
+                        # The ledger becomes relevant only after the first stair was cut.
+                        memo.record_seen("diamond_ore", "deepslate_diamond_ore", old_ore)
+                        if chase == "filtered":
+                            # Within the narrowed query radius, but still beyond the long-move threshold.
+                            memo.record_seen("diamond_ore", "deepslate_diamond_ore", (-5, tip[1], 0))
+                        elif chase == "return_missed":
+                            # An alternative must not trigger another detour from off the stairs.
+                            memo.record_seen("diamond_ore", "deepslate_diamond_ore", (-32, tip[1], 0))
+                    elif cell == tip:
+                        self.assertEqual((kwargs["rng"], kwargs["timeout"]), (0, 15.0))
+                        if chase == "return_missed":
+                            return {"pos": pos}  # The status sample, not the receipt, decides whether to cut.
+                    if cell == old_ore:
+                        if chase != "depleted":
+                            world.st["pos"] = list(start)
+                            raise ApiError("timeout")
+                        return move_to(*args, pos=list(arrival), **kwargs)
+                    return move_to(*args, pos=pos, **kwargs)
+
+                with patch.object(world, "move_to", side_effect=move):
+                    if chase == "return_missed":
+                        with self.assertRaises(EnvBlocked):
+                            drive(MineDiamond(count=1), ex, state, max_steps=260)
+                        self.assertEqual(moves, [tip, old_ore, tip])
+                        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"],
+                                         [(tip[0], tip[1] + dy, tip[2]) for dy in (2, 1, 0)])
+                        continue
+                    drive(MineDiamond(count=1), ex, state, max_steps=260)
+
+                expected = landings if chase == "filtered" else [tip, old_ore, *landings]
+                self.assertEqual(moves, expected)
+                self.assertEqual(tuple(map(floor, state.pos)), bottom)
+                self.assertEqual(state.count("diamond"), 1)
+
     def _night_shaft(self, *, saved=True, ore_landing=(2, 8, 0)):
         route = ((1, 12, -2), (1, 11, -1), (0, 11, -1), (0, 10, 0))
         blocks = {(x, y, z): "stone" for x in range(-3, 6)

@@ -1439,15 +1439,20 @@ class MineDiamond(Skill):
                         origin=status,
                     )
                 memo_ore_cells: set[tuple[int, int, int]] = set()
+                on_upper_descent = (
+                    not shelter and len(path) >= 2 and origin == path[-1] and origin[1] > _DEEP_BRANCH_Y
+                )
                 if (not ores or local_only) and memo is not None and not shelter:
                     memo_diamonds = query_harvestable_memo_ores(
                         state,
                         ("diamond_ore",),
                         dimension="overworld",
-                        max_dist=DIG_EYE_REACH + 2 if local_only else 64.0,
+                        max_dist=DIG_EYE_REACH + 2 if local_only or on_upper_descent else 64.0,
                         excluded=tried_ores,
                         origin=status,
                     )
+                    if on_upper_descent and not local_only:
+                        card_hit("C-765", "中层下探只查询近场台账钻矿")
                     for _, cell in memo_diamonds:
                         if cell in tried_ores or cell in ores:
                             continue
@@ -1460,16 +1465,23 @@ class MineDiamond(Skill):
                 # A directly harvestable face takes priority over a detour or a line-of-sight cut.
                 if len(ores) > 1:
                     ores.sort(key=lambda ore: not _in_reach(ex, status, ore, reach=DIG_EYE_REACH))
+                memo_detour = None
                 for ore in ores:
-                    if ore in tried_ores or len(tried_ores) >= _MAX_ORES:
+                    if memo_detour is not None or ore in tried_ores or len(tried_ores) >= _MAX_ORES:
                         continue
                     if vc is not None and vc.is_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin):
                         continue
                     check_budget()
                     if ore in memo_ore_cells:
-                        if not local_only and math.dist(origin, ore) > 5.0:
-                            if resume_workings or night_work:
-                                continue  # Don't leave deep workings for a distant ledger candidate.
+                        needs_move = not local_only and math.dist(origin, ore) > 5.0
+                        if needs_move and (resume_workings or night_work):
+                            continue  # Don't leave deep workings for a distant ledger candidate.
+                        if needs_move and on_upper_descent:
+                            if not _in_reach(ex, status, ore, reach=DIG_EYE_REACH):
+                                card_hit("C-765", "中层下探不为触手不及的台账钻矿离开阶梯")
+                                continue
+                        elif needs_move:
+                            move_failed = False
                             try:
                                 yield rec("move_to", _bounded_move_to(ex, list(ore), rng=2, timeout=30.0), pos=list(ore))
                             except Replan as exc:
@@ -1485,15 +1497,17 @@ class MineDiamond(Skill):
                                         ore, dimension="overworld", category="diamond_ore", error_code=code,
                                     )
                                 yield rec("ore_skip", pos=list(ore), error_code=code)
-                                continue
+                                move_failed = True
                             status = _safe_status(ex, state, "overworld")
+                            check_worksite(status)
+                            if not same_prospect():
+                                raise Replan("追踪台账钻矿期间角色状态变化或安全抢占")
                             origin = _cell(status["pos"])
-                            if math.dist(origin, path[-1]) > 4.0:
-                                path = [origin]
-                            elif origin != path[-1]:
-                                path.append(origin)
-                            waypoints.append(status["pos"])
-                            visited_columns.add((origin[0], origin[2]))
+                            if origin != path[-1]:
+                                # Keep the shaft tip until the candidate is confirmed harvestable.
+                                memo_detour = ore
+                            if move_failed:
+                                continue
                         if _in_reach(ex, status, ore, reach=DIG_EYE_REACH) or math.dist(origin, ore) <= 6.0:
                             if _dry_name(mining_block(ex, ore)) not in DIAMOND_ORES:
                                 if memo is not None:
@@ -1545,6 +1559,13 @@ class MineDiamond(Skill):
                             if vc is not None and ore in memo_ore_cells:
                                 vc.mark_unreachable("mine_diamond", ore, dimension="overworld", stance_cell=origin)
                             continue
+                    if memo_detour is not None:
+                        if math.dist(origin, path[-1]) > 4.0:
+                            path = [origin]
+                        else:
+                            path.append(origin)
+                        waypoints.append(status["pos"])
+                        visited_columns.add((origin[0], origin[2]))
                     tried_ores.add(ore)
                     yield from _hand_pick(ex, state, 1)
                     stand = _safe_status(ex, state, "overworld")
@@ -1590,6 +1611,27 @@ class MineDiamond(Skill):
                 else:
                     if local_only:
                         raise MiningToolUnavailable("残镐仅可直采近场暴露钻矿，继续探钻前请补镐")
+                    if memo_detour is not None:
+                        tried_ores.add(memo_detour)
+                        check_budget()
+                        if _standing(ex, path[-1]):
+                            tip = list(waypoints[-1])
+                            card_hit("C-765", "台账钻矿追踪落空后尝试返回已核验的阶梯末端")
+                            try:
+                                yield rec("move_to", _bounded_move_to(ex, tip, rng=0, timeout=15.0), pos=tip)
+                            except Replan as exc:
+                                code, _ = failure(exc)
+                                if (isinstance(exc, EnvBlocked) or code == "interrupted"
+                                        or "抢占" in str(exc) or code not in _CLEAR_FAIL_CODES):
+                                    raise
+                                yield rec("move_to", pos=tip, error_code=code)
+                            status = _safe_status(ex, state, "overworld")
+                            check_worksite(status)
+                            if not same_prospect():
+                                raise Replan("返回钻石阶梯期间角色状态变化或安全抢占")
+                            origin = _cell(status["pos"])
+                        if origin != path[-1]:
+                            break  # Don't chase another ledger candidate from off the staircase.
                     distance, ore_hint = min(
                         ((eye_to_block_dist(status, ore), ore) for ore in ores
                          if ore not in tried_ores and ore not in memo_ore_cells
