@@ -11,12 +11,14 @@ from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
 from .field import _KNOWN_SUPPORT
-from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, bare
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, bare, is_clear_space
 from .sightline import block_cell, eye_pos, feet_pos, point3, ray_clear_to_point
 from .terrain_scan import OCCLUDED, READ_ONLY_TERRAIN_MAX_AGE_S, has_terrain_view, section_names, terrain_blocks
 
 _OPEN = AIR - {"void_air"}
 _PASSABLE = _OPEN | (PASSABLE_COVER - {"vine"})
+_WALK_PASSABLE = _PASSABLE | {"snow"}
+_MAX_THIN_SNOW_HEIGHT = 0.25
 _HALF_WIDTH = 0.35  # 碰撞箱半宽 + /status 舍入余量
 _MOVE_ERRORS = frozenset((*NAV_FAIL_CODES, "timeout", "read_timeout", "out_of_reach"))
 _AIM_HEIGHT = {
@@ -99,12 +101,22 @@ def _name(blocks, cell):
     return bare(block.get("name"))
 
 
+def _walk_name(blocks, cell):
+    name = _name(blocks, cell)
+    if name == "snow":
+        block = blocks[cell]
+        # A section name alone cannot distinguish thin cover from a full drift.
+        if "layers" not in (block.get("properties") or {}) or not is_clear_space(block):
+            return ""
+    return name
+
+
 def _solid(name):
     return name in _KNOWN_SUPPORT or name.endswith(("_log", "_wood", "_ore", "_planks", "_wool"))
 
 
 def _needs_dry_state(name):
-    return name in _PASSABLE or _solid(name)
+    return name in _WALK_PASSABLE or _solid(name)
 
 
 def _support(ex, blocks, cell, name):
@@ -144,7 +156,7 @@ def _floor_cells(y, cols):
 def _floors(ex, blocks, y, cols, names=None):
     _read(ex, blocks, _floor_cells(y, cols), names)
     for x, z in cols:
-        yield x, z, *(_name(blocks, (x, y + dy, z)) for dy in (-1, 0, 1))
+        yield x, z, _walk_name(blocks, (x, y - 1, z)), _walk_name(blocks, (x, y, z)), _name(blocks, (x, y + 1, z))
 
 
 def _lane_cells(feet, yaw, *, jumping=False):
@@ -168,22 +180,24 @@ def _lane(ex, feet, yaw, blocks, *, jumping=False, flat_only=False, names=None):
                       reason="近战在同一次区块段扫描内核验直行与跳跃的净空和承重")
     tread_at = math.inf
     second_riser = False
+    snowy = False
     drops = []
     for cx, cz, floor, foot, head in _floors(ex, blocks, y, cols, names):
+        snowy |= foot == "snow"
         if head not in _PASSABLE:
             # 先让中心越过第一阶边缘；后方实心第二阶仅挡住本次跳跃，不当作落脚点。
             if not (entries[cx, cz] > tread_at and _support(ex, blocks, (cx, y, cz), foot)
                     and _support(ex, blocks, (cx, y + 1, cz), head)):
                 return None
             second_riser = True
-        elif foot not in _PASSABLE:
+        elif foot not in _WALK_PASSABLE:
             if flat_only or (cx, cz) == (x, z) or not _support(ex, blocks, (cx, y, cz), foot) or head not in _OPEN:
                 return None
             if not jumping:
                 return _lane(ex, feet, yaw, blocks, jumping=True, names=names)
             tread_at = min(tread_at, center_entries.get((cx, cz), math.inf))
         elif not _support(ex, blocks, (cx, y - 1, cz), floor):
-            if flat_only or (cx, cz) == (x, z) or floor not in _PASSABLE or entries[cx, cz] > tread_at:
+            if flat_only or (cx, cz) == (x, z) or floor not in _WALK_PASSABLE or entries[cx, cz] > tread_at:
                 return None
             drops.append((cx, cz))
     depths = (2,) if jumping else (2, 3)
@@ -191,10 +205,10 @@ def _lane(ex, feet, yaw, blocks, *, jumping=False, flat_only=False, names=None):
     for cx, cz in drops:
         for d in depths:
             cell = cx, y - d, cz
-            name = _name(blocks, cell)
+            name = _walk_name(blocks, cell)
             if _support(ex, blocks, cell, name):
                 break
-            if name not in _PASSABLE:
+            if name not in _WALK_PASSABLE:
                 return None
         else:
             return None
@@ -205,20 +219,26 @@ def _lane(ex, feet, yaw, blocks, *, jumping=False, flat_only=False, names=None):
             return None
         if second_riser:
             card_hit("C-478", "连续上坡首阶可登且第二阶净空，先跳首阶")
+    if snowy:
+        card_hit("C-703", "追击跑道通过薄雪净空与承重复核")
     return jumping
 
 
 def _level_clear(ex, feet, dest, blocks, *, peel_from_edge=False, names=None):
     x, y, z = block_cell(feet)
     dx, dz = dest[0] - feet[0], dest[2] - feet[2]
+    snowy = False
     for cx, cz, floor, foot, head in _floors(ex, blocks, y, tuple(_columns(feet, dx, dz)), names):
-        if foot not in _PASSABLE or head not in _PASSABLE:
+        if foot not in _WALK_PASSABLE or head not in _PASSABLE:
             return False
+        snowy |= foot == "snow"
         if not _support(ex, blocks, (cx, y - 1, cz), floor):
             # 只能从脚边已擦到的空列离开，不能踏入无承重的新列。
             peeling = (cx - x) * dx < 0 or (cz - z) * dz < 0
             if not (peel_from_edge and peeling and floor in _OPEN):
                 return False
+    if snowy:
+        card_hit("C-703", "横移或后撤路线通过薄雪净空与承重复核")
     return True
 
 
@@ -234,8 +254,6 @@ def level_backstep_clear(ex, st, yaw):
 
 def _sidestep(ex, feet, pos):
     x, y, z = block_cell(feet)
-    if abs(feet[1] - y) > 0.05:
-        return None
     dx, dz = pos[0] - feet[0], pos[2] - feet[2]
     if math.hypot(dx, dz) < 0.1:
         return None
@@ -256,8 +274,15 @@ def _ray_box(start, end):
 
 def _clear_ray(ex, eye, aim, blocks, *, names=None):
     _read(ex, blocks, _ray_box(eye, aim), names)
-    return (_name(blocks, block_cell(aim)) in _PASSABLE
-            and ray_clear_to_point(ex, eye, aim, passable=_PASSABLE, reject_waterlogged=True, cache=blocks))
+    cell = block_cell(aim)
+    snow_aim = _name(blocks, cell) not in _PASSABLE
+    # Only exempt the aim cell, above the snow itself; intervening voxels still occlude.
+    if snow_aim and (min(eye[1], aim[1]) < cell[1] + _MAX_THIN_SNOW_HEIGHT or _walk_name(blocks, cell) != "snow"):
+        return False
+    clear = ray_clear_to_point(ex, eye, aim, passable=_PASSABLE, reject_waterlogged=True, cache=blocks)
+    if clear and snow_aim:
+        card_hit("C-703", "瞄准点高于已复核的薄雪且视线无阻挡")
+    return clear
 
 
 def _crit_apex(ex, st, feet, eye, aim, reach):
@@ -428,7 +453,10 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
             yaw, pitch = math.atan2(-dx, -dz), math.atan2(dy, horizontal)
             blocks = {} if grounded else crit[2]
             in_reach = math.dist(eye, aim) <= reach
-            may_advance = grounded and horizontal >= 0.1 and abs(feet[1] - round(feet[1])) <= 0.05
+            level_feet = abs(feet[1] - round(feet[1])) <= 0.05
+            may_advance = grounded and horizontal >= 0.1 and (
+                level_feet or feet[1] % 1 <= _MAX_THIN_SNOW_HEIGHT + 0.05
+            )
             apex = None
             if (grounded and in_reach and dist <= strike_feet_dist and ready_at <= now
                     and allow_crit and crit is None and steps + 1 < max_steps):
@@ -464,9 +492,15 @@ def _chase(ex, state, eid, result, max_steps, reach, allow_crit, passive, max_di
                 else:
                     keys, reason = {"hit": 1}, "combat_crit_strike" if air_strike else "combat_strike"
             elif grounded:
+                if may_advance and not level_feet:
+                    cell = block_cell(feet)
+                    _read(ex, blocks, (cell,), names)
+                    may_advance = _walk_name(blocks, cell) == "snow"
+                    if may_advance:
+                        card_hit("C-703", "离整层高度的落脚点确认有薄雪，允许校验追击路线")
                 jump = _lane(ex, feet, yaw, blocks, flat_only=guard is not None, names=names) if may_advance else None
                 if jump is None:
-                    if (not passive or not allow_sidestep or result.sidestep_used
+                    if (not may_advance or not passive or not allow_sidestep or result.sidestep_used
                             or deadline - time.monotonic() < 3 or not (dest := _sidestep(ex, feet, pos))):
                         return "blocked"
                     fresh, nearby, prey = _observe(ex, state, eid, radius, types, world, epoch)

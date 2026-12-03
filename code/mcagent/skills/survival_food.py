@@ -1049,9 +1049,10 @@ class GatherFood(Skill):
                         continue
                 if dist <= _HUNT_MELEE_RANGE and eye_to_point_dist(st, cur_pos) <= ENTITY_EYE_REACH:
                     break
-                if hops >= _HUNT_MAX_HOPS or (
-                    previous_pos is not None and math.dist(previous_pos, cur_pos) <= _HUNT_REACQUIRE_DIST
-                ):
+                if hops >= _HUNT_MAX_HOPS:
+                    return False, stalls
+                same_snapshot = previous_pos is not None and math.dist(previous_pos, cur_pos) <= _HUNT_REACQUIRE_DIST
+                if same_snapshot and not blocked_hop:
                     return False, stalls
                 timeout = min(10.0 if dist > _HUNT_FAR_MOVE_DISTANCE else 6.0, deadline - monotonic())
                 if timeout <= 0:
@@ -1062,6 +1063,8 @@ class GatherFood(Skill):
                 check_preempted(ex, state, epoch)
                 if blocked_hop:
                     obstacle_hop_used = True
+                    if same_snapshot:
+                        card_hit("C-703", "近接后实时追击零步受阻，准许未跑远的猎物绕障一次")
                     card_hit("C-478", "实时狩猎零步受阻，向猎物最新坐标绕障一次")
                 try:
                     card_hit("C-400", "坐标追击用 1 格到达半径，避免在挥刀范围外停步")

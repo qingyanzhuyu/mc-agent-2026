@@ -8,6 +8,7 @@ from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.combat_control import control_chase_and_strike
+from mcagent.skills.combat_scene import _ground_support
 from mcagent.skills.encounter import combat_melee
 from mcagent.skills.food_forage import collect_visible_drops
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -21,6 +22,13 @@ class PursuitWorld(ScriptedWorld):
         super().__init__(blocks={(x, 63, z): "grass_block" for x in range(-4, 40) for z in range(-4, 8)}, **kwargs)
         self.st.update(dimension="overworld", is_day=True, velocity=[0, 0, 0])
         self.entities = {TARGET: dict(id=TARGET, name=name, type=kind, pos=[x, y, 0.5], health=8)}
+        self.block_properties = {}
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if props := self.block_properties.get(tuple(pos)):
+            block["properties"] = props
+        return block
 
     def get_entities(self, radius=32, types=None):
         return {"entities": [dict(e, pos=list(e["pos"])) for e in self.entities.values()
@@ -92,6 +100,58 @@ class PursuitTests(unittest.TestCase):
         result, steps = run(control_chase_and_strike(ex, state, TARGET), ex)
         self.assertTrue(result.killed)
         self.assertEqual([s["op"] for s in steps], ["move_to", "control", "control"])
+
+    def test_winter_footing_allows_chase_and_strike(self):
+        for base, layers, offset in (
+            ("snow_block", None, 0), ("packed_ice", None, 0), ("blue_ice", None, 0),
+            ("snow_block", 1, 0.125), ("packed_ice", "2", 0.25),
+        ):
+            with self.subTest(base=base, layers=layers, offset=offset):
+                y = 64 + offset
+                w = PursuitWorld(4.5, y=y, pos=(0.5, y, 0.5))
+                for x in range(5):
+                    w.blocks[x, 63, 0] = base
+                    if layers is not None:
+                        w.blocks[x, 64, 0] = "snow"
+                        w.block_properties[x, 64, 0] = {"layers": layers}
+                ex, state = w.session()
+                self.assertIs(_ground_support(ex, state.st, force=True), True)
+
+                def advance(w, **request):
+                    self.assertTrue(request.get("forward"))
+                    self.assertFalse(request.get("jump"))
+                    return w.place_player(3.5, y=y)
+
+                w.queue("control", advance, self.kill)
+                result, steps = run(control_chase_and_strike(ex, state, TARGET), ex)
+                self.assertTrue(result.killed)
+                self.assertEqual([s["reason"] for s in steps], ["combat_chase", "combat_strike"])
+
+    def test_winter_chase_does_not_walk_through_unverified_or_deep_snow(self):
+        for obstacle, props in (
+            ("snow", {}), ("snow", {"layers": 3}), ("powder_snow", {}),
+            ("snow", {"layers": 1, "waterlogged": True}),
+        ):
+            with self.subTest(obstacle=obstacle, props=props):
+                w = PursuitWorld(4.5)
+                w.blocks[1, 64, 0] = obstacle
+                w.block_properties[1, 64, 0] = props
+                ex, state = w.session()
+                result, _ = run(control_chase_and_strike(ex, state, TARGET), ex)
+                self.assertEqual(result.reason, "blocked")
+                self.assertEqual(ex.acts, [])
+
+    def test_food_can_sidestep_from_thin_snow_when_forward_lane_is_blocked(self):
+        w = PursuitWorld(4.5, pos=(0.5, 64.1, 0.5))
+        w.blocks.update({(0, 64, 0): "snow", (1, 64, 0): "stone", (1, 65, 0): "stone"})
+        w.block_properties[0, 64, 0] = {"layers": "1"}
+        ex, state = w.session()
+        w.queue("move_to", lambda w, pos, **_: w.place_player(*pos))
+        result, steps = run(control_chase_and_strike(
+            ex, state, TARGET, abort_on_hostile=True, allow_sidestep=True, max_steps=1,
+        ), ex)
+        self.assertTrue(result.sidestep_used)
+        self.assertEqual([s["reason"] for s in steps], ["food_hunt_sidestep"])
 
     def test_single_block_step_sprint_jumps(self):
         w = PursuitWorld(5.5, y=65)
@@ -292,6 +352,29 @@ class PursuitTests(unittest.TestCase):
                 self.assertEqual(result, (False, 1) if blocked_again else (True, 0))
                 self.assertEqual(ex.acts, ["move_to"] if blocked_again else ["move_to", "control"])
                 w.assert_exhausted()
+
+    def test_food_zero_step_block_after_initial_move_allows_same_snapshot_detour(self):
+        w = PursuitWorld(12.5)
+        w.blocks.update({(7, 64, 0): "stone", (7, 65, 0): "stone",
+                         (6, 63, -1): "air", (6, 63, 1): "air"})
+        ex, state = w.session()
+
+        def approach(w, pos, **_):
+            self.assertEqual(pos, [12.5, 64, 0.5])
+            return w.place_player(6.5)
+
+        def detour(w, pos, **_):
+            self.assertEqual(pos, [12.5, 64, 0.5])
+            return w.place_player(11.5)
+
+        w.queue("move_to", approach, detour)
+        w.queue("control", self.kill)
+        skill = make("gather_food", {"cook": False})
+        result, steps = run(skill._hunt_single_animal(ex, state, TARGET, 0, monotonic() + 5), ex)
+        self.assertEqual(result, (True, 0))
+        self.assertEqual(ex.acts, ["move_to", "move_to", "control"])
+        self.assertIn(("blocked", 0), [(s["reason"], s.get("move_steps")) for s in steps])
+        w.assert_exhausted()
 
     def test_food_block_after_forward_control_does_not_use_snapshot_hop(self):
         w = PursuitWorld(8.5)
