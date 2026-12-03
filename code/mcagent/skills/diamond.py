@@ -19,6 +19,7 @@ from .diamond_site import (
     _standing, _standing_with, ensure_stable_diamond_stance,
 )
 from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, place_block, scan_blocks
+from .food_forage import collect_visible_drops, forage_move
 from .iron_lava import mine_lava_sources, try_fill_mine_lava
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare
 from .mine_return import (
@@ -1287,7 +1288,7 @@ class MineDiamond(Skill):
                     memo.mark_unreachable(ore, dimension="overworld", category="diamond_ore", error_code=code)
 
         def sweep_vein(seed, status):
-            """Dig exposed faces in place; return whether to continue legacy bonus work."""
+            """Dig exposed vein faces; move only to recover a missed nearby drop."""
             stance = tuple(status["pos"])
             origin = _cell(stance)
             hp, last_hurt = state.hp, state.last_hurt_at
@@ -1405,9 +1406,60 @@ class MineDiamond(Skill):
                 mark_diamond_depleted(ore)
                 inventory = _fresh_inventory(ex, state)
                 guard_context()
-                if (not same_stance(status) or receipt.get("warning")
-                        or state.count("diamond") <= before):
+                if not same_stance(status) or receipt.get("warning"):
                     return False
+                if state.count("diamond") <= before:
+                    if (now := monotonic()) >= deadline:
+                        return False
+                    pickup_deadline = min(deadline, now + 4.0)
+                    pickup_target = origin
+
+                    def approach_drop(pos):
+                        nonlocal pickup_target
+                        guard_context()
+                        check_worksite(state.st)
+                        if not same_stance(state.st):
+                            return False
+                        target = _cell(pos)
+                        if ore[1] < origin[1] and target == _above(ore, 1):
+                            target = ore  # Use the pit floor while a fresh drop is still in the air.
+                        if target != origin:
+                            if night_work or path[-1] != origin or not _stair_edge(origin, target):
+                                return False
+                            if not _standing(ex, target) or (
+                                target[1] < origin[1]
+                                and _dry_name(mining_block(ex, _above(target, 2), force=True)) not in AIR
+                            ):
+                                return False
+                        guard_context()
+                        timeout = pickup_deadline - monotonic()
+                        if timeout <= 0:
+                            return False
+                        pickup_target = target
+                        card_hit("C-773", "补采钻矿未自动入包，走向已核验落脚格拾取钻石")
+                        yield from forage_move(ex, _center(target), rng=0.5, timeout=timeout,
+                                               reason="diamond_vein_pickup", stop_on=("hurt", "death"))
+                        return True  # A failed approach can still pick up the item en route.
+
+                    yield from collect_visible_drops(ex, state, {"diamond"}, deadline=pickup_deadline,
+                                                     radius=4, max_targets=1, approach=approach_drop)
+                    inventory = _fresh_inventory(ex, state)
+                    try:
+                        status = _safe_status(ex, state, "overworld")
+                    except Replan:
+                        guard_context()
+                        return False
+                    guard_context()
+                    check_worksite(status)
+                    landed = _cell(status["pos"])
+                    if landed not in (origin, pickup_target):
+                        return False
+                    if landed != origin:
+                        path.append(landed)
+                        waypoints.append(status["pos"])
+                    if state.count("diamond") <= before:
+                        return False
+                    stance, origin = tuple(status["pos"]), landed
                 frontier.discard(ore)
                 frontier.update(cell for cell in faces if cell not in tried_ores)
             return True

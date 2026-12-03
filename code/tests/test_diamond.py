@@ -508,6 +508,47 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual({entry.pos for entry in memo.query("diamond_ore")}, {unrelated})
         world.assert_exhausted()
 
+    def test_mine_recovers_lower_vein_drop_only_while_safe(self):
+        goal, extra = (-1, -53, 0), (-1, -54, 0)
+        for outcome in ("picked_up", "no_gain", "no_footing", "wet_landing", "hurt"):
+            with self.subTest(outcome=outcome):
+                blocks = {goal: "diamond_ore", extra: "deepslate_diamond_ore", LAPIS: "lapis_ore"}
+                if outcome != "no_footing":
+                    blocks[(-1, -55, 0)] = "deepslate"
+                world = DiamondWorld(items={"diamond": 3, IRON: 1}, held=IRON, picks={IRON: 30},
+                                     blocks=blocks, exposed=(goal, LAPIS))
+                world.queue("dig", _dig("diamond", expose=extra), _dig())
+                world.queue("get_entities", {"entities": [
+                    {"id": 7, "name": "item", "item": "diamondx1", "pos": [-0.5, -53.8, 0.5]},
+                ]})
+
+                def approach_drop(world, *, pos, **kwargs):
+                    world.st["pos"] = list(pos)
+                    if tuple(map(floor, pos)) == extra and outcome == "picked_up":
+                        world.items["diamond"] += 1
+                    if outcome == "wet_landing":
+                        world.st["in_water"] = True
+                    if outcome == "hurt":
+                        world.st["health"] = 18
+                    return {"pos": list(pos)}
+
+                if outcome != "no_footing":
+                    world.queue("move_to", approach_drop)
+                if outcome == "picked_up":
+                    world.queue("dig", _dig("lapis_lazuli"))
+                ex, state = world.session()
+                skill = MineDiamond(count=4)
+                if outcome == "hurt":
+                    with self.assertRaisesRegex(Replan, "受击"):
+                        drive(skill, ex, state)
+                else:
+                    drive(skill, ex, state)
+                self.assertNotIn(extra, world.blocks)
+                self.assertEqual(state.count("diamond"), 5 if outcome == "picked_up" else 4)
+                self.assertEqual(state.count("lapis_lazuli"), int(outcome == "picked_up"))
+                self.assertEqual(ex.acts.count("move_to"), int(outcome != "no_footing"))
+                world.assert_exhausted()
+
     def test_mine_sweeps_at_most_eight_extras(self):
         vein = [(x, -52, z) for x in range(1, 4) for z in (-1, 0, 1)] + [(4, -52, 0)]
         world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 30},
