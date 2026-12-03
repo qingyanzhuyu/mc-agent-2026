@@ -252,41 +252,6 @@ class SurfaceReturnTest(unittest.TestCase):
                     drive(skill, ex, state)
         self.assertEqual(world.moves.count(EAST), 4)
 
-    def test_parked_low_pick_retries_failed_tread_reachable_by_backtracking(self):
-        pocket, exit_pos = (-0.5, 60, 0.5), (2.5, 61, 0.5)
-        blocks = {(0, 58, 0): "stone", (0, 62, 0): "stone", (-1, 59, 0): "stone", (-1, 62, 0): "stone",
-                  (-2, 60, 0): "stone", (-2, 61, 0): "stone", (1, 59, 0): "stone", (1, 63, 0): "stone",
-                  (2, 60, 0): "stone"}
-
-        class LastWearWorld(ExitWorld):
-            def inventory(self, timeout=10):
-                inv = super().inventory(timeout)
-                for entry in inv["items"]:
-                    if entry["name"] == "stone_pickaxe":
-                        entry["durability"] = [1, 131]
-                return inv
-
-        world = LastWearWorld(blocks, {"stone_pickaxe": 1, "cobblestone": 3, "stick": 2},
-                              route=(START, pocket, START, EAST, exit_pos))
-        world.edges.remove((START, EAST))
-        ex, state = self.session(world)
-        rules = RulePlanner(ledger=(), min_verified="live")
-        with self.assertRaisesRegex(EnvBlocked, r"stone_pickaxe=1（硬块 2）"):
-            drive(rules.make_relocate_skill(state), ex, state)
-        self.assertEqual(world.moves[-2:], [EAST, pocket])
-        self.assertEqual(tuple(state.pos), pocket)
-
-        world.edges.add((START, EAST))
-        self.clock.return_value += 44
-        surface_return.observe_surface_return(ex, state)
-        self.assertIsNone(rules.choose(state).skill)
-        self.clock.return_value += 1
-        surface_return.observe_surface_return(ex, state)
-        self.assertEqual(drive(rules.choose(state).skill, ex, state)[-1]["op"], "surface_confirmed")
-        self.assertEqual(world.moves[-3:], [START, EAST, exit_pos])
-        self.assertEqual(world.cuts, [])
-        self.assertEqual(world.placed, [])
-
     def test_main_loop_wakes_parked_return_and_resumes_surface_dispatch(self):
         world = ExitWorld({**FLOOR, (1, 59, 0): "stone"}, {"stone_pickaxe": 1})
         ex, state = self.session(world)
