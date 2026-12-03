@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..cardhit import card_hit
@@ -38,7 +38,7 @@ from .field import _drop_name, collect_drops
 from .items import (
     AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
 )
-from .nav import PLACE_REACH, overlaps_player_aabb
+from .nav import PLACE_REACH, PLAYER_HEIGHT, overlaps_player_aabb
 from .observations import refresh_inventory
 from .pick_budget import iron_pick_status
 from .recipes import RECIPES, _ingredient_items, craft_recipe
@@ -83,10 +83,10 @@ _SHORT_DROP_RESERVE_S = 1.0
 _ENTRY_MOVE_FAILURE_LIMIT = 2
 _SHELTER_PATH_FAILURES = frozenset({"path_not_found", "stalled", "unreachable_recent"})
 _ENTRY_EDGE_XZ = 0.3
-_ENTRY_EDGE_Y = 0.25
+_ENTRY_EDGE_Y = 0.6
 _ENTRY_EDGE_HOLD_S = 30.0
 _ENTRY_RESPAWN_SETTLE_S = 2.0
-_ENTRY_MAX_FALL_SPEED = 4.0  # §3.1 blocks/s; the observed lip oscillation reaches -3.105.
+_ENTRY_FALL_SPEED = -5.0  # §3.1 blocks/s; INC-004 briefly reaches -4.611 before rebounding.
 _ENTRY_STEP_MS = 200  # §4.16 one non-sprinting press; reserve one full block for travel and coast.
 SHELTER_DAWN_TICK = 23500
 _DAWN_SAFE_HOSTILE_DIST = 12.0
@@ -1210,7 +1210,11 @@ def _is_dry_landing(snap: Mapping[Cell, dict], cell: Cell, *, soft: bool = False
     )
 
 
-def _entry_scope(state: "State", st: Mapping[str, Any]) -> tuple:
+_EntryScope = tuple[tuple[str, int, int], str | None]
+_EntryColumn = tuple[int, int]
+
+
+def _entry_scope(state: "State", st: Mapping[str, Any]) -> _EntryScope:
     return state.world_scope(), st.get("server")
 
 
@@ -1221,15 +1225,20 @@ def _entry_position(st: Mapping[str, Any]) -> Point3 | None:
         return None
 
 
-def _near_entry_edge(pos: Point3, anchor: Point3) -> bool:
-    return (math.hypot(pos[0] - anchor[0], pos[2] - anchor[2]) <= _ENTRY_EDGE_XZ
-            and abs(pos[1] - anchor[1]) <= _ENTRY_EDGE_Y)
+def _entry_column(pos: Point3) -> _EntryColumn:
+    return math.floor(pos[0]), math.floor(pos[2])
+
+
+def shelter_entry_in_column(x: float, z: float, column: _EntryColumn) -> bool:
+    """Ignore Y and a slight overshoot of a block edge, including at negative coordinates."""
+    cx, cz = column
+    return cx - 0.2 < x < cx + 1.2 and cz - 0.2 < z < cz + 1.2
 
 
 @dataclass(frozen=True)
 class _EntryHold:
-    scope: tuple
-    anchors: tuple[Point3, ...]
+    scope: _EntryScope
+    columns: tuple[_EntryColumn, ...]
     until: float
     was_grounded: bool = False
     move_spent: bool = False
@@ -1244,14 +1253,15 @@ def pending_shelter_entry(state: "State", st: Mapping[str, Any]) -> _EntryHold |
         return None
     pos = _entry_position(st)
     if hold.scope != _entry_scope(state, st) or (
-        pos is not None and hold.anchors and not any(_near_entry_edge(pos, at) for at in hold.anchors)
+        pos is not None and hold.columns
+        and not any(shelter_entry_in_column(pos[0], pos[2], col) for col in hold.columns)
     ):
         state._night_shelter_entry_hold = None
         return None
     return hold
 
 
-def _entry_unsafe(ex: "Executor", state: "State", st: dict, scope: tuple, hp: Any, epoch: int) -> bool:
+def _entry_unsafe(ex: "Executor", state: "State", st: dict, scope: _EntryScope, hp: Any, epoch: int) -> bool:
     hostile = st.get("nearest_hostile") or {}
     clear = 8.0 if isinstance(hostile, Mapping) and bare(hostile.get("name")) == "creeper" else 6.5
     health = st.get("health")
@@ -1264,22 +1274,35 @@ def _entry_unsafe(ex: "Executor", state: "State", st: dict, scope: tuple, hp: An
         or not _is_finite_num(hp) or health < hp
         or any(st.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire",
                                    "busy", "held_controls", "jumping"))
+        or state.has_contact_fire(st) or state.get_in_wall() is not None or state.get_active_escape()
         or state.get_recent_hurt(max_age_s=3.0) is not None or not hostile_clear(st, clear)
         or (isinstance(intent, Mapping) and intent.get("severity") == "urgent")
     )
 
 
-def _entry_falling(st: Mapping[str, Any]) -> bool:
+def shelter_entry_falling(st: Mapping[str, Any]) -> bool:
     velocity = st.get("velocity")
-    return (isinstance(velocity, (tuple, list)) and len(velocity) == 3
-            and _is_finite_num(velocity[1]) and velocity[1] < -_ENTRY_MAX_FALL_SPEED)
+    return (st.get("on_ground") is False and isinstance(velocity, (tuple, list)) and len(velocity) == 3
+            and _is_finite_num(velocity[1]) and velocity[1] <= _ENTRY_FALL_SPEED)
 
 
-def _edge_samples_fit(positions: Sequence[Point3], y: int) -> bool:
+def _entry_descending(samples: Sequence[dict]) -> bool:
+    if samples[-1].get("on_ground") is not False:
+        return False
+    if any(shelter_entry_falling(sample) for sample in samples):
+        return True
+    ys = [pos[1] for sample in samples if (pos := _entry_position(sample)) is not None]
+    return bool(ys) and (
+        max(ys) > ys[-1] + _ENTRY_EDGE_Y
+        or (len(ys) >= 4 and ys[-4] > ys[-3] > ys[-2] > ys[-1])
+    )
+
+
+def _edge_samples_fit(positions: Sequence[Point3]) -> bool:
     xs, ys, zs = zip(*positions)
-    return (math.hypot(max(xs) - min(xs), max(zs) - min(zs)) <= _ENTRY_EDGE_XZ
-            and max(ys) - min(ys) <= _ENTRY_EDGE_Y
-            and all(abs(py - y) <= _ENTRY_EDGE_Y for py in ys))
+    return (math.floor(min(xs)) == math.floor(max(xs)) and math.floor(min(zs)) == math.floor(max(zs))
+            and math.hypot(max(xs) - min(xs), max(zs) - min(zs)) <= _ENTRY_EDGE_XZ
+            and max(ys) <= min(ys) + _ENTRY_EDGE_Y)
 
 
 def _entry_sweep(pos: Point3, dest: Point3) -> set[tuple[int, int]]:
@@ -1287,30 +1310,37 @@ def _entry_sweep(pos: Point3, dest: Point3) -> set[tuple[int, int]]:
     return nav_control._sweep(pos, dx, dz, 1.0)
 
 
-def _entry_edge_target(ex: "Executor", state: "State", positions: Sequence[Point3], y: int):
+def _entry_edge_target(ex: "Executor", state: "State", positions: Sequence[Point3]):
     pos = positions[-1]
     x, _, z = block_cell(pos)
+    low = min(at[1] for at in positions)
+    high = max(at[1] for at in positions)
+    # Confirm a tread at the oscillation's height or up to one block below it.
+    bottom, top = max(50, math.ceil(high - 1.0)), math.floor(low + _ENTRY_EDGE_Y)
+    if bottom > top:
+        return None
     routes = []
     for dx, dz in _CARDINAL_DIRS:
         tx, tz = x + dx, z + dz
-        dest = (tx + 0.5, float(y), tz + 0.5)
-        dist = math.dist(pos, dest)
+        dest = (tx + 0.5, pos[1], tz + 0.5)
+        dist = math.hypot(pos[0] - dest[0], pos[2] - dest[2])
         if dist <= 1.0:
-            routes.append((dist, dest, set.union(*(_entry_sweep(at, dest) for at in positions))))
+            routes.append((dist, tx, tz, set.union(*(_entry_sweep(at, dest) for at in positions))))
     if not routes:
         return None
-    cols = set.union(*(cols for _, _, cols in routes))
+    cols = set.union(*(swept for _, _, _, swept in routes))
     snap = voxel_cache_for(state).get_blocks_batch(
-        ex.client, [(cx, h, cz) for cx, cz in sorted(cols) for h in range(y - 2, y + 3)],
+        ex.client, [(cx, h, cz) for cx, cz in sorted(cols) for h in range(bottom - 2, top + 3)],
         dimension=state_dim(state), force=True,
     )
 
-    def safe_column(cx: int, cz: int) -> bool:
+    def safe_column(cx: int, cz: int, y: int) -> bool:
         cell = (cx, y, cz)
         roof = snap.get((cx, y + 2, cz))
         roof_name = _block_name(roof)
         if (any(is_protected_cell((cx, h, cz)) for h in (y, y + 1))
                 or roof_name in ("", "void_air") or _is_hazard_above(roof)
+                or (high + PLAYER_HEIGHT > y + 2 and not is_clear_space(roof))
                 or (roof_name in _FORBIDDEN_DIG_BLOCKS and roof_name != "bedrock")
                 or any(_block_name(snap.get((cx, h, cz))) == "void_air" for h in (y, y + 1))):
             return False
@@ -1326,9 +1356,10 @@ def _entry_edge_target(ex: "Executor", state: "State", positions: Sequence[Point
                 and is_clear_space(snap.get((cx, y + 1, cz)))
                 and not _is_waterlogged(snap.get((cx, y + 1, cz))))
 
-    for _, dest, swept in sorted(routes):
-        if all(safe_column(cx, cz) for cx, cz in swept):
-            return dest, swept
+    for _, tx, tz, swept in sorted(routes):
+        for y in range(top, bottom - 1, -1):
+            if all(safe_column(cx, cz, y) for cx, cz in swept):
+                return (tx + 0.5, float(y), tz + 0.5), swept
     return None
 
 
@@ -1663,6 +1694,46 @@ class NightShelterSiteBlocked(EnvBlocked):
         )
 
 
+class NightShelterLandingBlocked(EnvBlocked):
+    """No confirmed footing at ordinary entry; a fall has no usable column."""
+
+    def __init__(self, reason: str, *, scope: tuple[str, int, int], column: _EntryColumn | None) -> None:
+        self.scope = scope
+        self.column = column
+        wait = "等待落地" if column is None else f"挂起列 {column}"
+        super().__init__(
+            f"避难进场未确认安全落脚：{reason}（{wait}）",
+            missing_predicate="confirmed_night_shelter_landing",
+            searched_volume="短周期状态与相邻干地走廊", wake_on="night_shelter_landing",
+        )
+
+
+def _entry_rejection(state: "State", st: dict, scope: _EntryScope, reason: str, *,
+                     origin: _EntryColumn | None, move_spent: bool, falling: bool = False) -> Replan:
+    message = f"避难进场未确认安全落脚：{reason}"
+    if _entry_scope(state, st) != scope or st.get("ready") is not True or st.get("alive") is not True:
+        return Replan(message)  # Session changes must not suspend the new life/world.
+    column = origin
+    if (pos := _entry_position(st)) is not None and (
+        origin is None or not shelter_entry_in_column(pos[0], pos[2], origin)
+    ):
+        column = _entry_column(pos)
+    grounded = st.get("on_ground") is True
+    if not grounded and (falling or shelter_entry_falling(st)):
+        column = None
+    # Keep the C-251 preflight/budget guard; strategy owns the durable airborne block.
+    state._night_shelter_entry_hold = _EntryHold(
+        scope, () if column is None else (column,), time.monotonic() + _ENTRY_EDGE_HOLD_S,
+        was_grounded=grounded, move_spent=move_spent,
+    )
+    if not grounded:
+        blocked = NightShelterLandingBlocked(reason, scope=scope[0], column=column)
+        card_hit("C-250", str(blocked))
+        return blocked
+    card_hit("C-251", f"避难进场挂起：{reason}")
+    return Replan(message)
+
+
 @register
 class NightShelter(Skill):
     name = "night_shelter"
@@ -1940,38 +2011,33 @@ class NightShelter(Skill):
         scope, hp, epoch = _entry_scope(state, st), st.get("health"), ex._preempt_epoch
         samples = []
         entry_pos = _entry_position(st)
+        origin = _entry_column(entry_pos) if entry_pos is not None else None
         move_spent = hold is not None and hold.move_spent
         st = self._settle(ex, state, initial=st, samples=samples)
+        falling = _entry_descending(samples)
 
         def reject(reason: str):
-            if _entry_scope(state, st) == scope:
-                anchors = tuple(p for p in (entry_pos, _entry_position(st)) if p is not None)
-                state._night_shelter_entry_hold = _EntryHold(
-                    scope, anchors, time.monotonic() + _ENTRY_EDGE_HOLD_S, st.get("on_ground") is True,
-                    move_spent=move_spent,
-                )
-                card_hit("C-251", f"避难进场挂起：{reason}")
-            raise Replan(f"避难进场未确认安全落脚：{reason}")
+            raise _entry_rejection(state, st, scope, reason, origin=origin, move_spent=move_spent, falling=falling)
 
         def unsafe(status: dict) -> bool:
             return _entry_unsafe(ex, state, status, scope, hp, epoch)
 
         target = None
+        expanded_route = False
         move_start = None
         if st.get("on_ground") is not True and state.deaths_in(_ENTRY_RESPAWN_SETTLE_S):
             raise Replan("未确认避难前已经落地")
+        if falling:
+            reject("持续下降，交给安全层")
         if any(unsafe(sample) for sample in samples):
-            reject("会话、伤害或安全状态变化")
+            reject("会话、伤害或水火等安全状态变化，交给安全层")
         if st.get("on_ground") is not True:
             positions = [_entry_position(sample) for sample in samples]
             ys = [p[1] for p in positions]
-            y = round(ys[-1])
             deltas = [b - a for a, b in zip(ys, ys[1:])]
             if (not all(sample.get("on_ground") is False for sample in samples)
-                    or not _edge_samples_fit(positions, y)
-                    or not (min(deltas, default=0) < 0 < max(deltas, default=0))
-                    or any(_entry_falling(sample) for sample in samples)
-                    or (len(deltas) >= 3 and all(delta < 0 for delta in deltas[-3:]))):
+                    or not _edge_samples_fit(positions)
+                    or not (min(deltas, default=0) < 0 < max(deltas, default=0))):
                 reject("短窗未见稳定台阶边缘")
             if move_spent:
                 reject("同一台阶已尝试移位，等待自然落地或换位")
@@ -1980,34 +2046,52 @@ class NightShelter(Skill):
                 reject("当前不满足避难进场条件")
             if not nav_control.available(ex):
                 reject("无可用的短程按键移位接口")
-            route = _entry_edge_target(ex, state, positions, y)
+            route = _entry_edge_target(ex, state, positions)
             if route is None:
                 reject("没有一格内可撤回的干燥落脚格")
             dest, swept = route
             st = state.refresh_status(ex.client, max_age_s=0)
             pos = _entry_position(st)
-            if unsafe(st) or not _edge_samples_fit([*positions, pos], y):
-                reject("移位前站位或安全状态变化")
-            if st.get("on_ground") is False:
+            samples.append(st)
+            falling = _entry_descending(samples)
+            if unsafe(st):
+                reject("移位前安全状态变化")
+            if st.get("on_ground") is not True:
                 speed = st.get("speed")
-                if (_entry_falling(st) or (_is_finite_num(speed) and speed > 1.0)
-                        or math.dist(pos, dest) > 1.0 or not _entry_sweep(pos, dest) <= swept):
+                if (st.get("on_ground") is not False or falling or not _edge_samples_fit([*positions, pos])
+                        or (_is_finite_num(speed) and speed > 1.0)
+                        or pos[1] > max(max(ys), dest[1] + 2 - PLAYER_HEIGHT)
+                        or pos[1] < dest[1] - _ENTRY_EDGE_Y
+                        or nav_control._unit(pos, dest)[2] > 1.0 or not _entry_sweep(pos, dest) <= swept):
                     reject("移位前已偏离核验走廊")
                 # Retain the budget even if Safety aborts this generator on the action yield.
                 move_spent = True
                 state._night_shelter_entry_hold = _EntryHold(
-                    scope, (pos, dest), time.monotonic() + _ENTRY_EDGE_HOLD_S,
+                    scope, (_entry_column(pos), _entry_column(dest)), time.monotonic() + _ENTRY_EDGE_HOLD_S,
                     move_spent=True,
                 )
                 card_hit("C-251", "向已鲜查的相邻台阶只尝试一次移位")
+                expanded_route = max(ys) > min(ys) + 0.25 or dest[1] != round(ys[-1])
+                if expanded_route:
+                    card_hit("C-250", f"宽振幅或跨高度护栏内，只尝试一次相邻干地移位 {block_cell(dest)}")
                 # §4.16 bypasses the pathfinder, which may dig or detour even for move_to range=0.
                 move_start = pos
                 dx, dz, _ = nav_control._unit(pos, dest)
-                moved = yield from nav_control._pulse(
-                    ex, "shelter_entry_edge", forward=True, sprint=False, yaw=math.atan2(-dx, -dz),
-                    ms=_ENTRY_STEP_MS, stop_on=("hurt", "death"),
+                try:
+                    moved = yield from nav_control._pulse(
+                        ex, "shelter_entry_edge", forward=True, sprint=False, yaw=math.atan2(-dx, -dz),
+                        ms=_ENTRY_STEP_MS, stop_on=("hurt", "death"),
+                    )
+                except (ApiError, Replan) as exc:
+                    if failure(exc)[0] not in ("timeout", "stalled", "stalled_early") or "抢占" in str(exc):
+                        raise
+                    moved = False  # Do not retry the pulse; read the actual stance.
+                samples.clear()
+                st = self._settle(ex, state, samples=samples)
+                falling = _entry_descending(samples) or (
+                    st.get("on_ground") is False and (pos := _entry_position(st)) is not None
+                    and pos[1] < dest[1] - _ENTRY_EDGE_Y
                 )
-                st = self._settle(ex, state)
                 if not moved:
                     reject("单次移位未成功")
                 target = block_cell(dest)
@@ -2015,7 +2099,7 @@ class NightShelter(Skill):
         pos = _entry_position(st)
         here = block_cell(pos) if pos is not None and st.get("on_ground") is True else None
         if unsafe(st) or here is None or (target is not None and (
-            here != target or math.dist(move_start, pos) > 1.0
+            here != target or nav_control._unit(move_start, pos)[2] > 1.0
             or not nav_control._sweep(pos) <= swept
         )):
             reject("未在核验格站稳或安全状态变化")
@@ -2034,10 +2118,12 @@ class NightShelter(Skill):
             card_hit("C-476", f"已站稳于 {_block_name(floor)}，继续避难选址")
         # Keep the entry guarded through the following preflight and its yield.
         state._night_shelter_entry_hold = _EntryHold(
-            scope, (pos,), time.monotonic() + _ENTRY_EDGE_HOLD_S, move_spent=move_spent,
+            scope, (_entry_column(pos),), time.monotonic() + _ENTRY_EDGE_HOLD_S, move_spent=move_spent,
         )
         if target is not None or hold is not None:
             card_hit("C-251", "鲜读确认站稳及承重，恢复避难预检")
+        if expanded_route:
+            card_hit("C-250", f"短移后鲜读确认落点 {here}，继续避难预检")
         return st
 
     def _recover_first_stair(
@@ -3288,10 +3374,11 @@ class NightShelter(Skill):
                     fresh = state.refresh_status(ex.client, max_age_s=0)
                     if (_entry_unsafe(ex, state, fresh, *entry_guard)
                             or self._ground_cell(fresh) != origin):
-                        if (pending := pending_shelter_entry(state, fresh)) is not None:
-                            state._night_shelter_entry_hold = replace(pending, was_grounded=fresh.get("on_ground") is True)
-                        card_hit("C-251", "避难预检后站位或受伤状态变化，停止挖放")
-                        raise Replan("避难预检后未确认安全站位，停止挖放")
+                        pending = pending_shelter_entry(state, fresh)
+                        raise _entry_rejection(
+                            state, fresh, entry_guard[0], "避难预检后未确认安全站位，停止挖放",
+                            origin=(origin[0], origin[2]), move_spent=pending is not None and pending.move_spent,
+                        )
                     st = fresh
                     state._night_shelter_entry_hold = None
                     entry_guard = None
