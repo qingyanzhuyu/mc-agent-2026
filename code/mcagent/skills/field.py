@@ -640,12 +640,37 @@ def _drop_name(entity):
     return bare(name if sep and count.isascii() and count.isdigit() and int(count) > 0 else item)
 
 
+_DROP_MAX_FALL = 3
+
+
+def _drop_landing(ex, pos, *, names, dimension):
+    """Find the first dry stance below the drop, without projecting through a barrier."""
+    x, y, z = _cell(pos)
+    if names is None:
+        names = {}
+    for height in range(y, y - _DROP_MAX_FALL - 1, -1):
+        cell = (x, height, z)
+        name = _support_name(ex, cell, names, dimension=dimension, opaque=True)
+        if name not in _PASSABLE:
+            break
+        if name in PASSABLE_COVER:
+            block = _observed_block(ex, cell)
+            if (bare(block.get("name")) not in _PASSABLE
+                    or (block.get("properties") or {}).get("waterlogged") in (True, "true")):
+                break
+        if height < y and _standable_cell(ex, cell, names=names):
+            return (x + 0.5, height, z + 0.5)
+    return None
+
+
 def _drop_stance_cells(entities, attempted, item):
     for entity in entities:
         if not isinstance(entity, dict) or entity.get("id") in attempted or _drop_name(entity) != item:
             continue
         try:
-            yield from _stance_cells(_cell(entity["pos"]))
+            x, y, z = _cell(entity["pos"])
+            for height in range(y - _DROP_MAX_FALL - 1, y + 2):
+                yield x, height, z
         except (KeyError, Replan):
             # Let the actual candidate walk retain its normal validation order.
             continue
@@ -675,26 +700,49 @@ def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed
         else:
             candidates = observed
         names = None
+        dim = _state_dim(state)
         if isinstance(candidates, (list, tuple)):
-            names = _support_snapshot(ex, _drop_stance_cells(candidates, attempted, item), dimension=_state_dim(state))
-        target = next((entity for entity in candidates
-                       if entity["id"] not in attempted and _drop_name(entity) == item
-                       and _standable_cell(ex, entity["pos"], names=names)), None)
-        if target is None:
+            names = _support_snapshot(ex, _drop_stance_cells(candidates, attempted, item), dimension=dim)
+        for target in candidates:
+            if target["id"] in attempted or _drop_name(target) != item:
+                continue
+            pos = target["pos"]
+            landing = None
+            if not _standable_cell(ex, pos, names=names):
+                landing = _drop_landing(ex, pos, names=names, dimension=dim)
+                if landing is None:
+                    continue
+            break
+        else:
             break
         attempted.add(target["id"])
-        if observed is None:
+        if landing is not None:
+            def check_start(status):
+                if not _grounded(ex, status):
+                    raise Replan("尝试拾取前未确认安全落脚")
+
+            # Move to the checked ground, not to the still-airborne entity.
+            card_hit("C-538", "半空掉落物改走下方已确认的干燥落脚格")
+            try:
+                yield from move_local(ex, state, landing, rng=0.5, max_distance=radius,
+                                      require_move=True, retries=0, stop_on=("hurt", "death"),
+                                      check_start=check_start)
+            except LocalMoveMiss:
+                pass  # A failed move can still pick the item up en route.
+            else:
+                time.sleep(0.2)
+        elif observed is None:
             try:
                 # §4.1: range < 1 微调到目标；普通 GoalNear 可能停在拾取范围外。
-                yield from move_local(ex, state, target["pos"], rng=0.5, max_distance=radius, require_move=True)
+                yield from move_local(ex, state, pos, rng=0.5, max_distance=radius, require_move=True)
             except Replan as exc:
                 code, extra = failure(exc)
                 if code not in ("path_not_found", "unreachable") or "抢占" in str(exc):
                     raise
-                yield rec("move_to", pos=target["pos"], error_code=code, error=extra)
+                yield rec("move_to", pos=pos, error_code=code, error=extra)
         else:
             try:
-                yield from move_local(ex, state, target["pos"], max_distance=radius,
+                yield from move_local(ex, state, pos, max_distance=radius,
                                       entity_id=target["id"], retries=0)
             except LocalMoveMiss:
                 pass  # 即使寻路失败或实体消失，也可能在途中已经拾取。

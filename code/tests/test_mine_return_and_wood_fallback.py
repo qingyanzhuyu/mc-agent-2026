@@ -11,8 +11,10 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nav
 from mcagent.skills.base import _COOLDOWN, rec
 from mcagent.skills.batch_dig import FAST_DIG_REACH
+from mcagent.skills.field import collect_drops
 from mcagent.skills.mine_return import _climb_out_stairs, is_underground_in_mine
 from mcagent.skills.reach_check import log_base_stance
+from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import can_reach_block, eye_to_block_dist
 from mcagent.skills.surface_return import observe_surface_return, remember_underground
 from mcagent.skills.t2_overworld import HarvestHoneyAndWax
@@ -670,3 +672,61 @@ class WoodShoreTests(unittest.TestCase):
         steps = drive(second, ex, state)
         self.assertEqual([(step["op"], step["pos"]) for step in steps], [("dig", list(new_trunk))])
         self.assertEqual(state.count("acacia_log"), 2)
+
+
+class FallingWoodPickupTests(unittest.TestCase):
+    def test_observed_upper_trunk_drop_is_collected_under_the_tree(self):
+        lower, upper = (2, 64, 0), (2, 65, 0)
+        world = ScriptedWorld(blocks={
+            (0, 63, 0): "dirt", (2, 63, 0): "dirt", lower: "oak_log", upper: "oak_log",
+        })
+        ex, state = world.session()
+        drops = [{"id": 7, "item": "oak_logx2", "pos": [2.5, 65.2, 0.5]}]
+
+        def arrive(w, *, pos, **_):
+            w.st["pos"] = list(pos)
+            return {"pos": pos}
+
+        def land_drop(_delay):
+            if world.st["pos"] == [2.5, 64, 0.5]:
+                world.items["oak_log"] = 2
+
+        def cut_and_collect():
+            for pos in (lower, upper):
+                yield rec("dig", ex.dig(pos, collect=False), pos=pos)
+            yield from collect_drops(ex, state, "oak_log", count=2, observed=drops)
+
+        world.queue("move_to", arrive)
+        with patch("mcagent.skills.field.time.sleep", side_effect=land_drop):
+            drive(cut_and_collect(), ex)
+        self.assertEqual(ex.acts, ["dig", "dig", "move_to"])
+        self.assertEqual(state.count("oak_log"), 2)
+
+    def test_scanned_drop_can_land_three_blocks_below(self):
+        world = ScriptedWorld(blocks={(0, 63, 0): "dirt", (2, 63, 0): "dirt"})
+        ex, state = world.session()
+        world.queue("get_entities", {"entities": [
+            {"id": 7, "name": "item", "item": "oak_logx1", "pos": [2.5, 67.2, 0.5]},
+        ]})
+
+        def arrive(w, *, pos, **_):
+            w.st["pos"] = list(pos)
+            if pos == [2.5, 64, 0.5]:
+                w.items["oak_log"] = 1
+            return {"pos": pos}
+
+        world.queue("move_to", arrive)
+        with patch("mcagent.skills.field.time.sleep"):
+            drive(collect_drops(ex, state, "oak_log", max_targets=1), ex)
+        self.assertEqual(state.count("oak_log"), 1)
+
+    def test_does_not_project_drops_through_liquid_or_beyond_three_blocks(self):
+        for obstructed, drop_y in (("water", 67.2), ("lava", 67.2), ("air", 68.2)):
+            with self.subTest(obstructed=obstructed, drop_y=drop_y):
+                world = ScriptedWorld(blocks={
+                    (0, 63, 0): "dirt", (2, 63, 0): "dirt", (2, 66, 0): obstructed,
+                })
+                ex, state = world.session()
+                drops = [{"id": 7, "item": "oak_logx1", "pos": [2.5, drop_y, 0.5]}]
+                drive(collect_drops(ex, state, "oak_log", observed=drops), ex)
+                self.assertEqual(ex.acts, [])
