@@ -2468,6 +2468,58 @@ class NightShelterSkillTests(unittest.TestCase):
                 else:
                     self.assertTrue(all(c not in world.blocks for c in bp["door_cells"]))
 
+    def test_reenter_camp_through_temporary_plug_and_reseal(self) -> None:
+        for material in ("dirt", "oak_planks"):
+            with self.subTest(material=material):
+                world, ex, state, _, bp = self._camp_refuge()
+                lower, upper = bp["door_cells"]
+                outer = (lower[0] - 1, lower[1], lower[2])
+                inner = (lower[0] + 1, lower[1], lower[2])
+                world.blocks.update(dict.fromkeys(bp["door_cells"], material))
+
+                def dig_at_outer(pos, collect=True, *, stop_on=None):
+                    self.assertEqual(tuple(map(math.floor, world.st["pos"])), outer)
+                    self.assertEqual(stop_on, ("hurt", "death"))
+                    return GridWorld.dig(world, pos, collect, stop_on=stop_on)
+
+                enter = REGISTRY["enter_spawn_shelter"]()
+                with patch.object(world, "dig", side_effect=dig_at_outer):
+                    drive(enter, ex, state)
+                self.assertEqual([tuple(call["pos"]) for op, call in world.calls if op == "dig"], [upper, lower])
+                self.assertEqual(world.walks[-2:], [(outer, lower), (lower, inner)])
+                self.assertEqual(tuple(map(math.floor, state.pos)), inner)
+                self.assertEqual([world.blocks[cell] for cell in bp["door_cells"]], ["dirt", "dirt"])
+                self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_camp_entry_rejects_non_plug_and_protected_thresholds(self) -> None:
+        from mcagent.loop.starter_skills import PROTECTED_ZONES
+
+        for lower_name, protected in (("cobblestone", False), ("water", False), ("dirt", True)):
+            with self.subTest(lower=lower_name, protected=protected):
+                world, ex, state, _, bp = self._camp_refuge()
+                lower, upper = bp["door_cells"]
+                world.blocks.update({lower: lower_name, upper: "dirt"})
+                if protected:
+                    PROTECTED_ZONES.append((lower[0], lower[2]))
+                    self.addCleanup(PROTECTED_ZONES.clear)
+
+                with self.assertRaises(Replan):
+                    drive(REGISTRY["enter_spawn_shelter"](), ex, state)
+                self.assertEqual(ex.acts, [])
+                self.assertIsNone(state.get_sealed_shelter())
+
+    def test_camp_entry_stops_if_dig_does_not_clear_upper_plug(self) -> None:
+        world, ex, state, _, bp = self._camp_refuge()
+        lower, upper = bp["door_cells"]
+        world.blocks.update(dict.fromkeys(bp["door_cells"], "dirt"))
+
+        with patch.object(world, "dig", return_value={"dug": "dirt"}) as dig:
+            with self.assertRaisesRegex(Replan, "未确认营地临时封口拆除"):
+                drive(REGISTRY["enter_spawn_shelter"](), ex, state)
+        dig.assert_called_once_with(list(upper), collect=False, stop_on=("hurt", "death"))
+        self.assertNotIn(lower, [target for _, target in world.walks])
+        self.assertIsNone(state.get_sealed_shelter())
+
     def test_camp_route_failure_cools_and_does_not_claim_an_unsealed_room(self) -> None:
         world, ex, state, planner, bp = self._camp_refuge()
         del world.blocks[bp["roof_cells"][0]]

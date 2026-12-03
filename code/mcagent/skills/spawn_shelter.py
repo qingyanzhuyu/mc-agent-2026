@@ -1491,6 +1491,18 @@ def recorded_spawn_shelter(state: "State") -> dict | None:
     return None
 
 
+def _refuge_plug_material(name: str) -> bool:
+    return name == "dirt" or name.endswith("_planks")
+
+
+def _refuge_plug_at(block: Mapping[str, Any], cell: Cell) -> str:
+    name = bare(block.get("name"))
+    if (_refuge_plug_material(name) and not matches_fluid(block)
+            and block.get("diggable") is not False and not is_protected_cell(cell)):
+        return name
+    return ""
+
+
 def _refuge_shell(ex: "Executor", center: Cell):
     # The memo does not store door orientation. Read the four possible thresholds
     # and require the rest of the original wall and roof to still be intact.
@@ -1507,9 +1519,11 @@ def _refuge_shell(ex: "Executor", center: Cell):
         name = bare(blocks[threshold[0]].get("name"))
         if name in _DOORS and shelter_door_open(blocks.__getitem__, passage[1], name) is not None:
             if control_available(ex):
-                return passage, threshold, shell, name
+                return passage, threshold, shell, name, ()
         elif all(bare(blocks[p].get("name")) in AIR for p in threshold):
-            return passage, threshold, shell, ""
+            return passage, threshold, shell, "", ()
+        elif all(plug := tuple(_refuge_plug_at(blocks[p], p) for p in threshold)):
+            return passage, threshold, shell, "", plug
     raise Replan("营地墙顶不完整或没有可安全关闭的入口")
 
 
@@ -1590,13 +1604,13 @@ class EnterSpawnShelter(Skill):
             return False  # A safety check does not replace the destination check in move_segmented.
 
         center = block_cell(camp["pos"])
-        passage, threshold, shell, door = _refuge_shell(ex, center)
+        passage, threshold, shell, door, existing_plug = _refuge_shell(ex, center)
         inner, entry, outer = passage
         plug = ""
         if not door:
             refresh_inventory(ex, state)
             plug = next((item for item in _CAP_BLOCK_ORDER
-                         if (item == "dirt" or item.endswith("_planks")) and state.count(item) >= 2), "")
+                         if _refuge_plug_material(item) and state.count(item) >= 2), "")
             if not plug or any(is_protected_cell(p) for p in threshold):
                 raise Replan("无门营地缺少可徒手拆除的临时封口")
         x, y, z = entry
@@ -1618,6 +1632,20 @@ class EnterSpawnShelter(Skill):
             yield from move_segmented(ex, state, _foot_center(outer), max_hops=7, deadline=monotonic() + 22,
                                       rng=0, shore_on_wet=False, reached=check)
             check(state.snapshot())
+        if existing_plug and not inside:
+            for cell, material in zip(reversed(threshold), reversed(existing_plug)):
+                st = _require_dry_settled(ex, state, check)
+                before = observe_block(ex, cell, force=True)
+                if (block_cell(st["pos"]) != outer or _refuge_plug_at(before, cell) != material
+                        or not _shelter_reachable(ex, st, cell, reach=DIG_EYE_REACH, reject_waterlogged=True)):
+                    raise Replan("未从营地门外确认可安全拆除临时封口")
+                card_hit("C-744", "从营地门外拆除上次留下的临时封口")
+                receipt = ex.dig(list(cell), collect=False, stop_on=("hurt", "death"))
+                yield rec("dig", receipt, pos=list(cell), reason="camp_shelter_unplug")
+                check_receipt(receipt)
+                after = observe_block(ex, cell, force=True)
+                if bare(after.get("name")) not in AIR or matches_fluid(after):
+                    raise Replan("未确认营地临时封口拆除")
         if door and not inside:
             if here != entry:
                 yield from _switch_shelter_door(ex, state, entry, outer, door, opened=True, check=check)
