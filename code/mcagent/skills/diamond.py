@@ -103,6 +103,10 @@ _MAX_STAIR_PATCH = 6
 
 LAPIS_ORES = frozenset(("lapis_ore", "deepslate_lapis_ore"))
 REDSTONE_ORES = frozenset(("redstone_ore", "deepslate_redstone_ore"))
+_REDSTONE_MAX_Y = 15
+_REDSTONE_TARGET = 6
+_REDSTONE_QUOTA_BLOCKS = 2
+_DESCENT_NON_REDSTONE_ORES = DESCENT_SIDE_ORES - REDSTONE_ORES
 BONUS_ORES = LAPIS_ORES | REDSTONE_ORES
 _BONUS_ORE_INFO = {
     "lapis_ore": ("lapis_ore", LAPIS_ORES, "lapis_lazuli"),
@@ -477,24 +481,38 @@ def collect_bonus_ores(
     radius: int = 6,
     observed=None,
     lapis_quota: bool = True,
+    redstone_quota: bool = False,
+    redstone_limit: int = _REDSTONE_QUOTA_BLOCKS,
     keep_last_pick: bool = False,
     optional_space: bool = False,
 ) -> Generator[dict, None, int]:
-    """Spend an independent one-block lapis quota when short, then the ordinary bonus budget."""
+    """Spend bounded, independent ore quotas before using the ordinary bonus budget."""
     status = _safe_status(ex, state, "overworld")
     origin = _cell(status["pos"])
     needs_lapis = state.count("lapis_lazuli") < 3
-    prioritize_lapis = lapis_quota and needs_lapis
-    if origin[1] > 0 or (max_blocks <= 0 and not prioritize_lapis):
+    prioritize_lapis = lapis_quota and needs_lapis and origin[1] <= 0
+    redstone_allowed = (origin[1] <= _REDSTONE_MAX_Y and redstone_limit > 0
+                        and state.count("redstone") < _REDSTONE_TARGET
+                        and not is_night_shelter_window(status))
+    prioritize_redstone = redstone_quota and redstone_allowed
+    if origin[1] > 0:
+        max_blocks = 0
+    if max_blocks <= 0 and not (prioritize_lapis or prioritize_redstone):
         return 0
     if observed is not None:
         raw_blocks = observed.get("blocks") or ()
     else:
         lapis = scan_blocks(ex, state, LAPIS_ORES, radius=radius, limit=4, verify=False) if prioritize_lapis else {}
+        redstone = scan_blocks(
+            ex, state, REDSTONE_ORES, radius=radius, limit=4, verify=False,
+        ) if prioritize_redstone else {}
+        ordinary_types = (
+            REDSTONE_ORES if needs_lapis else BONUS_ORES
+        ) if redstone_allowed and not prioritize_redstone else (None if needs_lapis else LAPIS_ORES)
         ordinary = scan_blocks(
-            ex, state, REDSTONE_ORES if needs_lapis else BONUS_ORES, radius=radius, limit=max(4, max_blocks * 2),
-        ) if max_blocks > 0 else {}
-        raw_blocks = chain(lapis.get("blocks") or (), ordinary.get("blocks") or ())
+            ex, state, ordinary_types, radius=radius, limit=max(4, max_blocks * 2),
+        ) if max_blocks > 0 and ordinary_types else {}
+        raw_blocks = chain(lapis.get("blocks") or (), redstone.get("blocks") or (), ordinary.get("blocks") or ())
     candidates: list[tuple[tuple[int, int, int], str]] = []
     seen_pos: set[tuple[int, int, int]] = set()
     for block in raw_blocks:
@@ -528,13 +546,20 @@ def collect_bonus_ores(
     vc = _voxel_cache(state)
     mined = 0
     mined_lapis = False
+    mined_redstone = 0
     for pos, bname in candidates:
         use_lapis_quota = needs_lapis and bname in LAPIS_ORES
+        is_redstone = bname in REDSTONE_ORES
+        use_redstone_quota = is_redstone and prioritize_redstone
+        if is_redstone and (not redstone_allowed or mined_redstone >= min(redstone_limit, _REDSTONE_QUOTA_BLOCKS)
+                            or state.count("redstone") >= _REDSTONE_TARGET
+                            or _terrain_pick_stock(state)[1] <= _PROSPECT_PICK_USES):
+            continue
         if use_lapis_quota:
             if not prioritize_lapis or mined_lapis:
                 continue
-        elif mined >= max_blocks:
-            break
+        elif not use_redstone_quota and mined >= max_blocks:
+            continue
         if pos in tried_set:
             continue
         if vc is not None and vc.is_unreachable("mine_diamond", pos, dimension="overworld", stance_cell=origin):
@@ -542,18 +567,22 @@ def collect_bonus_ores(
         if not (_in_reach(ex, status, pos, reach=DIG_EYE_REACH)
                 and _safe_side_cut(ex, origin, pos, protected, materials=BONUS_ORES)):
             continue
-        if (mined or mined_lapis) and _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
+        if (mined or mined_lapis or mined_redstone) and _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
             break
         if keep_last_pick and _terrain_pick_stock(state)[1] <= 1:
-            break  # Lapis en route must leave a diamond-capable pick for the main target.
+            break  # Leave a diamond-capable pick for the main target.
         tried_set.add(pos)
         yield from _hand_pick(ex, state, 1)
         category, family, drop_item = _BONUS_ORE_INFO[bname]
         _fresh_inventory(ex, state)
-        if not (yield from _ensure_ore_space(ex, state, drop_item, optional=optional_space)):
+        if not (yield from _ensure_ore_space(ex, state, drop_item, optional=optional_space or use_redstone_quota)):
             break
         stand = _safe_status(ex, state, "overworld")
         stand_cell = _cell(stand["pos"])
+        if is_redstone and (stand_cell[1] > _REDSTONE_MAX_Y or is_night_shelter_window(stand)
+                            or state.count("redstone") >= _REDSTONE_TARGET
+                            or _terrain_pick_stock(state)[1] <= _PROSPECT_PICK_USES):
+            continue
         if not (_in_reach(ex, stand, pos, reach=DIG_EYE_REACH)
                 and _safe_side_cut(ex, stand_cell, pos, protected, materials=BONUS_ORES)):
             status = stand
@@ -590,13 +619,19 @@ def collect_bonus_ores(
         if use_lapis_quota:
             mined_lapis = True
             card_hit("C-623", f"使用独立青金石配额挖出 {bname}，当前持有 {state.count(drop_item)}")
-        else:
+        elif not use_redstone_quota:
             mined += 1
+        if is_redstone:
+            mined_redstone += 1
+            if use_redstone_quota:
+                card_hit("C-804", f"使用独立红石配额顺采 {bname}，当前持有 {state.count('redstone')} 红石")
         status = _safe_status(ex, state, "overworld")
         origin = _cell(status["pos"])
         if use_lapis_quota and origin != stand_cell:
             raise Replan("顺采青金石后未保持已核验的矿道站位")
-    return mined + int(mined_lapis)
+        if use_redstone_quota and origin != stand_cell:
+            raise Replan("顺采红石后未保持已核验的矿道站位")
+    return mined + int(mined_lapis) + (mined_redstone if prioritize_redstone else 0)
 
 
 def _can_work_local_diamonds(state, st, dimension: str, wear: int) -> bool:
@@ -925,6 +960,7 @@ class MineDiamond(Skill):
                                    and not action.get("error_code") and (pos := action.get("pos")) else None)
                     pickup_in_progress = action.get("reason") in (
                         "ore_sweep_pickup", "ore_sweep_collect_drop", "ore_sweep_return",
+                        "bonus_ore_pickup", "bonus_ore_pickup_return",
                     )
                     yield action
 
@@ -1119,6 +1155,8 @@ class MineDiamond(Skill):
         surveyed_bonus = False
         mined_lapis = False
         lapis_scan_cell = None
+        mined_redstone = 0
+        redstone_scan_cells: set[Cell] = set()
         descent_stopped = False
         shallow_stopped = False
         descent_reasons = {}
@@ -1331,14 +1369,24 @@ class MineDiamond(Skill):
                 yield from ()
                 return True
 
+            if blocks is None:
+                observed = scan_blocks(ex, state, DESCENT_SIDE_ORES, radius=5, limit=24, verify=False)
+                if bare(observed["dimension"]) != "overworld":
+                    raise Replan("阶梯扫矿期间切换维度")
+                blocks = observed["blocks"]
             floors_and_stairs = {_above(cell, dy) for cell in path for dy in (-1, 0, 1, 2)}
+            excluded = floors_and_stairs.union(protected)
             mined = yield from sweep_descent_side_ores(
-                ex, state, origin=origin, protected=floors_and_stairs.union(protected),
-                target_ores=DIAMOND_ORES, eligible_ores=DESCENT_SIDE_ORES, allowed_picks=STONE_OR_BETTER_PICKS,
+                ex, state, origin=origin, protected=excluded,
+                target_ores=DIAMOND_ORES, eligible_ores=_DESCENT_NON_REDSTONE_ORES,
+                allowed_picks=STONE_OR_BETTER_PICKS,
                 blocks=blocks, min_high_uses=max(15, exit_reserve), before_dig=side_budget,
                 skip_ore=lambda cell: ore_preserved(cell, origin),
             )
             check_budget()
+            # A side dig can end one tread back; let the caller rejoin the landing first.
+            if _cell(state.pos) == origin:
+                mined += yield from sweep_redstone(origin, blocks=blocks, tried=excluded)
             return mined
 
         def known_work_air():
@@ -1415,6 +1463,24 @@ class MineDiamond(Skill):
             mined_lapis = bool((yield from within_budget(collect_bonus_ores(
                 ex, state, protected=path, max_blocks=0, keep_last_pick=True,
             ))))
+
+        def sweep_redstone(cell, *, blocks=None, tried=None):
+            nonlocal mined_redstone
+            if (night_work or cell[1] > _REDSTONE_MAX_Y or cell in redstone_scan_cells
+                    or mined_redstone >= _REDSTONE_QUOTA_BLOCKS or state.count("redstone") >= _REDSTONE_TARGET
+                    or _terrain_pick_stock(state)[1] <= _PROSPECT_PICK_USES):
+                return 0
+            redstone_scan_cells.add(cell)
+            observed = None if blocks is None else {"blocks": [
+                block for block in blocks if bare(block.get("name")) in REDSTONE_ORES
+            ]}
+            mined = (yield from within_budget(collect_bonus_ores(
+                ex, state, protected=path, tried=tried, observed=observed, max_blocks=0,
+                lapis_quota=False, redstone_quota=True, redstone_limit=_REDSTONE_QUOTA_BLOCKS - mined_redstone,
+                keep_last_pick=True,
+            ), optional=True, preserve_prospect=True)) or 0
+            mined_redstone += mined
+            return mined
 
         def prepare_branch_picks(cuts):
             if (cuts[0][0], cuts[0][2]) in shelter_columns:
@@ -1997,6 +2063,7 @@ class MineDiamond(Skill):
                                 and not (night_work or local_only or stairs or branched or branches_done)):
                             yield from within_budget(collect_bonus_ores(
                                 ex, state, protected=path, lapis_quota=not mined_lapis,
+                                redstone_limit=_REDSTONE_QUOTA_BLOCKS - mined_redstone,
                                 optional_space=True,
                             ), optional=True, preserve_prospect=True)
                         return
@@ -2048,7 +2115,10 @@ class MineDiamond(Skill):
                             continue
                     if descent_stopped:
                         if not (night_work or stairs or branched or branches_done) and origin == path[-1] and origin[1] <= 0:
-                            yield from collect_bonus_ores(ex, state, protected=path, lapis_quota=not mined_lapis)
+                            yield from collect_bonus_ores(
+                                ex, state, protected=path, lapis_quota=not mined_lapis,
+                                redstone_limit=_REDSTONE_QUOTA_BLOCKS - mined_redstone,
+                            )
                         break
                     if origin[1] <= 0 and not surveyed_bonus:
                         observed = scan_blocks(ex, state, BONUS_ORES, radius=6, limit=4, verify=False)
@@ -2068,6 +2138,7 @@ class MineDiamond(Skill):
                     if not stop_descent:
                         if not stairs:
                             yield from sweep_lapis(origin)
+                            yield from sweep_redstone(origin)
                         align_descent(status["pos"], origin, before_cut=True)
                     downhill_ore = ore_hint if ore_hint is not None and ore_hint[1] < origin[1] else None
                     step = None
