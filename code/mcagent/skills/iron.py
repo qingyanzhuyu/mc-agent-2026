@@ -9,6 +9,7 @@ import time
 from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import takewhile
 from typing import TYPE_CHECKING, Callable, Collection, Generator, Iterator, Optional, Sequence
 from weakref import WeakKeyDictionary
 
@@ -18,12 +19,13 @@ from ..client import ApiError, _is_falling_block
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
 from .batch_dig import FAST_DIG_REACH
+from .block_table import BLOCK_TABLE
 from .copper_furnace import (
     COPPER_BATCH, burn_capacity, give_iron_priority, known_burn_fuel, reuse_iron_furnace_for_copper,
 )
 from .copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
 from .field import (
-    DropPickupUnconfirmed, LocalMoveMiss, _drop_name, _fresh_block, _grounded, clear_placement_cover,
+    DropPickupUnconfirmed, LocalMoveMiss, _drop_name, _grounded, clear_placement_cover,
     collect_drops, is_placement_space, move_local, scan_entities, settle_local_status,
 )
 from .furnace import collect_furnace, load_furnace
@@ -38,7 +40,7 @@ from .iron_trip import (
 )
 from .items import (
     AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
-    bare, best_pickaxe, block_name,
+    bare, best_pickaxe,
 )
 from .mine_return import (
     _reference_surface_y, has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine, is_underground_in_mine,
@@ -54,6 +56,9 @@ from .mining import (
     MineStepRouteCooling, MineStepUnsafe, MiningToolUnavailable,
     dry_footing, matches_fluid, mine_step, prepare_mining_pick,
     safe_mine_column, try_craft_spare_stone_pick, under_feet,
+)
+from .mining_terrain import (
+    has_mining_view, mining_block, mining_blocks, mining_name, mining_names, section_mining_blocks,
 )
 from .nav import (
     NavRouteBlocked, SegmentedRouteLimit, _hop_cluster, is_hop_cluster_blocked, move_segmented, overlaps_player_aabb,
@@ -71,9 +76,7 @@ from .sightline import (
     eye_to_block_dist,
 )
 from .survival_food import inventory_food_restore
-from .voxel_cache import (
-    Cell, get_block_snapshot, get_cached_blocks, has_batch_get_blocks, track_local_mutation, voxel_cache_for,
-)
+from .voxel_cache import Cell, has_batch_get_blocks, track_local_mutation, voxel_cache_for
 from .windows import _put, window_amount, window_section, window_view
 from .workstations import reclaim_field_station
 from .world_memo import memo_for
@@ -266,11 +269,11 @@ def _sealed_cave_columns(ex: Executor, state: State, edges: _CaveEdges,
                 plugs[column] = plug
     if not plugs:
         return set()
-    blocks = get_cached_blocks(ex, list(plugs.values()), state=state, force=True)
+    names = mining_names(ex, plugs.values(), state=state, force=True)
     sealed = set()
     for column, plug in plugs.items():
         # Missing observations are not evidence that a known plug was removed.
-        if bare(blocks.get(plug, {}).get("name")) in _UNSEALED_BLOCKS:
+        if names.get(plug) in _UNSEALED_BLOCKS:
             del edges[(origin, column)]
         else:
             sealed.add(column)
@@ -279,15 +282,14 @@ def _sealed_cave_columns(ex: Executor, state: State, edges: _CaveEdges,
 
 def _has_surface_obstacle(ex: "Executor", cuts: Sequence[Cell]) -> bool:
     # Inspect the support/roof/cut cells. A plain drop is not an obstacle.
-    blocks = get_cached_blocks(ex, [(x, y + dy, z) for x, y, z in cuts for dy in range(-1, 4)])
-    names = {bare(b.get("name")) for b in blocks.values()}
+    names = set(mining_names(ex, [(x, y + dy, z) for x, y, z in cuts for dy in range(-1, 4)]).values())
     return not (names & _LAVA_BLOCKS) and bool(names - _NOT_SURFACE_OBSTACLES)
 
 
 def _dry_prospect_start(ex: "Executor", cell: Cell, *, force: bool = False) -> bool:
     x, y, z = cell
     floor, head = (x, y - 1, z), (x, y + 1, z)
-    blocks = get_cached_blocks(ex, (floor, cell, head), force=force)
+    blocks = mining_blocks(ex, (floor, cell, head), force=force)
     return (
         bare((blocks.get(floor) or {}).get("name")) in SOLID_SUPPORT
         and all(bare((blocks.get(c) or {}).get("name")) in _SURFACE_CLEAR for c in (cell, head))
@@ -417,6 +419,11 @@ def _usable_ore_pick(item: dict | None) -> bool:
             and (not (durability := item.get("durability")) or durability[0] > 0))
 
 
+def _observed_ore_rows(ex: "Executor", candidates: Sequence[Sequence[int]]) -> list[dict]:
+    sections = section_mining_blocks(ex, map(block_cell, candidates), need_props=False)
+    return [{"name": mining_name(ex, pos, strict=True, snapshot=sections), "pos": pos} for pos in candidates]
+
+
 def _batch_footing(status: dict) -> bool:
     return status.get("on_ground") is True and not any(
         status.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire")
@@ -493,20 +500,38 @@ def _halt_residual_motion(ex: "Executor", state: "State") -> dict:
     return status
 
 
-def _dry_bank(ex: "Executor", cell: tuple[int, int, int], *, force: bool = True) -> bool:
+def _dry_bank(ex: "Executor", cell: Cell, *, force: bool = True) -> bool:
     x, y, z = cell
+    neighbors = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
     # An isolated perch with no neighboring dry step is not a bank.
-    return dry_footing(ex, cell, _SHORE_FLOORS, force=force) and any(
-        dry_footing(ex, (x + dx, y, z + dz), _SHORE_FLOORS, force=force) for dx, dz in CARDINALS
+    if not has_mining_view(ex):
+        return dry_footing(ex, cell, _SHORE_FLOORS, force=force) and any(
+            dry_footing(ex, c, _SHORE_FLOORS, force=force) for c in neighbors
+        )
+    blocks = section_mining_blocks(
+        ex, ((bx, by + dy, bz) for bx, by, bz in (cell, *neighbors) for dy in (-1, 0, 1)), force=force,
+    )
+    return dry_footing(ex, cell, _SHORE_FLOORS, force=force, blocks=blocks) and any(
+        dry_footing(ex, c, _SHORE_FLOORS, force=force, blocks=blocks) for c in neighbors
     )
 
 
 def _nearest_prospect_bank(ex: "Executor", cur: Sequence[float]) -> list[float] | None:
     # Use the water surface, not the submerged feet, to reject cliff-height banks.
     x, y, z = block_cell(cur)
-    for surface in range(y, y + _SHORE_RADIUS + 1):
+    column = [(x, by, z) for by in range(y, y + _SHORE_RADIUS + 1)]
+    sections = section_mining_blocks(ex, column, need_props=False)
+    for cell in column:
+        if (section := sections.get(cell)) is not None:
+            # A water name alone settles this predicate; only other stateful
+            # blocks can require a waterlogged-property check.
+            name = bare(section["name"])
+            if name in _SHORE_WATER:
+                continue
+            if (info := BLOCK_TABLE.get(name)) is not None and not info.has_states:
+                break
         try:
-            block = ex.client.get_block([x, surface, z])
+            block = mining_block(ex, cell, strict=True, snapshot={})
         except ApiError as err:
             if err.code != "not_loaded":
                 raise
@@ -515,7 +540,7 @@ def _nearest_prospect_bank(ex: "Executor", cur: Sequence[float]) -> list[float] 
             break
     else:
         return None
-
+    surface = cell[1]
     found = ex.client.find_blocks(types=list(_SHORE_FLOOR_TYPES), radius=_SHORE_RADIUS, limit=500)
     candidates = []
     for block in found.get("blocks") or ():
@@ -648,7 +673,15 @@ def _prepare_furnace_spot(
     x, y, z = origin = block_cell(st["pos"])
     dim = _station_dimension(st)
     scope = state.world_scope()
-    vc = voxel_cache_for(state)
+    planes = [
+        (dy, directions, [(x + dx, y + dy, z + dz) for dx, dz in directions
+                          if (x + dx, z + dz) not in keep_clear])
+        for dy, directions in _FURNACE_OPEN_CELLS
+    ]
+    sections = section_mining_blocks(
+        ex, ((bx, by + k, bz) for _, _, targets in planes for bx, by, bz in targets for k in (-1, 0, 1)),
+        state=state, dimension=dim, force=force,
+    )
     blocks: dict[Cell, dict] = {}
 
     def checked_stance() -> dict:
@@ -657,15 +690,12 @@ def _prepare_furnace_spot(
             raise Replan("准备熔炉落点期间世界状态已变化，需重新选址")
         return fresh
 
-    for dy, directions in _FURNACE_OPEN_CELLS:
+    for dy, directions, targets in planes:
         py = y + dy
         supports = SOLID_SUPPORT if dy == -1 else _FURNACE_SUPPORTS
-        targets = [(x + dx, py, z + dz) for dx, dz in directions if (x + dx, z + dz) not in keep_clear]
-        blocks.update(vc.get_blocks_batch(
-            ex.client, [(bx, py + k, bz) for bx, _, bz in targets for k in (-1, 0, 1)
-                        if (bx, py + k, bz) not in blocks],
-            dimension=dim, require_snapshot=True, force=force,
-        ))
+        cells = [(bx, py + k, bz) for bx, _, bz in targets for k in (-1, 0, 1)
+                 if (bx, py + k, bz) not in blocks]
+        blocks.update(mining_blocks(ex, cells, state=state, dimension=dim, force=force, snapshot=sections))
         for pos in targets:
             bx, _, bz = pos
             floor, head = (bx, py - 1, bz), (bx, py + 1, bz)
@@ -685,7 +715,7 @@ def _prepare_furnace_spot(
                 st = checked_stance()
                 if block_cell(st["pos"]) != origin:
                     raise Replan("清理熔炉落点期间站位已变化，需重新选址")
-                blocks = vc.get_blocks_batch(ex.client, (floor, pos, head), dimension=dim, force=True)
+                blocks = mining_blocks(ex, (floor, pos, head), state=state, dimension=dim, force=True)
                 if (overlaps_player_aabb(st["pos"], pos) or not _dry_furnace_support(blocks[floor], supports)
                         or not all(_dry_furnace_air(blocks[c]) for c in (pos, head))
                         or not can_reach_block(ex, st, pos, reach=STATION_EYE_REACH,
@@ -721,7 +751,7 @@ def _prepare_furnace_spot(
                             or (bare(snapshot[c].get("name")) in SOLID_SUPPORT
                                 and snapshot[c].get("diggable") is not False) for c in (pos, head)))
 
-        snapshots = vc.get_blocks_batch(ex.client, envelope, dimension=dim, force=True)
+        snapshots = mining_blocks(ex, envelope, state=state, dimension=dim, force=True)
         if not safe_recess(snapshots):
             continue
         for cut in (head, pos):
@@ -733,7 +763,7 @@ def _prepare_furnace_spot(
                 equipped = True
             if equipped:
                 st = checked_stance()
-                snapshots = vc.get_blocks_batch(ex.client, envelope, dimension=dim, force=True)
+                snapshots = mining_blocks(ex, envelope, state=state, dimension=dim, force=True)
                 if (block_cell(st["pos"]) != origin or not _dry_furnace_stance(st) or not safe_recess(snapshots)
                         or any(overlaps_player_aabb(st["pos"], c) for c in (pos, head))
                         or (cut == pos and not _dry_furnace_air(snapshots[head]))):
@@ -755,7 +785,7 @@ def _prepare_furnace_spot(
                     raise Replan("熔炉壁龛开挖后站位变化，未确认安全落地")
                 keep_clear.add((bx, bz))  # Never finish or place in the abandoned recess.
                 return None, st
-            snapshots = vc.get_blocks_batch(ex.client, envelope, dimension=dim, force=True)
+            snapshots = mining_blocks(ex, envelope, state=state, dimension=dim, force=True)
             if (not _dry_furnace_stance(st) or not safe_recess(snapshots)
                     or not _dry_furnace_air(snapshots[cut]) or not _dry_furnace_air(snapshots[head])
                     or any(overlaps_player_aabb(st["pos"], c) for c in (pos, head))):
@@ -782,9 +812,9 @@ def _furnace_retreat_step(
     if not cells:
         return None
     floor, takeoff = (x, y - 1, z), (x, y + 2, z)
-    blocks = voxel_cache_for(state).get_blocks_batch(
-        ex.client, (floor, takeoff, *((bx, by + k, bz) for bx, by, bz in cells for k in (-1, 0, 1))),
-        dimension=dim, force=True,
+    blocks = mining_blocks(
+        ex, (floor, takeoff, *((bx, by + k, bz) for bx, by, bz in cells for k in (-1, 0, 1))),
+        state=state, dimension=dim, force=True,
     )
     if not _dry_furnace_support(blocks[floor]):
         return None
@@ -1396,7 +1426,7 @@ class SmeltIron(Skill):
             check_work()
             return True
 
-        rows = [{"name": block_name(ex, pos), "pos": pos} for pos in candidates]
+        rows = _observed_ore_rows(ex, candidates)
         yield from mine_reachable_ores_and_record(
             ex, state, blocks=rows, max_mine=self.args["count"], eligible_ores=IRON_ORES,
             excluded=excluded.points, before_dig=guard,
@@ -1857,7 +1887,7 @@ class SmeltIron(Skill):
                 return
             if not candidates:
                 raise _TripRetreat("探矿无下一块可采铁，先结清熔炉")
-            rows = [{"name": block_name(ex, p), "pos": p} for p in candidates]
+            rows = _observed_ore_rows(ex, candidates)
             if not (yield from self._trip_sweep(ex, state, excluded.points, max_mine=12, iron_only=True, blocks=rows)):
                 excluded.points.update(map(block_cell, candidates))
         raise _TripRetreat("探采次数触线，先就地烧铁")
@@ -1993,7 +2023,7 @@ class SmeltIron(Skill):
             raise Replan(f"观察到 {drop} 矿 {pos} 已在脚下，停止挖掘以保留支撑")
         if not can_reach_block(ex, stance, pos, reach=API_DIG_EYE_REACH):
             raise _OreRouteUnconfirmed(f"移动后未确认到达矿点 {pos} 的挖掘范围")
-        block_type = bare(ex.client.get_block(pos).get("name"))
+        block_type = mining_name(ex, pos, dimension=dim_name, strict=True)
         if block_type not in ores:
             memo_for(state).mark_depleted(
                 pos,
@@ -2028,6 +2058,11 @@ class SmeltIron(Skill):
             return vein
 
         cells = tuple(map(block_cell, candidates))
+        snapshot = section_mining_blocks(
+            ex, (c for c in cells if not under_feet(cur, c)
+                 and eye_to_block_dist(status, c, sneaking=False) <= _ORE_BATCH_REACH),
+            state=state, dimension=dim, need_props=False,
+        )
         seen = {seed}
         los_cache = {}
         # Breadth-first: rejected cells cannot connect a farther ore to the seed.
@@ -2039,7 +2074,7 @@ class SmeltIron(Skill):
                 if (under_feet(cur, cell)
                         or vc.is_unreachable(self.name, cell, dimension=dim, stance_cell=stance_cell)
                         or not _ore_batch_reach(ex, status, cell, cache=los_cache)
-                        or block_name(ex, list(cell)) != block_type):
+                        or mining_name(ex, cell, dimension=dim, strict=True, snapshot=snapshot) != block_type):
                     continue
                 vein.append(cell)
                 if len(vein) == max_blocks:
@@ -2120,7 +2155,7 @@ class SmeltIron(Skill):
             pos = list(cell)
             reachable = (_ore_batch_reach(ex, now, cell) if multi
                          else can_reach_block(ex, now, cell, reach=API_DIG_EYE_REACH))
-            if not reachable or bare(_fresh_block(ex, pos).get("name")) != block_type:
+            if not reachable or mining_name(ex, cell, dimension=dim, force=True) != block_type:
                 raise _UnsafeOreBatch(f"挖掘前矿点 {cell} 或视线已变化")
             check_context()
             collect = index == len(vein) - 1
@@ -2285,14 +2320,19 @@ class SmeltIron(Skill):
         if len(cands) > 1:
             cands.sort(key=lambda pos: (_ore_walk_tier(pos, cur), eye_to_block_dist(stance, pos)))
             if _ore_walk_tier(cands[1], cur) == 0:
-                # §3.3 also counts transparent faces. Only probe until we can choose
-                # the next target; _collect observes the rest again after each attempt.
-                for i, (x, y, z) in enumerate(cands):
-                    if _ore_walk_tier(cands[i], cur) != 0:
-                        break
-                    faces = [(x + dx, y + dy, z + dz) for dx, dy, dz in _ORE_FACES]
-                    neighbors = vc.get_blocks_batch(ex.client, faces, dimension=dim)
-                    if any(bare(b.get("name")) in AIR for b in neighbors.values()):
+                # §3.3 also counts transparent faces. Batch section evidence, but
+                # stop legacy probes once the next target is chosen.
+                probes = [
+                    [(x + dx, y + dy, z + dz) for dx, dy, dz in _ORE_FACES]
+                    for x, y, z in takewhile(lambda pos: _ore_walk_tier(pos, cur) == 0, cands)
+                ]
+                faces = dict.fromkeys(cell for probe in probes for cell in probe)
+                sections = section_mining_blocks(
+                    ex, faces, state=state, dimension=dim, need_props=False, opaque=faces,
+                )
+                for i, probe in enumerate(probes):
+                    neighbors = mining_names(ex, probe, state=state, dimension=dim, snapshot=sections)
+                    if any(name in AIR for name in neighbors.values()):
                         if i:
                             cands.insert(0, cands.pop(i))
                         break
@@ -2503,7 +2543,7 @@ class SmeltIron(Skill):
             if (resume_target is not None and resume_target in excluded.walk_failed
                     and iron_reentry_stance_safe(status) and not under_feet(status["pos"], resume_target)
                     and can_reach_block(ex, status, resume_target, reach=MINING_REACH, reject_waterlogged=True)
-                    and bare(get_block_snapshot(ex.client, list(resume_target), force=True).get("name")) in IRON_ORES):
+                    and mining_name(ex, resume_target, dimension=dim, force=True, strict=True) in IRON_ORES):
                 # The old blacklist was for walking, not a dig from this newly reached stance.
                 return [list(resume_target)]
             if candidates or (not long_trip and self.has_iron_input(state)):
@@ -2609,7 +2649,7 @@ class SmeltIron(Skill):
                         can_recover_water = (
                             completed_steps > shaft_start_step
                             or existing_shaft is not None
-                            or block_name(ex, [x, y + 2, z]) in SOLID_SUPPORT
+                            or mining_name(ex, (x, y + 2, z), dimension=dim, strict=True) in SOLID_SUPPORT
                         )
                         if can_recover_water and water_plug_failures < 2:
                             recovered, new_heading = yield from plug_or_detour_water(
@@ -3163,7 +3203,7 @@ class SmeltIron(Skill):
                 continue
             pos = list(cell)
             try:
-                block = get_block_snapshot(ex.client, pos, force=True)
+                block = mining_block(ex, cell, dimension=scope[0], force=True, strict=True)
             except ApiError as err:
                 if err.code == "not_loaded":
                     continue
@@ -3172,7 +3212,8 @@ class SmeltIron(Skill):
             if ore not in _COAL_ORES or block.get("diggable") is False:
                 continue
             x, y, z = cell
-            faces = get_cached_blocks(ex, [(x + dx, y + dy, z + dz) for dx, dy, dz in _ORE_FACES])
+            faces = mining_blocks(ex, [(x + dx, y + dy, z + dz) for dx, dy, dz in _ORE_FACES],
+                                  state=state, dimension=scope[0])
             if (any(not b.get("name") or matches_fluid(b) for b in faces.values())
                     or _is_falling_block(bare(faces[(x, y + 1, z)].get("name")))):
                 continue
@@ -3222,7 +3263,7 @@ class SmeltIron(Skill):
                     status = state.refresh_status(ex.client, max_age_s=0)
                 if (under_feet(status.get("pos") or state.pos, lpos)
                         or not can_reach_block(ex, status, lpos, reach=API_DIG_EYE_REACH)
-                        or bare(ex.client.get_block(lpos).get("name")) not in log_types):
+                        or mining_name(ex, lpos, strict=True) not in log_types):
                     continue
                 before_logs = sum(state.count(x) for x in log_types)
                 result = ex.dig(lpos, collect=True)
@@ -3255,10 +3296,6 @@ class SmeltIron(Skill):
         dim = _station_dimension(st)
         book = lease_book_for(state)
         vc = voxel_cache_for(state)
-        blocks = {}
-
-        def observed_block(pos):
-            return blocks.get(tuple(pos)) or vc.get_block(ex.client, pos, dimension=dim, require_snapshot=True)
 
         def leased_for_iron(pos):
             lease = book.get_lease(pos, dimension=dim)
@@ -3267,11 +3304,16 @@ class SmeltIron(Skill):
         stance = st if st.get("pos") is not None else state.pos
         found = ex.client.find_blocks(types=list(valid_stations), radius=16, limit=8).get("blocks") or []
         valid_pos_list = [b.get("pos") for b in found if isinstance(b.get("pos"), list) and len(b.get("pos")) == 3]
-        if len(valid_pos_list) > 1 and has_batch_get_blocks(ex.client):
-            blocks = vc.get_blocks_batch(ex.client, valid_pos_list, dimension=dim, require_snapshot=True)
+        names = (mining_names(ex, map(block_cell, valid_pos_list), state=state, dimension=dim)
+                 if len(valid_pos_list) > 1 and has_batch_get_blocks(ex.client) else {})
         observed: list[tuple[str, list]] = []
         for pos in valid_pos_list:
-            block_name = bare(observed_block(pos).get("name"))
+            if names:
+                block_name = names[block_cell(pos)]
+            elif has_mining_view(ex):
+                block_name = mining_name(ex, pos, dimension=dim, strict=True)
+            else:
+                block_name = bare(vc.get_block(ex.client, pos, dimension=dim, require_snapshot=True).get("name"))
             if block_name in valid_stations and not leased_for_iron(pos):
                 observed.append((block_name, pos))
         observed.sort(key=lambda entry: (valid_stations.index(entry[0]), eye_to_block_dist(stance, entry[1])))
@@ -3299,7 +3341,7 @@ class SmeltIron(Skill):
             if dist > 32.0:
                 break
             pos = list(cell)
-            kind = bare(_fresh_block(ex, pos).get("name"))
+            kind = mining_name(ex, pos, dimension=dim, force=True)
             if kind not in valid_stations:
                 if kind and kind not in SMELTING_STATIONS:
                     memo.remove_station("furnace", pos, dimension=dim)
@@ -3346,7 +3388,7 @@ class SmeltIron(Skill):
             if cell is not None:
                 pos = list(cell)
                 yield rec("place", ex.place(station_item, pos=pos), item=station_item, pos=pos)
-                if bare(_fresh_block(ex, pos).get("name")) != station_item:
+                if mining_name(ex, cell, dimension=dim, force=True) != station_item:
                     raise Replan(f"放置后 get_block 在 {pos} 未确认熔炉")
                 _record_station(state, station_item, pos, dimension=dim)
                 self._station_kind = station_item
@@ -3492,7 +3534,7 @@ class SmeltIron(Skill):
             if (not isinstance(pos, list) or len(pos) != 3
                     or book.get_lease(pos, dimension=dim) is not None):
                 continue
-            block_name = bare(ex.client.get_block(pos).get("name"))
+            block_name = mining_name(ex, pos, dimension=dim, strict=True)
             if block_name not in valid_stations:
                 continue
             stance = yield from _approach_furnace(ex, state, pos, dim)

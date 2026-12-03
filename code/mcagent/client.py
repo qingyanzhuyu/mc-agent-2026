@@ -889,11 +889,12 @@ class Client:
 
     def get_block(
         self, pos, *, use_cache: bool = True, max_age_s: Optional[float] = None,
-        name_only: bool = False, dimension: str | None = None,
+        name_only: bool = False, dimension: str | None = None, use_sections: bool = True,
     ) -> dict:
         """Read full evidence by default; force and no-cache reads use /get_block."""
         return self._read_block(pos, use_cache=use_cache, max_age_s=max_age_s,
-                                sections=True, name_only=name_only, dimension=dimension)
+                                sections=use_sections, name_only=name_only, dimension=dimension,
+                                terrain_fallback=not use_sections)
 
     def _read_block(
         self, pos, *, use_cache: bool, max_age_s: float | None = None,
@@ -965,6 +966,7 @@ class Client:
         name_only: bool = False,
         dimension: str | None = None,
         support_since: float | None = None,
+        use_sections: bool = True,
     ) -> dict[tuple[int, int, int], dict]:
         """并发只读批量查块；单格错误返回空条目，会话等批次错误原样上抛。"""
         keys: list[tuple[int, int, int]] = []
@@ -996,7 +998,7 @@ class Client:
             return out
 
         is_bg = self._is_background_thread()
-        if self.cfg.block_cache_ttl_s > 0:
+        if use_sections and self.cfg.block_cache_ttl_s > 0:
             section_blocks = self.terrain_view.blocks(
                 missing, need_props=not name_only, need_harvest=not name_only and support_since is None,
                 max_age_s=0 if not use_cache and support_since is None else None,

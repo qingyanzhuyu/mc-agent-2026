@@ -13,11 +13,12 @@ from mcagent.cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, block_name
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare
+from .mining_terrain import has_mining_view, mining_blocks, mining_name, mining_names, section_mining_blocks
 from .pick_budget import IRON_PICK_INGOTS
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
 from .sightline import DIG_EYE_REACH, EYE_HEIGHT_STANDING, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .voxel_cache import Cell, client_get_blocks_batch, get_cached_blocks, has_batch_get_blocks, track_local_mutation
+from .voxel_cache import Cell, client_get_blocks_batch, has_batch_get_blocks, track_local_mutation
 
 WATER_BLOCKS = frozenset({"water", "flowing_water", "bubble_column"})
 MINE_FLUIDS = WATER_BLOCKS | {"lava", "flowing_lava"}
@@ -77,17 +78,24 @@ def _dry_name(block: dict) -> str:
     return f"waterlogged:{name}" if (block.get("properties") or {}).get("waterlogged") in (True, "true") else name
 
 
-def _mine_column(ex: Executor, pos: Sequence[int], *, force: bool = False) -> _ColumnSnapshot:
+def _mine_column_cells(pos: Sequence[int]) -> list[Cell]:
     x, y, z = pos
     cells = [(x, y + dy, z) for dy in (-1, 3, 2, 1, 0)]
     cells.extend((x + dx, y + dy, z + dz) for dy in (0, 1, 2) for dx, dz in CARDINALS)
-    if has_batch_get_blocks(getattr(ex, "client", None)):
-        blocks = get_cached_blocks(ex, cells, force=force)
-    else:
-        blocks = client_get_blocks_batch(ex.client, cells, use_cache=not force)
+    return cells
+
+
+def _column_from_blocks(cells: Sequence[Cell], blocks: dict[Cell, dict]) -> _ColumnSnapshot:
     names = tuple(_dry_name(blocks[cell]) for cell in cells[:5])
     dry = all(block.get("name") and not matches_fluid(block) for block in blocks.values())
     return names, dry, blocks
+
+def _mine_column(ex: Executor, pos: Sequence[int], *, force: bool = False,
+                 blocks: Mapping[Cell, dict] | None = None) -> _ColumnSnapshot:
+    cells = _mine_column_cells(pos)
+    if not has_batch_get_blocks(ex.client):
+        return _column_from_blocks(cells, client_get_blocks_batch(ex.client, cells, use_cache=not force))
+    return _column_from_blocks(cells, mining_blocks(ex, cells, force=force, snapshot=blocks))
 
 
 def _safe_column(column: _ColumnSnapshot, solid: frozenset[str], *, cleared: bool = False) -> bool:
@@ -97,9 +105,9 @@ def _safe_column(column: _ColumnSnapshot, solid: frozenset[str], *, cleared: boo
 
 
 def safe_mine_column(ex: Executor, pos: Sequence[int], *,
-                     solid: frozenset[str] = SOLID_SUPPORT) -> bool:
+                     solid: frozenset[str] = SOLID_SUPPORT, blocks: Mapping[Cell, dict] | None = None) -> bool:
     """Check the support, roof, three cuts and their four horizontal faces."""
-    return _safe_column(_mine_column(ex, pos), solid)
+    return _safe_column(_mine_column(ex, pos, blocks=blocks), solid)
 
 
 def _best_allowed_pick(state: State, allowed: frozenset[str]) -> str | None:
@@ -161,10 +169,11 @@ def _require_mining_pick(
         raise MiningToolUnavailable("探矿开凿前未确认手持所需等级的可用镐")
 
 
-def _footing(ex: Executor, cell: Cell, *, force: bool) -> tuple[str, str, str]:
+def _footing(ex: Executor, cell: Cell, *, force: bool,
+             blocks: Mapping[Cell, dict] | None = None) -> tuple[str, str, str]:
     x, y, z = cell
     floor, head = (x, y - 1, z), (x, y + 1, z)
-    blocks = get_cached_blocks(ex, (floor, cell, head), force=force)
+    blocks = mining_blocks(ex, (floor, cell, head), force=force, snapshot=blocks)
     return (_dry_name(blocks.get(floor) or {}), _dry_name(blocks.get(cell) or {}),
             _dry_name(blocks.get(head) or {}))
 
@@ -174,8 +183,9 @@ def _safe_footing(footing: tuple[str, str, str], solid: frozenset[str]) -> bool:
     return support in solid and feet in _CLEAR_AIR and head in _CLEAR_AIR
 
 
-def dry_footing(ex: Executor, cell: Cell, solid: frozenset[str], *, force: bool = True) -> bool:
-    return _safe_footing(_footing(ex, cell, force=force), solid)
+def dry_footing(ex: Executor, cell: Cell, solid: frozenset[str], *, force: bool = True,
+                blocks: Mapping[Cell, dict] | None = None) -> bool:
+    return _safe_footing(_footing(ex, cell, force=force, blocks=blocks), solid)
 
 
 def _spare_pick_planks(state: State, *, make_table: bool) -> dict[str, int] | None:
@@ -217,21 +227,23 @@ def _spare_table_spot(ex: Executor, status: dict, reserved: Collection[tuple[int
 
     pos = status["pos"]
     x, y, z = block_cell(pos)
+    candidates = {}
     for dx, dz in CARDINALS:
         sx, sz = x + dx, z + dz
         if (sx, sz) in reserved:
             continue
         for sy in (y, y + 1):
             cell = (sx, sy, sz)
-            floor = (sx, sy - 1, sz)
-            if overlaps_player_aabb(pos, cell) or is_protected_cell(cell):
-                continue
-            blocks = get_cached_blocks(ex, [cell, floor], force=True)
-            if (bare(blocks[cell].get("name")) in AIR
-                    and bare(blocks[floor].get("name")) in SOLID_SUPPORT
-                    and not any(matches_fluid(block) for block in blocks.values())
-                    and can_reach_block(ex, status, cell, reach=STATION_EYE_REACH, reject_waterlogged=True)):
-                return cell
+            if not overlaps_player_aabb(pos, cell) and not is_protected_cell(cell):
+                candidates[cell] = (sx, sy - 1, sz)
+    snapshot = section_mining_blocks(ex, (p for cell, floor in candidates.items() for p in (cell, floor)), force=True)
+    for cell, floor in candidates.items():
+        blocks = mining_blocks(ex, (cell, floor), force=True, snapshot=snapshot)
+        if (bare(blocks[cell].get("name")) in AIR
+                and bare(blocks[floor].get("name")) in SOLID_SUPPORT
+                and not any(matches_fluid(block) for block in blocks.values())
+                and can_reach_block(ex, status, cell, reach=STATION_EYE_REACH, reject_waterlogged=True)):
+            return cell
     return None
 
 
@@ -286,8 +298,8 @@ def _try_craft_spare_pick(
             return None
         return st
 
-    def table_at(st: dict, cell: tuple[int, int, int]) -> bool:
-        return (bare(get_cached_blocks(ex, [cell], force=True)[cell].get("name")) == _TABLE
+    def table_at(st: dict, cell: Cell, snapshot=None) -> bool:
+        return (mining_names(ex, (cell,), force=True, snapshot=snapshot)[cell] == _TABLE
                 and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, reject_waterlogged=True))
 
     st = work_stance()
@@ -296,9 +308,11 @@ def _try_craft_spare_pick(
     table = None
     cooled_table = False
     nearby = ex.client.find_blocks(types=[_TABLE], radius=math.ceil(STATION_EYE_REACH + EYE_HEIGHT_STANDING), limit=8)
-    for row in sorted(nearby.get("blocks") or (), key=lambda row: eye_to_block_dist(st, row["pos"])):
-        cell = block_cell(row["pos"])
-        if table_at(st, cell):
+    cells = [block_cell(row["pos"]) for row in sorted(nearby.get("blocks") or (),
+                                                      key=lambda row: eye_to_block_dist(st, row["pos"]))]
+    snapshot = section_mining_blocks(ex, cells, force=True, need_props=False)
+    for cell in cells:
+        if table_at(st, cell, snapshot):
             if craft_table_cooling(state, cell):
                 cooled_table = True
                 if not iron:
@@ -388,7 +402,7 @@ def _try_craft_spare_pick(
                 yield rec("place", item=_TABLE, pos=list(spot), error_code=failure(err)[0])
                 raise
             yield rec("place", receipt, item=_TABLE, pos=list(spot))
-            if work_stance() is None or bare(get_cached_blocks(ex, [spot], force=True)[spot].get("name")) != _TABLE:
+            if work_stance() is None or mining_names(ex, (spot,), force=True)[spot] != _TABLE:
                 return False
             if surface_spare:
                 card_hit("C-307", "地表补备用石镐改用就地放置的工作台")
@@ -575,7 +589,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     for dy in (2, 1, 0):
         cell = (x, y + dy, z)
         target = list(cell)
-        if block_name(ex, target) in _CLEAR_AIR:
+        if mining_name(ex, cell, strict=True) in _CLEAR_AIR:
             known_air_set.add(cell)
             continue
         phase = "挖后" if dug else "前置"
@@ -638,8 +652,9 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             if not can_reach_block(ex, current, cell, reject_waterlogged=True):
                 raise MineStepUnsafe("cut", "探矿目标或视线变化，停止挖掘")
             _require_mining_pick(ex, state, current, picks, receipt_pick)
-            block = column[2][cell]
-            if block.get("diggable") is False:
+            block = (ex.client.get_block(cell, max_age_s=0, use_sections=False)
+                     if has_mining_view(ex) else column[2][cell])
+            if _dry_name(block) != name or block.get("diggable") is False:
                 raise MineStepUnsafe("cut", "探矿目标变化或不可开凿")
             if block.get("harvest_tool_ok") is False:
                 raise MiningToolUnavailable(f"探矿开凿前手持镐无法采掘 {name}")
@@ -677,7 +692,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         state.refresh_inventory(ex.client)
         if result.get("warning") or (guarded and result.get("tool") and bare(result["tool"]) not in picks):
             raise MiningToolUnavailable("探矿工具告警或已无所需镐，停止开凿")
-        if block_name(ex, target) not in _CLEAR_AIR:
+        if mining_name(ex, cell, strict=True) not in _CLEAR_AIR:
             after_dig_status = state.refresh_status(ex.client, max_age_s=0)
             names = _mine_column(ex, pos, force=True)[0] if dry_same_world(after_dig_status) else ()
             detail = diagnostic("挖后", origin, after_dig_status, names)

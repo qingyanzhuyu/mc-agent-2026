@@ -6,12 +6,13 @@ from .base import failure, rec
 from .field import equip_item, scan_blocks
 from .interaction import use_item_on
 from .items import AIR, PICKAXE_ORDER, bare
+from .mining_terrain import has_mining_view, mining_block, mining_name, section_mining_blocks
 from .nether_site import (
-    FLUID, GRAVITY, OBSIDIAN, PORTAL, _above, _approach, _block, _cell, _center, _dimension,
-    _flag, _ground, _name, _near, _neighbors, _pos, _stable, _standing, _walk,
+    FLUID, GRAVITY, OBSIDIAN, PORTAL, SOLID, _above, _approach, _cell, _center, _dimension,
+    _flag, _ground, _hazard, _near, _neighbors, _pos, _standing, _walk,
 )
 from .observations import observe_block
-from .sightline import can_see_block
+from .sightline import block_center, can_see_block, eye_pos, voxel_line_cells
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 
 _CONTAINERS = ("chest", "trapped_chest", "barrel")
@@ -36,10 +37,49 @@ def _durable_pick(state):
     return None
 
 
+def _stable_block(block):
+    name = bare(block.get("name"))
+    return (name in SOLID or name.endswith("_ore")) and not _flag(block, "waterlogged")
+
+
+def _stance_cells(pos):
+    return _ground(pos), pos, _above(pos)
+
+
+def _standable(ex, pos, evidence):
+    floor, feet, head = _stance_cells(pos)
+    return (_stable_block(mining_block(ex, floor, snapshot=evidence))
+            and mining_name(ex, feet, snapshot=evidence) in AIR
+            and mining_name(ex, head, snapshot=evidence) in AIR)
+
+
+def _work_standing(ex, status):
+    if not has_mining_view(ex):
+        return _standing(ex, status)
+    if status.get("ready") is not True or _hazard(status) or status.get("on_ground") is not True:
+        return False
+    pos = _cell(_pos(status))
+    return _standable(ex, pos, section_mining_blocks(ex, _stance_cells(pos)))
+
+
 def _line_clear(ex, source, target, *, wet=False):
     """Confirm a short exposed face before asking an action that can auto-path."""
     allowed = AIR | {"water"} if wet else AIR
-    return can_see_block(ex, source, target, passable=allowed, face_fallback=True)
+    if not has_mining_view(ex):
+        return can_see_block(ex, source, target, passable=allowed, face_fallback=True)
+    cells = [cell for cell in voxel_line_cells(eye_pos(source), block_center(target)) if cell != target]
+    evidence = section_mining_blocks(ex, cells, need_props=False, opaque=cells)
+    return can_see_block(ex, source, target, passable=allowed, face_fallback=True, cache=evidence)
+
+
+def _work_corridor(start, dest, axes):
+    current = list(start)
+    steps = []
+    for axis in axes:
+        while current[axis] != dest[axis]:
+            current[axis] += 1 if current[axis] < dest[axis] else -1
+            steps.append(tuple(current))
+    return steps
 
 
 def _work_route(ex, status, target):
@@ -49,24 +89,39 @@ def _work_route(ex, status, target):
     x, _, z = target
     stands = [(x + dx, start[1], z + dz) for dx, dz in
               ((1, 0), (-1, 0), (0, 1), (0, -1))]
-    routes = [
-        _approach(ex, start, site)
-        for site in stands
-        if _near({"pos": _center(site), "sneaking": status.get("sneaking")}, target, radius=3.75)
+    candidates = [site for site in stands
+                  if _near({"pos": _center(site), "sneaking": status.get("sneaking")}, target, radius=3.75)]
+    if not has_mining_view(ex):
+        routes = [_approach(ex, start, site) for site in candidates]
+        return min((route for route in routes if route is not None), key=len, default=None)
+    corridors = [
+        [_work_corridor(start, site, axes) for axes in ((0, 2), (2, 0))]
+        for site in candidates
+        if abs(start[0] - site[0]) + abs(start[2] - site[2]) <= 6
     ]
-    return min((route for route in routes if route is not None), key=len, default=None)
+    evidence = section_mining_blocks(ex, (cell for routes in corridors for route in routes
+                                          for step in route for cell in _stance_cells(step)))
+    # Keep each site's original axis preference and observe unknowns only on attempted routes.
+    best = None
+    for routes in corridors:
+        for route in routes:
+            if all(_standable(ex, step, evidence) for step in route):
+                if best is None or len(route) < len(best):
+                    best = route
+                break
+    return best
 
 
 def _at_work_site(ex, state, dimension, target, *, wet=False):
     status = state.refresh_status(ex.client, max_age_s=0)
-    return (_dimension(status) == dimension and _standing(ex, status)
+    return (_dimension(status) == dimension and _work_standing(ex, status)
             and _cell(_pos(status))[::2] != target[::2] and _near(status, target, radius=3.75)
             and _line_clear(ex, status, target, wet=wet))
 
 
 def _still_safe(ex, state, dimension, target, health):
     status = state.refresh_status(ex.client, max_age_s=0)
-    return (_dimension(status) == dimension and _standing(ex, status)
+    return (_dimension(status) == dimension and _work_standing(ex, status)
             and status.get("health", 20) >= health and _near(status, target, radius=4))
 
 
@@ -80,7 +135,7 @@ def _take_available(ex, state, item, goal_qty, dimension):
         if route is None:
             continue
         yield from _walk(ex, state, route, dimension)
-        if not _at_work_site(ex, state, dimension, pos) or _name(ex, pos) != hit["name"]:
+        if not _at_work_site(ex, state, dimension, pos) or mining_name(ex, pos) != hit["name"]:
             continue
         target = {"pos": list(pos)}
         try:
@@ -110,21 +165,24 @@ def _take_available(ex, state, item, goal_qty, dimension):
 
 def _ore_environment(ex, pos):
     """Inspect the exposed block, its six faces and whether the drop has solid floor."""
-    block = _block(ex, pos)
+    floor, roof = _ground(pos), _above(pos)
+    around = (*_neighbors(pos), floor, roof)
+    evidence = section_mining_blocks(ex, (pos, *around))
+    block = mining_block(ex, pos, snapshot=evidence)
     if bare(block.get("name")) != OBSIDIAN or block.get("diggable") is False:
         return "unsafe"
     names = {}
-    for near in (*_neighbors(pos), _ground(pos), _above(pos)):
-        snapshot = _block(ex, near)
+    for near in around:
+        snapshot = mining_block(ex, near, snapshot=evidence)
         name = bare(snapshot.get("name"))
         if not name or _flag(snapshot, "waterlogged") or name in _HAZARDS | {"bubble_column"}:
             return "unsafe"
         names[near] = name
-    if names[_above(pos)] in GRAVITY:
+    if names[roof] in GRAVITY:
         return "unsafe"
     if "lava" in names.values():
         return "lava"
-    if not _stable(ex, _ground(pos)):
+    if not _stable_block(mining_block(ex, floor, snapshot=evidence)):
         return "unsafe"
     return "wet" if "water" in names.values() else "dry"
 
@@ -168,9 +226,12 @@ def _cool_ore(ex, state, pos, dimension):
         return False
     status = state.refresh_status(ex.client, max_age_s=0)
     current = _cell(_pos(status))
-    prohibited = {current, *_neighbors(current)}
-    targets = [side for side in _neighbors(pos) if side[::2] not in {p[::2] for p in prohibited}
-               and _name(ex, side) in AIR and _stable(ex, _ground(side))
+    banned_columns = {p[::2] for p in (current, *_neighbors(current))}
+    candidates = [side for side in _neighbors(pos) if side[::2] not in banned_columns]
+    terrain = section_mining_blocks(ex, (cell for side in candidates for cell in (side, _ground(side))))
+    targets = [side for side in candidates
+               if mining_name(ex, side, snapshot=terrain) in AIR
+               and _stable_block(mining_block(ex, _ground(side), snapshot=terrain))
                and _near(status, _ground(side), radius=3.75)]
     if not targets or not (yield from _fetch_water(ex, state, dimension)):
         return False
@@ -180,7 +241,7 @@ def _cool_ore(ex, state, pos, dimension):
     current = _cell(_pos(status))
     if (not _at_work_site(ex, state, dimension, anchor)
             or not _line_clear(ex, status, water)
-            or _name(ex, water) not in AIR or not _stable(ex, anchor)):
+            or mining_name(ex, water) not in AIR or not _stable_block(mining_block(ex, anchor))):
         return False
     # §4.4：bot 站得比承载格高时传承载格即倒在顶面；平齐或更低时传目标空气格，避免倒在侧面。
     pour_pos = list(anchor) if current[1] > anchor[1] else list(water)
@@ -192,7 +253,7 @@ def _cool_ore(ex, state, pos, dimension):
         raise Replan("放水后未确认水桶变为空桶")
     if not _at_work_site(ex, state, dimension, pos, wet=True):
         raise Replan("放水后作业站位被水流影响，停止采掘")
-    return _name(ex, water) == "water" and _ore_environment(ex, pos) == "wet"
+    return mining_name(ex, water, force=True) == "water" and _ore_environment(ex, pos) == "wet"
 
 
 def _harvest_obsidian(ex, state, goal_qty, dimension):
@@ -250,7 +311,7 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
         yield rec("dig", result, item=OBSIDIAN, pos=list(pos))
         state.refresh_inventory(ex.client)
         if (result.get("warning") or state.count(OBSIDIAN) <= before
-                or _name(ex, pos) not in AIR | {"water"}):
+                or mining_name(ex, pos, force=True) not in AIR | {"water"}):
             raise Replan("挖掘后未同时确认目标格变化和黑曜石入包，请检查掉落和液体")
         if not _still_safe(ex, state, dimension, pos, health):
             raise Replan("采后站位有变化，重新确认承重再继续")
@@ -280,8 +341,11 @@ def _gather_flint(ex, state, dimension):
         if not _at_work_site(ex, state, dimension, pos):
             continue
         around = {*_neighbors(pos), _above(pos)}
-        names = [_name(ex, cell) for cell in around]
-        if (_name(ex, pos) != "gravel" or not _stable(ex, _ground(pos))
+        floor = _ground(pos)
+        terrain = section_mining_blocks(ex, (*around, pos, floor))
+        names = [mining_name(ex, cell, snapshot=terrain) for cell in around]
+        if (mining_name(ex, pos, snapshot=terrain) != "gravel"
+                or not _stable_block(mining_block(ex, floor, snapshot=terrain))
                 or any(not name or name in FLUID | GRAVITY | _HAZARDS for name in names)):
             continue
         inv = state.refresh_inventory(ex.client)
@@ -294,7 +358,7 @@ def _gather_flint(ex, state, dimension):
             if alt is None:
                 raise Replan("手持工具带有 silk_touch（精准采集），挖砾石不会掉落燧石")
             yield from equip_item(ex, state, alt)
-            if not _at_work_site(ex, state, dimension, pos) or _name(ex, pos) != "gravel":
+            if not _at_work_site(ex, state, dimension, pos) or mining_name(ex, pos) != "gravel":
                 continue
         health = state.hp
         try:
@@ -312,7 +376,7 @@ def _gather_flint(ex, state, dimension):
         state.refresh_inventory(ex.client)
         if not _still_safe(ex, state, dimension, pos, health):
             raise Replan("挖砾石后站位改变，停止继续挖掘")
-        if _name(ex, pos) not in AIR:
+        if mining_name(ex, pos, force=True) not in AIR:
             raise Replan("挖掘回执未确认砾石格已清空")
         if state.count("flint"):
             return

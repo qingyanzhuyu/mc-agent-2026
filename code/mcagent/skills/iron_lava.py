@@ -10,6 +10,7 @@ from .field import move_local, scan_blocks
 from .interaction import use_item_on
 from .items import AIR, PLACEABLE_BLOCKS, bare
 from .mining import SOLID_SUPPORT
+from .mining_terrain import mining_name, section_mining_blocks
 from .observations import completed_advancements, observe_block
 from .registry import register
 from .world_memo import is_lava_bucket_source
@@ -30,10 +31,17 @@ def _lava_source(block):
     return is_lava_bucket_source(bare(block.get("name")), block.get("properties"))
 
 
-def _dry_stance(ex, cell, *, force=False):
+def _stance_cells(cell):
     x, y, z = cell
-    return (bare(_observe(ex, (x, y - 1, z), force=force).get("name")) in _SUPPORT
-            and all(bare(_observe(ex, (x, y + dy, z), force=force).get("name")) in AIR for dy in (0, 1)))
+    return (x, y - 1, z), cell, (x, y + 1, z)
+
+
+def _dry_stance(ex, cell, *, force=False, snapshot=None):
+    floor, feet, head = _stance_cells(cell)
+    if snapshot is None:
+        snapshot = section_mining_blocks(ex, (floor, feet, head), force=force, need_props=False, opaque={feet, head})
+    return (mining_name(ex, floor, force=force, snapshot=snapshot) in _SUPPORT
+            and all(mining_name(ex, p, force=force, snapshot=snapshot) in AIR for p in (feet, head)))
 
 
 def _grounded_cell(ex, status):
@@ -50,12 +58,17 @@ def _approach_safe(ex, source, stance, direction, *, force=False):
     """The source stays two cells away with one observed dry retreat cell and unobstructed §4.4 sightline."""
     dx, dz = direction
     x, y, z = stance
-    if y > source[1] and bare(_observe(ex, (source[0], source[1] + 1, source[2]), force=force).get("name")) not in AIR:
+    retreat = (x + dx, y, z + dz)
+    gap = ((x - dx, y, z - dz), (x - dx, y + 1, z - dz))
+    upper = (source[0], source[1] + 1, source[2])
+    probe = (*_stance_cells(stance), *_stance_cells(retreat), *gap, *((upper,) if y > source[1] else ()))
+    floors = {_stance_cells(stance)[0], _stance_cells(retreat)[0]}
+    snapshot = section_mining_blocks(ex, probe, force=force, need_props=False, opaque=set(probe) - floors)
+    if y > source[1] and mining_name(ex, upper, force=force, snapshot=snapshot) not in AIR:
         return False
-    return (_dry_stance(ex, stance, force=force)
-            and _dry_stance(ex, (x + dx, y, z + dz), force=force)
-            and all(bare(_observe(ex, (x - dx, y + dy, z - dz), force=force).get("name")) in AIR
-                    for dy in (0, 1))
+    return (_dry_stance(ex, stance, force=force, snapshot=snapshot)
+            and _dry_stance(ex, retreat, force=force, snapshot=snapshot)
+            and all(mining_name(ex, p, force=force, snapshot=snapshot) in AIR for p in gap)
             and _lava_source(_observe(ex, source)))
 
 
@@ -63,6 +76,7 @@ def _observed_route(ex, start, end):
     """Allow a short same-level route only if each cell on a two-segment path is dry."""
     if abs(start[0] - end[0]) + abs(start[2] - end[2]) > _MAX_ROUTE:
         return False
+    routes = []
     for corner in ((start[0], start[1], end[2]), (end[0], start[1], start[2])):
         cells = []
         for first, last in pairwise((start, corner, end)):
@@ -72,9 +86,14 @@ def _observed_route(ex, start, end):
                 dz = (last[2] - first[2]) // steps
                 cells.extend((first[0] + i * dx, first[1], first[2] + i * dz)
                              for i in range(1, steps + 1))
-        if all(_dry_stance(ex, cell) for cell in cells):
-            return True
-    return False
+        routes.append(cells)
+    columns = [_stance_cells(cell) for cell in dict.fromkeys(cell for route in routes for cell in route)]
+    snapshot = section_mining_blocks(
+        ex, (cell for column in columns for cell in column), need_props=False,
+        opaque={p for _, feet, head in columns for p in (feet, head)}
+               - {floor for floor, _, _ in columns},
+    )
+    return any(all(_dry_stance(ex, cell, snapshot=snapshot) for cell in route) for route in routes)
 
 
 def _blocked(missing):

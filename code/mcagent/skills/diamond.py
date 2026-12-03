@@ -10,9 +10,9 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, failure, rec
 from .diamond_site import (
-    CARDINALS, CONTAINERS, DIAMOND_ORES, _above, _approach, _block, _cell,
+    CARDINALS, CONTAINERS, DIAMOND_ORES, _above, _approach, _cell,
     _dry_name, _in_reach, _nearby, _safe_excavation, _safe_status, _stance_hazard,
-    _standing,
+    _standing, _standing_with,
 )
 from .field import DropNotCollected, equip_item, mine_block_batch, place_block, scan_blocks
 from .iron_lava import _approach_safe as _safe_lava_stance, _lava_source
@@ -23,8 +23,9 @@ from .mine_shaft import (
     navigate_to_shaft, plug_or_detour_water,
 )
 from .mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, try_craft_spare_iron_pick
+from .mining_terrain import mining_block, section_mining_blocks
 from .nav import NavRouteBlocked
-from .observations import refresh_inventory as _fresh_inventory
+from .observations import observe_block, refresh_inventory as _fresh_inventory
 from .ore_ledger import (
     OVERWORLD_ALL_ORES, ore_category,
     query_harvestable_memo_ores, record_ore_observations,
@@ -33,7 +34,6 @@ from .pick_budget import DEEP_DESCENT_TARGET_Y, IRON_PICK_INGOTS, iron_pick_entr
 from .recipes import RECIPES, craft_recipe
 from .registry import register
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, eye_to_block_dist
-from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .workstations import reclaim_field_station
 
@@ -111,22 +111,22 @@ def _safe_bonus_excavation(ex, origin, ore, protected) -> bool:
     if ore in preserved:
         return False
     x, y, z = ore
-    if has_batch_get_blocks(getattr(ex, "client", None)):
-        probe = [
-            _above(cell, dy)
-            for cell in (origin, *(protected[-2:] if protected else ()))
-            for dy in (-1, 0, 1)
-        ] + [ore, _above(ore, 1), *((x + dx, y + dy, z + dz) for dx, dy, dz in _FACES)]
-        client_get_blocks_batch(ex.client, probe)
-    if not _standing(ex, origin):
+    stances = (origin, *protected[-2:])
+    faces = [(x + dx, y + dy, z + dz) for dx, dy, dz in _FACES]
+    snapshot = section_mining_blocks(
+        ex, (ore, *faces, *(_above(cell, dy) for cell in stances for dy in (-1, 0, 1))),
+    )
+
+    def read(cell):
+        return mining_block(ex, cell, snapshot=snapshot)
+
+    if not all(_standing_with(read, cell) for cell in stances):
         return False
-    if protected and not all(_standing(ex, cell) for cell in protected[-2:]):
+    if _dry_name(read(_above(ore, 1))) not in _BONUS_STABLE | AIR:
         return False
-    if _dry_name(_block(ex, _above(ore, 1))) not in _BONUS_STABLE | AIR:
+    if not all(_dry_name(read(cell)) for cell in faces):
         return False
-    if not all(_dry_name(_block(ex, (x + dx, y + dy, z + dz))) for dx, dy, dz in _FACES):
-        return False
-    block = _block(ex, ore)
+    block = read(ore)
     return _dry_name(block) in BONUS_ORES and block.get("diggable") is not False
 
 
@@ -233,7 +233,7 @@ def _remember_lava(ex, state, memo, status, seen) -> None:
         dx, dz = start[0] - source[0], start[2] - source[2]
         if abs(dx) + abs(dz) != 2 or (dx and dz):
             continue
-        if (_lava_source(_block(ex, source, force=True))
+        if (_lava_source(observe_block(ex, source, force=True))
                 and _safe_lava_stance(ex, source, start, (dx // 2, dz // 2), force=True)
                 and _in_reach(ex, status, source, reach=STATION_EYE_REACH)):
             memo.record_seen("lava", "lava", source, dimension="overworld", status="reachable")
@@ -250,7 +250,7 @@ def _nearby_loot(ex, state, goals: dict[str, int], status):
         current = _safe_status(ex, state, dimension or None)
         if not _in_reach(ex, current, pos, reach=3):
             continue
-        block = _dry_name(_block(ex, pos))
+        block = _dry_name(mining_block(ex, pos))
         if block not in CONTAINERS:
             continue
         target = {"pos": list(pos)}
@@ -544,7 +544,8 @@ class MineDiamond(Skill):
             prospect_lava(status, changed=True)
 
         def prepare_branch_picks(cuts):
-            names = [_dry_name(_block(ex, cell, force=True)) for cell in cuts]
+            snapshot = section_mining_blocks(ex, cuts, force=True)
+            names = [_dry_name(mining_block(ex, cell, force=True, snapshot=snapshot)) for cell in cuts]
             if any(name in DIAMOND_ORES for name in names):
                 return None  # Never use a corridor cut to destroy an unharvestable target.
             return (yield from _terrain_picks(ex, state, names, path=path, cuts=cuts))
@@ -635,7 +636,7 @@ class MineDiamond(Skill):
                             waypoints.append(status["pos"])
                             visited_columns.add((origin[0], origin[2]))
                         if _in_reach(ex, status, ore, reach=DIG_EYE_REACH) or math.dist(origin, ore) <= 6.0:
-                            if _dry_name(_block(ex, ore)) not in DIAMOND_ORES:
+                            if _dry_name(mining_block(ex, ore)) not in DIAMOND_ORES:
                                 if memo is not None:
                                     memo.mark_depleted(ore, dimension="overworld", category="diamond_ore")
                                 if vc is not None:
@@ -847,9 +848,9 @@ class MineDiamond(Skill):
         if (_cell(_safe_status(ex, state, "overworld")["pos"]) != origin
                 or not _safe_excavation(ex, origin, cuts, path, landing=landing)):
             return None
-        picks = yield from _terrain_picks(
-            ex, state, [_dry_name(_block(ex, cell)) for cell in cuts], path=path, cuts=cuts,
-        )
+        snapshot = section_mining_blocks(ex, cuts)
+        names = [_dry_name(mining_block(ex, cell, snapshot=snapshot)) for cell in cuts]
+        picks = yield from _terrain_picks(ex, state, names, path=path, cuts=cuts)
 
         def observe_cut():
             status = _safe_status(ex, state, "overworld")
@@ -1012,8 +1013,9 @@ class CraftDiamondGear(Skill):
             _record_station(state, "crafting_table", table, dimension=dim)
         else:
             x, y, z = _cell(current["pos"])
-            sites = [(x + dx, y, z + dz) for dx, dz in CARDINALS
-                     if _standing(ex, (x + dx, y, z + dz))]
+            neighbors = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
+            snapshot = section_mining_blocks(ex, (_above(cell, dy) for cell in neighbors for dy in (-1, 0, 1)))
+            sites = [cell for cell in neighbors if _standing(ex, cell, snapshot=snapshot)]
             if len(sites) < 2 or not state.count("crafting_table"):
                 raise EnvBlocked("缺少可达工作台或可保留退路的放台位，请携带工作台并换站位",
                                  missing_predicate="station_ready:crafting_table",

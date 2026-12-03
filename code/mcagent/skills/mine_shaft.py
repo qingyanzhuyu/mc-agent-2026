@@ -12,13 +12,14 @@ from typing import Any
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
-from .items import AIR, STONE_OR_BETTER_PICKS, bare, block_name, pick_placeable
+from .items import AIR, STONE_OR_BETTER_PICKS, bare, pick_placeable
 from .mine_return import recorded_mine_waypoints
 from .mining import (
     CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
-    _cut_allowed_picks, _require_mining_pick, dry_footing, matches_fluid, prepare_mining_pick,
+    _cut_allowed_picks, _mine_column_cells, _require_mining_pick, dry_footing, matches_fluid, prepare_mining_pick,
     safe_mine_column, under_feet,
 )
+from .mining_terrain import has_mining_view, mining_blocks, mining_name, mining_names, section_mining_blocks
 from .nav import NavRouteBlocked, move_segmented
 from .ore_ledger import (
     mine_reachable_ores_and_record,
@@ -26,8 +27,8 @@ from .ore_ledger import (
     ores_for_dimension,
     record_ore_observations,
 )
-from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .voxel_cache import get_block_snapshot, get_cached_blocks, track_local_mutation, voxel_cache_for
+from .sightline import DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
+from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
 
 Cell = tuple[int, int, int]
@@ -196,7 +197,7 @@ def find_water_cells(ex: Executor, pos: Sequence[int]) -> list[list[int]]:
     """检查给定脚底基准坐标列 `dy in (-1, 0, 1, 2, 3)` 内的含水方块。"""
     x, y, z = int(pos[0]), int(pos[1]), int(pos[2])
     cells = [(x, y + dy, z) for dy in (-1, 0, 1, 2, 3)]
-    blocks = get_cached_blocks(ex, cells)
+    blocks = mining_blocks(ex, cells)
     return [list(c) for c in cells if matches_fluid(blocks.get(c), WATER_BLOCKS)]
 
 
@@ -212,6 +213,7 @@ def find_natural_cave_breach_cells(
     known_air: Collection[Sequence[int]] = (),
     player_cell: Sequence[int] | None = None,
     check_enclosed_air: bool = True,
+    snapshot: Mapping[Cell, dict] | None = None,
 ) -> list[Cell]:
     """探测目标格组 6 邻面是否接触 MC 自然矿洞（`cave_air` 或封闭地下岩层中 >=2 格连通空气）。"""
     targets: list[Cell] = []
@@ -254,13 +256,21 @@ def find_natural_cave_breach_cells(
             if c not in seen_nb:
                 probe_cells.append(c)
 
-    blocks = get_cached_blocks(ex, probe_cells)
+    enclosure = {ceiling_c, roof_c, *wall_cells}
+    if snapshot is None:
+        names = mining_names(ex, probe_cells, opaque=seen_nb - enclosure)
+    else:
+        retained = {c: snapshot[c] for c in probe_cells if snapshot.get(c)}
+        extra = section_mining_blocks(ex, (c for c in probe_cells if c not in retained),
+                                      need_props=False, opaque=seen_nb - enclosure)
+        extra.update(retained)
+        names = mining_names(ex, probe_cells, snapshot=extra)
     breaches: list[Cell] = []
     breach_set: set[Cell] = set()
     air_candidates: list[Cell] = []
 
     for nb in neighbors:
-        bname = bare((blocks.get(nb) or {}).get("name"))
+        bname = names.get(nb)
         if bname in _NATURAL_CAVE_AIR:
             breaches.append(nb)
             breach_set.add(nb)
@@ -269,12 +279,12 @@ def find_natural_cave_breach_cells(
 
     if check_enclosed_air and pcell is not None and air_candidates:
         assert ceiling_c is not None and roof_c is not None
-        ceil_solid = bare((blocks.get(ceiling_c) or {}).get("name")) in _SOLID_ENCLOSURE
-        roof_solid = bare((blocks.get(roof_c) or {}).get("name")) in _SOLID_ENCLOSURE
+        ceil_solid = names.get(ceiling_c) in _SOLID_ENCLOSURE
+        roof_solid = names.get(roof_c) in _SOLID_ENCLOSURE
         has_overhead = ceil_solid or roof_solid
         solid_walls = sum(
             1 for wc in wall_cells
-            if bare((blocks.get(wc) or {}).get("name")) in _SOLID_ENCLOSURE
+            if names.get(wc) in _SOLID_ENCLOSURE
         )
         enclosure_count = (1 if has_overhead else 0) + solid_walls
         if has_overhead and enclosure_count >= 2:
@@ -283,17 +293,17 @@ def find_natural_cave_breach_cells(
             for nx, ny, nz in air_candidates:
                 for dx, dy, dz in _FACES:
                     nb2 = (nx + dx, ny + dy, nz + dz)
-                    if nb2 not in known and nb2 not in blocks and nb2 not in seen_out:
+                    if nb2 not in known and nb2 not in names and nb2 not in seen_out:
                         seen_out.add(nb2)
                         outward_cells.append(nb2)
-            blocks2 = get_cached_blocks(ex, outward_cells) if outward_cells else {}
-            all_blocks = {**blocks, **blocks2}
+            if outward_cells:
+                names.update(mining_names(ex, outward_cells, opaque=seen_out))
             for nb in air_candidates:
                 if nb in breach_set:
                     continue
                 nx, ny, nz = nb
                 if any(
-                    nb2 not in known and bare((all_blocks.get(nb2) or {}).get("name")) in {"air", "cave_air"}
+                    nb2 not in known and names.get(nb2) in {"air", "cave_air"}
                     for dx, dy, dz in _FACES
                     for nb2 in ((nx + dx, ny + dy, nz + dz),)
                 ):
@@ -364,7 +374,7 @@ def plug_cave_breach(
     pcell = (int(player_cell[0]), int(player_cell[1]), int(player_cell[2])) if player_cell is not None else cur
     if not find_natural_cave_breach_cells(ex, [cell], known_air=known_air, player_cell=pcell):
         return False
-    if block_name(ex, list(cell)) not in AIR:
+    if mining_name(ex, cell, force=True, strict=True) not in AIR:
         return False
     if cell in (cur, (cur[0], cur[1] + 1, cur[2])):
         return False
@@ -388,6 +398,13 @@ def plug_cave_breach(
     return True
 
 
+def _horizontal_cells(cell: Cell) -> tuple[list[Cell], list[Cell]]:
+    x, y, z = cell
+    column = [(x, y + dy, z) for dy in (-1, 0, 1, 2)]
+    neighbors = [(x + dx, by + dy, z + dz) for by in (y, y + 1) for dx, dy, dz in _FACES]
+    return column, neighbors
+
+
 def safe_horizontal_cell(
     ex: Executor,
     cell: Sequence[int],
@@ -397,12 +414,12 @@ def safe_horizontal_cell(
     known_air: Collection[Sequence[int]] = (),
     player_cell: Sequence[int] | None = None,
     force: bool = False,
+    snapshot: Mapping[Cell, dict] | None = None,
 ) -> bool:
     """校验 1x2 水平步进目标格的支撑、顶板、净空、邻格无水无岩浆与可选自然矿洞避让。"""
-    x, y, z = int(cell[0]), int(cell[1]), int(cell[2])
-    floor_c, body0, body1, roof_c = (x, y - 1, z), (x, y, z), (x, y + 1, z), (x, y + 2, z)
-    neighbors = [(x + dx, by + dy, z + dz) for by in (y, y + 1) for dx, dy, dz in _FACES]
-    blocks = get_cached_blocks(ex, [floor_c, body0, body1, roof_c, *neighbors], force=force)
+    column, neighbors = _horizontal_cells((int(cell[0]), int(cell[1]), int(cell[2])))
+    floor_c, body0, body1, roof_c = column
+    blocks = mining_blocks(ex, [*column, *neighbors], force=force, snapshot=snapshot)
     allow = AIR | solid
     ok = (
         bare((blocks.get(floor_c) or {}).get("name")) in solid
@@ -410,9 +427,22 @@ def safe_horizontal_cell(
         and not any(matches_fluid(blocks.get(c)) for c in neighbors)
     )
     if ok and avoid_caves:
-        if column_touches_natural_cave(ex, [body0, body1], known_air=known_air, player_cell=player_cell):
+        if find_natural_cave_breach_cells(
+            ex, [body0, body1], known_air=known_air, player_cell=player_cell,
+            snapshot=blocks if has_mining_view(ex) else None,
+        ):
             return False
     return ok
+
+
+def _cut_reachable(ex: Executor, status: Mapping[str, Any], cell: Cell) -> bool:
+    if not has_mining_view(ex):
+        return can_reach_block(ex, status, cell, reject_waterlogged=True)
+    if eye_to_block_dist(status, cell) > DIG_EYE_REACH:
+        return False
+    ray = (c for c in voxel_line_cells(eye_pos(status), block_center(cell)) if c != cell)
+    evidence = section_mining_blocks(ex, ray)
+    return can_reach_block(ex, status, cell, reject_waterlogged=True, cache=evidence)
 
 
 def horizontal_step(
@@ -439,6 +469,7 @@ def horizontal_step(
     dim = str(start.get("dimension") or "overworld")
     origin = (cx, cy, cz)
     landing = (x, y, z)
+    cuts = ((x, y + 1, z), landing)
     scope, epoch = state.world_scope(), ex._preempt_epoch
 
     def require_guarded_stance(status: dict, here: Cell, expected: Cell) -> None:
@@ -453,17 +484,16 @@ def horizontal_step(
     if before_dig is not None:
         require_guarded_stance(start, origin, origin)
         state.refresh_inventory(ex.client)
-        for dy in (1, 0):
-            cell = (x, y + dy, z)
-            name = block_name(ex, cell)
+        names = section_mining_blocks(ex, cuts, dimension=dim, need_props=False)
+        for cell in cuts:
+            name = mining_name(ex, cell, dimension=dim, strict=True, snapshot=names)
             if name not in AIR:
                 if cell in protected:
                     raise MineStepUnsafe("cut", "水平掘进禁止开凿已记录的矿道支撑")
                 _cut_allowed_picks(state, name, cell, allowed_picks, start)
-    for dy in (1, 0):
-        cell = (x, y + dy, z)
+    for cell in cuts:
         tpos = list(cell)
-        name = block_name(ex, tpos)
+        name = mining_name(ex, cell, dimension=dim, strict=True)
         if name in AIR:
             known_air_set.add(cell)
             continue
@@ -472,7 +502,7 @@ def horizontal_step(
             st, here = _cur_cell(ex, state)
             require_guarded_stance(st, here, origin)
             if (cell in protected or name not in solid
-                    or not can_reach_block(ex, st, cell, reject_waterlogged=True)):
+                    or not _cut_reachable(ex, st, cell)):
                 raise MineStepUnsafe("cut", "支道开凿目标或视线不安全")
             if (yield from before_dig(cell)) is False:
                 card_hit("C-237", "保留返程耐久，停止开凿支道")
@@ -494,8 +524,12 @@ def horizontal_step(
             )
         ):
             raise MineStepUnsafe("cut" if cur_c == (cx, cy, cz) else "stance", "水平掘进站位或承重变化，停止挖掘")
-        block = get_block_snapshot(ex.client, tpos, force=before_dig is not None)
-        actual = bare(block.get("name"))
+        if before_dig is None:
+            actual = mining_name(ex, cell, dimension=dim, strict=True)
+        else:
+            # Validate the actual hand's harvest permission, not the section's inferred capability.
+            block = get_block_snapshot(ex.client, tpos, force=True, dimension=dim)
+            actual = bare(block.get("name"))
         if actual in AIR:
             known_air_set.add(cell)
             continue
@@ -505,7 +539,7 @@ def horizontal_step(
             if actual != name:
                 _cut_allowed_picks(state, actual, cell, allowed_picks, cur_st)
                 raise MineStepUnsafe("cut", "支道开凿目标变化，停止挖掘")
-            if block.get("diggable") is False or not can_reach_block(ex, cur_st, cell, reject_waterlogged=True):
+            if block.get("diggable") is False or not _cut_reachable(ex, cur_st, cell):
                 raise MineStepUnsafe("cut", "支道目标不可开凿或视线变化")
             _require_mining_pick(ex, state, cur_st, picks, receipt_pick)
             if block.get("harvest_tool_ok") is False:
@@ -518,7 +552,7 @@ def horizontal_step(
         )
         if before_dig is not None:
             require_guarded_stance(*_cur_cell(ex, state), origin)
-        if not dug or block_name(ex, tpos) not in AIR:
+        if not dug or mining_name(ex, cell, dimension=dim, force=True, strict=True) not in AIR:
             raise MineStepUnsafe("cut", f"水平掘进开凿 {tpos} 失败或方块未清除")
         if before_dig is not None:
             if (category := ore_category(actual)) is not None:
@@ -528,13 +562,13 @@ def horizontal_step(
             raise MineStepUnsafe("cut", "挖穿自然矿道已立即封堵，转向避开")
         known_air_set.add(cell)
 
-    if (
-        not safe_horizontal_cell(
-            ex, (x, y, z), solid=solid, avoid_caves=avoid_caves, known_air=known_air_set, player_cell=(cx, cy, cz),
-            force=True,
-        )
-        or any(block_name(ex, [x, y + dy, z]) not in AIR for dy in (1, 0))
+    if not safe_horizontal_cell(
+        ex, landing, solid=solid, avoid_caves=avoid_caves, known_air=known_air_set,
+        player_cell=origin, force=True,
     ):
+        raise MineStepUnsafe("move", "水平掘进移动前净空或支撑变化")
+    cleared = section_mining_blocks(ex, cuts, dimension=dim, need_props=False)
+    if any(mining_name(ex, cell, dimension=dim, strict=True, snapshot=cleared) not in AIR for cell in cuts):
         raise MineStepUnsafe("move", "水平掘进移动前净空或支撑变化")
     dest = [x + 0.5, float(y), z + 0.5]
     cur_st, cur_c = _cur_cell(ex, state)
@@ -561,11 +595,21 @@ def _detour_check(
     ex: Executor, nx: int, ny: int, nz: int, heading: tuple[int, int], perp: tuple[int, int],
     *, solid: frozenset[str], include_perp_horiz: bool,
 ) -> tuple[bool, tuple[int, int]] | None:
-    for d in (heading, perp):
-        if safe_mine_column(ex, [nx + d[0], ny - 1, nz + d[1]], solid=solid):
+    columns = [(d, [nx + d[0], ny - 1, nz + d[1]]) for d in (heading, perp)]
+    horizontal = [(d, (nx + d[0], ny, nz + d[1]))
+                  for d in ((heading, perp) if include_perp_horiz else (heading,))]
+    blocks = None
+    if has_mining_view(ex):
+        cells = [c for _, pos in columns for c in _mine_column_cells(pos)]
+        cells.extend(c for _, pos in horizontal for part in _horizontal_cells(pos) for c in part)
+        blocks = section_mining_blocks(ex, cells)
+    for d, pos in columns:
+        if (safe_mine_column(ex, pos, solid=solid) if blocks is None
+                else safe_mine_column(ex, pos, solid=solid, blocks=blocks)):
             return True, d
-    for d in ((heading, perp) if include_perp_horiz else (heading,)):
-        if safe_horizontal_cell(ex, (nx + d[0], ny, nz + d[1]), solid=solid):
+    for d, pos in horizontal:
+        if (safe_horizontal_cell(ex, pos, solid=solid) if blocks is None
+                else safe_horizontal_cell(ex, pos, solid=solid, snapshot=blocks)):
             return True, d
     return None
 
@@ -580,7 +624,7 @@ def plug_or_detour_water(
     probe = [(ox + dx, oy - 1 + dy, oz + dz) for dy in (0, 1, 2, -1)]
     st = state.refresh_status(ex.client, max_age_s=0) or {}
     dim, stance = str(st.get("dimension") or "overworld"), (st if st.get("pos") is not None else state.pos)
-    blocks = get_cached_blocks(ex, probe, state=state, dimension=dim)
+    blocks = mining_blocks(ex, probe, state=state, dimension=dim)
     water_cells = [list(c) for c in probe if matches_fluid(blocks.get(c), WATER_BLOCKS)]
     if water_cells and (blk := _choose_plug_block(ex, state)) is not None:
         for wpos in water_cells:
@@ -755,9 +799,9 @@ def branch_mine_level(
             known_air_cells.add(pc)
             known_air_cells.add((pc[0], pc[1] + 1, pc[2]))
     back_cells = [(spine_node[0] - hx, spine_node[1] + dy, spine_node[2] - hz) for dy in (0, 1, 2)]
-    back_blocks = get_cached_blocks(ex, back_cells, state=state)
+    back_names = mining_names(ex, back_cells, state=state, dimension=dimension, opaque=back_cells)
     for bc in back_cells:
-        if bare((back_blocks.get(bc) or {}).get("name")) in AIR:
+        if back_names.get(bc) in AIR:
             known_air_cells.add(bc)
 
     excluded_set = {(int(e[0]), int(e[1]), int(e[2])) for e in excluded}
@@ -825,11 +869,13 @@ def branch_mine_level(
                     )
                 if not recovered_straight:
                     break
+            ahead = [cell for dy in (0, 1)
+                     if (cell := (next_cell[0], next_cell[1] + dy, next_cell[2])) not in excluded_set
+                     and (before_dig is None or cell not in protected_shaft)]
+            names = section_mining_blocks(ex, ahead, dimension=dimension, need_props=False)
             ahead_hits = [
-                list(cell) for dy in (0, 1)
-                if (cell := (next_cell[0], next_cell[1] + dy, next_cell[2])) not in excluded_set
-                and (before_dig is None or cell not in protected_shaft)
-                and block_name(ex, cell) in target_set
+                list(cell) for cell in ahead
+                if mining_name(ex, cell, dimension=dimension, strict=True, snapshot=names) in target_set
                 and (skip_target is None or not skip_target(cell))
             ]
             if ahead_hits:
@@ -927,8 +973,8 @@ def branch_mine_level(
             for d in (left_dir, right_dir)
             for dy in (-1, 0, 1)
         ]
-        perp_blocks = get_cached_blocks(ex, perp_cells, state=state)
-        if not any((n := bare((perp_blocks.get(c) or {}).get("name"))) and n not in AIR for c in perp_cells):
+        perp_names = mining_names(ex, perp_cells, state=state, dimension=dimension, opaque=perp_cells)
+        if not any(name and name not in AIR for name in perp_names.values()):
             return []
     if (hits := (yield from _dig_straight_corridor((hx, hz), spacing))):
         return hits

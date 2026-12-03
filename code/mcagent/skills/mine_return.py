@@ -37,6 +37,9 @@ from .items import (
     total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
+from .mining_terrain import (
+    has_mining_view, mining_block, mining_blocks, mining_name, mining_names, section_mining_blocks,
+)
 from .nav import (
     NavRouteBlocked, StepUpOverlap, _held_tool_name, is_hop_cluster_blocked, move_segmented,
     overlaps_player_aabb, step_up_1x2,
@@ -50,7 +53,7 @@ from .recipes import (
     craft_window_backoff_reason,
 )
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, Point3, block_cell, can_reach_block, eye_to_block_dist
-from .voxel_cache import client_get_blocks_batch, get_block_snapshot, get_cached_blocks, has_batch_get_blocks, voxel_cache_for
+from .voxel_cache import get_block_snapshot, has_batch_get_blocks, voxel_cache_for
 from .world_memo import ALL_LOG_BLOCKS, CATEGORY_BLOCKS, memo_for
 
 Cell = tuple[int, int, int]
@@ -356,7 +359,9 @@ def _cur_status(ex: Executor, state: State) -> tuple[dict[str, Any], list[float]
     return st, list(st.get("pos") or state.pos), bare(st.get("dimension")).strip().lower() or "overworld"
 
 
-def _probe_name(ex: Executor, pos: Sequence[int], *, force: bool = False) -> str:
+def _probe_name(ex: Executor, pos: Sequence[int], *, force: bool = False, snapshot=None) -> str:
+    if has_mining_view(ex):
+        return mining_name(ex, pos, force=force, snapshot=snapshot)
     try:
         blk = get_block_snapshot(ex.client, list(pos), force=force)
         return bare(blk.get("name"))
@@ -391,18 +396,22 @@ def _ceiling_cells(cx: int, cy: int, cz: int) -> list[Cell]:
     return [(cx, cy + dy, cz) for dy in range(2, 21)]
 
 
-def _ceiling_names(ex: Executor, pos: Sequence[float | int]) -> Generator[str, None, None]:
+def _ceiling_names(
+    ex: Executor, pos: Sequence[float | int], *, opaque_roof: bool = False,
+) -> Generator[str, None, None]:
     """观察正上方 2..20 格；接口 §3.4 不直接返回开放天空标记。"""
     cells = _ceiling_cells(*block_cell(pos))
-    if has_batch_get_blocks(ex.client):
-        snap = get_cached_blocks(ex, cells)
-        yield from (bare(snap[c].get("name")) for c in cells)
+    if has_mining_view(ex) or has_batch_get_blocks(ex.client):
+        names = mining_names(ex, cells, opaque=cells if opaque_roof else ())
+        yield from (names[c] for c in cells)
     else:
         yield from (_probe_name(ex, c) for c in cells)
 
 
 def _has_solid_mine_ceiling(ex: Executor, pos: Sequence[float | int]) -> bool:
-    return any(n and not is_clear_space(n) and not n.endswith(("_leaves", "_log")) for n in _ceiling_names(ex, pos))
+    # Masked solids count here only; natural roof and open sky still require exact names.
+    return any(n and not is_clear_space(n) and not n.endswith(("_leaves", "_log"))
+               for n in _ceiling_names(ex, pos, opaque_roof=True))
 
 
 def _natural_ceiling(names: Iterable[str]) -> bool | None:
@@ -418,10 +427,10 @@ def _natural_ceiling(names: Iterable[str]) -> bool | None:
 
 def _has_broad_natural_ceiling(ex: Executor, cell: Cell) -> bool | None:
     cx, cy, cz = cell
-    if has_batch_get_blocks(ex.client):
+    if has_mining_view(ex) or has_batch_get_blocks(ex.client):
         columns = [_ceiling_cells(cx + dx, cy, cz + dz) for dx, dz in _CEILING_SIDES]
-        snap = get_cached_blocks(ex, [c for column in columns for c in column])
-        results = (_natural_ceiling(bare(snap[c].get("name")) for c in column) for column in columns)
+        names = mining_names(ex, [c for column in columns for c in column])
+        results = (_natural_ceiling(names[c] for c in column) for column in columns)
     else:
         results = (_natural_ceiling(_ceiling_names(ex, (cx + dx, cy, cz + dz))) for dx, dz in _CEILING_SIDES)
     complete = True
@@ -610,7 +619,7 @@ def _dry_reentry_cells(ex: Executor, entry: Cell, steps: Sequence[Cell]) -> bool
     clearance = (0, 1, 2) if steps[0][1] < entry[1] else (0, 1)
     columns = [(entry, (0, 1)), *((cell, clearance) for cell in steps)]
     cells = [(x, y + dy, z) for (x, y, z), offsets in columns for dy in (-1, *offsets)]
-    blocks = get_cached_blocks(ex, cells, force=True)
+    blocks = mining_blocks(ex, cells, force=True)
     if any(not _dry_block(blocks.get(c, {})) for c in cells):
         return False
     for (x, y, z), offsets in columns:
@@ -1064,8 +1073,8 @@ def _exit_landings(ex: Executor, state: State, stance: Cell, tried: set[Cell]) -
             elif py == y - 1:
                 clearance.append((px, y + 1, pz))
         candidates[cell] = ((px, py - 1, pz), clearance)
-    blocks = get_cached_blocks(ex, [p for floor, clear in candidates.values() for p in (floor, *clear)],
-                               state=state, force=True)
+    blocks = mining_blocks(ex, [p for floor, clear in candidates.values() for p in (floor, *clear)],
+                           state=state, force=True)
     return tuple(cell for cell, (floor, clear) in candidates.items()
                  if _dry_block(blocks[floor]) and bare(blocks[floor].get("name")) in _VALID_TABLE_SUPPORTS
                  and all(_dry_block(blocks[p]) and is_clear_space(blocks[p]) for p in clear))
@@ -1217,11 +1226,10 @@ def _choose_climb_step(
     uphill: Cell | None, pick_checks: Collection[tuple[Cell, str]], durability_left: int | None,
 ) -> tuple[_ClimbStep | None, str | None]:
     """先排已验干燥、承重的台阶；仍由执行阶段逐格验证视线和实际落点。"""
-    vc = voxel_cache_for(state)
     ix, fy, iz = stance
     can_place = total_placeable(state) >= 1
     pick = best_pickaxe(state)
-    # Batch full snapshots: names alone cannot distinguish waterlogged blocks.
+    # Keep stateful observations: names alone cannot distinguish waterlogged blocks.
     origin_roof = (ix, fy + 3, iz)
     probe = {origin_roof}
     for (x, y, z), clearance in envelopes.items():
@@ -1229,7 +1237,7 @@ def _choose_climb_step(
         for cell in clearance:
             probe.add(cell)
             probe.update(_climb_faces(cell))
-    blocks = vc.get_blocks_batch(ex.client, sorted(probe), dimension=dim, require_snapshot=True)
+    blocks = mining_blocks(ex, sorted(probe), state=state, dimension=dim)
 
     chosen = best_rank = None
     blocked_ore = None
@@ -1263,7 +1271,7 @@ def _choose_climb_step(
             name = bare(blocks[cell].get("name"))
             required = required_picks_for_ore(name)
             if required and pickaxe_for_ore(state, name) is None:
-                fresh = client_get_blocks_batch(ex.client, [cell], use_cache=False)[cell]
+                fresh = mining_blocks(ex, (cell,), state=state, dimension=dim, force=True)[cell]
                 if not _dry_block(fresh):
                     break
                 if is_clear_space(fresh):
@@ -1302,11 +1310,12 @@ def _choose_climb_step(
 def _climb_ledge_landing(ex: Executor, stance: Cell, cur: Sequence[float]) -> Cell | None:
     x, y, z = stance
     under = (x, y - 1, z)
-    if is_safe_solid_floor(client_get_blocks_batch(ex.client, [under], use_cache=False)[under]):
-        return None
-
     columns = [tuple((x + dx, y + dy, z + dz) for dy in (-1, 0, 1)) for dx, dz in CARDINALS]
-    blocks = client_get_blocks_batch(ex.client, [p for column in columns for p in column], use_cache=False)
+    probe = [p for column in columns for p in column]
+    snapshot = section_mining_blocks(ex, (under, *probe), force=True)
+    if is_safe_solid_floor(mining_blocks(ex, (under,), force=True, snapshot=snapshot)[under]):
+        return None
+    blocks = mining_blocks(ex, probe, force=True, snapshot=snapshot)
     landings = (feet for floor, feet, head in columns
                 if _dry_block(blocks[floor]) and is_safe_solid_floor(blocks[floor])
                 and all(_dry_block(blocks[p]) and is_clear_space(blocks[p]) for p in (feet, head)))
@@ -1458,7 +1467,7 @@ def _climb_out_stairs(
                         raise
                 yield rec("place", item=blk, pos=step_cell, error_code=code, reason="mine_return_climb")
                 continue
-            placed_floor = client_get_blocks_batch(ex.client, [step], use_cache=False)[step]
+            placed_floor = mining_blocks(ex, (step,), state=state, dimension=dim, force=True)[step]
             if not _dry_block(placed_floor) or not is_safe_solid_floor(placed_floor):
                 continue
         # Recheck each cut after the preceding action: a new face can become wet.
@@ -1473,7 +1482,7 @@ def _climb_out_stairs(
                 if block_cell(cut_pos) != stance:
                     failed_steps.discard(edge)
                     break
-                seen = client_get_blocks_batch(ex.client, [cell, *_climb_faces(cell)], use_cache=False)
+                seen = mining_blocks(ex, (cell, *_climb_faces(cell)), state=state, dimension=dim, force=True)
                 if not all(_dry_block(b) for b in seen.values()):
                     break
                 bn = bare(seen[cell].get("name"))
@@ -1593,7 +1602,7 @@ def _climb_out_stairs(
                 if block_cell(step_pos) != stance:
                     continue
                 clearance = envelopes[step]
-                landing = client_get_blocks_batch(ex.client, [step, *clearance], use_cache=False)
+                landing = mining_blocks(ex, (step, *clearance), state=state, dimension=dim, force=True)
                 if not (_dry_block(landing[step]) and is_safe_solid_floor(landing[step])
                         and all(_dry_block(landing[c]) and is_clear_space(landing[c]) for c in clearance)):
                     continue
@@ -2065,10 +2074,17 @@ def _find_adjacent_table_spot(
     cur = st.get("pos") or state.pos
     x, y, z = block_cell(cur)
     if mine_local:
+        groups = []
         for offsets in (_TABLE_NEAR, _TABLE_EXTRA):
             cells = [(x + dx, y + dy, z + dz) for dx, dy, dz in offsets]
-            floors = [(bx, by - 1, bz) for bx, by, bz in cells]
-            blocks = get_cached_blocks(ex, cells + floors, state=state, force=force)
+            groups.append((cells, [(bx, by - 1, bz) for bx, by, bz in cells]))
+        snapshot = None
+        if has_mining_view(ex):
+            snapshot = section_mining_blocks(
+                ex, (p for group in groups for cells in group for p in cells), state=state, force=force,
+            )
+        for cells, floors in groups:
+            blocks = mining_blocks(ex, cells + floors, state=state, force=force, snapshot=snapshot)
             for cell, floor in zip(cells, floors):
                 spot = bare(blocks[cell].get("name"))
                 if (spot in AIR and _dry_block(blocks[floor])
@@ -2095,7 +2111,8 @@ def _find_adjacent_table_spot(
     protect_exit = preserve_route and (preserve_exit or bool(excluded))
 
     snap = {}
-    if preserve_route or has_batch_get_blocks(ex.client):
+    section_view = has_mining_view(ex)
+    if section_view or preserve_route or has_batch_get_blocks(ex.client):
         probe = [cell for cx, cy, cz in candidates for cell in ((cx, cy, cz), (cx, cy - 1, cz))]
         if preserve_route:
             footing = (x, math.floor(cur[1] - 0.01), z)
@@ -2105,26 +2122,29 @@ def _find_adjacent_table_spot(
             if protect_exit:
                 probe.append((x, y + 2, z))
                 probe.extend((x + dx, y + dy, z + dz) for dx, dz in CARDINALS for dy in range(-2, 3))
-        snap = get_cached_blocks(ex, probe, state=state, dimension=st.get("dimension"), force=preserve_route)
+        snap = mining_blocks(ex, probe, state=state, dimension=st.get("dimension"), force=preserve_route)
         if preserve_route:
             ground = snap.get(footing, {})
             if not is_safe_solid_floor(ground) or not _dry_block(ground):
                 return None
 
-    def observed(cell: Cell) -> dict:
+    def observed(cell: Cell, *, snapshot=None) -> dict:
         if cell in snap:
             return snap[cell]
-        try:
-            block = get_block_snapshot(ex.client, list(cell), force=preserve_route)
-        except ApiError as exc:
-            if exc.code not in ("not_loaded", "not_ready"):
-                raise
-            block = {}
+        if section_view:
+            block = mining_block(ex, cell, dimension=st.get("dimension"), force=preserve_route, snapshot=snapshot)
+        else:
+            try:
+                block = get_block_snapshot(ex.client, list(cell), force=preserve_route)
+            except ApiError as exc:
+                if exc.code not in ("not_loaded", "not_ready"):
+                    raise
+                block = {}
         snap[cell] = block
         return block
 
-    def supported(cell: Cell) -> bool:
-        block = observed(cell)
+    def supported(cell: Cell, *, snapshot=None) -> bool:
+        block = observed(cell, snapshot=snapshot)
         return bare(block.get("name")) in _VALID_TABLE_SUPPORTS and (not preserve_route or _dry_block(block))
 
     def clear(cell: Cell) -> bool:
@@ -2156,15 +2176,22 @@ def _find_adjacent_table_spot(
             continue
         cx, cy, cz = cell
         leaf_support = False
-        if not supported((cx, cy - 1, cz)) and not any(
-            supported((cx + ox, cy + oy, cz + oz)) for ox, oy, oz in _BLOCK_FACES if oy != -1
-        ):
-            floor = observed((cx, cy - 1, cz))
-            # A dry leaf block is a full collision block, but only use it as
-            # a temporary floor anchor after the route-preserving live probe.
-            leaf_support = preserve_route and bare(floor.get("name")).endswith("_leaves") and _dry_block(floor)
-            if not leaf_support:
-                continue
+        below = (cx, cy - 1, cz)
+        if not supported(below):
+            sides = tuple((cx + ox, cy + oy, cz + oz) for ox, oy, oz in _BLOCK_FACES if oy != -1)
+            snapshot = None
+            if section_view:
+                snapshot = section_mining_blocks(
+                    ex, (p for p in sides if p not in snap), state=state,
+                    dimension=st.get("dimension"), force=preserve_route,
+                )
+            if not any(supported(p, snapshot=snapshot) for p in sides):
+                floor = observed(below)
+                # A dry leaf block is a full collision block, but only use it as a
+                # temporary floor anchor after the route-preserving live probe.
+                leaf_support = preserve_route and bare(floor.get("name")).endswith("_leaves") and _dry_block(floor)
+                if not leaf_support:
+                    continue
         if not can_reach_block(ex, st, cell, passable=_TABLE_OPEN_CELLS,
                                reject_waterlogged=preserve_route, cache=snap):
             continue
@@ -2252,16 +2279,27 @@ def carve_crafting_table_recess(
             return None
         return now
 
-    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        cell = (x + dx, y, z + dz)
-        if (cell in excluded or (cell[0], cell[2]) in reserved or overlaps_player_aabb(origin, cell)
-                or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim)):
-            continue
-        # All faces except the player's dry cell must stay closed and provide a solid floor.
-        sides = tuple((cell[0] + ox, y + oy, cell[2] + oz)
-                      for ox, oy, oz in _BLOCK_FACES if (ox, oy, oz) != (-dx, 0, -dz))
-        probe = (cell, *sides, footing) if preserve_route else (cell, *sides)
-        blocks = get_cached_blocks(ex, probe, state=state, dimension=dim, force=True)
+    def candidates():
+        for dx, dz in CARDINALS:
+            cell = (x + dx, y, z + dz)
+            if (cell in excluded or (cell[0], cell[2]) in reserved or overlaps_player_aabb(origin, cell)
+                    or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim)):
+                continue
+            # All faces except the player's dry cell must stay closed and provide a solid floor.
+            sides = tuple((cell[0] + ox, y + oy, cell[2] + oz)
+                          for ox, oy, oz in _BLOCK_FACES if (ox, oy, oz) != (-dx, 0, -dz))
+            probe = (cell, *sides, footing) if preserve_route else (cell, *sides)
+            yield cell, sides, probe
+
+    sites = candidates()
+    snapshot = None
+    if has_mining_view(ex):
+        sites = tuple(sites)
+        snapshot = section_mining_blocks(
+            ex, (p for _, _, probe in sites for p in probe), state=state, dimension=dim, force=True,
+        )
+    for cell, sides, probe in sites:
+        blocks = mining_blocks(ex, probe, state=state, dimension=dim, force=True, snapshot=snapshot)
         now = carve_stance(blocks, cell, sides)
         if now is None:
             continue
@@ -2275,7 +2313,7 @@ def carve_crafting_table_recess(
                 raise Replan(f"工作台凹位切镐中断：{cause}")
             if _held_tool_name(equipped.get("held", equipped.get("equipped"))) != pick:
                 raise Replan(f"工作台凹位开挖前未确认手持 {pick}")
-            blocks = get_cached_blocks(ex, probe, state=state, dimension=dim, force=True)
+            blocks = mining_blocks(ex, probe, state=state, dimension=dim, force=True)
             if carve_stance(blocks, cell, sides) is None:
                 return None
         pos = list(cell)
@@ -2286,7 +2324,7 @@ def carve_crafting_table_recess(
         if dug.get("dimension_changed"):
             raise Replan("工作台凹位开挖期间切换了维度")
         now = checked_stance()
-        blocks = get_cached_blocks(ex, probe, state=state, dimension=dim, force=True)
+        blocks = mining_blocks(ex, probe, state=state, dimension=dim, force=True)
         if (bare(blocks.get(cell, {}).get("name")) in AIR and backing_is_solid(blocks, sides)
                 and not overlaps_player_aabb(now["pos"], cell)
                 and can_reach_block(ex, now, cell, reach=STATION_EYE_REACH, cache=blocks)):
@@ -2304,8 +2342,8 @@ def _soft_table_cell(ex: Executor, state: State, st: dict) -> Cell | None:
     memo = memo_for(state)
     dim = state.world_scope()[0]
     cells = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
-    blocks = get_cached_blocks(ex, [p for cell in cells for p in (cell, *_climb_faces(cell))],
-                               state=state, force=True)
+    blocks = mining_blocks(ex, [p for cell in cells for p in (cell, *_climb_faces(cell))],
+                           state=state, force=True)
     for cell in cells:
         bx, by, bz = cell
         block = blocks[cell]
@@ -2343,7 +2381,7 @@ def _clear_soft_table_spot(ex: Executor, state: State, st: dict) -> Generator[di
     if (state.world_scope() != scope or not _dry_stance(now) or overlaps_player_aabb(cur, cell)):
         return None
     floor = (cell[0], cell[1] - 1, cell[2])
-    blocks = get_cached_blocks(ex, [cell, *_climb_faces(cell)], state=state, force=True)
+    blocks = mining_blocks(ex, (cell, *_climb_faces(cell)), state=state, force=True)
     if (bare(blocks[cell].get("name")) in AIR
             and all(_dry_block(b) for b in blocks.values())
             and bare(blocks[floor].get("name")) in _VALID_TABLE_SUPPORTS
@@ -2391,10 +2429,10 @@ def _place_local_crafting_table(
             cand = [x + dx, y, z + dz]
             if overlaps_player_aabb(cur, cand):
                 continue
-            sup = _probe_name(ex, (cand[0], y - 1, cand[2]))
-            roof = _probe_name(ex, (cand[0], y + 2, cand[2]))
-            b0 = _probe_name(ex, cand)
-            b1 = _probe_name(ex, (cand[0], y + 1, cand[2]))
+            column = ((cand[0], y - 1, cand[2]), (cand[0], y + 2, cand[2]),
+                      (cand[0], y, cand[2]), (cand[0], y + 1, cand[2]))
+            snapshot = section_mining_blocks(ex, column, state=state, dimension=dim, need_props=False)
+            sup, roof, b0, b1 = (_probe_name(ex, c, snapshot=snapshot) for c in column)
             if sup in SOLID_SUPPORT and roof in SOLID_SUPPORT and b0 in (AIR | SOLID_SUPPORT) and b1 in (AIR | SOLID_SUPPORT):
                 for cell in ([cand[0], y + 1, cand[2]], cand):
                     if _probe_name(ex, cell) not in AIR:
@@ -2528,13 +2566,17 @@ def _local_crafting_table(
         card_hit("C-307", "矿道补镐找台跳过仍在冷却的工作台")
         tables = available
 
-    def reachable(pos: Sequence[int]) -> bool:
-        return (can_reach_block(ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
-                and _probe_name(ex, pos, force=True) == "crafting_table")
+    def reachable_table() -> list[int] | None:
+        snapshot = section_mining_blocks(
+            ex, (block_cell(p) for p in tables if eye_to_block_dist(st, p) <= STATION_EYE_REACH),
+            state=state, dimension=dim, force=True, need_props=False,
+        )
+        return next((p for p in tables if can_reach_block(
+            ex, st, p, reach=STATION_EYE_REACH, reject_waterlogged=True,
+        ) and _probe_name(ex, p, force=True, snapshot=snapshot) == "crafting_table"), None)
 
-    for pos in tables:
-        if reachable(pos):
-            return pos, ""
+    if (pos := reachable_table()) is not None:
+        return pos, ""
     stance = block_cell(cur)
     walk_s = _EXIT_WALK_S if budget is None else budget.timeout()
     if allow_walk and walk_s >= 1 and (budget is None or budget.remaining == 2):
@@ -2553,9 +2595,8 @@ def _local_crafting_table(
             st = state.st
             if state.world_scope() != scope or not _dry_stance(st):
                 return None, "寻台后站位不安全"
-            for pos in tables:
-                if reachable(pos):
-                    return pos, ""
+            if (pos := reachable_table()) is not None:
+                return pos, ""
             vc.mark_unreachable("mine_return_table", target, stance_cell=stance, dimension=dim, ttl_s=120)
     if not can_supply:
         return None, f"无可用工作台（{'候选工作台不可达' if tables else '无备用台材料'}）"

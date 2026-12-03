@@ -9,6 +9,7 @@ from .field import settle_local_status
 from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare
 from .mine_return import _table_route_columns
 from .mining import CARDINALS, SOLID_SUPPORT, dry_footing, matches_fluid
+from .mining_terrain import has_mining_view, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
 from .ore_ledger import is_ore_block
 from .recipes import (
@@ -70,10 +71,13 @@ def refresh_worksite(ex, state, *, status=None):
     return st
 
 
-def _station_kind(ex, st, cell, kinds):
+def _station_kind(ex, st, cell, kinds, *, sections=None):
     if eye_to_block_dist(st, cell) > STATION_EYE_REACH:
         return None
-    block = client_get_blocks_batch(ex.client, (cell,), use_cache=False)[cell]
+    if sections is not None or has_mining_view(ex):
+        block = mining_blocks(ex, (cell,), force=True, snapshot=sections)[cell]
+    else:
+        block = client_get_blocks_batch(ex.client, (cell,), use_cache=False)[cell]
     name = bare(block.get("name"))
     if name in kinds and not matches_fluid(block) and can_reach_block(
         ex, st, cell, reach=STATION_EYE_REACH, passable=_DRY_AIR, reject_waterlogged=True,
@@ -89,8 +93,14 @@ def _local_station(ex, state, st, kinds, available):
     cells = {block_cell(row["pos"]) for row in found.get("blocks") or () if row.get("pos")}
     for kind in kinds:
         cells.update(memo.stations(kind, dimension=dim))
-    for cell in sorted(cells, key=lambda cell: (eye_to_block_dist(st, cell), cell)):
-        if available(cell) and (kind := _station_kind(ex, st, cell, kinds)):
+    use_sections = has_mining_view(ex)
+    ranked = sorted((eye_to_block_dist(st, cell), cell) for cell in cells)
+    sections = section_mining_blocks(
+        ex, (cell for distance, cell in ranked if distance <= STATION_EYE_REACH),
+        state=state, dimension=dim, force=True,
+    ) if use_sections else None
+    for _, cell in ranked:
+        if available(cell) and (kind := _station_kind(ex, st, cell, kinds, sections=sections)):
             return cell, kind
     return None
 
@@ -99,13 +109,25 @@ def _site_candidates(ex, state, st, *, protected, carve, only=None):
     x, y, z = origin = block_cell(st["pos"])
     columns = _table_route_columns(state)
     columns.update((cx, cz) for cx, _, cz in protected)
+    candidates = []
     for dx, dz in CARDINALS:
         cell = bx, _, bz = (x + dx, y, z + dz)
         if ((only is not None and cell != only) or (bx, bz) in columns or is_protected_cell(cell)
                 or overlaps_player_aabb(st["pos"], cell)):
             continue
         faces = [(bx + a, y + b, bz + c) for a, b, c in _FACES]
-        blocks = client_get_blocks_batch(ex.client, (cell, *faces), use_cache=False)
+        candidates.append((cell, faces))
+    use_sections = has_mining_view(ex)
+    sections = section_mining_blocks(
+        ex, (p for cell, faces in candidates for p in (cell, *faces)), state=state, force=True,
+    ) if use_sections else None
+    for cell, faces in candidates:
+        bx, _, bz = cell
+        cells = (cell, *faces)
+        if use_sections:
+            blocks = mining_blocks(ex, cells, state=state, force=True, snapshot=sections)
+        else:
+            blocks = client_get_blocks_batch(ex.client, cells, use_cache=False)
         names = {p: bare(b.get("name")) for p, b in blocks.items()}
         if (not all(names.values()) or any(matches_fluid(b) for b in blocks.values())
                 or names[faces[0]] not in _FLOORS):
@@ -117,11 +139,19 @@ def _site_candidates(ex, state, st, *, protected, carve, only=None):
             if (not carve or not backed or name not in SOLID_SUPPORT or is_ore_block(name)
                     or blocks[cell].get("diggable") is False):
                 continue
-        elif not backed and not all(
-            dry_footing(ex, (bx + a, y, bz + c), _FLOORS)
-            for a in (-1, 0, 1) for c in (-1, 0, 1) if a or c
-        ):
-            continue
+        elif not backed:
+            bypass = [(bx + a, y, bz + c) for a in (-1, 0, 1) for c in (-1, 0, 1) if a or c]
+            if use_sections:
+                footing = sections | blocks
+                footing.update(section_mining_blocks(
+                    ex, ((px, py + dy, pz) for px, py, pz in bypass for dy in (-1, 0, 1)
+                         if (px, py + dy, pz) not in footing),
+                    state=state, force=True,
+                ))
+                if not all(dry_footing(ex, p, _FLOORS, blocks=footing) for p in bypass):
+                    continue
+            elif not all(dry_footing(ex, p, _FLOORS) for p in bypass):
+                continue
         if can_reach_block(ex, st, cell, reach=STATION_EYE_REACH, reject_waterlogged=True,
                            passable=_DRY_AIR, cache=blocks):
             yield cell, name not in _DRY_AIR

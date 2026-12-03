@@ -19,7 +19,7 @@ import math
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 
 from ..cardhit import card_hit
@@ -318,6 +318,40 @@ class TerrainView:
 
     def block(self, cell: Cell, need_props: bool = False) -> dict:
         return self.blocks((cell,), need_props=need_props, need_harvest=False).get(cell, {})
+
+    def prefetch_names(
+        self, cells: Iterable[Cell], *, force: bool = False, dimension: str | None = None,
+        opaque: Collection[Cell] = (),
+    ) -> dict[Cell, str]:
+        """Read a name snapshot without reconstructing /get_block fields.
+
+        A caller can opt specific geometry-only cells into the opaque solid
+        marker. Failed or stale section reads never yield a marker.
+        """
+        with self._lock:
+            dim = self._dimension
+        if dimension is not None and dim != dimension:
+            return {}
+        since = self.now() if force else float('-inf')
+        out = {}
+        for section, group in self._groups(cells).items():
+            key = dim, section
+            loaded = self._load(key, group, since, force=force)
+            if force and not loaded:
+                continue
+            with self._lock:
+                now = self.now()
+                snap = self._sections.get(key)
+                if self._dimension != dim or snap is None or not self._in_range(section, now):
+                    continue
+                for i, cell in group.items():
+                    name = snap.name(i, now, since)
+                    if name not in _UNKNOWN_NAMES or (name == 'occluded' and cell in opaque):
+                        out[cell] = name
+        if out:
+            with self._lock:
+                self._saved += len(out)
+        return out
 
     def invalidate(self, cell: Cell, radius: int, above: int = 0, *, edit: bool = False,
                    replacement: str | None = None) -> None:

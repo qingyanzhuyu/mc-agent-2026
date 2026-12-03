@@ -9,8 +9,8 @@ from ..client import ApiError
 from ..runtime import Replan
 from .field import move_local, scan_blocks
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
-from .mining import SOLID_SUPPORT, safe_mine_column
-from .observations import observe_block as _block
+from .mining import SOLID_SUPPORT, _mine_column_cells, safe_mine_column
+from .mining_terrain import has_mining_view, mining_block, mining_blocks, section_mining_blocks
 from .sightline import can_reach_block
 from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks
 
@@ -43,8 +43,10 @@ def _dry_name(block: dict) -> str:
     return name
 
 
-def _standing(ex, cell: Cell) -> bool:
-    return _standing_with(lambda pos: _block(ex, pos), cell)
+def _standing(ex, cell: Cell, *, snapshot=None) -> bool:
+    if snapshot is None:
+        snapshot = section_mining_blocks(ex, (_above(cell, dy) for dy in (-1, 0, 1)))
+    return _standing_with(lambda pos: mining_block(ex, pos, snapshot=snapshot), cell)
 
 
 def _standing_with(read_block, cell: Cell) -> bool:
@@ -107,31 +109,33 @@ def _safe_excavation(ex, origin: Cell, cuts, protected, *, landing: Cell | None 
     cuts = set(cuts)
     if cuts & preserved:
         return False
-    batch: dict[Cell, dict] = {}
-    if has_batch_get_blocks(getattr(ex, "client", None)):
-        probe: list[Cell] = []
-        for cell in {origin, *protected[-2:]}:
-            probe.extend((_above(cell, -1), _above(cell, 0), _above(cell, 1)))
+    stances = {origin, *protected[-2:]}
+    probe = [_above(cell, dy) for cell in stances for dy in (-1, 0, 1)]
+    for x, y, z in cuts:
+        probe.append((x, y, z))
+        probe.extend((x + dx, y + dy, z + dz) for dx, dy, dz in _FACES)
+    if has_mining_view(ex):
+        landing_cells = _mine_column_cells(landing) if landing is not None else ()
+        snapshot = section_mining_blocks(ex, (*probe, *landing_cells))
+        batch = mining_blocks(ex, probe, snapshot=snapshot)
+    elif has_batch_get_blocks(ex.client):
+        snapshot = None
         if landing is not None:
-            lx, ly, lz = landing
-            probe.extend(((lx, ly - 1, lz), (lx, ly, lz), (lx, ly + 1, lz), (lx, ly + 2, lz), (lx, ly + 3, lz)))
-        for cut in cuts:
-            cx, cy, cz = cut
-            probe.append(cut)
-            probe.append(_above(cut, 1))
-            probe.extend((cx + dx, cy + dy, cz + dz) for dx, dy, dz in _FACES)
+            probe.extend(_above(landing, dy) for dy in (-1, 0, 1, 2, 3))
         batch = client_get_blocks_batch(ex.client, probe)
+    else:
+        snapshot, batch = None, {}
 
     def read_blk(cell):
         # A fresh cut can expose previously unseen fluid; old air nearby is not evidence.
-        return batch[cell] if cell in batch else _block(ex, cell, force=True)
+        return batch[cell] if cell in batch else mining_block(ex, cell, force=True, snapshot=snapshot)
 
-    for cell in {origin, *protected[-2:]}:
+    for cell in stances:
         if not _standing_with(read_blk, cell):
             return False
     if landing is not None:
         try:
-            if not safe_mine_column(ex, landing):
+            if not safe_mine_column(ex, landing, blocks=snapshot):
                 return False
         except ApiError as exc:
             if exc.code != "not_loaded":
@@ -163,10 +167,11 @@ def _approach(ex, state, target: Cell, status, *, dimension: str, protected):
     if _in_reach(ex, status, target, reach=4):
         return status
     x, y, z = _cell(status["pos"])
-    for dx, dz in CARDINALS:
-        stand = (x + dx, y, z + dz)
+    stances = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
+    snapshot = section_mining_blocks(ex, (_above(cell, dy) for cell in stances for dy in (-1, 0, 1)))
+    for stand in stances:
         next_stance = {"pos": _center(stand), "sneaking": bool(status.get("sneaking"))}
-        if (_standing(ex, stand) and _in_reach(ex, next_stance, target, reach=4)
+        if (_standing(ex, stand, snapshot=snapshot) and _in_reach(ex, next_stance, target, reach=4)
                 and _safe_excavation(ex, stand, (target,), protected)):
             after = yield from move_local(ex, state, _center(stand), rng=1, require_move=True)
             checked = _safe_status(ex, state, dimension)

@@ -15,10 +15,11 @@ from .items import (
     AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare, is_clear_space, is_safe_solid_floor, pick_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
+from .mining_terrain import has_mining_view, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
 from .ore_ledger import required_picks_for_ore
 from .sightline import DIG_EYE_REACH, Cell, can_reach_block, feet_pos
-from .voxel_cache import get_cached_blocks
+from .voxel_cache import get_block_snapshot
 
 STOP_ON = ("hurt", "death")
 MOVE_ERRORS = mine_return._ROUTE_ERRS | {"target_solid", "target_unloaded"}
@@ -31,8 +32,8 @@ _FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | {"bedrock", "obs
 PICK_RESERVE = 6
 
 
-def read(ex, cells):
-    return get_cached_blocks(ex, cells, force=True)
+def read(ex, cells, *, snapshot=None):
+    return mining_blocks(ex, cells, force=True, snapshot=snapshot)
 
 
 def name(block):
@@ -46,6 +47,24 @@ def complete(cells, blocks):
 def dry(block):
     n = name(block)
     return bool(n) and n not in _UNSAFE and not matches_fluid(block)
+
+
+def harvestable(ex, cell, block, *, recheck=False):
+    if not has_mining_view(ex):
+        if recheck:
+            block = read(ex, (cell,))[cell]
+    elif recheck or "harvest_tool_ok" not in block:
+        # The section knows the rock, not the currently held tool's harvest result.
+        try:
+            live = get_block_snapshot(ex.client, list(cell), force=True)
+        except ApiError as err:
+            if err.code in ("not_loaded", "bad_args"):
+                return False
+            raise
+        if name(live) != name(block) or not dry(live) or live.get("diggable") is False:
+            return False
+        block = live
+    return block.get("harvest_tool_ok") is not False
 
 
 def floor(block):
@@ -169,10 +188,10 @@ class StepSearch:
         self.blocks = {}
         self.failed_open: set[tuple[Cell, Cell]] = set()
 
-    def read(self, cells):
+    def read(self, cells, *, snapshot=None):
         missing = sorted(set(cells) - self.blocks.keys())
         if missing:
-            self.blocks.update(read(self.ex, missing))
+            self.blocks.update(read(self.ex, missing, snapshot=snapshot))
         return self.blocks
 
     def allows(self, origin, step):
@@ -237,11 +256,15 @@ class StepSearch:
     def new_stairs(self, origin):
         x, y, z = origin
         candidates = []
-        for dx, dz in CARDINALS:
-            dest = x + dx, y + 1, z + dz
+        transitions = [(x + dx, y + 1, z + dz) for dx, dz in CARDINALS]
+        snapshot = None
+        if has_mining_view(self.ex):
+            probes = {p for dest in transitions for p in (*_transition(origin, dest), above(dest, -2))}
+            snapshot = section_mining_blocks(self.ex, sorted(probes - self.blocks.keys()), force=True)
+        for dest in transitions:
             pad, feet, head = stance_cells(dest)
             takeoff = above(origin, 2)
-            blocks = self.read((*_transition(origin, dest), above(pad, -1)))
+            blocks = self.read((*_transition(origin, dest), above(pad, -1)), snapshot=snapshot)
             if not all(dry(blocks[p]) for p in (above(origin, 3), above(dest, 2), pad, takeoff, feet, head)):
                 continue
             cuts = tuple(p for p in (takeoff, feet, head) if not clear(blocks[p]))
@@ -254,7 +277,11 @@ class StepSearch:
                 continue
             if any(not _can_cut(p, blocks[p]) for p in cuts):
                 continue
-            if any(not dry(self.read(faces(p))[face]) for p in cuts for face in faces(p)):
+            faces_snapshot = None
+            if cuts and has_mining_view(self.ex):
+                probes = {face for p in cuts for face in faces(p)}
+                faces_snapshot = section_mining_blocks(self.ex, sorted(probes - self.blocks.keys()), force=True)
+            if any(not dry(self.read(faces(p), snapshot=faces_snapshot)[face]) for p in cuts for face in faces(p)):
                 continue
             hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _SOFT)
             step = Step(dest, cuts, pad, hard)
@@ -315,7 +342,7 @@ def _clear_takeoff_roof(guard, st, origin, reserve):
         yield from guard.flow(prepare_mining_pick(ex, state, allowed=allowed))
         st, cell = guard.landing()
         blocks = read(ex, faces(roof))
-        if (cell != origin or name(blocks[roof]) != rock or blocks[roof].get("harvest_tool_ok") is False
+        if (cell != origin or name(blocks[roof]) != rock or not harvestable(ex, roof, blocks[roof])
                 or not _safe_cut(ex, st, roof, blocks)):
             return False
     card_hit("C-105", "登阶未落地，清理已核验干燥起跳顶板")
@@ -414,7 +441,7 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE):
             return origin, "凿阶净空不安全"
         if n not in _SOFT:
             hard = tuple(name(blocks[c]) for c in step.cuts[index:] if not clear(blocks[c]) and name(blocks[c]) not in _SOFT)
-            if not capable_picks(pick_stock(state), hard, reserve=reserve) or blocks[p].get("harvest_tool_ok") is False:
+            if not capable_picks(pick_stock(state), hard, reserve=reserve) or not harvestable(ex, p, blocks[p]):
                 return origin, "采掘条件变化或剩余硬块超出余镐预算"
         dug = yield from guard.flow(action("dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON), p))
         state.refresh_inventory(ex.client)

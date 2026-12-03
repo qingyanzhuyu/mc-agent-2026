@@ -18,10 +18,11 @@ from .declutter import select_junk
 from .field import _slot_item
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mine_return import ensure_crafting_table_ready, is_in_known_mine
+from .mining_terrain import mining_name
 from .night_shelter import (
     hostile_clear, is_night_shelter_window, safe_for_shelter_work, shelter_at_stance, shelter_static_allowed,
 )
-from .observations import observe_block, refresh_inventory
+from .observations import refresh_inventory
 from .pick_budget import iron_pick_count
 from .recipes import (
     RECIPES,
@@ -496,13 +497,13 @@ def _reclaim_aborted_table(ex, state, pos, *, scope, item, epoch):
                         or not copper_work_safe(state, st, local_table=True)
                         or state.inventory_dirty or not empty_slot_count(state)
                         or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH)
-                        or bare(observe_block(ex, pos, force=True).get("name")) != "crafting_table"):
+                        or mining_name(ex, pos, dimension=scope[0], force=True) != "crafting_table"):
                     return
 
 
 def _verified_table(ex, st, pos):
     return (can_reach_block(ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
-            and bare(observe_block(ex, pos, force=True).get("name")) == "crafting_table")
+            and mining_name(ex, pos, force=True) == "crafting_table")
 
 
 @register

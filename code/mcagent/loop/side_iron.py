@@ -9,10 +9,10 @@ from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import stations_for_item
 from ..skills.items import bare
 from ..skills.mine_return import _find_adjacent_table_spot
+from ..skills.mining_terrain import mining_name, section_mining_blocks
 from ..skills.night_shelter import hostile_clear
-from ..skills.observations import observe_block
 from ..skills.recipes import craft_window_backoff_reason
-from ..skills.sightline import STATION_EYE_REACH, block_cell, can_reach_block
+from ..skills.sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from ..skills.world_memo import memo_for
 from .starter_skills import (
     _craft_floor, _craft_tables_at, _dry_craft_stance, _excluded_table_spots,
@@ -50,10 +50,10 @@ def furnace_worksite(state: State, client, *, check_table: bool) -> tuple[bool, 
         found = client.find_blocks(types=list(types), radius=6, limit=12).get("blocks") or ()
         if not still_here() or (found and not _craft_floor(terrain, st["pos"])):
             return False, False
-        rays = {}
+        candidates = []
         for block in found:
             kind = bare(block.get("name"))
-            if kind not in types or (kind == "crafting_table" and table_ready):
+            if kind not in types:
                 continue
             try:
                 pos = block_cell(block.get("pos"))
@@ -66,8 +66,17 @@ def furnace_worksite(state: State, client, *, check_table: bool) -> tuple[bool, 
             elif (book.get_lease(pos, dimension=dim)
                   or book.unleased_iron_window_retry_mode(pos, feet, scope=scope) == "deferred"):
                 continue
+            candidates.append((kind, pos))
+        names = section_mining_blocks(
+            terrain, (pos for _, pos in candidates if eye_to_block_dist(st, pos) <= STATION_EYE_REACH),
+            dimension=dim, force=True, need_props=False,
+        )
+        rays = {}
+        for kind, pos in candidates:
+            if kind == "crafting_table" and table_ready:
+                continue
             if (can_reach_block(terrain, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True, cache=rays)
-                    and bare(observe_block(terrain, pos, force=True).get("name")) == kind):
+                    and mining_name(terrain, pos, dimension=dim, force=True, snapshot=names) == kind):
                 if kind != "crafting_table":
                     return still_here(), False
                 table_ready = True

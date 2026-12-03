@@ -15,13 +15,17 @@ from itertools import product
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
-from ..client import ApiError
+from ..client import ApiError, _is_local_block_error
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare, block_name
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare
 from .mining import CARDINALS, MINE_FLUIDS, SOLID_SUPPORT, matches_fluid, under_feet
-from .sightline import DIG_EYE_REACH, Point3, block_cell, can_reach_block, eye_pos, eye_to_block_dist, feet_pos
-from .voxel_cache import get_cached_blocks, track_local_mutation, voxel_cache_for
+from .mining_terrain import has_mining_view, mining_blocks, mining_name, section_mining_blocks
+from .sightline import (
+    DIG_EYE_REACH, Point3, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
+    voxel_line_cells,
+)
+from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
 from .world_memo import CATEGORY_BLOCKS, memo_for
 
 if TYPE_CHECKING:
@@ -291,7 +295,7 @@ def verify_or_deplete_memo_ore(
     cell = block_cell(pos)
     allowed = {bare(n).strip().lower() for n in expected_names}
     try:
-        actual = block_name(ex, list(cell))
+        actual = mining_name(ex, cell, dimension=dim, force=True, strict=True)
     except ApiError as exc:
         if exc.code in ("not_loaded", "not_ready"):
             return False
@@ -303,9 +307,20 @@ def verify_or_deplete_memo_ore(
     return False
 
 
-def _ore_evidence(ex: "Executor", cell: Cell) -> tuple[tuple[Cell, ...], dict[Cell, dict]]:
+def _ore_evidence(ex: "Executor", cell: Cell, dimension: str) -> tuple[tuple[Cell, ...], dict[Cell, dict]]:
     faces = tuple(_neighbors(cell))
-    return faces, get_cached_blocks(ex, (cell, *faces), force=True)
+    if not has_mining_view(ex):
+        return faces, mining_blocks(ex, (cell, *faces), force=True)
+    # The target's exact identity and hand-specific harvest flag are not terrain geometry.
+    try:
+        target = get_block_snapshot(ex.client, cell, force=True, dimension=dimension)
+    except ApiError as exc:
+        if not _is_local_block_error(exc):
+            raise
+        target = {}
+    evidence = mining_blocks(ex, faces, dimension=dimension, force=True)
+    evidence[cell] = target
+    return faces, evidence
 
 
 def _mine_reachable_in_place(
@@ -362,6 +377,7 @@ def _mine_reachable_in_place(
     cur_cell = block_cell(cur_pos) if isinstance(cur_pos, Sequence) and len(cur_pos) >= 3 else None
 
     candidates: list[tuple[int, float, str, Cell]] = []
+    use_view = has_mining_view(ex)
     seen_cells: set[Cell] = set()
     for row in raw_rows:
         bname = bare(row.get("name")).strip().lower()
@@ -383,9 +399,17 @@ def _mine_reachable_in_place(
         # 镐级不足（挖不动）：不挖，留在台账里等升级镐后再来挖！
         if pickaxe_for_ore(state, bname) is None:
             continue
-        if stance is None or not can_reach_block(ex, stance, list(cell), reach=DIG_EYE_REACH):
+        if stance is None:
+            continue
+        if not use_view and not can_reach_block(ex, stance, list(cell), reach=DIG_EYE_REACH):
             continue
         candidates.append((_ORE_PRIORITY.get(bname, 9), eye_to_block_dist(stance, cell), bname, cell))
+    if candidates and use_view:
+        candidates = [row for row in candidates if row[1] <= DIG_EYE_REACH]
+        corridors = {c for _, _, _, cell in candidates for c in _line_cells(stance, cell)}
+        rays = section_mining_blocks(ex, corridors, dimension=dim, need_props=False, opaque=corridors)
+        candidates = [row for row in candidates
+                      if can_reach_block(ex, stance, row[3], reach=DIG_EYE_REACH, cache=rays)]
 
     if not candidates:
         return 0
@@ -395,7 +419,7 @@ def _mine_reachable_in_place(
         pos_now = st_now.get("pos") or cur_pos
         if _cell(pos_now) is None or under_feet(pos_now, cell) or cell in _floor(feet_pos(pos_now)):
             return {}
-        faces, evidence = _ore_evidence(ex, cell)
+        faces, evidence = _ore_evidence(ex, cell, dim)
         block = evidence.get(cell, {})
         stance_now = st_now if st_now.get("pos") is not None else pos_now
         if (_dry(block) and all(_dry(evidence.get(face, {})) for face in faces)
@@ -517,16 +541,16 @@ def _open(block: Mapping[str, Any]) -> bool:
     return _name(block) in _OPEN_AIR and not matches_fluid(block, _HAZARD_FLUIDS)
 
 
-def _fill(ex: "Executor", evidence: dict[Cell, dict], cells: Iterable[Cell], *, force: bool) -> None:
+def _fill(
+    ex: "Executor", evidence: dict[Cell, dict], cells: Iterable[Cell], *, force: bool,
+    snapshot: Mapping[Cell, dict] | None = None,
+) -> None:
     missing = set(cells) - evidence.keys()
     if missing:
-        evidence.update(get_cached_blocks(ex, tuple(missing), force=force))
+        evidence.update(mining_blocks(ex, missing, force=force, snapshot=snapshot))
 
 
-def _dry_edge(
-    ex: "Executor", src: Point3, dest: Point3, evidence: dict[Cell, dict], *, force: bool = False,
-) -> set[Cell] | None:
-    """Prove a level cardinal edge has full footing, clear headroom and dry faces."""
+def _edge_geometry(src: Point3, dest: Point3) -> tuple[set[Cell], set[Cell], set[Cell]] | None:
     here, there = block_cell(src), block_cell(dest)
     if (here[1] != there[1] or abs(here[0] - there[0]) + abs(here[2] - there[2]) > 1
             or max(abs(src[1] - here[1]), abs(dest[1] - there[1])) > 0.05):
@@ -534,14 +558,35 @@ def _dry_edge(
     feet = set(_footprint(src, dest))
     body = feet | {(x, y + 1, z) for x, y, z in feet}
     floor = {(x, y - 1, z) for x, y, z in feet}
+    shell = {n for c in body for n in _neighbors(c)} - body - floor
+    return body, floor, shell
+
+
+def _check_dry_edge(
+    ex: "Executor", geometry: tuple[set[Cell], set[Cell], set[Cell]], evidence: dict[Cell, dict], *,
+    force: bool, snapshot: Mapping[Cell, dict] | None,
+) -> set[Cell] | None:
+    body, floor, shell = geometry
     volume = body | floor
-    _fill(ex, evidence, volume, force=force)
+    _fill(ex, evidence, volume, force=force, snapshot=snapshot)
     if (any(_name(evidence.get(c, {})) not in _OPEN_AIR for c in body)
             or any(_name(evidence.get(c, {})) not in _DRY_SUPPORT for c in floor)):
         return None
-    volume.update(n for c in body for n in _neighbors(c))
-    _fill(ex, evidence, volume, force=force)
-    return floor if all(_dry(evidence.get(c, {})) for c in volume) else None
+    _fill(ex, evidence, shell, force=force, snapshot=snapshot)
+    return floor if all(_dry(evidence.get(c, {})) for c in volume | shell) else None
+
+
+def _dry_edge(
+    ex: "Executor", src: Point3, dest: Point3, evidence: dict[Cell, dict], *, force: bool = False,
+) -> set[Cell] | None:
+    """Prove a level cardinal edge has full footing, clear headroom and dry faces."""
+    if (geometry := _edge_geometry(src, dest)) is None:
+        return None
+    snapshot = None
+    if has_mining_view(ex):
+        cells = set.union(*geometry) - evidence.keys()
+        snapshot = section_mining_blocks(ex, cells, force=force)
+    return _check_dry_edge(ex, geometry, evidence, force=force, snapshot=snapshot)
 
 
 def _status_hazard(st: Mapping[str, Any]) -> bool:
@@ -576,6 +621,10 @@ def _at(st: Mapping[str, Any], pos: Point3) -> bool:
     return _cell(st.get("pos")) == block_cell(pos) and math.dist(st["pos"], pos) <= _LANDING_TOLERANCE
 
 
+def _line_cells(st: Mapping[str, Any] | Point3, cell: Cell) -> Iterator[Cell]:
+    return (c for c in voxel_line_cells(eye_pos(st), block_center(cell)) if c != cell)
+
+
 def _reach(
     ex: "Executor", st: Mapping[str, Any] | Point3, cell: Cell, reach: float, evidence: dict[Cell, dict],
     *, force: bool = False,
@@ -585,6 +634,9 @@ def _reach(
     if force:
         eye = block_cell(eye_pos(st))
         _fill(ex, evidence, product(*(range(min(a, b), max(a, b) + 1) for a, b in zip(eye, cell))), force=True)
+    elif has_mining_view(ex):
+        rays = [c for c in _line_cells(st, cell) if c not in evidence]
+        evidence.update(section_mining_blocks(ex, rays))
     return can_reach_block(ex, st, cell, reach=reach, passable=_OPEN_AIR, reject_waterlogged=True, cache=evidence)
 
 
@@ -608,6 +660,7 @@ def _plan_route(
     evidence: dict[Cell, dict] = {}
     parents: dict[Cell, Cell] = {}
     depths = {src: 0}
+    use_view = has_mining_view(ex)
     # A point in reach can save at most reach * sqrt(2) cardinal steps.
     slack = math.ceil(reach * math.sqrt(2))
 
@@ -632,6 +685,7 @@ def _plan_route(
         if depth == steps:
             continue
         x, y, z = here
+        corridors = []
         for dx, dz in CARDINALS:
             dest = x + dx, y, z + dz
             guess = estimate(dest)
@@ -640,7 +694,15 @@ def _plan_route(
             end = origin if dest == origin_cell else _center(dest)
             if math.dist(origin, end) > radius:
                 continue
-            floor = _dry_edge(ex, pos, end, evidence)
+            geometry = _edge_geometry(pos, end)
+            if geometry is not None:
+                corridors.append((dest, guess, geometry))
+        snapshot = None
+        if use_view and corridors:
+            cells = {c for _, _, geometry in corridors for part in geometry for c in part} - evidence.keys()
+            snapshot = section_mining_blocks(ex, cells)
+        for dest, guess, geometry in corridors:
+            floor = _check_dry_edge(ex, geometry, evidence, force=False, snapshot=snapshot)
             if floor is not None and forbidden_floor not in floor:
                 depths[dest], parents[dest] = depth + 1, here
                 heappush(pending, (depth + 1 + guess, guess, dest))
@@ -787,7 +849,7 @@ def _vein_at_cap(cell: Cell, ores: Mapping[Cell, str], attempted: set[Cell], cap
 
 def _exposed_neighbors(ex: "Executor", cell: Cell) -> Iterator[tuple[Cell, str]]:
     neighbors = tuple(_neighbors(cell, _VEIN_NEIGHBORS))
-    evidence = get_cached_blocks(ex, (cell, *neighbors), force=True)
+    evidence = mining_blocks(ex, (cell, *neighbors), force=True)
     if not _open(evidence.get(cell, {})):
         return
     ores = [(c, name) for c in neighbors if (name := _name(evidence.get(c, {}))) in _BLOCK_TO_ORE_CAT]
@@ -802,7 +864,7 @@ def _pickup_site(ex: "Executor", cell: Cell, y: int) -> Cell | None:
     if not 0 <= top - y < 4:
         return None
     column = tuple((x, by, z) for by in range(top, y - 2, -1))
-    blocks = get_cached_blocks(ex, column, force=True)
+    blocks = mining_blocks(ex, column, force=True)
     floor = blocks.get(column[-1], {})
     if (all(_open(blocks.get(c, {})) for c in column[:-1])
             and _name(floor) in _DRY_SUPPORT and _dry(floor)):
@@ -962,7 +1024,7 @@ def mine_reachable_ores_and_record(
         memo.record_seen(_BLOCK_TO_ORE_CAT[name], name, cell, dimension=dim, dist=eye_to_block_dist(st, cell))
 
     def inspect(cell: Cell, name: str) -> dict[Cell, dict] | None:
-        faces, evidence = _ore_evidence(ex, cell)
+        faces, evidence = _ore_evidence(ex, cell, dim)
         block = evidence.get(cell, {})
         actual = _name(block)
         if actual != name:
@@ -1103,7 +1165,7 @@ def mine_reachable_ores_and_record(
         _check_receipt(dug)
         confirmed = bare(dug.get("dug")) == name
         if not confirmed and dug.get("recovered") is True:
-            confirmed = _open(get_cached_blocks(ex, (cell,), force=True).get(cell, {}))
+            confirmed = _open(mining_blocks(ex, (cell,), dimension=dim, force=True).get(cell, {}))
         if confirmed:
             memo.mark_depleted(cell, dimension=dim, category=cat)
             mined += 1

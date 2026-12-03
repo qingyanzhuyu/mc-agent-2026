@@ -12,6 +12,7 @@ from .base import failure, rec
 from .camp_plan import is_protected_cell
 from .items import AIR
 from .mining import CARDINALS, prepare_mining_pick
+from .mining_terrain import has_mining_view, mining_names, section_mining_blocks
 from .nav import overlaps_player_aabb
 from .ore_ledger import required_picks_for_ore
 from .recipes import craft_recipe, craft_window_backoff_reason
@@ -59,37 +60,43 @@ class Supply:
     def covered(self):
         return steps.has_exit_pick(steps.pick_stock(self.state), self.hard)
 
-    def read(self, cells):
-        blocks = steps.read(self.ex, cells)
+    def read(self, cells, *, snapshot=None):
+        blocks = steps.read(self.ex, cells, snapshot=snapshot)
         self.complete &= steps.complete(cells, blocks)
         return blocks
 
-    def _worksite(self, st, origin, job, *, after_cut=False):
+    def _worksite_cells(self, st, origin, job):
         p = job.table
         if (p[0], p[2]) in self.entries or is_protected_cell(p) or overlaps_player_aabb(st["pos"], p):
-            return False
+            return ()
         if job.site == "side":
-            if (p[0], p[2]) in self.reserved:
-                return False
-            cells = p, steps.above(p, -1), steps.above(p, 1)
-            blocks = self.read(cells)
-            supports = all(steps.floor(blocks[c]) for c in cells[1:])
-        elif job.site == "behind":
+            return () if (p[0], p[2]) in self.reserved else (p, steps.above(p, -1), steps.above(p, 1))
+        if job.site == "behind":
             behind = self.approaches.get(origin)
             if behind is None or p not in (behind, steps.above(behind, 1)):
-                return False
+                return ()
+            return tuple(dict.fromkeys((*steps.faces(p), *steps.stance_cells(behind))))
+        if (p[0], p[2]) in self.reserved or memo_for(self.state).is_blocked(p):
+            return ()
+        approach = origin[0], p[1], origin[2]
+        return (p, *(c for c in steps.faces(p)[1:] if c != approach))
+
+    def _worksite(self, st, origin, job, *, after_cut=False, harvest=False, cells=None, snapshot=None):
+        if cells is None:
+            cells = self._worksite_cells(st, origin, job)
+        if not cells:
+            return False
+        p = job.table
+        blocks = self.read(cells, snapshot=snapshot)
+        if job.site == "side":
+            supports = all(steps.floor(blocks[c]) for c in cells[1:])
+        elif job.site == "behind":
             faces = steps.faces(p)
-            blocks = self.read(tuple(dict.fromkeys((*faces, *steps.stance_cells(behind)))))
-            supports = (steps.footing(behind, blocks) and all(steps.dry(blocks[c]) for c in faces)
+            supports = (steps.footing(self.approaches[origin], blocks) and all(steps.dry(blocks[c]) for c in faces)
                         and any(steps.floor(blocks[c]) for c in faces[1:]))
         else:
-            if (p[0], p[2]) in self.reserved or memo_for(self.state).is_blocked(p):
-                return False
-            approach = origin[0], p[1], origin[2]
-            backing = tuple(c for c in steps.faces(p)[1:] if c != approach)
-            blocks = self.read((p, *backing))
             supports = all(steps.dry(blocks[c]) and steps.name(blocks[c]) in mine_return._TABLE_RECESS_BACKING
-                           for c in backing)
+                           for c in cells[1:])
         if not supports or not steps.dry(blocks[p]):
             return False
         if job.site == "recess" and not after_cut:
@@ -97,7 +104,10 @@ class Supply:
             if (steps.name(block) not in mine_return._TABLE_RECESS_ROCK or block.get("diggable") is False
                     or not _reach(self.ex, st, p, blocks, reach=DIG_EYE_REACH)):
                 return False
-            return steps.capable_picks(steps.pick_stock(self.state), (steps.name(block),), reserve=1)
+            allowed = steps.capable_picks(steps.pick_stock(self.state), (steps.name(block),), reserve=1)
+            if harvest and allowed and not steps.harvestable(self.ex, p, block, recheck=True):
+                return False
+            return allowed
         return steps.name(blocks[p]) in AIR and _reach(self.ex, st, p, blocks)
 
     def _niche(self, st, origin):
@@ -110,9 +120,14 @@ class Supply:
             temporary = (steps.above(behind, 1), behind)
         for site, cells in (("side", sides), ("behind", temporary),
                             ("recess", (*sides, *(steps.above(p, -1) for p in sides)))):
-            for p in cells:
-                job = PickJob(p, site)
-                if (origin, job) not in self.failed and self._worksite(st, origin, job):
+            jobs = (PickJob(p, site) for p in cells)
+            probes = [(job, None) for job in jobs if (origin, job) not in self.failed]
+            snapshot = None
+            if probes and has_mining_view(self.ex):
+                probes = [(job, probe) for job, _ in probes if (probe := self._worksite_cells(st, origin, job))]
+                snapshot = section_mining_blocks(self.ex, (p for _, probe in probes for p in probe), force=True)
+            for job, probe in probes:
+                if self._worksite(st, origin, job, cells=probe, snapshot=snapshot):
                     return job
         return None
 
@@ -152,8 +167,8 @@ def recover_table(guard, table, temporary):
     if not (yield from guard.flow(steps.action("dig", lambda: ex.dig(
             list(table), collect=True, stop_on=steps.STOP_ON), table, reason="recover_mine_exit_table"))):
         return False
-    blocks = steps.read(ex, (table,))
-    if not steps.complete((table,), blocks) or steps.name(blocks[table]) == "crafting_table":
+    table_name = mining_names(ex, (table,), force=True)[table]
+    if not table_name or table_name == "crafting_table":
         return False
     temporary.discard(table)
     state.refresh_inventory(ex.client)
@@ -182,8 +197,7 @@ def craft_pick(guard, cell, job, station, temporary):
             if job.site == "recess":
                 yield from guard.flow(prepare_mining_pick(ex, state, allowed=worksite))
                 st, actual = guard.landing()
-                if (actual != cell or not station._worksite(st, cell, job)
-                        or steps.read(ex, (job.table,))[job.table].get("harvest_tool_ok") is False):
+                if actual != cell or not station._worksite(st, cell, job, harvest=True):
                     raise Replan("井下壁龛开凿条件已变化")
                 card_hit("C-105", "余镐足够时开一格干岩壁龛")
                 if not (yield from guard.flow(steps.action("dig", lambda: ex.dig(
