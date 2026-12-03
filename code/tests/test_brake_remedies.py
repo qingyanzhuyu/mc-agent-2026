@@ -77,16 +77,24 @@ class _StationWorld(RichGridWorld):
 class _CanopyWorld(GridWorld):
     """Expose real post-dig status: fall straight down only after removing the standing leaf."""
 
-    def __init__(self, **kwargs):
+    def __init__(self, *, properties=None, **kwargs):
         super().__init__(**kwargs)
         self.st["dimension"] = "overworld"
         self.landings = []
+        self.properties = properties or {}
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if (properties := self.properties.get(tuple(pos))) is not None:
+            block["properties"] = properties
+        return block
 
     def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         pos = tuple(pos)
         x, y, z = map(floor, self.st["pos"])
         receipt = super().dig(pos, collect=collect, stop_on=stop_on)
         self.calls[-1][1]["tool"] = tool
+        self.properties.pop(pos, None)
         if pos == (x, y - 1, z) and receipt["dug"].endswith("_leaves"):
             bottom = max(by for bx, by, bz in self.blocks if (bx, bz) == (x, z) and by < y - 1)
             self.st["pos"][1] = float(bottom + 1)
@@ -247,6 +255,53 @@ class FootingAndCanopyRemedyTests(unittest.TestCase):
                 else:
                     self.assertEqual(edits, [])
                     self.assertEqual(world.blocks[leaf], "spruce_leaves")
+
+    def test_snowy_canopy_clears_feet_and_uses_snowy_perches_to_place_pad(self):
+        here, leaf, pad = (0, 69, 0), (0, 68, 0), (0, 67, 0)
+        perch = (1, 69, 1)
+        snow = (here, (0, 69, 1), perch)
+        blocks = {leaf: "spruce_leaves", (0, 68, 1): "spruce_leaves", (1, 68, 1): "spruce_leaves",
+                  (0, 62, 0): "stone", (0, 67, -1): "stone", **dict.fromkeys(snow, "snow")}
+        world = _CanopyWorld(pos=(0.5, 69.0, 0.5), blocks=blocks, items={"cobblestone": 1},
+                             properties={p: {"layers": 1} for p in snow})
+        ex, state = world.session()
+        drive(make("remedy_condition", {"condition": "leaves"}), ex, state)
+        edits = [(op, tuple(args["pos"])) for op, args in world.calls if op in ("place", "dig")]
+        self.assertEqual(edits, [("dig", here), ("dig", perch), ("place", pad), ("dig", leaf)])
+        self.assertEqual(world.blocks[(0, 69, 1)], "snow")  # The transit tread did not obstruct the pad.
+        self.assertEqual(world.landings, [68])
+        self.assertEqual(world.blocks[pad], "cobblestone")
+        self.assertTrue(_standing(ex, (0, 68, 0)))
+
+    def test_without_pad_support_walk_to_neighbor_with_short_drop_to_ground(self):
+        here, neighbor = (0, 69, 0), (0, 69, 1)
+        blocks = {here: "short_grass", (0, 68, 0): "spruce_leaves", (0, 62, 0): "stone",
+                  neighbor: "snow", (0, 68, 1): "spruce_leaves", (0, 65, 1): "spruce_leaves",
+                  (0, 63, 1): "stone"}
+        world = _CanopyWorld(pos=(0.5, 69.0, 0.5), blocks=blocks, properties={neighbor: {"layers": 1}})
+        ex, state = world.session()
+        self.assertTrue(_drive_result(leaf_descent(ex, state), ex))
+        self.assertEqual(world.landings, [66, 64])
+        self.assertEqual(tuple(map(floor, world.st["pos"])), (0, 64, 1))
+        self.assertEqual(world.blocks[(0, 68, 0)], "spruce_leaves")
+        self.assertNotIn(neighbor, world.blocks)
+        self.assertNotIn("place", ex.acts)
+
+    def test_rejects_deep_unknown_or_wet_cover_and_blocked_headroom(self):
+        for props, ceiling in (({"layers": 5}, False), ({}, False),
+                               ({"layers": 1, "waterlogged": True}, False), ({"layers": 1}, True)):
+            for at_origin in (True, False):
+                with self.subTest(properties=props, ceiling=ceiling, at_origin=at_origin):
+                    z = 0 if at_origin else 1
+                    covered = (0, 69, z)
+                    blocks = {(0, 68, 0): "spruce_leaves", (0, 62, 0): "stone",
+                              (0, 68, z): "spruce_leaves", (0, 66, z): "stone", covered: "snow"}
+                    if ceiling:
+                        blocks[(0, 70, z)] = "stone"
+                    world = _CanopyWorld(pos=(0.5, 69.0, 0.5), blocks=blocks, properties={covered: props})
+                    ex, state = world.session()
+                    self.assertFalse(_drive_result(leaf_descent(ex, state), ex))
+                    self.assertEqual(ex.acts, [])
 
 
 class DispatchRemedyTests(unittest.TestCase):
