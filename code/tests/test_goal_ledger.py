@@ -192,15 +192,15 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         self.assertEqual(ranked_mid[0].root_goal.id, "shiny_gear")
         self.assertLess(step_ids.index("prep_furnace"), step_ids.index("breed_an_animal"))
 
-    def test_iron_stage_prioritizes_pickaxe_boots_and_lava_when_pick_is_worn(self):
+    def test_iron_stage_prioritizes_pickaxe_and_armor_then_diamond_over_lava(self):
         completed = {"minecraft:story/smelt_iron"}
         state = self._empty_state()
         state.set_status({**state.st, "is_day": True})
         memo_for(state).record_seen("lava_source", "lava", [5, 64, 0])
-        for stock, expected_iron_steps in (
-            ({"iron_ingot": 10}, {"iron_tools", "obtain_armor", "lava_bucket"}),
-            ({"iron_pickaxe": 1, "iron_ingot": 7}, {"obtain_armor", "lava_bucket"}),
-            ({"iron_pickaxe": 1, "iron_boots": 1, "iron_ingot": 3}, {"lava_bucket"}),
+        for stock, first in (
+            ({"iron_ingot": 10}, "iron_tools"),
+            ({"iron_pickaxe": 1, "iron_ingot": 7}, "obtain_armor"),
+            ({"iron_pickaxe": 1, "iron_boots": 1, "iron_ingot": 3}, "mine_diamond"),
         ):
             with self.subTest(stock=stock):
                 items = {"stone_pickaxe": 1, "stone_sword": 1, "oak_log": 4, "stick": 2,
@@ -211,12 +211,9 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 ]})
                 ranked = rank_actionable_goals(state, GOALS, completed_advs=completed)
                 ids = [s.step_goal.id for s in ranked]
-                if "iron_pickaxe" not in stock:
-                    self.assertIn(ids[0], expected_iron_steps)
-                    self.assertEqual(ranked[0].root_goal.id, ids[0])
-                else:
-                    first_deep = ids.index("mine_diamond")
-                    self.assertTrue(expected_iron_steps <= set(ids[:first_deep]), ids)
+                self.assertEqual(ids[0], first)
+                self.assertEqual(ranked[0].root_goal.id, first)
+                self.assertIn("lava_bucket", ids)
 
     def test_campaign_crafts_the_full_loadout_before_optional_work(self):
         for strategy, day in (("legacy", True), ("rule", True), ("rule", False)):
@@ -549,6 +546,12 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         state = self._empty_state()
         state.set_status({**state.st, "dimension": "overworld", "is_day": True, "on_ground": True})
         state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1}, {"name": "shears", "count": 1}]})
+        memo = memo_for(state)
+        memo.ingest_find_blocks({"blocks": [
+            {"name": "creaking_heart", "pos": [25, 64, 0]},
+            {"name": "creaking_heart", "pos": [48, 64, 0]},
+        ]})
+        memo.record_landmark("bee_nest", [12, 64, 0])
         now, decisions, dispatches = 590.0, [], []
         planner = CampaignPlanner(strategy="rule", ledger=(heart, wax), clock=lambda: now,
                                   registry={cls.name: cls for cls in (HeartWork, WaxWork)},

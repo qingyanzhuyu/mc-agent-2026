@@ -145,7 +145,7 @@ class DraftPoolAndContextTests(unittest.TestCase):
         st = _starter_done_state(pos=(-128.75, 64.0, 419.25))
         memo = memo_for(st)
         for lm in ("village", "stronghold", "trial_chambers", "pillager_outpost", "deep_dark", "bee_nest", "lush_caves", "meadow", "powder_snow"):
-            memo.record_landmark(lm, [100, 64, 100], dimension="overworld")
+            memo.record_landmark(lm, [-120, 64, 420], dimension="overworld")
         cp = CampaignPlanner(mode="campaign", strategy="llm", min_verified="offline", include_stages=GOAL_STAGES)
         cp.rules.completed_advancements.update({"minecraft:story/mine_stone", "minecraft:story/upgrade_tools"})
         cp.abandon_goal("smelt_iron", state=st)

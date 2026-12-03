@@ -14,7 +14,7 @@ from mcagent.skills.world_memo import memo_for
 def _state(**items: int) -> State:
     state = State()
     state.set_status({"ready": True, "alive": True, "health": 20, "food": 20,
-                      "is_day": True, "dimension": "overworld", "on_ground": True})
+                      "is_day": True, "dimension": "overworld", "pos": [0.5, 64, 0.5], "on_ground": True})
     state.set_inventory({"items": [
         {"name": name, "count": count, "slot": slot,
          **({"durability": [250, 250]} if name == "iron_pickaxe" else {})}
@@ -93,22 +93,25 @@ class ObjectiveRankingTests(unittest.TestCase):
         candidates, _ = collect_objective_candidates(state)
         by_id = {c.goal_id: c for c in candidates}
         self.assertEqual(by_id["iron_tools"].est_remaining_cost_s, 15)
-        self.assertEqual(by_id["obtain_armor"].est_remaining_cost_s, 15)
+        self.assertNotIn("obtain_armor", by_id)
         self.assertEqual(planner.rule_objective(state).goal_id, "iron_tools")
 
         after_pickaxe = _state(crafting_table=1, oak_log=3, cobblestone=8, iron_pickaxe=1,
                                stone_sword=1, furnace=1, stick=2, iron_ingot=7)
-        # The campaign tier gate only admits the diamond route after iron tools.
+        # Advancing the first stage wakes armor before any diamond work.
         candidates, _ = collect_objective_candidates(after_pickaxe)
         by_id = {c.goal_id: c for c in candidates}
-        self.assertGreater(by_id["obtain_armor"].marginal_roi, by_id["shiny_gear"].marginal_roi)
+        self.assertEqual(by_id["obtain_armor"].est_remaining_cost_s, 15)
+        self.assertNotIn("shiny_gear", by_id)
         self.assertEqual(planner.rule_objective(after_pickaxe).goal_id, "obtain_armor")
 
         # 已有空桶，装岩浆不触碰首把铁镐的 3 锭预留。
         no_sticks = _state(crafting_table=1, oak_log=3, cobblestone=8, stone_pickaxe=1,
                            stone_sword=1, furnace=1, iron_ingot=3, bucket=1)
         memo_for(no_sticks).record_seen("lava_source", "lava", [8, 64, 4])
-        self.assertEqual(planner.rule_objective(no_sticks).goal_id, "lava_bucket")
+        eligible, _ = collect_objective_candidates(no_sticks)
+        self.assertIn("lava_bucket", {row.goal_id for row in eligible})
+        self.assertEqual(planner.rule_objective(no_sticks).goal_id, "iron_tools")
 
     def test_discount_counts_shared_prerequisite_once_and_does_not_pay_for_earned_score(self) -> None:
         wood, wooden_pickaxe, stone, upgrade = (GOAL_MAP[gid] for gid in (
@@ -140,7 +143,8 @@ class ObjectiveRankingTests(unittest.TestCase):
         self.assertIsNone(planner.rule_objective(state, exclude_goals={tools.id}))
 
         memo_for(state).record_landmark("bee_nest", [8, 64, 4])
-        self.assertEqual(planner.rule_objective(state).goal_id, wax.id)
+        self.assertEqual(planner.rule_objective(state).goal_id, tools.id)
+        self.assertEqual(planner.rule_objective(state, exclude_goals={tools.id}).goal_id, wax.id)
 
     def test_timeout_prefers_ready_known_score_to_deep_chain_or_unscouted_wax(self) -> None:
         # No local table: exercise objective timeout, not the proactive crafting path.
@@ -153,7 +157,7 @@ class ObjectiveRankingTests(unittest.TestCase):
         deep = replace(GOAL_MAP["enchant_item"], prereq_goals=(prep_b.id,), score=75, est_cost_s=20)
         planner = CampaignPlanner(strategy="rule", ledger=(stalled, quick, wax, prep_a, prep_b, deep),
                                   clock=lambda: 130.0)
-        self.assertEqual(planner.rule_objective(state, exclude_goals={stalled.id}).goal_id, deep.id)
+        self.assertEqual(planner.rule_objective(state, exclude_goals={stalled.id}).goal_id, quick.id)
 
         planner.set_objective(Objective(stalled.id, 120.0, started_at=130.0))
         attempt = planner.select(state, [])

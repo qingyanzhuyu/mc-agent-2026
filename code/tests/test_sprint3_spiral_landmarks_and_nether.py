@@ -150,7 +150,7 @@ class Sprint3LandmarkPriorGatingTests(unittest.TestCase):
     def setUp(self) -> None:
         reset_all_world_memos()
 
-    def test_silent_landmark_gating_filters_undiscovered_and_wakes_on_discovery(self) -> None:
+    def test_landmark_gating_filters_undiscovered_and_wakes_on_local_discovery(self) -> None:
         self.assertIn("village", GOAL_MAP["trade"].requires_landmarks)
         self.assertIn("village", GOAL_MAP["trade_at_world_height"].requires_landmarks)
         self.assertIn("pillager_outpost", GOAL_MAP["voluntary_exile"].requires_landmarks)
@@ -166,7 +166,7 @@ class Sprint3LandmarkPriorGatingTests(unittest.TestCase):
         state.st["on_ground"] = True
         completed = {"minecraft:story/mine_stone", "minecraft:story/upgrade_tools", "minecraft:story/smelt_iron", "minecraft:story/iron_tools"}
 
-        # 空地标台账：村庄/前哨/试炼/要塞目标被静默过滤，既不进 rank 也不进 LLM 菜单与挂起区
+        # 未记录地标的目标不进 rank 或 LLM 可选区，战略菜单保留挂起原因。
         ranked_empty = rank_actionable_goals(state, GOALS, completed_advs=completed)
         ranked_roots_empty = {s.root_goal.id for s in ranked_empty}
         for gated in ("trade", "voluntary_exile", "minecraft_trials_edition", "follow_ender_eye"):
@@ -179,7 +179,7 @@ class Sprint3LandmarkPriorGatingTests(unittest.TestCase):
         susp_ids = {s.goal_id for s in suspended}
         for gated in ("trade", "voluntary_exile", "minecraft_trials_edition", "follow_ender_eye"):
             self.assertNotIn(gated, elig_ids)
-            self.assertNotIn(gated, susp_ids)
+            self.assertIn(gated, susp_ids)
 
         # LLM 直接选未探明地标目标会被校验器拒绝
         obj, errs = resolve_objective(
@@ -196,7 +196,7 @@ class Sprint3LandmarkPriorGatingTests(unittest.TestCase):
         # 一旦登记 village 地标，landmark_version++ 且村庄目标立即解锁
         memo = memo_for(state)
         v_before = memo.landmark_version
-        memo.record_landmark("village", [777, 64, -888], dimension="overworld")
+        memo.record_landmark("village", [7, 64, -8], dimension="overworld")
         self.assertEqual(memo.landmark_version, v_before + 1)
         self.assertTrue(goal_landmarks_satisfied(GOAL_MAP["trade"], memo))
         ranked_after = rank_actionable_goals(state, GOALS, completed_advs=completed)
@@ -209,8 +209,7 @@ class Sprint3LandmarkPriorGatingTests(unittest.TestCase):
         )
         rendered = ctx.render()
         self.assertLessEqual(len(rendered), MAX_CONTEXT_CHARS)
-        self.assertNotIn("777", rendered)
-        self.assertNotIn("-888", rendered)
+        self.assertNotIn("[7, 64, -8]", rendered)
 
 
 class Sprint3NetherPreflightAndBunkerTests(unittest.TestCase):

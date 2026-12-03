@@ -23,7 +23,10 @@ from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import ReturnToSurface
 from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
-from .diamond_push import SMALL_GOALS, diamond_priority_roi, diamond_push_ready
+from .diamond_push import (
+    DIAMOND_DEFERRED_GOALS, SMALL_GOALS, diamond_priority_roi, diamond_push_ready,
+    post_iron_core_active, post_iron_core_priority,
+)
 from .goals import (
     CORE_MAINLINE_GOALS,
     GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
@@ -43,6 +46,8 @@ _EMPTY_OBJECTIVE_RETRY_S = (5.0, 15.0, 30.0)
 _STALLED_OBJECTIVE_RETRY_S = (*_EMPTY_OBJECTIVE_RETRY_S, 60.0, 120.0)
 _EMPTY_OBJECTIVE_WAKE_DIST = 2.0
 _EXPANSION_RETRY_S = 30.0
+_POST_IRON_SIDE_RETRY_S = 300.0
+_POST_IRON_SIDE_RETRY_DIST = 32.0
 _EXPANSION_STATUS_KEYS = ("ready", "alive", "on_ground", "in_water", "submerged", "in_lava",
                           "on_fire", "is_sleeping", "health", "food")
 _STARTUP_MILESTONES = frozenset({"mine_stone", "upgrade_tools", "smelt_iron"})
@@ -100,6 +105,7 @@ class StrategyOrchestrator:
         self._cooldown_stalled = False
         self._reset_empty_retry()
         self._expansion_holds: dict[str, _ExpansionHold] = {}
+        self._side_retry_holds: dict[str, tuple[float, str, Optional[tuple[float, ...]]]] = {}
         self._expansion_inventory: Optional[dict] = None
         self._expansion_counts: Optional[dict[str, int]] = None
         self.recent_objectives: deque[ObjectiveRecord] = deque(maxlen=10)
@@ -295,8 +301,9 @@ class StrategyOrchestrator:
         memo = memo_for(state)
         defer_unscouted = prefer_near_term or objective.has_quick_iron_candidate(candidates)
         bootstrap = not self.is_iron_complete(state)
+        core_active = not focused and post_iron_core_active(state, rules.completed_advancements)
 
-        def rank_key(c: objective.ObjectiveCandidate) -> tuple[bool, bool, bool, bool, float]:
+        def rank_key(c: objective.ObjectiveCandidate) -> tuple[bool, bool, int, bool, bool, float]:
             root = rules.ledger_map[c.goal_id]
             step = rules.ledger_map[c.missing_prereqs[0]] if c.missing_prereqs else root
             is_focused = root.id in focused
@@ -319,13 +326,14 @@ class StrategyOrchestrator:
             return (
                 is_focused,
                 root.id == step.id == "sleep_in_bed" and mult >= 5.0,
+                post_iron_core_priority(root.id) if core_active else 0,
                 not (defer_unscouted and c.unscouted_resource),
                 prefer_near_term and c.score > 0 and len(c.missing_prereqs) <= 1,
                 (c.marginal_roi or 0.0) * mult,
             )
 
         diamond = next((c for c in candidates if c.goal_id == "mine_diamond" and c.prereqs_met), None)
-        if diamond is not None and not p.target_goal and diamond_push_ready(state, is_daytime(state)):
+        if diamond is not None and not (core_active or focused) and diamond_push_ready(state, is_daytime(state)):
             keys = {c.goal_id: rank_key(c) for c in candidates}
             key = keys[diamond.goal_id]
             side_roi = max((v[-1] for gid, v in keys.items()
@@ -528,6 +536,18 @@ class StrategyOrchestrator:
             return "periodic_review", "switched", "none"
         return None
 
+    def _side_recovery_holds(self, state: State, now: float) -> Collection[str]:
+        holds = self._side_retry_holds
+        if holds:
+            dim, pos = self._retry_location(state)
+            for gid, (until, old_dim, old_pos) in tuple(holds.items()):
+                if now >= until or dim != old_dim or (
+                    pos is not None and old_pos is not None
+                    and math.hypot(pos[0] - old_pos[0], pos[2] - old_pos[2]) >= _POST_IRON_SIDE_RETRY_DIST
+                ):
+                    del holds[gid]
+        return holds.keys()
+
     def _switch_objective(
         self, state: State, *, trigger: str, old_outcome: str, failure_kind: str, now: float,
         failure_detail: Optional[str] = None,
@@ -569,6 +589,11 @@ class StrategyOrchestrator:
                         self._consecutive_goal_fails[spec.id] = 0
                 else:
                     p.rules.mark_goal_stopped_out(spec.id, state, now=now)
+                    if (spec.max_fails_per_ep > 0 and not p.target_goal and spec.id in DIAMOND_DEFERRED_GOALS
+                            and post_iron_core_active(state, p.rules.completed_advancements)):
+                        dim, pos = self._retry_location(state)
+                        self._side_retry_holds[spec.id] = now + _POST_IRON_SIDE_RETRY_S, dim, pos
+                        card_hit("C-387", f"{spec.id} 达到失败上限，300 秒或水平移动 32 格前禁止解冻")
                 excluded.add(spec.id)
             elif trigger == "budget_exceeded" and spec is not None:
                 p.rules.ep_goal_elapsed[spec.id] = max(p.rules.ep_goal_elapsed.get(spec.id, 0.0), prev_obj.budget_s)
@@ -583,7 +608,9 @@ class StrategyOrchestrator:
                     excluded.clear()
                     card_hit("C-396", f"{replaced_gid} 核心主线超时且无替代目标，允许重选")
         if rule_obj is None:
-            reopened = p.rules.recover_exhausted_goals(state, now=now, exclude_goals=excluded)
+            reopened = p.rules.recover_exhausted_goals(
+                state, now=now, exclude_goals=excluded | self._side_recovery_holds(state, now),
+            )
             if reopened is not None:
                 self._consecutive_goal_fails.pop(reopened, None)
                 rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now, prefer_near_term=timed_out)

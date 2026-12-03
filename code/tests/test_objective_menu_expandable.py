@@ -8,6 +8,7 @@ from unittest.mock import patch
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, GoalSpec
+from mcagent.loop.objective_opportunities import _has_hive_opportunity
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.strategy_async import dispatch_async_objective, poll_async_scheduler
 from mcagent.planner.llm import LLMClient
@@ -275,8 +276,137 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
 
         self.state.set_status({**self.status, "pos": [8.5, 64, 0.5]})
         memo.record_landmark("bee_nest", [10, 64, 1])
-        eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
-        self.assertEqual({row.goal_id for row in eligible}, set(ids))
+        for gid in ids:
+            self.assert_suspended_for_opportunity(gid, "site_seen:bee_nest", "地下矿道", ledger=ledger)
+
+    def test_hive_screen_checks_range_height_shelter_and_route_cooldown(self):
+        wax = GOAL_MAP["wax_on"]
+        memo = memo_for(self.state)
+        for pos in ((49, 64, 0), (5, 75, 0)):
+            memo.record_landmark("bee_nest", pos)
+            self.assertFalse(_has_hive_opportunity(wax, self.state, self.status, memo))
+        near = (30, 64, 0)
+        memo.record_landmark("bee_nest", near)
+        self.assertTrue(_has_hive_opportunity(wax, self.state, self.status, memo))
+        self.state.set_sealed_shelter({"pos": self.status["pos"], "dim": "overworld"})
+        self.assertFalse(_has_hive_opportunity(wax, self.state, self.status, memo))
+        self.state.set_sealed_shelter(None)
+        memo.mark_unreachable(near)
+        self.assertFalse(_has_hive_opportunity(wax, self.state, self.status, memo))
+
+    def test_remote_fingerprints_and_biome_visits_do_not_offer_side_targets(self):
+        ids = ("heart_transplanter", "wax_on", "brush_armadillo", "tadpole_in_a_bucket")
+        ledger = tuple(GOAL_MAP[gid] for gid in ids)
+        self.inventory(iron_pickaxe=1, shears=1, brush=1, water_bucket=1)
+        memo = memo_for(self.state)
+        memo.ingest_find_blocks({"blocks": [
+            {"name": "pale_moss_block", "pos": [85, 64, 0]},
+            {"name": "pale_moss_block", "pos": [8, 64, 0]},
+            {"name": "bee_nest", "pos": [85, 81, 0]},
+        ]})
+        for biome in ("badlands", "swamp"):
+            memo.record_biome(biome, pos=[1, 64, 0])
+        completed = {"minecraft:story/smelt_iron", "minecraft:story/iron_tools"}
+        eligible, suspended = collect_objective_candidates(self.state, ledger=ledger, completed_advs=completed)
+        self.assertEqual(eligible, [])
+        self.assertEqual({row.goal_id for row in suspended}, set(ids))
+        for gid in ids:
+            obj, _ = resolve_objective({"goal_id": gid}, self.state, ledger=ledger, completed_advs=completed)
+            self.assertIsNone(obj)
+
+        memo.ingest_find_blocks({"blocks": [{"name": "creaking_heart", "pos": [10, 64, 0]}]})
+        rows = [
+            {"id": 2, "name": "armadillo", "type": "animal", "pos": [7, 64, 0], "health": 12},
+            {"id": 3, "name": "tadpole", "type": "animal", "pos": [11, 64, 0], "health": 6},
+        ]
+        with patch.object(memo, "_clock", return_value=100.0) as clock:
+            memo.record_objective_entities(self.state.world_scope(), rows)
+            eligible, _ = collect_objective_candidates(self.state, ledger=ledger, completed_advs=completed)
+            self.assertEqual({row.goal_id for row in eligible}, set(ids) - {"wax_on"})
+            memo.mark_unreachable([7, 64, 0])
+            eligible, _ = collect_objective_candidates(self.state, ledger=ledger, completed_advs=completed)
+            self.assertEqual({row.goal_id for row in eligible}, {"heart_transplanter", "tadpole_in_a_bucket"})
+            clock.return_value += 51
+            eligible, _ = collect_objective_candidates(self.state, ledger=ledger, completed_advs=completed)
+            self.assertEqual({row.goal_id for row in eligible}, {"heart_transplanter"})
+
+    def test_post_iron_core_order_and_wax_only_after_core_is_blocked(self):
+        order = ("obtain_armor", "mine_diamond", "prep_diamond_pickaxe", "shiny_gear",
+                 "form_obsidian", "enter_the_nether")
+        # Isolate ranking from the prerequisites of the real DAG; every stage can start.
+        core = tuple(replace(_goal(gid, _Ready, i), est_cost_s=5) for i, gid in enumerate(order, 1))
+        wax = GOAL_MAP["wax_on"]
+        ledger = (wax, *reversed(core))
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 6000})
+        self.inventory(iron_pickaxe=1, shears=1)
+        memo_for(self.state).record_landmark("bee_nest", [30, 64, 0])
+        planner = CampaignPlanner(ledger=ledger, registry={**REGISTRY, _Ready.name: _Ready})
+        excluded = set()
+        for gid in (*order, "wax_on"):
+            with self.subTest(gid=gid):
+                kwargs = dict(ledger=ledger, registry=planner.registry, exclude_goals=excluded)
+                eligible, suspended = collect_objective_candidates(self.state, **kwargs)
+                self.assertEqual(eligible[0].goal_id, gid)
+                self.assertIsNotNone(resolve_objective({"goal_id": gid}, self.state, **kwargs)[0])
+                self.assertEqual(planner.rule_objective(self.state, exclude_goals=excluded).goal_id, gid)
+                if gid != "wax_on":
+                    self.assertNotIn("wax_on", {row.goal_id for row in eligible})
+                    self.assertEqual(next(row.wake_on for row in suspended if row.goal_id == "wax_on"),
+                                     "core_blocked_or_nether_done")
+                    self.assertIsNone(resolve_objective({"goal_id": "wax_on"}, self.state, **kwargs)[0])
+                    for later in set(order) - excluded - {gid}:
+                        self.assertIsNone(resolve_objective({"goal_id": later}, self.state, **kwargs)[0])
+                    excluded.add(gid)
+
+    def test_core_menu_only_exempts_confirmed_immediate_opportunities(self):
+        core = _goal("obtain_armor", _Ready, 5)
+        registry = {**REGISTRY, _Ready.name: _Ready}
+        memo = memo_for(self.state)
+
+        def offered(gid):
+            menu, _ = collect_objective_candidates(self.state, ledger=(core, GOAL_MAP[gid]), registry=registry)
+            return {row.goal_id for row in menu}
+
+        self.inventory(iron_pickaxe=1, bucket=1, shield=1)
+        memo.record_seen("lava_source", "lava", [17, 64, 0])
+        self.assertEqual(offered("lava_bucket"), {core.id})
+        memo.record_seen("lava_source", "lava", [15, 64, 0])
+        self.assertEqual(offered("lava_bucket"), {core.id, "lava_bucket"})
+
+        self.state.set_status({**self.status, "nearest_hostile": {"name": "skeleton", "dist": 12.1}})
+        self.assertEqual(offered("deflect_arrow"), {core.id})
+        self.state.set_status({**self.status, "nearest_hostile": {"name": "skeleton", "dist": 12}})
+        self.assertEqual(offered("deflect_arrow"), {core.id, "deflect_arrow"})
+
+        self.state.set_status(self.status)
+        self.inventory(iron_pickaxe=1, crafting_table=1, oak_planks=3, white_wool=2, black_wool=1)
+        self.assertEqual(offered("sleep_in_bed"), {core.id})
+        self.inventory(iron_pickaxe=1, crafting_table=1, oak_planks=3, white_wool=3)
+        self.assertEqual(offered("sleep_in_bed"), {core.id, "sleep_in_bed"})
+
+    def test_failed_side_goal_is_not_immediately_revived_by_empty_menu_recovery(self):
+        self.inventory(iron_pickaxe=1)
+        side = replace(_goal("heart_transplanter", _Ready, 30), max_fails_per_ep=2, stop_loss=True)
+        memo_for(self.state).ingest_find_blocks({"blocks": [{"name": "creaking_heart", "pos": [25, 64, 0]}]})
+        for advance_s, x in ((300, 0.5), (31, 32.5)):
+            with self.subTest(advance_s=advance_s, x=x):
+                self.state.set_status({**self.status, "pos": [0.5, 64, 0.5], "is_day": True, "time_of_day": 6000})
+                now = 1000.0
+                planner = CampaignPlanner(ledger=(side,), strategy="rule", clock=lambda: now,
+                                          registry={_Ready.name: _Ready})
+                for _ in range(2):
+                    self.assertEqual(planner.select(self.state, []).objective.goal_id, side.id)
+                    planner.record_skill_outcome(_Ready.name, ok=False, elapsed_s=1.0)
+                self.assertIsNone(planner.select(self.state, []).objective)
+                now += 30
+                self.assertIsNone(planner.select(self.state, []).objective)
+                now = 1000.0 + advance_s
+                self.state.set_status({**self.state.st, "pos": [x, 64, 0.5]})
+                self.assertIsNone(planner.select(self.state, []).objective)
+                # C-396 still requires both 600 s and 48 horizontal blocks.
+                now = 1600.0
+                self.state.set_status({**self.state.st, "pos": [48.5, 64, 0.5]})
+                self.assertEqual(planner.select(self.state, []).objective.goal_id, side.id)
 
     def test_honeycomb_bypasses_hive_check_only_for_wax_on(self):
         ledger = (GOAL_MAP["wax_on"], GOAL_MAP["safely_harvest_honey"])

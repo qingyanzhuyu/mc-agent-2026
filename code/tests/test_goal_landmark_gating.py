@@ -61,7 +61,9 @@ class GoalLandmarkGatingTests(unittest.TestCase):
 
         self.assertFalse(goal_landmarks_satisfied(goal, self.memo))
         self.assertEqual(rank_actionable_goals(self.state, (goal,)), [])
-        self.assertEqual(collect_objective_candidates(self.state, ledger=(goal,)), ([], []))
+        menu, suspended = collect_objective_candidates(self.state, ledger=(goal,))
+        self.assertEqual(menu, [])
+        self.assertEqual([row.goal_id for row in suspended], [goal.id])
 
         # A single biome anchor plus an unrelated nearby animal is still insufficient.
         self.memo.record_biome("badlands", pos=[1, 64, 0], observed_at=3)
@@ -103,6 +105,10 @@ class GoalLandmarkGatingTests(unittest.TestCase):
         focused = rank_actionable_goals(self.state, ledger, target_goal=remove.id)
         self.assertEqual((focused[0].root_goal.id, focused[0].step_goal.id), (remove.id, smelt.id))
         menu, _ = collect_objective_candidates(self.state, ledger=ledger, completed_advs=smelt.done_advancements)
+        self.assertEqual([goal.goal_id for goal in menu], [tools.id])
+        menu, _ = collect_objective_candidates(
+            self.state, ledger=ledger, completed_advs=smelt.done_advancements, exclude_goals={tools.id},
+        )
         self.assertIn(remove.id, {g.goal_id for g in menu})
 
     def test_dwell_counts_observation_intervals_not_time_away_or_duplicate_sample(self):
@@ -161,7 +167,7 @@ class GoalLandmarkGatingTests(unittest.TestCase):
 
 
 class NearbyLandmarkPriorityTests(unittest.TestCase):
-    def _rank(self, goal_id, landmark, *, distance=80, y=64, dimension="overworld",
+    def _rank(self, goal_id, landmark, *, distance=30, y=64, dimension="overworld",
               gear=("iron_pickaxe", "shield"), status=None, completed=True, suspended=(), competing_ratio=1.25):
         goal = GOAL_MAP[goal_id]
         regular = GoalSpec("regular", "常规目标", "T2", goal.score, "craft_gear",
@@ -175,6 +181,8 @@ class NearbyLandmarkPriorityTests(unittest.TestCase):
         ]})
         if landmark:
             memo_for(state).record_landmark(landmark, (distance, y, 0), dimension=dimension)
+            if goal_id == "tadpole_in_a_bucket":
+                memo_for(state).record_landmark("tadpole", (distance, y, 0), dimension=dimension)
         # Use real requirements but a one-step competitor to expose the ordering, not a private multiplier.
         parents = tuple(GOAL_MAP[key] for key in goal.prereq_goals)
         advs = tuple(adv for parent in parents for adv in parent.done_advancements) if completed else ()
@@ -195,19 +203,20 @@ class NearbyLandmarkPriorityTests(unittest.TestCase):
             {"status": {"health": 8}},
             {"status": {"is_day": False}},
             {"status": {"nearest_hostile": {"name": "zombie", "dist": 5}}},
-            {"dimension": "the_nether"},
-            {"distance": 129},
-            {"distance": 30, "y": -62},  # Horizontal proximity alone does not qualify.
         ):
             with self.subTest(inputs=inputs):
                 self.assertEqual(self._rank(goal, "bee_nest", **({"distance": 30} | inputs)), ["regular", goal])
         self.assertEqual(self._rank(goal, None), ["regular"])
+        self.assertEqual(self._rank(goal, "bee_nest", dimension="the_nether"), ["regular"])
+        self.assertEqual(self._rank(goal, "bee_nest", distance=129), ["regular"])
+        self.assertEqual(self._rank(goal, "bee_nest", y=-62), ["regular"])
 
     def test_priority_decreases_with_distance_and_requires_protection_at_trials(self):
         goal = "under_lock_and_key"
-        self.assertEqual(self._rank(goal, "trial_chambers", distance=5, competing_ratio=1.5), [goal, "regular"])
-        self.assertEqual(self._rank(goal, "trial_chambers", distance=128, competing_ratio=1.5), ["regular", goal])
-        self.assertEqual(self._rank(goal, "trial_chambers", distance=128), [goal, "regular"])
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=5, competing_ratio=1.54), [goal, "regular"])
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=47, competing_ratio=1.54), ["regular", goal])
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=47), [goal, "regular"])
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=128), ["regular"])
         self.assertEqual(self._rank(goal, "trial_chambers", gear=("iron_pickaxe", "stone_sword")), ["regular", goal])
         self.assertEqual(self._rank(goal, "trial_chambers", status={"health": 13}), ["regular", goal])
 

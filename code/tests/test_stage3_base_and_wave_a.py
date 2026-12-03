@@ -2106,7 +2106,7 @@ class WaveALedgerAndROIContractTests(_WaveATestBase):
         )
         memo = memo_for(st)
         for lm in ("village", "pillager_outpost", "trial_chambers"):
-            memo.record_landmark(lm, [100, 64, 100], dimension="overworld")
+            memo.record_landmark(lm, [20, 64, 20], dimension="overworld")
         ranked = rank_actionable_goals(st, active, completed_advs=completed)
         by_step = {step.step_goal.id: step for step in ranked}
 

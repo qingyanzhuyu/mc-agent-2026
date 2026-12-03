@@ -406,7 +406,7 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         )
 
         # 验证 StrategyOrchestrator 冷却去重：在冷却窗内再次新增地标不立即刷屏，冷却结束后触发一次
-        memo.record_landmark("bee_nest", [80, 65, 80])
+        memo.record_landmark("bee_nest", [20, 65, 20])
         ver_after_nest = memo.landmark_version
         self.assertEqual(ver_after_nest, 5)
         dec_cool = planner.select(state, [])

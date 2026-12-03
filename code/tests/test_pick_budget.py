@@ -6,7 +6,7 @@ from mcagent.loop.diamond_push import diamond_push_ready
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, reserved_item_counts
 from mcagent.loop.starter_skills import MineStone
-from mcagent.runtime import Replan
+from mcagent.runtime import Replan, State
 from mcagent.skills import base
 from mcagent.skills.pick_budget import deep_descent_pick_deficit, iron_pick_status, total_iron_pick_durability
 from mcagent.skills.testing import drive
@@ -38,6 +38,42 @@ class PickWorld(RichGridWorld):
 class PickBudgetTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
+
+    def test_residual_pick_uses_across_inventory_and_offhand_trigger_restock(self):
+        state = State()
+        first = {"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [54, 250]}
+        for second_uses, expected in ((15, "low"), (45, "low"), (46, "ok")):
+            with self.subTest(second_uses=second_uses):
+                second = {"name": "iron_pickaxe", "count": 1, "slot": 45, "durability": [second_uses, 250]}
+                state.set_inventory({"items": [
+                    first, second, {"name": "iron_ingot", "count": 3}, {"name": "stick", "count": 2},
+                ], "held": first, "offhand": second})
+                self.assertEqual(iron_pick_status(state), expected)
+                self.assertEqual(reserved_item_counts(state, ReservationBook()),
+                                 {"iron_ingot": 3, "stick": 2} if expected == "low" else {})
+
+        class WornPickWorld(PickWorld):
+            def inventory(self, *args, **kwargs):
+                inv = super().inventory(*args, **kwargs)
+                row = next(row for row in inv["items"] if row["name"] == "iron_pickaxe")
+                row.update(count=1, durability=[54, 250])
+                slot = max(row["slot"] for row in inv["items"]) + 1
+                inv["items"].append({**row, "slot": slot, "durability": [15, 250]})
+                if self.items["iron_pickaxe"] == 3:
+                    inv["items"].append({**row, "slot": slot + 1, "durability": [250, 250]})
+                return inv
+
+        world = WornPickWorld(items={"iron_pickaxe": 2, "iron_ingot": 3, "stick": 2, "cooked_beef": 4},
+                              blocks={(1, 64, 0): "crafting_table"})
+        world.st.update(dimension="overworld", is_day=True)
+        ex, state = world.session()
+        planner = CampaignPlanner(strategy="legacy")
+        planner.rules.completed_advancements.add("minecraft:story/iron_tools")
+        skill = planner.select(state, []).skill
+        self.assertEqual((skill.name, skill.args.get("item")), ("craft_gear", "iron_pickaxe"))
+        drive(skill, ex, state)
+        self.assertEqual(state.count("iron_pickaxe"), 3)
+        self.assertEqual(iron_pick_status(state), "ok")
 
     def world(self, **items):
         world = PickWorld(items={"cooked_beef": 16, **items}, blocks={(1, 64, 0): "crafting_table"})

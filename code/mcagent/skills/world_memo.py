@@ -1160,6 +1160,15 @@ class WorldResourceMemo:
                             out.append(tuple(cell))
             return out
 
+    def entity_landmark_positions(self, species: tuple[str, ...], *, dimension: str) -> list[Cell]:
+        """Exact entity anchors, not biome visits or block fingerprints."""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            return list(dict.fromkeys(
+                cell for (d, kind), items in self._landmarks.items() if d == dim
+                for cell, meta in items if kind in species or meta.get("entity") in species
+            ))
+
     def has_biome_evidence(
         self, req: str, *, dimension: str = "overworld", pos: Any = None, entities: tuple[str, ...] = (),
     ) -> bool:

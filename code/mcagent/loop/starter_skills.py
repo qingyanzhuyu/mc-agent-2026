@@ -46,7 +46,9 @@ from ..skills.observations import observe_block
 from ..skills.ore_ledger import (
     mine_reachable_ores_and_record, ore_category, pickaxe_for_ore, record_ore_observations, required_picks_for_ore,
 )
-from ..skills.pick_budget import IRON_PICK_INGOTS, IRON_PICK_STICKS, iron_pick_count, iron_pick_status, stone_budget_limited
+from ..skills.pick_budget import (
+    IRON_PICK_INGOTS, IRON_PICK_STICKS, iron_pick_status, iron_pick_stock_covered, stone_budget_limited,
+)
 from ..skills.reach import settle_dry_landing
 from ..skills.reach_check import known_stair_route, log_base_stance, move_or_fallback, reach_hint
 from ..skills.recipes import (
@@ -840,8 +842,8 @@ def _craft_with_space(
         before = state.count(item)
         bag_before = craft_bag_counts(state, inv)
         if item == "iron_pickaxe":
-            if iron_pick_count(state) >= 2:
-                raise Replan("已持有两把铁级或更高等级的镐")
+            if iron_pick_stock_covered(state):
+                raise Replan("已持有足够耐久的备用铁级镐")
             if not has_craft_materials(item, bag_before):
                 raise Replan("合成铁镐前未确认背包有三块铁锭和两根木棍")
         st = None
@@ -3289,7 +3291,7 @@ class CraftGear(Skill):
     @classmethod
     def _item_blocker(cls, state: "State", target: str) -> str:
         if target == "iron_pickaxe":
-            if iron_pick_count(state) >= 2:
+            if iron_pick_stock_covered(state):
                 return cls._OWNED_REASON
             if state.count("iron_ingot") < IRON_PICK_INGOTS:
                 return f"铁锭不足（需 {IRON_PICK_INGOTS} 块）"

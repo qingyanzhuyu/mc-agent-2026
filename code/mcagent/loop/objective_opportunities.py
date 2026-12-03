@@ -12,11 +12,11 @@ from ..skills.combat_scene import (
 )
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import bare
-from ..skills.mine_return import is_in_known_mine
-from ..skills.sightline import eye_to_block_dist, feet_pos
-from ..skills.survival_camp import SleepInBed, _sleep_window
+from ..skills.sightline import block_center, feet_pos
+from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed
 from ..skills.survival_farm import BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _WHEAT, _baby
-from ..skills.t2_overworld import CatchAquaticMob, HarvestHoneyAndWax, _FISH_SPECIES
+from ..skills.t2_overworld import CatchAquaticMob, _FISH_SPECIES
+from .diamond_push import HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, hive_opportunity_reason
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 
 # Piggyback on the existing overworld roadside read, not on menu construction.
-OBJECTIVE_ENTITY_TYPES = ("hostile", *_FEEDS, *_FISH_SPECIES)
+OBJECTIVE_ENTITY_TYPES = ("hostile", "cat", *_FEEDS, *_FISH_SPECIES)
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
 _COMBAT_ACTIONS = {
@@ -51,27 +51,7 @@ def objective_opportunity_reason(goal: GoalSpec, status: Mapping[str, Any]) -> s
 
 
 def _has_hive_opportunity(goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
-    if goal.id == "wax_on" and state.count("honeycomb"):
-        # No harvesting needed; the skill still finds or obtains unwaxed copper.
-        return True
-    dim = state.world_scope()[0]
-    if not memo.has_landmark("bee_nest", dimension=dim):
-        return False
-    if dim != "overworld" or status.get("alive") is False or state.is_in_sealed_shelter():
-        return True
-    try:
-        origin = feet_pos(status)
-    except Replan:
-        return True  # No position to confirm that a known hive is separated by the mine.
-    # The live mine check reads the ceiling; strategic screening uses only recorded evidence.
-    if not is_in_known_mine(state, origin):
-        return True
-    radius = goal.args_dict.get("radius", HarvestHoneyAndWax.params["radius"].default)
-    return any(
-        eye_to_block_dist(status, pos) <= radius
-        and (pos[1] <= math.floor(origin[1]) or is_in_known_mine(state, pos))
-        for pos in memo.landmarks("bee_nest", dimension=dim)
-    )
+    return not hive_opportunity_reason(goal, state, status, memo)
 
 
 def _has_skeleton_opportunity(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
@@ -91,14 +71,35 @@ def _has_skeleton_opportunity(state: State, status: Mapping[str, Any], memo: Wor
                and math.dist(origin, row["pos"]) <= _DEFLECT_RADIUS for row in rows)
 
 
+def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+    if goal_id not in IMMEDIATE_OPPORTUNITY_GOALS:
+        return False
+    if goal_id == "deflect_arrow":
+        return bool(state.count("shield") and _has_skeleton_opportunity(state, status, memo))
+    dim = state.world_scope()[0]
+    try:
+        origin = feet_pos(status)
+        if goal_id == "sleep_in_bed":
+            _sleep_window(status)
+    except Replan:
+        return False
+    if goal_id == "sleep_in_bed":
+        return bool(_held_bed(state) or _wool_bed(state)) or any(
+            math.dist(origin, block_center(pos)) <= 6 and not memo.is_blocked(pos, dimension=dim)
+            for pos in memo.stations("bed", dimension=dim)
+        )
+    return bool(state.count("bucket")) and any(
+        math.dist(origin, block_center(e.pos)) <= 16 and not memo.is_blocked(e.pos, dimension=dim)
+        for e in memo.query("lava_source", dimension=dim)
+    )
+
+
 def local_entity_or_sleep_reason(
     goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
 ) -> str:
-    if goal.id in ("wax_on", "safely_harvest_honey") and goal.skill == HarvestHoneyAndWax.name:
-        if not _has_hive_opportunity(goal, state, status, memo):
-            card_hit("C-335", f"无可用蜂巢，挂起 {goal.id}")
-            return "未观测到可用蜂巢（或身处地下矿道）"
-        return ""
+    if goal.id in HIVE_GOALS and not _has_hive_opportunity(goal, state, status, memo):
+        card_hit("C-387", f"{goal.id} 缺少近场可达蜂巢，暂不派发")
+        return "未观测到可用蜂巢（距离、高差、不可达冷却或身处地下矿道/封口洞）"
     if goal.id == "lava_bucket" and goal.skill == FillLavaBucket.name:
         dim = state.world_scope()[0]
         if not (state.count("lava_bucket")

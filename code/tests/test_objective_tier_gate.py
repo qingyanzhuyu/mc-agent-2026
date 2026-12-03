@@ -3,6 +3,7 @@ from dataclasses import replace
 import unittest
 
 from mcagent.loop import GOAL_MAP, CampaignPlanner, reset_world_memo
+from mcagent.loop.diamond_push import POST_IRON_CORE_GOALS
 from mcagent.planner.objective import collect_objective_candidates, resolve_objective
 from mcagent.runtime import State
 from mcagent.skills import base as skill_base
@@ -55,8 +56,10 @@ class ObjectiveTierGateTests(unittest.TestCase):
             with self.subTest(items=items, completed_advs=completed_advs):
                 self.set_items("bucket", *items)
                 goals = self.candidates(completed_advs=completed_advs)
-                expected = _IRON_ERA_GOALS - {"smelt_iron"} if "iron_ingot" in items else _IRON_ERA_GOALS
-                self.assertTrue(expected <= goals, goals)
+                if "iron_ingot" in items:
+                    self.assertEqual(goals, {"iron_tools", "lava_bucket"})
+                else:
+                    self.assertTrue(_IRON_ERA_GOALS <= goals, goals)
                 self.assertFalse((_LATE_GOALS | {"mine_diamond", "prep_diamond_pickaxe",
                                                  "form_obsidian"}) & goals, goals)
 
@@ -71,7 +74,15 @@ class ObjectiveTierGateTests(unittest.TestCase):
                 self.assertFalse(_LATE_GOALS & self.candidates())
                 self.set_items("lapis_lazuli", *items)
                 goals = self.candidates(completed_advs=completed_advs)
-                self.assertTrue(_LATE_GOALS <= goals, goals)
+                if "iron_pickaxe" in items:
+                    self.assertEqual(goals, {"obtain_armor"})
+                    for gid in ("shiny_gear", "enter_the_nether"):
+                        other_core = POST_IRON_CORE_GOALS - {gid}
+                        self.assertIn(gid, self.candidates(exclude_goals=other_core))
+                    goals = self.candidates(exclude_goals=POST_IRON_CORE_GOALS)
+                    self.assertTrue(_LATE_GOALS - POST_IRON_CORE_GOALS <= goals, goals)
+                else:
+                    self.assertTrue(_LATE_GOALS <= goals, goals)
 
     def test_recorded_iron_tools_or_advanced_loot_do_not_replace_a_lost_pick(self):
         for items, completed in (
@@ -94,7 +105,7 @@ class ObjectiveTierGateTests(unittest.TestCase):
         ledger = (*GOAL_MAP.values(), hidden, extension)
         self.assertNotIn("extension", self.candidates(ledger=ledger))
         self.set_items("iron_pickaxe", "stick")
-        self.assertIn("extension", self.candidates(ledger=ledger))
+        self.assertIn("extension", self.candidates(ledger=ledger, exclude_goals=POST_IRON_CORE_GOALS))
 
     def test_focus_goals_can_select_late_targets_on_empty_inventory(self) -> None:
         focused = tuple(sorted(_LATE_GOALS))

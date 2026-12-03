@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Literal
 
+from ..cardhit import card_hit
 from .items import bare
 from .world_memo import ALL_LOG_BLOCKS
 
@@ -17,6 +18,7 @@ IRON_ARMOR_ORDER = ("iron_boots", "iron_chestplate", "iron_leggings", "iron_helm
 IRON_SURVIVAL_GEAR = frozenset(("shield", *IRON_ARMOR_ORDER))
 DEEP_DESCENT_TARGET_Y = -54
 _IRON_PICK_TIER = frozenset({"iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"})
+_MIN_TOTAL_USES = 100
 PRE_MINE_LOG_EQUIV = 10
 _PRE_MINE_PLANKS = tuple(log.removesuffix("_log") + "_planks" for log in ALL_LOG_BLOCKS)
 
@@ -52,10 +54,15 @@ def iron_pick_entries(state: State, *, include_offhand: bool = True) -> Iterator
 
 
 def _pick_stock(state: State) -> tuple[int, int | None]:
-    count, remaining = 0, None
-    for _, qty, remaining in iron_pick_entries(state):
+    count, total_remaining = 0, 0
+    known = True
+    for _, qty, left in iron_pick_entries(state):
         count += qty
-    return count, remaining
+        if left is None:
+            known = False
+        else:
+            total_remaining += left * qty
+    return count, total_remaining if known else None
 
 
 def total_iron_pick_durability(state: State) -> int:
@@ -82,7 +89,9 @@ def iron_pick_status(state: State) -> Literal["ok", "low", "none"]:
     count, remaining = _pick_stock(state)
     if count == 0:
         return "none"
-    if count == 1 and remaining is not None and remaining < 100:
+    if remaining is not None and remaining < _MIN_TOTAL_USES:
+        if count > 1:
+            card_hit("C-387", "多把铁级镐合计剩余耐久不足 100，进入补镐保护")
         return "low"
     return "ok"
 
@@ -91,11 +100,19 @@ def core_iron_gear_reserve(state: State) -> int:
     return 0 if iron_pick_status(state) == "ok" else IRON_PICK_INGOTS
 
 
+def iron_pick_stock_covered(state: State) -> bool:
+    return _stock_covered(*_pick_stock(state))
+
+
+def _stock_covered(count: int, remaining: int | None) -> bool:
+    return count >= 2 and (remaining is None or remaining >= _MIN_TOTAL_USES)
+
+
 def iron_pick_reserve(state: State, item: str) -> int:
     if item not in ("iron_ingot", "stick"):
         return 0
-    count = iron_pick_count(state)
-    if count >= 2:
+    count, remaining = _pick_stock(state)
+    if _stock_covered(count, remaining):
         return 0
     if item == "iron_ingot":
         return IRON_PICK_INGOTS
@@ -106,7 +123,10 @@ def iron_pick_reserve(state: State, item: str) -> int:
 def iron_pick_restock(state: State, completed_advancements) -> bool:
     if state.count("iron_ingot") < IRON_PICK_INGOTS:
         return False
-    count = iron_pick_count(state)
+    count, remaining = _pick_stock(state)
+    if count >= 2 and remaining is not None and remaining < _MIN_TOTAL_USES:
+        card_hit("C-387", "铁料够用且多把残镐合计耐久不足 100，补造铁镐")
+        return True
     return count == 1 or (count == 0 and "minecraft:story/iron_tools" in completed_advancements)
 
 

@@ -286,7 +286,7 @@ class BiomeReconInfraTests(unittest.TestCase):
         state.set_inventory({"items": [{"name": item, "count": 1, "slot": slot}
                                        for slot, item in enumerate(("iron_pickaxe", "iron_sword"))]})
         memo = memo_for(state)
-        memo.record_biome("savanna", pos=[500, 64, 500], dimension="overworld")
+        memo.record_biome("savanna", pos=[57, 64, 10], dimension="overworld")
         memo.record_biome("jungle", pos=[10, 64, 10], dimension="overworld")
 
         g_far = GoalSpec(
@@ -299,6 +299,9 @@ class BiomeReconInfraTests(unittest.TestCase):
         )
         ranked = rank_actionable_goals(state, (g_far, g_near))
         self.assertEqual([s.step_goal.id for s in ranked], ["near_goal", "far_goal"])
+        state.set_status({**state.st, "pos": [6.5, 64.0, 10.5]})
+        ranked = rank_actionable_goals(state, (g_far, g_near))
+        self.assertEqual([s.step_goal.id for s in ranked], ["near_goal"])
 
     def test_periodic_recon_triggers_when_armed_and_stops_when_exhausted(self) -> None:
         clock = _FakeClock(1000.0)

@@ -1118,6 +1118,7 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
         st_axo.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "dimension": "overworld", "pos": [0.5, 64.0, 0.5]})
         st_axo.set_inventory({"items": [{"name": "iron_ingot", "count": 3, "slot": 0}]})
         memo_for(st_axo).record_biome("lush_caves", pos=[30, 64, 0], dimension="overworld")
+        memo_for(st_axo).record_landmark("axolotl", [30, 64, 0], dimension="overworld")
         rp_axo = RulePlanner(REGISTRY, ledger=(replace(GOAL_MAP["axolotl_in_a_bucket"], stage="graduated"),), include_stages=("graduated",), min_verified="offline")
         rp_axo.completed_advancements.add("minecraft:story/smelt_iron")
         self.assertIsNone(rp_axo.expand_objective_skill(st_axo)[0])

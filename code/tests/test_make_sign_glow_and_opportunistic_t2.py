@@ -4,6 +4,7 @@ import unittest
 from mcagent.loop.goals import GOAL_MAP, survival_readiness_multiplier
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 
 from test_stage2_overworld import OverworldTestWorld, _flat_floor
 
@@ -43,6 +44,7 @@ class OpportunisticT2Tests(unittest.TestCase):
                 self.assertEqual(planner.select(state, []).objective.goal_id, "mine_stone")
 
                 state.set_inventory(world.inventory())
+                memo_for(state).record_objective_entities(state.world_scope(), [animal])
                 now = 3.0
                 decision = planner.select(state, [])
                 self.assertEqual(decision.objective.goal_id, _TAME.id)

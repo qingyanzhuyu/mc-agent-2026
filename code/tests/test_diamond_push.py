@@ -3,7 +3,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from mcagent.loop import GOAL_MAP, CampaignPlanner, LoopConfig, MainLoop, PlanDecision
-from mcagent.loop.diamond_push import next_core_gear_upgrade
+from mcagent.loop.diamond_push import diamond_survival_ready, next_core_gear_upgrade
 from mcagent.loop.goals import rank_actionable_goals, survival_readiness_multiplier
 from mcagent.planner.objective import collect_objective_candidates, validate_objective
 from mcagent.runtime import EnvBlocked, State
@@ -102,8 +102,8 @@ class DiamondPushTests(unittest.TestCase):
                 upgrade = next_core_gear_upgrade(state, advs)
                 self.assertEqual(upgrade[1]["item"] if upgrade else None, want)
 
-    def test_unarmored_mining_and_pick_prep_require_both_health_and_cooked_food(self):
-        for hp, cooked, expected in ((14, 4, 1), (13.9, 4, 0.2), (14, 3, 0.2)):
+    def test_unarmored_mining_and_pick_prep_use_health_and_food_reserves(self):
+        for hp, cooked, expected in ((14, 4, 1), (13.9, 4, 0.2), (14, 1, 0.2), (14, 3, 1), (20, 0, 1)):
             with self.subTest(hp=hp, cooked=cooked):
                 state = state_with(hp=hp, cooked=cooked)
                 for gid in ("mine_diamond", "prep_diamond_pickaxe", "shiny_gear", "enter_the_nether"):
@@ -111,16 +111,26 @@ class DiamondPushTests(unittest.TestCase):
                     mult = survival_readiness_multiplier(goal, goal, state, {SMELTED})
                     self.assertEqual(mult, expected if gid in ("mine_diamond", "prep_diamond_pickaxe") else 0.2)
 
-    def test_rule_dispatch_and_tactical_order_use_pick_window_even_after_bad_mining_telemetry(self):
+    def test_diamond_survival_readiness_needs_reserve_or_high_health_and_food(self):
+        for hp, food, apples, expected in (
+            (20, 20, 0, True), (18, 17, 0, False), (17, 20, 0, False),
+            (14, 10, 4, True), (14, 10, 3, False), (13, 20, 4, False),
+        ):
+            with self.subTest(hp=hp, food=food, apples=apples):
+                state = state_with(hp=hp, cooked=0, apple=apples)
+                state.set_status({**state.st, "food": food})
+                self.assertIs(diamond_survival_ready(state, hp), expected)
+
+    def test_core_mining_precedes_lava_even_without_the_old_diamond_push_boost(self):
         ids = ("iron_tools", "smelt_iron", "mine_diamond", "lava_bucket", "wax_on")
         ledger = tuple(GOAL_MAP[gid] for gid in ids)
         completed = {SMELTED, IRON_TOOLS}
         telemetry = {"mine_diamond": {"episodes": 3, "hits": 0}}
-        for material, uses, day, in_shaft, winner in (
-            ("iron_pickaxe", 80, True, False, "mine_diamond"),
-            ("diamond_pickaxe", 80, False, True, "mine_diamond"),
-            ("iron_pickaxe", 79, True, False, "lava_bucket"),
-            ("iron_pickaxe", 80, False, False, "lava_bucket"),
+        for material, uses, day, in_shaft in (
+            ("iron_pickaxe", 80, True, False),
+            ("diamond_pickaxe", 80, False, True),
+            ("iron_pickaxe", 79, True, False),
+            ("iron_pickaxe", 80, False, False),
         ):
             with self.subTest(material=material, uses=uses, day=day, in_shaft=in_shaft):
                 state = state_with((material, uses), day=day, bucket=1, honeycomb=1, oak_log=10)
@@ -131,14 +141,24 @@ class DiamondPushTests(unittest.TestCase):
                     memo.set_spawn([0, 76, 0])
                     state.set_status({**state.st, "pos": [0.5, 55, 0.5]})
                 ranked = rank_actionable_goals(state, ledger, completed_advs=completed, telemetry=telemetry)
-                self.assertEqual(ranked[0].step_goal.id, winner)
+                self.assertEqual(ranked[0].step_goal.id, "mine_diamond")
                 planner = CampaignPlanner(strategy="rule", ledger=ledger, telemetry=telemetry)
                 planner.rules.completed_advancements.update(completed)
-                self.assertEqual(planner.rule_objective(state).goal_id, winner)
-                if day and winner == "mine_diamond":
+                self.assertEqual(planner.rule_objective(state).goal_id, "mine_diamond")
+                if day:
                     decision = planner.select(state, [])
-                    self.assertEqual(decision.objective.goal_id, winner)
+                    self.assertEqual(decision.objective.goal_id, "mine_diamond")
                     self.assertEqual(decision.skill.name, "mine_diamond")
+
+    def test_local_quick_craft_does_not_spend_first_diamond_pickaxe_stock_on_boots(self):
+        state = state_with(("iron_pickaxe", 200), cooked=0, diamond=4, stick=2,
+                           crafting_table=1, iron_boots=1)
+        planner = CampaignPlanner(strategy="rule")
+        planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond"})
+        decision = planner.select(state, [])
+        self.assertEqual(decision.objective.goal_id, "prep_diamond_pickaxe")
+        self.assertEqual((decision.skill.name, decision.skill.args["item"]),
+                         ("craft_diamond_gear", "diamond_pickaxe"))
 
     def test_crafting_table_does_not_let_a_new_bucket_bypass_diamond_ranking(self):
         state = state_with(("iron_pickaxe", 100), ("iron_pickaxe", 200),

@@ -35,9 +35,11 @@ from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_opportuni
 from ..skills.world_memo import memo_for
 from . import subgoals
 from .diamond_push import (
-    DIAMOND_READINESS_GOALS, SMALL_GOALS, diamond_goal_needs_pick, diamond_priority_roi, diamond_push_ready,
-    diamond_survival_ready, has_spare_pick,
+    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, SMALL_GOALS, diamond_goal_needs_pick,
+    diamond_priority_roi, diamond_push_ready, diamond_survival_ready, has_spare_pick,
+    post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
 )
+from .objective_opportunities import immediate_opportunity_ready
 from .starter_skills import (
     can_afford_gear,
     gear_prerequisite_ready,
@@ -2474,7 +2476,7 @@ def goal_landmarks_satisfied(goal: GoalSpec, memo: Any, *, state: State | None =
 
 def unmet_required_landmarks(goal: GoalSpec, memo: Any, *, state: State | None = None) -> tuple[str, ...]:
     """返回目标当前尚未在 WorldResourceMemo 中探明的地标/群系先验表达式元组。"""
-    if not goal.requires_landmarks:
+    if not goal.requires_landmarks or (goal.id == "wax_on" and state is not None and state.count("honeycomb")):
         return ()
     if memo is None:
         return tuple(goal.requires_landmarks)
@@ -2681,6 +2683,16 @@ _QUICK_CRAFT_SKILLS = frozenset({"craft_gear", "craft_iron_gear", "craft_diamond
 
 
 def craft_inputs_ready(goal: GoalSpec, state: State) -> bool:
+    if not _craft_materials_ready(goal, state):
+        return False
+    if (goal.id == "shiny_gear" and not subgoals.tool_ready(state, "pickaxe", "diamond")
+            and (state.count("stick") >= 2 or can_afford_gear(state, "stick"))):
+        card_hit("C-387", "本地快合成不给钻石靴抢用可制作首把钻石镐的钻石")
+        return False
+    return True
+
+
+def _craft_materials_ready(goal: GoalSpec, state: State) -> bool:
     return (goal.skill in _QUICK_CRAFT_SKILLS and bool(goal.prereq_items)
             and not state.inventory_dirty
             and all(check_item_expr(state, expr) for expr in goal.prereq_items))
@@ -2702,7 +2714,7 @@ def effective_goal_cost(
             return goal.est_cost_s if check_item_expr(state, "@bed_wood>=3") else 24.0
         if same_color_wool_count(state) and wool_opportunity(state, state.snapshot()):
             return 28.0
-    funded = state is not None and craft_inputs_ready(goal, state)
+    funded = state is not None and _craft_materials_ready(goal, state)
     estimate = goal.est_cost_s
     if not funded and goal.est_cost_without_items_s is not None:
         estimate = goal.est_cost_without_items_s
@@ -3160,6 +3172,8 @@ def rank_actionable_goals(
     by_id = {g.id: g for g in active_goals}
     order_idx = {g.id: idx for idx, g in enumerate(active_goals)}
     target_ids = set(normalize_goal_ids(target_goal))
+    core_active = not target_ids and post_iron_core_active(state, completed_advs)
+    status = state.snapshot() if core_active else None
 
     def _unmet_chain(root: GoalSpec) -> Optional[list[GoalSpec]]:
         chain: list[GoalSpec] = []
@@ -3220,10 +3234,17 @@ def rank_actionable_goals(
             and not all(check_item_expr(state, expr) for expr in g.prereq_items)
         ):
             continue
-        if g.id not in target_ids and not chain_landmarks_satisfied(chain, resolved_memo, state=state):
+        if g.id not in target_ids and any(
+            not (core_active and node.id in EXACT_SIDE_TARGET_GOALS)
+            and not goal_landmarks_satisfied(node, resolved_memo, state=state)
+            for node in chain
+        ):
             continue
         # 先剔除不可推进的链，再给共享前置计收益；排序后同一步只保留一条链。
         if chain_available is not None and not chain_available(chain):
+            continue
+        if core_active and any(side_target_confirmed_reachable(node, state, status, resolved_memo) for node in chain):
+            card_hit("C-387", f"战术排序暂缓缺少近场目标证据的 {g.id}")
             continue
         actionable_chains.append((g, chain))
         if g.score > 0:
@@ -3316,7 +3337,7 @@ def rank_actionable_goals(
             card_hit("C-337", "未进末地也可直接推进青蛙变体")
         raw_candidates.append((prio, step))
 
-    if not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day)):
+    if not core_active and not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day)):
         for i, (prio, step) in enumerate(raw_candidates):
             if step.root_goal.id == step.step_goal.id == "mine_diamond":
                 side_roi = max((key[4] for key, side in raw_candidates
@@ -3325,7 +3346,21 @@ def rank_actionable_goals(
                 raw_candidates[i] = (prio[:4] + (priority_roi,) + prio[5:], step)
                 break
 
-    raw_candidates.sort(key=lambda item: item[0], reverse=True)
+    if core_active and any(post_iron_core_priority(step.root_goal.id) for _, step in raw_candidates):
+        if any(not post_iron_core_priority(step.root_goal.id) for _, step in raw_candidates):
+            card_hit("C-387", "战术排序将铁后核心步骤排在支线之前")
+
+        def core_rank(item):
+            prio, step = item
+            root_id = step.root_goal.id
+            sleep_now = root_id == step.step_goal.id == "sleep_in_bed" and immediate_opportunity_ready(
+                root_id, state, status, resolved_memo,
+            )
+            return sleep_now, post_iron_core_priority(root_id), prio
+
+        raw_candidates.sort(key=core_rank, reverse=True)
+    else:
+        raw_candidates.sort(key=lambda item: item[0], reverse=True)
 
     deduped: list[GoalPlanStep] = []
     seen_step_ids: set[str] = set()

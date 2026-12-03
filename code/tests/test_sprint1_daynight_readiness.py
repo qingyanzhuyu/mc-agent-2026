@@ -318,9 +318,9 @@ class TestSurvivalReadinessGates(unittest.TestCase):
         diamond_slot_root = next(
             s.root_goal.id for s in ranked_naked if s.step_goal.id == "mine_diamond"
         )
-        for priority_gid in ("obtain_armor", "deflect_arrow"):
-            self.assertLess(idx_naked[priority_gid], idx_naked[diamond_slot_root])
-        self.assertLess(idx_naked[diamond_slot_root], idx_naked["lava_bucket"])
+        self.assertLess(idx_naked["obtain_armor"], idx_naked[diamond_slot_root])
+        for side_gid in ("deflect_arrow", "lava_bucket"):
+            self.assertLess(idx_naked[diamond_slot_root], idx_naked[side_gid])
 
         # 即使盾牌材料齐备，生命低于 12 也不给格挡目标加权。
         low_hp = _make_state(
@@ -340,7 +340,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             1.0,
         )
 
-        # 3) 盾牌到手先推进格挡；格挡达成后恢复钻石链优先。
+        # 3) 只有盾牌而没有实见骷髅，不抢占核心采钻。
         for armor_kwargs in (
             {"armor_points": 2},
             {"items_extra": {"iron_boots": 1}},
@@ -362,11 +362,13 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             )
             completed_iron = completed_pick | {"minecraft:story/obtain_armor", "minecraft:story/lava_bucket"}
             ranked_geared = rank_actionable_goals(geared, GOALS, completed_advs=completed_iron, is_day=True)
-            self.assertEqual(ranked_geared[0].root_goal.id, "deflect_arrow")
+            self.assertEqual(ranked_geared[0].root_goal.id, "mine_diamond")
+            self.assertIn("deflect_arrow", {step.root_goal.id for step in ranked_geared})
             ranked_geared = rank_actionable_goals(
                 geared, GOALS, completed_advs=completed_iron | {"minecraft:story/deflect_arrow"}, is_day=True,
             )
-            self.assertIn(ranked_geared[0].root_goal.id, ("shiny_gear", "mine_diamond"))
+            self.assertEqual(ranked_geared[0].root_goal.id, "mine_diamond")
+            self.assertNotIn("deflect_arrow", {step.root_goal.id for step in ranked_geared})
 
     def test_raw_step_roi_fields_unmodified_by_multiplier(self) -> None:
         sighting = {"name": "spider", "dist": 6.0}

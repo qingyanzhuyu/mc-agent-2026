@@ -1795,9 +1795,9 @@ class WaveCLedgerAndContractTests(_WaveCTestBase):
         st = _state_with(items=[])
         from mcagent.skills.world_memo import memo_for
         memo = memo_for(st)
-        memo.record_landmark("village", [40, 64, 40], dimension="overworld")
-        memo.record_landmark("pillager_outpost", [80, 64, 80], dimension="overworld")
-        memo.record_landmark("trial_chambers", [120, 40, 120], dimension="overworld")
+        memo.record_landmark("village", [10, 64, 10], dimension="overworld")
+        memo.record_landmark("pillager_outpost", [20, 64, 20], dimension="overworld")
+        memo.record_landmark("trial_chambers", [30, 40, 30], dimension="overworld")
         wave_c_subgraph = (
             GOAL_MAP["prep_ominous_bottle"],
             GOAL_MAP["revaulting"],
