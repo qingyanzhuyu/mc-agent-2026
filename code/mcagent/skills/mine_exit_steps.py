@@ -323,6 +323,20 @@ def _move_step(guard, origin, dest, reserve):
     ascent = dest[1] > origin[1]
     direction = dest[0] - origin[0], dest[2] - origin[2]
     point, checks = center(dest), _transition(origin, dest)
+    can_pulse = nav_control.available(ex)
+    drifting = can_pulse and not ascent and (state.st.get("speed") or 0) > 0.1
+    margins = ()
+    if can_pulse and not ascent and not drifting:
+        # Overshoot and lateral drift both matter; the origin is not an exposed edge.
+        margins = tuple(stance_cells((dest[0] + dx, dest[1], dest[2] + dz))
+                        for dx, dz in CARDINALS if (dx, dz) != (-direction[0], -direction[1]))
+    blocks = read(ex, (*checks, *(p for margin in margins for p in margin)))
+    if not _open_transition(origin, dest, blocks):
+        return None
+    if drifting or any(not floor(blocks[base]) and is_clear_space(blocks[feet]) and is_clear_space(blocks[head])
+                       for base, feet, head in margins):
+        card_hit("C-452", "平步或下行临近落差或仍有横向速度，改用精确落格")
+        can_pulse = False
 
     def pulse():
         flow = (nav_control.control_climb_stair(ex, state, direction, start_cell=origin) if ascent
@@ -333,7 +347,7 @@ def _move_step(guard, origin, dest, reserve):
             if failure(err)[0] not in MOVE_ERRORS or mine_return._is_preemption(err):
                 raise
 
-    if nav_control.available(ex):
+    if can_pulse:
         yield from pulse()
         st, actual = guard.landing()
         if actual != origin:
@@ -416,7 +430,7 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE):
             return guard.landing()[1], "垫脚未确认"
         if (current := guard.landing()[1]) != origin:
             return current, "垫脚后脚格变化"
-    if not _open_transition(origin, dest, read(ex, _transition(origin, dest))):
-        return origin, "短阶承重或净空变化"
     actual = yield from _move_step(guard, origin, dest, reserve)
+    if actual is None:
+        return origin, "短阶承重或净空变化"
     return actual, None if actual == dest else "短阶未登上"

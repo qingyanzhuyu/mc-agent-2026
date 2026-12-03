@@ -7,7 +7,7 @@ from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, RulePlanner
 from mcagent.loop.policy import PlanDecision
 from mcagent.loop.starter_skills import GatherWood, ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills import base, mine_return, surface_return
+from mcagent.skills import base, mine_exit_steps, mine_return, surface_return
 from mcagent.skills.surface_return import ReturnToSurface
 from mcagent.skills.survey import SurveyIsland
 from mcagent.skills.testing import drive
@@ -165,6 +165,59 @@ class SurfaceReturnTest(unittest.TestCase):
                         drive(ReturnToSurface(), ex, state)
                     self.assertEqual(world.cuts, [])
                 self.assertEqual(world.placed, [])
+
+    def test_landing_accepts_one_block_slip_after_original_sampling_window(self):
+        clock = _FakeClock(initial=0)
+        slipped = (1.5, 58, 0.5)
+
+        class SlippingWorld(ExitWorld):
+            def status(self, timeout=10):
+                st = super().status(timeout)
+                # Start at the end of a horizontal pulse. The next status samples
+                # see the fall in progress until the lower tread catches it.
+                return dict(st, on_ground=clock() >= 0.55,
+                            pos=list(slipped if clock() >= 0.55 else (1.5, 58.5, 0.5)))
+
+        world = SlippingWorld({(1, 57, 0): "stone"})
+        ex, state = world.session()
+        with patch.object(surface_return.time, "sleep", clock.sleep):
+            _, cell = surface_return._Guard(ex, state).landing()
+        self.assertEqual(cell, (1, 58, 0))
+
+    def test_non_ascent_centers_when_target_borders_drop_or_player_is_drifting(self):
+        class ControlWorld(ExitWorld):
+            def control(self, *, forward=None, **kwargs):
+                if forward:
+                    self.st["pos"] = list(target)
+                return {"pos": list(self.st["pos"])}
+
+        for drop, speed, dy in ((True, 0.0, 0), (False, 0.6, 0), (True, 0.0, -1), (False, 0.0, 0)):
+            with self.subTest(drop=drop, speed=speed, dy=dy):
+                y = 59 + dy
+                target = (1.5, y, 0.5)
+                blocks = {**FLOOR, (1, y - 1, 0): "stone", (2, y - 1, 0): "stone", (1, y - 1, -1): "stone"}
+                blocks[1, y - (2 if drop else 1), 1] = "stone"
+                world = ControlWorld(blocks, route=(START, target))
+                world.st["speed"] = speed
+                ex, state = world.session()
+                guard = surface_return._Guard(ex, state)
+                dest = (1, y, 0)
+
+                def tread():
+                    actual, _ = yield from mine_exit_steps.execute_step(
+                        guard, (0, 59, 0), mine_exit_steps.Step(dest), set())
+                    self.assertEqual(actual, dest)
+
+                with patch.object(ex, "move_to", wraps=ex.move_to) as move:
+                    records = drive(tread(), ex, state)
+                if drop or speed:
+                    self.assertEqual([r["op"] for r in records], ["move_to"])
+                    move.assert_called_once_with(
+                        pos=list(target), rng=0, timeout=4, retries=0,
+                        stop_on=("hurt", "death"))
+                else:
+                    self.assertTrue(records[0]["forward"])
+                    move.assert_not_called()
 
     def test_dead_end_descends_to_an_unrecorded_column_then_opens_new_stair(self):
         lower, exit_pos = (0.5, 58, -0.5), (1.5, 59, -0.5)

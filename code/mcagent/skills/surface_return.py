@@ -328,7 +328,8 @@ class _Guard:
         return st
 
     def landing(self):
-        for delay in (0, 0.08, 0.12, 0.20):
+        extended_delay = 0.30
+        for delay in (0, 0.08, 0.12, 0.20, extended_delay):
             if delay:
                 time.sleep(delay)
             st = self.check()
@@ -337,6 +338,8 @@ class _Guard:
             blocks = steps.read(self.ex, steps.stance_cells(cell))
             if steps.footing(cell, blocks) or (steps.footing(cell, blocks, surface=True)
                                                and _sky_obstruction(self.ex, cell) is None):
+                if delay == extended_delay:
+                    card_hit("C-452", "原采样窗后确认干燥承重落脚，继续返表")
                 return st, cell
         raise _LandingUnavailable("返表落点不稳：未确认干燥承重脚格")
 
