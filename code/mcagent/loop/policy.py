@@ -33,7 +33,9 @@ from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_gro
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
-from ..skills.escape import CoveredWaterRetreat, covered_water_recovery_pending, open_water_surface_cooling
+from ..skills.escape import (
+    CoveredWaterRetreat, covered_water_recovery_pending, open_water_surface_cooling, passive_douse_deferred,
+)
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import FurnaceLease, best_fuel_for
 from ..skills.iron import SmeltIron, departure_iron_lease, has_active_iron_lease, has_ready_iron_lease
@@ -457,6 +459,10 @@ def _extract_escape_intent(
     if kind == "surface" or _low_oxygen(st, 10.0 if st.get("in_water") else 6.0):
         card_hit("C-367", "没有头部浸水证据，不按旧氧量或旧意图上浮")
 
+    defer_douse = passive_douse_deferred(state, st)
+    if defer_douse and kind == "douse":
+        card_hit("C-727", "同脚格干地余火退避中，不按旧灭火意图重新派发")
+        kind = ""
     if kind in _ESCAPE_INTENT_KINDS and not (kind == "flee" and hostile_isolated):
         norm = "escape_lava" if kind in ("escape_lava", "lava") else ("flee" if kind == "void_risk" else kind)
         return norm, why or norm
@@ -481,7 +487,7 @@ def _extract_escape_intent(
             return "flee", f"近身苦力怕 距离 {hdist:g}"
         if math.isfinite(hdist) and hdist < flee_dist:
             return "flee", f"{hname or 'hostile'} 距离 {hdist:g}"
-    if st.get("on_fire") and not st.get("in_water"):
+    if st.get("on_fire") and not st.get("in_water") and not defer_douse:
         return "douse", "on_fire"
     if st.get("in_water") and not st.get("in_vehicle"):
         if state.get_recent_hurt(max_age_s=6.0):

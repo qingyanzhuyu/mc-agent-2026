@@ -19,8 +19,8 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError, Client, _is_falling_block
 from ..runtime import (
-    CONTACT_FIRE_BLOCKS, Replan, effective_hostile_flee_dist, fire_contact_cells, has_equipped_armor,
-    lower_melee_out_of_reach, safety_proximity_hostile,
+    CONTACT_FIRE_BLOCKS, Replan, _dry_grounded, effective_hostile_flee_dist, fire_contact_cells,
+    has_equipped_armor, lower_melee_out_of_reach, safety_proximity_hostile,
 )
 from . import nav, nav_control
 from .base import Skill, failure, rec
@@ -2236,6 +2236,21 @@ def _leave_contact_fire(ex: "Executor", state: "State", st: dict, scope: tuple,
     return False
 
 
+_PASSIVE_DOUSE_BACKOFF_S = 4.0
+_PASSIVE_DOUSE_RETRY: WeakKeyDictionary[State, tuple[tuple[str, int, int], Cell, float]] = WeakKeyDictionary()
+
+
+def passive_douse_deferred(state: "State", st: dict) -> bool:
+    if st.get("on_fire") is not True or (retry := _PASSIVE_DOUSE_RETRY.get(state)) is None:
+        return False
+    scope, cell, until = retry
+    return (
+        time.monotonic() < until and _dry_grounded(st) and state.world_scope() == scope
+        and (pos := _valid_vec3(st.get("pos"))) is not None and block_cell(pos) == cell
+        and not state.has_contact_fire(st) and not state.count("water_bucket")
+    )
+
+
 def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
     observed_at = time.monotonic()
     scope = state.world_scope()
@@ -2246,7 +2261,8 @@ def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, Non
         return True
 
     state.refresh_inventory(ex.client)
-    if state.count("water_bucket") >= 1:
+    has_bucket = state.count("water_bucket") >= 1
+    if has_bucket:
         equip_ok = True
         if bare((st.get("held") or {}).get("name")) != "water_bucket":
             equip_ok = yield from _exec_step(
@@ -2259,15 +2275,33 @@ def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, Non
                 return True
 
     if st.get("on_fire") and not st.get("in_lava"):
+        if passive_douse_deferred(state, st):
+            return False
+        radius = 8 if has_bucket else 16
+        if not has_bucket:
+            card_hit("C-727", "没有水桶，扩大灭火水源搜索到 16 格")
+        no_water = False
         try:
-            water_pos = _extract_water_pos(ex.client.find_blocks(types=["water"], radius=8, limit=6))
+            found = ex.client.find_blocks(types=["water"], radius=radius, limit=6)
+            water_pos = _extract_water_pos(found)
         except (ApiError, AttributeError):
             water_pos = None
+        else:
+            no_water = isinstance(found, dict) and found.get("blocks") in ([], {})
         if water_pos is not None:
-            yield from _move_to_bounded(ex, water_pos, rng=1, timeout=12.0)
+            card_hit("C-727", "精确移入实测水格灭火，不停在一格外")
+            yield from _move_to_bounded(ex, water_pos, rng=0, timeout=12.0)
             st = _refresh_status(ex, state)
             if not st.get("on_fire") and not st.get("in_lava"):
                 return True
+        elif (no_water and not has_bucket and _dry_grounded(st) and not state.has_contact_fire(st)
+              and st.get("ready") is not False and st.get("alive") is not False
+              and state.world_scope() == scope and (pos := _valid_vec3(st.get("pos"))) is not None):
+            cell = block_cell(pos)
+            if _is_dry_standable(voxel_cache_for(state), ex.client, cell, scope[0], fresh=True):
+                card_hit("C-727", "干地余火无水可灭，留在安全脚格并退避 4 秒")
+                _PASSIVE_DOUSE_RETRY[state] = (scope, cell, time.monotonic() + _PASSIVE_DOUSE_BACKOFF_S)
+                return False
 
     dim = str(st.get("dimension") or "overworld")
     cache = voxel_cache_for(state)

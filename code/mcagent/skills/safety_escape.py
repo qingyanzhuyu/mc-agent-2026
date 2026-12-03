@@ -239,6 +239,11 @@ class EmergencyEscape(Skill):
     def can_start(self, state) -> bool:
         if self.args["intent"] == "in_wall":
             return state.get_in_wall() is not None
+        if self.args["intent"] == "douse" and isinstance(state, State):
+            from .escape import passive_douse_deferred
+
+            if passive_douse_deferred(state, state.snapshot()):
+                return False
         return self._has_active_hazard(state)
 
     def run(self, ex, state):
@@ -336,6 +341,8 @@ class EmergencyEscape(Skill):
                 if self._contact_fire:
                     raise Replan("接触火焰脱险未完成：安全短控不可用")
                 ok = yield from _fallback_escape_step(ex, state, intent)
+                if intent == "douse" and ok and isinstance(state, State):
+                    state.refresh_status(ex.client, max_age_s=0)
             if intent == "surface":
                 if not ok:
                     self._surface_boat_id = None
@@ -350,6 +357,9 @@ class EmergencyEscape(Skill):
 
                     clear_pending_water_steps(state)
                 return True
+            if intent == "douse" and (reason := self.verify_done(state)):
+                card_hit("C-727", "灭火未通过后验，受控重规划而非技能违约")
+                raise Replan(reason)
             if intent == "flee":
                 self._flee_step_ok = bool(ok)
                 self._read_landing_support = None

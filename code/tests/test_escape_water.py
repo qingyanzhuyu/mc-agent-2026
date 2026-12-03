@@ -1551,6 +1551,32 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(ex.acts, ["equip", "use_item"])
         self.assertEqual([s["op"] for s in steps], ["equip", "use_item"])
 
+    def test_douse_reaches_water_beyond_eight_blocks(self) -> None:
+        world = EscapeWorld(on_fire=True)
+        ex, state = world.session()
+        water = {"name": "water", "pos": [12, 64, 0]}
+
+        def find_water(*, types, radius, limit):
+            return {"blocks": [water] if "water" in types and radius >= 12 else []}
+
+        def move_into_water(pos):
+            if pos == [12.5, 64.0, 0.5] and world.move_requests[-1]["rng"] < 1:
+                world.st.update(on_fire=False, in_water=True)
+
+        world.on_move = move_into_water
+        with patch.object(world, "find_blocks", side_effect=find_water):
+            steps = drive(EmergencyEscape(intent="douse"), ex, state)
+        self.assertEqual([step["pos"] for step in steps], [[12.5, 64.0, 0.5]])
+        self.assertFalse(state.st["on_fire"])
+
+    def test_douse_replans_when_water_move_does_not_extinguish_fire(self) -> None:
+        world = EscapeWorld(on_fire=True, blocks={(1, 63, 0): "stone"})
+        world.find_blocks_reply = {"blocks": [{"name": "water", "pos": [4, 64, 0]}]}
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "仍处于着火"):
+            drive(EmergencyEscape(intent="douse"), ex, state)
+        self.assertEqual(world.move_requests[0]["pos"], [4.5, 64.0, 0.5])
+
     def test_hazard_douse_with_nearby_water_and_step_away_fallback(self) -> None:
         # Case 1: 着火且无水桶 -> find_blocks 找到附近水源并 move_to
         world1 = EscapeWorld(pos=(0.5, 64.0, 0.5), on_fire=True)
@@ -1666,6 +1692,60 @@ class TestWaterSafetyDispatch(unittest.TestCase):
         self.assertTrue(choice.safety_escape)
         self.assertIsInstance(choice.skill, EmergencyEscape)
         self.assertEqual(choice.skill.args["intent"], intent)
+
+    def test_passive_douse_without_water_defers_redispatch_but_not_new_hazards(self) -> None:
+        world = EscapeWorld(on_fire=True, blocks={(0, 63, 0): "stone", (1, 63, 0): "stone"})
+        world.st.update(is_day=True)
+        ex, state = world.session()
+        planner = CampaignPlanner(ledger=(), read_block=world.get_block)
+        with patch("mcagent.skills.escape.time.monotonic", return_value=100.0) as clock:
+            decision = planner.select(state, [])
+            self.assert_escape(decision, "douse")
+            with self.assertRaisesRegex(Replan, "仍处于着火"):
+                drive(decision.skill, ex, state)
+            self.assertEqual(ex.acts, [])
+            for intent in (None, {"kind": "douse", "severity": "soft"}):
+                state.set_safety_intent(intent)
+                self.assertFalse(planner.select(state, []).safety_escape)
+                self.assertFalse(EmergencyEscape(intent="douse").can_start(state))
+
+            world.items["water_bucket"] = 1
+            state.set_inventory(world.inventory())
+            self.assert_escape(planner.select(state, []), "douse")
+            world.items.clear()
+            state.set_inventory(world.inventory())
+            world.st["in_lava"] = True
+            state.set_status(world.status())
+            self.assert_escape(planner.select(state, []), "douse")
+            world.st["in_lava"] = False
+            state.set_status(world.status())
+            state.note_fire_cell((0, 64, 0), "overworld", "fire")
+            self.assert_escape(planner.select(state, []), "douse")
+            state.note_fire_cell((0, 64, 0), "overworld", "air")
+            world.st["pos"] = [1.5, 64.0, 0.5]
+            state.set_status(world.status())
+            self.assert_escape(planner.select(state, []), "douse")
+            world.st["pos"] = [0.5, 64.0, 0.5]
+            state.set_status(world.status())
+            clock.return_value = 103.999
+            self.assertFalse(planner.select(state, []).safety_escape)
+            clock.return_value = 104.0
+            self.assert_escape(planner.select(state, []), "douse")
+
+    def test_passive_douse_backoff_does_not_cross_world_scope(self) -> None:
+        for status_change in ({"dimension": "the_nether"}, {"last_death": {"t": 1234}}):
+            with self.subTest(status_change=status_change):
+                world = EscapeWorld(on_fire=True, blocks={(0, 63, 0): "stone"})
+                world.st.update(is_day=True, dimension="overworld")
+                ex, state = world.session()
+                planner = CampaignPlanner(ledger=(), read_block=world.get_block)
+                with patch("mcagent.skills.escape.time.monotonic", return_value=100.0):
+                    with self.assertRaises(Replan):
+                        drive(EmergencyEscape(intent="douse"), ex, state)
+                    self.assertFalse(planner.select(state, []).safety_escape)
+                    world.st.update(status_change)
+                    state.set_status(world.status())
+                    self.assert_escape(planner.select(state, []), "douse")
 
     def test_oxygen_surface_requires_submersion_or_observed_water_at_the_head(self) -> None:
         head = (-1, 56, -1)  # Floor of y+1.6, not y+1.62 or a truncation of negative x/z.
