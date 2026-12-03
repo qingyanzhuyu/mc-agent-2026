@@ -1227,8 +1227,10 @@ def mine_reachable_ores_and_record(
     In-place digs stop rather than continue mining after a verified local drift.
     ``excluded_bonus_ores`` filters mining only, not sightings.
     ``pickup_origin`` anchors digs to a confirmed dry landing but permits a short
-    pickup and immediate return. ``pick_order`` ranks and restricts the tools
-    passed to /dig by ore name, independently of the current hand.
+    pickup and immediate return. If a dig drifts to a freshly verified landing
+    on a recorded Overworld mine route, stop there and keep the confirmed breaks.
+    ``pick_order`` ranks and restricts the tools passed to /dig by ore name,
+    independently of the current hand.
 
     ``before_dig(cell)`` can prepare a pick or veto further digs; ``after_mine()``
     runs after each confirmed break and permitted local pickup. Hooks must
@@ -1294,7 +1296,7 @@ def mine_reachable_ores_and_record(
     trail = [origin]
     protected = {cell for pos in excluded if (cell := _cell(pos)) is not None}
     protected.update(_floor(origin))
-    from .mine_return import recorded_mine_waypoints
+    from .mine_return import is_in_known_mine, recorded_mine_waypoints
 
     for path in recorded_mine_waypoints(state):
         for pos in path:
@@ -1346,7 +1348,12 @@ def mine_reachable_ores_and_record(
                 # Step mode can also dig from its entry without taking an ore detour.
                 _check_local_ore_drift(ex, st, dim, expected)
                 if anchored and block_cell(st["pos"]) != block_cell(expected):
-                    raise Replan("顺手采矿期间离开已确认的矿道站位")
+                    current = feet_pos(st)
+                    if dim != "overworld" or not is_in_known_mine(state, current, recorded_only=True):
+                        raise Replan("顺手采矿期间离开已确认的矿道站位")
+                    trail[:] = [current]
+                    card_hit("C-875", "锚定顺采挖后偏移至已记录的干燥矿道，原地收手并保留已采数量")
+                    return False
         if not safe and (after_dig or len(trail) > 1):
             raise Replan("interrupted: 顺手采矿后矿道站位不再安全")
         if safe:

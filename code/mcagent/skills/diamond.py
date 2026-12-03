@@ -52,7 +52,7 @@ from .night_shelter import (
 )
 from .observations import observe_block, refresh_inventory as _fresh_inventory
 from .ore_ledger import (
-    OVERWORLD_ALL_ORES, ore_category,
+    OVERWORLD_ALL_ORES, _walk_edge, ore_category,
     query_harvestable_memo_ores, record_ore_observations,
 )
 from .pick_budget import DEEP_DESCENT_TARGET_Y, IRON_PICK_INGOTS, iron_pick_entries
@@ -2143,6 +2143,17 @@ class MineDiamond(Skill):
                                 yield rec("diamond_prospect", observed)
                         else:
                             yield from within_budget(sweep_side(path[-1]), preserve_prospect=True)
+                        # The sweeper can stop one dry tread back. Rejoin the tip
+                        # before the next pass applies its off-staircase stop.
+                        previous, tip = path[-2], path[-1]
+                        if _cell(state.pos) == previous and _stair_edge(previous, tip):
+                            rejoined = yield from within_budget(_walk_edge(
+                                ex, state, tuple(state.pos), _center(tip), dim="overworld",
+                                scope=trail_scope, epoch=prospect_epoch, single_step=True,
+                                reason="diamond_descent_rejoin",
+                            ), descending=True, preserve_prospect=True)
+                            if rejoined:
+                                card_hit("C-875", "顺采退回上一级后，沿核验干阶回到下探末端")
         except Replan:
             collected = state.count("diamond")
             if initial < collected < goal_qty:

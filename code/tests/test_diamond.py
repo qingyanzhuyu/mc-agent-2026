@@ -1562,6 +1562,33 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(tuple(state.count(item) for item in ("raw_iron", "coal", "diamond")), (1, 1, 1))
         self.assertEqual(world.picks, {IRON: 249, STONE: 95})
 
+    def test_descent_continues_after_side_dig_slips_to_previous_tread(self):
+        first, tip, lower = STAIR, (2, -55, 0), (3, -56, 0)
+        iron, diamond = (2, -54, 1), (3, -55, 1)
+        blocks = {(x, y + dy, z): "deepslate" for x, y, z in (first, tip, lower)
+                  for dy in (-1, 0, 1, 2)}
+        blocks.update({iron: "iron_ore", diamond: "deepslate_diamond_ore"})
+        world = ProspectWorld(
+            start=START, blocks=blocks, exposures={tip: (iron,), lower: (diamond,)},
+        )
+        world.items[STONE], world.picks[STONE] = 1, 100
+        ex, state = world.session()
+        dig = world.dig
+
+        def slip_after_dig(pos, **kwargs):
+            receipt = dig(pos, **kwargs)
+            if tuple(pos) == iron:
+                world.st["pos"] = [1.5, -54.0, 0.5]
+            return receipt
+
+        with patch.object(world, "dig", side_effect=slip_after_dig):
+            steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
+                         [first, tip, tip, lower])
+        self.assertNotIn(iron, world.blocks)
+        self.assertEqual(state.count("diamond"), 1)
+
     def test_descent_gold_and_redstone_require_surplus_iron_picks_above_reserve(self):
         gold, redstone, diamond = (1, -53, 1), (1, -53, -1), (2, -53, 0)
         ores = {gold: "deepslate_gold_ore", redstone: "deepslate_redstone_ore"}
