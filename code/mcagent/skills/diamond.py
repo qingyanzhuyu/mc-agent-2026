@@ -28,6 +28,7 @@ from .mine_return import (
 )
 from .mine_shaft import (
     DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DIAMOND_LAYER_Y, _same_descent_context,
+    HERRINGBONE_RIB_SPACING, BranchProgress,
     branch_mine_level, column_has_water, column_touches_natural_cave, cool_shaft_entry,
     horizontal_step, navigate_to_shaft, plug_or_detour_water, remember_shaft_descent,
     safe_horizontal_cell, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
@@ -70,6 +71,8 @@ _DIAMOND_DIG_SKIPS = frozenset(("dig_unconfirmed", "out_of_reach", "protected_re
 _EXTRA_DIG_SKIPS = _DIAMOND_DIG_SKIPS | {"nothing_to_dig", "undiggable", "inventory_full", "not_loaded"}
 _MIN_Y = DIAMOND_LAYER_Y
 _DEEP_BRANCH_Y = -48
+_PARTIAL_BRANCH_Y = -16
+_MAX_BRANCH_GROUPS = 3
 _MAX_HOLLOW_DETOURS = 4
 _HOLLOW_STRAIGHT_LIMIT = 4
 _DETOUR_ROCK = SOLID_SUPPORT - DIAMOND_ORES
@@ -365,6 +368,7 @@ def collect_bonus_ores(
     radius: int = 6,
     observed=None,
     lapis_quota: bool = True,
+    keep_last_pick: bool = False,
 ) -> Generator[dict, None, int]:
     """Spend an independent one-block lapis quota when short, then the ordinary bonus budget."""
     status = _safe_status(ex, state, "overworld")
@@ -430,6 +434,8 @@ def collect_bonus_ores(
             continue
         if (mined or mined_lapis) and _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
             break
+        if keep_last_pick and _terrain_pick_stock(state)[1] <= 1:
+            break  # Lapis en route must leave a diamond-capable pick for the main target.
         tried_set.add(pos)
         yield from _hand_pick(ex, state, 1)
         stand = _safe_status(ex, state, "overworld")
@@ -671,10 +677,13 @@ class MineDiamond(Skill):
         night_work = False
         dry_waypoints = []
 
-        def check_budget():
-            if monotonic() >= deadline:
-                card_hit("C-324", "到达本轮预算上限，停止继续采钻")
-                raise Replan(f"采钻已用完本轮 {_PROSPECT_BUDGET_S:g} 秒预算")
+        def check_budget(*, optional=False):
+            if monotonic() < deadline:
+                return True
+            if optional:
+                return False
+            card_hit("C-324", "到达本轮预算上限，停止继续采钻")
+            raise Replan(f"采钻已用完本轮 {_PROSPECT_BUDGET_S:g} 秒预算")
 
         def check_worksite(status=None, *, move_target=None):
             nonlocal night_work
@@ -706,14 +715,15 @@ class MineDiamond(Skill):
             night_work = True
             card_hit("C-562", "白天深钻进入黄昏且身处安全矿道，无缝切入夜间续挖")
 
-        def within_budget(flow, *, descending=False, preserve_prospect=False):
+        def within_budget(flow, *, descending=False, preserve_prospect=False, optional=False):
             move_target = None
             with closing(flow):
                 while True:
-                    check_budget()
+                    if not check_budget(optional=optional):
+                        return
                     check_worksite(move_target=move_target)
                     if preserve_prospect and not same_prospect():
-                        raise Replan("探钻回退分叉期间角色状态变化或安全抢占")
+                        raise Replan("探钻期间角色状态变化或安全抢占")
                     try:
                         action = next(flow)
                     except StopIteration as done:
@@ -869,10 +879,15 @@ class MineDiamond(Skill):
         lapis_scan_cell = None
         descent_stopped = False
         hollow_detours = 0
+        branch_progress = BranchProgress()
         branches_done = 0
+        branch_level = branch_heading = None
+        branched = False
+        marked_group = 0
         mark_extended_branch = False
         mark_diamond_branch = resume_workings or night_work
         branch_hits = []
+        reported_branch_hits: set[tuple[Cell, Cell]] = set()
         seen_lava = set()
         lava_stance = None
         lava_sources = ()
@@ -1008,7 +1023,7 @@ class MineDiamond(Skill):
                 remember_trail(checkpoint=True)
 
         def observe_branch_stance():
-            nonlocal mark_extended_branch, mark_diamond_branch
+            nonlocal branched, marked_group, mark_extended_branch, mark_diamond_branch
             status = _safe_status(ex, state, "overworld")
             check_worksite(status)
             cell = _cell(status["pos"])
@@ -1022,6 +1037,11 @@ class MineDiamond(Skill):
                     path.append(cell)
                     waypoints.append(status["pos"])
                     visited_columns.add((cell[0], cell[2]))
+                    branched = True
+                    group = branches_done + 1
+                    if group != marked_group and (branch_level == cell[1] or cell[1] > _DEEP_BRANCH_Y):
+                        card_hit("C-589", f"第 {group} 组鱼骨确认干燥落脚，Y={cell[1]}")
+                        marked_group = group
                     if mark_diamond_branch:
                         card_hit("C-475", f"确认沿 Y={cell[1]} 鱼骨续挖落脚，目标钻石库存 {goal_qty}")
                         mark_diamond_branch = False
@@ -1081,7 +1101,7 @@ class MineDiamond(Skill):
                 return
             lapis_scan_cell = cell
             mined_lapis = bool((yield from within_budget(collect_bonus_ores(
-                ex, state, protected=path, max_blocks=0,
+                ex, state, protected=path, max_blocks=0, keep_last_pick=True,
             ))))
 
         def prepare_branch_picks(cuts):
@@ -1177,13 +1197,66 @@ class MineDiamond(Skill):
 
         def skip_branch_target(ore):
             current = _cell(state.pos)
-            return (eye_to_block_dist(state.st, ore) > DIG_EYE_REACH + 1
+            return ((current, ore) in reported_branch_hits
+                    or eye_to_block_dist(state.st, ore) > DIG_EYE_REACH + 1
                     or ore_preserved(ore, current)
                     or (night_work and not _in_reach(ex, state.st, ore, reach=DIG_EYE_REACH))
                     or (vc is not None and vc.is_unreachable(
                         "mine_diamond", ore, dimension="overworld", stance_cell=current,
                     ))
                     or not _safe_excavation(ex, current, (ore,), path))
+
+        def prospect_branch(origin, *, partial_recovery):
+            nonlocal branch_heading, branches_done
+            check_budget()
+            _fresh_inventory(ex, state)
+            # §4.2: a held stone pick does not guarantee the gateway spares the iron pick.
+            if _terrain_pick_stock(state)[1] <= exit_reserve + 1:
+                raise MiningToolUnavailable("支道开凿须保留采钻和原出口的镐耐久")
+            if branch_level != origin[1]:
+                branch_heading = heading
+                if origin[1] > _DEEP_BRANCH_Y:
+                    reason = "已采到钻石" if partial_recovery else "已下掘至少 12 级"
+                    card_hit("C-589", f"Y={origin[1]} 下阶受阻且{reason}，优先正交鱼骨续探")
+            hits = yield from within_budget(branch_mine_level(
+                ex,
+                state,
+                level_y=origin[1],
+                target_ores=DIAMOND_ORES,
+                bonus_ores=tuple(BONUS_ORES),
+                collect_bonus=False,
+                allowed_picks=frozenset(_IRON_PICKS),
+                scan_stride=1,
+                scan_radius=6,
+                rib_groups=1,
+                dimension="overworld",
+                excluded=tried_ores,
+                skip_target=skip_branch_target,
+                observe_stance=observe_branch_stance,
+                prepare_picks=prepare_branch_picks,
+                before_dig=guard_enclosed_cut if night_work else None,
+                on_scan=fill_prospect_lava,
+                track_primary_shaft=(
+                    shelter is None and (resume_workings or (track_primary and origin == _cell(dry_waypoints[-1])))
+                ),
+                heading_override=branch_heading,
+                progress=branch_progress,
+            ), preserve_prospect=True)
+            end = path[-1]
+            hx, hz = branch_heading
+            advance = (end[0] - origin[0]) * hx + (end[2] - origin[2]) * hz
+            if hits:
+                reported_branch_hits.update((end, tuple(ore)) for ore in hits)
+                if advance == 0:
+                    return hits  # Mining a face interrupted the current rib, not a new group.
+            branches_done += 1
+            if branch_progress.advanced and branches_done < _MAX_BRANCH_GROUPS:
+                if branch_progress.turn is not None:
+                    branch_heading = branch_progress.turn
+                elif advance % HERRINGBONE_RIB_SPACING:
+                    # A short spine is not a full interval: turn instead of crowding parallel ribs.
+                    branch_heading = (-hz, hx)
+            return hits
 
         def mark_diamond_depleted(ore):
             if vc is not None:
@@ -1505,9 +1578,13 @@ class MineDiamond(Skill):
                         waypoints.append(after_mine["pos"])
                         visited_columns.add((landed[0], landed[2]))
                     if state.count("diamond") >= goal_qty:
+                        if marked_group and goal_qty >= 4:
+                            card_hit("C-589", f"鱼骨续挖后确认钻石达标 {state.count('diamond')}/{goal_qty}")
                         stable = yield from sweep_vein(ore, after_mine)
-                        if not (night_work or local_only) and stable and landed[1] <= 0 and monotonic() < deadline:
-                            yield from collect_bonus_ores(ex, state, protected=path, lapis_quota=not mined_lapis)
+                        if not (night_work or local_only) and stable and landed[1] <= 0:
+                            yield from within_budget(collect_bonus_ores(
+                                ex, state, protected=path, lapis_quota=not mined_lapis,
+                            ), optional=True, preserve_prospect=True)
                         return
                     break
                 else:
@@ -1544,14 +1621,32 @@ class MineDiamond(Skill):
                             record_ore_observations(state, observed["blocks"], dimension="overworld",
                                                     origin={"pos": observed["origin"]})
                         surveyed_bonus = True
-                    stop_descent = origin != path[-1] or origin[1] <= _MIN_Y
+                    partial_recovery = origin[1] <= _PARTIAL_BRANCH_Y and state.count("diamond") > initial
+                    at_branch_level = branch_level == origin[1]
+                    can_branch = branches_done < _MAX_BRANCH_GROUPS and (
+                        at_branch_level or origin[1] <= _DEEP_BRANCH_Y or partial_recovery
+                        or (origin[1] <= _DIAMOND_MAX_GEN_Y and stairs >= DEEP_SHAFT_MIN_DROP)
+                    )
+                    stop_descent = origin != path[-1] or origin[1] <= _MIN_Y or at_branch_level
                     if not stop_descent:
                         yield from sweep_lapis(origin)
                         align_descent(status["pos"], origin, before_cut=True)
                     downhill_ore = ore_hint if ore_hint is not None and ore_hint[1] < origin[1] else None
                     step = None if stop_descent else (
-                        yield from within_budget(down_step(origin, heading, ore_hint=downhill_ore), descending=True)
+                        yield from within_budget(
+                            down_step(origin, heading, recover_water=not can_branch, ore_hint=downhill_ore),
+                            descending=True,
+                        )
                     )
+                    if (step is None and can_branch
+                            and _cell(_safe_status(ex, state, "overworld")["pos"]) == path[-1] == origin):
+                        mark_extended_branch = branches_done >= 2 or origin[1] > -54
+                        branch_hits = yield from prospect_branch(origin, partial_recovery=partial_recovery)
+                        if branch_hits or branch_progress.advanced:
+                            branch_level = origin[1]
+                            continue
+                        if partial_recovery and not stop_descent and shelter is None:
+                            card_hit("C-589", "正交鱼骨无可用落脚，回退干地绕洞")
                     if step is None and not stop_descent and shelter is None:
                         status = _safe_status(ex, state, "overworld")
                         origin = _cell(status["pos"])
@@ -1573,34 +1668,6 @@ class MineDiamond(Skill):
                                 ), preserve_prospect=True)
                             origin = path[-1]
                     if step is None:
-                        if origin == path[-1] and origin[1] <= _DEEP_BRANCH_Y:
-                            branches_done += 1
-                            mark_extended_branch = branches_done > 2 or origin[1] > -54
-                            branch_hits = yield from within_budget(branch_mine_level(
-                                ex,
-                                state,
-                                level_y=origin[1],
-                                target_ores=DIAMOND_ORES,
-                                bonus_ores=tuple(BONUS_ORES),
-                                collect_bonus=False,
-                                allowed_picks=frozenset(_IRON_PICKS),
-                                max_length=16,
-                                scan_stride=1,
-                                scan_radius=6,
-                                dimension="overworld",
-                                excluded=tried_ores,
-                                skip_target=skip_branch_target,
-                                observe_stance=observe_branch_stance,
-                                prepare_picks=prepare_branch_picks,
-                                before_dig=guard_enclosed_cut if night_work else None,
-                                on_scan=fill_prospect_lava,
-                                track_primary_shaft=(
-                                    shelter is None and same_prospect()
-                                    and (resume_workings or (track_primary and origin == _cell(dry_waypoints[-1])))
-                                ),
-                            ))
-                            if branch_hits or path[-1] != origin:
-                                continue
                         # Cuts or branch traversal may have exposed a new diamond at this stance.
                         descent_stopped = True
                         continue
@@ -1642,7 +1709,7 @@ class MineDiamond(Skill):
                     record_mine_trail(state, route, scope=trail_scope, extend=True, shelter=True)
             else:
                 if len(waypoints) > 1 and (resume_workings or waypoints != dry_waypoints):
-                    record_mine_trail(state, waypoints, scope=trail_scope, extend=resume_workings)
+                    record_mine_trail(state, waypoints, scope=trail_scope, extend=resume_workings or branched)
                 remember_trail()
 
         collected = state.count("diamond")
