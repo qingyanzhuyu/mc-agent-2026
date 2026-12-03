@@ -10,7 +10,7 @@ from mcagent.cardhit import card_hit
 from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare, is_clear_space
 from .mining import dry_footing, recenter_for_dig
 from .nav import overlaps_player_aabb
 from .observations import fire_landing_blocked, observation_state
@@ -25,7 +25,8 @@ from .world_memo import harvest_passive_landmarks
 
 _UNSAFE_SUPPORT = AIR | {"water", "lava", "bubble_column", "fire", "soul_fire",
                          "powder_snow", "magma_block", "cactus", "campfire", "soul_campfire"}
-_FIELD_SUPPORT = frozenset(PLACEABLE_BLOCKS) | {
+_WINTER_SUPPORT = frozenset({"snow_block", "packed_ice", "blue_ice"})
+_FIELD_SUPPORT = frozenset(PLACEABLE_BLOCKS) | _WINTER_SUPPORT | {
     "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "mycelium", "bedrock", "obsidian",
     "sand", "red_sand", "gravel", "clay", "mud", "stone_bricks", "deepslate", "end_stone", "blackstone", "basalt", "soul_soil",
     "bricks", "glass", "nether_bricks", "crimson_planks", "warped_planks",
@@ -202,13 +203,17 @@ def _support_snapshot(ex, cells, *, dimension=None, force=False):
                          reason="场地移动复核先扫支撑和净空的区块段")
 
 
+def _support_block(ex, cell, names, *, dimension=None, force=False, opaque=False, need_props=False):
+    if has_terrain_view(getattr(ex, "client", None)):
+        return terrain_block(ex.client, cell, names=names, dimension=dimension, force=force, opaque=opaque,
+                             need_props=need_props, reason="场地移动复核先扫支撑和净空的区块段")
+    return _observed_block(ex, cell, force=force)
+
+
 def _support_name(ex, cell, names, *, dimension=None, force=False, opaque=False):
     if (name := names.get(cell)) and (opaque or name != OCCLUDED):
         return name
-    if has_terrain_view(getattr(ex, "client", None)):
-        return bare(terrain_block(ex.client, cell, names=names, dimension=dimension, force=force, opaque=opaque,
-                                  reason="场地移动复核先扫支撑和净空的区块段").get("name"))
-    return bare(_observed_block(ex, cell, force=force).get("name"))
+    return bare(_support_block(ex, cell, names, dimension=dimension, force=force, opaque=opaque).get("name"))
 
 
 def _safe_support(ex, pos, *, force=False):
@@ -257,10 +262,33 @@ def _ground_support(ex, status, *, force=False, names=None) -> bool | None:
     if names is None:
         names = _support_snapshot(ex, cells, dimension=dim, force=force)
     for cell in cells:
-        name = _support_name(ex, cell, names, dimension=dim, force=force)
+        name = names.get(cell)
+        if not name or name in ("snow", OCCLUDED):
+            block = _support_block(ex, cell, names, dimension=dim, force=force, need_props=True)
+            name = bare(block.get("name"))
+            if name == "snow":
+                # is_clear_space 默认缺失层数为 1；承重复核必须有实际层数。
+                if "layers" not in (block.get("properties") or {}):
+                    unknown = True
+                    continue
+                if not is_clear_space(block):
+                    continue
         if _is_safe_support(name):
+            if name in _WINTER_SUPPORT:
+                card_hit("C-687", "整块雪或坚冰通过当前落脚承重复核")
             return True
-        unknown |= not name
+        if name in ("ice", "snow"):
+            x, y, z = cell
+            below = _support_name(ex, (x, y - 1, z), names, dimension=dim, force=force)
+            if _is_safe_support(below):
+                if name == "ice":
+                    card_hit("C-687", "普通冰正下方有实心承重")
+                else:
+                    card_hit("C-687", "薄雪正下方有实心承重")
+                return True
+            unknown |= not below
+        else:
+            unknown |= not name
     return None if unknown else False
 
 
