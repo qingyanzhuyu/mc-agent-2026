@@ -11,10 +11,10 @@ from ..runtime import Replan
 from .base import rec
 from .batch_dig import FAST_DIG_REACH
 from .camp_plan import is_protected_cell
-from .items import AIR, SOLID_SUPPORT, bare
+from .items import AIR, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare
 from .mine_return import record_mine_trail, recorded_mine_waypoints
-from .mining import matches_fluid, prepare_mining_pick, under_feet
-from .mining_terrain import mining_blocks
+from .mining import _prepare_cut_pick, matches_fluid, prepare_mining_pick, under_feet
+from .mining_terrain import mining_blocks, mining_name
 from .ore_ledger import (
     _center, _dry_edge, _edge_geometry, _floor, _near_ore_pickup, _neighbors, _walk_edge,
     mine_reachable_ores_and_record, pickaxe_for_ore, walk_dry_ore_route,
@@ -247,6 +247,7 @@ def approach_short_ore(
     )
     expected = block_cell(stance()["pos"])
     used_tunnel = False
+    restore_ore_pick = False
     try:
         if not walked:
             st = stance(origin)
@@ -263,21 +264,28 @@ def approach_short_ore(
                     yield from budget(cuts_left + 1)
                 st = stance(expected)
                 if op == "dig":
-                    for step in prepare_mining_pick(ex, state):
-                        yield step
-                        st = stance(expected)
+                    cut_name = mining_name(ex, cell, dimension=dim)
+                    tool, _ = yield from _prepare_cut_pick(
+                        ex, state, cut_name, STONE_OR_BETTER_PICKS, guarded=True,
+                    )
+                    st = stance(expected)
                     blocks = mining_blocks(ex, _probes(tuple(_ray(st, cell))), dimension=dim, force=True)
+                    actual = _name(blocks, cell)
                     if (_dry_edge(ex, feet_pos(st), feet_pos(st), blocks, force=True) is None
                             or not _cuttable(blocks, cell, protected) or under_feet(st["pos"], cell)
+                            or (tool is not None and actual != cut_name)
                             or not _reachable(ex, st, cell, blocks) or pickaxe_for_ore(state, name) is None):
                         raise OreTunnelInterrupted("短隧开挖前岩体、支撑、视线或镐已变化")
                     check_context()
                     with track_local_mutation(ex, state, cell, dimension=dim):
-                        result = ex.dig(list(cell), collect=False, retries=0, stop_on=_STOP)
+                        result = ex.dig(list(cell), collect=False, tool=tool, retries=0, stop_on=_STOP)
                     yield rec("dig", result, pos=list(cell), reason="short_ore_tunnel", collect=False)
-                    if (result.get("warning") or bare(result.get("dug")) != _name(blocks, cell)
+                    if (result.get("warning") or bare(result.get("dug")) != actual
                             or result.get("interrupted_by") or result.get("dimension_changed")):
                         raise OreTunnelInterrupted("短隧未确认清除岩体")
+                    restore_ore_pick = tool is not None
+                    if tool is not None and bare(result.get("tool")) == tool:
+                        card_hit("C-814", f"铁矿短隧确认用 {tool} 开凿岩体，保留铁级镐耐久")
                     if not used_tunnel:
                         card_hit("C-298", "干燥短隧切开通向已探明铁矿的首格岩体")
                         used_tunnel = True
@@ -322,9 +330,16 @@ def approach_short_ore(
         return safe
 
     def before_dig(_: Cell) -> Generator[dict, None, bool]:
+        nonlocal restore_ore_pick
         stance()
         if budget is not None:
             yield from budget(1)
+        if restore_ore_pick:
+            # A named cut can leave the cheap pick in hand. The vein sweep
+            # expects its chosen hand pick to match the gateway's automatic dig.
+            stance()
+            yield from prepare_mining_pick(ex, state)
+            restore_ore_pick = False
         return True
 
     mined = yield from mine_reachable_ores_and_record(

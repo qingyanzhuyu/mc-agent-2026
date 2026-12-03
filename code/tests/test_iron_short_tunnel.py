@@ -6,6 +6,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.iron import SmeltIron, _cave_band, _session_excluded_for
+from mcagent.skills.iron_trip import MIN_EXIT_USES
 from mcagent.skills.ore_tunnel import approach_short_ore
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
@@ -62,18 +63,28 @@ class TunnelWorld(TripWorld):
         self.drops.remove(cell)
         self.items["raw_iron"] = self.items.get("raw_iron", 0) + 1
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         cell = tuple(pos)
-        if cell not in (self.ore, self.sibling):
-            return super().dig(pos, collect=collect, stop_on=stop_on)
-        self.iron_attempts.append((cell, tuple(map(math.floor, self.st["pos"]))))
+        is_ore = cell in (self.ore, self.sibling)
+        if not is_ore:
+            assert not collect
+        used = tool or ("iron_pickaxe" if self.items.get("iron_pickaxe") else self.held)
+        assert used in ("stone_pickaxe", "iron_pickaxe")
+        self._need(used)
+        self.held = used
+        if used == "stone_pickaxe":
+            assert self.uses > 0
+            self.uses -= 1
         result = GridWorld.dig(self, pos, collect=False, stop_on=stop_on)
-        self.uses -= 1
-        self.drops.add(cell)
-        result["gained"] = {}
-        if collect and self._can_pickup(cell) and cell not in self.miss:
-            self._collect_drop(cell)
-            result["gained"] = {"raw_iron": 1}
+        self.calls[-1][1]["tool"] = tool
+        result["tool"] = used
+        if is_ore:
+            self.iron_attempts.append((cell, tuple(map(math.floor, self.st["pos"]))))
+            self.drops.add(cell)
+            result["gained"] = {}
+            if collect and self._can_pickup(cell) and cell not in self.miss:
+                self._collect_drop(cell)
+                result["gained"] = {"raw_iron": 1}
         return result
 
 
@@ -111,6 +122,26 @@ class IronShortTunnelTests(unittest.TestCase):
         self.assertEqual(world.iron_attempts[0], (world.ore, (2, 16, 0)))
         self.assertEqual(state.count("raw_iron"), 2)
         self.assertFalse(world.drops)
+
+    def test_short_tunnel_names_cheap_pick_without_spending_exit_reserve(self):
+        for uses, wall_tool in ((131, "stone_pickaxe"), (MIN_EXIT_USES, None)):
+            with self.subTest(uses=uses):
+                world = TunnelWorld(uses=uses)
+                world.items["iron_pickaxe"] = 1
+                world.held = "iron_pickaxe"
+                world.blocks[(1, 17, 0)] = "deepslate"
+
+                _, state = self.shortcut(world)
+
+                picks = {tuple(args["pos"]): args["tool"] for op, args in world.calls if op == "dig"}
+                self.assertEqual(picks, {
+                    (1, 17, 0): wall_tool, (1, 16, 0): wall_tool,
+                    (2, 17, 0): wall_tool, (2, 16, 0): wall_tool,
+                    world.ore: None, world.sibling: None,
+                })
+                self.assertEqual(state.count("raw_iron"), 2)
+                if wall_tool is None:
+                    self.assertEqual(world.uses, MIN_EXIT_USES)
 
     def test_dry_bypass_walks_to_pickup_range_and_does_not_cut_wall(self):
         world = TunnelWorld(bypass=True)
