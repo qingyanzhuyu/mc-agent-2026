@@ -114,15 +114,75 @@ class TestTier3EnvironmentRecovery(unittest.TestCase):
         self.assertEqual(result.skills_completed, 1)
         self.assertEqual(self.world.items.get("oak_log"), 1)
 
-    def test_locked_tier3_retries_relocation_at_60s_then_waits_90s_if_unavailable(self):
+    def test_third_goal_sharing_the_same_block_is_preserved_for_relocation(self):
+        gear = (("obtain_armor", "iron_chestplate"), ("deflect_arrow", "shield"), ("lava_bucket", "bucket"))
+
+        class _Acquire(Skill):
+            name = "get_iron_gear"
+            goal = "test:iron_gear:{item}"
+            params = {"item": Param(str, "装备")}
+
+        class _Scout(Skill):
+            name = "scout_island"
+            goal = "test:relocate_c471"
+
+            def run(self, ex, _state):
+                yield rec("move_to", ex.move_to(x=16, z=0))
+
+        planner = CampaignPlanner(
+            strategy="legacy", clock=self.clock, registry={_Acquire.name: _Acquire},
+            ledger=tuple(GoalSpec(gid, gid, "T1", 5, _Acquire.name, skill_args=(("item", item),),
+                                  done_items=(f"{item}>=1",), stage="graduated") for gid, item in gear),
+        )
+        for _, item in gear:
+            planner.record_environment_block(
+                _Acquire(item=item), EnvBlocked("当前区块无铁矿路线", missing_predicate="reachable_iron_route",
+                                               searched_volume="当前区块", wake_on="chunk_moved"), self.state,
+            )
+
+        def relocate(_state):
+            return _Scout() if self.clock() >= 20.0 else None
+
+        with patch.object(planner, "make_relocate_skill", side_effect=relocate):
+            result = self.run_loop(planner, max_seconds=21.0)
+
+        self.assertEqual(planner.rules._abandoned_goals, {"obtain_armor", "deflect_arrow"})
+        self.assertEqual(result.skills_completed, 1)
+        self.assertEqual(self.world.st["pos"][0], 16)
+
+    def test_tier2_reopens_relocation_cooldown_at_20_seconds(self):
+        planner = CampaignPlanner(clock=self.clock, registry={ScoutIsland.name: ScoutIsland}, ledger=())
+        loop = MainLoop(self.world, self.state, self.ex, planner, clock=self.clock)
+        loop._failure_tier = 2
+        loop._relocated_cells.add(loop._cell_key(self.state))
+        idle = PlanDecision(None, "idle", "因环境挂起，无可用外迁", env_stalled=True)
+        scout = ScoutIsland(radius=32)
+
+        with (patch("mcagent.skills.base.time.time", self.clock),
+              patch.dict(skill_base._COOLDOWN, clear=True)):
+            scout.mark_failed(cooldown_s=300.0)
+            self.assertIs(loop._retry_tier3_relocation(idle), idle)
+            self.clock.advance(19.0)
+            self.assertIs(loop._retry_tier3_relocation(idle), idle)
+            self.assertTrue(scout.is_cooling(self.state))
+
+            self.clock.advance(1.0)
+            self.assertIsInstance(loop._retry_tier3_relocation(idle).skill, ScoutIsland)
+            self.assertFalse(scout.is_cooling(self.state))
+
+            scout.mark_failed(cooldown_s=300.0)
+            self.assertIs(loop._retry_tier3_relocation(idle), idle)
+            self.assertTrue(scout.is_cooling(self.state))
+
+    def test_locked_tier3_retries_relocation_at_20s_then_waits_35s_if_unavailable(self):
         self.check_relocation_backoff(overnight=False)
 
     def test_night_breaks_continuous_daytime_environment_idle(self):
         self.check_relocation_backoff(overnight=True)
 
     def check_relocation_backoff(self, overnight):
-        first_retry = 140.0 if overnight else 60.0
-        second_retry = first_retry + 90.0
+        first_retry = 60.0 if overnight else 20.0
+        second_retry = first_retry + 35.0
         moved = []
         clock = self.clock
 
@@ -154,7 +214,7 @@ class TestTier3EnvironmentRecovery(unittest.TestCase):
         def sleep(seconds):
             self.clock.sleep(seconds)
             if overnight:
-                night = 40.0 <= self.clock() < 80.0
+                night = 10.0 <= self.clock() < 40.0
                 self.world.st.update(time_of_day=15000 if night else 1000, is_day=not night)
             if self.clock() == first_retry + 1:
                 _Scout().mark_failed(cooldown_s=300.0)
