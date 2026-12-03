@@ -11,21 +11,24 @@ from .base import Skill, failure, rec
 from .combat_control import hostile_near
 from .field import scan_blocks
 from .items import AIR, bare
+from .observations import CachedTerrain
 from .recipes import craft_recipe
 from .registry import register
 from .sightline import block_center, eye_pos, ray_clear_to_point
+from .surface_return import is_underground
 from .survival import (
     _FISH_PROGRESS, _PLANKS, _above, _approach, _block, _center, _fresh_inventory,
     _has_progress, _on_ground, _require_ready, _site_missing, _stand_for,
 )
 from .survival_farm import _craft_planks_from_logs, _place_local_table
+from .voxel_cache import voxel_cache_for
 from .workstations import reclaim_field_station
 
 
 _EDIBLE_FISH = frozenset({"cod", "salmon", "tropical_fish"})
 _FISH = _EDIBLE_FISH | {"pufferfish"}
 _ROD = "fishing_rod"
-_WATER_RADIUS = 16
+FISH_WATER_RADIUS = 16
 _CAST_REACH = 6
 _CAST_TIMEOUT_MS = 45_000
 
@@ -58,16 +61,21 @@ def _cast_stand(ex, status, pos):
     return None
 
 
-def cast_water_seen(terrain, status, after):
+def cast_water_seen(terrain, status, after=float("-inf")):
     if not _on_ground(status):
         return False
     return any(_cast_stand(terrain, status, pos) is not None for pos in terrain.cache.observed_positions(
-        ("water",), dimension=terrain.dimension, origin=status["pos"], radius=_WATER_RADIUS, after=after,
+        ("water",), dimension=terrain.dimension, origin=status["pos"], radius=FISH_WATER_RADIUS, after=after,
     ))
 
 
+def cached_cast_water_seen(state, status):
+    """用已有体素观测核对近场岸位与水面，不在规划时发请求。"""
+    return cast_water_seen(CachedTerrain(voxel_cache_for(state), status.get("dimension") or "overworld"), status)
+
+
 def _cast_site(ex, state):
-    scan = scan_blocks(ex, state, "water", radius=_WATER_RADIUS, limit=10)
+    scan = scan_blocks(ex, state, "water", radius=FISH_WATER_RADIUS, limit=10)
     if scan.get("ready") is False:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描水域")
     candidates = scan["blocks"]
@@ -78,7 +86,7 @@ def _cast_site(ex, state):
         if (stand := _cast_stand(ex, status, pos)) is not None:
             return pos, stand, status
     raise _site_missing("未观察到有安全岸位且水面上方无遮挡的钓点",
-                        "reachable_open_water", _WATER_RADIUS, 10, wake="site_seen")
+                        "reachable_open_water", FISH_WATER_RADIUS, 10, wake="site_seen")
 
 
 def _caught_fish(receipt, species):
@@ -239,9 +247,15 @@ class CatchFish(Skill):
 
     @classmethod
     def blocked(cls, state):
-        if state.snapshot().get("ready") is False:
+        status = state.snapshot()
+        if status.get("ready") is False:
             return "世界正在加载区块和实体（ready=false），请稍候"
-        return "" if can_fish_for_food(state) else "先备钓竿，或 2 根线和 3 根木棍"
+        if not can_fish_for_food(state):
+            return "先备钓竿，或 2 根线和 3 根木棍"
+        if is_underground(state) and not cached_cast_water_seen(state, status):
+            card_hit("C-700", "已有钓竿或原料，但矿道内未确认可抛竿水面，拦截钓鱼技能")
+            return "身处地下矿道，附近未确认有安全岸位的露天水域"
+        return ""
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:

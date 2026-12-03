@@ -19,7 +19,9 @@ from ..skills.pick_budget import (
 )
 from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, feet_pos
+from ..skills.surface_return import is_underground
 from ..skills.survival_farm import _FEEDS
+from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import SummonIronGolem
 from .subgoals import tool_ready
@@ -141,6 +143,24 @@ def hive_opportunity_reason(goal, state, status, memo):
     return "未观测到可用蜂巢（需水平 48 格、高差 10 格内且未处于不可达冷却）"
 
 
+def _fishing_opportunity_reason(state, status, memo):
+    if not is_underground(state):
+        return ""
+    origin = feet_pos(status)
+    dim = state.world_scope()[0]
+    if (
+        cached_cast_water_seen(state, status)
+        or any(math.dist(origin, block_center(water.pos)) <= FISH_WATER_RADIUS
+               for water in memo.query("water", dimension=dim))
+        or any(math.dist(origin, block_center(pos)) <= FISH_WATER_RADIUS
+               and not memo.is_blocked(pos, dimension=dim)
+               for pos in memo.biome_or_landmark_positions("river|ocean", dimension=dim))
+    ):
+        return ""
+    card_hit("C-700", "矿道内没有近场水域线索，目标筛选跳过 fishy_business")
+    return "身处地下矿道且近处没有已观测水域，暂缓钓鱼目标"
+
+
 def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs=()) -> str:
     """Require observed, nearby candidates; the skill still checks actual paths and line of sight."""
     gid = goal.id
@@ -148,6 +168,8 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
         return ""
     if gid in HIVE_GOALS:
         return hive_opportunity_reason(goal, state, status, memo)
+    if gid == "fishy_business":
+        return _fishing_opportunity_reason(state, status, memo)
     if gid == "prep_ominous_bottle":
         from .objective_opportunities import local_opportunity_reason
 

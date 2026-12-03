@@ -706,6 +706,30 @@ class SurvivalTests(unittest.TestCase):
         world.queue("find_blocks", blocks((WATER, "water")))
         return world
 
+    def test_fish_blocks_prepared_angler_in_deep_mine_but_not_at_entrance(self):
+        world = SurvivalWorld({"string": 2, "stick": 3}, pos=[0.5, 13, 0.5])
+        _, state = world.session()
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_pos=(0, 13, 0))
+
+        self.assertTrue(surface_return.is_underground(state))
+        self.assertIn("地下矿道", CatchFish.blocked(state))
+        state.set_status({**world.status(), "pos": [0.5, 64, 0.5]})
+        self.assertEqual(CatchFish.blocked(state), "")
+
+    def test_fish_in_mine_needs_confirmed_castable_water_not_just_a_sighting(self):
+        ceiling = (2, 68, 0)
+        world = SurvivalWorld({"fishing_rod": 1}, extra={WATER: "water", ceiling: "stone"})
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+        for x in range(3):
+            for y in range(63, 72):
+                observe_block(ex, (x, y, 0), force=True)
+
+        self.assertIn("地下矿道", CatchFish.blocked(state))
+        del world.blocks[ceiling]
+        observe_block(ex, ceiling, force=True)
+        self.assertEqual(CatchFish.blocked(state), "")
+
     def test_fish_reuses_rod_and_checks_delta_and_45_second_request(self):
         world = self.fish_world()
         world.queue("advancements", progress(), progress(FISH))

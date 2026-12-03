@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.engine import LoopConfig, MainLoop
-from mcagent.loop.goals import GOAL_MAP, GoalSpec
+from mcagent.loop.goals import GOAL_MAP, GoalSpec, rank_actionable_goals
 from mcagent.loop.objective_opportunities import _has_hive_opportunity, chain_opportunity_reason
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.strategy_async import dispatch_async_objective, poll_async_scheduler
@@ -395,6 +395,51 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         obj, errors = resolve_objective({"goal_id": goal.id}, self.state, ledger=ledger)
         self.assertEqual(errors, [])
         self.assertEqual(obj.goal_id, goal.id)
+
+    def test_rule_and_model_do_not_switch_to_rod_fishing_in_a_deep_shaft(self):
+        goal = GOAL_MAP["fishy_business"]
+        ledger = (GOAL_MAP["kill_a_mob"], goal)
+        completed = {"minecraft:adventure/kill_a_mob"}
+        self.inventory(stone_pickaxe=1, iron_pickaxe=1, string=2, stick=3)
+        self.state.set_status({**self.status, "pos": [0.5, 13, 0.5]})
+        memo_for(self.state).set_mine_shaft((0, 64, 0), lowest_pos=(0, 13, 0))
+        planner = CampaignPlanner(ledger=ledger)
+        planner.rules.completed_advancements.update(completed)
+
+        eligible, suspended = collect_objective_candidates(self.state, ledger=ledger, completed_advs=completed)
+        self.assertFalse(eligible)
+        self.assertEqual(suspended[0].missing_predicate, "nearby_side_target")
+        obj, errors = resolve_objective({"goal_id": goal.id}, self.state, ledger=ledger, completed_advs=completed)
+        self.assertIsNone(obj)
+        self.assertIn("地下矿道", errors[0])
+        self.assertIsNone(planner.rule_objective(self.state))
+
+        self.state.set_status(self.status)
+        self.assertEqual(planner.rule_objective(self.state).goal_id, goal.id)
+
+    def test_post_iron_rod_fishing_ranks_only_with_nearby_water_evidence_in_a_mine(self):
+        goal = GOAL_MAP["fishy_business"]
+        self.inventory(iron_pickaxe=1, fishing_rod=1)
+        self.state.set_status({**self.status, "pos": [0.5, 13, 0.5]})
+        memo = memo_for(self.state)
+        memo.set_mine_shaft((0, 64, 0), lowest_pos=(0, 13, 0))
+
+        def ranked():
+            return rank_actionable_goals(self.state, (goal,), completed_advs={"minecraft:adventure/kill_a_mob"})
+
+        memo.record_seen("water", "water", (0, 63, 0))
+        memo.record_biome("frozen_river", pos=(0, 64, 0))
+        memo.record_biome("deep_cold_ocean", pos=(4, 13, 0), dimension="the_end")
+        self.assertEqual(ranked(), [])
+
+        water = (4, 12, 0)
+        memo.record_seen("water", "water", water)
+        self.assertEqual([step.root_goal.id for step in ranked()], [goal.id])
+        memo.mark_unreachable(water, category="water")
+        self.assertEqual(ranked(), [])
+
+        memo.record_biome("deep_cold_ocean", pos=(8, 13, 0))
+        self.assertEqual([step.root_goal.id for step in ranked()], [goal.id])
 
     def test_bee_goals_wait_for_hive_and_do_not_retreat_to_surface_from_mine(self):
         ids = ("safely_harvest_honey", "wax_on")
