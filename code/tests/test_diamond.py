@@ -707,6 +707,111 @@ class DiamondTests(unittest.TestCase):
                     self.assertEqual(world.sections[section], 1)
                     self.assertEqual(world.reads[side], 1)
 
+    def test_descent_turns_toward_observed_diamond_instead_of_following_old_heading(self):
+        ore = (-1, -20, -2)
+        blocks = {(x, y, z): "deepslate" for x in range(-8, 10)
+                  for y in range(-24, -9) for z in range(-10, 5)}
+        blocks[(0, -12, 0)] = blocks[(0, -11, 0)] = "air"
+        blocks[ore] = "deepslate_diamond_ore"
+        blocks[(-1, -21, -2)] = "cave_air"  # Exposed before the bot cuts any rock.
+        world = ProspectWorld(start=(0.5, -12, 0.5), blocks=blocks, exposures={})
+        world.picks[IRON] = 35
+        world.exposed.append(ore)
+        ex, state = world.session()
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        landings = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
+        self.assertEqual(landings[0], (0, -13, -1))
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertNotIn(ore, world.blocks)
+
+    def test_descent_does_not_use_a_known_diamond_as_stair_support(self):
+        ore = (1, -22, 0)
+        blocks = {(x, y, z): "deepslate" for x in range(-3, 5)
+                  for y in range(-25, -16) for z in range(-3, 4)}
+        blocks[(0, -20, 0)] = blocks[(0, -19, 0)] = "air"
+        blocks[ore], blocks[(2, -22, 0)] = "deepslate_diamond_ore", "water"
+        world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+        world.exposed.append(ore)
+        ex, state = world.session()
+        skill = MineDiamond(count=1)
+        self.addCleanup(skill.abort)
+
+        for _ in range(4):
+            self.assertFalse(skill.step(ex, state))
+        self.assertEqual(skill.last["op"], "move_to")
+        self.assertEqual(tuple(map(floor, skill.last["pos"])), (0, -21, 1))
+        self.assertEqual(world.blocks[ore], "deepslate_diamond_ore")
+
+    def test_midlevel_observed_diamond_opens_a_level_branch_before_descending(self):
+        start, ore = (0.5, -20, 0.5), (0, -19, -12)
+        blocks = {(x, y, z): "deepslate" for x in range(-2, 5)
+                  for y in range(-26, -16) for z in range(-15, 3)}
+        blocks[(0, -20, 0)] = blocks[(0, -19, 0)] = "air"
+        blocks[ore] = "deepslate_diamond_ore"
+        blocks[(1, -19, -12)] = "cave_air"
+        world = ProspectWorld(start=start, blocks=blocks, exposures={})
+        world.exposed.append(ore)
+        ex, state = world.session()
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        landings = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
+        self.assertEqual(landings[0], (0, -20, -1))
+        self.assertTrue(all(y == -20 for _, y, _ in landings), landings)
+        self.assertEqual(state.count("diamond"), 1)
+
+    def test_night_approaches_close_diamond_only_with_dry_enclosed_footing(self):
+        origin, ore = (0, -20, 0), (0, -19, -6)
+        for hazard in ("air", "water", "gravel", "cave_air"):
+            with self.subTest(hazard=hazard):
+                blocks = {(x, y, z): "deepslate" for x in range(-3, 4)
+                          for y in range(-24, -15) for z in range(-9, 4)}
+                blocks[origin] = blocks[(0, -19, 0)] = "air"
+                blocks[ore], blocks[(1, -19, -6)] = "deepslate_diamond_ore", "air"
+                # The first approach is a walk; the next one safely clears rock.
+                blocks[(0, -20, -1)] = hazard
+                blocks[(0, -19, -1)] = "air"
+                world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+                world.exposed.append(ore)
+                world.st.update({"is_day": False, "time_of_day": 15000})
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft((0, -17, 2), lowest_pos=origin, heading=(1, 0))
+
+                if hazard == "air":
+                    record_mine_trail(state, (origin, (0, -20, -1)), scope=state.world_scope(),
+                                      extend=True, allow_level=True)
+                    steps = drive(MineDiamond(count=1), ex, state)
+                    first_move = next(row["pos"] for row in steps if row["op"] == "move_to")
+                    self.assertEqual(tuple(map(floor, first_move)), (0, -20, -1))
+                    self.assertEqual(state.count("diamond"), 1)
+                else:
+                    skill = MineDiamond(count=1)
+                    self.addCleanup(skill.abort)
+                    self.assertFalse(skill.step(ex, state))
+                    self.assertEqual(skill.last["op"], "dig")
+                    self.assertEqual(tuple(skill.last["pos"]), (1, -19, 0))
+                    self.assertEqual(world.blocks[(0, -20, -1)], hazard)
+
+    def test_night_clears_a_safe_sightline_without_leaving_the_shaft(self):
+        origin, ore = (0, -20, 0), (2, -19, 0)
+        blocks = {(x, y, z): "deepslate" for x in range(-3, 5)
+                  for y in range(-24, -15) for z in range(-3, 4)}
+        blocks[origin] = blocks[(0, -19, 0)] = blocks[(2, -19, 1)] = "air"
+        blocks[ore] = "deepslate_diamond_ore"
+        world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+        world.exposed.append(ore)
+        world.st.update({"is_day": False, "time_of_day": 15000})
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft((0, -17, 2), lowest_pos=origin, heading=(1, 0))
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([(row["op"], tuple(row["pos"])) for row in steps],
+                         [("dig", (1, -19, 0)), ("dig", ore)])
+        self.assertEqual(state.count("diamond"), 1)
+
     def test_unconfirmed_descent_cut_recenters_before_retrying_same_block(self):
         deep_ore = (2, -54, 0)
         off_center = [0.32, START[1], START[2]]
