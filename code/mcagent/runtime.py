@@ -41,7 +41,6 @@ class Replan(Exception):
 EnvironmentWake = Literal[
     "chunk_moved", "day", "night", "inventory_changed", "cell_or_inventory_changed", "pit_exit_or_inventory_changed",
     "survey_spiral_ready", "cell_inventory_or_night_changed", "wheat_seed_search_ready", "shelter_hard_face",
-    "shelter_resume_ready",
     "entity_seen", "site_seen", "food_lease_ready", "food_source_moved", "cooldown", "dry_ground", "health_or_clear_area",
     "night_shelter_landing",
 ]
@@ -58,7 +57,6 @@ class EnvBlocked(Replan):
         if wake_on not in ("chunk_moved", "day", "night", "inventory_changed",
                            "cell_or_inventory_changed", "pit_exit_or_inventory_changed", "survey_spiral_ready",
                            "cell_inventory_or_night_changed", "wheat_seed_search_ready", "shelter_hard_face",
-                           "shelter_resume_ready",
                            "entity_seen", "site_seen", "food_lease_ready", "food_source_moved", "cooldown", "dry_ground",
                            "health_or_clear_area", "night_shelter_landing"):
             raise ValueError(f"未知环境唤醒条件: {wake_on}")
