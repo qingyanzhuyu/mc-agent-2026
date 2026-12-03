@@ -2940,6 +2940,24 @@ class FillLavaBucketTests(unittest.TestCase):
         self.assertEqual([step["op"] for step in result], ["interact", "lava_bucket_evidence"])
         self.assertTrue(result[-1]["advancement_confirmed"])
         self.assertEqual(skill.verify_done(state, {}), "")
+        # find_blocks omitted properties; only the single-block read supplied level=0.
+        self.assertEqual([entry.pos for entry in memo_for(state).query("lava_source")], [(2, 64, 0)])
+        world.assert_exhausted()
+
+    def test_scans_past_flowing_outer_ring(self):
+        class RimWorld(LavaFixture):
+            @staticmethod
+            def _find_source(world, limit, **_):
+                blocks = [{"name": "lava", "pos": [x, 62, z], "properties": {"level": "4"}}
+                          for x in range(-2, 2) for z in range(-1, 2)]
+                blocks.append({"name": "lava", "pos": list(world.source), "properties": {"level": "0"}})
+                return {"blocks": blocks[:limit]}
+
+        world = RimWorld(source=(4, 64, 0))
+        self._expect_fill(world)
+        ex, state = world.session()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(state.count("lava_bucket"), 1)
         world.assert_exhausted()
 
     def test_no_bucket_replans_and_owned_product_skips_search(self):
@@ -2967,7 +2985,7 @@ class FillLavaBucketTests(unittest.TestCase):
                 with self.assertRaises(EnvBlocked) as caught:
                     drive(FillLavaBucket(), ex, state)
                 self.assertEqual(caught.exception.missing_predicate, predicate)
-                self.assertIn("半径 32 格内最多 12", caught.exception.searched_volume)
+                self.assertIn("半径 32 格内最多 32", caught.exception.searched_volume)
                 self.assertEqual(caught.exception.wake_on, "chunk_moved")
                 self.assertEqual(ex.acts, [])
                 fixture.assert_exhausted()
@@ -3020,6 +3038,27 @@ class FillLavaBucketTests(unittest.TestCase):
         self.assertEqual(block_cell(state.pos), (1, 63, 0))
         world.assert_exhausted()
 
+    def test_four_below_requires_two_dry_steps_before_filling(self):
+        for bank in ("stone", "lava"):
+            with self.subTest(bank=bank):
+                world = LavaFixture(source=(4, 63, 1))
+                world.st["pos"] = [0.5, 67.0, 0.5]
+                world.blocks = {(0, 66, 0): "stone", (1, 65, 0): bank,
+                                (2, 64, 0): "stone", world.source: "lava"}
+                ex, state = world.session()
+                if bank == "lava":
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(caught.exception.missing_predicate, "safe_lava_access")
+                    self.assertEqual(ex.acts, [])
+                else:
+                    self._expect_fill(world)
+                    steps = drive(FillLavaBucket(), ex, state)
+                    self.assertEqual([block_cell(s["pos"]) for s in steps if s["op"] == "move_to"],
+                                     [(1, 66, 0), (2, 65, 0)])
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                world.assert_exhausted()
+
     def test_lava_landmark_approach_rescans_and_skips_cooled_anchors(self):
         for cooling in (False, True):
             with self.subTest(cooling=cooling):
@@ -3049,6 +3088,46 @@ class FillLavaBucketTests(unittest.TestCase):
                     self.assertEqual(ex.acts, ["move_to", "move_to", "interact"])
                     self.assertEqual(state.count("lava_bucket"), 1)
                 world.assert_exhausted()
+
+    def test_visits_lava_landmark_beyond_old_range_and_height_limits(self):
+        world = LavaFixture(source=(75, 63, 0), level="0")
+        world.st["pos"] = [0.5, 72.0, 0.5]
+        world.blocks = (
+            {(x, 71 if x < 20 else 68 if x < 45 else 65 if x < 65 else 63, 0): "stone"
+             for x in range(-1, 80)}
+            | {world.source: "lava"}
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("surface_lava", world.source)
+        world.queue("find_blocks", world._find_source)
+        self._expect_fill(world)
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertLessEqual(math.dist(state.pos, world.source), 5)
+        self.assertNotEqual(block_cell(state.pos), world.source)
+        self.assertIn(world.source, [entry.pos for entry in memo_for(state).query("lava_source")])
+        world.assert_exhausted()
+
+    def test_prefers_remembered_source_over_closer_generic_lava_landmark(self):
+        world = LavaFixture(source=(48, 63, 0))
+        world.blocks.update({(x, 63, 0): "stone" for x in range(3, 50) if x != 48})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("surface_lava", (33, 64, 0))
+        memo.ingest_find_blocks(
+            {"blocks": [{"name": "lava", "pos": world.source, "properties": {"level": "0"}}]})
+
+        def rescan(w, **request):
+            self.assertLessEqual(math.dist(w.st["pos"], w.source), 5)
+            return w._find_source(w, **request)
+
+        world.queue("find_blocks", rescan)
+        self._expect_fill(world)
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
 
     def _expect_fill(self, world):
         def collect(w, pos, **_):
