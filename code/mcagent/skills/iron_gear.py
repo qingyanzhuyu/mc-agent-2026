@@ -38,6 +38,7 @@ from .recipes import (
     has_craft_materials,
 )
 from .registry import register
+from .shelter_work import mark_shelter_craft_path_blocked
 from .sightline import Cell, DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .workstations import reclaim_field_station
 from .world_memo import ALL_LOG_BLOCKS, memo_for
@@ -101,6 +102,8 @@ def _has_gear(item, state) -> bool:
 
 
 def _can_craft(item, state, shelter):
+    if shelter and shelter.get("craft_worksite_blocked") and RECIPES[item].requires_table:
+        return False
     if not _affordable(item, state):
         return False
     if (shelter is None or not RECIPES[item].requires_table or state.count("crafting_table")
@@ -298,7 +301,14 @@ class CraftIronGear(_ExactGear):
             goal_qty += state.count(item)
             if goal_qty > 1:
                 card_hit("C-226", "库存铁镐耐久不足，按净增一把补造")
-        crafted = yield from craft_recipe(ex, state, item, goal_qty=goal_qty, shelter_only=indoor, table_pos=ready_pos)
+        try:
+            crafted = yield from craft_recipe(
+                ex, state, item, goal_qty=goal_qty, shelter_only=indoor, table_pos=ready_pos,
+            )
+        except Replan as exc:
+            if RECIPES[item].requires_table:
+                mark_shelter_craft_path_blocked(ex, state, shelter, exc, item=item)
+            raise
         if isinstance(crafted, dict) and int(crafted.get("gained", 0) or 0) > 0:
             slot = armor_equip_slot_for(item)
             if slot is not None and state.count(item) >= 1:
@@ -734,6 +744,7 @@ class CraftCopperGear(_ExactGear):
             _confirm_empty_receipt(ex, state, item, slot, receipt, scope=scope, stance=now["pos"], slots=slots,
                                    epoch=epoch)
         except Replan as err:
+            mark_shelter_craft_path_blocked(ex, state, shelter, err, item=item)
             if (blocked := suspend_missing_table(err, state.snapshot(), local_table=True)) is not None:
                 raise blocked from err
             raise

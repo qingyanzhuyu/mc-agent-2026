@@ -4,7 +4,7 @@ from __future__ import annotations
 from time import monotonic
 
 from ..cardhit import card_hit
-from ..client import ApiError
+from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Replan, Safety
 from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell
@@ -347,6 +347,27 @@ def shelter_surroundings_clear(ex, state, info):
         if exc.code in ("not_loaded", "not_ready"):
             return False
         raise
+
+
+def mark_shelter_craft_path_blocked(ex, state, shelter, error, *, item):
+    """Stop dispatching table work only for the seal that saw this craft fail."""
+    if shelter is None or failure(error)[0] != "path_not_found":
+        return
+    # The gateway may have moved toward a different table before reporting failure.
+    try:
+        st = state.refresh_status(ex.client, max_age_s=0)
+    except ApiError as exc:
+        if exc.kind == FATAL:
+            raise
+        return
+    current = shelter_at_stance(state, st)
+    if (current is None or current.get("craft_worksite_blocked")
+            or any(current.get(key) != shelter.get(key) for key in ("pos", "dim", "entered_at"))
+            or not state.is_in_sealed_shelter()):
+        return
+    current["craft_worksite_blocked"] = True
+    state.set_sealed_shelter(current)
+    card_hit("C-745", f"{item} 合成寻路失败，暂停本次封口内的工作台合成")
 
 
 def require_shelter_worksite(ex, state, *, mining_site=None, excavating=False):

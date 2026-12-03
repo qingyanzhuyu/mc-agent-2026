@@ -9,11 +9,12 @@ import mcagent.loop  # noqa: F401
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import CraftGear, CraftTableStanceBlocked
-from mcagent.runtime import State
+from mcagent.runtime import Replan, State
 from mcagent.skills import base as skill_base
-from mcagent.skills.diamond import MineDiamond
+from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron, _OreExclusions
+from mcagent.skills.iron_gear import CraftCopperGear, CraftIronGear, copper_gear_candidates
 from mcagent.skills.mine_return import return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
     branch_mine_level,
@@ -565,6 +566,88 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                     self.assertTrue(wait._wake_for_work(ex, state, state.snapshot(), fresh, now))
                     craft = planner.choose(state).skill
                     self.assertEqual((craft.name, craft.args), ("craft_gear", {"item": "furnace"}))
+                world.assert_exhausted()
+
+    def _sealed_gear_worksite(self, **items):
+        world, ex, state = self._sealed_worksite(stone_sword=1, **items)
+        table = (0, 64, 1)
+        world.blocks[table] = "crafting_table"
+        info = {**state.get_sealed_shelter(), "entered_at": 70.0,
+                "work_stations": {"crafting_table": table}}
+        state.set_sealed_shelter(info)
+        return world, ex, state, info
+
+    def test_iron_craft_path_failure_keeps_shelter_waiting_until_next_seal(self):
+        world, ex, state, info = self._sealed_gear_worksite(iron_ingot=2, oak_planks=6, stick=1)
+        shield = ("craft_iron_gear", {"item": "shield"})
+        sword = ("craft_iron_gear", {"item": "iron_sword"})
+        self.assertIn(shield, list(shelter_work_candidates(state, info, now=100.0)))
+        world.queue("craft", ApiError("path_not_found", "外部工作台无法到达"))
+        with patch.object(world, "get_entities", return_value={"entities": []}):
+            with self.assertRaises(Replan) as blocked:
+                drive(CraftIronGear(**shield[1]), ex, state)
+            self.assertEqual(skill_base.failure(blocked.exception)[0], "path_not_found")
+            self.assertEqual(ex.acts, ["craft"])
+            blocked_info = state.get_sealed_shelter()
+            self.assertTrue(blocked_info["craft_worksite_blocked"])
+            self.assertEqual(blocked_info["work_stations"], info["work_stations"])
+            for now in (100.0, 160.0):
+                candidates = list(shelter_work_candidates(state, blocked_info, now=now))
+                self.assertNotIn(shield, candidates)
+                self.assertNotIn(sword, candidates)
+                self.assertFalse(NightShelter()._wake_for_work(ex, state, state.snapshot(), blocked_info, now))
+
+        state.set_sealed_shelter(None)
+        state.set_sealed_shelter(fresh := {**info, "entered_at": 170.0})
+        self.assertIn(shield, list(shelter_work_candidates(state, fresh, now=170.0)))
+        world.assert_exhausted()
+
+    def test_copper_and_diamond_craft_path_failure_also_block_current_seal(self):
+        for skill, items in (
+            (CraftCopperGear(item="copper_pickaxe"), {"copper_ingot": 3, "stick": 2}),
+            (CraftDiamondGear(item="diamond_boots"), {"diamond": 4}),
+        ):
+            with self.subTest(skill=skill.name):
+                world, ex, state, _ = self._sealed_gear_worksite(**items)
+                inventory = world.inventory
+                world.queue("craft", ApiError("path_not_found", "外部工作台无法到达"))
+                with (patch.object(world, "get_entities", return_value={"entities": []}),
+                      patch.object(world, "inventory", side_effect=lambda: {**inventory(), "empty_slots": 30})):
+                    if isinstance(skill, CraftCopperGear):
+                        state.set_inventory(world.inventory())
+                        self.assertIn((skill.name, skill.args), list(copper_gear_candidates(state, state.snapshot())))
+                    with self.assertRaises(Replan) as blocked:
+                        drive(skill, ex, state)
+                    self.assertEqual(skill_base.failure(blocked.exception)[0], "path_not_found")
+                    self.assertTrue(state.get_sealed_shelter()["craft_worksite_blocked"])
+                    self.assertEqual(ex.acts, ["craft"])
+                    if isinstance(skill, CraftCopperGear):
+                        state.refresh_inventory(world)
+                        self.assertNotIn((skill.name, skill.args), list(copper_gear_candidates(state, state.snapshot())))
+                world.assert_exhausted()
+
+    def test_iron_craft_failure_does_not_block_unrelated_or_changed_worksite(self):
+        for case in ("missing_ingredients", "left_stance", "opening", "resealed", "inventory_recipe"):
+            with self.subTest(case=case):
+                world, ex, state, info = self._sealed_gear_worksite(iron_ingot=2, oak_planks=6)
+
+                def fail_craft(w, **_):
+                    if case == "left_stance":
+                        w.st["pos"] = [0.5, 64.0, 1.5]
+                    elif case == "opening":
+                        state.set_sealed_shelter({**info, "opening": True})
+                    elif case == "resealed":
+                        state.set_sealed_shelter({**info, "entered_at": 80.0})
+                    code = case if case == "missing_ingredients" else "path_not_found"
+                    raise ApiError(code, "合成失败")
+
+                world.queue("craft", fail_craft)
+                item = "shears" if case == "inventory_recipe" else "shield"
+                with (patch.object(world, "get_entities", return_value={"entities": []}),
+                      self.assertRaises(Replan)):
+                    drive(CraftIronGear(item=item), ex, state)
+                self.assertEqual(ex.acts, ["craft"])
+                self.assertFalse(state.get_sealed_shelter().get("craft_worksite_blocked"))
                 world.assert_exhausted()
 
     def test_shelter_craft_stance_block_preserves_non_table_work(self):

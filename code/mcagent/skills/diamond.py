@@ -44,7 +44,10 @@ from .ore_ledger import (
 from .pick_budget import DEEP_DESCENT_TARGET_Y, IRON_PICK_INGOTS, iron_pick_entries
 from .recipes import RECIPES, craft_recipe
 from .registry import register
-from .shelter_work import _seal_cells, require_shelter_worksite, shelter_mining_safety_pause, shelter_seals_intact
+from .shelter_work import (
+    _seal_cells, mark_shelter_craft_path_blocked, require_shelter_worksite,
+    shelter_mining_safety_pause, shelter_seals_intact,
+)
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, eye_to_block_dist
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .workstations import reclaim_field_station
@@ -2059,8 +2062,12 @@ class CraftDiamondGear(Skill):
                 yield from place_block(ex, state, "crafting_table", active_table_pos)
                 newly_placed_table = True
             _record_station(state, "crafting_table", active_table_pos, dimension=dim)
-        yield from craft_recipe(ex, state, item, goal_qty=1, table_pos=active_table_pos,
-                                shelter_only=shelter is not None, check_request=check_local_worksite)
+        try:
+            yield from craft_recipe(ex, state, item, goal_qty=1, table_pos=active_table_pos,
+                                    shelter_only=shelter is not None, check_request=check_local_worksite)
+        except Replan as exc:
+            mark_shelter_craft_path_blocked(ex, state, shelter, exc, item=item)
+            raise
         if not _already_has_gear(item, state):
             raise Replan("钻石装备合成后未确认可用成品，检查背包和耐久")
         if item in DIAMOND_ARMOR_ORDER:
