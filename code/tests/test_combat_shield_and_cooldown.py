@@ -286,6 +286,71 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
         self.assertFalse(w.st.get("blocking"))
         self.assertEqual(cooldown_waits, [weapon_cooldown_s("stone_sword")])
 
+    def test_counterattack_with_shield_retreats_at_damage_limit(self):
+        cases = (
+            ("single round unarmored", 0, (15.2, 12.5), [1]),
+            ("cumulative unarmored", 0, (17.0, 14.0, 12.5), [1, 1]),
+            ("single round armored", 6, (15.5, 12.5), [2]),
+        )
+        for name, armor, hp_after_attacks, expected_limits in cases:
+            with self.subTest(name=name):
+                w = _ShieldCombatWorld(
+                    items={"stone_sword": 1, "shield": 1}, held="stone_sword", offhand="shield",
+                    entities=[_real_server_mob("zombie", pos=(3.3, 64.0, 0.5))], kill_on_attack=6,
+                )
+                w.st["armor_points"] = armor
+                ex, state = w.session()
+                dec = decide_combat_or_flee(ex, state)
+                attack = w.attack
+                healths = iter(hp_after_attacks)
+                result = []
+
+                def take_damage(*args, **kwargs):
+                    res = attack(*args, **kwargs)
+                    w.st["health"] = next(healths, w.st["health"])
+                    return res
+
+                def fight():
+                    result.append((yield from counterattack_hostile(ex, state, dec)))
+
+                with patch.object(w, "attack", side_effect=take_damage), \
+                     patch("mcagent.skills.combat_eval.wait_attack_cooldown") as wait:
+                    drive(fight(), ex)
+
+                self.assertEqual(result, [False])
+                self.assertEqual([req["max_hits"] for req in w.attack_reqs], expected_limits)
+                self.assertEqual(wait.call_count, len(expected_limits) - 1)
+                self.assertFalse(w.st.get("blocking"))
+
+    def test_counterattack_with_shield_keeps_confirmed_finishing_swing(self):
+        zombie = dict(_real_server_mob("zombie", pos=(3.3, 64.0, 0.5)), health=7.0)
+        w = _ShieldCombatWorld(
+            items={"stone_sword": 1, "shield": 1}, held="stone_sword", offhand="shield",
+            entities=[zombie], kill_on_attack=2,
+        )
+        w.st["armor_points"] = 0
+        ex, state = w.session()
+        dec = decide_combat_or_flee(ex, state)
+        attack = w.attack
+        result = []
+
+        def wound_both(*args, **kwargs):
+            res = attack(*args, **kwargs)
+            if not res["killed"]:
+                w.st["health"] = 15.0
+                zombie["health"] = 2.0
+            return res
+
+        def fight():
+            result.append((yield from counterattack_hostile(ex, state, dec)))
+
+        with patch.object(w, "attack", side_effect=wound_both), \
+             patch("mcagent.skills.combat_eval.wait_attack_cooldown"):
+            drive(fight(), ex)
+
+        self.assertEqual(result, [True])
+        self.assertEqual([req["max_hits"] for req in w.attack_reqs], [1, 1])
+
     def test_counterattack_abort_always_lowers_shield(self):
         zombie = _real_server_mob("zombie", eid=89, pos=(2.0, 64.0, 0.5), dist=1.5)
         w = _ShieldCombatWorld(

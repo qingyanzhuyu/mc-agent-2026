@@ -660,7 +660,7 @@ def decide_combat_or_flee(ex: "Executor", state: "State", *, radius: float = 10.
 def counterattack_hostile(
     ex: "Executor", state: "State", decision: TacticalDecision, *, max_rounds: int = 5,
 ) -> Generator[dict, None, bool]:
-    """有界反击：持盾则在冷却期格挡，无盾则按实测失血与战果止损。"""
+    """有界反击：持盾则在冷却期格挡；按实测失血与战果止损。"""
     if decision.action != "fight" or not decision.weapon or not decision.target or not hasattr(ex, "attack"):
         return False
     target_id = decision.target.get("id")
@@ -668,6 +668,7 @@ def counterattack_hostile(
         return False
 
     st = _refresh_st(ex, state)
+    start_hp = _num(st.get("health"), math.nan)
     held_name = bare((st.get("held") or {}).get("name")) if isinstance(st.get("held"), Mapping) else ""
     if held_name != decision.weapon and hasattr(ex, "equip"):
         try:
@@ -690,7 +691,8 @@ def counterattack_hostile(
     target_name = bare(decision.target.get("name")).strip().lower()
     target_is_ranged = target_name in RANGED_MOBS
     target_is_fast_melee = target_name in ("spider", "cave_spider")
-    cooldown_s = weapon_cooldown_s(decision.weapon)
+    weapon = bare(decision.weapon)
+    cooldown_s = weapon_cooldown_s(weapon)
     shield_raised, last_hit_at = False, 0.0
     older_hp = last_hp = last_target_hp = math.nan
     last_swings = 0.0
@@ -698,8 +700,8 @@ def counterattack_hostile(
     try:
         for round_idx in range(max_rounds):
             can_finish = False
-            # 无盾时先查已发生的失血，未触发撤离再等冷却并复查。
-            checks = (False, True) if round_idx and not shield_raised else (True,)
+            # 先查已发生的失血，未触发撤离再等冷却并复查。
+            checks = (False, True) if round_idx else (True,)
             for ready_to_swing in checks:
                 if ready_to_swing and round_idx:
                     wait_attack_cooldown(last_hit_at, max(cooldown_s, 0.85) if (shield_raised and target_is_ranged) else cooldown_s)
@@ -710,10 +712,12 @@ def counterattack_hostile(
                 hard_hp_floor = 6.0 if (round_idx >= 1 and target_is_fast_melee) else 10.0
                 if st.get("alive") is False or hp_now < hard_hp_floor or st.get("in_lava") or st.get("submerged"):
                     return False
-                # 十进制 HP 阈值可能因浮点减法略低于 3 / 4。
-                heavy_loss = not has_shield and last_hp - hp_now >= 3.0 - 1e-9
+                round_loss = last_hp - hp_now
+                # 十进制 HP 阈值可能因浮点减法略低于门槛。
+                damage_limit = round_loss >= 4.5 - 1e-9 or start_hp - hp_now >= 6.0 - 1e-9
+                heavy_loss = not has_shield and round_loss >= 3.0 - 1e-9
                 two_round_loss = not has_shield and older_hp - hp_now >= 4.0 - 1e-9
-                if not (ready_to_swing or heavy_loss or two_round_loss):
+                if not (ready_to_swing or damage_limit or heavy_loss or two_round_loss):
                     continue
 
                 all_hostiles = observe_nearby_hostiles(ex, state, radius=16.0)
@@ -731,13 +735,16 @@ def counterattack_hostile(
                 if cur_target is None:
                     return _num(hostiles[0].get("dist"), 99.0) >= 6.0
                 target_hp = _num(cur_target.get("health"), math.nan)
-                if not has_shield:
+                if not has_shield or damage_limit:
                     damage = last_target_hp - target_hp
                     progress = target_hp > 0 and damage > 0
                     # §4.6 的 hits 是挥击次数；用同一目标实测掉血估算每次挥击伤害。
                     can_finish = (progress and last_swings > 0 and target_hp * last_swings <= damage
                                   and len(hostiles) == 1 and _num(cur_target.get("dist"), 99.0) <= 3.2)
                     if (heavy_loss and not progress) or (two_round_loss and not can_finish):
+                        return False
+                    if damage_limit and not can_finish:
+                        card_hit("C-757", "反杀达到单轮或累计失血上限且未到补刀窗口，转撤离")
                         return False
 
             dist = _num(cur_target.get("dist"), 3.0)
@@ -763,7 +770,11 @@ def counterattack_hostile(
             if shield_raised:
                 shield_raised = _set_shield_posture(ex, state, False)
 
-            single_swing = has_shield and (target_is_ranged or bare(decision.weapon).endswith("_axe"))
+            single_swing = has_shield and (target_is_ranged or weapon.endswith("_axe"))
+            if (has_shield and not single_swing and not can_finish and weapon.endswith("_sword")
+                    and _num(st.get("armor_points"), 0.0) <= 0):
+                single_swing = True
+                card_hit("C-757", "无甲持盾以剑反击近战怪，单击后即可重新举盾")
             hit_limit = 1 if can_finish or single_swing else 2
             try:
                 try:
