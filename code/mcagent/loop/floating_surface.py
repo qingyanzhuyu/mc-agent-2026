@@ -1,41 +1,65 @@
-"""Dispatch budget for precautionary surfacing while already afloat."""
+"""Per-foot-cell dispatch budget for shore attempts while already afloat."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..cardhit import card_hit
+from ..runtime import Replan
+from ..skills.sightline import Cell, block_cell
 
 if TYPE_CHECKING:
     from ..runtime import State
+
+_BACKOFF_S = (20.0, 60.0, 180.0)
+
+
+def _foot_cell(st: dict) -> Cell | None:
+    try:
+        return block_cell(st.get("pos"))
+    except Replan:
+        return None
 
 
 @dataclass
 class FloatingSurfaceBudget:
     _scope: tuple[str, int, int] | None = None
+    _cell: Cell | None = None
     _attempts: int = 0
     _resume_at: float | None = None
 
+    @property
+    def attempted(self) -> bool:
+        return self._attempts > 0
+
     def observe(self, state: State, st: dict) -> None:
-        if self._scope is not None and (
+        if self._scope is None:
+            return
+        cell = _foot_cell(st) if st.get("in_water") is True else None
+        if (
             (st.get("in_water") is False and st.get("on_ground") is True)
             or st.get("submerged") or state.world_scope() != self._scope
+            or (self._cell is not None and cell is not None and cell != self._cell)
         ):
-            self._scope = self._resume_at = None
+            self._scope = self._cell = self._resume_at = None
             self._attempts = 0
+        elif cell is not None:
+            self._cell = cell
 
     def dispatch(self, state: State) -> None:
         self._scope = state.world_scope()
+        if (cell := _foot_cell(state.st)) is not None:
+            self._cell = cell
         self._attempts += 1
+        self._resume_at = None  # A new delay starts after this attempt, not during it.
 
     def defers(self, now: float) -> bool:
         if self._attempts < 2:
             return False
         if self._resume_at is None:
-            self._resume_at = now + 20.0
-            card_hit("C-367", "两次上浮后仍漂在水面，20 秒内交给探图寻岸")
-        if now < self._resume_at:
-            return True
-        self._attempts = 0
-        self._resume_at = None
-        return False
+            delay = _BACKOFF_S[min(self._attempts - 2, len(_BACKOFF_S) - 1)]
+            self._resume_at = now + delay
+            if self._attempts == 2:
+                card_hit("C-367", "两次登岸后仍漂在水面，先暂缓 20 秒")
+            card_hit("C-445", f"同一水格登岸未果，安全复核 {delay:g} 秒，不改派探图重复登岸")
+        return now < self._resume_at

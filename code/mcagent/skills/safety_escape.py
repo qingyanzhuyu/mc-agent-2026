@@ -113,6 +113,7 @@ def _fallback_escape_step(ex: Any, state: Any, intent: str) -> Generator[dict, N
             px, py, pz = pos
             yield rec("move_to", ex.move_to(pos=[px, py + 2.0, pz], rng=1, timeout=4.0, retries=0,
                                           stop_on=("death",)), intent=intent)
+            state.refresh_status(ex.client, max_age_s=0)
             return True
         return False
 
@@ -177,6 +178,7 @@ class EmergencyEscape(Skill):
     _wall_cleared: bool = False
     _contact_fire: bool = False
     _read_surface_block: BlockReader | None = None
+    _surface_from_below: bool = False
 
     @staticmethod
     def _has_active_hazard(state: Any) -> bool:
@@ -233,6 +235,10 @@ class EmergencyEscape(Skill):
                 return True
             st = _state_dict(state)
             self._start_pos = _valid_pos(st.get("pos"))
+            if intent == "surface":
+                self._surface_from_below = bool(st.get("submerged") or (
+                    st.get("in_water") and head_in_water(st, self._read_surface_block) is True
+                ))
             hostile = st.get("nearest_hostile")
             dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
             self._start_hostile_dist = dist if _is_number(dist) else None
@@ -284,6 +290,10 @@ class EmergencyEscape(Skill):
                 if self._contact_fire:
                     raise Replan("接触火焰脱险未完成：安全短控不可用")
                 ok = yield from _fallback_escape_step(ex, state, intent)
+            if intent == "surface":
+                if reason := self.verify_done(state):
+                    raise Replan(reason)
+                return True
             if intent == "flee":
                 # Skill.step() treats any generator return as success. Fail here so
                 # the loop keeps the hazard active and can dispatch its scout fallback.
@@ -303,6 +313,12 @@ class EmergencyEscape(Skill):
             return "" if self._wall_cleared and state.get_in_wall() is None else "窒息未解除：尚未确认净空且无新受伤"
 
         if intent == "surface":
+            if not self._surface_from_below:
+                if st.get("in_water") is True:
+                    card_hit("C-445", "浮水登岸结束时身体仍在水中，不记为完成")
+                    return "登岸未完成：仍处于水中"
+                if st.get("in_water") is not False or st.get("on_ground") is not True:
+                    return "登岸未完成：未确认干地落脚"
             unfinished = "上浮未完成：未确认头部离水"
             if st.get("submerged"):
                 return unfinished

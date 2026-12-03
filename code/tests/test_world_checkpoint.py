@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
-from mcagent.runtime import State
-from mcagent.skills import REGISTRY, bind_args, contract_errors, make, rec
+from mcagent.runtime import Replan, State
+from mcagent.skills import REGISTRY, bind_args, contract_errors, make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
@@ -503,41 +503,33 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
         _, errs = bind_args(EmergencyEscape, {"intent": "swim"})
         self.assertTrue(errs)
 
-    def test_delegates_to_escape_hazard_step_when_resolved(self):
-        for expected_ret in (True, False):
-            with self.subTest(expected_ret=expected_ret):
-                seen_args: list[tuple] = []
-
-                def fake_escape(ex, state, intent):
-                    seen_args.append((ex, state, intent))
-                    yield rec("move_to", ex.move_to(pos=[2.0, 66.0, 0.0]), intent=intent)
-                    return expected_ret
-
-                world = GridWorld(pos=(0.5, 64.0, 0.5))
+    def test_fallback_surface_verifies_head_after_vertical_move(self):
+        for surfaced in (True, False):
+            with self.subTest(surfaced=surfaced):
+                world = GridWorld(pos=(1.5, 60.0, 2.5))
+                world.st.update(in_water=True, submerged=True, on_ground=False)
                 ex, state = world.session()
+                move_to = world.move_to
+
+                def move(*args, **kwargs):
+                    receipt = move_to(*args, **kwargs)
+                    world.st["submerged"] = not surfaced
+                    return receipt
+
                 skill = make("emergency_escape", {"intent": "surface"})
+                with (patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=None),
+                      patch.object(world, "move_to", side_effect=move)):
+                    if surfaced:
+                        drive(skill, ex, state)
+                        self.assertEqual(skill.verify_done(state), "")
+                    else:
+                        with self.assertRaisesRegex(Replan, "上浮未完成"):
+                            drive(skill, ex, state)
+                self.assertEqual(world.st["pos"], [1.5, 62.0, 2.5])
 
-                with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=fake_escape):
-                    ret, steps = _drive_skill_result(skill, ex, state)
-
-                self.assertIs(ret, expected_ret)
-                self.assertEqual(seen_args, [(ex, state, "surface")])
-                self.assertEqual(len(steps), 1)
-                self.assertEqual(steps[0]["op"], "move_to")
-                self.assertEqual(skill._start_pos, (0.5, 64.0, 0.5))
-
-    def test_fallback_single_step_for_all_three_intents(self):
+    def test_fallback_single_step_for_douse_and_flee(self):
         with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=None):
-            # 1) surface: 上浮 +2y
-            w_surface = GridWorld(pos=(1.5, 60.0, 2.5))
-            w_surface.st.update(in_water=True, submerged=True)
-            ex, state = w_surface.session()
-            ret, steps = _drive_skill_result(make("emergency_escape", {"intent": "surface"}), ex, state)
-            self.assertTrue(ret)
-            self.assertEqual([s["op"] for s in steps], ["move_to"])
-            self.assertEqual(w_surface.st["pos"], [1.5, 62.0, 2.5])
-
-            # 2a) douse 有水桶: use_item("water_bucket")
+            # 有水桶时直接灭火。
             w_douse_bucket = _UseItemGridWorld(pos=(1.5, 64.0, 2.5), items={"water_bucket": 1})
             ex, state = w_douse_bucket.session()
             ret, steps = _drive_skill_result(make("emergency_escape", {"intent": "douse"}), ex, state)
@@ -579,7 +571,8 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
 
         # surface
         sk_surface = make("emergency_escape", {"intent": "surface"})
-        self.assertEqual(sk_surface.verify_done(_state_with(in_water=False, submerged=False), {}), "")
+        self.assertEqual(sk_surface.verify_done(_state_with(in_water=False, submerged=False, on_ground=True), {}), "")
+        self.assertNotEqual(sk_surface.verify_done(_state_with(in_water=False, submerged=False, on_ground=False), {}), "")
         self.assertNotEqual(sk_surface.verify_done(_state_with(in_water=True, submerged=True, oxygen=20), {}), "")
         # A false submerged flag plus oxygen alone is not a geometric observation.
         self.assertNotEqual(sk_surface.verify_done(_state_with(in_water=True, submerged=False, oxygen=20), {}), "")

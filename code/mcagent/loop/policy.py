@@ -1632,6 +1632,9 @@ class RulePlanner:
             if fight is not None:
                 fight.attempted_escape = True
             return PlanDecision(esc, "rule", f"安全意图应急脱险 ({intent}: {why})", safety_escape=True)
+        if floating and self._floating_surface.attempted:
+            # ScoutIsland can call the same shore primitive; wait instead of bypassing the budget.
+            return PlanDecision(None, "idle", f"浮水登岸退避中 ({why})", safety_escape=True)
         if state.has_contact_fire():
             if physical_hazard:
                 return _wait_for_physical_escape(why)
