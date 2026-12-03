@@ -3019,10 +3019,11 @@ class SmeltIron(Skill):
                     has_water = (not sealed and not start_excluded and not cooled_cuts
                                  and any(column_has_water(ex, cut) for cut in available))
                     if has_water:
-                        if long_trip:
+                        if long_trip and (self._trip_lease is not None or shaft_steps > 0):
                             raise _TripRetreat("下一阶未证实干路，保留出口不封堵")
-                        can_recover_water = (
-                            completed_steps > shaft_start_step
+                        # Long trips without a shaft or lease mark the wet start rather than sealing it.
+                        can_recover_water = not long_trip and (
+                            shaft_steps > 0
                             or existing_shaft is not None
                             or mining_name(ex, (x, y + 2, z), dimension=dim, strict=True) in SOLID_SUPPORT
                         )
@@ -3044,6 +3045,8 @@ class SmeltIron(Skill):
                             water_blocked = True
                             flooded_chunks.add((x // 16, z // 16))
                             flooded_chunks.add(start_chunk)
+                            if long_trip:
+                                card_hit("C-676", "长趟无租约且首阶遇水，标记积水区块等待换区")
                             break
                     elif primary_route is None and not sealed and y >= SURFACE_RETRY_Y and shaft_steps < 4 and (
                         start_excluded or cooled_cuts or _has_surface_obstacle(ex, available)

@@ -255,6 +255,31 @@ class LongIronTripTests(unittest.TestCase):
         self.assertNotIn(ore, world.blocks)
         self.assertEqual(state.count('iron_ingot'), 1)
 
+    def test_trip_blocked_by_water_at_first_stair_marks_chunk_without_retreat(self):
+        world = TripWorld(y=64, items={'stone_pickaxe': 1, 'furnace': 1})
+        world.blocks = {(x, y, z): 'stone' if y == 63 else 'water'
+                        for x in range(-1, 2) for z in range(-1, 2) for y in range(60, 64)}
+        ex, state = world.session()
+
+        for reason in ('探矿遇水矿洞', '已探明存在水矿洞'):
+            with self.assertRaisesRegex(EnvBlocked, reason) as blocked:
+                drive(iron.SmeltIron(count=12, async_lease=True), ex, state)
+            self.assertEqual(blocked.exception.wake_on, 'chunk_moved')
+            self.assertEqual(blocked.exception.missing_predicate, 'dry_iron_shaft')
+        self.assertEqual(ex.acts, [])
+
+    def test_trip_blocked_by_water_after_dry_stair_preserves_retreat(self):
+        world = TripWorld(y=64, items={'stone_pickaxe': 1, 'furnace': 1})
+        world.blocks[(1, 62, 0)] = 'stone'
+        world.blocks[(2, 61, 0)] = 'water'
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(EnvBlocked, '下一阶未证实干路') as blocked:
+            drive(iron.SmeltIron(count=12, async_lease=True), ex, state)
+        self.assertEqual(blocked.exception.wake_on, 'cooldown')
+        self.assertEqual(block_cell(state.pos), (1, 63, 0))
+        self.assertFalse(iron._flooded_chunks_for(world, 'overworld'))
+
     def test_trip_worksite_distinguishes_vertical_gap_nearby_threat_and_wet_footing(self):
         world = TripWorld(y=33, items={})
         ex, state = world.session()

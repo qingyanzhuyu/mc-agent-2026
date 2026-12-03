@@ -24,7 +24,7 @@ from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell,
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
     TRIP_MINING_SECONDS, SmeltIron, _OreExclusions, _UnsafeOreBatch, _cool_iron_route,
-    _exhausted_shafts_for, _prospect_step_limit, reset_iron_memo,
+    _exhausted_shafts_for, _flooded_chunks_for, _prospect_step_limit, reset_iron_memo,
 )
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
@@ -890,6 +890,33 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
         self.assertTrue(any(step["op"] == "window_act" for step in steps))
+
+    def test_long_trip_without_lease_marks_flooded_start_and_waits_for_new_chunk(self):
+        platform = {(x, 63, z): "stone" for x in range(7, 10) for z in range(7, 10)}
+        water = {(x, y, z): "water" for x, _, z in platform for y in range(60, 63)}
+        world = IronWorld(blocks=platform | water | {(40, 63, 8): "stone"})
+        world.st.update(pos=[8.5, 64.0, 8.5], is_day=True)
+        ex, state = world.session()
+        skill = SmeltIron(count=12, async_lease=True)
+        goal = replace(GOAL_MAP["smelt_iron"], prereq_goals=(),
+                       skill_args=(("count", 12), ("async_lease", True)))
+        now = 100.0
+        planner = CampaignPlanner(ledger=(goal,), target_goal=goal.id, clock=lambda: now)
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(skill, ex, state)
+
+        self.assertEqual(blocked.exception.missing_predicate, "dry_iron_shaft")
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertEqual(_flooded_chunks_for(world, "overworld"), {(0, 0)})
+        self.assertEqual(ex.acts, [])
+        planner.record_environment_block(skill, blocked.exception, state)
+
+        now += 31.0
+        self.assertIn(goal.id, planner.blocked_targets(state, [goal.id]))
+        world.st["pos"] = [40.5, 64.0, 8.5]
+        state.set_status(world.status())
+        self.assertNotIn(goal.id, planner.blocked_targets(state, [goal.id]))
 
     def test_start_below_iron_peak_has_no_descent_budget(self):
         for long_trip in (False, True):
