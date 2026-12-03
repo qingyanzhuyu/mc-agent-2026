@@ -44,12 +44,20 @@ class BagWorld(CampGridWorld):
 
 
 class DeclutterTests(unittest.TestCase):
+    def test_normal_quotas_limit_mining_byproducts_in_a_full_bag(self):
+        _, state = BagWorld([
+            *(("raw_copper", 64),) * 5, *(("cobblestone", 64),) * 4,
+            ("dirt", 64), ("gravel", 64), ("flint", 64), *(("stone", 64),) * 24,
+        ]).session()
+        self.assertEqual(dict(select_junk(state)), {"raw_copper": 256, "gravel": 32, "flint": 48})
+
     def test_shared_retention_and_reservations_add_up_and_mixed_names_are_protected(self):
         _, state = BagWorld([
             *(("cobblestone", 64),) * 3, *(("cobbled_deepslate", 64),) * 2,
             ("dirt", 64), ("dirt", 7), ("sand", 64), ("sand", 1),
             ("rotten_flesh", 16), ("oak_sapling", 6), ("birch_sapling", 6),
             ("dandelion", 6), ("poppy", 7), ("tuff", 8),
+            ("raw_copper", 32),
             ("oak_leaves", 3, {"custom_name": "souvenir"}), ("oak_leaves", 8),
             ("andesite", 2, {"enchantments": [{"name": "mending", "level": 1}]}),
             ("some_mod_leaves", 64), ("suspicious_sand", 64),
@@ -63,6 +71,11 @@ class DeclutterTests(unittest.TestCase):
         self.assertEqual(sum(junk.pop(name, 0) for name in ("cobblestone", "cobbled_deepslate")), 56)
         self.assertEqual(junk, {"dirt": 7, "sand": 1, "rotten_flesh": 8, "birch_sapling": 2,
                                 "dandelion": 2, "poppy": 3})
+        self.assertEqual(dict(select_junk(state, book, aggressive=True)), {
+            "cobblestone": 120, "cobbled_deepslate": 128, "dirt": 55, "sand": 1,
+            "raw_copper": 16, "rotten_flesh": 16, "oak_sapling": 4, "birch_sapling": 6,
+            "dandelion": 6, "poppy": 7,
+        })
 
     def test_drop_stops_when_four_slots_are_confirmed(self):
         world = BagWorld([("oak_leaves", 1), ("andesite", 1), ("diorite", 1),
@@ -79,8 +92,10 @@ class DeclutterTests(unittest.TestCase):
         ex, state = world.session()
         drive(DropJunk(), ex, state)
         self.assertEqual([args for op, args in world.calls if op == "drop"],
-                         [{"item": "tuff", "count": 3}, {"item": "rotten_flesh", "count": 4}])
+                         [{"item": "tuff", "count": 3}, {"item": "rotten_flesh", "count": 4},
+                          {"item": "gravel", "count": 32}])
         self.assertEqual(state.inventory["empty_slots"], 1)
+        self.assertEqual(state.count("gravel"), 32)
         self.assertFalse(DropJunk().can_start(state))
 
 

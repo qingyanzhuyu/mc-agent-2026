@@ -36,8 +36,11 @@ _KEEP_FOUR = frozenset({
     "peony", "pitcher_plant", "pink_petals", "wildflowers", "open_eyeblossom", "closed_eyeblossom",
     "spore_blossom",
 })
+_MINING_BYPRODUCT_KEEP = {"raw_copper": 64, "gravel": 32, "flint": 16}
 _KEEP = {**dict.fromkeys(_DROP_ALL, 0), **dict.fromkeys(_KEEP_FOUR, 4),
-         "dirt": 64, "sand": 64, "rotten_flesh": 8}
+         "dirt": 64, "sand": 64, "rotten_flesh": 8, **_MINING_BYPRODUCT_KEEP}
+_AGGRESSIVE_KEEP = {**_KEEP, **dict.fromkeys(_KEEP_FOUR, 0),
+                    "dirt": 16, "raw_copper": 16, "rotten_flesh": 0}
 _BRIDGE_STONE = ("cobblestone", "cobbled_deepslate")
 _PLAIN_FIELDS = frozenset({"name", "count", "slot"})
 PRESSURE_SLOTS = 2
@@ -54,7 +57,7 @@ _WorldScope = tuple[str, int, int]
 class _RecentDrop(NamedTuple):
     scope: _WorldScope
     pos: Point3
-    items: set[str]
+    remaining: dict[str, int]  # Expected inventory counts after each drop.
     hits: int
     dropped_at: float
     until: float | None  # None until the current drop's first suspected pickup.
@@ -80,28 +83,30 @@ def _nearby_drop(state: State, scope: _WorldScope, pos: Point3) -> _RecentDrop |
     return recent
 
 
-def _remember_drop(state: State, scope: _WorldScope, pos: Point3, item: str) -> None:
+def _remember_drop(state: State, scope: _WorldScope, pos: Point3, item: str, remaining: int) -> None:
     recent = _nearby_drop(state, scope, pos)
     now = monotonic()
     if recent is None:
-        _RECENT_DROPS[state] = _RecentDrop(scope, pos, {item}, 0, now, None)
+        _RECENT_DROPS[state] = _RecentDrop(scope, pos, {item: remaining}, 0, now, None)
         return
     # Keep the original location as the anchor; shuffling within 3m cannot reset it.
-    hits = recent.hits if item in recent.items else 0
+    hits = recent.hits if item in recent.remaining else 0
     if hits < recent.hits:
         card_hit("C-580", "丢弃本站位的新杂物，重置吸回退避级别")
-    recent.items.add(item)
+    recent.remaining[item] = remaining
     _RECENT_DROPS[state] = recent._replace(hits=hits, dropped_at=now, until=None)
 
 
-def _pickup_backoff(state: State, plan: list[tuple[str, int]]) -> list[tuple[str, int]]:
+def _pickup_backoff(state: State, plan: list[tuple[str, int]], *, aggressive: bool = False) -> list[tuple[str, int]]:
     """Filter same-site repeat drops; new junk can still free slots during backoff."""
     if not plan or state not in _RECENT_DROPS or (pos := _observed_pos(state)) is None:
         return plan
     recent = _nearby_drop(state, state.world_scope(), pos)
     if recent is None:
         return plan
-    fresh = [row for row in plan if row[0] not in recent.items]
+    # A lower quota can spend retained stock, but not stock that reappeared after a drop.
+    fresh = [row for row in plan if row[0] not in recent.remaining
+             or (aggressive and state.count(row[0]) <= recent.remaining[row[0]])]
     if fresh:
         return fresh
 
@@ -122,11 +127,14 @@ def _pickup_backoff(state: State, plan: list[tuple[str, int]]) -> list[tuple[str
     return plan
 
 
-def select_junk(state: State, reservations: ReservationBook | None = None) -> list[tuple[str, int]]:
+def select_junk(
+    state: State, reservations: ReservationBook | None = None, *, aggressive: bool = False,
+) -> list[tuple[str, int]]:
     """Return name-addressed drops within the explicit allowlist and carry quotas."""
     from ..loop.reserve import reserved_item_counts
 
     reserved = reserved_item_counts(state, reservations)
+    quotas = _AGGRESSIVE_KEEP if aggressive else _KEEP
     inv = state.inventory
     totals: dict[str, int] = {}
     protected = set()
@@ -134,7 +142,7 @@ def select_junk(state: State, reservations: ReservationBook | None = None) -> li
         if not isinstance(stack, Mapping):
             continue
         item = bare(stack.get("name"))
-        if item not in _KEEP and item not in _BRIDGE_STONE:
+        if item not in quotas and item not in _BRIDGE_STONE:
             continue
         count = stack.get("count")
         if stack.keys() <= _PLAIN_FIELDS and type(count) is int and count > 0:
@@ -149,8 +157,8 @@ def select_junk(state: State, reservations: ReservationBook | None = None) -> li
 
     free = {item: total - reserved.get(item, 0) for item, total in totals.items() if item not in protected}
     plan = [(item, excess) for item, qty in free.items()
-            if item in _KEEP and (excess := qty - _KEEP[item]) > 0]
-    keep = 4 * 64
+            if item in quotas and (excess := qty - quotas[item]) > 0]
+    keep = 64 if aggressive else 4 * 64
     for item in _BRIDGE_STONE:
         qty = max(0, free.get(item, 0))
         retained = min(qty, keep)
@@ -166,8 +174,10 @@ class DropUnconfirmed(Replan):
     """A drop returned, but the bag did not confirm losing the requested items."""
 
 
-def drop_junk_in_place(ex: Executor, state: State, *, target_slots: int, protected: Collection[str] = ()):
-    """Use the same allowlist, reservations and pickup backoff from any safe worksite."""
+def drop_junk_in_place(
+    ex: Executor, state: State, *, target_slots: int, protected: Collection[str] = (), aggressive: bool = False,
+):
+    """Drop surplus using the requested quotas, preserving reservations and pickup backoff."""
     scope, epoch = state.world_scope(), ex._preempt_epoch
     refresh_inventory(ex, state)
     slots = empty_slot_count(state)
@@ -177,9 +187,11 @@ def drop_junk_in_place(ex: Executor, state: State, *, target_slots: int, protect
     while slots is not None and slots < target_slots:
         if state.world_scope() != scope or ex._preempt_epoch != epoch:
             raise Replan("就地清包被安全状态或世界变更中断")
-        plan = _pickup_backoff(state, [
-            row for row in select_junk(state) if row[0] not in attempted and row[0] not in protected
-        ])
+        plan = _pickup_backoff(
+            state, [row for row in select_junk(state, aggressive=aggressive)
+                    if row[0] not in attempted and row[0] not in protected],
+            aggressive=aggressive,
+        )
         if not plan:
             return
         item, count = plan[0]
@@ -190,13 +202,17 @@ def drop_junk_in_place(ex: Executor, state: State, *, target_slots: int, protect
         # A confirmed action can outlive this generator if Safety aborts at the yield.
         if (pos is not None and not receipt.get("interrupted_by")
                 and state.world_scope() == scope and ex._preempt_epoch == epoch):
-            _remember_drop(state, scope, pos, item)
+            _remember_drop(state, scope, pos, item, before - count)
         yield rec("drop", receipt, item=item, count=count)
         if receipt.get("interrupted_by") or state.world_scope() != scope or ex._preempt_epoch != epoch:
             raise Replan("就地清包被安全状态或世界变更中断")
         state.refresh_inventory(ex.client)
         if before - state.count(item) < count:
             raise DropUnconfirmed(f"丢弃 {item} 后背包未确认减少 {count} 个")
+        if aggressive:
+            card_hit("C-837", f"按紧急配额清包，已丢弃 {item}")
+        elif item in _MINING_BYPRODUCT_KEEP:
+            card_hit("C-837", f"按新增矿副产物配额清包，已丢弃多余 {item}")
         slots = empty_slot_count(state)
 
 

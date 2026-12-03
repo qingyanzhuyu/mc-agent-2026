@@ -259,6 +259,10 @@ def _ensure_ore_space(ex, state, item, *, optional=False):
     yield from drop_junk_in_place(ex, state, target_slots=2)
     if (empty_slot_count(state) or 0) >= 2 or _ore_stack_room(state.inventory, item):
         return True
+    yield from drop_junk_in_place(ex, state, target_slots=2, aggressive=True)
+    if (empty_slot_count(state) or 0) >= 2 or _ore_stack_room(state.inventory, item):
+        card_hit("C-837", f"常规清包不足，紧急减负后允许采集 {item}")
+        return True
     if optional:
         return False
     raise Replan("背包已满，先腾格再挖钻")

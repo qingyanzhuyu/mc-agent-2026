@@ -36,8 +36,9 @@ class IronPickupCapacityWorld(ProspectingWorld):
     """Account for occupied slots and reject raw iron pickup when there is no room."""
 
     def __init__(self, blocks, *, copper_stacks, junk=None, fills_on_dig=None, raw_iron=0):
+        # Use ingots as ballast so only the supplied junk can free slots.
         items = {"stone_pickaxe": 1, "coal": 1, "furnace": 1,
-                 "raw_copper": 64 * copper_stacks, "raw_iron": raw_iron, **(junk or {})}
+                 "copper_ingot": 64 * copper_stacks, "raw_iron": raw_iron, **(junk or {})}
         super().__init__(blocks=blocks, items=items)
         self.st["dimension"] = "overworld"
         self.fills_on_dig = fills_on_dig

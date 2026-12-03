@@ -16,6 +16,7 @@ from mcagent.skills.base import rec
 from mcagent.skills.canopy_escape import CanopyRouteUnavailable, DescendCanopy
 from mcagent.skills.diamond import (
     CraftDiamondGear, MineDiamond, collect_bonus_ores, diamond_armor_equipped, diamond_night_site,
+    _ensure_ore_space,
 )
 from mcagent.skills.diamond_site import DIAMOND_ORES, DiamondStanceBlocked, _approach, _safe_status, _standing
 from mcagent.skills.field import DropNotCollected, SOLID_SURFACE_STANCE
@@ -28,6 +29,7 @@ from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
+from test_declutter import BagWorld
 from test_terrain_view import _Clock
 from test_terrain_view_area2 import _MiningGateway
 
@@ -744,6 +746,38 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual((state.count("tuff"), state.count("diorite"), state.count("raw_iron"),
                           state.count("diamond")), (0, 0, 5, 1))
         world.assert_exhausted()
+
+    def test_ore_space_uses_emergency_clearance_when_normal_quotas_cannot_free_slots(self):
+        world = BagWorld([
+            *(("cobblestone", 64),) * 4, ("dirt", 64), ("raw_copper", 64),
+            ("poppy", 4), ("rotten_flesh", 8), *(("stone", 64),) * 28,
+        ], pos=START)
+        ex, state = world.session()
+
+        drive(_ensure_ore_space(ex, state, "diamond"), ex, state)
+
+        self.assertGreaterEqual(state.inventory["empty_slots"], 2)
+        self.assertEqual([(row["item"], row["count"]) for op, row in world.calls if op == "drop"],
+                         [("poppy", 4), ("rotten_flesh", 8)])
+        self.assertEqual(state.count("cobblestone"), 256)
+
+    def test_emergency_clearance_reduces_stone_after_normal_drop_but_respects_repickup(self):
+        world = BagWorld([*(("cobblestone", 64),) * 5, *(("stone", 64),) * 31], pos=START)
+        full_bag = deepcopy(world.stacks)
+        ex, state = world.session()
+
+        drive(_ensure_ore_space(ex, state, "diamond"), ex, state)
+
+        self.assertEqual([(row["item"], row["count"]) for op, row in world.calls if op == "drop"],
+                         [("cobblestone", 64), ("cobblestone", 192)])
+        self.assertEqual(state.count("cobblestone"), 64)
+        self.assertGreaterEqual(state.inventory["empty_slots"], 2)
+
+        world.stacks = full_bag
+        state.set_inventory(world.inventory())
+        with self.assertRaisesRegex(Replan, "背包已满，先腾格再挖钻"):
+            drive(_ensure_ore_space(ex, state, "diamond"), ex, state)
+        self.assertEqual(ex.acts, ["drop", "drop"])
 
     def test_mine_accepts_a_real_merge_stack_but_not_a_named_diamond(self):
         for named in (False, True):
