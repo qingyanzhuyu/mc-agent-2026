@@ -894,14 +894,17 @@ def move_or_fallback(
     dy = dest[1] - st["pos"][1]
     steep_segment = not long_move and ((hint == "too_low" and dy < -6) or (hint == "too_high" and dy > 6))
     step_rise = cell[1] - block_cell(st["pos"])[1]
-    local_high = (not steep_segment and hint == "too_high" and step_rise <= 6
-                  and nav_control.available(ex))
+    manual_ascent = (not steep_segment and hint == "too_high" and step_rise <= 6
+                     and nav_control.available(ex))
+    local_high = not long_move and manual_ascent
     segment_needed = long_move or steep_segment or (hint != "ok" and distance > 6 and abs(dy) <= 6)
     short_ascent = (prefer_segmented_ascent and hint == "too_high" and step_rise <= 6
                     and not long_move and st.get("on_ground") is True)
     segmented = short_ascent or (segment_needed and not local_high)
     if local_high and not segmented and segment_needed:
         card_hit("C-405", "目标高差可局部爬升，跳过对高处终点的分段寻路")
+    elif long_move and manual_ascent:
+        card_hit("C-692", "远距高差目标不走局部爬升，改用远距分段寻路")
     try_pathfinder = segmented or hint == "ok" or known
     if try_pathfinder:
         try:

@@ -85,6 +85,31 @@ class ReachCheckTests(unittest.TestCase):
                 move.assert_called_once_with(pos=list(target), rng=2, timeout=4 + 28 / 1.8 - 3,
                                              retries=0, stop_on=("hurt", "death"), avoid_recent_stalls=True)
 
+    def test_distant_uphill_furnace_tries_long_segments_then_gateway(self):
+        target = (40, 70, 0)
+        start = (40.5 - math.sqrt(40**2 - 6**2), 64, 0.5)
+        landing = [39.5, 70, 0.5]
+        world = ScriptedWorld(pos=start, blocks={(0, 63, 0): "stone", (39, 69, 0): "stone", target: "furnace"})
+        ex, state = world.session()
+        self.assertEqual(reach_hint(state, target), "too_high")
+
+        def arrive(world, **_):
+            world.st["pos"] = landing
+            return {"pos": landing}
+
+        # No observed intermediate foothold; only the lease's opt-in allows a gateway move.
+        world.queue("move_to", arrive)
+        with patch.object(nav, "move_segmented", wraps=nav.move_segmented) as segments:
+            result, events = self._approach(ex, state, target, rng=2, allow_direct_after_segments=True,
+                                            prefer_segmented_ascent=True)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["pos"], landing)
+        segments.assert_called_once()
+        self.assertEqual(segments.call_args.kwargs["max_hops"], 12)
+        self.assertEqual([move["pos"] for name, move in world.calls if name == "move_to"], [list(target)])
+        self.assertEqual(events, [("pathfinder", True, "arrived")])
+
     def test_segment_failure_does_not_retry_after_deadline_or_hazard(self):
         for hazard in ("deadline", "water", "unsafe_target"):
             with self.subTest(hazard=hazard):
@@ -629,6 +654,20 @@ class ReachCheckTests(unittest.TestCase):
                 self.assertNotIn("dig", ex.acts)
                 self.assertEqual([m["pos"] for name, m in world.calls if name == "move_to"][0], [0.5, 64, 1.5])
                 self.assertEqual(state.pos, list(target))
+
+    def test_near_four_block_rise_uses_local_climb(self):
+        blocks = {(x, 63, 0): "stone" for x in range(5)}
+        blocks.update({(x, 59 + x, 0): "stone" for x in range(5, 9)})
+        ex, state = GridWorld(blocks=blocks).session()
+        target = (8.5, 68, 0.5)
+        with (patch("mcagent.skills.reach_check.nav_control.available", return_value=True),
+              patch("mcagent.skills.reach_check.nav_control.control_climb_stair", side_effect=self._climb)):
+            result, events = self._approach(ex, state, target, allow_edits=False)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["pos"], list(target))
+        self.assertEqual(events, [("pathfinder", False, "too_high"), ("climb_approach", True, "climb_range"),
+                                  ("ascend", True, "arrived")])
 
     def test_distant_high_target_lands_then_approaches_on_a_safe_hop_before_climbing(self):
         blocks = {(x, 63, 0): "stone" for x in range(5)}
