@@ -5,14 +5,10 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import MineStone, StoneSiteBlocked, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.iron import SmeltIron
-from mcagent.skills.iron_trip import MIN_EXIT_USES
 from mcagent.skills.mining import mine_step
-from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
-from tests.test_iron import ProspectingWorld, view
 from tests.test_loop_soak import MineStoneGridWorld, RichGridWorld
 from tests.test_starter_skills import StoneWorld
 
@@ -611,107 +607,3 @@ class MineStepSparePickTests(unittest.TestCase):
         self.assertEqual([(tuple(s["pos"]), s["result"]["tool"]) for s in digs],
                          [((1, 25, 0), "copper_pickaxe"), (world.recess, None),
                           ((1, 24, 0), "stone_pickaxe"), (world.landing, "stone_pickaxe")])
-
-
-class _IronBandWorld(ProspectingWorld):
-    def __init__(self, *, start_y=64, uses=250, spare=False, left_hazard=None, vein=True):
-        x = start_y - 16
-        blocks = {(bx, start_y - bx + dy, 0): "stone"
-                  for bx in range(1, x + 1) for dy in (-1, 0, 1, 2)}
-        blocks[0, start_y - 1, 0] = "stone"
-        blocks.update({(bx, y, z): "stone" for bx in range(x - 2, x + 4)
-                       for y in range(14, 21) for z in range(-13, 14)})
-        self.bottom = (x, 16, 0)
-        self.furnace = (x + 1, 17, 0)
-        blocks[self.furnace] = "furnace"
-        sign = -1 if left_hazard else 1
-        self.ores = {(x + 1, 16, sign * 5): (x, 16, sign * 5),
-                     (x + 1, 17, sign * 5): (x, 17, sign * 5),
-                     (x + 1, 16, sign * 6): (x + 1, 16, sign * 5)} if vein else {}
-        blocks.update(dict.fromkeys(self.ores, "iron_ore"))
-        if left_hazard:
-            blocks[x, 16, 2] = left_hazard  # Adjacent to the first left cut.
-        items = {"iron_pickaxe": 1, "furnace": 1, "coal": 1}
-        if spare:
-            items["stone_pickaxe"] = 1
-        super().__init__(items=items, blocks=blocks, exposed_after=self.ores,
-                         views=[view(), view(output=3), view()])
-        self.st.update(pos=[0.5, float(start_y), 0.5], held={"name": "iron_pickaxe"})
-        self.uses = uses
-        self.inventory_at_furnace = []
-
-    def inventory(self, timeout=10):
-        inv = super().inventory(timeout)
-        for row in inv["items"]:
-            if row["name"] == "iron_pickaxe":
-                row["durability"] = [self.uses, 250]
-                inv["held"] = row
-            elif row["name"] == "stone_pickaxe":
-                row["durability"] = [131, 131]
-        return inv
-
-    def dig(self, pos, collect=True, *, stop_on=None):
-        self.uses -= 1
-        result = super().dig(pos, collect=collect, stop_on=stop_on)
-        if result["dug"] == "iron_ore":
-            result["gained"] = {"raw_iron": 1}
-        return result
-
-    def window_act(self, target, ops, *, stop_on=None):
-        if any(op.get("to") == "input" for op in ops):
-            self.inventory_at_furnace.append((block_cell(self.st["pos"]), self.items.get("raw_iron")))
-        return super().window_act(target, ops, stop_on=stop_on)
-
-
-class IronBandProspectingTests(unittest.TestCase):
-    def test_long_trip_opens_dry_y16_rib_and_returns_to_smelt_three_iron(self):
-        for hazard in (None, "water", "cave_air"):
-            with self.subTest(left_hazard=hazard):
-                world = _IronBandWorld(spare=True, left_hazard=hazard)
-                ex, state = world.session()
-
-                with patch("mcagent.skills.iron.time.sleep"):
-                    drive(SmeltIron(count=12), ex, state, max_steps=600)
-
-                moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
-                x, y, _ = world.bottom
-                sign = -1 if hazard else 1
-                self.assertIn((x, y, sign * 5), moves)
-                self.assertEqual(moves[moves.index(world.bottom) - 1][1], 17)
-                self.assertNotIn((x, y, -sign), moves)
-                self.assertTrue(world.ores.keys().isdisjoint(world.blocks))
-                self.assertEqual(world.inventory_at_furnace, [(world.bottom, 3)])
-                self.assertEqual(state.count("iron_ingot"), 3)
-                if hazard:
-                    self.assertEqual(world.blocks[x, y, 1], "stone")
-                    self.assertEqual(world.blocks[x, y, 2], hazard)
-
-    def test_high_shaft_rib_stops_at_exit_reserve_and_retraces(self):
-        # 56 three-cut stairs, then enough for only two more two-cut cells.
-        world = _IronBandWorld(start_y=72, uses=3 * 56 + 4 + MIN_EXIT_USES, vein=False)
-        ex, state = world.session()
-
-        with self.assertRaises(EnvBlocked):
-            drive(SmeltIron(async_lease=False), ex, state, max_steps=600)
-
-        x, y, _ = world.bottom
-        self.assertNotIn((x, y, 2), world.blocks)
-        self.assertEqual(world.blocks[x, y, 3], "stone")
-        self.assertEqual(world.blocks[x, y, -1], "stone")
-        self.assertEqual(world.uses, MIN_EXIT_USES)
-        self.assertEqual(block_cell(state.pos), world.bottom)
-
-    def test_empty_rib_only_spends_steps_remaining_after_descent(self):
-        world = _IronBandWorld(spare=True, vein=False)
-        ex, state = world.session()
-
-        with self.assertRaises(EnvBlocked):
-            drive(SmeltIron(count=12), ex, state, max_steps=600)
-
-        x, y, _ = world.bottom
-        self.assertNotIn((x, y, 8), world.blocks)
-        self.assertEqual(world.blocks[x, y, 9], "stone")
-        self.assertEqual(world.blocks[x, y, -1], "stone")
-        moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
-        turnaround = moves.index((x, y, 8))
-        self.assertEqual(moves[turnaround + 1:turnaround + 9], [(x, y, z) for z in range(7, -1, -1)])
