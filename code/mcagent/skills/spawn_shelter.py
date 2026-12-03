@@ -22,6 +22,7 @@ from .registry import register
 from .shelter_site import (
     Cell,
     DoorDirection,
+    ShelterTerrainBlocked,
     confirm_shelter_stance,
     evaluate_shelter_site,
     is_clearable_cover,
@@ -60,6 +61,8 @@ _SITE_SEARCH_ATTEMPTS = 3
 _SITE_SEARCH_PAUSE_S = 60.0
 _SITE_SEARCH_PAUSE_DIST = 12.0
 _SITE_SEARCH_PAUSE_REASON = "此接近区域的避难所地基选址暂挂"
+_TERRAIN_PAUSE_DIST = 24
+_TERRAIN_PAUSE_REASON = "此区域未找到可用避难所地基，暂缓重扫"
 _SITE_SEARCH_FAILED = "多个避难所地基不可达或无法试放"
 _PROBE_PASSABLE = AIR | PASSABLE_COVER
 _NO_COLLECT_COVER = frozenset({
@@ -127,6 +130,22 @@ def _pause_site_search(state: "State", scope: tuple, departure: Point3, failed_s
         default=math.inf,
     )
     state._shelter_site_search_pause = _SiteSearchPause(scope, departure, min(now + _SITE_SEARCH_PAUSE_S, expires_at))
+
+
+def _terrain_scan_paused(state: "State", st: Mapping[str, Any]) -> bool:
+    pause = getattr(state, "_shelter_terrain_pause", None)
+    if pause is None or monotonic() >= pause.retry_at or pause.scope != _shelter_scope(state, st):
+        return False
+    try:
+        x, _, z = block_cell(st.get("pos"))
+    except Replan:
+        return True  # No observed horizontal movement.
+    sx, _, sz = pause.departure
+    if math.hypot(x - sx, z - sz) > _TERRAIN_PAUSE_DIST:
+        return False
+    if x // 16 != sx // 16 or z // 16 != sz // 16:
+        card_hit("C-499", "跨区块但未离开地基扫描失败区，保持选址退避")
+    return True
 
 
 def _dry_grounded(st: Mapping[str, Any]) -> bool:
@@ -659,6 +678,8 @@ class BuildSpawnShelter(Skill):
             camp = memo_for(state).get_camp(dimension=dim)
             if isinstance(camp, Mapping) and int(camp.get("shelter_tier", 0)) >= 1:
                 return "主世界已建成 Tier 1 或更高等级的避难所"
+            if _terrain_scan_paused(state, st):
+                return _TERRAIN_PAUSE_REASON
             if (pause := _site_search_pause(state, st)) is not None and monotonic() < pause.retry_at:
                 return _SITE_SEARCH_PAUSE_REASON
         return ""
@@ -684,6 +705,8 @@ class BuildSpawnShelter(Skill):
             return
         if dim != "overworld":
             raise Replan("tier1_shelter 模式仅在主世界执行")
+        if _terrain_scan_paused(state, st):
+            raise Replan(_TERRAIN_PAUSE_REASON)
 
         scope = _shelter_scope(state, st)
         pause = _site_search_pause(state, st)
@@ -707,7 +730,11 @@ class BuildSpawnShelter(Skill):
             try:
                 site = select_shelter_site(ex, state, dim, excluded=excluded | blocked)
             except EnvBlocked as exc:
-                if blocked or pause is not None:
+                if isinstance(exc, ShelterTerrainBlocked):
+                    _check_site_world(state, state.snapshot(), scope)
+                    state._shelter_terrain_pause = _SiteSearchPause(scope, exc.origin, monotonic() + exc.retry_after_s)
+                    card_hit("C-499", "已加载地形无可用地基，暂缓同区重扫")
+                elif blocked or pause is not None:
                     _check_site_world(state, state.refresh_status(ex.client, max_age_s=0), scope)
                     _pause_site_search(state, scope, departure, failed_sites)
                     card_hit("C-264", "地基扫描耗尽，同接近区域暂挂")

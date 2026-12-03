@@ -275,8 +275,11 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
         self.now = 1120.0
         world.blocks.clear()
         world.invalidate_block_cache(full=True)
-        self.cannot_build(ex, state)
+        with self.assertRaisesRegex(EnvBlocked, "选址预算内"):
+            drive(BuildSpawnShelter(), ex, state)
         self.assertEqual(self.select.call_count, 3)
+        self.assertFalse(BuildSpawnShelter().can_start(state))
+        self.now += 60
         self.assertFalse(BuildSpawnShelter().can_start(state))
 
     def test_not_ready_block_read_does_not_rearm_expired_pause(self):
@@ -330,14 +333,70 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
                             select_shelter_site(ex, state, "overworld")
                         self.assertNotIsInstance(raised.exception, EnvBlocked)
 
-    def test_static_shortage_is_still_environment_blocked(self):
-        world = _ShelterRouteWorld(items={"cobblestone": 64})
+    def test_static_shortage_defers_rescans_after_crossing_a_chunk(self):
+        for wake in ("expiry", "distance", "world"):
+            with self.subTest(wake=wake):
+                self.now = 1000.0
+                calls = self.select.call_count
+                world = GridWorld(items={"cobblestone": 64})
+                ex, state = self.session(world)
+                memo_for(state).set_camp([4, 64, 0], dimension="overworld")
+                planner = RulePlanner(registry={BuildSpawnShelter.name: BuildSpawnShelter}, clock=lambda: self.now)
+                skill = planner._try_make(BuildSpawnShelter.name, None, state)
+                self.assertIsInstance(skill, BuildSpawnShelter)
+                with self.assertRaisesRegex(EnvBlocked, "选址预算内") as raised:
+                    drive(skill, ex, state)
+                self.assertEqual(raised.exception.missing_predicate, "shelter_flat_site")
+                planner.record_environment_block(skill, raised.exception, state)
+
+                world.st["pos"][0] += 16
+                world.st["pos"][1] += 20
+                state.set_status(world.status())
+                self.now += 30
+                planner.refresh_environment_blocks(state)
+                self.assertIsNone(planner._try_make(BuildSpawnShelter.name, None, state))
+                self.cannot_build(ex, state)
+                self.assertEqual(self.select.call_count, calls + 1)
+                self.assertEqual(ex.acts, [])
+
+                if wake == "expiry":
+                    self.now = 1179.99
+                    self.assertFalse(BuildSpawnShelter().can_start(state))
+                    self.now = 1180.0
+                elif wake == "distance":
+                    world.st["pos"][0] += 8
+                    state.set_status(world.status())
+                    self.assertFalse(BuildSpawnShelter().can_start(state))
+                    world.st["pos"][0] += 1
+                else:
+                    state.set_status({**world.status(), "dimension": "the_nether"})
+                state.set_status(world.status())
+                planner.refresh_environment_blocks(state)
+                retry = planner._try_make(BuildSpawnShelter.name, None, state)
+                self.assertIsInstance(retry, BuildSpawnShelter)
+                with self.assertRaisesRegex(EnvBlocked, "选址预算内"):
+                    drive(retry, ex, state)
+                self.assertEqual(self.select.call_count, calls + 2)
+                self.assertFalse(BuildSpawnShelter().can_start(state))
+
+    def test_one_unloaded_priority_column_can_be_retried_right_after_loading(self):
+        world = GridWorld(pos=(64.5, 64, 0.5), blocks=_floor(64), items={"cobblestone": 64})
         ex, state = self.session(world)
-        with self.assertRaises(EnvBlocked) as raised:
-            drive(BuildSpawnShelter(), ex, state)
-        self.assertEqual(raised.exception.missing_predicate, "shelter_flat_site")
-        self.assertEqual(raised.exception.wake_on, "chunk_moved")
-        self.assertTrue(BuildSpawnShelter().can_start(state))
+        get_block = world.get_block
+
+        def read(pos):
+            if pos[0] // 16 == 4:
+                raise ApiError("not_loaded", "current chunk still loading")
+            return get_block(pos)
+
+        with patch.object(world, "get_block", new=read):
+            with self.assertRaisesRegex(Replan, "not_loaded") as raised:
+                drive(BuildSpawnShelter(), ex, state)
+        self.assertNotIsInstance(raised.exception, EnvBlocked)
+        skill = BuildSpawnShelter()
+        self.assertTrue(skill.can_start(state))
+        drive(skill, ex, state)
+        self.assertEqual(skill.verify_done(state), "")
 
     def test_third_approach_interruption_does_not_count_as_site_exhaustion(self):
         for code in ("interrupted", "not_ready"):

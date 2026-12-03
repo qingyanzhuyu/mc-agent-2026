@@ -57,6 +57,7 @@ from ..skills.pick_budget import (
 from ..skills.safety_escape import BlockReader, head_in_water
 from ..skills.recipes import RECIPES
 from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_trapped
+from ..skills.shelter_site import ShelterTerrainBlocked
 from ..skills.shelter_work import (
     NIGHT_FALLBACK_COBBLE_CAP,
     night_pickaxe_target, shelter_mining_allowed, shelter_mining_safety_pause, shelter_mining_suspended,
@@ -1249,8 +1250,8 @@ class RulePlanner:
             self._last_selected_goal_id = None
             return
         self.clear_observation_streak(key)
-        if error.wake_on == "food_lease_ready" or isinstance(error, CopperLoadSiteBlocked):
-            # The local station gate already retains the wake evidence.
+        if error.wake_on == "food_lease_ready" or isinstance(error, (CopperLoadSiteBlocked, ShelterTerrainBlocked)):
+            # The skill owns wake conditions; a generic block would outlive them.
             self._last_selected_goal_id = None
             return
         now = self._clock()

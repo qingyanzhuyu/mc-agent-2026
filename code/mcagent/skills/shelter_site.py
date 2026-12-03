@@ -63,7 +63,9 @@ _SCAN_SECONDS = 15.0
 # Count decision reads, independent of how the evidence was fetched.
 _MAX_SELECTION_READS = 499
 _MAX_COLD_UNLOADED_CHUNKS = 3
-_INCOMPLETE_SCAN_UNLOADED_READS = 6
+_TERRAIN_RETRY_S = 180.0
+_NO_SITE = "选址预算内未找到平坦或可轻量整平的干燥 5×5 避难所地基"
+_SEARCH_VOLUME = "营地、当前位置与出生点外缘（最多 25 候选、15 秒选址窗口）"
 _CHUNKS_LOADING = "避难所选址期间周围区块尚未加载完成 (not_loaded)"
 MAX_PAD_CELLS = 10
 MAX_TRIM_CELLS = 10
@@ -72,6 +74,15 @@ MAX_TOTAL_EDITS = 14
 
 class _SiteScanLimit(Exception):
     """Stop scanning and keep the best fully evaluated site."""
+
+
+class ShelterTerrainBlocked(EnvBlocked):
+    """A loaded, unfiltered terrain scan found no valid foundation."""
+
+    def __init__(self, origin: Cell):
+        super().__init__(_NO_SITE, missing_predicate="shelter_flat_site", searched_volume=_SEARCH_VOLUME,
+                         wake_on="cooldown", retry_after_s=_TERRAIN_RETRY_S)
+        self.origin = origin
 
 
 def is_clearable_cover(name: str) -> bool:
@@ -341,7 +352,6 @@ def select_shelter_site(
     remaining_reads = _MAX_SELECTION_READS
     observed: dict[Cell, dict] = {}
     unloaded_chunks: set[tuple[int, int]] = set()
-    unavailable_reads = 0
     read_succeeded = False
     seen: set[Cell] = set()
     best = None
@@ -361,7 +371,7 @@ def select_shelter_site(
         )
 
     def read(cell: Cell) -> dict:
-        nonlocal remaining_reads, unavailable_reads, read_succeeded
+        nonlocal remaining_reads, read_succeeded
         check_deadline()
         if remaining_reads == 0:
             raise _SiteScanLimit
@@ -370,7 +380,6 @@ def select_shelter_site(
         chunk = (cell[0] // 16, cell[2] // 16)
         if chunk in unloaded_chunks:
             card_hit("C-419", "跳过本轮已确认未加载区块的重复查块")
-            unavailable_reads += 1
             return {}
         if (block := observed.get(cell)) is not None:
             read_succeeded = True
@@ -384,7 +393,6 @@ def select_shelter_site(
             if exc.code != "not_loaded":
                 raise
             unloaded_chunks.add(chunk)
-            unavailable_reads += 1
             if not read_succeeded and len(unloaded_chunks) >= _MAX_COLD_UNLOADED_CHUNKS:
                 card_hit("C-419", "选址未读到已加载方块，连续三个区块未加载，停止扫描")
                 raise Replan(_CHUNKS_LOADING) from exc
@@ -439,14 +447,16 @@ def select_shelter_site(
 
     if best is not None:
         return best
-    if unavailable_reads and (not read_succeeded or unavailable_reads >= _INCOMPLETE_SCAN_UNLOADED_READS):
+    if unloaded_chunks:
         card_hit("C-419", "选址无可用地基且区块观测不足，改为临时重规划")
         raise Replan(_CHUNKS_LOADING)
+    if read_succeeded and not excluded:
+        raise ShelterTerrainBlocked(cur)
 
     raise EnvBlocked(
-        "选址预算内未找到平坦或可轻量整平的干燥 5×5 避难所地基",
+        _NO_SITE,
         missing_predicate="shelter_flat_site",
-        searched_volume="营地、当前位置与出生点外缘（最多 25 候选、15 秒选址窗口）",
+        searched_volume=_SEARCH_VOLUME,
         wake_on="chunk_moved",
     )
 
