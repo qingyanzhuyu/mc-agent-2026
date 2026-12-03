@@ -367,6 +367,8 @@ def _pick_overworld_waypoint(
     reason = "体检扇区普通落脚、扩展高度与深层"
     client = ex.client
     terrain = has_terrain_view(client)
+    # Share one rolling-window wait budget across both height stages.
+    token_wait_until = client.terrain_view.now() + 1.1 if terrain else None
     names: dict[_Cell, str] = {}
     blocks: dict[_Cell, dict] = {}
 
@@ -388,15 +390,26 @@ def _pick_overworld_waypoint(
                                          dimension="overworld", reason=reason)
         return name_at(cell) != OCCLUDED and is_safe_solid_floor(blocks[cell])
 
+    def mark_token_wait() -> None:
+        card_hit("C-731", "主世界路点预取区块段短等令牌回补")
+
     canopy = None
     for extended, (offsets, ys, probe_ys) in enumerate(stages):
         probe = [(x, y, z) for x, z in columns for y in probe_ys]
         if not extended:
             probe.extend(floors)
         if terrain:
-            names.update(section_names(client, probe, dimension="overworld", reason=reason))
+            names.update(section_names(
+                client, probe, dimension="overworld", reason=reason,
+                token_wait_until=token_wait_until, on_token_wait=mark_token_wait,
+            ))
+            terrain = client.supports("get_section") is not False
+        if terrain:
+            # Missing section evidence is unknown, not a reason to point-read a whole column.
+            if any(cell not in names for cell in probe):
+                card_hit("C-731", "主世界路点区块段缺格保留未知，不逐格补查")
             blocks.update(terrain_blocks(
-                client, (cell for cell in probe if names.get(cell) in (None, "snow")),
+                client, (cell for cell in probe if names.get(cell) == "snow"),
                 names={}, dimension="overworld", reason=reason,
             ))
         else:

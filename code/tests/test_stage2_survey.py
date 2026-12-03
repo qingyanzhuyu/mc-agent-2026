@@ -828,14 +828,14 @@ class SurveyIslandSkillTests(unittest.TestCase):
         self.assertTrue(memo.biomes(dimension="overworld"))
         self.assertGreater(voxel_cache_for(state).stats()["ingested"], 0)
 
-    def _terrain_session(self):
+    def _terrain_session(self, *, y=69, clock=None):
         gateway = _Gateway()
-        gateway.position[1] = 69.0
-        gateway.blocks[(0, 68, 0)] = "stone"
+        gateway.position[1] = float(y)
+        gateway.blocks[(0, y - 1, 0)] = "stone"
         client = Client(Config("http://example.invalid", "", "", block_cache_ttl_s=15), log=lambda _: None)
         self.addCleanup(client.session.close)
         client._call = gateway
-        client.terrain_view = type(client.terrain_view)(client, clock=_Clock())
+        client.terrain_view = type(client.terrain_view)(client, clock=_Clock() if clock is None else clock)
         state = State()
         state.refresh_status(client, max_age_s=0)
         return Executor(client, state), state, gateway
@@ -876,6 +876,60 @@ class SurveyIslandSkillTests(unittest.TestCase):
         )
         self.assertEqual(gateway.reads, {unsafe_floor: 1})
         self.assertIn((1, 3, 0), gateway.sections)
+
+    def test_expanded_waypoint_waits_for_section_tokens_instead_of_point_reads(self):
+        clock = _Clock()
+        ex, state, gateway = self._terrain_session(y=85, clock=clock)
+        columns = tuple((x, 0) for x in range(16, 113, 16))
+        gateway.blocks[(112, 78, 0)] = "stone"  # Landing in the last column, below the ordinary window.
+        issued_at = []
+        gateway.on_section = lambda: issued_at.append(clock())
+        started = clock()
+
+        with patch("mcagent.skills.terrain_view.time.sleep", side_effect=clock.advance):
+            waypoint = _pick_overworld_waypoint(
+                ex, state, tuple(gateway.position), columns, (0, 1, -1), check_void=True,
+            )
+
+        self.assertEqual(waypoint, [112.5, 79.0, 0.5])
+        expected_sections = {(cx, cy, 0): 1 for cx in range(1, 8) for cy in (3, 4, 5)}
+        expected_sections[(0, 5, 0)] = 1
+        self.assertEqual(gateway.sections, expected_sections)
+        self.assertEqual(sum(at < started + 1 for at in issued_at), 15)
+        self.assertLessEqual(clock(), started + 1.1)
+        self.assertFalse(gateway.reads)
+
+    def test_waypoint_leaves_unobserved_sections_unknown_when_shared_wait_expires(self):
+        clock = _Clock()
+        ex, state, gateway = self._terrain_session(y=85, clock=clock)
+        columns = tuple((x, 0) for x in range(16, 113, 16))
+        # Another reader uses the current rolling window; both height stages
+        # must share the next one instead of opening a third.
+        ex.client.terrain_view.prefetch(
+            (16 * cx, 64, 16 * cz) for cx in range(1, 6) for cz in range(1, 4)
+        )
+        gateway.blocks[(112, 78, 0)] = "stone"
+        started = clock()
+
+        with patch("mcagent.skills.terrain_view.time.sleep", side_effect=clock.advance):
+            waypoint = _pick_overworld_waypoint(
+                ex, state, tuple(gateway.position), columns, (0, 1, -1), check_void=True,
+            )
+
+        self.assertIsNone(waypoint)
+        self.assertNotIn(columns[-1], memo_for(state).void_edges())
+        self.assertLessEqual(clock(), started + 1.1)
+        self.assertFalse(gateway.reads)
+
+    def test_waypoint_keeps_point_read_compatibility_when_sections_are_unsupported(self):
+        ex, state, gateway = self._terrain_session()
+        gateway.section_errors[(1, 4, 0)] = ApiError("unknown_api", "section endpoint unavailable")
+        gateway.blocks[(16, 68, 0)] = "stone"
+
+        self.assertEqual(
+            _pick_overworld_waypoint(ex, state, tuple(gateway.position), ((16, 0),), (0, 1, -1), check_void=True),
+            [16.5, 69.0, 0.5],
+        )
 
     def test_survey_island_sweeps_all_sectors_avoids_hazards_and_records_landmarks(self) -> None:
         world = self._build_overworld_survey_world()
