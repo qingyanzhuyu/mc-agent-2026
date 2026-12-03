@@ -68,6 +68,10 @@ _UNSTABLE_SHORE = frozenset({"sand", "red_sand", "gravel"})
 _CARDINALS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _SWIM_YAWS: tuple[float, ...] = (0.0, math.pi / 2, math.pi, -math.pi / 2)
 _BLIND_SWIM_LEG_PULSES = 4
+_SHORELESS_RADIUS = 16.0  # Matches the offshore shore radar, not the current foot cell.
+_SHORELESS_WINDOW_S = 30.0
+_SHORELESS_COOLDOWN_S = 60.0
+_SHORELESS_MAX_COOLDOWN_S = 300.0
 _BLIND_SWIM_TURN = math.pi * (3 - math.sqrt(5))  # Golden angle: successive legs do not close a square.
 _SWIM_DETOURS = (0.0, math.pi / 4, -math.pi / 4, math.pi / 2, -math.pi / 2)
 _SPAWN_NEAR_DIST = 3.5
@@ -116,6 +120,9 @@ class _OpenWaterSearch:
     spawn_stalled: bool = False
     spawn_retreat: _SpawnRetreat | None = None
     bypassed_shore: Cell | None = None
+    shoreless_origin: tuple[float, float, float] | None = None
+    shoreless_until: float = 0.0
+    shoreless_delay_s: float = 0.0
 
 
 _OPEN_WATER_SEARCHES: WeakKeyDictionary[State, _OpenWaterSearch] = WeakKeyDictionary()
@@ -192,6 +199,52 @@ def bypassed_ocean_bank(state: "State") -> Cell | None:
     if search is not None and search.scope == state.world_scope():
         return search.bypassed_shore
     return None
+
+
+def _near_shoreless_origin(search: _OpenWaterSearch, pos: tuple[float, float, float]) -> bool:
+    origin = search.shoreless_origin
+    return (origin is not None
+            and abs(pos[1] - origin[1]) <= 1.5
+            and math.hypot(pos[0] - origin[0], pos[2] - origin[2]) < _SHORELESS_RADIUS)
+
+
+def open_water_surface_cooling(state: "State", st: Mapping[str, Any]) -> bool:
+    """Only defer landing while afloat; a new submersion does not erase the shore miss."""
+    search = _OPEN_WATER_SEARCHES.get(state)
+    if search is None or search.scope != state.world_scope():
+        return False
+    if st.get("in_water") is False and st.get("on_ground") is True:
+        search.shoreless_origin = None
+        return False
+    return (search.shoreless_delay_s > 0 and time.monotonic() < search.shoreless_until
+            and st.get("in_water") is True and st.get("submerged") is False
+            and (pos := _valid_vec3(st.get("pos"))) is not None
+            and _near_shoreless_origin(search, pos))
+
+
+def _breathing_at_surface(ex: "Executor", st: dict) -> bool:
+    from .safety_escape import _read_head_cell, head_in_water
+
+    return (st.get("in_water") is True and st.get("submerged") is False
+            and head_in_water(st, lambda cell: _read_head_cell(ex.client, cell)) is not True)
+
+
+def _note_shoreless_surface(search: _OpenWaterSearch, pos: tuple[float, float, float]) -> None:
+    now = time.monotonic()
+    delay = search.shoreless_delay_s
+    # A first miss expires in 30 s; a failed probe shortly after cooldown
+    # instead lengthens it. This bounds retries even over an entire soak segment.
+    if (not _near_shoreless_origin(search, pos)
+            or now >= search.shoreless_until + (_SHORELESS_WINDOW_S if delay else 0.0)):
+        search.shoreless_origin = pos
+        search.shoreless_until = now + _SHORELESS_WINDOW_S
+        search.shoreless_delay_s = 0.0
+    elif not delay or now >= search.shoreless_until:
+        delay = min(_SHORELESS_MAX_COOLDOWN_S, max(_SHORELESS_COOLDOWN_S, delay * 2))
+        search.shoreless_origin = pos
+        search.shoreless_until = now + delay
+        search.shoreless_delay_s = delay
+        card_hit("C-730", f"同一开阔水域仍无可达岸且已能呼吸，登岸退避 {delay:g} 秒")
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -1524,7 +1577,67 @@ def _approach_shore(
     return _refresh_status(ex, state), shore
 
 
-def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10) -> Generator[dict, None, bool]:
+def _board_emergency_boat(ex: "Executor", state: "State", st: dict, cache: Any, dim: str) -> Generator[dict, None, bool]:
+    from .expedition_water import _boat_reachable, _boats, _source
+    from .recipes import BOAT_PLANKS
+
+    boat = next((name for name in BOAT_PLANKS if state.count(name)), None)
+    if boat is None or (pos := _valid_vec3(st.get("pos"))) is None or st.get("in_vehicle"):
+        return False
+    x, _, z = block_cell(pos)
+    y = SEA_SURFACE_Y - 1
+    targets = [(x + 2 * dx, y, z + 2 * dz) for dx, dz in _CARDINALS]
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        ((tx + dx, h, tz + dz) for tx, _, tz in targets
+         for dx in (-1, 0, 1) for dz in (-1, 0, 1) for h in (y, y + 1)),
+        reason="水面应急放船的实测水源与净空", fresh=True, need_props=lambda name: name == "water",
+    )
+    for target in targets:
+        tx, _, tz = target
+        if (is_protected_cell(target) or not can_reach_block(
+                ex, st, target, reach=PLACE_EYE_REACH, passable=_COVERED_AIR | {"water"},
+                reject_waterlogged=True)):
+            continue
+        if all(_source(read((tx + dx, y, tz + dz)) or {}) and
+               _covered_block_name(read((tx + dx, y + 1, tz + dz))) in _COVERED_AIR
+               for dx in (-1, 0, 1) for dz in (-1, 0, 1)):
+            break
+    else:
+        return False
+
+    scope = state.world_scope()
+    stop_on = ("hurt", "death")
+    source = "off-hand" if bare((state.inventory.get("offhand") or {}).get("name")) == boat else None
+    card_hit("C-730", "无可达岸，优先在已核验净空的近处水面放船")
+    try:
+        receipt = ex.use_item(boat, target={"pos": list(target)}, source=source, stop_on=stop_on)
+    except Replan as err:
+        if _is_preemption(err):
+            raise
+        yield rec("use_item", item=boat, pos=target, error_code=failure(err)[0])
+        return False
+    yield rec("use_item", receipt, item=boat, pos=target)
+    entity_id = (receipt.get("entity") or {}).get("id")
+    st = _refresh_status(ex, state)
+    pos = _valid_vec3(st.get("pos"))
+    if (type(entity_id) is not int or state.world_scope() != scope or not _water_escape_active(st, dim)
+            or st.get("in_water") is not True or st.get("submerged") is not False or pos is None):
+        return False
+    if not any(i == entity_id and math.dist(pos, hull) <= 2.8 and _boat_reachable(ex, st, hull, 3.25)
+               for i, hull in _boats(ex, boat)):
+        return False
+    if not (yield from _exec_step("interact", lambda: ex.interact(entity_id=entity_id, stop_on=stop_on),
+                                  surface_boat=entity_id)):
+        return False
+    st = _refresh_status(ex, state)
+    vehicle = st.get("in_vehicle")
+    return (state.world_scope() == scope and _water_escape_active(st, dim) and st.get("submerged") is False
+            and isinstance(vehicle, Mapping) and vehicle.get("id") == entity_id)
+
+
+def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10,
+                          stop_at_open_water: bool = False) -> Generator[dict, None, bool]:
     """优先经可攀登干岸脱水；潜水时先上浮或走有顶水路，再考虑垫脚。"""
     st = _refresh_status(ex, state)
     dim = str(st.get("dimension") or "overworld")
@@ -1537,6 +1650,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
     steps_left = max(0, int(max_steps))
     roof_attempted = bank_dug = False
     surface_pulsed = False
+    boat_attempted = False
 
     def active() -> bool:
         return _water_escape_active(st, dim)
@@ -1614,6 +1728,9 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
         nh_dist_raw = nh_cur.get("dist") if nh_cur else None
         nh_dist = float(nh_dist_raw) if isinstance(nh_dist_raw, (int, float)) and not isinstance(nh_dist_raw, bool) else 99.0
         recent_hurt = state.get_recent_hurt(max_age_s=6.0) if hasattr(state, "get_recent_hurt") else None
+        if (stop_at_open_water and st.get("submerged") is False
+                and isinstance(recent_hurt, dict) and bare(recent_hurt.get("source")) == "drown"):
+            recent_hurt = None  # Air has been restored; old drowning damage is not an attacker to flee.
         under_hostile_fire = (nh_cur is not None and nh_dist <= 16.0) or isinstance(recent_hurt, dict)
         flee_thresh = effective_hostile_flee_dist(state, nh_name) if nh_cur else 9.0
         # 仅当敌怪真正进入逃跑预警圈（nh_dist < flee_thresh）或 6s 内刚受击时，浮水态才转交 _flee_hostile；
@@ -1809,6 +1926,28 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                 yaw, search, mode = _open_water_heading(
                     ex, state, cache, dim, p_cur, hostile_pos, tried_shores, submerged=bool(st.get("submerged")),
                 )
+                if (stop_at_open_water and mode in ("blind", "spawn") and dim == "overworld"
+                        and p_cur is not None and SEA_SURFACE_Y - 2 <= p_cur[1] < SEA_SURFACE_Y + 1
+                        and cur_cell is not None and _over_deep_water(ex, cache, dim, cur_cell)
+                        and _breathing_at_surface(ex, st)):
+                    if open_water_surface_cooling(state, st):
+                        return False
+                    # Neither the local scan nor the offshore radar found a usable stance.
+                    # Do not spend the emergency budget swimming without an observed shore.
+                    scope = state.world_scope()
+                    if not boat_attempted:
+                        boat_attempted = True
+                        if (yield from _board_emergency_boat(ex, state, st, cache, dim)):
+                            return True
+                        st = state.snapshot()
+                    if state.world_scope() != scope or not active():
+                        return False
+                    if (not st.get("in_vehicle") and _breathing_at_surface(ex, st)
+                            and (pos := _valid_vec3(st.get("pos"))) is not None
+                            and math.dist(pos, p_cur) < 2):
+                        _note_shoreless_surface(search, pos)
+                        return False
+                    continue  # A boat action changed the observed stance; rescan before doing anything else.
                 ok, err_code = yield from _control_step(ex, forward=True, jump=mode != "retreat", yaw=yaw, ms=600)
                 st = _refresh_status(ex, state)
                 if not ok and err_code == "unsupported_api":
@@ -5019,12 +5158,15 @@ def escape_hazard_step(
         return (yield from _escape_in_wall(ex, state))
     if intent == "surface" and state.st.get("submerged") and (yield from _surface_deep_ocean(ex, state)):
         st = state.snapshot()
+        if open_water_surface_cooling(state, st) and _breathing_at_surface(ex, st):
+            card_hit("C-730", "物理上浮仍立即执行，恢复呼吸后不重跑冷却中的登岸")
+            return True
         if st.get("in_water") is False and st.get("on_ground") is False:
             card_hit("C-566", "上浮短暂离水但尚未落地，复查是否回沉")
         if st.get("in_water") or st.get("on_ground") is not True:
             card_hit("C-543", "深水上浮后未确认脱水，接续登岸")
     if intent in ("surface", "escape_water"):
-        return (yield from escape_water_to_shore(ex, state))
+        return (yield from escape_water_to_shore(ex, state, stop_at_open_water=intent == "surface"))
     if intent in ("douse", "escape_lava"):
         return (yield from _douse_or_escape_lava(ex, state))
     if intent == "flee":

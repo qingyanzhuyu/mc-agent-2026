@@ -32,6 +32,7 @@ from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_gro
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
+from ..skills.escape import open_water_surface_cooling
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import FurnaceLease, best_fuel_for
 from ..skills.iron import SmeltIron, departure_iron_lease, has_active_iron_lease, has_ready_iron_lease
@@ -475,7 +476,7 @@ def _extract_escape_intent(
             return "flee", f"{hname or 'hostile'} 距离 {hdist:g}"
     if st.get("on_fire") and not st.get("in_water"):
         return "douse", "on_fire"
-    if st.get("in_water"):
+    if st.get("in_water") and not st.get("in_vehicle"):
         if state.get_recent_hurt(max_age_s=6.0):
             return "surface", "in_water_recent_hurt"
         if night_water:
@@ -1864,6 +1865,7 @@ class RulePlanner:
         if read_block is None:
             read_block = self._read_block
         physical_hazard = _requires_physical_escape(state.st, read_block=read_block)
+        open_water_backoff = not physical_hazard and open_water_surface_cooling(state, state.st)
         stall_backoff = not physical_hazard and flee_stall_active(state)
         if close_only and fight is None and not physical_hazard and not stall_backoff:
             return None
@@ -1910,6 +1912,8 @@ class RulePlanner:
                 and is_daytime(state) is False):
             state.note_night_water_escape()
         defer_surface = floating and self._floating_surface.defers(self._clock())
+        if open_water_backoff and (floating or after_drowning):
+            return PlanDecision(None, "idle", "开阔水域无可达干岸，浮面等待复查", safety_escape=True)
         stalled_flee = intent == "flee" and stall_backoff
         esc = None if defer_surface or stalled_flee else self._build_emergency_escape(intent, state, confirmed=confirmed)
         if esc is not None:

@@ -208,6 +208,7 @@ class EmergencyEscape(Skill):
     _contact_fire: bool = False
     _read_surface_block: BlockReader | None = None
     _surface_from_below: bool = False
+    _surface_boat_id: int | None = None
 
     @staticmethod
     def _has_active_hazard(state: Any) -> bool:
@@ -304,6 +305,8 @@ class EmergencyEscape(Skill):
                                 cover_ok = True
                             if step.get("op") == "ranged_pit_exit":
                                 pit_exit = step.get("threat_id")
+                            if intent == "surface" and step.get("op") == "interact":
+                                self._surface_boat_id = step.get("surface_boat")
                         yield step
                 finally:
                     close = getattr(gen, "close", None)
@@ -321,6 +324,8 @@ class EmergencyEscape(Skill):
                     raise Replan("接触火焰脱险未完成：安全短控不可用")
                 ok = yield from _fallback_escape_step(ex, state, intent)
             if intent == "surface":
+                if not ok:
+                    self._surface_boat_id = None
                 if reason := self.verify_done(state):
                     raise Replan(reason)
                 # C-515 can complete surfacing while the bot is still swimming.
@@ -354,6 +359,10 @@ class EmergencyEscape(Skill):
             return "" if self._wall_cleared and state.get_in_wall() is None else "窒息未解除：尚未确认净空且无新受伤"
 
         if intent == "surface":
+            vehicle = st.get("in_vehicle")
+            if (self._surface_boat_id is not None and isinstance(vehicle, Mapping)
+                    and vehicle.get("id") == self._surface_boat_id and st.get("submerged") is False):
+                return ""  # Verified aboard; do not require or report a dry landing.
             if not self._surface_from_below:
                 if st.get("in_water") is True:
                     card_hit("C-445", "浮水登岸结束时身体仍在水中，不记为完成")
