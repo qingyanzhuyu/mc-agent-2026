@@ -4196,6 +4196,9 @@ class MineStone(Skill):
                 time.sleep(0.05)
                 st = state.refresh_status(ex.client, max_age_s=0)
             check_stair(st)
+            if has_active_furnace_lease(state, pos):
+                card_hit("C-494", "开阶发刀或补挖前发现活跃熔炉租约，放弃该列")
+                raise MineStepUnsafe("cut", "阶梯挖掘格已有活跃熔炉租约")
             if _is_under_feet(st.get("pos") or state.pos, pos):
                 raise MineStepUnsafe("cut", "拒绝挖阶梯脚下方块")
             # 装备或恢复移动期间方块可能变化，不能按旧方块的镐级发刀。
@@ -4263,14 +4266,29 @@ class MineStone(Skill):
                     if not memo.is_blocked(cell, dimension=dim, category="stone", unreachable_cooldown_s=0):
                         memo.mark_unreachable(cell, dimension=dim, category="stone", error_code=code)
 
-    def _stone_available(self, pos, memo, bad_positions, dim) -> bool:
+    @staticmethod
+    def _stone_cell_protected(state, pos, lease_hit: str, *, stair: bool = False) -> bool:
+        if _is_protected(pos, state=state):
+            if has_active_furnace_lease(state, pos):
+                card_hit("C-494", lease_hit)
+            return True
+        if stair:
+            x, y, z = pos
+            # 脚格已检查；余下三格覆盖净空和紧邻顶板。
+            if any(has_active_furnace_lease(state, (x, y + dy, z)) for dy in (1, 2, 3)):
+                card_hit("C-494", lease_hit)
+                return True
+        return False
+
+    def _stone_available(self, state, pos, memo, bad_positions, dim) -> bool:
         return (
-            tuple(pos) not in bad_positions and not _is_protected(pos)
+            tuple(pos) not in bad_positions
+            and not self._stone_cell_protected(state, pos, "选石跳过活跃熔炉租约方块")
             and not memo.is_blocked(pos, dimension=dim, category="stone", unreachable_cooldown_s=self._STONE_COOLDOWN_S)
             and not memo.is_blocked(pos, dimension=dim)
         )
 
-    def _surface_candidates(self, st, cur, cur_cell, stones, memo, bad_positions, vc, dim, *, local_only):
+    def _surface_candidates(self, state, st, cur, cur_cell, stones, memo, bad_positions, vc, dim, *, local_only):
         ranked = []
         for pos in stones:
             y = pos[1]
@@ -4281,7 +4299,7 @@ class MineStone(Skill):
                 continue
             if not (y <= cur[1] + 2.5 or (y <= cur[1] + 4.0 and dist <= 8.0) or dist <= DIG_EYE_REACH):
                 continue
-            if not self._stone_available(pos, memo, bad_positions, dim):
+            if not self._stone_available(state, pos, memo, bad_positions, dim):
                 continue
             if vc and vc.is_unreachable("mine_stone", pos, dimension=dim, stance_cell=cur_cell):
                 continue
@@ -4289,7 +4307,7 @@ class MineStone(Skill):
         ranked.sort(key=lambda item: item[0])
         return [pos for _, pos in ranked]
 
-    def _shallow_stone_approach(self, ex, cur, stones, tried, vc, dim):
+    def _shallow_stone_approach(self, ex, state, cur, stones, tried, vc, dim):
         for p in stones[:4]:
             if (not math.floor(cur[1]) - 2 <= p[1] < cur[1] - 1.5
                     or _probe_block_name(ex, p, vc=vc, dim=dim) not in STONE_Targets):
@@ -4299,7 +4317,9 @@ class MineStone(Skill):
                            key=lambda q: math.hypot(q[0] + 0.5 - cur[0], q[1] + 0.5 - cur[2]))
             for sx, sz in sides:
                 key = (sx, y + 1, sz)
-                if key in tried or _is_protected(key) or (vc and vc.is_unreachable(_STONE_STAND_CACHE, key, dimension=dim)):
+                if (key in tried
+                        or self._stone_cell_protected(state, key, "浅层接近跳过活跃熔炉租约站位")
+                        or (vc and vc.is_unreachable(_STONE_STAND_CACHE, key, dimension=dim))):
                     continue
                 tried.add(key)
                 if (self._safe_stair_column(ex, sx, y + 1, sz, vc=vc, dim=dim)
@@ -4499,7 +4519,7 @@ class MineStone(Skill):
                 if (scan_origin is not None and dim == scan_origin[0]
                         and math.hypot(cur[0] - scan_origin[1], cur[2] - scan_origin[2]) <= 4.0):
                     cands = self._surface_candidates(
-                        st, cur, cur_cell, stones, memo, bad_positions, vc, dim, local_only=local_only,
+                        state, st, cur, cur_cell, stones, memo, bad_positions, vc, dim, local_only=local_only,
                     )
                 if not cands:
                     found = ex.client.find_blocks(types=list(STONE_Targets), radius=24, limit=48)
@@ -4507,7 +4527,7 @@ class MineStone(Skill):
                     stones = [list(pos) for b in found.get("blocks") or [] if _is_valid_pos3(pos := b.get("pos"))]
                     scan_origin = (dim, cur[0], cur[2])
                     cands = self._surface_candidates(
-                        st, cur, cur_cell, stones, memo, bad_positions, vc, dim, local_only=local_only,
+                        state, st, cur, cur_cell, stones, memo, bad_positions, vc, dim, local_only=local_only,
                     )
             target = cands[0] if cands else None
 
@@ -4528,7 +4548,8 @@ class MineStone(Skill):
                     for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                         sx1, sz1 = ix + dx, iz + dz
                         cell = (sx1, fy - 1, sz1)
-                        if ((sx1, sz1) in stair_columns or _is_protected(cell)
+                        if ((sx1, sz1) in stair_columns
+                                or self._stone_cell_protected(state, cell, "开阶选向跳过活跃熔炉租约列", stair=True)
                                 or (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
                                 or memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)):
                             continue
@@ -4562,7 +4583,8 @@ class MineStone(Skill):
                     sx, sy, sz = ox + stair_step * dx, ofy - stair_step, oz + stair_step * dz
                     cell = (sx, sy, sz)
                     # 临时远距冷却不阻止就地开挖；永久的保护和耗尽记录仍有效。
-                    if ((sx, sz) not in stair_columns and not _is_protected(cell)
+                    if ((sx, sz) not in stair_columns
+                            and not self._stone_cell_protected(state, cell, "开阶步进遇到活跃熔炉租约列，重新选向", stair=True)
                             and not (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
                             and not memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)
                             and self._safe_stair_column(ex, sx, sy, sz, vc, dim, prev_cell=cur_cell, force=True)
@@ -4586,12 +4608,17 @@ class MineStone(Skill):
                         reobserve_stair = False
                         dug_stair_cells: dict[int, str] = {}
                         for clear_y in (sy + 2, sy + 1, sy):
-                            blk = _get_block(ex, vc, [sx, clear_y, sz], dim)
+                            clear_pos = [sx, clear_y, sz]
+                            if has_active_furnace_lease(state, clear_pos):
+                                card_hit("C-494", "开阶清格遇到活跃熔炉租约，放弃该列")
+                                stair_origin, reobserve_stair = None, True
+                                break
+                            blk = _get_block(ex, vc, clear_pos, dim)
                             bname = bare(blk.get("name", ""))
                             check_stair(st, observed_block=blk)
                             if bname and bname not in AIR and bname != "crafting_table":
                                 dug_res = yield from self._dig_stair_block(
-                                    ex, state, [sx, clear_y, sz], bname, vc, dim, check_stair=check_stair,
+                                    ex, state, clear_pos, bname, vc, dim, check_stair=check_stair,
                                 )
                                 if dug_res is None:
                                     stair_origin, reobserve_stair = None, True
@@ -4627,6 +4654,10 @@ class MineStone(Skill):
                             continue
                         for clear_y in (sy + 2, sy + 1, sy):
                             clear_pos = [sx, clear_y, sz]
+                            if has_active_furnace_lease(state, clear_pos):
+                                card_hit("C-494", "开阶净空复查遇到活跃熔炉租约，放弃该列")
+                                stair_origin, reobserve_stair = None, True
+                                break
                             blk = _get_block(ex, vc, clear_pos, dim, force=True)
                             check_stair(st, observed_block=blk)
                             bname = bare(blk.get("name", ""))
@@ -4693,7 +4724,7 @@ class MineStone(Skill):
                     return
                 if not local_only and approach_moves < 3:
                     shallow = self._shallow_stone_approach(
-                        ex, cur, [p for p in stones if self._stone_available(p, memo, bad_positions, dim)],
+                        ex, state, cur, [p for p in stones if self._stone_available(state, p, memo, bad_positions, dim)],
                         tried_approaches, vc, dim,
                     )
                     if shallow is not None:
