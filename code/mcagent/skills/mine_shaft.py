@@ -13,9 +13,10 @@ from itertools import pairwise
 from typing import Any
 
 from ..cardhit import card_hit
-from ..runtime import EnvBlocked, Executor, Replan, State
+from ..runtime import EnvBlocked, Executor, Replan, State, _move_coordinate, safety_proximity_hostile
 from .base import failure, rec
 from .field import settle_local_status
+from .iron_trip import _trip_hostile_position
 from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, pick_placeable
 from .mine_return import (
     _dry_reentry_cells, _stair_edge, iron_reentry_stance_safe, record_mine_trail, recorded_mine_waypoints,
@@ -39,7 +40,10 @@ from .ore_ledger import (
     ores_for_dimension,
     record_ore_observations,
 )
-from .sightline import DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
+from .sightline import (
+    DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist,
+    ray_clear_to_point, voxel_line_cells,
+)
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
 from .world_memo import memo_for
 
@@ -85,7 +89,17 @@ def _bounded_move_to(ex: Executor, pos: Sequence[float | int], *, rng: float = 2
         return ex.move_to(pos=list(pos), rng=rng)
 
 def _cur_cell(ex: Executor, state: State) -> tuple[dict[str, Any], Cell]:
-    st = state.refresh_status(ex.client, max_age_s=0) or {}
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if not st:
+        try:
+            st = state.refresh_status(ex.client, max_age_s=0, timeout_s=1.0)
+        except TimeoutError:
+            st = {}
+        st = st or state.snapshot()
+        if not st:
+            raise Replan("矿井 /status 补读后仍无状态，未确认站位")
+        if st.get("pos"):
+            card_hit("C-720", "空 /status 补读后恢复矿井站位")
     return st, block_cell(st.get("pos") or state.pos)
 
 def _grounded_dry(status: Mapping[str, Any]) -> bool:
@@ -677,14 +691,33 @@ def horizontal_step(
     cuts = ((x, y + 1, z), landing)
     scope, epoch = state.world_scope(), ex._preempt_epoch
 
+    def require_uninterrupted() -> None:
+        if ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent":
+            raise Replan("interrupted: 支道被安全抢占，停止开凿")
+        if state.get_recent_hurt():
+            raise Replan("支道作业近期受伤，停止开凿")
+
     def require_guarded_stance(status: dict, here: Cell, expected: Cell) -> None:
-        hostile = status.get("nearest_hostile")
-        dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
-        if (here != expected or not _same_world(start, status) or not _grounded_dry(status)
-                or state.world_scope() != scope or ex._preempt_epoch != epoch
-                or (state.safety_intent or {}).get("severity") == "urgent"
-                or (type(dist) in (int, float) and dist < 8.0) or not dry_footing(ex, here, solid)):
-            raise Replan("支道站位或脚下支撑变化，停止开凿")
+        require_uninterrupted()
+        if here != expected or not _same_world(start, status) or state.world_scope() != scope:
+            raise Replan("支道站位、维度或存活状态变化，停止开凿")
+        if not _grounded_dry(status):
+            raise Replan("支道未确认干燥落地，停止开凿")
+        if not dry_footing(ex, here, solid):
+            raise Replan("支道脚下支撑或净空变化，停止开凿")
+        raw = status.get("nearest_hostile")
+        dist = raw.get("dist") if isinstance(raw, dict) else None
+        if _move_coordinate(dist) and 0 <= dist < 8.0:
+            hostile = safety_proximity_hostile(state, status)
+            distance = hostile.get("dist")
+            if _move_coordinate(distance) and 0 <= distance < 8.0:
+                mob = _trip_hostile_position(status, hostile, state, ex.client)
+                if mob is not None and abs(mob[1] - status["pos"][1]) < 4.0 and ray_clear_to_point(
+                    ex, eye_pos(status), (mob[0], mob[1] + 0.8, mob[2]),
+                ):
+                    raise Replan("支道有直通近敌，停止开凿")
+            require_uninterrupted()
+            card_hit("C-720", "近敌距离小于八格但未确认直通，不因裸距离中断支道")
 
     if before_dig is not None:
         require_guarded_stance(start, origin, origin)
@@ -751,8 +784,7 @@ def horizontal_step(
             _require_mining_pick(ex, state, cur_st, picks, receipt_pick)
             if block.get("harvest_tool_ok") is False:
                 raise MiningToolUnavailable(f"支道开凿前手持镐无法采掘 {actual}")
-            if ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent":
-                raise Replan("interrupted: 支道开凿前被抢占")
+            require_uninterrupted()
         if before_action is not None:
             before_action(cur_st, cell)
         dug = yield from _dig_and_record(
@@ -786,6 +818,7 @@ def horizontal_step(
         require_guarded_stance(cur_st, cur_c, origin)
         if not dry_footing(ex, landing, solid):
             raise MineStepUnsafe("move", "水平掘进移步前未确认干燥支撑和净空")
+        require_uninterrupted()
     elif cur_c == landing and _same_world(start, cur_st) and cur_st.get("on_ground") is True:
         return dest
     # API §4.1: range=1 can succeed from the adjacent cell without entering the tunnel.
