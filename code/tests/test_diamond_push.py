@@ -39,10 +39,10 @@ class DiamondPushTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
 
-    def test_iron_surplus_prioritizes_shield_then_boots_and_full_set(self):
+    def test_iron_surplus_prioritizes_shield_bucket_helmet_then_full_set(self):
         items = {"iron_ingot": 14, "oak_planks": 6}
-        for piece, cost in (("shield", 1), ("iron_boots", 4), ("iron_chestplate", 8),
-                            ("iron_leggings", 7), ("iron_helmet", 5)):
+        for piece, cost in (("shield", 1), ("bucket", 3), ("iron_helmet", 5), ("iron_boots", 4),
+                            ("iron_chestplate", 8), ("iron_leggings", 7)):
             with self.subTest(piece=piece):
                 items["iron_ingot"] = max(items["iron_ingot"], cost)
                 state = state_with(("iron_pickaxe", 200), **items)
@@ -53,9 +53,9 @@ class DiamondPushTests(unittest.TestCase):
                 items["iron_ingot"] -= cost
 
     def test_core_iron_reserve_and_per_slot_replacement(self):
-        state = state_with(("iron_pickaxe", 99), iron_ingot=5, oak_planks=6, shield=1)
+        state = state_with(iron_ingot=5, oak_planks=6, shield=1)
         self.assertIsNone(next_core_gear_upgrade(state, set()))
-        state = state_with(("iron_pickaxe", 200), iron_ingot=8, shield=1, iron_boots=1)
+        state = state_with(("iron_pickaxe", 200), iron_ingot=8, shield=1, bucket=1, iron_boots=1, iron_helmet=1)
         state.set_inventory({**state.inventory, "armor": {"chest": {"name": "diamond_chestplate"}}})
         upgrade = next_core_gear_upgrade(state, set())
         self.assertIsNotNone(upgrade)
@@ -82,8 +82,8 @@ class DiamondPushTests(unittest.TestCase):
     def test_funded_iron_armor_still_dispatches_when_not_ready_for_diamonds(self):
         for day in (True, False):
             with self.subTest(day=day):
-                state = state_with(("iron_pickaxe", 200), day=day, hp=17, cooked=0,
-                                   crafting_table=1, iron_ingot=8, shield=1, iron_boots=1)
+                state = state_with(("iron_pickaxe", 200), day=day, hp=17, cooked=0, crafting_table=1,
+                                   iron_ingot=8, shield=1, bucket=1, iron_boots=1, iron_helmet=1)
                 if not day:
                     state.set_status({**state.st, "time_of_day": 16000})
                 planner = CampaignPlanner(strategy="rule")
@@ -213,7 +213,7 @@ class DiamondPushTests(unittest.TestCase):
             worn[slot] = item
         self.assertTrue(is_goal_achieved(goal, state_with(("diamond_pickaxe", 250), armor=worn), completed))
 
-    def test_crafting_table_does_not_let_a_new_bucket_bypass_diamond_ranking(self):
+    def test_ready_bucket_craft_precedes_diamond_departure(self):
         state = state_with(("iron_pickaxe", 100), ("iron_pickaxe", 200),
                            crafting_table=1, iron_ingot=3, oak_log=10, shield=1)
         see_lava(state)
@@ -223,7 +223,7 @@ class DiamondPushTests(unittest.TestCase):
                 planner = CampaignPlanner(strategy=strategy, ledger=ledger)
                 planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS})
                 decision = planner.select(state, [])
-                self.assertEqual(decision.skill.name, "mine_diamond")
+                self.assertEqual((decision.skill.name, decision.skill.args), ("craft_iron_gear", {"item": "bucket"}))
 
     def test_lost_pick_allows_boots_or_pick_recovery_only_after_first_diamond(self):
         state = state_with(("stone_pickaxe", 120), raw_iron=6, furnace=1, coal=2, stick=4)
@@ -244,14 +244,14 @@ class DiamondPushTests(unittest.TestCase):
                 skill, _ = planner.rules.for_objective("shiny_gear").expand_objective_skill(state)
                 self.assertEqual(skill.name if skill else None, expected)
 
-    def test_lava_requires_a_local_dimension_source_and_spare_before_crafting_bucket(self):
+    def test_lava_requires_a_local_dimension_source_and_first_pick_before_crafting_bucket(self):
         ledger = (GOAL_MAP["lava_bucket"],)
-        for evidence, has_bucket, spare, allowed in (
-            ("none", True, False, False), ("flow", True, False, False), ("other_dimension", True, False, False),
+        for evidence, has_bucket, has_pick, allowed in (
+            ("none", True, True, False), ("flow", True, True, False), ("other_dimension", True, True, False),
             ("source", True, False, True), ("source", False, False, False), ("source", False, True, True),
         ):
-            with self.subTest(evidence=evidence, has_bucket=has_bucket, spare=spare):
-                picks = [("iron_pickaxe", 110)] + ([("iron_pickaxe", 100)] if spare else [])
+            with self.subTest(evidence=evidence, has_bucket=has_bucket, has_pick=has_pick):
+                picks = [("iron_pickaxe", 110)] if has_pick else []
                 state = state_with(*picks, bucket=int(has_bucket), iron_ingot=3, crafting_table=1)
                 if evidence != "none":
                     see_lava(state, level=3 if evidence == "flow" else 0,

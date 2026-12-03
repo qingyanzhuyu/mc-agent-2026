@@ -42,6 +42,7 @@ from ..skills.night_shelter import (
     safe_for_night_work, shelter_at_stance,
 )
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
+from ..skills.pick_budget import iron_pick_count
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.sightline import Cell, block_cell
 from ..skills.surface_return import confirmed_surface, observe_surface_return, surface_return_hold
@@ -53,7 +54,6 @@ from ..skills.world_memo import (
 from .auditor import SoakObserver
 from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
-from .diamond_push import has_spare_pick
 from .flee_retry import flee_stall_active, record_flee_result
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
@@ -1147,7 +1147,7 @@ class MainLoop:
                                 for name, info in rows.items() if isinstance(info, dict)]
                     record_ore_observations(self.state, rows, dimension=dim, origin=cur_pos)
             if (
-                dim == "overworld" and (self.state.count("bucket") or has_spare_pick(self.state))
+                dim == "overworld" and (self.state.count("bucket") or iron_pick_count(self.state))
                 and not is_goal_achieved(GOAL_MAP["lava_bucket"], self.state, self._server_advancements)
                 and not memo.query("lava_source", dimension=dim)
             ):

@@ -9,13 +9,13 @@ from ..runtime import Replan
 from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_armor_equipped, diamond_gear_inputs_ready, diamond_night_site,
 )
-from ..skills.iron_gear import _affordable
+from ..skills.iron_gear import EARLY_IRON_GEAR, _affordable, next_early_iron_gear
 from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
 from ..skills.night_shelter import is_night_pickaxe_window
 from ..skills.pick_budget import (
-    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, core_iron_gear_reserve, deep_descent_pick_deficit,
-    iron_pick_count, iron_pick_status, total_iron_pick_durability,
+    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_reserve, iron_pick_status,
+    total_iron_pick_durability,
 )
 from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, feet_pos
@@ -264,17 +264,18 @@ def _deep_descent_deficit_with_iron(state):
             and deep_descent_pick_deficit(state, pos[1]))
 
 
-def deep_descent_restock_needed(state, is_day):
-    return _deep_descent_deficit_with_iron(state) and _diamond_push_context_ready(state, is_day)
+def deep_descent_restock_needed(state, is_day, completed_advs=()):
+    return (_deep_descent_deficit_with_iron(state) and _diamond_push_context_ready(state, is_day)
+            and next_early_iron_gear(state, lava_done="minecraft:story/lava_bucket" in completed_advs) is None)
 
 
 def diamond_push_ready(state, is_day):
     if not _diamond_push_context_ready(state, is_day):
         return False
-    if _deep_descent_deficit_with_iron(state):
+    if _deep_descent_deficit_with_iron(state) and next_early_iron_gear(state) is None:
         from .starter_skills import CraftGear
 
-        # The existing core-gear pass already dispatches this restock before armor and goal expansion.
+        # Defer the push for deep restock only after the early iron upgrades.
         spare = CraftGear(item="iron_pickaxe")
         if spare.can_start(state) and not spare.is_cooling(state):
             card_hit("C-413", "深钻耐久不足且可补铁镐，暂不加权直推采钻")
@@ -282,14 +283,11 @@ def diamond_push_ready(state, is_day):
     return True
 
 
-def has_spare_pick(state):
-    return (not state.inventory_dirty and iron_pick_count(state) >= 2
-            and tool_ready(state, "pickaxe", "iron", _MIN_PICK_USES))
-
-
-_IRON_UPGRADES = tuple((item, dict(RECIPES[item].ingredients)["iron_ingot"]) for item in ("shield", *IRON_ARMOR_ORDER))
 _SHINY_GEAR = "minecraft:story/shiny_gear"
 _OBTAIN_ARMOR = "minecraft:story/obtain_armor"
+_EARLY_IRON_COST = {item: dict(RECIPES[item].ingredients)["iron_ingot"] for item in EARLY_IRON_GEAR}
+_IRON_UPGRADES = tuple((item, dict(RECIPES[item].ingredients)["iron_ingot"]) for item in IRON_ARMOR_ORDER
+                       if item not in _EARLY_IRON_COST)
 
 
 def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str | None] | None:
@@ -310,19 +308,22 @@ def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str |
             gid = "shiny_gear" if piece == "diamond_boots" and not shiny_done else FULL_DIAMOND_ARMOR
             return "craft_diamond_gear", {"item": piece}, f"补齐并穿戴 {piece}", gid
 
-    ingots = state.count("iron_ingot")
-    if ingots < 1 or (surplus := ingots - core_iron_gear_reserve(state)) <= 0:
+    surplus = state.count("iron_ingot") - iron_pick_reserve(state, "iron_ingot")
+    if surplus <= 0:
         return None
+    armor_goal = "obtain_armor" if _OBTAIN_ARMOR not in completed_advs and not any(
+        state.count(piece) for piece in IRON_ARMOR_ORDER
+    ) else None
+    if item := next_early_iron_gear(state, lava_done="minecraft:story/lava_bucket" in completed_advs):
+        if surplus < _EARLY_IRON_COST[item] or not _affordable(item, state):
+            return None
+        card_hit("C-611", f"首镐后的铁料优先制作 {item}")
+        return "craft_iron_gear", {"item": item}, f"用现有铁锭优先补齐 {item}", (
+            armor_goal if item == "iron_helmet" else None
+        )
     for item, cost in _IRON_UPGRADES:
-        if surplus < cost or state.count(item):
-            continue
-        if item == "shield":
-            if not _affordable(item, state):
-                continue
-        elif _already_has_gear("diamond_" + item.removeprefix("iron_"), state):
-            continue
-        gid = "obtain_armor" if item != "shield" and _OBTAIN_ARMOR not in completed_advs and not any(
-            state.count(piece) for piece in IRON_ARMOR_ORDER
-        ) else None
-        return "craft_iron_gear", {"item": item}, f"用富余铁锭补齐 {item}", gid
+        if surplus >= cost and not state.count(item) and not _already_has_gear(
+            "diamond_" + item.removeprefix("iron_"), state,
+        ):
+            return "craft_iron_gear", {"item": item}, f"用富余铁锭补齐 {item}", armor_goal
     return None

@@ -375,7 +375,7 @@ class IronReserveTests(unittest.TestCase):
         if allowed:
             check_craft_pick_reserve(state, item, 1, None)
         else:
-            with self.assertRaisesRegex(Replan, f"合成 {item} 不能动用备用铁镐预留的 stick"):
+            with self.assertRaisesRegex(Replan, f"合成 {item} 不能动用首把铁镐预留的 stick"):
                 check_craft_pick_reserve(state, item, 1, None)
 
     def test_cheap_pick_can_spend_sticks_when_wood_replaces_them(self):
@@ -392,12 +392,19 @@ class IronReserveTests(unittest.TestCase):
                 self.assertFalse(mine_exit_recovery_active(state))
                 self.assert_stick_craft_allowed(state, item, allowed)
 
-    def test_only_stone_and_copper_spend_last_sticks_to_save_a_healthy_pick(self):
-        for pick, uses, maximum, item, allowed in (
-            ("iron_pickaxe", 100, 250, "stone_pickaxe", True),
-            ("diamond_pickaxe", 100, 1561, "copper_pickaxe", True),
-            ("iron_pickaxe", 99, 250, "stone_pickaxe", False),
-            ("iron_pickaxe", 100, 250, "stone_axe", False),
+    def test_surface_recipes_cannot_spend_the_first_pick_sticks_without_surplus(self):
+        for item, wood in (("stone_pickaxe", {}), ("wooden_pickaxe", {"oak_planks": 3}), ("stone_axe", {})):
+            for sticks in (2, 4):
+                with self.subTest(item=item, sticks=sticks):
+                    state = self.state(3, stick=sticks, cobblestone=3, **wood)
+                    self.assert_stick_craft_allowed(state, item, sticks == 4)
+
+    def test_first_iron_tier_pick_releases_sticks_even_for_non_pick_recipes(self):
+        for pick, uses, maximum, item in (
+            ("iron_pickaxe", 100, 250, "stone_pickaxe"),
+            ("diamond_pickaxe", 100, 1561, "copper_pickaxe"),
+            ("iron_pickaxe", 99, 250, "stone_pickaxe"),
+            ("iron_pickaxe", 99, 250, "stone_axe"),
         ):
             with self.subTest(pick=pick, uses=uses, item=item):
                 state = self.state(3, stick=2, cobblestone=3, copper_ingot=3, **{pick: 1})
@@ -406,7 +413,7 @@ class IronReserveTests(unittest.TestCase):
                     {**row, "durability": [uses, maximum]} if row["name"] == pick else row
                     for row in inv["items"]
                 ]})
-                self.assert_stick_craft_allowed(state, item, allowed)
+                self.assert_stick_craft_allowed(state, item, True)
 
     def test_mine_exit_recovery_can_spend_last_sticks_on_a_pick(self):
         for item in ("stone_pickaxe", "copper_pickaxe"):
@@ -436,14 +443,14 @@ class IronReserveTests(unittest.TestCase):
         pick = planner.choose_proactive_survival(with_wood).skill
         self.assertEqual((pick.name, pick.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
 
-    def test_armor_needs_surplus_only_without_a_healthy_pick(self):
+    def test_armor_needs_surplus_only_without_a_pick(self):
         for item, cost in (("iron_boots", 4), ("iron_helmet", 5), ("iron_leggings", 7),
                            ("iron_chestplate", 8)):
             with self.subTest(item=item):
                 planner = CampaignPlanner(strategy="legacy", mode="focus", focus_skill="craft_iron_gear",
                                           focus_args={"item": item})
                 for ingots in (cost, cost + 2, cost + 3):
-                    for uses in (None, 99, 100):
+                    for uses in (None, 30, 99, 100):
                         with self.subTest(ingots=ingots, uses=uses):
                             state = self.state(ingots, **({"iron_pickaxe": 1} if uses is not None else {}))
                             if uses is not None:
@@ -454,7 +461,7 @@ class IronReserveTests(unittest.TestCase):
                                 ]})
                             skill = planner.select(state, []).skill
                             self.assertEqual(skill.args["item"] if skill else None,
-                                             item if uses == 100 or ingots == cost + 3 else None)
+                                             item if uses is not None or ingots == cost + 3 else None)
 
     def test_shield_spends_only_surplus_even_at_low_health(self):
         for iron, hp, expected in ((1, 20, None), (3, 12, None), (3, 11, None), (4, 20, "shield")):

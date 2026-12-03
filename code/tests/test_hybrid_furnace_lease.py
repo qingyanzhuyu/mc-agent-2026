@@ -183,7 +183,7 @@ class NightDiamondIronPickupTests(unittest.TestCase):
         self.world.items.update(iron_pickaxe=1, iron_ingot=3, stick=2, crafting_table=1)
         self.state.set_inventory(self.world.inventory())
         craft = self.select().skill
-        self.assertEqual((craft.name, craft.args["item"]), ("craft_gear", "iron_pickaxe"))
+        self.assertEqual((craft.name, craft.args["item"]), ("craft_iron_gear", "bucket"))
 
         self.world.st["in_lava"] = True
         self.state.set_status(self.world.status())

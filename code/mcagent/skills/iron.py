@@ -35,6 +35,8 @@ from .furnace_lease import (
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
     view_iron_lease, window_open_timeout,
 )
+from .iron_gear import next_early_iron_gear
+from .iron_lava import try_fill_mine_lava
 from .iron_trip import (
     MIN_EXIT_USES, SHALLOW_TRIP_DEPTH, check_trip_worksite, craft_trip_gear, dry_trip_status,
     refresh_worksite, trip_furnace, trip_picks,
@@ -72,6 +74,7 @@ from .ore_ledger import (
     mine_reachable_ores_and_record, ore_category, query_harvestable_memo_ores,
     record_ore_observations, walk_dry_ore_route,
 )
+from .pick_budget import iron_pick_count
 from .reach_check import move_or_fallback
 from .recipes import craft_recipe
 from .registry import register
@@ -1357,6 +1360,10 @@ class _TripRetreat(EnvBlocked):
                          searched_volume="当前干燥矿道与已核验返路", wake_on="cooldown", retry_after_s=30.0)
 
 
+class _IronRibsEmpty(EnvBlocked):
+    """A local search miss is not a reason to spend the trip's return budget."""
+
+
 class _IronBranchIncomplete(EnvBlocked):
     """The search did not justify leaving or exhausting this shaft."""
 
@@ -1734,10 +1741,13 @@ class SmeltIron(Skill):
         near_exit = (block_cell(state.pos) in self._trip_return_path and self._trip_exit_y is not None
                      and self._trip_exit_y - state.pos[1] < SHALLOW_TRIP_DEPTH)
         spare = sum(n >= MIN_EXIT_USES for n in uses) >= 2
-        if prepare and (sum(uses) < reserve + cuts or (descending and not spare)):
+        if prepare and (sum(uses) <= reserve + cuts or (descending and not spare)):
+            needs_wear = sum(uses) < reserve + cuts
             if (yield from self._replace_trip_pick(ex, state, reserve, self._trip_protected() | set(protected))):
                 uses = trip_picks(state)
                 spare = sum(n >= MIN_EXIT_USES for n in uses) >= 2
+                if needs_wear and sum(uses) >= reserve + cuts:
+                    card_hit("C-611", "井下补成石镐，恢复切削与返程耐久后继续采掘")
         if descending and not (spare or near_exit):
             card_hit("C-237", "未验证备镐或近场返路，停止继续下探")
             raise _TripRetreat("缺少可确认的备镐，停止深探并补给")
@@ -1947,10 +1957,15 @@ class SmeltIron(Skill):
         upgraded = False
         if state.count("iron_ingot") >= 3 and best_pickaxe(state) not in PICKAXE_ORDER[:3]:
             upgraded = yield from craft_trip_gear(ex, state, "iron_pickaxe", reserve=reserve, protected=keep_open)
-        feet = (state.inventory.get("armor") or {}).get("feet") or {}
-        if (state.count("iron_ingot") >= 4 and not state.count("iron_boots")
-                and bare(feet.get("name")) not in ("iron_boots", "diamond_boots", "netherite_boots")):
-            yield from craft_trip_gear(ex, state, "iron_boots", reserve=reserve, protected=keep_open)
+        if iron_pick_count(state) and state.count("iron_ingot"):
+            gear = next_early_iron_gear(state)
+            if gear is not None:
+                if (yield from craft_trip_gear(ex, state, gear, reserve=reserve, protected=keep_open)):
+                    card_hit("C-611", f"井下把铁锭优先制成 {gear}")
+            elif not state.count("iron_boots"):
+                feet = (state.inventory.get("armor") or {}).get("feet") or {}
+                if bare(feet.get("name")) not in ("iron_boots", "diamond_boots", "netherite_boots"):
+                    yield from craft_trip_gear(ex, state, "iron_boots", reserve=reserve, protected=keep_open)
         if not upgraded:
             return
         omit = excluded | keep_open
@@ -2099,7 +2114,7 @@ class SmeltIron(Skill):
                 self._furnace_phase = True
                 error = error or err
                 yield rec("iron_trip_smelt_deferred", reason=str(err))
-        if (error is not None and not isinstance(error, _IronBranchIncomplete)
+        if (error is not None and not isinstance(error, (_IronBranchIncomplete, _IronRibsEmpty))
                 and (self._trip_underground or len(self._trip_walked) > 1)
                 and (self._trip_exit_y is None or state.pos[1] < self._trip_exit_y - 4)
                 and not self._trip_interrupted(ex, state) and refresh_worksite(ex, state) is not None):
@@ -2546,7 +2561,10 @@ class SmeltIron(Skill):
     ) -> Iterator[dict]:
         # API §3.3 只返回暴露矿，不能据空扫描断言环境无矿。
         prospect_started = time.monotonic()
-        high_shaft = _high_iron_context(state, block_cell(state.pos))
+        initial_cell = block_cell(state.pos)
+        high_shaft = _high_iron_context(state, initial_cell)
+        if initial_cell[1] <= _IRON_BRANCH_MAX_Y:
+            in_reach_only = checked_wide_shallow = True
         if not high_shaft and not in_reach_only:
             candidates = self._ore_candidates(ex, state, radius=64, excluded=excluded)
             if candidates:
@@ -2923,6 +2941,17 @@ class SmeltIron(Skill):
                 return self._ore_candidates(ex, state, excluded=excluded, status=status) or None
             return None
 
+        lava_stance = None
+
+        def fill_prospect_lava():
+            nonlocal lava_stance
+            if not state.count("bucket") or block_cell(state.pos) == lava_stance:
+                return
+            st = state.st
+            _check_ore_context(ex, state, prospect_epoch, trail_scope)
+            lava_stance = block_cell(st["pos"])
+            yield from try_fill_mine_lava(ex, state, st)
+
         if long_trip and high_shaft and resume_route:
             if (yield from self._trip_sweep(ex, state, excluded.points, max_mine=6, iron_only=True)):
                 return []
@@ -2972,7 +3001,11 @@ class SmeltIron(Skill):
                     yield from self._trip_checkpoint(ex, state, excluded.points)
                     if self._trip_total(state) >= self.args["count"]:
                         return []
-                if (long_trip or high_shaft) and y <= SHALLOW_IRON_Y:
+                if state.count("bucket") and (completed_steps or not surface_entry or y <= _IRON_BRANCH_MAX_Y):
+                    yield from fill_prospect_lava()
+                if y <= SHALLOW_IRON_Y or (completed_steps == 0 and y <= _IRON_BRANCH_MAX_Y):
+                    if (observed := observe_step(state.st)) is not None:
+                        return observed
                     break
                 visited.add((x, z))
                 preferred = heading
@@ -3089,7 +3122,9 @@ class SmeltIron(Skill):
                     elif start_excluded:
                         local_blocked = True
                         break
-                    if high_shaft and y <= _IRON_BAND_TOP and not (has_water or cave_limited):
+                    if not (has_water or cave_limited) and (
+                        y <= _IRON_BRANCH_MAX_Y or (high_shaft and y <= _IRON_BAND_TOP)
+                    ):
                         break  # Search this dry level before backing out of the iron band.
                     # 沿已验证的阶梯后退一级尝试侧向分支。
                     if len(waypoints) >= 2 and backtracks < 2:
@@ -3277,6 +3312,7 @@ class SmeltIron(Skill):
                 stance = state.st if state.st.get("pos") is not None else state.pos
                 return excluded.blocks_walk(ex, stance, cell)
 
+            at_iron_layer = cur_end[1] <= _IRON_BRANCH_MAX_Y
             progress = BranchProgress() if cur_end[1] <= SHALLOW_IRON_Y else None
             heading_override = None
             zero_rounds = 0
@@ -3310,6 +3346,26 @@ class SmeltIron(Skill):
                     return False
                 return True
 
+            def prepare_branch(cells):
+                cuts = sum(name not in AIR for name in mining_names(
+                    ex, cells, state=state, dimension=dim, opaque=cells,
+                ).values())
+                if cuts and long_trip:
+                    yield from self._trip_guard(ex, state, cuts=cuts, protected=cells)
+                elif cuts:
+                    if progress is not None:
+                        observe_branch()
+                    state.refresh_inventory(ex.client)
+                    uses = sum(trip_picks(state))
+                    if uses <= MIN_EXIT_USES + cuts and (yield from craft_trip_gear(
+                        ex, state, "stone_pickaxe", reserve=MIN_EXIT_USES,
+                        protected=(*cells, *(block_cell(wp) for wp in waypoints)),
+                    )):
+                        card_hit("C-611", "浅铁层支道就地补石镐后继续开凿")
+                return STONE_OR_BETTER_PICKS
+
+            if at_iron_layer:
+                card_hit("C-611", "铁层近场无露铁，改挖两组 16 格鱼骨支道")
             if not long_trip and not high_shaft and start_y <= SHALLOW_IRON_Y:
                 card_hit("C-570", "已在铁矿峰值或更低层，跳过向下斜挖")
             if high_shaft and cur_end[1] > _IRON_BRANCH_MAX_Y:
@@ -3317,11 +3373,15 @@ class SmeltIron(Skill):
             elif cur_end[1] > SHALLOW_IRON_Y:
                 card_hit("C-459", "在 Y=17–19 的实际落点尝试支矿")
             for round_index in range(_IRON_BRANCH_ROUNDS if progress is not None else 1):
+                # The initial two groups count against the existing same-layer search limit.
+                if progress is not None and progress.groups_started >= _IRON_BRANCH_ROUNDS:
+                    break
                 if long_trip:
                     yield from self._trip_checkpoint(ex, state, excluded.points)
                     if self._trip_total(state) >= self.args["count"]:
                         return []
-                    yield from self._trip_guard(ex, state, cuts=2, protected=self._trip_protected())
+                    if not at_iron_layer:
+                        yield from self._trip_guard(ex, state, cuts=2, protected=self._trip_protected())
                     card_hit("C-570", "长趟鱼骨使用半径 12 扫描暴露矿")
                 if progress is not None:
                     observe_branch()
@@ -3339,6 +3399,7 @@ class SmeltIron(Skill):
                         scan_radius=12 if long_trip else 16,
                         max_length=16,
                         scan_stride=3,
+                        rib_groups=2 if at_iron_layer and round_index == 0 else 1,
                         dimension=dim,
                         excluded=excluded.points | self._trip_protected() if long_trip else excluded.points,
                         skip_target=skip_target if excluded.caves else None,
@@ -3348,6 +3409,8 @@ class SmeltIron(Skill):
                         on_landing=self._trip_landing if long_trip else None,
                         before_dig=guard_branch if long_trip or progress is not None else None,
                         observe_stance=observe_branch if progress is not None else None,
+                        prepare_picks=prepare_branch if at_iron_layer else None,
+                        on_scan=fill_prospect_lava if at_iron_layer else None,
                         heading_override=heading_override,
                         progress=progress,
                     )
@@ -3412,13 +3475,20 @@ class SmeltIron(Skill):
                 card_hit("C-113", "未达有效下探门槛，不标记区块耗尽")
         scan_scope = (f"浅壁半径 {_HIGH_ORE_RADIUS}" if high_shaft else
                       f"仅查近场 {MINING_REACH} 格" if in_reach_only else "半径 32/64")
-        blocked = _IronBranchIncomplete if incomplete_branch else EnvBlocked
+        if incomplete_branch:
+            blocked = _IronBranchIncomplete
+        elif branch_empty and end[1] <= _IRON_BRANCH_MAX_Y:
+            blocked = _IronRibsEmpty
+        else:
+            blocked = EnvBlocked
         raise blocked(
             f"{scan_scope} 内未找到可采的暴露铁矿，"
-            f"安全阶梯探矿仍未发现（Y={start_y} 到 {end[1]}，走完 {completed_steps}/{max_steps} 级，"
-            f"浅矿目标 Y≈{SHALLOW_IRON_Y}）；"
+            + ("铁层支道搜索未发现；" if blocked is _IronRibsEmpty else "")
+            + f"安全阶梯探矿仍未发现（Y={start_y} 到 {end[1]}，走完 {completed_steps}/{max_steps} 级，"
+              f"浅矿目标 Y≈{SHALLOW_IRON_Y}）；"
             + ("保留原井，等待续挖" if incomplete_high or incomplete_branch else
-               "可换附近起挖柱位" if local_blocked else "需换区域探索"),
+               "可换附近起挖柱位" if local_blocked else
+               "保留已验证矿道，不自动返表" if blocked is _IronRibsEmpty else "需换区域探索"),
             missing_predicate="exposed_iron",
             searched_volume=(f"起点 {start} 暴露矿扫描{scan_scope}；"
                              f"跳过 {len(excluded.points)} 个已试矿点与 {len(excluded.caves)} 个洞簇；"

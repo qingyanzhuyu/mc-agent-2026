@@ -35,7 +35,7 @@ from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_le
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_departure_iron_lease, has_ready_iron_lease
-from ..skills.iron_gear import IRON_ARMOR
+from ..skills.iron_gear import EARLY_IRON_GEAR, IRON_ARMOR
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
 from ..skills.landmark_nav import landmark_travel_ready
 from ..skills.mine_return import (
@@ -104,7 +104,7 @@ from .bed_dispatch import BedWindowPause, choose_bed_priority
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, SMALL_GOALS, deep_descent_restock_needed, diamond_departure_supply,
-    diamond_push_ready, diamond_survival_ready, has_spare_pick, next_core_gear_upgrade,
+    diamond_push_ready, diamond_survival_ready, next_core_gear_upgrade,
 )
 from .flee_retry import flee_stall_active
 from .floating_surface import FloatingSurfaceBudget
@@ -1997,8 +1997,8 @@ class RulePlanner:
 
     def _materials_ready(self, inst: Skill, state: State) -> bool:
         if (inst.name == "craft_iron_gear" and inst.args.get("item") == "bucket"
-                and not state.count("bucket") and not has_spare_pick(state)):
-            card_hit("C-330", "拦下会占用补镐资源的空桶合成")
+                and not state.count("bucket") and not iron_pick_count(state)):
+            card_hit("C-330", "拦下会占用首把铁镐资源的空桶合成")
             return False
         plan = _material_plan(inst, state)
         return not plan or (self.reservations or ReservationBook()).can_reserve_plan(
@@ -2606,10 +2606,10 @@ class RulePlanner:
     def _choose_ready_score_craft(
         self, state: State, *, local_table: bool, night_mining: bool = False, diamond: Optional[Skill] = None,
     ) -> Optional[PlanDecision]:
-        """兑现战力升级；首镐、低耐久或深钻补镐仍优先于消耗铁锭的护具。"""
+        """优先用铁兑现护具和空桶；没有可用采矿镐时才优先补镐。"""
         upgrade = next_core_gear_upgrade(state, self.completed_advancements) if local_table or night_mining else None
         pick_first = upgrade is not None and upgrade[0] == "craft_iron_gear" and (
-            iron_pick_status(state) != "ok" or deep_descent_restock_needed(state, is_daytime(state))
+            not iron_pick_count(state) or iron_pick_restock(state, self.completed_advancements)
         )
         if pick_first and (pick := self._choose_funded_iron_pick(state, local_table, night_mining)) is not None:
             return pick
@@ -2618,7 +2618,7 @@ class RulePlanner:
             return None if pick_first else self._choose_funded_iron_pick(state, local_table, night_mining)
         if (diamond is not None and upgrade is not None
                 and (upgrade[0], upgrade[1]) != (diamond.name, diamond.args)
-                and upgrade[1].get("item") != "shield"):
+                and upgrade[1].get("item") not in EARLY_IRON_GEAR):
             card_hit("C-475", f"钻石阶段可推进，暂不合成 {upgrade[1]['item']}")
             upgrade = None
         if upgrade is not None:
@@ -2630,7 +2630,9 @@ class RulePlanner:
         return None if pick_first else self._choose_funded_iron_pick(state, local_table, night_mining)
 
     def _choose_funded_iron_pick(self, state: State, local_table: bool, night_mining: bool) -> Optional[PlanDecision]:
-        restock = iron_pick_restock(state, self.completed_advancements)
+        restock = iron_pick_restock(state, self.completed_advancements) or deep_descent_restock_needed(
+            state, is_daytime(state), self.completed_advancements,
+        )
         if night_mining:
             if (wood := self._choose_iron_pick_wood(state, state.snapshot())) is not None:
                 return PlanDecision(wood, "rule", "夜间挖矿前先短程补木制作铁镐")

@@ -12,7 +12,7 @@ from ..cardhit import card_hit
 from ..runtime import Replan, State
 from ..skills.items import bare
 from ..skills.pick_budget import (
-    IRON_PICK_STICKS, IRON_SURVIVAL_GEAR, _MIN_TOTAL_USES, core_iron_gear_reserve,
+    IRON_PICK_INGOTS, IRON_PICK_STICKS, _MIN_TOTAL_USES,
     iron_pick_entries, iron_pick_reserve,
 )
 
@@ -128,11 +128,10 @@ class ReservationBook:
                         reserved: Iterable[Reservation] = (), *, craft_item: str | None = None) -> bool:
         if available < count:
             return False
-        floor = (core_iron_gear_reserve(state) if item == "iron_ingot" and craft_item in IRON_SURVIVAL_GEAR
-                 else cls._pick_floor(state, item, reserved))
-        if (item == "iron_ingot" and craft_item in IRON_SURVIVAL_GEAR
-                and not floor and available - count < cls._pick_floor(state, item, reserved)):
-            card_hit("C-397", f"铁级镐耐久够，允许用铁锭补 {craft_item} 而不留备镐料")
+        floor = cls._pick_floor(state, item, reserved)
+        if (item == "iron_ingot" and not floor and available - count < IRON_PICK_INGOTS
+                and iron_pick_reserve(state, item) == 0):
+            card_hit("C-611", "已有铁级镐，允许消耗原本留给备用镐的铁锭")
         if available - floor < count:
             if item == "stick" and craft_item in _STICK_RESERVE_PICKS:
                 from ..skills.mine_return import mine_exit_recovery_active
@@ -152,7 +151,7 @@ class ReservationBook:
                 ):
                     card_hit("C-545", f"有耐久充足的铁镐或钻镐，放行 {craft_item} 分担磨损")
                     return True
-            card_hit("C-328", f"备用铁镐预留挡住 {item}×{count}，可用库存 {available}")
+            card_hit("C-328", f"首把铁镐预留挡住 {item}×{count}，可用库存 {available}")
             return False
         return True
 
@@ -325,8 +324,14 @@ def check_craft_pick_reserve(state: State, item: str, count: int, client: Any) -
             continue
         if state.inventory_dirty:
             state.refresh_inventory(client)
+        if name == "stick" and item in ("stone_pickaxe", "wooden_pickaxe"):
+            from ..skills.iron import _IRON_BRANCH_MAX_Y
+
+            # At the iron layer, keep a working pick for cutting and returning.
+            if (pos := state.st.get("pos")) and pos[1] <= _IRON_BRANCH_MAX_Y and state.world_scope()[0] == "overworld":
+                continue
         available, needed = state.count(name), cost * count
         if available >= needed and not ReservationBook._fits_pick_floor(
             state, name, needed, available, craft_item=item,
         ):
-            raise Replan(f"合成 {item} 不能动用备用铁镐预留的 {name}")
+            raise Replan(f"合成 {item} 不能动用首把铁镐预留的 {name}")

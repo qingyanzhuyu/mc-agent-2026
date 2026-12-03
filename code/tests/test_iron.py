@@ -1358,8 +1358,8 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertFalse(any(s["op"] == "craft" for s in steps[first_cut:]))
                 self.assertEqual(state.count("stone_pickaxe"), 1)
 
-    def test_prospect_from_above_peak_has_total_descent_budget_and_keeps_support(self):
-        start_y = 18
+    def test_prospecting_does_not_cut_a_deeper_stair_from_the_iron_layer(self):
+        start_y = 16
         blocks = {(x, y, 0): "stone" for x in range(1, 8)
                   for y in range(start_y - 1 - x, start_y)}
         world = IronWorld(blocks=blocks)
@@ -1367,8 +1367,8 @@ class SmeltIronTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "安全阶梯探矿仍未发现"):
             self.run_skill(world)
         moves = [args["pos"] for op, args in world.calls if op == "move_to"]
-        self.assertEqual(len(moves), 6)
-        self.assertLessEqual(sum(op == "dig" for op, _ in world.calls), 18)
+        self.assertEqual(moves, [])
+        self.assertFalse(any(op == "dig" for op, _ in world.calls))
         for x in range(1, 8):
             self.assertEqual(world.blocks[(x, start_y - 1 - x, 0)], "stone")
         self.assertEqual(world.blocks[(7, start_y - 7, 0)], "stone")
@@ -1384,8 +1384,8 @@ class SmeltIronTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked):
             drive(SmeltIron(), ex, state)
         moves = [args["pos"] for op, args in world.calls if op == "move_to"]
-        self.assertEqual([int(pos[1]) for pos in moves], list(range(25, 14, -1)) + [16, 17])
-        self.assertEqual(memo_for(state).get_mine_shaft()["branch_index"], {"17": 1})
+        self.assertEqual([int(pos[1]) for pos in moves], list(range(25, 15, -1)))
+        self.assertEqual(memo_for(state).get_mine_shaft()["branch_index"], {"16": 2})
         self.assertEqual(world.blocks[(10, 15, 0)], "stone")
         self.assertEqual(world.blocks[(11, 14, 0)], "stone")
 

@@ -119,7 +119,7 @@ class PostIronFastTrackTests(unittest.TestCase):
                 _, state = self.world({item: 1}).session()
                 self.assertEqual(is_goal_achieved(_ARMOR, state), achieved)
 
-    def test_funded_pickaxe_crafts_before_shield_and_leaves_spare_pick_reserve(self):
+    def test_funded_pickaxe_crafts_before_shield(self):
         planner = self.planner("iron_tools", "deflect_arrow")
         ingredients = {"iron_ingot": 1, "oak_planks": 6}
         world = self.world({**ingredients, "iron_ingot": 7, "raw_iron": 3, "coal": 1, "stick": 2})
@@ -151,7 +151,7 @@ class PostIronFastTrackTests(unittest.TestCase):
         skill = self.assert_next_skill(planner, state, "catch_aquatic_mob")
         self.assertEqual(skill.args["target"], "fish")
 
-    def test_bucket_waits_for_a_spare_pick_even_with_surplus_ingots(self):
+    def test_bucket_waits_for_first_pick_even_with_surplus_ingots(self):
         planner = self.planner("iron_tools", "tactical_fishing")
         _, state = self.world({"iron_ingot": 3, "stick": 2}).session()
         ranked = rank_actionable_goals(
@@ -162,10 +162,9 @@ class PostIronFastTrackTests(unittest.TestCase):
         self.assertEqual(skill.args["item"], "iron_pickaxe")
 
         planner = self.planner("tactical_fishing")
-        for items in ({}, {"iron_pickaxe": 1}):
-            _, surplus = self.world({"iron_ingot": 6, **items}, fish_nearby=True).session()
-            self.assertIsNone(planner.expand_objective_skill(surplus)[0])
-        _, surplus = self.world({"iron_ingot": 3, **_SPARE_PICKS}, fish_nearby=True).session()
+        _, surplus = self.world({"iron_ingot": 6}, fish_nearby=True).session()
+        self.assertIsNone(planner.expand_objective_skill(surplus)[0])
+        _, surplus = self.world({"iron_ingot": 3, "iron_pickaxe": 1}, fish_nearby=True).session()
         skill = self.assert_next_skill(planner, surplus, "craft_iron_gear")
         self.assertEqual(skill.args["item"], "bucket")
 

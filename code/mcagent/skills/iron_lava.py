@@ -13,9 +13,10 @@ from .landmark_nav import available_landmark_anchors, walk_to_landmark_anchor
 from .mining import SOLID_SUPPORT
 from .mining_terrain import mining_name, section_mining_blocks
 from .nav import NavRouteBlocked
+from .night_shelter import safe_for_night_work
 from .observations import completed_advancements, observe_block
 from .registry import register
-from .sightline import can_reach_block, eye_to_block_dist
+from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .world_memo import is_lava_bucket_source, memo_for
 
 
@@ -62,7 +63,7 @@ def _grounded_cell(ex, status):
 
 
 def _approach_safe(ex, source, stance, direction, *, force=False):
-    """Conservative two-cell lane used by the diamond descent's lava recorder."""
+    """Conservative two-cell lane for lava collection without moving."""
     dx, dz = direction
     x, y, z = stance
     retreat = (x + dx, y, z + dz)
@@ -75,8 +76,7 @@ def _approach_safe(ex, source, stance, direction, *, force=False):
         return False
     return (_dry_stance(ex, stance, force=force, snapshot=snapshot)
             and _dry_stance(ex, retreat, force=force, snapshot=snapshot)
-            and all(mining_name(ex, p, force=force, snapshot=snapshot) in AIR for p in gap)
-            and _lava_source(_observe(ex, source)))
+            and all(mining_name(ex, p, force=force, snapshot=snapshot) in AIR for p in gap))
 
 
 def _stance_snapshot(ex, stances, *, force=False, extra=()):
@@ -224,6 +224,80 @@ def _blocked(missing):
     )
 
 
+def mine_lava_sources(ex, state, status):
+    """Fresh sources reachable from this stance; never require a step towards lava."""
+    start = block_cell(status["pos"])
+    scan = scan_blocks(ex, state, ("lava",), radius=5, limit=12, verify=False)
+    if not scan["ready"] or bare(scan["dimension"]) != "overworld" or not scan["origin"]:
+        return
+    if block_cell(scan["origin"]) != start:
+        return
+    for hit in scan["blocks"]:
+        source = tuple(hit["pos"])
+        dx, dz = start[0] - source[0], start[2] - source[2]
+        if start[1] - source[1] not in (0, 1) or abs(dx) + abs(dz) != 2 or (dx and dz):
+            continue
+        direction = dx // 2, dz // 2
+        if (_observed_mine_source(ex, source)
+                and _approach_safe(ex, source, start, direction, force=True)
+                and _mine_source_in_reach(ex, status, source)):
+            yield source, direction
+
+
+def _observed_mine_source(ex, source):
+    fresh = _observe(ex, source, force=True)
+    return bare(fresh.get("name")) == "lava" and _lava_source(fresh)
+
+
+def _mine_source_in_reach(ex, status, source):
+    return can_reach_block(ex, status, source, reach=STATION_EYE_REACH,
+                           passable=AIR, reject_waterlogged=True, face_fallback=False)
+
+
+def try_fill_mine_lava(ex, state, status, *, sources=None):
+    if (not state.count("bucket") or state.count("lava_bucket") or status.get("on_ground") is not True
+            or not safe_for_night_work(state, status, clear_dist=8.0)):
+        return
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    stance = block_cell(status["pos"])
+    choice = next(iter(mine_lava_sources(ex, state, status) if sources is None else sources), None)
+    if choice is None:
+        return
+    source, direction = choice
+    fresh = state.refresh_status(ex.client, max_age_s=0)
+    if (state.world_scope() != scope or ex._preempt_epoch != epoch or fresh.get("on_ground") is not True
+            or not safe_for_night_work(state, fresh, clear_dist=8.0)
+            or block_cell(fresh["pos"]) != stance
+            or not _observed_mine_source(ex, source)
+            or not _approach_safe(ex, source, stance, direction, force=True)
+            or not _mine_source_in_reach(ex, fresh, source)):
+        return
+    yield from _fill_source(ex, state, source, opportunistic=True)
+
+
+def _fill_source(ex, state, source, *, opportunistic=False, expanded_approach=False):
+    state.invalidate_inventory()
+    state.refresh_inventory(ex.client)
+    lava_before, empty_before = state.count("lava_bucket"), state.count("bucket")
+    if lava_before or (opportunistic and not empty_before):
+        return
+    if expanded_approach:
+        card_hit("C-621", "从新增高差、缓阶或斜向干燥站位装岩浆")
+    try:
+        evidence = yield from use_item_on(ex, state, source, "bucket")
+    except Replan as exc:
+        if failure(exc)[0] == "cannot_interact":
+            raise Replan("装岩浆桶被服务端拒绝（cannot_interact），请确认对着源格/炼药锅本身且视线无遮挡") from exc
+        raise
+    if (evidence["receipt"].get("changed") is False
+            or state.count("lava_bucket") <= lava_before or state.count("bucket") >= empty_before):
+        raise Replan("装桶后背包未确认空桶转为岩浆桶")
+    if opportunistic:
+        card_hit("C-611", "采矿途中未离开已核验干燥站位，舀到静止岩浆源")
+    yield rec("lava_bucket_evidence", inventory_confirmed=True,
+              advancement_confirmed="story/lava_bucket" in completed_advancements(ex))
+
+
 @register
 class FillLavaBucket(Skill):
     name = "fill_lava_bucket"
@@ -277,27 +351,11 @@ class FillLavaBucket(Skill):
         if not _retreat_safe(ex, source, stance, force=True) or not can_reach_block(
                 ex, status, source, read_block=lambda cell: _observe(ex, cell, force=True)):
             raise _blocked("safe_lava_access")
-        state.invalidate_inventory()
-        state.refresh_inventory(ex.client)
-        lava_before, empty_before = state.count("lava_bucket"), state.count("bucket")
-        if lava_before:
-            return
         sx, sy, sz = source
         x, y, z = stance
-        if (start[1] != y or not 0 <= y - sy <= 1 or _horizontal_steps(stance, source) != 2
-                or (sx != x and sz != z)):
-            card_hit("C-621", "从新增高差、缓阶或斜向干燥站位装岩浆")
-        try:
-            evidence = yield from use_item_on(ex, state, source, "bucket")
-        except Replan as exc:
-            if failure(exc)[0] == "cannot_interact":
-                raise Replan("装岩浆桶被服务端拒绝（cannot_interact），请确认对着源格/炼药锅本身且视线无遮挡") from exc
-            raise
-        if (evidence["receipt"].get("changed") is False
-                or state.count("lava_bucket") <= lava_before or state.count("bucket") >= empty_before):
-            raise Replan("装桶后背包未确认空桶转为岩浆桶")
-        yield rec("lava_bucket_evidence", inventory_confirmed=True,
-                  advancement_confirmed="story/lava_bucket" in completed_advancements(ex))
+        expanded_approach = (start[1] != y or not 0 <= y - sy <= 1 or _horizontal_steps(stance, source) != 2
+                             or (sx != x and sz != z))
+        yield from _fill_source(ex, state, source, expanded_approach=expanded_approach)
 
     def verify_done(self, state, before_counts):
         return "" if state.count("lava_bucket") else "背包未确认岩浆桶"

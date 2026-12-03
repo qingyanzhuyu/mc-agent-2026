@@ -963,6 +963,7 @@ class BranchProgress:
     """Excavation evidence shared by successive fishbones on one level."""
 
     known_air: set[Cell] = field(default_factory=set)
+    groups_started: int = 0
     cut_cells: int = 0
     cut_failed: bool = False
     turn: tuple[int, int] | None = None
@@ -975,12 +976,14 @@ def branch_mine_level(
     dimension: str = "overworld", excluded: Collection[tuple[int, int, int]] = (),
     solid: frozenset[str] = SOLID_SUPPORT,
     rib_spacing: int = HERRINGBONE_RIB_SPACING,
+    rib_groups: int = 1,
     collect_bonus: bool = True,
     skip_target: Callable[[Cell], bool] | None = None,
     observe_stance: Callable[[], None] | None = None,
     prepare_picks: Callable[[tuple[Cell, Cell]], Generator[dict, None, frozenset[str] | None]] | None = None,
     before_dig: BeforeMiningDig | None = None,
     on_landing: Callable[[Cell, Cell], None] | None = None,
+    on_scan: Callable[[], Generator[dict, None, bool | None]] | None = None,
     track_primary_shaft: bool = True,
     excluded_bonus_ores: Collection[str] = (),
     heading_override: tuple[int, int] | None = None,
@@ -989,6 +992,7 @@ def branch_mine_level(
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
     周期扫矿始终记账；允许顺采时才收伴生矿。一旦发现目标矿立即返回坐标。
+    每组两翼完成后从下一脊柱节点续挖；无法安全推进时不重复同一组。
     excluded_bonus_ores 只过滤顺手采掘，不影响观察记账或主目标。
     提供 prepare_picks 时由调用方检查具体开凿格；返回 None 时停止当前通道，不走隐式水绕行。
     observe_stance 在确认步进/回到主干道后记录落脚点，不接受近似回程或换站重试。
@@ -1002,7 +1006,6 @@ def branch_mine_level(
     shaft = {}
     if memo is not None:
         shaft = resolve_shaft_entry(ex, state, dimension=dimension)
-        memo.next_mine_branch(level_y, dimension=dimension)
     hx, hz = heading_override or tuple(map(int, shaft.get("heading") or (1, 0)))
     if (hx, hz) not in CARDINALS:
         hx, hz = (1, 0)
@@ -1039,6 +1042,8 @@ def branch_mine_level(
     } if memo is not None and (collect_bonus or before_dig is not None) else set()
 
     def _scan() -> Generator[dict, None, list[list[int]]]:
+        if on_scan is not None:
+            yield from on_scan()
         return (yield from _scan_and_collect_bonus(
             ex, state, target_ores=target_ores, bonus_ores=bonus_ores, allowed_picks=allowed_picks,
             scan_radius=scan_radius, dimension=dimension, excluded_set=excluded_set, tried_bonus=tried_bonus,
@@ -1179,43 +1184,46 @@ def branch_mine_level(
             return True
         return after_cell[1] == node[1] and math.hypot(after_cell[0] - node[0], after_cell[2] - node[2]) <= 1.5
 
-    # 1) 左支道（默认 16 格）
-    if (hits := (yield from _dig_straight_corridor(left_dir, rib_len))):
-        return hits
-    _, after_left = _cur_cell(ex, state)
-    rib_dug = after_left != spine_node
-
-    # 2) 返回主干道节点 -> 右支道（默认 16 格）
-    if not (yield from _return_to_spine(spine_node)):
-        return []
-    if (hits := (yield from _dig_straight_corridor(right_dir, rib_len))):
-        return hits
-    _, after_right = _cur_cell(ex, state)
-    rib_dug = rib_dug or (after_right != spine_node)
-
-    # 3) 返回主干道节点 -> 沿脊柱推进 rib_spacing（默认 3 格，两翼支道间保留 2 格实心岩壁不漏矿）
-    if not (yield from _return_to_spine(spine_node)):
-        return []
-    if progress is not None:
-        left_reach = abs(after_left[0] - spine_node[0]) + abs(after_left[2] - spine_node[2])
-        right_reach = abs(after_right[0] - spine_node[0]) + abs(after_right[2] - spine_node[2])
-        progress.turn = (left_dir if left_reach >= right_reach else right_dir) if rib_dug else (-hx, -hz)
-    # 若两侧均未开凿且左右相邻完全悬空无实体岩壁（如 1 格宽孤立矿桥），不再盲目沿脊柱前推。
-    if not rib_dug:
-        perp_cells = [
-            (spine_node[0] + d[0], spine_node[1] + dy, spine_node[2] + d[1])
-            for d in (left_dir, right_dir)
-            for dy in (-1, 0, 1)
-        ]
-        perp_names = mining_names(ex, perp_cells, state=state, dimension=dimension, opaque=perp_cells)
-        if not any(name and name not in AIR for name in perp_names.values()):
+    for group in range(rib_groups):
+        if group == 1:
+            card_hit("C-611", "从已核验的新脊柱节点开始第二组鱼骨支道")
+        if progress is not None:
+            progress.groups_started += 1
+        if memo is not None:
+            memo.next_mine_branch(level_y, dimension=dimension)
+        if (hits := (yield from _dig_straight_corridor(left_dir, rib_len))):
+            return hits
+        _, after_left = _cur_cell(ex, state)
+        if not (yield from _return_to_spine(spine_node)):
             return []
-    if (hits := (yield from _dig_straight_corridor((hx, hz), spacing))):
-        return hits
+        if (hits := (yield from _dig_straight_corridor(right_dir, rib_len))):
+            return hits
+        _, after_right = _cur_cell(ex, state)
+        if not (yield from _return_to_spine(spine_node)):
+            return []
 
-    _, end_cell = _cur_cell(ex, state)
-    if progress is not None and end_cell != spine_node:
-        progress.turn = None
-    if memo is not None and end_cell != spine_node:
-        memo.update_mine_shaft(dimension=dimension, lowest_y=end_cell[1], lowest_pos=end_cell)
+        rib_dug = after_left != spine_node or after_right != spine_node
+        if progress is not None:
+            left_reach = abs(after_left[0] - spine_node[0]) + abs(after_left[2] - spine_node[2])
+            right_reach = abs(after_right[0] - spine_node[0]) + abs(after_right[2] - spine_node[2])
+            progress.turn = (left_dir if left_reach >= right_reach else right_dir) if rib_dug else (-hx, -hz)
+        # 孤立矿桥两翼均无岩体时不盲目前推。
+        if not rib_dug:
+            perp_cells = [
+                (spine_node[0] + d[0], spine_node[1] + dy, spine_node[2] + d[1])
+                for d in (left_dir, right_dir) for dy in (-1, 0, 1)
+            ]
+            perp_names = mining_names(ex, perp_cells, state=state, dimension=dimension, opaque=perp_cells)
+            if not any(name and name not in AIR for name in perp_names.values()):
+                return []
+        if (hits := (yield from _dig_straight_corridor((hx, hz), spacing))):
+            return hits
+        _, end_cell = _cur_cell(ex, state)
+        if end_cell == spine_node:
+            break
+        spine_node = end_cell
+        if progress is not None:
+            progress.turn = None
+        if memo is not None:
+            memo.update_mine_shaft(dimension=dimension, lowest_y=end_cell[1], lowest_pos=end_cell)
     return []

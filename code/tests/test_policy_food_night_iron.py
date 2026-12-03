@@ -548,7 +548,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         state.set_status(world.status())
         self.assertIsInstance(planner.select(state, []).skill, PlantSeed)
 
-    def test_night_crafts_first_pick_then_equips_shield_boots_and_chestplate_before_mining(self):
+    def test_night_crafts_first_pick_then_ordered_iron_loadout_before_mining(self):
         class GearWorld(ScriptedWorld):
             def inventory(self, timeout=10):
                 inv = super().inventory(timeout)
@@ -564,7 +564,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
         ex, state = world.session()
         table = {"blocks": [{"name": "crafting_table", "pos": [1, 40, 0]}]}
-        world.queue("find_blocks", *[table] * 4)
+        world.queue("find_blocks", *[table] * 6)
 
         def craft(item, consumes, output=1):
             def apply(fixture, **request):
@@ -580,11 +580,13 @@ class FoodAndNightIronTests(unittest.TestCase):
         world.queue("craft", planks, craft("stick", {"oak_planks": 2}, 4),
                     craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
                     planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}),
+                    craft("bucket", {"iron_ingot": 3}),
+                    craft("iron_helmet", {"iron_ingot": 5}),
                     craft("iron_boots", {"iron_ingot": 4}),
                     craft("iron_chestplate", {"iron_ingot": 8}))
-        for index, item in enumerate(("iron_pickaxe", "shield", "iron_boots", "iron_chestplate")):
+        for index, item in enumerate(("iron_pickaxe", "shield", "bucket", "iron_helmet", "iron_boots", "iron_chestplate")):
             if index == 1:
-                world.items["iron_ingot"] += 14  # next furnace output
+                world.items["iron_ingot"] += 22  # next furnace output
                 state.set_inventory(world.inventory())
             decision = self.planner.select(state, [])
             self.assertIsNotNone(decision.skill, decision.reason)
@@ -594,11 +596,12 @@ class FoodAndNightIronTests(unittest.TestCase):
             self.assertEqual(state.count(item), 1)
         world.assert_exhausted()
         equips = [(args["item"], args["slot"]) for op, args in world.calls if op == "equip"]
-        self.assertEqual(equips, [("shield", "off-hand"), ("iron_boots", "feet"), ("iron_chestplate", "torso")])
+        self.assertEqual(equips, [("shield", "off-hand"), ("iron_helmet", "head"),
+                                  ("iron_boots", "feet"), ("iron_chestplate", "torso")])
         memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0))
         self.assertEqual(self.planner.select(state, []).skill.name, "mine_diamond")
         self.assertEqual(state.count("iron_ingot"), 1)
-        self.assertEqual(state.count("bucket"), 0)
+        self.assertEqual(state.count("bucket"), 1)
 
     def test_night_stone_fallback_uses_remaining_stock_after_ore_cooldown(self):
         for pick in ("stone_pickaxe", "iron_pickaxe"):

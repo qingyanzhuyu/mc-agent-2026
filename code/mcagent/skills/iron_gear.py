@@ -15,7 +15,7 @@ from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, rec
 from .camp_plan import armor_equip_slot_for, empty_slot_count, is_near_camp
 from .declutter import select_junk
-from .diamond import has_sufficient_iron_pick_wear
+from .diamond import _already_has_gear, has_sufficient_iron_pick_wear
 from .field import _slot_item
 from .items import AIR, PLACEABLE_BLOCKS, bare
 from .mine_return import ensure_crafting_table_ready, is_in_known_mine
@@ -80,6 +80,20 @@ def _affordable(item, state):
         if available < qty:
             return False
     return True
+
+
+EARLY_IRON_GEAR = ("shield", "bucket", "iron_helmet")
+
+
+def next_early_iron_gear(state, *, lava_done: bool = False) -> str | None:
+    """Return the first missing upgrade, even when its recipe is not yet funded."""
+    if not state.count("shield"):
+        return "shield"
+    if not (lava_done or state.count("bucket") or state.count("lava_bucket")):
+        return "bucket"
+    if not (state.count("iron_helmet") or _already_has_gear("diamond_helmet", state)):
+        return "iron_helmet"
+    return None
 
 
 def _has_gear(item, state) -> bool:

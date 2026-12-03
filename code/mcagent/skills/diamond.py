@@ -18,7 +18,7 @@ from .diamond_site import (
     _standing, _standing_with, ensure_stable_diamond_stance,
 )
 from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, place_block, scan_blocks
-from .iron_lava import _approach_safe as _safe_lava_stance, _lava_source
+from .iron_lava import mine_lava_sources, try_fill_mine_lava
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare
 from .mine_return import (
     _dry_reentry_cells, _natural_mine_roof, _stair_edge, carve_crafting_table_recess,
@@ -263,30 +263,20 @@ def _terrain_picks(ex, state, names, *, path, cuts=(), water_detour=False, exit_
     return picks
 
 
-def _remember_lava(ex, state, memo, status, seen) -> None:
-    """Only log source blocks the bucket skill can reach from this dry stance."""
-    if memo is None:
-        return
-    start = _cell(status["pos"])
-    scan = scan_blocks(ex, state, ("lava",), radius=5, limit=12, verify=False)
-    if (not scan["ready"] or bare(scan["dimension"]) != "overworld"
-            or not scan["origin"] or _cell(scan["origin"]) != start):
-        return
-    for hit in scan["blocks"]:
-        source = tuple(hit["pos"])
-        if source in seen or start[1] - source[1] not in (0, 1):
-            continue
-        dx, dz = start[0] - source[0], start[2] - source[2]
-        if abs(dx) + abs(dz) != 2 or (dx and dz):
-            continue
-        if (_lava_source(observe_block(ex, source, force=True))
-                and _safe_lava_stance(ex, source, start, (dx // 2, dz // 2), force=True)
-                and _in_reach(ex, status, source, reach=STATION_EYE_REACH)):
+def _remember_lava(ex, state, memo, status, seen):
+    """Record dry-stance opportunities and return those available for this action."""
+    sources = list(mine_lava_sources(ex, state, status))
+    if memo is not None and sources:
+        start = _cell(status["pos"])
+        for source, _ in sources:
+            if source in seen:
+                continue
             memo.record_seen("lava", "lava", source, dimension="overworld", status="reachable")
             memo.record_landmark("lava", source, dimension="overworld",
                                  meta={"source": "mine_diamond", "stance": list(start)})
             seen.add(source)
             card_hit("C-324", "记录干燥站位可装桶的岩浆源")
+    return sources
 
 
 def _nearby_loot(ex, state, goals: dict[str, int], status):
@@ -846,6 +836,7 @@ class MineDiamond(Skill):
         branch_hits = []
         seen_lava = set()
         lava_stance = None
+        lava_sources = ()
         visited_columns = {(path[0][0], path[0][2])}
         shelter_columns = _shelter_columns(shelter) if shelter is not None else set()
         shelter_columns.update((x, z) for x, _, z in map(_cell, shelter_trail))
@@ -916,11 +907,20 @@ class MineDiamond(Skill):
                     card_hit("C-463", "确认干燥露天落脚后保留地表井口")
 
         def prospect_lava(status, *, changed=False):
-            nonlocal lava_stance
+            nonlocal lava_stance, lava_sources
             cell = _cell(status["pos"])
             if changed or cell != lava_stance:
-                _remember_lava(ex, state, memo, status, seen_lava)
+                lava_sources = _remember_lava(ex, state, memo, status, seen_lava)
                 lava_stance = cell
+            return lava_sources
+
+        def fill_prospect_lava(status=None):
+            if status is None:
+                status = _safe_status(ex, state, "overworld")
+                check_worksite(status)
+            sources = prospect_lava(status)
+            if sources and shelter is None:
+                yield from try_fill_mine_lava(ex, state, status, sources=sources)
 
         def record_advance(pos, *, hollow_detour=False):
             nonlocal existing_shaft, heading, track_primary
@@ -989,7 +989,6 @@ class MineDiamond(Skill):
                     if mark_extended_branch:
                         card_hit("C-324", "扩大支道开凿轮数或层位后确认新的落脚点")
                         mark_extended_branch = False
-            prospect_lava(status, changed=True)
 
         def ore_preserved(ore, origin):
             return ((ore[0], ore[2]) in shelter_columns
@@ -1084,7 +1083,7 @@ class MineDiamond(Skill):
                 origin = _cell(status["pos"])
                 if not dry_waypoints:
                     align_descent(status["pos"], origin)
-                prospect_lava(status)
+                yield from fill_prospect_lava(status)
                 if origin[1] <= _DIAMOND_MAX_GEN_Y + _SCAN_RADIUS:
                     ores = _nearby(ex, state, DIAMOND_ORES, radius=_SCAN_RADIUS, limit=_MAX_ORES)
                 else:
@@ -1322,6 +1321,7 @@ class MineDiamond(Skill):
                                 observe_stance=observe_branch_stance,
                                 prepare_picks=prepare_branch_picks,
                                 before_dig=guard_enclosed_cut if night_work else None,
+                                on_scan=fill_prospect_lava,
                                 track_primary_shaft=(
                                     shelter is None and same_prospect()
                                     and (resume_workings or (track_primary and origin == _cell(dry_waypoints[-1])))

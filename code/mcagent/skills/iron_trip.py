@@ -29,7 +29,10 @@ MIN_EXIT_USES = 17
 SHALLOW_TRIP_DEPTH = 10
 _TABLE = "crafting_table"
 _PICK_USES = {"stone_pickaxe": 131, "iron_pickaxe": 250}
-_GEAR_SLOTS = {"stone_pickaxe": "hand", "iron_pickaxe": "hand", "iron_boots": "feet", "furnace": None}
+_GEAR_SLOTS = {
+    "stone_pickaxe": "hand", "iron_pickaxe": "hand", "iron_boots": "feet", "iron_helmet": "head",
+    "shield": None, "bucket": None, "furnace": None,
+}
 _PLANKS = _ingredient_items("#planks")
 _DRY_AIR = AIR - {"void_air"}
 _FLOORS = SOLID_SUPPORT | frozenset(_PLANKS) | {"bedrock", "obsidian"}

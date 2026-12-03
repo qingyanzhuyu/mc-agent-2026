@@ -1099,7 +1099,7 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
             self.assertEqual(GOAL_MAP[gid].stage, "graduated", gid)
             self.assertTrue(GOAL_MAP[gid].requires_landmarks, gid)
 
-        # The axolotl bucket fallback waits for a spare pick even with surplus ingots.
+        # The axolotl bucket fallback waits for the first iron-tier pick even with surplus ingots.
         st_axo = State()
         st_axo.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "dimension": "overworld", "pos": [0.5, 64.0, 0.5]})
         st_axo.set_inventory({"items": [{"name": "iron_ingot", "count": 3, "slot": 0}]})
@@ -1115,7 +1115,6 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
         st_axo.set_inventory({"items": [
             {"name": "iron_ingot", "count": 3, "slot": 0},
             {"name": "iron_pickaxe", "count": 1, "slot": 1, "durability": [210, 250]},
-            {"name": "iron_pickaxe", "count": 1, "slot": 2, "durability": [250, 250]},
         ]})
         sk_axo, _ = rp_axo.expand_objective_skill(st_axo)
         self.assertIsNotNone(sk_axo)

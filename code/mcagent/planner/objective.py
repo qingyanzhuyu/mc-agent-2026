@@ -268,7 +268,7 @@ def _defer_until_core_stage(candidate, state, status, memo, priority, core_prior
 def _unscouted_lava_suspension(
     goal: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
 ) -> Optional[SuspendedGoalInfo]:
-    # C-330 still controls dispatch (confirmed source and bucket/spare pick).
+    # C-330 still requires a confirmed source and either an empty bucket or the first pick.
     # Its early rejection would otherwise hide the no-observation wake hint.
     if goal.id == "lava_bucket":
         return _local_opportunity_suspension(goal, goal, state, status, memo)

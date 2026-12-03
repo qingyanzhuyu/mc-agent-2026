@@ -40,7 +40,7 @@ from ..skills.world_memo import memo_for
 from . import subgoals
 from .diamond_push import (
     DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, diamond_cost, diamond_goal_needs_pick,
-    diamond_goal_priority, diamond_push_ready, diamond_survival_ready, has_spare_pick, next_diamond_armor,
+    diamond_goal_priority, diamond_push_ready, diamond_survival_ready, next_diamond_armor,
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
 )
 from .objective_opportunities import immediate_opportunity_ready
@@ -2483,8 +2483,8 @@ def goal_opportunity_available(
             return False
     if goal.id in ("lava_bucket", "tactical_fishing"):
         bucket_ready = state.count("bucket") or (goal.id == "tactical_fishing" and state.count("water_bucket"))
-        if not bucket_ready and not has_spare_pick(state):
-            card_hit("C-330", "无备用铁级镐，延后需要新桶的目标")
+        if not bucket_ready and not iron_pick_count(state):
+            card_hit("C-330", "未持有首把铁级镐，延后需要新桶的目标")
             return False
     if not allow_diamond_prereqs and diamond_goal_needs_pick(goal.id, state):
         return False

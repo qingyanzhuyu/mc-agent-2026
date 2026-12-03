@@ -220,20 +220,14 @@ class IronProspectSurfaceRetryTests(unittest.TestCase):
         self.assertEqual(world.move_requests[6][0], (7.5, 26., 0.5))
         self.assertNotIn((0, 0), _exhausted_shafts_for(world, "overworld"))
 
-    def test_complete_six_step_shaft_at_iron_level_is_exhausted(self):
-        world = _dry_shaft(0, 18, 6)
-        ex, state = world.session()
+    def test_starting_in_the_iron_band_does_not_exhaust_a_chunk_by_descending(self):
+        for length in (4, 6):
+            with self.subTest(length=length):
+                world = _dry_shaft(0, 18, length)
+                ex, state = world.session()
 
-        with self.assertRaisesRegex(EnvBlocked, "Y=18 到 12，走完 6/6 级"):
-            self.prospect(ex, state)
+                with self.assertRaisesRegex(EnvBlocked, "Y=18 到 18，走完 0/"):
+                    self.prospect(ex, state)
 
-        self.assertEqual(_exhausted_shafts_for(world, "overworld"), {(0, 0)})
-
-    def test_incomplete_shaft_at_iron_level_is_not_exhausted(self):
-        world = _dry_shaft(0, 18, 4)
-        ex, state = world.session()
-
-        with self.assertRaisesRegex(EnvBlocked, "Y=18 到 16，走完 4/6 级"):
-            self.prospect(ex, state)
-
-        self.assertNotIn((0, 0), _exhausted_shafts_for(world, "overworld"))
+                self.assertEqual(world.move_requests, [])
+                self.assertNotIn((0, 0), _exhausted_shafts_for(world, "overworld"))

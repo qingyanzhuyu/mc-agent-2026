@@ -423,14 +423,14 @@ class LongIronTripTests(unittest.TestCase):
                 self.assertEqual(memo_for(state).get_mine_shaft()['branch_index'], branches)
                 self.assertFalse(iron._exhausted_shafts_for(world, 'overworld'))
 
-    def test_short_trip_can_use_four_extra_stairs_past_the_nominal_layer(self):
+    def test_short_trip_switches_to_horizontal_search_at_y16(self):
         world = ProspectWorld(start_y=24, length=12, ore=(0, 0, 0), exposed_by=(0, 23, 0))
         ex, state = world.session()
         flow = iron.SmeltIron()._prospect(ex, state, iron._OreExclusions(),
                                          in_reach_only=True, checked_wide_shallow=True)
         with self.assertRaises(EnvBlocked):
             drive(flow, ex)
-        self.assertEqual(state.pos[1], 12)
+        self.assertEqual(state.pos[1], 16)
 
     def test_retreat_smelted_stashed_raw_iron_before_leaving(self):
         world = TripWorld(y=64, items={'raw_iron': 1, 'stone_pickaxe': 1, 'coal': 1},
@@ -447,7 +447,8 @@ class LongIronTripTests(unittest.TestCase):
         self.assertTrue(any(s['op'] == 'iron_trip_stop' and '敌怪' in s['reason'] for s in steps))
 
     def test_settles_then_mines_during_smelting_and_reharvests_with_iron_pick(self):
-        world = TripWorld(items={'stone_pickaxe': 1, 'raw_iron': 7, 'coal': 2, 'stick': 2, 'furnace': 1},
+        world = TripWorld(items={'stone_pickaxe': 1, 'raw_iron': 7, 'coal': 2, 'stick': 2, 'furnace': 1,
+                                'shield': 1, 'bucket': 1, 'iron_helmet': 1},
                           views=[view(), view(output=7), view(), view(output=5), view()])
         world.air_reads = 3
         world.st['health'] = 8.0
