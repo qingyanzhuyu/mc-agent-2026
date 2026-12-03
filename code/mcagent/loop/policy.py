@@ -82,6 +82,7 @@ from ..skills.survival_farm import wheat_seed_search_ready
 from ..skills.survival_food import (
     COOK_ONLY_COOLDOWN_KEY,
     FOOD_RESERVE_LOW_WATER,
+    FOOD_RESTORE,
     FOOD_SOURCE_SCAN_RADIUS,
     FOOD_SOURCE_STARTUP_WINDOW_S,
     PASSIVE_FOOD_MOBS,
@@ -176,6 +177,7 @@ _WOOD_STOCK_RETRY_MOVE = 16.0
 _WOOD_STOCK_RETRY_ASCENT = 8.0
 _ENV_BLOCK_WAKE_DIST = 24.0
 _ENV_BLOCK_TTL_S = 120.0
+_PIT_FOOD_WAKE_ITEMS = (*FOOD_RESTORE, "kelp", "hay_block", "wheat")
 _ROUTINE_EXPLORE_PER_GOAL_CELL = 2
 _IDLE_UNSTICK_WAKES = frozenset({"chunk_moved", "cell_or_inventory_changed", "pit_exit_or_inventory_changed"})
 _IDLE_UNSTICK_AFTER_S = 45.0
@@ -591,7 +593,8 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
         return None
     dim = status.get("dimension")
     if wake_on == "pit_exit_or_inventory_changed":
-        return dim, tuple(pos), _inv_fingerprint(state.inventory)
+        inv = None if error.missing_predicate == "food_source" and state.inventory_dirty else _inv_fingerprint(state.inventory)
+        return dim, tuple(pos), inv
     cell = tuple(map(math.floor, pos))
     if wake_on == "cell_inventory_or_night_changed":
         return state.world_scope(), cell, _inv_fingerprint(state.inventory), is_night_shelter_window(status)
@@ -898,8 +901,18 @@ class _EnvironmentBlock:
         if wake_on == "pit_exit_or_inventory_changed" and previous is not None:
             dim, pos, inv = obs
             blocked_dim, blocked_pos, blocked_inv = previous
-            if dim == blocked_dim and inv == blocked_inv and same_scout_recovery_area(pos, blocked_pos):
-                return failure
+            if dim == blocked_dim and same_scout_recovery_area(pos, blocked_pos):
+                if inv == blocked_inv:
+                    return failure
+                if error.missing_predicate == "food_source":
+                    if inv is None:
+                        return failure
+                    if blocked_inv is None or not any(
+                        inv.get(item, 0) > blocked_inv.get(item, 0) for item in _PIT_FOOD_WAKE_ITEMS
+                    ):
+                        if blocked_inv is not None and not read_only:
+                            card_hit("C-649", "背包变化但未新增食物或原料，保留矿道补粮挂起")
+                        return replace(failure, observation=(blocked_dim, blocked_pos, inv))
         ready = obs is (wake_on == "day") if wake_on in ("day", "night") else previous is not None
         return None if ready else replace(failure, observation=obs)
 

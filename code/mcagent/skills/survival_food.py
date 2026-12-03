@@ -1219,6 +1219,7 @@ class GatherFood(Skill):
             seen_prey: set[int] = set()
             empty_scan = None
             food_landmark = None
+            underground0 = landmark_moved = False
             hunted, stuck = 0, False
             for attempt in range(2):
                 if monotonic() >= deadline:
@@ -1237,6 +1238,8 @@ class GatherFood(Skill):
                     return
                 state.refresh_status(ex.client, max_age_s=0)
                 underground = is_underground_in_mine(ex, state)
+                if attempt == 0:
+                    underground0 = underground
                 if underground:
                     card_hit("C-447", "确认身处矿道，跳过地表狩猎")
                 else:
@@ -1259,6 +1262,9 @@ class GatherFood(Skill):
                 if self._made_progress(state) or self._food_stock(state) >= self._target:
                     return
                 if underground:
+                    if attempt == 1 and not underground0 and landmark_moved:
+                        card_hit("C-649", "追食物地标进入遮蔽站位，冷却地标并改按区域挂起")
+                        break  # Use the normal landmark backoff and FoodSourceBlocked below.
                     raise EnvBlocked("矿道内无可就地获取的食物，暂不追击地表猎物",
                                      missing_predicate="food_source", searched_volume="当前矿道站位及近场食物",
                                      wake_on="pit_exit_or_inventory_changed")
@@ -1273,6 +1279,7 @@ class GatherFood(Skill):
                     if scan_empty is not None and not seen_prey:
                         food_landmark = yield from self._follow_food_landmark(ex, state, st, deadline, epoch=epoch)
                         if food_landmark is not None:
+                            landmark_moved = block_cell(state.pos) != block_cell(st["pos"])
                             continue  # The second pass reuses the local entity, static food and kelp scans.
                     last_failure = _FOOD_SOURCE_FAILURES.get(state)
                     if (last_failure is not None and last_failure[0] == state.world_scope()
