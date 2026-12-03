@@ -46,6 +46,10 @@ _COMBAT_ACTIONS = {
 
 _ARROW_OPPORTUNITY_MOBS = SKELETONS | {"stray", "bogged"}
 _DEFLECT_RADIUS = 12  # DeflectSkeletonArrow.run's encounter range.
+_BOTTLE_SOURCE_MOBS = frozenset({"pillager", "vindicator"})
+_BOTTLE_MOB_RADIUS = 32  # SweepOutpostCaptain's initial entity scan.
+_BOTTLE_MOB_MAX_AGE_S = 20
+_OUTPOST_RADIUS = 48
 
 
 def objective_opportunity_reason(goal: GoalSpec, status: Mapping[str, Any]) -> str:
@@ -108,6 +112,28 @@ def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str,
     )
 
 
+def has_ominous_bottle_source(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+    if not status.get("ready") or status.get("alive") is False:
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    scope = state.world_scope()
+    dim = scope[0]
+    if any(
+        math.dist(origin, block_center(pos)) <= _OUTPOST_RADIUS
+        and not memo.is_blocked(pos, dimension=dim, category="landmark")
+        for pos in memo.landmarks("pillager_outpost", dimension=dim)
+    ):
+        return True
+    return any(
+        bare(row.get("name")) in _BOTTLE_SOURCE_MOBS and _live_hostile(row)
+        and math.dist(origin, row["pos"]) <= _BOTTLE_MOB_RADIUS
+        for row in memo.recent_objective_entities(scope, max_age_s=_BOTTLE_MOB_MAX_AGE_S)
+    )
+
+
 def local_opportunity_reason(
     goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
     record_env_miss: bool = False,
@@ -133,6 +159,14 @@ def local_opportunity_reason(
             card_hit("C-335", "持盾但未观察到骷髅，挂起 deflect_arrow")
             return "附近未观察到骷髅，暂不切入挡箭"
         return ""
+
+    if goal.id == "prep_ominous_bottle":
+        if state.count("ominous_bottle") or "minecraft:adventure/voluntary_exile" in completed_advs:
+            return ""
+        if has_ominous_bottle_source(state, status, memo):
+            return ""
+        card_hit("C-690", "缺少近场未冷却前哨站及近期掠夺者观测，暂缓不祥之瓶前置")
+        return "48 格内无未冷却的掠夺者前哨站，且近期未观察到附近掠夺者或卫道士"
 
     if goal.id == "craft_decorated_pot_using_only_sherds":
         dim = state.world_scope()[0]

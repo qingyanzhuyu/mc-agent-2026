@@ -45,7 +45,7 @@ from .diamond_push import (
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
 )
 from .goal_environment import goal_env_rank, goal_env_scope
-from .objective_opportunities import immediate_opportunity_ready
+from .objective_opportunities import has_ominous_bottle_source, immediate_opportunity_ready
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .starter_skills import (
     can_afford_gear,
@@ -1709,7 +1709,7 @@ GOALS: tuple[GoalSpec, ...] = (
         est_cost_s=160.0,
         stage="graduated",
         editable_files=_T4_QUICK_EDITABLE,
-        requires_landmarks=("pillager_outpost|trial_chambers",),
+        requires_landmarks=("pillager_outpost",),
     ),
     GoalSpec(
         id="prep_two_cakes",
@@ -2657,6 +2657,13 @@ def unmet_required_landmarks(goal: GoalSpec, memo: Any, *, state: State | None =
         req, memo, state=state, biome_evidence_entities=goal.biome_evidence_entities,
         requires_biome_visit=goal.requires_biome_visit,
     ))
+    if unmet and goal.id == "prep_ominous_bottle" and state is not None:
+        # A recently observed patrol is a valid source even without a structure anchor.
+        if has_ominous_bottle_source(state, state.snapshot(), memo):
+            card_hit("C-690", "近期近场掠夺者或卫道士观测替代前哨站地标")
+            return ()
+        if memo.has_landmark("trial_chambers", dimension=state.world_scope()[0]):
+            card_hit("C-690", "仅有试炼密室地标，不满足不祥之瓶的来源前置")
     if unmet and goal.id == "brush_armadillo" and any(_landmark_req_satisfied(req, memo) for req in unmet):
         card_hit("C-341", "仅有群系到访或地标线索，拦下刷犰狳目标")
     return unmet
@@ -3473,8 +3480,16 @@ def rank_actionable_goals(
         # 先剔除不可推进的链，再给共享前置计收益；排序后同一步只保留一条链。
         if chain_available is not None and not chain_available(chain):
             continue
-        if core_active and any(side_target_confirmed_reachable(node, state, status, resolved_memo) for node in chain):
-            card_hit("C-387", f"战术排序暂缓缺少近场目标证据的 {g.id}")
+        if any(
+            (core_active or node.id == "prep_ominous_bottle")
+            and side_target_confirmed_reachable(
+                node, state, status if status is not None else state.snapshot(), resolved_memo,
+                completed_advs=completed_advs,
+            )
+            for node in chain
+        ):
+            if core_active:
+                card_hit("C-387", f"战术排序暂缓缺少近场目标证据的 {g.id}")
             continue
         actionable_chains.append((g, chain))
         if g.score > 0:

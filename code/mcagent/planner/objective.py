@@ -244,11 +244,11 @@ def _local_opportunity_suspension(
     return SuspendedGoalInfo(goal.id, goal.title, goal.score, wake_on, predicate, reason)
 
 
-def _side_target_suspension(goal, chain, state, status, memo) -> Optional[SuspendedGoalInfo]:
+def _side_target_suspension(goal, chain, state, status, memo, *, completed_advs) -> Optional[SuspendedGoalInfo]:
     from ..loop.diamond_push import side_target_confirmed_reachable
 
     for node in reversed(chain):
-        if reason := side_target_confirmed_reachable(node, state, status, memo):
+        if reason := side_target_confirmed_reachable(node, state, status, memo, completed_advs=completed_advs):
             card_hit("C-387", f"战略菜单暂缓无近场目标证据的 {node.id}")
             if node.id != goal.id:
                 reason = f"前置「{node.title}」：{reason}"
@@ -463,7 +463,7 @@ def collect_objective_candidates(
         if g.id not in focused and goals_mod.goal_defers_to_smelting(g, state, completed_advs):
             continue
         chain = _remaining_chain(g, state, ledger_map, completed_advs, memo)
-        if info := _side_target_suspension(g, chain, state, status, memo):
+        if info := _side_target_suspension(g, chain, state, status, memo, completed_advs=completed_advs):
             suspended.append(info)
             continue
         if any(not goals_mod.goal_opportunity_available(
@@ -648,7 +648,7 @@ def resolve_objective(
         missing = f"触发物资 {list(goal.prereq_items)}" if goal.requires_prereq_items_to_plan else "启动机会或物资"
         return None, [f"目标 {goal_id} 尚缺{missing}，请改选其他目标"]
     chain = _remaining_chain(goal, state, ledger_map, completed_advs, memo)
-    if info := _side_target_suspension(goal, chain, state, status, memo):
+    if info := _side_target_suspension(goal, chain, state, status, memo, completed_advs=completed_advs):
         return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
     if any(not goals_mod.goal_opportunity_available(
         node, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),

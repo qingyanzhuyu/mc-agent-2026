@@ -11,8 +11,9 @@ from requests import ReadTimeout
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, GoalSpec, goal_landmarks_satisfied, rank_actionable_goals
+from mcagent.loop.objective_opportunities import local_opportunity_reason
 from mcagent.loop.policy import RulePlanner
-from mcagent.planner.objective import collect_objective_candidates
+from mcagent.planner.objective import collect_objective_candidates, resolve_objective
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import make
 from mcagent.skills import landmark_nav
@@ -170,6 +171,96 @@ class GoalLandmarkGatingTests(unittest.TestCase):
         self.assert_wolf_armor_landmarks(False)
         loop._maybe_roadside_scan(force=True)
         self.assert_wolf_armor_landmarks(True)
+
+
+class OminousBottleOpportunityTests(unittest.TestCase):
+    def setUp(self):
+        self.prep = GOAL_MAP["prep_ominous_bottle"]
+        self.revault = GOAL_MAP["revaulting"]
+        self.ledger = tuple(GOAL_MAP[key] for key in ("smelt_iron", "minecraft_trials_edition")) + (
+            self.prep, self.revault,
+        )
+        self.completed = {"minecraft:story/smelt_iron", "minecraft:adventure/minecraft_trials_edition"}
+        self.state = State()
+        self.state.set_status({"ready": True, "alive": True, "health": 20, "food": 20,
+                               "dimension": "overworld", "pos": [0.5, 64, 0.5]})
+        self.state.set_inventory({"items": [
+            {"name": "iron_pickaxe", "count": 1, "slot": 0},
+            {"name": "iron_sword", "count": 1, "slot": 1},
+        ]})
+        self.memo = memo_for(self.state)
+        self.memo.record_landmark("trial_chambers", (8, 40, 0))
+
+    def assert_planner_availability(self, available):
+        menu, suspended = collect_objective_candidates(self.state, ledger=self.ledger, completed_advs=self.completed)
+        self.assertEqual({g.goal_id for g in menu}, {self.prep.id, self.revault.id} if available else set())
+        if not available:
+            self.assertEqual({g.goal_id for g in suspended}, {self.prep.id, self.revault.id})
+        for goal in (self.prep, self.revault):
+            with self.subTest(goal=goal.id):
+                objective, errors = resolve_objective(
+                    {"goal_id": goal.id}, self.state, ledger=self.ledger, completed_advs=self.completed,
+                    record_env_miss=True,
+                )
+                self.assertEqual(objective is not None, available, errors)
+                planner = RulePlanner(ledger=self.ledger, target_goal=goal.id)
+                planner.completed_advancements.update(self.completed)
+                skill, reason = planner.expand_objective_skill(self.state, record_env_miss=True)
+                self.assertEqual(skill.name if skill else None, "sweep_outpost_captain" if available else None, reason)
+                self.assertEqual(planner.blocked_targets(self.state, goal.id), {})
+                if not available:
+                    self.assertEqual(rank_actionable_goals(
+                        self.state, self.ledger, target_goal=goal.id, completed_advs=self.completed,
+                    ), [])
+
+    def test_trial_chambers_alone_dont_schedule_bottle_prep_or_revaulting(self):
+        self.assertFalse(goal_landmarks_satisfied(self.prep, self.memo, state=self.state))
+        self.assertEqual(rank_actionable_goals(self.state, self.ledger, completed_advs=self.completed), [])
+        self.assert_planner_availability(False)
+
+    def test_outpost_must_be_local_and_out_of_route_cooldown(self):
+        self.memo.record_landmark("pillager_outpost", (49, 64, 0))
+        self.assert_planner_availability(False)
+        near = (40, 64, 0)
+        self.memo.record_landmark("pillager_outpost", near)
+        self.assert_planner_availability(True)
+        self.memo.mark_unreachable(near, category="landmark", error_code="route_blocked")
+        self.assert_planner_availability(False)
+
+    def test_recent_live_illager_can_replace_outpost_but_stale_sighting_cannot(self):
+        now = 100.0
+        with patch.object(self.memo, "_clock", side_effect=lambda: now):
+            for kind in ("minecraft:pillager", "vindicator"):
+                with self.subTest(kind=kind):
+                    self.memo.record_objective_entities(self.state.world_scope(), [
+                        {"id": 1, "name": kind, "type": "hostile", "health": 20, "pos": [32.5, 64, 0.5]},
+                    ])
+                    self.assert_planner_availability(True)
+            now += 20
+            self.assert_planner_availability(True)
+            now += 0.1
+            self.assert_planner_availability(False)
+
+    def test_dead_distant_or_previous_world_scope_illager_is_not_a_source(self):
+        pillager = {"id": 1, "name": "pillager", "type": "hostile", "health": 20, "pos": [20, 64, 0]}
+        for evidence in ({**pillager, "health": 0}, {**pillager, "pos": [33.5, 64, 0.5]}):
+            self.memo.record_objective_entities(self.state.world_scope(), [evidence])
+            self.assert_planner_availability(False)
+        self.memo.record_objective_entities(self.state.world_scope(), [pillager])
+        self.state.set_status({**self.state.st, "dimension": "the_nether"})
+        self.state.set_status({**self.state.st, "dimension": "overworld"})
+        self.assert_planner_availability(False)
+
+    def test_bottle_or_exile_advancement_bypasses_local_source_check(self):
+        def reason(completed_advs):
+            return local_opportunity_reason(
+                self.prep, self.state, self.state.st, self.memo, completed_advs=completed_advs,
+            )
+
+        self.assertTrue(reason(self.completed))
+        self.assertEqual(reason(self.completed | {"minecraft:adventure/voluntary_exile"}), "")
+        self.state.set_inventory({"items": [{"name": "ominous_bottle", "count": 1, "slot": 0}]})
+        self.assertEqual(reason(self.completed), "")
 
 
 class NearbyLandmarkPriorityTests(unittest.TestCase):

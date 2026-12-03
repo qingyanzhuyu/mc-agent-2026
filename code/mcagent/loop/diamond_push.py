@@ -141,13 +141,17 @@ def hive_opportunity_reason(goal, state, status, memo):
     return "未观测到可用蜂巢（需水平 48 格、高差 10 格内且未处于不可达冷却）"
 
 
-def side_target_confirmed_reachable(goal, state, status, memo) -> str:
+def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs=()) -> str:
     """Require observed, nearby candidates; the skill still checks actual paths and line of sight."""
     gid = goal.id
     if gid in POST_IRON_CORE_GOALS:
         return ""
     if gid in HIVE_GOALS:
         return hive_opportunity_reason(goal, state, status, memo)
+    if gid == "prep_ominous_bottle":
+        from .objective_opportunities import local_opportunity_reason
+
+        return local_opportunity_reason(goal, state, status, memo, completed_advs=completed_advs)
     tame = gid == "tame_an_animal"
     if tame:
         from .goals import has_taming_items
