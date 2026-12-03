@@ -179,6 +179,13 @@ def return_deferred(state) -> bool:
     return bool(mine and mine.hold and mine.hold.released and mine.hold.cell == _rest_cell(state.st))
 
 
+def landing_retry_remaining(state) -> float | None:
+    mine = _mine(state)
+    if mine and (hold := mine.hold) is not None and hold.landing:
+        return max(0.0, hold.retry_at - monotonic())
+    return None
+
+
 def confirmed_surface(state) -> Cell | None:
     """The verified exit in this world and life, unless a new underground signal superseded it."""
     if (mine := _mine(state)) is not None and not (mine.pending or mine.hint):
@@ -354,10 +361,12 @@ def observe_surface_return(ex, state) -> None:
                 station = _worksites(ex, state, st, (), mine)
                 mine.local_pick = (cell, state.inventory) if station.at(cell, actual=True, existing_only=True) else None
             return
-        if not footing:
+        if not (footing or edge):
             return
         if hold.landing:
             mine.hold = None
+            if edge:
+                card_hit("C-539", "矿道边缘承重恢复，落点挂起提前解除")
             card_hit("C-517", "脚格恢复干燥承重，不等背包刷新即恢复返表")
             return
         state.invalidate_inventory()
@@ -421,15 +430,14 @@ class _Guard:
             if (cell := _rest_cell(st)) is None:
                 continue
             blocks = steps.read(self.ex, steps.stance_cells(cell))
-            footing = steps.footing(cell, blocks)
-            edge = not footing and _edge_footing(self.ex, st, cell, blocks)
-            if footing or ((edge or steps.footing(cell, blocks, surface=True))
-                           and _sky_obstruction(self.ex, cell) is None):
-                if edge:
-                    card_hit("C-517", "返表落点中心悬空，实测邻格承重且露天")
-                if delay == extended_delay:
-                    card_hit("C-452", "原采样窗后确认干燥承重落脚，继续返表")
-                return st, cell
+            if not steps.footing(cell, blocks):
+                if _edge_footing(self.ex, st, cell, blocks):
+                    card_hit("C-539", "落点中心悬空，已确认落地和干燥邻格承重，无需露天")
+                elif not (steps.footing(cell, blocks, surface=True) and _sky_obstruction(self.ex, cell) is None):
+                    continue
+            if delay == extended_delay:
+                card_hit("C-452", "原采样窗后确认干燥承重落脚，继续返表")
+            return st, cell
         raise _LandingUnavailable("返表落点不稳：未确认干燥承重脚格")
 
     def flow(self, flow):
@@ -577,15 +585,22 @@ class ReturnToSurface(Skill):
     def blocked(cls, state):
         if not is_underground(state):
             return "不在已知地下矿道"
-        if _danger(state, state.st) or _rest_cell(state.st) is None:
+        mine = _mine(state)
+        if _danger(state, state.st):
             return "尚未确认安全落地"
-        if (mine := _mine(state)) and mine.hold is not None:
-            return mine.hold.reason
+        if mine and (hold := mine.hold) is not None and (not hold.landing or monotonic() < hold.retry_at):
+            return hold.reason
+        # An in-progress ascent may sample again, but cannot act without _Guard.landing().
+        if not (mine and mine.pending) and _rest_cell(state.st) is None:
+            return "尚未确认安全落地"
         return ""
 
     def run(self, ex, state):
         mine = _mine(state, create=True)
         resuming = mine.pending
+        if mine.hold is not None and mine.hold.landing:
+            card_hit("C-539", "落点等待已到期，重新采样，不依赖换格或路线变化")
+            mine.hold = None
         _clear_surface(mine)
         mine.pending = True
         guard = _Guard(ex, state)

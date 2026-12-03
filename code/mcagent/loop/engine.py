@@ -1720,6 +1720,8 @@ class MainLoop:
                 deadline_tod = SHELTER_DAWN_TICK
         elif wake_on == MINE_RETURN_WAKE:
             environment = surface_return_hold(self.state)
+            if (remaining := decision.cooldown_remaining_s) is not None:
+                deadline_mono = time.monotonic() + remaining
         else:
             environment = self._blocked_goal_environment(goal_id)
             if environment is None and last_env_scope is not None:

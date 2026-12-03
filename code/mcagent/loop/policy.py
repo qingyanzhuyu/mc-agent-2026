@@ -66,7 +66,7 @@ from ..skills.shelter_work import (
 from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
-    return_deferred,
+    landing_retry_remaining, return_deferred,
 )
 from ..skills.survival_camp import has_existing_bed
 from ..skills.survey import SurveyIsland
@@ -1557,9 +1557,16 @@ class RulePlanner:
         if return_deferred(state):
             return PlanDecision(None, "idle", f"当前矿道无可用退路：{reason}", env_stalled=True)
         self._last_selected_goal_id = self._wood_stock_pending = None
-        if skill := self._try_make(ReturnToSurface.name, {}, state):
+        skill, _, remaining = self._diagnose_skill(ReturnToSurface.name, {}, state)
+        if skill is not None:
             card_hit("C-105", reason)
             return PlanDecision(skill, "rule", f"地下矿道先返表：{reason}", objective_deferred=True)
+        if remaining is None:
+            remaining = landing_retry_remaining(state)
+        if remaining is not None and remaining > 0:
+            card_hit("C-539", "返表按冷却或落点重查期限恢复，不必等矿道变化")
+            return PlanDecision(None, "idle", f"地下返表短暂退避：{reason}", objective_deferred=True,
+                                idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=True, cooldown_remaining_s=remaining)
         return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}",
                             objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE)
 
@@ -1600,6 +1607,7 @@ class RulePlanner:
             choice, skill=gated.skill, source=gated.source, reason=gated.reason,
             objective_deferred=gated.objective_deferred, env_stalled=gated.env_stalled,
             routine_fallback=False, environment_recovery=False, idle_wake_on=gated.idle_wake_on,
+            cooldown_blocked=gated.cooldown_blocked, cooldown_remaining_s=gated.cooldown_remaining_s,
         )
 
     def make_relocate_skill(self, state: State) -> Optional[Skill]:

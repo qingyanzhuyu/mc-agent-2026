@@ -389,13 +389,64 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertFalse(surface_return.is_underground(state))
         self.assertFalse(world.moves)
 
+    def test_landing_accepts_grounded_edge_beneath_a_mine_roof(self):
+        world = ExitWorld({(-1, 22, 0): "stone", (0, 25, 0): "stone"}, start=(0.1, 23, 0.5))
+        ex, state = world.session()
+
+        _, cell = surface_return._Guard(ex, state).landing()
+
+        self.assertEqual(cell, (0, 23, 0))
+        self.assertIsNone(surface_return.confirmed_surface(state))
+        self.assertFalse(world.moves)
+
+    def test_pending_return_cooldown_expires_without_route_or_inventory_change(self):
+        world = ExitWorld({(-1, 22, 0): "stone", (0, 25, 0): "stone"}, start=(0.1, 23, 0.5))
+        _, state = world.session()
+        surface_return.remember_underground(state)
+        surface_return._mine(state).pending = True
+        rules = RulePlanner(ledger=(), min_verified="live")
+        clock = _FakeClock()
+        with _patch_clock(clock):
+            ReturnToSurface().mark_failed(cooldown_s=1)
+            decision = rules.choose(state)
+            self.assertIsNone(decision.skill)
+            self.assertTrue(decision.cooldown_blocked)
+            self.assertAlmostEqual(decision.cooldown_remaining_s, 1.0)
+            clock.sleep(1)
+            self.assertIsInstance(rules.choose(state).skill, ReturnToSurface)
+
+    def test_main_loop_retries_landing_hold_even_if_status_still_has_no_rest_cell(self):
+        world = ExitWorld(FLOOR, start=START)
+        world.st["on_ground"] = False
+        ex, state = self.session(world)
+        clock = _FakeClock()
+        self.clock.side_effect = clock
+        started = clock()
+        with patch.object(surface_return.time, "sleep"), self.assertRaisesRegex(EnvBlocked, "落点不稳"):
+            drive(ReturnToSurface(), ex, state)
+        planner = CampaignPlanner(ledger=(), registry={ReturnToSurface.name: ReturnToSurface})
+        loop = MainLoop(world, state, ex, planner, clock=clock, sleep=clock.sleep, log=lambda *_: None,
+                        config=LoopConfig(idle_sleep_s=1, max_seconds=50, enable_monitor=False,
+                                          enable_roadside_scan=False))
+        attempts = []
+        run = ReturnToSurface.run
+
+        def record_retry(skill, ex, state):
+            attempts.append(clock() - started)
+            yield from run(skill, ex, state)
+
+        with _patch_clock(clock), patch.object(ReturnToSurface, "run", record_retry):
+            self.assertEqual(loop.run().stop_reason, "max_seconds_reached")
+        self.assertEqual(attempts, [45.0])
+        self.assertFalse(world.moves or world.cuts or world.placed)
+        self.assertEqual(loop.failure_escalations, [])
+
     def test_return_rejects_edge_without_verified_open_dry_stance(self):
         for start, blocks in (
             ((-25477.9, 77, -17865.5), {(-25477, 76, -17866): "dirt"}),  # East is outside the box.
             ((0.7, 77, 0.5), {(1, 76, 0): "stone"}),  # Merely touching the neighbor.
             ((0.9, 77, 0.5), {(1, 76, 0): "water"}),
             ((0.9, 77, 0.5), {(1, 76, 0): "stone", (1, 78, 0): "stone"}),
-            ((0.9, 77, 0.5), {(1, 76, 0): "stone", (0, 82, 0): "stone"}),
         ):
             with self.subTest(start=start, blocks=blocks):
                 world = ExitWorld(blocks, start=start)
@@ -417,6 +468,21 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(surface_return.confirmed_surface(state), (0, 77, 0))
         self.assertIsNone(surface_return.surface_return_hold(state))
         self.assertFalse(surface_return.is_underground(state))
+
+    def test_parked_landing_resumes_underground_when_edge_support_appears(self):
+        world = ExitWorld({(0, 25, 0): "stone"}, start=(0.1, 23, 0.5))
+        ex, state = world.session()
+        rules = RulePlanner(ledger=(), min_verified="live")
+        with patch.object(surface_return.time, "sleep"), self.assertRaisesRegex(EnvBlocked, "落点不稳"):
+            drive(ReturnToSurface(), ex, state)
+        self.assertEqual(rules.choose(state).cooldown_remaining_s, 45.0)
+
+        world.blocks[-1, 22, 0] = "stone"
+        self.clock.return_value += 15
+        surface_return.observe_surface_return(ex, state)
+
+        self.assertIsNone(surface_return.confirmed_surface(state))
+        self.assertIsInstance(rules.choose(state).skill, ReturnToSurface)
 
     def test_parked_landing_allows_retry_without_footing_on_move_or_deadline(self):
         for moved in (False, True):
