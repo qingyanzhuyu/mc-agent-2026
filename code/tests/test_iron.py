@@ -35,7 +35,7 @@ from mcagent.skills.mine_shaft import (
 )
 from mcagent.skills.mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from mcagent.skills.nav import _blacklist_hop
-from mcagent.skills.ore_ledger import record_ore_observations
+from mcagent.skills.ore_ledger import mine_reachable_ores_and_record, record_ore_observations
 from mcagent.skills.recipes import CraftWindowFault, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
@@ -264,6 +264,50 @@ class ProspectPickWorld(ProspectingWorld):
 
 
 class MineStairRetreatTests(unittest.TestCase):
+    def test_ore_pickup_drift_keeps_coal_only_on_known_dry_tread(self):
+        coal = (1, 133, 1)
+        route = [(0.5, 134.0, 3.5), (0.5, 133.0, 2.5), (0.5, 133.0, 1.5), (0.5, 132.0, 0.5)]
+        landing = [0.5, 133.0, 2.3]
+        floor = (0, 132, 2)
+
+        class PickupWorld(IronWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect=collect, stop_on=stop_on)
+                if collect and tuple(pos) == coal:
+                    self.st["pos"] = landing
+                    self.blocks[floor] = live_floor
+                return result
+
+        for recorded, live_floor in (
+            ("trail", "stone"), ("shaft", "stone"), (None, "stone"), ("shaft", "air"), ("shaft", "water"),
+        ):
+            with self.subTest(recorded=recorded, floor=live_floor):
+                world = PickupWorld(items={"stone_pickaxe": 1}, blocks={
+                    (0, 131, 0): "stone", (0, 132, 1): "stone", floor: "stone", coal: "coal_ore",
+                })
+                world.st["pos"] = list(route[-1])
+                ex, state = world.session()
+                if recorded == "trail":
+                    record_mine_trail(state, route, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+                elif recorded == "shaft":
+                    cells = list(map(block_cell, route))
+                    memo_for(state).set_mine_shaft(cells[0], lowest_pos=cells[-1], lowest_y=132, route=cells)
+
+                def sweep():
+                    mined = yield from mine_reachable_ores_and_record(
+                        ex, state, blocks=[{"name": "coal_ore", "pos": coal}],
+                    )
+                    self.assertEqual(mined, 1)
+
+                if recorded and live_floor == "stone":
+                    drive(sweep(), ex)
+                    self.assertNotIn("move_to", ex.acts)
+                else:
+                    with self.assertRaisesRegex(Replan, "顺手采矿后未确认邻近矿道站位安全"):
+                        drive(sweep(), ex)
+                self.assertEqual(state.count("coal"), 1)
+                self.assertEqual(state.pos, landing)
+
     def test_field_support_contains_mining_support(self):
         self.assertEqual(SOLID_SUPPORT - _KNOWN_SUPPORT, set())
 
