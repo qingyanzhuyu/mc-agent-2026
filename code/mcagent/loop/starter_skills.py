@@ -63,6 +63,9 @@ from ..skills.recipes import (
     is_empty_craft_receipt, recheck_empty_craft,
 )
 from ..skills.registry import register
+from ..skills.scout_breakout import (
+    ScoutBreakout, forward_waypoint, observe_breakout_timber, projection, waypoint_rank,
+)
 from ..skills.scout_recovery import scout_local_exit, scout_trapped
 from ..skills.scout_terrain import sample_outer_land
 from ..skills.shelter_work import (
@@ -1706,12 +1709,40 @@ class ScoutIsland(Skill):
             if anchor_cache is not None:
                 anchor_cache.mark_unreachable(self.name, _scout_anchor_cluster(dest), dimension=dim)
 
+        breakout = memo.get_scout_breakout(dimension=dim) if overworld else None
+        logs = total_logs(state)
+        if breakout is not None and logs:
+            memo.set_scout_breakout(None, dimension=dim)
+            breakout = None
+        breakout_allowed = (
+            breakout is not None and not underground and st.get("on_ground") is True and st.get("alive", True)
+            and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
+            and not is_night_shelter_window(st) and not state.is_in_sealed_shelter()
+            and not state.safety_intent and not state.active_escape_intent
+        )
+
+        def known_wood():
+            return [e for e in memo.query("wood", dimension=dim, origin=st)
+                    if e.status in ("untested", "reachable") and not _is_protected(e.pos)]
+
+        woods = known_wood() if not logs else []
+        wood_structure = False
+        if breakout is not None and not woods:
+            wood_structure, scanned = observe_breakout_timber(
+                ex.client, memo, st, dim, scan=(r, ALL_LOGS + ALL_PLANKS) if breakout_allowed else None,
+                usable_pos=lambda p: _is_valid_pos3(p) and not _is_protected(p, state=state),
+            )
+            if scanned:
+                woods = known_wood()
+        if breakout is not None and (woods or wood_structure):
+            memo.set_scout_breakout(None, dimension=dim)
+            card_hit("C-392", "确认原木或木结构证据，解除无木突围锁定")
+            breakout_allowed = False
+
         target_wood, cur_wood_dist = None, 0.0
-        if total_logs(state) == 0:
-            woods = [e for e in memo.query("wood", dimension=dim, origin=st) if e.status in ("untested", "reachable") and not _is_protected(e.pos)]
-            if woods and (cand_dist := eye_to_block_dist(st, woods[0].pos)) > 28.0:
-                target_wood, cur_wood_dist = woods[0], cand_dist
-        wood_radar = (wooded_radar(memo, cur, dim) if overworld and not underground and not total_logs(state)
+        if woods and (cand_dist := eye_to_block_dist(st, woods[0].pos)) > 28.0:
+            target_wood, cur_wood_dist = woods[0], cand_dist
+        wood_radar = (wooded_radar(memo, cur, dim) if overworld and not underground and not logs
                       and not (state.safety_intent or state.active_escape_intent) else None)
         badlands_detour = wood_radar is not None and bare(st.get("biome")).endswith("badlands")
         waterline = Waterline(ex, state, dim)
@@ -1814,6 +1845,17 @@ class ScoutIsland(Skill):
         if using_downhill:
             cands = downhill_cands
 
+        direction = None
+        turned = False
+        if breakout_allowed:
+            if breakout.heading is None and (cands or climb_cands):
+                breakout = ScoutBreakout.choose(cur, spawn or cur, (c[-1] for c in chain(cands, climb_cands)))
+                memo.set_scout_breakout(breakout, dimension=dim)
+                card_hit("C-392", "无木且补木挂起，从实见陆地锁定突围方位")
+            if breakout.heading is not None:
+                bearing = math.radians(breakout.heading)
+                direction = math.cos(bearing), math.sin(bearing)
+
         attempted_recovery, attempted_water_escape = False, False
         attempted_surface_route = False
         checked_canopy = False
@@ -1823,6 +1865,18 @@ class ScoutIsland(Skill):
         def _dry_landed() -> bool:
             return (_dim_of(st) == dim and st.get("on_ground") and st.get("alive", True)
                     and not any(st.get(flag) for flag in ("in_water", "in_lava", "in_vehicle", "on_fire")))
+
+        def _record_breakout_hop(origin=None) -> None:
+            nonlocal breakout, turned
+            if (direction is None or not _dry_landed() or st.get("submerged")
+                    or state.safety_intent or state.active_escape_intent):
+                return
+            advanced = origin is not None and projection(direction, origin, cur) >= 1.0
+            updated = breakout.after_hop(advanced=advanced)
+            if updated != breakout:
+                turned = updated.heading != breakout.heading
+                breakout = updated
+                memo.set_scout_breakout(breakout, dimension=dim)
 
         def _suspend_unchanged_exit(*, no_land: bool = False) -> Generator[dict, None, bool]:
             mine_stalled = underground and stalled_exit
@@ -2688,6 +2742,7 @@ class ScoutIsland(Skill):
 
             def excluded(pos) -> bool:
                 return (_is_protected(pos) or scout_trapped(state, block_cell(pos))
+                        or (direction is not None and projection(direction, origin, pos) <= 0.0)
                         or (bool(cooled) and _scout_heading(origin, pos) in cooled))
 
             def observe(step: dict) -> None:
@@ -2889,12 +2944,13 @@ class ScoutIsland(Skill):
                 return
             if (yield from _try_final_local_recovery(list(target_wood.pos) if target_wood is not None else None)):
                 return
+            _record_breakout_hop()
             if (yield from _suspend_unchanged_exit(no_land=not skipped_cooled_anchor)):
                 return
             raise Replan("周边未找到可安全落脚的新陆地方块（防虚空不盲走）")
 
         radar = wood_radar
-        if (radar is None and target_wood is None and not underground
+        if (direction is None and radar is None and target_wood is None and not underground
                 and not state.safety_intent and not state.active_escape_intent):
             radar = memo.query_unvisited_radar_direction(cur, dimension=dim)
 
@@ -2904,15 +2960,21 @@ class ScoutIsland(Skill):
             after = (tx - pos[0]) ** 2 + (tz - pos[2]) ** 2
             return max(0.0, before - after)
 
-        # 落水时先找最近的干燥落脚点；在陆地上优先低惩罚组，缺木时同组优先靠近已知远木，否则优先沿螺旋外推方向探索未访问 32x32 网格。
-        scout_order = (lambda x: (-x[2], x[1])) if st.get("in_water") else (
-            lambda x: (x[3], x[0], x[1], x[4] if target_wood is not None else x[5], x[2])
-        )
-        cands.sort(key=scout_order)
-        climb_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+        if direction is not None:
+            base = spawn or scout_start_pos
+            scout_order = lambda c: waypoint_rank(direction, scout_start_pos, base, c[-1])
+            cands.sort(key=scout_order)
+            climb_cands.sort(key=scout_order)
+        else:
+            # 落水时先找最近的干岸；陆地沿访问惩罚、已知远木或螺旋方向排序。
+            scout_order = (lambda x: (-x[2], x[1])) if st.get("in_water") else (
+                lambda x: (x[3], x[0], x[1], x[4] if target_wood is not None else x[5], x[2])
+            )
+            cands.sort(key=scout_order)
+            climb_cands.sort(key=lambda x: (x[0], x[1], x[2]))
         land_exploration = _dry_landed() and not (nav._wet(st) or underground or using_downhill)
         deferred_land = set()
-        if land_exploration and len(cands) > 1:
+        if direction is None and land_exploration and len(cands) > 1:
             # range=2 can turn an 8-block target into only 6 blocks of travel.
             for candidate in cands:
                 x, y, z = candidate[-1]
@@ -2920,7 +2982,7 @@ class ScoutIsland(Skill):
                     deferred_land.add((x, y, z))
             if len(deferred_land) == len(cands):
                 deferred_land.clear()
-        if radar is not None:
+        if direction is None and radar is not None:
             # Stable sort: keep the existing ordering for candidates not approaching the hint.
             cands.sort(key=lambda x: -radar_progress(x[-1]))
             climb_cands.sort(key=lambda x: -radar_progress(x[-1]))
@@ -2934,17 +2996,18 @@ class ScoutIsland(Skill):
             hint = reach_hint(state, cell)
             return hint == "too_high" or (hint == "too_low" and not known_stair_route(state, cell))
 
-        first_anchor = next(chain(cands, climb_cands), None)
-        cands.sort(key=steep_anchor)
-        climb_cands.sort(key=steep_anchor)
-        if first_anchor is not None and cands and cands[0] is not first_anchor and steep_anchor(first_anchor):
-            card_hit("C-381", "探索优先验证低高差陆地，陡坡落点排后")
+        if direction is None:
+            first_anchor = next(chain(cands, climb_cands), None)
+            cands.sort(key=steep_anchor)
+            climb_cands.sort(key=steep_anchor)
+            if first_anchor is not None and cands and cands[0] is not first_anchor and steep_anchor(first_anchor):
+                card_hit("C-381", "探索优先验证低高差陆地，陡坡落点排后")
         if deferred_land:
             first_land = cands[0]
             cands.sort(key=lambda c: (steep_anchor(c), tuple(c[-1]) in deferred_land))
             if cands[0] is not first_land:
                 card_hit("C-431", "常规陆地探索优先尝试更远且未近访的落点")
-        seek_chunk_exit = wake_hop > 0.0 and land_exploration
+        seek_chunk_exit = direction is None and wake_hop > 0.0 and land_exploration
         if seek_chunk_exit:
             cx, cz = math.floor(scout_start_pos[0]) // 16 * 16, math.floor(scout_start_pos[2]) // 16 * 16
 
@@ -2971,12 +3034,14 @@ class ScoutIsland(Skill):
             while (candidate := next(ordered, None)) is not None:
                 ground, chosen = candidate[-2], candidate[-1]
                 dest = [chosen[0] + 0.5, chosen[1] + 1, chosen[2] + 0.5]
+                if direction is not None and not forward_waypoint(direction, cur, dest):
+                    continue
                 if (_is_cooled(dest) or anchor_cooling(dest)
                         or any(math.dist(dest, old) < 3.0 and not _is_cooled(old) for old in checked)):
                     continue
                 checked.append(dest)
                 yield ground, chosen, dest
-                if attempts and not near_order:
+                if attempts and not near_order and direction is None:
                     # 首跳保持探索优先级；失败或未到达后按当前站位先试近处。
                     ordered = iter(sorted(
                         chain(cands, climb_cands),
@@ -3033,6 +3098,8 @@ class ScoutIsland(Skill):
                 card_hit("C-259", "ScoutIsland 选中雷达方向的安全落点")
                 if wood_radar is not None:
                     card_hit("C-435", "缺木外迁沿林地方向采用已确认的落脚点")
+            if direction is not None and attempts == 1:
+                card_hit("C-392", "按锁定方位选中前向安全落点，覆盖原探索排序")
             if chosen[1] + 1 - scout_start_pos[1] < -10.0:
                 card_hit("C-366", "ScoutIsland 扩大高地下坡窗口并通过净空校验")
                 if not using_downhill:
@@ -3062,16 +3129,17 @@ class ScoutIsland(Skill):
                 message = str(e)
                 early_stall = _remember_early_stall(before_c, dest, code, message)
                 st, cur = _refresh_stance(ex, state)
+                _record_breakout_hop(before_c)
                 if nav._wet(st):
                     card_hit("C-435", "探陆寻路误入水，冷却落点后先寻岸")
                     if (yield from _try_water_escape()):
                         return
                     raise Replan("探陆寻路入水，停止陆地外迁") from e
-                if code == "stalled" and not early_stall and not attempted_recovery and not surfaced:
+                if code == "stalled" and not early_stall and not attempted_recovery and not surfaced and not turned:
                     attempted_recovery = True
                     if (yield from _recover_with_guard(dest)):
                         return
-                if attempts >= 3:
+                if attempts >= 3 or turned:
                     break
                 cooled = memo.scout_stalled_headings(cur, dimension=dim)
                 continue
@@ -3095,6 +3163,7 @@ class ScoutIsland(Skill):
                 card_hit("C-431", "陆地短跳落回最近锚点，冷却目标且不记为完成")
             # 防止同 X/Z 假成功：原地未位移且距目标仍 > 3 格时不视为到达，继续尝试或转脱困
             keep_trying = (revisited or (math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0)
+                           or (direction is not None and projection(direction, before_c, arrived) < 1.0)
                            or (repeated_landing is not None and same_scout_recovery_area(arrived, repeated_landing)))
             if not keep_trying and overworld and _dry_landed():
                 ax, ay, az = block_cell(arrived)
@@ -3106,10 +3175,12 @@ class ScoutIsland(Skill):
                     card_hit("C-658", "ScoutIsland 不把目标附近的树冠停步记作抵达陆地")
             if keep_trying:
                 cool_anchor(dest)
-                if attempts >= 3:
+                _record_breakout_hop()
+                if attempts >= 3 or turned:
                     break
                 cooled = memo.scout_stalled_headings(cur, dimension=dim)
                 continue
+            _record_breakout_hop(before_c)
             VISITED_ANCHORS.append((float(arrived[0]), float(arrived[2])))
             if _is_valid_pos3(arrived):
                 memo.mark_grid_visited(arrived, dimension=dim)
@@ -3133,9 +3204,8 @@ class ScoutIsland(Skill):
                 return
         elif any(same_scout_recovery_area(cur, old) for old in RECENT_RECOVERY_LANDINGS):
             card_hit("C-412", "地表没有更高候选，水平恢复弹跳不再触发盲目垫高")
-        if short_revisit and not stalled_exit and repeated_landing is None:
-            raise Replan("陆地探索短跳回到近期锚点，未找到有效外迁路线")
-        if not attempted_recovery:
+        short_revisit = short_revisit and not stalled_exit and repeated_landing is None
+        if not attempted_recovery and not turned and (not short_revisit or (direction is not None and _dry_landed())):
             fallback_dest = cands[0][-1] if cands else (list(target_wood.pos) if target_wood is not None else None)
             if (yield from _try_final_local_recovery(fallback_dest)):
                 return
@@ -3145,6 +3215,14 @@ class ScoutIsland(Skill):
             if climbed:
                 RECENT_RECOVERY_LANDINGS.clear()
                 return
+        if direction is not None and _dry_landed() and repeated_landing is None:
+            if attempts == 0:
+                _record_breakout_hop()
+            if turned:
+                raise Replan("无木突围连续三跳受阻，换向后重新观察安全陆地")
+            raise Replan("无木突围方位暂未找到可达落点，保留方位及受阻计数")
+        if short_revisit and repeated_landing is None:
+            raise Replan("陆地探索短跳回到近期锚点，未找到有效外迁路线")
         if (yield from _suspend_unchanged_exit(no_land=attempts == 0 and not skipped_cooled_anchor)):
             return
         if last_nav_err is not None:
@@ -3586,6 +3664,8 @@ class GatherWood(Skill):
             if nav._wet(st):
                 raise _dry_wood_shore_blocked()
             yield from self._gather_nearby_at_night(ex, state, st, cur)
+            if total_logs(state):
+                memo_for(state).set_scout_breakout(None, dimension=_dim_of(st))
             return
         if not nav._wet(st) and is_underground_in_mine(ex, state):
             near_logs = ex.client.find_blocks(types=list(ALL_LOGS), radius=10, limit=8) or {}
@@ -4178,7 +4258,10 @@ class GatherWood(Skill):
                 raise wood_across_water_blocked()
             if cached_r64_blocks == []:
                 scan_distant_wood(ex, state, memo, _dim_of(state.st))
+            if total_logs(state) == 0 and bare(dim) == "overworld":
+                memo.arm_scout_breakout(dimension=dim)
             raise _no_wood_blocked()
+        memo.set_scout_breakout(None, dimension=dim)
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
         before = sum(before_counts.get(k, 0) for k in ALL_LOGS)

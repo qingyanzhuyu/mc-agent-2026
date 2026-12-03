@@ -28,6 +28,7 @@ import weakref
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, Replan
 from .items import bare
+from .scout_breakout import ScoutBreakout
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, point3
 
 ALL_LOG_BLOCKS: tuple[str, ...] = (
@@ -581,6 +582,7 @@ class WorldResourceMemo:
         self._portals: dict[str, list[Cell]] = {}
         self._blocked_regions: dict[tuple[str, tuple[int, ...]], float] = {}
         self._scout_stalls: deque[tuple[float, str, Point3, int]] = deque(maxlen=32)
+        self._scout_breakout: dict[str, ScoutBreakout] = {}
         self.visited_biomes: dict[str, set[str]] = {}
         self._confirmed_biomes: dict[str, set[str]] = {}
         self._biome_progress: dict[tuple[str, str], tuple[float, tuple[int, int]]] = {}
@@ -617,6 +619,7 @@ class WorldResourceMemo:
             self._portals.clear()
             self._blocked_regions.clear()
             self._scout_stalls.clear()
+            self._scout_breakout.clear()
             self.visited_biomes.clear()
             self._confirmed_biomes.clear()
             self._biome_progress.clear()
@@ -1439,6 +1442,22 @@ class WorldResourceMemo:
         cell = (math.floor(x) // 32, math.floor(z) // 32)
         with self._lock:
             return cell in self._visited_grid.get(dim, ())
+
+    def arm_scout_breakout(self, *, dimension: str) -> None:
+        with self._lock:
+            self._scout_breakout.setdefault(_norm_dim(dimension), ScoutBreakout())
+
+    def get_scout_breakout(self, *, dimension: str) -> ScoutBreakout | None:
+        with self._lock:
+            return self._scout_breakout.get(_norm_dim(dimension))
+
+    def set_scout_breakout(self, breakout: ScoutBreakout | None, *, dimension: str) -> None:
+        dim = _norm_dim(dimension)
+        with self._lock:
+            if breakout is None:
+                self._scout_breakout.pop(dim, None)
+            else:
+                self._scout_breakout[dim] = breakout
 
     @staticmethod
     def _offset_spiral_cursor(ring: int, sector: int, sectors_per_ring: int, steps: int) -> tuple[int, int, int]:
@@ -2272,6 +2291,10 @@ class WorldResourceMemo:
                 "last_deaths": {dim: _copy_death(death) for dim, death in self._last_deaths.items()},
                 "spawn_positions": {dim: list(cell) for dim, cell in self._spawn_pos.items()},
                 "visited_grid": {dim: [list(c) for c in sorted(cells)] for dim, cells in self._visited_grid.items() if cells},
+                "scout_breakout": {
+                    dim: {"heading": route.heading, "blocked_hops": route.blocked_hops}
+                    for dim, route in self._scout_breakout.items()
+                },
                 "spiral_cursor": {
                     dim: {"ring": int(cur["ring"]), "sector": int(cur["sector"])}
                     for dim, cur in self._spiral_cursor.items()
@@ -2711,6 +2734,20 @@ class WorldResourceMemo:
                     if parsed_grid:
                         new_visited_grid.setdefault(dim, set()).update(parsed_grid)
 
+            new_scout_breakout: dict[str, ScoutBreakout] = {}
+            breakout_raw = data.get("scout_breakout", {})
+            if not isinstance(breakout_raw, Mapping):
+                return False
+            for raw_dim, route in breakout_raw.items():
+                if not isinstance(route, Mapping):
+                    return False
+                heading, blocked = route["heading"], route["blocked_hops"]
+                if ((heading is not None and (type(heading) is not int or not 0 <= heading < 360))
+                        or type(blocked) is not int or not 0 <= blocked < 3
+                        or (heading is None and blocked)):
+                    return False
+                new_scout_breakout[_norm_dim(raw_dim)] = ScoutBreakout(heading, blocked)
+
             new_spiral_cursor: dict[str, dict[str, int]] = {}
             new_rings_completed: dict[str, int] = {}
             if "spiral_cursor" in data:
@@ -2786,6 +2823,7 @@ class WorldResourceMemo:
                 self._last_deaths = new_last_deaths
                 self._spawn_pos = new_spawn_pos
                 self._visited_grid = new_visited_grid
+                self._scout_breakout = new_scout_breakout
                 self._spiral_cursor = new_spiral_cursor
                 self._spiral_rings_completed = new_rings_completed
                 self._void_edges = new_void_edges

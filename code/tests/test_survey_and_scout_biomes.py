@@ -4,13 +4,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from mcagent.loop.starter_skills import ScoutIsland, _scout_anchor_cluster, reset_world_memo
-from mcagent.runtime import EnvBlocked
+from mcagent.loop.starter_skills import ScoutIsland, VISITED_ANCHORS, _scout_anchor_cluster, reset_world_memo
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills import make
 from mcagent.skills.survey import SurveyIsland, _pick_sector_waypoint
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from tests.test_stage2_survey import _SurveyGridWorld
+from tests.test_world_memo_skills import MemoSkillWorld
 
 
 class _BatchSurveyWorld(_SurveyGridWorld):
@@ -222,3 +224,100 @@ class SurveyAndScoutBiomeTests(unittest.TestCase):
         self.assertEqual(old.void_edges(dimension="the_nether"), [(12, 0)])
         old.prune_void_edges_near((34, 0))
         self.assertEqual(old.void_edges(), [])
+
+
+class ScoutBreakoutTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def _block_wood(self, ex, state):
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "exposed_log")
+
+    def test_keeps_heading_past_150_blocks_and_releases_on_first_log(self):
+        world = MemoSkillWorld(blocks={
+            **{(x, 63, 0): "red_sand" for x in range(0, 195)},
+            **{(x, 64, 0): "terracotta" for x in range(-26, 0)},
+            **{(44, 63, z): "grass_block" for z in range(1, 27)},
+            (190, 64, 0): "oak_log",
+        })
+        ex, state = world.session()
+        memo_for(state).set_spawn(state.pos)
+        self._block_wood(ex, state)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            for hop in range(20):
+                before = state.pos[0]
+                # History favors the side branch and would penalize the locked corridor.
+                VISITED_ANCHORS.extend((before + d, 0.5) for d in range(1, 22))
+                drive(make("scout_island"), ex, state)
+                memo = memo_for(state)
+                if memo.query("wood"):
+                    self.assertGreaterEqual(before - 0.5, 150)
+                    self.assertIsNone(memo.get_scout_breakout(dimension="overworld"))
+                    break
+                self.assertGreater(state.pos[0], before)
+                self.assertEqual(state.pos[2], 0.5)
+                self.assertEqual(memo.get_scout_breakout(dimension="overworld").heading, 0)
+                if hop == 3:
+                    memo.save_checkpoint(path)
+                    reset_world_memo()
+                    ex, state = world.session()
+                    memo = memo_for(state)
+                    self.assertTrue(memo.load_checkpoint(path))
+                    self.assertEqual(memo.get_scout_breakout(dimension="overworld").heading, 0)
+            else:
+                self.fail("scouting never found the oak log")
+        drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertEqual(state.count("oak_log"), 1)
+
+    def test_third_blocked_hop_rotates_after_checkpoint_restore(self):
+        world = MemoSkillWorld(
+            blocks={(x, 63, z): "grass_block" for x, z in [(0, 0), (11, 0), (8, 0), (4, 8)]},
+            move_failures={(x + 0.5, 64, 0.5): "path_not_found" for x in (11, 8, 6)},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_spawn(state.pos)
+        self._block_wood(ex, state)
+        with self.assertRaises(Replan):
+            drive(make("scout_island"), ex, state)
+        self.assertEqual(
+            [d["pos"] for op, d in world.calls if op == "move_to"],
+            [[11.5, 64, 0.5], [8.5, 64, 0.5]],
+        )
+        breakout = memo.get_scout_breakout(dimension="overworld")
+        self.assertEqual((breakout.heading, breakout.blocked_hops), (0, 2))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            memo.save_checkpoint(path)
+            ex, state = world.session()
+            memo = memo_for(state)
+            self.assertTrue(memo.load_checkpoint(path))
+        # Previously tried stands are now flooded; only one forward stand remains.
+        world.blocks.update({(11, 63, 0): "water", (8, 63, 0): "water", (6, 63, 0): "grass_block"})
+        world.calls.clear()
+        with self.assertRaises(Replan):
+            drive(make("scout_island"), ex, state)
+        self.assertEqual([d["pos"] for op, d in world.calls if op == "move_to"], [[6.5, 64, 0.5]])
+        self.assertEqual(memo.get_scout_breakout(dimension="overworld").heading, 60)
+        drive(make("scout_island"), ex, state)
+        self.assertEqual(state.pos, [4.5, 64, 8.5])
+        self.assertEqual(memo.get_scout_breakout(dimension="overworld").blocked_hops, 0)
+
+    def test_village_radar_releases_lock_without_a_log_observation(self):
+        world = MemoSkillWorld(blocks={(x, 63, 0): "grass_block" for x in range(33)})
+        ex, state = world.session()
+        self._block_wood(ex, state)
+        drive(make("scout_island"), ex, state)
+        memo = memo_for(state)
+        self.assertIsNotNone(memo.get_scout_breakout(dimension="overworld"))
+        memo.ingest_find_blocks(
+            {"blocks": [{"name": "hay_block", "pos": [95, 63, 0]}]},
+            radar_tags={"hay_block": ("village",)},
+        )
+        drive(make("scout_island"), ex, state)
+        self.assertFalse(memo.query("wood"))
+        self.assertIsNone(memo.get_scout_breakout(dimension="overworld"))
