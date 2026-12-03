@@ -14,17 +14,18 @@ from ..skills.combat_scene import (
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import bare
 from ..skills.lodestone import AttuneLodestone
+from ..skills.night_shelter import safe_for_night_work
 from ..skills.ore_ledger import query_harvestable_memo_ores
 from ..skills.sightline import block_center, feet_pos
 from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target
 from ..skills.survival_farm import (
-    BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _baby, breeding_flock_anchor, can_feed_species,
+    BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _available_feed, _baby, _live_parent, breeding_flock_anchor, can_feed_species,
 )
 from ..skills.t2_overworld import TACTICAL_FISHING_RADIUS, CatchAquaticMob, _FISH_SPECIES
 from ..skills.t4_quick_exploits import CrafterChain
 from .diamond_push import (
     HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, hive_opportunity_reason, side_target_confirmed_reachable,
-    tactical_fishing_opportunity_reason,
+    _surface_blocked, tactical_fishing_opportunity_reason,
 )
 from .goal_environment import record_goal_env_failure
 
@@ -90,7 +91,46 @@ def nearby_hostile_observed(
                and math.dist(origin, row["pos"]) <= radius for row in rows)
 
 
-def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+def _observed_breeding_species(rows, origin, requested, radius):
+    """Yield each species with two distinct, live adults close enough to pair."""
+    peers: dict[str, list[dict]] = {}
+    paired = set()
+    for row in rows:
+        name = bare(row.get("name"))
+        if (name in paired or (requested != "auto" and name != requested)
+                or not _live_parent(row, _FEEDS) or _baby(row) or row.get("in_love") is True
+                or math.dist(origin, row["pos"]) > radius):
+            continue
+        group = peers.setdefault(name, [])
+        if any(other["id"] != row["id"] and math.dist(other["pos"], row["pos"]) <= 6 for other in group):
+            paired.add(name)
+            yield name
+        else:
+            group.append(row)
+
+
+def _breeding_opportunity_ready(state, status, memo, animal):
+    scope = state.world_scope()
+    if (scope[0] != "overworld" or status.get("is_day") is not True or status.get("ready") is not True
+            or status.get("on_ground") is not True or type(status.get("health")) not in (int, float)
+            or status.get("is_sleeping") or state.safety_intent or state.inventory_dirty
+            or not safe_for_night_work(state, status, clear_dist=8, min_hp=12)):
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    if _surface_blocked(state, scope[0], origin):
+        return False
+    rows = memo.recent_objective_entities(scope, max_age_s=12)
+    return any(_available_feed(state, species) for species in _observed_breeding_species(rows, origin, animal, 24)) or (
+        breeding_flock_anchor(state, status, animal, memo, max_dist=32) is not None
+    )
+
+
+def immediate_opportunity_ready(
+    goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, animal: str = "auto",
+) -> bool:
     if goal_id == SleepInBed.name:
         early = dusk_bed_target(state, status, memo=memo) is not None
         try:
@@ -107,6 +147,8 @@ def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str,
         return False
     if goal_id == "tactical_fishing":
         return not tactical_fishing_opportunity_reason(state, status, memo)
+    if goal_id == "breed_an_animal":
+        return _breeding_opportunity_ready(state, status, memo, animal)
     if goal_id == "deflect_arrow":
         return bool(state.count("shield") and nearby_hostile_observed(
             state, status, memo, names=_ARROW_OPPORTUNITY_MOBS, radius=_DEFLECT_RADIUS,
@@ -250,28 +292,17 @@ def local_opportunity_reason(
     rows = memo.recent_objective_entities(state.world_scope(), max_age_s=12 if hunt else 50) if origin else ()
     if breed:
         species = goal.args_dict.get("animal", "auto")
-        by_species: dict[str, list[dict]] = {}
-        unfed_species = set()
-        for row in rows:
-            name = bare(row.get("name"))
-            if (name not in _FEEDS or name in unfed_species or (species != "auto" and name != species)
-                    or row.get("type") != "animal"
-                    or _baby(row) or row.get("in_love") is True
-                    or type(row.get("health")) not in (int, float) or row["health"] <= 0
-                    or math.dist(origin, row["pos"]) > _ANIMAL_RADIUS):
-                continue
-            peers = by_species.setdefault(name, [])
-            if any(peer["id"] != row["id"] and math.dist(peer["pos"], row["pos"]) <= 6 for peer in peers):
-                if can_feed_species(state, status, name):
-                    if _FEEDS[name][0] == "wheat" and state.count("wheat") < 2:
-                        card_hit("C-698", "繁殖目标接受干草块或近场成熟小麦作为饲料")
-                    return ""
-                unfed_species.add(name)
-            peers.append(row)
+        has_pair = False
+        for name in _observed_breeding_species(rows, origin, species, _ANIMAL_RADIUS):
+            has_pair = True
+            if can_feed_species(state, status, name):
+                if _FEEDS[name][0] == "wheat" and state.count("wheat") < 2:
+                    card_hit("C-698", "繁殖目标接受干草块或近场成熟小麦作为饲料")
+                return ""
         if origin is not None and breeding_flock_anchor(state, status, species, memo):
             card_hit("C-698", "繁殖目标接受带饲料可前往的羊群地标")
             return ""
-        return "附近的成对动物缺少对应饲料" if unfed_species else BREED_PAIR_MISSING
+        return "附近的成对动物缺少对应饲料" if has_pair else BREED_PAIR_MISSING
 
     nearest = status.get("nearest_hostile") or {}
     dist = nearest.get("dist")

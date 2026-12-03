@@ -20,7 +20,7 @@ from ..skills.pick_budget import (
 from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, feet_pos
 from ..skills.surface_return import is_underground
-from ..skills.survival_farm import _FEEDS
+from ..skills.survival_farm import _FEEDS, breeding_flock_anchor
 from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
@@ -57,9 +57,10 @@ _DIAMOND_PRIORITY = {
         start=len(_CORE_PRIORITY) + 1,
     )
 }
-FISHING_OPPORTUNITY_PRIORITY = max(_DIAMOND_PRIORITY.values()) + 1
+QUICK_OPPORTUNITY_PRIORITY = max(_DIAMOND_PRIORITY.values()) + 1
+QUICK_OPPORTUNITY_GOALS = frozenset({"tactical_fishing", "breed_an_animal"})
 # Sleep has its own timed opportunity.
-IMMEDIATE_OPPORTUNITY_GOALS = frozenset({"deflect_arrow", "lava_bucket", "tactical_fishing"})
+IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "lava_bucket"}
 HIVE_GOALS = frozenset({"wax_on", "safely_harvest_honey"})
 _ANIMAL_TARGETS = {
     "brush_armadillo": ("armadillo",),
@@ -244,6 +245,10 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
         if tame:
             # An entity landmark doesn't preserve recency or taming state.
             return "附近未实见水平 48 格内可驯服的狼或猫"
+        if gid == "breed_an_animal" and breeding_flock_anchor(
+            state, status, goal.args_dict.get("animal", "auto"), memo, max_dist=48,
+        ):
+            return ""
         if any(_near_unblocked(memo, dim, origin, pos, 48, block=True)
                for pos in memo.entity_landmark_positions(species, dimension=dim)):
             return ""

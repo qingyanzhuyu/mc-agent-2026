@@ -494,24 +494,31 @@ class SurvivalTests(unittest.TestCase):
         self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
 
     def test_breed_rescans_for_parents_after_reaching_a_known_sheep_flock(self):
-        world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,
-                              extra={(x, 63, z): "stone" for x in range(19, 25) for z in range(-1, 2)})
-        sheep = [_animal("sheep", i, (x, 64, 0.5)) for i, x in ((21, 21.5), (22, 22.5))]
+        for anchor in (6, 20):
+            with self.subTest(anchor=anchor):
+                world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,
+                                      extra={(x, 63, z): "stone" for x in range(anchor - 1, anchor + 5)
+                                             for z in range(-1, 2)})
+                sheep = [_animal("sheep", i, (anchor + offset, 64, 0.5))
+                         for i, offset in ((21, 1.5), (22, 2.5))]
 
-        def observe_flock(w, **_):
-            return entities(*sheep) if w.st["pos"][0] >= 19 else entities()
+                def observe_flock(w, **_):
+                    return entities(*sheep) if w.st["pos"][0] >= anchor - 1 else entities()
 
-        world.queue("advancements", progress(), progress(BREED))
-        world.queue("get_entities", *([observe_flock] * 6))
-        world.queue("interact", feed, feed)
-        ex, state = world.session()
-        memo_for(state).record_landmark("sheep_flock", (20, 64, 0), dimension="overworld")
-        steps = drive(make("breed_animal", {}), ex, state)
-        world.assert_exhausted()
-        self.assertEqual(ex.acts, ["move_to", "interact", "interact"])
-        self.assertEqual([(req["entity_id"], req["item"]) for op, req in world.calls if op == "interact"],
-                         [(21, "wheat"), (22, "wheat")])
-        self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
+                world.queue("advancements", progress(), progress(BREED))
+                world.queue("get_entities", *([observe_flock] * 6))
+                world.queue("interact", feed, feed)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("sheep_flock", (anchor, 64, 0))
+                memo.record_landmark("sheep", (4, 64, 0))
+                memo.mark_unreachable((4, 64, 0), category="landmark", cooldown_s=30)
+                steps = drive(make("breed_animal", {}), ex, state)
+                world.assert_exhausted()
+                self.assertEqual(ex.acts, ["move_to", "interact", "interact"])
+                self.assertEqual([(req["entity_id"], req["item"]) for op, req in world.calls if op == "interact"],
+                                 [(21, "wheat"), (22, "wheat")])
+                self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
 
     def test_breed_visits_flock_instead_of_trying_to_feed_local_pigs_without_feed(self):
         world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,

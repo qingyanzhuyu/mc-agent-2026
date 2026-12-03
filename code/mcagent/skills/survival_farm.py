@@ -20,7 +20,7 @@ from .field import (
 )
 from .interaction import use_item_on
 from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare
-from .landmark_nav import goto_known_landmark_or_biome, select_landmark_anchor
+from .landmark_nav import _landmark_region, available_landmark_anchors, walk_to_landmark_anchor
 from .mine_return import is_in_known_mine, is_underground_in_mine
 from .nav import overlaps_player_aabb
 from .observations import CachedTerrain, observe_block
@@ -28,6 +28,7 @@ from .recipes import RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist,
+    feet_pos,
 )
 from .survival import (
     _BREED_PROGRESS, _PASSABLE, _PLANKS, _PLANT_PROGRESS, _SUPPORT, _above, _approach, _block,
@@ -58,6 +59,7 @@ _BREED_WHEAT_RADIUS, _BREED_WHEAT_LIMIT = 24, 16
 _BREED_WHEAT_READS = 8
 _BREED_RETRY_S = 30.0
 _FLOCK_LANDMARKS = ("sheep_flock", "sheep")
+_FLOCK_ROUTE = ",".join(_FLOCK_LANDMARKS)
 _FLOCK_MISS = "breed_empty_flock"
 _GRASS_RADIUS, _GRASS_LIMIT, _GRASS_BATCH = 20, 32, 6
 MAX_APPROACH_FAILS = 3
@@ -993,16 +995,28 @@ def can_feed_species(state, status, species, *, terrain=None):
     return _FEEDS[species][0] == "wheat" and _cached_wheat_feed(state, status, terrain)
 
 
-def breeding_flock_anchor(state, status, requested, memo):
-    """Use the same flock and short empty-site cooldown for planning and execution."""
+def breeding_flock_anchor(state, status, requested, memo, *, max_dist=math.inf):
+    """Use the same nearby, uncooled flock target for planning and execution."""
     if requested not in ("auto", "sheep") or _wheat_equivalent(state) < 2:
         return None
-    anchor = select_landmark_anchor(state, status, _FLOCK_LANDMARKS)
-    if anchor is not None:
-        dim, pos = anchor
-        if not memo.is_region_blocked(f"{_FLOCK_MISS}:{dim}", pos):
-            return anchor
-    return None
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return None
+    dim = state.world_scope()[0]
+    key, chunk = _landmark_region(state, status, _FLOCK_ROUTE)
+    if memo.is_region_blocked(key, chunk):
+        return None
+    best = None
+    cells = memo.biome_or_landmark_positions("|".join(_FLOCK_LANDMARKS), dimension=dim)
+    for cell in available_landmark_anchors(memo, cells, dimension=dim):
+        if memo.is_region_blocked(f"{_FLOCK_MISS}:{dim}", cell):
+            continue
+        x, y, z = cell
+        dist = math.dist(origin, (x + 0.5, y, z + 0.5))
+        if dist <= max_dist and (best is None or dist < best[0]):
+            best = dist, cell
+    return (dim, best[1]) if best is not None else None
 
 
 def _unpack_breeding_hay(ex, state):
@@ -1162,14 +1176,18 @@ class BreedAnimal(Skill):
         species, parents, food, crops = _scan_animal_pairs(ex, state, requested)
         if food is None:
             memo = memo_for(state)
-            if anchor := breeding_flock_anchor(state, state.snapshot(), requested, memo):
+            status = state.snapshot()
+            if anchor := breeding_flock_anchor(state, status, requested, memo):
                 dim, pos = anchor
                 card_hit("C-698", "原地无可喂双亲，带小麦饲料前往已知羊群")
-                if (yield from goto_known_landmark_or_biome(ex, state, _FLOCK_LANDMARKS)):
-                    species, parents, food, crops = _scan_animal_pairs(ex, state, requested)
-                    if food is None:
-                        card_hit("C-698", "羊群地标复扫无可喂双亲，短暂冷却此锚点")
-                        memo.record_blocked_region(f"{_FLOCK_MISS}:{dim}", pos, ttl_s=_BREED_RETRY_S)
+                status = state.refresh_status(ex.client, max_age_s=0)
+                if eye_to_block_dist(status, pos) <= 8:
+                    card_hit("C-824", "原地未见可喂双亲，复查八格内羊群锚点")
+                yield from walk_to_landmark_anchor(ex, state, status, pos, label=_FLOCK_ROUTE)
+                species, parents, food, crops = _scan_animal_pairs(ex, state, requested)
+                if food is None:
+                    card_hit("C-698", "羊群地标复扫无可喂双亲，短暂冷却此锚点")
+                    memo.record_blocked_region(f"{_FLOCK_MISS}:{dim}", pos, ttl_s=_BREED_RETRY_S)
         if parents is None:
             raise _pair_missing(requested)
         if food is None:

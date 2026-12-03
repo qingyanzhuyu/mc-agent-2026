@@ -8,7 +8,7 @@ from unittest.mock import patch
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, GoalSpec, rank_actionable_goals
-from mcagent.loop.objective_opportunities import _has_hive_opportunity, chain_opportunity_reason
+from mcagent.loop.objective_opportunities import _has_hive_opportunity, chain_opportunity_reason, immediate_opportunity_ready
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.strategy_async import dispatch_async_objective, poll_async_scheduler
 from mcagent.planner.llm import LLMClient
@@ -795,6 +795,115 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         ctx = planner.build_context(self.state)
         self.assertEqual(ctx.eligible_goals, ())
         self.assertIn("白天", {row.goal_id: row.message for row in ctx.suspended_goals}["sleep_in_bed"])
+
+    def test_post_iron_breeding_takes_nearby_flock_or_fed_pair_before_mainline(self):
+        breed = GOAL_MAP["breed_an_animal"]
+        armor = _goal("obtain_armor", _Ready, 5)
+        diamond = _goal("mine_diamond", _Ready, 15)
+        registry = {**REGISTRY, _Ready.name: _Ready}
+        memo = memo_for(self.state)
+        day = {**self.status, "is_day": True, "time_of_day": 6000}
+
+        def assert_priority(core, *other_core):
+            ledger = (core, *other_core, breed)
+            ranked = rank_actionable_goals(self.state, ledger)
+            self.assertEqual([step.root_goal.id for step in ranked[:2]], [breed.id, core.id])
+            menu, _ = collect_objective_candidates(self.state, ledger=ledger, registry=registry)
+            self.assertEqual([entry.goal_id for entry in menu], [breed.id, core.id])
+            planner = CampaignPlanner(ledger=ledger, registry=registry)
+            self.assertEqual(planner.rule_objective(self.state).goal_id, breed.id)
+
+        self.state.set_status({**day, "health": 12})  # Post-iron, but not eligible for a diamond push.
+        self.inventory(iron_pickaxe=1, wheat=2)
+        memo.record_landmark("sheep_flock", (31, 64, 0))  # Persisted anchors need no entity metadata.
+        assert_priority(armor)
+
+        self.state.set_status(day)
+        self.inventory(iron_pickaxe=1, wheat_seeds=2)
+        memo.record_objective_entities(self.state.world_scope(), [
+            dict(id=i, name="chicken", type="animal", pos=[x, 64, 0.5], health=4)
+            for i, x in ((1, 22.5), (2, 24.5))
+        ])
+        assert_priority(diamond, armor)
+
+    def test_post_iron_breeding_does_not_jump_core_outside_safe_daylight(self):
+        breed = GOAL_MAP["breed_an_animal"]
+        core = _goal("obtain_armor", _Ready, 5)
+        ledger = (breed, core)
+        registry = {**REGISTRY, _Ready.name: _Ready}
+        self.inventory(iron_pickaxe=1, wheat=2)
+        memo = memo_for(self.state)
+        memo.record_landmark("sheep_flock", (3, 64, 0))
+        day = {**self.status, "is_day": True, "time_of_day": 6000, "pos": [8.5, 64, 8.5]}
+        memo.set_mine_shaft((0, 72, 0), lowest_pos=(0, 63, 0))
+        self.state.set_status(day)
+        self.assertTrue(immediate_opportunity_ready(breed.id, self.state, self.state.snapshot(), memo))
+
+        for case, status, sealed in (
+            ("night", self.status, False),
+            ("mine", {**day, "pos": [0.5, 63, 0.5]}, False),
+            ("sealed shelter", day, True),
+            ("low health", {**day, "health": 11.9}, False),
+        ):
+            with self.subTest(case=case):
+                self.state.set_status(status)
+                self.state.set_sealed_shelter({"dim": "overworld", "pos": status["pos"]} if sealed else None)
+                self.assertFalse(immediate_opportunity_ready(breed.id, self.state, self.state.snapshot(), memo))
+                ranked = rank_actionable_goals(self.state, ledger)
+                self.assertEqual(ranked[0].root_goal.id, core.id)
+                menu, _ = collect_objective_candidates(self.state, ledger=ledger, registry=registry)
+                self.assertEqual([entry.goal_id for entry in menu], [core.id])
+
+    def test_immediate_breeding_requires_matching_inventory_feed_and_close_evidence(self):
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 6000})
+        memo = memo_for(self.state)
+
+        def ready():
+            return immediate_opportunity_ready("breed_an_animal", self.state, self.state.snapshot(), memo)
+
+        cows = [dict(id=i, name="cow", type="animal", pos=[x, 64, 0.5], health=10)
+                for i, x in ((1, 22.5), (2, 24.5))]
+        memo.record_objective_entities(self.state.world_scope(), cows)
+        self.inventory(wheat_seeds=2)
+        self.assertFalse(ready())
+        self.inventory(hay_block=1)
+        self.assertTrue(ready())
+        memo.record_objective_entities(self.state.world_scope(), [cows[0], {**cows[1], "baby": True}])
+        self.assertFalse(ready())
+        memo.record_objective_entities(self.state.world_scope(), [cows[0], {**cows[1], "pos": (24.6, 64, 0.5)}])
+        self.assertFalse(ready())
+
+        memo.record_landmark("sheep_flock", (33, 64, 0))
+        self.assertFalse(ready())
+        close = (3, 64, 0)
+        memo.record_landmark("sheep", close)
+        self.assertTrue(ready())
+        memo.mark_unreachable(close, category="landmark", cooldown_s=30)
+        self.assertFalse(ready())
+
+    def test_breeding_priority_keeps_ready_sleep_and_pick_restore_ahead(self):
+        breed = GOAL_MAP["breed_an_animal"]
+        registry = {**REGISTRY, _Ready.name: _Ready}
+        day = {**self.status, "is_day": True, "time_of_day": 6000}
+        memo = memo_for(self.state)
+        memo.record_landmark("sheep_flock", (30, 64, 0))
+
+        def assert_ahead(gid, *, completed=()):
+            extra = (GOAL_MAP["obtain_armor"],) if gid == "iron_tools" else (_goal("obtain_armor", _Ready, 5),)
+            ledger = (*extra, breed, GOAL_MAP[gid])
+            ranked = rank_actionable_goals(self.state, ledger, completed_advs=completed)
+            self.assertEqual([step.root_goal.id for step in ranked[:2]], [gid, breed.id])
+            menu, _ = collect_objective_candidates(self.state, ledger=ledger, registry=registry,
+                                                   completed_advs=completed)
+            self.assertEqual([entry.goal_id for entry in menu[:2]], [gid, breed.id])
+
+        self.state.set_status({**day, "thundering": True})
+        self.inventory(iron_pickaxe=1, white_bed=1, wheat=2)
+        assert_ahead("sleep_in_bed")
+
+        self.state.set_status(day)
+        self.inventory(iron_ingot=4, stick=2, crafting_table=1, wheat=2)
+        assert_ahead("iron_tools", completed={"minecraft:story/iron_tools", "minecraft:story/smelt_iron"})
 
     def test_breeding_requires_the_observed_pair_to_match_available_feed(self):
         goal = GOAL_MAP["breed_an_animal"]

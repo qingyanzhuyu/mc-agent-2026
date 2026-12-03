@@ -44,7 +44,8 @@ from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
 from .diamond_push import (
-    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FISHING_OPPORTUNITY_PRIORITY, FULL_DIAMOND_ARMOR,
+    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, QUICK_OPPORTUNITY_GOALS,
+    QUICK_OPPORTUNITY_PRIORITY,
     diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
@@ -3643,10 +3644,12 @@ def rank_actionable_goals(
                 root_id, state, status, resolved_memo,
             )
             diamond_priority = diamond_goal_priority(root_id, step_id) if diamond_ready else 0
-            if root_id == step_id == "tactical_fishing" and immediate_opportunity_ready(
-                root_id, state, status, resolved_memo,
+            if root_id == step_id and root_id in QUICK_OPPORTUNITY_GOALS and immediate_opportunity_ready(
+                root_id, state, status, resolved_memo, animal=step.root_goal.args_dict.get("animal", "auto"),
             ):
-                diamond_priority = FISHING_OPPORTUNITY_PRIORITY
+                diamond_priority = QUICK_OPPORTUNITY_PRIORITY
+                if root_id == "breed_an_animal":
+                    card_hit("C-824", "白天地表近场繁殖已就绪，战术排序提前兑现")
             return (step.root_goal is restore, prio[0], sleep_now,
                     diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 
