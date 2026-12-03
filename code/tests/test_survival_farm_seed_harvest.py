@@ -5,9 +5,12 @@ from mcagent.client import ApiError
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base as skill_base
+from mcagent.skills.food_forage import food_source_cooling
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_farm import PlantSeed, _gather_wheat
+from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
+from test_sprint1_survival_food import FoodWorld
 
 
 _PATCHES = ((6, 64, 0), (7, 64, 0), (-7, 64, 0), (0, 64, 10), (0, 64, -12))
@@ -58,6 +61,100 @@ def no_path():
 class SeedHarvestTests(unittest.TestCase):
     def setUp(self):
         self.clock = self.enterContext(patch("mcagent.skills.survival_farm.monotonic", return_value=100))
+
+    def test_cutting_resumes_after_landing_on_the_new_footing(self):
+        world = Meadow({(1, 64, 0): "fern", (2, 64, 0): "short_grass"}, floor={(0, 63, 0), (1, 63, 0)})
+
+        def step_off(world, **request):
+            world.st.update(pos=[0.95, 64.2, 0.5], on_ground=False)
+            return cut(world, **request)
+
+        def land(_delay):
+            world.st.update(pos=[1.5, 64, 0.5], on_ground=True)
+
+        world.queue("dig", step_off, cut_and_pick_up)
+        ex, state = world.session()
+        with patch("mcagent.skills.field.time.sleep", side_effect=land):
+            drive(_gather_wheat(ex, state, 1), ex)
+
+        self.assertEqual(state.pos, [1.5, 64, 0.5])
+        self.assertEqual(state.count("wheat_seeds"), 1)
+        world.assert_exhausted()
+
+    def test_passable_cover_above_solid_ground_does_not_block_cutting(self):
+        for cover in ("short_grass", "leaf_litter"):
+            with self.subTest(cover=cover):
+                world = Meadow({(1, 64, 0): "fern"})
+                world.blocks[(0, 64, 0)] = cover
+                world.st["pos"][1] = 64.1  # Rounded status for feet within the cover cell.
+                world.queue("dig", cut_and_pick_up)
+                ex, state = world.session()
+
+                drive(_gather_wheat(ex, state, 1), ex)
+
+                self.assertEqual(state.count("wheat_seeds"), 1)
+                self.assertEqual(world.blocks[(0, 64, 0)], cover)
+
+    def test_cover_without_solid_ground_does_not_supply_support(self):
+        world = Meadow({(0, 64, 0): "leaf_litter", (1, 64, 0): "fern"}, floor=())
+        world.st["pos"][1] = 64.1
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(_gather_wheat(ex, state, 1), ex)
+
+        self.assertEqual(raised.exception.missing_predicate, "seed_stance")
+        self.assertEqual((raised.exception.wake_on, raised.exception.retry_after_s), ("cooldown", 20))
+        self.assertEqual(ex.acts, [])
+
+    def test_wheat_replan_cools_the_source_but_allows_kelp(self):
+        world = FoodWorld(
+            blocks={(1, 63, 0): "water", (2, 63, 0): "kelp", (-2, 64, 0): "furnace"},
+            items={"coal": 1, "wheat_seeds": 1},
+        )
+        ex, state = world.session()
+        with (patch("mcagent.skills.survival_food.farm_food_wheat",
+                    side_effect=Replan("到点后未确认脚下支撑和交互距离")),
+              patch("mcagent.skills.survival_food.time.sleep")):
+            drive(GatherFood(), ex, state)
+
+        self.assertTrue(food_source_cooling(state, "wheat", inputs=True))
+        self.assertEqual(state.count("dried_kelp"), 1)
+
+    def test_wheat_interruptions_do_not_cool_the_source_or_start_kelp(self):
+        for reason, cause in (
+            ("动作被安全层抢占", None),
+            ("safety_preempted", None),
+            ("session_interrupted", None),
+            ("动作失败", ApiError("not_connected", "连接已断开")),
+            ("动作失败", ApiError("interrupted", "受击", {"cause": "hurt"})),
+        ):
+            with self.subTest(reason=reason, cause=cause):
+                kelp = (2, 63, 0)
+                world = FoodWorld(
+                    blocks={(1, 63, 0): "water", kelp: "kelp", (-2, 64, 0): "furnace"},
+                    items={"coal": 1, "wheat_seeds": 1},
+                )
+                ex, state = world.session()
+                interrupt = Replan(reason)
+                interrupt.__cause__ = cause
+                with (patch("mcagent.skills.survival_food.farm_food_wheat", side_effect=interrupt),
+                      self.assertRaises(Replan) as raised):
+                    drive(GatherFood(), ex, state)
+
+                self.assertIs(raised.exception, interrupt)
+                self.assertFalse(food_source_cooling(state, "wheat", inputs=True))
+                self.assertEqual(world.blocks[kelp], "kelp")
+
+    def test_wheat_replan_with_no_alternative_food_hangs_up_as_source_missing(self):
+        world = FoodWorld()
+        ex, state = world.session()
+        with (patch("mcagent.skills.survival_food.farm_food_wheat", side_effect=Replan("耕地已变化")),
+              self.assertRaises(EnvBlocked) as raised):
+            drive(GatherFood(cook=False), ex, state)
+
+        self.assertTrue(food_source_cooling(state, "wheat", inputs=False))
+        self.assertEqual(raised.exception.missing_predicate, "food_source")
 
     def test_plant_suspends_on_leaves_until_cell_or_inventory_changes(self):
         self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))
@@ -334,7 +431,11 @@ class SeedHarvestTests(unittest.TestCase):
                 ex, state = world.session()
                 with self.assertRaises(Replan) as raised:
                     drive(_gather_wheat(ex, state, 1), ex)
-                self.assertNotIsInstance(raised.exception, EnvBlocked)
+                if "health" in changed or "dimension" in changed:
+                    self.assertNotIsInstance(raised.exception, EnvBlocked)
+                else:
+                    self.assertIsInstance(raised.exception, EnvBlocked)
+                    self.assertEqual(raised.exception.missing_predicate, "seed_stance")
                 self.assertEqual(ex.acts, ["move_to"])
 
     def test_hurt_during_batch_stops_before_next_cut(self):

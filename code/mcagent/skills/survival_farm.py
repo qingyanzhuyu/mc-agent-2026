@@ -14,7 +14,7 @@ from .batch_dig import FAST_DIG_REACH
 from .camp_plan import state_dim
 from .combat_control import check_preempted, hostile_near
 from .field import (
-    SOLID_SURFACE_STANCE, LocalMoveMiss, _drop_name, _ground_support, _grounded, _same_support_stance,
+    SOLID_SURFACE_STANCE, LocalMoveMiss, _KNOWN_SUPPORT, _drop_name, _ground_support, _grounded, _same_support_stance,
     _standable_cell, _support_cells, clear_placement_cover, is_placement_space, move_local,
     place_block, scan_blocks, scan_entities, settle_local_status,
 )
@@ -22,6 +22,7 @@ from .interaction import use_item_on
 from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare
 from .landmark_nav import _landmark_region, available_landmark_anchors, walk_to_landmark_anchor
 from .mine_return import is_in_known_mine, is_underground_in_mine
+from .mining import dry_footing
 from .nav import overlaps_player_aabb
 from .observations import CachedTerrain, observe_block
 from .recipes import RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_recipe, craft_window_backoff_reason
@@ -260,22 +261,39 @@ def _seed_baseline(state, status):
     return _seed_scope(state, status), state.last_hurt_at, status.get("health", 20)
 
 
+class SeedWorkInterrupted(Replan):
+    """Safety or world change invalidated the current seed work, not just the food source."""
+
+
 def _require_seed_stance(ex, state, status, before=None, *, force=False, farmland=False):
+    if (status.get("on_ground") is False and status.get("ready") is True and status.get("alive") is True
+            and not any(status.get(key) for key in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))):
+        if before is None:
+            before = _seed_baseline(state, status)
+        epoch = ex._preempt_epoch
+        card_hit("C-810", "采种站位瞬时离地，先短等落稳再复核")
+        status = settle_local_status(ex, state)
+        check_preempted(ex, state, epoch)
     if before is not None:
         scope, hurt_at, hp = _seed_baseline(state, status)
         if scope != before[0] or hurt_at > before[1] or hp < before[2]:
-            raise Replan("采种期间世界已变化或角色受伤，停止采种")
-    if _on_ground(status):
+            raise SeedWorkInterrupted("采种期间世界已变化或角色受伤，停止采种")
+    if _on_ground(status) and (pos := status.get("pos")):
         if _grounded(ex, status, force=force):
             return status
         # A collect=True dig may leave us on farmland, which is solid but
         # not a full-height landing block for the generic movement helpers.
         if farmland and any(
-            bare(observe_block(ex, pos, force=force).get("name")) == "farmland"
-            for pos in _support_cells(status["pos"])
+            bare(observe_block(ex, support, force=force).get("name")) == "farmland"
+            for support in _support_cells(pos)
         ):
             return status
-    raise Replan("采种前未确认安全落地和脚下支撑，停止采种")
+        if dry_footing(ex, _cell(pos), _KNOWN_SUPPORT, force=force, allow_cover=True):
+            card_hit("C-810", "采种站位允许地被净空，已核实下方有干燥承重")
+            return status
+    card_hit("C-810", "采种站位仍不安全，短暂挂起而非立即重试")
+    raise EnvBlocked("采种前未确认安全落地和脚下支撑，停止采种", missing_predicate="seed_stance",
+                     searched_volume="当前脚格及承重面", wake_on="cooldown", retry_after_s=20)
 
 
 def _dig_seed_source(ex, state, pos, *, collect, crop=False):
@@ -295,9 +313,9 @@ def _dig_seed_source(ex, state, pos, *, collect, crop=False):
     voxel_cache_for(state).invalidate(pos, dimension=state_dim(state))
     yield rec("dig", dug, pos=pos)
     if dug.get("interrupted_by"):
-        raise Replan(f"采种中断：{dug['interrupted_by']}")
+        raise SeedWorkInterrupted(f"采种中断：{dug['interrupted_by']}")
     if dug.get("dimension_changed"):
-        raise Replan("挖掘种源时发生维度变化，停止采种")
+        raise SeedWorkInterrupted("挖掘种源时发生维度变化，停止采种")
     return True
 
 
@@ -345,7 +363,7 @@ def _harvest_pumpkin(ex, state):
     if not scan["blocks"]:
         _require_seed_stance(ex, state, state.snapshot(), before)
         return False
-    status = _require_seed_stance(ex, state, settle_local_status(ex, state), before, force=True)
+    status = _require_seed_stance(ex, state, state.refresh_status(ex.client, max_age_s=0), before, force=True)
     routes = _seed_routes(state, status)
     tried_stands = set()
     for row in scan["blocks"]:
@@ -421,7 +439,7 @@ def _can_fast_dig(ex, status, pos):
 
 
 def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIMIT, planting=False):
-    status = _require_seed_stance(ex, state, settle_local_status(ex, state), force=True)
+    status = _require_seed_stance(ex, state, state.refresh_status(ex.client, max_age_s=0), force=True)
     before = _seed_baseline(state, status)
     grass = scan_blocks(ex, state, _GRASS, radius=radius, limit=limit, verify=False)
     if not grass["ready"]:
@@ -600,7 +618,7 @@ def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=N
             return False
     base, pos, stand, status = site
     if check_stance is not None:
-        check_stance(status)
+        status = check_stance(status)
     hoe = None
     if base == "farmland" and _block(ex, pos) in _TILLABLE:
         hoe = _held_hoe(state)
@@ -618,7 +636,7 @@ def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=N
                 return False
             base, pos, stand, status = site
             if check_stance is not None:
-                check_stance(status)
+                status = check_stance(status)
     if monotonic() >= deadline:
         return False
     before_approach = _seed_baseline(state, status)
@@ -646,7 +664,7 @@ def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=N
             wake_on="cooldown", retry_after_s=RECENT_MOVE_STALL_S,
         ) from exc
     if check_stance is not None:
-        check_stance(status)
+        status = check_stance(status)
         if not can_reach_block(ex, status, pos, reach=4, passable=_PASSABLE):
             raise Replan("播种前未再次确认地块的交互距离和视线")
     crop_pos = _above(pos)
@@ -687,7 +705,7 @@ def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=N
 def _check_food_crop_interaction(evidence, check_stance):
     receipt = evidence["receipt"]
     if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
-        raise Replan("补粮播种交互中断或切换维度")
+        raise SeedWorkInterrupted("补粮播种交互中断或切换维度")
     check_stance(evidence["after"]["status"])
 
 
@@ -709,9 +727,12 @@ def _wheat_work_guard(ex, state, status):
 
     def check_stance(current):
         if hostile_near(current):
-            raise Replan("近敌逼近，停止小麦农作")
+            raise SeedWorkInterrupted("近敌逼近，停止小麦农作")
         check_preempted(ex, state, epoch)
-        return _require_seed_stance(ex, state, current, baseline, force=True, farmland=True)
+        landed = _require_seed_stance(ex, state, current, baseline, force=True, farmland=True)
+        if landed is not current and hostile_near(landed):
+            raise SeedWorkInterrupted("近敌逼近，停止小麦农作")
+        return landed
 
     return check_stance
 
@@ -749,7 +770,7 @@ def _harvest_wheat_crops(ex, state, candidates, status, check_stance, *, deadlin
                     raise
                 status = check_stance(state.snapshot())
                 continue
-            check_stance(status)
+            status = check_stance(status)
             if not _can_fast_dig(ex, status, pos) or not _ripe_food_wheat(observe_block(ex, pos, force=True)):
                 continue
         if monotonic() >= deadline:

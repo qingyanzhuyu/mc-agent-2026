@@ -41,7 +41,7 @@ from .sightline import (
     Point3, block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3,
 )
 from .survival import _cell, _neighbors, _on_ground, _stand_for
-from .survival_farm import farm_food_wheat
+from .survival_farm import SeedWorkInterrupted, farm_food_wheat
 from .survival_fish import FishFoodUnavailable, can_fish_for_food, fish_for_food
 from .survival_camp import _WOOLS, needs_wool_for_bed
 from .voxel_cache import voxel_cache_for
@@ -1588,15 +1588,36 @@ class GatherFood(Skill):
         seeds = state.count("wheat_seeds") > 0
         if not food_source_cooling(state, "wheat", inputs=seeds) and monotonic() < deadline:
             bread = state.count("bread")
+            epoch, scope = ex._preempt_epoch, state.world_scope()
+            wheat_failed = False
             try:
                 self._planted_wheat |= (yield from farm_food_wheat(ex, state, deadline=deadline))
-                yield from self._craft_hay(ex, state, deadline)
-            except (EnvBlocked, LocalMoveMiss, CraftWindowFault, EmptyCraftReceipt):
-                pass
+            except Replan as exc:
+                code, extra = failure(exc)
+                status = state.snapshot()
+                message = str(exc)
+                if (isinstance(exc, SeedWorkInterrupted) or ex._preempt_epoch != epoch
+                        or (state.safety_intent or {}).get("severity") == "urgent" or state.world_scope() != scope
+                        or status.get("ready") is False or status.get("alive") is False
+                        or code in ("interrupted", "not_connected", "not_ready", "wrong_server", "dead",
+                                    "death_loop_cooldown", "safety_preempted", "session_interrupted")
+                        or extra.get("dimension_changed") or extra.get("interrupted_by")
+                        or extra.get("cause") in ("hurt", "death")
+                        or "抢占" in message or message.startswith(("safety_preempted", "session_interrupted"))):
+                    raise
+                wheat_failed = True
+                if (self._planted_wheat
+                        or not isinstance(exc, (EnvBlocked, LocalMoveMiss, CraftWindowFault, EmptyCraftReceipt))):
+                    card_hit("C-810", "小麦作业的重规划转为食源冷却，继续尝试其他食源")
+            else:
+                try:
+                    yield from self._craft_hay(ex, state, deadline)
+                except (EnvBlocked, LocalMoveMiss, CraftWindowFault, EmptyCraftReceipt):
+                    pass
             if state.count("bread") > bread:
                 card_hit("C-701", "收麦合成面包入包")
                 return
-            if not self._planted_wheat:
+            if wheat_failed or not self._planted_wheat:
                 cool_food_source(state, "wheat", inputs=state.count("wheat_seeds") > 0)
         if (self.args["cook"] and monotonic() < deadline and not food_source_cooling(state, "kelp")
                 and not state.count("kelp") and _has_cooking_fuel(state)):
