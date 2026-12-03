@@ -1,4 +1,5 @@
 """Discretionary dusk and mine-departure food work, based on carried supplies."""
+from dataclasses import replace
 from math import dist, inf, isfinite
 
 from ..cardhit import card_hit
@@ -8,6 +9,7 @@ from ..skills.field import _drop_name
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.recipes import EDIBLE_FOODS as ALL_ORDINARY_FOODS, EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS
 from ..skills.sightline import feet_pos
+from ..skills.surface_return import is_underground
 from ..skills.survival_food import (
     FOOD_RESERVE_LOW_WATER, FOOD_RESTORE, FOOD_SOURCE_SCAN_RADIUS, PASSIVE_FOOD_MOBS, TWO_DAY_FOOD_RESTORE,
     _FOOD_LANDMARK_KEY, _STATIC_FOOD_KEY, _STATIC_FOOD_RADIUS, _is_food_prey,
@@ -25,6 +27,9 @@ _TRAVEL_SKILLS = frozenset({
 })
 _KNOWN_FOOD_LANDMARKS = (*PASSIVE_FOOD_MOBS, "sheep_flock")
 _READY_FOOD_RESTORE = tuple((item, points) for item, points in FOOD_RESTORE.items() if item in EDIBLE_FOODS)
+_FOOD_SCOUT_BACKOFF_S = 60.0
+FOOD_RECHECK_S = 20.0
+FOOD_RECHECK_WAKE = "food_recheck"
 
 
 def in_dusk_food_window(st) -> bool:
@@ -39,7 +44,7 @@ def food_sensitive_departure(skill, state, *, critical=False) -> bool:
         # With raw ore on hand, a regular iron order can still start a long mining trip.
         return not skill.args.get("collect_only") and (critical or not SmeltIron.has_furnace_work(state))
     if skill.name == "scout_island":
-        return skill.args["radius"] > 12  # Preserve bounded safety relocation.
+        return skill.args["radius"] > (24 if critical else 12)
     return skill.name.startswith("mine_") or skill.name in _TRAVEL_SKILLS
 
 
@@ -47,15 +52,44 @@ def critical_food_shortage(state) -> bool:
     return state.hp <= 10 and not any(state.count(item) for item in _CARRIED_FOODS)
 
 
+def choose_food_scout(rules, state, st):
+    from .policy import _is_urgent_escape_hazard
+
+    scope = state.world_scope()
+    if (scope[0] != "overworld" or is_daytime(state) is not True or is_night_shelter_window(st)
+            or state.is_in_sealed_shelter() or is_underground(state) or state.active_escape_intent
+            or not food_hunt_stance_ready(st) or state.get_in_wall() is not None
+            or not safe_for_night_work(state, st, clear_dist=12, min_hp=0)
+            or _is_urgent_escape_hazard(state)):
+        return None
+    now = rules._clock()
+    if (last := rules._food_scout_retry) is not None and scope == last[0] and now < last[1]:
+        return None
+    scout = rules._try_make("scout_island", {"radius": 12}, state)
+    if scout is not None:
+        rules._food_scout_retry = scope, now + _FOOD_SCOUT_BACKOFF_S
+        card_hit("C-701", "残血无近场食源，白天派发 12 格寻粮短探")
+    return scout
+
+
 def choose_critical_food(rules, state):
-    from .policy import PlanDecision
+    from .policy import PlanDecision, _night_shelter_reason
 
     st = state.snapshot()
     if (prep := choose_food_prep(rules, state, st, dusk=in_dusk_food_window(st), critical=True)) is not None:
         return prep
-    card_hit("C-701", "残血无随身食物且暂不能补给，推迟采矿或远行")
-    return PlanDecision(None, "idle", "残血且未获得食物，原地等待重新观察",
-                        objective_deferred=True, idle_wake_on="food_or_health_recovered")
+    if reason := _night_shelter_reason(state):
+        night = rules._night_surface_guard(state, st, reason)
+        if night is not None and (night.skill is not None or night.safety_escape):
+            if night.skill is not None:
+                card_hit("C-701", "残血无粮，沿夜间避险顺序派发避难")
+            return replace(night, objective_deferred=True)
+    if (scout := choose_food_scout(rules, state, st)) is not None:
+        return PlanDecision(scout, "rule", "残血无近场食源，短程外迁寻粮",
+                            objective_deferred=True, environment_recovery=True)
+    return PlanDecision(None, "idle", "残血且本地补给或短迁受阻，短期复核",
+                        objective_deferred=True, idle_wake_on=FOOD_RECHECK_WAKE, env_stalled=True,
+                        blocked_goal_id="gather_food", cooldown_remaining_s=FOOD_RECHECK_S)
 
 
 def _nearby_food_seen(state, origin) -> bool:

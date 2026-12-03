@@ -182,6 +182,38 @@ class TestTier3EnvironmentRecovery(unittest.TestCase):
     def test_night_breaks_continuous_daytime_environment_idle(self):
         self.check_relocation_backoff(overnight=True)
 
+    def test_critical_food_wait_dispatches_scout_when_route_reopens(self):
+        self.world.st.update(health=10, food=12)
+        self.state.set_status(self.world.status())
+        planner = CampaignPlanner(clock=self.clock, ledger=())
+        for skill, reason, wake in (
+            ("gather_food", "food_source", "food_source_moved"),
+            ("scout_island", "scout_route", "cooldown"),
+        ):
+            planner.record_environment_block(
+                planner.rules.registry[skill](),
+                EnvBlocked("暂不可达", missing_predicate=reason, searched_volume="当前站位",
+                           wake_on=wake, retry_after_s=18 if wake == "cooldown" else 0), self.state,
+            )
+        dispatched = []
+        choice = PlanDecision(planner.rules.registry["mine_diamond"](), "llm", "旧的采矿选择")
+
+        def select(_state, _failures):
+            planner.rules.refresh_environment_blocks(self.state)
+            return choice if not dispatched else PlanDecision(None, "idle", "结束", stop_episode=True)
+
+        def scout(inst, ex, _state):
+            dispatched.append((self.clock(), inst.args["radius"]))
+            yield rec("move_to", ex.move_to(x=2, z=0))
+
+        with (patch.object(planner, "_select_skill", side_effect=select),
+              patch.object(ScoutIsland, "run", scout)):
+            self.run_loop(planner, max_seconds=30)
+        (at, radius), = dispatched
+        self.assertGreaterEqual(at, 18)
+        self.assertLessEqual(at, 30)
+        self.assertEqual(radius, 12)
+
     def check_relocation_backoff(self, overnight):
         first_retry = 60.0 if overnight else 20.0
         second_retry = first_retry + 35.0

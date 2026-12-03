@@ -136,7 +136,8 @@ from .goals import (
 )
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from .night_prep import (
-    choose_critical_food, choose_food_prep, critical_food_shortage, food_sensitive_departure, in_dusk_food_window,
+    choose_critical_food, choose_food_prep, choose_food_scout, critical_food_shortage, food_sensitive_departure,
+    in_dusk_food_window,
 )
 from .objective_opportunities import BREED_PAIR_MISSING, chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
@@ -941,7 +942,7 @@ class _EnvironmentBlock:
             _, origin_x, origin_z = failure.position
             if math.hypot(x - origin_x, z - origin_z) >= FOOD_SOURCE_SCAN_RADIUS:
                 return None
-            if reason := previous.wake_reason(state, status, now=self.clock()):
+            if reason := previous.wake_reason(state, status, now=self.clock(), read_only=read_only):
                 if not read_only:
                     card_hit("C-385", reason)
                 return None
@@ -1251,6 +1252,7 @@ class RulePlanner:
         self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
         self._clock: Callable[[], float] = clock
+        self._food_scout_retry: Optional[tuple[tuple[str, int, int], float]] = None
         self._sleep_wait = SleepWait(clock)
         self._day_shelter = DayShelterYield(clock)
         self._read_block = read_block
@@ -1886,16 +1888,22 @@ class RulePlanner:
         if mine_exit_recovery_active(state):
             card_hit("C-165", "返表失镐，禁止通用外迁兜底")
             return None
-        if not minimum_distance:
-            self.clear_tactical_cooldowns(state, include_relocate=True)
-        sc_radius = 32 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS else 36
-        sc = self._try_make("scout_island", {"radius": sc_radius}, state)
+        food_search = critical_food_shortage(state)
+        if food_search:
+            if is_night_shelter_window(state.st) or state.in_safe_mode:
+                return None  # Keep the night shelter/safe-mode recovery budget authoritative.
+            sc = choose_food_scout(self, state, state.snapshot())
+        else:
+            if not minimum_distance:
+                self.clear_tactical_cooldowns(state, include_relocate=True)
+            sc_radius = 32 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS else 36
+            sc = self._try_make("scout_island", {"radius": sc_radius}, state)
         if sc is not None:
             if minimum_distance and isinstance(sc, ScoutIsland):
                 sc.chunk_wake_distance = minimum_distance
                 sc.brake_relocation_distance = minimum_distance
             return sc
-        if minimum_distance:
+        if minimum_distance and not food_search:
             return self._try_make(SurveyIsland.name, {
                 "dimension": state.world_scope()[0], "sectors": 2, "radius": sc_radius,
             }, state)
@@ -1905,7 +1913,7 @@ class RulePlanner:
             if (recovery := self._choose_idle_unstick(state, None, pit_block=blocked)) is not None:
                 return recovery.skill
             st = state.snapshot()
-            if (not safety_proximity_hostile(state, st, filter_neutral=False)
+            if (not food_search and not safety_proximity_hostile(state, st, filter_neutral=False)
                     and _on_ground(st) and not state.in_safe_mode and not state.is_in_sealed_shelter()):
                 survey = self._try_make(SurveyIsland.name, {"sectors": 2, "radius": sc_radius}, state)
                 if isinstance(survey, SurveyIsland):

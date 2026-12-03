@@ -26,6 +26,7 @@ _KELP_BLOCKS = ("kelp", "kelp_plant")
 _KELP_SIGHTLINE = AIR | {"water", "seagrass", "tall_seagrass", *_KELP_BLOCKS}
 SHORE_KELP_RADIUS = 8
 APPLE_LEAVES = ("oak_leaves", "dark_oak_leaves")
+_APPLE_DIG_LIMIT = 4
 LOCAL_FOOD_RADIUS = 12
 LOCAL_FOOD_RETRY_S = 60.0
 _source_misses = WeakKeyDictionary()
@@ -43,6 +44,17 @@ def cool_food_source(state, source, *, inputs=None):
     )
 
 
+def _apple_stance(ex, state, epoch):
+    st = state.refresh_status(ex.client, max_age_s=0)
+    check_preempted(ex, state, epoch)
+    if hostile_near(st):
+        raise Replan("采苹果时近敌，交回安全调度")
+    if not st.get("on_ground") or not dry_combat_stance(st):
+        card_hit("C-701", "脚位湿滑或离地，结束本轮苹果采集而不打断补粮")
+        return None
+    return st
+
+
 def harvest_oak_apples(ex, state, *, deadline: float):
     """A bounded ground-level sweep; never climb a canopy or dig its supporting leaves."""
     scan = scan_blocks(ex, state, APPLE_LEAVES, radius=5, limit=12, verify=False)
@@ -51,13 +63,12 @@ def harvest_oak_apples(ex, state, *, deadline: float):
     epoch = ex._preempt_epoch
     before = state.count("apple")
     dug = False
+    attempts = 0
     for row in scan["blocks"]:
         if monotonic() >= deadline:
             break
-        st = state.refresh_status(ex.client, max_age_s=0)
-        check_preempted(ex, state, epoch)
-        if not st.get("on_ground") or not dry_combat_stance(st) or hostile_near(st):
-            raise Replan("站位或近敌状态变化，停止采苹果")
+        if (st := _apple_stance(ex, state, epoch)) is None:
+            return
         pos = row["pos"]
         x, y, z = block_cell(st["pos"])
         if (pos[1] < y or tuple(pos) == (x, y, z) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH)):
@@ -66,15 +77,19 @@ def harvest_oak_apples(ex, state, *, deadline: float):
         if (bare(block.get("name")) not in APPLE_LEAVES or block.get("diggable") is False
                 or str((block.get("properties") or {}).get("persistent")).lower() == "true"):
             continue
-        if not dug:
+        if attempts == 0:
             card_hit("C-701", "从干地挖可见天然橡树叶找苹果")
+        attempts += 1
         card_hit("C-880", "挖橡树叶时禁用自动拾取，避免追树冠掉落物")
         if (yield from _dig_forage(ex, pos, collect=False, tool="hand")):
             dug = True
             state.refresh_inventory(ex.client)
             if state.count("apple") > before:
                 return
-    if dug:
+        if attempts == _APPLE_DIG_LIMIT:
+            card_hit("C-701", "四次挖叶仍未捡到苹果，停止挖叶")
+            break
+    if dug and _apple_stance(ex, state, epoch) is not None:
         yield from collect_visible_drops(ex, state, {"apple"}, deadline=deadline, radius=5, max_targets=1)
 
 

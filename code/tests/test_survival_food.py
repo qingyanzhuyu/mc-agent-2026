@@ -462,10 +462,10 @@ class TestOpportunisticRabbitHunting(unittest.TestCase):
             drive(GatherFood(target_restore=4, cook=False), ex, state)
         wait = FoodSourceWait.observe(blocked.exception, state, now=0.0, startup=False)
         state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [rabbit])
-        self.assertFalse(wait.wake_reason(state, state.snapshot(), now=10.0))
+        self.assertFalse(wait.wake_reason(state, state.snapshot(), now=10.0, read_only=True))
         rabbit["pos"] = [8.5, 64, 0.5]
         state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [rabbit])
-        self.assertTrue(wait.wake_reason(state, state.snapshot(), now=10.0))
+        self.assertTrue(wait.wake_reason(state, state.snapshot(), now=10.0, read_only=True))
 
 
 class TestDenseForage(unittest.TestCase):
