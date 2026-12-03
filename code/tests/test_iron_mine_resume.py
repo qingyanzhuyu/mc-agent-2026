@@ -26,6 +26,57 @@ SURFACE = (0.5, 96.0, 5.5)
 FIRST_CUT = (23, 75, 0)
 
 
+class IronPickupCapacityWorld(ProspectingWorld):
+    """Account for occupied slots and reject raw iron pickup when there is no room."""
+
+    def __init__(self, blocks, *, copper_stacks, junk=None, fills_on_dig=None, raw_iron=0):
+        items = {"stone_pickaxe": 1, "coal": 1, "furnace": 1,
+                 "raw_copper": 64 * copper_stacks, "raw_iron": raw_iron, **(junk or {})}
+        super().__init__(blocks=blocks, items=items)
+        self.st["dimension"] = "overworld"
+        self.fills_on_dig = fills_on_dig
+        self.uncollected = None
+
+    def inventory(self, timeout=10):
+        stacks = []
+        for item, count in self.items.items():
+            for start in range(0, count, 64):
+                stacks.append({"name": item, "count": min(64, count - start), "slot": len(stacks)})
+        return {"items": stacks, "empty_slots": 36 - len(stacks)}
+
+    def drop(self, item, count, *, stop_on=None):
+        self.calls.append(("drop", {"item": item, "count": count}))
+        self.items[item] -= count
+        return {"inventory": dict(self.items)}
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if self.blocks.get(tuple(pos)) == "iron_ore":
+            if self.fills_on_dig:
+                self.items[self.fills_on_dig] = 1
+                self.fills_on_dig = None
+            self.no_drop = not self._room_for_iron()
+            if self.no_drop:
+                self.uncollected = (pos[0] + 0.5, float(pos[1] - 1), pos[2] + 0.5)
+        return super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+
+    def _room_for_iron(self):
+        return self.inventory()["empty_slots"] > 0 or self.items["raw_iron"] % 64 > 0
+
+    def get_entities(self, *, radius, types):
+        if self.uncollected is None:
+            return {"entities": []}
+        return {"entities": [
+            {"id": 1, "type": "item", "item": "raw_iron", "pos": list(self.uncollected)}
+        ]}
+
+    def move_to(self, *args, **kwargs):
+        receipt = super().move_to(*args, **kwargs)
+        if tuple(receipt["pos"]) == self.uncollected and self._room_for_iron():
+            self.items["raw_iron"] += 1
+            self.uncollected = None
+        return receipt
+
+
 class ResumeWorld(ProspectingWorld):
     def __init__(self):
         blocks = {(x, 95 - x, 0): "stone" for x in range(29)}
@@ -78,6 +129,72 @@ def through_first_cut(ex, state):
 
 
 class IronMineResumeTests(unittest.TestCase):
+    def test_full_bag_clears_junk_before_dig_unless_ore_can_merge(self):
+        ore, neighbor = (2, 65, 0), (2, 65, 1)
+        for stock, copper, junk, should_drop in (
+            (0, 27, {"diorite": 20, "cobblestone": 320}, True),
+            (64, 32, {}, False),
+            (127, 31, {}, False),
+        ):
+            with self.subTest(raw_iron=stock):
+                blocks = dict.fromkeys((ore, neighbor), "iron_ore")
+                world = IronPickupCapacityWorld(blocks, copper_stacks=copper, junk=junk, raw_iron=stock)
+                ex, state = world.session()
+                self.assertEqual(state.inventory["empty_slots"], 0)
+
+                flow = SmeltIron(count=1)._mine(
+                    ex, state, list(ore), ("iron_ore",), "raw_iron",
+                    candidates=[ore, neighbor], max_blocks=2 if stock else 1, allow_surplus=False,
+                )
+                if stock == 64:
+                    with self.assertRaisesRegex(Replan, "背包已满"):
+                        drive(flow, ex)
+                    self.assertEqual(world.blocks.get(ore), "iron_ore")
+                    self.assertFalse(any(op == "dig" for op, _ in world.calls))
+                    continue
+
+                steps = drive(flow, ex)
+                actions = [s["op"] for s in steps if s["op"] in ("drop", "dig")]
+                if should_drop:
+                    self.assertIn("drop", actions)
+                    self.assertEqual(actions[-1], "dig")
+                    self.assertGreaterEqual(state.count("cobblestone"), 256)
+                else:
+                    self.assertEqual(actions, ["dig"])
+                self.assertEqual(state.count("raw_iron"), stock + 1)
+                self.assertEqual(world.blocks.get(neighbor), "iron_ore")
+
+    def test_full_bag_drop_loss_does_not_exclude_remaining_vein(self):
+        first, second, remaining = (2, 65, 0), (2, 65, 1), (3, 65, 1)
+        for junk, fills_on_dig in (({}, "lapis_lazuli"), ({"diorite": 1}, "diorite")):
+            with self.subTest(fills_on_dig=fills_on_dig):
+                world = IronPickupCapacityWorld(dict.fromkeys((first, second, remaining), "iron_ore"),
+                                                copper_stacks=32, junk=junk, fills_on_dig=fills_on_dig)
+                world.exposed_after[remaining] = second
+                ex, state = world.session()
+                excluded = _session_excluded_for(world, state)
+
+                with self.assertRaisesRegex(Replan, "背包已满"):
+                    drive(SmeltIron(count=2)._collect(ex, state), ex)
+
+                self.assertEqual(state.inventory["empty_slots"], 0)
+                self.assertEqual(state.count("raw_iron"), 0)
+                self.assertTrue(any(op == "dig" for op, _ in world.calls))
+                self.assertEqual(sum(op == "drop" for op, _ in world.calls), bool(junk))
+                self.assertTrue(excluded.points.isdisjoint((first, second, remaining)))
+                self.assertEqual(world.blocks.get(remaining), "iron_ore")
+
+    def test_bag_filling_during_dig_clears_junk_and_picks_up_dropped_iron(self):
+        ore = (2, 65, 0)
+        world = IronPickupCapacityWorld({ore: "iron_ore"}, copper_stacks=32, fills_on_dig="diorite")
+        ex, state = world.session()
+
+        steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
+
+        self.assertEqual([s["op"] for s in steps if s["op"] in ("dig", "drop", "move_to")],
+                         ["dig", "drop", "move_to"])
+        self.assertEqual(state.count("raw_iron"), 1)
+
     def restart_with_shaft(self, world, *, entry=ENTRY, route=(), start=SURFACE):
         _, old_state = world.session()
         memo_for(old_state).set_mine_shaft(entry, lowest_pos=TAIL, route=list(map(block_cell, route)))

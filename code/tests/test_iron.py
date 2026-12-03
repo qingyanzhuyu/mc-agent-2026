@@ -984,13 +984,13 @@ class SmeltIronTests(unittest.TestCase):
 
     def test_mine_keeps_requested_cuts_when_surplus_is_unsafe(self):
         vein = [(2, 65, z) for z in (0, 1, 2, 3)]
-        for fault in ("water", "lava", "durability", "full", "unknown_slots"):
+        for fault in ("water", "lava", "durability", "unknown_slots"):
             with self.subTest(fault=fault):
                 blocks = dict.fromkeys(vein, "iron_ore")
                 if fault in ("water", "lava"):
                     blocks[(3, 65, 2)] = fault  # Unsafe third cut cannot connect the fourth.
                 world = VeinWorld(blocks, uses=19 if fault == "durability" else 40,
-                                  slots={"full": 0, "unknown_slots": None}.get(fault, 2))
+                                  slots=None if fault == "unknown_slots" else 2)
                 ex, state = world.session()
                 with patch("mcagent.skills.iron.card_hit") as hit:
                     steps = drive(SmeltIron(count=2)._mine(
