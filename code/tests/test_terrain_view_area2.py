@@ -1,5 +1,6 @@
 """Compare mine decisions on v1.3.27 section evidence and the single-cell API."""
 from collections import Counter
+from itertools import product
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from mcagent.skills.iron_lava import _observed_route
 from mcagent.skills.mine_return import _has_solid_mine_ceiling
 from mcagent.skills.mining import dry_footing, mine_step, safe_mine_column
 from mcagent.skills.mining_terrain import MINING_PROBE_MAX_AGE_S
-from mcagent.skills.ore_ledger import mine_reachable_ores_and_record
+from mcagent.skills.ore_ledger import _exposed_neighbors, _pickup_site, mine_reachable_ores_and_record
 from mcagent.skills.testing import CountingExecutor, drive
 from test_terrain_view import _Clock, _Gateway
 
@@ -218,3 +219,63 @@ class TerrainViewMiningTests(unittest.TestCase):
         self.assertTrue(_has_solid_mine_ceiling(single, stance))
         self.assertTrue(_has_solid_mine_ceiling(section, stance))
         self.assertFalse(gateway.reads)
+
+    def test_buried_vein_neighborhood_needs_no_point_reads(self):
+        center = (5, 65, 5)
+        gateway = _MiningGateway()
+        for cell in product(range(4, 7), range(64, 67), range(4, 7)):
+            if cell != center:
+                gateway.blocks[cell] = "stone"
+                gateway.section_names[cell] = "occluded"
+        gateway.blocks[(6, 66, 6)] = "diamond_ore"
+        section, _ = self.paths(gateway)
+
+        self.assertEqual(list(_exposed_neighbors(section, center, {})), [])
+        self.assertFalse(gateway.reads)
+
+    def test_diagonal_ore_exposure_uses_outer_faces_and_only_reads_unknowns(self):
+        center, ore = (5, 65, 5), (6, 66, 6)
+        outside, masked = (6, 67, 6), (7, 66, 6)
+        for outside_name, unknown in (("air", False), ("air", True), ("water", False)):
+            with self.subTest(outside=outside_name, unknown=unknown):
+                gateway = _MiningGateway()
+                gateway.blocks.update(dict.fromkeys(product(range(4, 8), range(64, 68), range(4, 8)), "stone"))
+                gateway.blocks.update({center: "air", ore: "diamond_ore", outside: outside_name})
+                gateway.section_names[masked] = "occluded"
+                if unknown:
+                    gateway.section_names[outside] = "unknown"
+                section, _ = self.paths(gateway)
+                section.client.terrain_view.now = _Clock()
+
+                actual = list(_exposed_neighbors(section, center, {}))
+                self.assertEqual(actual, [(ore, "diamond_ore")] if outside_name == "air" else [])
+                self.assertEqual(gateway.reads, Counter([outside] if unknown else []))
+                self.assertEqual(gateway.sections, {(0, 4, 0): 1})
+
+    def test_dig_invalidates_recent_occlusion_and_reveals_face_neighbor(self):
+        center, ore = (5, 65, 5), (6, 65, 5)
+        gateway = _MiningGateway()
+        gateway.blocks.update({center: "stone", ore: "diamond_ore"})
+        gateway.section_names[ore] = "occluded"
+        section, _ = self.paths(gateway)
+        section.client.terrain_view.now = _Clock()
+        self.assertEqual(list(_exposed_neighbors(section, center, {})), [])
+
+        section.client.dig(center, collect=False)
+        del gateway.section_names[ore]
+        self.assertEqual(list(_exposed_neighbors(section, center, {})), [(ore, "diamond_ore")])
+        self.assertFalse(gateway.reads)
+
+    def test_pickup_rejects_occluded_clearance_or_unidentified_floor(self):
+        top, site, floor = (5, 66, 5), (5, 65, 5), (5, 64, 5)
+        for masked in (site, floor, None):
+            with self.subTest(masked=masked):
+                gateway = _MiningGateway()
+                gateway.blocks[floor] = "stone"
+                if masked is not None:
+                    gateway.blocks[masked] = "stone"
+                    gateway.section_names[masked] = "occluded"
+                section, _ = self.paths(gateway)
+
+                self.assertEqual(_pickup_site(section, top, site[1], {}), site if masked is None else None)
+                self.assertFalse(gateway.reads)

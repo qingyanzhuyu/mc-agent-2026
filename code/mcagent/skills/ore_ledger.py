@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+from collections import ChainMap
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from heapq import heappop, heappush
 from itertools import chain, product
@@ -27,6 +28,7 @@ from .sightline import (
     DIG_EYE_REACH, Point3, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
     sight_envelope, voxel_line_cells,
 )
+from .terrain_scan import OCCLUDED, terrain_blocks
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
 from .world_memo import CATEGORY_BLOCKS, memo_for
 
@@ -911,15 +913,32 @@ def _vein_at_cap(cell: Cell, ores: Mapping[Cell, str], attempted: set[Cell], cap
     return False
 
 
-def _exposed_neighbors(ex: "Executor", cell: Cell, evidence: dict[Cell, dict]) -> Iterator[tuple[Cell, str]]:
-    neighbors = tuple(_neighbors(cell, _VEIN_NEIGHBORS))
-    _fill(ex, evidence, chain((cell,), neighbors))
-    if not _open(evidence.get(cell, {})):
+def _post_dig_blocks(
+    ex: "Executor", evidence: ChainMap[Cell, dict], cells: Iterable[Cell], reason: str, *, need_props=False,
+) -> None:
+    missing = {cell for cell in cells if cell not in evidence}
+    if not missing:
         return
-    ores = [(c, name) for c in neighbors if (name := _name(evidence.get(c, {}))) in _BLOCK_TO_ORE_CAT]
-    _fill(ex, evidence, (face for c, _ in ores for face in _neighbors(c)))
+    # API §3.4.1: a masked cell can rule out an opening, but cannot prove ore or a dry floor.
+    blocks = terrain_blocks(ex.client, missing, reason=reason, opaque=True,
+                            max_age_s=MINING_PROBE_MAX_AGE_S, need_props=need_props)
+    if any(block.get("name") == OCCLUDED for block in blocks.values()):
+        card_hit("C-597", reason)
+    evidence.update(blocks)
+
+
+def _exposed_neighbors(ex: "Executor", cell: Cell, evidence: dict[Cell, dict]) -> Iterator[tuple[Cell, str]]:
+    # Keep name-only geometry out of the shared evidence used for dry-route checks.
+    probe = ChainMap({}, evidence)
+    neighbors = tuple(_neighbors(cell, _VEIN_NEIGHBORS))
+    _post_dig_blocks(ex, probe, chain((cell,), neighbors), "矿脉邻格遮蔽，不查埋藏方块")
+    if not _open(probe.get(cell, {})):
+        return
+    ores = [(c, name) for c in neighbors if (name := _name(probe.get(c, {}))) in _BLOCK_TO_ORE_CAT]
+    _post_dig_blocks(ex, probe, (face for c, _ in ores for face in _neighbors(c)),
+                     "矿脉外围邻面遮蔽，不查埋藏方块")
     for other, name in ores:
-        if any(_open(evidence.get(face, {})) for face in _neighbors(other)):
+        if any(_open(probe.get(face, {})) for face in _neighbors(other)):
             yield other, name
 
 
@@ -928,9 +947,10 @@ def _pickup_site(ex: "Executor", cell: Cell, y: int, evidence: dict[Cell, dict])
     if not 0 <= top - y < 4:
         return None
     column = tuple((x, by, z) for by in range(top, y - 2, -1))
-    _fill(ex, evidence, column)
-    floor = evidence.get(column[-1], {})
-    if (all(_open(evidence.get(c, {})) for c in column[:-1])
+    probe = ChainMap({}, evidence)
+    _post_dig_blocks(ex, probe, column, "矿石拾取列遮蔽，不查埋藏方块", need_props=_DRY_SUPPORT.__contains__)
+    floor = probe.get(column[-1], {})
+    if (all(_open(probe.get(c, {})) for c in column[:-1])
             and _name(floor) in _DRY_SUPPORT and _dry(floor)):
         return x, y, z
     return None
