@@ -127,7 +127,7 @@ def clear_shelter_mining_safety_pause(state, info=None):
 
 
 def shelter_mining_allowed(state, st, info):
-    return info.get("kind") != "surface_box" and safe_for_shelter_work(state, st)
+    return info.get("kind") not in ("surface_box", "spawn_shelter") and safe_for_shelter_work(state, st)
 
 
 def _gear_candidates(state, *, has_table, first_iron=False):
@@ -324,6 +324,10 @@ def _seal_cells(info):
 
 
 def shelter_seals_intact(ex, state, info):
+    if info.get("kind") == "spawn_shelter":
+        from .spawn_shelter import spawn_shelter_seals_intact
+
+        return spawn_shelter_seals_intact(ex, info)
     seals = _seal_cells(info)
     surface_box = info.get("kind") == "surface_box"
     blocks = shelter_blocks(ex.client, seals, dimension=info["dim"], force=True,
@@ -348,7 +352,8 @@ def shelter_surroundings_clear(ex, state, info):
 def require_shelter_worksite(ex, state, *, mining_site=None, excavating=False):
     st = state.refresh_status(ex.client, max_age_s=0)
     info = shelter_at_stance(state, st)
-    if not info or not info.get("cap") or (mining_site is not None and info.get("kind") == "surface_box"):
+    if (not info or not info.get("cap")
+            or (mining_site is not None and info.get("kind") in ("surface_box", "spawn_shelter"))):
         raise Replan("未确认仍位于封口作业站位")
     if info.get("opening"):
         raise Replan("避难所已开始打开出口，停止室内作业")
@@ -398,7 +403,7 @@ def _room(info):
 
 
 def _can_place_station(info, *, can_excavate):
-    if info.get("kind") == "surface_box":
+    if info.get("kind") in ("surface_box", "spawn_shelter"):
         return False
     if can_excavate:
         return True
@@ -410,9 +415,14 @@ def observe_shelter_stations(ex, state, st, info, kinds):
     """Verify only requested interior stations, never scan beyond the enclosure."""
     from .recipes import craft_table_cooling
 
-    air, _ = _room(info)
     recorded = info.get("work_stations", {})
-    faces = {cell for interior in air for cell in _neighbors(interior)} - air
+    if info.get("kind") == "spawn_shelter":
+        # Only the camp interior can supply stations; do not adopt adjacent outdoor blocks.
+        cx, y, cz = info["center"]
+        faces = {(cx + dx, y, cz + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)}
+    else:
+        air, _ = _room(info)
+        faces = {cell for interior in air for cell in _neighbors(interior)} - air
     if info.get("kind") == "surface_box":
         exit_columns = {cell[::2] for cell in info.get("exit_cells", ())}
         faces.intersection_update(cell for cell in _seal_cells(info) if cell[::2] not in exit_columns)

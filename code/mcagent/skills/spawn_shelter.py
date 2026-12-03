@@ -14,9 +14,11 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell, state_dim, state_snap
 from .field import place_block, scan_blocks, settle_local_status
-from .items import AIR, PASSABLE_COVER, bare
+from .items import AIR, PASSABLE_COVER, bare, is_safe_solid_floor
+from .mining import matches_fluid
 from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented, overlaps_player_aabb
 from .nav_control import available as control_available
+from .night_shelter import _CAP_BLOCK_ORDER, _box_solid, is_night_shelter_window, safe_for_night_work
 from .observations import observe_block, refresh_inventory
 from .registry import register
 from .shelter_repair import (
@@ -29,6 +31,7 @@ from .shelter_site import (
     Cell,
     DoorDirection,
     ShelterTerrainBlocked,
+    _DOOR_DIRECTIONS,
     confirm_shelter_stance,
     evaluate_shelter_site,
     is_clearable_cover,
@@ -42,7 +45,7 @@ from .shelter_site import (
     shelter_passage,
     shelter_stance_cells,
 )
-from .shelter_terrain import needs_dry_state, point_block_or_empty, section_blocks
+from .shelter_terrain import needs_dry_state, point_block_or_empty, section_blocks, shelter_blocks
 from .sightline import (
     DIG_EYE_REACH, STATION_EYE_REACH, Point3, block_cell, can_see_block, eye_to_block_dist, feet_pos, sight_envelope,
 )
@@ -735,7 +738,7 @@ def _switch_shelter_door(
 def _cross_open_door(ex: "Executor", state: "State", passage: tuple[Cell, Cell, Cell], door: str, *, check):
     start, threshold, end = passage
     pos = _exit_position(ex, state, check)
-    if block_cell(pos) != start:
+    if block_cell(pos) not in (start, threshold):
         raise ShelterWorkBlocked(f"避难所门 {threshold} 缺少起始站位 {start}")
     cells = tuple(at for cell in passage for at in shelter_stance_cells(cell))
     target = [end[0] + 0.5, end[1], end[2] + 0.5]
@@ -743,6 +746,7 @@ def _cross_open_door(ex: "Executor", state: "State", passage: tuple[Cell, Cell, 
     # An open door still has a full-height collision shape. Use bounded, sneaking
     # control across the inspected straight passage rather than targeting it with A*.
     for _ in range(8):
+        check(state.snapshot())
         read = shelter_block_reader(ex, cells, force=True, reason="shelter_door_passage")
         if not _safe_passage(read, passage, door, opened=True):
             raise ShelterWorkBlocked(f"避难所门 {threshold} 通道状态变化")
@@ -1443,3 +1447,222 @@ class BuildSpawnShelter(Skill):
         if not isinstance(camp, Mapping) or int(camp.get("shelter_tier", 0)) < 1:
             return "世界记忆未确认避难所等级升级至 Tier 1+"
         return ""
+
+
+_REFUGE_KIND = "spawn_shelter"
+_REFUGE_RADIUS = 48.0
+
+
+def _foot_center(cell: Cell) -> Point3:
+    x, y, z = cell
+    return x + 0.5, y, z + 0.5
+
+
+def _camp_safe_to_approach(state: "State", st: Mapping[str, Any]) -> bool:
+    return (_dry_grounded(st) and is_night_shelter_window(st) and state.get_in_wall() is None
+            and safe_for_night_work(state, st, clear_dist=12.0, min_hp=4.0))
+
+
+def _nearby_refuge(state: "State", st: Mapping[str, Any]) -> dict | None:
+    if not _camp_safe_to_approach(state, st):
+        return None
+    from .surface_return import is_underground
+
+    if state.is_in_sealed_shelter() or is_underground(state):
+        return None
+    if (camp := recorded_spawn_shelter(state)) is not None:
+        try:
+            if math.dist(feet_pos(st), _foot_center(block_cell(camp["pos"]))) <= _REFUGE_RADIUS:
+                return camp
+        except Replan:
+            pass
+    return None
+
+
+def spawn_shelter_shell_cells(center: Cell) -> tuple[Cell, ...]:
+    bp = shelter_blueprint(*center)
+    return (*bp["wall_cells"], *bp["roof_cells"], *bp["door_cells"])
+
+
+def recorded_spawn_shelter(state: "State") -> dict | None:
+    dim = state_dim(state)
+    if dim == "overworld" and (camp := memo_for(state).get_camp(dimension=dim)) and camp["shelter_tier"] >= 1:
+        return camp
+    return None
+
+
+def _refuge_shell(ex: "Executor", center: Cell):
+    # The memo does not store door orientation. Read the four possible thresholds
+    # and require the rest of the original wall and roof to still be intact.
+    cells = spawn_shelter_shell_cells(center)
+    blocks = shelter_blocks(ex.client, cells, force=True, needs_state=needs_dry_state,
+                            solid_only=cells, reason="camp_refuge_shell")
+    for direction in _DOOR_DIRECTIONS:
+        passage = shelter_passage(center, direction)
+        x, y, z = passage[1]
+        threshold = (passage[1], (x, y + 1, z))
+        shell = tuple(p for p in cells if p not in threshold)
+        if not all(_box_solid(blocks.get(p)) for p in shell):
+            continue
+        name = bare(blocks[threshold[0]].get("name"))
+        if name in _DOORS and shelter_door_open(blocks.__getitem__, passage[1], name) is not None:
+            if control_available(ex):
+                return passage, threshold, shell, name
+        elif all(bare(blocks[p].get("name")) in AIR for p in threshold):
+            return passage, threshold, shell, ""
+    raise Replan("营地墙顶不完整或没有可安全关闭的入口")
+
+
+def spawn_shelter_seals_intact(ex: "Executor", info: Mapping[str, Any], *, force: bool = False) -> bool:
+    plan = info["exit_plan"]
+    cells, threshold = plan["seal_cells"], plan["threshold"]
+    blocks = shelter_blocks(ex.client, cells, force=force, needs_state=needs_dry_state,
+                            solid_only=cells, reason="camp_refuge_seals")
+    if not all(_box_solid(blocks.get(p)) for p in cells):
+        return False
+    if door := plan["door"]:
+        return shelter_door_open(partial(observe_block, ex, force=True), threshold[0], door) is False
+    blocks = shelter_blocks(ex.client, threshold, force=True, needs_state=needs_dry_state,
+                            reason="camp_refuge_plug")
+    return all(bare(blocks[p].get("name")) == plan["plug"] and _box_solid(blocks[p]) for p in threshold)
+
+
+def leave_spawn_shelter(ex: "Executor", state: "State", info: Mapping[str, Any], *, prepare: bool):
+    plan = info["exit_plan"]
+    inner, threshold, outer = passage = plan["passage"]
+    scope = _shelter_scope(state, state.snapshot())
+
+    def check(st):
+        _check_site_world(state, st, scope)
+
+    here = block_cell(_exit_position(ex, state, check))
+    if here == outer:
+        return
+    if here not in (inner, threshold) or not _exit_cell_is_dry(ex, outer, reason="camp_refuge_exit"):
+        raise Replan("营地出口没有确认的安全落点")
+    if not info.get("opening"):
+        state.set_sealed_shelter({**info, "opening": True, "dawn_exit": prepare})
+    if door := plan["door"]:
+        if here == inner:
+            yield from _switch_shelter_door(ex, state, threshold, inner, door, opened=True, check=check)
+        yield from _cross_open_door(ex, state, passage, door, check=check)
+        yield from _switch_shelter_door(ex, state, threshold, outer, door, opened=False, check=check)
+        return
+    read = partial(observe_block, ex, force=True)
+    for cell in reversed(plan["threshold"]):
+        name = bare(read(cell).get("name"))
+        if name in AIR:
+            continue
+        if (name != plan["plug"] or is_protected_cell(cell)
+                or not _shelter_reachable(ex, state.snapshot(), cell, reach=DIG_EYE_REACH, reject_waterlogged=True)):
+            raise Replan("营地临时封口已变化，不能安全拆除")
+        receipt = ex.dig(list(cell), collect=False, stop_on=("hurt", "death"))
+        yield rec("dig", receipt, pos=list(cell), reason="camp_shelter_unplug")
+        if receipt.get("interrupted_by") or bare(read(cell).get("name")) not in AIR:
+            raise Replan("未确认营地临时封口拆除")
+        _exit_position(ex, state, check)
+    yield from _walk_exit_cell(ex, state, threshold, check=check)
+    yield from _walk_exit_cell(ex, state, outer, check=check)
+
+
+@register
+class EnterSpawnShelter(Skill):
+    name = "enter_spawn_shelter"
+    description = "夜间回到附近已建成的营地避难所并从室内封门"
+    goal = "safety:enter_spawn_shelter"
+    cooldown_s = 45.0
+
+    @classmethod
+    def blocked(cls, state: "State") -> str:
+        return "" if _nearby_refuge(state, state_snap(state)) else "没有可安全返回的附近主世界 Tier 1+ 避难所"
+
+    def run(self, ex: "Executor", state: "State"):
+        st = state.refresh_status(ex.client, max_age_s=0)
+        camp = _nearby_refuge(state, st)
+        if camp is None:
+            raise Replan("不再满足夜间回营的安全条件")
+        scope, hp = _shelter_scope(state, st), state.hp
+
+        def check(status) -> bool:
+            _check_site_world(state, status, scope)
+            if not _camp_safe_to_approach(state, status) or state.hp < hp:
+                raise Replan("回营期间受伤或站位不安全")
+            return False  # A safety check does not replace the destination check in move_segmented.
+
+        center = block_cell(camp["pos"])
+        passage, threshold, shell, door = _refuge_shell(ex, center)
+        inner, entry, outer = passage
+        plug = ""
+        if not door:
+            refresh_inventory(ex, state)
+            plug = next((item for item in _CAP_BLOCK_ORDER
+                         if (item == "dirt" or item.endswith("_planks")) and state.count(item) >= 2), "")
+            if not plug or any(is_protected_cell(p) for p in threshold):
+                raise Replan("无门营地缺少可徒手拆除的临时封口")
+        x, y, z = entry
+        read = shelter_block_reader(
+            ex, (cell for stance in passage for cell in shelter_stance_cells(stance)),
+            force=True, reason="camp_refuge_passage",
+        )
+        support = read((x, y - 1, z))
+        if (not is_safe_solid_floor(support) or matches_fluid(support)
+                or not all(shelter_exit_cell_is_dry(read, p) for p in (inner, outer))):
+            raise Replan("营地入口没有确认的干燥通道")
+        st = state.refresh_status(ex.client, max_age_s=0)
+        check(st)
+        here = block_cell(st["pos"])
+        cx, cy, cz = center
+        inside = here[1] == cy and max(abs(here[0] - cx), abs(here[2] - cz)) <= 1
+        if not inside and here != entry:
+            # Segment toward a known safe landing, without detouring into water recovery.
+            yield from move_segmented(ex, state, _foot_center(outer), max_hops=7, deadline=monotonic() + 22,
+                                      rng=0, shore_on_wet=False, reached=check)
+            check(state.snapshot())
+        if door and not inside:
+            if here != entry:
+                yield from _switch_shelter_door(ex, state, entry, outer, door, opened=True, check=check)
+            yield from _cross_open_door(ex, state, passage[::-1], door, check=check)
+        else:
+            if not inside:
+                yield from _walk_exit_cell(ex, state, entry, check=check)
+                check(state.snapshot())
+            yield from _walk_exit_cell(ex, state, inner, check=check)
+        check(state.snapshot())
+        info = {
+            "kind": _REFUGE_KIND, "dim": "overworld", "pos": _foot_center(inner), "center": center,
+            "cap": (inner[0], inner[1] + 2, inner[2]), "exit_cells": (entry, outer),
+            "exit_plan": {"passage": passage, "threshold": threshold, "seal_cells": shell, "door": door, "plug": plug},
+            "work_stations": {},
+        }
+        # Retain the way out if Safety interrupts while the door or plug is closing.
+        state.set_sealed_shelter({**info, "opening": True, "dawn_exit": False})
+        if door:
+            yield from _switch_shelter_door(ex, state, entry, inner, door, opened=False, check=check)
+        else:
+            for cell in reversed(threshold):
+                st = state.refresh_status(ex.client, max_age_s=0)
+                check(st)
+                block = observe_block(ex, cell, force=True)
+                if (block_cell(st["pos"]) != inner or bare(block.get("name")) not in AIR or matches_fluid(block)
+                        or not _placement_reachable(ex, st, cell)):
+                    raise Replan("未从室内确认可封闭营地门洞")
+                yield from place_block(ex, state, plug, cell)
+            card_hit("C-472", "无门营地从室内用可徒手拆除的方块封口")
+        st = state.refresh_status(ex.client, max_age_s=0)
+        check(st)
+        if block_cell(st["pos"]) != inner or not spawn_shelter_seals_intact(ex, info, force=True):
+            raise Replan("未确认角色在完整封闭的营地内")
+        info["entered_at"] = monotonic()
+        for kind in ("crafting_table", "furnace"):
+            if (pos := camp.get(kind)) is not None:
+                cell = block_cell(pos)
+                if (cell[1] == cy and max(abs(cell[0] - cx), abs(cell[2] - cz)) <= 1
+                        and bare(observe_block(ex, cell, force=True).get("name")) == kind
+                        and _shelter_reachable(ex, st, cell, reach=STATION_EYE_REACH)):
+                    info["work_stations"][kind] = cell
+        state.set_sealed_shelter(info)
+        card_hit("C-472", "已确认营地室内落脚及完整封口，转入夜间室内作业")
+
+    def verify_done(self, state: "State", before_counts=None) -> str:
+        info = state.get_sealed_shelter()
+        return "" if info and info.get("kind") == _REFUGE_KIND and state.is_in_sealed_shelter() else "未确认回营封口"

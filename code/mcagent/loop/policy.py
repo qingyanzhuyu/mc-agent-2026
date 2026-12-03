@@ -3521,6 +3521,9 @@ class RulePlanner:
         if not state.is_in_sealed_shelter() and (ocean := self._choose_ocean_departure(state)) is not None:
             card_hit("C-515", "夜间无木海上落脚点已确认，离岛优先于尝试封洞")
             return ocean
+        if (camp := self._try_make("enter_spawn_shelter", {}, state)) is not None:
+            card_hit("C-472", "安全夜间站位优先返回附近 Tier 1+ 营地避难所")
+            return PlanDecision(camp, "rule", f"回营地入室避险 ({reason})")
         if (shelter := self._try_make("night_shelter", {}, state)) is not None:
             return PlanDecision(shelter, "rule", f"夜间/黄昏主动挖洞封口避险 ({reason})")
         blocked_site = self.environment_block(NightShelter.goal)

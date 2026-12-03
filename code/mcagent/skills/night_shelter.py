@@ -2935,6 +2935,11 @@ class NightShelter(Skill):
         yield from self._box_move(ex, state, exit_cell, dim)
 
     def _exit_shelter(self, ex: "Executor", state: "State", info: Mapping[str, Any], *, prepare: bool):
+        if info.get("kind") == "spawn_shelter":
+            from .spawn_shelter import leave_spawn_shelter
+
+            yield from leave_spawn_shelter(ex, state, info, prepare=prepare)
+            return
         dim, plan = info["dim"], info["exit_plan"]
         fx, fy, fz = info["entrance"]
         here, route = block_cell(state.pos), info["exit_cells"]

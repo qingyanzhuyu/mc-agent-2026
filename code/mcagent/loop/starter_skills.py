@@ -75,6 +75,7 @@ from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH,
     block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells,
 )
+from ..skills.spawn_shelter import recorded_spawn_shelter, spawn_shelter_shell_cells
 from ..skills.survival import _on_ground
 from ..skills.surface_return import pack_mine_table
 from ..skills.terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_blocks
@@ -5523,11 +5524,16 @@ class MineStone(Skill):
         return cells
 
     @classmethod
-    def _safe_stair_column(cls, ex, x, y, z, vc, dim, *, prev_cell=None, force=False) -> bool:
-        return cls._read_safe_stair_column(ex, x, y, z, vc, dim, prev_cell=prev_cell, force=force) is not None
+    def _safe_stair_column(cls, ex, x, y, z, vc, dim, *, prev_cell=None, force=False, protected_fn=None) -> bool:
+        return cls._read_safe_stair_column(
+            ex, x, y, z, vc, dim, prev_cell=prev_cell, force=force, protected_fn=protected_fn,
+        ) is not None
 
     @classmethod
-    def _read_safe_stair_column(cls, ex, x, y, z, vc, dim, *, prev_cell=None, force=False, names=None):
+    def _read_safe_stair_column(cls, ex, x, y, z, vc, dim, *, prev_cell=None, force=False, names=None,
+                                protected_fn=None):
+        if protected_fn is not None and any(protected_fn((x, y + dy, z)) for dy in (0, 1, 2)):
+            return None
         cells = cls._stair_cells(x, y, z, prev_cell)
         floor_pos, roof_pos = cells[:2]
         blocks = terrain_blocks(
@@ -5571,7 +5577,7 @@ class MineStone(Skill):
                 return False
         return True
 
-    def _stair_start_dirs(self, ex, state, start, vc, dim, memo, stair_columns):
+    def _stair_start_dirs(self, ex, state, start, vc, dim, memo, stair_columns, *, protected_fn=None):
         ix, fy, iz = start
         if has_terrain_view(ex.client):
             names = section_names(
@@ -5592,7 +5598,9 @@ class MineStone(Skill):
                     or (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
                     or memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)):
                 continue
-            blocks = self._read_safe_stair_column(ex, sx, fy - 1, sz, vc, dim, prev_cell=start, names=names)
+            blocks = self._read_safe_stair_column(
+                ex, sx, fy - 1, sz, vc, dim, prev_cell=start, names=names, protected_fn=protected_fn,
+            )
             if blocks is not None and self._stair_column_has_tools(ex, state, sx, fy - 1, sz, dim, blocks):
                 yield dx, dz
 
@@ -5776,10 +5784,17 @@ class MineStone(Skill):
                 return True
         return False
 
+    def _protects_camp_shell(self, pos, dim) -> bool:
+        if dim == "overworld" and self._camp_shell and tuple(pos) in self._camp_shell:
+            card_hit("C-472", "采石避开已建成营地的墙顶")
+            return True
+        return False
+
     def _stone_available(self, state, pos, memo, bad_positions, vc, dim, cur_cell) -> bool:
         return (
             tuple(pos) not in bad_positions
             and not self._stone_cell_protected(state, pos, "选石跳过活跃熔炉租约方块")
+            and not self._protects_camp_shell(pos, dim)
             and not (vc and vc.is_unreachable("mine_stone", pos, dimension=dim, stance_cell=cur_cell))
             and not memo.is_blocked(pos, dimension=dim, category="stone", unreachable_cooldown_s=self._STONE_COOLDOWN_S)
             and not memo.is_blocked(pos, dimension=dim)
@@ -5880,6 +5895,8 @@ class MineStone(Skill):
         if best_pickaxe(state) != "wooden_pickaxe":
             raise Replan("夜间短程采石仅用于木镐开局")
         candidates = _nearby_starter_blocks(ex, origin, STONE_Targets, radius=5, limit=16)
+        dim = _dim_of(st)
+        candidates = [pos for pos in candidates if not self._protects_camp_shell(pos, dim)]
         candidates.sort(key=lambda pos: eye_to_block_dist(st, pos))
         start_cobble, want = total_cobble(state), min(self.args["count"], 16)
         hp = st.get("health", 20)
@@ -5940,6 +5957,8 @@ class MineStone(Skill):
         self._upgrade_spent = 0
         self._upgrade_attempted: set[tuple[str, int, int, int]] = set()
         st, cur = _refresh_stance(ex, state)
+        camp = recorded_spawn_shelter(state)
+        self._camp_shell = frozenset(spawn_shelter_shell_cells(block_cell(camp["pos"]))) if camp else frozenset()
         self._shelter_mining = shelter_at_stance(state, st) is not None
         if self._shelter_mining:
             yield from mine_in_shelter(
@@ -5979,6 +5998,9 @@ class MineStone(Skill):
                 stair_origin = None
                 card_hit("C-369", "采石检测到角色入水或岩浆，停止阶梯作业并交还安全层")
                 raise Replan("采石阶梯作业中角色已入水或岩浆，停止下探")
+
+        def protects_camp_shell(pos):
+            return self._protects_camp_shell(pos, dim)
 
         def approach_stone(stone, dest, *, rng):
             nonlocal surface_move_fails, start_local_stair, stair_origin
@@ -6074,7 +6096,9 @@ class MineStone(Skill):
                 if stair_origin is None and stair_steps_taken < self._STAIR_STEP_LIMIT:
                     ix, fy, iz = stair_cell
                     stair_columns.add((ix, iz))
-                    safe_stair_dirs = list(self._stair_start_dirs(ex, state, stair_cell, vc, dim, memo, stair_columns))
+                    safe_stair_dirs = list(self._stair_start_dirs(
+                        ex, state, stair_cell, vc, dim, memo, stair_columns, protected_fn=protects_camp_shell,
+                    ))
                     if self.args["night_fallback"] and is_night_pickaxe_window(st):
                         state.refresh_inventory(ex.client)
                         can_open_stair = iron_pick_status(state) == "ok"
@@ -6108,6 +6132,7 @@ class MineStone(Skill):
                                 and not memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0))
                     stair_blocks = self._read_safe_stair_column(
                         ex, sx, sy, sz, vc, dim, prev_cell=stair_cell, force=True,
+                        protected_fn=protects_camp_shell,
                     ) if eligible else None
                     if stair_blocks is not None and (
                         stair_step == 1 or self._stair_column_has_tools(ex, state, sx, sy, sz, dim, stair_blocks)
@@ -6120,6 +6145,7 @@ class MineStone(Skill):
                             if matches_fluid(observed_block, self._STAIR_FLUIDS) or (
                                 recheck_column and not self._safe_stair_column(
                                     ex, sx, sy, sz, vc, dim, prev_cell=prev_cell, force=True,
+                                    protected_fn=protects_camp_shell,
                                 )
                             ):
                                 stair_origin = None
@@ -6325,6 +6351,7 @@ class MineStone(Skill):
                         protect_fluids=True, check_stance=check_surface_stance,
                         protected_fn=lambda pos: (
                             tuple(pos) in bad_positions
+                            or protects_camp_shell(pos)
                             or (vc is not None and vc.is_unreachable(
                                 "mine_stone", pos, dimension=dim, stance_cell=cur_cell,
                             ))

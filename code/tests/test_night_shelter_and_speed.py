@@ -24,12 +24,14 @@ from mcagent.skills.night_shelter import (
 )
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
+from mcagent.skills.spawn_shelter import shelter_blueprint
 from mcagent.skills.strider_track import verify_overworld_lava_track
 from mcagent.skills.survival_camp import _bed_craft_blocker
 from mcagent.skills.t4_strider_and_trident import _scan_track_grid
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 from tests.test_d0_core import FakeResponse, FakeSession
+from tests.test_spawn_shelter_exit import _ExitWorld
 
 
 class _ShelterGridWorld(GridWorld):
@@ -2410,6 +2412,83 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(state.pos, [1.5, 64.0, 0.5])
         self.assertIsNone(planner.rules.environment_block(scout.goal))
         self.assertIsInstance(planner.select(state, []).skill, NightShelter)
+
+    def _camp_refuge(self, *, door=False):
+        world = _ExitWorld()
+        bp = shelter_blueprint(0, 64, 0, direction=(-1, 0))
+        world.blocks.update(dict.fromkeys((*bp["wall_cells"], *bp["roof_cells"]), "cobblestone"))
+        world.blocks.update({bp[kind]: kind for kind in ("crafting_table", "furnace")})
+        world.blocks.update({(x, 63, 0): "grass_block" for x in range(-14, -3)})
+        world.blocks.update({(-15, y, 0): "sand" for y in range(60, 64)})
+        world.items = {"dirt": 2, "raw_iron": 1, "coal": 1, "cobblestone": 3, "stick": 2}
+        if door:
+            world.door = bp["door_cells"][0]
+            world.blocks.update(dict.fromkeys(bp["door_cells"], "oak_door"))
+        world.st.update(pos=[-14.5, 64.0, 0.5], is_day=False, time_of_day=18000)
+        ex, state = world.session()
+        memo_for(state).set_camp(bp["center"], shelter_tier=1, furnace=bp["furnace"],
+                                 crafting_table=bp["crafting_table"])
+        planner = RulePlanner()
+        planner.record_environment_block(
+            NightShelter(), NightShelterSiteBlocked("沙地预检失败", floor="sand", searched_volume="脚下四格"), state,
+        )
+        return world, ex, state, planner, bp
+
+    def test_blocked_sand_retrieves_camp_and_reuses_indoor_work_at_night(self) -> None:
+        for door in (True, False):
+            with self.subTest(door=door):
+                world, ex, state, planner, bp = self._camp_refuge(door=door)
+                enter = planner._night_surface_guard(state, state.snapshot(), "沙地无安全封洞").skill
+                self.assertEqual(enter.name, "enter_spawn_shelter")
+                drive(enter, ex, state)
+                self.assertEqual(enter.verify_done(state), "")
+                self.assertEqual(state.pos[1:], [64.0, 0.5])
+                self.assertEqual(math.floor(state.pos[0]), -1)
+                self.assertTrue(state.is_in_sealed_shelter())
+                if door:
+                    self.assertEqual(world.switches, [((-3, 64, 0), True), ((-1, 64, 0), False)])
+                else:
+                    self.assertEqual([world.blocks[c] for c in bp["door_cells"]], ["dirt", "dirt"])
+
+                self.assertEqual(planner.choose(state).skill.name, "craft_gear")
+                del world.items["stick"]
+                state.set_inventory(world.inventory())
+                self.assertEqual(planner.choose(state).skill.name, "smelt_shelter_iron")
+
+                world.st.update(is_day=True, time_of_day=0)
+                world.get_entities = Mock(return_value={"entities": []})
+                state.refresh_status(world, max_age_s=0)
+                leave = planner.choose(state).skill
+                self.assertIsInstance(leave, NightShelter)
+                drive(leave, ex, state)
+                self.assertEqual(math.floor(state.pos[0]), -3)
+                self.assertIsNone(state.get_sealed_shelter())
+                if door:
+                    self.assertFalse(world.open)
+                else:
+                    self.assertTrue(all(c not in world.blocks for c in bp["door_cells"]))
+
+    def test_camp_route_failure_cools_and_does_not_claim_an_unsealed_room(self) -> None:
+        world, ex, state, planner, bp = self._camp_refuge()
+        del world.blocks[bp["roof_cells"][0]]
+        enter = planner._night_surface_guard(state, state.snapshot(), "沙地无安全封洞").skill
+        self.assertEqual(enter.name, "enter_spawn_shelter")
+        with self.assertRaises(Replan):
+            drive(enter, ex, state)
+        self.assertIsNone(state.get_sealed_shelter())
+        self.assertEqual(ex.acts, [])
+        enter.mark_failed()
+        self.assertEqual(planner._night_surface_guard(state, state.snapshot(), "沙地无安全封洞").skill.name,
+                         "scout_island")
+
+    def test_night_guard_does_not_dispatch_camp_across_dimensions_or_at_unsafe_stances(self) -> None:
+        for changes in ({"pos": [-48.0, 64.0, 0.5]}, {"dimension": "the_nether"}, {"on_ground": False},
+                        {"in_water": True}, {"nearest_hostile": {"name": "zombie", "dist": 10}}):
+            with self.subTest(changes=changes):
+                _, _, state, planner, _ = self._camp_refuge(door=True)
+                state.set_status({**state.snapshot(), **changes})
+                choice = planner._night_surface_guard(state, state.snapshot(), "沙地无安全封洞")
+                self.assertNotEqual(getattr(choice and choice.skill, "name", None), "enter_spawn_shelter")
 
     def test_air_and_stone_floors_allow_repeat_short_relocation(self) -> None:
         for floor in ("cave_air", "stone"):

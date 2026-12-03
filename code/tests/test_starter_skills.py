@@ -219,6 +219,18 @@ class MineStoneStopLossTests(unittest.TestCase):
         reset_world_memo()
         self.addCleanup(reset_world_memo)
 
+    def test_mine_stone_leaves_a_built_camp_intact(self):
+        wall, roof, natural = (1, 65, 0), (1, 66, 0), (0, 64, 3)
+        world = StoneWorld({wall: "cobblestone", roof: "cobblestone", natural: "stone"})
+        ex, state = world.session()
+        memo_for(state).set_camp((3, 64, 0), shelter_tier=1)
+
+        steps = drive(MineStone(count=1), ex, state)
+
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], [natural])
+        self.assertEqual(world.blocks[wall], "cobblestone")
+        self.assertEqual(world.blocks[roof], "cobblestone")
+
     def test_two_remote_failures_switch_to_deep_stair_and_stop_at_quota(self):
         first, neighbor, second, spare = (6, 64, 0), (6, 64, 3), (0, 64, 10), (16, 64, 1)
         blocks = {(x, y, z): "terracotta" for x in range(-1, 11)
