@@ -526,15 +526,10 @@ class CooldownStateMachineTests(unittest.TestCase):
 
                 if explorers == (ScoutIsland, SurveyIsland):
                     with _patch_clock(clock):
-                        for wait in (
-                            {"is_day": False, "time_of_day": 14000},
-                            {"is_sleeping": True},
-                        ):
-                            with self.subTest(wait=wait):
-                                state.set_status({**client.status(), **wait})
-                                decision = planner.rules.choose(state)
-                                self.assertIsNone(decision.skill)
-                                self.assertFalse(decision.env_stalled)
+                        state.set_status({**client.status(), "is_day": False, "time_of_day": 14000})
+                        decision = planner.rules.choose(state)
+                        self.assertIsNone(decision.skill)
+                        self.assertFalse(decision.env_stalled)
 
                         state.set_status(client.status())
                         state.set_sealed_shelter({"pos": state.pos, "cap": [0, 66, 0], "dim": "overworld"})
@@ -542,6 +537,8 @@ class CooldownStateMachineTests(unittest.TestCase):
                         self.assertIsNone(decision.skill)
                         self.assertFalse(decision.env_stalled)
                         state.set_sealed_shelter(None)
+                    # A daytime stale sleep flag must not suppress environment stall recovery.
+                    state.set_status({**client.status(), "is_sleeping": True})
 
                 planner.rules._idle_unstick_since = cell, started - 50
 

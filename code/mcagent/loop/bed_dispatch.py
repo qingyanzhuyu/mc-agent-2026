@@ -1,15 +1,118 @@
 """Time-sensitive bed work in the planner's existing proactive priority order."""
 
+import math
+from dataclasses import dataclass
+
 from ..cardhit import card_hit
-from ..runtime import EnvBlocked, Replan
+from ..client import FATAL, ApiError
+from ..runtime import EnvBlocked, Replan, State
 from ..skills.night_shelter import safe_for_night_work
+from ..skills.sightline import Point3, block_center, feet_pos
 from ..skills.survival_camp import (
-    BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _can_sleep_now, _held_bed, _nearby_known_bed, _sleep_window,
+    BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BEDS, _can_sleep_now, _held_bed, _nearby_known_bed, _sleep_window,
     bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, dusk_bed_target, has_existing_bed,
     nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
 from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out
+
+
+_MAX_SLEEP_WAIT_S = 20.0
+_SLEEP_MOVE_DIST = 2.0
+_SLEEP_BED_RADIUS = 4
+
+
+@dataclass(slots=True)
+class _SleepEpisode:
+    scope: tuple[State, tuple[str, int, int], int]
+    started_at: float
+    origin: Point3 | None = None
+    bed: Point3 | None = None
+    confirmed: bool = False
+    rejected: str = ""
+
+
+class SleepWait:
+    """Bound the dispatch pause without rewriting the raw §3.1 status."""
+
+    def __init__(self, clock):
+        self._clock = clock
+        self._episode: _SleepEpisode | None = None
+
+    @staticmethod
+    def _scope(state):
+        return state, state.world_scope(), state.connection_epoch
+
+    def observe(self, state, st):
+        if st.get("is_sleeping") is not True:
+            self._episode = None
+            return
+        scope, now = self._scope(state), self._clock()
+        episode = self._episode
+        if episode is None or episode.scope != scope:
+            episode = self._episode = _SleepEpisode(scope, now)
+        # A rejected true streak never re-arms through moving back or another night.
+        if episode.rejected:
+            return
+        if scope[1][0] != "overworld" or _can_sleep_now(st) is not True:
+            episode.rejected = "不在主世界睡眠时段"
+        elif now - episode.started_at >= _MAX_SLEEP_WAIT_S:
+            episode.rejected = "连续睡眠标志已达 20 秒"
+        else:
+            try:
+                pos = feet_pos(st)
+            except Replan:
+                episode.rejected = "缺少有效位置"
+                return
+            if episode.origin is None:
+                episode.origin = pos
+            elif math.dist(episode.origin, pos) >= _SLEEP_MOVE_DIST:
+                episode.rejected = "睡眠标志出现后已位移至少 2 格"
+
+    def observe_step(self, state, step):
+        self.observe(state, state.st)
+        receipt = step.get("result") if step and step.get("op") == "interact" else None
+        if not isinstance(receipt, dict):
+            return
+        slept, woke = receipt.get("slept"), receipt.get("woke") is True
+        if not isinstance(slept, bool) and not woke:
+            return
+        # §4.4 receipt can precede the first post-interaction status frame.
+        if self._episode is None:
+            self._episode = _SleepEpisode(self._scope(state), self._clock())
+        if woke or slept is False or receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            self._episode.rejected = "点床回执未确认仍在睡眠"
+        else:
+            self._episode.confirmed = True
+
+    @staticmethod
+    def _find_bed(client):
+        find_blocks = getattr(client, "find_blocks", None)
+        if find_blocks is not None:
+            try:
+                rows = find_blocks(types=list(_BEDS), radius=_SLEEP_BED_RADIUS, limit=1).get("blocks") or ()
+                if rows:
+                    return block_center(rows[0].get("pos"))
+            except ApiError as exc:
+                if exc.kind == FATAL:
+                    raise
+            except Replan:
+                pass
+        return None
+
+    def waiting(self, st, client):
+        episode = self._episode
+        if episode is None or st.get("is_sleeping") is not True:
+            return False
+        if not episode.rejected and not episode.confirmed:
+            if episode.bed is None:
+                episode.bed = self._find_bed(client)
+            if episode.bed is None or math.dist(st["pos"], episode.bed) > _SLEEP_BED_RADIUS:
+                episode.rejected = "4 格内未确认有床"
+        if episode.rejected:
+            card_hit("C-772", f"忽略残留 is_sleeping，恢复派发：{episode.rejected}")
+            return False
+        return True
 
 
 class BedWindowPause(EnvBlocked):

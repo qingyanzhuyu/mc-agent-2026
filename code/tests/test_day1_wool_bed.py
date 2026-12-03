@@ -386,7 +386,7 @@ class Day1WoolBedTests(unittest.TestCase):
     def test_ready_bed_still_sleeps_after_prior_advancement(self):
         world = WoolWorld(items={"white_bed": 1}, time_of_day=12542)
         ex, state = world.session()
-        rules = RulePlanner()
+        rules = RulePlanner(station_client=world)
         rules.completed_advancements.add(SLEEP)
         sleep = rules.choose(state).skill
         self.assertEqual(sleep.name, "sleep_in_bed")
@@ -491,7 +491,7 @@ class Day1WoolBedTests(unittest.TestCase):
     def test_recovers_placed_bed_after_natural_wake(self):
         world = WoolWorld(items={"white_bed": 1}, time_of_day=14000, is_day=False)
         ex, state = world.session()
-        rules = RulePlanner()
+        rules = RulePlanner(station_client=world)
         drive(rules.choose(state).skill, ex, state)
         self.assertEqual(state.count("white_bed"), 0)
         self.assertIsNone(rules.choose(state).skill)

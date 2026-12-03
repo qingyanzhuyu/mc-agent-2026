@@ -1911,6 +1911,7 @@ class MainLoop:
         active_skill: Optional[Skill] = None
         last_env_scope: Optional[str] = None
         force_observation = False
+        sleep_wait = self.planner.rules._sleep_wait if isinstance(self.planner, CampaignPlanner) else None
 
         monitor = (
             SafetyMonitor(
@@ -2054,6 +2055,8 @@ class MainLoop:
                         break
 
                 self._remember_session_origin()
+                if sleep_wait is not None:
+                    sleep_wait.observe(self.state, self.state.st)
                 cur_pos = self._pos_tuple(self.state.st)
                 self._observe_tier_anchor(cur_pos, monitor)
                 observe_surface_return(self.executor, self.state)
@@ -2308,6 +2311,8 @@ class MainLoop:
                             escape_step_hp = self.state.hp
                         self._remember_session_origin()
                         done = active_skill.step(self.executor, self.state)
+                        if sleep_wait is not None:
+                            sleep_wait.observe_step(self.state, None if done else active_skill.last)
                         self._maybe_radar_scan(idle=True)
                         if done:
                             skill_done = True

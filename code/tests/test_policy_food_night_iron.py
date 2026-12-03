@@ -3,6 +3,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import FIRST_IRON_GOALS, GOALS, GOAL_STAGES
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
 from mcagent.planner.objective import Objective
@@ -14,6 +15,7 @@ from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from test_day1_wool_bed import WoolWorld
 from test_sprint1_survival_food import FoodWorld
 
 
@@ -42,6 +44,83 @@ class FoodAndNightIronTests(unittest.TestCase):
         inv = world.inventory()
         next(item for item in inv["items"] if item["name"] == "iron_pickaxe")["durability"] = [250, 250]
         state.set_inventory(inv)
+
+    def test_sleep_wait_expires_without_rearming_until_status_clears(self):
+        world = FoodWorld(blocks={(1, 64, 0): "white_bed"}, items={"bread": 1},
+                          is_day=False, time_of_day=14000, is_sleeping=True, food=8)
+        _, state = world.session()
+        rules = RulePlanner(clock=lambda: self.now, station_client=world)
+        self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+        self.now = 19.9
+        self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+        self.now = 20
+        self.assert_dispatch(rules.choose(state), "eat_food")
+        self.now = 150
+        self.assert_dispatch(rules.choose(state), "eat_food")
+        state.set_status({**world.status(), "is_sleeping": False})
+        self.assert_dispatch(rules.choose(state), "eat_food")
+        state.set_status(world.status())
+        self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+
+    def test_sleep_wait_rejects_true_flag_without_nearby_bed_or_after_dawn(self):
+        for tick, beds in (
+            (14000, {}),
+            (14000, {(5, 64, 0): "white_bed"}),
+            (1000, {(1, 64, 0): "white_bed"}),
+        ):
+            with self.subTest(tick=tick, beds=beds):
+                world = FoodWorld(blocks=beds, items={"bread": 1, "white_bed": 1}, food=8,
+                                  is_day=tick == 1000, time_of_day=tick, is_sleeping=True)
+                _, state = world.session()
+                self.assert_dispatch(RulePlanner(station_client=world).choose(state), "eat_food")
+
+    def test_sleep_wait_rejects_cumulative_two_block_displacement_even_near_bed(self):
+        world = FoodWorld(blocks={(1, 64, 0): "white_bed"}, items={"bread": 1},
+                          is_day=False, time_of_day=14000, is_sleeping=True, food=8)
+        _, state = world.session()
+        rules = RulePlanner(clock=lambda: self.now, station_client=world)
+        self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+        for x in (1.0, 2.0):
+            world.st["pos"][0] = x
+            state.set_status(world.status())
+            self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+        for x in (2.5, 0.5):
+            world.st["pos"][0] = x
+            state.set_status(world.status())
+            self.assert_dispatch(rules.choose(state), "eat_food")
+
+    def test_loop_uses_bed_receipt_to_distinguish_confirmation_from_stale_flag(self):
+        class ReceiptWorld(WoolWorld):
+            def wait_ready(self, timeout):
+                return self.status()
+
+            def interact(self, pos=None, entity_id=None, item=None, **kwargs):
+                self.st["is_sleeping"] = True
+                if slept:
+                    self.slept = True
+                return {"slept": slept}
+
+            def find_blocks(self, types=None, radius=16, limit=20, **kwargs):
+                if slept and self.slept and types and "white_bed" in types:
+                    # A fresh success receipt is sufficient even without a confirming scan.
+                    return {"blocks": []}
+                return super().find_blocks(types=types, radius=radius, limit=limit, **kwargs)
+
+        for slept in (False, True):
+            with self.subTest(slept=slept), patch.dict(base._COOLDOWN, clear=True):
+                world = ReceiptWorld(blocks={(2, 64, 0): "white_bed", (3, 64, 0): "white_bed"},
+                                     is_day=False, time_of_day=14000)
+                ex, state = world.session()
+                memo_for(state).record_station("white_bed", (2, 64, 0), dimension="overworld")
+                goal = "sleep_in_bed"
+                planner = CampaignPlanner(strategy="rule", target_goal=goal, clock=lambda: self.now)
+                config = LoopConfig(target_goal=goal, idle_sleep_s=0, max_seconds=5,
+                                    enable_monitor=False, enable_mob_relog=False)
+                result = MainLoop(world, state, ex, planner, config=config, log=lambda *_: None,
+                                  sleep=lambda _: None, clock=lambda: self.now).run()
+                self.assertEqual(ex.acts.count("interact"), 1)
+                self.assertEqual(result.skills_replan, int(not slept))
+                self.assertEqual(result.stop_reason == "idle:已入睡，等服务端唤醒", slept, result.stop_reason)
 
     def test_proactive_side_work_resumes_as_soon_as_the_first_pick_is_held(self):
         for name, stock, status in (

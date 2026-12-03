@@ -103,7 +103,7 @@ from ..skills.tunnel_seal import tunnel_hostile_isolated
 from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
-from .bed_dispatch import BedWindowPause, choose_bed_priority, choose_sleep_priority
+from .bed_dispatch import BedWindowPause, SleepWait, choose_bed_priority, choose_sleep_priority
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, SMALL_GOALS, deep_descent_restock_needed, diamond_departure_supply,
@@ -1160,6 +1160,7 @@ class RulePlanner:
         self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
         self._clock: Callable[[], float] = clock
+        self._sleep_wait = SleepWait(clock)
         self._day_shelter = DayShelterYield(clock)
         self._read_block = read_block
         self._floating_surface = FloatingSurfaceBudget()
@@ -2505,6 +2506,7 @@ class RulePlanner:
         """在一切目标之上的致命抢占脱险、生存补给、`safe_mode` 避险与软安全意图处理。"""
         self._last_selected_goal_id = None
         st = state.snapshot()
+        self._sleep_wait.observe(state, st)
         self._floating_surface.observe(state, st)
         read_block = self._read_block
         if read_block is not None and st.get("in_water") and not st.get("submerged") and _low_oxygen(st, 6.0):
@@ -2520,11 +2522,7 @@ class RulePlanner:
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "等待确认已脱离火格")
         if _requires_physical_escape(st, read_block=read_block):
             return self._choose_safety_escape(state, read_block=read_block)
-        if shelter is not None and (
-            shelter_hazard(state, st) or (
-                st.get("is_sleeping") is not True and (shelter.get("opening") or should_open_shelter(state, st))
-            )
-        ):
+        if shelter is not None and shelter_hazard(state, st):
             return self._choose_shelter_work(state, st, shelter)
         underground = shelter is None and is_underground(state)
         # 真实近敌（含受击回执）与致命物理险情先于进食及 safe_mode 普通作业。
@@ -2539,8 +2537,10 @@ class RulePlanner:
             if urgent and (underground or mine_exit_recovery_active(state)):
                 return PlanDecision(None, "idle", "紧急险情未解除，暂停井下作业")
 
-        if st.get("is_sleeping") is True:
+        if self._sleep_wait.waiting(st, self.station_client):
             return PlanDecision(None, "idle", "已入睡，等服务端唤醒")
+        if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
+            return self._choose_shelter_work(state, st, shelter)
 
         hp = float(st.get("health", 20))
         food = float(st.get("food", 20))
@@ -3313,6 +3313,7 @@ class RulePlanner:
         tactical._campaign_copper_targets = self.copper_target_goals
         tactical._allow_diamond_prereqs = self._allow_diamond_prereqs
         tactical._first_iron_obtained = self._first_iron_obtained
+        tactical._sleep_wait = self._sleep_wait
         tactical._floating_surface = self._floating_surface
         tactical.hub_goal_ids = self.hub_goal_ids
         tactical.completed_advancements = self.completed_advancements
@@ -4090,8 +4091,7 @@ class RulePlanner:
         if target is None and ranked_goal_id is None:
             return None
         st = state.snapshot()
-        if (is_night_shelter_window(st) or st.get("is_sleeping")
-                or shelter_at_stance(state, st) is not None):
+        if is_night_shelter_window(st) or shelter_at_stance(state, st) is not None:
             return None
         goal_explore_exhausted = False
         if target is not None:
