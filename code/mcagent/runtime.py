@@ -678,9 +678,9 @@ class State:
 
     @_locked
     def recent_dry_footings(self) -> tuple[tuple[int, int, int], ...]:
-        if self._in_wall is None:
-            return ()
-        cutoff = self._in_wall.observed_at - _FOOTING_HISTORY_S
+        """Latest dry treads, relative to suffocation onset or to the current time."""
+        before = self._in_wall.observed_at if self._in_wall is not None else time.monotonic()
+        cutoff = before - _FOOTING_HISTORY_S
         return tuple(cell for cell, at in reversed(self._dry_footings) if at >= cutoff)
 
     @_locked

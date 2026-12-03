@@ -1325,6 +1325,23 @@ class TestEscapeWater(unittest.TestCase):
 
         self.assertGreater(len({req["yaw"] for req in world.control_requests}), 1)
 
+    def test_open_water_prefers_nearest_recent_dry_footing_over_spawn(self) -> None:
+        world = EscapeWorld(pos=(0.5, 63.0, -18.5), blocks={(0, 62, -19): "stone", (24, 62, 0): "stone"})
+        world.st.update(is_day=False)
+        ex, state = world.session()
+        state.set_status({**world.status(), "pos": [24.5, 63.0, 0.5]})
+        world.st.update(pos=[0.5, 62.8, 0.5], in_water=True, on_ground=False)
+        state.set_status(world.status())
+        memo_for(state).set_spawn([0, 63, 28])
+        world.on_control = lambda req: _swim_one_block(world, req)
+
+        ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+
+        self.assertFalse(ok)
+        self.assertAlmostEqual(state.pos[0], 0.5)
+        self.assertAlmostEqual(state.pos[2], -0.5)
+        self.assertEqual(world.move_requests, [])
+
     def test_open_water_swims_south_toward_known_spawn_across_dispatches(self) -> None:
         world = EscapeWorld(in_water=True)
         world.on_control = lambda req: _swim_one_block(world, req)
@@ -1715,6 +1732,63 @@ class TestWaterSafetyDispatch(unittest.TestCase):
                     drive(skill, ex, state)
                     self.assertEqual(skill.verify_done(state), "")
                 self.assertTrue(world.move_requests)
+
+    def test_night_ocean_surface_keeps_swimming_in_same_dispatch_until_landing(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-6, 7) for y in range(59, 63) for z in range(-19, 7)}
+        blocks.update({(x, 62, z): "stone" for x in range(-2, 3) for z in (-21, -20)})
+        world = EscapeWorld(pos=(0.5, 63.0, -19.5), blocks=blocks)
+        world.st.update(is_day=False)
+        ex, state = world.session()
+        state.terrain_view = SimpleNamespace(
+            prefetch_names=lambda cells: {cell: blocks.get(cell, "air") for cell in cells},
+        )
+        world.st.update(pos=[0.5, 61.0, 0.5], on_ground=False, in_water=True, submerged=True)
+        state.set_status(world.status())
+        state.last_hurt_at = time.monotonic()
+        state.last_hurt_info = {"source": "drown"}
+        swims = 0
+
+        def swim(req):
+            nonlocal swims
+            if req.get("forward"):
+                swims += 1
+                _swim_one_block(world, req)
+            submerged = req.get("forward") and swims == 4
+            world.st.update(submerged=bool(submerged), in_water=not (req.get("forward") and swims == 6))
+            world.st["pos"][1] = 61.0 if submerged else 62.8
+
+        world.on_control = swim
+        world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
+
+        skill = EmergencyEscape(intent="surface")
+        drive(skill, ex, state)
+
+        self.assertFalse(world.control_requests[0].get("forward"))
+        self.assertGreater(swims, 10)
+        self.assertLess(state.pos[2], -18)
+        self.assertFalse(state.st["in_water"])
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_night_ocean_surface_does_not_complete_at_air_without_landing(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-5, 6) for y in range(59, 63) for z in range(-5, 6)}
+        # A remembered shore selects C-733's swim; C-730 still handles unknown shores.
+        blocks[(0, 62, -19)] = "stone"
+        world = EscapeWorld(pos=(0.5, 63.0, -18.5), blocks=blocks)
+        world.st.update(is_day=False)
+        ex, state = world.session()
+        world.st.update(pos=[0.5, 61.0, 0.5], on_ground=False, in_water=True, submerged=True)
+        state.set_status(world.status())
+        state.terrain_view = SimpleNamespace(
+            prefetch_names=lambda cells: {cell: blocks.get(cell, "air") for cell in cells},
+        )
+        world.on_control = lambda _: world.st.update(pos=[0.5, 62.8, 0.5], submerged=False)
+
+        with self.assertRaisesRegex(Replan, "登岸未完成"):
+            drive(EmergencyEscape(intent="surface"), ex, state)
+
+        self.assertTrue(any(req.get("forward") for req in world.control_requests))
+        self.assertFalse(state.st["submerged"])
+        self.assertTrue(state.st["in_water"])
 
     def test_surface_can_finish_with_air_after_entering_with_wet_head(self) -> None:
         for reported_submerged in (True, False):

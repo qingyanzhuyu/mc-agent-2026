@@ -209,6 +209,7 @@ class EmergencyEscape(Skill):
     _read_surface_block: BlockReader | None = None
     _surface_from_below: bool = False
     _surface_boat_id: int | None = None
+    _night_open_water: bool = False
 
     @staticmethod
     def _has_active_hazard(state: Any) -> bool:
@@ -261,6 +262,7 @@ class EmergencyEscape(Skill):
                 self._surface_from_below = bool(st.get("submerged") or (
                     st.get("in_water") and head_in_water(st, self._read_surface_block) is True
                 ))
+                self._night_open_water = False
             hostile = safety_proximity_hostile(state, st, filter_neutral=False) if intent == "flee" else None
             dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
             self._start_hostile_dist = dist if _is_number(dist) else None
@@ -282,8 +284,13 @@ class EmergencyEscape(Skill):
                 intent == "douse" and isinstance(state, State) and state.has_contact_fire(st) and not st.get("in_lava")
             )
             if escape_step is not None:
-                gen = (escape_step(ex, state, intent, landing_recovery=True) if self._landing_recovery
-                       else escape_step(ex, state, intent))
+                if intent == "surface":
+                    from ..loop.context import is_daytime
+
+                    gen = escape_step(ex, state, intent, night_surface=is_daytime(state) is False)
+                else:
+                    gen = (escape_step(ex, state, intent, landing_recovery=True) if self._landing_recovery
+                           else escape_step(ex, state, intent))
                 sealed_places = 0
                 held_seal = False
                 cover_ok = False
@@ -296,6 +303,10 @@ class EmergencyEscape(Skill):
                         except StopIteration as stop:
                             ok = stop.value
                             break
+                        if isinstance(step, Mapping) and step.get("night_open_water"):
+                            self._night_open_water = True
+                            if self._surface_from_below:
+                                card_hit("C-733", "夜间开阔水面露头后同次派发继续游，不能以换气代替登岸")
                         if isinstance(step, Mapping) and not step.get("error_code"):
                             if step.get("tunnel_seal"):
                                 sealed_places += 1
@@ -328,6 +339,8 @@ class EmergencyEscape(Skill):
                     self._surface_boat_id = None
                 if reason := self.verify_done(state):
                     raise Replan(reason)
+                if self._night_open_water and not ok:
+                    raise Replan("登岸未完成：未确认干地支撑")
                 # C-515 can complete surfacing while the bot is still swimming.
                 st = _state_dict(state)
                 if isinstance(state, State) and st.get("in_water") is False and st.get("on_ground") is True:
@@ -363,7 +376,7 @@ class EmergencyEscape(Skill):
             if (self._surface_boat_id is not None and isinstance(vehicle, Mapping)
                     and vehicle.get("id") == self._surface_boat_id and st.get("submerged") is False):
                 return ""  # Verified aboard; do not require or report a dry landing.
-            if not self._surface_from_below:
+            if self._night_open_water or not self._surface_from_below:
                 if st.get("in_water") is True:
                     card_hit("C-445", "浮水登岸结束时身体仍在水中，不记为完成")
                     return "登岸未完成：仍处于水中"

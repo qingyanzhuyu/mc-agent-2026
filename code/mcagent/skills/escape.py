@@ -74,6 +74,8 @@ _SHORELESS_COOLDOWN_S = 60.0
 _SHORELESS_MAX_COOLDOWN_S = 300.0
 _BLIND_SWIM_TURN = math.pi * (3 - math.sqrt(5))  # Golden angle: successive legs do not close a square.
 _SWIM_DETOURS = (0.0, math.pi / 4, -math.pi / 4, math.pi / 2, -math.pi / 2)
+_NIGHT_OPEN_WATER_RADIUS = 5
+_NIGHT_SWIM_EXTRA_PULSES = 30
 _SPAWN_NEAR_DIST = 3.5
 _SPAWN_RETREAT_DIST = 2.5
 _SPAWN_MIN_SWIM_ADVANCE = 0.3
@@ -117,6 +119,7 @@ class _OpenWaterSearch:
     scan_origin: tuple[float, float, float] | None = None
     rescan_at: float = 0.0
     shore: Cell | None = None
+    recent_shore: Cell | None = None
     spawn_stalled: bool = False
     spawn_retreat: _SpawnRetreat | None = None
     bypassed_shore: Cell | None = None
@@ -817,6 +820,53 @@ def _find_offshore_stance(
     )
 
 
+def _recent_swim_footing(
+    state: "State", pos: tuple[float, float, float], search: _OpenWaterSearch, tried: set[Cell],
+) -> Cell | None:
+    px, py, pz = pos
+    fy = math.floor(py)
+    bank = search.bypassed_shore
+    best, best_dist = None, 64.0 ** 2
+    # Keep a useful bearing after the footing history ages out mid-swim.
+    for cell in chain(state.recent_dry_footings(), (search.recent_shore,)):
+        if cell is None or cell in tried:
+            continue
+        x, y, z = cell
+        if not fy - 1 <= y <= fy + 2:
+            continue  # Cave treads and high ledges are not waterline bearings.
+        if bank is not None and y >= bank[1] and (x - bank[0]) ** 2 + (z - bank[2]) ** 2 <= 36:
+            continue
+        dist = (x + 0.5 - px) ** 2 + (z + 0.5 - pz) ** 2
+        if 1.0 <= dist < best_dist:
+            best, best_dist = cell, dist
+    return best
+
+
+def _observed_open_water(state: "State", feet: Cell) -> bool:
+    view = state.terrain_view
+    if view is None:
+        return False
+    x, y, z = feet
+    r = _NIGHT_OPEN_WATER_RADIUS
+    cells = tuple((x + dx, y, z + dz) for dx in range(-r, r + 1)
+                  for dz in range(-r, r + 1) if dx * dx + dz * dz <= r * r)
+    names = view.prefetch_names(cells)
+    return all(nav_control.is_water_block(names.get(cell)) for cell in cells)
+
+
+def _above_water(state: "State", pos: tuple[float, float, float]) -> bool:
+    view = state.terrain_view
+    if view is None:
+        return False
+    x, y, z = block_cell(pos)
+    feet, below = (x, y, z), (x, y - 1, z)
+    names = view.prefetch_names((feet, below))
+    name = names.get(feet)
+    return nav_control.is_water_block(name) or (
+        name in _COVERED_AIR and nav_control.is_water_block(names.get(below))
+    )
+
+
 def _open_water_heading(
     ex: "Executor", state: "State", cache: Any, dim: str, pos: tuple[float, float, float] | None,
     hostile_pos: tuple[float, float, float] | None, tried_shores: set[Cell],
@@ -847,13 +897,16 @@ def _open_water_heading(
             tried_shores.add(shore)
             card_hit("C-566", "离岛后忽略雷达发现的悬空高岸")
             shore = None
-        spawn = memo_for(state).get_spawn(dimension=dim) if shore is None else None
+        if shore is None:
+            search.recent_shore = _recent_swim_footing(state, pos, search, tried_shores)
+        footing = search.recent_shore if shore is None else None
+        spawn = memo_for(state).get_spawn(dimension=dim) if shore is None and footing is None else None
         if bypassed is not None and spawn is not None and (
             spawn[1] >= bypassed[1] and math.hypot(spawn[0] - bypassed[0], spawn[2] - bypassed[2]) <= 6
         ):
             card_hit("C-566", "远离悬空高岸后不再折返同一浮台的出生点")
             spawn = None
-        target = shore if shore is not None else spawn
+        target = shore or footing or spawn
         if target is not None:
             dx, dz = target[0] + 0.5 - pos[0], target[2] + 0.5 - pos[2]
             distance = math.hypot(dx, dz)
@@ -872,11 +925,14 @@ def _open_water_heading(
                 else:
                     search.spawn_retreat = None
             if target is not None and distance >= 1.0:
-                card_hit("C-388", "开阔水体朝已核验的雷达干岸游" if shore is not None else "开阔水体朝已知出生点游")
+                if footing is not None:
+                    card_hit("C-733", "无雷达干岸，朝最近的已观测干地脚格短控回游")
+                else:
+                    card_hit("C-388", "开阔水体朝已核验的雷达干岸游" if shore is not None else "开阔水体朝已知出生点游")
                 if search.detour_idx:
                     card_hit("C-388", "直游未向目标推进，改侧向绕游")
                 return math.atan2(-dx, -dz) + _SWIM_DETOURS[search.detour_idx], search, (
-                    "shore" if shore is not None else "spawn"
+                    "spawn" if spawn is not None else "shore"
                 )
 
     if search.blind_pulses >= _BLIND_SWIM_LEG_PULSES:
@@ -1773,8 +1829,10 @@ def _board_emergency_boat(ex: "Executor", state: "State", st: dict, cache: Any, 
             and isinstance(vehicle, Mapping) and vehicle.get("id") == entity_id)
 
 
-def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10,
-                          stop_at_open_water: bool = False) -> Generator[dict, None, bool]:
+def escape_water_to_shore(
+    ex: "Executor", state: "State", *, max_steps: int = 10, stop_at_open_water: bool = False,
+    night_surface: bool = False,
+) -> Generator[dict, None, bool]:
     """优先经可攀登干岸脱水；潜水时先上浮或走有顶水路，再考虑垫脚。"""
     st = _refresh_status(ex, state)
     dim = str(st.get("dimension") or "overworld")
@@ -1788,6 +1846,8 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
     roof_attempted = bank_dug = False
     surface_pulsed = False
     boat_attempted = False
+    night_open_water = False
+    extra_swim_pulses = _NIGHT_SWIM_EXTRA_PULSES
 
     def active() -> bool:
         return _water_escape_active(st, dim)
@@ -1801,6 +1861,10 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
     def check_landing(*, settling: bool = False) -> Optional[bool]:
         nonlocal st
         st, landed = _water_landing(ex, state, st, dim)
+        if (landed is False and night_open_water and active() and st.get("on_ground") is False
+                and (pos := _valid_vec3(st.get("pos"))) is not None and _above_water(state, pos)):
+            card_hit("C-733", "夜间续游中短暂弹出水面但仍悬在水上，保留本轮登岸")
+            return None
         if landed and not settling:
             _OPEN_WATER_SEARCHES.pop(state, None)
             clear_pending_water_steps(state)
@@ -1865,9 +1929,11 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
         nh_dist_raw = nh_cur.get("dist") if nh_cur else None
         nh_dist = float(nh_dist_raw) if isinstance(nh_dist_raw, (int, float)) and not isinstance(nh_dist_raw, bool) else 99.0
         recent_hurt = state.get_recent_hurt(max_age_s=6.0) if hasattr(state, "get_recent_hurt") else None
-        if (stop_at_open_water and st.get("submerged") is False
+        if ((night_surface or (stop_at_open_water and st.get("submerged") is False))
                 and isinstance(recent_hurt, dict) and bare(recent_hurt.get("source")) == "drown"):
-            recent_hurt = None  # Air has been restored; old drowning damage is not an attacker to flee.
+            if night_surface:
+                card_hit("C-733", "夜间上浮后旧溺水伤害不把登岸短控转成交战脱敌")
+            recent_hurt = None  # Old drowning damage is not an attacker to flee.
         under_hostile_fire = (nh_cur is not None and nh_dist <= 16.0) or isinstance(recent_hurt, dict)
         flee_thresh = effective_hostile_flee_dist(state, nh_name) if nh_cur else 9.0
         # 仅当敌怪真正进入逃跑预警圈（nh_dist < flee_thresh）或 6s 内刚受击时，浮水态才转交 _flee_hostile；
@@ -2094,7 +2160,14 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                         _note_shoreless_surface(search, pos)
                         return False
                     continue  # A boat action changed the observed stance; rescan before doing anything else.
-                ok, err_code = yield from _control_step(ex, forward=True, jump=mode != "retreat", yaw=yaw, ms=600)
+                started_night_swim = (night_surface and not night_open_water and mode != "retreat"
+                                      and cur_cell is not None and _observed_open_water(state, cur_cell))
+                if started_night_swim:
+                    night_open_water = True
+                ok, err_code = yield from _control_step(
+                    ex, forward=True, jump=mode != "retreat", yaw=yaw, ms=600,
+                    record_extra={"night_open_water": True} if started_night_swim else None,
+                )
                 st = _refresh_status(ex, state)
                 if not ok and err_code == "unsupported_api":
                     control_unsupported = True
@@ -2103,6 +2176,10 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     advance = (-(after[0] - p_cur[0]) * math.sin(yaw) - (after[2] - p_cur[2]) * math.cos(yaw)
                                if after is not None and p_cur is not None else 0.0)
                     stalled = not ok or advance < _SPAWN_MIN_SWIM_ADVANCE
+                    if night_open_water and extra_swim_pulses and not stalled and mode != "retreat":
+                        # Preserve the normal budget for failed pulses and bank/roof work.
+                        extra_swim_pulses -= 1
+                        steps_left += 1
                     search.spawn_stalled = mode == "spawn" and bool(st.get("submerged")) and stalled
                     if mode in ("shore", "spawn"):
                         search.detour_idx = 0 if ok and advance >= 0.4 else (search.detour_idx + 1) % len(_SWIM_DETOURS)
@@ -5298,6 +5375,7 @@ def _surface_deep_ocean(ex: "Executor", state: "State") -> Generator[dict, None,
 
 def escape_hazard_step(
     ex: "Executor", state: "State", intent: str, *, landing_recovery: bool = False,
+    night_surface: bool = False,
 ) -> Generator[dict, None, bool]:
     """按安全意图分派单轮应急脱困流程（遭遇敌怪时先评估双方战力与躲避可行性，决定反杀或规避）。"""
     if intent == "in_wall":
@@ -5312,7 +5390,9 @@ def escape_hazard_step(
         if st.get("in_water") or st.get("on_ground") is not True:
             card_hit("C-543", "深水上浮后未确认脱水，接续登岸")
     if intent in ("surface", "escape_water"):
-        return (yield from escape_water_to_shore(ex, state, stop_at_open_water=intent == "surface"))
+        return (yield from escape_water_to_shore(
+            ex, state, stop_at_open_water=intent == "surface", night_surface=night_surface,
+        ))
     if intent in ("douse", "escape_lava"):
         return (yield from _douse_or_escape_lava(ex, state))
     if intent == "flee":
