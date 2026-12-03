@@ -20,7 +20,7 @@ from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_b
 from ..skills.survival_farm import (
     BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _baby, breeding_flock_anchor, can_feed_species,
 )
-from ..skills.t2_overworld import CatchAquaticMob, TAMING_ENTITY_TYPES, _FISH_SPECIES, observed_taming_target
+from ..skills.t2_overworld import CatchAquaticMob, _FISH_SPECIES
 from ..skills.t4_quick_exploits import CrafterChain
 from .diamond_push import (
     HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, hive_opportunity_reason, side_target_confirmed_reachable,
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 
 # Piggyback on the existing overworld roadside read, not on menu construction.
-OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", *TAMING_ENTITY_TYPES, *_FEEDS, *_FISH_SPECIES)
+OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "cat", *_FEEDS, *_FISH_SPECIES)
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
 _COMBAT_ACTIONS = {
@@ -101,8 +101,6 @@ def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str,
         return False
     if goal_id == "deflect_arrow":
         return bool(state.count("shield") and _has_skeleton_opportunity(state, status, memo))
-    if goal_id == "tame_an_animal":
-        return observed_taming_target(state, status, memo, radius=24) is not None
     dim = state.world_scope()[0]
     try:
         origin = feet_pos(status)

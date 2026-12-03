@@ -30,8 +30,7 @@ from .goals import (
     is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
 from .mine_cooldown import MINE_RETRY_WAKE, in_mine_retry_location
-from .objective_opportunities import immediate_opportunity_ready
-from .pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed
+from .pick_restore import iron_pick_restore_needed
 from .routine_explore import ROUTINE_EXPLORE_WAKE
 from .shelter_yield import record_shelter_yield
 from .strategy_async import (
@@ -119,7 +118,6 @@ class StrategyOrchestrator:
         self._deaths_initialized, self._last_deaths_marker = False, (0, None)
         self._last_is_day, self._deferred_trigger, self._seen_failure_str = None, None, ""
         self._had_taming_items = False
-        self._had_taming_opportunity = False
         self._last_landmark_version: Optional[int] = None
         self._landmark_features = None
         self._landmark_goals: frozenset[str] = frozenset()
@@ -282,18 +280,6 @@ class StrategyOrchestrator:
                 card_hit("C-193", "暂避条件变化或到期，立即复核战略目标")
         return holds.keys()
 
-    @staticmethod
-    def _taming_opportunity_ready(state: State) -> bool:
-        return not state.inventory_dirty and immediate_opportunity_ready(
-            "tame_an_animal", state, state.st, memo_for(state),
-        )
-
-    def _first_iron_exclusions(self, state: State) -> set[str]:
-        excluded = self.planner.rules.first_iron_exclusions(state)
-        if "tame_an_animal" in excluded and self._taming_opportunity_ready(state):
-            excluded.remove("tame_an_animal")
-        return excluded
-
     def rule_objective(
         self, state: State, *, exclude_goals: Collection[str] = (), now: Optional[float] = None,
         prefer_near_term: bool = False, direct_goal: Optional[str] = None,
@@ -304,21 +290,13 @@ class StrategyOrchestrator:
         t_now = self.clock() if now is None else float(now)
         for gid in rules.refresh_environment_blocks(state):
             self._consecutive_goal_fails[gid] = 0
-        focus = p.target_goal
-        if direct_goal is not None:
-            if not any(g.id == direct_goal for g in rules.active_goals):
-                return None
-            if direct_goal in objective.campaign_tier_exclusions(state, rules.ledger_map, rules.completed_advancements):
-                # Only probe this live, direct opportunity across the T2 stage gate;
-                # don't put other pre-iron side goals in the campaign/model pool.
-                focus = direct_goal
         candidates, _ = objective.collect_objective_candidates(
             state, ledger=rules.ledger, registry=p.registry, min_verified=p.min_verified,
-            include_stages=rules.include_stages, focus_goals=focus, completed_advs=rules.completed_advancements,
+            include_stages=rules.include_stages, focus_goals=p.target_goal, completed_advs=rules.completed_advancements,
             ep_goal_fails=rules.ep_goal_fails, ep_goal_elapsed=rules.ep_goal_elapsed, telemetry=rules.telemetry,
             environment_blocks=rules._environment_blocks, reservation_book=p.reservations,
             hub_suspensions=rules._hub_suspensions, abandoned_goals=rules._abandoned_goals,
-            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now) | self._first_iron_exclusions(state),
+            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now) | rules.first_iron_exclusions(state),
         )
         if not candidates:
             return None
@@ -357,12 +335,10 @@ class StrategyOrchestrator:
                 (c.marginal_roi or 0.0) * mult,
             )
 
-        if direct_goal is None:
-            best = max(candidates, key=rank_key)
-        else:
-            best = next((c for c in candidates if c.goal_id == direct_goal and c.prereqs_met), None)
-            if best is None or any(c.sleep_now or c.progression_priority == PICK_RESTORE_PRIORITY for c in candidates):
-                return None
+        best = max(candidates, key=rank_key)
+        if direct_goal is not None:
+            if best.goal_id != direct_goal or not best.prereqs_met:
+                return None  # 不抢占排序更高的目标，也不抢占去补前置。
             skill, _ = rules.for_objective(direct_goal).expand_objective_skill(state)
             if skill is None or skill.name != rules.ledger_map[direct_goal].skill:
                 return None
@@ -372,32 +348,28 @@ class StrategyOrchestrator:
             why=f"规则贴现 ROI={(best.marginal_roi or 0.0):.4f}（预计剩余{best.est_remaining_cost_s:.0f}s）",
         )
 
-    def _take_taming_opportunity(self, state: State, now: float) -> Optional[str]:
+    def _take_taming_opportunity(self, state: State, now: float) -> bool:
         if self.planner.target_goal or state.inventory_dirty:
-            return None
+            return False
         held = has_taming_items(state)
         gained = held and not self._had_taming_items
         self._had_taming_items = held
-        ready = self._taming_opportunity_ready(state)
-        appeared = ready and not self._had_taming_opportunity
-        self._had_taming_opportunity = ready
         previous = self.current_objective
-        if not ready or not (gained or appeared) or (previous is not None and previous.goal_id == "tame_an_animal"):
-            return None
+        if not gained or (previous is not None and previous.goal_id == "tame_an_animal"):
+            return False
         candidate = self.rule_objective(state, now=now, direct_goal="tame_an_animal")
         if candidate is None:
-            return None
+            return False
         if previous is not None:
             self.record_objective_history(previous, outcome="switched", failure_kind="none", now=now)
-        trigger = "t2_inventory_opportunity" if gained else "t2_roadside_opportunity"
-        card_hit("C-613", "及时发现可驯服动物，在技能边界切换到驯服")
+        trigger = "t2_inventory_opportunity"
         invalidate_pending_async(self, trigger)
         self.apply_objective(candidate, now=now)
         self.emit_objective_telemetry(
             trigger=trigger, source="rule", obj=candidate, ms=0.0, adopted=True,
             replaced_goal_id=previous.goal_id if previous is not None else None,
         )
-        return trigger
+        return True
 
     def build_context(
         self, state: State, *, current_objective: Optional[Objective] = None,
@@ -421,7 +393,9 @@ class StrategyOrchestrator:
             reservation_book=p.reservations,
             hub_suspensions=p.rules._hub_suspensions,
             abandoned_goals=p.rules._abandoned_goals,
-            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now) | self._first_iron_exclusions(state),
+            exclude_goals=(
+                set(exclude_goals) | self.active_expansion_holds(state, t_now) | p.rules.first_iron_exclusions(state)
+            ),
         )
 
     def emit_objective_telemetry(
@@ -539,7 +513,7 @@ class StrategyOrchestrator:
         )
         if not restoring_pick and is_goal_achieved(spec, state, p.rules.completed_advancements):
             return "goal_achieved", "achieved", "none"
-        if spec.id in self._first_iron_exclusions(state):
+        if spec.id in p.rules.first_iron_exclusions(state):
             card_hit("C-372", f"首镐主轴可推进，切换已持有的支线目标 {spec.id}")
             return "first_iron_rush", "switched", "none"
         if spec.id in p.rules._abandoned_goals or spec.id in p.rules._hub_suspensions:
@@ -643,7 +617,7 @@ class StrategyOrchestrator:
         if rule_obj is None:
             reopened = p.rules.recover_exhausted_goals(
                 state, now=now,
-                exclude_goals=excluded | self._side_recovery_holds(state, now) | self._first_iron_exclusions(state),
+                exclude_goals=excluded | self._side_recovery_holds(state, now) | p.rules.first_iron_exclusions(state),
             )
             if reopened is not None:
                 self._consecutive_goal_fails.pop(reopened, None)
@@ -774,16 +748,13 @@ class StrategyOrchestrator:
             self._deferred_landmark, landmark = landmark, None
         before_poll = self.current_objective
         fallback_skill_decision = poll_async_scheduler(self, state, now)
-        trig_info = self._detect_trigger(
+        fired_trigger: Optional[str] = None
+        if (trig_info := self._detect_trigger(
             state, now,
             died_since_last=died_since_last,
             day_night_flipped=day_night_flipped,
             landmark=landmark,
-        )
-        fired_trigger = None
-        if trig_info is None or trig_info[0] in ("initial", "periodic_review", "landmark_opportunity"):
-            fired_trigger = self._take_taming_opportunity(state, now)
-        if fired_trigger is None and trig_info is not None:
+        )) is not None:
             trigger, old_outcome, f_kind = trig_info
             if landmark is not None:
                 self._deferred_landmark = None
@@ -795,6 +766,8 @@ class StrategyOrchestrator:
                 landmark=landmark if trigger == "landmark_opportunity" else None, deferred=was_deferred,
             ):
                 fired_trigger = trigger
+        if fired_trigger is None and self._take_taming_opportunity(state, now):
+            fired_trigger = "t2_inventory_opportunity"
 
         postponed_shelter: list[PlanDecision] = []
         proactive = p.rules._choose_proactive_dispatch(state, shelter_fallback=postponed_shelter)
