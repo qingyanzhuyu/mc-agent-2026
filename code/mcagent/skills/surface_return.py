@@ -37,6 +37,7 @@ class _Hold:
     inventory: dict = field(default_factory=dict)
     hard: tuple[str, ...] = ()
     worksites: dict = field(default_factory=dict)
+    failed_open: set[tuple[Cell, Cell]] = field(default_factory=set)
     landing: bool = False
     parked_at: float = 0.0
     retry_count: int = 0
@@ -313,6 +314,10 @@ def observe_surface_return(ex, state) -> None:
             for edge in tuple(mine.failed_steps):
                 if cell in edge:
                     del mine.failed_steps[edge]
+                elif edge in hold.failed_open:
+                    # The alternate branch can leave the failed tread one or more dry hops behind.
+                    del mine.failed_steps[edge]
+                    card_hit("C-469", "退避到期，重新放行干燥回连可达的旧失败阶")
             card_hit("C-105", "持镐返表挂起退避到期，重探脚格邻阶")
 
 
@@ -577,5 +582,5 @@ class ReturnToSurface(Skill):
             remaining = "、".join(f"{item}={left if left is not None else '未知'}" for item, left in steps.pick_stock(state))
             reason = f"矿道返表受阻：无安全回连或可登短阶；工位：{work}；余镐：{remaining or '无'}（硬块 {len(hard)}）"
             _park(mine, _Hold(cell, reason, {p: steps.fingerprint(b) for p, b in search.blocks.items()},
-                              state.inventory, hard, station.checked if station else {}))
+                              state.inventory, hard, station.checked if station else {}, failed_open=search.failed_open))
         raise Replan("地下矿道尚未返表，从已核验落点继续")
