@@ -38,6 +38,7 @@ from ..skills.landmark_nav import landmark_travel_ready
 from ..skills.mine_return import (
     is_in_known_mine, mine_exit_pick_backoff_remaining, mine_exit_pick_recovery_cooling,
     mine_exit_pick_request, mine_exit_recovery_active, remember_mine_exit_block,
+    mine_pick_prep_item,
 )
 from ..skills.mining import WATER_BLOCKS
 from ..skills.nether_portal import nether_preflight_missing
@@ -91,6 +92,7 @@ from .goals import (
     CORE_MAINLINE_GOALS,
     DEFAULT_CAMPAIGN_STAGES, GOALS, GOAL_MAP, HUB_DOWNSTREAM_THRESHOLD, OFFICIAL_CAMPAIGN_STAGES,
     IRON_OR_BETTER_PICKS,
+    PICKAXE_PREP_GOAL,
     STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
     check_item_expr, compute_hub_goal_ids, craft_inputs_ready, day_bed_prep_ready, diagnose_goal_gap, effective_goal_cost,
     goal_opportunity_available,
@@ -1069,6 +1071,8 @@ class RulePlanner:
             bound, errs = bind_args(cls, sargs or {})
             if not errs:
                 yield cls(**bound).cooldown_key(state)
+                if goal_id == PICKAXE_PREP_GOAL and sname == spec.skill and issubclass(cls, CraftGear):
+                    yield cls._PICKAXE_PREP_KEY
 
     def _clear_single_goal_cooldown(self, goal_id: str, state: State) -> None:
         for key in self._goal_cooldown_keys(goal_id, state):
@@ -1229,6 +1233,8 @@ class RulePlanner:
             for item in cls.params["item"].choices:
                 if item != "stick":
                     record(cls.goal.format(item=item))
+            if skill.goal == CraftGear._PICKAXE_PREP_KEY:
+                record(skill.attempted_scope)
         else:
             record(skill.attempted_scope)
         self._finish_wood_stock_attempt(skill.name, ok=False, skill=skill)
@@ -1514,11 +1520,17 @@ class RulePlanner:
         return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}",
                             objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE)
 
-    def _required_surface_return(self, state: State) -> Optional[PlanDecision]:
+    def _required_surface_return(self, state: State, *, allow_pickaxe_prep: bool = True) -> Optional[PlanDecision]:
         if is_underground(state):
             if return_pending(state):
                 return self._choose_surface_return(state, "继续已开始的返表任务")
             if not has_usable_pick(state) and not can_make_local_pick(state):
+                # A viable goal-local attempt may make mining possible without an ascent.
+                if (allow_pickaxe_prep and mine_pick_prep_item(state) is not None
+                        and (goal := self.ledger_map.get(PICKAXE_PREP_GOAL)) is not None
+                        and goal in self.active_goals
+                        and self._diagnose_goal_skill(goal, goal.args_dict, state)[0] is not None):
+                    return None
                 return self._choose_surface_return(state, "无可用镐且无法原地补镐")
         return None
 
@@ -1677,9 +1689,10 @@ class RulePlanner:
             card_hit("C-330", f"{goal.id} 被连续秒退的 300 秒目标冷却挡住")
             return error
         name, args = goal.skill, goal.args_dict
+        local_prep = goal.id == PICKAXE_PREP_GOAL and mine_pick_prep_item(state) is not None
         table_wait = (
             gear_table_block(state, args.get("item", CraftGear.params["item"].default))
-            if name == "craft_gear" else None
+            if name == "craft_gear" and not local_prep else None
         )
         if not all(check_item_expr(state, expr) for expr in goal.prereq_items):
             for expression, fallback, fallback_args in goal.gather_fallbacks:
@@ -1697,7 +1710,12 @@ class RulePlanner:
         if cls is None:
             return None
         bound, errors = bind_args(cls, args)
-        return None if errors else self.environment_block(cls(**bound).cooldown_key(state))
+        if errors:
+            return None
+        inst = (cls.for_pickaxe_prep(**bound, local=local_prep)
+                if goal.id == PICKAXE_PREP_GOAL and name == goal.skill and issubclass(cls, CraftGear)
+                else cls(**bound))
+        return self.environment_block(inst.cooldown_key(state))
 
     def blocked_targets(self, state: State, target_goals: Any, *, refresh: bool = True) -> dict[str, EnvBlocked]:
         if refresh:
@@ -1709,7 +1727,7 @@ class RulePlanner:
             if goal.id in seen:
                 return None
             seen.add(goal.id)
-            for key in goal.prereq_goals:
+            for key in goal.active_prereqs(state):
                 prereq = self.ledger_map.get(key)
                 if prereq and not is_prereq_satisfied(prereq, state, self.completed_advancements):
                     block = blocked_branch(prereq, seen)
@@ -1781,21 +1799,30 @@ class RulePlanner:
             state, f"candidate:{inst.goal}", plan, for_pick=_uses_pick_reserve(inst),
         )
 
+    def _diagnose_goal_skill(
+        self, goal: GoalSpec, args: dict, state: State,
+    ) -> tuple[Optional[Skill], str, Optional[float]]:
+        if goal.id == PICKAXE_PREP_GOAL:
+            return self._diagnose_skill(goal.skill, args, state, pickaxe_prep=True)
+        return self._diagnose_skill(goal.skill, args, state)
+
     def _diagnose_skill(self, name: str, args: Optional[dict], state: State, *,
-                        ignore_environment: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
+                        ignore_environment: bool = False,
+                        pickaxe_prep: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
         """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
         cls = self.registry.get(name)
         if cls is None:
             return None, f"技能 {name!r} 未在 REGISTRY 注册", None
         if not skill_choice.meets_verification(cls, self.min_verified):
             return None, f"技能 {name} 验证等级为 {cls.verified}，低于要求 {self.min_verified}", None
-        blk = cls.blocked(state)
-        if blk:
+        pickaxe_prep = pickaxe_prep and issubclass(cls, CraftGear)
+        local_prep = pickaxe_prep and mine_pick_prep_item(state) is not None
+        if not local_prep and (blk := cls.blocked(state)):
             return None, f"技能 {name} 前置受阻（{blk}）", None
         bound, arg_errs = bind_args(cls, args or {})
         if arg_errs:
             return None, f"技能 {name} 参数非法（{' | '.join(arg_errs)}）", None
-        inst = cls(**bound)
+        inst = cls.for_pickaxe_prep(**bound, local=local_prep) if pickaxe_prep else cls(**bound)
         env_blk = None if ignore_environment else self.environment_block(inst.cooldown_key(state))
         if env_blk is not None:
             return None, f"技能目标 {inst.goal} 被环境挂起（{env_blk}）", None
@@ -1868,7 +1895,7 @@ class RulePlanner:
         """深度优先展开 `goal` 未满足的 `prereq_goals`（工具/工作站耗尽或死后丢失时自动补造）。"""
         if not goal_opportunity_available(goal, state, allow_diamond_prereqs=self._allow_diamond_prereqs):
             return None, ""
-        for pid in goal.prereq_goals:
+        for pid in goal.active_prereqs(state):
             parent = self.ledger_map.get(pid)
             if parent is None or parent.id in seen:
                 continue
@@ -1882,7 +1909,7 @@ class RulePlanner:
                 return inst, why
             ready = all(check_item_expr(state, expr) for expr in parent.prereq_items)
             if ready:
-                cand, _, _ = self._diagnose_skill(parent.skill, parent.args_dict, state)
+                cand, _, _ = self._diagnose_goal_skill(parent, parent.args_dict, state)
                 if cand is not None:
                     self._last_selected_goal_id = parent.id
                     return cand, f"恢复受阻技能前置 {parent.id}（{parent.title}）"
@@ -2016,7 +2043,7 @@ class RulePlanner:
                 if rem_inst is not None:
                     self._last_selected_goal_id = g.id
                     return rem_inst, rem_why
-                inst, why_not, remaining = self._diagnose_skill(g.skill, eff_args, state)
+                inst, why_not, remaining = self._diagnose_goal_skill(g, eff_args, state)
                 if inst is not None:
                     self._last_selected_goal_id = g.id
                     return inst, f"推进目标 {g.id}（{g.title}）"
@@ -3204,7 +3231,7 @@ class RulePlanner:
                     if rem_inst is not None:
                         self._last_selected_goal_id = g.id
                         return PlanDecision(rem_inst, "rule", rem_why)
-                    inst, _, remaining = self._diagnose_skill(g.skill, eff_args, state)
+                    inst, _, remaining = self._diagnose_goal_skill(g, eff_args, state)
                     if inst is not None:
                         self._last_selected_goal_id = g.id
                         return PlanDecision(inst, "rule", f"推进目标 {g.id}（{g.title}）")
@@ -3746,7 +3773,9 @@ class CampaignPlanner:
             if recovery is not None:
                 return recovery
         if is_underground(state) and (self.mode == "focus" or (self.strategy == "rule" and self.use_llm)):
-            if recovery := self.rules.choose_urgent_survival_or_safe_mode(state) or self.rules._required_surface_return(state):
+            recovery = (self.rules.choose_urgent_survival_or_safe_mode(state)
+                        or self.rules._required_surface_return(state, allow_pickaxe_prep=self.mode != "focus"))
+            if recovery is not None:
                 return recovery
             if self.mode == "focus" and self.focus_skill in _SURFACE_SKILLS:
                 return self.rules._choose_surface_return(state, f"{self.focus_skill} 需要地表站位")

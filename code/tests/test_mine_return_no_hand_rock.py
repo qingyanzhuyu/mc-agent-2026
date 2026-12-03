@@ -6,8 +6,8 @@ from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.starter_skills import CraftGear, GatherWood, reset_world_memo
-from mcagent.runtime import EnvBlocked
-from mcagent.skills import mine_return
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills import mine_return, surface_return
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_loop_soak import RichGridWorld
@@ -271,6 +271,136 @@ class CraftGearMineReturnTests(unittest.TestCase):
                 )
                 self.assertEqual(world.dug_with, [("dirt", None)] * 3)
                 self.assertEqual([args["item"] for act, args in world.calls if act == "craft"], [target])
+
+
+class PickaxePrepTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_fishing_prerequisite_restores_mining_in_place_without_wood(self):
+        for choose in (RulePlanner.choose_for_objective, RulePlanner.choose):
+            for placed in (False, True):
+                with self.subTest(choose=choose.__name__, placed=placed):
+                    blocks = {**_step_blocks("stone"), (8, 90, 0): "crafting_table"}
+                    items = {"stick": 2, "cobblestone": 3, "furnace": 1, "stone_sword": 1, "bucket": 1}
+                    if placed:
+                        items["crafting_table"] = 1
+                    else:
+                        blocks[-1, 59, 0] = "crafting_table"
+                    world = _ReturnWorld(blocks, items)
+                    ex, state = world.session()
+                    memo = memo_for(state)
+                    memo.set_mine_shaft([8, 90, 0], lowest_y=59, lowest_pos=[0, 59, 0])
+                    memo.record_station("crafting_table", (8, 90, 0))
+                    planner = RulePlanner(target_goal="tactical_fishing")
+                    planner.completed_advancements.add("minecraft:story/mine_stone")
+
+                    prep = choose(planner, state).skill
+                    drive(prep, ex, state)
+
+                    self.assertEqual(prep.verify_done(state, {}), "")
+                    self.assertEqual(state.count("stone_pickaxe"), 1)
+                    self.assertEqual(ex.acts, ["place", "craft"] if placed else ["craft"])
+                    self.assertEqual([req["item"] for op, req in world.calls if op == "craft"], ["stone_pickaxe"])
+                    self.assertEqual(state.pos, [0.5, 59.0, 0.5])
+                    self.assertEqual(choose(planner, state).skill.name, "smelt_iron")
+
+    def test_prep_without_stone_and_explicit_wooden_request_craft_wood(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                world = _ReturnWorld(
+                    {**_step_blocks("stone"), (-1, 59, 0): "crafting_table"},
+                    {"oak_planks": 3, "stick": 2, "cobblestone": 3 if explicit else 0},
+                )
+                ex, state = world.session()
+                if explicit:
+                    memo_for(state).set_mine_shaft([8, 90, 0], lowest_y=59, lowest_pos=[0, 59, 0])
+                    skill = CraftGear(item="wooden_pickaxe")
+                else:
+                    skill = RulePlanner(target_goal="prep_wooden_pickaxe").choose_for_objective(state).skill
+
+                drive(skill, ex, state)
+
+                self.assertEqual(skill.verify_done(state, {}), "")
+                self.assertEqual(state.count("wooden_pickaxe"), 1)
+                self.assertEqual(state.count("stone_pickaxe"), 0)
+                self.assertEqual(ex.acts, ["craft"])
+
+    def test_return_fallback_stops_on_first_pick_before_cutting_hard_rock(self):
+        old_table = (8, 74, 0)
+        blocks = {
+            **_step_blocks("dirt"), (-1, 58, 0): "air", (1, 59, 2): "stone",
+            (1, 62, 0): "stone", (2, 60, 0): "stone",
+            (2, 61, 0): "stone", (2, 62, 0): "stone", old_table: "crafting_table",
+        }
+        world = _ReturnWorld(blocks, {"crafting_table": 1, "stick": 2, "cobblestone": 3, "oak_planks": 3})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(old_table, lowest_y=59, lowest_pos=[0, 59, 0])
+        memo.record_station("crafting_table", old_table)
+        world.blocked_destinations.update((old_table, (8.5, 74.0, 0.5)))
+        skill = RulePlanner(target_goal="prep_wooden_pickaxe").choose_for_objective(state).skill
+
+        drive(skill, ex, state)
+
+        self.assertEqual(skill.verify_done(state, {}), "")
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(state.pos, [1.5, 60.0, 0.5])
+        self.assertEqual(world.dug_with, [("dirt", None)] * 3)
+        self.assertEqual([req["item"] for op, req in world.calls if op == "craft"], ["stone_pickaxe"])
+
+    def test_local_prep_does_not_issue_pick_craft_after_hurt(self):
+        world = _ReturnWorld(
+            {**_step_blocks("stone"), (-1, 59, 0): "crafting_table"},
+            {"oak_planks": 5, "cobblestone": 3},
+        )
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft([8, 90, 0], lowest_y=59, lowest_pos=[0, 59, 0])
+        skill = RulePlanner(target_goal="prep_wooden_pickaxe").expand_objective_skill(state)[0]
+        craft = world.craft
+
+        def craft_and_hurt(item, count=1, *, stop_on=None):
+            result = craft(item, count, stop_on=stop_on)
+            world.st["health"] = 15
+            return result
+
+        with patch.object(world, "craft", side_effect=craft_and_hurt), self.assertRaises(Replan):
+            drive(skill, ex, state)
+        self.assertEqual([req["item"] for op, req in world.calls if op == "craft"], ["stick"])
+        self.assertEqual(state.count("stone_pickaxe"), 0)
+
+    def test_pickaxe_prep_requires_inventory_even_with_a_success_receipt(self):
+        world = _ReturnWorld(
+            {**_step_blocks("stone"), (-1, 59, 0): "crafting_table"},
+            {"cobblestone": 3, "stick": 2},
+        )
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft([8, 90, 0], lowest_y=59, lowest_pos=[0, 59, 0])
+        planner = RulePlanner(target_goal="prep_wooden_pickaxe")
+        skill, _ = planner.expand_objective_skill(state)
+        with (patch.object(world, "craft", return_value={"crafted": "stone_pickaxe", "gained": 1, "used_table": True}),
+              patch("mcagent.skills.recipes.time.sleep"), self.assertRaises(Replan)):
+            drive(skill, ex, state)
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(state.count("stone_pickaxe"), 0)
+
+    def test_failed_site_hands_off_to_surface_return_without_cutting_rock(self):
+        blocks = {(x, y, z): "stone" for x in range(-3, 4) for y in range(56, 65) for z in range(-3, 4)}
+        del blocks[0, 59, 0], blocks[0, 60, 0]
+        world = _ReturnWorld(blocks, {"cobblestone": 3, "stick": 2})
+        world.blocked_destinations.add((8.5, 74.0, 0.5))
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft([8, 74, 0], lowest_y=59, lowest_pos=[0, 59, 0])
+        planner = RulePlanner(target_goal="prep_wooden_pickaxe")
+        skill = planner.choose_for_objective(state).skill
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(skill, ex, state)
+        planner.record_environment_block(skill, blocked.exception, state)
+
+        self.assertNotIn("dig", ex.acts)
+        self.assertIsInstance(planner.choose_for_objective(state).skill, surface_return.ReturnToSurface)
 
 
 class MineReturnNoHandRockTests(unittest.TestCase):

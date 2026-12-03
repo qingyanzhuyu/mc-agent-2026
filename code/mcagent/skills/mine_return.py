@@ -42,6 +42,7 @@ from .nav import (
     overlaps_player_aabb, step_up_1x2,
 )
 from .nav_control import available as control_available, control_climb_stair, stair_recenter_target
+from .night_shelter import is_night_pickaxe_window, safe_for_night_work, shelter_at_stance
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
 from .recipes import (
@@ -796,6 +797,38 @@ def _exit_recipe(state: State, ore: str = "") -> tuple[str | None, tuple[int, ..
     return ("stone_pickaxe" if stone else "wooden_pickaxe"), costs, can_supply, ""
 
 
+def mine_pick_prep_item(state: State) -> str | None:
+    """Recipe inputs for a missing pick in a known mine; verify the worksite at runtime."""
+    st = state.st
+    if (state.world_scope()[0] != "overworld" or state.inventory_dirty or not st.get("pos")
+            or best_pickaxe(state) is not None or not _safe_pick_stance(st)
+            or shelter_at_stance(state, st) is not None or not is_in_known_mine(state, st["pos"])
+            or mine_exit_pick_recovery_cooling(state) or mine_exit_pick_backoff_remaining(state) > 0):
+        return None
+    return _exit_recipe(state)[0]
+
+
+def recover_mine_prep_pick(ex: Executor, state: State) -> Generator[dict, None, bool]:
+    """Reuse exit recovery's local worksite without starting a surface return."""
+    start = state.st
+    scope, hp, hurt_at = state.world_scope(), state.hp, state.last_hurt_at
+
+    def check(st: dict) -> None:
+        night = is_night_pickaxe_window(st)
+        if (state.world_scope() != scope or st.get("server") != start.get("server")
+                or state.in_safe_mode or state.hp < hp or state.last_hurt_at > hurt_at
+                or not _safe_pick_stance(st) or shelter_at_stance(state, st) is not None
+                or not safe_for_night_work(state, st, clear_dist=10.0 if night else 8.0, min_hp=14.0 if night else 0.0)):
+            raise Replan("井下补镐时站位或安全状态变化")
+
+    check(start)
+    with closing(_recover_climb_pick(ex, state, allow_walk=not is_night_pickaxe_window(start))) as recovery:
+        for step in recovery:
+            yield step
+            check(state.refresh_status(ex.client, max_age_s=0))
+    return best_pickaxe(state) is not None
+
+
 def _make_matching_planks(
     ex: Executor, state: State, needed: int, *, allow_slot_clear: bool = True,
 ) -> Generator[dict, None, None]:
@@ -810,6 +843,7 @@ def _make_matching_planks(
 
 def _recover_climb_pick(
     ex: Executor, state: State, *, ore: str = "", replace_worn: bool = False, budget: _ExitWalkBudget | None = None,
+    allow_walk: bool = True,
 ) -> Generator[dict, None, _PickFailure | None]:
     """就地补能开路的镐；不递归返表，不借造台消耗最后的镐。"""
     state.refresh_inventory(ex.client)
@@ -824,7 +858,9 @@ def _recover_climb_pick(
     try:
         if reason := craft_window_backoff_reason(state, pick):
             return _PickFailure(reason, transient=True)
-        table, reason = yield from _local_crafting_table(ex, state, can_supply=can_supply, budget=budget)
+        table, reason = yield from _local_crafting_table(
+            ex, state, can_supply=can_supply, budget=budget, allow_walk=allow_walk,
+        )
         if table is None:
             return _PickFailure(reason)
         if state.count("stick") < 2:
@@ -2441,7 +2477,7 @@ def _nearby_exit_tables(ex: Executor) -> list[list[int]]:
 
 def _local_crafting_table(
     ex: Executor, state: State, *, can_supply: bool, budget: _ExitWalkBudget | None = None,
-    skip_scan: bool = False,
+    skip_scan: bool = False, allow_walk: bool = True,
     check_local_setup: Callable[[dict], None] | None = None,
     on_placed: Callable[[list[int]], None] | None = None,
     ensure_table_space: Callable[[], Generator[dict, None, None]] | None = None,
@@ -2466,7 +2502,7 @@ def _local_crafting_table(
             return pos, ""
     stance = block_cell(cur)
     walk_s = _EXIT_WALK_S if budget is None else budget.timeout()
-    if walk_s >= 1 and (budget is None or budget.remaining == 2):
+    if allow_walk and walk_s >= 1 and (budget is None or budget.remaining == 2):
         target = next((p for p in tables if not vc.is_unreachable(
             "mine_return_table", p, stance_cell=stance, dimension=dim,
         )), None)

@@ -22,7 +22,7 @@ from ..skills import REGISTRY, bind_args
 from ..skills.combat_scene import SKELETONS
 from ..skills.furnace_lease import lease_book_for
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
-from ..skills.mine_return import is_in_known_mine
+from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.sightline import block_center, feet_pos
 from ..skills.survival_camp import (
@@ -49,6 +49,7 @@ GOAL_STAGES: tuple[str, ...] = ("draft", "candidate", "graduated", "live")
 DEFAULT_CAMPAIGN_STAGES: tuple[str, ...] = ("candidate", "graduated", "live")
 OFFICIAL_CAMPAIGN_STAGES: tuple[str, ...] = ("graduated", "live")
 GOAL_TIERS: tuple[str, ...] = ("T0_PREP", "T1", "T2", "T3", "T4_PREP", "T4")
+PICKAXE_PREP_GOAL = "prep_wooden_pickaxe"
 
 # These dependencies may back off or relocate but must not be retired for the episode.
 CORE_MAINLINE_GOALS = frozenset({
@@ -98,6 +99,11 @@ class GoalSpec:
     @property
     def args_dict(self) -> dict[str, Any]:
         return dict(self.skill_args)
+
+    def active_prereqs(self, state: State) -> tuple[str, ...]:
+        if self.id == PICKAXE_PREP_GOAL and mine_pick_prep_item(state) is not None:
+            return ()
+        return self.prereq_goals
 
 
 @dataclass(frozen=True)
@@ -215,18 +221,18 @@ GOALS: tuple[GoalSpec, ...] = (
         editable_files=_STARTER_EDITABLE,
     ),
     GoalSpec(
-        id="prep_wooden_pickaxe",
-        title="合成木镐",
+        id=PICKAXE_PREP_GOAL,
+        title="补齐任意镐",
         tier="T0_PREP",
         score=0,
         skill="craft_gear",
         skill_args=(("item", "wooden_pickaxe"),),
         prereq_goals=("prep_wood",),
-        prereq_items=("@gear_ready:wooden_pickaxe>=1",),
+        prereq_items=("@pickaxe_prep_ready>=1",),
         done_items=("@any_pickaxe>=1",),
         must_hold_for_children=True,
         gather_fallbacks=(
-            ("@gear_ready:wooden_pickaxe>=1", "gather_wood", (("count", 3),)),
+            ("@pickaxe_prep_ready>=1", "gather_wood", (("count", 3),)),
         ),
         budget_s=90.0,
         est_cost_s=15.0,
@@ -2257,6 +2263,10 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
                     )
         cur = 1 if ready else 0
         label = "背包或附近可用熔炉"
+    elif lhs == "@pickaxe_prep_ready":
+        cur = int(mine_pick_prep_item(state) is not None
+                  or gear_prerequisite_ready(state, "wooden_pickaxe"))
+        label = "可补任意镐的材料"
     elif lhs.startswith("@gear_ready:"):
         gear_item = lhs.split(":", 1)[1].strip()
         assume_no_table = gear_item not in ("wooden_pickaxe", "stone_pickaxe") and not _known_gear_table(state)
@@ -2772,7 +2782,7 @@ def compute_goal_marginal_rois(
                 return False
             if not goal_opportunity_available(node, state, memo=resolved_memo):
                 return False
-            for pid in node.prereq_goals:
+            for pid in node.active_prereqs(state):
                 parent = by_id.get(pid)
                 if parent is not None and not _walk(parent, False):
                     return False
@@ -3151,7 +3161,7 @@ def rank_actionable_goals(
             if not goal_opportunity_available(node, state, memo=resolved_memo,
                                               allow_diamond_prereqs=allow_diamond_prereqs):
                 return False
-            for pid in node.prereq_goals:
+            for pid in node.active_prereqs(state):
                 parent = by_id.get(pid)
                 if parent is None:
                     continue
@@ -3321,7 +3331,7 @@ def diagnose_goal_gap(
     seen: set[str] = set()
 
     def _collect_prereqs(node: GoalSpec) -> None:
-        for pid in node.prereq_goals:
+        for pid in node.active_prereqs(state):
             p = by_id.get(pid)
             if p is None or p.id in seen:
                 continue

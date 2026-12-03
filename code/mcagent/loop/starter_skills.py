@@ -33,7 +33,8 @@ from ..skills.items import (
 )
 from ..skills.mine_return import (
     carve_crafting_table_recess, craft_mine_exit_pick, has_return_mine_trail, invalidate_mine_trails, is_underground_in_mine,
-    prepare_crafting_table_spot, record_mine_trail, record_scout_mine_return, return_to_surface_from_mine,
+    mine_pick_prep_item, prepare_crafting_table_spot, record_mine_trail, record_scout_mine_return,
+    recover_mine_prep_pick, return_to_surface_from_mine,
 )
 from ..skills.mining import (
     CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, MineStepUnsafe, MiningToolUnavailable, matches_fluid, prepare_mining_pick,
@@ -3232,6 +3233,16 @@ class CraftGear(Skill):
     verified = "live"
     _OWNED_REASON = "已持有成品或可替代的镐"
     _mine_exit_recovery = False
+    _pickaxe_prep = False
+    _PICKAXE_PREP_KEY = "craft:any_pickaxe"
+
+    @classmethod
+    def for_pickaxe_prep(cls, item: str, *, local: bool) -> "CraftGear":
+        skill = cls(item=item)
+        if local:
+            skill.goal = cls._PICKAXE_PREP_KEY
+        skill._pickaxe_prep = True
+        return skill
 
     @classmethod
     def for_mine_exit(cls, item: str | None) -> "CraftGear":
@@ -3293,6 +3304,8 @@ class CraftGear(Skill):
         return "缺少木板或原木"
 
     def can_start(self, state: "State") -> bool:
+        if self._pickaxe_prep and mine_pick_prep_item(state) is not None:
+            return True
         return not self._item_blocker(state, str(self.args["item"]))
 
     @classmethod
@@ -3314,6 +3327,18 @@ class CraftGear(Skill):
         if target == "stick":
             state.invalidate_inventory()
         state.refresh_inventory(ex.client)
+        local_pick = None
+        if self._pickaxe_prep:
+            if best_pickaxe(state) is not None:
+                return
+            local_pick = mine_pick_prep_item(state)
+            if local_pick is not None:
+                if (yield from recover_mine_prep_pick(ex, state)):
+                    card_hit("C-221", "矿道就地补镐已确认入包，交还目标规划")
+                    return
+                st, origin = _refresh_stance(ex, state)
+                if not can_afford_gear(state, target, assume_no_table=False):
+                    target = local_pick
         before_target = state.count(target)
         reason = self._item_blocker(state, target) if target == "iron_pickaxe" else _gear_craft_backoff(state, target)
         if reason:
@@ -3350,7 +3375,7 @@ class CraftGear(Skill):
         if not can_afford_gear(state, target, assume_no_table=False):
             card_hit("C-212", f"{target} 即使有台也付不起配方，跳过寻台")
             raise Replan(f"合成 {target} 木板不足：同种材料无法完成木棍及目标配方，需补充原木")
-        if wait := gear_table_block(state, target):
+        if local_pick is None and (wait := gear_table_block(state, target)):
             raise wait
 
         def craft_table_recipe(
@@ -3649,6 +3674,9 @@ class CraftGear(Skill):
 
         def craft_at_table(table: list, *, newly_placed: bool) -> Iterator[dict]:
             yield from craft_table_recipe(target, table, avoid_on_timeout=not newly_placed, verify_landing=True)
+            if local_pick is not None and best_pickaxe(state) is not None:
+                card_hit("C-221", "矿道就地补镐已确认入包，交还目标规划")
+                return
             yield from maybe_craft_axe(table, avoid_on_timeout=not newly_placed)
             # 合成未确认会 Replan；成功后由统一门禁决定是否回收，否则保留台账。
             if not night_starter and newly_placed and (yield from reclaim_field_station(
@@ -3689,6 +3717,8 @@ class CraftGear(Skill):
                     break
             yield from craft_table_recipe(target, tpos, avoid_on_timeout=True)
             record_table(tpos)
+            if local_pick is not None and best_pickaxe(state) is not None:
+                card_hit("C-221", "矿道就地补镐已确认入包，交还目标规划")
             return
 
         if unconfirmed_tables:
@@ -3770,10 +3800,13 @@ class CraftGear(Skill):
         ]
         if (
             not night_starter
-            and any(tb["pos"][1] > cur_pos_now[1] + 2.0 for tb in valid_tables)
-            and ((underground_now and not local_level_tables) or has_return_mine_trail(state, cur_pos_now))
+            and ((local_pick is not None and underground_now and not local_level_tables)
+                 or (any(tb["pos"][1] > cur_pos_now[1] + 2.0 for tb in valid_tables)
+                     and ((underground_now and not local_level_tables) or has_return_mine_trail(state, cur_pos_now))))
         ):
             def target_gained() -> bool:
+                if self._pickaxe_prep:
+                    return state.world_scope() == table_world[0] and best_pickaxe(state) is not None
                 return state.count(target) > before_target
 
             yield from return_to_surface_from_mine(
@@ -3781,9 +3814,15 @@ class CraftGear(Skill):
             )
             state.refresh_inventory(ex.client)
             if target_gained():
+                if self._pickaxe_prep:
+                    card_hit("C-221", "返表补到任意镐，取消该前置剩余返表动作")
                 card_hit("C-283", "返表后确认目标已入包，结束 craft_gear 不再找台")
                 return
             st, cur_pos_now = _refresh_stance(ex, state)
+
+        if local_pick is not None and (night_starter or is_underground_in_mine(ex, state)):
+            # Do not start another remote workbench approach on the same failed site.
+            raise table_worksite_blocked("井下未找到安全可用的补镐工位")
 
         active_table_pos = None
         stalled_approaches = 0
@@ -3902,6 +3941,8 @@ class CraftGear(Skill):
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
         if self._mine_exit_recovery:
             return ""  # Recovery can finish via a verified exit or directed progress, not just crafting.
+        if self._pickaxe_prep:
+            return "任意镐前置结束但背包未确认持有镐" if best_pickaxe(state) is None else ""
         target = str(self.args["item"])
         return f"craft_gear({target}) 结束但背包数量未增加" if state.count(target) <= before_counts.get(target, 0) else ""
 
