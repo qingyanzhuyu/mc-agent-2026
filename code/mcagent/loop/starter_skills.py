@@ -85,7 +85,7 @@ from ..skills.world_memo import WorldResourceMemo, is_tree_support, memo_for, re
 from . import wood_canopy
 from .gear_table_wait import gear_table_block, suspend_gear_table
 from .wood_migration import (
-    Waterline, can_swim, cool_wood_water_route, remember_night_water, scan_distant_wood, scout_coast,
+    Waterline, can_swim, cool_wood_water_route, remember_night_water, scan_distant_wood, scout_coast, scout_heading,
     water_entry_locked, wood_across_water_blocked, wood_water_route_cooling, wooded_radar,
 )
 
@@ -1479,17 +1479,6 @@ class EatFood(Skill):
         )
 
 
-def _scout_heading(origin, dest) -> Optional[int]:
-    """四分扇区，按格而不是瞬时小数坐标判断相邻落点的方向。"""
-    dx = math.floor(dest[0]) - math.floor(origin[0])
-    dz = math.floor(dest[2]) - math.floor(origin[2])
-    if not (dx or dz):
-        return None
-    if abs(dx) >= abs(dz):
-        return 0 if dx > 0 else 1
-    return 2 if dz > 0 else 3
-
-
 def _jump_stalled_scout_step(
     ex: "Executor", st: dict, origin: tuple[int, int, int], nx: int, nz: int,
 ) -> Generator[dict, None, bool]:
@@ -1608,6 +1597,45 @@ class ScoutIsland(Skill):
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
         st, cur = _refresh_stance(ex, state)
+        dim, memo = _dim_of(st), memo_for(state)
+        attempted_water_escape = False
+
+        def _try_water_escape() -> Generator[dict, None, bool]:
+            nonlocal attempted_water_escape, st, cur
+            esc = _escape_mod()
+            if attempted_water_escape or not nav._wet(st) or esc is None or not hasattr(esc, "escape_water_to_shore"):
+                return False
+            attempted_water_escape = True
+            remember_night_water(state)
+            before_esc = list(cur)
+            esc_res = yield from esc.escape_water_to_shore(ex, state)
+            st, cur = _refresh_stance(ex, state)
+            if esc_res and _dim_of(st) == dim and nav_control.on_dry_ground(ex, st):
+                VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
+                if _is_valid_pos3(cur):
+                    memo.mark_grid_visited(cur, dimension=dim)
+                return True
+            if _dim_of(st) == dim and math.hypot(cur[0] - before_esc[0], cur[2] - before_esc[2]) >= 0.8:
+                card_hit("C-367", "寻岸已横移但未确认登岸，不把水格写入探索锚点")
+                return True
+            return False
+
+        def _escape_before_scout() -> Generator[dict, None, None]:
+            nonlocal st, cur
+            card_hit("C-709", "探图站位已涉水，先寻干岸且不发起短渡")
+            remember_night_water(state)
+            yield from nav.escape_water_to_dry_shore(ex, state)
+            st, cur = _refresh_stance(ex, state)
+            if _dim_of(st) == dim and nav_control.on_dry_ground(ex, st):
+                VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
+                memo.mark_grid_visited(cur, dimension=dim)
+            elif _dim_of(st) != dim or not (yield from _try_water_escape()):
+                raise Replan("探图站位已在水中，未确认干岸，停止陆地寻路")
+
+        if nav._wet(st):
+            yield from _escape_before_scout()
+            return
+
         surfaced = False
         if self._idle_recovery is not None:
             scope, cell, on_escape, blocked = self._idle_recovery
@@ -1618,7 +1646,7 @@ class ScoutIsland(Skill):
                 "同格脱困未确认新落脚点，保留探图挂起", missing_predicate="safe_scout_route",
                 searched_volume="已观察的相邻踏步与落脚面", wake_on="cell_or_inventory_changed",
             )
-        dim, memo, r = _dim_of(st), memo_for(state), int(self.args["radius"])
+        r = int(self.args["radius"])
         overworld = dim.removeprefix("minecraft:") == "overworld"
         if overworld and is_underground_in_mine(ex, state):
             scope = state.world_scope()
@@ -1679,7 +1707,7 @@ class ScoutIsland(Skill):
         def _remember_early_stall(origin, dest, code, message) -> bool:
             if code != "stalled" or message != "stalled_early":
                 return False
-            heading = _scout_heading(origin, dest)
+            heading = scout_heading(origin, dest)
             if heading is None:
                 return False
             memo.record_scout_stall(origin, heading, dimension=dim)
@@ -1857,7 +1885,7 @@ class ScoutIsland(Skill):
                 bearing = math.radians(breakout.heading)
                 direction = math.cos(bearing), math.sin(bearing)
 
-        attempted_recovery, attempted_water_escape = False, False
+        attempted_recovery = False
         attempted_surface_route = False
         checked_canopy = False
         repeated_landing: Optional[list[float]] = None
@@ -1922,26 +1950,6 @@ class ScoutIsland(Skill):
                 )
             return False
 
-        def _try_water_escape() -> Generator[dict, None, bool]:
-            nonlocal attempted_water_escape, st, cur
-            esc = _escape_mod()
-            if attempted_water_escape or not nav._wet(st) or esc is None or not hasattr(esc, "escape_water_to_shore"):
-                return False
-            attempted_water_escape = True
-            remember_night_water(state)
-            before_esc = list(cur)
-            esc_res = yield from esc.escape_water_to_shore(ex, state)
-            st, cur = _refresh_stance(ex, state)
-            if esc_res and _dim_of(st) == dim and nav_control.on_dry_ground(ex, st):
-                VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
-                if _is_valid_pos3(cur):
-                    memo.mark_grid_visited(cur, dimension=dim)
-                return True
-            if _dim_of(st) == dim and math.hypot(cur[0] - before_esc[0], cur[2] - before_esc[2]) >= 0.8:
-                card_hit("C-367", "寻岸已横移但未确认登岸，不把水格写入探索锚点")
-                return True
-            return False
-
         def _crosses_water(dest) -> bool:
             if underground or nav._wet(st) or waterline.toward(cur, dest) is None:
                 return False
@@ -1954,6 +1962,12 @@ class ScoutIsland(Skill):
             nonlocal st, cur
             if not across_banks or underground:
                 return False
+            st, cur = _refresh_stance(ex, state)
+            if _dim_of(st) != dim:
+                raise Replan("探图期间切换维度，停止短渡")
+            if nav._wet(st):
+                yield from _escape_before_scout()
+                return True
             # Banks came from observed, clear anchors. A forest bearing only orders them.
             bearing = wood_radar.pos if wood_radar is not None else (target_wood.pos if target_wood else None)
             if bearing is not None:
@@ -2744,7 +2758,7 @@ class ScoutIsland(Skill):
             def excluded(pos) -> bool:
                 return (_is_protected(pos) or scout_trapped(state, block_cell(pos))
                         or (direction is not None and projection(direction, origin, pos) <= 0.0)
-                        or (bool(cooled) and _scout_heading(origin, pos) in cooled))
+                        or (bool(cooled) and scout_heading(origin, pos) in cooled))
 
             def observe(step: dict) -> None:
                 nonlocal saw_early_stall, cooled
@@ -2760,7 +2774,7 @@ class ScoutIsland(Skill):
                 cooled = memo.scout_stalled_headings(origin, dimension=dim)
                 saw_early_stall = False
                 hint = dest_hint
-                if hint is not None and cooled and _scout_heading(origin, hint) in cooled:
+                if hint is not None and cooled and scout_heading(origin, hint) in cooled:
                     hint = None
                 escaped, arrived = yield from _run_nav_recovery(
                     ex, state, origin, dest=hint, stalled=stalled_exit, protected_fn=excluded, observe_step=observe,
@@ -2864,7 +2878,7 @@ class ScoutIsland(Skill):
             for dest in surface_targets:
                 if attempts >= 4:
                     break
-                if (cooled and _scout_heading(cur, dest) in cooled) or anchor_cooling(dest):
+                if (cooled and scout_heading(cur, dest) in cooled) or anchor_cooling(dest):
                     continue
                 if _crosses_water(dest):
                     continue
@@ -2927,16 +2941,8 @@ class ScoutIsland(Skill):
             ))
 
         if nav._wet(st):
-            remember_night_water(state)
-            yield from nav.escape_water_to_dry_shore(ex, state)
-            st, cur = _refresh_stance(ex, state)
-            if _dim_of(st) == dim and nav_control.on_dry_ground(ex, st):
-                VISITED_ANCHORS.append((float(cur[0]), float(cur[2])))
-                memo.mark_grid_visited(cur, dimension=dim)
-                return
-            if (yield from _try_water_escape()):
-                return
-            raise Replan("探图起点在水中，未确认干岸，停止陆地寻路")
+            yield from _escape_before_scout()
+            return
 
         if not cands and not climb_cands:
             if surfaced or (yield from _try_canopy_descent()):
@@ -3024,7 +3030,7 @@ class ScoutIsland(Skill):
         cooled = memo.scout_stalled_headings(cur, dimension=dim)
 
         def _is_cooled(dest) -> bool:
-            return bool(cooled) and _scout_heading(cur, dest) in cooled
+            return bool(cooled) and scout_heading(cur, dest) in cooled
 
         attempts = 0
 
@@ -3188,7 +3194,10 @@ class ScoutIsland(Skill):
             return
 
         # 外迁失败时保留已确认的地表站位，不再走凹坑脱困。
-        if (yield from _try_water_escape()) or surfaced or (yield from _try_canopy_descent()) or (yield from _try_coast_migration()):
+        if nav._wet(st):
+            yield from _escape_before_scout()
+            return
+        if surfaced or (yield from _try_canopy_descent()) or (yield from _try_coast_migration()):
             return
         if attempts == 0 and across_banks and not total_logs(state) and water_entry_locked(state):
             raise wood_across_water_blocked()

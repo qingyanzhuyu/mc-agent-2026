@@ -222,6 +222,71 @@ class WoodMigrationTests(unittest.TestCase):
         self.assertTrue(nav_control.on_dry_ground(ex, state.st))
         world.assert_exhausted()
 
+    def test_wet_scout_tries_nearest_dry_shore_before_exploring(self):
+        world = _Coast()
+        _arrive((2.5, 62.7, 0.5), wet=True, grounded=False)(world)
+        world.queue("move_to", _arrive(_ORIGIN))
+        ex, state = world.session()
+        memo_for(state).record_landmark("forest", (96, 64, 0), meta={"radar": True})
+
+        with (patch.object(world, "find_blocks", wraps=world.find_blocks) as scan,
+              patch("mcagent.loop.starter_skills.scout_coast", side_effect=AssertionError("wet scout tried crossing"))):
+            steps = drive(ScoutIsland(radius=24), ex, state)
+
+        self.assertEqual(scan.call_args_list[0].kwargs["radius"], 8, "shore search must precede exploration scans")
+        self.assertEqual([step["reason"] for step in steps], ["dry_shore"])
+        self.assertEqual(state.pos, list(_ORIGIN))
+        self.assertTrue(nav_control.on_dry_ground(ex, state.st))
+        world.assert_exhausted()
+
+    def test_scout_that_drifts_into_water_before_launch_hands_off_to_shore_search(self):
+        world = _Coast()
+        memo_target = (96, 64, 0)
+        ex, state = world.session()
+        memo_for(state).record_landmark("forest", memo_target, meta={"radar": True})
+        scan = world.find_blocks
+
+        def scan_water_then_drift(*args, **kwargs):
+            found = scan(*args, **kwargs)
+            if kwargs.get("types") == ["water"]:
+                _arrive((2.5, 62.7, 0.5), wet=True, grounded=False)(world)
+            return found
+
+        world.queue("move_to", _arrive(_ORIGIN))
+        with (patch.object(world, "find_blocks", side_effect=scan_water_then_drift),
+              patch("mcagent.loop.starter_skills.scout_coast", side_effect=AssertionError("wet scout tried crossing"))):
+            steps = drive(ScoutIsland(radius=24), ex, state)
+
+        self.assertEqual([step["reason"] for step in steps], ["dry_shore"])
+        self.assertTrue(nav_control.on_dry_ground(ex, state.st))
+        world.assert_exhausted()
+
+    def test_failed_crossing_cools_same_direction_after_dry_or_wet_rollback(self):
+        for still_wet in (False, True):
+            with self.subTest(still_wet=still_wet):
+                world = _Coast()
+                world.queue("control",
+                            _arrive((2.375, 62.7, 0.5), wet=True, grounded=False, oxygen=10),
+                            _arrive((2.1, 62.7, 0.5), wet=True, grounded=False, oxygen=7)
+                            if still_wet else _arrive(_ORIGIN))
+                ex, state = world.session()
+
+                landed, steps = self._scout_coast(ex, (_BANK,))
+
+                self.assertIs(landed, False)
+                self.assertEqual([step["reason"] for step in steps], ["coastal_swim", "coastal_return"])
+                self.assertIs(state.st["in_water"], still_wet)
+                # Model a later successful rescue. Its arrival does not erase the launch failure.
+                _arrive(_ORIGIN, oxygen=20)(world)
+                state.set_status(world.status())
+                self.assertEqual(self._scout_coast(ex, (_BANK,)), (None, []))
+                # Across an 8-block target bucket, but the same heading and shoreline.
+                self.assertEqual(self._scout_coast(ex, ((8.5, 64.0, -0.5),)), (None, []))
+                _arrive((0.5, 64.0, 0.5))(world)
+                state.set_status(world.status())
+                self.assertEqual(self._scout_coast(ex, (_BANK,)), (None, []))
+                world.assert_exhausted()
+
     def test_gather_crosses_to_a_low_bank_before_cutting(self):
         world = _Coast(log=(10, 64, 0))
         world.queue_landing()

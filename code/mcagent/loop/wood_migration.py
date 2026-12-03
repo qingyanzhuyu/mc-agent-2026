@@ -156,25 +156,51 @@ class Waterline:
         return next((p for p in cells if self.surface[p]), None)
 
 
+def scout_heading(origin, dest) -> int | None:
+    """四分扇区，按格而不是瞬时小数坐标判断相邻落点的方向。"""
+    dx = math.floor(dest[0]) - math.floor(origin[0])
+    dz = math.floor(dest[2]) - math.floor(origin[2])
+    if not (dx or dz):
+        return None
+    if abs(dx) >= abs(dz):
+        return 0 if dx > 0 else 1
+    return 2 if dz > 0 else 3
+
+
 def scout_coast(ex, state, waterline, cur, banks, protected_fn):
     """Try one short crossing to an observed low bank. Open ocean is DepartOceanSpawn's job."""
     cache, dim, stance = waterline.cache, waterline.dim, block_cell(cur)
+
+    def permitted(st, *, in_progress=False, retreat=False):
+        # The primitive reobserves before launch. Wet is valid only after departure.
+        return ((in_progress or not nav_control._wet(st))
+                and can_swim(state, st, in_progress=in_progress, retreat=retreat))
+
     for target in banks:
         if math.hypot(target[0] - cur[0], target[2] - cur[2]) > _SHORT_CROSSING or protected_fn(target):
             continue
-        cell = block_cell(target)
-        if cache.is_unreachable("scout_coast", cell, dimension=dim, stance_cell=stance):
+        heading = scout_heading(cur, target)
+        if heading is None:
+            continue
+        route = f"scout_coast:{heading}"
+        if cache.is_unreachable(route, stance, dimension=dim):
+            card_hit("C-709", "出发岸边同一方向仍在冷却，跳过短渡候选")
             continue
         water = waterline.toward(cur, target)
-        if water is None or cell[1] not in (water[1] + 1, water[1] + 2):
+        if water is None or block_cell(target)[1] not in (water[1] + 1, water[1] + 2):
             continue
-        if not can_swim(state, state.st):
+        if not permitted(state.st):
             card_hit("C-435", "观察到近岸但昼夜、返岸冷却或生存门槛阻止主动下水")
             return None
         landed = yield from nav_control.control_coastal_swim(
-            ex, state, target, water[1], permitted=lambda st, **phase: can_swim(state, st, **phase), segments=1,
+            ex, state, target, water[1], permitted=permitted, segments=1,
         )
-        if not landed and nav_control.on_dry_ground(ex, state.st):
-            cache.mark_unreachable("scout_coast", cell, dimension=dim, stance_cell=stance)
+        if landed is False:
+            # Key by launch cell and heading, not by the destination block or rollback position.
+            x, y, z = stance
+            for dx in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    cache.mark_unreachable(route, (x + dx, y, z + dz), dimension=dim)
+            card_hit("C-709", "短渡未登岸，按出发脚格邻域冷却该方向，不要求回到干地")
         return landed
     return None
