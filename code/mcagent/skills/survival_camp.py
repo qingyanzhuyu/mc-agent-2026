@@ -14,9 +14,13 @@ from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell, state_snap
 from .combat_control import check_interrupted, check_preempted
-from .field import LocalMoveMiss, _standable_cell, move_local, place_block, scan_blocks, scan_entities
+from .field import (
+    LocalMoveMiss, _standable_cell, clear_placement_cover, is_placement_space, move_local, place_block,
+    scan_blocks, scan_entities,
+)
 from .interaction import use_item_on
-from .items import AIR, bare
+from .items import AIR, PASSABLE_COVER, SkillTerrain, bare, standing_cells
+from .nav import overlaps_player_aabb
 from .night_shelter import safe_for_night_work
 from .observations import observe_block
 from .recipes import RECIPES, _ingredient_items, craft_recipe, crafting_table_unavailable
@@ -53,6 +57,7 @@ _BED_TO_RECLAIM: WeakKeyDictionary[State, tuple[tuple[str, int, int], tuple[int,
 _VILLAGE_BED_RADIUS = 16
 _VILLAGE_BED_TAG = "village_bed"
 _BED_FACING = {"east": (1, 0), "west": (-1, 0), "south": (0, 1), "north": (0, -1)}
+_BED_OPEN = AIR | PASSABLE_COVER
 _HOSTILE_MOB_NAMES = frozenset({
     "zombie", "skeleton", "creeper", "spider", "cave_spider", "enderman", "witch",
     "drowned", "husk", "stray", "bogged", "phantom", "pillager", "vindicator",
@@ -493,12 +498,18 @@ def _dye_mixed_wool_for_bed(ex, state):
     return plan.target_bed
 
 
-def _bed_half_supported(ex, pos):
-    return _block(ex, _above(pos, -1)) in _SUPPORT and _block(ex, _above(pos)) in AIR and _block(ex, _above(pos, 2)) in AIR
+def _bed_half_supported(terrain, pos):
+    return terrain.is_air(_above(pos)) and terrain.name(_above(pos, -1)) in _SUPPORT
 
 
-def _bed_observed(ex, pos, bed):
-    return _block(ex, pos) == bed and _bed_half_supported(ex, pos) and any(_block(ex, m) == bed and _bed_half_supported(ex, m) for m in _neighbors(pos))
+def _bed_observed(ex, pos, bed, head=None):
+    others = (head,) if head is not None else _neighbors(pos)
+    terrain = SkillTerrain(ex, standing_cells((pos, *others)))
+
+    def observed(cell):
+        return terrain.geometry_name(cell) == bed and _bed_half_supported(terrain, cell)
+
+    return observed(pos) and any(observed(cell) for cell in others)
 
 
 def _village_bed_pair(ex, pos, bed, observed):
@@ -575,12 +586,64 @@ def _existing_bed(ex, state, *, local_only=False):
     return None
 
 
+def _bed_head(status, foot):
+    """§4.3 places against the solid floor, re-aiming at its top-face center."""
+    px, _, pz = status["pos"]
+    fx, _, fz = block_center(foot)
+    dx, dz = fx - px, fz - pz
+    # /status rounds to tenths; the server may choose either axis near a diagonal.
+    if abs(abs(dx) - abs(dz)) <= 0.11:
+        return None
+    x, y, z = foot
+    if abs(dx) > abs(dz):
+        return x + (1 if dx > 0 else -1), y, z
+    return x, y, z + (1 if dz > 0 else -1)
+
+
 def _bed_placement(ex, status):
-    """§4.3 无朝向参数，预先验证四种可能延伸方向。"""
-    for pos in _neighbors(_cell(status["pos"]), radius=2):
-        if all(_standable(ex, cell) and _block(ex, _above(cell, 2)) in AIR for cell in (pos, *_neighbors(pos))):
-            return pos
-    raise _site_missing("未观察到可安全容纳两格床的平面，请换平坦位置", "supported_bed_space", 3, 4)
+    """Pick two same-height cells within three blocks of the current stance."""
+    origin = _cell(status["pos"])
+    x, y, z = origin
+    feet = dict.fromkeys((*_neighbors(origin, radius=2), *(
+        (x + dx, y, z + dz) for dx in range(-2, 3) for dz in range(-2, 3) if dx or dz
+    )))
+    pairs = [(foot, head) for foot in feet if (head := _bed_head(status, foot)) is not None]
+    terrain = SkillTerrain(ex, standing_cells((origin, *feet, *(head for _, head in pairs))))
+
+    def open_slot(cell):
+        name = terrain.geometry_name(cell)
+        return (name in _BED_OPEN and _bed_half_supported(terrain, cell)
+                and (name in AIR or is_placement_space(terrain.block(cell))))
+
+    def read_geometry(cell):
+        return {"name": terrain.geometry_name(cell)}
+
+    for foot, head in pairs:
+        if (not overlaps_player_aabb(status["pos"], foot) and open_slot(foot) and open_slot(head)
+                and can_reach_block(ex, status, foot, reach=STATION_EYE_REACH, passable=_BED_OPEN,
+                                    read_block=read_geometry)):
+            if terrain.used_section:
+                card_hit("C-712", "用区块段选中有承重和净空的两格床位")
+            return foot, head
+    raise _site_missing("未观察到可安全容纳两格床的平面，请换平坦位置", "supported_bed_space", 3, len(pairs))
+
+
+def _place_bed(ex, state, bed, foot, head):
+    scope = state.world_scope()
+    for cell in (foot, head):
+        if bare(observe_block(ex, cell, force=True).get("name")) in PASSABLE_COVER:
+            yield from clear_placement_cover(ex, state, cell, _fresh_sleep_status(ex, state))
+
+    def check_placement(stance):
+        _sleep_window(stance, state)
+        terrain = SkillTerrain(ex, standing_cells((foot, head)), fresh=True)
+        if (state.world_scope() != scope or _bed_head(stance, foot) != head
+                or not all(terrain.is_air(cell) and _bed_half_supported(terrain, cell) for cell in (foot, head))
+                or not can_reach_block(ex, stance, foot, reach=STATION_EYE_REACH, passable=_BED_OPEN)):
+            raise Replan("摆床前站位朝向或两格床位已变化")
+        card_hit("C-712", "按已复核的床脚和床头方向摆床")
+
+    yield from place_block(ex, state, bed, foot, check_status=check_placement)
 
 
 def _shear_for_wool(ex, state, reserved_wool):
@@ -875,6 +938,7 @@ class SleepInBed(Skill):
                     pass  # Preserve the portable bed / craft fallback.
                 else:
                     existing = _existing_bed(ex, state)
+        head = None
         if existing:
             pos, bed = existing
         else:
@@ -909,12 +973,14 @@ class SleepInBed(Skill):
                     if table is None:
                         raise crafting_table_unavailable()
                 yield from _craft_bed(ex, state, bed, table, shelter_only=sheltered)
-            pos = _bed_placement(ex, _fresh_sleep_status(ex, state))
+            pos, head = _bed_placement(ex, _fresh_sleep_status(ex, state))
             before = state.count(bed)
-            yield from place_block(ex, state, bed, pos)
+            yield from _place_bed(ex, state, bed, pos, head)
             _fresh_inventory(ex, state)
             if before - state.count(bed) != 1:
                 raise Replan("摆床后未确认消耗一张床")
+            if not _bed_observed(ex, pos, bed, head):
+                raise Replan("摆床后未确认预定方向的两格床体")
         _record_bed_memo(state, pos, bed)
         status = _fresh_sleep_status(ex, state)
         bed_target = block_center(pos)
@@ -923,7 +989,7 @@ class SleepInBed(Skill):
             raise _site_missing("未复核到床边可达安全站位", "reachable_bed", _BED_RADIUS, 8)
         fresh = yield from _approach(ex, state, status, stand, bed_target, block_pos=pos)
         _sleep_window(fresh, state)
-        if not _bed_observed(ex, pos, bed):
+        if not _bed_observed(ex, pos, bed, head):
             raise Replan("点床前未确认两格床体、承重与上方净空")
         if fresh.get("is_sleeping") is True:
             return
@@ -939,7 +1005,7 @@ class SleepInBed(Skill):
                 yield from _reclaim_bed_if_safe(ex, state, pos, bed, after_wake)
                 return
             _sleep_window(after_wake, state)
-            if not _bed_observed(ex, pos, bed):
+            if not _bed_observed(ex, pos, bed, head):
                 raise Replan("下床后复读未确认两格床体、承重与上方净空")
             since = _since_seq(ex, state)
             evidence = yield from _click_bed(ex, state, pos)

@@ -3,20 +3,21 @@ import time
 import unittest
 from unittest.mock import patch
 
-from mcagent.client import ApiError
+from mcagent.client import ApiError, Client, Config
 from mcagent.loop.bed_dispatch import choose_bed_priority
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import day_bed_prep_ready
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import make
-from mcagent.skills.survival_camp import _shear_for_wool
+from mcagent.skills.survival_camp import _bed_placement, _shear_for_wool
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.wool_surface import nearest_wool_landmark
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal, _hostile
 from test_survival import SLEEP, progress
+from test_terrain_view import _Gateway
 
 
 def sheep(eid, x, **extra):
@@ -319,6 +320,73 @@ class Day1WoolBedTests(unittest.TestCase):
         drive(RulePlanner().choose(state).skill, ex, state)
         self.assertTrue(world.slept)
         self.assertEqual(ex.acts, ["craft", "place", "interact"])
+
+    def test_crafts_places_and_sleeps_on_two_cells_under_leaves(self):
+        foot, head = (0, 64, 2), (0, 64, 3)
+        table = (-2, 64, 0)
+        leaves = (0, 66, 3)
+        unrelated_cover = (1, 64, 2)
+
+        class ForestWorld(WoolWorld):
+            def place(self, item, pos=None, **kwargs):
+                if item != "white_bed":
+                    return super().place(item, pos=pos, **kwargs)
+                # The gateway re-aims at the foot support; the player must be
+                # north of it and looking predominantly south after re-aiming.
+                px, _, pz = self.st["pos"]
+                self_test.assertEqual(tuple(pos), foot)
+                self_test.assertGreater(foot[2] + 0.5 - pz, abs(foot[0] + 0.5 - px))
+                for cell in (foot, head):
+                    self_test.assertNotIn(cell, self.blocks)
+                receipt = FoodWorld.place(self, item, pos=pos, **kwargs)
+                self.blocks[head] = item
+                self.block_props[foot] = {"part": "foot", "facing": "south"}
+                self.block_props[head] = {"part": "head", "facing": "south"}
+                return receipt
+
+        self_test = self
+        world = ForestWorld(items={"white_wool": 5, "oak_planks": 3}, armor_points=7,
+                            time_of_day=14000, is_day=False)
+        world.blocks = {
+            (0, 63, 0): "grass_block", (0, 63, 2): "grass_block", (0, 63, 3): "grass_block",
+            (1, 62, 2): "dirt", (-1, 66, 2): "birch_leaves",
+            table: "crafting_table", (-2, 63, 0): "stone",
+            foot: "wildflowers", head: "wildflowers", leaves: "birch_leaves",
+            unrelated_cover: "short_grass",
+        }
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", table)
+        drive(make("sleep_in_bed"), ex, state)
+        self.assertTrue(world.slept)
+        self.assertEqual({cell for cell, name in world.blocks.items() if name == "white_bed"}, {foot, head})
+        self.assertEqual(world.blocks[leaves], "birch_leaves")
+        self.assertEqual(world.blocks[unrelated_cover], "short_grass")
+
+    def test_bed_site_scans_one_section_and_rejects_blocked_headroom(self):
+        foot, head = (5, 70, 7), (5, 70, 8)
+        for roof_y in (71, 72):
+            with self.subTest(roof_y=roof_y):
+                gateway = _Gateway()
+                gateway.position = [5.5, 70, 5.5]
+                gateway.blocks.update({
+                    (5, 69, 5): "grass_block", (5, 69, 7): "grass_block",
+                    (5, 69, 8): "grass_block", (5, roof_y, 8): "birch_leaves",
+                    (4, 68, 7): "dirt", (6, 72, 7): "birch_leaves",
+                })
+                client = Client(Config("http://example.invalid", "", "", max_rps=100000), log=lambda _: None)
+                self.addCleanup(client.session.close)
+                client._call = gateway
+                state = State()
+                status = state.refresh_status(client, max_age_s=0)
+                ex = Executor(client, state)
+                if roof_y == 71:
+                    with self.assertRaises(EnvBlocked) as caught:
+                        _bed_placement(ex, status)
+                    self.assertEqual(caught.exception.missing_predicate, "supported_bed_space")
+                else:
+                    self.assertEqual(_bed_placement(ex, status), (foot, head))
+                self.assertEqual(gateway.sections, {(0, 4, 0): 1})
+                self.assertFalse(gateway.reads)
 
     def test_recovers_placed_bed_after_natural_wake(self):
         world = WoolWorld(items={"white_bed": 1}, time_of_day=14000, is_day=False)
