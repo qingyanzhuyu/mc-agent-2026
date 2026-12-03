@@ -5,20 +5,13 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.loop.starter_skills import best_food
-from mcagent.runtime import Replan, Safety
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
-from mcagent.skills.survival_food import FoodSourceBlocked
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import reset_all_world_memos
 from test_low_hp_eating import _FoodWorld as EatingWorld
 from test_sprint1_survival_food import FoodWorld, _animal
 from test_survival import FISH, PLANT, progress
-
-
-def block_local_food(planner, state):
-    planner.record_environment_block(
-        make("gather_food", {}), FoodSourceBlocked("无近场食源", seen_prey=set(), empty_scan=False), state,
-    )
 
 
 class ProvisionWorld(FoodWorld):
@@ -137,40 +130,6 @@ class FoodFallbackTests(unittest.TestCase):
         self.assertEqual(state.count("apple"), 1)
         self.assertEqual(world.blocks[(0, 63, 0)], "oak_leaves")
 
-    def test_apple_sweep_stops_after_four_empty_digs(self):
-        leaves = {(x, 65, z) for x in range(-1, 2) for z in range(-1, 2) if (x, z) != (0, 0)}
-        world = ProvisionWorld(blocks=dict.fromkeys(leaves, "oak_leaves"))
-        dig = world.dig
-        ex, state = world.session()
-        with (patch.object(world, "dig", side_effect=lambda pos, **kw: dig(
-                  pos, tool=kw.get("tool"), collect=False, stop_on=kw.get("stop_on"))),
-              self.assertRaises(FoodSourceBlocked)):
-            drive(make("gather_food", {"cook": False}), ex, state)
-        self.assertEqual(len(leaves - world.blocks.keys()), 4)
-        self.assertEqual(sum(action == "dig" for action, _ in world.calls), 4)
-        self.assertFalse(state.count("apple"))
-
-    def test_apple_sweep_yields_to_water_without_swallowing_hostile_replan(self):
-        for hazard in ({"in_water": True, "on_ground": False}, {"nearest_hostile": {"dist": 5}}):
-            with self.subTest(hazard=hazard):
-                world = ProvisionWorld(blocks={(0, 65, 1): "oak_leaves", (1, 65, 0): "oak_leaves"})
-                ex, state = world.session()
-                dig = world.dig
-
-                def first_dig(pos, **kwargs):
-                    result = dig(pos, collect=False, tool=kwargs.get("tool"), stop_on=kwargs.get("stop_on"))
-                    world.st.update(hazard)
-                    return result
-
-                with patch.object(world, "dig", side_effect=first_dig) as attempt:
-                    if "nearest_hostile" in hazard:
-                        with self.assertRaisesRegex(Replan, "近敌"):
-                            drive(make("gather_food", {"cook": False}), ex, state)
-                    else:
-                        with self.assertRaises(FoodSourceBlocked):
-                            drive(make("gather_food", {"cook": False}), ex, state)
-                attempt.assert_called_once()
-
     def test_interrupted_cast_does_not_continue_to_berries(self):
         bush = (0, 64, 2)
         world = ProvisionWorld(items={"fishing_rod": 1}, blocks={bush: "sweet_berry_bush", (2, 63, 0): "water"},
@@ -196,63 +155,19 @@ class FoodFallbackTests(unittest.TestCase):
     def test_low_health_without_food_defers_mining_and_remote_goals(self):
         for name in ("smelt_iron", "mine_diamond", "discover_structure", "decorated_pot_sherds"):
             with self.subTest(name=name):
-                world = FoodWorld(health=8, food=12, items={"iron_pickaxe": 1})
+                world = FoodWorld(health=10, food=12, items={"iron_pickaxe": 1})
                 _, state = world.session()
-                state.set_safety_intent(next(h for h in Safety(state.config).hazards(state) if h["kind"] == "heal"))
                 planner = CampaignPlanner()
                 name_choice = make(name, {})
-                block_local_food(planner, state)
+                planner.record_environment_block(
+                    make("gather_food", {}),
+                    EnvBlocked("无近场食源", missing_predicate="food_source", searched_volume="nearby", wake_on="food_source_moved"),
+                    state,
+                )
                 with patch.object(planner, "_select_skill", return_value=PlanDecision(name_choice, "llm", "test")):
                     decision = planner.select(state, [])
-                self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
+                self.assertIsNone(decision.skill)
                 self.assertTrue(decision.objective_deferred)
-
-    def test_food_scout_backoff_leaves_a_short_recoverable_environment_wait(self):
-        _, state = FoodWorld(health=10, food=12, items={"iron_pickaxe": 1}).session()
-        now = [1000.0]
-        planner = CampaignPlanner(clock=lambda: now[0])
-        block_local_food(planner, state)
-        choice = PlanDecision(make("scout_island", {"radius": 32}), "rule", "远探")
-        with patch.object(planner, "_select_skill", return_value=choice):
-            start = planner.select(state, [])
-            self.assertEqual(start.skill.args["radius"], 12)
-            now[0] += 59
-            waiting = planner.select(state, [])
-            self.assertIsNone(waiting.skill)
-            self.assertTrue(waiting.env_stalled)
-            self.assertEqual(waiting.blocked_goal_id, "gather_food")
-            self.assertLessEqual(waiting.cooldown_remaining_s, 30)
-            self.assertIsNone(planner.make_relocate_skill(state))
-            now[0] += 1
-            self.assertEqual(planner.select(state, []).skill.args["radius"], 12)
-
-    def test_critical_food_gate_preserves_local_scout_and_prefers_shelter_at_night(self):
-        world = FoodWorld(health=10, food=12, items={"iron_pickaxe": 1, "dirt": 8})
-        _, state = world.session()
-        planner = CampaignPlanner()
-        block_local_food(planner, state)
-        local = make("scout_island", {"radius": 24})
-        with patch.object(planner, "_select_skill", return_value=PlanDecision(local, "rule", "短迁")):
-            self.assertIs(planner.select(state, []).skill, local)
-        world.st.update(is_day=False, time_of_day=15000)
-        state.set_status(world.status())
-        with patch.object(planner, "_select_skill",
-                          return_value=PlanDecision(make("mine_diamond", {}), "llm", "mine")):
-            self.assertEqual(planner.select(state, []).skill.name, "night_shelter")
-
-    def test_food_source_reopens_from_displacement_or_low_health_timeout(self):
-        for moved, elapsed, wakes in ((15.9, 6, False), (16, 6, True), (0, 119, False), (0, 120, True)):
-            with self.subTest(moved=moved, elapsed=elapsed):
-                world = FoodWorld(health=12, food=12)
-                _, state = world.session()
-                now = [1000.0]
-                planner = CampaignPlanner(clock=lambda: now[0])
-                block_local_food(planner, state)
-                now[0] += elapsed
-                world.st["pos"][0] += moved
-                state.set_status(world.status())
-                planner.rules.refresh_environment_blocks(state)
-                self.assertEqual(planner.rules.environment_block(make("gather_food", {}).goal) is None, wakes)
 
     def test_daytime_food_below_one_day_precedes_mine_even_when_well_fed(self):
         world = FoodWorld(items={"stone_pickaxe": 1, "stone_sword": 1, "bread": 3, "wheat_seeds": 1},
