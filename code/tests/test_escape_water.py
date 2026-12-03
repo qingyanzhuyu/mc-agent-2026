@@ -237,13 +237,13 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(len(world.move_requests), 1)
         self.assertLess(world.move_requests[0]["rng"], 1)
 
-    def test_flee_guards_in_place_when_dry_ground_is_across_water(self) -> None:
+    def test_flee_guards_in_place_when_shielded_threat_is_outside_five_blocks(self) -> None:
         blocks = {
             (x, y, z): "water"
             for x in range(-20, 21) for z in range(-20, 21) for y in (62, 63)
         }
         blocks.update({(0, 63, 0): "stone", (2, 63, 0): "stone"})
-        hostile = {"id": 1, "name": "drowned", "pos": [-3.5, 63, 0.5], "dist": 4.1}
+        hostile = {"id": 1, "name": "drowned", "pos": [-4.5, 63, 0.5], "dist": 5.1}
         world = EscapeWorld(blocks=blocks, nearest_hostile=hostile)
         world.st["offhand"] = {"name": "shield", "count": 1}
 
@@ -259,6 +259,90 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(world.move_requests, [])
         self.assertEqual(len(world.control_requests), 1)
         self.assertFalse(world.st["blocking"])
+
+    def test_isolated_water_platform_flees_zombie_with_no_dry_neighbor(self) -> None:
+        for distance, shield in ((8.9, False), (4.7, False), (4.7, True)):
+            with self.subTest(distance=distance, shield=shield):
+                blocks = {(x, y, z): "water" for x in range(-12, 15) for z in range(-12, 13)
+                          for y in range(60, 63)}
+                blocks[0, 62, 0] = "dirt"
+                origin = (0.5, 63.0, 0.5)
+                zombie = {"id": 7, "name": "zombie", "pos": [origin[0] - distance, 63.0, 0.5],
+                          "dist": distance}
+                world = EscapeWorld(pos=origin, blocks=blocks, nearest_hostile=zombie)
+                world.st["health"] = 1.0
+                if shield:
+                    world.st["offhand"] = {"name": "shield", "count": 1}
+
+                def swim(req):
+                    self.assertTrue(req.get("forward"), "standing guard cannot escape the platform")
+                    x, _, z = world.st["pos"]
+                    yaw = req["yaw"]
+                    pos = [x - 2.4 * math.sin(yaw), 62.6, z - 2.4 * math.cos(yaw)]
+                    self.assertGreater(pos[0], x, "swim away from the zombie")
+                    self.assertEqual(blocks.get(tuple(map(math.floor, pos))), "water")
+                    world.st.update(pos=pos, in_water=True, on_ground=False,
+                                    nearest_hostile={**zombie, "dist": math.dist(pos, zombie["pos"])})
+
+                world.on_control = swim
+                ex, state = world.session()
+                ok, _ = _drive_result(_flee_hostile(ex, state), ex)
+
+                self.assertTrue(ok)
+                self.assertGreaterEqual(math.hypot(world.st["pos"][0] - origin[0],
+                                                   world.st["pos"][2] - origin[2]), 0.35)
+                self.assertGreaterEqual(world.st["nearest_hostile"]["dist"], 9.0)
+                self.assertTrue(world.st["in_water"])
+                self.assertEqual(world.move_requests, [])
+
+    def test_isolated_water_platform_rejects_unverified_swim_corridors(self) -> None:
+        for hazard in ("lava", None, "air", "stone"):
+            with self.subTest(hazard=hazard):
+                blocks = {(x, y, z): "water" for x in range(-12, 15) for z in range(-12, 13)
+                          for y in range(60, 63)}
+                blocks[0, 62, 0] = "dirt"
+                blocks.update({(2, y, z): hazard for y in range(59, 66) for z in range(-12, 13)})
+                world = EscapeWorld(pos=(0.5, 63, 0.5), blocks=blocks, nearest_hostile={
+                    "id": 7, "name": "zombie", "pos": [-4.2, 63.0, 0.5], "dist": 4.7,
+                })
+                world.st["health"] = 1.0
+                ex, state = world.session()
+
+                ok, _ = _drive_result(_flee_hostile(ex, state), ex)
+
+                self.assertFalse(ok)
+                self.assertEqual(world.move_requests, [])
+                self.assertEqual(world.control_requests, [])
+
+    def test_isolated_water_platform_uses_one_block_if_it_clears_melee_height(self) -> None:
+        blocks = {(x, y, z): "water" for x in range(-12, 15) for z in range(-12, 13)
+                  for y in range(60, 63)}
+        blocks[0, 62, 0] = "dirt"
+        world = EscapeWorld(pos=(0.5, 63, 0.5), blocks=blocks, items={"dirt": 1}, nearest_hostile={
+            "id": 7, "name": "zombie", "pos": [-4.0, 61.0, 0.5], "dist": math.hypot(4.5, 2),
+        })
+        world.st["health"] = 1.0
+        ex, state = world.session()
+        original_posture = world.posture
+
+        def jump_and_land(*args, **kwargs):
+            res = original_posture(*args, **kwargs)
+            if kwargs.get("jump") is True:
+                world.st.update(pos=[0.5, 64.0, 0.5], on_ground=False)
+            elif kwargs.get("jump") is False:
+                top = 64.0 if world.blocks.get((0, 63, 0)) == "dirt" else 63.0
+                world.st.update(pos=[0.5, top, 0.5], on_ground=True)
+            return res
+
+        with patch.object(world, "posture", side_effect=jump_and_land):
+            ok, _ = _drive_result(_flee_hostile(ex, state), ex)
+
+        self.assertTrue(ok)
+        self.assertEqual(world.blocks.get((0, 63, 0)), "dirt")
+        self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
+        self.assertFalse(world.st["jumping"])
+        self.assertEqual(world.control_requests, [])
+        self.assertEqual(world.move_requests, [])
 
     def test_already_dry_returns_true_with_zero_actions(self) -> None:
         world = EscapeWorld(blocks={(0, 63, 0): "stone"})

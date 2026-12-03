@@ -2532,6 +2532,181 @@ def _adjacent_dry_retreat(
     return next(_standable_shores(ex, cache, dim, cells), None)
 
 
+def _retreat_water_surface(read: Callable[[Cell], Optional[dict]], x: int, y: int, z: int) -> int | None:
+    """Require actual surface water within two blocks of deck height, not a waterlogged block."""
+    for wy in (y - 1, y - 2):
+        name = _covered_block_name(read((x, wy, z)))
+        if name in ("water", "flowing_water"):
+            return wy
+        if name not in _COVERED_AIR:
+            break
+    return None
+
+
+def _platform_swim_lane(
+    ex: "Executor", pos: tuple[float, float, float], deck: Cell, away: tuple[float, float],
+    threat: Sequence[float], cache: Any, dim: str,
+) -> tuple[float, list[float]] | None:
+    px, py, pz = pos
+    fx, fy, fz = deck
+    ux, uz = away
+    yaw = math.atan2(-ux, -uz)
+    lanes = []
+    for turn in (0, math.pi / 6, -math.pi / 6, math.pi / 3, -math.pi / 3):
+        heading = yaw + turn
+        dx, dz = -math.sin(heading), -math.cos(heading)
+        if dx * (px - threat[0]) + dz * (pz - threat[2]) > 0:
+            lanes.append((heading, dx, dz, nav_control._sweep(pos, dx, dz, 5.0)))
+    cols = {col for _, _, _, sweep in lanes for col in sweep}
+    top = math.floor(max(py, fy)) + 2
+    read = _terrain_reader(
+        ex.client, cache, dim, ((x, y, z) for x, z in cols for y in range(fy - 4, top + 1)),
+        reason="孤立水面垫块逃生走廊", need_props=False, opaque=False, prefetch_legacy=True,
+    )
+
+    @memoize
+    def water_column(x: int, z: int) -> tuple[int, int] | None:
+        wy = _retreat_water_surface(read, x, fy, z)
+        if wy is None or any(_covered_block_name(read((x, y, z))) not in _COVERED_AIR
+                             for y in range(wy + 1, top + 1)):
+            return None
+        depth = 1
+        for y in (wy - 1, wy - 2):
+            name = _covered_block_name(read((x, y, z)))
+            if name in ("lava", "flowing_lava", "magma_block", "bubble_column"):
+                return None
+            if name not in ("water", "flowing_water"):
+                break
+            depth += 1
+        return wy, depth
+
+    # The only permitted dry column is the takeoff block under the current footprint.
+    takeoff = {(fx, fz)} & nav_control._sweep(pos)
+    if takeoff and any(_covered_block_name(read((fx, y, fz))) not in _COVERED_AIR
+                       for y in range(max(fy, math.floor(py)), top + 1)):
+        return None
+    best, best_depth = None, 0
+    for heading, dx, dz, sweep in lanes:
+        tx, tz = px + 4.0 * dx, pz + 4.0 * dz
+        water = water_column(math.floor(tx), math.floor(tz))
+        if water is None:
+            continue
+        depth = min(((water_column(x, z) or (0, 0))[1] for x, z in sweep - takeoff), default=0)
+        if depth > best_depth:
+            best, best_depth = (heading, [tx, water[0] + 0.5, tz]), depth
+    return best
+
+
+def _flee_water_platform(
+    ex: "Executor", state: "State", st: dict, cache: Any, dim: str,
+    away: tuple[float, float], threat: Sequence[float] | None,
+) -> Generator[dict, None, bool | None]:
+    """None leaves the caller's original guard/pushback available; never swim blind."""
+    hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+    distance = hostile.get("dist")
+    origin = _valid_vec3(st.get("pos"))
+    if (origin is None or threat is None or not hostile or not is_dry_landing(st)
+            or (_has_shield(state, st) and not (type(distance) in (int, float) and distance <= 5.0))):
+        return None
+    fx, fy, fz = deck = block_cell(origin)
+    footing = (fx, fy - 1, fz)
+    rim = [(fx + dx, fz + dz) for dx, dz in _CARDINALS]
+    read = _terrain_reader(
+        ex.client, cache, dim, chain((footing,), ((x, fy - d, z) for x, z in rim for d in (1, 2))),
+        reason="确认单格干支撑四面环水", need_props=_wet_or_snow_props, opaque=False, prefetch_legacy=True,
+    )
+    floor = read(footing)
+    if not is_safe_solid_floor(floor) or _is_water_cell(floor) or any(
+        _retreat_water_surface(read, x, fy, z) is None for x, z in rim
+    ):
+        return None
+
+    attempted = False
+    scope = state.world_scope()
+    if total_placeable(state):
+        from .encounter import pillar_up
+        from .field import scan_entities
+        from .reach import settle_dry_landing
+
+        mob = hostile
+        if not _valid_vec3(mob.get("pos")):
+            mob = next((row for row in _collect_nearby_hostiles(ex, *origin, hostile)
+                        if row.get("id") == hostile.get("id")), hostile)
+        raised_st = {**st, "pos": (origin[0], origin[1] + 1, origin[2])}
+        # A single block only buys safety if it can reach the existing dry melee-height cutoff.
+        if lower_melee_out_of_reach(state, raised_st, mob) and all(
+            _covered_block_name(read((fx, fy + h, fz))) in _COVERED_AIR for h in range(4)
+        ):
+            attempted = True
+            card_hit("C-830", "单格水台可用一块垫高脱离近战，先尝试干地退路")
+            try:
+                raised = yield from pillar_up(ex, state, height=1)
+            except Replan as err:
+                code, _ = failure(err)
+                if _is_preemption(err) or code not in ("out_of_reach", "missing_item", "protected_region"):
+                    raise
+                yield rec("place", error_code=code, phase="water_platform_pillar")
+                raised = False
+            st = settle_dry_landing(ex, state) if raised else _refresh_status(ex, state)
+            if raised and is_dry_landing(st) and not (st.get("nearest_hostile") or {}).get("pos") and callable(
+                getattr(ex.client, "get_entities", None)
+            ):
+                scan_entities(ex, state, "hostile", radius=14)
+                st = state.snapshot()
+            if (raised and state.world_scope() == scope and is_dry_landing(st)
+                    and has_landing_support(ex.client, st, cache=cache)
+                    and not safety_proximity_hostile(state, st, filter_neutral=False)):
+                return True
+
+    control = nav_control.available(ex)
+    for _ in range(3):
+        pos = _valid_vec3(st.get("pos"))
+        if (pos is None or state.world_scope() != scope or not _water_escape_active(st, dim)
+                or st.get("in_vehicle")):
+            return False
+        wet = bool(st.get("in_water") or st.get("submerged"))
+        if not wet and not is_dry_landing(st):
+            return False
+        lane = _platform_swim_lane(ex, pos, deck, away, threat, cache, dim)
+        if lane is None:
+            return False if attempted else None
+        yaw, target = lane
+        attempted = True
+        if control:
+            card_hit("C-830", "孤立水台无干退路，沿已核验的开阔水面短控撤离")
+            _, code = yield from _control_step(ex, forward=True, sprint=True, jump=wet, yaw=yaw, ms=700)
+            control = code != "unsupported_api"
+            if not control:
+                st = _refresh_status(ex, state)
+                continue  # Revalidate before using the bounded A* fallback.
+        else:
+            card_hit("C-830", "短控不可用，改用有界寻路撤入已核验水面")
+            yield from _move_to_bounded(ex, target, rng=0, timeout=2.2)
+        st = _refresh_status(ex, state)
+        after = _valid_vec3(st.get("pos"))
+        if after is None or state.world_scope() != scope or not _water_escape_active(st, dim):
+            return False
+        current = safety_proximity_hostile(state, st, filter_neutral=False)
+        dist = current.get("dist")
+        moved = math.hypot(after[0] - origin[0], after[2] - origin[2])
+        if ((st.get("in_water") or is_dry_landing(st)) and not st.get("submerged")
+                and moved >= FLEE_MIN_HORIZONTAL_PROGRESS
+                and (not current or (type(dist) in (int, float)
+                     and dist >= effective_hostile_flee_dist(state, bare(current.get("name")))))
+                and not flee_stalled_from_range(origin, distance, st, start_clearance=6.0)):
+            return True  # Escape only; the normal surface intent owns subsequent shore recovery.
+        if (not current or not (st.get("in_water") or st.get("submerged"))
+                or math.hypot(after[0] - pos[0], after[2] - pos[2]) < FLEE_MIN_HORIZONTAL_PROGRESS):
+            return False
+        ux, uz, threat = _resolve_flee_vector(
+            ex, *after, current, cache, dim, state=state, avoid_water=False, in_water=True,
+        )
+        if threat is None:
+            return False
+        away = ux, uz
+    return False
+
+
 def _guard_without_retreat(
     ex: "Executor", state: "State", shield_yaw: float,
 ) -> Generator[dict, None, None]:
@@ -4379,6 +4554,9 @@ def _flee_hostile(
         if sealed:
             return True
         if close_failed and not (is_ranged or is_creeper or in_water_init):
+            island_escape = yield from _flee_water_platform(ex, state, st, cache, dim, (ux, uz), h_pos)
+            if island_escape is not None:
+                return island_escape
             # The close route exhausted its guarded exits. Don't retry with blind sprint/A*.
             if (h_name and h_name != "drowned" and h_dist <= 6.0 and h_pos is not None
                     and (yield from _try_melee_water_retreat(ex, state, st, h_pos, h_dist, cache, dim))):
@@ -5151,9 +5329,15 @@ def _flee_hostile(
                     flee_stride = cand_stride
                     break
             else:
-                card_hit("C-370", "远撤与全部缩步均入水，改走相邻干格或原地防守")
+                card_hit("C-370", "远撤与全部缩步均入水，检查相邻干格")
                 local_retreat = _adjacent_dry_retreat(ex, (px, py, pz), ux, uz, cache, dim)
                 if local_retreat is None:
+                    if h_name and not (is_ranged or is_creeper):
+                        island_escape = yield from _flee_water_platform(
+                            ex, state, st_cur, cache, dim, (ux, uz), h_pos,
+                        )
+                        if island_escape is not None:
+                            return island_escape
                     if has_shield:
                         yield from _guard_without_retreat(ex, state, shield_yaw)
                     return False
