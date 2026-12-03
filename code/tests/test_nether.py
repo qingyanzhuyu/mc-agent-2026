@@ -4,18 +4,20 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from mcagent.client import ApiError
+from mcagent.client import ApiError, Client, Config
 from mcagent.loop.policy import RulePlanner
 from mcagent.planner.skill_choice import menu, validate_choice
-from mcagent.runtime import EnvBlocked, Replan, State
+from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import REGISTRY
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
+from mcagent.skills.nether_mining import _work_standing
 from mcagent.skills.nether_portal import Frame, nether_preflight_ready
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from test_terrain_view import _Gateway
 
 _PICK = "diamond_pickaxe"
 _FRAME = Frame((-1, 64, 1), "x")
@@ -188,6 +190,93 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(steps, [])
         self.assertEqual(ex.acts, [])
         self.assertEqual(world.calls, [])
+
+    def test_work_standing_clearance_and_natural_support(self):
+        feet, floor, head = (0, 64, 0), (0, 63, 0), (0, 65, 0)
+        cases = (
+            ("short_grass", "grass_block", "air", {}, {}, True),
+            ("tall_grass", "mud", "tall_grass", {}, {}, True),
+            ("snow", "snow_block", "air", {"layers": "2"}, {}, True),
+            ("leaf_litter", "moss_block", "air", {}, {}, True),
+            ("vine", "jungle_leaves", "air", {}, {"waterlogged": False}, True),
+            ("fern", "oak_log", "air", {}, {}, True),
+            ("air", "clay", "air", {}, {}, True),
+            ("snow", "stone", "air", {"layers": "8"}, {}, False),
+            ("glow_lichen", "stone", "air", {"waterlogged": True}, {}, False),
+            ("air", "jungle_leaves", "air", {}, {"waterlogged": "true"}, False),
+            ("short_grass", "stone", "oak_log", {}, {}, False),
+            ("water", "stone", "air", {}, {}, False),
+            ("fire", "stone", "air", {}, {}, False),
+            ("air", "lava", "air", {}, {}, False),
+            ("air", "powder_snow", "air", {}, {}, False),
+        )
+        for cover, support, ceiling, cover_props, floor_props, safe in cases:
+            with self.subTest(cover=cover, support=support, ceiling=ceiling,
+                              cover_props=cover_props, floor_props=floor_props):
+                world = NetherWorld(extra={feet: cover, floor: support, head: ceiling})
+                world.properties.update({feet: cover_props, floor: floor_props})
+                ex, state = world.session()
+                self.assertIs(_work_standing(ex, state.st), safe)
+
+                gateway = _Gateway()
+                gateway.blocks = world.blocks
+                gateway.block_at = world.get_block
+                gateway.motion["on_ground"] = True
+                client = Client(Config("http://example.invalid", "", "", block_cache_ttl_s=15))
+                self.addCleanup(client.session.close)
+                client._call = gateway
+                self.assertIs(_work_standing(Executor(client, State()), client.status()), safe)
+
+    def test_steps_to_observed_dry_neighbor_before_looking_for_obsidian(self):
+        ore = (3, 64, 0)
+        world = NetherWorld(items={_PICK: 1}, observed=(ore,), extra={
+            (0, 63, 0): "oak_slab",
+            (1, 63, 0): "mud",
+            (1, 64, 0): "short_grass",
+            ore: "obsidian",
+        })
+
+        def move(world, *, pos, rng, **_):
+            self.assertNotIn("find_blocks", [op for op, _ in world.calls])
+            self.assertEqual((pos, rng), ([1.5, 64, 0.5], 0))
+            world.st["pos"] = pos
+            return {"pos": pos}
+
+        world.queue("move_to", move)
+        world.queue("equip", _equip)
+        world.queue("dig", _dig)
+        steps, _, state = self.run_skill(world)
+        self.assertEqual([step["op"] for step in steps], ["move_to", "equip", "dig"])
+        self.assertEqual(state.count("obsidian"), 1)
+
+    def test_start_without_safe_neighbor_waits_for_chunk_move(self):
+        world = NetherWorld(items={_PICK: 1}, extra={
+            (0, 63, 0): "oak_slab",
+            (1, 63, 0): "lava",
+            (-1, 63, 0): "powder_snow",
+            (0, 64, 1): "fire",
+            (0, 63, -1): "jungle_leaves",
+        })
+        world.properties[0, 63, -1] = {"waterlogged": True}
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(MineObsidian(), ex, state)
+        self.assertEqual(caught.exception.wake_on, "chunk_moved")
+        self.assertEqual(caught.exception.missing_predicate, "safe_obsidian_stance")
+        self.assertEqual(ex.acts, [])
+        self.assertNotIn("find_blocks", [op for op, _ in world.calls])
+
+    def test_failed_or_unconfirmed_neighbor_step_waits_for_chunk_move(self):
+        for receipt in (ApiError("path_not_found", "fixture"), {"pos": [1.5, 64, 0.5]}):
+            with self.subTest(receipt=receipt):
+                world = NetherWorld(items={_PICK: 1}, extra={(0, 63, 0): "oak_slab"})
+                world.queue("move_to", receipt)
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(MineObsidian(), ex, state)
+                self.assertEqual(caught.exception.wake_on, "chunk_moved")
+                self.assertEqual(ex.acts, ["move_to"])
+                self.assertNotIn("find_blocks", [op for op, _ in world.calls])
 
     def test_takes_only_shortfall_from_observed_chest_without_pick(self):
         box = (1, 64, 1)

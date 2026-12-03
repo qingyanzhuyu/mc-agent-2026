@@ -8,11 +8,11 @@ from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .field import equip_item, scan_blocks
 from .interaction import use_item_on
-from .items import AIR, PICKAXE_ORDER, bare
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare
 from .mining_terrain import has_mining_view, mining_block, mining_name, section_mining_blocks
 from .nether_site import (
-    FLUID, GRAVITY, OBSIDIAN, PORTAL, SOLID, _above, _approach, _cell, _center, _dimension,
-    _flag, _ground, _hazard, _near, _neighbors, _pos, _standing, _walk,
+    FLUID, GRAVITY, OBSIDIAN, PORTAL, _above, _approach, _cell, _center, _dimension,
+    _flag, _ground, _grounded_status, _near, _neighbors, _pos, _stable_block, _stance_clear, _standing, _walk,
 )
 from .observations import observe_block
 from .sightline import block_center, can_see_block, eye_pos, ray_clear_to_point, voxel_line_cells
@@ -43,29 +43,51 @@ def _durable_pick(state):
     return None
 
 
-def _stable_block(block):
-    name = bare(block.get("name"))
-    return (name in SOLID or name.endswith("_ore")) and not _flag(block, "waterlogged")
-
-
 def _stance_cells(pos):
     return _ground(pos), pos, _above(pos)
 
 
-def _standable(ex, pos, evidence):
+def _standable(ex, pos, evidence, *, force=False):
     floor, feet, head = _stance_cells(pos)
-    return (_stable_block(mining_block(ex, floor, snapshot=evidence))
-            and mining_name(ex, feet, snapshot=evidence) in AIR
-            and mining_name(ex, head, snapshot=evidence) in AIR)
+    return (_stable_block(mining_block(ex, floor, force=force, snapshot=evidence), stance=True)
+            and _stance_clear(mining_block(ex, feet, force=force, snapshot=evidence))
+            and _stance_clear(mining_block(ex, head, force=force, snapshot=evidence)))
 
 
 def _work_standing(ex, status, *, force=False):
-    if not has_mining_view(ex):
+    if not force and not has_mining_view(ex):
         return _standing(ex, status)
-    if status.get("ready") is not True or _hazard(status) or status.get("on_ground") is not True:
+    if not _grounded_status(status):
         return False
     pos = _cell(_pos(status))
-    return _standable(ex, pos, section_mining_blocks(ex, _stance_cells(pos), force=force))
+    evidence = section_mining_blocks(ex, _stance_cells(pos), force=force)
+    return _standable(ex, pos, evidence, force=force)
+
+
+def _recover_work_standing(ex, state, status, dimension):
+    """Try one exact horizontal step from a grounded pose, then verify landing."""
+    if not _grounded_status(status):
+        return False
+    start = _cell(_pos(status))
+    neighbors = _neighbors(start)
+    evidence = section_mining_blocks(ex, (cell for pos in neighbors for cell in _stance_cells(pos)), force=True)
+    dest = next((pos for pos in neighbors if _standable(ex, pos, evidence, force=True)), None)
+    if dest is None:
+        return False
+    card_hit("C-857", "黑曜石开工站位不合格，挪向同层安全邻格")
+    try:
+        receipt = ex.move_to(pos=_center(dest), rng=0, retries=0, stop_on=("hurt", "death"))
+    except Replan as exc:
+        code, extra = failure(exc)
+        if code not in (*NAV_FAIL_CODES, "timeout") or "抢占" in str(exc):
+            raise
+        yield rec("move_to", pos=list(dest), error_code=code, error=extra)
+        return False
+    yield rec("move_to", receipt, pos=list(dest), from_cell=list(start))
+    after = state.refresh_status(ex.client, max_age_s=0)
+    return (not receipt.get("interrupted_by") and not receipt.get("dimension_changed")
+            and _dimension(after) == dimension and after.get("health", 20) >= status.get("health", 20)
+            and _work_standing(ex, after, force=True) and _cell(_pos(after)) == dest)
 
 
 def _line_clear(ex, source, target, *, wet=False):

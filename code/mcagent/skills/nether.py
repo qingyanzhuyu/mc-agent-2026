@@ -1,11 +1,14 @@
 """T1 obsidian acquisition and Nether portal entry."""
 from __future__ import annotations
 
-from ..runtime import Replan
+from ..cardhit import card_hit
+from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .interaction import use_item_on
 from .nether_core import ensure_gold_armor
-from .nether_mining import _durable_pick, _gather_flint, _harvest_obsidian, _take_available, _work_standing
+from .nether_mining import (
+    _durable_pick, _gather_flint, _harvest_obsidian, _recover_work_standing, _take_available, _work_standing,
+)
 from .nether_portal import (
     Entry, _choose_build_plan, _find_activated_portal, _material_scaffold, build_pattern,
     nether_preflight_missing, nether_preflight_ready, traverse_portal, verify_portal_landing,
@@ -59,8 +62,14 @@ class MineObsidian(Skill):
             return
         status = state.refresh_status(ex.client, max_age_s=0)
         dimension = _dimension(status)
-        if dimension not in {"overworld", "nether"} or not _work_standing(ex, status):
-            raise Replan("先确认主世界或下界安全站位，再查黑曜石来源")
+        if dimension not in {"overworld", "nether"} or (
+            not _work_standing(ex, status) and not (yield from _recover_work_standing(ex, state, status, dimension))
+        ):
+            card_hit("C-857", "未确认黑曜石开工站位，挂起至区块变化")
+            raise EnvBlocked("未确认安全的黑曜石作业站位",
+                             missing_predicate="safe_obsidian_stance",
+                             searched_volume="当前站位及适用时的同层四向邻格",
+                             wake_on="chunk_moved")
         yield from _take_available(ex, state, OBSIDIAN, count, dimension)
         # Both form_obsidian (1) and the portal stock fallback (10) pass a held-total goal.
         if state.count(OBSIDIAN) < count:
