@@ -15,6 +15,7 @@ from ..runtime import Executor, Replan, State
 from .base import failure, rec
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare
 from .mining_terrain import has_mining_view, mining_blocks, mining_name, mining_names, section_mining_blocks
+from .observations import observe_block
 from .pick_budget import IRON_PICK_INGOTS
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
 from .sightline import DIG_EYE_REACH, EYE_HEIGHT_STANDING, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
@@ -30,6 +31,7 @@ BeforeMiningDig = Callable[[Cell], Generator[dict, None, bool | None]]
 _STONE_PICK_ONLY = frozenset({"stone_pickaxe"})
 _STONE_RECIPE_MATERIALS = _ingredient_items(RECIPES["stone_pickaxe"].ingredients[0][0])
 _TABLE = "crafting_table"
+_CUT_REPLAN_CODES = frozenset({"dig_unconfirmed", "out_of_reach", "protected_region"})
 _WORKSITE_FAILURES = frozenset({
     "missing_item", "missing_ingredients", "need_crafting_table", "no_window",
     "inventory_full", "protected_region", "out_of_reach", "blocked_by_self", "place_failed", "no_support",
@@ -468,7 +470,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     Spare-pick recovery is opt-in; supplied columns must stay open for travel.
     With a target list, only those ores request collection during the cuts.
     before_dig(cell) may yield; only False vetoes with MineStepUnsafe("budget").
-    Guarded cuts do not collect drops, seal caves, retry digs, or craft spare picks.
+    Guarded cuts do not collect drops, seal caves, or craft spare picks.
+    An unconfirmed cut may be retried once at the original stance, with a fresh budget check.
     """
     if len(pos) != 3 or any(type(axis) is not int for axis in pos):
         raise Replan("阶梯落点需要三个整数坐标")
@@ -528,6 +531,68 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             if stage == "landed":
                 raise Replan(message)
             raise MineStepUnsafe(stage, message)
+
+    def recovery_status_ok(status: dict) -> bool:
+        return (grounded_at(status, origin) and guarded_status_ok(status)
+                and bool(status.get("ready")) and status.get("alive", True) and not state.in_safe_mode)
+
+    def dig_cut(target: list[int], collect: bool, *, retry: bool = False) -> Generator[dict, None, dict]:
+        # Do not let drop pathfinding pull a guarded miner into a half-cut column.
+        try:
+            with track_local_mutation(ex, state, target, dimension=str(start.get("dimension") or "overworld")):
+                if guarded or retry:
+                    return ex.dig(target, collect=collect, stop_on=("hurt", "death"), retries=0)
+                return ex.dig(target, collect=collect, stop_on=("hurt", "death"))
+        except Replan as exc:
+            code, _ = failure(exc)
+            if code == "dig_unconfirmed" or (guarded and code in _CUT_REPLAN_CODES):
+                yield rec("dig", pos=target, collect=collect, error_code=code)
+            raise
+
+    def cut_with_confirmation(
+        cell: Cell, target: list[int], name: str, collect: bool, picks: frozenset[str], receipt_pick: str,
+    ) -> Generator[dict, None, dict]:
+        try:
+            return (yield from dig_cut(target, collect))
+        except Replan as exc:
+            if failure(exc)[0] != "dig_unconfirmed":
+                raise
+            status = state.refresh_status(ex.client, max_age_s=0)
+            if not recovery_status_ok(status):
+                raise
+            # §4.2: a delayed server update can arrive after the error. Force a
+            # per-cell read, bypassing both terrain caches and updating the voxel snapshot.
+            block = observe_block(ex, cell, force=True)
+            if _dry_name(block) == name and block.get("diggable") is not False:
+                time.sleep(0.2)
+                status = state.refresh_status(ex.client, max_age_s=0)
+                if not recovery_status_ok(status):
+                    raise
+                block = observe_block(ex, cell, force=True)
+                if _dry_name(block) == name and block.get("diggable") is not False:
+                    # Unlike nav.dig_with_recovery, the staircase cannot change its stance.
+                    if before_dig is not None:
+                        state.refresh_inventory(ex.client)
+                        if (yield from before_dig(cell)) is False:
+                            raise MineStepUnsafe("budget", "探矿阶梯补挖余量不足，停止开凿") from exc
+                        status = state.refresh_status(ex.client, max_age_s=0)
+                        if not recovery_status_ok(status):
+                            raise
+                        _require_mining_pick(ex, state, status, picks, receipt_pick)
+                    column = _mine_column(ex, pos, force=True)
+                    check_column(status, column, "补挖前")
+                    if not can_reach_block(ex, status, cell, reject_waterlogged=True):
+                        raise
+                    block = observe_block(ex, cell, force=True)
+                    if (_dry_name(block) == name and block.get("diggable") is not False
+                            and (not guarded or block.get("harvest_tool_ok") is not False)
+                            and recovery_status_ok(state.st)):
+                        card_hit("C-506", "目标仍在且原站位安全，探矿阶梯仅补挖一次")
+                        return (yield from dig_cut(target, collect, retry=True))
+            if _dry_name(block) in _CLEAR_AIR and recovery_status_ok(state.st):
+                card_hit("C-506", "探矿阶梯复查确认目标已清空，跳过补挖")
+                return {"dug": name, "confirmed_by": "get_block"}
+            raise
 
     def restore_stance(status: dict, column: _ColumnSnapshot, phase: str, message: str,
                        *, cleared: bool = False) -> Generator[dict, None, tuple[dict, _ColumnSnapshot]]:
@@ -669,20 +734,17 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             if required and not collect and name.endswith("_ore"):
                 card_hit("C-281", f"必切副矿 {name} 关闭挖掘内拾取")
         try:
-            # Do not let drop pathfinding pull the bot into a half-cut column.
-            with track_local_mutation(ex, state, target, dimension=str(current.get("dimension") or "overworld")):
-                if guarded:
-                    result = ex.dig(target, collect=False, stop_on=("hurt", "death"), retries=0)
-                else:
-                    result = ex.dig(target, collect=collect, stop_on=("hurt", "death"))
+            result = yield from cut_with_confirmation(cell, target, name, collect, picks, receipt_pick)
+        except MineStepUnsafe:
+            raise
         except Replan as exc:
             code, _ = failure(exc)
-            if guarded and code in {"dig_unconfirmed", "out_of_reach", "protected_region"}:
-                yield rec("dig", pos=target, collect=False, error_code=code)
+            if code not in _CUT_REPLAN_CODES:
+                raise
             after_err = state.refresh_status(ex.client, max_age_s=0)
             state.refresh_inventory(ex.client)
-            if (code in {"dig_unconfirmed", "out_of_reach", "protected_region"}
-                    and grounded_at(after_err, origin) and (not guarded or guarded_status_ok(after_err))):
+            if (recovery_status_ok(after_err) if code == "dig_unconfirmed" else
+                    grounded_at(after_err, origin) and (not guarded or guarded_status_ok(after_err))):
                 raise MineStepUnsafe("cut", f"探矿阶梯开凿 {target} 返回 {code}，改试其他方向") from exc
             raise
         yield rec("dig", result, pos=target, collect=collect)

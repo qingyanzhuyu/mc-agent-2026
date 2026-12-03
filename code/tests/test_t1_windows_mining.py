@@ -358,12 +358,13 @@ class MineStepTests(unittest.TestCase):
             drive(mine_step(ex, state, (1, 63, 0)), ex)
         self.assertEqual(ex.acts, [])
 
-    def test_mine_step_dig_unconfirmed_raises_cut_unsafe_unless_moved(self):
+    def test_mine_step_persistent_dig_unconfirmed_raises_cut_unsafe_unless_moved(self):
         world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks={(1, y, 0): "stone" for y in range(62, 66)})
         world.queue("equip", {"equipped": "iron_pickaxe"})
-        world.queue("dig", ApiError("dig_unconfirmed", "unconfirmed", {"pos": [1, 65, 0], "eye_dist": 4.8}))
+        world.queue("dig", ApiError("dig_unconfirmed", "first attempt unconfirmed"),
+                    ApiError("dig_unconfirmed", "retry unconfirmed"))
         ex, state = world.session()
-        with self.assertRaises(MineStepUnsafe) as caught:
+        with patch("mcagent.skills.mining.time.sleep"), self.assertRaises(MineStepUnsafe) as caught:
             drive(mine_step(ex, state, (1, 63, 0)), ex)
         self.assertEqual(caught.exception.stage, "cut")
         world.assert_exhausted()
