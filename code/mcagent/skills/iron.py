@@ -29,7 +29,7 @@ from .field import (
     DropPickupUnconfirmed, LocalMoveMiss, _drop_name, _grounded, clear_placement_cover,
     collect_drops, is_placement_space, move_local, scan_entities, settle_local_status,
 )
-from .furnace import collect_furnace, load_furnace
+from .furnace import collect_furnace, load_furnace, reclaim_empty_furnace
 from .furnace_lease import (
     EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, IRON_LEASE_RADIUS, IRON_LEASE_RETRY_RADIUS,
     FurnaceLease, IronWindowDeferred, SMELTING_STATIONS,
@@ -86,7 +86,6 @@ from .sightline import (
 from .survival_food import inventory_food_restore
 from .voxel_cache import Cell, has_batch_get_blocks, track_local_mutation, voxel_cache_for
 from .windows import _put, window_amount, window_section, window_view
-from .workstations import reclaim_field_station
 from .world_memo import memo_for
 
 if TYPE_CHECKING:
@@ -2205,6 +2204,7 @@ class SmeltIron(Skill):
                                    reject_waterlogged=True):
                 raise _TripRetreat("失去熔炉视线，保留租约")
         before = state.count("iron_ingot")
+        had_bucket = lease.returns_empty_bucket
         if wait:
             yield from self._poll_and_take(
                 ex, state, list(lease.pos), {"pos": list(lease.pos)}, lease.count, since=self._trip_lease_since,
@@ -2225,14 +2225,16 @@ class SmeltIron(Skill):
             yield from self._handoff_to_copper(
                 ex, state, lease.pos, lease.station_kind, dimension=lease.dimension, burn_fuel=lease.burn_fuel,
             )
-        if (self._trip_lease is None and self._trip_portable == lease.pos
-                and lease_book_for(state).get_lease(lease.pos, dimension=lease.dimension) is None
-                and sum(trip_picks(state)) > self._trip_reserve(state) and _ore_batch_reach(ex, state.st, lease.pos)):
-            view = yield from _inspect_station(ex, state, {"pos": list(lease.pos)}, station_kind=lease.station_kind)
-            if not any(window_section(view, section) for section in ("input", "output", "fuel")):
-                if (yield from reclaim_field_station(ex, state, lease.station_kind, lease.pos, dimension=lease.dimension,
-                                                     newly_placed=True, furnace_emptied=True)):
-                    self._trip_portable = None
+        portable = self._trip_portable == lease.pos
+        last_batch = (not resume and not retreat
+                      and (self._trip_smelted >= self._trip_target or not self.has_iron_input(state)))
+        if (self._trip_lease is None and (portable or last_batch)
+                and (gained or (had_bucket and not lease.returns_empty_bucket))
+                and sum(trip_picks(state)) > self._trip_reserve(state)):
+            if (yield from reclaim_empty_furnace(
+                ex, state, lease.station_kind, lease.pos, scope=self._trip_scope, newly_placed=portable,
+            )) and portable:
+                self._trip_portable = None
         if resume and not (yield from self._trip_walk_to(ex, state, origin)):
             raise _TripRetreat("收铁后无法安全返回采矿站位")
 
@@ -4639,6 +4641,7 @@ class SmeltIron(Skill):
             if self.prospecting_cooling():
                 card_hit("C-148", "探矿冷却中，领取到期铁锭租约")
             had_bucket = ready.returns_empty_bucket
+            scope = state.world_scope()
             collected = yield from collect_smelt_lease(ex, state, ready)
             self._phase_lease = ready
             self._picked_up_bucket = had_bucket and not ready.returns_empty_bucket
@@ -4647,18 +4650,30 @@ class SmeltIron(Skill):
                 yield from self._handoff_to_copper(
                     ex, state, ready.pos, ready.station_kind, dimension=ready.dimension, burn_fuel=ready.burn_fuel,
                 )
+            if collected or self._picked_up_bucket:
+                yield from reclaim_empty_furnace(
+                    ex, state, ready.station_kind, ready.pos, scope=scope, newly_placed=ready.newly_placed,
+                )
             return
         if self.args["collect_only"]:
             raise Replan("附近没有到期的铁锭熔炉租约")
         if (not self.has_iron_input(state)
                 and not any(state.count(s) >= 1 for s in stations_for_item("raw_iron"))):
+            scope = state.world_scope()
             recovered = yield from self._recover_placed_furnace(ex, state)
-            if state.count("iron_ingot") - start_ingots >= target_count:
-                if recovered is not None and not restoring_pick:
-                    pos, kind, dim, view, burn_fuel = recovered
-                    yield from self._handoff_to_copper(
+            reached_goal = state.count("iron_ingot") - start_ingots >= target_count
+            if recovered is not None:
+                pos, kind, dim, view, burn_fuel = recovered
+                if reached_goal and not restoring_pick:
+                    action_epoch = state._action_epoch
+                    if (yield from self._handoff_to_copper(
                         ex, state, pos, kind, dimension=dim, view=view, burn_fuel=burn_fuel,
-                    )
+                    )):
+                        return
+                    if state._action_epoch != action_epoch:
+                        view = None  # 转装铜料可能只完成了部分炉窗操作。
+                yield from reclaim_empty_furnace(ex, state, kind, pos, scope=scope, view=view)
+            if reached_goal:
                 return
         reason, surface_only = self._start_check(state)
         if reason:
@@ -4754,7 +4769,8 @@ class SmeltIron(Skill):
             pos = yield from self._furnace(ex, state, excluded=failed_furnaces)
             target = {"pos": pos}
             station_kind = getattr(self, "_station_kind", "furnace")
-            dim = state.world_scope()[0]
+            scope = state.world_scope()
+            dim = scope[0]
             existing = book.get_lease(pos, dimension=dim)
             if existing is not None and existing.expected_output == "iron_ingot":
                 raise Replan(f"熔炉 {pos} 已有活跃铁锭租约，停止开窗和装料")
@@ -4790,6 +4806,9 @@ class SmeltIron(Skill):
             view = result["view"]
             count -= max(0, state.count("iron_ingot") - before)
             if count <= 0:
+                yield from reclaim_empty_furnace(
+                    ex, state, station_kind, pos, scope=scope, view=view, newly_placed=self._furnace_newly_placed,
+                )
                 return
             plan, _ = _fuel_batches(state.count, _fuels_for(state), count)
         # 每次只放当前批次原料，避免剩余燃烧时间提前吃掉下一批材料。
@@ -4828,9 +4847,13 @@ class SmeltIron(Skill):
                         "count": lease.count, "ready_at": lease.ready_at,
                         "returns_empty_bucket": lease.returns_empty_bucket,
                     })
-                elif collected and not took_copper_furnace:
-                    yield from self._handoff_to_copper(
-                        ex, state, pos, station_kind, dimension=dim, burn_fuel=burn_fuel,
+                elif collected:
+                    if not took_copper_furnace:
+                        yield from self._handoff_to_copper(
+                            ex, state, pos, station_kind, dimension=dim, burn_fuel=burn_fuel,
+                        )
+                    yield from reclaim_empty_furnace(
+                        ex, state, station_kind, pos, scope=scope, newly_placed=self._furnace_newly_placed,
                     )
                 return
             if restoring_pick:
@@ -4847,33 +4870,19 @@ class SmeltIron(Skill):
             if fuel == "lava_bucket" and view and window_amount(view, "fuel", "bucket") > 0:
                 bucket_res = yield from _collect_station(
                     ex, state, target, item="bucket", section="fuel", view=view,
-                    station_kind=station_kind, inspect_after=False, require_empty=False,
+                    station_kind=station_kind, inspect_after=batch_index < len(plan), require_empty=False,
                 )
                 reuse_view = None  # Fuel slot changed; reobserve before reusing.
-                if bucket_res.get("view") is not None:
-                    view = bucket_res["view"]
+                view = bucket_res["view"] or bucket_res["receipt"].get("window")
+        action_epoch = state._action_epoch
         if not restoring_pick and not took_copper_furnace and (yield from self._handoff_to_copper(
             ex, state, pos, station_kind, dimension=dim, view=reuse_view, burn_fuel=burn_fuel,
         )):
             return
-        if getattr(self, "_furnace_newly_placed", False):
-            dim_now = str((state.st or {}).get("dimension") or "overworld")
-            emptied = (
-                isinstance(view, dict)
-                and not window_section(view, "input")
-                and not window_section(view, "output")
-                and not window_section(view, "fuel")
-            )
-            if emptied:
-                yield from reclaim_field_station(
-                    ex,
-                    state,
-                    station_kind,
-                    pos,
-                    dimension=dim_now,
-                    newly_placed=True,
-                    furnace_emptied=True,
-                )
+        yield from reclaim_empty_furnace(
+            ex, state, station_kind, pos, scope=scope, newly_placed=self._furnace_newly_placed,
+            view=view if state._action_epoch == action_epoch else None,
+        )
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
         if getattr(self, "_trip_smelted", 0) or state.count("iron_ingot") > before_counts.get("iron_ingot", 0):
