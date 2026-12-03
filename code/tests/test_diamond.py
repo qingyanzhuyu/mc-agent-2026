@@ -1612,6 +1612,129 @@ class DiamondTests(unittest.TestCase):
         self.assertTrue(all(y == -20 for _, y, _ in landings), landings)
         self.assertEqual(state.count("diamond"), 1)
 
+    def test_known_ore_approach_stops_without_wear_for_horizontal_or_downhill_route(self):
+        origin = (0, -20, 0)
+        for ore in ((0, -19, -12), (0, -26, -2)):
+            with self.subTest(ore=ore):
+                blocks = {(x, y, z): "deepslate" for x in range(-2, 5)
+                          for y in range(-28, -16) for z in range(-14, 3)}
+                blocks[origin] = blocks[(0, -19, 0)] = "air"
+                blocks[ore] = "deepslate_diamond_ore"
+                world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+                world.exposed.append(ore)
+                world.picks[IRON] = 10
+                ex, state = world.session()
+
+                with self.assertRaises(MiningToolUnavailable):
+                    drive(MineDiamond(count=1), ex, state)
+
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(world.picks[IRON], 10)
+                self.assertEqual([entry.pos for entry in memo_for(state).query("diamond_ore_known")], [ore])
+
+    def test_deferred_ore_requires_replacement_even_above_generic_pick_threshold(self):
+        ore = (0, -19, -12)
+        world = ProspectWorld(start=(0.5, -20, 0.5), blocks={
+            (0, -21, 0): "deepslate", ore: "deepslate_diamond_ore",
+        }, exposures={})
+        world.exposed.append(ore)
+        world.picks[IRON] = 20
+        world.items.update(iron_ingot=3, stick=2)
+        ex, state = world.session()
+        with self.assertRaises(MiningToolUnavailable):
+            drive(MineDiamond(count=1), ex, state)
+        self.assertFalse(MineDiamond(count=1).can_start(state))
+        self.assertTrue(make("craft_iron_gear", {"item": IRON}).can_start(state))
+
+        world.picks[IRON] = 26  # Exactly the estimated budget for 12 horizontal blocks.
+        state.set_inventory(world.inventory())
+        self.assertTrue(MineDiamond(count=1).can_start(state))
+
+    def test_guided_cut_rechecks_reserve_after_first_dig(self):
+        for ore in ((0, -19, -6), (0, -25, -2)):
+            with self.subTest(ore=ore):
+                blocks = {(x, y, z): "deepslate" for x in range(-3, 4)
+                          for y in range(-27, -16) for z in range(-8, 4)}
+                blocks[(0, -20, 0)] = blocks[(0, -19, 0)] = "air"
+                blocks[ore] = "deepslate_diamond_ore"
+                world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+                world.exposed.append(ore)
+                ex, state = world.session()
+                skill = MineDiamond(count=1)
+                self.addCleanup(skill.abort)
+                self.assertFalse(skill.step(ex, state))
+                self.assertEqual(skill.last["op"], "dig")
+                world.picks[IRON] = 2
+
+                with self.assertRaises(MiningToolUnavailable):
+                    drive(skill, ex, state)
+                self.assertEqual(ex.acts, ["dig"])
+                self.assertEqual(world.picks[IRON], 2)
+                self.assertEqual([entry.pos for entry in memo_for(state).query("diamond_ore_known")], [ore])
+
+    def test_night_pause_returns_to_known_ore_via_old_stairs_in_daylight(self):
+        route = [(0, -18, 2), (0, -19, 1), (0, -20, 0)]
+        origin, ore = route[-1], (0, -19, -5)
+        blocks = {(x, y, z): "deepslate" for x in range(-3, 4)
+                  for y in range(-24, -14) for z in range(-8, 5)}
+        for x, y, z in route:
+            for dy in range(2 if (x, y, z) == route[0] else 3):
+                blocks[(x, y + dy, z)] = "air"
+        blocks[ore] = "deepslate_diamond_ore"
+        world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+        world.exposed.append(ore)
+        world.st.update(is_day=False, time_of_day=15000)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(route[0], lowest_pos=origin, heading=(0, -1), route=route)
+        skill = MineDiamond(count=1)
+        self.addCleanup(skill.abort)
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(skill.last["op"], "dig")
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 10}
+
+        with self.assertRaises(EnvBlocked) as paused:
+            drive(skill, ex, state)
+        self.assertEqual(paused.exception.wake_on, "day")
+        self.assertIn(str(ore), str(paused.exception))
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual([entry.pos for entry in memo.query("diamond_ore_known")], [ore])
+
+        # Simulate retreat: no scan at the old stance will report the deferred ore.
+        world.exposed.clear()
+        world.st.update(pos=[0.5, -18, 2.5], is_day=True, time_of_day=1000)
+        world.st.pop("nearest_hostile")
+        state.set_status(world.status())
+        actions = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual(tuple(map(floor, actions[0]["pos"])), origin)
+        self.assertIn("iron_mine_resume", [row["op"] for row in actions])
+        self.assertEqual(actions[0]["op"], "move_to")
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertNotIn(ore, world.blocks)
+        self.assertEqual(memo.query("diamond_ore_known"), [])
+
+    def test_known_nearby_diamond_takes_priority_over_descending_the_rest_of_the_shaft(self):
+        route = [(0, -19, 1), (0, -20, 0), (0, -21, -1), (0, -22, -2)]
+        ore = (-2, -19, 0)
+        blocks = {(x, y, z): "deepslate" for x in range(-4, 4)
+                  for y in range(-25, -16) for z in range(-4, 4)}
+        for x, y, z in route:
+            for dy in range(3):
+                blocks[(x, y + dy, z)] = "air"
+        blocks[(-1, -19, 0)] = "air"
+        blocks[ore] = "deepslate_diamond_ore"
+        world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(route[0], lowest_pos=route[-1], heading=(0, -1), route=route)
+        memo.record_seen("diamond_ore_known", "deepslate_diamond_ore", ore)
+
+        actions = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([(row["op"], tuple(row["pos"])) for row in actions], [("dig", ore)])
+        self.assertEqual(state.count("diamond"), 1)
+
     def test_night_approaches_close_diamond_only_with_dry_enclosed_footing(self):
         origin, ore = (0, -20, 0), (0, -19, -6)
         for hazard in ("air", "water", "gravel", "cave_air"):

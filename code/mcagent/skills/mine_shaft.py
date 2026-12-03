@@ -1107,6 +1107,7 @@ def plug_or_detour_water(
     solid: frozenset[str] = SOLID_SUPPORT, allowed_picks: frozenset[str] = STONE_OR_BETTER_PICKS,
     visited: Collection[tuple[int, int]] = (), excluded_cols: Collection[tuple[int, int]] = (),
     plug: bool = True,
+    before_action: Callable[[dict, Cell | None], None] | None = None,
 ) -> Generator[dict, None, tuple[bool, tuple[int, int]]]:
     """遇水先封堵，失败则侧向开凿 1–2 格，避开已走或已封堵的 (x, z) 列。"""
     ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
@@ -1147,7 +1148,9 @@ def plug_or_detour_water(
             if not safe_horizontal_cell(ex, nxt, solid=solid):
                 break
             try:
-                yield from horizontal_step(ex, state, nxt, allowed_picks=allowed_picks, solid=solid)
+                yield from horizontal_step(
+                    ex, state, nxt, allowed_picks=allowed_picks, solid=solid, before_action=before_action,
+                )
             except MineStepUnsafe:
                 if step_num == 1 and _cur_cell(ex, state)[1] == (ox, oy, oz):
                     break
