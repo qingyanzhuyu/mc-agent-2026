@@ -612,6 +612,15 @@ def _natural_mine_roof(ex: Executor, pos: Sequence[float]) -> bool | None:
     return _has_broad_natural_ceiling(ex, cell)
 
 
+def observed_missing_mine_roof(state: State, pos: Sequence[float]) -> bool:
+    """Veto a known open overhead column at dispatch without falling back to point reads."""
+    if (view := state.terrain_view) is None:
+        return False
+    cells = _ceiling_cells(*block_cell(pos))
+    names = view.prefetch_names(cells, dimension="overworld")
+    return _match_ceiling_names((names.get(c, "") for c in cells), _NATURAL_MINE_CEILING.__contains__) is False
+
+
 def record_scout_mine_return(
     ex: Executor, state: State, pos: Sequence[float], *, scope: tuple[str, int, int], surfaced: bool,
 ) -> None:

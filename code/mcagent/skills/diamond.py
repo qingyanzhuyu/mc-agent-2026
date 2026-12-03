@@ -29,8 +29,8 @@ from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare
 from .mine_return import (
     _dry_reentry_cells, _natural_mine_roof, _stair_edge, carve_crafting_table_recess,
     continuing_dry_descent, has_open_mine_ceiling,
-    is_in_known_mine, prepare_crafting_table_spot, record_mine_trail, recorded_mine_waypoints,
-    recorded_workings, redirect_directions,
+    is_in_known_mine, observed_missing_mine_roof, prepare_crafting_table_spot, record_mine_trail,
+    recorded_mine_waypoints, recorded_workings, redirect_directions,
 )
 from .mine_shaft import (
     DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DIAMOND_LAYER_Y, _same_descent_context,
@@ -2659,6 +2659,31 @@ def _known_stored_diamonds(state, dimension: str) -> int:
     return 0
 
 
+_NIGHT_CRAFT_PREDICATE = "night_work_safe"
+_NIGHT_CRAFT_BLOCK = "夜间矿口/矿道外围安全条件不足，待避难封洞或天亮后合成"
+
+
+def _diamond_craft_night_block(state, st) -> str:
+    if (is_night_shelter_window(st) and st.get("pos") and shelter_at_stance(state, st) is None
+            and is_in_known_mine(state, st["pos"])
+            and (not safe_for_night_work(state, st, clear_dist=12.0)
+                 or observed_missing_mine_roof(state, st["pos"]))):
+        card_hit("C-827", "已知矿口夜间敌情或顶板不安全，不派发钻装合成")
+        return _NIGHT_CRAFT_BLOCK
+    return ""
+
+
+def _defer_diamond_night_craft():
+    card_hit("C-827", "夜间矿口未通过开工复核，钻装合成挂起且未发作业动作")
+    raise EnvBlocked(_NIGHT_CRAFT_BLOCK, missing_predicate=_NIGHT_CRAFT_PREDICATE,
+                     searched_volume="站位自然矿顶及周围 12 格敌情", wake_on="chunk_moved")
+
+
+def diamond_craft_hold_released(error: EnvBlocked, state: State, st: Mapping) -> bool:
+    return (error.missing_predicate == _NIGHT_CRAFT_PREDICATE and st.get("ready") is True
+            and (not is_night_shelter_window(st) or shelter_at_stance(state, st) is not None))
+
+
 @register
 class CraftDiamondGear(Skill):
     name = "craft_diamond_gear"
@@ -2686,7 +2711,7 @@ class CraftDiamondGear(Skill):
                 card_hit("C-226", "现有钻石不足任一未拥有钻装的最低配方，拒绝合成")
             return f"背包和已知营地箱钻石不足，至少需要 {minimum} 颗"
         if any(diamond_gear_inputs_ready(item, state, stored_diamonds=stored) for item in missing):
-            return ""
+            return _diamond_craft_night_block(state, st)
         return "背包及已知营地箱的钻石或木料不足，尚不能制作缺少的钻石装备"
 
     def can_start(self, state) -> bool:
@@ -2702,7 +2727,7 @@ class CraftDiamondGear(Skill):
             ingredient, available, needed = missing
             card_hit("C-226", f"{item} 配方缺 {ingredient}（{available}/{needed}），拒绝合成")
             return False
-        return True
+        return not _diamond_craft_night_block(state, st)
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -2730,6 +2755,11 @@ class CraftDiamondGear(Skill):
         shelter = shelter_at_stance(state, status)
         in_mine = dim == "overworld" and is_in_known_mine(state, status["pos"])
         night_work = in_mine and is_night_shelter_window(status)
+        if shelter is None and night_work and (
+            not safe_for_night_work(state, status, clear_dist=12.0)
+            or _natural_mine_roof(ex, status["pos"]) is not True
+        ):
+            _defer_diamond_night_craft()
         enclosed = None
         if shelter is None and in_mine:
             if night_work:
@@ -2737,6 +2767,7 @@ class CraftDiamondGear(Skill):
             elif _shelter_trail(state, status)[0] is not None:
                 card_hit("C-778", "白天在旧避难矿道按正常矿道流程合成钻装")
         scope, stance = state.world_scope(), _cell(status["pos"])
+        start_actions = ex.n_actions
 
         def check_local_worksite():
             st = _safe_status(ex, state, dim)
@@ -2745,6 +2776,8 @@ class CraftDiamondGear(Skill):
             if (sealed_site := shelter or enclosed) is not None:
                 _require_diamond_shelter_seal(ex, state, sealed_site, st)
             if (night_work or enclosed is not None) and not safe_for_night_work(state, st, clear_dist=12.0):
+                if shelter is None and ex.n_actions == start_actions:
+                    _defer_diamond_night_craft()
                 raise Replan("夜间矿道作业安全条件已变化")
 
         names = _gear_alternatives(item)

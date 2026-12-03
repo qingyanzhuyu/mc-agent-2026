@@ -32,6 +32,7 @@ from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
+from ..skills.diamond import diamond_craft_hold_released
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.escape import (
     CoveredWaterRetreat, covered_water_recovery_pending, open_water_surface_cooling, passive_douse_deferred,
@@ -1009,12 +1010,19 @@ class _EnvironmentBlock:
     def refresh(self, state: State, status: dict, current: Optional[_ChunkPosition], *, read_only: bool = False) -> None:
         self._expire(self.clock())
         for cell, site in tuple(self.blocked_sites.items()):
+            if diamond_craft_hold_released(site.error, state, status):
+                if not read_only:
+                    card_hit("C-827", "已入避难所或离开夜间窗口，原区块恢复钻装合成资格")
+                self._forget(cell)
+                continue
             updated = site.update_inventory(state)
             if updated is None:
                 self._forget(cell)
             elif updated is not site:
                 self.blocked_sites[cell] = updated
-        if self.pending is not None and self.pending.error.missing_predicate == "mine_exit_pickaxe":
+        if self.pending is not None and diamond_craft_hold_released(self.pending.error, state, status):
+            self.pending = None
+        elif self.pending is not None and self.pending.error.missing_predicate == "mine_exit_pickaxe":
             cooling_site = mine_exit_pick_recovery_cooling(state) and self.pending.observation == (
                 state.world_scope(), block_cell(state.pos),
             )

@@ -3083,6 +3083,64 @@ class DiamondTests(unittest.TestCase):
         self.assertTrue(diamond_armor_equipped("diamond_chestplate", state))
         world.assert_exhausted()
 
+    def test_night_mine_mouth_blocks_diamond_crafting_before_any_action(self):
+        table, stance = (6, 69, 5), (5.5, 69.0, 5.5)
+        for hostile in ({"name": "zombie", "dist": 11.0}, None):
+            with self.subTest(hostile=hostile):
+                blocks = {(5, 68, 5): "stone", table: "crafting_table"}
+                if hostile:
+                    blocks.update(dict.fromkeys(((5, 71, 5), (3, 71, 5), (7, 71, 5),
+                                                (5, 71, 3), (5, 71, 7)), "stone"))
+                world = DiamondWorld(items={"diamond": 4}, blocks=blocks, exposed=(table,))
+                world.st.update(pos=list(stance), is_day=False, time_of_day=15000, nearest_hostile=hostile)
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft((4, 70, 5), lowest_y=69, lowest_pos=(5, 69, 5), heading=(1, 0))
+                if not hostile:
+                    gateway = _MiningGateway()
+                    gateway.position = list(stance)
+                    gateway.blocks.update(blocks)
+                    client = Client(Config("http://example.invalid", "", "", block_cache_ttl_s=15), log=lambda _: None)
+                    self.addCleanup(client.session.close)
+                    client._call = gateway
+                    client.status()
+                    state.terrain_view = client.terrain_view
+                skill = CraftDiamondGear(item="diamond_boots")
+
+                self.assertIn("安全", skill.blocked(state))
+                self.assertFalse(skill.can_start(state))
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(skill.run(ex, state), ex)
+                self.assertEqual(blocked.exception.missing_predicate, "night_work_safe")
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(state.count("diamond"), 4)
+
+    def test_night_crafting_hold_releases_in_same_chunk_at_dawn_or_in_shelter(self):
+        for dawn in (True, False):
+            with self.subTest(dawn=dawn):
+                world = DiamondWorld(items={"diamond": 4}, blocks={TABLE: "crafting_table"}, exposed=(TABLE,))
+                world.st.update(is_day=False, time_of_day=15000)
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft((1, -52, 0), lowest_y=-53, lowest_pos=(0, -53, 0))
+                skill = CraftDiamondGear(item="diamond_boots")
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(skill.run(ex, state), ex)
+                planner = RulePlanner(target_goal="shiny_gear")
+                planner.record_environment_block(skill, blocked.exception, state)
+                planner.refresh_environment_blocks(state)
+                self.assertIsNotNone(planner.environment_block(skill.goal))
+
+                if dawn:
+                    world.st.update(is_day=True, time_of_day=1000)
+                    state.set_status(world.status())
+                else:
+                    state.set_sealed_shelter({
+                        "pos": START, "dim": "overworld", "kind": "dig2", "cap": (0, -51, 0),
+                    })
+                planner.refresh_environment_blocks(state)
+                self.assertIsNone(planner.environment_block(skill.goal))
+                self.assertTrue(skill.can_start(state))
+
     def test_diamond_gear_uses_only_verified_worksite_in_and_below_sealed_pit(self):
         for below in (False, True):
             for cap in ("cobblestone", "air"):
