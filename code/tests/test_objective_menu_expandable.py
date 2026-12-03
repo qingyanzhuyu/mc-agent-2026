@@ -306,6 +306,37 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         decision = planner._choose_goal_or_fallback(self.state, None)
         self.assertEqual(getattr(decision.skill, "name", None), "mine_stone", decision.reason)
 
+    def test_missing_bed_and_wool_do_not_drive_daytime_scouting(self):
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        self.inventory(oak_planks=8, stone_pickaxe=1, cobblestone=16)
+        registry = {name: REGISTRY[name] for name in ("sleep_in_bed", "scout_island")}
+        planner = RulePlanner(ledger=(GOAL_MAP["sleep_in_bed"],), registry=registry, clock=lambda: 0.0)
+
+        for i in range(55):
+            decision = planner.choose(self.state)
+            self.assertEqual(getattr(decision.skill, "name", None), "scout_island" if i < 4 else None)
+            if decision.skill is not None:
+                self.assertNotIn("sleep_in_bed", decision.reason)
+
+    def test_unranked_low_ground_scout_uses_backoff(self):
+        self.state.set_status({**self.status, "pos": [0.5, 57, 0.5], "is_day": True, "time_of_day": 5000})
+        self.inventory(oak_planks=8, stone_pickaxe=1, cobblestone=16)
+        now = 0.0
+        planner = RulePlanner(ledger=(), registry={"scout_island": REGISTRY["scout_island"]}, clock=lambda: now)
+
+        for _ in range(4):
+            self.assertEqual(planner.choose(self.state).skill.name, "scout_island")
+        waiting = planner.choose(self.state)
+        self.assertIsNone(waiting.skill)
+        self.assertEqual(waiting.cooldown_remaining_s, 45.0)
+
+        now = 44.0
+        self.state.set_status({**self.state.st, "pos": [8.5, 57, 8.5]})
+        self.assertIsNone(planner.choose(self.state).skill)
+        now = 45.0
+        self.assertEqual(planner.choose(self.state).skill.name, "scout_island")
+        self.assertIsNone(planner.choose(self.state).skill)
+
     def test_taming_requires_recent_matching_untamed_entity_in_range(self):
         goal = GOAL_MAP["tame_an_animal"]
         planner = RulePlanner(ledger=(goal,), target_goal=goal.id)

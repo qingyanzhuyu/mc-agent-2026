@@ -4029,13 +4029,17 @@ class RulePlanner:
                     return self._environment_stall(
                         state, None, ranked_goal_id=ranked_goal_id, routine_explore_exhausted=True,
                     )
-            if candidate is not None and skill is candidate[0]:
+            alternating = candidate if candidate is not None and skill is candidate[0] else None
+            if alternating is not None or ranked_goal_id is None:
                 remaining = self._routine_explore.admit(state, self._clock())
                 if remaining is not None:
+                    if alternating is None:
+                        card_hit("C-704", "无可推进目标，低位探图也遵守无新发现退避")
                     # This wait must not trigger tactical cooldown clearing or another relocation.
                     return PlanDecision(None, "idle", "常规探图无新发现，暂缓再次外扩",
                                         cooldown_remaining_s=remaining, idle_wake_on=ROUTINE_EXPLORE_WAKE)
-                self._record_explore_fallback_dispatch(candidate[1])
+                if alternating is not None:
+                    self._record_explore_fallback_dispatch(alternating[1])
             if ranked_goal_id is not None:
                 self._routine_explore_counts[key] = attempts + 1
             return PlanDecision(skill, "rule", reason, routine_fallback=True)
@@ -4113,11 +4117,18 @@ class RulePlanner:
         opportunity_reasons: list[tuple[str, str]] = []
         ranked = self._rank(state, opportunity_reasons=opportunity_reasons, record_env_miss=True)
         explore_reason = ""
+        sleep_wait_reason = ""
         if not ranked:
-            # 驯服等已观测机会，不为找驯服物或动物触发定向外迁。
-            explore_reason = next((reason for gid, reason in opportunity_reasons if gid != "tame_an_animal"), "")
+            # 驯服和备床等已观测机会，不单为缺动物或材料而盲探。
+            explore_reason = next(
+                (reason for gid, reason in opportunity_reasons if gid not in ("tame_an_animal", "sleep_in_bed")), "",
+            )
             if opportunity_reasons and not explore_reason:
-                card_hit("C-524", "只有驯服机会缺失，不以此触发外迁")
+                sleep_wait_reason = next((reason for gid, reason in opportunity_reasons if gid == "sleep_in_bed"), "")
+                if sleep_wait_reason:
+                    card_hit("C-704", "睡眠机会不足，不以此触发外迁")
+                else:
+                    card_hit("C-524", "只有驯服机会缺失，不以此触发外迁")
         if ranked or explore_reason or (iron_rush and not self.target_goal):
             cooling_goal_id: Optional[str] = None
             shortest_cooldown = None
@@ -4246,7 +4257,10 @@ class RulePlanner:
             return shelter_fallback
 
         if self.target_goal:
-            if self.blocked_targets(state, self.target_goal, refresh=False):
+            if blocked := self.blocked_targets(state, self.target_goal, refresh=False):
+                if len(blocked) == 1 and isinstance(pause := blocked.get(SleepInBed.name), BedWindowPause):
+                    card_hit("C-704", "聚焦睡眠仅等待时间窗口，不离开已知床位外迁")
+                    return PlanDecision(None, "idle", "等待睡眠窗口开放", idle_wake_on=pause.wake_on)
                 if is_underground(state):
                     return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
                 if (ocean := self._campaign_explore_decision(state, None, "", None)) is not None:
@@ -4304,7 +4318,7 @@ class RulePlanner:
         return PlanDecision(
             None,
             "idle",
-            f"无符合 verified={self.min_verified} 且可启动的兜底技能",
+            sleep_wait_reason or f"无符合 verified={self.min_verified} 且可启动的兜底技能",
             cooldown_blocked=fb_cooling is not None,
             cooldown_remaining_s=fb_cooling,
         )

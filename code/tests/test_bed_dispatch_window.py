@@ -93,6 +93,7 @@ class BedDispatchWindowTests(unittest.TestCase):
                                     idle_sleep_s=0)
                 result = MainLoop(world, state, ex, planner, config=config, log=lambda *_: None).run()
                 self.assertEqual(ex.acts.count("interact"), 1)
+                self.assertNotIn("move_to", ex.acts[ex.acts.index("interact") + 1:])
                 self.assertEqual(result.skills_replan, 0)
                 self.assertEqual(planner.rules.ep_goal_fails.get(SLEEP, 0), 0)
                 self.assertEqual(planner.rules.ep_goal_elapsed.get(SLEEP, 0), 0)
@@ -102,7 +103,6 @@ class BedDispatchWindowTests(unittest.TestCase):
                     state.set_status(world.status())
                     self.assertEqual(SLEEP in planner.blocked_targets(state, SLEEP), blocked)
                 self.assertIsNone(planner.rules.choose_for_objective(state).skill)
-                # The loop may scout while sleep is deferred. Retry from the known bed.
                 world.st.update(time_of_day=12600, pos=bedside)
                 state.set_status(world.status())
                 self.assertEqual(planner.rules.choose_for_objective(state).skill.name, SLEEP)
