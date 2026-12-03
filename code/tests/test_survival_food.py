@@ -11,8 +11,10 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
-from mcagent.skills.testing import drive
+from mcagent.skills.base import rec
+from mcagent.skills.combat_control import ChaseResult
 from mcagent.skills.survival_food import GatherFood
+from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal
 
@@ -94,6 +96,92 @@ class TestStaticHunting(unittest.TestCase):
             drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
 
         self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [1, 2])
+
+
+class TestControlHunting(unittest.TestCase):
+    def test_unstable_first_prey_is_skipped_after_landing_and_second_is_collected(self):
+        world = FoodWorld(health=9, food=12, entities=[
+            _animal("cow", 1, (1.0, 64, 0.5)), _animal("pig", 2, (1.5, 64, 0.5)),
+        ])
+        ex, state = world.session()
+        pursued = []
+
+        def chase(ex, state, eid, **_):
+            pursued.append(eid)
+            if eid == 1:
+                world.st.update(on_ground=False, in_water=True, submerged=False)
+                state.set_status(world.status())
+                return ChaseResult(reason="unsafe_stance")
+            self.assertTrue(state.snapshot()["on_ground"])
+            self.assertFalse(state.snapshot()["in_water"])
+            receipt = ex.attack(eid, chase=False)
+            yield rec("attack", receipt, entity_id=eid)
+            return ChaseResult(reason="dead", hits=receipt["hits"])
+
+        def land(_):
+            world.st.update(on_ground=True, in_water=False)
+
+        with (patch("mcagent.skills.survival_food.control_available", return_value=True),
+              patch("mcagent.skills.survival_food.control_chase_and_strike", new=chase),
+              patch("mcagent.skills.survival_food.time.sleep", side_effect=land)):
+            drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+
+        self.assertEqual(pursued, [1, 2])
+        self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [2])
+        self.assertEqual(state.count("porkchop"), 2)
+
+    def test_abandoned_prey_is_not_pursued_again_until_cooldown_expires(self):
+        class BlockedHopWorld(FoodWorld):
+            def move_to(self, *args, **kwargs):
+                raise ApiError("path_not_found", "blocked fallback hop")
+
+        for reason, move_steps in (("unsafe_stance", 0), ("blocked", 0),
+                                   ("blocked", 1), ("sidestep_failed", 0)):
+            with self.subTest(reason=reason, move_steps=move_steps):
+                world = BlockedHopWorld(entities=[_animal("cow", 1)])
+                ex, state = world.session()
+                pursued = []
+
+                def chase(ex, state, eid, **_):
+                    pursued.append(eid)
+                    yield rec("stub_chase")
+                    return ChaseResult(reason=reason, target=world.entities[0], move_steps=move_steps)
+
+                args = {"target_restore": 4, "cook": False}
+                with (patch("mcagent.skills.survival_food.control_available", return_value=True),
+                      patch("mcagent.skills.survival_food.control_chase_and_strike", new=chase),
+                      patch("mcagent.skills.survival_food.monotonic") as clock):
+                    for now, expected in ((100.0, [1]), (159.99, [1]), (160.0, [1, 1])):
+                        clock.return_value = now
+                        with self.assertRaisesRegex(EnvBlocked, "附近未找到可获取"):
+                            drive(make("gather_food", args), ex, state)
+                        self.assertEqual(pursued, expected)
+                self.assertEqual(ex.acts.count("move_to"), 2 if reason == "blocked" and move_steps == 0 else 0)
+
+    def test_real_danger_during_control_chase_still_aborts_hunting(self):
+        for danger in ("hostile_near", "in_lava", "on_fire", "submerged"):
+            with self.subTest(danger=danger):
+                world = FoodWorld(entities=[
+                    _animal("cow", 1, (1.0, 64, 0.5)), _animal("pig", 2, (1.5, 64, 0.5)),
+                ])
+                ex, state = world.session()
+                pursued = []
+
+                def chase(ex, state, eid, **_):
+                    pursued.append(eid)
+                    if danger != "hostile_near":
+                        world.st[danger] = True
+                        state.set_status(world.status())
+                    yield rec("stub_chase")
+                    return ChaseResult(reason="hostile_near" if danger == "hostile_near" else "unsafe_stance")
+
+                with (patch("mcagent.skills.survival_food.control_available", return_value=True),
+                      patch("mcagent.skills.survival_food.control_chase_and_strike", new=chase),
+                      self.assertRaisesRegex(Replan, "终止狩猎：hostile_near|站位不安全")):
+                    drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+
+                self.assertEqual(pursued, [1])
+                self.assertNotIn("attack", ex.acts)
 
 
 class TestHuntSafety(unittest.TestCase):

@@ -99,6 +99,8 @@ _HUNT_MELEE_RANGE = 1.6  # 猎物脚底距离上限；眼距另行校验。
 _HUNT_CONTROL_RANGE = 10.0
 _HUNT_MAX_HEIGHT_DELTA = 12.0
 _HUNT_UNSAFE_RETRY_S = 12.0
+_HUNT_PREY_RETRY_S = 60.0
+_HUNT_PREY_COOLDOWNS: WeakKeyDictionary[State, tuple[tuple[str, int, int], dict[int, float]]] = WeakKeyDictionary()
 FOOD_SOURCE_SCAN_RADIUS = 48
 _FOOD_LANDMARK_KINDS = (*PASSIVE_FOOD_MOBS, "sheep_flock", "village")
 _FOOD_LANDMARK_RADIUS = 128.0
@@ -130,6 +132,23 @@ def _is_food_prey(row: dict) -> bool:
     return (bare(row.get("name")) in PASSIVE_FOOD_MOBS and row.get("alive") is not False
             and row.get("baby") is not True and row.get("is_baby") is not True
             and type(row.get("id")) is int and bool(row.get("pos")))
+
+
+def _hunt_prey_cooldowns(state: State) -> dict[int, float]:
+    scope = state.world_scope()
+    entry = _HUNT_PREY_COOLDOWNS.get(state)
+    if entry is None or entry[0] != scope:
+        entry = _HUNT_PREY_COOLDOWNS[state] = (scope, {})
+    deadlines = entry[1]
+    now = monotonic()
+    for eid in [eid for eid, until in deadlines.items() if until <= now]:
+        del deadlines[eid]
+    return deadlines
+
+
+def _cool_hunt_prey(state: State, eid: int, reason: str) -> None:
+    _hunt_prey_cooldowns(state)[eid] = monotonic() + _HUNT_PREY_RETRY_S
+    card_hit("C-653", f"放弃当前猎物并冷却：{reason}")
 
 
 class FoodSourceBlocked(EnvBlocked):
@@ -765,11 +784,13 @@ class GatherFood(Skill):
             return None, False
         return target, hostile_near(st, entities, feet_pos(st), point3(target["pos"]))
 
-    def _validate_hunt_stance(self, ex, state, st, previous, epoch):
+    def _validate_hunt_stance(self, ex, state, st, previous, epoch, *, settling=False):
         check_preempted(ex, state, epoch)
         if world_stamp(st) != world_stamp(previous) or st.get("alive") is not True or st.get("ready") is not True:
             raise Replan("追击期间世界或生命状态已改变")
-        if not dry_combat_stance(st) or hostile_near(st):
+        unsafe = (st.get("in_lava") or st.get("on_fire") or st.get("submerged")
+                  if settling else not dry_combat_stance(st))
+        if unsafe or hostile_near(st):
             reason = "追击期间站位不安全或有敌怪逼近"
             if not self._made_progress(state):
                 card_hit("C-424", "追击站位不安全且尚无补粮进展，短暂挂起狩猎")
@@ -811,9 +832,9 @@ class GatherFood(Skill):
         epoch = ex._preempt_epoch
         previous = state.snapshot()
 
-        def validate(st):
+        def validate(st, *, settling=False):
             nonlocal previous
-            self._validate_hunt_stance(ex, state, st, previous, epoch)
+            self._validate_hunt_stance(ex, state, st, previous, epoch, settling=settling)
             previous = st
 
         inv = state.refresh_inventory(ex.client)
@@ -864,11 +885,19 @@ class GatherFood(Skill):
                     ever_hit |= chase.hits > 0
                     yield rec("food_hunt_control", entity_id=eid, reason=chase.reason, **chase.trace(deadline))
                     st = state.snapshot()
+                    if chase.reason == "unsafe_stance":
+                        validate(st, settling=True)
+                        st = yield from self._settle_hunt_hop(
+                            ex, state, st, deadline, lambda fresh: validate(fresh, settling=True),
+                        )
+                        validate(state.snapshot(), settling=True)
+                        _cool_hunt_prey(state, eid, chase.reason)
+                        return False, self._hunt_stalls(stalls, before, st)
                     validate(st)
                     if chase.reason == "unsupported_api":
                         has_control = False
                         continue
-                    if chase.reason in ("unsafe_stance", "hostile_near"):
+                    if chase.reason == "hostile_near":
                         raise Replan(f"终止狩猎：{chase.reason}")
                     grounded = _on_ground(st)
                     if grounded and chase.reason in ("blocked", "out_of_range"):
@@ -878,6 +907,8 @@ class GatherFood(Skill):
                         blocked_hop = (chase.reason == "blocked" and chase.move_steps == 0
                                        and dist > _HUNT_MELEE_RANGE and not obstacle_hop_used)
                     if chase.reason != "out_of_range" and not blocked_hop:
+                        if chase.reason in ("blocked", "sidestep_failed"):
+                            _cool_hunt_prey(state, eid, chase.reason)
                         if chase.reason in ("blocked", "sidestep_failed", "not_arrived"):
                             stalls = self._hunt_stalls(stalls, before, st)
                         elif chase.reason == "missed" and chase.hits <= 0:
@@ -922,14 +953,20 @@ class GatherFood(Skill):
                 if not _on_ground(after):
                     after = yield from self._settle_hunt_hop(ex, state, after, deadline, validate)
                     if not _on_ground(after):
+                        if blocked_hop:
+                            _cool_hunt_prey(state, eid, "blocked")
                         return False, self._hunt_stalls(stalls, before, after)
                     if monotonic() < deadline:
                         card_hit("C-145", "远距坐标追击后短暂腾空，落地后重扫猎物")
                 if error == "unreachable_recent":
                     card_hit("C-404", "追击站位近期早停，换猎物且不计作本轮位移失败")
+                    if blocked_hop:
+                        _cool_hunt_prey(state, eid, "blocked")
                     return False, stalls
                 stalls = self._hunt_stalls(stalls, before, after) if error else 0
                 if error and (stalls >= _HUNT_STALL_LIMIT or math.dist(before, feet_pos(after)) < 0.05):
+                    if blocked_hop:
+                        _cool_hunt_prey(state, eid, "blocked")
                     return False, stalls
                 # 超时也可能推进；只从新站位重扫，仍受原跳数与总预算限制。
             else:
@@ -986,12 +1023,16 @@ class GatherFood(Skill):
         origin = feet_pos(st)
         state.record_entity_observation(scope, observed_at, origin, FOOD_SOURCE_SCAN_RADIUS, (), entities)
         need_wool = self._can_top_up_wool(state, st)
+        cooldowns = _hunt_prey_cooldowns(state)
         prey = []
         for ent in entities:
             if not _is_food_prey(ent):
                 continue
             seen_prey.add(ent["id"])
             if ent["id"] in attempted:
+                continue
+            if ent["id"] in cooldowns:
+                card_hit("C-653", "略过仍在 60 秒冷却内的猎物")
                 continue
             try:
                 pos = point3(ent["pos"])
@@ -1020,6 +1061,8 @@ class GatherFood(Skill):
             if stalls >= _HUNT_STALL_LIMIT:
                 return hunted, True, False
             if not killed:
+                if not dry_combat_stance(state.snapshot()):
+                    break  # 落地复核未恢复干燥站位，不派发下一只猎物。
                 continue
             yield from collect_visible_drops(ex, state, _HUNT_DROPS, deadline=deadline, radius=8, max_targets=3)
             state.refresh_inventory(ex.client)
@@ -1037,9 +1080,10 @@ class GatherFood(Skill):
             return
         st = state.snapshot()
         if self._can_top_up_wool(state, st):
+            excluded = (attempted or set()) | _hunt_prey_cooldowns(state).keys()
             yield from gather_bed_wool(
                 ex, state, st, deadline, dedicated=False, weapon=wool_weapon(state),
-                settle_hop=self._settle_hunt_hop, attempted=attempted,
+                settle_hop=self._settle_hunt_hop, attempted=excluded,
                 max_failures=MAX_HUNT_ATTEMPTS - (len(attempted or ()) - hunted),
                 max_kills=MAX_HUNT_ANIMALS_PER_RUN - hunted,
             )
@@ -1270,8 +1314,10 @@ class GatherFood(Skill):
                                      wake_on="pit_exit_or_inventory_changed")
                 if attempt == 1:
                     break
+                st = state.snapshot()
+                if not dry_combat_stance(st):
+                    break
                 if not stuck:
-                    st = state.snapshot()
                     if float(st.get("food", 20)) >= 18 and float(st.get("health", 20)) >= 18:
                         card_hit("C-115", "饱食和健康均至少 18，仅就地补粮，不远走")
                         break
