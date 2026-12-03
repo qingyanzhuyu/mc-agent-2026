@@ -357,6 +357,31 @@ class SmeltIronTests(unittest.TestCase):
         self.assertIn("未增加", SmeltIron().verify_done(state, {"iron_ingot": 3}))
         self.assertEqual(self.sleep.call_count, 1)
 
+    def test_empty_collection_blocks_prospecting_without_opening_a_furnace(self):
+        world = IronWorld(views=[view()])
+        ex, state = world.session()
+        skill = SmeltIron(count=1, async_lease=False)
+        with patch.object(skill, "_collect", return_value=iter(())):
+            with self.assertRaises(EnvBlocked) as caught:
+                drive(skill, ex, state)
+
+        self.assertEqual(caught.exception.missing_predicate, "reachable_iron")
+        self.assertEqual(caught.exception.wake_on, "chunk_moved")
+        self.assertEqual(skill.attempted_scope, skill.goal)
+        self.assertFalse(ex.acts)
+
+    def test_empty_collection_keeps_partial_iron_recovered_from_old_furnace(self):
+        world = IronWorld(items={"stone_pickaxe": 1}, blocks={(2, 64, 0): "furnace"},
+                          views=[view(output=1), view()])
+        ex, state = world.session()
+        skill = SmeltIron(count=3, async_lease=False)
+        with patch.object(skill, "_collect", return_value=iter(())):
+            drive(skill, ex, state)
+
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertEqual(skill.verify_done(state, {"iron_ingot": 0}), "")
+        self.assertEqual(ex.acts, ["window/view", "window/act"])
+
     def test_obtain_armor_prospects_and_smelts_at_seven_hp_without_food(self):
         world = ProspectingWorld(
             items={"stone_pickaxe": 1, "iron_pickaxe": 1, "furnace": 1, "coal": 1},
