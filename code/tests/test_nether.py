@@ -35,8 +35,11 @@ class NetherWorld(ScriptedWorld):
 
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
         self.calls.append(("find_blocks", {"types": types, "radius": radius}))
-        return {"blocks": [{"name": self.blocks[pos], "pos": list(pos)} for pos in self.observed
-                           if self.blocks.get(pos) in types][:limit]}
+        return {"blocks": [{"name": self.blocks[pos], "pos": list(pos),
+                            "properties": self.properties.get(pos, {})} for pos in self.observed
+                           if self.blocks.get(pos) in types and all(
+                               str(self.properties.get(pos, {}).get(key)) == str(value)
+                               for key, value in (properties or {}).items())][:limit]}
 
     def get_block(self, pos):
         pos = tuple(pos)
@@ -244,6 +247,161 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual([step["op"] for step in steps], ["equip", "dig"])
         self.assertEqual(state.count("obsidian"), 1)
         self.assertEqual(world.get_block(ore)["name"], "air")
+        world.assert_exhausted()
+
+    def script_cast(self, world, lava, *, water=None, converts=True, floods=False):
+        source = None
+
+        def pour(w, *, pos, item, **kwargs):
+            nonlocal source
+            self.assertEqual(item, "water_bucket")
+            source = tuple(pos)
+            if water is not None:
+                self.assertEqual(source, water)
+            self.assertEqual(w.get_block(source)["name"], "air")
+            self.assertIn(w.get_block((source[0], source[1] - 1, source[2]))["name"], {"stone", "obsidian"})
+            self.assertEqual(abs(source[0] - lava[0]) + abs(source[2] - lava[2]), 1)
+            self.assertIn(source[1] - lava[1], (0, 1))
+            w.blocks[source] = "water"
+            w.properties[source] = {"level": 0}
+            w.items.update(water_bucket=0, bucket=1)
+            if converts:
+                w.blocks[lava] = "obsidian"
+                del w.properties[lava]
+            if floods:
+                w.st["in_water"] = True
+            return {"target": pos, "changed": True}
+
+        def scoop(w, *, pos, item, **kwargs):
+            self.assertEqual((tuple(pos), item), (source, "bucket"))
+            self.assertEqual(w.get_block(source)["name"], "water")
+            del w.blocks[source], w.properties[source]
+            w.items.update(water_bucket=1, bucket=0)
+            return {"target": pos, "changed": True}
+
+        world.queue("interact", pour, *((scoop,) if not floods else ()))
+
+    def test_casts_shallow_lava_with_carried_or_fetched_water(self):
+        lava, supply = (3, 63, 0), (0, 64, 2)
+        for bucket in ("water_bucket", "bucket"):
+            with self.subTest(bucket=bucket):
+                world = NetherWorld(
+                    items={_PICK: 1, bucket: 1},
+                    extra={lava: "lava", (3, 62, 0): "stone", supply: "water"},
+                    observed=(lava, supply),
+                )
+                world.properties.update({lava: {"level": 0}, supply: {"level": "0"}})
+
+                def fetch(w, *, pos, item, **kwargs):
+                    self.assertEqual((tuple(pos), item), (supply, "bucket"))
+                    del w.blocks[supply], w.properties[supply]
+                    w.items.update(water_bucket=1, bucket=0)
+                    return {"changed": True}
+
+                if bucket == "bucket":
+                    world.queue("interact", fetch)
+                self.script_cast(world, lava, water=(2, 64, 0))
+                world.queue("equip", _equip)
+                world.queue("dig", _dig)
+                with patch("mcagent.skills.nether_mining.card_hit") as hits:
+                    steps, _, state = self.run_skill(world)
+                self.assertEqual([s["item"] for s in steps if s["op"] == "interact"],
+                                 (["bucket"] if bucket == "bucket" else []) + ["water_bucket", "bucket"])
+                self.assertTrue(any(call.args[0] == "C-591" for call in hits.call_args_list))
+                self.assertEqual(state.count("obsidian"), 1)
+                self.assertEqual(state.count("water_bucket"), 1)
+                self.assertEqual(world.get_block(lava)["name"], "air")
+                world.assert_exhausted()
+
+    def test_natural_shortfall_reuses_water_until_portal_stock_is_met(self):
+        natural = (1, 64, -1)
+        lavas = [(x, 63, z) for x in (5, 8, 11, 14, 17) for z in (-2, 2)][:9]
+        ground = {(x, 63, z): "stone" for x in range(9, 20) for z in range(-4, 5)}
+        world = NetherWorld(
+            items={_PICK: 1, "water_bucket": 1},
+            extra={**ground, natural: "obsidian", **{p: "lava" for p in lavas},
+                   **{(x, y - 1, z): "stone" for x, y, z in lavas}},
+            observed=(natural, *lavas),
+        )
+        world.properties.update({p: {"level": 0} for p in lavas})
+        for lava in lavas:
+            self.script_cast(world, lava)
+        world.queue("equip", _equip)
+
+        def collect_in_shallow_hole(w, *, pos, collect, **kwargs):
+            result = _dig(w, pos=pos, collect=collect, **kwargs)
+            if tuple(pos) in lavas:
+                x, y, z = pos
+                w.st["pos"] = [x + 0.5, y, z + 0.5]
+            return result
+
+        world.queue("dig", *([collect_in_shallow_hole] * 10))
+        steps, _, state = self.run_skill(world, count=10)
+        self.assertEqual([tuple(s["pos"]) for s in steps if s["op"] == "dig"], [natural, *lavas])
+        for dig in [i for i, s in enumerate(steps) if s["op"] == "dig"][1:-1]:
+            self.assertEqual(steps[dig + 1]["op"], "move_to")
+            self.assertEqual(steps[dig + 1]["pos"][1], 64)
+        self.assertEqual(state.count("obsidian"), 10)
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(BuildAndEnterPortal.blocked(state), "")
+        world.assert_exhausted()
+
+    def test_later_cast_makes_previously_unsafe_obsidian_harvestable(self):
+        first, second = (3, 63, 0), (4, 63, 0)
+        world = NetherWorld(items={_PICK: 1, "water_bucket": 1},
+                            extra={first: "lava", second: "lava", (3, 62, 0): "stone",
+                                   (4, 62, 0): "stone"}, observed=(first, second))
+        world.properties.update({p: {"level": 0} for p in (first, second)})
+        self.script_cast(world, first)
+        self.script_cast(world, second)
+        world.queue("equip", _equip)
+        world.queue("dig", _dig, _dig)
+        steps, _, state = self.run_skill(world, count=2)
+        self.assertEqual([tuple(s["pos"]) for s in steps if s["op"] == "dig"], [second, first])
+        self.assertEqual(state.count("obsidian"), 2)
+        world.assert_exhausted()
+
+    def test_cast_skips_flow_and_sources_without_dry_access(self):
+        lava = (5, 63, 0)
+        for level, reachable in ((4, True), (0, False)):
+            with self.subTest(level=level, reachable=reachable):
+                world = NetherWorld(items={_PICK: 1, "water_bucket": 1}, observed=(lava,))
+                if not reachable:
+                    world.blocks.clear()
+                    world.blocks[(0, 63, 0)] = "stone"
+                world.blocks.update({lava: "lava", (5, 62, 0): "stone"})
+                world.properties[lava] = {"level": level}
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked):
+                    drive(MineObsidian(), ex, state)
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(world.items["water_bucket"], 1)
+
+    def test_unconfirmed_conversion_recovers_water_without_digging(self):
+        lava = (3, 63, 0)
+        world = NetherWorld(items={_PICK: 1, "water_bucket": 1},
+                            extra={lava: "lava", (3, 62, 0): "stone"}, observed=(lava,))
+        world.properties[lava] = {"level": 0}
+        self.script_cast(world, lava, converts=False)
+        ex, state = world.session()
+        with patch("mcagent.skills.nether_mining.time.sleep"), self.assertRaises(EnvBlocked):
+            drive(MineObsidian(), ex, state)
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(state.count("obsidian"), 0)
+        self.assertEqual(world.get_block(lava)["name"], "lava")
+        world.assert_exhausted()
+
+    def test_cast_does_not_scoop_or_dig_from_flooded_stance(self):
+        lava = (3, 63, 0)
+        world = NetherWorld(items={_PICK: 1, "water_bucket": 1},
+                            extra={lava: "lava", (3, 62, 0): "stone"}, observed=(lava,))
+        world.properties[lava] = {"level": 0}
+        self.script_cast(world, lava, floods=True)
+        ex, state = world.session()
+        with self.assertRaises(Replan):
+            drive(MineObsidian(), ex, state)
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(state.count("obsidian"), 0)
         world.assert_exhausted()
 
     def test_mine_obsidian_skips_dig_unconfirmed_candidate_and_portal_prefers_hand_scaffold(self):

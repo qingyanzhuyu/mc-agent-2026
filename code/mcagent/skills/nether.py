@@ -5,7 +5,7 @@ from ..runtime import Replan
 from .base import Param, Skill, rec
 from .interaction import use_item_on
 from .nether_core import ensure_gold_armor
-from .nether_mining import _durable_pick, _gather_flint, _harvest_obsidian, _take_available
+from .nether_mining import _durable_pick, _gather_flint, _harvest_obsidian, _take_available, _work_standing
 from .nether_portal import (
     Entry, _choose_build_plan, _find_activated_portal, _material_scaffold, build_pattern,
     nether_preflight_missing, nether_preflight_ready, traverse_portal, verify_portal_landing,
@@ -28,7 +28,7 @@ def _ignite_with_lava(ex, state, pos):
 @register
 class MineObsidian(Skill):
     name = "mine_obsidian"
-    description = "先找现成黑曜石，再复核液体和安全站位后采收"
+    description = "优先采收现成黑曜石，主世界不足时可从静止岩浆源浇铸"
     params = {"count": Param(int, "本轮目标持有的普通黑曜石数量", default=1, min=1, max=16)}
     goal = "acq:obsidian"
     verified = "live"
@@ -59,9 +59,10 @@ class MineObsidian(Skill):
             return
         status = state.refresh_status(ex.client, max_age_s=0)
         dimension = _dimension(status)
-        if dimension not in {"overworld", "nether"} or not _standing(ex, status):
+        if dimension not in {"overworld", "nether"} or not _work_standing(ex, status):
             raise Replan("先确认主世界或下界安全站位，再查黑曜石来源")
         yield from _take_available(ex, state, OBSIDIAN, count, dimension)
+        # Both form_obsidian (1) and the portal stock fallback (10) pass a held-total goal.
         if state.count(OBSIDIAN) < count:
             yield from _harvest_obsidian(ex, state, count, dimension)
 
