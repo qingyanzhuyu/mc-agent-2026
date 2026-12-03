@@ -5,6 +5,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import MineStone, StoneSiteBlocked, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.mining import mine_step
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
@@ -496,3 +497,113 @@ class MineStoneDryDigdownTests(unittest.TestCase):
             with self.assertRaises(StoneSiteBlocked):
                 drive(MineStone(count=1), ex, state)
         self.assertEqual(ex.acts, [])
+
+
+class _SparePickTunnel(RichGridWorld):
+    landing = (1, 23, 0)
+    recess = (0, 24, 1)
+
+    def __init__(self, *, remaining, pick="copper_pickaxe", break_on_first_cut=False,
+                 adjacent="stone", other_pick_remaining=None):
+        blocks = {(x, y, z): "stone"
+                  for x in range(-2, 3) for y in range(22, 28) for z in range(-2, 3)}
+        for cell in ((0, 24, 0), (0, 25, 0), (-1, 25, 0), (-1, 26, 0), (-1, 27, 0)):
+            del blocks[cell]
+        blocks[self.recess] = adjacent
+        items = {pick: 1, "cobblestone": 12, "oak_log": 2}
+        if other_pick_remaining is not None:
+            items["stone_pickaxe"] = 1
+        super().__init__(pos=(0.5, 24.0, 0.5), blocks=blocks, items=items)
+        self.held = self.original_pick = pick
+        self.remaining = remaining
+        self.other_pick_remaining = other_pick_remaining
+        self.break_on_first_cut = break_on_first_cut
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout=timeout)
+        for row in inv["items"]:
+            if row["name"] == self.original_pick:
+                row["durability_used"] = (190 if self.original_pick == "copper_pickaxe" else 250) - self.remaining
+            elif row["name"] == "stone_pickaxe" and self.other_pick_remaining is not None:
+                row["durability"] = [self.other_pick_remaining, 131]
+        inv["held"] = next((row.copy() for row in inv["items"] if row["name"] == self.held), None)
+        return inv
+
+    def equip(self, item, slot="hand", *, stop_on=None):
+        result = super().equip(item, slot, stop_on=stop_on)
+        if slot == "hand":
+            self.held = item
+        return result
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        tool = self.held
+        result = super().dig(pos, collect, stop_on=stop_on)
+        if self.break_on_first_cut and tuple(pos) == (1, 25, 0):
+            del self.items[tool]
+            self.held = None
+        return {**result, "tool": tool}
+
+
+class MineStepSparePickTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def _descend(self, world, *, reserved=((-1, 0),), stone_picks=1, **kwargs):
+        ex, state = world.session()
+        steps = drive(mine_step(ex, state, world.landing, plug_caves=False,
+                                spare_pick_reserved=reserved, **kwargs), ex)
+        self.assertEqual(state.pos, [1.5, 23.0, 0.5])
+        self.assertEqual(state.count("stone_pickaxe"), stone_picks)
+        return steps
+
+    def test_low_copper_pick_carves_side_recess_before_first_stair_cut(self):
+        world = _SparePickTunnel(remaining=6)
+
+        steps = self._descend(world, reserved=((-1, 0), (0, -1)))
+
+        self.assertEqual(steps[0]["reason"], "carve_crafting_table_recess")
+        self.assertEqual(tuple(steps[0]["pos"]), world.recess)
+        self.assertEqual(world.blocks[world.recess], "crafting_table")
+        self.assertEqual(world.blocks[(0, 24, -1)], "stone")
+        self.assertEqual(world.blocks[(0, 23, 0)], "stone")
+
+    def test_combined_durability_above_threshold_does_not_use_materials(self):
+        world = _SparePickTunnel(remaining=6, other_pick_remaining=3)
+
+        steps = self._descend(world)
+
+        self.assertEqual([s["op"] for s in steps], ["dig", "dig", "dig", "move_to"])
+        self.assertEqual(world.items["oak_log"], 2)
+
+    def test_at_threshold_adds_one_pick_even_with_a_worn_stone_pick_in_stock(self):
+        world = _SparePickTunnel(remaining=6, other_pick_remaining=2, adjacent="crafting_table")
+
+        steps = self._descend(world, stone_picks=2)
+
+        self.assertLess(
+            next(i for i, s in enumerate(steps) if s["op"] == "craft" and s["item"] == "stone_pickaxe"),
+            next(i for i, s in enumerate(steps) if s["op"] == "dig"),
+        )
+
+    def test_copper_or_iron_pick_break_recovers_at_existing_table(self):
+        for pick in ("copper_pickaxe", "iron_pickaxe"):
+            with self.subTest(pick=pick):
+                world = _SparePickTunnel(remaining=9, pick=pick, break_on_first_cut=True,
+                                         adjacent="crafting_table")
+
+                steps = self._descend(world)
+
+                self.assertEqual([s["result"]["tool"] for s in steps if s["op"] == "dig"],
+                                 [pick, "stone_pickaxe", "stone_pickaxe"])
+                self.assertFalse(any(s["op"] == "place" for s in steps))
+
+    def test_broken_pick_clears_soft_side_cell_instead_of_digging_rock_by_hand(self):
+        world = _SparePickTunnel(remaining=9, break_on_first_cut=True, adjacent="dirt")
+
+        steps = self._descend(world, reserved=((-1, 0), (0, -1)))
+
+        digs = [s for s in steps if s["op"] == "dig"]
+        self.assertEqual([(tuple(s["pos"]), s["result"]["tool"]) for s in digs],
+                         [((1, 25, 0), "copper_pickaxe"), (world.recess, None),
+                          ((1, 24, 0), "stone_pickaxe"), (world.landing, "stone_pickaxe")])
