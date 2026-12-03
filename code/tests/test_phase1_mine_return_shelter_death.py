@@ -277,7 +277,8 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         steps = drive(CraftIronGear(item="iron_pickaxe"), ex, state)
         self.assertEqual(world.items.get("iron_pickaxe", 0), 1)
         self.assertTrue(any(s.get("op") == "place" and s.get("item") == "crafting_table" for s in steps))
-        self.assertTrue(memo_for(state).has_station("crafting_table", dimension="overworld"))
+        self.assertEqual(world.items.get("crafting_table"), 1)
+        self.assertFalse(memo_for(state).has_station("crafting_table", dimension="overworld"))
         # 就地合成放台，无需回地表
         self.assertLess(float(world.st["pos"][1]), 40.0)
 

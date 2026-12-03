@@ -20,6 +20,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Executor, Replan, Safety, State
+from .action_cell_backoff import attempt_cell_action, cell_action_blocked
 from .base import failure, rec
 from .camp_plan import empty_slot_count, is_protected_cell
 from .field import settle_local_status
@@ -2213,11 +2214,16 @@ def _try_move_wp(
     ex: Executor, state: State, wp: Sequence[float], *, reason: str, rng: float = 2, timeout: float = 30.0,
     trail: _MineTrail | None = None,
     recover_stall: Callable[[int], Generator[dict, None, bool]] | None = None,
+    track_cell: bool = False,
 ) -> Generator[dict, None, tuple[bool, list[float]]]:
     epoch = ex._preempt_epoch if recover_stall is not None else 0
     try:
         if trail is None:
-            moved = _bounded_move_to(ex, wp, rng=rng, timeout=timeout)
+            if track_cell:
+                moved = attempt_cell_action(
+                    state, "move_to", wp, lambda: _bounded_move_to(ex, wp, rng=rng, timeout=timeout))
+            else:
+                moved = _bounded_move_to(ex, wp, rng=rng, timeout=timeout)
         else:
             moved = ex.move_to(pos=list(wp), rng=rng, timeout=_TRAIL_MOVE_TIMEOUT_S, retries=0)
     except Replan as err:
@@ -2514,6 +2520,13 @@ def _table_route_columns(state: State) -> set[tuple[int, int]]:
     return columns
 
 
+def _table_cell_blocked(state: State, op: str, pos: Sequence[float]) -> bool:
+    if not cell_action_blocked(state, op, pos):
+        return False
+    card_hit("C-783", f"找工作台跳过退避中的 {op} 格 {block_cell(pos)}")
+    return True
+
+
 def _find_adjacent_table_spot(
     ex: Executor, state: State, st: dict, *,
     clear_cover: bool = True, preserve_route: bool = False, expected_pos: Sequence[int] | None = None,
@@ -2539,6 +2552,7 @@ def _find_adjacent_table_spot(
                 if (spot in AIR and _dry_block(blocks[floor])
                         and bare(blocks[floor].get("name")) in _VALID_TABLE_SUPPORTS
                         and not overlaps_player_aabb(cur, cell) and not is_protected_cell(cell)
+                        and not _table_cell_blocked(state, "place", cell)
                         and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH,
                                             reject_waterlogged=True, cache=blocks)):
                     return list(cell), spot
@@ -2623,6 +2637,8 @@ def _find_adjacent_table_spot(
         spot = bare(observed(cell).get("name"))
         if spot not in AIR and (not clear_cover or cover is not None or spot not in PASSABLE_COVER):
             continue
+        if _table_cell_blocked(state, "place", cell) or (spot not in AIR and _table_cell_blocked(state, "dig", cell)):
+            continue
         cx, cy, cz = cell
         leaf_support = False
         below = (cx, cy - 1, cz)
@@ -2685,7 +2701,7 @@ def prepare_crafting_table_spot(
         return None
     pos, spot = found
     if spot in PASSABLE_COVER:
-        dug = ex.dig(pos, collect=False)
+        dug = attempt_cell_action(state, "dig", pos, lambda: ex.dig(pos, collect=False, retries=0))
         dim = bare(st.get("dimension")).strip().lower() or "overworld"
         voxel_cache_for(state).invalidate(pos, dimension=dim)
         yield rec("dig", dug, pos=pos, reason="clear_crafting_table_spot")
@@ -2742,7 +2758,8 @@ def carve_crafting_table_recess(
         for dx, dy, dz in _TABLE_NEAR:
             bx, by, bz = cell = (x + dx, y + dy, z + dz)
             if (cell in excluded or (cell[0], cell[2]) in reserved or overlaps_player_aabb(origin, cell)
-                    or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim)):
+                    or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim)
+                    or _table_cell_blocked(state, "place", cell) or _table_cell_blocked(state, "dig", cell)):
                 continue
             # All faces except the player's dry cell must stay closed and provide a solid floor.
             sides = tuple((bx + ox, by + oy, bz + oz)
@@ -2795,9 +2812,8 @@ def carve_crafting_table_recess(
         pos = list(cell)
         if tool:
             card_hit("C-711", "工作台一格硬岩凹位指定石/铜镐")
-            dug = ex.dig(pos, collect=False, stop_on=("hurt", "death"), tool=tool)
-        else:
-            dug = ex.dig(pos, collect=False, stop_on=("hurt", "death"))
+        dug = attempt_cell_action(state, "dig", cell, lambda: ex.dig(
+            pos, collect=False, stop_on=("hurt", "death"), tool=tool, retries=0))
         yield rec("dig", dug, pos=pos, reason="carve_crafting_table_recess")
         if cause := dug.get("interrupted_by"):
             raise Replan(f"工作台凹位开挖中断：{cause}")
@@ -2830,7 +2846,8 @@ def _soft_table_cell(ex: Executor, state: State, st: dict) -> Cell | None:
         block = blocks[cell]
         if (bare(block.get("name")) not in _SOFT_HAND_DIG or block.get("diggable") is False
                 or overlaps_player_aabb(cur, cell) or is_protected_cell(cell)
-                or memo.is_blocked(cell, dimension=dim)):
+                or memo.is_blocked(cell, dimension=dim)
+                or _table_cell_blocked(state, "place", cell) or _table_cell_blocked(state, "dig", cell)):
             continue
         if (all(_dry_block(blocks[p]) for p in (cell, *_climb_faces(cell)))
                 and bare(blocks[bx, by - 1, bz].get("name")) in _VALID_TABLE_SUPPORTS
@@ -2847,7 +2864,8 @@ def _clear_soft_table_spot(ex: Executor, state: State, st: dict) -> Generator[di
     pos = list(cell)
     card_hit("C-165", "井下无镐时仅清一格已核验软块腾出放台位")
     try:
-        dug = ex.dig(pos, collect=False, stop_on=("hurt", "death"))
+        dug = attempt_cell_action(state, "dig", cell, lambda: ex.dig(
+            pos, collect=False, stop_on=("hurt", "death"), retries=0))
     except Replan as err:
         code, _ = failure(err)
         if _is_preemption(err) or code not in _STEP_DIG_ERRORS:
@@ -2908,12 +2926,15 @@ def _place_local_crafting_table(
         x, y, z = block_cell(cur)
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             cand = [x + dx, y, z + dz]
-            if overlaps_player_aabb(cur, cand):
+            if overlaps_player_aabb(cur, cand) or _table_cell_blocked(state, "place", cand):
                 continue
             column = ((cand[0], y - 1, cand[2]), (cand[0], y + 2, cand[2]),
                       (cand[0], y, cand[2]), (cand[0], y + 1, cand[2]))
             snapshot = section_mining_blocks(ex, column, state=state, dimension=dim, need_props=False)
             sup, roof, b0, b1 = (_probe_name(ex, c, snapshot=snapshot) for c in column)
+            if any(kind not in AIR and _table_cell_blocked(state, "dig", cell)
+                   for kind, cell in ((b0, column[2]), (b1, column[3]))):
+                continue
             if sup in SOLID_SUPPORT and roof in SOLID_SUPPORT and b0 in (AIR | SOLID_SUPPORT) and b1 in (AIR | SOLID_SUPPORT):
                 for cell in ([cand[0], y + 1, cand[2]], cand):
                     name = _probe_name(ex, cell)
@@ -2921,10 +2942,10 @@ def _place_local_crafting_table(
                         tool = _exit_conservation_pick(name, state.refresh_inventory(ex.client))
                         if tool is None:
                             yield from prepare_mining_pick(ex, state)
-                            dug = ex.dig(cell, collect=True)
                         else:
                             card_hit("C-711", "临时工作台双格凹位指定石/铜镐")
-                            dug = ex.dig(cell, collect=True, tool=tool)
+                        dug = attempt_cell_action(
+                            state, "dig", cell, lambda: ex.dig(cell, collect=True, tool=tool, retries=0))
                         vc.invalidate(cell, dimension=dim)
                         yield rec("dig", dug, pos=cell, reason="carve_table_niche")
                         _require_exit_dig_tool(dug, tool)
@@ -2941,11 +2962,14 @@ def _place_local_crafting_table(
         st, _, _ = _cur_status(ex, state)
         check_local_setup(st)
     try:
-        placed = ex.place("crafting_table", pos=pos)
+        placed = attempt_cell_action(state, "place", pos, lambda: ex.place("crafting_table", pos=pos, retries=0))
     except Replan as err:
         if _is_preemption(err):
             raise
-        yield rec("place", item="crafting_table", pos=pos, error_code=failure(err)[0])
+        code, _ = failure(err)
+        if code == "unreachable_recent":
+            return None
+        yield rec("place", item="crafting_table", pos=pos, error_code=code)
         return None
     if (on_placed is not None and not placed.get("interrupted_by") and not placed.get("dimension_changed")
             and bare(placed.get("placed")) == "crafting_table" and placed.get("pos") == pos):
@@ -3002,6 +3026,8 @@ def _approach_crafting_tables(
             verify_or_prune_station(ex, state, "crafting_table", pos, dimension=dim)
             continue
 
+        if _table_cell_blocked(state, "move_to", table):
+            continue
         origin = tuple(st.get("pos") or state.pos)
         now = monotonic()
         if any(t == table and until > now and math.dist(origin, stance) <= _TABLE_ROUTE_STANCE_RADIUS
@@ -3011,7 +3037,7 @@ def _approach_crafting_tables(
                 and table not in memo.stations("crafting_table", dimension=dim)):
             continue
         try:
-            moved = _bounded_move_to(ex, pos, rng=2, timeout=30.0)
+            moved = attempt_cell_action(state, "move_to", table, lambda: _bounded_move_to(ex, pos, rng=2, timeout=30.0))
         except Replan as err:
             code = failure(err)[0]
             if _is_preemption(err) or code not in _ROUTE_ERRS:
@@ -3070,7 +3096,7 @@ def _local_crafting_table(
     if allow_walk and walk_s >= 1 and (budget is None or budget.remaining == 2):
         target = next((p for p in tables if not vc.is_unreachable(
             "mine_return_table", p, stance_cell=stance, dimension=dim,
-        )), None)
+        ) and not _table_cell_blocked(state, "move_to", p)), None)
         if target is not None:
             if check_local_setup is not None:
                 st, cur, _ = _cur_status(ex, state)
@@ -3079,7 +3105,9 @@ def _local_crafting_table(
             if budget is not None:
                 budget.remaining -= 1
             card_hit("C-165", "井下步行接近眼距外的已观测工作台")
-            yield from _try_move_wp(ex, state, target, rng=2, timeout=walk_s, reason="mine_return_local_table")
+            yield from _try_move_wp(
+                ex, state, target, rng=2, timeout=walk_s, reason="mine_return_local_table", track_cell=True,
+            )
             st = state.st
             if state.world_scope() != scope or not _dry_stance(st):
                 return None, "寻台后站位不安全"
@@ -3166,7 +3194,7 @@ def ensure_crafting_table_ready(
             yield from _make_local_planks(ex, state, table_planks)
             yield from craft_recipe(ex, state, "crafting_table", goal_qty=1)
         if state.count("crafting_table") >= 1:
-            placed_pos = yield from _place_local_crafting_table(ex, state)
+            placed_pos = yield from _place_local_crafting_table(ex, state, on_placed=on_placed)
             if placed_pos is not None:
                 st, _, _ = _cur_status(ex, state)
                 _require_table_route_scope(state, st, routes)

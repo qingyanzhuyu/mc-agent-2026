@@ -361,5 +361,11 @@ class DescendCanopy(Skill):
             else:
                 yield rec("move_to", receipt, pos=dest, reason="canopy_landing")
                 _check_receipt(receipt)
+        # Keep the mining caller's exact landing contract and do not dig while falling or swimming.
+        if landing_floors is None and grounded and not _wet(st) and floor.endswith("_leaves"):
+            from .brake_remedies import leaf_descent
+
+            if (yield from leaf_descent(ex, state)):
+                return
         error = Replan if landing_floors is None else CanopyRouteUnavailable
         raise error("没有可确认的树冠脱困短阶或安全落点")

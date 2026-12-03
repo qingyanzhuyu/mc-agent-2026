@@ -5,6 +5,7 @@ import math
 import re
 import time
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -27,9 +28,29 @@ Scope = tuple[tuple[str, int, int], str | None, str | None]
 Remedy = tuple[str, dict[str, Any]]
 
 
-def remedy_for(skill_name: str, reason: str, error: BaseException | None) -> Remedy | None:
-    """C-783 owns the condition-to-remedy mapping; entries name registered L3 skills."""
-    return None
+def remedy_for(skill_name: str, reason: str, error: BaseException | Mapping | None) -> Remedy | None:
+    """Return a semantic dispatch offer, not a guarantee that terrain permits it."""
+    detail = error if isinstance(error, Mapping) else {}
+    pred = detail.get("missing_predicate") or getattr(error, "missing_predicate", "")
+    code = str(detail.get("code") or getattr(error, "code", "")).lower()
+    if code in ("interrupted", "dead", "not_connected", "server_changed") or "抢占" in reason:
+        return None
+    if skill_name == "build_spawn_shelter" and "平坦" in reason and "地基" in reason:
+        condition = "pit"
+    elif skill_name == "descend_canopy" and ("树冠脱困短阶" in reason or "安全落点" in reason):
+        condition = "leaves"
+    elif (any(text in reason for text in ("落点不稳", "干燥实底", "站立承重"))
+          or "未确认" in reason and "承重" in reason):
+        condition = "footing"
+    elif pred in ("station_ready:crafting_table", "station_ready:furnace"):
+        condition = pred.removeprefix("station_ready:")
+    elif "工作台" in reason:
+        condition = "crafting_table"
+    elif "空炉" in reason or "放炉位" in reason:
+        condition = "furnace"
+    else:
+        return None
+    return "remedy_condition", {"condition": condition}
 
 
 def _scope(state: State, status: dict) -> Scope:

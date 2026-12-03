@@ -17,9 +17,11 @@ from mcagent.cardhit import card_hit
 
 from ..client import ApiError, _is_falling_block
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
+from .action_cell_backoff import attempt_cell_action, cell_action_blocked
 from .base import Param, Skill, _COOLDOWN, failure, rec
 from .batch_dig import FAST_DIG_REACH
 from .block_table import BLOCK_TABLE
+from .brake_remedies import owns_station, remember_own_station
 from .camp_plan import empty_slot_count, full_without_pickup_stack
 from .copper_furnace import (
     COPPER_BATCH, burn_capacity, give_iron_priority, known_burn_fuel, reuse_iron_furnace_for_copper,
@@ -87,7 +89,7 @@ from .sightline import (
 )
 from .survival_food import inventory_food_restore
 from .voxel_cache import Cell, has_batch_get_blocks, track_local_mutation, voxel_cache_for
-from .windows import _put, window_amount, window_section, window_view
+from .windows import _put, window_amount, window_section
 from .world_memo import memo_for
 
 if TYPE_CHECKING:
@@ -215,8 +217,15 @@ def _candidate_iron_window_stance(st: dict, pos: Sequence[float]) -> bool:
             and eye_to_block_dist(st, pos) <= STATION_EYE_REACH)
 
 
+def _furnace_cell_blocked(state: "State", op: str, pos: Sequence[float]) -> bool:
+    if not cell_action_blocked(state, op, pos):
+        return False
+    card_hit("C-783", f"熔炉作业跳过退避中的 {op} 格 {block_cell(pos)}")
+    return True
+
+
 def _nearby_iron_lease(
-    state: "State", *, lead_s: float | None = None, near_departure: bool = False,
+    state: "State", *, lead_s: float | None = None, near_departure: bool = False, ex: "Executor | None" = None,
 ) -> FurnaceLease | None:
     st = state.snapshot()
     pos = st.get("pos")
@@ -232,6 +241,11 @@ def _nearby_iron_lease(
               else book.ready_leases(dimension=dim, lead_s=lead_s))
     for lease in leases:
         if lease.expected_output != "iron_ingot":
+            continue
+        if lead_s is not None and (_furnace_cell_blocked(state, "window_view", lease.pos)
+                or (_furnace_cell_blocked(state, "move_to", lease.pos)
+                    and (not _candidate_iron_window_stance(st, lease.pos)
+                         or (ex is not None and not can_reach_block(ex, st, lease.pos, reach=STATION_EYE_REACH))))):
             continue
         if not near_departure:
             distance = math.dist(pos, lease.pos)
@@ -876,7 +890,8 @@ def _prepare_furnace_spot(
 
     def dig_recess(target: list[int]) -> Generator[dict, None, bool]:
         try:
-            dug = ex.dig(target, collect=False, stop_on=("hurt", "death"))
+            dug = attempt_cell_action(state, "dig", target, lambda: ex.dig(
+                target, collect=False, stop_on=("hurt", "death"), retries=0))
         except Replan as exc:
             code, detail = failure(exc)
             if (code != "dig_unconfirmed" or _is_ore_preemption(exc, code) or detail.get("interrupted_by")
@@ -901,6 +916,8 @@ def _prepare_furnace_spot(
             bx, _, bz = pos
             floor, head = (bx, py - 1, bz), (bx, py + 1, bz)
             if (overlaps_player_aabb(st["pos"], pos) or not _dry_furnace_support(blocks[floor], supports)
+                    or _furnace_cell_blocked(state, "place", pos)
+                    or _furnace_cell_blocked(state, "window_view", pos)
                     or not _dry_furnace_air(blocks[head])):
                 continue
             block = blocks[pos]
@@ -914,6 +931,8 @@ def _prepare_furnace_spot(
             if recess_cooling(pos):
                 continue
             if not air:
+                if _furnace_cell_blocked(state, "dig", pos):
+                    continue
                 yield from clear_placement_cover(ex, state, pos, st)
                 st = checked_stance()
                 if block_cell(st["pos"]) != origin:
@@ -938,6 +957,8 @@ def _prepare_furnace_spot(
         pos, head = (bx, y, bz), (bx, y + 1, bz)
         floor, roof = (bx, y - 1, bz), (bx, y + 2, bz)
         if ((bx, bz) in keep_clear or not _dry_furnace_support(blocks[floor], SOLID_SUPPORT)
+                or _furnace_cell_blocked(state, "place", pos)
+                or _furnace_cell_blocked(state, "window_view", pos)
                 or any(bare(blocks[c].get("name")) not in _RECESS_CUTS for c in (pos, head))
                 or all(_dry_furnace_air(blocks[c]) for c in (pos, head))):
             continue
@@ -970,6 +991,8 @@ def _prepare_furnace_spot(
             card_hit("C-532", "熔炉壁龛候选共用只读安全包络")
         if not safe_recess(snapshots) or recess_cooling(pos):
             continue
+        if any(not _dry_furnace_air(snapshots[c]) and _furnace_cell_blocked(state, "dig", c) for c in (pos, head)):
+            continue
 
         def recover_cut(cut: Cell, target: list[int], original: str, hp: float, hurt_at: float
                         ) -> Generator[dict, None, tuple[dict, bool]]:
@@ -994,6 +1017,8 @@ def _prepare_furnace_spot(
             if name in _FURNACE_AIR:
                 card_hit("C-763", "壁龛开挖未确认但鲜读目标已清空，不补挖")
                 return current, True
+            if _furnace_cell_blocked(state, "dig", cut) or _furnace_cell_blocked(state, "move_to", origin):
+                return current, False
             if name != original or current.get("sneaking") or not dry_footing(
                 ex, origin, _FURNACE_SUPPORTS, allow_cover=True,
             ):
@@ -1084,7 +1109,8 @@ def _furnace_retreat_step(
     x, y, z = origin
     options = [previous] if previous is not None else []
     options.extend((x + dx, y, z + dz) for dx, dz in CARDINALS)
-    cells = [c for c in dict.fromkeys(options) if (c[0], c[2]) not in visited]
+    cells = [c for c in dict.fromkeys(options) if (c[0], c[2]) not in visited
+             and not _furnace_cell_blocked(state, "move_to", c)]
     if not cells:
         return None
     floor, takeoff = (x, y - 1, z), (x, y + 2, z)
@@ -1105,6 +1131,7 @@ def _furnace_retreat_step(
     try:
         moved = yield from move_or_fallback(
             ex, state, pos, purpose=SmeltIron.name, rng=0, timeout=4.0, allow_edits=False,
+            track_move_cells=True,
         )
     except Replan as exc:
         code, extra = failure(exc)
@@ -1144,6 +1171,10 @@ def _approach_furnace(
 
     origin = block_cell(stance["pos"])
     book = lease_book_for(state)
+    if _furnace_cell_blocked(state, "window_view", pos):
+        if lease is not None:
+            raise IronWindowDeferred(f"熔炉 {lease.pos} 开窗格仍在退避")
+        return None
     if lease is None:
         mode = book.unleased_iron_window_retry_mode(pos, origin, scope=state.world_scope())
         if mode != "normal":
@@ -1154,13 +1185,21 @@ def _approach_furnace(
             return None
     if can_reach_block(ex, stance, pos, reach=STATION_EYE_REACH):
         return stance
+    if _furnace_cell_blocked(state, "move_to", pos):
+        if lease is not None:
+            raise EnvBlocked(
+                f"租约炉 {pos} 接近格仍在退避", missing_predicate="station_ready:furnace",
+                searched_volume=f"从 {origin} 至租约炉位 {tuple(pos)} 的接近路线",
+                wake_on="cooldown", retry_after_s=SmeltIron.cooldown_s,
+            )
+        return None
     if lease is None and book.iron_approach_deferred(pos, dimension=dimension, origin=origin):
         return None
     err = None
     try:
         moved = yield from move_or_fallback(
             ex, state, pos, purpose=SmeltIron.name, rng=2, timeout=30.0, allow_direct_after_segments=lease is not None,
-            prefer_segmented_ascent=lease is not None,
+            prefer_segmented_ascent=lease is not None, track_move_cells=True,
         )
     except Replan as exc:
         code, extra = failure(exc)
@@ -1181,12 +1220,14 @@ def _approach_furnace(
         return after
     if lease is not None:
         if (isinstance(err, SegmentedRouteLimit) and reason != "unreachable_recent"
+                and not _furnace_cell_blocked(state, "move_to", pos)
                 and _dry_furnace_stance(stance) and _dry_furnace_stance(after)
                 and not state.in_safe_mode and (state.safety_intent or {}).get("severity") != "urgent"
                 and state.hp >= hp and state.last_hurt_at <= hurt):
             card_hit("C-409", "租约炉分段预算或格簇受阻，补一次短超时直达")
             try:
-                direct = _bounded_move_to(ex, pos, rng=2, timeout=15.0)
+                direct = attempt_cell_action(
+                    state, "move_to", pos, lambda: _bounded_move_to(ex, pos, rng=2, timeout=15.0))
             except Replan as exc:
                 code, extra = failure(exc)
                 if not _is_furnace_route_miss(exc, code, extra):
@@ -1224,12 +1265,15 @@ def collect_smelt_lease(ex: "Executor", state: "State", lease: FurnaceLease) -> 
 
 
 def _inspect_station(
-    ex: "Executor", state: "State", target: dict, station_kind: str = "furnace", *, retries: int | None = None,
+    ex: "Executor", state: "State", target: dict, station_kind: str = "furnace",
 ) -> Iterator[dict]:
     """Inspect a smelting station window, preserving `furnace` error messages."""
     kind = bare(station_kind).strip() or "furnace"
     with checked_smelting_station(ex, state, target["pos"]):
-        view = yield from window_view(ex, target, retries=retries)
+        view = attempt_cell_action(state, "window_view", target["pos"], lambda: ex.window_view(target, retries=0))
+        yield rec("window_view", view, target=target)
+        if not isinstance(view.get("sections"), dict):
+            raise Replan("窗口观察未提供 sections，无法确认槽位")
     win = bare(view.get("window"))
     if kind == "furnace" and win != "furnace":
         raise Replan("目标窗口未确认是普通熔炉")
@@ -1252,8 +1296,10 @@ def _inspect_iron_window(
                 or state.last_hurt_at != hurt_at)
 
     for attempt in range(2):
+        if _furnace_cell_blocked(state, "window_view", pos):
+            return None
         try:
-            view = yield from _inspect_station(ex, state, target, station_kind=station_kind, retries=0)
+            view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
         except Replan as exc:
             cause = window_open_timeout(exc)
             if cause is None or context_changed():
@@ -1317,6 +1363,21 @@ def _record_station(state: "State", kind: str, pos, dimension: str = "overworld"
     rec_fn = getattr(memo, "record_station", None)
     if callable(rec_fn):
         rec_fn(kind, pos, dimension=dimension)
+
+
+def _reclaim_iron_furnace(
+    ex: "Executor", state: "State", kind: str, pos: Sequence[int], *,
+    scope: tuple[str, int, int], view: dict | None = None, newly_placed: bool = False,
+) -> Generator[dict, None, bool]:
+    """Attribute confirmed portable-station recovery without bypassing furnace safety checks."""
+    owned = state.world_scope() == scope and owns_station(state, kind, pos)
+    before = state.count(kind) if owned else 0
+    reclaimed = yield from reclaim_empty_furnace(
+        ex, state, kind, pos, scope=scope, view=view, newly_placed=newly_placed,
+    )
+    if reclaimed and owned and state.world_scope() == scope and state.count(kind) > before:
+        card_hit("C-783", "临时工位用完拆回背包")
+    return reclaimed
 
 
 def _cave_band(pos: Sequence[int]) -> tuple[int, int, int]:
@@ -2144,6 +2205,8 @@ class SmeltIron(Skill):
         kinds = stations_for_item("raw_iron")
 
         def available(pos):
+            if _furnace_cell_blocked(state, "window_view", pos):
+                return False
             lease = book.get_lease(pos, dimension=dim)
             return ((lease is None or lease.consumer == COPPER_BATCH)
                     and not book.iron_approach_deferred(pos, dimension=dim, origin=origin)
@@ -2160,7 +2223,7 @@ class SmeltIron(Skill):
         pos, kind, placed = station
         target = {"pos": pos}
         try:
-            view = yield from _inspect_station(ex, state, target, station_kind=kind, retries=0)
+            view = yield from _inspect_station(ex, state, target, station_kind=kind)
         except Replan as err:
             if window_open_timeout(err) is not None:
                 book.record_unleased_iron_window_timeout(pos, origin, scope=self._trip_scope)
@@ -4507,7 +4570,7 @@ class SmeltIron(Skill):
         vc = voxel_cache_for(state)
 
         def available(pos: Sequence[float], origin: Cell) -> bool:
-            if tuple(pos) in excluded:
+            if tuple(pos) in excluded or _furnace_cell_blocked(state, "window_view", pos):
                 return False
             if book.unleased_iron_window_retry_mode(pos, origin, scope=scope) == "deferred":
                 card_hit("C-648", "选炉时跳过本站位已退避的炉")
@@ -4606,10 +4669,15 @@ class SmeltIron(Skill):
             cell, displaced = yield from _prepare_furnace_spot(ex, state, st, keep_clear, retry=attempt > 0)
             if cell is not None:
                 pos = list(cell)
-                yield rec("place", ex.place(station_item, pos=pos), item=station_item, pos=pos)
+                placed = attempt_cell_action(
+                    state, "place", cell, lambda: ex.place(station_item, pos=pos, retries=0))
+                yield rec("place", placed, item=station_item, pos=pos)
+                if (placed.get("interrupted_by") or placed.get("dimension_changed")
+                        or state.world_scope() != scope):
+                    raise Replan("放置熔炉期间动作被打断或世界状态已变化")
                 if mining_name(ex, cell, dimension=dim, force=True, snapshot={}) != station_item:
                     raise Replan(f"放置后 get_block 在 {pos} 未确认熔炉")
-                _record_station(state, station_item, pos, dimension=dim)
+                remember_own_station(state, station_item, pos)
                 self._station_kind = station_item
                 self._furnace_newly_placed = True
                 return pos
@@ -4716,7 +4784,7 @@ class SmeltIron(Skill):
                 view = yield from _inspect_station(ex, state, target, station_kind=kind)
             else:
                 with checked_smelting_station(ex, state, pos, dimension=first_lease.dimension):
-                    view = yield from view_iron_lease(ex, target, lease_book_for(state), first_lease)
+                    view = yield from view_iron_lease(ex, target, lease_book_for(state), first_lease, state=state)
                     if kind == "furnace" and bare(view.get("window")) != kind:
                         raise Replan("目标窗口未确认是普通熔炉")
             check_safety()
@@ -4751,6 +4819,7 @@ class SmeltIron(Skill):
         for b in found:
             pos = b.get("pos")
             if (not isinstance(pos, list) or len(pos) != 3
+                    or _furnace_cell_blocked(state, "window_view", pos)
                     or book.get_lease(pos, dimension=dim) is not None):
                 continue
             block_name = mining_name(ex, pos, dimension=dim, strict=True)
@@ -4813,9 +4882,8 @@ class SmeltIron(Skill):
             return False
         dim = _station_dimension(st)
         for lease in lease_book_for(state).active_leases(dimension=dim):
-            if lease.consumer != COPPER_BATCH or not can_reach_block(
-                ex, st, lease.pos, reach=STATION_EYE_REACH, reject_waterlogged=True,
-            ):
+            if (lease.consumer != COPPER_BATCH or _furnace_cell_blocked(state, "window_view", lease.pos)
+                    or not can_reach_block(ex, st, lease.pos, reach=STATION_EYE_REACH, reject_waterlogged=True)):
                 continue
             pos, kind = list(lease.pos), lease.station_kind
             target = {"pos": pos}
@@ -4857,7 +4925,7 @@ class SmeltIron(Skill):
         start_ingots = state.count("iron_ingot")
         target_count = self._trip_target_count(state)
         restoring_pick = not self.args["collect_only"] and _iron_pick_deficit(state) > 0
-        if (ready := _nearby_iron_lease(state, lead_s=IRON_LEASE_PICKUP_LEAD_S)) is not None:
+        if (ready := _nearby_iron_lease(state, lead_s=IRON_LEASE_PICKUP_LEAD_S, ex=ex)) is not None:
             self._furnace_phase = True
             if self.prospecting_cooling():
                 card_hit("C-148", "探矿冷却中，领取到期铁锭租约")
@@ -4872,7 +4940,7 @@ class SmeltIron(Skill):
                     ex, state, ready.pos, ready.station_kind, dimension=ready.dimension, burn_fuel=ready.burn_fuel,
                 )
             if collected or self._picked_up_bucket:
-                yield from reclaim_empty_furnace(
+                yield from _reclaim_iron_furnace(
                     ex, state, ready.station_kind, ready.pos, scope=scope, newly_placed=ready.newly_placed,
                 )
             return
@@ -5100,7 +5168,7 @@ class SmeltIron(Skill):
             ex, state, pos, station_kind, dimension=dim, view=reuse_view, burn_fuel=burn_fuel,
         )):
             return
-        yield from reclaim_empty_furnace(
+        yield from _reclaim_iron_furnace(
             ex, state, station_kind, pos, scope=scope, newly_placed=self._furnace_newly_placed,
             view=view if state._action_epoch == action_epoch else None,
         )

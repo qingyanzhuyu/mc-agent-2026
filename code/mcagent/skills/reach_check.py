@@ -10,6 +10,7 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from . import nav, nav_control
+from .action_cell_backoff import attempt_cell_action
 from .base import failure, rec
 from .batch_dig import FAST_DIG_REACH
 from .camp_plan import is_protected_cell
@@ -795,11 +796,12 @@ def _descending(ex, state, dest, arrived, check, allow_edits, deadline):
 
 def move_or_fallback(
     ex, state, target, *, purpose, rng=1, timeout=None, allow_edits=True, reached=None, move_fields=None,
-    allow_direct_after_segments=False, prefer_segmented_ascent=False, shore_on_wet=True,
+    allow_direct_after_segments=False, prefer_segmented_ascent=False, shore_on_wet=True, track_move_cells=False,
 ):
     """One bounded approach. Callers own candidate switching, resource identity and hang-up."""
     cell = block_cell(target)
     move_fields = move_fields or {}
+    segmented_options = {"track_move_cells": True} if track_move_cells else {}
     dest = tuple(v + 0.5 if i != 1 and v == cell[i] else v for i, v in enumerate(target))
     scope, hp, hurt, epoch = state.world_scope(), state.hp, state.last_hurt_at, ex._preempt_epoch
 
@@ -928,7 +930,7 @@ def move_or_fallback(
                         max_hop=4.0 if short_ascent else 10.0,
                         deadline=began + budget,
                         grade=(-6, 6) if known and not steep_segment else (-3, 2),
-                        shore_on_wet=False, reached=reached,
+                        shore_on_wet=False, reached=reached, **segmented_options,
                     )
                     result = {"pos": segment_status["pos"]}
                 except nav.NavRouteBlocked as exc:
@@ -949,8 +951,11 @@ def move_or_fallback(
                         card_hit("C-409", "干地分段受阻且尚有时间，改走一次网关直达")
                     segmented = False
             if not segmented:
-                result = ex.move_to(pos=list(target), rng=rng, timeout=remaining, retries=0,
-                                    stop_on=_STOP, avoid_recent_stalls=True)
+                def move():
+                    return ex.move_to(pos=list(target), rng=rng, timeout=remaining, retries=0,
+                                      stop_on=_STOP, avoid_recent_stalls=True)
+
+                result = attempt_cell_action(state, "move_to", cell, move) if track_move_cells else move()
                 yield rec("move_to", result, pos=list(target), **move_fields)
                 _checked(result)
         except Replan as exc:
@@ -1028,6 +1033,7 @@ def move_or_fallback(
                         yield from nav.move_segmented(
                             ex, state, goal, rng=0, max_hop=6, max_hops=3, hop_timeout=min(6, budget),
                             deadline=began + budget, grade=(-3, 2), shore_on_wet=False, reached=in_climb_range,
+                            **segmented_options,
                         )
                     except nav.NoObservedWaypoint:
                         if not (yield from _short_climb_approach(ex, state, goal, check, began + budget)):

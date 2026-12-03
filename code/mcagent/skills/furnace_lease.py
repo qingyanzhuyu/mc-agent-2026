@@ -15,6 +15,7 @@ from mcagent.cardhit import card_hit
 
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
+from .action_cell_backoff import attempt_cell_action
 from .base import failure, rec
 from .furnace import _take_with_space, load_furnace
 from .items import bare
@@ -659,13 +660,16 @@ def window_open_timeout(exc: Replan) -> ApiError | None:
 
 
 def view_iron_lease(
-    ex: Executor, target: dict, book: FurnaceLeaseBook, lease: FurnaceLease,
+    ex: Executor, target: dict, book: FurnaceLeaseBook, lease: FurnaceLease, *, state: State | None = None,
 ) -> Generator[dict, None, dict]:
     """Open an already checked iron station once; only a GUI open failure defers it."""
     if book.iron_window_deferred(lease):
         raise IronWindowDeferred(f"熔炉 {lease.pos} 开窗暂缓")
     try:
-        view = ex.window_view(target, retries=0)
+        if state is None:
+            view = ex.window_view(target, retries=0)
+        else:
+            view = attempt_cell_action(state, "window_view", lease.pos, lambda: ex.window_view(target, retries=0))
     except Replan as exc:
         cause = window_open_timeout(exc)
         if cause is not None and (delay := book.record_iron_window_timeout(lease)):
@@ -698,7 +702,7 @@ def collect_leased(
             if check_safety is not None:
                 check_safety()
             if lease.expected_output == "iron_ingot":
-                view = yield from view_iron_lease(ex, target, book, lease)
+                view = yield from view_iron_lease(ex, target, book, lease, state=state)
             else:
                 view = yield from window_view(ex, target)
         if bare(view.get("window")).strip() not in SMELTING_STATIONS:

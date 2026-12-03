@@ -32,6 +32,7 @@ from .shelter_site import (
     DoorDirection,
     ShelterTerrainBlocked,
     _DOOR_DIRECTIONS,
+    _NO_SITE,
     confirm_shelter_stance,
     evaluate_shelter_site,
     is_clearable_cover,
@@ -1042,6 +1043,7 @@ class BuildSpawnShelter(Skill):
                 self.started_new_tier1 = True
                 site = select_shelter_site(ex, state, dim, excluded=excluded | blocked)
             except EnvBlocked as exc:
+                flat_site_miss = exc.missing_predicate == "shelter_flat_site" and str(exc) == _NO_SITE
                 if isinstance(exc, ShelterTerrainBlocked):
                     check(state.snapshot())
                     state._shelter_terrain_pause = _SiteSearchPause(scope, exc.origin, monotonic() + exc.retry_after_s)
@@ -1050,7 +1052,22 @@ class BuildSpawnShelter(Skill):
                     check(state.refresh_status(ex.client, max_age_s=0))
                     _pause_site_search(state, scope, departure, failed_sites)
                     card_hit("C-264", "地基扫描耗尽，同接近区域暂挂")
-                    raise Replan(str(exc)) from exc
+                    raise Replan(_SITE_SEARCH_FAILED if flat_site_miss and (excluded or blocked) else str(exc)) from exc
+                if flat_site_miss:
+                    if excluded:
+                        # A filtered scan can miss because we rejected usable sites, not because the terrain is unsuitable.
+                        raise EnvBlocked(
+                            _SITE_SEARCH_FAILED, missing_predicate="shelter_site_access",
+                            searched_volume=exc.searched_volume, wake_on=exc.wake_on, retry_after_s=exc.retry_after_s,
+                        ) from exc
+                    current = state.snapshot()
+                    if is_night_shelter_window(current):
+                        from .brake_remedies import dig_in_shelter_fallback
+
+                        check(current)
+                        if (yield from dig_in_shelter_fallback(ex, state)):
+                            # Record the safety outcome without marking the permanent build as complete.
+                            yield rec("shelter_dig_in_fallback", {"completed_safely": True})
                 raise
             center = site["center"]
             try:
@@ -1074,7 +1091,7 @@ class BuildSpawnShelter(Skill):
         if pause is not None or failed_sites:
             raise Replan(_SITE_SEARCH_FAILED)
         raise EnvBlocked(
-            _SITE_SEARCH_FAILED, missing_predicate="shelter_flat_site",
+            _SITE_SEARCH_FAILED, missing_predicate="shelter_site_access",
             searched_volume="出生点外缘环带", wake_on="chunk_moved",
         )
 

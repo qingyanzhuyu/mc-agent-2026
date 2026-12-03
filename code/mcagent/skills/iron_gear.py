@@ -13,6 +13,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, rec
+from .brake_remedies import place_own_station, reclaim_own_station, remember_own_station
 from .camp_plan import armor_equip_slot_for, empty_slot_count, is_near_camp
 from .declutter import select_junk
 from .diamond import _already_has_gear, has_sufficient_iron_pick_wear
@@ -285,32 +286,50 @@ class CraftIronGear(_ExactGear):
             raise Replan("避难所当前不适合继续制作铁器")
         if needs_gear and _affordable(item, state):
             yield from _prepare_ingredients(ex, state, item, indoor=indoor)
-        ready_pos = None
-        if not indoor and RECIPES[item].requires_table:
-            state.invalidate_inventory()
-            inventory = state.refresh_inventory(ex.client)
-            if not _has_gear(item, state) and has_craft_materials(item, craft_bag_counts(state, inventory)):
-                check_craft_window_backoff(state, item)
-                ready_pos = yield from ensure_crafting_table_ready(
-                    ex, state, reserve_planks=(6 if item == "shield" else 0),
-                )
-                if ready_pos is None:
-                    raise crafting_table_unavailable(
-                        supplies_can_wake=item == "iron_pickaxe" and not state.count("crafting_table"),
-                    )
-        goal_qty = 1
-        if item == "iron_pickaxe" and not _has_gear(item, state):
-            goal_qty += state.count(item)
-            if goal_qty > 1:
-                card_hit("C-226", "库存铁镐耐久不足，按净增一把补造")
+        ready_pos = temporary = None
+        scope, epoch = state.world_scope(), ex._preempt_epoch
+
+        def placed(pos):
+            nonlocal temporary
+            remember_own_station(state, "crafting_table", pos)
+            temporary = pos
+
         try:
+            if not indoor and RECIPES[item].requires_table:
+                state.invalidate_inventory()
+                inventory = state.refresh_inventory(ex.client)
+                if not _has_gear(item, state) and has_craft_materials(item, craft_bag_counts(state, inventory)):
+                    check_craft_window_backoff(state, item)
+                    ready_pos = yield from ensure_crafting_table_ready(
+                        ex, state, reserve_planks=(6 if item == "shield" else 0), on_placed=placed,
+                    )
+                    if ready_pos is None and temporary is None and state.world_scope() == scope:
+                        ready_pos = yield from place_own_station(ex, state, "crafting_table", allow_craft=False)
+                    if ready_pos is None:
+                        raise crafting_table_unavailable(
+                            supplies_can_wake=item == "iron_pickaxe" and not state.count("crafting_table"),
+                        )
+            goal_qty = 1
+            if item == "iron_pickaxe" and not _has_gear(item, state):
+                goal_qty += state.count(item)
+                if goal_qty > 1:
+                    card_hit("C-226", "库存铁镐耐久不足，按净增一把补造")
             crafted = yield from craft_recipe(
                 ex, state, item, goal_qty=goal_qty, shelter_only=indoor, table_pos=ready_pos,
             )
+        except GeneratorExit:
+            temporary = ready_pos = None
+            raise
         except Replan as exc:
             if RECIPES[item].requires_table:
                 mark_shelter_craft_path_blocked(ex, state, shelter, exc, item=item)
             raise
+        finally:
+            if state.world_scope() == scope and ex._preempt_epoch == epoch:
+                if temporary is not None:
+                    yield from reclaim_own_station(ex, state, "crafting_table", temporary)
+                if ready_pos is not None and (temporary is None or tuple(ready_pos) != tuple(temporary)):
+                    yield from reclaim_own_station(ex, state, "crafting_table", ready_pos)
         if isinstance(crafted, dict) and int(crafted.get("gained", 0) or 0) > 0:
             slot = armor_equip_slot_for(item)
             if slot is not None and state.count(item) >= 1:

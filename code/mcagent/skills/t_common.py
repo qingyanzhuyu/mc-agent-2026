@@ -85,9 +85,15 @@ def equip_hand_if_needed(ex: Executor, state: State, item: str) -> Generator[dic
 def place_station_cell(
     ex: Executor, state: State, item: str, cell: Cell, *,
     dimension_of: Callable[[State], str] = skill_dim, record_station: bool = True,
+    retries: int | None = None, stop_on: tuple[str, ...] | None = None,
 ) -> Generator[dict, None, None]:
     """Place once, invalidate the caller's cache key, and optionally record the station."""
-    receipt = ex.place(item, list(cell))
+    options = {}
+    if retries is not None:
+        options["retries"] = retries
+    if stop_on is not None:
+        options["stop_on"] = stop_on
+    receipt = ex.place(item, list(cell), **options)
     dim = dimension_of(state)
     voxel_cache_for(state).invalidate(cell, dimension=dim)
     if record_station:

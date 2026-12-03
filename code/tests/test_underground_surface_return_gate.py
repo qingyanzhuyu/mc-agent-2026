@@ -1394,13 +1394,14 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(drive(rules.choose(state).skill, ex, state)[-1]["op"], "surface_confirmed")
         self.assertEqual(world.cuts, [(0, 61, 0)])
 
-    def test_parked_healthy_pick_retries_unchanged_failed_edge_with_capped_backoff(self):
+    def test_parked_healthy_pick_waits_for_cell_backoff_after_three_route_failures(self):
+        self.enterContext(patch("mcagent.skills.action_cell_backoff.monotonic", side_effect=self.clock))
         world = ExitWorld({**FLOOR, (1, 59, 0): "stone"}, {"stone_pickaxe": 1})
         ex, state = self.session(world)
         rules = RulePlanner(ledger=(), min_verified="live")
         with self.assertRaises(EnvBlocked):
             drive(rules.make_relocate_skill(state), ex, state)
-        for wait, opens in ((45, False), (90, False), (120, True)):
+        for wait in (45, 90):
             self.clock.return_value += wait - 1
             surface_return.observe_surface_return(ex, state)
             self.assertIsNone(rules.choose(state).skill)
@@ -1408,12 +1409,16 @@ class SurfaceReturnTest(unittest.TestCase):
             surface_return.observe_surface_return(ex, state)
             skill = rules.choose(state).skill
             self.assertIsInstance(skill, ReturnToSurface)
-            if opens:
-                world.edges.add((START, EAST))
-                self.assertEqual(drive(skill, ex, state)[-1]["op"], "surface_confirmed")
-            else:
-                with self.assertRaises(EnvBlocked):
-                    drive(skill, ex, state)
+            with self.assertRaises(EnvBlocked):
+                drive(skill, ex, state)
+        self.assertEqual(world.moves.count(EAST), 3)
+        world.edges.add((START, EAST))
+        self.clock.return_value += 299
+        surface_return.observe_surface_return(ex, state)
+        self.assertIsNone(rules.choose(state).skill)
+        self.clock.return_value += 1
+        surface_return.observe_surface_return(ex, state)
+        self.assertEqual(drive(rules.choose(state).skill, ex, state)[-1]["op"], "surface_confirmed")
         self.assertEqual(world.moves.count(EAST), 4)
 
     def test_parked_low_pick_retries_failed_tread_reachable_by_backtracking(self):

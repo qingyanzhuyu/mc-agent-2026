@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import math
-from contextlib import closing
 from dataclasses import dataclass
 from time import monotonic
 from weakref import WeakKeyDictionary
@@ -10,6 +9,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
+from .brake_remedies import owns_station, place_own_station, reclaim_own_station, remember_own_station
 from .camp_plan import empty_slot_count
 from .copper_furnace import (
     COPPER_BATCH, COPPER_LEASE_RADIUS, _MAX_INDEPENDENT_BATCH, _WINDOW_ERRORS, _can_load, _can_work,
@@ -390,32 +390,13 @@ def _load_existing(ex, state, st, scope, epoch, source):
 
 
 def _reclaim_load_table(ex, state, pos, scope, epoch):
-    def safe_to_collect():
-        try:
-            now = _fresh_stance(ex, state, scope, epoch)
-        except Replan:
-            return False
-        state.refresh_inventory(ex.client)
-        return (not state.inventory_dirty
-                and (empty_slot_count(state) or 0 < state.count("crafting_table") < 64)
-                and copper_work_safe(state, now) and shelter_at_stance(state, now) is None)
-
-    if not safe_to_collect():
+    try:
+        now = _fresh_stance(ex, state, scope, epoch)
+    except Replan:
         return
-    before = state.count("crafting_table")
-    with closing(reclaim_field_station(
-        ex, state, "crafting_table", pos, dimension=scope[0], newly_placed=True, portable_table=True,
-    )) as reclaim:
-        for step in reclaim:
-            yield step
-            if step["op"] == "equip" and (
-                not safe_to_collect()
-                or not can_reach_block(ex, state.snapshot(), pos, reach=DIG_EYE_REACH, reject_waterlogged=True)
-                or bare(_fresh_block(ex, pos).get("name")) != "crafting_table"
-            ):
-                return
-    if state.count("crafting_table") > before:
-        card_hit("C-767", "收回合铜炉使用的临时工作台")
+    if copper_work_safe(state, now) and shelter_at_stance(state, now) is None:
+        if (yield from reclaim_own_station(ex, state, "crafting_table", pos)):
+            card_hit("C-767", "收回合铜炉使用的临时工作台")
 
 
 def _load_at_stance(ex, state, st, scope, epoch):
@@ -435,10 +416,13 @@ def _load_at_stance(ex, state, st, scope, epoch):
         _defer_load(state, st, scope, reserve_furnace=True)
 
     book = lease_book_for(state)
+    reserved_site = False
 
     def placement_cells(now):
+        nonlocal reserved_site
         for cell in _placement_cells(ex, now):
             if nearby_copper_lease(state, dim, cell):
+                reserved_site = True
                 card_hit("C-602", "安全放炉位附近已有活跃铜炉租约，不再放第二炉")
             elif book.get_lease(cell, dimension=dim) is None:
                 yield cell
@@ -453,6 +437,7 @@ def _load_at_stance(ex, state, st, scope, epoch):
         def on_placed(pos):
             nonlocal temp_table
             temp_table = pos
+            remember_own_station(state, "crafting_table", pos)
             card_hit("C-767", "就地放置随身或现合工作台，补造铜炉")
 
         def check_setup(now):
@@ -472,6 +457,11 @@ def _load_at_stance(ex, state, st, scope, epoch):
                     ex, state, can_supply=bool(state.count("crafting_table") or _has_table_materials(state)),
                     check_local_setup=check_setup, on_placed=on_placed,
                 )
+                if table is None and temp_table is None:
+                    check_setup(state.snapshot())
+                    table = yield from place_own_station(ex, state, "crafting_table")
+                if temp_table is None and table is not None and owns_station(state, "crafting_table", table):
+                    temp_table = table  # Includes a table from a prior remedy dispatch.
                 if table is None:
                     if portable == 1:
                         card_hit("C-602", "未核实可达工作台，不动用铁线最后一座便携炉")
@@ -552,13 +542,29 @@ def _load_at_stance(ex, state, st, scope, epoch):
     else:
         if last_place_failure is not None:
             raise last_place_failure
-        _defer_load(state, st, scope)
-    st = _fresh_stance(ex, state, scope, epoch)
-    if not _can_load(ex, state, st, pos, dim):
-        return None
-    view = yield from _inspect(ex, state, pos, kind, dim)
-    return (yield from _load(ex, state, pos, kind, view, scope=scope, epoch=epoch, minimum=_MIN_BATCH,
-                             source=source, newly_placed=newly_placed))
+        if reserved_site:
+            _defer_load(state, st, scope)
+        st = _fresh_stance(ex, state, scope, epoch)
+        pos = yield from place_own_station(
+            ex, state, kind, allow_craft=False,
+            available=lambda p: not nearby_copper_lease(state, dim, p) and book.get_lease(p, dimension=dim) is None,
+        )
+        if pos is None:
+            _defer_load(state, st, scope)
+    lease = None
+    try:
+        st = _fresh_stance(ex, state, scope, epoch)
+        if _can_load(ex, state, st, pos, dim):
+            view = yield from _inspect(ex, state, pos, kind, dim)
+            lease = yield from _load(ex, state, pos, kind, view, scope=scope, epoch=epoch,
+                                     minimum=_MIN_BATCH, source=source, newly_placed=newly_placed)
+    except Replan:
+        if state.world_scope() == scope and ex._preempt_epoch == epoch:
+            yield from reclaim_own_station(ex, state, kind, pos)
+        raise
+    if lease is None and state.world_scope() == scope and ex._preempt_epoch == epoch:
+        yield from reclaim_own_station(ex, state, kind, pos)
+    return lease
 
 
 def _defer_pickup(state, scope, lease: FurnaceLease, *origins, route_failure=False):
@@ -731,8 +737,12 @@ def _pickup(ex, state, st, lease, scope, epoch, *, local_pickup_only):
         card_hit("C-048", f"从异步铜炉领取 {collected} 铜锭")
     if lease_pending:
         _defer_pickup(state, scope, lease, origin, block_cell(state.pos))
-    elif collected and lease.newly_placed and not local_pickup_only:
-        yield from _reclaim_copper_furnace(ex, state, lease, scope, epoch)
+    elif collected and not local_pickup_only:
+        if owns_station(state, lease.station_kind, lease.pos):
+            if state.world_scope() == scope and ex._preempt_epoch == epoch:
+                yield from reclaim_own_station(ex, state, lease.station_kind, lease.pos)
+        elif lease.newly_placed:
+            yield from _reclaim_copper_furnace(ex, state, lease, scope, epoch)
 
 
 @register

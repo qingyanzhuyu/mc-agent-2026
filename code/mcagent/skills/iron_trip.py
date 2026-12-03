@@ -7,6 +7,7 @@ import time
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan, _move_coordinate, _move_position, _same_hostile
+from .action_cell_backoff import attempt_cell_action, cell_action_blocked
 from .base import rec
 from .camp_plan import is_protected_cell
 from .field import settle_local_status
@@ -270,7 +271,7 @@ def _receipt(result):
         raise Replan("interrupted: 井下工作站动作被中断")
 
 
-def _open_site(ex, state, site, *, scope, stance, protected, reserve, ready, new_uses=0):
+def _open_site(ex, state, site, *, scope, stance, protected, reserve, ready, new_uses=0, track_cell=False):
     cell, carve = site
     st = _check_site(ex, state, scope, stance)
     if not carve:
@@ -292,8 +293,12 @@ def _open_site(ex, state, site, *, scope, stance, protected, reserve, ready, new
                                                     only=cell, force=True)):
         return False
     before = sum(trip_picks(state))
-    with track_local_mutation(ex, state, cell, dimension=scope[0]):
-        result = ex.dig(list(cell), collect=False, stop_on=_STOP_ON, retries=0)
+
+    def dig():
+        with track_local_mutation(ex, state, cell, dimension=scope[0]):
+            return ex.dig(list(cell), collect=False, stop_on=_STOP_ON, retries=0)
+
+    result = attempt_cell_action(state, "dig", cell, dig) if track_cell else dig()
     yield rec("dig", result, pos=list(cell), reason="iron_trip_station_niche")
     _receipt(result)
     st = _check_site(ex, state, scope, stance)
@@ -308,12 +313,17 @@ def _open_site(ex, state, site, *, scope, stance, protected, reserve, ready, new
     return opened
 
 
-def _place(ex, state, cell, item, *, scope, stance, protected):
+def _place(ex, state, cell, item, *, scope, stance, protected, track_cell=False):
     st = _check_site(ex, state, scope, stance)
     if (cell, False) not in _site_candidates(ex, state, st, protected=protected, carve=False, only=cell):
         return False
-    with track_local_mutation(ex, state, cell, kind="place", dimension=scope[0]):
-        result = ex.place(item, pos=list(cell), stop_on=_STOP_ON)
+
+    def place():
+        with track_local_mutation(ex, state, cell, kind="place", dimension=scope[0]):
+            options = {"retries": 0} if track_cell else {}
+            return ex.place(item, pos=list(cell), stop_on=_STOP_ON, **options)
+
+    result = attempt_cell_action(state, "place", cell, place) if track_cell else place()
     yield rec("place", result, pos=list(cell), item=item, reason="iron_trip_worksite")
     _receipt(result)
     if _station_kind(ex, _check_site(ex, state, scope, stance), cell, (item,), force=True) is None:
@@ -336,17 +346,28 @@ def trip_furnace(ex, state, kinds, *, reserve, protected, available):
     if item is None:
         return None
     carve = _pick_budget(state, reserve) is not None
-    sites = (s for s in _site_candidates(ex, state, st, protected=protected, carve=carve) if available(s[0]))
+
+    def place_available(site):
+        cell, needs_cut = site
+        if not available(cell):
+            return False
+        if cell_action_blocked(state, "place", cell) or (needs_cut and cell_action_blocked(state, "dig", cell)):
+            card_hit("C-783", "长趟熔炉选址跳过挖放仍退避的格")
+            return False
+        return True
+
+    sites = filter(place_available, _site_candidates(ex, state, st, protected=protected, carve=carve))
     site = min(sites, key=lambda s: s[1], default=None)
     if site is None:
         return None
 
     def ready():
-        return state.count(item) > 0 and available(site[0])
+        return state.count(item) > 0 and place_available((site[0], False))
 
     if (yield from _open_site(ex, state, site, scope=scope, stance=stance, protected=protected,
-                              reserve=reserve, ready=ready)) and ready():
-        if (yield from _place(ex, state, site[0], item, scope=scope, stance=stance, protected=protected)):
+                              reserve=reserve, ready=ready, track_cell=True)) and ready():
+        if (yield from _place(ex, state, site[0], item, scope=scope, stance=stance, protected=protected,
+                              track_cell=True)):
             return list(site[0]), item, True
     return None
 

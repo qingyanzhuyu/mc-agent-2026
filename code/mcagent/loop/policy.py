@@ -25,6 +25,7 @@ from ..runtime import (
 from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
+from ..skills.brake_remedies import RemedyCondition
 from ..skills.camp_access import restart_deposit_site, withdraw_targets
 from ..skills.camp_base import NETHER_BACKUP_MODE
 from ..skills.combat import HuntMob, HuntStanceBlocked
@@ -1855,7 +1856,7 @@ class RulePlanner:
         while (response := brake_ledger.take_response(state, now=self._clock())) is not None:
             if response.remedy is not None:
                 name, args = response.remedy
-                if (skill := self._try_make(name, args, state)) is not None:
+                if (skill := self._try_make(name, args, state, brake_remedy=True)) is not None:
                     return PlanDecision(skill, "rule", f"同地同因连撞，补条件：{response.skill}")
                 continue
             if state.is_in_sealed_shelter():
@@ -2150,17 +2151,25 @@ class RulePlanner:
 
     def _try_make(
         self, name: str, args: Optional[dict], state: State, *, ignore_cooldown: bool = False,
+        brake_remedy: bool = False,
     ) -> Optional[Skill]:
         if self._requires_surface_skill(name, state) and return_deferred(state):
             return None
         cls = self.registry.get(name)
-        if cls is None or not skill_choice.meets_verification(cls, self.min_verified) or cls.blocked(state):
+        if cls is None:
+            return None
+        # C-782 may dispatch this internal repair even though the model menu must not.
+        internal_remedy = brake_remedy and cls is RemedyCondition
+        if not internal_remedy and (
+            not skill_choice.meets_verification(cls, self.min_verified) or cls.blocked(state)
+        ):
             return None
         if self.brake_blocks(name, state):
             return None
         inst = cls(**(args or {}))
         if (self.environment_block(inst.cooldown_key(state))
-                or (not ignore_cooldown and inst.is_cooling(state)) or not inst.can_start(state)
+                or (not ignore_cooldown and inst.is_cooling(state))
+                or (not internal_remedy and not inst.can_start(state))
                 or not self._materials_ready(inst, state)):
             return None
         self.configure_dispatch(inst, state)

@@ -10,6 +10,7 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from . import mine_return, nav_control
+from .action_cell_backoff import attempt_cell_action, cell_action_blocked
 from .base import failure, rec
 from .camp_plan import is_protected_cell
 from .items import (
@@ -257,7 +258,7 @@ def _pillar_air(block):
     return name(block) in AIR and dry(block)
 
 
-def pillar_landings(ex, origin, limit, *, sky_open):
+def pillar_landings(ex, origin, limit, *, sky_open, state=None):
     """Yield actual side landings, not arbitrary heights in an already open sky column."""
     x, y, z = origin
     sides = tuple((x + dx, y, z + dz) for dx, dz in CARDINALS)
@@ -278,7 +279,7 @@ def pillar_landings(ex, origin, limit, *, sky_open):
     # At the apex, the player's head briefly enters the third block above takeoff.
     limit = first_blocked - y - 3
     for h in range(max(0, limit)):
-        if is_protected_cell(above(origin, h)):
+        if is_protected_cell(cell := above(origin, h)) or _blocked(state, "place", cell):
             limit = h
             break
     if limit < MIN_PILLAR_RISE:
@@ -286,7 +287,7 @@ def pillar_landings(ex, origin, limit, *, sky_open):
     side_blocks = read(ex, (above(side, h) for side in sides for h in range(MIN_PILLAR_RISE - 1, limit + 2)))
     for h in range(MIN_PILLAR_RISE, limit + 1):
         for side in sides:
-            if footing(dest := above(side, h), side_blocks):
+            if footing(dest := above(side, h), side_blocks) and not _blocked(state, "move_to", dest):
                 yield dest
 
 
@@ -325,7 +326,7 @@ def _pillar_band_stop(origin, columns, band, snapshot):
     return None
 
 
-def cut_pillar_landings(ex, origin, limit, stock):
+def cut_pillar_landings(ex, origin, limit, stock, *, state=None):
     """Inspect the column and four walls up to the first viable rim or old tread."""
     x, y, z = origin
     sides = tuple((x + dx, y, z + dz) for dx, dz in CARDINALS)
@@ -337,6 +338,12 @@ def cut_pillar_landings(ex, origin, limit, stock):
     allowed = STONE_OR_BETTER_PICKS
     cuts = 0
     cut_top = None
+    for h in range(limit):
+        if _blocked(state, "place", above(origin, h)):
+            limit = h
+            break
+    if limit < CUT_PILLAR_MIN_RISE:
+        return
     first_landing_h = CUT_PILLAR_MIN_RISE + 3
     for lo in range(y // 16 * 16, y + limit + 4, 16):
         band = range(max(y, lo) - y, min(lo + 16, y + limit + 4) - y)
@@ -371,11 +378,13 @@ def cut_pillar_landings(ex, origin, limit, stock):
                     if _pillar_pick_uses(stock, allowed) < max(rise, cuts) + PICK_RESERVE:
                         return
                     for side in sides:
-                        if footing(dest := above(side, rise), blocks):
+                        if footing(dest := above(side, rise), blocks) and not _blocked(state, "move_to", dest):
                             yield dest, cut_top
                 if _pillar_cut_blocked(p, h, block):
                     return
                 if name(block) not in AIR:
+                    if _blocked(state, "dig", p):
+                        return
                     cuts += 1
                     cut_top = p[1]
                     if tier := required_picks_for_ore(name(block)):
@@ -415,12 +424,13 @@ def execute_pillar(guard, origin, dest, *, cut_top=None):
     """§4.11: hold jump, place one verified pad per takeoff, then step onto the rim."""
     ex = guard.ex
     st, actual = guard.landing()
-    if actual != origin or not pillar_threat_clear(st):
+    if actual != origin or not pillar_threat_clear(st) or _blocked(guard.state, "move_to", dest):
         return st, actual
     if not _pillar_centered(feet_pos(st), origin):
         point = center(origin)
         yield from guard.flow(action("move_to", lambda: ex.move_to(
-            pos=list(point), rng=0, timeout=4, retries=0, stop_on=STOP_ON), point, reason="mine_pillar_recenter"))
+            pos=list(point), rng=0, timeout=4, retries=0, stop_on=STOP_ON), point,
+            state=guard.state, reason="mine_pillar_recenter"))
         st, actual = guard.landing()
         if actual != origin or not _pillar_centered(feet_pos(st), origin) or not pillar_threat_clear(st):
             return st, actual
@@ -456,6 +466,8 @@ def _cut_pillar_takeoff(guard, cell, blocks, cut_top, *, bootstrap):
             continue
         if (dy == 2 and not bootstrap) or roof[1] > cut_top:
             return None
+        if _blocked(state, "dig", roof):
+            return None
         tier = required_picks_for_ore(name(blocks[roof]))
         allowed = STONE_OR_BETTER_PICKS.intersection(tier) if tier else STONE_OR_BETTER_PICKS
         state.refresh_inventory(ex.client)
@@ -468,7 +480,7 @@ def _cut_pillar_takeoff(guard, cell, blocks, cut_top, *, bootstrap):
             return None
         card_hit("C-577", "水砂与耐久复核通过，单列破顶后垫脚")
         if not (yield from action("dig", lambda: ex.dig(
-                list(roof), collect=False, stop_on=STOP_ON, retries=0), roof, reason="mine_pillar_cut")):
+                list(roof), collect=False, stop_on=STOP_ON, retries=0), roof, state=state, reason="mine_pillar_cut")):
             return None
         blocks = _pillar_space(ex, cell, cut_column=True)
         if blocks is None or not _pillar_air(blocks[roof]):
@@ -484,6 +496,8 @@ def _build_pillar(guard, origin, dest, *, cut_top):
     try:
         for y in range(origin[1], dest[1]):
             cell = origin[0], y, origin[2]
+            if _blocked(state, "place", cell):
+                break
             state.refresh_inventory(ex.client)
             if total_placeable(state) < dest[1] - y + reserve or (cut_top is not None and state.inventory_dirty):
                 break
@@ -504,8 +518,8 @@ def _build_pillar(guard, origin, dest, *, cut_top):
             item = pick_placeable(state)
             if cell == origin and cut_top is None:
                 card_hit("C-519", "已核验腾空与干燥承重，开始在脚下垫柱返表")
-            if not (yield from action("place", lambda: ex.place(item, pos=list(cell), stop_on=STOP_ON),
-                                      cell, reason="mine_pillar_up")):
+            if not (yield from action("place", lambda: ex.place(item, pos=list(cell), stop_on=STOP_ON, retries=0),
+                                      cell, state=state, reason="mine_pillar_up")):
                 break
             # Past the last rock, hold jump and finish with C-519's open-column placement.
             if y < last_cut_takeoff:
@@ -521,10 +535,24 @@ def _build_pillar(guard, origin, dest, *, cut_top):
                 pass  # Session recovery owns posture if the gateway is no longer reachable.
 
 
+def _blocked(state, op, cell):
+    if state is None or not cell_action_blocked(state, op, cell):
+        return False
+    card_hit("C-783", f"短阶返表跳过退避中的 {op} 格 {cell}")
+    return True
+
+
+def _step_blocked(state, step):
+    return (_blocked(state, "move_to", step.dest)
+            or (step.pad is not None and _blocked(state, "place", step.pad))
+            or any(_blocked(state, "dig", p) for p in step.cuts))
+
+
 class StepSearch:
     """One read snapshot for planning; movement revalidates each individual edge."""
 
-    def __init__(self, ex, known, walked, failed, reserved, pad_count):
+    def __init__(self, ex, known, walked, failed, reserved, pad_count, *, state=None):
+        self.state = state
         self.ex, self.known, self.walked = ex, known, walked
         self.failed, self.reserved, self.pad_count = failed, reserved, pad_count
         self.blocks = {}
@@ -540,6 +568,8 @@ class StepSearch:
         return self.blocks
 
     def allows(self, origin, step):
+        if _step_blocked(self.state, step):
+            return False
         edge = origin, step.dest
         if edge not in self.failed:
             return True
@@ -718,6 +748,8 @@ class StepSearch:
         block = self.read((roof,))[roof]
         if clear(block) or not dry(block) or not _can_cut(roof, block):
             return step
+        if _blocked(self.state, "dig", roof):
+            return step
         rock = name(block)
         hard = step.hard if rock in _SOFT else (*step.hard, rock)
         if hard and not capable_picks(stock, hard):
@@ -778,9 +810,9 @@ class StepSearch:
                 yield step
 
 
-def action(op, call, pos, *, reason="mine_surface_tread", allow_no_drops=False, recover_unconfirmed=None):
+def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_drops=False, recover_unconfirmed=None):
     try:
-        result = call()
+        result = call() if state is None else attempt_cell_action(state, op, pos, call)
     except (ApiError, Replan) as err:
         code, _ = failure(err)
         if code not in _STEP_ERRORS or mine_return._is_preemption(err):
@@ -823,7 +855,7 @@ def _clear_takeoff_roof(guard, st, origin, reserve):
     ex, state = guard.ex, guard.state
     roof = above(origin, 3)
     blocks = read(ex, faces(roof))
-    if not _safe_cut(ex, st, roof, blocks):
+    if not _safe_cut(ex, st, roof, blocks) or _blocked(state, "dig", roof):
         return False
     rock = name(blocks[roof])
     if rock not in _SOFT:
@@ -837,13 +869,16 @@ def _clear_takeoff_roof(guard, st, origin, reserve):
                 or not _safe_cut(ex, st, roof, blocks)):
             return False
     card_hit("C-105", "登阶未落地，清理已核验干燥起跳顶板")
-    dug = yield from guard.flow(action("dig", lambda: ex.dig(list(roof), collect=False, stop_on=STOP_ON), roof))
+    dug = yield from guard.flow(action(
+        "dig", lambda: ex.dig(list(roof), collect=False, stop_on=STOP_ON, retries=0), roof, state=state))
     state.refresh_inventory(ex.client)
     return dug and clear(read(ex, (roof,))[roof])
 
 
 def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
     ex, state = guard.ex, guard.state
+    if _blocked(state, "move_to", dest):
+        return None
     ascent = dest[1] > origin[1]
     direction = dest[0] - origin[0], dest[2] - origin[2]
     point, checks = center(dest), _transition(origin, dest)
@@ -881,10 +916,11 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
             takeoff = nav_control.stair_recenter_target(ex, pos, dest)
             if takeoff is None and (takeoff := _inward_recenter(ex, pos, origin, dest)) is not None:
                 card_hit("C-105", "从悬空侧边向当前承重格回中")
-            if takeoff is not None:
+            if takeoff is not None and not _blocked(state, "move_to", takeoff):
                 card_hit("C-105", "短控未登阶，从同格回中后复试")
                 yield from guard.flow(action("move_to", lambda: ex.move_to(
-                    pos=list(takeoff), rng=0, timeout=4, retries=0, stop_on=STOP_ON), takeoff, reason="mine_tread_recenter"))
+                    pos=list(takeoff), rng=0, timeout=4, retries=0, stop_on=STOP_ON), takeoff,
+                    state=state, reason="mine_tread_recenter"))
                 st, actual = guard.landing()
                 if actual != origin:
                     return actual
@@ -908,7 +944,7 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
             return origin
         card_hit("C-105", "短控后仍在起步格，改用精确短程寻路")
     yield from guard.flow(action("move_to", lambda: ex.move_to(
-        pos=list(point), rng=0, timeout=4, retries=0, stop_on=STOP_ON), point))
+        pos=list(point), rng=0, timeout=4, retries=0, stop_on=STOP_ON), point, state=state))
     return guard.landing()[1]
 
 
@@ -922,7 +958,7 @@ def execute_run(guard, origin, run):
         card_hit("C-453", "一次短程寻路批走已核验的连续上行阶梯")
         return guard.ex.move_to(pos=list(point), rng=0.4, timeout=10, retries=0, stop_on=STOP_ON)
 
-    yield from guard.flow(action("move_to", move, point, reason="mine_surface_stair_run"))
+    yield from guard.flow(action("move_to", move, point, state=guard.state, reason="mine_surface_stair_run"))
     return guard.landing()
 
 
@@ -953,6 +989,8 @@ def _recover_step_dig(guard, origin, p, expected, *, support, retry):
         blocks = read(ex, checks, force=True)
         block = blocks[p]
         if name(block) == expected and _can_cut(p, block):
+            if _blocked(guard.state, "dig", p) or _blocked(guard.state, "move_to", point):
+                return False
             guard.check()
             card_hit("C-576", "返表凿阶未确认且目标仍在，先回原脚格中心")
             yield from recenter_for_dig(ex, point)
@@ -978,6 +1016,8 @@ def _recover_step_dig(guard, origin, p, expected, *, support, retry):
 def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_link=False):
     ex, state = guard.ex, guard.state
     dest = step.dest
+    if _step_blocked(state, step):
+        return origin, "短阶需要的挖放或移动格仍在退避"
     if step.level_escape:
         checks = _level_clearance(dest)
         if not _safe_level(checks, read(ex, checks)):
@@ -1027,11 +1067,11 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
 
         def retry():
             return action("dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON, retries=0),
-                          p, reason=reason, allow_no_drops=last_link)
+                          p, state=state, reason=reason, allow_no_drops=last_link)
 
         dug = yield from guard.flow(action(
-            "dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON, retries=0 if last_link else 2), p,
-            reason=reason, allow_no_drops=last_link,
+            "dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON, retries=0), p,
+            state=state, reason=reason, allow_no_drops=last_link,
             recover_unconfirmed=lambda: _recover_step_dig(guard, origin, p, n, support=support, retry=retry)))
         if last_link:
             dug = dug and clear(read(ex, (p,))[p])
@@ -1050,7 +1090,8 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
                 or not can_reach_block(ex, st, pad, reach=DIG_EYE_REACH, reject_waterlogged=True, cache=blocks)
                 or not (item := pick_placeable(state))):
             return origin, "无安全垫脚"
-        if not (yield from guard.flow(action("place", lambda: ex.place(item, pos=list(pad), stop_on=STOP_ON), pad))):
+        if not (yield from guard.flow(action(
+                "place", lambda: ex.place(item, pos=list(pad), stop_on=STOP_ON, retries=0), pad, state=state))):
             return guard.landing()[1], "垫脚未确认"
         if (current := guard.landing()[1]) != origin:
             return current, "垫脚后脚格变化"

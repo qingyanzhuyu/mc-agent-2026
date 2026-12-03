@@ -1127,7 +1127,7 @@ def _probe_shelter(
     dim: str, has_pick: bool, inv_caps: int, allow_vertical: bool, spawn: Optional[Sequence[int]],
     failed_entries: Sequence[Cell], fresh_landing: bool = False,
     landing_snapshot: Mapping[Cell, dict] | None = None, deadline: float | None = None,
-    soft_landing: bool = False,
+    soft_landing: bool = False, prefer_pit: bool = False,
 ) -> tuple[Optional[dict[str, Any]], dict[Cell, dict], bool]:
     """Return the plan, its observations, and whether a failed plan needs coastal relocation."""
     fx, fy, fz = origin
@@ -1168,8 +1168,7 @@ def _probe_shelter(
     # Spawn protection already disables vertical digging, but can require the same retreat.
     coastal_blocked = not allow_vertical and _low_coastal_site(snap, origin)
 
-    def _probe_excavation(*, has_pick: bool):
-        nonlocal coastal_blocked
+    def _probe_alcove(*, has_pick: bool):
         for (dx, dz), cells in alcoves.items():
             adj0 = snap.get((fx + dx, fy, fz + dz))
             if adj0 and not is_clear_space(adj0) and not _is_hazard_above(adj0):
@@ -1180,6 +1179,10 @@ def _probe_shelter(
                     failed_entries=failed_entries, spawn=spawn,
                 )) is not None:
                     return plan
+        return None
+
+    def _probe_pit(*, has_pick: bool):
+        nonlocal coastal_blocked
 
         # 两种竖坑都要求前两格可挖，不能挖入空心草皮或无镐岩层。
         if allow_vertical and all(
@@ -1199,7 +1202,7 @@ def _probe_shelter(
                             card_hit("C-367", "低处四邻未核验或有流体，禁用竖挖避难")
                             coastal_blocked = _low_coastal_site(snap, origin)
                             return None
-            # 方案顺序不变；区块段已预取，只补读当前方向缺失的证据。
+            # 区块段已预取，只补读当前方向缺失的证据。
             for (dx, dz), cells in exits.items():
                 if not _is_solid_non_fluid(snap.get((fx + dx, fy - 3, fz + dz))):
                     continue
@@ -1212,6 +1215,21 @@ def _probe_shelter(
                     return None
                 if (plan := _plan_dig2_anchor_fill1(snap, fx, fy, fz, has_pick=has_pick, inv_caps=inv_caps)) is not None:
                     return plan
+        return None
+
+    def _probe_excavation(*, has_pick: bool):
+        nonlocal snap
+        if not prefer_pit or not allow_vertical:
+            return _probe_alcove(has_pick=has_pick) or _probe_pit(has_pick=has_pick)
+
+        # Missing pit-only exit observations must not invalidate a safe alcove.
+        base_snap, snap = snap, snap.copy()
+        if (pit := _probe_pit(has_pick=has_pick)) is not None:
+            return pit
+        pit_snap, snap = snap, base_snap
+        if (alcove := _probe_alcove(has_pick=has_pick)) is not None:
+            return alcove
+        snap.update(pit_snap)
         return None
 
     excavation = _probe_excavation(has_pick=has_pick)
@@ -1658,7 +1676,7 @@ def _find_natural_cover(ex, state, origin, pos, dim, safe, deadline):
     return None
 
 
-def _spawn_surface_plan(ex, state, target, *, dim, spawn, deadline):
+def _spawn_surface_plan(ex, state, target, *, dim, spawn, deadline, prefer_pit=False):
     snap = _terrain(ex.client, _surface_cells(target), dimension=dim, force=True, reason="预检出生圈候选站位")
     if not _dry_surface(snap, target):
         return None, snap
@@ -1666,6 +1684,7 @@ def _spawn_surface_plan(ex, state, target, *, dim, spawn, deadline):
         ex, state, target, dim=dim, has_pick=best_pickaxe(state) is not None,
         inv_caps=_count_cap_blocks(state), allow_vertical=_landing_outside_protection(target, spawn),
         spawn=spawn, failed_entries=(), landing_snapshot=snap, deadline=deadline,
+        prefer_pit=prefer_pit,
     )
     if plan is None and time.monotonic() < deadline:
         items, count = _pickless_box_stock(state)
@@ -1753,7 +1772,7 @@ def _near_rock_miss(state: "State", cell: Cell, caps: int) -> int:
     return 0
 
 
-def _rock_fallback_site(ex, state, origin, pos, *, dim, spawn, deadline, shore=False):
+def _rock_fallback_site(ex, state, origin, pos, *, dim, spawn, deadline, shore=False, prefer_pit=False):
     """Preflight a neighbor box, soft soil or natural cover before moving."""
     # /status only describes the closest hostile, not necessarily the closest to the destination.
     scan = ex.client.get_entities(radius=_ROCK_SOFT_RADIUS + _ROCK_HOSTILE_CLEARANCE, types=("hostile",))
@@ -1814,6 +1833,7 @@ def _rock_fallback_site(ex, state, origin, pos, *, dim, spawn, deadline, shore=F
             plan, snap, _ = _probe_shelter(
                 ex, state, cell, dim=dim, has_pick=False, inv_caps=inv_caps, allow_vertical=True,
                 spawn=spawn, failed_entries=(), landing_snapshot=observed, soft_landing=True, deadline=soft_deadline,
+                prefer_pit=prefer_pit,
             )
             if any(not _block_name(blk) for blk in snap.values()):
                 incomplete = True
@@ -1961,6 +1981,7 @@ class NightShelter(Skill):
     verified = "live"
     cooldown_s = 15.0
     work_ready: Optional[Callable[["State", dict, float], Optional[str]]] = None
+    prefer_pit = False  # Internal dispatch preference, not a model parameter.
 
     def __init__(self, **args):
         super().__init__(**args)
@@ -2545,6 +2566,7 @@ class NightShelter(Skill):
                         ex, state, cell, dim=dim, has_pick=best_pickaxe(state) is not None,
                         inv_caps=_count_cap_blocks(state), allow_vertical=True, spawn=spawn, failed_entries=(),
                         landing_snapshot=dry_snap, deadline=until,
+                        prefer_pit=self.prefer_pit,
                     )
                     if time.monotonic() >= until or any(not _block_name(blk) for blk in snap.values()):
                         incomplete = True  # 本轮未确认，不当成无路证据。
@@ -3182,6 +3204,7 @@ class NightShelter(Skill):
         elif shore:
             plan, snap = _spawn_surface_plan(
                 ex, state, target, dim=dim, spawn=spawn, deadline=time.monotonic() + _LANDING_BUDGET_S,
+                prefer_pit=self.prefer_pit,
             )
         elif mode == "surface_box":
             snap = _terrain(
@@ -3194,7 +3217,7 @@ class NightShelter(Skill):
             plan, snap, _ = _probe_shelter(
                 ex, state, target, dim=dim, has_pick=False, inv_caps=_count_cap_blocks(state),
                 allow_vertical=True, spawn=spawn, failed_entries=(), fresh_landing=True, soft_landing=True,
-                deadline=time.monotonic() + _LANDING_BUDGET_S,
+                deadline=time.monotonic() + _LANDING_BUDGET_S, prefer_pit=self.prefer_pit,
             )
         fresh = self._entry_status(ex, state, guard)
         here = self._ground_cell(ex, fresh)
@@ -3213,8 +3236,10 @@ class NightShelter(Skill):
     def _relocate_from_rock(self, ex, state, st, origin, *, dim, spawn):
         guard = state.world_scope(), state.hp, state.last_hurt_at
         pos = feet_pos(st)
-        site = _rock_fallback_site(ex, state, origin, pos, dim=dim, spawn=spawn,
-                                   deadline=time.monotonic() + _LANDING_BUDGET_S)
+        site = _rock_fallback_site(
+            ex, state, origin, pos, dim=dim, spawn=spawn,
+            deadline=time.monotonic() + _LANDING_BUDGET_S, prefer_pit=self.prefer_pit,
+        )
         if site is None:
             return None
         result = yield from self._enter_fallback_site(ex, state, origin, site, dim=dim, spawn=spawn, guard=guard)
@@ -3242,7 +3267,9 @@ class NightShelter(Skill):
             for cell in group[:8]:
                 if rejected >= _ENTRY_MOVE_FAILURE_LIMIT or time.monotonic() >= deadline:
                     break
-                plan, _ = _spawn_surface_plan(ex, state, cell, dim=dim, spawn=spawn, deadline=deadline)
+                plan, _ = _spawn_surface_plan(
+                    ex, state, cell, dim=dim, spawn=spawn, deadline=deadline, prefer_pit=self.prefer_pit,
+                )
                 if plan is None:
                     continue
                 result = yield from self._enter_fallback_site(
@@ -3254,8 +3281,10 @@ class NightShelter(Skill):
                 rejected += 1
         if not bare_sand:
             return None
-        soft = _rock_fallback_site(ex, state, origin, feet_pos(st), dim=dim, spawn=spawn, shore=True,
-                                   deadline=time.monotonic() + _LANDING_BUDGET_S)
+        soft = _rock_fallback_site(
+            ex, state, origin, feet_pos(st), dim=dim, spawn=spawn, shore=True,
+            deadline=time.monotonic() + _LANDING_BUDGET_S, prefer_pit=self.prefer_pit,
+        )
         if soft is not None:
             result = yield from self._enter_fallback_site(ex, state, origin, soft, dim=dim, spawn=spawn, guard=guard)
             if result is not None:
@@ -3325,7 +3354,7 @@ class NightShelter(Skill):
             plan, snap, _ = _probe_shelter(
                 ex, state, target, dim=dim, has_pick=has_pick, inv_caps=_count_cap_blocks(state),
                 allow_vertical=True, spawn=spawn, failed_entries=(), fresh_landing=True,
-                landing_snapshot=observed, deadline=deadline,
+                landing_snapshot=observed, deadline=deadline, prefer_pit=self.prefer_pit,
             )
             if (plan is None or any(not _block_name(blk) for blk in snap.values())
                     or _low_coastal_site(snap, target)
@@ -3387,6 +3416,7 @@ class NightShelter(Skill):
                 ex, state, cell, dim=dim, has_pick=best_pickaxe(state) is not None,
                 inv_caps=_count_cap_blocks(state), allow_vertical=True, spawn=spawn,
                 failed_entries=(), fresh_landing=True, landing_snapshot=observed, deadline=deadline,
+                prefer_pit=self.prefer_pit,
             )
             unknown = any(not _block_name(blk) for blk in snap.values())
             incomplete |= unknown
@@ -3790,6 +3820,7 @@ class NightShelter(Skill):
                 ex, state, target, dim=dim, has_pick=best_pickaxe(state) is not None,
                 inv_caps=_count_cap_blocks(state), allow_vertical=_landing_outside_protection(target, spawn),
                 spawn=spawn, failed_entries=(), fresh_landing=True, deadline=deadline,
+                prefer_pit=self.prefer_pit,
             )
             return plan, snap
 
@@ -3817,6 +3848,7 @@ class NightShelter(Skill):
                 plan, snap, coastal_blocked = _probe_shelter(
                     ex, state, origin, dim=dim, has_pick=has_pick, inv_caps=inv_caps,
                     allow_vertical=not near_spawn, spawn=spawn, failed_entries=failed_entries,
+                    prefer_pit=self.prefer_pit,
                 )
             else:
                 plan, snap = landing
@@ -3978,6 +4010,8 @@ class NightShelter(Skill):
             )
 
         mode = plan["mode"]
+        if self.prefer_pit and mode in ("dig3_fill1", "dig2_anchor_fill1"):
+            card_hit("C-783", f"临时避险优先采用已通过预检的竖坑封口方案 {mode}")
         if mode in ("natural_cover", "sand_pillar"):
             yield from self._wait_exposed(ex, state, origin, plan, dim=dim)
             return

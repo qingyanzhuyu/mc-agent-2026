@@ -209,8 +209,8 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
             "mcagent.skills.spawn_shelter.select_shelter_site", wraps=select_shelter_site,
         ))
 
-    def session(self, world):
-        world.st.update(dimension="overworld", is_day=False, time_of_day=15000)
+    def session(self, world, *, daytime=False):
+        world.st.update(dimension="overworld", is_day=daytime, time_of_day=6000 if daytime else 15000)
         ex, state = world.session()
         memo_for(state).set_spawn([0, 64, 0], dimension="overworld")
         return ex, state
@@ -272,7 +272,7 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
 
     def test_lost_site_after_last_exclusion_expires_stays_timed(self):
         world = _ShelterRouteWorld(blocks=_floor(10), items={"cobblestone": 64})
-        ex, state = self.session(world)
+        ex, state = self.session(world, daytime=True)
         self.cannot_build(ex, state)
         self.now = 1120.0
         world.blocks.clear()
@@ -341,7 +341,7 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
                 self.now = 1000.0
                 calls = self.select.call_count
                 world = GridWorld(items={"cobblestone": 64})
-                ex, state = self.session(world)
+                ex, state = self.session(world, daytime=True)
                 memo_for(state).set_camp([4, 64, 0], dimension="overworld")
                 planner = RulePlanner(registry={BuildSpawnShelter.name: BuildSpawnShelter}, clock=lambda: self.now)
                 skill = planner._try_make(BuildSpawnShelter.name, None, state)
