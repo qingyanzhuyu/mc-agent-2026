@@ -19,7 +19,8 @@ _FLEE_BACKOFF_S = 15.0
 _FLEE_REGION_RADIUS = 6.0
 _FLEE_REGION_FAILURES = 3
 _FAR_STALL_REASON = "远距撤退未产生"
-_STALL_REASONS = ("水平位移不足", "未找到可确认的安全退路", _FAR_STALL_REASON)
+_PATH_STALL_REASON = "path_not_found"
+_STALL_REASONS = ("水平位移不足", "未找到可确认的安全退路", _FAR_STALL_REASON, _PATH_STALL_REASON)
 _CLOSE_THREAT_FAILURE = "脱离未完成：敌对生物仍处于近战威胁距离"
 _EXTENDED_THREAT_FAILURES = (
     "脱离未完成：" + _FAR_STALL_REASON,
@@ -176,6 +177,8 @@ def record_flee_result(state: State, scope: _Scope, start: _Point | None, reason
             or (cell := block_cell(pos)) != block_cell(start)):
         _stalls.pop(state, None)
         return
+    if _PATH_STALL_REASON in reason:
+        card_hit("C-900", "原始寻路失败且同格无进展，纳入逃生停滞统计")
     previous = _stalls.get(state)
     if previous is not None and previous.scope == scope and previous.cell == cell and now < previous.until:
         if not previous.cooling:

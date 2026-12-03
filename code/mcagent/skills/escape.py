@@ -4598,8 +4598,11 @@ def _flee_hostile(
             scope = state.world_scope()
             card_hit("C-630", "无敌怪且脚下已安全，尝试短距移到另一处已核实的干地")
             target = [dest[0] + 0.5, float(dest[1]), dest[2] + 0.5]
-            yield rec("move_to", ex.move_to(pos=target, rng=0, timeout=4.0, retries=0, stop_on=("hurt", "death")),
-                      pos=target, purpose="flee_relocate")
+            if not (yield from _move_to_bounded(
+                ex, target, rng=0, timeout=4.0, stop_on=("hurt", "death"), purpose="flee_relocate",
+            )):
+                card_hit("C-900", "无敌怪短距外迁移动失败，交回逃生兜底")
+                return False
             after = _refresh_status(ex, state)
             return (state.world_scope() == scope and after.get("alive") is not False
                     and after.get("on_ground") is True
