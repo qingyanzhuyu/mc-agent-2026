@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist
-from . import mine_exit_steps as steps, mine_exit_supply as supply, mine_return
+from . import mine_exit_steps as steps, mine_exit_supply as supply, mine_return, nav_control
 from .base import Skill, failure, rec
 from .items import bare, total_placeable
 from .registry import register
@@ -475,6 +475,40 @@ class _Guard:
             return st, cell
         raise _LandingUnavailable("返表落点不稳：未确认干燥承重脚格")
 
+    def recover_landing(self):
+        """After landing checks fail, try one flat escape without reusing the old route."""
+        st = self.check()
+        if (cell := _rest_cell(st)) is None:
+            return False
+        x, y, z = cell
+        neighbors = [(x + dx, y, z + dz) for dx, dz in steps.CARDINALS]
+        blocks = steps.read(self.ex, [p for col in (cell, *neighbors) for p in steps.stance_cells(col)], force=True)
+        if steps.footing(cell, blocks):
+            return True
+        # A grounded pose on an observed dry block outside the mine whitelist is
+        # enough to step off, but not to start cutting. Never step from unknown support.
+        if not steps.footing(cell, blocks, surface=True):
+            return False
+        footprint = nav_control._sweep(feet_pos(st))
+        for dest in neighbors:
+            lane = {cell[::2], dest[::2]}
+            if footprint <= lane and steps.footing(dest, blocks):
+                break
+        else:
+            return False
+        point = steps.center(dest)
+
+        def move():
+            fresh = self.state.st  # guard.flow rechecked before entering the action.
+            if _rest_cell(fresh) != cell or not nav_control._sweep(feet_pos(fresh)) <= lane:
+                raise _LandingUnavailable("返表落点不稳：平移前脚格变化")
+            card_hit("C-640", "矿道脚下不在承重名单，平移至已核验干燥邻格")
+            return self.ex.move_to(pos=list(point), rng=0, timeout=4, retries=0, stop_on=steps.STOP_ON)
+
+        yield from self.flow(steps.action("move_to", move, point, reason="mine_exit_landing_recovery"))
+        return (_rest_cell(self.state.st) == dest
+                and steps.footing(dest, steps.read(self.ex, steps.stance_cells(dest), force=True)))
+
     def flow(self, flow):
         with closing(flow):
             self.check()
@@ -643,7 +677,13 @@ class ReturnToSurface(Skill):
         mine.pending = True
         guard = _Guard(ex, state)
         try:
-            yield from self._ascend(guard, mine, resuming=resuming)
+            try:
+                yield from self._ascend(guard, mine, resuming=resuming)
+            except _LandingUnavailable:
+                if not (yield from guard.recover_landing()):
+                    raise
+                # Old plans may depend on the rejected foothold. Observe from scratch.
+                yield from self._ascend(guard, mine, resuming=True)
         except _LandingUnavailable as err:
             _park(mine, _Hold(_rest_cell(state.st), str(err), landing=True))
 

@@ -31,6 +31,9 @@ SOLID_SUPPORT = frozenset({
     "iron_ore", "deepslate_iron_ore", "raw_iron_block", "raw_copper_block",
 })
 
+#: 整格工位可作矿道承重，但不加入开挖名单。
+MINE_WORKSTATION_FLOORS = frozenset({"crafting_table", "furnace", "blast_furnace", "smoker"})
+
 #: 寻路常见失败状态码
 NAV_FAIL_CODES: tuple[str, ...] = ("path_not_found", "unreachable", "move_timeout", "stalled", "unreachable_recent")
 

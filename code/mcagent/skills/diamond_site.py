@@ -8,7 +8,7 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .field import SOLID_SURFACE_STANCE, move_local, scan_blocks
-from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
+from .items import AIR, MINE_WORKSTATION_FLOORS, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
 from .mining import SOLID_SUPPORT, _mine_column_cells, safe_mine_column
 from .mining_terrain import has_mining_view, mining_block, mining_blocks, section_mining_blocks
 from .sightline import can_reach_block
@@ -18,7 +18,7 @@ Cell = tuple[int, int, int]
 CARDINALS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 DIAMOND_ORES = frozenset(("diamond_ore", "deepslate_diamond_ore"))
 CONTAINERS = frozenset(("chest", "trapped_chest", "barrel"))
-_STABLE = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | DIAMOND_ORES | {"bedrock", "obsidian"}
+_STABLE = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | DIAMOND_ORES | MINE_WORKSTATION_FLOORS | {"bedrock", "obsidian"}
 _FLUID = {"water", "lava", "bubble_column", "seagrass", "tall_seagrass", "kelp", "kelp_plant"}
 _FACES = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 
@@ -50,7 +50,8 @@ def _standing(ex, cell: Cell, *, snapshot=None) -> bool:
 
 
 def _standing_with(read_block, cell: Cell) -> bool:
-    if _dry_name(read_block(_above(cell, -1))) not in _STABLE:
+    floor = _dry_name(read_block(_above(cell, -1)))
+    if floor not in _STABLE:
         return False
     feet = _dry_name(read_block(cell))
     if feet not in AIR and feet not in PASSABLE_COVER:
@@ -59,6 +60,8 @@ def _standing_with(read_block, cell: Cell) -> bool:
         return False
     if feet in PASSABLE_COVER:
         card_hit("C-383", "脚格为可通行地被，确认承重和头部净空后允许采钻站位")
+    if floor in MINE_WORKSTATION_FLOORS:
+        card_hit("C-640", "钻石线核验整格工位承重")
     return True
 
 

@@ -7,7 +7,7 @@ from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, RulePlanner
 from mcagent.loop.policy import PlanDecision
 from mcagent.loop.starter_skills import GatherWood, ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, State
-from mcagent.skills import base, mine_exit_steps, mine_return, surface_return
+from mcagent.skills import base, diamond_site, mine_exit_steps, mine_return, surface_return
 from mcagent.skills.surface_return import ReturnToSurface
 from mcagent.skills.survey import SurveyIsland
 from mcagent.skills.testing import CountingExecutor, drive
@@ -350,7 +350,9 @@ class SurfaceReturnTest(unittest.TestCase):
         world = ExitWorld(
             {**FLOOR, **dict.fromkeys(wall, "stone"), (1, 58, 0): "stone",
              (0, 61, 0): "bedrock", (1, 64, 0): "stone", (2, 59, 0): "stone",
-             (2, 64, 0): "stone", table: "crafting_table", (3, 60, 0): "stone", (3, 61, 0): "stone"},
+             (2, 64, 0): "stone", table: "crafting_table",
+             (2, 62, 1): "bedrock",  # The recessed worksite is not an alternate stair.
+             (3, 60, 0): "stone", (3, 61, 0): "stone"},
             {"cobblestone": 3, "stick": 2}, route=(START, landing, exit_pos, (3.5, 61, 0.5)),
         )
         ex, state = self.session(world)
@@ -657,6 +659,55 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(cell, (0, 23, 0))
         self.assertIsNone(surface_return.confirmed_surface(state))
         self.assertFalse(world.moves)
+
+    def test_full_block_workstations_support_diamond_and_underground_return(self):
+        cell = (0, 59, 0)
+        for station in ("furnace", "crafting_table", "blast_furnace", "smoker"):
+            with self.subTest(station=station):
+                world = ExitWorld({**FLOOR, (0, 58, 0): station, (1, 59, 0): "stone"},
+                                  route=(START, EAST))
+                ex, state = world.session()
+                surface_return.remember_underground(state)
+
+                self.assertTrue(diamond_site._standing(ex, cell))
+                blocks = mine_exit_steps.read(ex, mine_exit_steps.stance_cells(cell))
+                self.assertTrue(mine_exit_steps.footing(cell, blocks))
+                self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+                self.assertEqual(world.moves, [EAST])
+                self.assertFalse(world.cuts or world.placed)
+
+    def test_return_leaves_unlisted_floor_for_one_verified_level_neighbor(self):
+        safe = (0.5, 59, -0.5)
+        world = ExitWorld({
+            (0, 58, 0): "glass", (0, 62, 0): "stone",
+            (1, 58, 0): "water",
+            (-1, 58, 0): "stone", (-1, 60, 0): "stone",
+            (0, 57, 1): "stone",  # A drop, not a level landing.
+            (0, 58, -1): "stone",
+        }, route=(START, safe))
+        ex, state = self.session(world)
+
+        with patch.object(surface_return.time, "sleep"):
+            records = drive(ReturnToSurface(), ex, state)
+
+        self.assertEqual(world.moves, [safe])
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(surface_return.confirmed_surface(state), (0, 59, -1))
+        self.assertFalse(world.cuts or world.placed)
+
+    def test_return_parks_when_the_landing_recovery_move_cannot_land(self):
+        world = ExitWorld({
+            (0, 58, 0): "glass", (0, 62, 0): "stone",
+            (1, 58, 0): "stone", (-1, 58, 0): "stone",
+        })
+        ex, state = self.session(world)
+
+        with patch.object(surface_return.time, "sleep"), self.assertRaisesRegex(EnvBlocked, "落点不稳"):
+            drive(ReturnToSurface(), ex, state)
+
+        self.assertEqual(len(world.moves), 1)
+        self.assertEqual(tuple(world.st["pos"]), START)
+        self.assertIsNone(surface_return.confirmed_surface(state))
 
     def test_pending_return_cooldown_expires_without_route_or_inventory_change(self):
         world = ExitWorld({(-1, 22, 0): "stone", (0, 25, 0): "stone"}, start=(0.1, 23, 0.5))

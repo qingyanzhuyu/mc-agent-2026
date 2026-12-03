@@ -13,8 +13,8 @@ from . import mine_return, nav_control
 from .base import failure, rec
 from .camp_plan import is_protected_cell
 from .items import (
-    AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare, is_clear_space, is_safe_solid_floor, pick_placeable,
-    total_placeable,
+    AIR, MINE_WORKSTATION_FLOORS, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
+    bare, is_clear_space, is_safe_solid_floor, pick_placeable, total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick, recenter_for_dig
 from .mining_terrain import has_mining_view, mining_blocks
@@ -38,7 +38,7 @@ _STATIC_HARVESTABLE = _SOFT | mine_return._TABLE_RECESS_ROCK | {
 _MINEABLE = _SOFT | SOLID_SUPPORT
 _UNSAFE = mine_return._FALLING_ROOF | {"void_air", "powder_snow", "fire", "soul_fire", "magma_block", "cactus",
                                       "campfire", "soul_campfire", "pointed_dripstone", "suspicious_sand", "suspicious_gravel"}
-_FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | {"bedrock", "obsidian"}
+_FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | MINE_WORKSTATION_FLOORS | {"bedrock", "obsidian"}
 PICK_RESERVE = 6
 PILLAR_RESERVE = 2
 MIN_PILLAR_RISE = 3
@@ -142,7 +142,11 @@ def footing(cell, blocks, *, surface=False):
     support, feet, head = stance_cells(cell)
     base = blocks.get(support) or {}
     stable = floor(base) or (surface and dry(base) and is_safe_solid_floor(base))
-    return stable and clear(blocks.get(feet) or {}) and clear(blocks.get(head) or {})
+    if not (stable and clear(blocks.get(feet) or {}) and clear(blocks.get(head) or {})):
+        return False
+    if not surface and name(base) in MINE_WORKSTATION_FLOORS:
+        card_hit("C-640", "矿道返表核验整格工位承重")
+    return True
 
 
 def fingerprint(block):
