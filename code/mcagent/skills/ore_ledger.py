@@ -487,14 +487,25 @@ def _mine_reachable_in_place(
                 memo.mark_protected(cell, dimension=dim, category=cat, block=bname)
             elif code in _RECOVERABLE_DIG_CODES and cur_cell is not None:
                 vc.mark_unreachable("ore_ledger", cell, dimension=dim, stance_cell=cur_cell)
-            continue
-        yield rec("dig", res_dig, pos=list(cell), collect=True, item=bname, reason="opportunistic_ore")
-        _check_receipt(res_dig)
+        else:
+            yield rec("dig", res_dig, pos=list(cell), collect=True, item=bname, reason="opportunistic_ore")
+            _check_receipt(res_dig)
+            vc.invalidate(list(cell), dimension=dim)
+            memo.mark_depleted(cell, dimension=dim, category=cat)
+            state.refresh_inventory(ex.client)
+            mined += 1
 
-        vc.invalidate(list(cell), dimension=dim)
-        memo.mark_depleted(cell, dimension=dim, category=cat)
-        state.refresh_inventory(ex.client)
-        mined += 1
+        before = st_now
+        st_now = state.refresh_status(ex.client, max_age_s=0)
+        if (state.world_scope() != scope or _preempted(ex, state, epoch) or _hurt(before, st_now)
+                or st_now.get("alive") is False or _status_dimension(st_now, dim) != dim):
+            raise Replan("interrupted: 顺手采矿期间受伤、死亡、切换维度或被抢占")
+        if not _safe_status(st_now, dim, grounded=False):
+            raise Replan("顺手采矿后矿道站位不再安全")
+        expected = feet_pos(before if before.get("pos") is not None else cur_pos)
+        if not _at(st_now, expected):
+            _check_local_ore_drift(ex, st_now, dim, expected)
+            break
 
     return mined
 
@@ -619,6 +630,23 @@ def _preempted(ex: "Executor", state: "State", epoch: int) -> bool:
 
 def _at(st: Mapping[str, Any], pos: Point3) -> bool:
     return _cell(st.get("pos")) == block_cell(pos) and math.dist(st["pos"], pos) <= _LANDING_TOLERANCE
+
+
+def _check_local_ore_drift(ex: "Executor", st: Mapping[str, Any], dim: str, expected: Point3) -> None:
+    """Allow an in-place dig to stop on a freshly verified nearby landing."""
+    dry = False
+    if _safe_status(st, dim, grounded=True):
+        current = feet_pos(st)
+        src, dest = block_cell(expected), block_cell(current)
+        if src[1] == dest[1] and math.dist(expected, current) <= 1.0:
+            dry = _dry_edge(ex, current, current, {}, force=True) is not None
+        elif dest[1] < src[1]:
+            from .mine_return import _dry_reentry_cells, _stair_edge
+
+            dry = _stair_edge(src, dest) and _dry_reentry_cells(ex, src, (dest,))
+    if not dry:
+        raise Replan("顺手采矿后未确认邻近矿道站位安全")
+    card_hit("C-599", "原位顺采偏移后确认干燥落脚，保留已采数量并停手")
 
 
 def _line_cells(st: Mapping[str, Any] | Point3, cell: Cell) -> Iterator[Cell]:
@@ -901,6 +929,7 @@ def mine_reachable_ores_and_record(
     then retrace to the same entry stance. Step-mode ``max_mine`` and ``vein_cap``
     limit dig attempts, including failed digs. ``candidates`` supplies memo
     locations, not new sightings. ``collect_in_place=False`` disables pickup.
+    In-place digs stop rather than continue mining after a verified local drift.
     ``excluded_bonus_ores`` filters mining only, not sightings.
 
     ``before_dig(cell)`` can prepare a pick or veto further digs; ``after_mine()``
@@ -986,21 +1015,25 @@ def mine_reachable_ores_and_record(
     equipped = ""
     mined = 0
 
-    def refresh(expected: Point3 | None = None) -> bool:
+    def refresh(expected: Point3 | None = None, *, after_dig: bool = False) -> bool:
         nonlocal st, inv
         before = st
         st = state.refresh_status(ex.client, max_age_s=0)
         if (state.world_scope() != scope or _preempted(ex, state, epoch) or _hurt(before, st)
                 or st.get("alive") is False or _status_dimension(st, dim) != dim):
             raise Replan("interrupted: 顺手采矿期间受伤、死亡、切换维度或被抢占")
-        if expected is not None and not _at(st, expected):
-            raise Replan("顺手采矿期间离开已确认的矿道站位")
+        displaced = expected is not None and not _at(st, expected)
+        if displaced:
+            if not after_dig or len(trail) > 1:
+                raise Replan("顺手采矿期间离开已确认的矿道站位")
+            # Step mode can also dig from its entry without taking an ore detour.
+            _check_local_ore_drift(ex, st, dim, expected)
         safe = _safe_status(st, dim, grounded=allow_step)
-        if not safe and len(trail) > 1:
-            raise Replan("interrupted: 顺手采矿离开起点后站位不再安全")
+        if not safe and (after_dig or len(trail) > 1):
+            raise Replan("interrupted: 顺手采矿后矿道站位不再安全")
         if safe:
             inv = state.refresh_inventory(ex.client)
-        return safe
+        return safe and not displaced
 
     def follow(path: Sequence[Point3], reason: str, *, target: Cell | None = None) -> Generator[dict, None, bool]:
         nonlocal remaining
@@ -1158,7 +1191,7 @@ def mine_reachable_ores_and_record(
                 cache.mark_unreachable("ore_ledger", cell, dimension=dim, stance_cell=src)
             elif allow_step:
                 raise
-            if not refresh(None if collect else stance):
+            if not refresh(stance, after_dig=True):
                 break
             continue
         yield rec("dig", dug, pos=pos, collect=collect, item=name, reason="opportunistic_ore")
@@ -1171,7 +1204,7 @@ def mine_reachable_ores_and_record(
             mined += 1
             if allow_step:
                 card_hit("C-237", "ore_sweep_mine")
-        if not refresh(None if collect else stance):
+        if not refresh(stance, after_dig=True):
             break
         if allow_step:
             current = feet_pos(st)
