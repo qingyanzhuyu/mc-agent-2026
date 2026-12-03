@@ -655,6 +655,10 @@ class GatherFood(Skill):
         if bare(st.get("dimension") or "overworld") != "overworld":
             return "仅在主世界执行地表补粮"
         has_cookable = has_cookable_food(state)
+        if not has_cookable and (shelter := shelter_at_stance(state, st)) is not None:
+            from .shelter_work import shelter_food_ready
+
+            has_cookable = shelter_static_allowed(state, st, shelter) and shelter_food_ready(state, st, shelter)
         if is_night_shelter_window(st):
             # This class-level check is shared by cook-only; can_start gates the bound hunt flag.
             return "" if has_cookable else "夜晚停止地表狩猎补粮"

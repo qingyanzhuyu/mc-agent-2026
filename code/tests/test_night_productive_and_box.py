@@ -12,6 +12,7 @@ from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.shelter_work import shelter_crafting_table
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import reset_all_world_memos
 from tests.test_night_shelter_and_speed import _ShelterGridWorld, _flat_terrain, _make_state
 from tests.test_sprint15_shelter_and_fixes import _Sprint15World
@@ -87,7 +88,17 @@ class _ProductiveWorld(_NightWorld):
         self.pending_smelt = None
 
     window_view = _Sprint15World.window_view
-    window_act = _Sprint15World.window_act
+
+    def window_act(self, target, ops, *, stop_on=None):
+        if len(ops) != 1 or ops[0]["op"] != "take" or ops[0]["from"] != "fuel":
+            return _Sprint15World.window_act(self, target, ops, stop_on=stop_on)
+        self.calls.append(("window_act", {"target": target, "ops": ops}))
+        op = ops[0]
+        fuel = self.furnace_fuel[tuple(target["pos"])]
+        item, count = op["item"], op["count"]
+        fuel[item] -= count
+        self.items[item] = self.items.get(item, 0) + count
+        return self.window_view(target)
 
     def sleep(self, seconds):
         super().sleep(seconds)
@@ -366,6 +377,75 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         waiting = self.planner.choose(state).skill
         self.assertIsInstance(waiting, NightShelter)
         return waiting
+
+    def _shelter_furnace(self, items, fuel):
+        world = _ProductiveWorld(blocks=_rock_floor(), items=items, dawn_at=180)
+        ex, state = world.cave()
+        pos = (0, 65, -1)
+        state.set_sealed_shelter({**state.get_sealed_shelter(), "work_stations": {"furnace": pos}})
+        world.furnace_fuel[pos] = dict(fuel)
+        return world, ex, state, pos
+
+    def test_sealed_food_reuses_queued_fuel_even_without_carried_fuel(self):
+        for carried, fuel in (({"charcoal": 1}, {"coal": 1}), ({}, {"birch_planks": 4})):
+            with self.subTest(carried=carried, fuel=fuel):
+                world, ex, state, pos = self._shelter_furnace({"beef": 6, **carried}, fuel)
+                skill = self.planner.choose(state).skill
+                self.assertEqual(skill.name, "gather_food")
+                self.assertTrue(skill.args["shelter_only"])
+                drive(skill, ex, state)
+                self.assertEqual(world.furnace_in[pos], {"beef": 6})
+                self.assertEqual(world.furnace_fuel[pos], fuel)
+                self.assertEqual([req["ops"] for method, req in world.calls if method == "window_act"],
+                                 [[{"op": "put", "item": "beef", "count": 6, "to": "input"}]])
+                lease = lease_book_for(state).get_lease(pos)
+                self.assertEqual((lease.count, lease.expected_output, lease.consumer),
+                                 (6, "cooked_beef", "gather_food"))
+
+    def test_sealed_food_collects_output_then_replaces_inadequate_fuel(self):
+        for old_fuel in ("oak_planks", "bucket"):
+            with self.subTest(old_fuel=old_fuel):
+                world, ex, state, pos = self._shelter_furnace({"beef": 3, "coal": 1}, {old_fuel: 1})
+                world.furnace_out[pos] = {"cooked_beef": 1}
+
+                drive(self.planner.choose(state).skill, ex, state)
+                self.assertEqual(state.count("cooked_beef"), 1)
+                self.assertFalse(world.furnace_in.get(pos))
+                self.assertIsNone(lease_book_for(state).get_lease(pos))
+
+                drive(self.planner.choose(state).skill, ex, state)
+                self.assertEqual(state.count(old_fuel), 1)
+                self.assertEqual(world.furnace_in[pos], {"beef": 3})
+                self.assertEqual(world.furnace_fuel[pos].get("coal"), 1)
+                self.assertEqual(lease_book_for(state).get_lease(pos).count, 3)
+
+    def test_sealed_food_cools_blocked_furnace_without_mutating_its_slots(self):
+        for occupied, fuel, carried in ((True, {"coal": 1}, {"coal": 1}), (False, {"bucket": 1}, {})):
+            with self.subTest(occupied=occupied):
+                world, ex, state, pos = self._shelter_furnace({"beef": 2, **carried}, fuel)
+                old_input = {"raw_iron": 1} if occupied else {}
+                world.furnace_in[pos] = dict(old_input)
+                cache = voxel_cache_for(state)
+                with patch.object(cache, "_clock", lambda: world.now):
+                    skill = self.planner.choose(state).skill
+                    self.assertEqual(skill.name, "gather_food")
+                    with self.assertRaises(Replan):
+                        drive(skill, ex, state)
+
+                    self.assertEqual(world.furnace_in[pos], old_input)
+                    self.assertEqual(world.furnace_fuel[pos], fuel)
+                    self.assertIsNone(lease_book_for(state).get_lease(pos))
+                    self.assertNotIn("window/act", ex.acts)
+                    world.now = 15
+                    self.assertFalse(skill.can_start(state))
+                    self._choose_wait(state)
+
+                    world.now = 121
+                    world.furnace_in[pos].clear()
+                    world.furnace_fuel[pos] = {"charcoal": 1}
+                    self.assertEqual((retry := self.planner.choose(state).skill).name, "gather_food")
+                    drive(retry, ex, state)
+                    self.assertEqual(world.furnace_in[pos], {"beef": 2})
 
     def _produce_at_local_stations(self, world, ex, state, *, furnace):
         book = lease_book_for(state)

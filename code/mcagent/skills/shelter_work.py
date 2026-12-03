@@ -8,7 +8,8 @@ from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Replan, Safety
 from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell
-from .furnace_lease import best_fuel_for, collect_leased, lease_book_for, load_and_lease
+from .furnace import _is_inventory_full, _take_with_space
+from .furnace_lease import best_fuel_for, collect_leased, lease_book_for, load_and_lease, queued_fuel_capacity
 from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from .night_shelter import (
     _HARD_DIG_BLOCKS, _SOFT_DIG_BLOCKS, _WORK_CREEPER_RADIUS, _box_shell, _box_solid,
@@ -23,11 +24,14 @@ from .sightline import (
     DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos, sight_envelope,
 )
 from .voxel_cache import voxel_cache_for
+from .windows import window_section, window_view
 from .world_memo import memo_for
 from .workstations import record_placed_station
 
 _FOOD_STATIONS = ("smoker", "furnace")
 _IRON_STATIONS = ("blast_furnace", "furnace")
+_SHELTER_FURNACE_LOAD_KEY = "shelter_furnace_load"
+_SHELTER_FURNACE_LOAD_RETRY_S = 120.0
 _IRON_PICKS = ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
 _IRON_GEAR = ("iron_pickaxe", "shield", "iron_sword", "iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots")
 _STONE = frozenset({"stone", "cobblestone", "deepslate", "cobbled_deepslate"})
@@ -64,13 +68,21 @@ def _ready_leases(state, info, consumer, *, now=None):
     return (lease for lease in _shelter_leases(state, info) if lease.consumer == consumer and lease.ready_at <= now)
 
 
+def _idle_shelter_furnace(state, book, pos, dim):
+    return (
+        book.get_lease(pos, dimension=dim) is None
+        and not voxel_cache_for(state).is_unreachable(_SHELTER_FURNACE_LOAD_KEY, pos, dimension=dim)
+    )
+
+
 def _can_load(state, info, kinds, *, can_place):
     stations = info.get("work_stations", {})
     book = lease_book_for(state)
-    return any(
-        book.get_lease(stations[kind], dimension=info["dim"]) is None
-        if kind in stations else can_place and state.count(kind) > 0
-        for kind in kinds
+    return (
+        any((pos := stations.get(kind)) is not None and _idle_shelter_furnace(state, book, pos, info["dim"])
+            for kind in kinds)
+        or (can_place and any(kind not in stations and state.count(kind) for kind in kinds)
+            and best_fuel_for(state, 1, allow_lava_bucket=False) is not None)
     )
 
 
@@ -160,11 +172,10 @@ def _gear_candidates(state, *, has_table, first_iron=False):
         yield "craft_gear", {"item": "stone_sword"}
 
 
-def _fueled_inputs(state):
+def _smelt_inputs(state):
     from .survival_food import raw_meat_count
 
-    food, iron = bool(raw_meat_count(state) or state.count("kelp")), bool(state.count("raw_iron"))
-    return (food, iron) if (food or iron) and best_fuel_for(state, 1, allow_lava_bucket=False) else (False, False)
+    return bool(raw_meat_count(state) or state.count("kelp")), bool(state.count("raw_iron"))
 
 
 def _could_craft_furnace(state, info, food, iron, *, has_table):
@@ -175,13 +186,14 @@ def _could_craft_furnace(state, info, food, iron, *, has_table):
         "furnace" not in stations and not state.count("furnace")
         and ((food and not any(kind in stations or state.count(kind) for kind in _FOOD_STATIONS))
              or (iron and not any(kind in stations or state.count(kind) for kind in _IRON_STATIONS)))
+        and best_fuel_for(state, 1, allow_lava_bucket=False) is not None
         and can_afford_gear(state, "furnace", assume_no_table=not has_table)
     )
 
 
 def shelter_station_needs(state, info, *, now):
     """Look for station types only when an inventory job or a due local lease needs them."""
-    food, iron = _fueled_inputs(state)
+    food, iron = _smelt_inputs(state)
     kinds = {lease.station_kind for lease in _shelter_leases(state, info) if lease.ready_at <= now}
     if food:
         kinds.update(_FOOD_STATIONS)
@@ -220,7 +232,7 @@ def shelter_work_candidates(state, info, *, now=None, extra_work=(), first_iron=
         yield from extra_work
     if table_work_possible:
         yield from _gear_candidates(state, has_table=has_table, first_iron=first_iron)
-    food, iron = _fueled_inputs(state)
+    food, iron = _smelt_inputs(state)
     if food and not food_due and defer_food:
         card_hit("C-372", "封口内血食达标，不主动投炉烹食")
         food = False
@@ -729,7 +741,7 @@ def _station_slots(stance, reserved):
     return {p for p in _neighbors(stance) if p[1] == stance[1] and p not in reserved}
 
 
-def _local_station(ex, state, kinds, *, idle_furnace=False):
+def _local_station(ex, state, kinds, *, idle_furnace=False, allow_place=True):
     from .recipes import craft_table_cooling
 
     st, info = require_shelter_worksite(ex, state)
@@ -742,7 +754,7 @@ def _local_station(ex, state, kinds, *, idle_furnace=False):
         card_hit("C-307", "避难所制装不再复用超时工作台")
         stations = {kind: pos for kind, pos in stations.items() if kind != "crafting_table"}
 
-    item = None if info.get("kind") == "surface_box" else next(
+    item = None if not allow_place or info.get("kind") == "surface_box" else next(
         (kind for kind in kinds if state.count(kind) and kind not in stations), None)
     slots = _station_slots(stance, reserved) if item is not None else set()
     open_slots = slots & air
@@ -762,7 +774,7 @@ def _local_station(ex, state, kinds, *, idle_furnace=False):
         cell = stations.get(kind)
         if (cell is not None and bare(terrain.block(cell).get("name")) == kind
                 and terrain.reachable(st, cell, reach=STATION_EYE_REACH)
-                and (not idle_furnace or book.get_lease(cell, dimension=info["dim"]) is None)):
+                and (not idle_furnace or _idle_shelter_furnace(state, book, cell, info["dim"]))):
             return kind, cell
     can_excavate = shelter_mining_allowed(state, st, info)
     if item is None or not _can_place_station(info, can_excavate=can_excavate):
@@ -852,7 +864,7 @@ def smelt_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
 def shelter_food_ready(state, st, info):
     return (
         next(_ready_leases(state, info, "gather_food"), None) is not None
-        or (_fueled_inputs(state)[0] and _can_load(
+        or (_smelt_inputs(state)[0] and _can_load(
             state, info, _FOOD_STATIONS,
             can_place=_can_place_station(info, can_excavate=shelter_mining_allowed(state, st, info)),
         ))
@@ -860,12 +872,12 @@ def shelter_food_ready(state, st, info):
 
 
 def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
-    for count in range(min(6, state.count(input_item)), 0, -1):
-        if (fuel := best_fuel_for(state, count, allow_lava_bucket=False)) is not None:
-            break
-    else:
-        raise Replan("避难所无可收取成品或缺少冶炼原料、燃料")
-    station = yield from _local_station(ex, state, kinds, idle_furnace=True)
+    count = min(6, state.count(input_item))
+    if count <= 0:
+        raise Replan("避难所无可收取成品或缺少冶炼原料")
+    carried = next(((n, fuel) for n in range(count, 0, -1)
+                    if (fuel := best_fuel_for(state, n, allow_lava_bucket=False)) is not None), None)
+    station = yield from _local_station(ex, state, kinds, idle_furnace=True, allow_place=carried is not None)
     if station is None:
         raise EnvBlocked("避难所没有安全熔炉位", missing_predicate="covered_station:furnace",
                          searched_volume="避难站位四侧", wake_on="cell_or_inventory_changed")
@@ -874,9 +886,58 @@ def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
     def check_station():
         _require_shelter_station(ex, state, kind, pos)
 
-    yield from load_and_lease(ex, state, pos, station_kind=kind, input_item=input_item, count=count,
-                              fuel_item=fuel[0], fuel_count=fuel[1], expected_output=output_item, consumer=consumer,
-                              check_safety=check_station)
+    target, dim = {"pos": list(pos)}, state.world_scope()[0]
+
+    def defer(reason):
+        voxel_cache_for(state).mark_unreachable(
+            _SHELTER_FURNACE_LOAD_KEY, pos, dimension=dim, ttl_s=_SHELTER_FURNACE_LOAD_RETRY_S,
+        )
+        card_hit("C-746", f"封口炉短期不可装料，暂缓派发 {pos}")
+        return Replan(reason)
+
+    try:
+        check_station()
+        view = yield from window_view(ex, target)
+        if bare(view.get("window")) not in (kind, "furnace"):
+            raise defer("避难所工位未确认是预期的熔炉窗口")
+        if output := window_section(view, "output"):
+            item, amount = bare(output[0].get("name")), output[0].get("count")
+            if len(output) != 1 or not item or type(amount) is not int or amount < 1:
+                raise defer("避难所熔炉成品槽观测不明确，停止装料")
+            yield from _take_with_space(ex, state, target, view, "output", item, amount, check_safety=check_station)
+            card_hit("C-746", f"封口装炉前取回已有成品 {item}")
+            if item == output_item:
+                return False
+            check_station()
+            view = yield from window_view(ex, target)
+            if window_section(view, "output"):
+                raise defer("避难所熔炉仍有成品，先收取再装料")
+        if window_section(view, "input"):
+            raise defer("避难所熔炉仍有原料，先处理已有炉批")
+
+        queued = queued_fuel_capacity(view)
+        if queued is None and window_section(view, "fuel"):
+            raise defer("避难所熔炉燃料槽观测不明确，停止装料")
+        capacity = queued[1] if queued else 0
+        fuel_item, fuel_count = None, 0
+        if capacity < count:
+            if carried is None:
+                raise defer("避难所熔炉槽内燃料不足，背包也没有可用燃料")
+            count, fuel = carried
+            if capacity < count:
+                fuel_item, fuel_count = fuel
+        replace_fuel = queued is not None and fuel_item is not None
+        yield from load_and_lease(
+            ex, state, pos, station_kind=kind, input_item=input_item, count=count,
+            fuel_item=fuel_item, fuel_count=fuel_count, expected_output=output_item, consumer=consumer,
+            view=view, replace_fuel=replace_fuel, check_safety=check_station,
+        )
+    except Replan as exc:
+        if failure(exc)[0] in ("no_window", "out_of_reach", "section_full") or _is_inventory_full(exc):
+            raise defer(str(exc)) from exc
+        raise
+    if replace_fuel:
+        card_hit("C-746", f"封口炉槽内燃料不足或不兼容，换用 {fuel_item}")
     card_hit("C-243", f"封口内装炉 {input_item}")
     return True
 
@@ -907,7 +968,7 @@ class SmeltShelterIron(Skill):
         if next(_ready_leases(state, info, cls.name), None):
             return ""
         can_place = _can_place_station(info, can_excavate=shelter_mining_allowed(state, st, info))
-        if _fueled_inputs(state)[1] and _can_load(state, info, _IRON_STATIONS, can_place=can_place):
+        if state.count("raw_iron") and _can_load(state, info, _IRON_STATIONS, can_place=can_place):
             return ""
         return "没有可就地冶炼的粗铁、燃料或空闲熔炉"
 
