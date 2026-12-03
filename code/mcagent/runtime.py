@@ -1657,9 +1657,6 @@ class Safety:
 NON_IDEMPOTENT_ACTIONS: frozenset[str] = frozenset({
     "craft", "window/act", "window_act", "use_item", "place", "interact", "drop", "shoot",
 })
-_NO_REPLAY_ON_DISCONNECT_ACTIONS: frozenset[str] = NON_IDEMPOTENT_ACTIONS | frozenset({
-    "dig", "move_to", "attack", "control", "window/view",
-})
 # 执行前需确保背包快照新鲜，以便断流后按产物/消耗做确定性判重的动作（避免搭桥 place 等每步多发一次 GET /inventory）
 SNAPSHOT_INVENTORY_ACTIONS: frozenset[str] = frozenset({
     "craft", "window/act", "window_act", "use_item",
@@ -2068,12 +2065,9 @@ class Executor:
 
                     # 规范 §5：动作途中断开也返回 not_connected，副作用和旧站位都不能假定。
                     # 把原错误交给主循环，退出单飞锁后再恢复会话和重新选目标。
-                    if e.code == "not_connected" and name in _NO_REPLAY_ON_DISCONNECT_ACTIONS:
+                    if e.code == "not_connected" and name in ("dig", "place", "move_to"):
                         self._invalidate_block_world()
-                        if name in ("dig", "place", "move_to"):
-                            card_hit("C-255", f"{name} 断线，丢弃旧空间动作并交回主循环")
-                        else:
-                            card_hit("C-344", f"{name} 断线，失效方块缓存并交回主循环，未重发")
+                        card_hit("C-255", f"{name} 断线，丢弃旧空间动作并交回主循环")
                         raise Replan(str(e)) from e
 
                     # 超时 / 网络断流：先止动 /stop，再核对非幂等动作是否已在服务端生效。
@@ -2099,8 +2093,9 @@ class Executor:
                         if name in NON_IDEMPOTENT_ACTIONS and (status_tag == "unknown" or before_fp is None):
                             raise Replan(f"{name} 响应丢失且无法可靠判重，停止重试") from e
 
-                    # 窗口查看可能自动靠近目标；响应丢失时也不在锁内盲重开。
-                    if name == "window/view" and e.code == "network":
+                    # 窗口查看可能自动靠近目标。响应丢失或确实断线时交主循环重观测，
+                    # 不在锁内盲重开，也不在重连后沿用旧站位的目标。
+                    if name == "window/view" and e.code in ("network", "not_connected"):
                         raise Replan(str(e)) from e
                     retryable = e.kind == RETRY and not (
                         e.code in ("timeout", "window_timeout") and attempt_elapsed >= _NO_RETRY_TIMEOUT_ELAPSED_S
