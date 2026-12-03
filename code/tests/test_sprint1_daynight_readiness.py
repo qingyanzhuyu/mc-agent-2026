@@ -659,10 +659,12 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
             {"items": {"cooked_beef": 4}, "memo_bed": True},
         ):
             _reset_globals()
+            needs_craft = "white_wool" in variant["items"]
             st = _make_state(
                 items=variant["items"],
                 is_day=False,
-                nearest_hostile={"name": "zombie", "dist": 15.0},
+                armor_points=6 if needs_craft else 0,
+                nearest_hostile=None if needs_craft else {"name": "zombie", "dist": 15.0},
             )
             if variant.get("memo_bed"):
                 memo_for(st).record_station("bed", [3, 64, 3], dimension="overworld")

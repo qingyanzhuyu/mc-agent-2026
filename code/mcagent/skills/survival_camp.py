@@ -5,10 +5,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan
+from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell, state_snap
 from .combat_control import check_interrupted, check_preempted
@@ -40,6 +41,9 @@ _DYE_SOURCES: dict[str, tuple[tuple[str, int], ...]] = {
     "light_gray_dye": (("azure_bluet", 1), ("oxeye_daisy", 1), ("white_tulip", 1)),
 }
 _BED_RADIUS, _EARLY_NIGHT_START, _NIGHT_END = 12, 12542, 23459
+_CAMP_BED_RADIUS = 48
+_BED_CRAFT_HURT_BACKOFF_S = 30.0
+_BED_CRAFT_HURT_UNTIL: WeakKeyDictionary[State, float] = WeakKeyDictionary()
 _HOSTILE_MOB_NAMES = frozenset({
     "zombie", "skeleton", "creeper", "spider", "cave_spider", "enderman", "witch",
     "drowned", "husk", "stray", "bogged", "phantom", "pillager", "vindicator",
@@ -175,6 +179,46 @@ def _known_bed_in_memo(state) -> bool:
         return True
     camp = memo.get_camp(dimension="overworld")
     return isinstance(camp, dict) and camp.get("bed") is not None
+
+
+def _nearby_known_bed(state, status):
+    origin = status.get("pos")
+    if origin is None:
+        return False
+    memo = memo_for(state)
+    camp = memo.get_camp(dimension="overworld") or {}
+    camp_bed = camp.get("bed")
+    if (camp_bed is not None and math.dist(origin, camp_bed) <= _CAMP_BED_RADIUS
+            and not memo.is_blocked(camp_bed, dimension="overworld", category="station")):
+        return True
+    return any(math.dist(origin, block_center(pos)) <= _BED_RADIUS
+               and not memo.is_blocked(pos, dimension="overworld", category="station")
+               for pos in memo.stations("bed", dimension="overworld"))
+
+
+def _bed_craft_blocker(state, status):
+    if _can_sleep_now(status) is not True:
+        return ""
+    if monotonic() < _BED_CRAFT_HURT_UNTIL.get(state, 0.0):
+        return "合成床受击后暂缓重试"
+    # §3.1: nearest_hostile is omitted if there is no hostile within 24 blocks.
+    hostile = status.get("nearest_hostile")
+    if hostile is not None:
+        dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
+        if type(dist) not in (int, float) or not math.isfinite(dist) or dist <= 24:
+            return "24 格内有敌怪，先避险再合成床"
+    if status.get("armor_points") == 0 and not state.is_in_sealed_shelter():
+        return "夜间露天无甲，先进入封闭掩体再合成床"
+    return ""
+
+
+def _fresh_bed_craft_status(ex, state):
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if reason := _bed_craft_blocker(state, status):
+        card_hit("C-451", f"现场取消自制床：{reason}")
+        raise Replan(reason)
+    _sleep_window(status)
+    return status
 
 
 def has_existing_bed(state):
@@ -399,6 +443,35 @@ def _shear_for_wool(ex, state, reserved_wool):
     return None
 
 
+def _defer_bed_craft_after_hurt(state):
+    # Generic failure cooldowns are capped by the loop and may be cleared by idle recovery.
+    _BED_CRAFT_HURT_UNTIL[state] = monotonic() + _BED_CRAFT_HURT_BACKOFF_S
+    card_hit("C-451", "合成床受击中断，暂停自制床 30 秒")
+
+
+def _craft_bed(ex, state, bed, table, *, shelter_only):
+    crafted = False
+    try:
+        for step in craft_recipe(ex, state, bed, table_pos=table, shelter_only=shelter_only):
+            receipt = step["result"] or {}
+            if receipt.get("interrupted_by") == "hurt":
+                _defer_bed_craft_after_hurt(state)
+                yield step
+                break
+            crafted |= step["op"] == "craft"
+            yield step
+        else:
+            if crafted and state.count(bed):
+                card_hit("C-023", "背包已核实合成床")
+            return
+    except (Replan, ApiError) as exc:
+        _, extra = failure(exc)
+        if extra.get("cause", extra.get("interrupted_by")) == "hurt":
+            _defer_bed_craft_after_hurt(state)
+        raise
+    raise ApiError("interrupted", "合成床受击中断", receipt)
+
+
 def wake_from_bed(ex, state, pos):
     """§4.4 / §8 1.3.4：睡着时再点床触发起床，woke=true 表示服务端已确认下床，2s 未下床报 cannot_sleep。"""
     try:
@@ -462,6 +535,10 @@ class SleepInBed(Skill):
         if status.get("is_sleeping") is True:
             return ""
         if not needs_wool_for_bed(state):
+            if (reason := _bed_craft_blocker(state, status)) and not (
+                    _held_bed(state) or _nearby_known_bed(state, status)):
+                card_hit("C-451", f"睡眠候选让位于避险/其他工作：{reason}")
+                return reason
             return ""
         return "既无床、又无 3 块同色/可染羊毛、又无剪刀，且记忆中无已知床位"
 
@@ -497,10 +574,10 @@ class SleepInBed(Skill):
         existing = _existing_bed(ex, state)
         if existing is None and (camp := memo_for(state).get_camp(dimension="overworld")) and camp.get("bed") and status.get("pos"):
             camp_bed = tuple(camp["bed"])
-            if math.dist(status["pos"], camp_bed) <= 48:
+            if math.dist(status["pos"], camp_bed) <= _CAMP_BED_RADIUS:
                 if math.dist(status["pos"], camp_bed) > 6:
                     try:
-                        yield from move_local(ex, state, camp_bed, max_distance=48, require_move=False)
+                        yield from move_local(ex, state, camp_bed, max_distance=_CAMP_BED_RADIUS, require_move=False)
                     except Replan:
                         pass
                 existing = _existing_bed(ex, state)
@@ -510,6 +587,7 @@ class SleepInBed(Skill):
             _fresh_inventory(ex, state)
             bed = _held_bed(state)
             if bed is None:
+                _fresh_bed_craft_status(ex, state)
                 if not _plank_plan(state, 3):
                     yield from _craft_planks_from_log(ex, state)
                     if not _plank_plan(state, 3):
@@ -521,16 +599,19 @@ class SleepInBed(Skill):
                     bed = yield from _shear_for_wool(ex, state, _partial_wool(state))
                 if bed is None:
                     raise Replan("自制床需要 3 块同色羊毛，请剪同色羊或补齐同色羊毛")
-                _bed_placement(ex, _fresh_sleep_status(ex, state))
-                from .mine_return import ensure_crafting_table_ready
+                _bed_placement(ex, _fresh_bed_craft_status(ex, state))
+                sheltered = state.is_in_sealed_shelter()
+                table = None
+                if sheltered:
+                    card_hit("C-451", "封闭掩体内自制床仅使用避难所工作站")
+                else:
+                    from .mine_return import ensure_crafting_table_ready
 
-                table = yield from ensure_crafting_table_ready(ex, state, reserve_planks=3, local_only=True)
-                if table is None:
-                    raise crafting_table_unavailable()
-                _fresh_sleep_status(ex, state)
-                crafted = yield from craft_recipe(ex, state, bed, goal_qty=1, table_pos=table)
-                if crafted["gained"] > 0:
-                    card_hit("C-023", "背包已核实合成床")
+                    table = yield from ensure_crafting_table_ready(ex, state, reserve_planks=3, local_only=True)
+                    _fresh_bed_craft_status(ex, state)
+                    if table is None:
+                        raise crafting_table_unavailable()
+                yield from _craft_bed(ex, state, bed, table, shelter_only=sheltered)
             pos = _bed_placement(ex, _fresh_sleep_status(ex, state))
             before = state.count(bed)
             yield from place_block(ex, state, bed, pos)
