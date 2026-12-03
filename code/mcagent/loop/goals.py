@@ -32,6 +32,7 @@ from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
 from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, eye_to_block_dist, feet_pos
 from ..skills.string_gather import string_source_observed
+from ..skills.strider_supply import strider_rod_supplied, strider_saddle_supplied
 from ..skills.survival_camp import (
     _can_sleep_now, bed_planks_available, can_shear_for_bed, dusk_bed_target, has_existing_bed,
     known_bed_for_sleep, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count,
@@ -3404,6 +3405,11 @@ def survival_readiness_multiplier(
         elif root_goal.id == "crafters_crafting_crafters" and not REGISTRY["crafter_chain"].blocked(state):
             card_hit("C-622", "合成器链齐料，目标提权 3 倍")
             mult *= 3.0
+
+    if (step_goal.id == root_goal.id == "ride_strider" and dim in ("nether", "the_nether")
+            and strider_saddle_supplied(state) and strider_rod_supplied(state)):
+        card_hit("C-651", "下界炽足兽备料达标，目标排序乘 2.5")
+        mult *= 2.5
 
     return mult
 
