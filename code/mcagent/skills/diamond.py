@@ -481,24 +481,6 @@ def _in_primary_workings(state, cell, anchors):
     )
 
 
-def _connected_shaft_air(state, origin, primary_cells):
-    """Only shield air from workings that share a recorded tread with this route."""
-    connected = {origin}
-    pending = [primary_cells, *({_cell(wp) for wp in trail} for trail in recorded_mine_waypoints(state))]
-    while pending:
-        unjoined = []
-        for cells in pending:
-            if connected.isdisjoint(cells):
-                unjoined.append(cells)
-            else:
-                connected.update(cells)
-        if len(unjoined) == len(pending):
-            break
-        pending = unjoined
-    connected.remove(origin)
-    return {_above(cell, dy) for cell in connected for dy in (0, 1, 2)}
-
-
 def _mining_safety_block(state, st) -> str:
     if reason := _world_block(st):
         return reason
@@ -716,12 +698,6 @@ class MineDiamond(Skill):
                 yield self._partial(initial, collected, goal_qty)
             raise
         path = [_cell(start["pos"])]
-        night_shaft = night_work and shelter is None
-        known_shaft_air = (
-            _connected_shaft_air(state, path[0], shaft_anchors.union(primary_route))
-            if night_shaft else set()
-        )
-        mark_shaft_air = bool(known_shaft_air)
         start_y = lowest_y = path[0][1]
         started_with_two_iron = start_y > DEEP_DESCENT_TARGET_Y and state.count("iron_pickaxe") >= 2
         descent_depth = max(0, start_y - _MIN_Y)
@@ -890,44 +866,24 @@ class MineDiamond(Skill):
                                                                   known_air=known_work_air())))
 
         def known_work_air():
-            return known_shaft_air.union(_above(cell, dy) for cell in path for dy in (0, 1))
+            return {_above(cell, dy) for cell in path for dy in (0, 1)}
 
-        def guard_night_cut(cell):
-            check_worksite(_safe_status(ex, state, "overworld"))
+        def guard_enclosed_cut(cell, cuts=()):
+            status = _safe_status(ex, state, "overworld")
+            check_worksite(status)
+            current = _cell(status["pos"])
             if (cell[0], cell[2]) in shelter_columns:
                 raise Replan("禁止开凿避难坑封口、工作站或原出口")
+            x, _, z = cell
+            cuts = cuts or ((x, current[1], z), (x, current[1] + 1, z))
+            if column_touches_natural_cave(ex, cuts, prev_cell=current, known_air=known_work_air()):
+                raise MineStepUnsafe("cut", "开凿目标邻接未核验矿洞")
             _fresh_inventory(ex, state)
             if _terrain_pick_stock(state)[1] <= exit_reserve:
                 raise MiningToolUnavailable("开凿须保留原出口的镐耐久")
             yield from ()
 
-        def guard_enclosed_cut(cell):
-            yield from guard_night_cut(cell)
-            current = _cell(state.pos)
-            x, _, z = cell
-            cuts = ((x, current[1], z), (x, current[1] + 1, z))
-            if column_touches_natural_cave(ex, cuts, prev_cell=current, known_air=known_work_air()):
-                raise MineStepUnsafe("cut", "开凿目标邻接未核验矿洞")
-
-        def check_night_action(status, _target):
-            check_worksite(status)
-
         before_dig = guard_enclosed_cut if night_work else None
-        before_action = check_night_action if night_shaft else None
-
-        def down_step(origin, heading, *, recover_water=True):
-            nonlocal mark_shaft_air
-            step = yield from self._down_step(
-                ex, state, origin, path, visited_columns, heading, prospect_lava,
-                exit_reserve=exit_reserve, before_dig=guard_night_cut if night_work else None,
-                before_action=before_action, ore_preserved=ore_preserved if night_work else None,
-                known_air=known_work_air() if night_work else None,
-                allow_cave_fallback=night_shaft, recover_water=recover_water,
-            )
-            if step and _cell(step)[1] < origin[1] and mark_shaft_air:
-                card_hit("C-585", "夜间复用已知矿道净空后确认下阶落脚")
-                mark_shaft_air = False
-            return step
 
         def prepare_branch_picks(cuts):
             if (cuts[0][0], cuts[0][2]) in shelter_columns:
@@ -1149,8 +1105,13 @@ class MineDiamond(Skill):
                     stop_descent = origin != path[-1] or origin[1] <= _MIN_Y
                     if not stop_descent:
                         align_descent(status["pos"], origin, before_cut=True)
-                    step = None if stop_descent else (yield from within_budget(down_step(origin, heading)))
-                    if step is None and not stop_descent and shelter is None:
+                    step = None if stop_descent else (
+                        yield from within_budget(self._down_step(
+                            ex, state, origin, path, visited_columns, heading, prospect_lava,
+                            exit_reserve=exit_reserve, before_dig=before_dig, ore_preserved=ore_preserved,
+                        ))
+                    )
+                    if step is None and not stop_descent and not night_work:
                         status = _safe_status(ex, state, "overworld")
                         origin = _cell(status["pos"])
                         if origin == path[-1] and origin[1] > _DEEP_BRANCH_Y:
@@ -1162,10 +1123,9 @@ class MineDiamond(Skill):
                                 ore_hint = next((ore for ore in ores if ore not in tried_ores and ore not in memo_ore_cells), None)
                                 step = yield from within_budget(self._detour_around_hollow(
                                     ex, state, path, visited_columns, heading, prospect_lava,
-                                    record_advance, down_step, ore_hint=ore_hint, known_air=known_work_air(),
-                                    before_dig=guard_night_cut if night_shaft else None, before_action=before_action,
+                                    record_advance, ore_hint=ore_hint,
                                 ))
-                            if step is None and tip >= 3 and not night_work:
+                            if step is None and tip >= 3:
                                 step = yield from within_budget(self._fork_after_hollow(
                                     ex, state, path, waypoints, dry_waypoints, visited_columns,
                                     tip, original_heading, prospect_lava,
@@ -1268,10 +1228,11 @@ class MineDiamond(Skill):
         return fallback
 
     def _detour_around_hollow(
-        self, ex, state, path, visited_columns, heading, prospect_lava, record_advance, down_step, *,
-        ore_hint, known_air, before_dig=None, before_action=None, max_steps=8,
+        self, ex, state, path, visited_columns, heading, prospect_lava, record_advance, *,
+        ore_hint, max_steps=8,
     ):
         """Find a dry same-level route to a new descent, without plugging water or revisiting columns."""
+        known_air = {_above(cell, dy) for cell in path for dy in (0, 1)}
         x, _, z = path[-1]
         forward = (heading if ore_hint is None
                    else self._normalize_heading(ore_hint[0] - x, ore_hint[2] - z, heading))
@@ -1311,7 +1272,6 @@ class MineDiamond(Skill):
                     with closing(horizontal_step(
                         ex, state, target, allowed_picks=picks, solid=_DETOUR_ROCK,
                         avoid_caves=True, plug_caves=False, known_air=known_air,
-                        before_dig=before_dig, before_action=before_action,
                     )) as flow:
                         for action in flow:
                             yield action
@@ -1334,11 +1294,11 @@ class MineDiamond(Skill):
                 record_advance(status["pos"], hollow_detour=True)
                 if n == 0:
                     card_hit("C-441", "中层下阶受阻后确认干地水平绕行落脚")
-                    if before_action is not None:
-                        card_hit("C-585", "夜间下阶受阻后确认干地水平绕行落脚")
                 known_air.update((target, _above(target, 1)))
                 prospect_lava(status, changed=True)
-                step = yield from down_step(target, direction, recover_water=False)
+                step = yield from self._down_step(
+                    ex, state, target, path, visited_columns, direction, prospect_lava, recover_water=False,
+                )
                 if step is not None:
                     if step is not False:
                         card_hit("C-441", "中层绕洞后确认恢复下阶")
@@ -1421,7 +1381,6 @@ class MineDiamond(Skill):
     def _cut_descent(
         self, ex, state, origin, path, visited_columns, landing, prospect_lava, *,
         exit_reserve=None, before_dig=None, ore_preserved=None, fork_air=None,
-        known_air=None, before_action=None,
     ):
         column = (landing[0], landing[2])
         cuts = tuple(_above(landing, dy) for dy in (0, 1, 2))
@@ -1441,9 +1400,10 @@ class MineDiamond(Skill):
 
         def observe_cut():
             status = _safe_status(ex, state, "overworld")
+            known_air = tuple(_above(cell, dy) for cell in path for dy in (0, 1)) if before_dig else ()
             if (_cell(status["pos"]) != origin
                     or not _safe_excavation(ex, origin, cuts, path, landing=landing)
-                    or (known_air is not None and column_touches_natural_cave(
+                    or (before_dig is not None and column_touches_natural_cave(
                         ex, landing, prev_cell=origin, known_air=known_air,
                     ))):
                 prospect_lava(status, changed=True)
@@ -1460,18 +1420,14 @@ class MineDiamond(Skill):
                        for ore in ores) or None
 
         def guard_descent_cut(cell):
-            yield from before_dig(cell)
-            if known_air is not None and column_touches_natural_cave(
-                ex, cuts, prev_cell=origin, known_air=known_air,
-            ):
-                raise MineStepUnsafe("cut", "开凿目标邻接未核验矿洞")
+            yield from before_dig(cell, cuts)
 
         # Let the descent pass over drops; pickup pathfinding can leave origin mid-cut.
         dest, evidence = yield from mine_step(
             ex, state, landing, allowed_picks=picks, collect_ores=(), after_dig=observe_cut,
             before_dig=guard_descent_cut if before_dig is not None else None,
             plug_caves=fork_air is None,
-            before_action=guard_fork_action if fork_air is not None else before_action,
+            before_action=guard_fork_action if fork_air is not None else None,
             recenter_unconfirmed=True,
         )
         if evidence:
@@ -1486,7 +1442,6 @@ class MineDiamond(Skill):
     def _down_step(
         self, ex, state, origin, path, visited_columns, heading, prospect_lava, *,
         recover_water=True, exit_reserve=None, before_dig=None, ore_preserved=None,
-        known_air=None, allow_cave_fallback=False, before_action=None,
     ):
         x, y, z = origin
         dirs = (heading, *(d for d in CARDINALS if d != heading))
@@ -1501,20 +1456,15 @@ class MineDiamond(Skill):
                 landing=(x + dx, y - 1, z + dz),
             )
         ]
-        enclosed = known_air is not None
-        cave_fallback = False
+        enclosed = before_dig is not None
         if enclosed or len(safe_dirs) > 1:
+            known_air = tuple(_above(cell, dy) for cell in path for dy in (0, 1)) if enclosed else ()
             non_cave = [
                 d for d in safe_dirs
                 if not column_touches_natural_cave(ex, (x + d[0], y - 1, z + d[1]),
-                                                  prev_cell=origin, known_air=known_air or ())
+                                                  prev_cell=origin, known_air=known_air)
             ]
-            if enclosed:
-                # Night in a known shaft may skirt a dry cave; a sealed pit never may.
-                cave_fallback = allow_cave_fallback and bool(safe_dirs) and not non_cave
-                ordered_dirs = safe_dirs if cave_fallback else non_cave
-            else:
-                ordered_dirs = non_cave + [d for d in safe_dirs if d not in non_cave]
+            ordered_dirs = non_cave if enclosed else non_cave + [d for d in safe_dirs if d not in non_cave]
         else:
             ordered_dirs = safe_dirs
         for dx, dz in ordered_dirs:
@@ -1523,11 +1473,8 @@ class MineDiamond(Skill):
                 step = yield from self._cut_descent(
                     ex, state, origin, path, visited_columns, landing, prospect_lava,
                     exit_reserve=exit_reserve, before_dig=before_dig, ore_preserved=ore_preserved,
-                    known_air=None if cave_fallback else known_air, before_action=before_action,
                 )
                 if step is not None:
-                    if cave_fallback and step is not False:
-                        card_hit("C-585", "夜间无封闭下阶方向时确认干燥受支撑的临洞落脚")
                     return step
             except MineStepUnsafe as exc:
                 if exc.stage == "move" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
