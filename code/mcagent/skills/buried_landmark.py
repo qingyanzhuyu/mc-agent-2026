@@ -32,7 +32,8 @@ _ROOM_SHELL = {
     }),
     "stronghold": frozenset({"stone_bricks", "cracked_stone_bricks", "mossy_stone_bricks"}),
 }
-_SOLID = SOLID_SUPPORT.union(*_ROOM_SHELL.values())
+# Shared by surface waypoint selection and the fresh entry and descent checks.
+_SOLID: frozenset[str] = SOLID_SUPPORT.union(*_ROOM_SHELL.values())
 _TURNS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 _MAX_ROUTE_CELLS = 192
 _MAX_ROOF_BYPASS = 8

@@ -17,10 +17,11 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from . import nav
 from .base import failure, rec
 from .buried_landmark import (
-    BuriedRouteBlocked, BuriedTravel, FINGERPRINTS, access_route, blocked_access, is_buried,
+    _SOLID, BuriedRouteBlocked, BuriedTravel, FINGERPRINTS, access_route, blocked_access, is_buried,
     is_buried_route_failure, nearby_shaft_route,
 )
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
+from .mining import dry_footing
 from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, feet_pos
 from .world_memo import WorldResourceMemo, memo_for
@@ -33,6 +34,7 @@ _MAX_LEGS = 8
 _DEEP_VERTICAL_GAP = 12.0
 _ROUTE_COOLDOWN_S = 120.0
 _LANDMARK_SUPPORT = nav._HOP_SUPPORT | {"moss_block", "pale_moss_block", "soul_sand", "soul_soil"}
+_BURIED_ENTRY_RADIUS = 8
 
 
 class LandmarkRouteBlocked(EnvBlocked):
@@ -121,6 +123,7 @@ def _horizontal_distance(a: Point3, b: Point3) -> float:
 
 def _surface_waypoint(
     ex: Executor, state: State, dim: str, cur: Point3, cell: Cell, *, excluded: Cell | None = None,
+    surface_support: frozenset[str] = _LANDMARK_SUPPORT,
 ) -> Point3 | None:
     x, _, z = cell
     y = math.floor(cur[1])
@@ -129,7 +132,10 @@ def _surface_waypoint(
     ys = (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6)
     candidates = [(x + dx, y + dy, z + dz) for dx, dz in offsets for dy in ys
                   if (x + dx, y + dy, z + dz) != excluded]
-    return nav._stand_waypoint(ex, state, dim, candidates, support=_LANDMARK_SUPPORT)
+    waypoint = nav._stand_waypoint(ex, state, dim, candidates, support=surface_support)
+    if waypoint is not None and surface_support != _LANDMARK_SUPPORT:
+        card_hit("C-738", f"地表开阶落点按地下入口承重规则选为 {block_cell(waypoint)}")
+    return waypoint
 
 
 def _toward_landmark(cur: Point3, dest: Point3, distance: float, attempted: set[Cell]) -> list[Cell]:
@@ -217,7 +223,7 @@ def _cool_landmark_route(state: State, st: dict, cell: Cell, dimension: str, lab
 
 def walk_to_landmark_anchor(
     ex: Executor, state: State, st: dict, cell: Cell, *, label: str, rng: int = 4, approach: Cell | None = None,
-    surface: bool = False,
+    surface: bool = False, surface_support: frozenset[str] = _LANDMARK_SUPPORT,
 ) -> Generator[dict, None, None]:
     # Some callers select a stand cell beside the landmark; cooldown still belongs to the anchor.
     pinned_approach = approach is not None and not surface
@@ -252,8 +258,8 @@ def walk_to_landmark_anchor(
             _check_landmark_travel(state, st)
         if final:
             # Surface travel aims for a dry stand cell, not the buried block.
-            target = (_surface_waypoint(ex, state, scope[0], cur, approach, excluded=failed_final)
-                      if surface else dest)
+            target = (_surface_waypoint(ex, state, scope[0], cur, approach, excluded=failed_final,
+                                        surface_support=surface_support) if surface else dest)
         else:
             candidates = _toward_landmark(cur, dest, distance, attempted)
             target = nav._stand_waypoint(ex, state, scope[0], candidates, support=_LANDMARK_SUPPORT)
@@ -342,6 +348,35 @@ def walk_to_landmark_anchor(
     raise nav.NavRouteBlocked("地标分段导航已耗尽本轮航段预算")
 
 
+def _recover_surface_entry(
+    travel: BuriedTravel, entry: Cell, target: Cell,
+) -> Generator[dict, None, Cell | None]:
+    ex, state = travel.ex, travel.state
+    x, y, z = entry
+    step = 3
+    neighbors = ((x + dx, y + dy, z + dz)
+                 for dx in range(-step, step + 1) for dz in range(-step, step + 1) for dy in (0, -1, 1)
+                 if (dx or dz) and dx * dx + dy * dy + dz * dz <= step * step)
+    for cell in sorted(neighbors, key=lambda cell: math.dist(entry, cell)):
+        if _horizontal_distance(cell, target) > _BURIED_ENTRY_RADIUS:
+            continue
+        if not dry_footing(ex, cell, _SOLID, allow_cover=True):
+            continue
+        if travel.check(state.refresh_status(ex.client, force_network=True)) != entry:
+            raise blocked_access(travel.kind, "开凿入口换位前已偏离落脚格")
+        dest = list(nav._hop_center(cell))
+        card_hit("C-738", f"{travel.kind} 入口复检失败，短步换到干燥实底邻格 {cell}")
+        receipt = ex.move_to(pos=dest, rng=0, timeout=6, retries=0, stop_on=("hurt", "death"))
+        yield rec("move_to", receipt, pos=dest, landmark=travel.kind, reason="buried_structure_reentry")
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("地下结构入口换位被打断或切换维度")
+        if travel.check(state.refresh_status(ex.client, force_network=True)) != cell:
+            raise blocked_access(travel.kind, f"未到达地下结构入口邻格: {cell}")
+        travel.require_dry_entry(cell)
+        return cell
+    return None
+
+
 def approach_buried_structure(
     ex: Executor, state: State, st: dict, kind: str, target: Cell, *, excavate: bool,
 ) -> Generator[dict, None, bool | None]:
@@ -378,11 +413,19 @@ def approach_buried_structure(
                 card_hit("C-415", f"{kind} 复用相近同层主矿井，改走水平掘进")
         else:
             card_hit("C-415", f"{kind} 深埋地标改走地表入口")
-            yield from walk_to_landmark_anchor(ex, state, st, target, label=kind, rng=0, surface=True)
+            yield from walk_to_landmark_anchor(
+                ex, state, st, target, label=kind, rng=0, surface=True, surface_support=_SOLID,
+            )
             entry = travel.check(state.st)
-            if _horizontal_distance(entry, target) > 8:
+            if _horizontal_distance(entry, target) > _BURIED_ENTRY_RADIUS:
                 raise blocked_access(kind, "未到达地标正上方 8 格")
-            travel.require_dry_entry(entry)
+            try:
+                travel.require_dry_entry(entry)
+            except BuriedRouteBlocked:
+                neighbor = yield from _recover_surface_entry(travel, entry, target)
+                if neighbor is None:
+                    raise
+                entry = neighbor
             route = [entry]
         yield from travel.excavate(route, target, horizontal_only=bool(shaft))
         return True

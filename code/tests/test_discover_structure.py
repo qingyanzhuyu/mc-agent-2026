@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked
-from mcagent.skills.buried_landmark import BuriedTravel
+from mcagent.skills.buried_landmark import BuriedRouteBlocked, BuriedTravel
 from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.observations import completed_advancements
@@ -62,8 +62,12 @@ class TrialWorld(GridWorld):
     def move_to(self, *args, pos=None, **kwargs):
         current, dest = block_cell(self.st["pos"]), block_cell(pos)
         x, y, z = dest
-        assert self.blocks.get((x, y - 1, z)) in {"stone", "grass_block", "tuff_bricks"}
-        assert not self.blocks.get(dest) and not self.blocks.get((x, y + 1, z))
+        support, cover = {"stone", "grass_block", "tuff_bricks"}, {None}
+        if y == self.start[1]:
+            support.update(("sand", "gravel", "moss_block"))
+            cover.add("short_grass")
+        assert self.blocks.get((x, y - 1, z)) in support
+        assert self.blocks.get(dest) in cover and not self.blocks.get((x, y + 1, z))
         if current[1] != dest[1]:
             assert abs(current[1] - dest[1]) == 1
             assert abs(current[0] - dest[0]) + abs(current[2] - dest[2]) == 1
@@ -145,6 +149,63 @@ class BuriedStructureTests(unittest.TestCase):
             with self.assertRaises(EnvBlocked):
                 drive(goto_known_landmark_or_biome(ex, state, "trial_chambers"), ex)
             self.assertEqual(world.moves, [entry])
+
+    def test_surface_approach_skips_ground_unsuitable_for_excavation(self):
+        world = TrialWorld()
+        world.blocks.update({
+            (14, 69, 0): "sand", (13, 69, 0): "gravel",
+            (14, 69, -1): "moss_block", (14, 69, 1): "stone",
+        })
+        ex, state = self.session(world)
+
+        drive(DiscoverStructure(structure="trial_chambers"), ex, state, max_steps=400)
+
+        self.assertEqual(world.moves[0], (14, 70, 1))
+        self.assertIn(world.moves[-1], world.room)
+        self.assertIn(world.advancement, completed_advancements(ex))
+
+    def test_rechecks_and_switches_to_a_dry_covered_neighbor_on_arrival(self):
+        world = TrialWorld()
+        # The covered stance leads to an existing first step; no cut through the cover is needed.
+        del world.blocks[(15, 69, -1)]
+        ex, state = self.session(world)
+        move = world.move_to
+
+        def change_entry(*args, **kwargs):
+            result = move(*args, **kwargs)
+            if len(world.moves) == 1:
+                world.blocks[(14, 71, 0)] = "stone"
+                world.blocks[(13, 69, 0)] = "water"
+                world.blocks[(14, 70, -1)] = "short_grass"
+            return result
+
+        with patch.object(world, "move_to", side_effect=change_entry):
+            drive(DiscoverStructure(structure="trial_chambers"), ex, state, max_steps=400)
+
+        self.assertEqual(world.moves[:3], [(14, 70, 0), (14, 70, -1), (15, 69, -1)])
+        self.assertIn(world.moves[-1], world.room)
+        self.assertIn(world.advancement, completed_advancements(ex))
+
+    def test_does_not_walk_past_local_search_radius_when_entry_becomes_unsafe(self):
+        world = TrialWorld()
+        ex, state = self.session(world)
+        move = world.move_to
+
+        def change_entry(*args, **kwargs):
+            result = move(*args, **kwargs)
+            if len(world.moves) == 1:
+                for dx in range(-3, 4):
+                    for dz in range(-3, 4):
+                        if dx * dx + dz * dz <= 9:
+                            world.blocks[(14 + dx, 69, dz)] = "moss_block"
+            return result
+
+        with patch.object(world, "move_to", side_effect=change_entry):
+            with self.assertRaisesRegex(BuriedRouteBlocked, "结构入口净空或承重不安全"):
+                drive(DiscoverStructure(structure="trial_chambers"), ex, state)
+
+        self.assertEqual(world.moves, [(14, 70, 0)])
+        self.assertEqual(ex.acts, ["move_to"])
 
     def test_enters_horizontally_from_connected_main_mine(self):
         world = TrialWorld()
