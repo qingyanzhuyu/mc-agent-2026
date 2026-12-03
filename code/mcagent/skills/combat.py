@@ -11,7 +11,7 @@ from time import monotonic
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
-from .base import Param, Skill, rec
+from .base import Param, Skill, failure, rec
 from .combat_materials import (
     ROCKET, SWORDS, MaterialPlan, blocked_loadout, carried_sword, prepare_loadout, ranged_plan, shield_plan,
 )
@@ -405,12 +405,28 @@ class DeflectSkeletonArrow(Skill):
             try:
                 for _ in range(3):
                     attempted = True
-                    receipt = _shield_pulse(ex, scene.target)
-                    yield rec("use_item", receipt, item="shield", target=scene.target["id"])
-                    if receipt.get("interrupted_by") == "stop":
+                    epoch = ex._preempt_epoch
+                    target_id = scene.target["id"]
+                    try:
+                        receipt = _shield_pulse(ex, scene.target)
+                    except (ApiError, Replan) as exc:
+                        # §4: stop_on=hurt can return an error instead of a partial result.
+                        code, extra = failure(exc)
+                        if code != "interrupted" or extra.get("cause") != "hurt":
+                            raise
+                        receipt = None
+                        yield rec("use_item", item="shield", target=target_id, error_code=code, error=extra)
+                    else:
+                        yield rec("use_item", receipt, item="shield", target=target_id)
+                    if (ex._preempt_epoch != epoch
+                            or (state.safety_intent or {}).get("severity") == "urgent"):
+                        raise Replan("举盾被安全层抢占（interrupted_by=stop）")
+                    if receipt is not None and receipt.get("interrupted_by") == "stop":
                         raise Replan("举盾被 /stop 主动停止（interrupted_by=stop）")
                     after_pulse = check_after_action(ex, state, scene, stay=False, allow_minor_hurt=True)
                     _check_shield_stance(state, after_pulse, shield_origin)
+                    if receipt is None:
+                        card_hit("C-152", "举盾受击中断无部分回执，复核站位后继续确认格挡进度")
                     _fresh_inventory(ex, state)
                     confirmed = bare(DEFLECT) in completed(ex)
                     yield rec("combat_progress", {DEFLECT: confirmed})

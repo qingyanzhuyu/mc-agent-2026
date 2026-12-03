@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from itertools import islice
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
@@ -219,6 +220,18 @@ def _choose_approach(ex, status, start, sources, *, rescan=False):
     return None
 
 
+def _remembered_approach(ex, state, status, start):
+    entries = memo_for(state).query("lava_source", dimension=status["dimension"], origin=status)
+    nearby = (entry.pos for entry in entries if eye_to_block_dist(status, entry.pos) <= _MAX_ROUTE)
+    for source in islice(nearby, 12):
+        # A remembered source may now be flowing or gone; never approach on memo evidence alone.
+        if _lava_source(_observe(ex, source, force=True)):
+            if choice := _choose_approach(ex, status, start, (source,)):
+                card_hit("C-152", "实读附近台账源格并核对干燥站位，跳过宽域岩浆扫描")
+                return choice
+    return None
+
+
 def _move_down_bank(ex, state, start, route):
     here = start
     for step in route:
@@ -391,24 +404,31 @@ class FillLavaBucket(Skill):
         if reason := self.blocked(state):
             raise Replan(reason)
 
-        blocks, status, start = _scan_lava(ex, state)
+        status = state.refresh_status(ex.client, max_age_s=0)
+        if status.get("ready") is False:
+            raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描岩浆源")
+        start = _grounded_cell(ex, status)
+        choice = _remembered_approach(ex, state, status, start)
+        if choice is None:
+            blocks, status, start = _scan_lava(ex, state)
+            dimension = status["dimension"]
+            sources = _resolve_lava_sources(ex, blocks)
+            choice = _choose_approach(ex, status, start, sources)
+            anchor = None
+            if choice is None:
+                anchor = yield from _rescan_landmark(ex, state, status, start, {tuple(b["pos"]) for b in blocks})
+                if anchor is not None:
+                    blocks, status, start = _scan_lava(ex, state)
+                    if status["dimension"] != dimension:
+                        raise Replan("接近岩浆地标时维度变化，应重新搜索")
+                    sources = _resolve_lava_sources(ex, blocks)
+                    choice = _choose_approach(ex, status, start, sources)
+            if choice is None:
+                if anchor is not None:
+                    memo_for(state).mark_unreachable(anchor, dimension=dimension, category="landmark",
+                                                     error_code="no_safe_lava_access")
+                raise _blocked("safe_lava_access" if sources else "lava_source")
         dimension = status["dimension"]
-        sources = _resolve_lava_sources(ex, blocks)
-        choice = _choose_approach(ex, status, start, sources)
-        anchor = None
-        if choice is None:
-            anchor = yield from _rescan_landmark(ex, state, status, start, {tuple(b["pos"]) for b in blocks})
-            if anchor is not None:
-                blocks, status, start = _scan_lava(ex, state)
-                if status["dimension"] != dimension:
-                    raise Replan("接近岩浆地标时维度变化，应重新搜索")
-                sources = _resolve_lava_sources(ex, blocks)
-                choice = _choose_approach(ex, status, start, sources)
-        if choice is None:
-            if anchor is not None:
-                memo_for(state).mark_unreachable(anchor, dimension=dimension, category="landmark",
-                                                 error_code="no_safe_lava_access")
-            raise _blocked("safe_lava_access" if sources else "lava_source")
         source, stance, route = choice
         if start[1] - source[1] > 2:
             card_hit("C-706", "源格低 3–4 格，采用已复核干燥退路的近场岸边站位")

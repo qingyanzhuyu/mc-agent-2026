@@ -158,20 +158,24 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
         _COOLDOWN.clear()
 
     def test_deflect_keeps_shielding_after_safe_cross_cell_knockback(self):
-        world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
+        for distance, partial in ((1, True), (2, False), (2.5, False)):
+            with self.subTest(distance=distance, partial=partial):
+                world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
 
-        def knocked_back(w, **_):
-            w.st.update(pos=[-1.0, 64.0, 0.5], health=18, blocking=True)
-            return {"used": "shield", "blocked_ms": 1100, "interrupted_by": "hurt"}
+                def knocked_back(w, **_):
+                    w.st.update(pos=[0.5 - distance, 64.0, 0.5], health=18, blocking=True)
+                    if not partial:
+                        raise ApiError("interrupted", "shield pulse stopped by hurt", {"cause": "hurt"})
+                    return {"used": "shield", "blocked_ms": 1100, "interrupted_by": "hurt"}
 
-        world.queue("use_item", knocked_back)
-        world.shield_pulse(progress=(DEFLECT,))
-        ex, state = world.session()
-        steps = drive(DeflectSkeletonArrow(), ex, state)
-        self.assertEqual(ex.acts, ["use_item", "use_item"])
-        self.assertEqual(progress_records(steps), [{DEFLECT: False}, {DEFLECT: True}])
-        self.assertFalse(world.st["blocking"])
-        world.assert_exhausted()
+                world.queue("use_item", knocked_back)
+                world.shield_pulse(progress=(DEFLECT,))
+                ex, state = world.session()
+                steps = drive(DeflectSkeletonArrow(), ex, state)
+                self.assertEqual(ex.acts, ["use_item", "use_item"])
+                self.assertEqual(progress_records(steps), [{DEFLECT: False}, {DEFLECT: True}])
+                self.assertFalse(world.st["blocking"])
+                world.assert_exhausted()
 
     def test_deflect_withdraws_on_cumulative_knockback_low_health_fall_or_flank(self):
         for change, reason in (
@@ -187,6 +191,7 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
                         w.st["pos"] = [-2.1, 64.0, 0.5]
                     elif change == "health":
                         w.st["health"] = 13
+                        raise ApiError("interrupted", "shield pulse stopped by hurt", {"cause": "hurt"})
                     elif change == "fall":
                         w.blocks[(-1, 62, 0)] = "stone"
                         w.st["pos"] = [-0.5, 63.0, 0.5]
@@ -209,6 +214,23 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
                 self.assertEqual(ex.acts.count("use_item"), 2 if change == "drift" else 1)
                 self.assertFalse(world.st["blocking"])
                 world.assert_exhausted()
+
+    def test_deflect_leaves_preempted_hurt_to_safety(self):
+        world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
+        ex, state = world.session()
+
+        def preempted(w, **_):
+            w.st.update(blocking=True, pos=[-1.0, 64.0, 0.5], health=18)
+            ex._preempt_epoch += 1
+            raise ApiError("interrupted", "shield pulse stopped by hurt", {"cause": "hurt"})
+
+        world.queue("use_item", preempted)
+        with self.assertRaisesRegex(Replan, "抢占"):
+            drive(DeflectSkeletonArrow(), ex, state)
+        self.assertEqual(ex.acts, ["use_item"])
+        self.assertFalse(world.st["blocking"])
+        world.assert_exhausted()
+
 
     def test_missing_health_field_works_in_hunt_mob_and_crowd_detection(self):
         # 真实服务端 /get_entities 不带 health 字段，HuntMob 与群怪检测必须正常识别

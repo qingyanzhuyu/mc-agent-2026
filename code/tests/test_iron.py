@@ -3297,7 +3297,7 @@ class CraftIronGearTests(unittest.TestCase):
 
 
 class LavaFixture(ScriptedWorld):
-    def __init__(self, *, items=None, source=(2, 64, 0), level=0, support=True):
+    def __init__(self, *, items=None, source=(2, 64, 0), level=0, support=True, scan=True):
         terrain = {(x, 63, 0): "stone" for x in (range(-2, 3) if support else (0,))}
         super().__init__(blocks=terrain, items={"bucket": 1} if items is None else items)
         if source:
@@ -3305,7 +3305,8 @@ class LavaFixture(ScriptedWorld):
         self.source = source
         self.level = level
         self.st["dimension"] = "overworld"
-        self.queue("find_blocks", self._find_source)
+        if scan:
+            self.queue("find_blocks", self._find_source)
 
     @staticmethod
     def _find_source(world, radius, **_):
@@ -3430,6 +3431,29 @@ class FillLavaBucketTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["interact"])
         self.assertEqual(state.count("lava_bucket"), 1)
         world.assert_exhausted()
+
+    def test_prefers_nearby_confirmed_source_and_falls_back_for_stale_or_other_dimension(self):
+        source = (2, 62, 1)
+        for hint, dimension, scans in (
+            (source, "overworld", False),
+            ((1, 62, 1), "overworld", True),
+            (source, "the_nether", True),
+        ):
+            with self.subTest(hint=hint, dimension=dimension):
+                world = LavaFixture(source=source, scan=scans)
+                self._expect_fill(world)
+                ex, state = world.session()
+                memo_for(state).ingest_find_blocks(
+                    {"blocks": [{"name": "lava", "pos": hint, "properties": {"level": "0"}}]},
+                    dimension=dimension,
+                )
+
+                drive(FillLavaBucket(), ex, state)
+
+                self.assertEqual(ex.acts, ["interact"])
+                self.assertEqual(state.count("lava_bucket"), 1)
+                self.assertEqual(any(op == "find_blocks" for op, _ in world.calls), scans)
+                world.assert_exhausted()
 
     def test_steps_down_one_block_to_diagonal_stance_with_uphill_retreat(self):
         world = LavaFixture(source=(3, 62, 1))
