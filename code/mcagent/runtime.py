@@ -2461,8 +2461,9 @@ class Executor:
                 )):
                     del self._recent_move_stalls[key]
 
-    def dig(self, pos, collect: bool = True, *, stop_on=None, retries: int = 2) -> dict:
-        return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on),
+    def dig(self, pos, collect: bool = True, *, tool: str | None = None, stop_on=None, retries: int = 2) -> dict:
+        options = {} if tool is None else {"tool": tool}
+        return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on, **options),
                         retries=retries, _block_pos=pos)
 
     def place(self, item, pos=None, *, stop_on=None) -> dict:

@@ -235,6 +235,7 @@ def record_mine_trail(
     state: State, waypoints: Sequence[Sequence[float]], *, scope: tuple[str, int, int], extend: bool = False,
     dry_descent: bool = False, surface_entry: bool = False, saved_route: Sequence[Cell] = (),
     reusable_only: bool = False, bridge_executor: Executor | None = None, shelter: bool = False,
+    allow_level: bool = False,
 ) -> Sequence[Sequence[float]] | None:
     """Record an exit trail and return its full route only if connected to a dry entrance."""
     log = _trail_log(state)
@@ -259,9 +260,9 @@ def record_mine_trail(
                 if join is not None:
                     joined_prefix = trail.waypoints[:join]
                     break
-    flat_shelter_route = shelter and extend and stair_route
+    flat_route = (shelter or allow_level) and extend and stair_route
     has_join = joined_tail is not None or bool(joined_prefix)
-    allow_shallow = (flat_shelter_route or has_join) and not reusable_only
+    allow_shallow = (flat_route or has_join) and not reusable_only
     if not (dry_descent or allow_shallow) and waypoints[0][1] - waypoints[-1][1] <= min_drop:
         return None
     route = [tuple(wp) for wp in waypoints]

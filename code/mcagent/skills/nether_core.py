@@ -13,22 +13,19 @@ from .field import _cell, _drop_name, _observed_block, _standable_cell, collect_
 from .interaction import use_item_on
 from .items import AIR, bare
 from .landmark_nav import goto_known_landmark_or_biome
-from .mining import MineStepUnsafe, mine_step, reach_ore, sort_ore_candidates
+from .nether_debris import MIN_DEBRIS_HP, debris_pick, excavate_debris
 from .recipes import _table_position
 from .registry import register
 from .shelter_repair import local_failure
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, can_reach_block, eye_to_block_dist
-from .voxel_cache import voxel_cache_for
+from .sightline import STATION_EYE_REACH, can_reach_block, eye_to_block_dist
 from .windows import is_storage_window, take_container_item, window_amount, window_section, window_view
 from .world_memo import memo_for
 from .workstations import find_known_station, reclaim_field_station
 
 _GOLD_ARMOR = (("golden_helmet", "head"), ("golden_chestplate", "torso"), ("golden_leggings", "legs"), ("golden_boots", "feet"))
 _GOLD_NAMES = frozenset(n for n, _ in _GOLD_ARMOR)
-_DIAMOND_PICKS = frozenset({"diamond_pickaxe", "netherite_pickaxe"})
 _SWORDS = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword")
 _LAVA = frozenset({"lava", "flowing_lava"})
-_NETHER_SOLID = frozenset({"netherrack", "basalt", "smooth_basalt", "blackstone", "polished_blackstone", "soul_soil", "nether_bricks", "nether_quartz_ore", "nether_gold_ore", "ancient_debris", "crying_obsidian", "obsidian", "cobblestone", "stone"})
 _BASTION_BLOCKS = frozenset({"blackstone", "polished_blackstone_bricks", "gilded_blackstone", "gold_block", "cracked_polished_blackstone_bricks", "chiseled_polished_blackstone"})
 BASTION_LOOT: tuple[str, ...] = ("netherite_upgrade_smithing_template", "ancient_debris", "netherite_scrap", "netherite_ingot", "crying_obsidian", "gold_ingot", "obsidian", "arrow")
 _LOOT_RANK = {n: i for i, n in enumerate((*BASTION_LOOT, "enchanted_golden_apple", "golden_apple", "diamond", "emerald", "iron_ingot", "ender_pearl", "blaze_rod", "gold_nugget"))}
@@ -36,13 +33,17 @@ _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _OFFSETS_6 = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 
 def _in_nether(st: dict | None) -> bool:
-    return bare((st or {}).get("dimension")) == "the_nether"
+    dim = bare((st or {}).get("dimension"))
+    if dim == "nether":
+        card_hit("C-607", "下界技能接受 nether 维度别名")
+        return True
+    return dim == "the_nether"
 
 def _nether_gate(state: State, *, min_hp: float | None = None) -> str:
     if not state.ready:
         return "世界尚未就绪（ready=false）"
     if not _in_nether(state.st):
-        return "当前不在下界（the_nether）"
+        return "当前不在下界"
     return f"生命值过低（{state.hp:.1f} < {min_hp:.0f}）" if (min_hp is not None and state.hp < min_hp) else ""
 
 def _fresh_bag(ex: Executor, state: State) -> State:
@@ -205,49 +206,16 @@ def loot_container_items(ex: Executor, state: State, pos: Sequence[float], *, wa
 @register
 class MineAncientDebris(Skill):
     name, goal, verified = "mine_ancient_debris", "nether:ancient_debris", "live"
-    description = "在下界探测暴露远古残骸或安全阶梯下行采掘"
-    params = {"count": Param(int, "目标远古残骸数", default=1, min=1, max=8), "max_steps": Param(int, "阶梯掘进步数", default=24, min=4, max=48)}
+    description = "在下界安全下探到残骸富集层，再水平开巷采掘"
+    params = {"count": Param(int, "目标远古残骸数", default=1, min=1, max=8), "max_steps": Param(int, "阶梯掘进步数基线", default=24, min=4, max=48)}
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _nether_gate(state) or ("" if any(state.count(p) >= 1 for p in _DIAMOND_PICKS) else "缺少钻石镐或下界合金镐")
+        return _nether_gate(state, min_hp=MIN_DEBRIS_HP) or (
+            "" if debris_pick(state.inventory) else "缺少耐久足够的钻石镐或下界合金镐"
+        )
     def run(self, ex: Executor, state: State):
-        target_count, max_steps = self.args["count"], self.args["max_steps"]
-        _fresh_bag(ex, state)
-        for step_idx in range(max_steps):
-            if state.count("ancient_debris") >= target_count:
-                return
-            st = _nether_status(ex, state, "已离开下界，停止采掘远古残骸")
-            if (pick := next((p for p in ("netherite_pickaxe", "diamond_pickaxe") if state.count(p) >= 1), None)) is None:
-                raise Replan("背包缺少钻石镐或下界合金镐")
-            if blocks := _scan_blocks_ready(ex, state, "ancient_debris", radius=16, limit=12, skill_name=self.name):
-                ordered = sort_ore_candidates(st.get("pos") or state.pos, blocks)
-                safe = [b for b in ordered if not any(bare(_observed_block(ex, (_cell(b["pos"])[0] + dx, _cell(b["pos"])[1] + dy, _cell(b["pos"])[2] + dz)).get("name")) in _LAVA for dx, dy, dz in _OFFSETS_6)]
-                pos = [int(v) for v in (safe or ordered)[0]["pos"]]
-                if not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
-                    pos = yield from reach_ore(ex, state, pos, skill_name=self.name)
-                yield from equip_item(ex, state, pick, "hand")
-                res = ex.dig(pos, collect=True)
-                voxel_cache_for(state).invalidate(pos, dimension=str(state.st.get("dimension") or "the_nether"))
-                yield rec("dig", res, pos=pos)
-                _fresh_bag(ex, state)
-                continue
-            cur = _cell(st.get("pos") or state.pos)
-            if cur[1] <= 15:
-                break
-            for idx in range(4):
-                dx, dz = _CARDINALS[(step_idx + idx) % 4]
-                nx, ny, nz = cur[0] + dx, cur[1] - 1, cur[2] + dz
-                if ny <= 6 or any(bare(_observed_block(ex, (nx, ny + dy, nz)).get("name")) in _LAVA for dy in range(-1, 4)):
-                    continue
-                try:
-                    yield from mine_step(ex, state, [nx, ny, nz], allowed_picks=_DIAMOND_PICKS, solid=_NETHER_SOLID)
-                    break
-                except MineStepUnsafe:
-                    continue
-            else:
-                break
-        if state.count("ancient_debris") < target_count:
-            raise EnvBlocked("未发现暴露的远古残骸", missing_predicate="ancient_debris", searched_volume="半径 16 格", wake_on="chunk_moved")
+        st = _nether_status(ex, state, "已离开下界，停止采掘远古残骸", min_hp=MIN_DEBRIS_HP)
+        yield from excavate_debris(ex, state, st, count=self.args["count"], max_steps=self.args["max_steps"])
     def verify_done(self, state: State, before_counts=None) -> str:
         need, have = self.args["count"], state.count("ancient_debris")
         return "" if have >= need else f"远古残骸数量不足（现有 {have}，目标 {need}）"

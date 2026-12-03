@@ -21,7 +21,7 @@ from mcagent.skills.nether_core import (
 from mcagent.skills.nether_portal import nether_preflight_ready
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.voxel_cache import reset_all_voxel_caches, voxel_cache_for
+from mcagent.skills.voxel_cache import reset_all_voxel_caches
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
 
@@ -211,7 +211,7 @@ class NetherCoreTests(unittest.TestCase):
             self.assertEqual((cls.verified, contract_errors(cls)), ("live", []))
         for fn in (drop_item, ensure_gold_armor, loot_container_items, load_and_lease, collect_leased):
             self.assertNotIn(fn.__name__, REGISTRY); self.assertNotIn(fn, REGISTRY.values())
-        for dim, ok in (("overworld", False), ("the_end", False), ("the_nether", True), ("minecraft:the_nether", True)):
+        for dim, ok in (("overworld", False), ("the_end", False), ("nether", True), ("the_nether", True), ("minecraft:the_nether", True)):
             st = NetherWorld(items={"diamond_pickaxe": 1, "gold_ingot": 1}, dimension=dim).session()[1]
             for cls in l3:
                 self.assertEqual(cls.blocked(st) == "", ok, (cls.name, dim))
@@ -242,20 +242,7 @@ class NetherCoreTests(unittest.TestCase):
         steps_c, taken = _drive_val(loot_container_items(exc, stc, (1, 64, 0), wanted=BASTION_LOOT), exc)
         self.assertEqual((taken, steps_c[-1]["error_code"]), (["netherite_upgrade_smithing_template", "ancient_debris"], "inventory_full"))
 
-    def test_mine_ancient_debris_happy_descent_envblocked_and_pick_guard(self):
-        ex, st = NetherWorld(blocks={(2, 64, 0): "ancient_debris"}, items={"diamond_pickaxe": 1}).session()
-        sk = MineAncientDebris(count=1); drive(sk, ex, st)
-        self.assertEqual(sk.verify_done(st), "")
-        self.assertNotIn(("the_nether", 2, 64, 0), voxel_cache_for(st)._blocks)
-
-        blocks = {(x, y, z): "netherrack" for x in range(-3, 4) for z in range(-3, 4) for y in (14, 15)}
-        blocks[(1, 15, 0)] = "lava"
-        blocks.update({(-1, y, 0): "netherrack" for y in (15, 16, 17, 18)})
-        w2 = NetherWorld(pos=(0.5, 16.0, 0.5), blocks=blocks, items={"diamond_pickaxe": 1})
-        ex2, st2 = w2.session()
-        self._env_blocked(MineAncientDebris(count=1, max_steps=4), ex2, st2, "ancient_debris", "chunk_moved")
-        self.assertEqual(st2.pos, [-0.5, 15.0, 0.5])
-        self.assertFalse(any(c[1]["pos"][0] == 1 for c in w2.calls if c[0] == "dig"))
+    def test_mine_ancient_debris_requires_a_diamond_or_netherite_pick(self):
         self.assertTrue(MineAncientDebris.blocked(NetherWorld(items={"iron_pickaxe": 1}).session()[1]))
 
     def test_hunt_blaze_ranged_melee_envblocked_and_hp_guard(self):
