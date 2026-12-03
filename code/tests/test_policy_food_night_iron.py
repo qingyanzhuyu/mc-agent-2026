@@ -626,7 +626,8 @@ class FoodAndNightIronTests(unittest.TestCase):
         goal = next(g for g in GOALS if g.id == "use_lodestone")
         registry = {name: REGISTRY[name] for name in (goal.skill, "craft_iron_gear", "scout_island")}
         planner = RulePlanner(registry, ledger=(goal,), clock=lambda: self.now)
-        world = GridWorld(items={"stone_pickaxe": 1, "crafting_table": 1})
+        # Pass the lodestone opportunity gate, but leave compass crafting short of iron.
+        world = GridWorld(items={"iron_pickaxe": 1, "crafting_table": 1, "redstone": 1})
         world.st.update(is_day=True, time_of_day=1000)
         _, state = world.session()
 

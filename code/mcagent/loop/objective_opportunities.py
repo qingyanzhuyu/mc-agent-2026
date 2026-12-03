@@ -13,10 +13,13 @@ from ..skills.combat_scene import (
 )
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import bare
+from ..skills.lodestone import AttuneLodestone
+from ..skills.ore_ledger import query_harvestable_memo_ores
 from ..skills.sightline import block_center, feet_pos
 from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target
 from ..skills.survival_farm import BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _WHEAT, _baby
 from ..skills.t2_overworld import CatchAquaticMob, _FISH_SPECIES
+from ..skills.t4_quick_exploits import CrafterChain
 from .diamond_push import (
     HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, hive_opportunity_reason, side_target_confirmed_reachable,
 )
@@ -138,6 +141,22 @@ def local_opportunity_reason(
                 )):
             card_hit("C-512", "四陶片仅有试炼密室线索，缺少走通的入口，暂缓派发")
             return "尚未登记走通的试炼密室入口；待确认入口、发现考古点或备齐四片陶片后再做"
+        return ""
+
+    if goal.id == "use_lodestone" and goal.skill == AttuneLodestone.name:
+        if state.count("compass") or state.count("lodestone") or state.count("redstone"):
+            return ""
+        if not query_harvestable_memo_ores(
+            state, ("redstone_ore",), dimension=state.world_scope()[0], origin=status,
+        ):
+            card_hit("C-460", "缺指南针和可采红石，挂起 use_lodestone")
+            return "尚未获取红石或指南针，待深矿采得红石后再绑定磁石"
+        return ""
+    if goal.id == "crafters_crafting_crafters" and goal.skill == CrafterChain.name:
+        # The skill consumes assembled components and has no material-prep step.
+        if state.ready and CrafterChain.blocked(state):
+            card_hit("C-460", "缺合成器材料或激活源，挂起 crafters_crafting_crafters")
+            return "缺少红石或合成器前置组件，待深矿备料后再做"
         return ""
 
     if goal.id == "sleep_in_bed" and goal.skill == SleepInBed.name:
