@@ -6,6 +6,7 @@ from mcagent.runtime import Replan
 from mcagent.skills.iron import LONG_TRIP_COUNT, SmeltIron
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.world_memo import memo_for
 from test_iron import IronWorld, view
 
 
@@ -36,10 +37,12 @@ class CriticalHealthIronTests(unittest.TestCase):
 
     def test_nearby_exposed_iron_can_be_mined_and_smelted_without_descending(self):
         ore = (2, 64, 0)
-        world = IronWorld(blocks={ore: "iron_ore", (1, 64, 1): "furnace"},
+        furnace = (1, 64, 1)
+        world = IronWorld(blocks={ore: "iron_ore", furnace: "furnace"},
                           views=[view(), view(output=1), view()])
         world.st.update(health=6.0, armor_points=0)
         ex, state = world.session()
+        memo_for(state).record_station("furnace", furnace, scope="camp")
         voxel_cache_for(state).ingest_find_blocks(world.find_blocks(types=["iron_ore"]), client=world)
         skill = SmeltIron(count=LONG_TRIP_COUNT)
 
