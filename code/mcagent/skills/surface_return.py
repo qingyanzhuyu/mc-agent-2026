@@ -473,6 +473,7 @@ class ReturnToSurface(Skill):
         tried_known = False
         repairs = 0
         relocated = set()
+        allow_batch = True
         for _ in range(_ASCENT_STEP_BUDGET):
             mine.walked.add(cell)
             mine.reserved.add((cell[0], cell[2]))
@@ -498,14 +499,21 @@ class ReturnToSurface(Skill):
                 return
             search = steps.StepSearch(ex, mine.known, mine.walked, mine.failed_steps, mine.reserved, total_placeable(state))
             search.read((obstruction,))
-            route, job = search.open_route(cell)
+            route, job, batched = search.open_route(cell, batch=allow_batch)
+            allow_batch = True
+            if batched:
+                st, cell = yield from steps.execute_run(guard, cell, route)
+                # A failed batch is not evidence that the component treads fail.
+                # Replan one individual tread from the observed landing.
+                allow_batch = cell == route[-1].dest
+                continue
             station = None
             hard = ()
             need_pick = False
             reserve = steps.PICK_RESERVE
             if not route:
-                candidates = search.new_stairs(cell)
                 stock = steps.pick_stock(state)
+                candidates = search.new_stairs(cell, stock)
                 ready = next((step for step in candidates if not step.hard or steps.has_exit_pick(stock, step.hard)), None)
                 if ready is not None:
                     route = (ready,)
@@ -516,7 +524,7 @@ class ReturnToSurface(Skill):
                         station = _worksites(ex, state, st, hard, mine)
                         job = station.at(cell, actual=True)
                     if job is None:
-                        route, job = search.open_route(cell, reconnect=True, worksite=station.at if station else None)
+                        route, job, _ = search.open_route(cell, reconnect=True, worksite=station.at if station else None)
                         if route:
                             card_hit("C-105", "沿核验短路回连补镐工位" if job else "沿核验短路回连上行阶梯")
                 if not route and job is None and (trip := mine.return_trip) is not None and trip[0] == cell:
@@ -539,6 +547,8 @@ class ReturnToSurface(Skill):
                 if not search.allows(origin, step):
                     job = None
                     break
+                if step.dest[1] > origin[1] and not (step.cuts or step.pad):
+                    step = search.with_takeoff_roof(origin, step, steps.pick_stock(state))
                 try:
                     cell, reason = yield from steps.execute_step(guard, origin, step, mine.reserved, reserve=reserve)
                     st, actual = guard.landing()

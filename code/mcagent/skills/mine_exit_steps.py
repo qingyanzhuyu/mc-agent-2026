@@ -30,6 +30,8 @@ _UNSAFE = mine_return._FALLING_ROOF | {"void_air", "powder_snow", "fire", "soul_
                                       "campfire", "soul_campfire", "pointed_dripstone", "suspicious_sand", "suspicious_gravel"}
 _FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | {"bedrock", "obsidian"}
 PICK_RESERVE = 6
+_MIN_ASCENT_RUN = 3
+_MAX_ASCENT_RUN = 4
 
 
 def read(ex, cells, *, snapshot=None):
@@ -233,14 +235,42 @@ class StepSearch:
                 seen.add(dest)
                 pending.append((dest, (*path, step)))
 
-    def open_route(self, start, *, reconnect=False, worksite=None):
-        """Fast nearby rise, then a bounded search including known short descents."""
+    def _known_ascent(self, start):
+        """Find a short straight run of known, jump-ready treads."""
+        x, y, z = start
+        best = ()
+        for dx, dz in CARDINALS:
+            edges = []
+            origin = start
+            for rise in range(1, _MAX_ASCENT_RUN + 1):
+                dest = (x + rise * dx, y + rise, z + rise * dz)
+                if dest not in self.known and dest not in self.walked:
+                    break
+                edges.append((origin, dest))
+                origin = dest
+            if len(edges) < _MIN_ASCENT_RUN or len(edges) <= len(best):
+                continue
+            blocks = self.read(p for origin, dest in edges for p in _transition(origin, dest))
+            run = []
+            for origin, dest in edges:
+                if not (_open_transition(origin, dest, blocks) and clear(blocks[above(origin, 3)])
+                        and self.allows(origin, step := Step(dest))):
+                    break
+                run.append(step)
+            if len(run) >= _MIN_ASCENT_RUN and len(run) > len(best):
+                best = tuple(run)
+        return best
+
+    def open_route(self, start, *, reconnect=False, worksite=None, batch=True):
+        """Return (route, worksite, batched), preferring a verified known ascent."""
+        if batch and not reconnect and (run := self._known_ascent(start)):
+            return run, None, True
         for cell, path in self._open_paths(start, max_hops=12 if reconnect else 4, min_y=start[1] - 1):
             if cell[1] > start[1] and (not reconnect or cell in self.known):
-                return path, None
+                return path, None, False
             if worksite is not None and (job := worksite(cell)) is not None:
-                return path, job
-        return (), None
+                return path, job, False
+        return (), None, False
 
     def relocate_for_stairs(self, start, stock, tried, *, max_hops=6, min_y):
         """Return a dry approach and its first buildable tread as one route."""
@@ -248,12 +278,30 @@ class StepSearch:
             if cell[1] > start[1] or cell in tried:
                 continue
             visited = {start, *(hop.dest for hop in path)}
-            for step in self.new_stairs(cell):
+            for step in self.new_stairs(cell, stock):
                 if step.dest not in visited and (not step.hard or capable_picks(stock, step.hard)):
                     return (*path, step)
         return ()
 
-    def new_stairs(self, origin):
+    def with_takeoff_roof(self, origin, step, stock):
+        if step.dest[1] <= origin[1]:
+            return step
+        roof = above(origin, 3)
+        block = self.read((roof,))[roof]
+        if clear(block) or not dry(block) or not _can_cut(roof, block):
+            return step
+        rock = name(block)
+        hard = step.hard if rock in _SOFT else (*step.hard, rock)
+        if hard and not capable_picks(stock, hard):
+            return step
+        checks = faces(roof)
+        blocks = self.read(checks)
+        if not all(dry(blocks[p]) for p in checks):
+            return step
+        # The lower takeoff space, if blocked, must be cut before this roof.
+        return Step(step.dest, (*step.cuts, roof), step.pad, hard)
+
+    def new_stairs(self, origin, stock):
         x, y, z = origin
         candidates = []
         transitions = [(x + dx, y + 1, z + dz) for dx, dz in CARDINALS]
@@ -273,8 +321,6 @@ class StepSearch:
             elif (not self.pad_count or (pad[0], pad[2]) in self.reserved or is_protected_cell(pad)
                   or name(blocks[pad]) not in AIR or not floor(blocks[above(pad, -1)])):
                 continue
-            if not (cuts or pad):
-                continue
             if any(not _can_cut(p, blocks[p]) for p in cuts):
                 continue
             faces_snapshot = None
@@ -284,8 +330,8 @@ class StepSearch:
             if any(not dry(self.read(faces(p), snapshot=faces_snapshot)[face]) for p in cuts for face in faces(p)):
                 continue
             hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _SOFT)
-            step = Step(dest, cuts, pad, hard)
-            if self.allows(origin, step):
+            step = self.with_takeoff_roof(origin, Step(dest, cuts, pad, hard), stock)
+            if (step.cuts or step.pad) and self.allows(origin, step):
                 candidates.append(step)
         return sorted(candidates, key=lambda s: (len(s.hard), len(s.cuts) + bool(s.pad), s.dest not in self.known))
 
@@ -421,6 +467,20 @@ def _move_step(guard, origin, dest, reserve):
     return guard.landing()[1]
 
 
+def execute_run(guard, origin, run):
+    st, actual = guard.landing()
+    if actual != origin or st.get("in_vehicle"):
+        return st, actual
+    point = center(run[-1].dest)
+
+    def move():
+        card_hit("C-453", "一次短程寻路批走已核验的连续上行阶梯")
+        return guard.ex.move_to(pos=list(point), rng=0.4, timeout=10, retries=0, stop_on=STOP_ON)
+
+    yield from guard.flow(action("move_to", move, point, reason="mine_surface_stair_run"))
+    return guard.landing()
+
+
 def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE):
     ex, state = guard.ex, guard.state
     dest = step.dest
@@ -443,6 +503,8 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE):
             hard = tuple(name(blocks[c]) for c in step.cuts[index:] if not clear(blocks[c]) and name(blocks[c]) not in _SOFT)
             if not capable_picks(pick_stock(state), hard, reserve=reserve) or not harvestable(ex, p, blocks[p]):
                 return origin, "采掘条件变化或剩余硬块超出余镐预算"
+        if dest[1] > origin[1] and p == above(origin, 3):
+            card_hit("C-453", "起跳前预清已核验干燥且余镐足够的顶板")
         dug = yield from guard.flow(action("dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON), p))
         state.refresh_inventory(ex.client)
         if not dug:

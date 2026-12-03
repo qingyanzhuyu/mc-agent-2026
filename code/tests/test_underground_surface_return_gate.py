@@ -143,28 +143,91 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(world.cuts, [])
         self.assertEqual(world.placed, [])
 
-    def test_clears_dry_takeoff_roof_after_failed_jump_but_not_below_fluid(self):
+    def test_preclears_dry_takeoff_roof_before_first_jump_but_not_below_fluid(self):
         roof = (0, 62, 0)
+        takeoffs = []
 
         class RoofWorld(ExitWorld):
             def control(self, *, forward=None, jump=None, **kwargs):
-                if forward and jump and roof not in self.blocks:
-                    self.st["pos"] = list(EAST)
+                if forward and jump:
+                    takeoffs.append(roof in self.blocks)
+                    if roof not in self.blocks:
+                        self.st["pos"] = list(EAST)
                 return {"pos": list(self.st["pos"])}
 
         for overhead in ("air", "water", "gravel"):
             with self.subTest(overhead=overhead):
+                takeoffs.clear()
                 world = RoofWorld({**FLOOR, (1, 59, 0): "stone", (2, 59, 0): "stone",
                                    roof: "stone", (0, 63, 0): overhead}, {"stone_pickaxe": 1})
                 ex, state = self.session(world)
                 if overhead == "air":
                     self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
                     self.assertEqual(world.cuts, [roof])
+                    self.assertEqual(takeoffs, [False])
                 else:
                     with self.assertRaises(EnvBlocked):
                         drive(ReturnToSurface(), ex, state)
                     self.assertEqual(world.cuts, [])
                 self.assertEqual(world.placed, [])
+
+    def test_new_stair_preclears_roof_only_if_pick_covers_all_cuts(self):
+        feet, roof = (1, 60, 0), (0, 62, 0)
+
+        class LimitedPickWorld(ExitWorld):
+            def inventory(self, timeout=10):
+                inv = super().inventory(timeout)
+                inv["items"][0]["durability"][0] = remaining - len(self.cuts)
+                return inv
+
+        for remaining, cuts in ((8, [feet, roof]), (7, [feet])):
+            with self.subTest(remaining=remaining):
+                world = LimitedPickWorld({**FLOOR, (1, 59, 0): "stone", feet: "stone", roof: "stone"},
+                                         {"stone_pickaxe": 1}, route=(START, EAST))
+                ex, state = self.session(world)
+                self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+                self.assertEqual(world.cuts, cuts)
+                self.assertEqual(world.moves[-1], EAST)
+
+    def test_batches_four_known_open_treads_and_resumes_from_actual_landing(self):
+        route = tuple((0.5 + i, 59 + i, 0.5) for i in range(5))
+        blocks = {(i, 58 + i, 0): "stone" for i in range(5)}
+        blocks.update({(i, 68, 0): "stone" for i in range(4)})
+
+        class StairWorld(ExitWorld):
+            def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+                if (tuple(self.st["pos"]), tuple(pos)) == (route[0], route[-1]):
+                    self.moves.append(tuple(pos))
+                    batch_requests.append((rng, timeout, stop_on))
+                    if stop == "interrupted":
+                        self.st["pos"] = list(route[2])
+                        return {"pos": list(route[2]), "interrupted_by": "hurt"}
+                    if stop == "stalled":
+                        self.st["pos"] = list(route[2])
+                        raise ApiError("stalled", "stopped on the middle tread")
+                    self.st["pos"] = list(route[-1])
+                    return {"pos": list(route[-1])}
+                return super().move_to(x, z, y, entity_id, rng, pos, timeout, stop_on=stop_on)
+
+        for stop in (None, "interrupted", "stalled"):
+            with self.subTest(stop=stop):
+                batch_requests = []
+                world = StairWorld(blocks, route=route)
+                ex, state = self.session(world, tuple(reversed(route)))
+                mine = surface_return._mine(state, create=True)
+                mine.pending = True  # Exercise local ascent rather than old long-range anchors.
+                if stop == "interrupted":
+                    with self.assertRaises(Replan) as interrupted:
+                        drive(ReturnToSurface(), ex, state)
+                    self.assertEqual(interrupted.exception.__cause__.code, "interrupted")
+                    self.assertEqual(world.moves, [route[-1]])
+                    self.assertNotIn((4, 63, 0), mine.walked)
+                    self.assertTrue(surface_return.return_pending(state))
+                self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+                self.assertEqual(batch_requests, [(0.4, 10, ("hurt", "death"))])
+                self.assertEqual(world.moves, [route[-1], *route[3:]] if stop else [route[-1]])
+                self.assertEqual(tuple(world.st["pos"]), route[-1])
+                self.assertEqual(world.cuts, [])
 
     def test_landing_accepts_one_block_slip_after_original_sampling_window(self):
         clock = _FakeClock(initial=0)
