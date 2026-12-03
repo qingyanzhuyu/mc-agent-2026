@@ -56,6 +56,14 @@ class CopperFurnaceWorld(GridWorld):
         assert self.blocks[tuple(target["pos"])] == "furnace"
         return {"window": "furnace", "sections": deepcopy(self.sections), "info": dict(self.info)}
 
+    def craft(self, item, count=1, *, stop_on=None):
+        assert item == "furnace" and count == 1
+        assert "crafting_table" in self.blocks.values() and self.items["cobblestone"] >= 8
+        self.calls.append(("craft", {"item": item}))
+        self.items["cobblestone"] -= 8
+        self.items[item] = self.items.get(item, 0) + 1
+        return {"crafted": item, "gained": 1, "used_table": True}
+
     def drop(self, item, count=1, *, stop_on=None):
         self.ops.append(("drop", item, count))
         self.items[item] -= count
@@ -120,31 +128,148 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                 self.assertEqual(world.sections["input"], [{"name": "raw_copper", "count": expected}])
                 self.assertEqual(lease_book_for(state).get_lease(FURNACE).count, expected)
 
-    def test_preserves_last_portable_furnace_but_can_use_a_nearby_one(self):
-        site = {(0, 63, 0): "stone", (0, 63, 1): "stone", (1, 64, 0): "stone"}
-        for existing, spare in ((False, 7), (True, 0), (False, 8)):
-            with self.subTest(existing=existing, spare=spare):
-                world = CopperFurnaceWorld({"furnace": 1, "raw_copper": 20, "birch_log": 9,
-                                            "cobblestone": spare},
-                                           blocks={**site, **({FURNACE: "furnace"} if existing else {})})
+    def test_preserves_last_portable_furnace_without_local_table_or_spare_materials(self):
+        site = {(0, 63, 0): "stone", (0, 63, 1): "stone"}
+        for spare, table in ((7, True), (16, False)):
+            with self.subTest(spare=spare, table=table):
+                world = CopperFurnaceWorld({"furnace": 1, "raw_copper": 8, "coal": 1,
+                                            "cobblestone": spare, "oak_planks": 8},
+                                           blocks={**site, **({(2, 64, 0): "crafting_table"} if table else {})})
                 ex, state = world.session()
-                if not (existing or spare >= 8):
-                    with self.assertRaises(EnvBlocked):
-                        drive(SmeltCopper(), ex, state)
-                    self.assertEqual(world.ops, [])
-                    self.assertEqual(world.items["furnace"], 1)
-                    self.assertFalse(SmeltCopper().can_start(state))
-                    continue
-                drive(SmeltCopper(), ex, state)
-                self.assertEqual(world.items["furnace"], int(existing))
-                self.assertEqual(world.items["birch_log"], 4)
-                self.assertEqual(world.sections["input"], [{"name": "raw_copper", "count": 7}])
-                self.assertFalse(any(name == "move_to" for name, _ in world.calls))
+                with self.assertRaises(EnvBlocked):
+                    drive(SmeltCopper(), ex, state)
+                self.assertEqual(world.ops, [])
+                self.assertEqual(world.calls, [])
+                self.assertEqual(state.count("furnace"), 1)
 
-    def furnace_placement_site(self, furnaces=1):
+    def test_crafts_extra_furnace_before_placing_and_keeps_one_for_iron(self):
+        for carried in (0, 1):
+            with self.subTest(carried=carried):
+                world, ex, state = self.furnace_placement_site(
+                    furnaces=carried, cobblestone=16, blocks={(2, 64, 0): "crafting_table"},
+                )
+                place = world.place
+
+                def place_with_spare(item, pos, **kwargs):
+                    self.assertEqual(world.items["furnace"], 2)
+                    return place(item, pos, **kwargs)
+
+                with patch.object(world, "place", side_effect=place_with_spare):
+                    drive(SmeltCopper(), ex, state)
+                self.assertEqual([op for op, _ in world.calls], ["craft"] * (2 - carried) + ["place"])
+                self.assertEqual(state.count("furnace"), 1)
+                self.assertEqual(state.count("cobblestone"), 8 * carried)
+                self.assertEqual(lease_book_for(state).get_lease((1, 64, 0)).count, 8)
+
+    def test_reuses_unleased_furnace_within_eight_blocks_instead_of_crafting(self):
+        for existing in (FURNACE, (6, 64, 0)):
+            with self.subTest(existing=existing):
+                world, ex, state = self.furnace_placement_site(furnaces=1, cobblestone=16, blocks={
+                    existing: "furnace", (2, 64, 1): "crafting_table", (5, 63, 0): "stone",
+                })
+                drive(SmeltCopper(), ex, state)
+                self.assertEqual([op for op, _ in world.calls], [] if existing == FURNACE else ["move_to"])
+                self.assertEqual(state.count("furnace"), 1)
+                self.assertEqual(state.count("cobblestone"), 16)
+                self.assertEqual(lease_book_for(state).get_lease(existing).count, 8)
+
+    def test_unavailable_nearby_furnace_does_not_hide_another_idle_one(self):
+        for cannot_open in (False, True):
+            with self.subTest(cannot_open=cannot_open):
+                busy, idle = (5, 64, 0), (6, 64, 2)
+                world, ex, state = self.furnace_placement_site(furnaces=1, cobblestone=16, blocks={
+                    busy: "furnace", idle: "furnace", (2, 64, 1): "crafting_table",
+                    (4, 63, 0): "stone", (5, 63, 2): "stone",
+                })
+                view = world.window_view
+
+                def window_view(target, **kwargs):
+                    if tuple(target["pos"]) == busy and cannot_open:
+                        raise ApiError("no_window", "目标炉窗口打不开")
+                    observed = view(target, **kwargs)
+                    if tuple(target["pos"]) == busy:
+                        observed["sections"]["input"] = [{"name": "beef", "count": 1}]
+                    return observed
+
+                with patch.object(world, "window_view", side_effect=window_view):
+                    drive(SmeltCopper(), ex, state)
+                self.assertCountEqual(world.ops, [("put", "raw_copper", idle), ("put", "coal", idle)])
+                self.assertEqual(state.count("cobblestone"), 16)
+                self.assertEqual(state.count("furnace"), 1)
+
+    def test_active_copper_lease_prevents_placing_another_furnace(self):
+        for pos in ((0, 64, 12), (17, 64, 0)):
+            with self.subTest(pos=pos):
+                world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1, "furnace": 2}, blocks={
+                    (0, 63, 0): "stone", (1, 63, 0): "stone", pos: "furnace",
+                })
+                ex, state = world.session()
+                book = lease_book_for(state)
+                lease = book.register_lease(pos, input_item="raw_copper", count=8, consumer=COPPER_BATCH,
+                                            ready_at=math.inf)
+                with self.assertRaises(Replan):
+                    drive(SmeltCopper(), ex, state)
+                self.assertEqual(world.calls, [])
+                self.assertEqual(world.ops, [])
+                self.assertEqual(book.active_leases(), [lease])
+                self.assertEqual(state.count("furnace"), 2)
+
+    def test_pickup_reclaims_only_empty_cold_portable_copper_furnace(self):
+        for carried, burning, fuel, placed, camp, expected in (
+            (0, False, False, True, False, True),
+            (1, False, False, True, False, True),
+            (2, False, False, True, False, False),
+            (1, True, False, True, False, False),
+            (1, False, True, True, False, False),
+            (1, False, False, False, False, False),
+            (1, False, False, True, True, False),
+        ):
+            with self.subTest(carried=carried, burning=burning, fuel=fuel, placed=placed, camp=camp):
+                pos = (1, 64, 0) if placed else FURNACE
+                world, ex, state = self.furnace_placement_site(blocks={} if placed else {pos: "furnace"})
+                world.items["stone_pickaxe"] = 1
+                drive(SmeltCopper(), ex, state)
+                book = lease_book_for(state)
+                book.get_lease(pos).ready_at = 0
+                if camp:
+                    memo_for(state).record_station("furnace", pos, scope="camp")
+                world.items["furnace"] = carried
+                world.sections.update(input=[], output=[{"name": "copper_ingot", "count": 8}],
+                                      fuel=[{"name": "coal", "count": 1}] if fuel else [])
+                world.info["burning"] = burning
+                steps = drive(SmeltCopper(), ex, state)
+
+                self.assertEqual(any(step["op"] == "dig" for step in steps), expected)
+                self.assertEqual(world.blocks.get(pos), None if expected else "furnace")
+                self.assertEqual(state.count("furnace"), carried + expected)
+                self.assertEqual(state.count("copper_ingot"), 8)
+                self.assertIsNone(book.get_lease(pos))
+                self.assertEqual(pos in memo_for(state).stations("furnace"), not expected)
+
+    def test_pickup_does_not_dig_if_another_lease_appears_after_empty_window(self):
+        world, ex, state = self.furnace_placement_site()
+        world.items["stone_pickaxe"] = 1
+        drive(SmeltCopper(), ex, state)
+        pos = (1, 64, 0)
+        book = lease_book_for(state)
+        book.get_lease(pos).ready_at = 0
+        world.sections.update(input=[], fuel=[], output=[{"name": "copper_ingot", "count": 8}])
+        world.info["burning"] = False
+        flow = SmeltCopper().run(ex, state)
+        next(flow)  # Original copper window.
+        next(flow)  # Take the copper.
+        next(flow)  # Equip the pickaxe.
+        next(flow)  # Fresh empty window, before the optional dig.
+        replacement = book.register_lease(pos, input_item="beef", count=1)
+        drive(flow, ex)
+        self.assertEqual(world.blocks[pos], "furnace")
+        self.assertEqual(state.count("copper_ingot"), 8)
+        self.assertIs(book.get_lease(pos), replacement)
+
+    def furnace_placement_site(self, furnaces=2, *, cobblestone=8, blocks=None):
         site = {(0, 63, 0): "stone", (1, 63, 0): "stone", (0, 63, 1): "stone"}
-        world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1, "furnace": furnaces, "cobblestone": 8},
-                                   blocks=site)
+        world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1, "furnace": furnaces, "cobblestone": cobblestone},
+                                   blocks={**site, **(blocks or {})})
         return world, *world.session()
 
     def test_place_failed_uses_next_cell_and_loads_carried_furnace(self):
@@ -178,7 +303,7 @@ class CopperAgeSmeltingTests(unittest.TestCase):
 
         self.assertEqual(failure(raised.exception)[0], "place_failed")
         self.assertEqual([call.args[1] for call in attempts.call_args_list], [[1, 64, 0], [0, 64, 1]])
-        self.assertEqual(world.items["furnace"], 1)
+        self.assertEqual(world.items["furnace"], 2)
         self.assertEqual(world.ops, [])
 
     def test_place_failed_with_furnace_already_placed_loads_it_without_spending_a_second(self):
@@ -694,6 +819,18 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                     self.assertEqual(state.count("raw_copper"), 4)
                 self.assertEqual(world.ops, expected)
                 self.assertEqual((state.count("iron_ingot"), state.count("copper_ingot")), (1, ingots))
+
+    def test_iron_handoff_does_not_start_second_nearby_copper_lease(self):
+        world = CopperFurnaceWorld({"raw_iron": 1, "raw_copper": 4, "coal": 1})
+        ex, state = world.session()
+        book = lease_book_for(state)
+        copper = book.register_lease((6, 64, 0), input_item="raw_copper", count=3, consumer=COPPER_BATCH,
+                                     ready_at=math.inf)
+        drive(SmeltIron(count=1), ex, state)
+        self.assertEqual(world.ops, [("put", "raw_iron", FURNACE), ("put", "coal", FURNACE),
+                                     ("take", "iron_ingot", FURNACE)])
+        self.assertEqual(book.active_leases(), [copper])
+        self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_long_iron_trip_hands_same_furnace_to_copper_after_final_pickup(self):
         world = CopperFurnaceWorld({
