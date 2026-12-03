@@ -858,6 +858,107 @@ class ScrapeLitCopperBulbTests(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
 
 
+class BuriedTrialSkillTests(unittest.TestCase):
+    anchor = (14, 46, 0)
+
+    def test_unfinished_buried_route_requires_a_usable_pick(self):
+        for cls, supplies in (
+            (UnlockTrialVault, {"trial_key": 1}),
+            (ScrapeLitCopperBulb, {"iron_axe": 1}),
+            (WindChargeBounce, {"iron_sword": 1}),
+        ):
+            with self.subTest(skill=cls.name):
+                world = TrialsWorld(items={**supplies, "wooden_pickaxe": 1, "iron_pickaxe": 1},
+                                    item_meta={"iron_pickaxe": {"durability": [0, 250]}})
+                _, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("trial_chambers", self.anchor)
+                self.assertIn("石镐", cls.blocked(state))
+
+                route = tuple((14 + (y % 2), y, 0) for y in range(64, 45, -1))
+                memo.record_landmark("trial_chambers", self.anchor, meta={"access_route": route[:2]})
+                self.assertIn("石镐", cls.blocked(state))
+                world.items["stone_pickaxe"] = 1
+                state.set_inventory(world.inventory())
+                self.assertEqual(cls.blocked(state), "")
+
+                del world.items["stone_pickaxe"]
+                state.set_inventory(world.inventory())
+                # On the chamber level, local observations don't require a surface entrance.
+                world.st["pos"] = [12.5, 46.0, 0.5]
+                state.set_status(world.status())
+                self.assertEqual(cls.blocked(state), "")
+                world.st["pos"] = [0.5, 64.0, 0.5]
+                state.set_status(world.status())
+                memo.record_landmark("trial_chambers", self.anchor, meta={
+                    "access_route": route,
+                    "access_complete": True,
+                })
+                self.assertEqual(cls.blocked(state), "")
+
+    def test_trial_skills_excavate_without_a_recorded_entrance(self):
+        x, y, z = self.anchor
+        for skill, supplies, expected in (
+            (UnlockTrialVault(clear_wave=False), {"trial_key": 1}, "vault"),
+            (ScrapeLitCopperBulb(), {"iron_axe": 1}, "bulb"),
+            (WindChargeBounce(), {"iron_sword": 1}, "breeze"),
+            (WindChargeBounce(), {"wind_charge": 1}, "headroom"),
+        ):
+            with self.subTest(path=expected):
+                blocks = {(i, j, k): "stone" for i in range(-1, 25)
+                          for j in range(y - 2, 64) for k in range(-10, 11)}
+                for i in range(x - 2, x + 3):
+                    for k in range(z - 2, z + 3):
+                        blocks[(i, y + 2, k)] = "tuff_bricks"
+                        del blocks[(i, y, k)], blocks[(i, y + 1, k)]
+                blocks[self.anchor] = "vault" if expected == "vault" else "oxidized_copper_bulb"
+                blocks[(0, 68, 0)] = "stone"
+                world = TrialsWorld(
+                    blocks=blocks, items={**supplies, "stone_pickaxe": 1},
+                    block_props={self.anchor: {"lit": "true", "vault_state": "active"}},
+                    entities=[{"id": 1, "type": "hostile", "name": "breeze",
+                               "pos": [x + 0.5, y, z + 1.5], "health": 30}] if expected == "breeze" else [],
+                )
+                world.on_attack_fn = lambda w, _: w.items.__setitem__("breeze_rod", 1)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("trial_chambers", self.anchor)
+                if expected in ("breeze", "headroom"):
+                    with self.assertRaisesRegex(Replan, "头顶净空不足"):
+                        drive(skill, ex, state)
+                    self.assertEqual(state.count("wind_charge"), 4 if expected == "breeze" else 1)
+                    self.assertNotIn("use_item", ex.acts)
+                else:
+                    drive(skill, ex, state)
+                    if expected == "vault":
+                        self.assertEqual(state.count("trial_key"), 0)
+                    else:
+                        self.assertEqual(world.blocks[self.anchor], "weathered_copper_bulb")
+                self.assertIn("dig", ex.acts)
+                _, route, complete = memo.landmark_accesses("trial_chambers")[0]
+                self.assertTrue(complete)
+                self.assertEqual((route[0][1], route[-1][1]), (64, y))
+
+    def test_wind_charge_can_bounce_outside_a_buried_chamber_without_a_pick(self):
+        world = TrialsWorld(items={"wind_charge": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("trial_chambers", self.anchor)
+        world.status_y_seq = [64.0, 71.0]
+        drive(WindChargeBounce(), ex, state)
+        self.assertEqual(ex.acts, ["use_item"])
+        self.assertEqual(state.count("wind_charge"), 0)
+
+    def test_low_ceiling_without_pick_parks_before_using_wind_charge(self):
+        world = TrialsWorld(blocks={(0, 68, 0): "stone"}, items={"wind_charge": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("trial_chambers", self.anchor)
+        with self.assertRaisesRegex(EnvBlocked, "石镐") as caught:
+            drive(WindChargeBounce(), ex, state)
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(state.count("wind_charge"), 1)
+
+
 class ReadChiseledBookshelfTests(unittest.TestCase):
     def setUp(self):
         reset_all_voxel_caches()

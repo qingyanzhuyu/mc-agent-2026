@@ -9,11 +9,11 @@ from time import monotonic, sleep
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, rec
-from .buried_landmark import filter_buried_hits
+from .buried_landmark import access_route, filter_buried_hits, is_buried
 from .encounter import combat_melee
 from .field import DropPickupUnconfirmed, collect_drops, equip_item, place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture, use_item_on
-from .items import AIR, SkillTerrain, bare, standing_cells
+from .items import AIR, STONE_OR_BETTER_PICKS, SkillTerrain, bare, stack_remaining_durability, standing_cells
 from .landmark_nav import (
     LandmarkRouteBlocked, goto_known_landmark_or_biome, landmark_travel_ready,
     select_landmark_anchor, walk_to_landmark_anchor,
@@ -57,6 +57,7 @@ _BOOKS = ("book", "enchanted_book", "writable_book", "written_book")
 _UNWAXED_OX_BULBS = ("exposed_copper_bulb", "weathered_copper_bulb", "oxidized_copper_bulb")
 _ALL_OX_BULBS = _UNWAXED_OX_BULBS + tuple(f"waxed_{b}" for b in _UNWAXED_OX_BULBS)
 _OX_STAGE = {"copper_bulb": 0, "exposed_copper_bulb": 1, "weathered_copper_bulb": 2, "oxidized_copper_bulb": 3}
+_TRIAL_CHAMBERS = "trial_chambers"
 _PALE_GARDEN = "pale_garden"
 _HEART_TRAVEL_INTERRUPTED = "地标分段导航遇险或受伤，交由避险"
 
@@ -92,6 +93,40 @@ def _has_landmark_context(state: State, kind: str) -> bool:
         return True
     return any(memo.has_landmark(a, dimension=dim) for a in alts)
 def _gate(state: State, ok: bool, msg: str) -> str: return "世界尚未就绪（ready=false）" if not state.ready else ("" if ok else msg)
+
+
+def _has_trial_pick(state: State) -> bool:
+    for row in _inv_entries(state):
+        if row.get("count", 0) > 0 and bare(row.get("name")) in STONE_OR_BETTER_PICKS:
+            left = stack_remaining_durability(row)
+            if left is None or left > 0:
+                return True
+    return False
+
+
+def _needs_trial_excavation(state: State) -> bool:
+    st = state.st
+    # Include nearby anchors: a local chamber fingerprint is not a buried approach.
+    anchor = select_landmark_anchor(state, st, _TRIAL_CHAMBERS, min_dist=0)
+    return bool(anchor and anchor[0] == "overworld" and is_buried(_TRIAL_CHAMBERS, st, anchor[1])
+                and access_route(state, block_cell(st["pos"]), _TRIAL_CHAMBERS, anchor[1]) is None)
+
+
+def _missing_trial_entry_pick(state: State) -> str:
+    if not _has_trial_pick(state) and _needs_trial_excavation(state):
+        card_hit("C-871", "试炼密室无完整入口且缺少可用石镐，暂不派发")
+        return "开凿试炼密室入口需要可用的石镐或更好的镐"
+    return ""
+
+
+def _allow_trial_excavation(state: State, landmark: str) -> bool:
+    if landmark != _TRIAL_CHAMBERS or not _has_trial_pick(state):
+        return False
+    if _needs_trial_excavation(state):
+        card_hit("C-871", "地标 trial_chambers 启用地下通路开凿")
+    return True
+
+
 def _req_blks_or_landmark(
     ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str, *,
     skill_name: str = "", try_alternate_anchors: bool = False, limit: int = 12,
@@ -109,16 +144,25 @@ def _req_blks_or_landmark(
             return blocks
     elif (yield from goto_known_landmark_or_biome(
         ex, state, landmark, try_alternate_anchors=try_alternate_anchors,
+        allow_excavate=_allow_trial_excavation(state, landmark),
     )) and (blocks := nearby()):
         return blocks
     raise _env_blocked(msg, pred, f"半径 {radius} 格")
 
 def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str) -> Generator[dict, None, list[dict]]:
-    ents = _ready_scan(scan_entities(ex, state, types, radius=radius))["entities"]
-    if ents: return ents
-    if (yield from goto_known_landmark_or_biome(ex, state, landmark)):
-        ents = _ready_scan(scan_entities(ex, state, types, radius=radius))["entities"]
-        if ents: return ents
+    def nearby():
+        hits = _ready_scan(scan_entities(ex, state, types, radius=radius))["entities"]
+        local_hits = filter_buried_hits(state.st, landmark, hits)
+        if len(local_hits) < len(hits):
+            card_hit("C-871", "隔层旋风人不再作为直接行走目标")
+        return local_hits
+
+    if ents := nearby():
+        return ents
+    if (yield from goto_known_landmark_or_biome(
+        ex, state, landmark, allow_excavate=_allow_trial_excavation(state, landmark),
+    )) and (ents := nearby()):
+        return ents
     raise _env_blocked(msg, pred, f"半径 {radius} 格实体")
 
 def _pick_switch_craft(state: State) -> str | None:
@@ -367,13 +411,14 @@ class UnlockTrialVault(_TrialSkill):
     @classmethod
     def blocked(cls, state: State) -> str:
         has_key = state.count("trial_key") >= 1 or state.count("ominous_trial_key") >= 1
-        can_farm = state.hp >= 10 and _pick_melee(state) is not None and _has_landmark_context(state, "trial_chambers")
-        return _gate(state, has_key or can_farm, "背包缺少试炼钥匙（trial_key / ominous_trial_key），且未具备试炼密室清笼条件")
+        can_farm = state.hp >= 10 and _pick_melee(state) is not None and _has_landmark_context(state, _TRIAL_CHAMBERS)
+        return (_gate(state, has_key or can_farm, "背包缺少试炼钥匙（trial_key / ominous_trial_key），且未具备试炼密室清笼条件")
+                or _missing_trial_entry_pick(state))
     def _farm_trial_key(self, ex: Executor, state: State, radius: int) -> Generator[dict, None, None]:
         st = state.refresh_status(ex.client, max_age_s=0)
         if not st.get("alive", True) or float(st.get("health", 20)) < 10.0 or _pick_melee(state) is None:
             raise Replan("背包缺少试炼钥匙，且血量或近战武器不足以安全刷取试炼刷怪笼")
-        spawners = yield from _req_blks_or_landmark(ex, state, "trial_spawner", radius, f"半径 {radius} 格内未发现试炼刷怪笼，无法刷取试炼钥匙", "visible_block:trial_spawner", "trial_chambers", skill_name=self.name)
+        spawners = yield from _req_blks_or_landmark(ex, state, "trial_spawner", radius, f"半径 {radius} 格内未发现试炼刷怪笼，无法刷取试炼钥匙", "visible_block:trial_spawner", _TRIAL_CHAMBERS, skill_name=self.name)
         st = state.refresh_status(ex.client, max_age_s=0)
         spos = block_cell(min(spawners, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
         yield from _approach_block(ex, state, spos, reach=DIG_EYE_REACH)
@@ -391,7 +436,7 @@ class UnlockTrialVault(_TrialSkill):
         st, radius, clear_wave = self._begin(ex, state), self.args["radius"], self.args["clear_wave"]
         if state.count("trial_key") < 1 and state.count("ominous_trial_key") < 1:
             yield from self._farm_trial_key(ex, state, radius)
-        blocks = yield from _req_blks_or_landmark(ex, state, "vault", radius, f"半径 {radius} 格内未发现试炼宝库", "visible_block:vault", "trial_chambers", skill_name=self.name)
+        blocks = yield from _req_blks_or_landmark(ex, state, "vault", radius, f"半径 {radius} 格内未发现试炼宝库", "visible_block:vault", _TRIAL_CHAMBERS, skill_name=self.name)
         st = state.refresh_status(ex.client, max_age_s=0)
         vault = min(blocks, key=lambda b: (1 if (b.get("properties") or {}).get("vault_state") == "inactive" else 0, eye_to_block_dist(st, b["pos"])))
         vpos = block_cell(vault["pos"])
@@ -418,15 +463,17 @@ class WindChargeBounce(_TrialSkill):
     def blocked(cls, state: State) -> str:
         if not state.ready: return "世界尚未就绪（ready=false）"
         if state.hp < 10: return f"生命值过低（{state.hp:.1f} < 10）"
-        ready = (state.count("wind_charge") >= 1 or state.count("breeze_rod") >= 1
-                 or (_pick_melee(state) is not None and _has_landmark_context(state, "trial_chambers")))
-        return "" if ready else "背包缺少风弹（wind_charge）或旋风棒（breeze_rod），且未具备试炼密室击杀旋风人条件"
+        if state.count("wind_charge") >= 1 or state.count("breeze_rod") >= 1:
+            return ""  # 能就地弹跳；只有实测净空不足才需要寻路。
+        if _pick_melee(state) is None or not _has_landmark_context(state, _TRIAL_CHAMBERS):
+            return "背包缺少风弹（wind_charge）或旋风棒（breeze_rod），且未具备试炼密室击杀旋风人条件"
+        return _missing_trial_entry_pick(state)
     def _ensure_wind_charge(self, ex: Executor, state: State) -> Generator[dict, None, None]:
         if state.count("wind_charge") >= 1: return
         if state.count("breeze_rod") < 1:
             weapon = _pick_melee(state)
             if weapon is None: raise Replan("背包缺少风弹/旋风棒且无近战武器击杀旋风人")
-            breezes = yield from _req_ents_or_landmark(ex, state, "breeze", 32, "半径 32 格内未发现旋风人（breeze），无法获取旋风棒", "visible_entity:breeze", "trial_chambers")
+            breezes = yield from _req_ents_or_landmark(ex, state, "breeze", 32, "半径 32 格内未发现旋风人（breeze），无法获取旋风棒", "visible_entity:breeze", _TRIAL_CHAMBERS)
             st = state.refresh_status(ex.client, max_age_s=0)
             breeze = min(breezes, key=lambda e: eye_to_point_dist(st, e["pos"]))
             yield from equip_item(ex, state, weapon, "hand")
@@ -466,7 +513,12 @@ class WindChargeBounce(_TrialSkill):
             return clear
 
         if not clear_above(st["pos"]):
-            if (yield from goto_known_landmark_or_biome(ex, state, "trial_chambers")):
+            if reason := _missing_trial_entry_pick(state):
+                raise EnvBlocked(reason, missing_predicate="buried_access:trial_chambers",
+                                 searched_volume="当前站位上方和试炼地标台账", wake_on="cell_or_inventory_changed")
+            if (yield from goto_known_landmark_or_biome(
+                ex, state, _TRIAL_CHAMBERS, allow_excavate=_allow_trial_excavation(state, _TRIAL_CHAMBERS),
+            )):
                 st = state.refresh_status(ex.client, max_age_s=0)
             if not clear_above(st["pos"]):
                 raise Replan(f"头顶净空不足 {target_dy + 2} 格，无法安全风弹弹跳")
@@ -488,10 +540,11 @@ class ScrapeLitCopperBulb(_TrialSkill):
     params = {"radius": Param(int, "搜索铜灯半径", default=32, min=8, max=64)}
     _done_msg = "未确认点亮并刮除氧化铜灯"
     @classmethod
-    def blocked(cls, state: State) -> str: return _gate(state, _pick_axe(state) is not None, "背包缺少斧头")
+    def blocked(cls, state: State) -> str:
+        return _gate(state, _pick_axe(state) is not None, "背包缺少斧头") or _missing_trial_entry_pick(state)
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
-        blocks = yield from _req_blks_or_landmark(ex, state, _ALL_OX_BULBS, radius, f"半径 {radius} 格内未发现氧化铜灯", "visible_block:oxidized_copper_bulb", "trial_chambers", skill_name=self.name)
+        blocks = yield from _req_blks_or_landmark(ex, state, _ALL_OX_BULBS, radius, f"半径 {radius} 格内未发现氧化铜灯", "visible_block:oxidized_copper_bulb", _TRIAL_CHAMBERS, skill_name=self.name)
         st = state.refresh_status(ex.client, max_age_s=0)
         target = min(blocks, key=lambda b: (1 if bare(b["name"]).startswith("waxed_") else 0, 0 if _is_lit(b) else 1, eye_to_block_dist(st, b["pos"])))
         pos = block_cell(target["pos"])
