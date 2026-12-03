@@ -46,13 +46,15 @@ from .items import (
 from .mine_return import (
     IronMineRouteMiss, _dry_reentry_cells, _reference_surface_y, _stair_edge, checkpoint_iron_route,
     continuing_dry_descent, has_open_mine_ceiling, iron_reentry_stance_safe, is_in_known_mine,
-    is_underground_in_mine, recorded_mine_waypoints, resume_iron_mine_trail, return_to_surface_from_mine,
+    is_underground_in_mine, record_mine_trail, recorded_mine_waypoints, resume_iron_mine_trail,
+    return_to_surface_from_mine,
 )
 from .mine_return import _entry_cooling as trail_entry_cooling
 from .mine_shaft import (
     BranchProgress,
     DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, branch_mine_level, column_has_water, column_touches_natural_cave,
-    cool_shaft_entry, navigate_to_shaft, plug_or_detour_water, remember_shaft_descent, saved_shaft_route,
+    cool_shaft_entry, find_natural_cave_breach_cells, horizontal_step, navigate_to_shaft,
+    plug_or_detour_water, remember_shaft_descent, safe_horizontal_cell, saved_shaft_route,
     shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
 )
 from .mining import (
@@ -134,6 +136,7 @@ PROSPECT_STEPS = 6
 PROSPECT_RADIUS = 8
 PROSPECT_WIDE_STRIDE = 4
 SHALLOW_IRON_Y = 16
+_IRON_BAND_RIB_LENGTH = 10
 _IRON_BRANCH_MAX_Y = SHALLOW_IRON_Y + 3
 _IRON_BRANCH_ROUNDS = 3
 _IRON_BRANCH_EXHAUSTED_CELLS = 24
@@ -2064,6 +2067,8 @@ class SmeltIron(Skill):
                 continue
             before_prospect = self._trip_total(state)
             candidates = yield from self._prospect(ex, state, excluded, in_reach_only=True, checked_wide_shallow=True)
+            if candidates is None:  # The iron-band rib was retraced with input; smelt at the shaft.
+                return
             if self._trip_total(state) >= self.args["count"]:
                 return
             if not candidates:
@@ -2540,10 +2545,132 @@ class SmeltIron(Skill):
             return (1, 0) if dx >= 0 else (-1, 0)
         return (0, 1) if dz >= 0 else (0, -1)
 
+    def _prospect_iron_band(
+        self, ex, state, excluded: _OreExclusions, *, origin: Cell, heading: tuple[int, int],
+        steps_left: int, shaft: Collection[Cell], long_trip: bool,
+    ) -> Generator[dict, None, bool]:
+        """Cut up to two dry ribs and retrace them before handing off to the furnace."""
+        scope, epoch = state.world_scope(), ex._preempt_epoch
+        hp, hurt_at = state.hp, state.last_hurt_at
+        reserve = self._trip_reserve(state) if long_trip else MIN_EXIT_USES
+        known_air = {(x, y + dy, z) for x, y, z in shaft for dy in (0, 1)}
+        protected = {(x, y + dy, z) for x, y, z in shaft for dy in (-1, 0, 1, 2)}
+        if long_trip:
+            protected.update(self._trip_protected())
+
+        def raw_count():
+            return state.count("raw_iron") + 9 * state.count("raw_iron_block")
+
+        def needed():
+            total = self._trip_total(state) if long_trip else raw_count()
+            return self.args["count"] - total
+
+        def check_stance(status, expected=None):
+            _check_ore_context(ex, state, epoch, scope)
+            if (state.in_safe_mode or not iron_reentry_stance_safe(status)
+                    or state.hp < hp or state.last_hurt_at > hurt_at
+                    or (expected is not None and block_cell(status["pos"]) != expected)):
+                raise _UnsafeOreBatch("铁矿支道未确认干燥落脚或已受伤")
+
+        def can_cut(cuts):
+            state.refresh_inventory(ex.client)
+            return (sum(trip_picks(state)) >= reserve + cuts
+                    and (not long_trip or not self._trip_work_block(state)))
+
+        def scan(here):
+            status = state.refresh_status(ex.client, max_age_s=0)
+            check_stance(status, here)
+            if needed() <= 0 or not can_cut(1):
+                return
+            hits = self._ore_candidates(ex, state, radius=math.ceil(MINING_REACH), excluded=excluded,
+                                        in_reach_only=True, status=status)
+            if not hits:
+                return
+
+            def guard(cell):
+                yield from ()
+                check_stance(state.st)
+                return needed() > 0 and can_cut(1) and not find_natural_cave_breach_cells(
+                    ex, [cell], known_air=known_air, player_cell=block_cell(state.pos),
+                )
+
+            for step in mine_reachable_ores_and_record(
+                ex, state, blocks=_observed_ore_rows(ex, hits), eligible_ores=IRON_ORES, dimension=scope[0],
+                excluded=excluded.points | protected, max_mine=min(12, needed()),
+                allow_step=True, before_dig=guard,
+            ):
+                yield step
+                if step["op"] == "dig" and bare((step.get("result") or {}).get("dug")) in IRON_ORES:
+                    known_air.add(block_cell(step["pos"]))
+
+        def before_dig(_):
+            yield from ()
+            return can_cut(1)
+
+        if not (dry_footing(ex, origin, SOLID_SUPPORT)
+                and safe_horizontal_cell(ex, origin, force=True, require_observed=True)):
+            return False
+        before = raw_count()
+        yield from scan(origin)
+        searched = False
+        hx, hz = heading
+        marked = False
+        for dx, dz in ((-hz, hx), (hz, -hx)):
+            if raw_count() > before or steps_left <= 0 or not can_cut(2):
+                break
+            path = [origin]
+            try:
+                for _ in range(min(_IRON_BAND_RIB_LENGTH, steps_left)):
+                    here = path[-1]
+                    if not can_cut(2):
+                        break
+                    x, y, z = here
+                    target = (x + dx, y, z + dz)
+                    if not safe_horizontal_cell(ex, target, avoid_caves=True, known_air=known_air,
+                                                player_cell=here, require_observed=True):
+                        break
+                    steps_left -= 1
+                    try:
+                        yield from horizontal_step(
+                            ex, state, target, known_air=known_air, before_dig=before_dig, protected=protected,
+                            before_action=lambda status, _: check_stance(status, here),
+                        )
+                    except MineStepUnsafe as err:
+                        if err.stage not in ("cut", "budget"):
+                            raise
+                        break
+                    path.append(target)
+                    check_stance(state.st, target)
+                    if not marked:
+                        card_hit("C-647", "抵达浅铁峰值层后确认水平支道落脚")
+                        marked = True
+                    if long_trip:
+                        self._trip_landing(here, target)
+                    known_air.update((target[0], y + dy, target[2]) for dy in (0, 1))
+                    protected.add((target[0], y - 1, target[2]))
+                    yield from scan(target)
+                    if raw_count() > before:
+                        break
+                searched |= len(path) > _IRON_BAND_RIB_LENGTH or (len(path) > 1 and steps_left == 0)
+                for i in range(len(path) - 1, 0, -1):
+                    here, target = path[i], path[i - 1]
+                    check_stance(state.refresh_status(ex.client, max_age_s=0), here)
+                    if not safe_horizontal_cell(ex, target, force=True, require_observed=True):
+                        raise MineStepUnsafe("move", "铁矿支道原路已不安全")
+                    x, y, z = target
+                    after = yield from move_local(ex, state, [x + 0.5, float(y), z + 0.5],
+                                                  rng=0, max_distance=2, retries=0, stop_on=("hurt", "death"))
+                    check_stance(after, target)
+            finally:
+                if len(path) > 1 and block_cell(state.pos) != origin:
+                    record_mine_trail(state, [(x + 0.5, float(y), z + 0.5) for x, y, z in path],
+                                      scope=scope, extend=True)
+        return searched
+
     def _prospect(
         self, ex: "Executor", state: "State", excluded: _OreExclusions, *,
         in_reach_only: bool, checked_wide_shallow: bool = False,
-    ) -> Iterator[dict]:
+    ) -> Generator[dict, None, list[list[int]] | None]:
         # API §3.3 只返回暴露矿，不能据空扫描断言环境无矿。
         prospect_started = time.monotonic()
         high_shaft = _high_iron_context(state, block_cell(state.pos))
@@ -2973,7 +3100,7 @@ class SmeltIron(Skill):
                     if self._trip_total(state) >= self.args["count"]:
                         return []
                 if (long_trip or high_shaft) and y <= SHALLOW_IRON_Y:
-                    break
+                    break  # Leave the staircase at the peak layer and spend the remaining budget horizontally.
                 visited.add((x, z))
                 preferred = heading
                 if (resume_target is not None and resume_target[1] < y
@@ -3269,7 +3396,16 @@ class SmeltIron(Skill):
         incomplete_branch = False
         branch_top = _IRON_BAND_TOP if high_shaft else _IRON_BRANCH_MAX_Y
         searched_layer = not (water_blocked or local_blocked or cave_limited) and cur_end[1] <= branch_top
-        if searched_layer:
+        if searched_layer and (long_trip or high_shaft) and cur_end[1] <= SHALLOW_IRON_Y:
+            branch_empty = yield from self._prospect_iron_band(
+                ex, state, excluded, origin=cur_end, heading=heading, steps_left=max_steps - completed_steps,
+                shaft={*resume_route, *map(block_cell, waypoints), cur_end}, long_trip=long_trip,
+            )
+            if self.has_iron_input(state):
+                if not long_trip and state.count("raw_iron_block"):
+                    yield from self._unpack_raw_iron_blocks(ex, state)
+                return None if long_trip else []
+        elif searched_layer:
             def skip_target(cell) -> bool:
                 stance = state.st if state.st.get("pos") is not None else state.pos
                 return excluded.blocks_walk(ex, stance, cell)
