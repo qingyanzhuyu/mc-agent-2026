@@ -659,7 +659,7 @@ class CooldownStateMachineTests(unittest.TestCase):
             def run(self, _ex, _state):
                 counts["escape"] += 1
                 yield rec("escape", {"n": counts["escape"]})
-                # 未能移动 >= 2.0 格就结束，应保留 Tier 2 状态并在冷却空转后进入 Tier 3
+                # 无实质脱困进展，应保留 Tier 2 状态并在冷却空转后进入 Tier 3。
 
         class _WinB(Skill):
             name = "win_b"
@@ -807,10 +807,9 @@ class CooldownStateMachineTests(unittest.TestCase):
         self.assertEqual(loop._idle_spin_count, 0)
 
     # ------------------------------------------------------------------
-    # 5. 移动 >= 2.0 格后 failure_tier_state 重置回 normal
+    # 5. 实质脱困进展才重置 failure_tier_state
     # ------------------------------------------------------------------
-    def test_moving_at_least_two_blocks_resets_failure_tier_to_normal(self) -> None:
-        # 场景 A：冷却空转升至 Tier 1 (local_retry) 后，在下一拍冷却空转前位置移动 >= 2.0 格，状态机重置回 normal
+    def test_moving_ten_blocks_resets_failure_tier_before_dispatch(self) -> None:
         clock = _FakeClock()
         client = _StubClient(pos=(0.0, 64.0, 0.0))
         state = _make_state(pos=(0.0, 64.0, 0.0))
@@ -822,7 +821,7 @@ class CooldownStateMachineTests(unittest.TestCase):
             cooldown_s = 30.0
 
             def run(self, _ex, st):
-                if st.pos[0] < 2.0:
+                if st.pos[0] < 10.0:
                     yield rec("try")
                     raise Replan("stuck at origin")
                 _ex.client.items["emerald"] = 1
@@ -856,10 +855,12 @@ class CooldownStateMachineTests(unittest.TestCase):
             clock.sleep(s)
             lp = loop_ref["loop"]
             observed_states_on_sleep.append(lp.failure_tier_state)
-            # 在进入 local_retry 之后的下一次空闲睡眠时模拟玩家走位 >= 2.0 格
-            if lp.failure_tier_state == "local_retry" and not moved_flag["done"]:
-                moved_flag["done"] = True
-                client.pos = [2.5, 64.0, 0.0]
+            if lp.failure_tier_state == "local_retry":
+                if client.pos[0] == 0.0:
+                    client.pos = [3.0, 64.0, 0.0]
+                elif client.pos[0] == 3.0:
+                    moved_flag["done"] = True
+                    client.pos = [10.0, 64.0, 0.0]
 
         cfg = LoopConfig(
             idle_sleep_s=1.0,
@@ -873,9 +874,11 @@ class CooldownStateMachineTests(unittest.TestCase):
         loop_ref["loop"] = loop
 
         orig_select = planner.select
+        tiers_at_three_blocks = []
 
         def _select_and_expire_on_moved(st, recent_failures):
-            # 当已在 2.5 格处触发重置为 normal 后，立即快进冷却让技能在新位置完成目标
+            if st.pos[0] == 3.0:
+                tiers_at_three_blocks.append(loop.failure_tier_state)
             if moved_flag["done"] and loop.failure_tier_state == "normal" and lp_ready_to_finish["go"]:
                 clock.advance(40.0)
             return orig_select(st, recent_failures)
@@ -895,16 +898,17 @@ class CooldownStateMachineTests(unittest.TestCase):
 
         self.assertEqual(res.stop_reason, "goal_reached")
         self.assertIn("local_retry", observed_states_on_sleep)
+        self.assertEqual(tiers_at_three_blocks, ["local_retry"])
         self.assertEqual(loop.failure_tier_state, "normal")
         self.assertEqual(loop._failure_tier, 0)
         self.assertTrue(lp_ready_to_finish["go"])
 
-    def test_tier2_relocate_moving_two_blocks_resets_failure_tier_to_normal(self) -> None:
-        # 场景 B：Tier 2 relocate 派发 scout_island 成功移动 >= 2.0 格后，failure_tier_state 立即重置回 normal
+    def test_tier2_relocate_moving_ten_blocks_resets_failure_tier(self) -> None:
         clock = _FakeClock()
         client = _StubClient(pos=(0.0, 64.0, 0.0))
         state = _make_state(pos=(0.0, 64.0, 0.0))
         ex = _StubExecutor(client)
+        tiers_at_goal_attempt = []
 
         class _FailOriginWinMoved(Skill):
             name = "fail_origin"
@@ -912,9 +916,10 @@ class CooldownStateMachineTests(unittest.TestCase):
             cooldown_s = 30.0
 
             def run(self, _ex, st):
-                if st.pos[0] < 2.0:
+                if st.pos[0] < 10.0:
                     yield rec("try")
                     raise Replan("stuck")
+                tiers_at_goal_attempt.append(loop.failure_tier_state)
                 _ex.client.items["emerald"] = 1
                 st.invalidate_inventory()
                 st.refresh_inventory(_ex.client)
@@ -927,8 +932,8 @@ class CooldownStateMachineTests(unittest.TestCase):
             params = {"radius": Param(int, "半径", default=36)}
 
             def run(self, _ex, st):
-                _ex.client.pos = [3.0, 64.0, 0.0]
-                yield rec("move", pos=[3.0, 64.0, 0.0])
+                _ex.client.pos = [10.0, 64.0, 0.0]
+                yield rec("move", pos=[10.0, 64.0, 0.0])
 
         goal = GoalSpec(
             id="goal_reloc", title="外迁复位测试", tier="T1", score=10,
@@ -952,6 +957,7 @@ class CooldownStateMachineTests(unittest.TestCase):
 
         self.assertEqual(res.stop_reason, "goal_reached")
         self.assertEqual(loop.failure_escalations, ["local_retry", "relocate"])
+        self.assertEqual(tiers_at_goal_attempt, ["normal"])
         self.assertEqual(loop.failure_tier_state, "normal")
         self.assertEqual(loop._failure_tier, 0)
         self.assertGreaterEqual(state.count("emerald"), 1)

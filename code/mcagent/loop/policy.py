@@ -55,6 +55,9 @@ from ..skills.shelter_work import (
     shelter_work_candidates,
 )
 from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
+from ..skills.surface_return import (
+    ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
+)
 from ..skills.survival_camp import has_existing_bed
 from ..skills.survey import SurveyIsland
 from ..skills.survival import _on_ground
@@ -151,6 +154,12 @@ _OBSERVATION_COOLDOWN_S = 600.0
 _SMALL_GOAL_ENV_FAIL_LIMIT = 2
 _SMALL_GOAL_ENV_COOLDOWN_S = 300.0
 _HUNT_GOAL_PREFIX = HuntMob.goal.partition("{")[0]
+_SURFACE_SKILLS = frozenset({
+    "gather_wood", "scout_island", "survey_island", "gather_food", "plant_seed", "breed_animal",
+    "build_spawn_shelter", "night_shelter", "sleep_in_bed", "manage_camp_chest", "catch_fish",
+    "tame_animal", "harvest_honey_wax", "trade_villager",
+})
+MINE_RETURN_WAKE = "mine_exit_route_changed"
 
 # These failures rule out the current stance, not the entire chunk.
 _LOCAL_ENV_PREDICATES = frozenset({"mine_exit_route", "safe_night_shelter_site"})
@@ -195,6 +204,12 @@ class PlanDecision:
     idle_wake_on: Optional[str] = None
     env_stalled: bool = False
 
+    @property
+    def mine_recovery(self) -> bool:
+        return self.idle_wake_on == MINE_RETURN_WAKE or (
+            self.skill is not None and self.skill.name == ReturnToSurface.name
+        )
+
 
 @dataclass
 class _CloseFight:
@@ -208,6 +223,12 @@ class _CloseFight:
 def _close_hostile(hostile: Any) -> bool:
     dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
     return isinstance(dist, (int, float)) and not isinstance(dist, bool) and 0 <= dist <= _CLOSE_HOSTILE_DIST
+
+
+def _reports_unreturned_underground(message: str) -> bool:
+    return "underground_not_returned" in message or ("地下" in message and any(reason in message for reason in (
+        "未返表", "未能返表", "未确认返表", "未回到地表", "无可通行的返程路线", "未沿主矿井返回地表",
+    )))
 
 
 def _needs_surface_food(food: float, hp: float) -> bool:
@@ -238,7 +259,7 @@ def _at_overworld_mine_surface(state: State, st: Mapping[str, Any]) -> bool:
     y = pos[1]
     return (
         isinstance(y, (int, float)) and 58.0 <= y < math.inf
-        and not state.is_in_sealed_shelter() and not is_in_known_mine(state, pos)
+        and not state.is_in_sealed_shelter() and not is_underground(state)
     )
 
 
@@ -251,7 +272,7 @@ def _night_shelter_reason(state: State) -> Optional[str]:
         return None
     if any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire")):
         return None
-    if state.is_in_sealed_shelter():
+    if state.is_in_sealed_shelter() or is_underground(state):
         return None
     pos = st.get("pos")
     if isinstance(pos, (list, tuple)) and len(pos) >= 2:
@@ -994,7 +1015,6 @@ class RulePlanner:
         self._night_wood_attempted = False
         self._wood_stock_pending: Optional[tuple[Skill, State]] = None
         self._wood_stock_failures: Optional[_WoodStockFailures] = None
-        self._wood_mine_block: Optional[_WoodStockSite] = None
         self.recon_interval_s: float = max(0.0, float(recon_interval_s))
         self.recon_initial_delay_s: float = max(0.0, float(recon_initial_delay_s))
         self._recon_started_at: float = float(self._clock())
@@ -1126,6 +1146,13 @@ class RulePlanner:
         self, skill: Skill, error: EnvBlocked, state: State, *, elapsed_s: Optional[float] = None,
     ) -> None:
         self._extract_pos(state)
+        if isinstance(skill, ReturnToSurface) or (
+            skill.name == "gather_wood" and error.missing_predicate == "mine_exit_route"
+        ):
+            if not isinstance(skill, ReturnToSurface):
+                remember_underground(state)
+            self._wood_stock_pending = self._last_selected_goal_id = None
+            return
         if error.missing_predicate == "mine_exit_pickaxe":
             remember_mine_exit_block(state)
         key = skill.attempted_scope
@@ -1191,9 +1218,6 @@ class RulePlanner:
                     record(cls.goal.format(item=item))
         else:
             record(skill.attempted_scope)
-        if skill.name == "gather_wood" and error.missing_predicate == "mine_exit_route":
-            if (site := _WoodStockSite.observe(state)) is not None:
-                self._wood_mine_block = site
         self._finish_wood_stock_attempt(skill.name, ok=False, skill=skill)
         self._last_selected_goal_id = None
 
@@ -1469,8 +1493,46 @@ class RulePlanner:
             return cls(**args)
         return self._try_make("emergency_escape", args, state, ignore_cooldown=ignore_cooldown)
 
+    def _choose_surface_return(self, state: State, reason: str) -> PlanDecision:
+        self._last_selected_goal_id = self._wood_stock_pending = None
+        if skill := self._try_make(ReturnToSurface.name, {}, state):
+            card_hit("C-105", reason)
+            return PlanDecision(skill, "rule", f"地下矿道先返表：{reason}", objective_deferred=True)
+        return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}",
+                            objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE)
+
+    def _required_surface_return(self, state: State) -> Optional[PlanDecision]:
+        if is_underground(state):
+            if return_pending(state):
+                return self._choose_surface_return(state, "继续已开始的返表任务")
+            if not has_usable_pick(state) and not can_make_local_pick(state):
+                return self._choose_surface_return(state, "无可用镐且无法原地补镐")
+        return None
+
+    def _gate_surface_dispatch(self, state: State, choice: PlanDecision) -> PlanDecision:
+        skill = choice.skill
+        if skill is None or choice.mine_recovery:
+            return choice
+        if (skill.name in _SURFACE_SKILLS and is_underground(state)
+                and not (skill.name == NightShelter.name and shelter_at_stance(state, state.st))):
+            gated = self._choose_surface_return(state, f"{skill.name} 需要地表站位")
+        elif choice.source == "llm":
+            # 模型结果可以跨拍；采纳具体技能前重新核实是否已进入返表处境。
+            gated = self._required_surface_return(state)
+        else:
+            return choice
+        if gated is None:
+            return choice
+        return replace(
+            choice, skill=gated.skill, source=gated.source, reason=gated.reason, objective_deferred=True,
+            routine_fallback=False, environment_recovery=False, idle_wake_on=gated.idle_wake_on,
+        )
+
     def make_relocate_skill(self, state: State) -> Optional[Skill]:
         """构造单次外迁/脱困技能（优先 `scout_island`，缺失时退回 `emergency_escape`）。"""
+        if is_underground(state):
+            return (self.choose_urgent_survival_or_safe_mode(state)
+                    or self._choose_surface_return(state, "地下不能用地表外迁技能")).skill
         if mine_exit_recovery_active(state):
             card_hit("C-165", "返表失镐，禁止通用外迁兜底")
             return None
@@ -1541,7 +1603,7 @@ class RulePlanner:
         physical_hazard = _requires_physical_escape(state.st, read_block=read_block)
         if close_only and fight is None and not physical_hazard:
             return None
-        mine_wait = mine_exit_recovery_active(state)
+        mine_wait = is_underground(state) or mine_exit_recovery_active(state)
         urgent = mine_wait and _is_urgent_escape_hazard(state, read_block=read_block)
         physical = _extract_escape_intent(state, physical_only=True, read_block=read_block) if urgent else None
         extracted = physical or _extract_escape_intent(state, read_block=read_block)
@@ -1995,14 +2057,15 @@ class RulePlanner:
         shelter = shelter_at_stance(state, st)
         if shelter is not None and (shelter.get("opening") or should_open_shelter(state, st)):
             return self._choose_shelter_work(state, st, shelter)
+        underground = shelter is None and is_underground(state)
         # 真实近敌（含受击回执）与致命物理险情先于进食及 safe_mode 普通作业。
         if shelter is None:
             urgent = _is_urgent_escape_hazard(state, read_block=read_block)
             urgent_escape = self._choose_safety_escape(state, close_only=not urgent, read_block=read_block)
             if urgent_escape is not None:
                 return urgent_escape
-            if urgent and mine_exit_recovery_active(state):
-                return PlanDecision(None, "idle", "紧急险情未解除，暂停井下补镐")
+            if urgent and (underground or mine_exit_recovery_active(state)):
+                return PlanDecision(None, "idle", "紧急险情未解除，暂停井下作业")
 
         hp = float(st.get("health", 20))
         food = float(st.get("food", 20))
@@ -2022,7 +2085,15 @@ class RulePlanner:
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")
         if shelter is not None:
             return self._choose_shelter_work(state, st, shelter)
-        if mine_exit_recovery_active(state):
+        if underground:
+            if _extract_escape_intent(state, read_block=read_block) is not None or state.in_safe_mode:
+                return self._choose_safety_escape(state, read_block=read_block) or PlanDecision(
+                    None, "idle", "地下避险驻留",
+                )
+            if not return_pending(state) and mine_exit_recovery_active(state) and can_make_local_pick(state):
+                if (recovery := self._choose_mine_exit_pick_recovery(state)) is not None:
+                    return recovery
+        elif mine_exit_recovery_active(state):
             recovery = (self._choose_safety_escape(state, read_block=read_block)
                         or self._choose_mine_exit_pick_recovery(state))
             if recovery is not None:
@@ -2063,7 +2134,8 @@ class RulePlanner:
         escape = self._choose_safety_escape(state, read_block=read_block)
         if escape is not None:
             return escape
-        if not self.target_goal and is_night_shelter_window(st) and not safe_for_night_work(state, st, clear_dist=12.0):
+        if (not underground and not self.target_goal and is_night_shelter_window(st)
+                and not safe_for_night_work(state, st, clear_dist=12.0)):
             if (craft := self._choose_night_pickaxe(state, st)) is not None:
                 return craft
             if (reason := _night_shelter_reason(state)) is not None:
@@ -2143,7 +2215,7 @@ class RulePlanner:
         if not night:
             self._night_wood_attempted = False
         night_safe = night and safe_for_night_work(state, st, clear_dist=12.0)
-        if night and not night_safe and not self.target_goal:
+        if night and not night_safe and not self.target_goal and not is_underground(state):
             if (craft := self._choose_night_pickaxe(state, st)) is not None:
                 return craft
             if (reason := _night_shelter_reason(state)) is not None:
@@ -2409,7 +2481,8 @@ class RulePlanner:
                         survey_args["dimension"] = dim
                     recon_sk = self._try_make("survey_island", survey_args, state)
                     if recon_sk is not None:
-                        self._last_recon_at = now_recon
+                        if not is_underground(state):
+                            self._last_recon_at = now_recon
                         return PlanDecision(
                             recon_sk,
                             "rule",
@@ -2419,10 +2492,11 @@ class RulePlanner:
         return None
 
     def choose_survival_or_safe_mode(self, state: State) -> Optional[PlanDecision]:
-        urgent = self.choose_urgent_survival_or_safe_mode(state)
-        if urgent is not None:
-            return urgent
-        return self.choose_proactive_survival(state)
+        choice = self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)
+        if choice is not None:
+            return choice
+        choice = self.choose_proactive_survival(state)
+        return self._gate_surface_dispatch(state, choice) if choice is not None else None
 
     def choose_for_objective(self, state: State) -> PlanDecision:
         """战术层入口：先处理生存补给与 `safe_mode`，再针对 `target_goal` 展开下一技能。"""
@@ -2433,7 +2507,9 @@ class RulePlanner:
             return replace(urgent, objective_deferred=True) if urgent.skill is None else urgent
         inst, reason = self.expand_objective_skill(state)
         if inst is not None:
-            return PlanDecision(inst, "rule", reason)
+            return self._gate_surface_dispatch(state, PlanDecision(inst, "rule", reason))
+        if is_underground(state) and self.blocked_targets(state, self.target_goal, refresh=False):
+            return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
         return PlanDecision(
             None,
             "idle",
@@ -2713,7 +2789,8 @@ class RulePlanner:
                 return PlanDecision(mine, "rule", "夜间安全采集开局圆石")
         if allow_wood and pick is None and not wooden_pick_ready and not self._night_wood_attempted:
             if (wood := self._try_make("gather_wood", {"count": 3, "night_start": True}, state)) is not None:
-                self._night_wood_attempted = True
+                if not is_underground(state):
+                    self._night_wood_attempted = True
                 return PlanDecision(wood, "rule", "夜间安全短程补木")
         return None
 
@@ -2785,7 +2862,7 @@ class RulePlanner:
         site = block.active_failure if block is not None else None
         if (site is not None and not site.relocation_attempted and site.position is not None
                 and isinstance(site.error, StoneSiteBlocked)
-                and site.error.is_canopy_at(st.get("pos"))):
+                and site.error.is_canopy_at(st.get("pos")) and not is_underground(state)):
             cell = self._env_recovery_cell(state)
             if cell == site.position[0]:
                 scout, reason, _ = self._choose_explore_fallback(
@@ -2809,6 +2886,12 @@ class RulePlanner:
         nearby_land_only: bool = False,
     ) -> tuple[Optional[Skill], str, Optional[float]]:
         """常规交替探图；夜间树冠受困时只允许安全的短程陆地恢复。"""
+        if is_underground(state):
+            decision = self.choose_urgent_survival_or_safe_mode(state) or self._choose_surface_return(
+                state, "地下不能用地表探索兜底",
+            )
+            return decision.skill, decision.reason, None
+
         st_snap = state.snapshot()
         if nearby_land_only:
             if st_snap.get("on_ground") is False or not safe_for_night_work(
@@ -2843,7 +2926,7 @@ class RulePlanner:
                 return ns, f"夜间禁止地表盲探图 ({reason})", cooling
             if not safe_for_night_work(state, st_snap, clear_dist=12.0):
                 return None, "", None
-        # 主世界地下（Y<58）直接派发 scout_island 挖阶梯出坑，禁止浪费数百秒跑水平 survey_island 扫块
+        # 未确认为矿道的低位凹坑仍使用原有脱困路径。
         if survey_dim == "overworld" and cur_y is not None and cur_y < 58.0:
             sc_inst, _, sc_cool = self._diagnose_skill("scout_island", {"radius": scout_radius}, state)
             if sc_inst is not None:
@@ -2879,24 +2962,17 @@ class RulePlanner:
 
     def _wood_stock_allowed(self, state: State) -> bool:
         site = _WoodStockSite.observe(state)
-        if site is None or is_in_known_mine(state, site.pos):
+        if site is None or is_underground(state):
             return False
-        failures, mine_block = self._wood_stock_failures, self._wood_mine_block
-        if failures is None and mine_block is None:
+        if (failures := self._wood_stock_failures) is None:
             return True
 
         shaft = memo_for(state).get_mine_shaft(dimension="overworld")
         entry = shaft["entry"] if shaft else None
-        # 通用 EnvBlocked 可因换格/背包变化解开，但低优先级补库存不能据此再尝试返程。
-        if mine_block is not None:
-            if not mine_block.left_for(site, entry):
-                return False
-            self._wood_mine_block = None
-        if failures is not None:
-            if failures.site.left_for(site, entry):
-                self._wood_stock_failures = None
-            elif failures.count >= 2 and self._clock() < failures.retry_at:
-                return not (best_pickaxe(state) or best_axe(state))
+        if failures.site.left_for(site, entry):
+            self._wood_stock_failures = None
+        elif failures.count >= 2 and self._clock() < failures.retry_at:
+            return not (best_pickaxe(state) or best_axe(state))
         return True
 
     def _choose_night_mine_wait(self, state: State) -> Optional[PlanDecision]:
@@ -2950,6 +3026,8 @@ class RulePlanner:
         history = self._idle_unstick_attempts.get(cell)
         if history is not None and len(history) >= SCOUT_EXIT_LIMIT:
             return None
+        if is_underground(state):
+            return self._choose_surface_return(state, "地下不能用地表外迁解除空转")
         # This dispatch has its own local route; the regular scout suspension still applies.
         scout, _, _ = self._diagnose_skill("scout_island", {"radius": 12}, state, ignore_environment=True)
         if not isinstance(scout, ScoutIsland):
@@ -3017,7 +3095,7 @@ class RulePlanner:
         self, state: State, skill: Optional[Skill], reason: str, target: Optional[tuple[str, EnvBlocked]],
     ) -> Optional[PlanDecision]:
         if skill is not None and skill.name not in ("scout_island", "survey_island"):
-            return PlanDecision(skill, "rule", reason)
+            return PlanDecision(skill, "rule", reason, objective_deferred=skill.name == ReturnToSurface.name)
         if target is None:
             if skill is None:
                 return None
@@ -3043,7 +3121,11 @@ class RulePlanner:
         urgent = self.choose_survival_or_safe_mode(state)
         if urgent is not None:
             return urgent
+        return self._gate_surface_dispatch(state, self._choose_goal_or_fallback(state, idle_since))
 
+    def _choose_goal_or_fallback(
+        self, state: State, idle_since: Optional[tuple[tuple[str, int, int, int], float]],
+    ) -> PlanDecision:
         # 3) 目标台账解析与按性价比顺序派发
         opportunity_reasons: list[str] = []
         ranked = self._rank(state, opportunity_reasons=opportunity_reasons)
@@ -3107,6 +3189,8 @@ class RulePlanner:
                 survey_reason=f"{explore_reason}，先扇区外扩体检",
                 scout_reason=f"{explore_reason}，外迁探索",
             )
+            if fb_skill is None and is_underground(state):
+                return PlanDecision(None, "idle", fb_reason, objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE)
             if (
                 decision := self._campaign_explore_decision(state, fb_skill, fb_reason, env_target)
             ) is not None:
@@ -3129,6 +3213,8 @@ class RulePlanner:
 
         if self.target_goal:
             if self.blocked_targets(state, self.target_goal, refresh=False):
+                if is_underground(state):
+                    return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
                 cell = self._env_recovery_cell(state)
                 if self._env_recovery_counts.get(cell, 0) < self._max_env_recovery_per_cell:
                     scout = self._try_make("scout_island", {"radius": 36}, state)
@@ -3168,6 +3254,8 @@ class RulePlanner:
             survey_reason="当前无可推进目标，优先分扇区外扩体检并唤醒挂起枢纽",
             scout_reason="基础石器齐备，持续扫描岛屿结构与矿脉",
         )
+        if fb_skill is None and is_underground(state):
+            return PlanDecision(None, "idle", fb_reason, objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE)
         if (
             decision := self._campaign_explore_decision(state, fb_skill, fb_reason, env_target)
         ) is not None:
@@ -3262,6 +3350,7 @@ class CampaignPlanner:
         self._started_mono = self._clock()
         self._last_pre_mine_food_scout_at: Optional[float] = None
         self._pre_mine_wood: Optional[Skill] = None
+        self._mine_feedback: tuple[tuple, tuple[str, ...]] | None = None
         self._mine_surface_observer = mine_surface_observer
         self.subgoal_provider = self._subgoal_snapshot if subgoal_provider is None else subgoal_provider
         self.reserve_provider = self._reservation_snapshot if reserve_provider is None else reserve_provider
@@ -3407,6 +3496,10 @@ class CampaignPlanner:
                     wood.mark_failed(cooldown_s=_PRE_MINE_WOOD_MAX_BACKOFF_S)
             self.rules.completed_advancements.update(completed_advs)
             return  # 行前补给不消耗采矿目标的失败次数或技能时间。
+        if skill_name == ReturnToSurface.name:
+            self.rules.completed_advancements.update(completed_advs)
+            self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+            return
         if self._last_selected_goal_id and self.rules._last_selected_goal_id is None:
             self.rules._last_selected_goal_id = self._last_selected_goal_id
         self.rules.record_skill_outcome(
@@ -3544,6 +3637,15 @@ class CampaignPlanner:
             reason=f"下矿前木料不足 ({logs}/{_PRE_MINE_LOG_EQUIV} 等效原木)，先在地表补木",
         )
 
+    def _latch_mine_failure(self, state: State, failures: list[str]) -> None:
+        scope = state.world_scope(), state.st.get("server")
+        snapshot = scope, tuple(failures)
+        previous, self._mine_feedback = self._mine_feedback, snapshot
+        if failures and snapshot != previous and (previous is None or previous[0] == scope):
+            latest = failures[-1]
+            if not latest.startswith(f"{ReturnToSurface.name}:") and _reports_unreturned_underground(latest):
+                remember_underground(state)
+
     def select(self, state: State, recent_failures: list[str]) -> PlanDecision:
         self._pre_mine_wood = None
         self.rules._wood_stock_pending = None
@@ -3551,8 +3653,13 @@ class CampaignPlanner:
         self.release_skill_materials()
         if not self.reservations.observe(state) and not state.inventory_dirty:
             self.reservations.reset(state)
+        self._latch_mine_failure(state, recent_failures)
         choice = self._apply_pre_mine_food_gate(state, self._select_skill(state, recent_failures))
         choice = self._apply_pre_mine_wood_gate(state, choice)
+        choice = self.rules._gate_surface_dispatch(state, choice)
+        if choice.mine_recovery:
+            self._pre_mine_wood = None
+            self._last_selected_goal_id = self.rules._last_selected_goal_id = None
         if choice.skill is not None:
             self.rules._idle_unstick_since = None
         # 异步技能可替换 routine_fallback；只给实际选中的补库存实例记账。
@@ -3574,6 +3681,11 @@ class CampaignPlanner:
             recovery = self.rules.choose_urgent_survival_or_safe_mode(state)
             if recovery is not None:
                 return recovery
+        if is_underground(state) and (self.mode == "focus" or (self.strategy == "rule" and self.use_llm)):
+            if recovery := self.rules.choose_urgent_survival_or_safe_mode(state) or self.rules._required_surface_return(state):
+                return recovery
+            if self.mode == "focus" and self.focus_skill in _SURFACE_SKILLS:
+                return self.rules._choose_surface_return(state, f"{self.focus_skill} 需要地表站位")
         if self.mode == "focus":
             return self._select_focus(state)
         if self.strategy == "legacy":

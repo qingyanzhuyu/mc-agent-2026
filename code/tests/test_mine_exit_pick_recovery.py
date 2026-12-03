@@ -157,13 +157,14 @@ class MineExitPickRecoveryTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
 
         entry = (6.5, 64.0, 0.5)
+        world.blocks[6, 63, 0] = "grass_block"
         memo_for(state).set_mine_shaft([6, 64, 0], lowest_y=59, lowest_pos=[0, 59, 0])
         mine_return.record_mine_trail(state, [entry, state.pos], scope=state.world_scope())
         next_skill = planner.select(state, []).skill
-        self.assertEqual(next_skill.name, "scout_island")
-        drive(next_skill, ex, state)
+        self.assertEqual(next_skill.name, "return_to_surface")
+        self.assertEqual(drive(next_skill, ex, state)[-1]["op"], "surface_confirmed")
         self.assertEqual(world.moves[0][0], entry)
-        self.assertGreaterEqual(state.pos[1], entry[1] - 1)
+        self.assertEqual(tuple(state.pos), entry)
         self.assertNotIn("dig", ex.acts)
 
     def test_same_cell_fallback_failure_does_not_rearm_recovery_or_repeat_scout(self):

@@ -1,0 +1,386 @@
+"""Offline regressions for underground dispatch and verified mine-exit treads."""
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, RulePlanner
+from mcagent.loop.policy import PlanDecision
+from mcagent.loop.starter_skills import GatherWood, ScoutIsland
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills import base, mine_return, surface_return
+from mcagent.skills.surface_return import ReturnToSurface
+from mcagent.skills.survey import SurveyIsland
+from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
+from tests.test_cooldown_state_machine import _FakeClock, _patch_clock
+from tests.test_loop_soak import RichGridWorld
+
+START = (0.5, 59, 0.5)
+EAST = (1.5, 60, 0.5)
+ENTRY = (3.5, 64, 0.5)
+FLOOR = {(0, 58, 0): "stone", (0, 64, 0): "stone"}
+
+
+class ExitWorld(RichGridWorld):
+    def __init__(self, blocks, items=None, *, route=(), start=START):
+        super().__init__(pos=start, blocks=blocks, items=items)
+        self.st.update(dimension="overworld", is_day=True, on_ground=True)
+        self.edges = set(zip(route, route[1:]))
+        self.moves = []
+        self.cuts = []
+        self.placed = []
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        target = tuple(pos) if pos is not None else (x, y, z)
+        self.moves.append(target)
+        if (tuple(self.st["pos"]), target) not in self.edges:
+            raise ApiError("path_not_found", "no traversable hop")
+        self.st["pos"] = list(target)
+        return {"pos": list(target)}
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        for entry in inv["items"]:
+            if entry["name"] == "stone_pickaxe":
+                entry["durability"] = [129, 131]
+        return inv
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        self.cuts.append(tuple(pos))
+        return super().dig(pos, collect=collect, stop_on=stop_on)
+
+    def place(self, item, pos=None, *, stop_on=None):
+        self.placed.append((item, tuple(pos)))
+        return super().place(item, pos, stop_on=stop_on)
+
+
+class SurfaceReturnTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(base._COOLDOWN, clear=True))
+        self.clock = self.enterContext(patch.object(surface_return, "monotonic", return_value=100.0))
+
+    def session(self, world, trail=()):
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(ENTRY, lowest_pos=START)
+        mine_return.record_mine_trail(state, trail or (ENTRY, START), scope=state.world_scope())
+        return ex, state
+
+    def test_reconnects_beyond_four_hops_without_recrafting_healthy_pick(self):
+        route = (START, *((0.5 - i, 58, 0.5) for i in range(1, 6)), (-5.5, 59, 0.5), (-6.5, 60, 0.5))
+        table = (1, 59, 1)
+        blocks = {**FLOOR, **{(x, 57, 0): "stone" for x in range(-5, 0)},
+                  **{(x, 64, 0): "stone" for x in range(-6, 0)}, (-6, 58, 0): "stone", (-7, 59, 0): "stone",
+                  (1, 58, 1): "stone", table: "crafting_table"}
+        ingredients = {"stick": 2, "cobblestone": 3}
+        for items, crafts in ((ingredients, ["stone_pickaxe"]), ({**ingredients, "stone_pickaxe": 1}, [])):
+            with self.subTest(items=items):
+                world = ExitWorld(blocks, items, route=route)
+                ex, state = self.session(world, (ENTRY, *reversed(route)))
+                skill = RulePlanner(ledger=(), min_verified="live").make_relocate_skill(state)
+                self.assertIsInstance(skill, ReturnToSurface)
+                self.assertEqual(drive(skill, ex, state)[-1]["op"], "surface_confirmed")
+                self.assertEqual(world.moves[-len(route) + 1:], list(route[1:]))
+                self.assertEqual([args["item"] for op, args in world.calls if op == "craft"], crafts)
+                self.assertEqual(world.blocks[table], "crafting_table")
+
+    def test_no_pick_cuts_soft_step_after_hold_but_never_hard_block(self):
+        world = ExitWorld({**FLOOR, (1, 59, 0): "stone", (1, 60, 0): "stone"})
+        ex, state = self.session(world)
+        rules = RulePlanner(ledger=(), min_verified="live")
+        with self.assertRaises(EnvBlocked):
+            drive(rules.choose(state).skill, ex, state)
+        self.assertEqual(world.cuts, [])
+        self.assertIsNone(rules.make_relocate_skill(state))
+        world.blocks[1, 60, 0] = "dirt"
+        world.edges.add((START, EAST))
+        self.clock.return_value += 20
+        surface_return.observe_surface_return(ex, state)
+        self.assertEqual(drive(rules.choose(state).skill, ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(world.cuts, [(1, 60, 0)])
+        self.assertEqual(world.placed, [])
+
+    def test_pad_uses_supported_column_outside_mine_route(self):
+        world = ExitWorld({**FLOOR, (1, 58, 0): "stone"}, {"cobblestone": 1}, route=(START, EAST))
+        ex, state = self.session(world, (ENTRY, (-0.5, 60, 0.5), START))
+        self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(world.placed, [("cobblestone", (1, 59, 0))])
+
+    def test_failed_control_recenters_retries_and_then_uses_exact_move(self):
+        off_center = (0.5, 59, 0.32)
+        takeoffs = []
+
+        class FailedPulseWorld(ExitWorld):
+            def control(self, *, forward=None, **kwargs):
+                if forward:
+                    takeoffs.append(tuple(self.st["pos"]))
+                return {"pos": list(self.st["pos"]), "moved": 0}
+
+        world = FailedPulseWorld({**FLOOR, (1, 59, 0): "stone", (2, 59, 0): "stone"}, start=off_center,
+                                 route=(off_center, START, EAST))
+        ex, state = self.session(world)
+        self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(takeoffs, [off_center, START])
+        self.assertEqual(world.moves[-2:], [START, EAST])
+
+    def test_recenters_away_from_unsupported_side_and_overhanging_rock(self):
+        off_center = (0.5, 59, 0.8)
+        takeoffs = []
+
+        class CornerWorld(ExitWorld):
+            def control(self, *, forward=None, jump=None, **kwargs):
+                if forward and jump:
+                    takeoffs.append(tuple(self.st["pos"]))
+                    if tuple(self.st["pos"]) == START:
+                        self.st["pos"] = list(EAST)
+                return {"pos": list(self.st["pos"])}
+
+        world = CornerWorld({**FLOOR, (1, 59, 0): "stone", (2, 59, 0): "stone", (0, 61, 1): "diorite"},
+                            {"stone_pickaxe": 1}, start=off_center, route=(off_center, START))
+        ex, state = self.session(world)
+        self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(takeoffs, [START])
+        self.assertEqual(world.moves[-1], START)
+        self.assertEqual(world.cuts, [])
+        self.assertEqual(world.placed, [])
+
+    def test_clears_dry_takeoff_roof_after_failed_jump_but_not_below_fluid(self):
+        roof = (0, 62, 0)
+
+        class RoofWorld(ExitWorld):
+            def control(self, *, forward=None, jump=None, **kwargs):
+                if forward and jump and roof not in self.blocks:
+                    self.st["pos"] = list(EAST)
+                return {"pos": list(self.st["pos"])}
+
+        for overhead in ("air", "water", "gravel"):
+            with self.subTest(overhead=overhead):
+                world = RoofWorld({**FLOOR, (1, 59, 0): "stone", (2, 59, 0): "stone",
+                                   roof: "stone", (0, 63, 0): overhead}, {"stone_pickaxe": 1})
+                ex, state = self.session(world)
+                if overhead == "air":
+                    self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+                    self.assertEqual(world.cuts, [roof])
+                else:
+                    with self.assertRaises(EnvBlocked):
+                        drive(ReturnToSurface(), ex, state)
+                    self.assertEqual(world.cuts, [])
+                self.assertEqual(world.placed, [])
+
+    def test_dead_end_descends_to_an_unrecorded_column_then_opens_new_stair(self):
+        lower, exit_pos = (0.5, 58, -0.5), (1.5, 59, -0.5)
+        rock = (1, 60, -1)
+        world = ExitWorld({**FLOOR, (0, 57, -1): "stone", (1, 58, -1): "stone", rock: "stone"},
+                          {"stone_pickaxe": 1}, route=(START, lower, exit_pos))
+        ex, state = self.session(world)
+        self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(world.moves[-2:], [lower, exit_pos])
+        self.assertEqual(world.cuts, [rock])
+        self.assertEqual(world.placed, [])
+
+    def test_parked_healthy_pick_retries_unchanged_failed_edge_with_capped_backoff(self):
+        world = ExitWorld({**FLOOR, (1, 59, 0): "stone"}, {"stone_pickaxe": 1})
+        ex, state = self.session(world)
+        rules = RulePlanner(ledger=(), min_verified="live")
+        with self.assertRaises(EnvBlocked):
+            drive(rules.make_relocate_skill(state), ex, state)
+        for wait, opens in ((45, False), (90, False), (120, True)):
+            self.clock.return_value += wait - 1
+            surface_return.observe_surface_return(ex, state)
+            self.assertIsNone(rules.choose(state).skill)
+            self.clock.return_value += 1
+            surface_return.observe_surface_return(ex, state)
+            skill = rules.choose(state).skill
+            self.assertIsInstance(skill, ReturnToSurface)
+            if opens:
+                world.edges.add((START, EAST))
+                self.assertEqual(drive(skill, ex, state)[-1]["op"], "surface_confirmed")
+            else:
+                with self.assertRaises(EnvBlocked):
+                    drive(skill, ex, state)
+        self.assertEqual(world.moves.count(EAST), 4)
+
+    def test_main_loop_wakes_parked_return_and_resumes_surface_dispatch(self):
+        world = ExitWorld({**FLOOR, (1, 59, 0): "stone"}, {"stone_pickaxe": 1})
+        ex, state = self.session(world)
+        clock = _FakeClock()
+        self.clock.side_effect = clock
+        entry_time = clock()
+        dispatched = []
+
+        class SurfaceTask(base.Skill):
+            name = "gather_wood"
+            goal = "acq:wood"
+
+            @classmethod
+            def blocked(cls, _state):
+                return "已完成地表任务" if dispatched else ""
+
+            def run(self, _ex, observed):
+                dispatched.append((clock() - entry_time, tuple(observed.pos)))
+                yield base.rec("gathered")
+
+        def sleep(seconds):
+            clock.sleep(seconds)
+            if clock() - entry_time >= 45.0:
+                world.edges.add((START, EAST))
+
+        planner = CampaignPlanner(mode="focus", focus_skill=SurfaceTask.name, ledger=(),
+                                  registry={cls.name: cls for cls in (SurfaceTask, ReturnToSurface)})
+        loop = MainLoop(world, state, ex, planner, clock=clock, sleep=sleep, log=lambda *_: None,
+                        config=LoopConfig(idle_sleep_s=1, max_seconds=49, enable_monitor=False, enable_roadside_scan=False))
+        with _patch_clock(clock):
+            self.assertEqual(loop.run().stop_reason, "max_seconds_reached")
+        self.assertEqual(world.moves.count(EAST), 2)
+        self.assertEqual(dispatched, [(45.0, EAST)])
+        self.assertEqual(loop.failure_escalations, [])
+
+    def test_resume_cannot_pathfind_down_to_old_anchor(self):
+        resumed, exit_pos, old_anchor = (0.5, 65, 0.5), (1.5, 66, 0.5), (-3.5, 65.75, 0.5)
+        world = ExitWorld({**FLOOR, (0, 68, 0): "stone", (1, 65, 0): "stone"})
+        world.edges.update(((resumed, old_anchor), (resumed, exit_pos)))
+        ex, state = self.session(world)
+        with self.assertRaises(EnvBlocked):
+            drive(ReturnToSurface(), ex, state)
+        world.st["pos"] = list(resumed)
+        state.set_status(world.status())
+        surface_return.observe_surface_return(ex, state)
+
+        def old_route(adapter, _state, **kwargs):
+            yield base.rec("move_to", adapter.move_to(pos=old_anchor, rng=0))
+
+        with patch.object(mine_return, "return_to_surface_from_mine", old_route):
+            self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+        self.assertNotIn(old_anchor, world.moves)
+        self.assertEqual(world.moves[-1], exit_pos)
+
+    def test_existing_reachable_table_allows_required_pick_to_be_made_in_place(self):
+        table = (0, 59, 1)
+        world = ExitWorld({**FLOOR, table: "crafting_table"}, {"stick": 2, "cobblestone": 3})
+        ex, state = self.session(world)
+        planner = CampaignPlanner(mode="focus", focus_skill="craft_gear", focus_args={"item": "stone_pickaxe"})
+        self.assertIsInstance(planner.select(state, []).skill, ReturnToSurface)
+        surface_return.observe_surface_return(ex, state)
+        self.assertEqual(planner.select(state, []).skill.name, "craft_gear")
+
+    def test_repair_in_narrow_mine_rechecks_empty_craft_before_one_retry(self):
+        behind = (-0.5, 59, 0.5)
+        head = (-1, 60, 0)
+        blocks = {**FLOOR, (-1, 58, 0): "stone", (-1, 61, 0): "stone", (-1, 64, 0): "stone",
+                  (1, 59, 0): "stone", (0, 61, 0): "stone", (1, 60, 0): "stone", (1, 61, 0): "stone"}
+
+        class EmptyCraftWorld(ExitWorld):
+            pick_crafts = 0
+
+            def craft(self, item, count=1, *, stop_on=None):
+                if item == "stone_pickaxe":
+                    self.pick_crafts += 1
+                    if self.pick_crafts == 1:
+                        return {"crafted": item, "gained": 0, "used_table": True}
+                return super().craft(item, count, stop_on=stop_on)
+
+        world = EmptyCraftWorld(blocks, {"crafting_table": 1, "cobblestone": 3, "stick": 2}, route=(START, EAST))
+        ex, state = self.session(world, (ENTRY, behind, START))
+        self.assertEqual(drive(ReturnToSurface(), ex, state)[-1]["op"], "surface_confirmed")
+        self.assertEqual(world.pick_crafts, 2)
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(world.placed, [("crafting_table", head)])
+        self.assertEqual(world.cuts[0], head)
+        self.assertNotIn(head, world.blocks)
+
+    def test_old_unreturned_failure_does_not_re_latch_after_verified_exit(self):
+        world = ExitWorld({(0, 58, 0): "stone", (1, 58, 0): "stone"}, {"stone_pickaxe": 1})
+        ex, state = world.session()
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_wood")
+        failure = "gather_wood: 身处地下矿道且尚未沿主矿井返回地表"
+        skill = planner.select(state, [failure]).skill
+        self.assertIsInstance(skill, ReturnToSurface)
+        self.assertEqual(drive(skill, ex, state)[-1]["op"], "surface_confirmed")
+        world.st["pos"] = [1.5, 59, 0.5]
+        state.set_status(world.status())
+        self.assertIsInstance(planner.select(state, [failure]).skill, GatherWood)
+        self.assertIsInstance(planner.select(state, [failure, failure]).skill, ReturnToSurface)
+
+    def test_tread_gates_surface_choices_but_same_height_slope_does_not(self):
+        entry = (30, 105, 48)
+        slope, tread, branch = (36.3, 101, 47.7), (34.5, 101, 48.5), (34.5, 101, 50.5)
+        roof = {(x, 105, z): "stone" for x in range(32, 37) for z in range(48, 53)}
+        world = ExitWorld(roof, {"stone_pickaxe": 1, "oak_log": 2, "cobblestone": 16}, start=slope)
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(entry, lowest_pos=(76, 59, 48), heading=(1, 0))
+        planner = CampaignPlanner(strategy="rule", ledger=(), min_verified="live")
+        for pos in (slope, tread, branch):
+            world.st["pos"] = list(pos)
+            state.set_status(world.status())
+            surface_return.observe_surface_return(ex, state)
+            for proposal in (ScoutIsland(radius=36), GatherWood(), SurveyIsland()):
+                with self.subTest(pos=pos, skill=proposal.name), patch.object(
+                    planner, "_select_skill", return_value=PlanDecision(proposal, "rule", "test"),
+                ):
+                    selected = planner.select(state, []).skill
+                    if pos != slope:
+                        self.assertIsInstance(selected, ReturnToSurface)
+                    else:
+                        self.assertIs(selected, proposal)
+            self.assertIsInstance(planner.make_relocate_skill(state), ScoutIsland if pos == slope else ReturnToSurface)
+
+    def test_hurt_receipt_does_not_allow_next_dig_or_movement(self):
+        class HurtOnDig(ExitWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                return {**super().dig(pos, collect=collect, stop_on=stop_on), "interrupted_by": "hurt"}
+
+        world = HurtOnDig({**FLOOR, (1, 59, 0): "stone", (0, 61, 0): "dirt", (1, 60, 0): "dirt"}, route=(START, EAST))
+        ex, state = self.session(world)
+        with self.assertRaises(Replan) as interrupted:
+            drive(ReturnToSurface(), ex, state)
+        self.assertEqual(interrupted.exception.__cause__.code, "interrupted")
+        self.assertEqual(world.cuts, [(0, 61, 0)])
+        self.assertNotIn(EAST, world.moves)
+
+
+class EscapeProgressTest(unittest.TestCase):
+    def test_tier_needs_same_world_displacement_or_positive_progress(self):
+        for name in ("scout_island", "survey_island", "emergency_escape"):
+            for offset, gain, advancement, replan, switch, expected in (
+                ((3, 0, 0), 0, False, False, False, 2),
+                ((0, -4, 0), 0, False, False, False, 2),
+                ((6, 0, 8), 0, False, False, False, 0),
+                ((0, 4, 0), 0, False, True, False, 0),
+                ((0, 0, 0), -1, False, False, False, 2),
+                ((0, 0, 0), 1, False, False, False, 0),
+                ((0, 0, 0), 0, True, False, False, 0),
+                ((10, 4, 0), 1, True, False, True, 2),
+            ):
+                with self.subTest(name=name, offset=offset, gain=gain, advancement=advancement, switch=switch):
+                    world = ExitWorld({}, {"bread": 1}, start=(0.5, 64, 0.5))
+                    ex, state = world.session()
+                    start = tuple(state.pos)
+                    clock = _FakeClock()
+
+                    class Move(base.Skill):
+                        goal = "escape:progress"
+
+                        def run(self, ex, state):
+                            world.st["pos"] = [a + b for a, b in zip(start, offset)]
+                            world.items["bread"] += gain
+                            if advancement:
+                                world.completed_advancements.append("minecraft:adventure/adventuring_time")
+                            if switch:
+                                world.st["dimension"] = "the_nether"
+                            receipt = {"pos": [50.5, 80, 0.5]}  # Not the authoritative final position.
+                            state.patch_action(receipt, action="move_to")
+                            yield base.rec("move_to", receipt)
+                            if replan:
+                                raise Replan("remaining route blocked")
+
+                    Move.name = name
+                    planner = CampaignPlanner(mode="focus", focus_skill=name, registry={name: Move}, ledger=())
+                    loop = MainLoop(world, state, ex, planner, clock=clock, sleep=clock.sleep, log=lambda *_: None,
+                                    config=LoopConfig(idle_sleep_s=0, enable_monitor=False, enable_roadside_scan=False))
+                    loop._failure_tier, loop.failure_tier_state = 2, "relocate"
+                    loop._failure_tier_pos, loop._failure_tier_scope = start, loop._escape_scope()
+                    with _patch_clock(clock), patch.dict(base._COOLDOWN, clear=True), patch.object(
+                        planner, "select", side_effect=[PlanDecision(Move(), "rule", "escape"), PlanDecision(None, "idle", "end")],
+                    ):
+                        result = loop.run()
+                    self.assertEqual(result.stop_reason, "idle:end")
+                    self.assertEqual(loop._failure_tier, expected)

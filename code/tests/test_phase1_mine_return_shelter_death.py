@@ -28,6 +28,7 @@ from mcagent.skills.mine_return import (
 from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.shelter_site import evaluate_shelter_site, select_shelter_center
 from mcagent.skills.spawn_shelter import BuildSpawnShelter, _site_is_valid
+from mcagent.skills.surface_return import ReturnToSurface, observe_surface_return
 from mcagent.skills.survival_food import GatherFood, has_ready_food_lease
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
@@ -405,6 +406,7 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         blocks = {
             (0, 33, 0): "stone",
             (0, 36, 0): "stone",
+            (0, 63, 0): "grass_block",
             (4, 64, 0): "oak_log",
             (4, 63, 0): "grass_block",
         }
@@ -413,23 +415,30 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         memo = memo_for(state)
         memo.set_mine_shaft([0, 64, 0], dimension="overworld", lowest_y=34, lowest_pos=[0, 34, 0])
 
-        planner = RulePlanner(ledger=(), registry={"gather_wood": GatherWood, "scout_island": ScoutIsland})
-        self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
-        # An explicit wood task may still try to return; the stock fallback must not dispatch it.
+        planner = RulePlanner(ledger=(), registry={cls.name: cls for cls in (GatherWood, ScoutIsland, ReturnToSurface)})
+        self.assertIsInstance(planner.choose(state).skill, ReturnToSurface)
+        # An explicitly invoked wood task can still report the obstructed exit.
         wood = GatherWood(count=3)
         with self.assertRaisesRegex(EnvBlocked, "地下矿道") as blocked:
             drive(wood, ex, state)
         planner.record_environment_block(wood, blocked.exception, state)
-        self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
-        self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
+        recovery = planner.choose(state).skill
+        self.assertIsInstance(recovery, ReturnToSurface)
+        with self.assertRaises(EnvBlocked) as held:
+            drive(recovery, ex, state)
+        planner.record_environment_block(recovery, held.exception, state)
+        self.assertTrue(planner.choose(state).mine_recovery)
+        self.assertIsNone(planner.make_relocate_skill(state))
 
-        # Moving one cell wakes the generic block, but the stock fallback must wait for the surface.
+        # A one-cell rise under the old roof cannot release the gate.
         world.st["pos"][1] += 1
         state.set_status(world.status())
-        self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
+        observe_surface_return(ex, state)
+        self.assertTrue(planner.choose(state).mine_recovery)
         self.assertIsNone(planner.environment_block(wood.goal))
         world.st["pos"] = [0.5, 64.0, 0.5]
         state.set_status(world.status())
+        observe_surface_return(ex, state)
         self.assertIsInstance(planner.choose(state).skill, GatherWood)
         # 地表原木不得因在地下盲搜而被拉黑
         self.assertFalse(memo.is_blocked((4, 64, 0), dimension="overworld", category="wood"))

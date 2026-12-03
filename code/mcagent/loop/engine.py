@@ -39,6 +39,7 @@ from ..skills.night_shelter import SHELTER_DAWN_TICK, is_night_pickaxe_window
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.sightline import block_cell
+from ..skills.surface_return import observe_surface_return, surface_return_hold
 from ..skills.voxel_cache import get_block_snapshot
 from ..skills.world_memo import (
     BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, SIGN_BLOCKS,
@@ -50,7 +51,7 @@ from .diamond_push import has_spare_pick
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
-from .policy import CampaignPlanner, PlanDecision, _requires_physical_escape
+from .policy import MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, _requires_physical_escape
 
 
 @dataclass
@@ -100,6 +101,19 @@ _RADAR_CELL_SIZE = 32
 _RADAR_Y_OFFSET = _RADAR_CELL_SIZE // 2  # Keep the usual surface band (Y=48..79) together.
 _RadarCell = tuple[str, int, int, int]  # Dimension, X/Y/Z grids; the exploration map stays 2D.
 _SAFETY_RECHECK_S = 0.25
+
+
+_ESCAPE_PROGRESS_SKILLS = frozenset({"scout_island", "survey_island", "emergency_escape"})
+_WorldScope = tuple[tuple[str, int, int], Optional[str], Optional[str]]
+_Pos = tuple[float, float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class _EscapeBaseline:
+    scope: _WorldScope
+    pos: _Pos
+    counts: Optional[dict[str, int]]
+    advancements: Optional[set[str]]
 
 
 def _zero_health(reply: dict) -> bool:
@@ -241,7 +255,8 @@ class MainLoop:
         self._idle_spin_count: int = 0
         self._idle_spin_pos: Optional[tuple[float, float, float]] = None
         self._failure_tier: int = 0
-        self._failure_tier_pos: Optional[tuple[float, float, float]] = None
+        self._failure_tier_pos: Optional[_Pos] = None
+        self._failure_tier_scope: Optional[_WorldScope] = None
         self.failure_tier_state: str = "normal"
         self.failure_escalations: list[str] = []
         self._relocated_cells: set[tuple[str, int, int]] = set()
@@ -275,6 +290,7 @@ class MainLoop:
         wait_fn = getattr(self.client, "wait_ready", None)
         if not (callable(disconnect_fn) and callable(connect_fn) and callable(wait_fn)):
             return False
+        self._failure_tier_scope = None
         self.log(
             f"[loop] 连续 {self._unreleased_busy_streak} 次 /stop 未释放服务端 busy 锁，执行 /disconnect + 重连自愈..."
         )
@@ -391,6 +407,7 @@ class MainLoop:
 
     def _relog_clear_hostiles(self, trigger: HostileRelog, chunk: tuple[str, int, int]) -> None:
         self._end_dispatch_idle("reconnect")
+        self._failure_tier_scope = None
         self._fast_fail_streak = None
         self._canopy_recovery.reset()
         cooldown_s = _RELOG_SPAWN_BACKOFF_S if self._relog_teleports_to_spawn else _RELOG_COOLDOWN_S
@@ -493,7 +510,115 @@ class MainLoop:
         self._idle_spin_pos = pos
         self._failure_tier = 0
         self._failure_tier_pos = pos
+        self._failure_tier_scope = None
         self.failure_tier_state = "normal"
+
+    def _escape_scope(self) -> Optional[_WorldScope]:
+        st = self.state.st
+        if self._status_unready(st) or self._is_dead_now() or st.get("dimension_changing"):
+            return None
+        return self.state.world_scope(), st.get("server"), st.get("username")
+
+    @staticmethod
+    def _escape_displacement(start: Optional[_Pos], end: Optional[_Pos]) -> bool:
+        return start is not None and end is not None and (
+            math.hypot(end[0] - start[0], end[2] - start[2]) >= 10.0 or end[1] - start[1] >= 4.0
+        )
+
+    def _escape_position(self) -> Optional[_Pos]:
+        generation = self.state._status_generation
+        st = self.state.refresh_status(self.client, max_age_s=0)
+        scope = self._escape_scope()
+        if scope != self._failure_tier_scope:
+            self._failure_tier_scope = None
+        if scope is not None and generation == self.state._status_generation:
+            return self._pos_tuple(st)
+        return None
+
+    def _escape_probe_error(self, error: ApiError) -> None:
+        if error.kind == FATAL:
+            raise error
+        if error.code in SESSION_CODES or error.code == "not_ready":
+            self._failure_tier_scope = None
+
+    def _observe_tier_anchor(self, pos: Optional[_Pos], monitor: Optional[SafetyMonitor]) -> None:
+        if not self._failure_tier:
+            return
+        scope = self._escape_scope()
+        if scope is None or getattr(monitor, "session_error", None):
+            self._failure_tier_scope = None
+            return
+        anchoring = self._failure_tier_scope != scope or self._failure_tier_pos is None
+        if not anchoring and not self._escape_displacement(self._failure_tier_pos, pos):
+            return
+        try:
+            current = self._escape_position()
+        except ApiError as error:
+            self._escape_probe_error(error)
+            return
+        if getattr(monitor, "session_error", None):
+            self._failure_tier_scope = None
+        elif current is not None and scope == self._escape_scope():
+            if anchoring:
+                self._failure_tier_scope, self._failure_tier_pos = scope, current
+            elif self._escape_displacement(self._failure_tier_pos, current):
+                self._reset_failure_tier(current)
+
+    def _escape_counts(self) -> Optional[dict[str, int]]:
+        self.state.invalidate_inventory()  # Passive pickup need not dirty the cache.
+        inv = self.state.refresh_inventory(self.client)
+        if not self.state.inventory_dirty and inv.get("ready") is not False and isinstance(inv.get("items"), list):
+            return _inv_fingerprint(inv)
+        return None
+
+    def _escape_advancements(self) -> Optional[set[str]]:
+        if not callable(read := getattr(self.client, "advancements", None)):
+            return None
+        response = read(status="completed", include_recipes=False)
+        rows = response.get("advancements")
+        if response.get("ready") is not False and isinstance(rows, list):
+            return {row["id"] for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)}
+        return None
+
+    def _escape_baseline(self) -> Optional[_EscapeBaseline]:
+        try:
+            scope = self._escape_scope()
+            pos = self._escape_position()
+            if pos is not None and scope is not None and scope == self._failure_tier_scope == self._escape_scope():
+                counts, advancements = self._escape_counts(), self._escape_advancements()
+                if scope == self._escape_scope():
+                    return _EscapeBaseline(scope, pos, counts, advancements)
+        except ApiError as error:
+            self._escape_probe_error(error)
+        return None
+
+    def _observe_escape_progress(self, before: _EscapeBaseline, monitor: Optional[SafetyMonitor]) -> None:
+        if getattr(monitor, "session_error", None):
+            self._failure_tier_scope = None
+            return
+        try:
+            end = self._escape_position()
+            if end is None or before.scope != self._escape_scope() or before.scope != self._failure_tier_scope:
+                return
+            progressed = self._escape_displacement(before.pos, end) or self._escape_displacement(self._failure_tier_pos, end)
+            if not progressed:
+                if before.counts is not None and (counts := self._escape_counts()) is not None:
+                    progressed = any(n > before.counts.get(item, 0) for item, n in counts.items())
+                if not progressed and before.advancements is not None and (advs := self._escape_advancements()) is not None:
+                    progressed = not advs.issubset(before.advancements)
+                if progressed:
+                    end = self._escape_position()
+        except ApiError as error:
+            self._escape_probe_error(error)
+            return
+        if getattr(monitor, "session_error", None):
+            self._failure_tier_scope = None
+        elif end is not None and before.scope == self._failure_tier_scope == self._escape_scope():
+            if progressed:
+                card_hit("C-105", "探索或逃生取得实质进展，重置失败层级")
+                self._reset_failure_tier(end)
+            else:
+                card_hit("C-105", "探索或逃生无实质进展，保留失败层级")
 
     def _finish_skill_attempt(
         self, skill: Skill, outcome: str, error_code: str, elapsed_s: float, *,
@@ -1109,6 +1234,8 @@ class MainLoop:
                 self._refresh_world_state(inventory_only=inventory_only, force_status=force_status)
             except ApiError as e:
                 self._end_dispatch_idle("observation_unavailable")
+                if e.code in SESSION_CODES or e.code == "not_ready":
+                    self._failure_tier_scope = None
                 if e.code == "not_ready":
                     self._refresh_not_ready_streak += 1
                     st = self.state.st
@@ -1146,6 +1273,7 @@ class MainLoop:
     ) -> bool:
         """仅在真实死亡恢复后返回 True；非致命恢复失败留给下一拍。"""
         self._end_dispatch_idle("session_recovery")
+        self._failure_tier_scope = None
         self._fast_fail_streak = None
         self._canopy_recovery.reset()
         try:
@@ -1179,6 +1307,7 @@ class MainLoop:
         if not dead and not self._status_unready(self.state.st):
             return False
         self._end_dispatch_idle("death" if dead else "not_ready")
+        self._failure_tier_scope = None
         self._pending_session_recovery = _PendingSessionRecovery(
             pre_inv_fp, death_confirmed=dead, waiting_for_spawn=not dead,
         )
@@ -1482,6 +1611,8 @@ class MainLoop:
             tod = st.get("time_of_day")
             if isinstance(tod, (int, float)) and math.isfinite(tod) and is_night_pickaxe_window(st):
                 deadline_tod = SHELTER_DAWN_TICK
+        elif wake_on == MINE_RETURN_WAKE:
+            environment = surface_return_hold(self.state)
         else:
             if goal_id and (blocked_targets := getattr(self.planner, "blocked_targets", None)) is not None:
                 blocks = blocked_targets(self.state, goal_id, refresh=False)
@@ -1649,11 +1780,8 @@ class MainLoop:
                         break
 
                 cur_pos = self._pos_tuple(self.state.st)
-                if (
-                    self._failure_tier and self._failure_tier_pos is not None
-                    and cur_pos is not None and math.dist(cur_pos, self._failure_tier_pos) >= 2.0
-                ):
-                    self._reset_failure_tier(cur_pos)
+                self._observe_tier_anchor(cur_pos, monitor)
+                observe_surface_return(self.executor, self.state)
 
                 decision = None
                 if self._relog_escape_chunk is not None:
@@ -1694,6 +1822,7 @@ class MainLoop:
                     env_stalled = getattr(decision, "env_stalled", False)
                     is_cooldown_idle = (
                         not self.state.in_safe_mode
+                        and getattr(decision, "idle_wake_on", None) != MINE_RETURN_WAKE
                         and (
                             getattr(decision, "cooldown_blocked", False)
                             or env_stalled
@@ -1721,7 +1850,7 @@ class MainLoop:
                                     self._failure_tier = 1
                                     self.failure_tier_state = "local_retry"
                                     self.failure_escalations.append("local_retry")
-                                    self._failure_tier_pos = cur_pos
+                                    self._observe_tier_anchor(cur_pos, monitor)
                                     self.log(f"[loop] {idle_kind} -> Tier 1 local_retry: 清除战术冷却 {cleared}")
                                     self._idle_spin_count = 0
                                     continue
@@ -1729,7 +1858,8 @@ class MainLoop:
                                 self._failure_tier = 2
                                 self.failure_tier_state = "relocate"
                                 self.failure_escalations.append("relocate")
-                                self._failure_tier_pos = cur_pos
+                                if self._failure_tier_scope is None:
+                                    self._observe_tier_anchor(cur_pos, monitor)
                                 cell = self._cell_key(self.state)
                                 reloc_skill = None
                                 if cell not in self._relocated_cells:
@@ -1748,7 +1878,6 @@ class MainLoop:
                                 self._failure_tier = 3
                                 self.failure_tier_state = "goal_abandoned"
                                 self.failure_escalations.append("goal_abandoned")
-                                self._failure_tier_pos = cur_pos
                                 target_gid = blocked_gid
                                 if not target_gid:
                                     cur_obj = getattr(self.planner, "current_objective", None)
@@ -1810,6 +1939,10 @@ class MainLoop:
 
                 active_skill = decision.skill
                 last_env_scope = None
+                escape_before = (
+                    self._escape_baseline() if self._failure_tier and active_skill.name in _ESCAPE_PROGRESS_SKILLS
+                    and not getattr(monitor, "session_error", None) else None
+                )
                 skill_start_pos = self._pos_tuple(self.state.st)
                 canopy_context = self._canopy_recovery.context(self.state, self.executor)
                 canopy_start = skill_start_pos if canopy_context[0][0] == "overworld" else None
@@ -2024,6 +2157,10 @@ class MainLoop:
                             or (escape_step_hp is not None and self.state.hp < escape_step_hp)
                         ):
                             self._mark_relog_escape_failure()
+                        if needs_session_recovery or code in SESSION_CODES or code == "not_ready":
+                            self._failure_tier_scope = None
+                        elif escape_before is not None and code not in ("interrupted", "busy"):
+                            self._observe_escape_progress(escape_before, monitor)
                         environment = e if isinstance(e, EnvBlocked) and not needs_session_recovery else None
                         route_deferred = isinstance(e, AllayApproachDeferred)
                         outcome = "env_blocked" if environment is not None else (
@@ -2128,8 +2265,7 @@ class MainLoop:
                         else:
                             self._refresh_with_backoff()
                     except ApiError as refresh_err:
-                        if refresh_err.kind == FATAL:
-                            raise
+                        self._escape_probe_error(refresh_err)
                     post_err = (verifier(self.state, before_counts) or "") if callable(verifier) else ""
                     ok = not post_err
                     if not in_wall_escape and (finished_name == "emergency_escape" or getattr(decision, "safety_escape", False)):
@@ -2139,15 +2275,11 @@ class MainLoop:
                             self._relog_escape_failure = None
                         elif not self._is_dead_now():
                             self._mark_relog_escape_failure()
+                    if escape_before is not None:
+                        self._observe_escape_progress(escape_before, monitor)
                     if ok:
-                        end_pos = self._pos_tuple(self.state.st)
-                        moved_away = bool(
-                            skill_start_pos is not None
-                            and end_pos is not None
-                            and math.dist(skill_start_pos, end_pos) >= 2.0
-                        )
-                        if moved_away or finished_name not in ("scout_island", "emergency_escape"):
-                            self._reset_failure_tier(end_pos)
+                        if finished_name not in _ESCAPE_PROGRESS_SKILLS:
+                            self._reset_failure_tier(self._pos_tuple(self.state.st))
                         skills_ok += 1
                     else:
                         skills_replan += 1

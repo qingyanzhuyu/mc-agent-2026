@@ -5,12 +5,14 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
-from mcagent.loop.starter_skills import GatherWood
+from mcagent.loop.policy import MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, RulePlanner
+from mcagent.loop.starter_skills import CraftGear, GatherWood
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import nav
 from mcagent.skills.base import _COOLDOWN, rec
 from mcagent.skills.mine_return import _climb_out_stairs, is_underground_in_mine
+from mcagent.skills.surface_return import observe_surface_return, remember_underground
+from mcagent.skills.t2_overworld import HarvestHoneyAndWax
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_starter_sightline import SightlineSkillWorld
@@ -117,7 +119,7 @@ class WoodStockFallbackTests(unittest.TestCase):
         self.now = 100.0
         self.world = GridWorld(pos=(15.5, 68, 0.5), items={"stone_pickaxe": 1})
         self.world.st["dimension"] = "overworld"
-        _, self.state = self.world.session()
+        self.ex, self.state = self.world.session()
         self.planner = CampaignPlanner(strategy="rule", ledger=(), registry={"gather_wood": GatherWood},
                                        clock=lambda: self.now)
 
@@ -160,7 +162,10 @@ class WoodStockFallbackTests(unittest.TestCase):
         self.assertIsNone(self.planner.rules.environment_block("acq:wood"))
         self.now += 180
         self.assertNotEqual(self._choose(pos=(16.5, 69, 0.5), cobblestone=2).reason, _WOOD_STOCK)
-        self.assertEqual(self._choose(pos=(16.5, 78, 0.5)).reason, _WOOD_STOCK)
+        self.assertTrue(self._choose(pos=(16.5, 78, 0.5)).mine_recovery)
+        self.world.blocks[16, 77, 0] = "grass_block"
+        observe_surface_return(self.ex, self.state)
+        self.assertEqual(self._choose().reason, _WOOD_STOCK)
 
     def test_two_stock_failures_back_off_across_inventory_and_chunk_wake(self):
         self._stock_skill()
@@ -216,6 +221,69 @@ class WoodStockFallbackTests(unittest.TestCase):
             self.assertIs(self._choose().skill, replacement)
         self.planner.record_skill_outcome("gather_wood", ok=False)
         self._stock_skill()
+
+    def test_async_surface_choice_is_gated_at_the_tactical_dispatch_boundary(self):
+        remember_underground(self.state)
+        proposal = PlanDecision(HarvestHoneyAndWax(), "llm", "迟到的地表派发", llm_ms=15.0)
+        with (
+            patch("mcagent.loop.strategy.poll_async_scheduler", return_value=proposal),
+            patch.object(self.planner.rules, "choose", return_value=PlanDecision(None, "idle", "无常规兜底")),
+        ):
+            decision = self.planner._strategy.select(self.state, [])
+        self.assertIsNone(decision.skill)
+        self.assertEqual(decision.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertTrue(decision.objective_deferred)
+        self.assertEqual(decision.llm_ms, 15.0)
+
+    def test_async_choice_rechecks_newly_missing_pick_before_dispatch(self):
+        remember_underground(self.state)
+
+        def finish_model(*_):
+            self.world.items.pop("stone_pickaxe")
+            self.state.set_inventory(self.world.inventory())
+            return PlanDecision(CraftGear(item="stone_pickaxe"), "llm", "迟到的合成派发", llm_ms=15.0)
+
+        with (
+            patch("mcagent.loop.strategy.poll_async_scheduler", side_effect=finish_model),
+            patch.object(self.planner.rules, "choose", return_value=PlanDecision(None, "idle", "无常规兜底")),
+        ):
+            decision = self.planner._strategy.select(self.state, [])
+        self.assertTrue(decision.mine_recovery)
+        self.assertEqual(decision.llm_ms, 15.0)
+
+    def test_async_choice_cannot_replace_parked_surface_return(self):
+        remember_underground(self.state)
+        with patch("mcagent.loop.strategy.poll_async_scheduler", return_value=PlanDecision(
+            GatherWood(count=1), "llm", "迟到的地表派发", llm_ms=15.0,
+        )):
+            decision = self.planner._strategy.select(self.state, [])
+        self.assertIsNone(decision.skill)
+        self.assertEqual(decision.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertIsNone(decision.llm_ms)
+
+    def test_sync_llm_rule_fallback_preserves_parked_surface_return(self):
+        planner = CampaignPlanner(strategy="rule", use_llm=True, ledger=(), registry={"gather_wood": GatherWood})
+        remember_underground(self.state)
+        with patch("mcagent.loop.strategy_async.skill_choice.choose", return_value=(None, ["无合法选择"], 1)) as model:
+            decision = planner.select(self.state, [])
+        model.assert_called_once()
+        self.assertIsNone(decision.skill)
+        self.assertEqual(decision.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertTrue(decision.objective_deferred)
+        self.assertEqual(decision.llm_attempts, 1)
+
+    def test_short_land_fallback_yields_to_mine_exit(self):
+        planner = RulePlanner(ledger=())
+
+        def choose():
+            skill, _, _ = planner._choose_explore_fallback(
+                self.state, scout_radius=12, scout_reason="附近陆地", nearby_land_only=True,
+            )
+            return skill.name
+
+        self.assertEqual(choose(), "scout_island")
+        remember_underground(self.state)
+        self.assertEqual(choose(), "return_to_surface")
 
 
 class WoodShoreTests(unittest.TestCase):

@@ -1,0 +1,422 @@
+"""Observe, plan and execute short mine-exit treads."""
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass
+
+from ..cardhit import card_hit
+from ..client import ApiError
+from ..runtime import Replan
+from . import mine_return, nav_control
+from .base import failure, rec
+from .camp_plan import is_protected_cell
+from .items import (
+    AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare, is_clear_space, is_safe_solid_floor, pick_placeable,
+)
+from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
+from .nav import overlaps_player_aabb
+from .ore_ledger import required_picks_for_ore
+from .sightline import DIG_EYE_REACH, Cell, can_reach_block, feet_pos
+from .voxel_cache import get_cached_blocks
+
+STOP_ON = ("hurt", "death")
+MOVE_ERRORS = mine_return._ROUTE_ERRS | {"target_solid", "target_unloaded"}
+_STEP_ERRORS = MOVE_ERRORS | mine_return._STEP_DIG_ERRORS | mine_return._STEP_PLACE_ERRORS
+_SOFT = mine_return._SOFT_HAND_DIG - mine_return._FALLING_ROOF
+_MINEABLE = _SOFT | SOLID_SUPPORT
+_UNSAFE = mine_return._FALLING_ROOF | {"void_air", "powder_snow", "fire", "soul_fire", "magma_block", "cactus",
+                                      "campfire", "soul_campfire", "pointed_dripstone", "suspicious_sand", "suspicious_gravel"}
+_FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | {"bedrock", "obsidian"}
+PICK_RESERVE = 6
+
+
+def read(ex, cells):
+    return get_cached_blocks(ex, cells, force=True)
+
+
+def name(block):
+    return bare(block.get("name"))
+
+
+def complete(cells, blocks):
+    return all(name(blocks.get(p) or {}) for p in cells)
+
+
+def dry(block):
+    n = name(block)
+    return bool(n) and n not in _UNSAFE and not matches_fluid(block)
+
+
+def floor(block):
+    n = name(block)
+    return dry(block) and (n in _FLOORS or n.endswith(("_planks", "_log", "_wood", "_stem", "_hyphae")))
+
+
+def clear(block):
+    return dry(block) and is_clear_space(block)
+
+
+def above(cell, dy):
+    return cell[0], cell[1] + dy, cell[2]
+
+
+def center(cell):
+    return cell[0] + 0.5, cell[1], cell[2] + 0.5
+
+
+def stance_cells(cell):
+    return above(cell, -1), cell, above(cell, 1)
+
+
+def footing(cell, blocks, *, surface=False):
+    support, feet, head = stance_cells(cell)
+    base = blocks.get(support) or {}
+    stable = floor(base) or (surface and dry(base) and is_safe_solid_floor(base))
+    return stable and clear(blocks.get(feet) or {}) and clear(blocks.get(head) or {})
+
+
+def fingerprint(block):
+    return name(block), dry(block), block.get("diggable") is False
+
+
+def pick_stock(state):
+    items = list(state.inventory.get("items") or ())
+    for hand in ("held", "offhand"):
+        held = state.inventory.get(hand) or {}
+        if bare(held.get("name")) in PICKAXE_ORDER and not any(
+            bare(e.get("name")) == bare(held.get("name")) and (held.get("slot") is None or held["slot"] == e.get("slot"))
+            for e in items
+        ):
+            items.append(held)
+    stock = []
+    for item in items:
+        kind = bare(item.get("name"))
+        if kind in PICKAXE_ORDER:
+            durability = item.get("durability")
+            left = durability[0] if isinstance(durability, (list, tuple)) and durability and type(durability[0]) is int else None
+            if left is None or left > 0:
+                stock.append((kind, left))
+    return stock
+
+
+def has_exit_pick(stock, hard):
+    if hard:
+        return bool(capable_picks(stock, hard))
+    # With no visible short tread, a healthy stone-or-better pick is enough.
+    return any(item in STONE_OR_BETTER_PICKS and (left is None or left > PICK_RESERVE) for item, left in stock)
+
+
+def capable_picks(stock, hard, *, reserve=PICK_RESERVE):
+    allowed = frozenset(PICKAXE_ORDER)
+    for n in hard:
+        if tier := required_picks_for_ore(n):
+            allowed = allowed.intersection(tier)
+    return frozenset(item for item, left in stock if item in allowed and (left is None or left >= reserve + len(hard)))
+
+
+def faces(cell):
+    x, y, z = cell
+    return (cell, *((x + dx, y + dy, z + dz) for dx, dy, dz in mine_return._BLOCK_FACES))
+
+
+def _can_cut(cell, block):
+    return not is_protected_cell(cell) and name(block) in _MINEABLE and block.get("diggable") is not False
+
+
+@dataclass(frozen=True, slots=True)
+class Step:
+    dest: Cell
+    cuts: tuple[Cell, ...] = ()
+    pad: Cell | None = None
+    hard: tuple[str, ...] = ()
+
+
+def _transition(origin, dest):
+    if dest[1] > origin[1]:
+        return (*stance_cells(dest), above(origin, 2), above(origin, 3), above(dest, 2))
+    if dest[1] < origin[1]:
+        return (*stance_cells(dest), above(dest, 2))
+    return stance_cells(dest)
+
+
+def _open_transition(origin, dest, blocks):
+    if not footing(dest, blocks):
+        return False
+    if dest[1] > origin[1]:
+        return (clear(blocks[above(origin, 2)]) and dry(blocks[above(origin, 3)])
+                and dry(blocks[above(dest, 2)]))
+    return dest[1] == origin[1] or clear(blocks[above(dest, 2)])
+
+
+def remember_failure(ex, origin, step, failed):
+    dest = step.dest
+    runout = (2 * dest[0] - origin[0], dest[1], 2 * dest[2] - origin[2])
+    cells = {*stance_cells(origin), *_transition(origin, dest), *stance_cells(runout), above(runout, 2)}
+    if dest[1] > origin[1]:
+        cells.update(faces(above(origin, 3)))
+    cells.update(p for cut in step.cuts for p in faces(cut))
+    observed = read(ex, sorted(cells))
+    failed[origin, dest] = {p: fingerprint(b) for p, b in observed.items() if name(b)}
+
+
+class StepSearch:
+    """One read snapshot for planning; movement revalidates each individual edge."""
+
+    def __init__(self, ex, known, walked, failed, reserved, pad_count):
+        self.ex, self.known, self.walked = ex, known, walked
+        self.failed, self.reserved, self.pad_count = failed, reserved, pad_count
+        self.blocks = {}
+
+    def read(self, cells):
+        missing = sorted(set(cells) - self.blocks.keys())
+        if missing:
+            self.blocks.update(read(self.ex, missing))
+        return self.blocks
+
+    def allows(self, origin, step):
+        edge = origin, step.dest
+        if edge not in self.failed:
+            return True
+        old = self.failed[edge]
+        blocks = self.read(old)
+        if not complete(old, blocks) or all(value == fingerprint(blocks[p]) for p, value in old.items()):
+            return False
+        del self.failed[edge]
+        return True
+
+    def _open_paths(self, start, *, max_hops, min_y, new_descents=False):
+        pending = deque([(start, ())])
+        seen = {start}
+        while pending:
+            cell, path = pending.popleft()
+            if path:
+                yield cell, path
+            if len(path) == max_hops:
+                continue
+            x, y, z = cell
+            neighbors = ((x + dx, y + dy, z + dz) for dy in (1, 0, -1) for dx, dz in CARDINALS
+                         if y + dy >= min_y)
+            candidates = sorted((p for p in neighbors if p not in seen and (
+                p[1] >= y or new_descents or p in self.known or p in self.walked
+            )), key=lambda p: (p[1] <= y, p not in self.known, p[1] < y))
+            blocks = self.read(p for dest in candidates for p in _transition(cell, dest))
+            for dest in candidates:
+                if len(seen) >= 32:
+                    break
+                if _open_transition(cell, dest, blocks) and self.allows(cell, step := Step(dest)):
+                    seen.add(dest)
+                    pending.append((dest, (*path, step)))
+
+    def open_route(self, start, *, reconnect=False, worksite=None):
+        """Fast nearby rise, then a bounded search including known short descents."""
+        for cell, path in self._open_paths(start, max_hops=12 if reconnect else 4, min_y=start[1] - 1):
+            if cell[1] > start[1] and (not reconnect or cell in self.known):
+                return path, None
+            if worksite is not None and (job := worksite(cell)) is not None:
+                return path, job
+        return (), None
+
+    def relocate_for_stairs(self, start, stock, tried, *, max_hops=6, min_y):
+        """Return a dry approach and its first buildable tread as one route."""
+        for cell, path in self._open_paths(start, max_hops=max_hops, min_y=min_y, new_descents=True):
+            if cell[1] > start[1] or cell in tried:
+                continue
+            visited = {start, *(hop.dest for hop in path)}
+            for step in self.new_stairs(cell):
+                if step.dest not in visited and (not step.hard or capable_picks(stock, step.hard)):
+                    return (*path, step)
+        return ()
+
+    def new_stairs(self, origin):
+        x, y, z = origin
+        candidates = []
+        for dx, dz in CARDINALS:
+            dest = x + dx, y + 1, z + dz
+            pad, feet, head = stance_cells(dest)
+            takeoff = above(origin, 2)
+            blocks = self.read((*_transition(origin, dest), above(pad, -1)))
+            if not all(dry(blocks[p]) for p in (above(origin, 3), above(dest, 2), pad, takeoff, feet, head)):
+                continue
+            cuts = tuple(p for p in (takeoff, feet, head) if not clear(blocks[p]))
+            if floor(blocks[pad]):
+                pad = None
+            elif (not self.pad_count or (pad[0], pad[2]) in self.reserved or is_protected_cell(pad)
+                  or name(blocks[pad]) not in AIR or not floor(blocks[above(pad, -1)])):
+                continue
+            if not (cuts or pad):
+                continue
+            if any(not _can_cut(p, blocks[p]) for p in cuts):
+                continue
+            if any(not dry(self.read(faces(p))[face]) for p in cuts for face in faces(p)):
+                continue
+            hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _SOFT)
+            step = Step(dest, cuts, pad, hard)
+            if self.allows(origin, step):
+                candidates.append(step)
+        return sorted(candidates, key=lambda s: (len(s.hard), len(s.cuts) + bool(s.pad), s.dest not in self.known))
+
+
+def action(op, call, pos, *, reason="mine_surface_tread"):
+    try:
+        result = call()
+    except (ApiError, Replan) as err:
+        code, _ = failure(err)
+        if code not in _STEP_ERRORS or mine_return._is_preemption(err):
+            raise
+        yield rec(op, pos=list(pos), error_code=code, reason=reason)
+        return False
+    yield rec(op, result, pos=list(pos), reason=reason)
+    return not (op == "dig" and result.get("warning") and bare(result.get("dug")) not in _SOFT)
+
+
+def _inward_recenter(ex, pos, origin, dest):
+    """Recover from an already-overlapped edge without crossing into that column."""
+    point = center(origin)
+    dx, dz, dist = nav_control._unit(pos, point)
+    if dist <= 0.15 or nav_control._rise_direction(ex, point, dest) is None:
+        return None
+    y = origin[1]
+    cols = nav_control._sweep(pos, dx, dz, dist)
+    blocks = read(ex, tuple((x, h, z) for x, z in sorted(cols) for h in (y - 1, y, y + 1)))
+    if not footing(origin, blocks):
+        return None
+    # Moving to this cell's center can only shrink overlap with outside columns.
+    for x, z in cols:
+        if (x, z) != (origin[0], origin[2]):
+            support, feet, head = (blocks[x, h, z] for h in (y - 1, y, y + 1))
+            if not ((floor(support) or clear(support)) and clear(feet) and clear(head)):
+                return None
+    return point
+
+
+def _safe_cut(ex, st, cell, blocks):
+    return (_can_cut(cell, blocks[cell]) and all(dry(blocks[p]) for p in faces(cell))
+            and can_reach_block(ex, st, cell, reach=DIG_EYE_REACH, reject_waterlogged=True, cache=blocks))
+
+
+def _clear_takeoff_roof(guard, st, origin, reserve):
+    ex, state = guard.ex, guard.state
+    roof = above(origin, 3)
+    blocks = read(ex, faces(roof))
+    if not _safe_cut(ex, st, roof, blocks):
+        return False
+    rock = name(blocks[roof])
+    if rock not in _SOFT:
+        allowed = capable_picks(pick_stock(state), (rock,), reserve=reserve)
+        if not allowed:
+            return False
+        yield from guard.flow(prepare_mining_pick(ex, state, allowed=allowed))
+        st, cell = guard.landing()
+        blocks = read(ex, faces(roof))
+        if (cell != origin or name(blocks[roof]) != rock or blocks[roof].get("harvest_tool_ok") is False
+                or not _safe_cut(ex, st, roof, blocks)):
+            return False
+    card_hit("C-105", "登阶未落地，清理已核验干燥起跳顶板")
+    dug = yield from guard.flow(action("dig", lambda: ex.dig(list(roof), collect=False, stop_on=STOP_ON), roof))
+    state.refresh_inventory(ex.client)
+    return dug and clear(read(ex, (roof,))[roof])
+
+
+def _move_step(guard, origin, dest, reserve):
+    ex, state = guard.ex, guard.state
+    ascent = dest[1] > origin[1]
+    direction = dest[0] - origin[0], dest[2] - origin[2]
+    point, checks = center(dest), _transition(origin, dest)
+
+    def pulse():
+        flow = (nav_control.control_climb_stair(ex, state, direction, start_cell=origin) if ascent
+                else nav_control.control_step_to(ex, state, point, max_steps=1))
+        try:
+            yield from guard.flow(flow)
+        except (ApiError, Replan) as err:
+            if failure(err)[0] not in MOVE_ERRORS or mine_return._is_preemption(err):
+                raise
+
+    if nav_control.available(ex):
+        yield from pulse()
+        st, actual = guard.landing()
+        if actual != origin:
+            return actual
+        if ascent:
+            pos = feet_pos(st)
+            takeoff = nav_control.stair_recenter_target(ex, pos, dest)
+            if takeoff is None and (takeoff := _inward_recenter(ex, pos, origin, dest)) is not None:
+                card_hit("C-105", "从悬空侧边向当前承重格回中")
+            if takeoff is not None:
+                card_hit("C-105", "短控未登阶，从同格回中后复试")
+                yield from guard.flow(action("move_to", lambda: ex.move_to(
+                    pos=list(takeoff), rng=0, timeout=4, retries=0, stop_on=STOP_ON), takeoff, reason="mine_tread_recenter"))
+                st, actual = guard.landing()
+                if actual != origin:
+                    return actual
+                if math.dist(feet_pos(st), takeoff) > 0.15:
+                    return origin
+                if _open_transition(origin, dest, read(ex, checks)):
+                    yield from pulse()
+                    st, actual = guard.landing()
+                    if actual != origin:
+                        return actual
+            if (yield from _clear_takeoff_roof(guard, st, origin, reserve)):
+                if _open_transition(origin, dest, read(ex, checks)):
+                    yield from pulse()
+                st, actual = guard.landing()
+                if actual != origin:
+                    return actual
+            # Don't let precision pathfinding jump from an off-center, rejected takeoff.
+            if math.dist(feet_pos(st), center(origin)) > 0.15 and nav_control._rise_direction(ex, feet_pos(st), dest) is None:
+                return origin
+        if not _open_transition(origin, dest, read(ex, checks)):
+            return origin
+        card_hit("C-105", "短控后仍在起步格，改用精确短程寻路")
+    yield from guard.flow(action("move_to", lambda: ex.move_to(
+        pos=list(point), rng=0, timeout=4, retries=0, stop_on=STOP_ON), point))
+    return guard.landing()[1]
+
+
+def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE):
+    ex, state = guard.ex, guard.state
+    dest = step.dest
+    if step.hard:
+        allowed = capable_picks(pick_stock(state), step.hard, reserve=reserve)
+        if not allowed:
+            return origin, "整阶所需硬块超出余镐预算"
+        yield from guard.flow(prepare_mining_pick(ex, state, allowed=allowed))
+    for index, p in enumerate(step.cuts):
+        st, current = guard.landing()
+        if current != origin:
+            return current, "凿阶前脚格变化"
+        blocks = read(ex, sorted({face for cut in step.cuts[index:] for face in faces(cut)}))
+        if clear(blocks[p]):
+            continue
+        n = name(blocks[p])
+        if not _safe_cut(ex, st, p, blocks):
+            return origin, "凿阶净空不安全"
+        if n not in _SOFT:
+            hard = tuple(name(blocks[c]) for c in step.cuts[index:] if not clear(blocks[c]) and name(blocks[c]) not in _SOFT)
+            if not capable_picks(pick_stock(state), hard, reserve=reserve) or blocks[p].get("harvest_tool_ok") is False:
+                return origin, "采掘条件变化或剩余硬块超出余镐预算"
+        dug = yield from guard.flow(action("dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON), p))
+        state.refresh_inventory(ex.client)
+        if not dug:
+            return guard.landing()[1], "凿阶未确认"
+    st, current = guard.landing()
+    if current != origin:
+        return current, "上阶前脚格变化"
+    if pad := step.pad:
+        cells = (pad, above(pad, -1), dest, above(dest, 1), above(origin, 2))
+        blocks = read(ex, cells)
+        if (name(blocks[pad]) not in AIR or not dry(blocks[pad]) or not floor(blocks[cells[1]])
+                or not all(clear(blocks[p]) for p in cells[2:]) or (pad[0], pad[2]) in reserved
+                or is_protected_cell(pad) or overlaps_player_aabb(st["pos"], pad)
+                or not can_reach_block(ex, st, pad, reach=DIG_EYE_REACH, reject_waterlogged=True, cache=blocks)
+                or not (item := pick_placeable(state))):
+            return origin, "无安全垫脚"
+        if not (yield from guard.flow(action("place", lambda: ex.place(item, pos=list(pad), stop_on=STOP_ON), pad))):
+            return guard.landing()[1], "垫脚未确认"
+        if (current := guard.landing()[1]) != origin:
+            return current, "垫脚后脚格变化"
+    if not _open_transition(origin, dest, read(ex, _transition(origin, dest))):
+        return origin, "短阶承重或净空变化"
+    actual = yield from _move_step(guard, origin, dest, reserve)
+    return actual, None if actual == dest else "短阶未登上"

@@ -20,6 +20,7 @@ from ..planner.scheduler import DecisionScheduler
 from ..runtime import State, _inv_fingerprint
 from ..skills.base import _COOLDOWN
 from ..skills.night_shelter import is_night_shelter_window
+from ..skills.surface_return import ReturnToSurface
 from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
 from .diamond_push import SMALL_GOALS, diamond_priority_roi, diamond_push_ready
@@ -612,6 +613,9 @@ class StrategyOrchestrator:
         assert self.current_objective is not None
         tactical = self.planner.rules.for_objective(self.current_objective.goal_id)
         dec = tactical.choose_for_objective(state)
+        if dec.mine_recovery:
+            return replace(dec, objective=self.current_objective, objective_source=self.current_objective.source,
+                           objective_trigger=fired_trigger)
         if dec.skill is None:
             if dec.objective_deferred:
                 card_hit("C-193", "避险或返表暂扣战术，保留原目标与预算")
@@ -639,8 +643,6 @@ class StrategyOrchestrator:
         )
 
     def select(self, state: State, recent_failures: list[str]) -> "PlanDecision":
-        from .policy import PlanDecision
-
         p = self.planner
         self.sync_external_objective()
         self._objective_skill_name = None
@@ -653,7 +655,9 @@ class StrategyOrchestrator:
 
         if recent_failures and recent_failures[-1] != self._seen_failure_str:
             self._seen_failure_str = recent_failures[-1]
-            if self.current_objective is not None:
+            if self.current_objective is not None and not self._seen_failure_str.startswith(
+                f"{ReturnToSurface.name}:"
+            ):
                 gid = self.current_objective.goal_id
                 self._last_failure_kind[gid] = classify_failure_kind("", self._seen_failure_str)
                 self._last_failure_detail[gid] = self._seen_failure_str
@@ -682,7 +686,8 @@ class StrategyOrchestrator:
                 # 战术兜底仍不复用跨昼夜的结果。
                 invalidate_pending_async(self, "day_night_changed")
 
-        if (urgent := p.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
+        urgent = p.rules.choose_urgent_survival_or_safe_mode(state) or p.rules._required_surface_return(state)
+        if urgent is not None:
             if state.in_safe_mode:
                 invalidate_pending_async(self, "safe_mode")
             if died_since_last:
@@ -691,11 +696,9 @@ class StrategyOrchestrator:
                 self._deferred_trigger = "day_night_changed"
             self._deferred_landmark = landmark
             p._last_selected_goal_id = None
-            return PlanDecision(
-                urgent.skill, urgent.source, urgent.reason, objective=self.current_objective,
+            return replace(
+                urgent, objective=self.current_objective,
                 objective_source=self.current_objective.source if self.current_objective else None,
-                safety_escape=urgent.safety_escape,
-                idle_wake_on=urgent.idle_wake_on,
             )
 
         self.active_expansion_holds(state, now)
@@ -727,13 +730,12 @@ class StrategyOrchestrator:
             fired_trigger = "t2_inventory_opportunity"
 
         if (proactive := p.rules.choose_proactive_survival(state)) is not None:
+            proactive = p.rules._gate_surface_dispatch(state, proactive)
             p._last_selected_goal_id = p.rules._last_selected_goal_id
-            return PlanDecision(
-                proactive.skill, proactive.source, proactive.reason, objective=self.current_objective,
+            return replace(
+                proactive, objective=self.current_objective,
                 objective_source=self.current_objective.source if self.current_objective else None,
                 objective_trigger=fired_trigger,
-                safety_escape=proactive.safety_escape,
-                idle_wake_on=proactive.idle_wake_on,
             )
 
         # Like the regular dispatch path, probe at most two objectives in one tick.
@@ -755,10 +757,11 @@ class StrategyOrchestrator:
         if (
             fallback_skill_decision is not None
             and not base_dec.stop_episode
+            and not base_dec.mine_recovery
             and (base_dec.skill is None or base_dec.routine_fallback)
         ):
-            return fallback_skill_decision
-        if p.strategy == "llm":
+            return p.rules._gate_surface_dispatch(state, fallback_skill_decision)
+        if p.strategy == "llm" and not base_dec.mine_recovery:
             dispatch_async_skill_fallback(self, state, recent_failures, base_dec=base_dec)
 
         return replace(

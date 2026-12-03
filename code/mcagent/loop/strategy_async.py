@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Collection, Optional
 
 from mcagent.cardhit import card_hit
@@ -589,10 +589,8 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
 
     fallback = planner.rules.choose(state)
     planner._last_selected_goal_id = planner.rules._last_selected_goal_id
-    return PlanDecision(
-        fallback.skill, "llm_fallback_rule" if fallback.skill else "idle",
-        f"LLM 未产出合法选择（{'; '.join(errors[:2])}）-> 规则兜底: {fallback.reason}",
-        dt_ms, used, tuple(errors), prompt_tok, comp_tok,
-        environment_recovery=fallback.environment_recovery,
-        stop_episode=fallback.stop_episode,
+    return replace(
+        fallback, source="llm_fallback_rule" if fallback.skill else "idle",
+        reason=f"LLM 未产出合法选择（{'; '.join(errors[:2])}）-> 规则兜底: {fallback.reason}",
+        llm_ms=dt_ms, llm_attempts=used, llm_errors=tuple(errors), prompt_tokens=prompt_tok, completion_tokens=comp_tok,
     )
