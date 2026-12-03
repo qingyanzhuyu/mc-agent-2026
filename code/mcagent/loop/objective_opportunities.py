@@ -23,7 +23,6 @@ from ..skills.t4_quick_exploits import CrafterChain
 from .diamond_push import (
     HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, hive_opportunity_reason, side_target_confirmed_reachable,
 )
-from .goal_environment import record_goal_env_failure
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -108,7 +107,6 @@ def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str,
 
 def local_opportunity_reason(
     goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
-    record_env_miss: bool = False,
 ) -> str:
     if goal.id in HIVE_GOALS and not _has_hive_opportunity(goal, state, status, memo):
         card_hit("C-387", f"{goal.id} 缺少近场可达蜂巢，暂不派发")
@@ -156,9 +154,7 @@ def local_opportunity_reason(
         return ""
     if goal.id == "crafters_crafting_crafters" and goal.skill == CrafterChain.name:
         # The skill consumes assembled components and has no material-prep step.
-        if state.ready and (blocked := CrafterChain.blocked(state)):
-            if record_env_miss and not state.inventory_dirty:
-                record_goal_env_failure(goal.id, state, CrafterChain.missing_environment(state, blocked))
+        if state.ready and CrafterChain.blocked(state):
             card_hit("C-460", "缺合成器材料或激活源，挂起 crafters_crafting_crafters")
             return "缺少红石或合成器前置组件，待深矿备料后再做"
         return ""
@@ -249,12 +245,11 @@ def local_opportunity_reason(
 
 def chain_opportunity_reason(
     chain: Sequence[GoalSpec], state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
-    record_env_miss: bool = False,
 ) -> tuple[str, str] | None:
-    """返回阻塞节点 id 和诊断；仅实际选取时登记合成器链缺件。"""
+    """返回阻塞节点 id 和诊断；瞬时机会缺失不写入失败台账。"""
     for node in reversed(chain):
         reason = objective_opportunity_reason(node, status) or local_opportunity_reason(
-            node, state, status, memo, completed_advs=completed_advs, record_env_miss=record_env_miss,
+            node, state, status, memo, completed_advs=completed_advs,
         )
         if reason:
             root = chain[-1]

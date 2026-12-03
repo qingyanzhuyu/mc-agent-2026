@@ -36,14 +36,13 @@ from ..skills.survival_camp import (
 )
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
-from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
+from ..skills.world_memo import memo_for
 from . import subgoals
 from .diamond_push import (
     DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, next_diamond_armor,
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
 )
-from .goal_environment import goal_env_rank, goal_env_scope
 from .objective_opportunities import immediate_opportunity_ready
 from .starter_skills import (
     can_afford_gear,
@@ -3365,16 +3364,7 @@ def rank_actionable_goals(
     core_active = not target_ids and post_iron_core_active(state, completed_advs)
     diamond_ready = not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day))
     status = state.snapshot() if core_active or diamond_ready else None
-    backoff_memo = resolved_memo if isinstance(resolved_memo, WorldResourceMemo) else memo_for(state)
-    scope = goal_env_scope(state)
-    env_ranks = {}
-
-    def allow_node(node: GoalSpec) -> bool:
-        if node.id not in env_ranks:
-            env_ranks[node.id] = goal_env_rank(backoff_memo, scope, node.id, state)
-        return env_ranks[node.id] != GoalEnvRank.BLOCKED
-
-    node_available = allow_node
+    node_available = None
     if first_iron_only:
         sleep_ready = first_iron_can_sleep(state)
         deferred_for_rush = False
@@ -3382,7 +3372,7 @@ def rank_actionable_goals(
         def allow_first_iron_node(node: GoalSpec) -> bool:
             nonlocal deferred_for_rush
             if node.id in FIRST_IRON_GOALS or (node.id == "sleep_in_bed" and sleep_ready):
-                return allow_node(node)
+                return True
             if not deferred_for_rush:
                 card_hit("C-372", "规则排序推迟非首镐目标")
                 deferred_for_rush = True
@@ -3452,9 +3442,8 @@ def rank_actionable_goals(
         and not state.count("iron_pickaxe")
         and not (state.count("bucket") or state.count("water_bucket"))
     )
-    raw_candidates: list[tuple[tuple[bool, bool, int, int, int, float, float, int], GoalPlanStep]] = []
+    raw_candidates: list[tuple[tuple[bool, int, int, int, float, float, int], GoalPlanStep]] = []
     for g, chain in actionable_chains:
-        env_retry = any(env_ranks[node.id] == GoalEnvRank.RETRY_LAST for node in chain)
         p_score = sum(x.score for x in chain if not is_goal_achieved(x, state, completed_advs, memo=resolved_memo))
         p_cost = amortized_cost = 0.0
         for x in chain:
@@ -3506,7 +3495,6 @@ def rank_actionable_goals(
             village = village_lead(state, st, resolved_memo)
             village_prio = int(village is not None and eye_to_block_dist(st, village) <= VILLAGE_HANDOFF)
         prio = (
-            not env_retry,
             not (defer_fishing_bucket and chain[0].id == "tactical_fishing"),
             1 if g.id in target_ids else 0,
             max(2 * sleep_prio, village_prio),
@@ -3537,7 +3525,7 @@ def rank_actionable_goals(
                 root_id, state, status, resolved_memo,
             )
             diamond_priority = diamond_goal_priority(root_id, step_id) if diamond_ready else 0
-            return prio[0], sleep_now, diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio
+            return sleep_now, diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio
 
         raw_candidates.sort(key=core_rank, reverse=True)
         if raw_candidates:

@@ -13,7 +13,6 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from enum import IntEnum
 from functools import cache
 import json
 import math
@@ -513,57 +512,6 @@ class ResourceEntry:
     stall_cooldown_s: float = 0.0
 
 
-GoalEnvScope = tuple[str, str, str]  # server, username, dimension; checkpoint scopes the episode
-_GoalEnvEvidence = frozenset[tuple[str, Cell | None]]
-
-
-class GoalEnvRank(IntEnum):
-    NORMAL = 0
-    RETRY_LAST = 1
-    BLOCKED = 2
-
-
-@dataclass(frozen=True, slots=True)
-class _GoalEnvMiss:
-    failures: int
-    retry_at: float
-    kinds: tuple[str, ...]
-    evidence: _GoalEnvEvidence
-    parts: bool
-
-    @classmethod
-    def from_checkpoint(cls, row: Mapping[str, Any]) -> _GoalEnvMiss:
-        failures, retry_at, kinds, parts = (row[k] for k in ("failures", "retry_at", "kinds", "parts"))
-        if (type(failures) is not int or not 1 <= failures <= 3 or _finite_float(retry_at) is None
-                or not isinstance(kinds, list) or not kinds or not all(isinstance(k, str) and k for k in kinds)
-                or type(parts) is not bool or not isinstance(row["evidence"], list)):
-            raise ValueError("invalid goal environment record")
-        evidence = set()
-        for key, raw_cell in row["evidence"]:
-            cell = _parse_cell(raw_cell)
-            if not isinstance(key, str) or (cell is None and raw_cell is not None):
-                raise ValueError("invalid goal environment evidence")
-            evidence.add((key, cell))
-        return cls(failures, retry_at, tuple(kinds), frozenset(evidence), parts)
-
-
-@cache
-def _goal_env_names(kinds: tuple[str, ...]) -> tuple[frozenset[str], frozenset[str]]:
-    tags = set(kinds)
-    blocks = set(kinds)
-    for kind in kinds:
-        tags.update(entity_landmark_tags(kind))
-        for tag, fingerprints in STRUCTURE_FINGERPRINTS.items():
-            if kind == tag or kind in fingerprints:
-                tags.add(tag)
-            if kind == tag:
-                blocks.update(fingerprints)
-    if "resin_clump" in kinds:
-        tags.add("pale_garden")
-        blocks.add("creaking_heart")
-    return frozenset(tags), frozenset(blocks)
-
-
 class WorldResourceMemo:
     """单会话世界资源台账：按 `(dimension, category, pos)` 存储并执行状态粘性与容量裁剪。"""
 
@@ -599,8 +547,6 @@ class WorldResourceMemo:
         self._survey_spiral_failed_cursors: dict[str, tuple[int, int]] = {}
         self._void_edges: dict[str, dict[tuple[int, int], bool]] = {}  # XZ -> verified by the current survey rules
         self._objective_entities: tuple[tuple[str, int, int], float, tuple[dict, ...]] | None = None
-        self._goal_env_misses: dict[tuple[GoalEnvScope, str], _GoalEnvMiss] = {}
-        self.goal_env_revision = 0
         self.landmark_version: int = 0
 
     def __len__(self) -> int:
@@ -634,8 +580,6 @@ class WorldResourceMemo:
             self._survey_spiral_failed_cursors.clear()
             self._void_edges.clear()
             self._objective_entities = None
-            self._goal_env_misses.clear()
-            self.goal_env_revision += 1
             self.landmark_version = 0
 
     def set_spawn(self, pos: Any, *, dimension: str = "overworld", overwrite: bool = False) -> list[int]:
@@ -1054,66 +998,6 @@ class WorldResourceMemo:
                         seen.add(cell)
                         out.append(tuple(cell))
             return out
-
-    def _goal_env_evidence(self, dim: str, kinds: tuple[str, ...]) -> _GoalEnvEvidence:
-        tags, blocks = _goal_env_names(kinds)
-        evidence = {
-            ("landmark:" + kind, cell)
-            for (d, kind), rows in self._landmarks.items()
-            if d == dim and (kind in tags or any(_biome_tag_matches(t, kind) for t in tags))
-            for cell, _ in rows
-        }
-        evidence.update(("biome:" + biome, None) for biome in self.visited_biomes.get(dim, ())
-                        if any(_biome_tag_matches(t, biome) for t in tags))
-        evidence.update(("block:" + e.block, e.pos) for e in self._entries.values()
-                        if e.dimension == dim and e.block in blocks and e.status not in ("depleted", "protected"))
-        evidence.update(("block:" + kind, cell) for (d, kind), cells in self._stations.items()
-                        if d == dim and kind in blocks for cell in cells)
-        if "nether_portal" in blocks:
-            evidence.update(("block:nether_portal", cell) for cell in self._portals.get(dim, ()))
-        return frozenset(evidence)
-
-    def goal_env_rank(self, scope: GoalEnvScope, goal_id: str, *, supplied: Callable[[], bool]) -> GoalEnvRank:
-        key = scope, goal_id
-        with self._lock:
-            miss = self._goal_env_misses.get(key)
-            if miss is None:
-                return GoalEnvRank.NORMAL
-            if (miss.parts and supplied()) or self._goal_env_evidence(scope[2], miss.kinds) - miss.evidence:
-                del self._goal_env_misses[key]
-                self.goal_env_revision += 1
-                return GoalEnvRank.NORMAL
-            if miss.failures < 2:
-                return GoalEnvRank.NORMAL
-            if miss.failures == 2 and time.time() >= miss.retry_at:
-                return GoalEnvRank.RETRY_LAST
-            return GoalEnvRank.BLOCKED
-
-    def record_goal_env_miss(
-        self, scope: GoalEnvScope, goal_id: str, kinds: tuple[str, ...] = (), *, parts: bool = False,
-    ) -> bool:
-        """Return whether the goal owns the hold. Empty kinds only consume the final retry."""
-        key = scope, goal_id
-        with self._lock:
-            now = time.time()
-            previous = self._goal_env_misses.get(key)
-            if previous and (previous.failures == 3 or previous.failures == 2 and now < previous.retry_at):
-                return bool(kinds)
-            if not kinds and (previous is None or previous.failures != 2):
-                return False
-            failures = 1 if previous is None else previous.failures + 1
-            if kinds:
-                self._goal_env_misses[key] = _GoalEnvMiss(
-                    failures, now + 1800.0 if failures == 2 else 0.0, kinds,
-                    self._goal_env_evidence(scope[2], kinds), parts,
-                )
-            elif previous is not None:
-                self._goal_env_misses[key] = replace(previous, failures=failures, retry_at=0.0)
-            self.goal_env_revision += 1
-            if failures >= 2:
-                card_hit("C-643", f"{goal_id} 缺环境：{'冷却 30 分钟后末位重试' if failures == 2 else '本局停选直到发现新证据'}")
-                return True
-            return False
 
     def record_landmark(self, kind: str, pos: Any, *, dimension: str = "overworld", meta: Optional[dict] = None) -> bool:
         """记录结构/地标位置，同维度同类型 8.0 格内去重；新增时递增 `landmark_version`。"""
@@ -2281,12 +2165,6 @@ class WorldResourceMemo:
                     list(pt) for pt, verified in self._void_edges.get("overworld", {}).items() if verified
                 ],
             }
-            if self._goal_env_misses:
-                payload["goal_env_misses"] = [
-                    {"scope": scope, "goal": goal, "failures": miss.failures, "retry_at": miss.retry_at,
-                     "kinds": miss.kinds, "evidence": tuple(miss.evidence), "parts": miss.parts}
-                    for (scope, goal), miss in self._goal_env_misses.items()
-                ]
         if furnace_leases is not None:
             payload["furnace_leases"] = furnace_leases
         serialized = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -2757,17 +2635,6 @@ class WorldResourceMemo:
                             pt: dim != "overworld" or pt in verified_overworld for pt in parsed_pts[:64]
                         }
 
-            new_goal_env_misses = {}
-            goal_env_rows = data.get("goal_env_misses", [])
-            if not isinstance(goal_env_rows, list):
-                return False
-            for row in goal_env_rows:
-                scope, goal = row["scope"], row["goal"]
-                if (not isinstance(scope, list) or len(scope) != 3 or not all(isinstance(p, str) for p in scope)
-                        or not isinstance(goal, str) or not goal):
-                    return False
-                new_goal_env_misses[(tuple(scope), goal)] = _GoalEnvMiss.from_checkpoint(row)
-
             with self._lock:
                 self._entries = new_entries
                 self._stall_blacklist.clear()
@@ -2789,8 +2656,6 @@ class WorldResourceMemo:
                 self._spiral_cursor = new_spiral_cursor
                 self._spiral_rings_completed = new_rings_completed
                 self._void_edges = new_void_edges
-                self._goal_env_misses = new_goal_env_misses
-                self.goal_env_revision += 1
                 self.landmark_version = lv
             if furnace_leases_out is not None:
                 leases = data.get("furnace_leases")
