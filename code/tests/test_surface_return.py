@@ -1,8 +1,10 @@
 """Regression for the handoff from a confirmed mine exit to surface skills."""
 import unittest
 
+from mcagent.runtime import EnvBlocked
 from mcagent.skills import mine_return, surface_return
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -11,6 +13,48 @@ from mcagent.skills.world_memo import memo_for
 EXIT = (-0.5, 63, 0.5)
 EXIT_CELL = (-1, 63, 0)
 OLD_ENTRY = (-7.5, 70, 0.5)
+
+
+def park_return(test, world, ex, state):
+    x, y, z = block_cell(state.pos)
+    world.blocks.update({
+        (x + dx, y + dy, z + dz): "stone"
+        for dx in range(-2, 3) for dz in range(-2, 3) for dy in range(-1, 4)
+        if dx != 0 or dz != 0 or dy not in (0, 1)
+    })
+    surface_return.remember_underground(state)
+    with test.assertRaises(EnvBlocked):
+        drive(surface_return.ReturnToSurface(), ex, state)
+    test.assertTrue(surface_return.return_pending(state))
+
+
+class StaleSurfaceReturnTest(unittest.TestCase):
+    def test_displacement_without_mine_evidence_clears_the_return(self):
+        for dx, dy, pending in ((23, 0, True), (24, 0, False), (0, 15, True), (0, 16, False),
+                                (0, -16, True)):
+            with self.subTest(dx=dx, dy=dy):
+                world = ScriptedWorld(pos=(0.5, 80, 0.5))
+                ex, state = world.session()
+                park_return(self, world, ex, state)
+                world.st["pos"] = [0.5 + dx, 80 + dy, 0.5]
+                state.set_status(world.status())
+                self.assertIs(surface_return.is_underground(state), pending)
+                self.assertIs(surface_return.return_pending(state), pending)
+                if not pending:
+                    self.assertIsNone(surface_return.surface_return_hold(state))
+
+    def test_displaced_landing_in_a_recorded_mine_keeps_the_return(self):
+        world = ScriptedWorld(pos=(0.5, 80, 0.5))
+        ex, state = world.session()
+        park_return(self, world, ex, state)
+        landing = (24.5, 80, 0.5)
+        mine_return.record_mine_trail(
+            state, ((22.5, 82, 0.5), (23.5, 81, 0.5), landing), scope=state.world_scope(),
+        )
+        world.st["pos"] = list(landing)
+        state.set_status(world.status())
+        self.assertTrue(surface_return.is_underground(state))
+        self.assertTrue(surface_return.return_pending(state))
 
 
 class SurfaceReturnHandoffTest(unittest.TestCase):

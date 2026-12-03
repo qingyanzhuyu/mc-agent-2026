@@ -13,10 +13,12 @@ from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.runtime import Replan
+from mcagent.skills import surface_return
 from mcagent.skills.base import _COOLDOWN, Param, Skill, rec
 from mcagent.skills.combat_eval import evaluate_evasion_feasibility, should_relog_clear_hostiles
 from mcagent.skills.testing import GridWorld
 from mcagent.skills.world_memo import memo_for
+from tests.test_surface_return import park_return
 
 ORIGIN = (-8.5, 64.0, -8.5)
 
@@ -535,12 +537,16 @@ class RelogLoopTests(unittest.TestCase):
         spawn = [17920, 102, 25600]
         memo_for(self.state).set_spawn(spawn)
         self.world.st["pos"] = [17980, 93, 25560]
+        self.state.set_status(self.world.status())
+        park_return(self, self.world, self.ex, self.state)
         self.world.moves_on_ready = spawn
         self.threat()
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
         self.assertEqual(self.state.pos, spawn)
         self.assertTrue(self.loop._relog_teleports_to_spawn)
         self.assertTrue(self.event_rows("relog_mob_clear")[0]["teleported_to_spawn"])
+        self.assertFalse(surface_return.return_pending(self.state))
+        self.assertFalse(surface_return.is_underground(self.state))
 
         self.world.st["pos"] = [17940, 101, 25592]
         self.threat()
@@ -576,9 +582,12 @@ class RelogLoopTests(unittest.TestCase):
 
     def test_large_displacement_that_does_not_end_near_spawn_keeps_normal_cooldown(self):
         memo_for(self.state).set_spawn(ORIGIN)
+        park_return(self, self.world, self.ex, self.state)
         self.world.moves_on_ready = [ORIGIN[0] + 16, *ORIGIN[1:]]
         self.threat()
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        self.assertFalse(surface_return.return_pending(self.state))
+        self.assertFalse(surface_return.is_underground(self.state))
         self.threat()
         self.world.now = 135.0
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())

@@ -45,7 +45,9 @@ from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.pick_budget import iron_pick_count
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.sightline import Cell, block_cell
-from ..skills.surface_return import confirmed_surface, observe_surface_return, surface_return_hold
+from ..skills.surface_return import (
+    confirmed_surface, observe_surface_return, reset_pending_return, surface_return_hold,
+)
 from ..skills.voxel_cache import get_block_snapshot
 from ..skills.world_memo import (
     BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, SIGN_BLOCKS,
@@ -103,6 +105,7 @@ _RELOG_ESCAPE_FAILURE_S = 15.0
 _RELOG_CHUNK_BACKOFF_S = 180.0
 _RELOG_PHANTOM_BACKOFF_S = 300.0
 _RELOG_SPAWN_BACKOFF_S = 600.0
+_RECONNECT_RESET_HORIZONTAL = 12.0
 _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
 _CHUNK_LOADING_CODES = frozenset({"not_loaded", "not_ready", "not_connected"})
@@ -263,6 +266,7 @@ class MainLoop:
         self._outage_since: Optional[float] = None
         self._refresh_not_ready_streak = 0
         self._pending_session_recovery: Optional[_PendingSessionRecovery] = None
+        self._last_ready_session_status: dict | None = None
         self._fast_fail_streak: Optional[tuple[tuple[str, str, str, str], int]] = None
         self._canopy_recovery = CanopyRecovery()
         self.transient_faults = 0
@@ -504,6 +508,13 @@ class MainLoop:
             ready = self.client.wait_ready(timeout=60)
             ready_at = self._clock()
             self.state.set_status(ready)
+            after = self._pos_tuple(ready)
+            displaced = (before is not None and after is not None
+                         and (bare(ready.get("dimension")) or "overworld") == chunk[0]
+                         and math.hypot(after[0] - before[0], after[2] - before[2]) >= _RECONNECT_RESET_HORIZONTAL)
+            # The old attempt is stale even if an inventory read fails after the move.
+            if displaced and reset_pending_return(self.state):
+                card_hit("C-707", "清怪重连落点已偏离旧站位，清除残留返表")
             self._relog_escape_failure = None
             self.state.invalidate_inventory()
             self.state.refresh_inventory(self.client)
@@ -511,10 +522,7 @@ class MainLoop:
             self._unreleased_busy_streak = 0
             if not self._is_dead_now():
                 self._canopy_recovery.mark_arrival(self)
-                after = self._pos_tuple(ready)
-                if (before is not None and after is not None
-                        and bare(ready.get("dimension") or "overworld") == chunk[0]
-                        and math.hypot(after[0] - before[0], after[2] - before[2]) >= 12.0
+                if (displaced
                         and (spawn := memo_for(self.state).get_spawn(dimension=chunk[0])) is not None
                         and math.hypot(after[0] - spawn[0], after[2] - spawn[2]) <= 8.0):
                     teleported_to_spawn = self._relog_teleports_to_spawn = True
@@ -1580,6 +1588,14 @@ class MainLoop:
         if self.observer is not None:
             self.observer.on_skill_end(skill, "fatal", self.state, error_code=code, error_msg=str(err))
 
+    def _remember_session_origin(self) -> None:
+        st = self.state.st
+        pos = st.get("pos")
+        # A loading placeholder can transiently claim ready without usable coordinates.
+        if (st.get("ready") and not st.get("dimension_changing") and isinstance(pos, (list, tuple))
+                and len(pos) >= 3 and (pos[0] or pos[1] or pos[2])):
+            self._last_ready_session_status = st
+
     def _recover_session_or_respawn(
         self,
         pre_death_inv: dict[str, int],
@@ -1592,7 +1608,9 @@ class MainLoop:
         deadline = t0 + self.config.respawn_timeout_s
         pending = self._pending_session_recovery
         if pending is None:
+            self._remember_session_origin()
             pending = self._pending_session_recovery = _PendingSessionRecovery(pre_death_inv)
+        before_st = self._last_ready_session_status
         # Hold dispatch even if ready or inventory times out before the chunk fence.
         pending.triggered_death_loop |= bool(initial_err and initial_err.code == "death_loop_cooldown")
         pending.death_confirmed |= (
@@ -1708,11 +1726,21 @@ class MainLoop:
         self._seen_deaths_len = deaths_len
         self._pending_session_recovery = None
         self._canopy_recovery.mark_arrival(self)
+        self._last_ready_session_status = last_st
         if not pending.death_confirmed:
+            if (before_st is not None and (before := self._pos_tuple(before_st)) is not None
+                    and (after := self._pos_tuple(last_st)) is not None
+                    and (bare(before_st.get("dimension")) or "overworld") == (bare(last_st.get("dimension")) or "overworld")
+                    and (after[1] - before[1] >= 8.0
+                         or math.hypot(after[0] - before[0], after[2] - before[2]) >= _RECONNECT_RESET_HORIZONTAL)
+                    and reset_pending_return(self.state)):
+                card_hit("C-707", "会话恢复落点发生位移，清除残留返表")
             clear_shelter_mining_safety_pause(self.state)
             self.log(f"[loop] 会话恢复就绪 ({recovery_ms:.0f}ms) pos={self.state.pos}")
             return False
 
+        if reset_pending_return(self.state):
+            card_hit("C-707", "重生就绪，清除上一次生命的返表状态")
         self.state.set_safety_intent(None)
         self.state.clear_recent_hurt()
         if callable(reset := getattr(self.planner, "reset_close_fight", None)):
@@ -1921,6 +1949,7 @@ class MainLoop:
                 except Exception:
                     pass
             self.log(f"[loop] 启动完成: {self.state.summary()}")
+            self._remember_session_origin()
 
             if monitor is not None:
                 monitor.start()
@@ -1960,6 +1989,8 @@ class MainLoop:
                         break
                     continue
 
+                # Keep the last ready frame while status reports a loading placeholder or no position.
+                self._remember_session_origin()
                 pre_inv_fp = _inv_fingerprint(self.state.inventory) or {}
                 try:
                     if not force_observation and self._use_async_observation(monitor):
@@ -2014,6 +2045,7 @@ class MainLoop:
                         stop_reason = "goal_reached"
                         break
 
+                self._remember_session_origin()
                 cur_pos = self._pos_tuple(self.state.st)
                 self._observe_tier_anchor(cur_pos, monitor)
                 observe_surface_return(self.executor, self.state)
@@ -2259,6 +2291,7 @@ class MainLoop:
 
                         if relog_flee:
                             escape_step_hp = self.state.hp
+                        self._remember_session_origin()
                         done = active_skill.step(self.executor, self.state)
                         self._maybe_radar_scan(idle=True)
                         if done:

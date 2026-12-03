@@ -5,6 +5,7 @@ import math
 import time
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import chain
 from time import monotonic
 from weakref import WeakKeyDictionary
 
@@ -159,6 +160,41 @@ def _surface_exempt(mine: _Mine, cell: Cell) -> bool:
     return False
 
 
+def reset_pending_return(state) -> bool:
+    """Drop the active return and its probes without discarding route evidence."""
+    # Death may already have changed scope; clear the stored attempt before its next lookup.
+    mine = _MINES.get(state)
+    if mine is None or not (mine.pending or mine.hint or mine.hold is not None
+                            or mine.return_trip is not None or mine.probe_cell is not None):
+        return False
+    mine.pending = mine.hint = False
+    mine.hold = mine.return_trip = mine.probe_cell = None
+    return True
+
+
+def _outside_return_area(mine: _Mine, pos) -> bool:
+    # Compare feet to tread centers. Entry columns have no Y; they only constrain XZ.
+    x, y, z = pos
+    x -= 0.5
+    z -= 0.5
+    nearest_xz_sq = nearest_sq = math.inf
+    rise = 0.0
+    for a, b, c in chain(mine.walked, mine.known):
+        xz_sq = (x - a) ** 2 + (z - c) ** 2
+        dy = y - b
+        dist_sq = xz_sq + dy ** 2
+        if dist_sq < 16 ** 2:
+            return False
+        nearest_xz_sq = min(nearest_xz_sq, xz_sq)
+        if dist_sq < nearest_sq or (dist_sq == nearest_sq and dy < rise):
+            nearest_sq, rise = dist_sq, dy
+    if rise >= 16:
+        return True
+    return (nearest_xz_sq >= 24 ** 2
+            and bool(mine.walked or mine.known or mine.entries)
+            and all((x - a) ** 2 + (z - c) ** 2 >= 24 ** 2 for a, c in mine.entries))
+
+
 def is_underground(state) -> bool:
     if (pos := _position(state.st)) is None or not _overworld(state):
         return False
@@ -166,6 +202,10 @@ def is_underground(state) -> bool:
         if mine.surface is not None and _surface_exempt(mine, block_cell(pos)):
             return False
         if mine.pending or mine.hint:
+            if _outside_return_area(mine, pos) and not mine_return.is_in_known_mine(state, pos):
+                reset_pending_return(state)
+                card_hit("C-707", "远离旧矿道且当前位置无地下证据，清除残留返表")
+                return False
             return True
     # Relative height alone also matches open hillsides beside a shaft.
     return mine_return.is_in_known_mine(state, pos)
@@ -386,8 +426,8 @@ def observe_surface_return(ex, state) -> None:
     mine = _mine(state)
     if mine and _surface_exempt(mine, cell):
         return
+    unresolved = not is_underground(state)
     latched = mine and (mine.hint or mine.pending)
-    unresolved = not latched and not is_underground(state)
     if unresolved and not _near_shaft(state, cell):
         return
     if not unresolved and not latched and has_usable_pick(state):
