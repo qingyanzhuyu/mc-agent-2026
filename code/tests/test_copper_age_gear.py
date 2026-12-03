@@ -128,7 +128,8 @@ class GearWorld(GridWorld):
 
 class CopperAgeGearTests(unittest.TestCase):
     def setUp(self):
-        self.decide = RulePlanner(target_goal="smelt_iron").choose_survival_or_safe_mode
+        planner = RulePlanner()
+        self.decide = lambda state: planner._choose_copper_work(state, state.snapshot())
 
     def force_window_backoff(self, world, ex, state, item):
         world.fault = item
@@ -304,7 +305,7 @@ class CopperAgeGearTests(unittest.TestCase):
         self.assertIn("crafting_table", world.blocks.values())
 
     def test_full_bag_dispatch_drops_one_smallest_eligible_stack_then_crafts_and_equips(self):
-        world = GearWorld({"copper_ingot": 8, "iron_pickaxe": 1, "cobblestone": 64, "diorite": 2,
+        world = GearWorld({"copper_ingot": 8, "stone_pickaxe": 1, "cobblestone": 64, "diorite": 2,
                            "granite": 3, "andesite": 3, "tuff": 1, "dirt": 4, "stick": 1,
                            "oak_planks": 1, "bread": 1}, filler=25)
         world.held = {"name": "tuff", "count": 1}
@@ -322,7 +323,7 @@ class CopperAgeGearTests(unittest.TestCase):
         self.assertEqual(state.count("stick"), 1)
 
     def test_full_bag_with_intact_building_reserves_drops_smaller_leaf_stack(self):
-        world = GearWorld({"copper_ingot": 64, "iron_pickaxe": 1, "cobblestone": 128, "dirt": 68,
+        world = GearWorld({"copper_ingot": 64, "stone_pickaxe": 1, "cobblestone": 128, "dirt": 68,
                            "birch_leaves": 2, "oak_leaves": 4}, filler=28)
         ex, state = world.session()
         drive(self.decide(state).skill, ex, state)
@@ -378,7 +379,7 @@ class CopperAgeGearTests(unittest.TestCase):
     def test_full_bag_uses_carried_table_slot_without_discarding(self):
         for supplies in ({}, {"birch_leaves": 2}):
             with self.subTest(supplies=supplies):
-                world = GearWorld({"copper_ingot": 8, "iron_pickaxe": 1, "crafting_table": 1, **supplies},
+                world = GearWorld({"copper_ingot": 8, "stone_pickaxe": 1, "crafting_table": 1, **supplies},
                                   filler=33 - len(supplies), field=True)
                 ex, state = world.session()
                 skill = CraftCopperGear(item="copper_chestplate")
@@ -411,7 +412,7 @@ class CopperAgeGearTests(unittest.TestCase):
             ({"granite": 2}, 32, {"without_reserve": True}),
         ):
             with self.subTest(rubble=rubble, options=options):
-                world = GearWorld({"copper_ingot": 20, "iron_pickaxe": 1, "cobblestone": 64, **rubble}, filler=filler)
+                world = GearWorld({"copper_ingot": 20, "stone_pickaxe": 1, "cobblestone": 64, **rubble}, filler=filler)
                 if options.get("without_reserve"):
                     world.items["cobblestone"] = 8
                 for key, val in options.items():
@@ -520,7 +521,7 @@ class CopperAgeGearTests(unittest.TestCase):
     def test_zero_output_is_never_reissued_and_debit_pauses_further_gear(self):
         for debit in (False, True):
             with self.subTest(debit=debit):
-                world = GearWorld({"copper_ingot": 20, "iron_pickaxe": 1})
+                world = GearWorld({"copper_ingot": 20, "stone_pickaxe": 1})
                 world.zero_output = True
                 world.debit = debit
                 ex, state = world.session()
@@ -594,6 +595,27 @@ class CopperAgeGearTests(unittest.TestCase):
         world = GearWorld({"copper_pickaxe": 1, "iron_pickaxe": 1})
         _, state = world.session()
         self.assertEqual(list(copper_gear_candidates(state, state.snapshot())), [])
+        self.assertIsNone(self.decide(state))
+
+    def test_automatic_gear_is_pre_iron_and_cannot_interrupt_a_target(self):
+        _, state = GearWorld({"copper_ingot": 20, "stick": 2}).session()
+        self.assertEqual(self.decide(state).skill.args["item"], "copper_pickaxe")
+        for target in ("smelt_iron", "mine_diamond", "shiny_gear", "prep_diamond_pickaxe",
+                       "form_obsidian", "enter_the_nether", "prep_wood, shiny_gear"):
+            with self.subTest(target=target):
+                self.assertIsNone(RulePlanner(target_goal=target).choose_proactive_survival(state))
+        for item in ("iron_pickaxe", "iron_helmet", "diamond_pickaxe"):
+            with self.subTest(item=item):
+                ex, equipped_state = GearWorld({"copper_ingot": 20, "stick": 2, item: 1}).session()
+                self.assertIsNone(self.decide(equipped_state))
+                skill = CraftCopperGear(item="copper_chestplate")
+                self.assertFalse(skill.can_start(equipped_state))
+                with self.assertRaises(Replan):
+                    drive(skill, ex, equipped_state)
+                self.assertEqual(ex.acts, [])
+        world = GearWorld({"copper_ingot": 20, "stick": 2})
+        world.armor["feet"] = {"name": "iron_boots", "count": 1}
+        _, state = world.session()
         self.assertIsNone(self.decide(state))
 
     def test_ingot_demand_counts_only_missing_auto_pieces_with_empty_slots(self):
