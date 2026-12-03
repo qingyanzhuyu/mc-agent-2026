@@ -1,10 +1,11 @@
-"""Stock and wear policy for picks capable of harvesting diamonds."""
+"""Portable wood and pickaxe budgets for mining."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Literal
 
 from .items import bare
+from .world_memo import ALL_LOG_BLOCKS
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -14,6 +15,12 @@ IRON_PICK_INGOTS = 3
 IRON_PICK_STICKS = 2
 DEEP_DESCENT_TARGET_Y = -54
 _IRON_PICK_TIER = frozenset({"iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"})
+PRE_MINE_LOG_EQUIV = 10
+_PRE_MINE_PLANKS = tuple(log.removesuffix("_log") + "_planks" for log in ALL_LOG_BLOCKS)
+
+
+def pre_mine_wood_equivalent(count: Callable[[str], int]) -> int:
+    return sum(map(count, ALL_LOG_BLOCKS)) + sum(map(count, _PRE_MINE_PLANKS)) // 4 + count("stick") // 8
 
 
 def iron_pick_entries(state: State, *, include_offhand: bool = True) -> Iterator[tuple[str, int, int | None]]:
