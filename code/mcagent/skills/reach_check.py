@@ -20,7 +20,7 @@ from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_cl
 from .mining import CARDINALS, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from .observations import fire_landing_blocked, observe_block
 from .sightline import block_cell, can_reach_block, eye_to_block_dist, sight_envelope
-from .terrain_scan import OCCLUDED, section_block, section_names, terrain_block, terrain_blocks
+from .terrain_scan import OCCLUDED, WATERLOGGABLE_OR_SNOW_PROPS, section_block, section_names, terrain_block, terrain_blocks
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -33,6 +33,7 @@ _STOP = ("hurt", "death")
 _STEP_RANGE = 3.05
 _CLIMB_APPROACH_RANGE = 6.5
 _CLIMB_RANGE = 7.5
+DIRECT_SEGMENT_RETRY_RANGE = 16.0
 _MANGROVE_ROOTS = frozenset({"mangrove_roots", "muddy_mangrove_roots"})
 _WOOD_STANCE_SUPPORT = nav._HOP_SUPPORT | _MANGROVE_ROOTS
 _WOOD_STANCE_OFFSETS = tuple((dx, dz) for dx in range(-2, 3) for dz in range(-2, 3) if dx or dz)
@@ -910,6 +911,7 @@ def move_or_fallback(
     elif long_move and manual_ascent:
         card_hit("C-692", "远距高差目标不走局部爬升，改用远距分段寻路")
     try_pathfinder = segmented or hint == "ok" or known
+    bounded_retry = False
     if try_pathfinder:
         try:
             remaining = budget
@@ -937,17 +939,39 @@ def move_or_fallback(
                     _reported_failure(exc, _ROUTE_ERRORS)
                     legacy_direct = (not steep_segment and isinstance(exc, nav.NoObservedWaypoint)
                                      and (hint == "ok" or known))
-                    # Preserve local terrain recovery and callers' candidate limits when the route is unproven.
-                    long_retry = long_move and (known or allow_direct_after_segments
-                                                or isinstance(exc, nav.SegmentedRouteLimit))
-                    if (not (legacy_direct or long_retry) or wet_start or isinstance(exc, nav.UnsafeSegmentedRoute)
-                            or failure(exc)[0] == "unreachable_recent"):
+                    near_retry = (not legacy_direct and allow_direct_after_segments
+                                  and distance <= DIRECT_SEGMENT_RETRY_RANGE
+                                  and isinstance(exc, (nav.NoObservedWaypoint, nav.SegmentedRouteLimit)))
+                    # Keep the established long lease and known-stair recovery outside the new near retry.
+                    long_retry = long_move and (known or isinstance(exc, nav.SegmentedRouteLimit)
+                                                or (allow_direct_after_segments and distance > DIRECT_SEGMENT_RETRY_RANGE))
+                    if (not (legacy_direct or near_retry or long_retry) or wet_start
+                            or isinstance(exc, nav.UnsafeSegmentedRoute) or failure(exc)[0] == "unreachable_recent"):
                         raise
                     retry_st = check()
-                    remaining = began + budget - monotonic()
-                    if remaining <= 0 or nav._wet(retry_st):
+                    if nav._wet(retry_st):
                         raise
-                    if not legacy_direct:
+                    if near_retry:
+                        retry_pos = retry_st["pos"]
+                        if (steep_segment or retry_st.get("on_ground") is not True
+                                or abs(dest[1] - retry_pos[1]) > 6
+                                or math.dist(retry_pos, dest) > DIRECT_SEGMENT_RETRY_RANGE
+                                or nav.is_hop_cluster_blocked(state, cell, dimension=dim)):
+                            raise
+                        blocks = terrain_blocks(
+                            ex.client, nav._hop_stance(cell), cache=voxel_cache_for(state), dimension=dim,
+                            reason="近距直达重试核验目标脚格、头格和承重无流体",
+                            need_props=WATERLOGGABLE_OR_SNOW_PROPS, opaque=rng >= 1,
+                        )
+                        if (any(nav._wet_block(block) or bare(block.get("name")) in
+                                ("", "void_air", "lava", "flowing_lava") for block in blocks.values())
+                                or (rng < 1 and not nav._dry_stance(blocks, cell))):
+                            raise
+                    remaining = began + budget - monotonic()
+                    if remaining <= 0:
+                        raise
+                    bounded_retry = near_retry
+                    if not legacy_direct and not bounded_retry:
                         card_hit("C-409", "干地分段受阻且尚有时间，改走一次网关直达")
                     segmented = False
             if not segmented:
@@ -963,8 +987,13 @@ def move_or_fallback(
             code, _ = failure(exc)
             if code == "unreachable_recent":
                 card_hit("C-404", "已冷却寻路未发请求，继续检查近场恢复")
+            if bounded_retry and code != "unreachable_recent":
+                card_hit("C-807", "干地近距分段受阻，已尝试一次有界网关直达")
             if not isinstance(exc, nav.NavRouteBlocked):
                 yield rec("move_to", pos=list(target), error_code=code, error_msg=str(exc), **move_fields)
+        else:
+            if bounded_retry:
+                card_hit("C-807", "干地近距分段受阻，已尝试一次有界网关直达")
         st = settled(check())
         ok = (err is None and st.get("on_ground") is not False and not nav._wet(st)
               and (_fits(st["pos"], dest, rng) or (reached is not None and reached(st))))
@@ -1079,10 +1108,11 @@ def move_or_fallback(
             return {"ok": True, "pos": state.pos}
     if err is None:
         err = unreachable("未确认到达安全落脚点")
-    elif isinstance(err, nav.SegmentedRouteLimit):
-        # Preserve the specific limit for lease pickup, without changing the public failure code.
-        err.__cause__ = ApiError("unreachable", str(err))
     elif isinstance(err, nav.NavRouteBlocked) and failure(err)[0] not in _ROUTE_ERRORS:
-        err = unreachable(str(err))
+        if isinstance(err, (nav.SegmentedRouteLimit, nav.NoObservedWaypoint)):
+            # Preserve the route subtype for callers while retaining the public failure code.
+            err.__cause__ = ApiError("unreachable", str(err))
+        else:
+            err = unreachable(str(err))
     event("unreachable", False, start, str(err))
     return failed(err)

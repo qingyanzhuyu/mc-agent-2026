@@ -55,7 +55,7 @@ from ..skills.pick_budget import (
     IRON_PICK_INGOTS, IRON_PICK_STICKS, iron_pick_status, iron_pick_stock_covered, stone_budget_limited,
 )
 from ..skills.reach import settle_dry_landing
-from ..skills.reach_check import known_stair_route, log_base_stance, move_or_fallback, reach_hint
+from ..skills.reach_check import DIRECT_SEGMENT_RETRY_RANGE, known_stair_route, log_base_stance, move_or_fallback, reach_hint
 from ..skills.recipes import (
     CRAFT_EMPTY_RETRIES, EDIBLE_FOODS, EMERGENCY_HEAL_FOODS, KNOWN_TABLES, LAST_RESORT_FOODS, RECIPES,
     CraftWindowFault, _craft_needs_empty_slot,
@@ -3468,10 +3468,14 @@ class GatherWood(Skill):
     _axe_logs_spent = 0
     _batch_dig_errors = DIG_TARGET_ERRORS | {"stalled"}
 
-    def _cool_move_target(self, memo, vc, bad_positions, target, dim, code, block, *, high_target, submerged=False):
+    def _cool_move_target(
+        self, memo, vc, bad_positions, target, dim, code, block, *, high_target, submerged=False, no_waypoint=False,
+    ):
         memo.mark_unreachable(target, dimension=dim, category="wood", error_code=code, reason=code, block=block)
         width = below = above = 0
-        if code in _WOOD_CLUSTER_FAIL_CODES:
+        if no_waypoint or code in _WOOD_CLUSTER_FAIL_CODES:
+            if no_waypoint:
+                card_hit("C-807", "原木接近无短跳落点，冷却树簇后换候选")
             # 高位失败不封掉下方可能可达的同一树干。
             above = 4
             if submerged or not high_target:
@@ -4105,11 +4109,18 @@ class GatherWood(Skill):
                             if dy > _WOOD_MAX_BASE_RISE:
                                 card_hit("C-490", "无低位原木，沿缓坡接近已确认落脚点的高处树干")
                         reobserve_target = True
+                        dest = approach if approach is not None else nav._hop_center(t_key)
+                        direct_retry = (
+                            wood_canopy.dry_landed(st) and abs(dest[1] - cur[1]) <= 6
+                            and math.dist(cur, dest) <= DIRECT_SEGMENT_RETRY_RANGE
+                            # The original log already passed the waterline check above.
+                            and (approach is None or waterline.toward(cur, approach) is None)
+                        )
                         result = yield from move_or_fallback(
                             ex, state, approach if approach is not None else target,
                             purpose=self.name, rng=0.4 if approach is not None else 3, timeout=_STARTER_HOP_S,
                             reached=None if approach is not None else lambda st: _can_dig_wood(ex, st, target),
-                            shore_on_wet=False,
+                            allow_direct_after_segments=direct_retry, shore_on_wet=False,
                         )
                         if not result["ok"]:
                             raise result["error"]
@@ -4174,6 +4185,7 @@ class GatherWood(Skill):
                                 self._cool_move_target(
                                     memo, vc, bad_positions, t_key, dim, code, chosen["name"],
                                     high_target=high_target, submerged=submerged,
+                                    no_waypoint=isinstance(e, nav.NoObservedWaypoint),
                                 )
                         if nav._wet(state.st):
                             yield from leave_unexpected_water(state.st, state.pos, before, t_key)

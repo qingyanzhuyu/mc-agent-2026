@@ -32,8 +32,10 @@ from mcagent.skills import nav
 from mcagent.skills.base import _COOLDOWN, failure, rec
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.items import AIR, NAV_FAIL_CODES, is_clear_space
+from mcagent.skills.reach_check import move_or_fallback
 from mcagent.skills.recipes import craft_recipe, craft_window_backoff_reason
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
@@ -440,6 +442,115 @@ class StalledNavRecoveryIntegrationTests(unittest.TestCase):
             mock_recover.assert_not_called()
 
         self.assertTrue(memo_for(state).is_blocked((8, 64, 0), category="wood"))
+
+
+class WoodSegmentFallbackTests(unittest.TestCase):
+    def _approach(self, ex, state, target, *, opt_in=True):
+        result = {}
+
+        def flow():
+            result.update((yield from move_or_fallback(
+                ex, state, target, purpose="gather_wood", rng=1, timeout=8,
+                allow_direct_after_segments=opt_in, shore_on_wet=False,
+            )))
+
+        drive(flow(), ex)
+        return result
+
+    def test_no_observed_waypoint_uses_one_bounded_gateway_move(self):
+        target = (10.5, 60, 0.5)
+        world = NavRecoverySkillWorld(blocks={(0, 63, 0): "grass_block", (10, 59, 0): "grass_block"})
+        ex, state = world.session()
+        now = 10.0
+
+        def no_waypoint(*args, **kwargs):
+            nonlocal now
+            now += 3.0
+            yield from ()
+            raise nav.NoObservedWaypoint("分段无落脚点")
+
+        with (patch.object(nav, "move_segmented", side_effect=no_waypoint),
+              patch("mcagent.skills.reach_check.monotonic", side_effect=lambda: now),
+              patch.object(world, "move_to", wraps=world.move_to) as move):
+            result = self._approach(ex, state, target)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["pos"], list(target))
+        move.assert_called_once_with(None, None, y=None, entity_id=None, rng=1, pos=list(target),
+                                     stop_on=("hurt", "death"), timeout=5.0)
+
+    def test_gateway_fallback_does_not_resend_a_recent_stall(self):
+        target = (10.5, 60, 0.5)
+        world = NavRecoverySkillWorld(blocks={(0, 63, 0): "grass_block", (10, 59, 0): "grass_block"})
+        ex, state = world.session()
+        with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+            with self.assertRaises(Replan):
+                ex.move_to(pos=target, retries=0)
+            with patch.object(nav, "move_segmented", side_effect=nav.NoObservedWaypoint("无落脚点")):
+                result = self._approach(ex, state, target)
+            move.assert_called_once()
+        self.assertEqual(result["reason"], "unreachable_recent")
+
+    def test_blocked_segment_does_not_bypass_dry_land_or_opt_in(self):
+        for case, target, hazard, opt_in in (
+            ("steep", (9, 57, 0), {}, True),
+            ("steep past the long-move threshold", (12, 57, 0), {}, True),
+            ("water target", (10, 60, 0), {(10, 60, 0): "water"}, True),
+            ("water below target", (10, 60, 0), {(10, 59, 0): "water"}, True),
+            ("lava below target", (10, 60, 0), {(10, 59, 0): "lava"}, True),
+            ("no opt-in", (10, 60, 0), {}, False),
+        ):
+            with self.subTest(case=case):
+                world = NavRecoverySkillWorld(blocks={
+                    (0, 63, 0): "grass_block", (target[0], target[1] - 1, 0): "grass_block", **hazard,
+                })
+                ex, state = world.session()
+                with patch.object(nav, "move_segmented", side_effect=nav.NoObservedWaypoint("无干地落脚点")):
+                    result = self._approach(ex, state, target, opt_in=opt_in)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(world.move_count, 0)
+
+    def test_gather_wood_recovers_or_cools_tree_cluster_and_tries_next(self):
+        for outcome in ("arrives", "path_not_found", "steep", "submerged", "across_water"):
+            with self.subTest(outcome=outcome):
+                y = 57 if outcome == "steep" else 60
+                first, sibling, next_tree = (10, y, 0), (10, y, 1), (0, 60, 11)
+                first_landing, next_landing = (9.5, y, 0.5), (0.5, 60, 10.5)
+                requests = []
+
+                def move(dest, **kwargs):
+                    key = tuple(map(math.floor, dest))
+                    requests.append(key)
+                    if key == first and outcome == "path_not_found":
+                        return None
+                    self.assertIn(key, (first, next_tree))
+                    landing = first_landing if key == first else next_landing
+                    world.st["pos"] = list(landing)
+                    return {"pos": list(landing)}
+
+                blocks = {
+                    (0, 63, 0): "grass_block", (9, y - 1, 0): "grass_block", (0, 59, 10): "grass_block",
+                    **{tree: "oak_log" for tree in (first, sibling, next_tree)},
+                    **{(x, h - 1, z): "grass_block" for x, h, z in (first, sibling, next_tree)},
+                }
+                if outcome == "submerged":
+                    blocks[(10, y - 1, 0)] = "water"
+                elif outcome == "across_water":
+                    blocks[(4, 63, 0)] = "water"
+                world = NavRecoverySkillWorld(
+                    blocks=blocks, move_failures={first: "path_not_found"}, move_handler=move,
+                )
+                ex, state = world.session()
+                drive(make("gather_wood", {"count": 1}), ex, state)
+                self.assertEqual(state.count("oak_log"), 1)
+                if outcome == "arrives":
+                    self.assertEqual(requests, [first])
+                    self.assertNotIn(first, world.blocks)
+                else:
+                    self.assertEqual(requests, [first, next_tree] if outcome == "path_not_found" else [next_tree])
+                    self.assertNotIn(next_tree, world.blocks)
+                    if outcome != "across_water":
+                        self.assertTrue(memo_for(state).is_blocked(first, category="wood"))
+                        self.assertTrue(voxel_cache_for(state).is_unreachable("gather_wood", sibling))
 
 
 class GatherWoodDepthTests(unittest.TestCase):
