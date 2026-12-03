@@ -12,7 +12,7 @@ from .camp_plan import is_protected_cell
 from .field import settle_local_status
 from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare
 from .mine_return import _table_route_columns
-from .mining import CARDINALS, SOLID_SUPPORT, dry_footing, matches_fluid
+from .mining import CARDINALS, SOLID_SUPPORT, _footing, _safe_footing, dry_footing, matches_fluid
 from .mining_terrain import MINING_PROBE_MAX_AGE_S, has_mining_view, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
 from .ore_ledger import is_ore_block
@@ -119,12 +119,15 @@ def check_trip_worksite(ex, state, *, status=None):
         if reason := _trip_status_blocker(st, state, ex.client):
             return None, reason
     if (state.world_scope() != scope or (bare(st.get("dimension")) or scope[0]) != scope[0]
-            or st.get("on_ground") is not True
-            or not dry_footing(ex, block_cell(st["pos"]), _FLOORS, max_age_s=MINING_PROBE_MAX_AGE_S)
-            or state.world_scope() != scope):
+            or st.get("on_ground") is not True):
+        return None, _UNSAFE_FOOTING
+    footing = _footing(ex, block_cell(st["pos"]), max_age_s=MINING_PROBE_MAX_AGE_S)
+    if not _safe_footing(footing, _FLOORS, allow_cover=True) or state.world_scope() != scope:
         return None, _UNSAFE_FOOTING
     if has_mining_view(ex):
         card_hit("C-532", "井下作业站位用限龄快照复核干燥落脚")
+    if not _safe_footing(footing, _FLOORS):
+        card_hit("C-656", "探铁确认承重干地，放行脚格或头格的无阻地被")
     if airborne:
         card_hit("C-237", "等到实际干燥落地后继续探铁")
     return st, ""

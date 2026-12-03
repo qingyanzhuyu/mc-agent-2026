@@ -150,6 +150,53 @@ class LongIronTripTests(unittest.TestCase):
                     self.assertEqual(blocked.exception.missing_predicate, 'dry_ground')
                     self.assertEqual(ex.acts, [])
 
+    def test_trip_accepts_covered_grass_after_precise_surface_relocation(self):
+        class SurfaceWorld(TripWorld):
+            def move_to(self, *args, pos=None, rng=1, **kwargs):
+                if rng == 1:
+                    pos = [1.5, 75.0, 0.5]  # Standable neighbor with no supported cut.
+                return super().move_to(*args, pos=pos, rng=rng, **kwargs)
+
+        for feet, head in (('leaf_litter', 'air'), ('short_grass', 'air'), ('tall_grass', 'tall_grass')):
+            with self.subTest(feet=feet, head=head):
+                world = SurfaceWorld(y=75, items={'stone_pickaxe': 1, 'furnace': 1})
+                world.st.update(dimension='overworld', biome='birch_forest')
+                world.blocks = {(0, 74, 0): 'birch_leaves', (1, 74, 0): 'grass_block',
+                                (2, 74, 0): 'grass_block', (2, 75, 0): feet, (2, 76, 0): head,
+                                (3, 73, 0): 'dirt'}
+                ex, state = world.session()
+                skill = iron.SmeltIron(count=12)
+
+                def enter_and_check_cut():
+                    entry = yield from skill._prepare_trip_entry(ex, state)
+                    self.assertEqual(entry['pos'], [2.5, 75.0, 0.5])
+                    skill._begin_trip(ex, state, entry)
+                    # The covered entry also supplies a verified exit for a one-pick trip.
+                    yield from skill._trip_guard(ex, state, cuts=1, descending=True, prepare=False)
+
+                drive(enter_and_check_cut(), ex)
+                self.assertEqual(ex.acts, ['move_to', 'move_to'])
+
+    def test_trip_rejects_waterlogged_passable_cover(self):
+        for y, waterlogged in ((75, True), (76, 'true')):
+            with self.subTest(y=y, waterlogged=waterlogged):
+                world = TripWorld(y=75, items={'stone_pickaxe': 1, 'furnace': 1})
+                world.blocks = {(0, 74, 0): 'grass_block', (0, y, 0): 'glow_lichen'}
+                get_block = world.get_block
+
+                def observe(pos):
+                    block = get_block(pos)
+                    if tuple(pos) == (0, y, 0):
+                        block['properties'] = {'waterlogged': waterlogged}
+                    return block
+
+                world.get_block = observe
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(iron.SmeltIron(count=12)._prepare_trip_entry(ex, state), ex)
+                self.assertEqual(blocked.exception.missing_predicate, 'dry_ground')
+                self.assertEqual(ex.acts, [])
+
     def test_unknown_deep_return_reserves_three_cuts_per_level(self):
         world = TripWorld(items={'stone_pickaxe': 1})
         ex, state = world.session()

@@ -152,7 +152,6 @@ SURFACE_START_TTL_S = 120.0
 _IRON_ROUTE_TTL_S = 60.0
 _IRON_ROUTE = "smelt_iron_route"
 _SURFACE_FLOORS = tuple(sorted(SOLID_SUPPORT))
-_SURFACE_CLEAR = AIR | PASSABLE_COVER
 _LAVA_BLOCKS = MINE_FLUIDS - WATER_BLOCKS
 _NOT_SURFACE_OBSTACLES = AIR | SOLID_SUPPORT | MINE_FLUIDS | {"", "unknown"}
 MAX_ORE_ROUTE_FAILURES = 3
@@ -343,16 +342,13 @@ def _has_surface_obstacle(ex: "Executor", cuts: Sequence[Cell]) -> bool:
 
 def _dry_prospect_start(ex: "Executor", cell: Cell, *, force: bool = False) -> bool:
     x, y, z = cell
-    floor, head = (x, y - 1, z), (x, y + 1, z)
     use_view = has_mining_view(ex)
-    blocks = mining_blocks(ex, (floor, cell, head), force=force and not use_view,
-                           max_age_s=MINING_PROBE_MAX_AGE_S if use_view else None)
-    return (
-        bare((blocks.get(floor) or {}).get("name")) in SOLID_SUPPORT
-        and all(bare((blocks.get(c) or {}).get("name")) in _SURFACE_CLEAR for c in (cell, head))
-        and not any((b.get("properties") or {}).get("waterlogged") in (True, "true") for b in blocks.values())
-        and any(safe_mine_column(ex, cut) and not column_has_water(ex, cut)
-                for cut in ((x + dx, y - 1, z + dz) for dx, dz in CARDINALS))
+    return dry_footing(
+        ex, cell, SOLID_SUPPORT, force=force and not use_view,
+        max_age_s=MINING_PROBE_MAX_AGE_S if use_view else None, allow_cover=True,
+    ) and any(
+        safe_mine_column(ex, cut) and not column_has_water(ex, cut)
+        for cut in ((x + dx, y - 1, z + dz) for dx, dz in CARDINALS)
     )
 
 
@@ -1638,7 +1634,7 @@ class SmeltIron(Skill):
         if origin in self._trip_return_path:
             return
         if (not is_in_known_mine(state, origin) and has_open_mine_ceiling(ex, origin)
-                and dry_footing(ex, origin, SOLID_SUPPORT)):
+                and dry_footing(ex, origin, SOLID_SUPPORT, allow_cover=True)):
             self._trip_exit_y = origin[1]
             self._trip_return_path.add(origin)
             return
@@ -1651,8 +1647,8 @@ class SmeltIron(Skill):
             if (entry[1] <= origin[1] or (self._trip_exit_y is not None and entry[1] < self._trip_exit_y - 3)
                     or not (route := self._trip_route(entry, origin))):
                 continue
-            if (dry_footing(ex, entry, SOLID_SUPPORT) and has_open_mine_ceiling(ex, entry)
-                    and all(dry_footing(ex, pos, SOLID_SUPPORT) for pos in route)):
+            if (dry_footing(ex, entry, SOLID_SUPPORT, allow_cover=True) and has_open_mine_ceiling(ex, entry)
+                    and all(dry_footing(ex, pos, SOLID_SUPPORT) for pos in route[1:])):
                 self._trip_exit_y = entry[1]
                 self._trip_return_path.update((entry, *route))
                 card_hit("C-237", "续接已走过且重验实底的返程阶梯")
@@ -1946,7 +1942,7 @@ class SmeltIron(Skill):
             return False
         for cell in route:
             self._trip_site(ex, state)
-            if not dry_footing(ex, cell, SOLID_SUPPORT):
+            if not dry_footing(ex, cell, SOLID_SUPPORT, allow_cover=True):
                 return False
             st = yield from move_local(ex, state, [cell[0] + .5, cell[1], cell[2] + .5],
                                        rng=0, max_distance=2, retries=0, stop_on=("hurt", "death"))

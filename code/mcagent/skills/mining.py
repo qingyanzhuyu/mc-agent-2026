@@ -15,7 +15,7 @@ from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
 from .items import (
-    AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, best_pickaxe,
+    AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, best_pickaxe,
     stack_remaining_durability,
 )
 from .mining_terrain import (
@@ -32,6 +32,7 @@ MINE_FLUIDS = WATER_BLOCKS | {"lava", "flowing_lava"}
 CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 PEEL_SURFACE = frozenset(("grass_block", "dirt", "coarse_dirt", "podzol", "leaf_litter"))
 _CLEAR_AIR = AIR - {"void_air"}
+_CLEAR_WITH_COVER = _CLEAR_AIR | PASSABLE_COVER
 _ColumnSnapshot = tuple[tuple[str, ...], bool, dict[Cell, dict]]  # Names, fluid-free, and observed blocks.
 BeforeMiningDig = Callable[[Cell], Generator[dict, None, bool | None]]
 _STONE_PICK_ONLY = frozenset({"stone_pickaxe"})
@@ -220,15 +221,18 @@ def _footing(ex: Executor, cell: Cell, *, force: bool = False, blocks: Mapping[C
             _dry_name(blocks.get(head) or {}))
 
 
-def _safe_footing(footing: tuple[str, str, str], solid: frozenset[str]) -> bool:
+def _safe_footing(footing: tuple[str, str, str], solid: frozenset[str], *, allow_cover: bool = False) -> bool:
     support, feet, head = footing
-    return support in solid and feet in _CLEAR_AIR and head in _CLEAR_AIR
+    clear = _CLEAR_WITH_COVER if allow_cover else _CLEAR_AIR
+    return support in solid and feet in clear and head in clear
 
 
 def dry_footing(ex: Executor, cell: Cell, solid: frozenset[str], *, force: bool | None = None,
-                blocks: Mapping[Cell, dict] | None = None, max_age_s: float | None = None) -> bool:
+                blocks: Mapping[Cell, dict] | None = None, max_age_s: float | None = None,
+                allow_cover: bool = False) -> bool:
+    """Check solid support and dry clearance; only opt-in stances admit passable cover."""
     return _safe_footing(_footing(ex, cell, force=max_age_s is None if force is None else force,
-                                  blocks=blocks, max_age_s=max_age_s), solid)
+                                  blocks=blocks, max_age_s=max_age_s), solid, allow_cover=allow_cover)
 
 
 def _spare_pick_planks(state: State, *, make_table: bool) -> dict[str, int] | None:
