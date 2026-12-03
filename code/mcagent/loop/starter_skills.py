@@ -54,7 +54,8 @@ from ..skills.pick_budget import (
 from ..skills.reach import settle_dry_landing
 from ..skills.reach_check import known_stair_route, log_base_stance, move_or_fallback, reach_hint
 from ..skills.recipes import (
-    CRAFT_EMPTY_RETRIES, EDIBLE_FOODS, KNOWN_TABLES, RECIPES, CraftWindowFault, _craft_needs_empty_slot,
+    CRAFT_EMPTY_RETRIES, EDIBLE_FOODS, EMERGENCY_HEAL_FOODS, KNOWN_TABLES, LAST_RESORT_FOODS, RECIPES,
+    CraftWindowFault, _craft_needs_empty_slot,
     check_craft_window_backoff, clear_craft_slot_before_request, craft_bag_counts, craft_once,
     confirm_craft_window, craft_recipe, craft_table_cooling, craft_window_backoff_reason, ensure_craft_slot,
     has_craft_materials,
@@ -697,7 +698,18 @@ def total_cobble(state: "State") -> int:
 
 
 def best_food(state: "State", *, exclude: Optional[str] = None) -> Optional[str]:
-    return next((f for f in EDIBLE_FOODS if f != exclude and state.count(f) >= 1), None)
+    hp = state.st.get("health")
+    if type(hp) in (int, float) and hp <= 10:
+        for item in EMERGENCY_HEAL_FOODS:
+            if item != exclude and state.count(item) > 0:
+                return item
+    for item in EDIBLE_FOODS:
+        if item != exclude and state.count(item) > 0:
+            return item
+    food = state.st.get("food")
+    if (type(hp) in (int, float) and hp <= 8) or (type(food) in (int, float) and food <= 6):
+        return next((item for item in LAST_RESORT_FOODS if item != exclude and state.count(item) > 0), None)
+    return None
 
 
 def eat_threat_reason(st: Mapping) -> str:
@@ -1323,6 +1335,9 @@ def _craft_field_gear_here(
         )
     return True
 
+_ALL_EAT_FOODS = (*EDIBLE_FOODS, *EMERGENCY_HEAL_FOODS, *LAST_RESORT_FOODS)
+
+
 
 @register
 class EatFood(Skill):
@@ -1330,7 +1345,7 @@ class EatFood(Skill):
     description = "食用背包食物恢复饱食度与血量"
     params = {}
     goal = "survive:eat"
-    cooldown_s = 10.0
+    cooldown_s = 3.0  # card_hit: 无（只缩短默认失败冷却）
     verified = "live"
 
     @classmethod
@@ -1340,22 +1355,22 @@ class EatFood(Skill):
         return "饱食度已满" if float(state.st.get("food", 20)) >= 20 else ("" if best_food(state) else "背包没有可食用食物")
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
-        self._food_before: Optional[float] = None
-        self._ate_confirmed: bool = False
-        self._food_count_before: Optional[int] = None
+        self._ate_confirmed = False
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
         item = best_food(state)
         if not item:
             raise Replan("背包没有可食用食物")
-        for attempt in range(2):
+        self._food_count_before = sum(state.count(f) for f in _ALL_EAT_FOODS)
+        bites = 0
+        retry_available = True
+        rejected_item = None
+        while bites < 3:
             st = state.st
             if reason := eat_threat_reason(st):
                 raise Replan(reason)
-            raw_food = st.get("food")
-            if isinstance(raw_food, (int, float)) and not isinstance(raw_food, bool):
-                self._food_before = float(raw_food)
-            before_cnt = self._food_count_before = sum(state.count(f) for f in EDIBLE_FOODS)
+            before_food = float(st.get("food", 20))
+            before_count = state.count(item)
             try:
                 res = ex.use_item(item)
             except Replan as err:
@@ -1364,56 +1379,75 @@ class EatFood(Skill):
                 if not isinstance(cause, ApiError) or cause.code != "missing_item" or str(err) != str(cause):
                     raise
                 state.invalidate_inventory()
-                if attempt > 0:
+                if not retry_available:
                     raise
+                retry_available = False
+                rejected_item = item  # The rejected slot can stay visible for the rest of this burst.
                 yield rec("use_item", item=item, error_code=cause.code)
                 state.refresh_inventory(ex.client)
-                replacement = best_food(state, exclude=item)
+                state.refresh_status(ex.client, max_age_s=0)
+                replacement = best_food(state, exclude=rejected_item)
                 if replacement is None:
                     raise
+                if not bites:
+                    self._food_count_before = sum(state.count(f) for f in _ALL_EAT_FOODS)
                 item = replacement
                 continue
-            if isinstance(res, dict):
-                fb, fa = res.get("food_before"), res.get("food")
-                if (
-                    isinstance(fb, (int, float)) and not isinstance(fb, bool)
-                    and isinstance(fa, (int, float)) and not isinstance(fa, bool)
-                    and float(fa) > float(fb)
-                ):
-                    self._ate_confirmed = True
+            fb, fa = res.get("food_before"), res.get("food")
+            receipt_confirms = type(fb) in (int, float) and type(fa) in (int, float) and fa > fb
             yield rec("use_item", res, item=item)
             state.invalidate_inventory()
             state.refresh_inventory(ex.client)
-            after_cnt = sum(state.count(f) for f in EDIBLE_FOODS)
-            # 若服务端回执已确认进食且饱食上升，但 Mineflayer 槽位扣减包延迟 50~150ms 未同步，
-            # 标脏背包避免下一拍用旧槽位重发 use_item 撞上 missing_item。
-            if self._ate_confirmed and after_cnt >= before_cnt:
-                state.invalidate_inventory()
+            after_count = state.count(item)
             st_after = state.refresh_status(ex.client, max_age_s=0) or {}
             cur_food_after = float(st_after.get("food", 20))
-            if (
-                self._ate_confirmed
-                or after_cnt < before_cnt
-                or cur_food_after >= 20
-                or (self._food_before is not None and cur_food_after > self._food_before)
-                or attempt > 0
-                or state.count(item) <= 0
-            ):
+            if not (receipt_confirms or after_count < before_count or cur_food_after > before_food):
+                # Preserve the single retry for a no-op immediately after closing a window.
+                if not retry_available or cur_food_after >= 20 or eat_threat_reason(st_after):
+                    break
+                retry_available = False
+                continue
+
+            self._ate_confirmed = True
+            bites += 1
+            if item in EMERGENCY_HEAL_FOODS:
+                card_hit("C-628", "低血优先进食金苹果")
+            elif item in LAST_RESORT_FOODS:
+                card_hit("C-628", "无其他食物时应急进食腐肉")
+            elif item in {
+                "cooked_rabbit", "pumpkin_pie", "rabbit_stew", "mushroom_stew", "beetroot_soup",
+                "honey_bottle", "dried_kelp", "cookie", "beetroot", "potato", "cod", "salmon", "rabbit",
+            }:
+                card_hit("C-628", f"食用原白名单未覆盖的 {item}")
+
+            # §4.5 可先确认饱食上涨，槽位扣减包还没到。不要拿旧槽位续吃。
+            slot_pending = after_count >= before_count
+            if slot_pending:
+                state.invalidate_inventory()
+            hp = st_after.get("health")
+            if (bites == 3 or eat_threat_reason(st_after) or type(hp) not in (int, float)
+                    or hp >= 16 or cur_food_after >= (20 if hp < 12 else 18)):
                 break
+            if slot_pending:
+                state.refresh_inventory(ex.client)
+                if state.count(item) >= before_count:
+                    state.invalidate_inventory()
+                    break
+            item = best_food(state, exclude=rejected_item)
+            if item is None:
+                break
+            card_hit("C-628", "残血且未达饱食目标，继续下一口")
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
         before_food = getattr(self, "_food_count_before", None)
         if before_food is None:
-            before_food = sum(before_counts.get(f, 0) for f in EDIBLE_FOODS)
-        after_food = sum(state.count(f) for f in EDIBLE_FOODS)
+            before_food = sum(before_counts.get(f, 0) for f in _ALL_EAT_FOODS)
+        after_food = sum(state.count(f) for f in _ALL_EAT_FOODS)
         cur_food = float((state.st or {}).get("food", 0))
-        ate_by_food_delta = (
-            getattr(self, "_ate_confirmed", False)
-            or (getattr(self, "_food_before", None) is not None and cur_food > float(self._food_before))
-        )
+        ate_confirmed = getattr(self, "_ate_confirmed", False)
         return (
             "eat_food 结束但食物未消耗且饱食度未满"
-            if (after_food >= before_food and cur_food < 20 and not ate_by_food_delta)
+            if (after_food >= before_food and cur_food < 20 and not ate_confirmed)
             else ""
         )
 
