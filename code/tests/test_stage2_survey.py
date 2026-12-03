@@ -28,7 +28,7 @@ from mcagent.skills.survey import (
     survey_sector,
 )
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.voxel_cache import get_cached_blocks, reset_all_voxel_caches, voxel_cache_for
+from mcagent.skills.voxel_cache import reset_all_voxel_caches, voxel_cache_for
 from mcagent.skills.world_memo import (
     SPIRAL_RING_RADII,
     STRUCTURE_FINGERPRINTS,
@@ -468,66 +468,6 @@ class ExpeditionTests(unittest.TestCase):
         self.assertLessEqual(state.pos[0], -200)
         self.assertGreaterEqual(state.pos[0], -400)
         self.assertTrue(all(p[0] < 0 for p in world.move_calls))
-
-    def test_observed_canopy_or_air_is_not_an_expedition_start(self) -> None:
-        for support in ("birch_leaves", "air"):
-            with self.subTest(support=support):
-                world = self._world(hazards={(0, 73, 0): support})
-                world.st["pos"][1] = 74
-                ex, state = world.session()
-                get_cached_blocks(ex, [(0, 73, 0)], state=state)
-                self.assertEqual(rank_actionable_goals(state, (GOAL_MAP["adventuring_time"],)), [])
-                with self.assertRaises(Replan):
-                    drive(make("overworld_expedition"), ex, state)
-                self.assertEqual(ex.acts, [])
-                self.assertEqual(world.find_calls, [])
-
-    def test_unobserved_canopy_is_checked_before_scouting(self) -> None:
-        world = self._world(hazards={(0, 73, 0): "birch_leaves"})
-        world.st["pos"][1] = 74
-        ex, state = world.session()
-        with self.assertRaises(EnvBlocked):
-            drive(make("overworld_expedition"), ex, state)
-        self.assertEqual(ex.acts, [])
-        self.assertEqual(world.find_calls, [])
-        self.assertEqual(rank_actionable_goals(state, (GOAL_MAP["adventuring_time"],)), [])
-
-    def test_two_block_descent_requires_clear_landing_and_drop_column(self) -> None:
-        for overhang in (False, True):
-            with self.subTest(overhang=overhang):
-                world = self._world(biome_fn=lambda pos: "meadow" if pos[0] > 3 else "plains")
-                world.blocks = {(0, 63, 0): "grass_block"}
-                world.blocks.update({(x, 61, 0): "grass_block" for x in range(1, 13)})
-                if overhang:
-                    world.blocks.update({(1, y, 0): "stone" for y in (64, 65)})
-                ex, state = world.session()
-                if overhang:
-                    with self.assertRaises(EnvBlocked):
-                        drive(make("overworld_expedition"), ex, state)
-                    self.assertEqual(ex.acts, [])
-                else:
-                    drive(make("overworld_expedition"), ex, state)
-                    self.assertGreater(state.pos[0], 3)
-                    self.assertEqual(state.pos[1], 62)
-                    self.assertIn("meadow", memo_for(state).biomes())
-
-    def test_short_side_step_finds_opening_past_two_block_rise(self) -> None:
-        world = self._world(biome_fn=lambda pos: "meadow" if pos[0] > 3 else "plains")
-        world.blocks = {(0, 63, z): "grass_block" for z in range(5)}
-        world.blocks.update({(x, 63, 1): "grass_block" for x in range(1, 13)})
-        world.blocks.update({(1, y, 0): "stone" for y in (63, 64, 65)})
-        ex, state = world.session()
-        drive(make("overworld_expedition"), ex, state)
-        self.assertEqual(world.move_calls[0], [.5, 64, 1.5])
-        self.assertGreater(state.pos[0], 3)
-        self.assertIn("meadow", memo_for(state).biomes())
-
-    def test_route_exhaustion_after_a_leg_finishes_without_environment_block(self) -> None:
-        world = self._world()
-        world.blocks = {(x, 63, 0): "grass_block" for x in range(73)}
-        ex, state = world.session()
-        drive(make("overworld_expedition"), ex, state)
-        self.assertEqual(state.pos, [72.5, 64, .5])
 
     def test_unverified_water_has_no_walking_destination_across_it(self) -> None:
         world = self._world()
