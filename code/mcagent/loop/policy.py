@@ -2048,6 +2048,7 @@ class RulePlanner:
             return None, "", eff_args
 
         if "camp_kit_backup" in missing:
+            _camp_plan.observe_camp_advancements(state, self.completed_advancements)
             if _camp_plan.is_near_camp(state, max_dist=96.0) and _camp_plan.has_surplus_for_deposit(
                 state, reservations=self.reservations
             ):
@@ -2528,18 +2529,24 @@ class RulePlanner:
             pickup = self._try_make("smelt_iron", {"collect_only": True}, state)
             if pickup is not None:
                 return PlanDecision(pickup, "rule", "附近铁锭熔炉租约即将到期，优先回炉取铁")
-        # Fixed objectives can defer their prerequisites for a nearby respawn resupply.
+        # Fixed objectives may resupply after death or top up the current diamond craft nearby.
+        _camp_plan.observe_camp_advancements(state, self.completed_advancements)
+        focused_diamonds = (
+            self.target_goal in ("shiny_gear", "prep_diamond_pickaxe") and _camp_plan.needs_camp_diamonds(state)
+        )
         if not self.target_goal or (
-            state.death_epoch > 0
-            and (
-                not best_pickaxe(state)
-                or (not has_equipped_armor(state) and not any(state.count(s) for s in _camp_plan.SWORD_ORDER))
-            )
+            (focused_diamonds or (
+                state.death_epoch > 0
+                and (not best_pickaxe(state)
+                     or (not has_equipped_armor(state) and not any(state.count(s) for s in _camp_plan.SWORD_ORDER)))
+            ))
             and withdraw_targets(state, max_eye_dist=24.0)
         ):
             wd = self._try_make("manage_camp_chest", {"mode": "withdraw"}, state)
             if wd is not None:
                 self._last_selected_goal_id = None
+                if focused_diamonds:
+                    return PlanDecision(wd, "rule", "从附近营地金库补齐当前目标的钻石")
                 if self.target_goal:
                     card_hit("C-432", "重生缺装且近处有可取补给，保留目标并优先取箱")
                 return PlanDecision(wd, "rule", "重生/缺装回营地箱取装备")
@@ -4182,6 +4189,7 @@ class CampaignPlanner:
         self.release_skill_materials()
         if not self.reservations.observe(state) and not state.inventory_dirty:
             self.reservations.reset(state)
+        _camp_plan.observe_camp_advancements(state, self.rules.completed_advancements)
         self._latch_mine_failure(state, recent_failures)
         choice = self._apply_pre_mine_food_gate(state, self._select_skill(state, recent_failures))
         choice = self._apply_pre_mine_wood_gate(state, choice)

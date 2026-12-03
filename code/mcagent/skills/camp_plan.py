@@ -5,8 +5,9 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING, Any, Optional
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
+from ..cardhit import card_hit
 from ..runtime import Replan
 from .items import PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from .pick_budget import PRE_MINE_LOG_EQUIV, iron_pick_reserve, pre_mine_wood_equivalent
@@ -117,6 +118,53 @@ VAULT_QUOTAS: tuple[tuple[str, int], ...] = (
     ("netherite_upgrade_smithing_template", 0), ("lapis_lazuli", 0), ("redstone", 0), ("emerald", 0),
 )
 _PLAIN_STACK_FIELDS = frozenset({"name", "count", "slot"})
+_WORKING_PICKS = ("copper_pickaxe", "stone_pickaxe")
+_DIAMOND_PICKS = frozenset(("diamond_pickaxe", "netherite_pickaxe"))
+_IRON_GRADE_PICKS = _DIAMOND_PICKS | {"iron_pickaxe"}
+_SHINY_GEAR_CONFIRMED: WeakSet[State] = WeakSet()
+
+
+def observe_camp_advancements(state: State, completed: Collection[str]) -> None:
+    # Sync server evidence instead of treating loss of the armor on death as lost advancement.
+    if "minecraft:story/shiny_gear" in completed:
+        _SHINY_GEAR_CONFIRMED.add(state)
+    else:
+        _SHINY_GEAR_CONFIRMED.discard(state)
+
+
+def _diamond_carry_target(state: State) -> int:
+    pick = best_pickaxe(state)
+    if pick not in _IRON_GRADE_PICKS:
+        return 0
+    if pick == "iron_pickaxe":  # Still needs the diamond pick, even if shiny_gear is done.
+        return 4
+    if state not in _SHINY_GEAR_CONFIRMED:
+        from .diamond import DIAMOND_ARMOR_ORDER, _already_has_gear
+
+        if not any(_already_has_gear(item, state) for item in DIAMOND_ARMOR_ORDER):
+            return 4
+    return 0
+
+
+def _diamond_deposit_hold(state: State, carried: int) -> int:
+    return min(carried, _diamond_carry_target(state)) if carried else 0
+
+
+def deposit_material_plan(state: State) -> tuple[tuple[str, int, str], ...]:
+    # Borrow only while the deposit is selected. A permanent hold would block the craft it feeds.
+    hold = _diamond_deposit_hold(state, state.count("diamond"))
+    if hold and (qty := hold - _reserved_item_counts(state, None).get("diamond", 0)) > 0:
+        return (("diamond", qty, "borrow"),)
+    return ()
+
+
+def _diamond_withdraw_count(state: State, stored: int) -> int:
+    return max(0, min(stored, _diamond_carry_target(state) - state.count("diamond"))) if stored else 0
+
+
+def needs_camp_diamonds(state: State) -> bool:
+    camp = memo_for(state).get_camp(dimension=state_dim(state)) or {}
+    return bool(_diamond_withdraw_count(state, (camp.get("stored_items") or {}).get("diamond", 0)))
 
 
 def state_snap(state: Any) -> Mapping[str, Any]:
@@ -226,7 +274,7 @@ def _restart_contents(stored: Mapping[str, int]) -> tuple[tuple[str, int], ...]:
     return recipe if all(stored.get(item, 0) >= qty for item, qty in recipe) else ()
 
 
-def _sound_restart_picks(state: State, item: str, min_uses: int) -> int:
+def _usable_bag_picks(state: State, item: str, min_uses: int) -> int:
     total = 0
     for stack in state.inventory.get("items") or ():
         if not isinstance(stack, Mapping) or bare(stack.get("name")) != item:
@@ -241,7 +289,7 @@ def _restart_deposit(state: State, reserved: Mapping[str, int], stored: Mapping[
     if (state_dim(state) != "overworld" or state.inventory_dirty
             or best_pickaxe(state) != "stone_pickaxe" or _restart_contents(stored)):
         return []
-    stone = _sound_restart_picks(state, "stone_pickaxe", 32) - reserved.get("stone_pickaxe", 0)
+    stone = _usable_bag_picks(state, "stone_pickaxe", 32) - reserved.get("stone_pickaxe", 0)
     if stone < 1:
         return []
     stick_hold = max(reserved.get("stick", 0), iron_pick_reserve(state, "stick"))
@@ -264,7 +312,7 @@ def _restart_deposit(state: State, reserved: Mapping[str, int], stored: Mapping[
     if not stored:
         if keeps_spare({}, stone - 1):
             return [("stone_pickaxe", 1)]
-        if _sound_restart_picks(state, "wooden_pickaxe", 8) > reserved.get("wooden_pickaxe", 0) and keeps_spare({}, stone):
+        if _usable_bag_picks(state, "wooden_pickaxe", 8) > reserved.get("wooden_pickaxe", 0) and keeps_spare({}, stone):
             return [("wooden_pickaxe", 1)]
     tagged_wood = next((p for p in PLANK_ITEMS if stored.get(p, 0)), None)
     choices = (tagged_wood,) if tagged_wood else ((None,) if table_ready else PLANK_ITEMS)
@@ -289,6 +337,21 @@ def restart_withdraw_plan(state: State, stored: Mapping[str, int], kit: Mapping 
     return package if all(stored.get(p, 0) >= n for p, n in package) else ()
 
 
+def _pick_deposit_plan(state: State, reserved: Mapping[str, int]) -> list[tuple[str, int]]:
+    if best_pickaxe(state) in _IRON_GRADE_PICKS:
+        for pick in _WORKING_PICKS:
+            if not (usable := _usable_bag_picks(state, pick, 1)):
+                continue
+            # Window put selects by name, prioritizing the best plain tool (§4.9).
+            # Limit what can leave so even the worst selection cannot remove every usable copy.
+            keep = state.count(pick) - usable + 1
+            if keep > reserved.get(pick, 0):
+                reserved = {**reserved, pick: keep}
+                card_hit("C-578", f"存仓清单保留掘道备镐 {pick}")
+            break
+    return _excess_best_one(state, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, reserved=reserved)
+
+
 def compute_deposit_plan(
     state: State, *, reservations: ReservationBook | None = None, include_bulk: bool | None = None,
     restart_stock: Mapping[str, int] | None = None, restart_table: bool = False,
@@ -297,7 +360,7 @@ def compute_deposit_plan(
     reserved = _reserved_item_counts(state, reservations)
     if restart_stock is not None:
         return _restart_deposit(state, reserved, restart_stock, restart_table)
-    plan = _excess_best_one(state, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, reserved=reserved)
+    plan = _pick_deposit_plan(state, reserved)
     plan.extend(_excess_best_one(state, SWORD_ORDER, STONE_OR_BETTER_SWORDS, reserved=reserved))
     if (shields := state.count("shield") - (1 + reserved.get("shield", 0))) > 0:
         plan.append(("shield", shields))
@@ -312,7 +375,12 @@ def compute_deposit_plan(
             if avail > 0:
                 plan.append((food, avail))
     for item, quota in VAULT_QUOTAS:
-        avail = state.count(item) - quota - reserved.get(item, 0)
+        carried = state.count(item)
+        keep = reserved.get(item, 0)
+        if item == "diamond" and (hold := _diamond_deposit_hold(state, carried)):
+            keep = max(keep, hold)
+            card_hit("C-578", f"存仓清单保留 {hold} 颗钻石供钻石护体或钻石镐")
+        avail = carried - quota - keep
         if avail > 0:
             plan.append((item, avail))
     es = empty_slot_count(state)
@@ -336,7 +404,12 @@ def compute_deposit_plan(
 def has_surplus_for_deposit(state: "State", *, reservations: Optional["ReservationBook"] = None) -> bool:
     """判断当前是否携带足够触发营地存箱的未预留高价值/满包/富余物资。"""
     reserved = _reserved_item_counts(state, reservations)
-    unres = lambda it: max(0, state.count(it) - reserved.get(it, 0))
+    def unres(item):
+        carried = state.count(item)
+        keep = reserved.get(item, 0)
+        if item == "diamond":
+            keep = max(keep, _diamond_deposit_hold(state, carried))
+        return max(0, carried - keep)
     if (
         unres("iron_ingot") >= 8
         or unres("raw_iron") >= 12
@@ -410,6 +483,9 @@ def compute_withdraw_plan(
                     need_planks -= take
         if (need_coal := max(0, 4 - state.count("coal") - state.count("charcoal"))) > 0 and stored.get("coal", 0) > 0:
             plan.append(("coal", min(need_coal, stored["coal"])))
+    if take := _diamond_withdraw_count(state, stored.get("diamond", 0)):
+        plan.append(("diamond", take))
+        card_hit("C-578", f"取箱清单补回 {take} 颗钻石，随身最多四颗")
     return plan
 
 

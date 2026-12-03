@@ -26,6 +26,7 @@ from .camp_plan import (
     adjacent_to_any_chest as _adjacent_to_any_chest, aggregate_container as _aggregate_container,
     clear_deposit_failure, deposit_chest_fused, record_deposit_failure,
     armor_equip_slot_for, classify_chest_role, compute_deposit_plan, compute_withdraw_plan, deposit_limits,
+    deposit_material_plan,
     empty_slot_count, restart_kit_for, restart_withdraw_plan,
     has_chest_or_materials as _has_chest_or_materials, has_surplus_for_deposit,
     is_near_camp, is_protected_cell as _is_protected_cell, needs_camp_withdraw,
@@ -701,6 +702,10 @@ class ManageCampChest(Skill):
     params = {"mode": Param(str, "营地操作模式", default="deposit", choices=(
         "deposit", "withdraw", "setup", "recover_corpse", "deposit_restart",
     ))}
+
+    @classmethod
+    def material_plan(cls, args: dict, state: State) -> tuple[tuple[str, int, str], ...]:
+        return deposit_material_plan(state) if args["mode"] == "deposit" else ()
 
     @classmethod
     def blocked(cls, state: "State") -> str:

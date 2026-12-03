@@ -646,6 +646,26 @@ class CampPureHelpersTests(unittest.TestCase):
         )
         self.assertEqual(compute_deposit_plan(exact_quota_state), [])
 
+    def test_deposit_keeps_one_usable_working_pick_besides_best_pick(self):
+        for copper_uses, expected in ((30, {"stone_pickaxe": 2}), (0, {"copper_pickaxe": 1, "stone_pickaxe": 1})):
+            with self.subTest(copper_uses=copper_uses):
+                state = _make_state()
+                state.set_inventory({"items": [
+                    {"name": "iron_pickaxe", "count": 1, "slot": 0},
+                    {"name": "stone_pickaxe", "count": 1, "slot": 1, "durability_used": 89},
+                    {"name": "stone_pickaxe", "count": 1, "slot": 2},
+                    {"name": "copper_pickaxe", "count": 1, "slot": 3, "durability": [copper_uses, 190]},
+                ]})
+                self.assertEqual(dict(compute_deposit_plan(state)), expected)
+
+    def test_diamond_deposit_retains_goal_progress_but_stores_surplus(self):
+        state = _make_state(items={"iron_pickaxe": 1, "diamond": 3})
+        self.assertEqual(compute_deposit_plan(state), [])
+        self.assertFalse(has_surplus_for_deposit(state))
+        state = _make_state(items={"iron_pickaxe": 1, "diamond": 6, "diamond_boots": 1})
+        self.assertEqual(compute_deposit_plan(state), [("diamond", 2)])
+        self.assertTrue(has_surplus_for_deposit(state))
+
     def test_has_surplus_for_deposit_thresholds(self):
         self.assertTrue(has_surplus_for_deposit(_make_state(items={"iron_ingot": 8})))
         self.assertTrue(has_surplus_for_deposit(_make_state(items={"diamond": 3})))
@@ -706,6 +726,18 @@ class CampPureHelpersTests(unittest.TestCase):
         )
         enough_edible_state = _make_state(items={"apple": 6})  # edible=6 >= 6 -> skip food
         self.assertEqual(compute_withdraw_plan(enough_edible_state, {"cooked_beef": 10}), [])
+
+    def test_withdraw_diamonds_for_pending_gear_only_up_to_four(self):
+        for bag, stored, expected in (
+            ({"iron_pickaxe": 1, "diamond": 2}, 2, [("diamond", 2)]),
+            ({"iron_pickaxe": 1, "diamond": 3}, 8, [("diamond", 1)]),
+            ({"diamond_pickaxe": 1}, 1, [("diamond", 1)]),
+            ({"iron_pickaxe": 1, "diamond": 4}, 8, []),
+            ({"diamond_pickaxe": 1, "diamond_boots": 1}, 8, []),
+            ({"stone_pickaxe": 1, "diamond": 2}, 8, []),
+        ):
+            with self.subTest(bag=bag, stored=stored):
+                self.assertEqual(compute_withdraw_plan(_make_state(items=bag), {"diamond": stored}), expected)
 
     def test_needs_camp_withdraw_and_is_near_camp(self):
         state = _make_state(pos=(10.0, 64.0, 0.0), items={})
@@ -1090,21 +1122,19 @@ class ManageCampChestSkillTests(unittest.TestCase):
 
         # 验证身上恰好保留随身配额
         self.assertEqual(state.count("iron_pickaxe"), 1)
-        self.assertEqual(state.count("stone_pickaxe"), 0)
+        self.assertEqual(state.count("stone_pickaxe"), 1)
         self.assertEqual(state.count("iron_sword"), 1)
         self.assertEqual(state.count("iron_chestplate"), 1)
         self.assertEqual(state.count("cooked_beef"), 12)
         self.assertEqual(state.count("iron_ingot"), 4)
-        self.assertEqual(state.count("diamond"), 0)
+        self.assertEqual(state.count("diamond"), 3)
         self.assertEqual(state.count("obsidian"), 0)
 
         expected_stored = {
             "iron_pickaxe": 1,
-            "stone_pickaxe": 1,
             "iron_chestplate": 1,
             "cooked_beef": 3,
             "iron_ingot": 6,
-            "diamond": 3,
             "obsidian": 4,
         }
         self.assertEqual(world.containers[chest], expected_stored)
@@ -1383,7 +1413,8 @@ class ManageCampChestSkillTests(unittest.TestCase):
         drive(ManageCampChest(mode="withdraw"), ex, state)
         self.assertEqual(state.count("iron_pickaxe"), 1)
         self.assertEqual(state.count("iron_ingot"), 4)
-        self.assertEqual(world.containers[new_chest], {"diamond": 3})
+        self.assertEqual(state.count("diamond"), 3)
+        self.assertEqual(world.containers[new_chest], {})
         self.assertEqual(memo.get_camp()["chest"], list(kit))
 
     def test_full_deposit_does_not_expand_without_safe_support(self):
@@ -1794,6 +1825,30 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertEqual(state.count("iron_pickaxe"), 1)
         self.assertEqual(world.containers[kit], kit_stock)
         self.assertEqual(memo.get_camp()["stored_items"], kit_stock)
+
+    def test_shiny_gear_objective_refills_diamonds_from_vault_before_crafting(self):
+        kit, vault = (2, 64, 0), (0, 64, 2)
+        world = CampGridWorld(
+            blocks={**self._flat_floor(), kit: "chest", vault: "barrel"},
+            items={"iron_pickaxe": 1, "diamond": 2},
+            containers={kit: {}, vault: {"diamond": 5}},
+        )
+        world.st["is_day"] = True
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(kit, chests={"kit": kit, "vault": vault})
+        memo.update_camp_stored({"diamond": 5}, role="vault")
+        planner = CampaignPlanner(target_goal="shiny_gear")
+        planner.rules.completed_advancements.add("minecraft:story/mine_diamond")
+
+        decision = planner.select(state, [])
+        self.assertEqual((decision.skill.name, decision.skill.args), ("manage_camp_chest", {"mode": "withdraw"}))
+        drive(decision.skill, ex, state)
+        self.assertEqual(state.count("diamond"), 4)
+        self.assertEqual(memo.get_camp()["chest_items"]["vault"], {"diamond": 3})
+        self.assertFalse(ManageCampChest(mode="withdraw").can_start(state))
+        next_skill = planner.select(state, []).skill
+        self.assertEqual((next_skill.name, next_skill.args), ("craft_diamond_gear", {"item": "diamond_boots"}))
 
     def test_recover_corpse_collects_drops_clears_death_and_rejects_lava(self):
         drops = [
