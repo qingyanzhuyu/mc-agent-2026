@@ -248,6 +248,42 @@ class BatchDigAndWoodTests(unittest.TestCase):
         self.assertEqual(world.moves, [(stance, 12.0)])
         self.assertEqual(world.digs, [(low, True)])
 
+    def test_wood_switches_logs_after_single_dig_recovery_fails(self):
+        first = (2, 64, 0)
+        for spare in ((0, 64, 3), (2, 65, 0)):
+            with self.subTest(spare=spare):
+                world = BatchWorld({
+                    first: "oak_log", spare: "oak_log", (0, 63, 0): "dirt", (1, 63, 0): "dirt",
+                })
+                world.dig_failures[first] = "dig_unconfirmed"
+                ex, state = world.session()
+
+                drive(GatherWood(count=1), ex, state)
+
+                self.assertEqual(world.digs, [(first, True), (first, True), (spare, True)])
+                self.assertEqual(state.count("oak_log"), 1)
+                self.assertTrue(voxel_cache_for(state).is_unreachable(
+                    "gather_wood", first, dimension="overworld", stance_cell=(1, 64, 0),
+                ))
+                self.assertFalse(memo_for(state).is_blocked(first, dimension="overworld", category="wood"))
+
+    def test_wood_cools_exhausted_unconfirmed_log_even_from_another_stance(self):
+        first = (2, 64, 0)
+        world = BatchWorld({first: "oak_log", (0, 63, 0): "dirt", (1, 63, 0): "dirt"})
+        world.dig_failures[first] = "dig_unconfirmed"
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, "dig_unconfirmed"):
+            drive(GatherWood(count=1), ex, state)
+        self.assertTrue(memo_for(state).is_blocked(
+            first, dimension="overworld", category="wood", error_code="dig_unconfirmed",
+        ))
+
+        world.st["pos"] = [0.5, 64.0, 0.5]
+        with self.assertRaises(EnvBlocked):
+            drive(GatherWood(count=1), ex, state)
+        self.assertEqual(world.digs, [(first, True), (first, True)])
+
     def test_wood_keeps_per_log_collection_across_trunk_gaps(self):
         trunk = [(2, y, 0) for y in (64, 66, 68)]
         world = BatchWorld(dict.fromkeys(trunk, "oak_log"))
