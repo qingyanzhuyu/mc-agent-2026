@@ -306,10 +306,12 @@ class SurfaceReturnTest(unittest.TestCase):
 
     def test_unconfirmed_cut_rechecks_then_finishes_padded_tread(self):
         cut = (1, 60, 0)
+        off_center = (0.35, START[1], START[2])
         for broken_on_first_attempt in (True, False):
             with self.subTest(broken_on_first_attempt=broken_on_first_attempt):
+                route = (off_center, EAST) if broken_on_first_attempt else (off_center, START, EAST)
                 world = ExitWorld({**FLOOR, (1, 58, 0): "stone", cut: "dirt"},
-                                  {"cobblestone": 1}, route=(START, EAST))
+                                  {"cobblestone": 1}, start=off_center, route=route)
                 ex, state = self.session(world, (ENTRY, (-0.5, 60, 0.5), START))
                 dig = world.dig
                 attempts = []
@@ -320,6 +322,8 @@ class SurfaceReturnTest(unittest.TestCase):
                         if broken_on_first_attempt:
                             dig(pos, collect=collect, stop_on=stop_on)
                         raise ApiError("dig_unconfirmed", "server confirmation timed out")
+                    if tuple(world.st["pos"]) != START:
+                        raise ApiError("dig_unconfirmed", "position out of sync")
                     return dig(pos, collect=collect, stop_on=stop_on)
 
                 with patch.object(world, "dig", side_effect=lose_first_confirmation), patch("time.sleep"):
@@ -328,7 +332,9 @@ class SurfaceReturnTest(unittest.TestCase):
                 self.assertEqual(attempts, [(cut, False, ("hurt", "death"))] * (1 if broken_on_first_attempt else 2))
                 self.assertNotIn("mine_tread_failed", [r["op"] for r in records])
                 self.assertEqual(world.placed, [("cobblestone", (1, 59, 0))])
+                self.assertEqual(world.moves.count(START), 0 if broken_on_first_attempt else 1)
                 self.assertEqual(world.moves[-1], EAST)
+                self.assertFalse(surface_return._mine(state).failed_steps)
                 self.assertEqual(records[-1]["op"], "surface_confirmed")
 
     def test_unconfirmed_cut_stops_after_one_retry_or_safety_preemption(self):
@@ -336,7 +342,7 @@ class SurfaceReturnTest(unittest.TestCase):
         step = mine_exit_steps.Step(cut, cuts=(cut,))
         for preempt in (False, True):
             with self.subTest(preempt=preempt):
-                world = ExitWorld({**FLOOR, (1, 59, 0): "stone", cut: "dirt"})
+                world = ExitWorld({**FLOOR, (1, 59, 0): "stone", cut: "dirt"}, route=(START, START))
                 ex, state = world.session()
                 guard = surface_return._Guard(ex, state)
                 outcome = []
@@ -360,7 +366,31 @@ class SurfaceReturnTest(unittest.TestCase):
 
                 self.assertEqual(dig.call_count, 1 if preempt else 2)
                 self.assertEqual(world.blocks[cut], "dirt")
-                self.assertEqual(world.moves, [])
+                self.assertEqual(world.moves, [] if preempt else [START])
+
+    def test_failed_cut_recenter_does_not_blacklist_the_tread(self):
+        cut, off_center = (1, 60, 0), (0.25, START[1], START[2])
+
+        class UnreliableRecenterWorld(ExitWorld):
+            def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+                if tuple(pos or ()) == START and false_receipt:
+                    self.moves.append(START)
+                    return {"pos": list(START)}  # Actual position in /status did not change.
+                return super().move_to(x, z, y, entity_id, rng, pos, timeout, stop_on=stop_on)
+
+        for false_receipt in (False, True):
+            with self.subTest(false_receipt=false_receipt):
+                world = UnreliableRecenterWorld({**FLOOR, (1, 58, 0): "stone", cut: "dirt"},
+                                                {"cobblestone": 1}, start=off_center)
+                ex, state = self.session(world, (ENTRY, (-0.5, 60, 0.5), START))
+                with (patch.object(world, "dig", side_effect=ApiError("dig_unconfirmed", "position out of sync")) as dig,
+                      patch("time.sleep"), self.assertRaises(Replan) as err):
+                    drive(ReturnToSurface(), ex, state)
+
+                self.assertEqual(base.failure(err.exception)[0], "replan" if false_receipt else "path_not_found")
+                self.assertEqual(dig.call_count, 1)
+                self.assertEqual(world.moves[-1], START)
+                self.assertFalse(surface_return._mine(state).failed_steps)
 
     def test_failed_control_recenters_retries_and_then_uses_exact_move(self):
         off_center = (0.5, 59, 0.32)

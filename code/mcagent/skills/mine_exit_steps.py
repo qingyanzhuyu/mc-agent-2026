@@ -16,12 +16,12 @@ from .items import (
     AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare, is_clear_space, is_safe_solid_floor, pick_placeable,
     total_placeable,
 )
-from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
+from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick, recenter_for_dig
 from .mining_terrain import has_mining_view, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
 from .night_shelter import hostile_clear
 from .ore_ledger import required_picks_for_ore
-from .sightline import DIG_EYE_REACH, Cell, can_reach_block, feet_pos
+from .sightline import DIG_EYE_REACH, Cell, block_cell, can_reach_block, feet_pos
 from .voxel_cache import get_block_snapshot
 
 STOP_ON = ("hurt", "death")
@@ -680,34 +680,50 @@ def execute_run(guard, origin, run):
     return guard.landing()
 
 
-def _recover_step_dig(guard, origin, p, expected):
-    """A late §4.2 block update can clear a tread after the failed receipt."""
+def _recover_step_dig(guard, origin, p, expected, *, support, retry):
+    """Adopt a late update or re-center before a single retry (§4.1–4.2)."""
     ex = guard.ex
-    if guard.landing()[1] != origin:
-        return False
+    point = list(center(origin))
+
+    def stance():
+        st = guard.check()
+        if (st.get("on_ground") is not True or block_cell(st["pos"]) != origin
+                or st.get("jumping") or st.get("held_controls")
+                or not footing(origin, read(ex, stance_cells(origin)))):
+            raise Replan("返表凿阶未确认，原脚格不适合回中")
+        return st
+
+    guard.check()
     try:
         block = get_block_snapshot(ex.client, list(p), force=True)
     except ApiError as err:
-        if err.code == "not_loaded":
-            return False
-        raise
-    if not clear(block):
-        if name(block) != expected:
-            return False
+        if err.code != "not_loaded":
+            raise
+        raise Replan("返表凿阶未确认，目标区块未加载") from err
+    if not clear(block) and name(block) == expected:
         time.sleep(0.2)
-        st, current = guard.landing()
-        if current != origin:
-            return False
-        blocks = read(ex, faces(p))
-        if not clear(blocks[p]):
-            if name(blocks[p]) != expected or not _safe_cut(ex, st, p, blocks):
-                return False
+        stance()
+        checks = (*faces(p), *support)
+        blocks = read(ex, checks)
+        block = blocks[p]
+        if name(block) == expected and _can_cut(p, block):
             guard.check()
-            card_hit("C-516", "凿阶未确认，原站位复核后仅补挖一次")
-            return (yield from action("dig", lambda: ex.dig(
-                list(p), collect=False, stop_on=STOP_ON, retries=0), p))
-    card_hit("C-516", "凿阶未确认后复查已净空，继续登阶")
-    return True
+            card_hit("C-576", "返表凿阶未确认且目标仍在，先回原脚格中心")
+            yield from recenter_for_dig(ex, point)
+            st = stance()
+            if math.dist(feet_pos(st), point) > 0.15:
+                raise Replan("返表凿阶回中未确认落点")
+            blocks = read(ex, checks)
+            block = blocks[p]
+            if (name(block) == expected and _safe_cut(ex, st, p, blocks)
+                    and (not support or floor(blocks[support[0]]) and _stable_roof(blocks[above(p, 1)]))):
+                guard.check()
+                card_hit("C-516", "凿阶未确认，原站位复核后仅补挖一次")
+                return (yield from retry())
+    if clear(block):
+        card_hit("C-516", "凿阶未确认后复查已净空，继续登阶")
+        return True
+    raise Replan("返表凿阶未确认，目标或支撑已变化，重新观察")
 
 
 def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_link=False):
@@ -750,19 +766,22 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
                 rock_left -= 1
             elif not capable_picks(pick_stock(state), hard, reserve=reserve) or not harvestable(ex, p, blocks[p]):
                 return origin, "采掘条件变化或剩余硬块超出余镐预算"
+        if last_link and n not in _SOFT:
+            card_hit("C-474", "仅破开通往已核验矿道或工位的最后一阶硬岩")
+        if not last_link and dest[1] > origin[1] and p == above(origin, 3):
+            card_hit("C-453", "起跳前预清已核验干燥且余镐足够的顶板")
+        reason = "mine_exit_last_link" if last_link else "mine_surface_tread"
+
+        def retry():
+            return action("dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON, retries=0),
+                          p, reason=reason, allow_no_drops=last_link)
+
+        dug = yield from guard.flow(action(
+            "dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON, retries=0 if last_link else 2), p,
+            reason=reason, allow_no_drops=last_link,
+            recover_unconfirmed=lambda: _recover_step_dig(guard, origin, p, n, support=support, retry=retry)))
         if last_link:
-            if n not in _SOFT:
-                card_hit("C-474", "仅破开通往已核验矿道或工位的最后一阶硬岩")
-            dug = yield from guard.flow(action("dig", lambda: ex.dig(
-                list(p), collect=False, stop_on=STOP_ON, retries=0), p, reason="mine_exit_last_link",
-                allow_no_drops=True))
             dug = dug and clear(read(ex, (p,))[p])
-        else:
-            if dest[1] > origin[1] and p == above(origin, 3):
-                card_hit("C-453", "起跳前预清已核验干燥且余镐足够的顶板")
-            dug = yield from guard.flow(action(
-                "dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON), p,
-                recover_unconfirmed=lambda: _recover_step_dig(guard, origin, p, n)))
         state.refresh_inventory(ex.client)
         if not dug:
             return guard.landing()[1], "凿阶未确认"

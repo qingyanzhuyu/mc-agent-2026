@@ -1299,6 +1299,7 @@ class MineDiamond(Skill):
         dest, evidence = yield from mine_step(
             ex, state, landing, allowed_picks=picks, collect_ores=(), after_dig=observe_cut,
             before_dig=guard_descent_cut if before_dig is not None else None,
+            recenter_unconfirmed=True,
         )
         if evidence:
             return False

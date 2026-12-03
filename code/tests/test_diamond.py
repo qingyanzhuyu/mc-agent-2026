@@ -389,6 +389,42 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[(0, -54, 0)], "stone")
         world.assert_exhausted()
 
+    def test_unconfirmed_descent_cut_recenters_before_retrying_same_block(self):
+        deep_ore = (2, -54, 0)
+        off_center = [0.32, START[1], START[2]]
+        world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
+                             blocks={**dict.fromkeys(CUTS, "deepslate"), (1, -55, 0): "deepslate",
+                                     deep_ore: "deepslate_diamond_ore"})
+        world.st["pos"] = off_center
+
+        def dig(world, *, pos, collect, **kwargs):
+            if world.st["pos"] == off_center:
+                raise ApiError("dig_unconfirmed", "position out of sync")
+            return _dig("diamond" if collect else None)(world, pos=pos)
+
+        def recenter(world, *, pos, rng, timeout, stop_on, **kwargs):
+            self.assertEqual((tuple(pos), rng, timeout, stop_on), (START, 0, 3, ("hurt", "death")))
+            world.st["pos"] = pos
+            return {"pos": pos}
+
+        def descend(world, *, pos, **kwargs):
+            self.assertEqual(tuple(pos), (1.5, -54.0, 0.5))
+            world.st["pos"] = pos
+            world.exposed.append(deep_ore)
+            return {"pos": pos}
+
+        world.queue("dig", dig, dig, dig, dig, dig)
+        world.queue("move_to", recenter, descend)
+        ex, state = world.session()
+        with patch("mcagent.skills.mining.time.sleep"):
+            steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([r["op"] for r in steps], ["dig", "move_to", "dig", "dig", "dig", "move_to", "dig"])
+        self.assertEqual(steps[0]["error_code"], "dig_unconfirmed")
+        self.assertEqual([tuple(r["pos"]) for r in steps if r["op"] == "dig"], [CUTS[0], *CUTS, deep_ore])
+        self.assertEqual(state.count("diamond"), 1)
+        world.assert_exhausted()
+
     def test_descent_cuts_side_ore_without_pickup_moving_the_bot(self):
         origin, landing = (0, 24, 0), (1, 23, 0)
         start, dest = [0.5, 24.0, 0.5], [1.5, 23.0, 0.5]

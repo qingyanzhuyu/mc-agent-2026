@@ -460,6 +460,18 @@ def _recenter_stance(ex: Executor, state: State, dest: list[float], *, landing: 
     return state.refresh_status(ex.client, max_age_s=0)
 
 
+def recenter_for_dig(ex: Executor, point: list[float]) -> Generator[dict, None, None]:
+    """Bounded same-cell move before retrying an unconfirmed cut (§4.1–4.2)."""
+    try:
+        result = ex.move_to(pos=point, rng=0, timeout=3, retries=0, stop_on=("hurt", "death"))
+    except Replan as err:
+        yield rec("move_to", pos=point, reason="dig_position_resync", error_code=failure(err)[0])
+        raise
+    yield rec("move_to", result, pos=point, reason="dig_position_resync")
+    if cause := result.get("interrupted_by") or result.get("dimension_changed"):
+        raise Replan("凿阶回中被打断或切换维度") from ApiError("interrupted", str(cause))
+
+
 def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
               allowed_picks: frozenset[str] = STONE_OR_BETTER_PICKS,
               solid: frozenset[str] = SOLID_SUPPORT,
@@ -471,6 +483,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
               known_air: Collection[Sequence[int]] = (),
               spare_pick_reserved: Collection[tuple[int, int]] | None = None,
               before_action: Callable[[dict, Cell | None], None] | None = None,
+              recenter_unconfirmed: bool = False,
               ) -> Generator[dict, None, tuple[list[float] | None, Any]]:
     """Descend one column and pass the confirmed landing status to after_step.
 
@@ -481,6 +494,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     before_dig(cell) may yield; only False vetoes with MineStepUnsafe("budget").
     Guarded cuts do not collect drops, seal caves, or craft spare picks.
     An unconfirmed cut may be retried once at the original stance, with a fresh budget check.
+    recenter_unconfirmed requires a precise move within the original footing before that retry.
     before_action(status, cell) runs just before a cut; cell is None before descent.
     """
     if len(pos) != 3 or any(type(axis) is not int for axis in pos):
@@ -584,18 +598,31 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                     raise
                 block = observe_block(ex, cell, force=True)
                 if _dry_name(block) == name and block.get("diggable") is not False:
-                    # Unlike nav.dig_with_recovery, the staircase cannot change its stance.
+                    if recenter_unconfirmed:
+                        if not dry_footing(ex, origin, solid) or not recovery_status_ok(state.st):
+                            raise Replan("采钻凿阶未确认，原脚格不适合回中")
+                        home = [cx + 0.5, float(cy), cz + 0.5]
+                        card_hit("C-576", "采钻凿阶未确认且目标仍在，先回原脚格中心")
+                        yield from recenter_for_dig(ex, home)
+                        status = state.refresh_status(ex.client, max_age_s=0)
+                        if (not recovery_status_ok(status) or math.dist(status["pos"], home) > 0.15
+                                or not dry_footing(ex, origin, solid)):
+                            raise Replan("采钻凿阶回中未确认安全落点")
                     if before_dig is not None:
                         state.refresh_inventory(ex.client)
                         if (yield from before_dig(cell)) is False:
                             raise MineStepUnsafe("budget", "探矿阶梯补挖余量不足，停止开凿") from exc
                         status = state.refresh_status(ex.client, max_age_s=0)
                         if not recovery_status_ok(status):
+                            if recenter_unconfirmed:
+                                raise Replan("采钻凿阶回中后站位或作业状态变化")
                             raise
                         _require_mining_pick(ex, state, status, picks, receipt_pick)
                     column = _mine_column(ex, pos, force=True)
                     check_column(status, column, "补挖前")
                     if not can_reach_block(ex, status, cell, reject_waterlogged=True):
+                        if recenter_unconfirmed:
+                            raise Replan("采钻凿阶回中后切削目标不可达，重新观察")
                         raise
                     block = observe_block(ex, cell, force=True)
                     if (_dry_name(block) == name and block.get("diggable") is not False
@@ -606,6 +633,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             if _dry_name(block) in _CLEAR_AIR and recovery_status_ok(state.st):
                 card_hit("C-506", "探矿阶梯复查确认目标已清空，跳过补挖")
                 return {"dug": name, "confirmed_by": "get_block"}
+            if recenter_unconfirmed:
+                raise Replan("采钻凿阶未确认，目标或作业状态已变化，重新观察")
             raise
 
     def restore_stance(status: dict, column: _ColumnSnapshot, phase: str, message: str,
