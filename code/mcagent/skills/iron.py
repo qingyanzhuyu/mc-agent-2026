@@ -2935,7 +2935,7 @@ class SmeltIron(Skill):
         backtracks = 0
         water_plug_failures = 0
         water_blocked = False
-        cave_limited = False
+        blocked_heading: tuple[int, int] | None = None
         has_deep_excluded = any(p[1] <= start[1] - 4 for p in excluded.points)
         if existing_shaft is not None and not has_deep_excluded:
             heading = (int(existing_shaft["heading"][0]), int(existing_shaft["heading"][1]))
@@ -3098,6 +3098,7 @@ class SmeltIron(Skill):
                     visited.clear()
                     heading = self._initial_heading(start, excluded.points)
                     backtracks = stance_retries = water_plug_failures = 0
+                    blocked_heading = None
                     shaft_start_step = completed_steps
                     existing_shaft = None
                     seed_shaft = track_primary = can_seed_shaft(after_shore=True)
@@ -3121,6 +3122,11 @@ class SmeltIron(Skill):
                     if dx or dz:
                         preferred = (1 if dx > 0 else -1, 0) if abs(dx) >= abs(dz) else (0, 1 if dz > 0 else -1)
                 dirs = (preferred,) + tuple(d for d in CARDINALS if d != preferred)
+                side_dirs = ()
+                if blocked_heading is not None:
+                    blocked_axis = 0 if blocked_heading[0] else 1
+                    side_dirs = tuple(d for d in dirs if not d[blocked_axis])
+                    dirs = side_dirs + tuple(d for d in dirs if d[blocked_axis])
                 columns = [(x + dx, y - 1, z + dz) for dx, dz in dirs]
                 sealed = _sealed_cave_columns(ex, state, cave_edges, origin, columns)
                 cuts = [cut for cut in columns if (cut[0], cut[2]) not in visited]
@@ -3153,7 +3159,9 @@ class SmeltIron(Skill):
                         card_hit("C-235", "无未冷却的安全落脚方向，挂起探铁")
                         raise _iron_route_blocked(origin, cooled_hops[0], "探矿阶梯没有未冷却的安全落脚方向")
                 if pos is None:
-                    cave_limited |= bool(sealed)
+                    if sealed and blocked_heading is None:
+                        bx, _, bz = next(cut for cut in columns if cut in sealed)
+                        blocked_heading = (bx - x, bz - z)
                     # 水路绕行可能在身体高度拆掉同一封堵格。
                     has_water = (not sealed and not start_excluded and not cooled_cuts
                                  and any(column_has_water(ex, cut) for cut in available))
@@ -3219,6 +3227,7 @@ class SmeltIron(Skill):
                         resume_target = None
                         visited.clear()
                         completed_steps = shaft_start_step = backtracks = water_plug_failures = stance_retries = 0
+                        blocked_heading = None
                         heading = self._initial_heading(start, excluded.points)
                         existing_shaft = None
                         seed_shaft = track_primary = can_seed_shaft()
@@ -3228,13 +3237,14 @@ class SmeltIron(Skill):
                     elif start_excluded:
                         local_blocked = True
                         break
-                    if not (has_water or cave_limited) and (
+                    if not has_water and blocked_heading is None and (
                         y <= _IRON_BRANCH_MAX_Y or (high_shaft and y <= _IRON_BAND_TOP)
                     ):
                         break  # Search this dry level before backing out of the iron band.
                     # 沿已验证的阶梯后退一级尝试侧向分支。
-                    if len(waypoints) >= 2 and backtracks < 2:
-                        if sealed and origin != block_cell(waypoints[-1]):
+                    retreat_limit = 4 if blocked_heading is not None else 2
+                    if len(waypoints) >= 2 and backtracks < retreat_limit:
+                        if blocked_heading is not None and origin != block_cell(waypoints[-1]):
                             break
                         prev = waypoints[-2]
                         remember_trail()
@@ -3245,6 +3255,8 @@ class SmeltIron(Skill):
                         if block_cell(status.get("pos") or state.pos) != previous_cell:
                             raise Replan("未确认退到上一阶，保留原阶梯轨迹供退出")
                         backtracks += 1
+                        if backtracks > 2:
+                            card_hit("C-574", "已封自然洞口受阻，确认回退到第三级或第四级")
                         if start_y > SHALLOW_IRON_Y and previous_cell[1] > y:
                             # Use spare capacity first; never add more than the confirmed rise.
                             needed = completed_steps + previous_cell[1] - SHALLOW_IRON_Y
@@ -3330,6 +3342,9 @@ class SmeltIron(Skill):
                     raise
                 stance_retries = 0
                 heading = (pos[0] - x, pos[2] - z)
+                if heading in side_dirs:
+                    card_hit("C-574", "回退后沿已封洞口的正交方向确认下阶")
+                blocked_heading = None
                 waypoints.append(dest)
                 completed_steps += 1
                 if high_shaft:
@@ -3412,6 +3427,7 @@ class SmeltIron(Skill):
         branch_empty = False
         incomplete_branch = False
         branch_top = _IRON_BAND_TOP if high_shaft else _IRON_BRANCH_MAX_Y
+        cave_limited = blocked_heading is not None
         searched_layer = not (water_blocked or local_blocked or cave_limited) and cur_end[1] <= branch_top
         if searched_layer:
             def skip_target(cell) -> bool:

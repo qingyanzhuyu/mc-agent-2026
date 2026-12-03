@@ -23,8 +23,8 @@ from mcagent.skills import reach
 from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell, move_local
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
-    TRIP_MINING_SECONDS, SmeltIron, _OreExclusions, _UnsafeOreBatch, _cool_iron_route,
-    _exhausted_shafts_for, _flooded_chunks_for, _prospect_step_limit, reset_iron_memo,
+    TRIP_MINING_SECONDS, SmeltIron, _OreExclusions, _UnsafeOreBatch, _cave_edges_for,
+    _cool_iron_route, _exhausted_shafts_for, _flooded_chunks_for, _prospect_step_limit, reset_iron_memo,
 )
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
@@ -311,6 +311,69 @@ class MineStairRetreatTests(unittest.TestCase):
         self.assertEqual(blocked.exception.missing_predicate, "exposed_iron")
         self.assertEqual(retreat_ranges, [0.4])
         self.assertEqual(block_cell(state.pos), (0, 41, 0))
+
+    def test_prospect_backs_past_sealed_cave_and_branches_at_y16(self):
+        side = [(7, 22 - z, z) for z in range(1, 7)]
+        blocked_cut, plug = (11, 18, 0), (11, 20, 0)
+        ore = (8, 16, 6)
+        for sealed, bypass, retreat_count in ((True, True, 3), (True, False, 4), (False, False, 2)):
+            with self.subTest(sealed=sealed, bypass=bypass):
+                # A dry dead end at Y=19 now branches in place instead of retreating.
+                start_y = 29 if sealed else 30
+                east = [(x, start_y - x, 0) for x in range(1, 11)]
+                blocks = {(x, y + dy, z): "stone"
+                          for x, y, z in east + (side if bypass else []) for dy in (-1, 0, 1, 2)}
+                blocks[(0, start_y - 1, 0)] = "stone"
+                if sealed:
+                    blocks.update({plug: "cobblestone", (12, 20, 0): "cave_air"})
+                if bypass:
+                    blocks.update({(8, 15, 6): "stone", ore: "iron_ore", (8, 17, 6): "stone"})
+                world = ProspectingWorld(blocks=blocks, exposed_after={ore: (8, 17, 6)})
+                world.st["pos"][1] = float(start_y)
+                ex, state = world.session()
+                # The next two retreat stances have no supported side route, even without a plug of their own.
+                if sealed:
+                    _cave_edges_for(state, state.world_scope())[(east[-1], blocked_cut)] = (plug, math.inf)
+
+                flow = SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False)
+                if bypass:
+                    drive(flow, ex)
+                    self.assertEqual(memo_for(state).get_mine_shaft()["branch_index"], {"16": 1})
+                else:
+                    reason = "遇到已封自然洞口" if sealed else "安全阶梯探矿仍未发现"
+                    with self.assertRaisesRegex(EnvBlocked, reason):
+                        drive(flow, ex)
+                moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves, east + east[-2::-1][:retreat_count] + (side if bypass else []))
+                if sealed:
+                    self.assertEqual(world.blocks[plug], "cobblestone")
+
+    def test_prospect_prefers_side_cut_over_viable_collinear_cut_after_cave_retreat(self):
+        approach, fork, tip = (1, 25, -1), (1, 24, 0), (2, 23, 0)
+        reverse, side = (0, 23, 0), (1, 23, 1)
+        blocked_cut, plug = (3, 22, 0), (3, 24, 0)
+        blocks = {(x, y + dy, z): "stone"
+                  for x, y, z in (approach, fork, tip, reverse) for dy in (-1, 0, 1, 2)}
+        blocks.update({(0, 25, -1): "stone", plug: "cobblestone", (4, 24, 0): "cave_air"})
+        world = ProspectingWorld(blocks=blocks, exposed_after={side: (1, 24, 1)})
+        world.st["pos"] = [0.5, 26.0, -0.5]
+        ex, state = world.session()
+        _cave_edges_for(state, state.world_scope())[(tip, blocked_cut)] = (plug, math.inf)
+        move = world.move_to
+
+        def move_and_open_new_cut(*args, pos, **kwargs):
+            receipt = move(*args, pos=pos, **kwargs)
+            if block_cell(pos) == tip:
+                # Script a side column becoming available after the first pass through the fork.
+                world.blocks.update({(1, y, 1): "stone" for y in range(22, 26)})
+                world.blocks[side] = "iron_ore"
+            return receipt
+
+        world.move_to = move_and_open_new_cut
+        drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
+        moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves, [approach, fork, tip, fork, side])
+        self.assertEqual(state.count("raw_iron"), 1)
 
 
 class MineObservationTests(unittest.TestCase):
