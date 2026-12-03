@@ -14,10 +14,12 @@ from .base import failure, rec
 from .camp_plan import is_protected_cell
 from .items import (
     AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare, is_clear_space, is_safe_solid_floor, pick_placeable,
+    total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
 from .mining_terrain import has_mining_view, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
+from .night_shelter import hostile_clear
 from .ore_ledger import required_picks_for_ore
 from .sightline import DIG_EYE_REACH, Cell, can_reach_block, feet_pos
 from .voxel_cache import get_block_snapshot
@@ -31,6 +33,9 @@ _UNSAFE = mine_return._FALLING_ROOF | {"void_air", "powder_snow", "fire", "soul_
                                       "campfire", "soul_campfire", "pointed_dripstone", "suspicious_sand", "suspicious_gravel"}
 _FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | {"bedrock", "obsidian"}
 PICK_RESERVE = 6
+PILLAR_RESERVE = 2
+MIN_PILLAR_RISE = 3
+MAX_PILLAR_RISE = 24
 _MIN_ASCENT_RUN = 3
 _MAX_ASCENT_RUN = 4
 LEVEL_BYPASS_HOPS = 3
@@ -190,6 +195,122 @@ def remember_failure(ex, origin, step, failed):
     cells.update(p for cut in step.cuts for p in faces(cut))
     observed = read(ex, sorted(cells))
     failed[origin, dest] = {p: fingerprint(b) for p, b in observed.items() if name(b)}
+
+
+def _pillar_air(block):
+    return name(block) in AIR and dry(block)
+
+
+def pillar_landings(ex, origin, limit, *, sky_open):
+    """Yield actual side landings, not arbitrary heights in an already open sky column."""
+    x, y, z = origin
+    sides = tuple((x + dx, y, z + dz) for dx, dz in CARDINALS)
+    if sky_open:
+        # A walkable or one-step exit at the bottom is not a trapped open pit.
+        near = read(ex, (above(side, h) for side in sides for h in (-1, 0, 1, 2)))
+        if any(footing(above(side, h), near) for side in sides for h in (0, 1)):
+            return
+        # A rim must continue down to the pit wall, not be a roof over open ground.
+        sides = tuple(side for side in sides if floor(near[side]))
+        if not sides:
+            return
+    column = tuple(above(origin, h) for h in range(-1, limit + 3))
+    blocks = read(ex, column)
+    if not floor(blocks[column[0]]):
+        return
+    first_blocked = next((p[1] for p in column[1:] if not _pillar_air(blocks[p])), y + limit + 3)
+    # At the apex, the player's head briefly enters the third block above takeoff.
+    limit = first_blocked - y - 3
+    for h in range(max(0, limit)):
+        if is_protected_cell(above(origin, h)):
+            limit = h
+            break
+    if limit < MIN_PILLAR_RISE:
+        return
+    side_blocks = read(ex, (above(side, h) for side in sides for h in range(MIN_PILLAR_RISE - 1, limit + 2)))
+    for h in range(MIN_PILLAR_RISE, limit + 1):
+        for side in sides:
+            if footing(dest := above(side, h), side_blocks):
+                yield dest
+
+
+def pillar_threat_clear(st):
+    return hostile_clear(st, 8.0)
+
+
+def _pillar_centered(pos, cell):
+    x, _, z = center(cell)
+    # Keep the swept standing box within the tested column, including status rounding.
+    return abs(pos[0] - x) <= 0.15 and abs(pos[2] - z) <= 0.15
+
+
+def _pillar_place_window(guard, cell, support, blocks):
+    deadline = time.monotonic() + 0.85  # Bound the wait to roughly one held-jump cycle.
+    while True:
+        st = guard.check()
+        pos = feet_pos(st)
+        rise = pos[1] - cell[1]
+        if (not pillar_threat_clear(st) or not _pillar_centered(pos, cell)
+                or not -0.05 <= rise <= 1.5 or st.get("held_controls") or st.get("jumping") is False):
+            return False
+        if (st.get("on_ground") is False and rise >= 1.05
+                and not overlaps_player_aabb(pos, cell)):
+            return can_reach_block(guard.ex, st, support, reach=DIG_EYE_REACH, reject_waterlogged=True, cache=blocks)
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def execute_pillar(guard, origin, dest):
+    """§4.11: hold jump, place one verified pad per takeoff, then step onto the rim."""
+    ex = guard.ex
+    st, actual = guard.landing()
+    if actual != origin or not pillar_threat_clear(st):
+        return st, actual
+    if not _pillar_centered(feet_pos(st), origin):
+        point = center(origin)
+        yield from guard.flow(action("move_to", lambda: ex.move_to(
+            pos=list(point), rng=0, timeout=4, retries=0, stop_on=STOP_ON), point, reason="mine_pillar_recenter"))
+        st, actual = guard.landing()
+        if actual != origin or not _pillar_centered(feet_pos(st), origin) or not pillar_threat_clear(st):
+            return st, actual
+    yield from guard.flow(_build_pillar(guard, origin, dest))
+    st, actual = guard.landing()
+    if actual == (origin[0], dest[1], origin[2]) and pillar_threat_clear(st):
+        yield from _move_step(guard, actual, dest, PICK_RESERVE, clear_roof=False)
+        return guard.landing()
+    return st, actual
+
+
+def _build_pillar(guard, origin, dest):
+    ex, state = guard.ex, guard.state
+    try:
+        ex.posture(jump=True)
+        for y in range(origin[1], dest[1]):
+            cell = origin[0], y, origin[2]
+            state.refresh_inventory(ex.client)
+            if total_placeable(state) < dest[1] - y + PILLAR_RESERVE:
+                break
+            support = above(cell, -1)
+            body = tuple(above(cell, dy) for dy in range(4))
+            blocks = read(ex, (support, *body))
+            if (is_protected_cell(cell) or not floor(blocks[support])
+                    or not all(_pillar_air(blocks[p]) for p in body)
+                    or not _pillar_place_window(guard, cell, support, blocks)):
+                break
+            item = pick_placeable(state)
+            if cell == origin:
+                card_hit("C-519", "已核验腾空与干燥承重，开始在脚下垫柱返表")
+            if not (yield from action("place", lambda: ex.place(item, pos=list(cell), stop_on=STOP_ON),
+                                      cell, reason="mine_pillar_up")):
+                break
+    finally:
+        try:
+            latest = state.refresh_status(ex.client, max_age_s=0)
+            if latest.get("ready") and latest.get("alive") and state.world_scope() == guard.scope[0]:
+                ex.posture(jump=False)
+        except (ApiError, Replan):
+            pass  # Session recovery owns posture if the gateway is no longer reachable.
 
 
 class StepSearch:

@@ -56,6 +56,43 @@ class ExitWorld(RichGridWorld):
         return super().place(item, pos, stop_on=stop_on)
 
 
+PIT_BOTTOM = (0.5, 56, 0.5)
+PIT_TOP = (0.5, 69, 0.5)
+PIT_EXIT = (1.5, 69, 0.5)
+
+
+class PillarExitWorld(ExitWorld):
+    """Script takeoff and landing observations around the real Executor/place contract."""
+
+    def __init__(self, *, stock=20, overhead=None, covered=False):
+        blocks = {(0, 55, 0): "stone"}
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            blocks.update({(dx, y, dz): "stone" for y in range(56, 69)})
+        blocks[1, 68, 0] = "grass_block"
+        if covered:
+            blocks[0, 73, 0] = "stone"
+        if overhead:
+            blocks[0, 62, 0] = overhead
+        super().__init__(blocks, {"cobblestone": stock}, start=PIT_BOTTOM, route=(PIT_TOP, PIT_EXIT))
+        self.rest_y = PIT_BOTTOM[1]
+
+    def posture(self, sneak=None, shield=None, *, jump=None):
+        result = super().posture(sneak, shield, jump=jump)
+        if jump:
+            self.rest_y = round(self.st["pos"][1])
+        if jump is not None:
+            self.st.update(on_ground=not jump)
+            self.st["pos"][1] = self.rest_y + (1.2 if jump else 0)
+        return result
+
+    def place(self, item, pos=None, *, stop_on=None):
+        result = super().place(item, pos, stop_on=stop_on)
+        if self.st["jumping"] and tuple(pos) == (0, self.rest_y, 0):
+            self.rest_y += 1
+            self.st["pos"][1] = self.rest_y + 1.2
+        return result
+
+
 class SurfaceReturnTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
@@ -66,6 +103,95 @@ class SurfaceReturnTest(unittest.TestCase):
         memo_for(state).set_mine_shaft(ENTRY, lowest_pos=START)
         mine_return.record_mine_trail(state, trail or (ENTRY, START), scope=state.world_scope())
         return ex, state
+
+    def test_pillars_out_of_dry_pit_without_digging_or_confirming_the_bottom(self):
+        for covered in (False, True):
+            with self.subTest(covered=covered):
+                world = PillarExitWorld(covered=covered)
+                ex, state = world.session()
+                surface_return.remember_underground(state)
+                surface_return.observe_surface_return(ex, state)
+                self.assertIsNone(surface_return.confirmed_surface(state))
+
+                records = drive(ReturnToSurface(), ex, state)
+
+                self.assertEqual(world.placed, [("cobblestone", (0, y, 0)) for y in range(56, 69)])
+                self.assertEqual(world.cuts, [])
+                self.assertEqual(world.moves, [PIT_EXIT])
+                self.assertEqual(records[-1]["op"], "surface_confirmed")
+                self.assertEqual(surface_return.confirmed_surface(state), (1, 69, 0))
+                self.assertFalse(world.st["jumping"])
+
+    def test_pillars_to_verified_covered_waypoint_then_continues_out(self):
+        outside = (2.5, 70, 0.5)
+        world = PillarExitWorld(covered=True)
+        world.blocks.update({(1, 73, 0): "stone", (2, 69, 0): "stone"})
+        world.blocks.update({(x, 70, z): "stone" for x, z in ((-1, 0), (0, 1), (0, -1))})
+        world.edges.add((PIT_EXIT, outside))
+        ex, state = world.session()
+        mine_return.record_mine_trail(state, (outside, PIT_EXIT, PIT_BOTTOM), scope=state.world_scope())
+
+        records = drive(ReturnToSurface(), ex, state)
+
+        self.assertEqual(len(world.placed), 13)
+        self.assertEqual(world.moves[-2:], [PIT_EXIT, outside])
+        self.assertEqual(world.cuts, [])
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(surface_return.confirmed_surface(state), (2, 70, 0))
+
+    def test_pillar_does_not_start_without_reserve_or_dry_clearance(self):
+        for stock, overhead in ((14, None), (20, "water")):
+            with self.subTest(stock=stock, overhead=overhead):
+                world = PillarExitWorld(stock=stock, overhead=overhead)
+                ex, state = world.session()
+                surface_return.remember_underground(state)
+                if overhead:
+                    with self.assertRaises(EnvBlocked):
+                        drive(ReturnToSurface(), ex, state)
+                else:
+                    drive(ReturnToSurface(), ex, state)
+                self.assertEqual(world.placed, [])
+
+    def test_nearby_hostile_blocks_pillar_even_with_armor(self):
+        world = PillarExitWorld()
+        world.st.update(armor_points=8, nearest_hostile={"name": "zombie", "dist": 7.9})
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+
+        drive(ReturnToSurface(), ex, state)
+
+        self.assertEqual(world.placed, [])
+        self.assertEqual(tuple(world.st["pos"]), PIT_BOTTOM)
+
+    def test_rejected_pillar_does_not_confirm_the_trapped_bottom(self):
+        class RefusedPlace(PillarExitWorld):
+            def place(self, item, pos=None, *, stop_on=None):
+                self.placed.append((item, tuple(pos)))
+                raise ApiError("blocked_by_self", "jump window closed before placement")
+
+        world = RefusedPlace()
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+        with self.assertRaises(EnvBlocked):
+            drive(ReturnToSurface(), ex, state)
+        self.assertEqual(world.placed, [("cobblestone", (0, 56, 0))])
+        self.assertFalse(world.st["jumping"])
+        self.assertIsNone(surface_return.confirmed_surface(state))
+
+    def test_pillar_stops_after_interrupted_place_and_releases_jump(self):
+        class HurtOnPlace(PillarExitWorld):
+            def place(self, item, pos=None, *, stop_on=None):
+                return {**super().place(item, pos, stop_on=stop_on), "interrupted_by": "hurt"}
+
+        world = HurtOnPlace()
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+        with self.assertRaises(Replan) as interrupted:
+            drive(ReturnToSurface(), ex, state)
+        self.assertEqual(interrupted.exception.__cause__.code, "interrupted")
+        self.assertEqual(world.placed, [("cobblestone", (0, 56, 0))])
+        self.assertFalse(world.st["jumping"])
+        self.assertIsNone(surface_return.confirmed_surface(state))
 
     def test_reconnects_beyond_four_hops_without_recrafting_healthy_pick(self):
         route = (START, *((0.5 - i, 58, 0.5) for i in range(1, 6)), (-5.5, 59, 0.5), (-6.5, 60, 0.5))

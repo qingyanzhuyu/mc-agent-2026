@@ -227,6 +227,25 @@ def _sky_obstruction(ex, cell):
     return None
 
 
+def _pillar_exit(ex, state, st, cell, obstruction, known=()):
+    """Prefer an exposed rim; a verified landing on the old route is also useful."""
+    limit = min(steps.MAX_PILLAR_RISE, total_placeable(state) - steps.PILLAR_RESERVE, 317 - cell[1])
+    if obstruction is not None:
+        limit = min(limit, obstruction[1] - cell[1] - 3)
+    if limit < steps.MIN_PILLAR_RISE or not steps.pillar_threat_clear(st):
+        return None
+    known_exit = None
+    for dest in steps.pillar_landings(ex, cell, limit, sky_open=obstruction is None):
+        try:
+            if _sky_obstruction(ex, dest) is None:
+                return dest
+        except _MissingVoxels:
+            pass
+        if obstruction is not None and known_exit is None and dest in known:
+            known_exit = dest
+    return known_exit
+
+
 def _edge_footing(ex, st, cell, blocks):
     """Verify an already grounded stance whose center column has no floor."""
     support, feet, head = steps.stance_cells(cell)
@@ -339,6 +358,7 @@ def observe_surface_return(ex, state) -> None:
     mine.next_probe, mine.probe_cell = now + _PROBE_S, cell
     if hold is not None and not hold.released and now < hold.retry_at:
         mine.next_probe = min(mine.next_probe, hold.retry_at)
+    pillar_retry = False
     try:
         if unresolved:
             if not mine_return.is_underground_in_mine(ex, state):
@@ -355,12 +375,21 @@ def observe_surface_return(ex, state) -> None:
         edge = not surface_footing and _edge_footing(ex, st, cell, blocks)
         if (surface_footing or edge) and _sky_obstruction(ex, cell) is None:
             fresh = state.refresh_status(ex.client, max_age_s=0)
-            if (_rest_cell(fresh) == cell and mine.scope == _scope(state) and not _danger(state, fresh)
-                    and (not edge or feet_pos(fresh) == feet_pos(st))):
+            if (_rest_cell(fresh) != cell or mine.scope != _scope(state) or _danger(state, fresh)
+                    or (edge and feet_pos(fresh) != feet_pos(st))):
+                return
+            if not edge:
+                state.refresh_inventory(ex.client)
+            if edge or _pillar_exit(ex, state, fresh, cell, None) is None:
                 _confirm(state, mine, cell)
                 if edge:
                     card_hit("C-517", "挂起探测核验边缘邻格承重和露天，解除地下门控")
-            return
+                return
+            # Sky over the bottom of a trapped pit is not a surface landing.
+            if hold is None:
+                mine.pending = True
+                return
+            pillar_retry = True
         if hold is None:
             if not has_usable_pick(state) and footing and not state.inventory_dirty:
                 station = _worksites(ex, state, st, (), mine)
@@ -380,7 +409,8 @@ def observe_surface_return(ex, state) -> None:
         if not ready_inventory:
             return
         changed = _hold_changed(ex, state, st, cell, mine, hold)
-        retry = not hold.released and now >= hold.retry_at and (hold.no_resupply or has_usable_pick(state))
+        retry = (not hold.released and now >= hold.retry_at
+                 and (pillar_retry or hold.no_resupply or has_usable_pick(state)))
     except _MissingVoxels:
         return
     except ApiError as err:
@@ -625,6 +655,7 @@ class ReturnToSurface(Skill):
         tried_known = False
         repairs = 0
         relocated = set()
+        tried_pillars = set()
         allow_batch = True
         for _ in range(_ASCENT_STEP_BUDGET):
             mine.walked.add(cell)
@@ -641,7 +672,14 @@ class ReturnToSurface(Skill):
                 if current != cell:
                     cell = current
                     continue
-            if obstruction is None:
+            column = cell[::2]
+            if column not in tried_pillars and (dest := _pillar_exit(ex, state, st, cell, obstruction, mine.known)):
+                tried_pillars.add(column)
+                st, actual = yield from steps.execute_pillar(guard, cell, dest)
+                if actual != cell:
+                    cell = actual
+                    continue
+            if obstruction is None and column not in tried_pillars:
                 st, landed = guard.landing()
                 if landed != cell:
                     cell = landed
@@ -650,7 +688,8 @@ class ReturnToSurface(Skill):
                 yield rec("surface_confirmed", pos=list(cell))
                 return
             search = steps.StepSearch(ex, mine.known, mine.walked, mine.failed_steps, mine.reserved, total_placeable(state))
-            search.read((obstruction,))
+            if obstruction is not None:
+                search.read((obstruction,))
             route, job, batched = search.open_route(cell, batch=allow_batch)
             allow_batch = True
             if batched:
