@@ -19,6 +19,7 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import (
     CONTACT_FIRE_BLOCKS, Replan, effective_hostile_flee_dist, fire_contact_cells, has_equipped_armor,
+    lower_melee_out_of_reach, safety_proximity_hostile,
 )
 from . import nav, nav_control
 from .base import failure, rec
@@ -1610,6 +1611,7 @@ def _resolve_flee_vector(
 ) -> tuple[float, float, Optional[list[float]]]:
     """计算远离 18 格内全部敌对生物的单位逃离向量，避免避开近怪时直冲远程骷髅/苦力怕或从干地跳入水中。"""
     ents = _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=18)
+    st = state.st if state is not None else None
     attacker_id: Optional[int] = None
     if state is not None:
         try:
@@ -1623,6 +1625,9 @@ def _resolve_flee_vector(
     nearest_d = float("inf")
     has_close_creeper = False
     for ent in ents:
+        if st is not None and lower_melee_out_of_reach(state, st, ent):
+            card_hit("C-481", "逃生选向不被脚下的近战怪牵引")
+            continue
         ep = _valid_vec3(ent.get("pos"))
         if ep is None:
             continue
@@ -2749,7 +2754,7 @@ def _flee_close_melee(
         if (st.get("alive") is False or st.get("in_water") or st.get("submerged") or st.get("in_lava")
                 or str(st.get("dimension") or "overworld") != dim):
             return False
-        hostile = st.get("nearest_hostile")
+        hostile = safety_proximity_hostile(state, st, filter_neutral=False)
         if not hostile:
             return True
         if not isinstance(hostile, dict):
@@ -2796,7 +2801,7 @@ def _flee_close_melee(
         after_pos = _valid_vec3(after.get("pos"))
         if after_pos is None:
             return False
-        after_dist = (after.get("nearest_hostile") or {}).get("dist")
+        after_dist = safety_proximity_hostile(state, after, filter_neutral=False).get("dist")
         gained = isinstance(after_dist, (int, float)) and after_dist > dist + 0.35
         hp, after_hp = st.get("health"), after.get("health")
         hurt = (interrupted == "hurt" or getattr(state, "last_hurt_at", 0.0) > hurt_at
@@ -2827,7 +2832,7 @@ def _flee_hostile(
     dim = str(st.get("dimension") or "overworld")
     cache = voxel_cache_for(state)
 
-    hostile = st.get("nearest_hostile") or {}
+    hostile = safety_proximity_hostile(state, st, filter_neutral=False)
     h_name = bare(hostile.get("name")).strip().lower() if isinstance(hostile, dict) else ""
     h_dist_raw = hostile.get("dist") if isinstance(hostile, dict) else None
     h_dist = float(h_dist_raw) if isinstance(h_dist_raw, (int, float)) and not isinstance(h_dist_raw, bool) else 99.0
@@ -2863,7 +2868,8 @@ def _flee_hostile(
 
     # 无敌对生物时的 void_risk 脱险：禁止执行盲目 12 格 move_to + 悬崖疾跑跳，仅就近踏上已确认实心干地
     if (not (st.get("in_water") or st.get("submerged")) and not hostile
-            and not _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=18)):
+            and not any(not lower_melee_out_of_reach(state, st, ent) for ent in
+                        _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=18))):
         fx, fy, fz = block_cell([px, py, pz])
         under = _read_block(cache, ex.client, (fx, fy - 1, fz), dim)
         if st.get("on_ground") is True and under is not None and is_safe_solid_floor(under):
@@ -4212,7 +4218,7 @@ def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator
         return (yield from _douse_or_escape_lava(ex, state))
     if intent == "flee":
         st = _refresh_status(ex, state)
-        if isinstance(st.get("nearest_hostile"), dict) and st["nearest_hostile"]:
+        if safety_proximity_hostile(state, st, filter_neutral=False):
             from .combat_eval import counterattack_hostile, decide_combat_or_flee
 
             decision = decide_combat_or_flee(ex, state)

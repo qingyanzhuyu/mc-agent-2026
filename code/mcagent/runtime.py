@@ -18,6 +18,7 @@ import os
 import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import requests
@@ -611,10 +612,10 @@ class State:
         return copy.deepcopy(self.last_hurt_info)
 
     @_locked
-    def confirmed_hurt_entity(self) -> dict | None:
+    def confirmed_hurt_entity(self, max_age_s: float = _SAFETY_ENTITY_TTL_S) -> dict | None:
         """§3.6 的真实伤害来源，不使用 likely_attacker 或跨作用域的旧事件。"""
         if (self._hurt_entity_at > self._entity_evidence_since
-                and time.monotonic() - self._hurt_entity_at <= _SAFETY_ENTITY_TTL_S):
+                and time.monotonic() - self._hurt_entity_at <= max_age_s):
             return copy.deepcopy(self.last_hurt_info.get("source_entity"))
         return None
 
@@ -1450,36 +1451,105 @@ def _creeper_urgent_distance(s: State, st: dict, config: RuntimeConfig) -> float
     return base
 
 
-def _mob_name(entity: dict) -> str:
+def _mob_name(entity: Mapping) -> str:
     return str(entity.get("name") or "").strip().lower().removeprefix("minecraft:")
 
 
-def safety_proximity_hostile(s: State, st: dict, *, config: RuntimeConfig | None = None) -> dict:
+# §3.5 doesn't expose mob equipment: drowned and piglins can carry ranged weapons.
+_GROUND_MELEE_MOBS = frozenset({
+    "creeper", "zombie", "husk", "zombie_villager", "vindicator", "piglin_brute", "zombified_piglin",
+})
+_MELEE_VERTICAL_GAP = 3.0
+_MELEE_SCAN_AGE_S = 0.75
+_MELEE_OBSERVATION_RADIUS = 14
+
+
+def _same_hostile(left: Mapping, right: Mapping) -> bool:
+    return (type(left.get("id")) is int and type(right.get("id")) is int and left["id"] == right["id"]
+            and _mob_name(left) == _mob_name(right))
+
+
+def _dry_grounded(st: dict) -> bool:
+    return (st.get("on_ground") is True and not st.get("in_water") and not st.get("submerged")
+            and not st.get("in_lava") and not st.get("in_vehicle"))
+
+
+def lower_melee_out_of_reach(
+    state: State, st: dict, mob: Mapping, *, max_hurt_age_s: float = _SAFETY_ENTITY_TTL_S,
+) -> bool:
+    """Do not treat a ground-only mob as an immediate threat from its current level."""
+    if _mob_name(mob) not in _GROUND_MELEE_MOBS or not _dry_grounded(st):
+        return False
+    pos, mob_pos = st.get("pos"), mob.get("pos")
+    if not (_move_position(pos) and _move_position(mob_pos) and pos[1] - mob_pos[1] >= _MELEE_VERTICAL_GAP):
+        return False
+    confirmed_hurt = getattr(state, "confirmed_hurt_entity", None)
+    attacker = confirmed_hurt(max_hurt_age_s) if callable(confirmed_hurt) else None
+    return not (attacker and _same_hostile(mob, attacker))
+
+
+def needs_lower_melee_observation(st: dict) -> bool:
+    """§3.1 nearest_hostile normally lacks the §3.5 position needed for this decision."""
+    raw = st.get("nearest_hostile")
+    if not isinstance(raw, dict) or _mob_name(raw) not in _GROUND_MELEE_MOBS or not _dry_grounded(st):
+        return False
+    dist = raw.get("dist")
+    return (_move_coordinate(dist) and _MELEE_VERTICAL_GAP <= dist <= _MELEE_OBSERVATION_RADIUS
+            and not _move_position(raw.get("pos")) and type(raw.get("id")) is int
+            and _move_position(st.get("pos")))
+
+
+def _current_melee_scan(s: State, pos: list | tuple, dist: float) -> EntityObservation | None:
+    with s._lock:
+        scans = s.recent_entity_observations(after=max(
+            s._entity_evidence_since, time.monotonic() - _MELEE_SCAN_AGE_S,
+        ))
+    return max(
+        (scan for scan in scans if (not scan.types or "hostile" in scan.types)
+         and scan.radius >= dist and math.dist(pos, scan.origin) <= 0.5),
+        key=lambda scan: scan.observed_at, default=None,
+    )
+
+
+def safety_proximity_hostile(
+    s: State, st: dict, *, config: RuntimeConfig | None = None, filter_neutral: bool = True,
+) -> dict:
     """普通安全调度的近距威胁，仅读 /status、/events 和已有 §3.5 观测。"""
     raw = st.get("nearest_hostile")
     if not isinstance(raw, dict) or not raw:
         return {}
-    if _mob_name(raw) != "enderman":
-        return raw
-    # §3.1 / §3.5 不提供攻击目标；hostile 类别与 likely_attacker 均不足以确认激怒。
-    attacker = s.confirmed_hurt_entity()
-
-    def hit_player(entity: dict) -> bool:
-        return (attacker is not None and type(entity.get("id")) is int
-                and entity["id"] == attacker.get("id") and _mob_name(entity) == _mob_name(attacker))
-
-    if hit_player(raw):
-        return raw
-    cfg = config or s.config
-    if _move_coordinate(raw.get("dist")) and raw["dist"] < max(6.0, effective_hostile_flee_dist(s, "enderman")):
-        card_hit("C-203", "近距末影人无对本玩家攻击证据，不按距离派发逃生")
+    raw_name = _mob_name(raw)
     pos = st.get("pos")
+    if raw_name == "enderman":
+        if not filter_neutral:
+            return raw  # An already dispatched escape keeps its usual response to endermen.
+        # §3.1 / §3.5 不提供攻击目标；hostile 类别与 likely_attacker 均不足以确认激怒。
+        attacker = s.confirmed_hurt_entity()
+        if attacker and _same_hostile(raw, attacker):
+            return raw
+        if _move_coordinate(raw.get("dist")) and raw["dist"] < max(6.0, effective_hostile_flee_dist(s, "enderman")):
+            card_hit("C-203", "近距末影人无对本玩家攻击证据，不按距离派发逃生")
+        with s._lock:
+            scans = s.recent_entity_observations(after=max(
+                s._entity_evidence_since, time.monotonic() - _SAFETY_ENTITY_TTL_S,
+            ))
+    else:
+        observed = raw
+        scan = None
+        if needs_lower_melee_observation(st):
+            scan = _current_melee_scan(s, pos, raw["dist"])
+            if scan is not None:
+                observed = next((row for row in scan.rows if _same_hostile(raw, row)), raw)
+        if not lower_melee_out_of_reach(s, st, observed):
+            return raw
+        card_hit("C-481", "安全抢占跳过干地脚下至少三格且未致伤的纯近战怪")
+        if scan is None:
+            scan = _current_melee_scan(s, pos, 0.0)
+        scans = (scan,) if scan is not None else ()
+        attacker = s.confirmed_hurt_entity()
     if not _move_position(pos):
         return {}
-    with s._lock:
-        scans = s.recent_entity_observations(after=max(
-            s._entity_evidence_since, time.monotonic() - _SAFETY_ENTITY_TTL_S,
-        ))
+    cfg = config or s.config
     day = st.get("is_day")
     if not isinstance(day, bool) and _move_coordinate(st.get("time_of_day")):
         day = not (cfg.night_start <= st["time_of_day"] % 24000 < cfg.night_end)
@@ -1494,7 +1564,11 @@ def safety_proximity_hostile(s: State, st: dict, *, config: RuntimeConfig | None
             if row.get("type") != "hostile" or (_move_coordinate(health) and health <= 0):
                 continue
             name = _mob_name(row)
-            if (name in ("enderman", "zombified_piglin") or (name == "spider" and day is not False)) and not hit_player(row):
+            if (name in ("enderman", "zombified_piglin") or (name == "spider" and day is not False)) and not (
+                attacker and _same_hostile(row, attacker)
+            ):
+                continue
+            if lower_melee_out_of_reach(s, st, row):
                 continue
             dist = math.dist(pos, row["pos"])
             if dist >= 24.0:
@@ -1504,7 +1578,7 @@ def safety_proximity_hostile(s: State, st: dict, *, config: RuntimeConfig | None
             if rank < best_rank:
                 best, best_rank = row, rank
     if best is not None:
-        if not best_rank[1] or not best_rank[0]:
+        if (not best_rank[1] or not best_rank[0]) and raw_name == "enderman":
             card_hit("C-203", "复用已有实体观测，分流被中立末影人遮挡的主动敌怪")
         return {**best, "dist": best_rank[2]}
     return {}
@@ -2446,6 +2520,7 @@ class SafetyMonitor:
         self._last_y: Optional[float] = None
         self.session_error: Optional[str] = None
         self._last_err_msg: str = ""
+        self._lower_melee_scan_at = -math.inf
         self._err_repeat: int = 0
         self._last_frame: tuple | None = None
         self._quiet_frames = 0
@@ -2739,6 +2814,32 @@ class SafetyMonitor:
         evidence["at"] = time.monotonic()
         s._publish_support(revision, evidence)
 
+    def _observe_lower_melee(self, st: dict) -> None:
+        if not st.get("ready") or not needs_lower_melee_observation(st):
+            return
+        now = time.monotonic()
+        if now - self._lower_melee_scan_at < _MELEE_SCAN_AGE_S:
+            return
+        s = self.state
+        if (s.get_in_wall() or s.has_contact_fire(st) or s.get_support().get("risk")
+                or _current_melee_scan(s, st["pos"], st["nearest_hostile"]["dist"])):
+            return
+        observe = getattr(self.client, "get_entities", None)
+        if not callable(observe):
+            return
+        self._lower_melee_scan_at = now
+        scope = s.world_scope()
+        try:
+            if _accepts_keyword(observe, "timeout"):
+                payload = observe(radius=_MELEE_OBSERVATION_RADIUS, types=["hostile"], timeout=_MELEE_SCAN_AGE_S)
+            else:
+                payload = observe(radius=_MELEE_OBSERVATION_RADIUS, types=["hostile"])
+        except ApiError:
+            return  # Keep the original distance guard when geometry is unknown.
+        rows = payload.get("entities") if isinstance(payload, dict) and payload.get("ready") is not False else None
+        if isinstance(rows, list):
+            s.record_entity_observation(scope, now, st["pos"], _MELEE_OBSERVATION_RADIUS, ("hostile",), rows)
+
     def tick(self, *, force_status: Optional[bool] = None) -> Optional[dict]:
         wake = self.state._take_safety_wake()
         force = (self.continuous or wake) if force_status is None else force_status
@@ -2747,6 +2848,7 @@ class SafetyMonitor:
             if self.executor.active_action == "move_to" else None
         )
         self.state.refresh_status(self.client, max_age_s=0 if force else None)
+        self._observe_lower_melee(self.state.st)
         if move is not None:
             with self.state._lock:
                 st = self.state.st

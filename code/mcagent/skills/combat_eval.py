@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
 from ..client import ApiError, Client
-from ..runtime import Replan, _EDIBLE_FOODS
+from ..runtime import Replan, _EDIBLE_FOODS, lower_melee_out_of_reach, needs_lower_melee_observation
 from .base import rec
 from .camp_plan import EDIBLE_FOODS, GEAR_SUFFIX, HIGH_VALUE_ITEMS
 from .encounter import wait_attack_cooldown, weapon_cooldown_s
@@ -262,8 +262,13 @@ def observe_nearby_hostiles(
     pos = st.get("pos")
     origin = (float(pos[0]), float(pos[1]), float(pos[2])) if isinstance(pos, (list, tuple)) and len(pos) >= 3 else (0.0, 0.0, 0.0)
     out: list[dict[str, Any]] = []
+    nearest = st.get("nearest_hostile")
+    filtered_nearest = False
     client = getattr(ex, "client", None)
     if client is not None and hasattr(client, "get_entities"):
+        cache_scan = require_entities and needs_lower_melee_observation(st)
+        if cache_scan:
+            scope, observed_at = state.world_scope(), time.monotonic()
         try:
             resp = (client.get_entities(radius=math.ceil(radius), types=["hostile"]) if require_entities
                     else client.get_entities(radius=math.ceil(radius)))
@@ -274,6 +279,8 @@ def observe_nearby_hostiles(
         entities = resp.get("entities") if isinstance(resp, Mapping) else None
         if require_entities and not isinstance(entities, list):
             raise ApiError("internal", "缺少实体扫描结果")
+        if cache_scan and resp.get("ready") is not False:
+            state.record_entity_observation(scope, observed_at, pos, radius, ("hostile",), entities)
         if entities:
             for ent in entities:
                 if not isinstance(ent, Mapping) or ent.get("type") != "hostile":
@@ -285,13 +292,20 @@ def observe_nearby_hostiles(
                 dist = (math.dist(origin, (float(epos[0]), float(epos[1]), float(epos[2])))
                         if isinstance(epos, (list, tuple)) and len(epos) >= 3 else _num(ent.get("dist"), 99.0))
                 if dist <= radius:
+                    if lower_melee_out_of_reach(state, st, ent, max_hurt_age_s=30.0 if require_entities else 4.0):
+                        card_hit("C-481", "清怪扫描排除脚下纯近战怪" if require_entities else "战术评估排除脚下纯近战怪")
+                        if isinstance(nearest, Mapping) and ent.get("id") is not None:
+                            filtered_nearest |= ent["id"] == nearest.get("id")
+                        continue
                     out.append({**ent, "dist": dist if require_entities else round(dist, 2)})
     elif require_entities:
         raise ApiError("internal", "实体接口不可用")
-    if not out and not require_entities:
-        nh = st.get("nearest_hostile")
-        if isinstance(nh, Mapping) and nh.get("name") and _num(nh.get("dist"), 99.0) <= radius:
-            out.append(dict(nh))
+    if not out and not require_entities and not filtered_nearest:
+        if isinstance(nearest, Mapping) and nearest.get("name") and _num(nearest.get("dist"), 99.0) <= radius:
+            if lower_melee_out_of_reach(state, st, nearest):
+                card_hit("C-481", "无扫描结果时也排除已知在脚下的近战怪")
+            else:
+                out.append(dict(nearest))
     out.sort(key=lambda e: _num(e.get("dist"), 99.0))
     return out
 

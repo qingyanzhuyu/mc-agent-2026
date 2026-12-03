@@ -9,7 +9,7 @@ from typing import Any, Callable, Generator, Optional
 
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
-from ..runtime import Replan, State, effective_hostile_flee_dist
+from ..runtime import Replan, State, effective_hostile_flee_dist, safety_proximity_hostile
 from .base import Param, Skill, rec
 from .mining import WATER_BLOCKS, matches_fluid
 from .nav_control import control_flee_burst, control_surface_jump
@@ -118,8 +118,8 @@ def _fallback_escape_step(ex: Any, state: Any, intent: str) -> Generator[dict, N
         return False
 
     if intent == "flee":
-        hostile = _state_dict(state).get("nearest_hostile")
-        threat = _observed_threat(ex, hostile) if isinstance(hostile, Mapping) else None
+        hostile = safety_proximity_hostile(state, _state_dict(state), filter_neutral=False)
+        threat = _observed_threat(ex, hostile)
         if threat is None:
             return False
         is_creeper = str(hostile.get("name", "")).removeprefix("minecraft:").strip().lower() == "creeper"
@@ -198,11 +198,9 @@ class EmergencyEscape(Skill):
         st = _state_dict(state)
         if st.get("in_water") or st.get("submerged") or st.get("in_lava") or st.get("on_fire"):
             return True
-        hostile = st.get("nearest_hostile")
-        if isinstance(hostile, Mapping):
-            dist = hostile.get("dist")
-            if _is_number(dist) and float(dist) <= 12.0:
-                return True
+        hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+        if _is_number(dist := hostile.get("dist")) and dist <= 12.0:
+            return True
         if kind == "surface" or any(
             _is_number(val := st.get(key)) and val < 20.0 for key in ("oxygen", "air", "breath")
         ):
@@ -239,7 +237,7 @@ class EmergencyEscape(Skill):
                 self._surface_from_below = bool(st.get("submerged") or (
                     st.get("in_water") and head_in_water(st, self._read_surface_block) is True
                 ))
-            hostile = st.get("nearest_hostile")
+            hostile = safety_proximity_hostile(state, st, filter_neutral=False) if intent == "flee" else None
             dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
             self._start_hostile_dist = dist if _is_number(dist) else None
             if intent == "flee":
@@ -351,9 +349,11 @@ class EmergencyEscape(Skill):
         if intent == "flee":
             if self._sealed_corridor or self._cover_taken:
                 return ""
-            hostile = st.get("nearest_hostile")
-            if not isinstance(hostile, Mapping) or not hostile:
+            hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+            if not hostile:
                 return ""
+            if hostile is not st.get("nearest_hostile"):
+                st["nearest_hostile"] = hostile
             from .escape import (
                 FLEE_MIN_HORIZONTAL_PROGRESS, creeper_flee_clearance, flee_stalled_from_range, short_range_flee_confirmed,
             )

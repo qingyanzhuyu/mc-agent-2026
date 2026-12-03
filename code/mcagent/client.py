@@ -1051,11 +1051,11 @@ class Client:
             body["pos"] = list(pos)[:3]
         return self.call("get_section", body, timeout=2)
 
-    def get_entities(self, radius=32, types=None) -> dict:
+    def get_entities(self, radius=32, types=None, *, timeout: float = 15) -> dict:
         body: dict = {"radius": radius}
         if types:
             body["types"] = types
-        return self.call("get_entities", body, timeout=15)
+        return self.call("get_entities", body, timeout=timeout)
 
     def events(self, since: int = 0, limit: int = 100) -> dict:
         return self.call("events", {"since": since, "limit": limit}, method="GET", timeout=15)
