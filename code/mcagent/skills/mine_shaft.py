@@ -868,18 +868,19 @@ def plug_or_detour_water(
     return False, (dx, dz)
 
 def _scan_and_collect_bonus(
-    ex: Executor, state: State, *, target_ores: Collection[str], bonus_ores: Collection[str],
+    ex: Executor, state: State, st: dict, cur_cell: Cell, *,
+    target_ores: Collection[str], bonus_ores: Collection[str],
     allowed_picks: frozenset[str], scan_radius: int, dimension: str,
     excluded_set: set[Cell], tried_bonus: set[Cell], collect_bonus: bool,
     skip_target: Callable[[Cell], bool] | None,
     excluded_bonus_ores: Collection[str],
     solid: frozenset[str], protected: Collection[Cell], before_dig: BeforeMiningDig | None,
-) -> Generator[dict, None, list[list[int]]]:
+) -> Generator[dict, None, tuple[list[list[int]], bool]]:
+    """Return target hits and whether the bonus sweep changed the terrain."""
     types = list(dict.fromkeys([*target_ores, *bonus_ores, *ores_for_dimension(dimension)]))
     if not types:
-        return []
+        return [], False
     found = ex.client.find_blocks(types=types, radius=scan_radius, limit=32) or {}
-    st, cur_cell = _cur_cell(ex, state)
     cur_pos, stance = st.get("pos") or state.pos, (st if st.get("pos") is not None else state.pos)
     dim = str(st.get("dimension") or dimension)
     blocks_list = [
@@ -914,13 +915,13 @@ def _scan_and_collect_bonus(
             if (before_dig is None or cell not in protected) and (skip_target is None or not skip_target(cell)):
                 target_hits.append(list(cell))
     if target_hits:
-        return sorted(target_hits, key=lambda p: eye_to_block_dist(stance, p))
+        return sorted(target_hits, key=lambda p: eye_to_block_dist(stance, p)), False
 
     if not collect_bonus or not blocks_list:
-        return []
+        return [], False
     if (not _grounded_dry(st) or not dry_footing(ex, cur_cell, solid)
             or not safe_horizontal_cell(ex, cur_cell, solid=solid, force=True)):
-        return []
+        return [], False
 
     scope, epoch = state.world_scope(), ex._preempt_epoch
     vetoed = False
@@ -932,6 +933,7 @@ def _scan_and_collect_bonus(
         return not vetoed
 
     swept = False
+    edited = False
     for step in mine_reachable_ores_and_record(
         ex, state, blocks=blocks_list, dimension=dim, excluded=bonus_excluded,
         target_ores=target_set, allowed_picks=allowed_picks, max_mine=8, allow_step=True,
@@ -942,9 +944,12 @@ def _scan_and_collect_bonus(
         if step.get("op") == "dig" and (pos := step.get("pos")) is not None:
             tried_bonus.add(block_cell(pos))
             result = step.get("result")
-            if (isinstance(result, Mapping) and not result.get("warning")
-                    and bare(result.get("dug")) == step.get("item")):
-                card_hit("C-237", "沿已核验短路顺采支道伴生矿")
+            if isinstance(result, Mapping) and bare(result.get("dug")) == step.get("item"):
+                edited = True
+                if not result.get("warning"):
+                    card_hit("C-237", "沿已核验短路顺采支道伴生矿")
+        elif step.get("op") == "place":
+            edited = True
         yield step
     if swept or vetoed:
         after, here = _cur_cell(ex, state)
@@ -955,7 +960,7 @@ def _scan_and_collect_bonus(
     if vetoed:
         card_hit("C-237", "保留返程耐久，停止顺采支道伴生矿")
         raise MineStepUnsafe("budget", "支道余量不足，停止顺采")
-    return []
+    return [], edited
 
 
 @dataclass
@@ -967,6 +972,7 @@ class BranchProgress:
     cut_cells: int = 0
     cut_failed: bool = False
     turn: tuple[int, int] | None = None
+    advanced: bool = False
 
 
 def branch_mine_level(
@@ -1000,6 +1006,7 @@ def branch_mine_level(
     on_landing(origin, dest) 仅报告确认的向外步进，不报告顺采绕行或返回主干道。
     独立备用矿道传 track_primary_shaft=False，不读写主井档案。
     progress 跨轮复用已核验的矿道空气；只有确实挖开且踏入的新格计入 cut_cells。
+    advanced 记录本轮是否完成过水平步进，包括走过已开凿的格。
     脊柱原地受阻时，turn 指向走通较远的肋骨；无可走肋骨则回头试未探的方向。
     """
     memo = memo_for(state) if track_primary_shaft else None
@@ -1016,6 +1023,7 @@ def branch_mine_level(
     if progress is not None:
         progress.turn = None
         progress.cut_failed = False
+        progress.advanced = False
     for key in ("entry", "lowest_pos"):
         raw_p = shaft.get(key)
         if isinstance(raw_p, (list, tuple)) and len(raw_p) >= 3:
@@ -1040,12 +1048,21 @@ def branch_mine_level(
         (x, y + dy, z) for x, y, z in shaft_waypoints(state, shaft, target_y=shaft["lowest_y"])
         for dy in (-1, 0, 1, 2)
     } if memo is not None and (collect_bonus or before_dig is not None) else set()
+    last_empty_scan = None
 
     def _scan() -> Generator[dict, None, list[list[int]]]:
+        nonlocal last_empty_scan
         if on_scan is not None:
-            yield from on_scan()
-        return (yield from _scan_and_collect_bonus(
-            ex, state, target_ores=target_ores, bonus_ores=bonus_ores, allowed_picks=allowed_picks,
+            for step in on_scan():
+                last_empty_scan = None
+                yield step
+        st, cur_cell = _cur_cell(ex, state)
+        key = (cur_cell, state.world_scope(), ex._preempt_epoch)
+        if key == last_empty_scan and _grounded_dry(st) and st.get("alive") is not False:
+            card_hit("C-715", "站位与地形未变，跳过重复扫矿及矿面核验")
+            return []
+        hits, edited = yield from _scan_and_collect_bonus(
+            ex, state, st, cur_cell, target_ores=target_ores, bonus_ores=bonus_ores, allowed_picks=allowed_picks,
             scan_radius=scan_radius, dimension=dimension, excluded_set=excluded_set, tried_bonus=tried_bonus,
             collect_bonus=collect_bonus, skip_target=skip_target,
             excluded_bonus_ores=excluded_bonus_ores,
@@ -1053,10 +1070,14 @@ def branch_mine_level(
             protected=protected_shaft | {
                 (x, y + dy, z) for x, y, z in known_air_cells for dy in (-1, 0, 1)
             } if collect_bonus else protected_shaft,
-        ))
+        )
+        # The last scan's negative result covers all three headings until the stance or terrain changes.
+        last_empty_scan = key if not (hits or edited) and _grounded_dry(st) else None
+        return hits
 
     def _dig_straight_corridor(direction: tuple[int, int], steps_budget: int) -> Generator[dict, None, list[list[int]]]:
         """沿单一水平方向笔直掘进至多 `steps_budget` 格；遇矿即返，遇矿洞/流体安全止步不串道。"""
+        nonlocal last_empty_scan
         steps_done, last_scanned = 0, -1
         corridor_visited: set[tuple[int, int]] = set()
         for step_idx in range(steps_budget):
@@ -1078,9 +1099,12 @@ def branch_mine_level(
                 if column_has_water(ex, [next_cell[0], next_cell[1] - 1, next_cell[2]]):
                     if prepare_picks is not None or before_dig is not None or progress is not None:
                         break
+                    actions_before = ex.n_actions
                     ok, _ = yield from plug_or_detour_water(
                         ex, state, cur_cell, direction, solid=solid, allowed_picks=allowed_picks,
                     )
+                    if ex.n_actions != actions_before:
+                        last_empty_scan = None
                     _, cur_cell = _cur_cell(ex, state)
                     corridor_visited.add((cur_cell[0], cur_cell[2]))
                     known_air_cells.add((cur_cell[0], cur_cell[1], cur_cell[2]))
@@ -1107,11 +1131,14 @@ def branch_mine_level(
             if ahead_hits:
                 return ahead_hits
             corridor_visited.add((next_cell[0], next_cell[2]))
-            picks = allowed_picks if prepare_picks is None else (yield from prepare_picks(
-                (next_cell, (next_cell[0], next_cell[1] + 1, next_cell[2])),
-            ))
-            if picks is None:
-                break
+            picks = allowed_picks
+            if prepare_picks is not None:
+                actions_before = ex.n_actions
+                picks = yield from prepare_picks((next_cell, (next_cell[0], next_cell[1] + 1, next_cell[2])))
+                if ex.n_actions != actions_before:
+                    last_empty_scan = None
+                if picks is None:
+                    break
             cut = False
             try:
                 for step in horizontal_step(
@@ -1119,8 +1146,11 @@ def branch_mine_level(
                     avoid_caves=True, plug_caves=before_dig is None, known_air=known_air_cells,
                     before_dig=before_dig, protected=protected_shaft if before_dig is not None else (),
                 ):
-                    if progress is not None and step["op"] == "dig":
-                        cut |= bare((step.get("result") or {}).get("dug")) in solid
+                    if step["op"] == "dig" and (dug := bare((step.get("result") or {}).get("dug"))) and dug not in AIR:
+                        last_empty_scan = None
+                        cut |= dug in solid
+                    elif step["op"] == "place":
+                        last_empty_scan = None
                     yield step
             except MineStepUnsafe as err:
                 if err.stage == "budget":
@@ -1138,8 +1168,9 @@ def branch_mine_level(
             known_air_cells.add((next_cell[0], next_cell[1], next_cell[2]))
             known_air_cells.add((next_cell[0], next_cell[1] + 1, next_cell[2]))
             steps_done = step_idx + 1
-            if progress is not None and cut:
-                progress.cut_cells += 1
+            if progress is not None:
+                progress.advanced = True
+                progress.cut_cells += cut
             if on_landing is not None:
                 if before_dig is None:
                     landed, here = _cur_cell(ex, state)

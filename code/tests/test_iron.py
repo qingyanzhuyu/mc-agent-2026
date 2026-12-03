@@ -30,7 +30,7 @@ from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
-    column_has_water, horizontal_step, navigate_to_shaft, safe_horizontal_cell,
+    branch_mine_level, column_has_water, horizontal_step, navigate_to_shaft, safe_horizontal_cell,
     shaft_entry_cooling, shaft_entry_recently_blocked,
 )
 from mcagent.skills.mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
@@ -174,6 +174,27 @@ class IronBranchWorld(ProspectingWorld):
             if row["name"] == "stone_pickaxe":
                 row["durability"] = [self.pick_uses, 131]
         return inventory
+
+
+class BlockedIronBranchWorld(IronBranchWorld):
+    coal = (2, 17, 2)
+
+    def __init__(self, *, allow_digs=(), **kwargs):
+        super().__init__(**kwargs)
+        self.allow_digs = allow_digs
+        self.blocks[self.coal] = "coal_ore"
+        self.blocks.pop((2, 18, 2))  # Exposed above, but not reachable from the tunnel.
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        if tuple(pos) in self.allow_digs:
+            return super().dig(pos, collect, stop_on=stop_on)
+        self.calls.append(("dig", {"pos": list(pos)}))
+        code = "protected_region" if pos[2] < 0 else "dig_unconfirmed"
+        raise ApiError(code, "test cut remained intact")
+
+    def get_block(self, pos):
+        self.calls.append(("get_block", {"pos": tuple(pos)}))
+        return super().get_block(pos)
 
 
 class ProspectPickWorld(ProspectingWorld):
@@ -1072,6 +1093,72 @@ class SmeltIronTests(unittest.TestCase):
         self.assertNotIn((1, 16, 0), landings)
         self.assertEqual(world.blocks[(1, 16, 0)], "water")
         self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_blocked_wings_and_spine_scan_and_verify_bonus_only_once(self):
+        world = BlockedIronBranchWorld()
+        ex, state = world.session()
+
+        def guard(_cell):
+            yield from ()
+            return True
+
+        drive(branch_mine_level(
+            ex, state, level_y=16, target_ores=("iron_ore",), before_dig=guard,
+            track_primary_shaft=False,
+        ), ex)
+
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"],
+                         [(0, 17, 1), (0, 17, -1), (1, 17, 0)])
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(sum(op == "find_blocks" for op, _ in world.calls), 1)
+        self.assertEqual(sum(op == "get_block" and args["pos"] == world.coal
+                             for op, args in world.calls), 1)
+
+    def test_partial_cut_can_expose_iron_before_the_player_moves(self):
+        head, ore = (0, 17, 1), (0, 17, 2)
+        world = BlockedIronBranchWorld(ore=ore, exposed_by=head, allow_digs=(head,))
+        ex, state = world.session()
+        hits = []
+
+        def branch():
+            hits.extend((yield from branch_mine_level(
+                ex, state, level_y=16, target_ores=("iron_ore",), collect_bonus=False,
+                track_primary_shaft=False,
+            )))
+
+        drive(branch(), ex)
+
+        self.assertEqual(hits, [list(ore)])
+        self.assertNotIn("move_to", ex.acts)
+
+    def test_failed_zero_step_fishbone_does_not_retry_or_exhaust_the_shaft(self):
+        world = BlockedIronBranchWorld()
+        ex, state = world.session()
+        with self.assertRaisesRegex(EnvBlocked, "保留原井") as blocked:
+            drive(SmeltIron(count=1)._prospect(ex, state, _OreExclusions(), in_reach_only=True), ex)
+
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"],
+                         [(0, 17, 1), (0, 17, -1), (1, 17, 0)])
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
+    def test_failed_cut_after_walking_existing_rib_can_still_turn(self):
+        head, ore = (-1, 17, 0), (-2, 17, 0)
+        world = BlockedIronBranchWorld(ore=ore, exposed_by=head, allow_digs=(head,))
+        del world.blocks[(0, 16, 1)], world.blocks[(0, 17, 1)]
+        ex, state = world.session()
+        hits = []
+
+        def prospect():
+            hits.extend((yield from SmeltIron(count=1)._prospect(
+                ex, state, _OreExclusions(), in_reach_only=True,
+            )))
+
+        drive(prospect(), ex)
+
+        self.assertEqual(hits, [list(ore)])
+        self.assertEqual([block_cell(args["pos"]) for op, args in world.calls if op == "move_to"],
+                         [(0, 16, 1), (0, 16, 0)])
 
     def test_first_zero_round_checks_the_fourth_direction_before_exhaustion(self):
         ore = (-3, 16, 1)

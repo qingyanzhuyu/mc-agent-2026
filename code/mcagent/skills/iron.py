@@ -3530,8 +3530,11 @@ class SmeltIron(Skill):
                     break
                 end_cell = block_cell(state.pos)
                 observe_branch()
-                stalled = not progress.cut_failed and end_cell == round_start and progress.cut_cells == previous_cuts
-                zero_rounds = zero_rounds + 1 if stalled else 0
+                stalled = end_cell == round_start and progress.cut_cells == previous_cuts
+                if stalled and progress.cut_failed and not progress.advanced:
+                    card_hit("C-715", "开凿受阻且无一步推进，结束本趟鱼骨续挖")
+                    break
+                zero_rounds = zero_rounds + 1 if stalled and not progress.cut_failed else 0
                 if zero_rounds == 2:
                     break
                 heading_override = progress.turn or heading_override
