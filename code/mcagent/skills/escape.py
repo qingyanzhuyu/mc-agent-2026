@@ -3303,7 +3303,8 @@ def _pick_melee_exit(
 
 def _flee_close_melee(
     ex: "Executor", state: "State", st: dict, cache: Any, dim: str,
-) -> Generator[dict, None, bool]:
+) -> Generator[dict, None, bool | None]:
+    """Return None on confirmed death, False when another escape route may be tried."""
     if not nav_control.available(ex):
         return False
     stalls = 0
@@ -3353,7 +3354,7 @@ def _flee_close_melee(
         yield rec("control", result, yaw=yaw, ms=ms, reason="melee_recovery" if recover else "melee_flee")
         interrupted = result.get("interrupted_by")
         if interrupted == "death":
-            return False
+            return None
         if interrupted == "stop":
             raise Replan("近战撤离被抢占") from ApiError("interrupted", "stop")
 
@@ -3380,24 +3381,93 @@ def _flee_close_melee(
     return False
 
 
+def _try_melee_pushback(
+    ex: "Executor", state: "State", entity_id: int, cache: Any, dim: str,
+) -> Generator[dict, None, bool]:
+    st = state.snapshot()
+    pos = _valid_vec3(st.get("pos"))
+    if (pos is None or st.get("alive") is False or st.get("in_water") or st.get("submerged") or st.get("in_lava")
+            or str(st.get("dimension") or "overworld") != dim):
+        return False
+    fx, fy, fz = block_cell(pos)
+    roof = ((fx, fy + 2, fz), (fx, fy + 3, fz))
+    read = _terrain_reader(ex.client, cache, dim, roof, reason="贴脸近战兜底前确认矿道顶板", need_props=_snow_props)
+    if not any(_is_solid_wall_block(read(cell)) for cell in roof):
+        return False
+
+    # §4.6: strike once without chasing into the blocked exit. A swing alone isn't a retreat.
+    card_hit("C-650", "封闭矿道短撤和封道均未成，原地单击后复查封道距离")
+    try:
+        result = ex.attack(entity_id, timeout_ms=500, max_hits=1, chase=False, stop_on=("death",))
+    except Replan as err:
+        if _is_preemption(err):
+            raise
+        yield rec("attack", entity_id=entity_id, error_code=failure(err)[0])
+        return False
+    yield rec("attack", result, entity_id=entity_id, reason="melee_pushback")
+    if result.get("interrupted_by") == "death":
+        return False
+    if result.get("interrupted_by") == "stop":
+        raise Replan("近战击退被抢占") from ApiError("interrupted", "stop")
+
+    st = _refresh_status(ex, state)
+    pos = _valid_vec3(st.get("pos"))
+    if (pos is None or st.get("alive") is False or st.get("in_water") or st.get("submerged") or st.get("in_lava")
+            or str(st.get("dimension") or "overworld") != dim):
+        return False
+    hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+    if not hostile:
+        return True
+    if hostile.get("id") != entity_id:
+        return False
+    _, _, h_pos = _resolve_flee_vector(ex, *pos, hostile, cache, dim, state=state)
+    return (yield from _try_seal_underground_tunnel(ex, state, st, h_pos, cache, dim))
+
+
 def _flee_hostile(
     ex: "Executor", state: "State", *, protected_steps: Optional[set[Cell]] = None,
 ) -> Generator[dict, None, bool]:
     st = _refresh_status(ex, state)
-    pos = st.get("pos")
-    if not pos or len(pos) < 3:
+    start_pos = _valid_vec3(st.get("pos"))
+    if start_pos is None or st.get("alive") is False:
         return False
-    px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
-    start_pos = (px, py, pz)
+    px, py, pz = start_pos
     dim = str(st.get("dimension") or "overworld")
     cache = voxel_cache_for(state)
 
-    hostile = safety_proximity_hostile(state, st, filter_neutral=False)
-    h_name = bare(hostile.get("name")).strip().lower() if isinstance(hostile, dict) else ""
-    h_dist_raw = hostile.get("dist") if isinstance(hostile, dict) else None
-    h_dist = float(h_dist_raw) if isinstance(h_dist_raw, (int, float)) and not isinstance(h_dist_raw, bool) else 99.0
-    is_creeper = h_name == "creeper"
-    start_clearance = flee_progress_start_dist(state, h_name)
+    close_failed = False
+    while True:
+        hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+        h_name = bare(hostile.get("name")).strip().lower()
+        dist_now = hostile.get("dist")
+        h_dist = float(dist_now) if isinstance(dist_now, (int, float)) and not isinstance(dist_now, bool) else 99.0
+        is_creeper = h_name == "creeper"
+        recent_hurt = state.get_recent_hurt(max_age_s=6.0) if hasattr(state, "get_recent_hurt") else None
+        hurt_source = str((recent_hurt or {}).get("source") or "").strip().lower()
+        hurt_entity = (recent_hurt or {}).get("source_entity")
+        hurt_name = bare(hurt_entity.get("name")).strip().lower() if isinstance(hurt_entity, dict) else ""
+        is_ranged = h_name in _RANGED_HOSTILES or hurt_source in ("arrow", "trident") or hurt_name in _RANGED_HOSTILES
+        if close_failed:
+            break
+        h_dist_raw = dist_now
+        start_clearance = flee_progress_start_dist(state, h_name)
+        hp = st.get("health")
+        hp_risk = getattr(getattr(state, "config", None), "hp_risk", 14.0)
+        if not (h_name and not (is_ranged or is_creeper) and h_dist <= 6.0
+                and isinstance(hp, (int, float)) and hp < hp_risk
+                and not (st.get("in_water") or st.get("submerged") or st.get("in_lava"))):
+            break
+        escaped = yield from _flee_close_melee(ex, state, st, cache, dim)
+        if escaped is not False:
+            return escaped is True
+        st = _refresh_status(ex, state)
+        pos = _valid_vec3(st.get("pos"))
+        if (pos is None or st.get("alive") is False or st.get("in_lava")
+                or str(st.get("dimension") or "overworld") != dim):
+            return False
+        px, py, pz = pos
+        close_failed = True
+        card_hit("C-650", "残血近战短撤未完成，按最新站位和威胁继续走原脱险兜底")
 
     def retreat_progress_ok(current: Mapping[str, Any]) -> bool:
         if flee_stalled_from_range(start_pos, h_dist_raw, current, start_clearance=start_clearance):
@@ -3405,12 +3475,6 @@ def _flee_hostile(
             return False
         return True
 
-    recent_hurt_info = state.get_recent_hurt(max_age_s=6.0) if hasattr(state, "get_recent_hurt") else None
-    hurt_src_now = str(recent_hurt_info.get("source") or "").strip().lower() if isinstance(recent_hurt_info, dict) else ""
-    hurt_ent_now = recent_hurt_info.get("source_entity") if isinstance(recent_hurt_info, dict) and isinstance(recent_hurt_info.get("source_entity"), dict) else {}
-    hurt_ent_name = bare(hurt_ent_now.get("name")).strip().lower() if hurt_ent_now else ""
-    recent_hurt_ranged = hurt_src_now in ("arrow", "trident") or hurt_ent_name in _RANGED_HOSTILES
-    is_ranged = (h_name in _RANGED_HOSTILES) or recent_hurt_ranged
     ranged_stalls = 0
 
     def note_ranged_control(ok: bool, before: tuple[float, float, float], after: Any) -> None:
@@ -3418,13 +3482,6 @@ def _flee_hostile(
         if h_name in _RANGED_HOSTILES:
             p = _valid_vec3(after) if ok else None
             ranged_stalls = ranged_stalls + 1 if p and math.hypot(p[0] - before[0], p[2] - before[2]) < 0.35 else 0
-
-    hp = st.get("health")
-    hp_risk = getattr(getattr(state, "config", None), "hp_risk", 14.0)
-    if (h_name and not (is_ranged or is_creeper) and h_dist <= 6.0
-            and isinstance(hp, (int, float)) and hp < hp_risk
-            and not (st.get("in_water") or st.get("submerged") or st.get("in_lava"))):
-        return (yield from _flee_close_melee(ex, state, st, cache, dim))
 
     # 无敌对生物时的 void_risk 脱险：禁止执行盲目 12 格 move_to + 悬崖疾跑跳，仅就近踏上已确认实心干地
     if (not (st.get("in_water") or st.get("submerged")) and not hostile
@@ -3589,6 +3646,11 @@ def _flee_hostile(
         sealed = yield from _try_seal_underground_tunnel(ex, state, st, h_pos, cache, dim)
         if sealed:
             return True
+        if close_failed and not (is_ranged or is_creeper or in_water_init):
+            # The close route exhausted its guarded exits. Don't retry with blind sprint/A*.
+            if h_dist < 2.5 and type(entity_id := hostile.get("id")) is int:
+                return (yield from _try_melee_pushback(ex, state, entity_id, cache, dim))
+            return False
         hp_raw = st.get("health", 20)
         hp_val = float(hp_raw) if isinstance(hp_raw, (int, float)) and not isinstance(hp_raw, bool) else 20.0
         hp_risk = float(getattr(getattr(state, "config", None), "hp_risk", 14.0) or 14.0)

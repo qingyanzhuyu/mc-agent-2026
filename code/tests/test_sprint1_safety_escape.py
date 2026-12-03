@@ -34,7 +34,7 @@ from mcagent.runtime import (
     has_equipped_armor,
 )
 from mcagent.skills.base import _COOLDOWN
-from mcagent.skills.escape import _pick_cliff_safe_yaw, _try_seal_underground_tunnel, escape_hazard_step
+from mcagent.skills.escape import _flee_hostile, _pick_cliff_safe_yaw, _try_seal_underground_tunnel, escape_hazard_step
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
@@ -636,6 +636,45 @@ class Sprint1SkillsEscapeTests(unittest.TestCase):
         decision = planner.choose_urgent_survival_or_safe_mode(state)
         self.assertIsInstance(decision.skill if decision else None, EmergencyEscape)
         self.assertEqual(decision.skill.args["intent"], "douse")
+
+    def test_low_health_dead_end_seals_stair_tunnel_if_horizontal_flee_is_blocked(self) -> None:
+        blocks = _tunnel_1x2_blocks(fy=9, x_range=range(-2, 2))
+        blocks.update({
+            (1, 9, 0): "stone", (1, 10, 0): "stone",  # blocked upper end
+            (-2, 8, 0): "air", (-2, 7, 0): "stone",  # lower step
+        })
+
+        class StairWorld(_Sprint1World):
+            pushback = True
+
+            def attack(self, entity_id, timeout_ms, *, max_hits, interval_ms, chase, stop_on):
+                self.calls.append(("attack", {"entity_id": entity_id, "max_hits": max_hits, "chase": chase}))
+                if self.pushback:
+                    self.st["nearest_hostile"] = {
+                        "id": 7, "name": "zombie", "pos": [-1.5, 8.0, 0.5], "dist": math.sqrt(5),
+                    }
+                return {"hits": 1}
+
+        for hostile_pos, dist, pushback, expected in (
+            ([-0.5, 9.0, 0.5], 1.0, True, ["attack", "place", "place"]),
+            ([-1.5, 8.0, 0.5], math.sqrt(5), True, ["place", "place"]),
+            ([-0.5, 9.0, 0.5], 1.0, False, ["attack"]),
+        ):
+            with self.subTest(dist=dist, pushback=pushback):
+                world = StairWorld(
+                    pos=(0.5, 9.0, 0.5), blocks=blocks, items={"cobblestone": 4}, health=8.0,
+                    nearest_hostile={"id": 7, "name": "zombie", "pos": hostile_pos, "dist": dist},
+                )
+                world.pushback = pushback
+                ex, state = world.session()
+                ok, steps = _drive_flow(_flee_hostile(ex, state), ex)
+                self.assertEqual(ok, pushback)
+                self.assertEqual(ex.acts, expected)
+                if expected[0] == "attack":
+                    self.assertIn(("attack", {"entity_id": 7, "max_hits": 1, "chase": False}), world.calls)
+                seal_cells = [[-1, 9, 0], [-1, 10, 0]] if pushback else []
+                self.assertEqual([s["pos"] for s in steps if s.get("tunnel_seal")], seal_cells)
+                self.assertEqual(world.st["pos"], [0.5, 9.0, 0.5])
 
     def test_scenario_b_open_cavern_missing_side_wall_falls_through_to_flee_move(self) -> None:
         blocks = _tunnel_1x2_blocks(fy=20, x_range=range(-25, 10), left_wall=False, right_wall=True, ceiling=True)
