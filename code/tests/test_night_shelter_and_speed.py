@@ -16,7 +16,9 @@ from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety,
 from mcagent.skills import REGISTRY, contract_errors
 from mcagent.skills import base as skill_base
 from mcagent.skills.field import scan_blocks
-from mcagent.skills.night_shelter import NightShelter, NightShelterSiteBlocked, can_dig_night_shelter, is_night_shelter_window
+from mcagent.skills.night_shelter import (
+    NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, can_dig_night_shelter, is_night_shelter_window,
+)
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
 from mcagent.skills.strider_track import verify_overworld_lava_track
@@ -364,21 +366,56 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertEqual(settled.exception.value["pos"], [0.5, 64.0, 0.5])
                 self.assertEqual(world.calls, [])
 
-    def test_settle_entry_rejects_unsafe_floor_or_blocked_clearance(self) -> None:
-        for floor, feet, head in (
-            ("water", "air", "air"),
-            ("lava", "air", "air"),
-            ("air", "air", "air"),
-            ("void_air", "air", "air"),
-            ("sand", "water", "air"),
-            ("sand", "air", "stone"),
-        ):
+    def test_settle_entry_blocks_non_solid_floor_as_site_not_landing(self) -> None:
+        for floor in ("water", "lava", "air", "void_air", "oak_leaves"):
+            with self.subTest(floor=floor):
+                world = _ShelterGridWorld(blocks={(0, 63, 0): floor})
+                ex, state = world.session()
+                with self.assertRaises(NightShelterSiteBlocked) as blocked:
+                    drive(NightShelter()._settle_entry(ex, state, state.st, None), ex, state)
+                self.assertEqual(blocked.exception.floor, floor)
+                self.assertIsNone(getattr(state, "_night_shelter_entry_hold", None))
+                self.assertEqual(ex.acts, [])
+
+    def test_settle_entry_keeps_hold_for_blocked_clearance_on_solid_floor(self) -> None:
+        for floor, feet, head in (("sand", "water", "air"), ("sand", "air", "stone")):
             with self.subTest(floor=floor, feet=feet, head=head):
                 world = _ShelterGridWorld(blocks={(0, 63, 0): floor, (0, 64, 0): feet, (0, 65, 0): head})
                 ex, state = world.session()
-                with self.assertRaisesRegex(Replan, "避难进场未确认安全落脚：未确认落脚格承重与净空"):
+                with self.assertRaisesRegex(Replan, "避难进场未确认安全落脚：未确认落脚格承重与净空") as rejected:
                     drive(NightShelter()._settle_entry(ex, state, state.st, None), ex, state)
+                self.assertNotIsInstance(rejected.exception, EnvBlocked)
+                self.assertIn("同一台阶短期挂起", NightShelter.blocked(state))
                 self.assertEqual(world.calls, [])
+
+    def test_landing_on_canopy_replaces_entry_wait_with_short_relocation(self) -> None:
+        world = _ShelterGridWorld(blocks={(0, 74, 0): "oak_leaves"}, pos=(0.5, 75, 0.5), tod_seq=[18000])
+        world.st["on_ground"] = False
+        ex, state = world.session()
+        planner = RulePlanner(ledger=(), registry={name: REGISTRY[name] for name in ("night_shelter", "scout_island")})
+
+        shelter = planner.choose(state).skill
+        self.assertIsInstance(shelter, NightShelter)
+        with patch("mcagent.skills.night_shelter.time.sleep"), self.assertRaises(NightShelterLandingBlocked) as airborne:
+            drive(shelter, ex, state)
+        planner.record_environment_block(shelter, airborne.exception, state)
+        self.assertIsNone(planner.choose(state).skill)
+
+        world.st["on_ground"] = True
+        state.set_status(world.status())
+        shelter = planner.choose(state).skill
+        self.assertIsInstance(shelter, NightShelter)
+        with self.assertRaises(NightShelterSiteBlocked) as blocked:
+            drive(shelter, ex, state)
+        self.assertEqual(blocked.exception.floor, "oak_leaves")
+        self.assertEqual(blocked.exception.searched_volume, "当前落脚格与净空")
+        self.assertIsNone(state._night_shelter_entry_hold)
+        self.assertEqual(ex.acts, [])
+
+        planner.record_environment_block(shelter, blocked.exception, state)
+        decision = planner.choose(state)
+        self.assertIsNotNone(decision.skill, decision.reason)
+        self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
 
     def test_hurt_during_first_dig_replans_without_deepening_or_sealing(self) -> None:
         for partial in (False, True):

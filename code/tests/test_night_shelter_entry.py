@@ -7,7 +7,7 @@ from unittest.mock import patch
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base as skill_base
-from mcagent.skills.night_shelter import NightShelter
+from mcagent.skills.night_shelter import NightShelter, NightShelterSiteBlocked
 from mcagent.skills.testing import drive
 from tests.test_night_shelter_and_speed import _ShelterGridWorld, _flat_terrain
 
@@ -94,7 +94,7 @@ class ShelterEntryTests(unittest.TestCase):
         self.assertEqual(ex.acts[-1], "place")
 
     def test_movement_or_safety_failure_holds_without_ordinary_work(self):
-        for landing in ("stalled", "airborne", "hurt", "floor_gone"):
+        for landing in ("stalled", "airborne", "hurt"):
             with self.subTest(landing=landing):
                 world = StairLipWorld(landing=landing)
                 ex, state = world.session()
@@ -109,6 +109,22 @@ class ShelterEntryTests(unittest.TestCase):
                     state.refresh_status(world, max_age_s=0)
                     self.assertIsNone(planner.select(state, []).skill)
                 self.assertEqual(ex.acts, ["control"])
+
+    def test_grounded_after_short_move_with_floor_gone_relocates_without_digging(self):
+        world = StairLipWorld(landing="floor_gone")
+        ex, state = world.session()
+        planner = CampaignPlanner(strategy="rule", min_verified="offline")
+        shelter = NightShelter()
+
+        with self.assertRaises(NightShelterSiteBlocked) as blocked:
+            drive(shelter, ex, state)
+        self.assertEqual(blocked.exception.floor, "air")
+        self.assertEqual(ex.acts, ["control"])
+        planner.record_environment_block(shelter, blocked.exception, state)
+
+        decision = planner.select(state, [])
+        self.assertIsNotNone(decision.skill, decision.reason)
+        self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
 
     def test_fall_unsupported_corridor_and_hurt_during_settle_do_not_move(self):
         for case in ("fall", "fall_velocity", "unsupported", "liquid", "hurt"):

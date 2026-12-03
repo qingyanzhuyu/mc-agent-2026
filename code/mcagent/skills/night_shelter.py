@@ -1776,16 +1776,22 @@ class NightShelterLandingBlocked(EnvBlocked):
 
 
 def _entry_rejection(state: "State", st: dict, scope: _EntryScope, reason: str, *,
-                     origin: _EntryColumn | None, move_spent: bool, falling: bool = False) -> Replan:
+                     origin: _EntryColumn | None, move_spent: bool, falling: bool = False,
+                     blocked_floor: str | None = None) -> Replan:
     message = f"避难进场未确认安全落脚：{reason}"
     if _entry_scope(state, st) != scope or st.get("ready") is not True or st.get("alive") is not True:
         return Replan(message)  # Session changes must not suspend the new life/world.
+    grounded = st.get("on_ground") is True
+    if grounded and blocked_floor is not None:
+        # A fresh terrain veto on a settled stance won't clear by waiting for landing.
+        state._night_shelter_entry_hold = None
+        card_hit("C-495", f"已落地但脚下 {blocked_floor or '?'} 不宜封洞，交由夜间策略移位")
+        return NightShelterSiteBlocked(message, floor=blocked_floor, searched_volume="当前落脚格与净空")
     column = origin
     if (pos := _entry_position(st)) is not None and (
         origin is None or not shelter_entry_in_column(pos[0], pos[2], origin)
     ):
         column = _entry_column(pos)
-    grounded = st.get("on_ground") is True
     if not grounded and (falling or shelter_entry_falling(st)):
         column = None
     # Keep the C-251 preflight/budget guard; strategy owns the durable airborne block.
@@ -2098,8 +2104,11 @@ class NightShelter(Skill):
         st = self._settle(ex, state, initial=st, samples=samples)
         falling = _entry_descending(samples)
 
-        def reject(reason: str):
-            raise _entry_rejection(state, st, scope, reason, origin=origin, move_spent=move_spent, falling=falling)
+        def reject(reason: str, *, blocked_floor: str | None = None):
+            raise _entry_rejection(
+                state, st, scope, reason, origin=origin, move_spent=move_spent, falling=falling,
+                blocked_floor=blocked_floor,
+            )
 
         def unsafe(status: dict) -> bool:
             return _entry_unsafe(ex, state, status, scope, hp, epoch)
@@ -2194,11 +2203,14 @@ class NightShelter(Skill):
         pos = _entry_position(st)
         floor = snap.get(below)
         # Confirm current footing without using the stricter prospective landing checks.
-        if (unsafe(st) or st.get("on_ground") is not True or block_cell(pos) != here
-                or not _is_solid_non_fluid(floor) or not _has_dry_clearance(snap.get(feet), snap.get(head))):
+        if unsafe(st) or st.get("on_ground") is not True or block_cell(pos) != here:
             reject("未确认落脚格承重与净空")
+        floor_name = _block_name(floor)
+        floor_blocked = not _is_solid_non_fluid(floor) or floor_name.endswith("_leaves")
+        if floor_blocked or not _has_dry_clearance(snap.get(feet), snap.get(head)):
+            reject("未确认落脚格承重与净空", blocked_floor=floor_name if floor_blocked else None)
         if not _is_dry_landing(snap, here):
-            card_hit("C-476", f"已站稳于 {_block_name(floor)}，继续避难选址")
+            card_hit("C-476", f"已站稳于 {floor_name}，继续避难选址")
         # Keep the entry guarded through the following preflight and its yield.
         state._night_shelter_entry_hold = _EntryHold(
             scope, (_entry_column(pos),), time.monotonic() + _ENTRY_EDGE_HOLD_S, move_spent=move_spent,
