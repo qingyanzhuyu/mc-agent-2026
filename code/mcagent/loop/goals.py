@@ -20,13 +20,15 @@ from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.combat_scene import SKELETONS
+from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.furnace_lease import lease_book_for
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
-from ..skills.sightline import block_center, feet_pos
+from ..skills.sightline import block_center, eye_to_block_dist, feet_pos
 from ..skills.survival_camp import (
-    _can_sleep_now, bed_planks_available, has_existing_bed, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count,
+    _can_sleep_now, bed_planks_available, has_existing_bed, known_bed_for_sleep, needs_wool_for_bed,
+    plan_wool_dyeing, same_color_wool_count,
 )
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_opportunity
@@ -710,6 +712,19 @@ GOALS: tuple[GoalSpec, ...] = (
         est_cost_s=135.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/target.py", "code/tests/test_target.py"),
+    ),
+
+    # v2 计分表不计此进度；由远征解锁现有地标分池，完成判据仍以服务端为准。
+    GoalSpec(
+        id="adventuring_time",
+        title="探索的时光（陆路与近岸远征，寻找未访群系）",
+        tier="T4_PREP",
+        score=0,
+        skill="overworld_expedition",
+        done_advancements=("minecraft:adventure/adventuring_time",),
+        budget_s=420.0,
+        est_cost_s=420.0,
+        stage="graduated",
     ),
 
     # ---- Stage 2 Batch 1：结构与群系勘探（5 goals / 165 pts） ----
@@ -2306,6 +2321,13 @@ def check_item_expr(state: State, expr: str) -> bool:
 def goal_opportunity_available(
     goal: GoalSpec, state: State, *, memo: Any = None, allow_diamond_prereqs: bool = False,
 ) -> bool:
+    if goal.id == "adventuring_time":
+        return not OverworldExpedition.blocked(state)
+    if goal.id == "trade":
+        st = state.st or {}
+        village = village_lead(state, st, memo)
+        if village is not None and eye_to_block_dist(st, village) > VILLAGE_HANDOFF:
+            return False  # 渡水或长程绕行由远征负责，不令交易技能直接跨未知地形。
     if goal.id == "lava_bucket":
         dim = (state.st or {}).get("dimension") or "overworld"
         m = memo_for(state) if memo is None else memo
@@ -2979,19 +3001,13 @@ def night_objective_is_risky(state: State, st: Mapping[str, Any], step_id: str, 
     ) == _HIGH_NIGHT_RISK_WEIGHT
 
 
-def _has_sleep_bed_ready(state: State, memo: Any, dim: str) -> bool:
+def _has_sleep_bed_ready(state: State, memo: Any) -> bool:
     """判断背包内或记忆点位中是否已有可立即睡觉/成床的床或羊毛储备。"""
     if any(state.count(bed) >= 1 for bed in _BED_ITEMS):
         return True
     if any(state.count(wool) >= 3 for wool in _WOOL_ITEMS):
         return True
-    if memo is not None and hasattr(memo, "has_station") and memo.has_station("bed", dimension=dim):
-        return True
-    if memo is not None and hasattr(memo, "get_camp"):
-        camp = memo.get_camp(dimension=dim)
-        if isinstance(camp, Mapping) and camp.get("bed") is not None:
-            return True
-    return False
+    return known_bed_for_sleep(state, memo=memo)
 
 
 def survival_readiness_multiplier(
@@ -3087,7 +3103,7 @@ def survival_readiness_multiplier(
     if dim == "overworld" and sleep_goal:
         if resolved_day is True and day_bed_prep_ready(state, st, completed_advs):
             return mult * 2.8
-        bed_ready = _has_sleep_bed_ready(state, resolved_memo, dim)
+        bed_ready = _has_sleep_bed_ready(state, resolved_memo)
         if not bed_ready:
             bed_ready = resolved_day is False and plan_wool_dyeing(state) is not None
             if not bed_ready and not (
@@ -3272,10 +3288,15 @@ def rank_actionable_goals(
             )
             else 0
         )
+        village_prio = 0
+        if not target_ids and g.id == chain[0].id == "trade" and _resolve_is_day(state, is_day) is True:
+            st = state.st or {}
+            village = village_lead(state, st, resolved_memo)
+            village_prio = int(village is not None and eye_to_block_dist(st, village) <= VILLAGE_HANDOFF)
         prio = (
             not (defer_fishing_bucket and chain[0].id == "tactical_fishing"),
             1 if g.id in target_ids else 0,
-            sleep_prio,
+            max(2 * sleep_prio, village_prio),
             1 if p_score > 0 else 0,
             round(m_roi * mult, 6),
             round(roi * mult, 6),

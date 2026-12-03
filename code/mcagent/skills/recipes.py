@@ -51,7 +51,8 @@ _INGREDIENT_TAGS = {
     },
     "#bamboo_blocks": ("bamboo_block", "stripped_bamboo_block"),
 }
-
+BOAT_PLANKS = {**{f"{wood}_boat": f"{wood}_planks" for wood in _LOG_WOODS},
+               "bamboo_raft": "bamboo_planks"}
 # 每个键对应同名原版 recipe JSON。单项标签 iron_tool_materials 和
 # diamond_tool_materials 已展开，wooden_tool_materials 引用的标签为 planks。
 RECIPES: dict[str, Recipe] = {
@@ -60,6 +61,7 @@ RECIPES: dict[str, Recipe] = {
     **{f"{wood}_planks": Recipe(((f"#{wood}_stems", 1),), output=4, requires_table=False) for wood in _STEM_WOODS},
     "bamboo_planks": Recipe((("#bamboo_blocks", 1),), output=2, requires_table=False),
     "crafting_table": Recipe((("#planks", 4),), requires_table=False),
+    **{boat: Recipe(((planks, 5),)) for boat, planks in BOAT_PLANKS.items()},
     "pumpkin_seeds": Recipe((("pumpkin", 1),), output=4, requires_table=False),
     "furnace": Recipe((("#stone_crafting_materials", 8),)),
     "wooden_pickaxe": Recipe((("#planks", 3), ("stick", 2))),

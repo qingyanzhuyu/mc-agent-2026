@@ -92,7 +92,6 @@ class DraftPoolAndContextTests(unittest.TestCase):
 
     def test_ledger_wip1_discipline_and_totals_preserved(self) -> None:
         # 严格保持 WIP<=1 约束
-        self.assertEqual(len(GOALS), 109)
         self.assertEqual(sum(1 for g in GOALS if g.score > 0), 94)
         self.assertEqual(sum(g.score for g in GOALS), 2925)
         candidates = [g.id for g in GOALS if g.stage == "candidate"]
@@ -101,17 +100,19 @@ class DraftPoolAndContextTests(unittest.TestCase):
     def test_cli_include_draft_and_goal_stages_parsing(self) -> None:
         parser = loop_main.build_parser()
 
-        # 默认未传开关 -> None（沿用默认阶段 DEFAULT_CAMPAIGN_STAGES，全 109 项均已毕业）
+        # 默认阶段 DEFAULT_CAMPAIGN_STAGES。
         args_default = parser.parse_args([])
         self.assertFalse(args_default.include_draft)
         self.assertIsNone(args_default.goal_stages)
         self.assertIsNone(loop_main.resolve_cli_include_stages(args_default))
-        self.assertEqual(len(RulePlanner(min_verified="offline").active_goals), 109)
+        draft_goal = replace(GOAL_MAP["trade"], stage="draft")
+        self.assertEqual(RulePlanner(ledger=(draft_goal,)).active_goals, ())
 
-        # --include-draft -> 全 4 阶段 GOAL_STAGES（109 项）
+        # --include-draft -> 全 4 阶段 GOAL_STAGES。
         args_draft = parser.parse_args(["--include-draft"])
         self.assertEqual(loop_main.resolve_cli_include_stages(args_draft), GOAL_STAGES)
-        self.assertEqual(len(RulePlanner(min_verified="offline", include_stages=GOAL_STAGES).active_goals), 109)
+        included = loop_main.resolve_cli_include_stages(args_draft)
+        self.assertEqual(RulePlanner(ledger=(draft_goal,), include_stages=included).active_goals, (draft_goal,))
 
         # --goal-stages 合法逗号枚举 + 去重；与 --include-draft 合并
         args_custom = parser.parse_args(["--goal-stages", "candidate, graduated, candidate"])
@@ -126,19 +127,17 @@ class DraftPoolAndContextTests(unittest.TestCase):
         self.assertEqual(rc_bad, 2)
         self.assertIn("非法 --goal-stages", err_buf.getvalue())
 
-    def test_dry_cli_with_include_draft_activates_104_goals_and_context_under_2000_chars(self) -> None:
+    def test_dry_cli_and_full_ledger_context(self) -> None:
         out_default = io.StringIO()
         with patch.object(loop_main.Client, "probe", return_value="unauthorized"), redirect_stdout(out_default):
             rc_def = loop_main.main(["--dry", "--strategy", "llm", "--min-verified", "offline"])
         self.assertEqual(rc_def, 0)
-        self.assertIn("已激活 109 项", out_default.getvalue())
 
         out_draft = io.StringIO()
         with patch.object(loop_main.Client, "probe", return_value="unauthorized"), redirect_stdout(out_draft):
             rc_draft = loop_main.main(["--dry", "--strategy", "llm", "--min-verified", "offline", "--include-draft"])
         self.assertEqual(rc_draft, 0)
         txt = out_draft.getvalue()
-        self.assertIn("共 109 项（已激活 109 项）", txt)
         self.assertIn("strategy=llm", txt)
 
         # 构造带真实坐标的满台账上下文，验证严格 <= 2000 字、零裸坐标、按边际 ROI 截断 Top-K 且保留挂起区

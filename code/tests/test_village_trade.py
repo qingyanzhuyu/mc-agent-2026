@@ -1,0 +1,272 @@
+"""C-258 village visit using observed offers, terrain, and independent outcomes."""
+from __future__ import annotations
+
+from copy import deepcopy
+from math import dist
+import unittest
+
+from mcagent.client import ApiError
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import RulePlanner
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.survival_camp import SleepInBed, nearby_village_bed
+from mcagent.skills.t2_workstations import TradeVillager
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
+
+
+def offer(index, pay, count, reward="emerald", *, available=True):
+    return {"index": index, "give": [{"name": pay, "count": count}],
+            "get": {"name": reward, "count": 1}, "available": available}
+
+
+class VillageWorld(GridWorld):
+    def __init__(self, *, items=None, blocks=None, offers=(), entity="villager", local_window=False):
+        ground = {(x, 63, z): "stone" for x in range(-16, 17) for z in range(-16, 17)}
+        ground.update(blocks or {})
+        super().__init__(blocks=ground, items=items)
+        self.st.update(dimension="overworld", is_day=True, time_of_day=6100, is_sleeping=False)
+        self.villagers = [] if entity is None else [{"id": 1, "name": entity, "pos": [2.5, 64, 0.5]}]
+        self.offers = list(offers)
+        self.local_window = local_window
+        self.completed = False
+        self.sleep_result = True
+        self.interrupt_craft = False
+        self.interrupt_walk = False
+        self.occupied = set()
+        self.confirm_sale = True
+        self.views = 0
+        self.price_after_craft = None
+
+    def find_blocks(self, types=None, radius=16, limit=20, **kwargs):
+        hits = [
+            {"pos": pos, "name": name} for pos, name in self.blocks.items()
+            if (not types or name in types) and dist(pos, self.st["pos"]) <= radius
+        ]
+        return {"blocks": sorted(hits, key=lambda entry: dist(entry["pos"], self.st["pos"]))[:limit]}
+
+    def get_entities(self, radius=32, types=None):
+        return {"entities": [deepcopy(ent) for ent in self.villagers
+                             if (not types or ent["name"] in types) and dist(ent["pos"], self.st["pos"]) <= radius]}
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if tuple(pos) in self.occupied:
+            block["properties"] = {"occupied": "true"}
+        return block
+
+    def _take(self, item, count):
+        if self.items.get(item, 0) < count:
+            raise ApiError("missing_ingredients", item)
+        self.items[item] -= count
+
+    def craft(self, item, count=1, *, stop_on=None):
+        self.calls.append(("craft", {"item": item, "count": count, "stop_on": stop_on}))
+        if self.interrupt_craft:
+            return {"interrupted_by": "hurt"}
+        if item == "bread" and not any(name == "crafting_table" and dist(pos, self.st["pos"]) < 4
+                                       for pos, name in self.blocks.items()):
+            raise ApiError("need_crafting_table", item)
+        material, cost, made = {"stick": ("oak_planks", 2, 4), "oak_planks": ("oak_log", 1, 4),
+                                "wheat": ("hay_block", 1, 9), "bread": ("wheat", 3, 1),
+                                "crafting_table": ("oak_planks", 4, 1)}[item]
+        self._take(material, cost * count)
+        self.items[item] = self.items.get(item, 0) + made * count
+        return {"crafted": item, "gained": made * count}
+
+    def _window(self):
+        options = deepcopy(self.offers)
+        if self.price_after_craft is not None and any(op == "craft" for op, _ in self.calls):
+            options[0]["give"][0]["count"] = self.price_after_craft
+        if self.local_window:
+            return {"window": "villager", "trades": [
+                {"index": opt["index"], "input1": opt["give"][0], "output": opt["get"],
+                 "disabled": not opt["available"]} for opt in options
+            ]}
+        return {"window": "merchant", "options": options, "sections": {}}
+
+    def window_view(self, target, *, stop_on=None):
+        self.views += 1
+        return self._window()
+
+    def window_act(self, target, ops, *, stop_on=None):
+        self.calls.append(("window_act", {"ops": deepcopy(ops), "stop_on": stop_on}))
+        opt = next(row for row in self.offers if row["index"] == ops[0]["option"])
+        if self.confirm_sale:
+            for payment in opt["give"]:
+                self._take(payment["name"], payment["count"])
+            reward = opt["get"]
+            self.items[reward["name"]] = self.items.get(reward["name"], 0) + reward["count"]
+        return {"done": [{"op": "select", "option": opt["index"]}], "window": self._window()}
+
+    def move_to(self, *args, **kwargs):
+        if self.interrupt_walk:
+            self.calls.append(("move_to", kwargs))
+            return {"interrupted_by": "hurt"}
+        return super().move_to(*args, **kwargs)
+
+    def advancements(self, **kwargs):
+        return {"ready": True, "advancements": [
+            {"id": "minecraft:adventure/sleep_in_bed", "status": "completed"}
+        ] if self.completed else []}
+
+    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+        self.calls.append(("interact", {"pos": tuple(pos), "stop_on": stop_on}))
+        self.st["is_sleeping"] = self.sleep_result
+        return {"slept": True}
+
+    def night(self):
+        self.st.update(is_day=False, time_of_day=14000, is_sleeping=False)
+
+    def crafts(self):
+        return [call["item"] for op, call in self.calls if op == "craft"]
+
+
+class VillageTradeTests(unittest.TestCase):
+    def test_active_emerald_quote_gets_only_missing_sticks_before_sale(self):
+        world = VillageWorld(items={"oak_log": 5, "stick": 28, "apple": 1}, local_window=True,
+                             offers=[offer(0, "stick", 1, available=False), offer(1, "apple", 1, "bread"),
+                                     offer(2, "stick", 32)])
+        ex, state = world.session()
+        trade = TradeVillager()
+        drive(trade, ex, state)
+        self.assertEqual(world.crafts(), ["oak_planks", "stick"])
+        self.assertEqual((state.count("emerald"), state.count("stick"), state.count("oak_log")), (1, 0, 4))
+        self.assertEqual(state.count("apple"), 1)
+        self.assertEqual(trade.verify_done(state), "")
+        self.assertEqual([call["ops"][0]["option"] for op, call in world.calls if op == "window_act"], [2])
+
+    def test_prepared_offer_is_rechecked_and_unconfirmed_sale_fails(self):
+        for price, confirm in ((8, True), (None, False)):
+            with self.subTest(price=price, confirm=confirm):
+                world = VillageWorld(items={"oak_planks": 2}, offers=[offer(0, "stick", 4)])
+                world.price_after_craft, world.confirm_sale = price, confirm
+                ex, state = world.session()
+                trade = TradeVillager()
+                with self.assertRaises(Replan):
+                    drive(trade, ex, state)
+                self.assertEqual("window/act" in ex.acts, not confirm)
+                self.assertNotEqual(trade.verify_done(state), "")
+
+    def test_failed_landmark_leg_preserves_navigation_failure(self):
+        class BlockedRoute(VillageWorld):
+            def move_to(self, *args, **kwargs):
+                raise ApiError("path_not_found", "village approach blocked")
+
+        world = BlockedRoute(entity=None)
+        ex, state = world.session()
+        memo_for(state).record_landmark("village", (18, 64, 0))
+        with self.assertRaisesRegex(Replan, "village approach blocked"):
+            drive(TradeVillager().run(ex, state), ex)
+        self.assertEqual(ex.acts, ["move_to"])
+
+    def test_hay_payment_bounded_and_sale_precedes_bread(self):
+        hay = {(x, 64, 3): "hay_block" for x in range(-4, 7)}
+        world = VillageWorld(blocks={**hay, (0, 64, -2): "crafting_table"}, offers=[offer(0, "wheat", 45)])
+        ex, state = world.session()
+        drive(TradeVillager(), ex, state)
+        digs = [tuple(call["pos"]) for op, call in world.calls if op == "dig"]
+        self.assertEqual(len(digs), 6)  # five for sale, one for bread; never clear the hay pile
+        self.assertTrue(set(digs) <= hay.keys())
+        self.assertEqual(state.count("emerald"), 1)
+        self.assertGreater(state.count("bread"), 0)
+        bread = next(i for i, (op, call) in enumerate(world.calls) if op == "craft" and call["item"] == "bread")
+        sale = next(i for i, (op, _) in enumerate(world.calls) if op == "window_act")
+        self.assertLess(sale, bread)
+
+    def test_no_workstation_never_blocks_sale_or_clears_hay_for_food(self):
+        world = VillageWorld(items={"stick": 4}, blocks={(2, 64, 2): "hay_block"}, offers=[offer(0, "stick", 4)])
+        ex, state = world.session()
+        drive(TradeVillager(), ex, state)
+        self.assertEqual(state.count("emerald"), 1)
+        self.assertNotIn("dig", ex.acts)
+
+    def test_no_active_sale_and_wandering_trader_do_not_prepare_sticks(self):
+        for entity, active in (("villager", False), ("wandering_trader", True)):
+            with self.subTest(entity=entity):
+                world = VillageWorld(items={"oak_log": 5, "emerald": 1}, entity=entity,
+                                     offers=[offer(0, "stick", 32, available=active), offer(1, "emerald", 1, "bread")])
+                ex, state = world.session()
+                drive(TradeVillager(), ex, state)
+                self.assertEqual(state.count("bread"), 1)
+                self.assertEqual(world.crafts(), [])
+
+    def test_craft_or_bed_approach_interruption_never_falls_through_to_next_action(self):
+        world = VillageWorld(items={"oak_planks": 2}, offers=[offer(0, "stick", 4)])
+        world.villagers.append({"id": 2, "name": "villager", "pos": [3.5, 64, 0.5]})
+        world.interrupt_craft = True
+        ex, state = world.session()
+        with self.assertRaises(Replan):
+            drive(TradeVillager(), ex, state)
+        self.assertEqual(ex.acts, ["window/view", "craft"])
+
+        world = VillageWorld(blocks={(9, 64, 0): "red_bed", (10, 64, 0): "red_bed"},
+                             items={"stick": 4}, offers=[offer(0, "stick", 4)])
+        ex, state = world.session()
+        drive(TradeVillager(), ex, state)
+        world.night()
+        world.interrupt_walk = True
+        with self.assertRaises(Replan):
+            drive(SleepInBed().run(ex, state), ex)
+        self.assertNotIn("interact", ex.acts)
+
+    def test_visit_records_safe_bed_without_changing_camp_then_sleeps_again(self):
+        bed = {(9, 64, 0): "red_bed", (10, 64, 0): "red_bed"}
+        world = VillageWorld(blocks={**bed, (0, 64, 3): "white_bed", (1, 64, 3): "white_bed"},
+                             items={"stick": 4}, offers=[offer(0, "stick", 4)])
+        world.occupied.update(((0, 64, 3), (1, 64, 3)))
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp((3, 64, -2), dimension="overworld", furnace=(4, 64, -2))
+        camp_before = memo.get_camp()
+        drive(TradeVillager(), ex, state)
+        self.assertTrue(nearby_village_bed(state))
+        self.assertEqual(memo.stations("bed"), [(9, 64, 0)])
+        self.assertEqual(memo.get_camp(), camp_before)
+        self.assertEqual(memo.query("station")[0].tag, "village_bed")
+        planner = RulePlanner(ledger=(GOAL_MAP["sleep_in_bed"],), registry={"sleep_in_bed": SleepInBed})
+        for completed in (False, True):
+            world.completed = completed
+            world.night()
+            world.st["pos"] = [0.5, 64.0, 0.5]
+            state.set_status(world.status())
+            state.refresh_inventory(ex.client)  # Match the main loop's pre-dispatch refresh after interaction.
+            if completed:
+                planner.completed_advancements.add("minecraft:adventure/sleep_in_bed")
+            skill = planner.choose(state).skill
+            self.assertIsInstance(skill, SleepInBed)
+            self.assertIs(skill.args["repeat"], completed)
+            steps = drive(skill, ex, state)
+            self.assertLess([step["op"] for step in steps].index("move_to"),
+                            [step["op"] for step in steps].index("interact"))
+            self.assertTrue(world.st["is_sleeping"])
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(memo.get_camp(), camp_before)
+        world.st.update(pos=[30.5, 64, 0.5], is_sleeping=False)
+        state.set_status(world.status())
+        self.assertFalse(nearby_village_bed(state))
+        self.assertIsNone(planner.choose(state).skill)
+        world.st.update(pos=[9.5, 64, 0.5], dimension="the_nether")
+        state.set_status(world.status())
+        self.assertFalse(nearby_village_bed(state))
+
+    def test_landmark_only_requires_fresh_village_evidence_and_old_advancement_is_not_sleep(self):
+        bed = {(4, 64, 0): "red_bed", (5, 64, 0): "red_bed"}
+        world = VillageWorld(blocks=bed, entity=None)
+        ex, state = world.session()
+        memo_for(state).record_landmark("village", (2, 64, 2))
+        self.assertEqual(TradeVillager.blocked(state), "")
+        with self.assertRaises(EnvBlocked):
+            drive(TradeVillager().run(ex, state), ex)
+        self.assertFalse(nearby_village_bed(state))
+        world.blocks[(2, 64, 2)] = "bell"
+        with self.assertRaises(EnvBlocked):
+            drive(TradeVillager().run(ex, state), ex)
+        self.assertTrue(nearby_village_bed(state))
+        world.night()
+        world.completed = True
+        world.sleep_result = False  # ACK without the new sleeping state or event.
+        with self.assertRaises(Replan):
+            drive(SleepInBed().run(ex, state), ex)
+        self.assertIn("interact", ex.acts)
+        self.assertNotIn("dig", ex.acts)

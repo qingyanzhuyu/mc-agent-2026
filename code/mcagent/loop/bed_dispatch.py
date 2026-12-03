@@ -2,7 +2,9 @@
 from ..cardhit import card_hit
 from ..runtime import Replan
 from ..skills.night_shelter import safe_for_night_work
-from ..skills.survival_camp import _can_sleep_now, _sleep_window, has_existing_bed, plan_wool_dyeing, same_color_wool_count
+from ..skills.survival_camp import (
+    _can_sleep_now, _sleep_window, has_existing_bed, nearby_village_bed, plan_wool_dyeing, same_color_wool_count,
+)
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
 from .goals import check_item_expr, is_goal_achieved, is_goal_stopped_out
 
@@ -34,6 +36,9 @@ def choose_bed_priority(rules, state, st, *, collect_food_first):
                         return PlanDecision(pickup, "rule", "熟食租约已就绪，先取回再睡")
                 rules._last_selected_goal_id = None if repeat else goal.id
                 card_hit("C-023", "原版睡眠窗口开启，优先派发已有床或床料齐全的睡眠")
+                if nearby_village_bed(state):
+                    card_hit("C-258", "夜间派发借用村内登记床位")
+                    return PlanDecision(skill, "rule", "借用附近村庄的已登记床位")
                 return PlanDecision(skill, "rule", "安全入睡跳过黑夜并绑定重生点")
     if not repeat:
         for requirement, name, args in _supplies(goal, state, completed_advs=rules.completed_advancements):

@@ -270,20 +270,19 @@ class Stage2WorkstationsTests(unittest.TestCase):
         second = {"id": 102, "name": "villager", "type": "villager", "pos": [10.5, 64.0, 0.5]}
 
         def arrive(world, **request):
-            world.st["pos"] = [9.5, 64.0, 1.5]
+            world.st["pos"] = [9.5, 64.0, 0.5]
             return {"pos": world.st["pos"]}
 
         for interrupted in (False, True):
             with self.subTest(interrupted=interrupted):
                 world = WorkstationWorld(
-                    blocks={(9, 63, 1): "stone"}, items={"emerald": 5},
+                    blocks={(5, 63, 0): "stone", (9, 63, 0): "stone"}, items={"emerald": 5},
                     entities=[first, second], merchant_options=_merchant_opts(),
                 )
                 if interrupted:
                     world.queue("move_to", {"interrupted_by": "hurt"})
                 else:
                     world.queue("move_to", ApiError("stalled", "stalled_early"), arrive)
-                    world.queue("control", {"pos": world.st["pos"], "moved": 0, "on_ground": True}, {"released": True})
                 ex, state = world.session()
                 if interrupted:
                     with self.assertRaises(Replan) as caught:
@@ -292,7 +291,8 @@ class Stage2WorkstationsTests(unittest.TestCase):
                     self.assertEqual(ex.acts, ["move_to"])
                 else:
                     records = drive(TradeVillager(), ex, state)
-                    self.assertEqual([r["entity_id"] for r in records if r["op"] == "move_to"], [101, 102])
+                    self.assertEqual([r["pos"] for r in records if r["op"] == "move_to"],
+                                     [[5.5, 64, 0.5], [9.5, 64, 0.5]])
                     self.assertEqual([r["entity_id"] for r in records if r["op"] == "trade_evidence"], [102])
                 world.assert_exhausted()
 

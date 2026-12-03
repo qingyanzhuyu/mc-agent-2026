@@ -5,12 +5,16 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from dataclasses import dataclass
 from typing import Optional
 
+from ..client import ApiError
 from ..runtime import Executor, Replan, State
+from .base import rec
 from .field import _cell
 from .items import bare
+from .observations import refresh_inventory
 from .windows import (
     put_window_item, select_window_option, take_container_item,
     window_amount, window_section, window_view,
@@ -72,26 +76,33 @@ def _parse_reward(opt: dict) -> tuple[str, int] | None:
     return (name, cnt) if name and type(cnt) is int and cnt >= 1 else None
 
 
-def trade_once(
-    ex: Executor, state: State, entity_id: int, *, preferred_items: tuple[str, ...] = (),
-) -> Generator[dict, None, dict]:
-    """Inspect a merchant window, pick the best affordable option, and execute one trade."""
-    if type(entity_id) is not int or entity_id < 0:
-        raise Replan("村民 entity_id 必须是非负整数")
-    target = {"entity_id": entity_id}
-    view = yield from window_view(ex, target)
+@dataclass(frozen=True)
+class MerchantOffer:
+    index: int
+    needed: Counter[str]
+    reward: str
+    count: int
+
+    def affordable(self, state: State) -> bool:
+        return all(state.count(item) >= qty for item, qty in self.needed.items())
+
+
+class TradeUnavailable(Replan):
+    """This merchant can be skipped; no sale was submitted."""
+
+
+def _merchant_offers(view: dict) -> list[MerchantOffer]:
     options = view.get("options")
     if options is None:
         info = view.get("info")
         options = info.get("options") if isinstance(info, dict) else None
-    if bare(view.get("window")) not in _MERCHANT_WINDOWS or not isinstance(options, list):
-        raise Replan("当前窗口不是有效的村民交易界面或缺少交易选项列表")
+    kind = bare(view.get("window"))
+    if options is None and kind == "villager":
+        options = view.get("trades")  # local bridge §4.9 representation
+    if kind not in _MERCHANT_WINDOWS or not isinstance(options, list):
+        raise TradeUnavailable("当前窗口不是有效的村民交易界面或缺少交易选项列表")
 
-    state.refresh_inventory(ex.client)
-    preferred = tuple(bare(x) for x in preferred_items if bare(x))
-    best_rank: tuple[int, int, int, int] | None = None
-    chosen: tuple[int, Counter[str], str, int] | None = None
-
+    offers = []
     for loop_idx, opt in enumerate(options):
         if not isinstance(opt, dict):
             continue
@@ -102,22 +113,70 @@ def trade_once(
             continue
         index = opt["index"] if type(opt.get("index")) is int else loop_idx
         needed, reward = _parse_payments(opt), _parse_reward(opt)
-        if needed is None or reward is None:
-            continue
-        get_name, get_count = reward
-        if not all(state.count(item) >= qty for item, qty in needed.items()):
-            continue
-        rank = (
-            (0, preferred.index(get_name), sum(needed.values()), index)
-            if get_name in preferred else (1, 0, sum(needed.values()), index)
-        )
-        if best_rank is None or rank < best_rank:
-            best_rank, chosen = rank, (index, needed, get_name, get_count)
+        if index >= 0 and needed is not None and reward is not None:
+            offers.append(MerchantOffer(index, needed, *reward))
+    return offers
 
-    if chosen is None:
-        raise Replan("村民没有当前背包可支付且可用的交易选项")
 
-    chosen_index, needed, get_name, get_count = chosen
+def _pick_offer(state, offers, preferred):
+    return min((offer for offer in offers if offer.affordable(state)),
+               key=lambda o: (preferred.index(o.reward) if o.reward in preferred else len(preferred),
+                              sum(o.needed.values()), o.index), default=None)
+
+
+def _trade_view(ex, target, check_start):
+    check_start()
+    try:
+        view = ex.window_view(target, retries=0, stop_on=("hurt", "death"))
+    except Replan as exc:
+        cause = exc.__cause__
+        if (not isinstance(cause, ApiError) or str(cause) != str(exc)
+                or cause.code not in {"no_window", "cannot_interact", "no_such_entity", "out_of_reach"}
+                or cause.extra.get("interrupted_by") or cause.extra.get("dimension_changed")
+                or cause.extra.get("cause") in ("hurt", "death", "stop")):
+            raise
+        yield rec("window_view", target=target, error_code=cause.code)
+        raise TradeUnavailable(str(exc)) from exc
+    yield rec("window_view", view, target=target)
+    if view.get("interrupted_by") or view.get("dimension_changed"):
+        raise Replan("村民报价观察被中断")
+    return view
+
+
+def trade_once(
+    ex: Executor, state: State, entity_id: int, *, preferred_items: tuple[str, ...] = (),
+    check_start: Callable[[], None] | None = None,
+    prepare_emerald: Callable[[list[MerchantOffer]], Generator[dict, None, None]] | None = None,
+) -> Generator[dict, None, dict]:
+    """Quote, optionally source payment, then execute and independently verify one trade."""
+    if type(entity_id) is not int or entity_id < 0:
+        raise Replan("村民 entity_id 必须是非负整数")
+    target = {"entity_id": entity_id}
+    scope = state.world_scope()
+    preferred = tuple(name for item in preferred_items if (name := bare(item)))
+    if check_start is None:
+        view = yield from window_view(ex, target)
+        state.refresh_inventory(ex.client)
+    else:
+        view = yield from _trade_view(ex, target, check_start)
+        refresh_inventory(ex, state)
+    offers = _merchant_offers(view)
+    chosen = _pick_offer(state, offers, preferred)
+    if (check_start is not None and prepare_emerald is not None
+            and (chosen is None or chosen.reward != "emerald")):
+        sales = [o for o in offers if o.reward == "emerald" and len(o.needed) == 1
+                 and next(iter(o.needed)) in ("stick", "wheat")]
+        if sales:
+            yield from prepare_emerald(sales)
+            view = yield from _trade_view(ex, target, check_start)
+            refresh_inventory(ex, state)
+            chosen = _pick_offer(state, _merchant_offers(view), preferred)
+    if check_start is not None:
+        check_start()
+    if chosen is None or not chosen.affordable(state):
+        raise TradeUnavailable("村民没有当前背包可支付且可用的交易选项")
+
+    chosen_index, needed, get_name, get_count = chosen.index, chosen.needed, chosen.reward, chosen.count
     before_get = state.count(get_name)
     before_give = {k: state.count(k) for k in needed}
 
@@ -127,7 +186,23 @@ def trade_once(
                 return False
         return st.count(get_name) - before_get >= get_count - needed.get(get_name, 0)
 
-    res = yield from select_window_option(ex, state, target, chosen_index, times=1, verify=verify_trade)
+    if check_start is None:
+        res = yield from select_window_option(ex, state, target, chosen_index, times=1, verify=verify_trade)
+    else:
+        receipt = ex.window_act(target, [{"op": "select", "option": chosen_index, "times": 1}],
+                                stop_on=("hurt", "death"))
+        yield rec("window_act", receipt, target=target)
+        fresh = state.refresh_status(ex.client, max_age_s=0)
+        if (receipt.get("interrupted_by") or receipt.get("dimension_changed")
+                or state.world_scope() != scope or fresh.get("ready") is not True or fresh.get("alive") is not True):
+            raise Replan("村民交易被中断")
+        if receipt.get("failed_op") is not None:
+            raise Replan(f"窗口 select {chosen_index} 未完成")
+        refresh_inventory(ex, state)
+        if not verify_trade({}, {}, state) or state.world_scope() != scope:
+            raise Replan(f"窗口 select {chosen_index} 后未确认预期结果")
+        after = receipt.get("window")
+        res = {"receipt": receipt, "view": after if isinstance(after, dict) else view}
     return {
         "entity_id": entity_id,
         "option": chosen_index,

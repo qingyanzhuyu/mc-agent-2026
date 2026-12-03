@@ -1,0 +1,293 @@
+"""C-258: exercise the crossing action contract without simulating boat physics."""
+from __future__ import annotations
+
+import math
+import unittest
+
+from mcagent.client import ApiError
+from mcagent.runtime import Replan
+from mcagent.skills.expedition_water import cross_water
+from mcagent.skills.sightline import block_cell
+from mcagent.skills.testing import GridWorld, drive
+
+
+class WaterWorld(GridWorld):
+    def __init__(self, *, width=6, items=None, mode=""):
+        super().__init__(items=items)
+        self.st.update(dimension="overworld", in_water=False, submerged=False,
+                       in_vehicle=None, yaw=0.)
+        self.width = width
+        self.mode = mode
+        self.overrides = {}
+        self.boat = self.drop = None
+        self.steers = 0
+
+    def get_block(self, pos):
+        x, y, _ = cell = block_cell(pos)
+        if cell in self.overrides:
+            return self.overrides[cell]
+        floor = "water" if 0 < x <= self.width else "grass_block"
+        name = self.blocks.get(cell, floor if y == 63 else "air")
+        return {"name": name, "properties": {"level": 0} if name == "water" else {}}
+
+    def find_blocks(self, types=None, radius=16, limit=20):
+        return {"blocks": [{"name": name, "pos": list(cell)} for cell, name in self.blocks.items()
+                           if name in types and math.dist(cell, self.st["pos"]) <= radius][:limit]}
+
+    def get_entities(self, radius=32, types=None):
+        return {"entities": [dict(row) for row in (self.boat, self.drop)
+                             if row and row["name"] in types and math.dist(row["pos"], self.st["pos"]) <= radius]}
+
+    def craft(self, item, count=1, *, stop_on=None):
+        self.calls.append(("craft", {"item": item}))
+        self._assert_dry()
+        material, spent, gained = {
+            "oak_planks": ("oak_log", 1, 4), "crafting_table": ("oak_planks", 4, 1),
+            "oak_boat": ("oak_planks", 5, 1),
+        }[item]
+        assert count == 1 and self.items.get(material, 0) >= spent
+        if item == "oak_boat":
+            assert "crafting_table" in self.blocks.values()
+        self.items[material] -= spent
+        self.items[item] = self.items.get(item, 0) + gained
+        return {"crafted": item, "gained": gained}
+
+    def use_item(self, item, target=None, ms=None, timeout_ms=None, source=None, *, stop_on=None):
+        self.calls.append(("use_item", {"item": item, "target": target}))
+        self._assert_dry()
+        assert stop_on == ("hurt", "death") and target == {"pos": [2, 63, 0]}
+        self._need(item)
+        self.items[item] -= 1
+        self.boat = {"id": 71, "name": item, "pos": [2.5, 63.9, .5]}
+        if self.mode == "control_steer":
+            return {"used": item, "thrown": True}
+        return {"used": {"name": item, "count": 1}, "entity": {"id": 71, "name": item}}
+
+    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+        self.calls.append(("interact", {"entity_id": entity_id}))
+        self._assert_dry()
+        assert entity_id == self.boat["id"] and stop_on == ("hurt", "death")
+        vehicle = {"id": entity_id, "name": self.boat["name"]}
+        if self.mode != "stale_mount":
+            self.st.update(in_vehicle=vehicle, on_ground=False, pos=list(self.boat["pos"]))
+        return {"in_vehicle": vehicle}
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        self.calls.append(("move_to", {"x": x, "z": z, "range": rng}))
+        assert self.st["in_vehicle"]["id"] == 71 and stop_on == ("hurt", "death") and timeout <= 12
+        assert rng == 1.5
+        assert pos is None and entity_id is None
+        self.steers += 1
+        toward_far = x > self.st["pos"][0]
+        y = self.boat["pos"][1]
+        dest = [x - rng if toward_far else x + rng, y, z]
+        assert 1 <= dest[0] < self.width + 1, "steering inside dry land"
+        self.st["yaw"] = -math.pi / 2 if toward_far else math.pi / 2
+        if self.mode == "control_steer":
+            raise ApiError("path_not_found", "gateway only pathfinds")
+        if toward_far and self.mode in {"stall", "lost", "hurt"}:
+            self.st["pos"] = self.boat["pos"] = [4.5, y, .5]
+            if self.mode == "lost":
+                self.st.update(in_vehicle=None, in_water=True)
+            if self.mode == "hurt":
+                return {"interrupted_by": "hurt"}
+            raise ApiError("drive_timeout", "boat stopped mid-channel")
+        if self.mode == "changed_far_bank" and toward_far:
+            self.overrides[(self.width + 1, 63, 0)] = {"name": "air"}
+        if self.mode == "stranded" and not toward_far:
+            raise ApiError("drive_timeout", "boat cannot return")
+        self.st["pos"] = self.boat["pos"] = dest
+        return {"drove": True, "pos": list(dest)}
+
+    def look(self, yaw=None, pitch=None, *, pos=None, entity_id=None):
+        self.calls.append(("look", {"yaw": yaw}))
+        self.st["yaw"] = yaw
+        return {"yaw": yaw}
+
+    def dismount(self, *, stop_on=None):
+        self.calls.append(("dismount", {"pos": list(self.st["pos"])}))
+        x, _, z = self.st["pos"]
+        assert self.st["in_vehicle"]["id"] == 71 and stop_on == ("hurt", "death")
+        near = 1 <= x < 2
+        assert near or self.width <= x < self.width + 1, "offshore dismount"
+        assert math.isclose(self.st["yaw"], math.pi / 2 if near else -math.pi / 2)
+        dry = self.mode != "bad_landing"
+        dest = [.5 if near else self.width + 1.5, 64., z] if dry else [x, 63.5, z]
+        self.st.update(in_vehicle=None, in_water=not dry, on_ground=dry, pos=dest)
+        return {"dismounted": True, "pos": dest}
+
+    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, chase=True,
+               feedback=None, stop_on=None):
+        self.calls.append(("attack", {"entity_id": entity_id, "chase": chase}))
+        self._assert_dry()
+        assert self.boat["id"] == entity_id and chase is False and stop_on == ("hurt", "death")
+        boat, self.boat = self.boat, None
+        x, y, z = self.st["pos"]
+        drop_pos = boat["pos"] if self.mode == "wet_drop" else [x + .55, y, z]
+        self.drop = {"id": 72, "name": "item", "item": f"{boat['name']}x1", "pos": drop_pos}
+        return {"killed": True, "hits": 3}
+
+    def control(self, **keys):
+        self.calls.append(("control", keys))
+        if self.st["in_vehicle"]:
+            assert self.mode == "control_steer" and keys.get("forward") and not keys.get("sneak")
+            assert keys.get("stop_on") == ("hurt", "death") and 50 <= keys["ms"] <= 400
+            x, y, z = self.st["pos"]
+            # Script the server's successive position observations, not vehicle physics.
+            berth = self.width + .25
+            self.st["pos"] = self.boat["pos"] = [min(berth, x + 1.5), y, z]
+            return {"pos": self.st["pos"]}
+        self._assert_dry()
+        assert keys.get("forward") and keys.get("sneak") and not keys.get("jump")
+        assert keys.get("stop_on") == ("hurt", "death") and 50 <= keys["ms"] <= 250
+        assert self.drop and block_cell(self.drop["pos"])[0] > self.width
+        self.st["pos"] = self.drop["pos"]
+        self.items["oak_boat"] = self.items.get("oak_boat", 0) + 1
+        self.drop = None
+        return {"pos": list(self.st["pos"])}
+
+    def _assert_dry(self):
+        assert self.st["on_ground"] and not self.st["in_water"] and not self.st["in_vehicle"]
+        assert not 0 < block_cell(self.st["pos"])[0] <= self.width
+
+    def cross(self, *, safe=None, direction=(1, 0)):
+        ex, state = self.session()
+        result = []
+
+        def flow():
+            result.append((yield from cross_water(ex, state, direction, safe=safe)))
+
+        records = drive(flow(), ex)
+        assert len(ex.acts) == len([row for row in records if row["op"] != "look"])
+        return result[0], records, state
+
+
+class ExpeditionWaterTests(unittest.TestCase):
+    def test_build_table_from_logs_craft_sail_and_recover_on_dry_land(self):
+        world = WaterWorld(items={"oak_log": 3})
+        ok, records, state = world.cross()
+        self.assertTrue(ok)
+        self.assertEqual([row["op"] for row in records], [
+            "craft", "craft", "craft", "craft", "place", "craft",
+            "use_item", "interact", "move_to", "dismount", "attack", "control",
+        ])
+        self.assertEqual(state.count("oak_boat"), 1)
+        self.assertEqual(state.pos, world.st["pos"])
+        self.assertTrue(state.st["on_ground"])
+        self.assertFalse(state.st["in_water"])
+        self.assertGreater(block_cell(state.pos)[0], world.width)
+
+    def test_reuses_reachable_table_for_planks(self):
+        world = WaterWorld(items={"oak_planks": 5})
+        world.blocks[(0, 64, 1)] = "crafting_table"
+        ok, records, _ = world.cross()
+        self.assertTrue(ok)
+        self.assertEqual([r["item"] for r in records if r["op"] == "craft"], ["oak_boat"])
+        self.assertNotIn("place", [op for op, _ in world.calls])
+
+    def test_unproven_water_never_crafts_deploys_or_swims(self):
+        for width, overrides in (
+            (2, {}), (64, {}),
+            (6, {(4, 63, 1): {"name": "water", "properties": {"level": 2}}}),
+            (6, {(2, 64, -1): {"name": "lily_pad"}}),
+            (6, {(4, 63, 0): {}}),
+            (6, {(7, 63, 0): {"name": "lava"}}),
+            (6, {(8, 63, 0): {"name": "air"}}),
+            (6, {(0, 63, 0): {"name": "oak_slab", "properties": {"waterlogged": True}}}),
+        ):
+            with self.subTest(width=width, overrides=overrides):
+                world = WaterWorld(width=width, items={"oak_log": 3})
+                world.overrides.update(overrides)
+                self.assertFalse(world.cross()[0])
+                self.assertEqual(world.calls, [])
+
+    def test_control_steers_when_gateway_only_pathfinds(self):
+        world = WaterWorld(items={"oak_boat": 1}, mode="control_steer")
+        ok, records, state = world.cross()
+        self.assertTrue(ok)
+        ops = [row["op"] for row in records]
+        self.assertIn("control", ops[ops.index("move_to") + 1:ops.index("dismount")])
+        self.assertEqual(block_cell(records[ops.index("dismount")]["result"]["pos"])[0], world.width + 1)
+        self.assertFalse(state.st["in_water"])
+        self.assertEqual(state.count("oak_boat"), 1)
+
+    def test_safety_gate_before_departure_and_on_both_sides(self):
+        world = WaterWorld(items={"oak_boat": 1})
+        self.assertFalse(world.cross(safe=lambda st: False)[0])
+        self.assertEqual(world.calls, [])
+        dry_banks = []
+
+        def safe(st):
+            if st["on_ground"] and not st["in_vehicle"]:
+                dry_banks.append(block_cell(st["pos"])[0])
+            return True
+
+        self.assertTrue(world.cross(safe=safe)[0])
+        self.assertEqual(set(dry_banks) - {world.width + 2}, {0, world.width + 1})
+
+    def test_soft_abort_retreats_without_reapplying_gate_or_recovering(self):
+        world = WaterWorld(items={"oak_boat": 1})
+        closed = []
+
+        def safe(st):
+            if world.steers:
+                closed.append(st["in_vehicle"])
+                return False
+            return True
+
+        ok, records, state = world.cross(safe=safe)
+        self.assertFalse(ok)
+        self.assertEqual(len(closed), 1)
+        self.assertTrue(closed[0])
+        self.assertEqual([r["op"] for r in records], ["use_item", "interact", "move_to", "move_to", "dismount"])
+        self.assertEqual(block_cell(state.pos), (0, 64, 0))
+
+    def test_recoverable_failure_returns_false_only_after_confirmed_retreat(self):
+        for mode in ("stall", "changed_far_bank"):
+            with self.subTest(mode=mode):
+                world = WaterWorld(items={"oak_boat": 1}, mode=mode)
+                ok, _, state = world.cross()
+                self.assertFalse(ok)
+                self.assertEqual(block_cell(state.pos), (0, 64, 0))
+                self.assertTrue(state.st["on_ground"])
+
+    def test_hard_interruption_stale_mount_or_failed_landing_never_force_dismount(self):
+        for mode in ("stale_mount", "hurt", "lost", "bad_landing"):
+            with self.subTest(mode=mode):
+                world = WaterWorld(items={"oak_boat": 1}, mode=mode)
+                with self.assertRaises(Replan):
+                    world.cross()
+                ops = [op for op, _ in world.calls]
+                if mode == "bad_landing":
+                    self.assertEqual(ops[-1], "dismount")
+                else:
+                    self.assertNotIn("dismount", ops)
+                self.assertNotIn("control", ops)
+
+    def test_retreat_failure_keeps_riding(self):
+        world = WaterWorld(items={"oak_boat": 1}, mode="stranded")
+        with self.assertRaises(Replan):
+            world.cross(safe=lambda st: not world.steers)
+        self.assertIsNotNone(world.st["in_vehicle"])
+        self.assertNotIn("dismount", [op for op, _ in world.calls])
+
+    def test_cancellation_yield_does_not_dismount(self):
+        world = WaterWorld(items={"oak_boat": 1})
+        ex, state = world.session()
+        flow = cross_water(ex, state, (1, 0))
+        while next(flow)["op"] != "move_to":
+            pass
+        flow.close()
+        self.assertIsNotNone(world.st["in_vehicle"])
+        self.assertNotIn("dismount", [op for op, _ in world.calls])
+
+    def test_drop_still_over_water_is_not_chased(self):
+        world = WaterWorld(items={"oak_boat": 1}, mode="wet_drop")
+        ok, records, state = world.cross()
+        self.assertTrue(ok)
+        self.assertEqual(records[-1]["op"], "attack")
+        self.assertEqual(state.count("oak_boat"), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,12 +11,14 @@ from typing import Any, Callable, Optional
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, bind_args, contract_errors, make
 from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN
+from mcagent.skills.expedition import OverworldExpedition
 from mcagent.skills.items import bare
 from mcagent.skills.survey import (
     NETHER_BIOMES,
@@ -416,6 +418,97 @@ class WorldMemoSurveyTests(unittest.TestCase):
         nether_ctx = self.memo.summary_for_context(dimension="the_nether")
         self.assertEqual(nether_ctx["visited_biomes"], ["crimson_forest"])
         self.assertNotIn("survey_sectors_done", nether_ctx)
+
+
+class ExpeditionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.addCleanup(reset_all_world_memos)
+        self.addCleanup(reset_all_voxel_caches)
+        self.addCleanup(_COOLDOWN.clear)
+
+    def _world(self, *, biome_fn=None, hazards=None):
+        floor = {(x, 63, z): "grass_block" for x in range(-300, 301) for z in range(-2, 3)}
+        floor.update(hazards or {})
+        world = _SurveyGridWorld(
+            blocks=floor, biome_fn=biome_fn, items={"iron_pickaxe": 1, "iron_boots": 1, "bread": 4},
+        )
+        world.st.update(is_day=True, time_of_day=2000)
+        return world
+
+    def test_radar_leg_records_biome_then_yields_to_planner(self) -> None:
+        world = self._world(biome_fn=lambda pos: "birch_forest" if pos[0] < -36 else "plains")
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("birch_forest", (-100, 64, 0), meta={"radar": True})
+        skill = make("overworld_expedition")
+        drive(skill, ex, state)
+        self.assertGreaterEqual(len(world.move_calls), 3)
+        self.assertTrue(all(-12.1 <= b[0] - a[0] < 0 for a, b in zip(world.move_calls, world.move_calls[1:])))
+        self.assertEqual(memo.biomes(), {"plains", "birch_forest"})
+        self.assertLessEqual(world.move_calls[-1][0], -36)
+        self.assertGreater(world.move_calls[-1][0], -50)
+        self.assertFalse(contract_errors(OverworldExpedition))
+
+    def test_new_village_stops_progress_and_promotes_trade(self) -> None:
+        world = self._world(hazards={(70, 64, 0): "hay_block"})
+        ex, state = world.session()
+        drive(make("overworld_expedition"), ex, state)
+        self.assertIn((70, 64, 0), memo_for(state).landmarks("village"))
+        self.assertLess(state.pos[0], 70)
+        world.st["pos"] = [55.5, 64, .5]
+        state.refresh_status(ex.client, max_age_s=0)
+        goals = tuple(GOAL_MAP[n] for n in ("iron_tools", "trade", "adventuring_time"))
+        self.assertEqual(rank_actionable_goals(state, goals)[0].step_goal.id, "trade")
+
+    def test_unknown_frontier_is_bounded_and_avoids_visited_bearing(self) -> None:
+        world = self._world()
+        ex, state = world.session()
+        memo_for(state).mark_grid_visited((48, 64, 0))
+        drive(make("overworld_expedition"), ex, state)
+        self.assertLessEqual(state.pos[0], -200)
+        self.assertGreaterEqual(state.pos[0], -400)
+        self.assertTrue(all(p[0] < 0 for p in world.move_calls))
+
+    def test_unverified_water_has_no_walking_destination_across_it(self) -> None:
+        world = self._world()
+        world.blocks = {(x, 63, z): "water" if x >= 1 else name
+                        for (x, _, z), name in world.blocks.items() if x <= 32 and x >= 0 and z == 0}
+        world.items["oak_boat"] = 1
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(make("overworld_expedition"), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_rule_approaches_radar_only_village_then_dispatches_trade(self) -> None:
+        world = self._world()
+        world.items.update(iron_sword=1, shield=1)
+        ex, state = world.session()
+        memo_for(state).record_landmark("village", (85, 64, 0), meta={"radar": True})
+        planner = RulePlanner(
+            ledger=(GOAL_MAP["trade"], GOAL_MAP["adventuring_time"]),
+            registry={name: REGISTRY[name] for name in ("overworld_expedition", "trade_villager")},
+        )
+        outbound = planner.choose(state).skill
+        self.assertEqual((outbound.name, outbound.args["destination"]), ("overworld_expedition", "village"))
+        drive(outbound, ex, state)
+        self.assertGreater(state.pos[0], 50)
+        self.assertEqual(planner.choose(state).skill.name, "trade_villager")
+
+    def test_goal_requires_iron_and_stops_at_live_dusk_boundary(self) -> None:
+        world = self._world()
+        world.items.pop("iron_pickaxe")
+        ex, state = world.session()
+        goal = GOAL_MAP["adventuring_time"]
+        self.assertEqual(rank_actionable_goals(state, (goal,)), [])
+        world.items["iron_pickaxe"] = 1
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        self.assertEqual(rank_actionable_goals(state, (goal,))[0].step_goal, goal)
+        skill = make("overworld_expedition")
+        self.assertFalse(skill.step(ex, state))
+        world.st["time_of_day"] = 11000
+        self.assertTrue(skill.step(ex, state))
+        self.assertEqual(ex.acts, ["move_to"])
 
 
 class SurveyIslandSkillTests(unittest.TestCase):

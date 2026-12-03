@@ -30,6 +30,7 @@ from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
+from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import best_fuel_for
 from ..skills.iron import SmeltIron, has_active_iron_lease, has_ready_iron_lease
@@ -2483,6 +2484,20 @@ class RulePlanner:
             gf_lease = self._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False}, state)
             if gf_lease is not None:
                 return PlanDecision(gf_lease, "rule", "熟食熔炉租约已就绪，回炉取回熟肉防遗弃")
+        trade_goal = self.ledger_map.get("trade")
+        if (
+            day is True and not night and safe_for_night_work(state, st, clear_dist=12)
+            and trade_goal in self.active_goals and "trade" not in self._abandoned_goals
+            and not is_goal_achieved(trade_goal, state, self.completed_advancements, memo=memo)
+            and not is_goal_stopped_out(trade_goal, self.ep_goal_fails, self.ep_goal_elapsed)
+            and (village := village_lead(state, st, memo)) is not None
+            and eye_to_block_dist(st, village) <= VILLAGE_HANDOFF
+        ):
+            village_trade = self._try_make(trade_goal.skill, trade_goal.args_dict, state)
+            if village_trade is not None:
+                self._last_selected_goal_id = trade_goal.id
+                card_hit("C-258", "村庄已在近场，优先收割村内物资并交易")
+                return PlanDecision(village_trade, "rule", "兑现近场村庄物资、床位与交易机会")
         if (
             near_surface_for_camp and day is True and not night and safe_12
             and (_needs_surface_food(food, hp) or (
@@ -2553,7 +2568,8 @@ class RulePlanner:
             if sh is not None:
                 return PlanDecision(sh, "rule", "铁器底座补齐盾牌防身")
 
-        # 11. Periodic Biome/Structure Island Recon（仅当存在未探明地标目标、武装安全、白天且岛未探尽时按周期推进 2 扇区外扩）
+        far_village = self._far_village_to_trade(state, st, memo)
+        # 11. 周期勘探沿用同一调度优先级；铁后优先远征，其他情况仍可近场体检。
         if (
             self.recon_interval_s > 0.0
             and dim == "overworld"
@@ -2564,7 +2580,6 @@ class RulePlanner:
             and has_sword
             and (has_equipped_armor(state) or state.count("shield") >= 1)
             and not state.in_safe_mode
-            and not memo.is_island_survey_exhausted(dimension=dim)
         ):
             now_recon = float(self._clock())
             recon_due = (
@@ -2572,11 +2587,18 @@ class RulePlanner:
                 if self._last_recon_at is None
                 else (now_recon - self._last_recon_at) >= self.recon_interval_s
             )
-            if recon_due:
+            if recon_due or far_village:
                 pending_lm = count_pending_landmark_goals(
                     self.active_goals, state, self.completed_advancements, memo
                 )
-                if pending_lm > 0:
+                if far_village or pending_lm > 0:
+                    args = {"destination": "village"} if far_village else {}
+                    expedition = self._try_make(OverworldExpedition.name, args, state)
+                    if expedition is not None:
+                        self._last_recon_at = now_recon
+                        card_hit("C-258", "周期勘探派发铁后主世界定向远征")
+                        return PlanDecision(expedition, "rule", "周期性主世界远征，解锁群系与结构目标")
+                if recon_due and pending_lm > 0 and not memo.is_island_survey_exhausted(dimension=dim):
                     survey_args: dict[str, Any] = {"sectors": 2, "radius": 48}
                     survey_cls = self.registry.get("survey_island")
                     if survey_cls is not None and "dimension" in getattr(survey_cls, "params", {}):
@@ -2592,6 +2614,16 @@ class RulePlanner:
                         )
 
         return None
+
+    def _far_village_to_trade(self, state: State, st: Mapping[str, Any], memo) -> bool:
+        goal = self.ledger_map.get("trade")
+        return (
+            goal in self.active_goals and "trade" not in self._abandoned_goals
+            and not is_goal_achieved(goal, state, self.completed_advancements, memo=memo)
+            and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
+            and (village := village_lead(state, st, memo)) is not None
+            and eye_to_block_dist(st, village) > VILLAGE_HANDOFF
+        )
 
     def choose_survival_or_safe_mode(self, state: State) -> Optional[PlanDecision]:
         choice = self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)
@@ -3055,10 +3087,15 @@ class RulePlanner:
             if prefer_survey
             else (("scout_island", {"radius": scout_radius}, scout_reason), ("survey_island", survey_args, survey_reason))
         )
+        if survey_dim == "overworld" and not self.target_goal:
+            args = {"destination": "village"} if self._far_village_to_trade(state, st_snap, memo_for(state)) else {}
+            order = ((OverworldExpedition.name, args, "近场推进受阻，沿未探方位远征"), *order)
         shortest_cooldown = None
         for name, args, reason in order:
             inst, _, remaining = self._diagnose_skill(name, args, state)
             if inst is not None:
+                if name == OverworldExpedition.name:
+                    card_hit("C-258", "近场常规目标卡住，派发铁后远征")
                 self._fallback_explore_turn += 1
                 return inst, reason, None
             if remaining is not None:
