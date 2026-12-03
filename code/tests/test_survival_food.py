@@ -13,6 +13,7 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.testing import drive
 from mcagent.skills.survival_food import GatherFood
+from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal
 
 
@@ -177,6 +178,56 @@ class TestEmergencyForage(unittest.TestCase):
             drive(make("gather_food", {"target_restore": 4}), ex, state)
         self.assertNotIn("dig", ex.acts)
         self.assertNotIn("move_to", ex.acts)
+
+
+class TestFoodLandmarkForage(unittest.TestCase):
+    @staticmethod
+    def field(**kwargs):
+        return FoodWorld(blocks={(x, 63, 0): "stone" for x in range(13, 121)},
+                         health=4.3, food=16, **kwargs)
+
+    def test_empty_local_scan_follows_flock_and_cooks_rescanned_prey(self):
+        world = self.field(items={"stone_sword": 1, "coal": 1, "furnace": 1},
+                           entities=[_animal("sheep", 1, (70.5, 64, 0.5))])
+        ex, state = world.session()
+        memo_for(state).record_landmark("sheep_flock", (70, 64, 0))
+        memo_for(state).record_landmark("village", (-80, 64, 0))
+        self.assertEqual(world.get_entities(radius=48)["entities"], [])
+
+        with patch("time.sleep", return_value=None):
+            drive(make("gather_food", {"target_restore": 4}), ex, state)
+
+        first_move = next(req["pos"] for op, req in world.calls if op == "move_to")
+        self.assertGreater(first_move[0], 0.5)
+        self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [1])
+        self.assertEqual(state.count("cooked_mutton"), 2)
+
+    def test_stale_flock_cools_both_aliases_and_is_not_retried(self):
+        world = self.field()
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("sheep_flock", (70, 64, 0))
+        memo.record_landmark("sheep", (70, 64, 0))
+
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(make("gather_food", {"cook": False}), ex, state)
+
+        self.assertEqual(raised.exception.wake_on, "food_source_moved")
+        self.assertGreater(state.pos[0], 0.5)
+        self.assertLessEqual(state.pos[0] - 0.5, 48)
+        self.assertGreaterEqual(sum(op == "get_entities" and req["radius"] == 48
+                                    for op, req in world.calls), 2)
+        from_x = state.pos[0]
+        world.calls.clear()
+        memo.record_landmark("village", (-4, 64, 0))
+        world.blocks[(-4, 64, 0)] = "sweet_berry_bush"
+        world.block_props[(-4, 64, 0)] = {"age": 3}
+
+        drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+
+        first_move = next(req["pos"] for op, req in world.calls if op == "move_to")
+        self.assertLess(first_move[0], from_x)  # The cooled flock was closer than the village.
+        self.assertEqual(state.count("sweet_berries"), 3)
 
 
 class TestCachedFoodRoutes(unittest.TestCase):
