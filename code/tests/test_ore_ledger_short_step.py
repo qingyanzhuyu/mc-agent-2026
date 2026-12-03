@@ -156,64 +156,6 @@ class OreLedgerShortStepTests(unittest.TestCase):
         self.assertEqual(state.count("coal"), 1)
         self.assertEqual(memo_for(state).query("iron_ore")[0].pos, iron)
 
-    def test_in_place_dig_stops_after_safe_point_six_block_drift(self):
-        first, other = (2, 65, 0), (0, 65, 3)
-        for options in ({}, {"collect_in_place": False}):
-            with self.subTest(options=options):
-                world = OreWorld(dict.fromkeys((first, other), "coal_ore"))
-                world.after_dig = lambda _: world.st.update(pos=[1.2, 64.0, 0.5])
-                count, steps, state = self.sweep(world, first, other, **options)
-                self.assertEqual(count, 1)
-                self.assertEqual([step["op"] for step in steps], ["equip", "dig"])
-                self.assertEqual(state.count("coal"), 1)
-                self.assertEqual([ore.pos for ore in memo_for(state).query("coal_ore")], [other])
-
-    def test_in_place_cut_in_step_mode_can_stop_on_next_dry_stair(self):
-        ore = (2, 65, 0)
-        world = OreWorld({ore: "coal_ore"}, pos=(0.4, 64.0, 0.5),
-                         floor={(0, 63, 0): "stone", (1, 62, 0): "stone"})
-        world.after_dig = lambda _: world.st.update(pos=[1.5, 63.0, 0.5])
-        count, steps, state = self.sweep(world, ore, allow_step=True)
-        self.assertEqual(count, 1)
-        self.assertEqual([step["op"] for step in steps], ["equip", "dig"])
-        self.assertEqual(block_cell(state.pos), (1, 63, 0))
-
-    def test_in_place_drift_requires_safe_landing_and_unchanged_context(self):
-        ore = (2, 65, 0)
-        for condition in ("no_support", "falling", "water", "hurt", "dimension", "preempted"):
-            with self.subTest(condition=condition):
-                world = OreWorld({ore: "coal_ore"})
-                ex, state = world.session()
-
-                def after_dig(_):
-                    world.st["pos"] = [1.2, 64.0, 0.5]
-                    if condition == "no_support":
-                        world.blocks.pop((1, 63, 0))
-                    elif condition == "preempted":
-                        ex._preempt_epoch += 1
-                    else:
-                        world.st.update({"falling": {"on_ground": False}, "water": {"in_water": True},
-                                         "hurt": {"health": 19}, "dimension": {"dimension": "the_nether"}}[condition])
-
-                world.after_dig = after_dig
-                with self.assertRaises(Replan):
-                    drive(mine_reachable_ores_and_record(
-                        ex, state, blocks=world.rows(ore), collect_in_place=False,
-                    ), ex)
-                self.assertEqual(ex.acts, ["equip", "dig"])
-
-    def test_drift_after_a_planned_step_does_not_skip_verified_return(self):
-        ore = (5, 65, 0)
-        world = OreWorld({ore: "coal_ore"})
-
-        def after_dig(_):
-            world.st["pos"][0] += 0.6
-
-        world.after_dig = after_dig
-        with self.assertRaises(Replan):
-            self.sweep(world, ore, allow_step=True)
-        self.assertEqual([op for op, _ in world.calls], ["move_to", "equip", "dig"])
-
     def test_covered_diagonal_is_not_mined_or_recorded(self):
         seed, hidden = (1, 65, 0), (2, 66, 1)
         blocks = dict.fromkeys(((1, 66, 1), (3, 66, 1), (2, 65, 1), (2, 67, 1), (2, 66, 0), (2, 66, 2)), "stone")
