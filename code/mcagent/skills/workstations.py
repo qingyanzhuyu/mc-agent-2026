@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
@@ -274,12 +274,10 @@ def reclaim_field_station(
     newly_placed: bool = False,
     furnace_emptied: bool = True,
     portable_table: bool = False,
-    before_dig: Callable[[], Generator[dict, None, bool]] | None = None,
 ) -> Generator[dict, None, bool]:
     """L2 原语：满足分级门禁时原地（或近距）回收野外临时工作站并从 `WorldResourceMemo` 销账。
 
     严格遵守 1 阻塞动作 = 1 `yield`；任何可恢复失败均安全降级返回 `False`（保留台账，不阻断已完成的主技能）。
-    依赖新鲜窗口证据的回收者可在装备工具之后、发出挖掘之前通过 before_dig 重新核验。
     """
     allowed, _why, req_tool = can_reclaim_station(
         state, kind, pos, dimension=dimension, newly_placed=newly_placed, furnace_emptied=furnace_emptied,
@@ -325,14 +323,8 @@ def reclaim_field_station(
                     raise
                 return False
 
-    if before_dig is not None and not (yield from before_dig()):
-        return False
-
     try:
-        if before_dig is None:
-            res_dig = ex.dig(list(cell), collect=True)
-        else:
-            res_dig = ex.dig(list(cell), collect=True, stop_on=("hurt", "death"))
+        res_dig = ex.dig(list(cell), collect=True)
     except (Replan, ApiError) as exc:
         code = failure(exc)[0]
         if code == "protected_region":
@@ -340,10 +332,6 @@ def reclaim_field_station(
         if code in ("interrupted", "dead", "not_connected", "death_loop_cooldown") or "抢占" in str(exc):
             raise
         return False
-
-    if res_dig.get("interrupted_by") or res_dig.get("dimension_changed"):
-        yield rec("dig", res_dig, pos=list(cell), collect=True, item=k, reason="reclaim_station")
-        raise Replan("工作站回收中断或切换维度")
 
     voxel_cache_for(state).invalidate(cell, dimension=dim)
     memo_for(state).remove_station(k, cell, dimension=dim)
