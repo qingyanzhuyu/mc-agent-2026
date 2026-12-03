@@ -34,6 +34,7 @@ from mcagent.skills.mine_shaft import (
 )
 from mcagent.skills.mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from mcagent.skills.nav import _blacklist_hop
+from mcagent.skills.ore_ledger import record_ore_observations
 from mcagent.skills.recipes import CraftWindowFault, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
@@ -1226,6 +1227,48 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(memo_for(state).get_mine_shaft()["branch_index"], {"17": 1})
         self.assertEqual(world.blocks[(10, 15, 0)], "stone")
         self.assertEqual(world.blocks[(11, 14, 0)], "stone")
+
+    def test_covered_stair_ignores_remote_ore_and_reaches_y16_after_backtracking(self):
+        # Two dead ends at Y=25 exhaust the baseline's spare landing at this elevation.
+        east = [(x, 71 - x, 0) for x in range(1, 47)]
+        south_dead_end = (45, 25, 1)
+        north = [(45, 26 - z, -z) for z in range(1, 11)]
+        blocks = {(x, y + dy, z): "stone"
+                  for x, y, z in east + [south_dead_end] + north for dy in (-1, 0, 1, 2)}
+        blocks.update({(x, y + 3, z): "stone" for x, y, z in east[9:13]})
+        remote = (50, 65, 0)
+        branch_cut = (44, 16, -10)
+        blocks.update({(0, 70, 0): "stone", (50, 64, 0): "stone", remote: "iron_ore"})
+        blocks.update({(44, y, -10): "stone" for y in range(15, 18)})
+        world = ProspectingWorld(exposed_after={remote: (10, 61, 0)})
+        world.blocks = blocks
+        world.st["pos"][1] = 71.0
+        ex, state = world.session()
+        move = world.move_to
+        covered_landing = [10.5, 61.0, 0.5]
+
+        def move_and_observe_shelf(*args, pos, **kwargs):
+            receipt = move(*args, pos=pos, **kwargs)
+            if receipt["pos"] == covered_landing:
+                # Another observer could already have recorded this isolated shelf.
+                record_ore_observations(state, [{"name": "iron_ore", "pos": remote}], origin=receipt["pos"])
+            return receipt
+
+        world.move_to = move_and_observe_shelf
+        flow = SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False)
+        with self.assertRaisesRegex(EnvBlocked, "安全阶梯探矿仍未发现"):
+            drive(flow, ex, max_steps=600)
+
+        moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        expected_stair = east + [east[-2], south_dead_end, east[-2]] + north
+        self.assertEqual(moves[:len(expected_stair)], expected_stair)
+        self.assertIn(branch_cut, [tuple(args["pos"]) for op, args in world.calls if op == "dig"])
+        landing_idx = next(i for i, (op, args) in enumerate(world.calls)
+                           if op == "move_to" and args["pos"] == covered_landing)
+        ore_radii = [args["radius"] for op, args in world.calls[landing_idx + 1:]
+                     if op == "find_blocks" and "iron_ore" in (args["types"] or ())]
+        self.assertTrue(ore_radii)
+        self.assertLessEqual(max(ore_radii), 16)
 
     def test_prospecting_rejects_unsafe_floor_clearance_and_roof(self):
         hazards = [(62, name) for name in ("air", "water", "lava", "sand", "gravel", "unknown")]

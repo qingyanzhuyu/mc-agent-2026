@@ -2823,6 +2823,11 @@ class SmeltIron(Skill):
                 return candidates
             # Count landings, not cuts or retries; entering the iron band never adds an extra scan.
             if not high_shaft and not in_reach_only and completed_steps % PROSPECT_WIDE_STRIDE == 0:
+                pos = status.get("pos") or state.pos
+                if (completed_steps - shaft_start_step >= PROSPECT_WIDE_STRIDE
+                        and (pos[1] < _SURFACE_Y or not has_open_mine_ceiling(ex, pos))):
+                    card_hit("C-437", "地下阶梯已走四级，跳过周期广扫与远端矿台账")
+                    return None
                 return self._ore_candidates(ex, state, excluded=excluded, status=status) or None
             return None
 
@@ -3004,9 +3009,16 @@ class SmeltIron(Skill):
                         # §4.1: range=1 可在邻格停步，这里必须落回上一阶的脚格。
                         card_hit("C-537", "探铁受阻，改用精确移动回退到上一阶")
                         status = yield from move_local(ex, state, prev, rng=0.4, require_move=True)
-                        if tuple(map(math.floor, status.get("pos") or state.pos)) != tuple(map(math.floor, prev)):
+                        previous_cell = block_cell(prev)
+                        if block_cell(status.get("pos") or state.pos) != previous_cell:
                             raise Replan("未确认退到上一阶，保留原阶梯轨迹供退出")
                         backtracks += 1
+                        if start_y > SHALLOW_IRON_Y and previous_cell[1] > y:
+                            # Use spare capacity first; never add more than the confirmed rise.
+                            needed = completed_steps + previous_cell[1] - SHALLOW_IRON_Y
+                            if needed > max_steps:
+                                max_steps += min(previous_cell[1] - y, needed - max_steps)
+                                card_hit("C-437", "确认回退抬升，补回下探 Y=16 所需的阶梯预算")
                         preserve_bottom()
                         waypoints.pop()
                         continue
