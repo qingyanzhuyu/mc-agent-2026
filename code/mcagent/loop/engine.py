@@ -268,6 +268,7 @@ class MainLoop:
         self.failure_escalations: list[str] = []
         self._relocated_cells: set[tuple[str, int, int]] = set()
         self._tier3_abandoned_goals: set[str] = set()
+        self._tier3_rejected_night_goals: set[str] = set()
         # Keep site history across tier resets: completing a skill in place does not change the site.
         self._tier3_abandoned_by_site: dict[tuple[_WorldScope, Cell, str], set[str]] = {}
         self._tier3_env_idle_since: Optional[float] = None
@@ -631,9 +632,16 @@ class MainLoop:
                 self.log(f"[loop] {idle_kind} -> Tier 3 保留 {goal_id}: {block.missing_predicate} 同位止损额度已满")
                 return False  # Remain in Tier 3 so the timed relocation path can run.
 
-        self.failure_escalations.append("goal_abandoned")
         abandon_fn = getattr(self.planner, "abandon_goal", None)
         abandoned = bool(goal_id and callable(abandon_fn) and abandon_fn(goal_id, state=self.state))
+        if goal_id and callable(abandon_fn) and not abandoned and is_night_shelter_window(self.state.st):
+            # A tactical key is not a ledger goal. Keep the night hold out of the escalation loop.
+            self._tier3_rejected_night_goals.add(goal_id)
+            self._reset_failure_tier(pos)
+            card_hit("C-529", "夜间 Tier 3 拒绝非台账目标，解除停滞升级并驻留至天亮")
+            self.log(f"[loop] {idle_kind} -> Tier 3 忽略非台账目标 {goal_id}，解除升级并等待天亮")
+            return False
+        self.failure_escalations.append("goal_abandoned")
         # 保留其他技能冷却，让规划器正常切换候选。
         self._set_cooldown_stalled(True)
         self.log(f"[loop] {idle_kind} -> Tier 3 goal_abandoned: target={goal_id} abandoned={abandoned}")
@@ -1961,8 +1969,16 @@ class MainLoop:
 
                     decision = self._retry_tier3_relocation(decision)
                     env_stalled = getattr(decision, "env_stalled", False)
+                    blocked_gid = getattr(decision, "blocked_goal_id", None)
+                    target_gid = blocked_gid
+                    if not target_gid and self._tier3_rejected_night_goals:
+                        target_gid = getattr(getattr(self.planner, "current_objective", None), "goal_id", None)
+                    night_hold = (
+                        target_gid in self._tier3_rejected_night_goals and is_night_shelter_window(self.state.st)
+                    )
                     is_cooldown_idle = (
                         not self.state.in_safe_mode
+                        and not night_hold
                         and getattr(decision, "idle_wake_on", None) != MINE_RETURN_WAKE
                         and (
                             getattr(decision, "cooldown_blocked", False)
@@ -1983,7 +1999,6 @@ class MainLoop:
 
                         if self._idle_spin_count >= 2:
                             idle_kind = "同位环境挂起空转" if env_stalled else "同位冷却空转"
-                            blocked_gid = getattr(decision, "blocked_goal_id", None)
                             if self._failure_tier == 0:
                                 clear_fn = getattr(self.planner, "clear_tactical_cooldowns", None)
                                 cleared = clear_fn(self.state, goal_id=blocked_gid, include_relocate=False) if callable(clear_fn) else []
@@ -2019,26 +2034,30 @@ class MainLoop:
                                 self._failure_tier = 3
                                 self.failure_tier_state = "goal_abandoned"
                                 self._idle_spin_count = 0
-                                target_gid = blocked_gid
                                 if not target_gid:
-                                    cur_obj = getattr(self.planner, "current_objective", None)
-                                    if cur_obj is not None:
-                                        target_gid = cur_obj.goal_id
+                                    target_gid = getattr(getattr(self.planner, "current_objective", None), "goal_id", None)
                                 if not target_gid and hasattr(self.planner, "rules"):
                                     ranked = self.planner.rules._rank(self.state)
                                     if ranked:
                                         target_gid = ranked[0].step_goal.id
                                 if self._try_abandon_tier3_goal(target_gid, cur_pos, idle_kind, env_stalled=env_stalled):
                                     continue
-                                exhausted_fn = getattr(getattr(self.planner, "rules", None), "targets_exhausted", None)
-                                if callable(exhausted_fn) and exhausted_fn(self.state):
-                                    stop_reason = "goal_stopped_out"
-                                    break
+                                night_hold = (
+                                    target_gid in self._tier3_rejected_night_goals
+                                    and is_night_shelter_window(self.state.st)
+                                )
+                                if not night_hold:
+                                    exhausted_fn = getattr(getattr(self.planner, "rules", None), "targets_exhausted", None)
+                                    if callable(exhausted_fn) and exhausted_fn(self.state):
+                                        stop_reason = "goal_stopped_out"
+                                        break
                                 # 无目标可切：落入空闲等待，下一拍仍可派发保命或已恢复的技能。
                     else:
                         self._idle_spin_count = 0
 
                     if decision.skill is None:
+                        if night_hold:
+                            decision = PlanDecision(None, "idle", f"夜间避险驻留 ({decision.reason})", idle_wake_on="day")
                         self._observe_dispatch_idle(decision, last_env_scope)
                         observe_mine_exit_recovery(self.executor, self.state)
                         self._maybe_radar_scan(idle=True)

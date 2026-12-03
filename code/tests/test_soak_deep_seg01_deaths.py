@@ -460,7 +460,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         self.assertEqual(state.count("cobblestone"), len(near))
         self.assertEqual(skill.verify_done(state, {}), "")
 
-    def test_night_stone_scan_miss_allows_one_more_shore_relocation_then_waits(self) -> None:
+    def test_night_shore_uses_extra_short_and_one_medium_relocation_before_waiting(self) -> None:
         for wake in ("move", "dawn"):
             with self.subTest(wake=wake):
                 w = _NightStarterWorld(
@@ -493,7 +493,11 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                 planner.record_environment_block(shelter, shelter_miss, state)
                 scout = planner.choose(state).skill
                 self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
-                # No movement from the second scout: do not redispatch scout or mining.
+                # Still outside the water and safe to move: try one medium-distance escape.
+                medium = planner.choose(state).skill
+                self.assertIsNotNone(medium)
+                self.assertEqual((medium.name, medium.args["radius"]), ("scout_island", 24))
+                # No movement from the third scout: do not redispatch scout or mining.
                 for _ in range(2):
                     wait = planner.choose(state)
                     self.assertIsNone(wait.skill)
@@ -576,7 +580,13 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                     decision = planner.choose(state)
                     self.assertIsNotNone(decision.skill, decision.reason)
                     self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", 12))
-                self.assertIsNone(planner.choose(state).skill)
+                medium = planner.choose(state).skill
+                self.assertIsNotNone(medium)
+                self.assertEqual((medium.name, medium.args["radius"]), ("scout_island", 24))
+                hold = planner.choose(state)
+                self.assertIsNone(hold.skill)
+                self.assertEqual(hold.idle_wake_on, "day")
+                self.assertFalse(hold.env_stalled)
 
     def test_return_to_surface_places_cobblestone_step_in_open_cave_without_pickaxe(self) -> None:
         # 洞穴空腔内四周齐脚均为 air、脚下为 stone，背包无镐但有圆石 -> 必须放圆石台阶爬出而非秒返 False

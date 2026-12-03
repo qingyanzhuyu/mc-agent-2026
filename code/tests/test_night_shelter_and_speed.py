@@ -10,14 +10,15 @@ from unittest.mock import Mock, patch
 from requests import ReadTimeout
 
 from mcagent.client import ApiError
-from mcagent.loop.engine import MainLoop, _roadside_structure_blocks
-from mcagent.loop.policy import CampaignPlanner, RulePlanner, _armor_points_of, _night_shelter_reason
+from mcagent.loop.engine import LoopConfig, MainLoop, _roadside_structure_blocks
+from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner, _armor_points_of, _night_shelter_reason
 from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, State, _EarlyMoveStall
 from mcagent.skills import REGISTRY, contract_errors
 from mcagent.skills import base as skill_base
 from mcagent.skills.field import scan_blocks
 from mcagent.skills.night_shelter import (
-    NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, can_dig_night_shelter, is_night_shelter_window,
+    SHELTER_DAWN_TICK, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked,
+    can_dig_night_shelter, is_night_shelter_window,
 )
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
@@ -2109,7 +2110,10 @@ class NightShelterSkillTests(unittest.TestCase):
                 planner = CampaignPlanner(ledger=(), clock=lambda: now, registry=registry)
                 planner.record_environment_block(shelter, error, state)
                 state.set_status({**state.snapshot(), "nearest_hostile": {"name": "zombie", "dist": 11.0}})
-                self.assertIsNone(planner.select(state, []).skill)
+                hold = planner.select(state, [])
+                self.assertIsNone(hold.skill)
+                self.assertEqual(hold.idle_wake_on, "day")
+                self.assertFalse(hold.env_stalled)
                 state.set_status({**state.snapshot(), "nearest_hostile": None})
                 decision = planner.select(state, [])
                 self.assertIsNotNone(decision.skill, decision.reason)
@@ -2239,7 +2243,7 @@ class NightShelterSkillTests(unittest.TestCase):
                     self.assertIsNotNone(scout)
                     self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
 
-    def test_pickless_grass_shelter_failure_uses_chunk_budget_then_escalates(self) -> None:
+    def test_pickless_grass_shelter_failure_uses_one_medium_scout_after_short_budget(self) -> None:
         world = _ShelterGridWorld(
             blocks={(x, y, 0): "grass_block" if y == 63 else "stone"
                     for x in (0, 1) for y in range(60, 64)},
@@ -2267,11 +2271,39 @@ class NightShelterSkillTests(unittest.TestCase):
             scout = planner.choose(state).skill
             self.assertIsNotNone(scout)
             self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
-        stalled = planner.choose(state)
-        self.assertIsNone(stalled.skill)
-        self.assertTrue(stalled.env_stalled, stalled.reason)
-        self.assertEqual(stalled.blocked_goal_id, NightShelter.goal)
-        self.assertIsNone(stalled.idle_wake_on)
+        with patch.dict(skill_base._COOLDOWN), patch("mcagent.skills.base.time.time", return_value=1000.0) as now:
+            scout.mark_failed()
+            hold = planner.choose(state)
+            self.assertIsNone(hold.skill)
+            self.assertEqual(hold.idle_wake_on, "day")
+            self.assertFalse(hold.env_stalled)
+            self.assertIsNone(hold.blocked_goal_id)
+
+            # An unavailable scout did not spend the medium-distance attempt.
+            now.return_value += scout.cooldown_s
+            medium = planner.choose(state).skill
+            self.assertIsNotNone(medium)
+            self.assertEqual((medium.name, medium.args["radius"]), ("scout_island", 24))
+
+        # A same-chunk move does not replenish the medium-distance attempt.
+        world.st["pos"] = [0.5, 64.0, 0.5]
+        state.set_status(world.status())
+        shelter = planner.choose(state).skill
+        self.assertIsInstance(shelter, NightShelter)
+        with self.assertRaises(NightShelterSiteBlocked) as failed:
+            drive(shelter, ex, state)
+        planner.record_environment_block(shelter, failed.exception, state)
+        hold = planner.choose(state)
+        self.assertIsNone(hold.skill)
+        self.assertEqual(hold.idle_wake_on, "day")
+        self.assertFalse(hold.env_stalled)
+        self.assertIsNone(hold.blocked_goal_id)
+
+        planner.record_environment_block(medium, EnvBlocked(
+            "中距陆地路线受阻", missing_predicate="safe_scout_route",
+            searched_volume="周边陆地", wake_on="cell_or_inventory_changed",
+        ), state)
+        self.assertEqual(planner.choose(state).idle_wake_on, "day")
 
         # The generic Tier 2 relocation must not bypass the night safety check.
         world.st["nearest_hostile"] = {"name": "zombie", "dist": 11.0}
@@ -2279,6 +2311,7 @@ class NightShelterSkillTests(unittest.TestCase):
         hold = planner.choose(state)
         self.assertIsNone(hold.skill)
         self.assertTrue(hold.safety_escape, hold.reason)
+        self.assertIsNone(hold.idle_wake_on)
 
     def test_thin_stone_over_water_gets_one_wider_night_relocation(self) -> None:
         world = _ShelterGridWorld(
@@ -2308,9 +2341,53 @@ class NightShelterSkillTests(unittest.TestCase):
             self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", radius))
 
         self.assertNotIn("dig", ex.acts)
-        stalled = planner.choose(state)
-        self.assertIsNone(stalled.skill)
-        self.assertTrue(stalled.env_stalled, stalled.reason)
+        hold = planner.choose(state)
+        self.assertIsNone(hold.skill)
+        self.assertEqual(hold.idle_wake_on, "day")
+        self.assertFalse(hold.env_stalled)
+        self.assertIsNone(hold.blocked_goal_id)
+
+    def test_engine_releases_rejected_night_target_without_repeating_tier3(self) -> None:
+        world = _ShelterGridWorld(blocks={(0, 63, 0): "stone"}, tod_seq=[18000])
+        ex, state = world.session()
+        planner = CampaignPlanner(ledger=(), registry={})
+        observer = Mock(server_advancements=(), target_goals=())
+        logs = []
+        now = 1000.0
+
+        def clock():
+            return now
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+            if now >= 1060.0:
+                world.set_dawn(23600)
+
+        def select(current, _failures):
+            if not is_night_shelter_window(current.st):
+                return PlanDecision(None, "idle", "天亮，完成回归场景", stop_episode=True)
+            return PlanDecision(None, "idle", "夜间无可用外迁",
+                                blocked_goal_id=NightShelter.goal, env_stalled=True)
+
+        loop = MainLoop(world, state, ex, planner, observer=observer, log=logs.append, sleep=sleep, clock=clock,
+                        config=LoopConfig(idle_sleep_s=10, max_seconds=120, enable_monitor=False,
+                                          enable_mob_relog=False, enable_roadside_scan=False))
+        with (
+            patch.object(world, "wait_ready", world.status, create=True),
+            patch.object(planner, "select", side_effect=select),
+            patch.object(planner, "abandon_goal", wraps=planner.abandon_goal) as abandon,
+            patch("mcagent.loop.engine.time.monotonic", side_effect=clock),
+        ):
+            result = loop.run()
+
+        self.assertEqual(result.stop_reason, "goal_stopped_out")
+        abandon.assert_called_once_with(NightShelter.goal, state=state)
+        self.assertFalse(any("goal_abandoned" in msg for msg in logs), logs)
+        self.assertEqual(loop.failure_tier_state, "normal")
+        waits = [call.kwargs for call in observer.on_dispatch_idle.call_args_list]
+        self.assertEqual([wait["wake_on"] for wait in waits[1:]], ["day"] * 5)
+        self.assertTrue(all(wait["deadline_tod"] == SHELTER_DAWN_TICK for wait in waits[1:]), waits)
 
     def test_canopy_shelter_preflight_reopens_after_daybreak(self) -> None:
         world = _ShelterGridWorld(blocks={(0, 63, 0): "oak_leaves"}, tod_seq=[18000])

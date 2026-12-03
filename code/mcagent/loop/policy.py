@@ -1057,6 +1057,7 @@ class RulePlanner:
         self._close_fight: Optional[_CloseFight] = None
         self._close_hurt_receipt: Optional[tuple[float, Optional[str], dict]] = None
         self._env_recovery_counts: dict[tuple[str, int, int], int] = {}
+        self._night_medium_scout_cells: set[tuple[str, int, int]] = set()
         self._env_recovery_death_epoch = 0
         self._max_env_recovery_per_cell: int = 4
         self._clock: Callable[[], float] = clock
@@ -1378,6 +1379,7 @@ class RulePlanner:
         death_epoch = state.death_epoch
         if death_epoch != self._env_recovery_death_epoch:
             self._env_recovery_counts.clear()
+            self._night_medium_scout_cells.clear()
             self._env_recovery_death_epoch = death_epoch
         st = state.snapshot()
         pos = st.get("pos") or [0.0, 64.0, 0.0]
@@ -3147,6 +3149,7 @@ class RulePlanner:
             blocked_site is not None and not sealed and st.get("on_ground") is not False
             and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site or blocked_ground else 16.0)
         )
+        short_budget_exhausted = False
         if relocation_safe:
             cell = self._env_recovery_cell(state)
             attempts = self._env_recovery_counts.get(cell, 0)
@@ -3155,11 +3158,16 @@ class RulePlanner:
             scout_limit = self._max_env_recovery_per_cell if blocked_ground else 1
             if water_underfoot:
                 scout_limit = 2
-            if attempts < scout_limit or extra_shore_scout or (exposed_site and not water_underfoot):
-                wide_scout = water_underfoot and attempts == 1
+            wide_scout = water_underfoot and attempts == 1
+            short_budget_exhausted = not (attempts < scout_limit or extra_shore_scout
+                                          or (exposed_site and not water_underfoot))
+            if wide_scout and cell in self._night_medium_scout_cells:
+                short_budget_exhausted = True
+            if not short_budget_exhausted:
                 if (scout := self._try_make("scout_island", {"radius": 24 if wide_scout else 12}, state)) is not None:
                     if wide_scout:
                         self._env_recovery_counts[cell] = 2
+                        self._night_medium_scout_cells.add(cell)
                         card_hit("C-508", "短迁后脚下浅层仍有水，派发半径 24 格的外迁")
                     elif extra_shore_scout:
                         self._env_recovery_counts[cell] = 2
@@ -3178,13 +3186,28 @@ class RulePlanner:
                     if canopy_route_blocked and (state.hp < 16.0 or (not floor and attempts > 0)):
                         card_hit("C-454", "树冠移位挂起后，派发 12 格短程外迁")
                     return PlanDecision(scout, "rule", "当前站位无法安全封洞，尝试外迁到附近陆地")
+            elif cell not in self._night_medium_scout_cells:
+                if (scout := self._try_make("scout_island", {"radius": 24}, state)) is not None:
+                    self._night_medium_scout_cells.add(cell)
+                    card_hit("C-529", "夜间短程外迁额度已用尽，派发一次 24 格探路")
+                    return PlanDecision(scout, "rule", "夜间短程外迁额度已用尽，尝试寻找可封洞的干地")
         if exposed_site and relocation_safe:
             # A safe exposed stance may use regular planning and bounded recovery, even at low HP.
             if canopy_site and (canopy_route_blocked or state.hp < 14.0):
                 card_hit("C-454", "树冠短程外迁未能派发，交还常规规划与近场脱困")
             return None
         if (
-            blocked_site is not None and not sealed and not shore_site
+            blocked_site is not None and not sealed and not state.in_safe_mode and not relocation_safe
+            and blocked_site.missing_predicate == "reachable_night_shelter_route"
+            and not st.get("in_water") and hostile_clear(st, math.nextafter(8.0, math.inf))
+        ):
+            if (escape := self._choose_safety_escape(state, allow_scout=False)) is not None:
+                card_hit("C-529", "夜间避难路线与外迁受阻，交安全层处理险情")
+                return escape
+            card_hit("C-529", "夜间避难路线受阻，外迁不安全但无贴身敌怪，驻留至天亮")
+            return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})", idle_wake_on="day")
+        if (
+            blocked_site is not None and not sealed and not shore_site and not short_budget_exhausted
             and st.get("on_ground") is True and self.environment_block(ScoutIsland.goal) is not None
             and safe_for_night_work(state, st, clear_dist=12.0)
         ):
@@ -3193,12 +3216,10 @@ class RulePlanner:
             card_hit("C-436", "封洞和短程外迁均挂起，交还常规规划与近场脱困")
             return None
         if blocked_site is not None and not sealed and not state.in_safe_mode:
-            if shore_site and (relocation_safe or safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0)):
+            if relocation_safe or (shore_site and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0)):
+                if relocation_safe and (not shore_site or short_budget_exhausted):
+                    card_hit("C-529", "夜间封洞与外迁均不可派发，驻留至天亮")
                 return PlanDecision(None, "idle", f"夜间避险驻留 ({reason})", idle_wake_on="day")
-            if relocation_safe:
-                card_hit("C-483", "封洞受阻且无可用短程外迁，交给停滞升级")
-                return PlanDecision(None, "idle", f"夜间无法封洞且无可用短程外迁 ({reason})",
-                                    blocked_goal_id=NightShelter.goal, env_stalled=True)
             # Tier 2 can dispatch a longer scout; don't let it bypass the night safety gate.
             card_hit("C-483", "封洞受阻且外迁不安全，下一拍复核险情")
             return PlanDecision(None, "idle", f"夜间封洞受阻，等待复核站位与险情 ({reason})", safety_escape=True)
