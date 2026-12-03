@@ -308,6 +308,24 @@ class TerrainTreadTest(unittest.TestCase):
                          {cy: 2 if cy == 4 else 1 for cy in range(3, 20)})
         self.assertFalse(self.gateway.reads)
 
+    def test_open_sky_reads_all_sixteen_sections_with_eleven_tokens_left(self):
+        view = self.client.terrain_view
+        clock = view.now
+        # Spend five tokens off-column; only the oldest expires before the scan.
+        view.prefetch([(0, 64, 16)])
+        clock.advance(0.5)
+        view.prefetch([(16 * i, 64, 16) for i in range(1, 5)])
+        clock.advance(0.5)
+        started_at = clock()
+
+        with patch.object(surface_return.time, "sleep", side_effect=clock.advance):
+            self.assertIsNone(surface_return._sky_obstruction(self.ex, (5, 64, 5)))
+
+        self.assertLessEqual(clock() - started_at, 1.1)
+        self.assertEqual({cy: n for (cx, cy, cz), n in self.gateway.sections.items() if cx == cz == 0},
+                         dict.fromkeys(range(4, 20), 1))
+        self.assertFalse(self.gateway.reads)
+
     def test_unloaded_high_section_does_not_wait_even_when_it_uses_the_last_token(self):
         view = self.client.terrain_view
         clock = view.now
@@ -342,13 +360,20 @@ class TerrainTreadTest(unittest.TestCase):
         view = self.client.terrain_view
         clock = view.now
         view.prefetch([(16 * i, 64, 16) for i in range(-6, 7)])
-        clock.advance(0.5)
+        started_at = clock()
 
-        with patch.object(surface_return.time, "sleep", side_effect=clock.advance) as sleep:
-            with self.assertRaisesRegex(Replan, "天空列观测未完成"):
+        def competing_scan(delay):
+            self.assertLessEqual(clock() + delay - started_at, 1.1)
+            clock.advance(delay)
+            # Another reader takes the returned tokens before the sky scan resumes.
+            view.prefetch([(16 * i, 64, 32) for i in range(-7, 8)])
+
+        with patch.object(surface_return.time, "sleep", side_effect=competing_scan):
+            with self.assertRaisesRegex(surface_return._MissingVoxels, "天空列观测未完成"):
                 surface_return._sky_obstruction(self.ex, (5, 190, 5))
 
-        sleep.assert_not_called()
+        self.assertGreater(clock() - started_at, 0)
+        self.assertLessEqual(clock() - started_at, 1.1)
         self.assertFalse(self.gateway.reads)
 
 

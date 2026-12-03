@@ -261,7 +261,8 @@ def _sky_obstruction(ex, cell, *, force=True):
     lo = low = y + 2
     client = ex.client
     use_sections = has_terrain_view(client)
-    token_wait_until = client.terrain_view.now() + 0.25 if use_sections else None
+    # A full surface column needs 16 sections; local tokens return after one second.
+    token_wait_until = client.terrain_view.now() + 1.1 if use_sections else None  # card_hit: 无（仅调整等待上限）
     reason = "返表天空列读取区块段"
     while lo < 320:
         span = 16 - lo % 16 if use_sections else 24
