@@ -15,7 +15,8 @@ from .base import Param, Skill, failure, rec
 from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, _above, _approach, _cell, _center,
-    _dry_name, _in_reach, _nearby, _observe_excavation, _safe_excavation, _safe_status, _stance_hazard,
+    _DescentRejection, _dry_name, _in_reach, _nearby, _observe_excavation, _patch_descent_faces,
+    _safe_excavation, _safe_status, _stance_hazard,
     _standing, _standing_with, ensure_stable_diamond_stance,
 )
 from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, place_block, scan_blocks
@@ -89,6 +90,8 @@ _NIGHT_ORE_REACH = 8
 _CUT_SCAN_RADIUS = 5
 _DIAMOND_MAX_GEN_Y = 16  # Vanilla Overworld, Minecraft 1.21.
 _DESCENT_OBSERVATION_MAX_AGE_S = 1.0
+_DESCENT_DIRECTIONS = dict(zip(CARDINALS, ("east", "south", "west", "north")))
+_MAX_STAIR_PATCH = 6
 
 LAPIS_ORES = frozenset(("lapis_ore", "deepslate_lapis_ore"))
 REDSTONE_ORES = frozenset(("redstone_ore", "deepslate_redstone_ore"))
@@ -830,10 +833,14 @@ class MineDiamond(Skill):
             shaft_anchors = {*shaft_route, _cell(existing_shaft["lowest_pos"])} if existing_shaft else set()
             resume_workings = bool(shaft_anchors and start_cell[1] <= _MIN_Y
                                    and _in_primary_workings(state, start_cell, shaft_anchors))
+            resume_shallow = bool(not night_work and not bypass_shaft and existing_shaft
+                                  and start_cell == _cell(existing_shaft["lowest_pos"]) and start_cell[1] > _MIN_Y)
+            resume_workings = resume_workings or resume_shallow
             if shelter is not None:
                 # Neither branch accounting nor descent may share a sealed fallback's workings.
                 approach_shaft, bypass_shaft = False, True
                 resume_workings = False
+                resume_shallow = False
             elif resume_workings:
                 approach_shaft = bypass_shaft = False
             elif bypass_shaft:
@@ -866,7 +873,9 @@ class MineDiamond(Skill):
                         start = _safe_status(ex, state, "overworld")
                         check_worksite(start)
                         here = _cell(start["pos"])
-                        if here[1] <= _MIN_Y and here in shaft_anchors:
+                        resume_shallow = (not night_work and existing_shaft is not None and here[1] > _MIN_Y
+                                          and here == _cell(existing_shaft["lowest_pos"]))
+                        if resume_shallow or (here[1] <= _MIN_Y and here in shaft_anchors):
                             resume_workings = True
         except Replan:
             collected = state.count("diamond")
@@ -892,6 +901,8 @@ class MineDiamond(Skill):
         mined_lapis = False
         lapis_scan_cell = None
         descent_stopped = False
+        shallow_stopped = False
+        descent_reasons = {}
         hollow_detours = 0
         branch_progress = BranchProgress()
         branches_done = 0
@@ -906,6 +917,8 @@ class MineDiamond(Skill):
         lava_stance = None
         lava_sources = ()
         visited_columns = {(path[0][0], path[0][2])}
+        if resume_shallow:
+            visited_columns.update((x, z) for x, _, z in shaft_route)
         shelter_columns = _shelter_columns(shelter) if shelter is not None else set()
         shelter_columns.update((x, z) for x, _, z in map(_cell, shelter_trail))
         visited_columns.update(shelter_columns)
@@ -925,11 +938,31 @@ class MineDiamond(Skill):
             if remember_shaft_descent(
                 ex, state, dry_waypoints, scope=trail_scope, epoch=prospect_epoch, surface_entry=surface_entry,
                 checkpoint=checkpoint, bypassed_entry=entry_pos if bypass_shaft else None,
+                extend=resume_shallow,
             ) is not None:
                 track_primary = True
                 if memo is not None:
                     existing_shaft = memo.get_mine_shaft(dimension="overworld")
                     primary_route = saved_shaft_route(existing_shaft)
+
+        def remember_shallow_tip():
+            if len(dry_waypoints) < 2 or not same_prospect():
+                return
+            record_mine_trail(state, dry_waypoints, scope=trail_scope, extend=True, allow_level=True)
+            if memo is None or not track_primary or bypass_shaft or existing_shaft is None:
+                return
+            extension = list(map(_cell, dry_waypoints))
+            entry = _cell(existing_shaft["entry"])
+            base = primary_route or shaft_waypoints(state, existing_shaft, target_y=_MIN_Y)
+            if extension[0] in base:
+                extension[:0] = base[:base.index(extension[0])]
+            tip = extension[-1]
+            if (extension[0] == entry and tip[1] <= existing_shaft["lowest_y"] and extension != primary_route
+                    and len(set(extension)) == len(extension)
+                    and all(_stair_edge(a, b) for a, b in zip(extension, extension[1:]))):
+                # The shared deep checkpoint only replaces strictly lower tips.
+                memo.set_mine_shaft(entry, dimension="overworld", lowest_pos=tip, heading=heading,
+                                    branch_index=existing_shaft["branch_index"], route=extension)
 
         def align_descent(point, origin, *, before_cut=False):
             nonlocal surface_checked, surface_entry, track_primary, start_y, lowest_y, descent_depth
@@ -1093,8 +1126,19 @@ class MineDiamond(Skill):
 
         before_action = check_night_action if night_shaft else None
 
+        def guard_day_patch(status):
+            check_budget()
+            check_worksite(status)
+            if not same_prospect():
+                raise Replan("下探补洞期间角色状态变化或安全抢占")
+            return not night_work and not is_night_shelter_window(status)
+
         def down_step(origin, heading, *, recover_water=True, ore_hint=None):
             nonlocal mark_shaft_air
+            descent_reasons.clear()
+            patch_allowed = shelter is None and not night_work and origin[1] > -54
+            patch_air = ({_above(cell, dy) for cell in chain(path, shaft_route if resume_shallow else ())
+                          for dy in (0, 1, 2)} if patch_allowed else None)
             step = yield from self._down_step(
                 ex, state, origin, path, visited_columns, heading, prospect_lava,
                 exit_reserve=exit_reserve if night_work else None,
@@ -1102,6 +1146,8 @@ class MineDiamond(Skill):
                 before_action=before_action, ore_preserved=ore_preserved if night_work else None,
                 known_air=known_work_air() if night_work else None,
                 allow_cave_fallback=night_shaft, recover_water=recover_water, ore_hint=ore_hint,
+                reasons=descent_reasons, patch_guard=guard_day_patch if patch_allowed else None,
+                patch_air=patch_air,
             )
             if step and _cell(step)[1] < origin[1] and mark_shaft_air:
                 card_hit("C-585", "夜间复用已知矿道净空后确认下阶落脚")
@@ -1769,7 +1815,12 @@ class MineDiamond(Skill):
                                     before_dig=guard_night_cut if night_shaft else None, before_action=before_action,
                                     exit_reserve=exit_reserve if night_shaft else None,
                                 ))
-                            if step is None and tip >= 3 and not night_work:
+                                if step is None and origin[1] > 0 and not night_work and path[-1] == origin:
+                                    step = yield from within_budget(self._restart_shallow_descent(
+                                        ex, state, path, visited_columns, heading, record_advance, down_step,
+                                        guard=guard_day_patch,
+                                    ), descending=True, preserve_prospect=True)
+                            if step is None and tip >= (1 if origin[1] > 0 else 3) and not night_work:
                                 step = yield from within_budget(self._fork_after_hollow(
                                     ex, state, path, waypoints, dry_waypoints, visited_columns,
                                     tip, original_heading, prospect_lava,
@@ -1778,6 +1829,8 @@ class MineDiamond(Skill):
                     if step is None:
                         # Cuts or branch traversal may have exposed a new diamond at this stance.
                         descent_stopped = True
+                        shallow_stopped = (bool(descent_reasons) and not stop_descent and shelter is None
+                                           and origin[1] > 0)
                         continue
                     if step is False:
                         continue  # A fresh scan found a new reachable diamond face during the cut.
@@ -1819,16 +1872,24 @@ class MineDiamond(Skill):
                 if len(waypoints) > 1 and (resume_workings or waypoints != dry_waypoints):
                     record_mine_trail(state, waypoints, scope=trail_scope, extend=resume_workings or branched)
                 remember_trail()
+                if shallow_stopped:
+                    remember_shallow_tip()
 
         collected = state.count("diamond")
         if collected:
             yield self._partial(initial, collected, goal_qty)
+        descent_evidence = ("；下探否决 " + ", ".join(f"{d}={why}" for d, why in descent_reasons.items())
+                            if descent_reasons else "")
+        next_step = "浅层下探受阻，保留现有井道待续挖" if shallow_stopped else (
+            "已停在可观察范围内，请换区块找安全暴露矿"
+        )
         raise EnvBlocked(
-            f"钻石现持 {collected}/{goal_qty}，已停在可观察范围内，请换区块找安全暴露矿",
+            f"钻石现持 {collected}/{goal_qty}，{next_step}",
             missing_predicate="reachable_diamond",
             searched_volume=f"半径 {_SCAN_RADIUS} 格暴露面，Y={start_y} 至 {lowest_y}，"
-                            f"{stairs}/{descent_depth} 级阶梯，{len(tried_ores)} 个已采矿点",
-            wake_on="chunk_moved",
+                            f"{stairs}/{descent_depth} 级阶梯，{len(tried_ores)} 个已采矿点{descent_evidence}",
+            wake_on="cooldown" if shallow_stopped else "chunk_moved",
+            retry_after_s=self.cooldown_s if shallow_stopped else 0.0,
         )
 
     @staticmethod
@@ -1926,6 +1987,52 @@ class MineDiamond(Skill):
                 break
         return None
 
+    def _restart_shallow_descent(
+        self, ex, state, path, visited_columns, heading, record_advance, down_step, *, guard,
+    ):
+        """Cross two or three already-open, supported treads when cutting a bypass is unsafe."""
+        origin = path[-1]
+        x, y, z = origin
+        hx, hz = heading
+
+        def safe_tread(target):
+            return (safe_horizontal_cell(ex, target, solid=_DETOUR_ROCK, force=True, require_observed=True)
+                    and _standing(ex, target, force=True))
+
+        for dx, dz in ((-hz, hx), (hz, -hx), heading, (-hx, -hz)):
+            route = []
+            for gap in (1, 2, 3):
+                target = (x + gap * dx, y, z + gap * dz)
+                if (target[0], target[2]) in visited_columns or not safe_tread(target):
+                    break
+                route.append(target)
+            if len(route) < 2:
+                continue
+            for target in route:
+                status = _safe_status(ex, state, "overworld")
+                if not guard(status):
+                    return None
+                if (_cell(status["pos"]) != path[-1] or not _dry_reentry_cells(ex, path[-1], (target,))
+                        or not safe_tread(target)):
+                    return None
+                pos = list(_center(target))
+                receipt = _bounded_move_to(ex, pos, rng=0, timeout=5.0)
+                yield rec("move_to", receipt, pos=pos, reason="diamond_shallow_restart")
+                if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                    raise Replan("浅层续挖横移中断或切换维度")
+                status = _safe_status(ex, state, "overworld")
+                if _cell(status["pos"]) != target or not _standing(ex, target, force=True):
+                    raise Replan("浅层续挖横移未确认落脚")
+                record_advance(status["pos"], hollow_detour=True)
+                if target != route[0]:
+                    step = yield from down_step(target, (dx, dz), recover_water=False)
+                    if step is not None:
+                        if step is not False:
+                            card_hit("C-775", "浅层受阻改为井底横移续挖")
+                        return step
+            break  # A confirmed displacement is now the new tip; don't route from the old one.
+        return None
+
     def _fork_after_hollow(
         self, ex, state, path, waypoints, dry_waypoints, visited_columns, tip, heading, prospect_lava,
     ):
@@ -1935,7 +2042,7 @@ class MineDiamond(Skill):
         dry_cells = list(map(_cell, dry_waypoints))
         known_air = {_above(cell, dy) for cell in dry_cells for dy in (0, 1)}
         known_air.update(_above(b, 2) for a, b in zip(dry_cells, dry_cells[1:]) if a[1] > b[1])
-        for i in range(tip - 1, tip - 4, -1):
+        for i in range(tip - 1, max(-1, tip - 4), -1):
             tail = path[i:]
             n = len(tail)
             if (list(map(_cell, dry_waypoints[-n:])) != tail or list(map(_cell, waypoints[-n:])) != tail
@@ -2077,24 +2184,38 @@ class MineDiamond(Skill):
         self, ex, state, origin, path, visited_columns, heading, prospect_lava, *,
         recover_water=True, exit_reserve=None, before_dig=None, ore_preserved=None,
         known_air=None, allow_cave_fallback=False, before_action=None, ore_hint=None,
+        reasons=None, patch_guard=None, patch_air=None,
     ):
         x, y, z = origin
         dirs = (heading, *(d for d in CARDINALS if d != heading))
+        rejected = {}
+        if reasons is None:
+            reasons = {}
 
-        def probe(landing):
+        def probe(landing, *, issue=None, force=False):
             cuts = tuple(_above(landing, dy) for dy in (0, 1, 2))
             n_actions, epoch, scope = ex.n_actions, ex._preempt_epoch, state.world_scope()
-            observed = _observe_excavation(ex, origin, cuts, path, landing=landing)
+            observed = _observe_excavation(
+                ex, origin, cuts, path, landing=landing, force=force, rejected=issue,
+                repair=patch_guard is not None and issue is not None, known_air=patch_air or (),
+            )
             if observed is not None:
                 return _DescentObservation(origin, landing, n_actions, epoch, scope, monotonic(), observed)
             return None
 
         safe_dirs = {}
         for dx, dz in dirs:
-            if (x + dx, z + dz) not in visited_columns:
-                observed = probe((x + dx, y - 1, z + dz))
-                if observed is not None:
-                    safe_dirs[dx, dz] = observed
+            direction = (dx, dz)
+            if (x + dx, z + dz) in visited_columns:
+                reasons[_DESCENT_DIRECTIONS[direction]] = "visited"
+                continue
+            issue = _DescentRejection()
+            observed = probe((x + dx, y - 1, z + dz), issue=issue)
+            if observed is not None:
+                safe_dirs[direction] = observed
+            else:
+                rejected[direction] = issue
+                reasons[_DESCENT_DIRECTIONS[direction]] = issue.reason
         enclosed = known_air is not None
         cave_fallback = False
         if enclosed or len(safe_dirs) > 1:
@@ -2107,6 +2228,9 @@ class MineDiamond(Skill):
                 # Night in a known shaft may skirt a dry cave; a sealed pit never may.
                 cave_fallback = allow_cave_fallback and bool(safe_dirs) and not non_cave
                 ordered_dirs = list(safe_dirs) if cave_fallback else non_cave
+                for direction in safe_dirs:
+                    if direction not in ordered_dirs:
+                        reasons[_DESCENT_DIRECTIONS[direction]] = "face_air"
             else:
                 ordered_dirs = non_cave + [d for d in safe_dirs if d not in non_cave]
         else:
@@ -2124,8 +2248,10 @@ class MineDiamond(Skill):
             ordered_dirs = sorted(ordered_dirs, key=ore_rank)
         for dx, dz in ordered_dirs:
             landing = (x + dx, y - 1, z + dz)
+            label = _DESCENT_DIRECTIONS[dx, dz]
             if ore_hint is not None and ore_hint in (landing, _above(landing, -1)):
                 card_hit("C-654", "避开会切掉钻矿或将其用作支撑的下阶")
+                reasons[label] = "ore_preserved"
                 continue
             try:
                 step = yield from self._cut_descent(
@@ -2140,18 +2266,64 @@ class MineDiamond(Skill):
                     if step is not False and ore_hint is not None and ore_rank((dx, dz)) < ore_rank(habitual):
                         card_hit("C-654", "下探阶梯朝已探明钻矿折向并确认落脚")
                     return step
+                reasons[label] = "changed"
             except MineStepUnsafe as exc:
                 if exc.stage == "move" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
                     raise
+                reasons[label] = exc.reason or f"unsafe_{exc.stage}"
                 # Even a failed dig may change terrain without incrementing n_actions.
                 safe_dirs.clear()
+        card_hit("C-775", "记录下探四向否决原因")
+        yield rec("descent_blocked", {"y": y, "reasons": reasons.copy()})
+        if patch_guard is not None:
+            remaining = _MAX_STAIR_PATCH
+            for dx, dz in dirs:
+                if (dx, dz) not in rejected or not rejected[dx, dz].repairs:
+                    continue
+                landing = (x + dx, y - 1, z + dz)
+                if ore_hint is not None and ore_hint in (landing, _above(landing, -1)):
+                    continue
+                issue = _DescentRejection()
+                observed = probe(landing, issue=issue, force=True)
+                if observed is None and 0 < len(issue.repairs) <= remaining:
+                    with closing(_patch_descent_faces(
+                        ex, state, origin, landing, issue.repairs, guard=patch_guard,
+                    )) as flow:
+                        while True:
+                            try:
+                                action = next(flow)
+                            except StopIteration as done:
+                                if done.value:
+                                    observed = probe(landing, issue=_DescentRejection(), force=True)
+                                break
+                            remaining -= 1
+                            yield action
+                if observed is None:
+                    continue
+                if not patch_guard(_safe_status(ex, state, "overworld")):
+                    break
+                try:
+                    step = yield from self._cut_descent(
+                        ex, state, origin, path, visited_columns, landing, prospect_lava,
+                        initial_observed=observed,
+                    )
+                except MineStepUnsafe as exc:
+                    if exc.stage == "move" or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
+                        raise
+                    continue
+                if step is not None:
+                    if step is not False and issue.repairs:
+                        card_hit("C-775", "下探遇洞补块后确认落脚")
+                    return step
         if recover_water and not enclosed and any(
             (x + dx, z + dz) not in visited_columns
             and column_has_water(ex, [x + dx, y - 1, z + dz])
             for dx, dz in dirs
         ):
             picks = yield from _terrain_picks(ex, state, (), path=path, water_detour=True)
-            recovered, new_heading = yield from plug_or_detour_water(ex, state, origin, heading, allowed_picks=picks)
+            recovered, new_heading = yield from plug_or_detour_water(
+                ex, state, origin, heading, allowed_picks=picks, visited=visited_columns,
+            )
             if recovered:
                 cur_st = _safe_status(ex, state, "overworld")
                 cur_cell = _cell(cur_st["pos"])

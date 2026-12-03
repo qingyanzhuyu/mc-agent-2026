@@ -752,6 +752,131 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[(0, -54, 0)], "stone")
         world.assert_exhausted()
 
+    def _blocked_stair_world(self, *, y=60, fill=0, hazard="cave_air"):
+        blocks = {(x, by, z): "stone" for x in range(-3, 4)
+                  for by in range(y - 3, y + 4) for z in range(-3, 4)}
+        blocks[0, y, 0] = blocks[0, y + 1, 0] = "air"
+        for dx, dz in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+            blocks[dx, y + 1, dz] = "air"  # The side is visible from the old tread.
+            blocks[2 * dx, y + 1, 2 * dz] = hazard
+        world = ProspectWorld(start=(0.5, y, 0.5), blocks=blocks, exposures={})
+        world.st["is_day"] = True
+        world.items["cobblestone"] = fill
+        return world
+
+    def test_shallow_descent_fills_cave_face_before_first_cut(self):
+        for hazard in ("air", "cave_air", "lava", "water"):
+            with self.subTest(hazard=hazard):
+                world = self._blocked_stair_world(fill=32, hazard=hazard)
+                ex, state = world.session()
+                actions = []
+
+                def first_stair():
+                    with closing(MineDiamond(count=1).run(ex, state)) as flow:
+                        for step in flow:
+                            actions.append(step["op"])
+                            yield step
+                            if state.pos[1] < 60:
+                                return
+
+                drive(first_stair(), ex)
+                self.assertEqual(actions[:2], ["descent_blocked", "place"])
+                self.assertEqual(ex.acts, ["place", "dig", "dig", "move_to"])
+                self.assertEqual(world.blocks[2, 61, 0], "cobblestone")
+                self.assertEqual(tuple(map(floor, state.pos)), (1, 59, 0))
+
+    def test_descent_patches_air_support_but_not_over_lava(self):
+        for below in ("stone", "lava"):
+            with self.subTest(below=below):
+                world = self._blocked_stair_world(fill=32)
+                world.st["pos"][0] = 0.73  # Clear view into the open column from the old tread.
+                world.blocks[1, 59, 0] = world.blocks[1, 60, 0] = world.blocks[1, 58, 0] = "air"
+                world.blocks[2, 61, 0] = "stone"
+                world.blocks[1, 57, 0] = below
+                world.blocks[0, 58, 1] = world.blocks[-1, 58, 0] = world.blocks[0, 58, -1] = "bedrock"
+                ex, state = world.session()
+
+                def first_stair():
+                    with closing(MineDiamond(count=1).run(ex, state)) as flow:
+                        for step in flow:
+                            yield step
+                            if state.pos[1] < 60:
+                                return
+
+                if below == "lava":
+                    with self.assertRaises(EnvBlocked):
+                        drive(first_stair(), ex)
+                    self.assertEqual(ex.acts, [])
+                    self.assertEqual(world.blocks[1, 58, 0], "air")
+                else:
+                    drive(first_stair(), ex)
+                    self.assertEqual(ex.acts, ["place", "move_to"])
+                    self.assertEqual(world.blocks[1, 58, 0], "cobblestone")
+
+    def test_unconfirmed_lava_cover_never_authorizes_a_dig(self):
+        world = self._blocked_stair_world(fill=32, hazard="lava")
+        world.queue("place", *[{"placed": "cobblestone"}] * 4)  # The world stays unchanged.
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(ex.acts, ["place"] * 4)
+        self.assertEqual(world.blocks[2, 61, 0], "lava")
+
+    def test_unfillable_shallow_stair_reasons_reach_step_log_and_environment_block(self):
+        world = self._blocked_stair_world()
+        ex, state = world.session()
+        steps = []
+
+        def trace():
+            for step in MineDiamond(count=1).run(ex, state):
+                steps.append(step)
+                yield step
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(trace(), ex)
+
+        reasons = {"east": "face_air", "south": "face_air", "west": "face_air", "north": "face_air"}
+        self.assertEqual([step["result"] for step in steps if step["op"] == "descent_blocked"],
+                         [{"y": 60, "reasons": reasons}])
+        for direction, reason in reasons.items():
+            self.assertIn(f"{direction}={reason}", blocked.exception.searched_volume)
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertEqual(ex.acts, [])
+
+    def test_shallow_shaft_crosses_two_open_treads_and_resumes_from_recorded_tip(self):
+        entry = (0, 40, 0)
+        treads = [(0, 40, 1), (0, 40, 2)]
+        tip, lower = (0, 39, 3), (0, 38, 4)
+        blocks = {(x, y, z): "bedrock" for x in range(-2, 3) for y in range(36, 44) for z in range(-2, 7)}
+        for x, y, z in [entry, *treads]:
+            blocks[x, y - 1, z] = "stone"
+            blocks[x, y, z] = blocks[x, y + 1, z] = "air"
+            blocks[x, y + 2, z] = "stone"
+        blocks[1, 40, 1] = "cave_air"  # Old enclosed detour declines the first tread.
+        blocks.update({(0, y, 3): "stone" for y in range(38, 43)})
+        world = ProspectWorld(start=(0.5, 40, 0.5), blocks=blocks, exposures={})
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked) as stopped:
+            drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(stopped.exception.wake_on, "cooldown")
+        moves = [tuple(map(floor, row["pos"])) for op, row in world.calls if op == "move_to"]
+        self.assertEqual(moves, [*treads, tip])
+        self.assertTrue(any([tuple(map(floor, pos)) for pos in trail] == [entry, *treads, tip]
+                            for trail in recorded_mine_waypoints(state)))
+        self.assertEqual(saved_shaft_route(memo_for(state).get_mine_shaft()), [entry, *treads, tip])
+
+        world.st["pos"] = [0.5, 40.0, 0.5]
+        world.calls.clear()
+        for y in range(37, 42):
+            world.blocks[0, y, 4] = "stone"
+            world.invalidate_block_cache((0, y, 4))
+        with self.assertRaises(EnvBlocked):
+            drive(MineDiamond(count=1), ex, state)
+        moves = [tuple(map(floor, row["pos"])) for op, row in world.calls if op == "move_to"]
+        self.assertIn(tip, moves[:-1])
+        self.assertEqual(moves[-1], lower)
+
     def _descent_rpc_fixture(self):
         clock, gateway = _Clock(), _MiningGateway()
         origin, landing, side = (15, 70, 8), (16, 69, 8), (17, 71, 8)
@@ -801,7 +926,8 @@ class DiamondTests(unittest.TestCase):
                     world.properties[side]["waterlogged"] = True
                     ex.client.invalidate_block_cache(side, radius=0)
                     remaining = drive(flow, ex)
-                    self.assertEqual(remaining, [])
+                    self.assertEqual([step["op"] for step in remaining], ["descent_blocked"])
+                    self.assertIn("east", remaining[0]["result"]["reasons"])
                     self.assertGreater(world.sections[section], sections[section])
                     self.assertGreater(world.reads[side], blocks[side])
                     self.assertEqual(ex.acts, ["dig"])
@@ -1540,7 +1666,7 @@ class DiamondTests(unittest.TestCase):
                 with self.assertRaises(EnvBlocked) as blocked:
                     drive(MineDiamond(count=1), ex, state)
 
-                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                self.assertEqual(blocked.exception.wake_on, "cooldown")
                 self.assertEqual(ex.acts, ["dig", "dig", "move_to"])
                 self.assertEqual(world.st["pos"], [1.5, 9, 0.5])
                 self.assertEqual(world.blocks[(2, 8, 0)], floor_block)
@@ -2434,6 +2560,8 @@ class DiamondTests(unittest.TestCase):
         ex, state = world.session()
         skill = MineDiamond(count=4)
         self.assertFalse(skill.step(ex, state))
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(skill.last["op"], "descent_blocked")
         self.assertFalse(skill.step(ex, state))
         self.assertEqual(skill.last["op"], "diamond_partial")
         self.assertEqual(skill.last["result"], {"held": 1, "gained": 1, "requested": 4, "inventory_criterion": True})

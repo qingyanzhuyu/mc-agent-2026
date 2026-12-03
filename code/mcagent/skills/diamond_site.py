@@ -1,26 +1,44 @@
 """Local terrain gates for diamond prospecting and nearby workstation access."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 import time
 
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
+from .base import failure, rec
 from .field import SOLID_SURFACE_STANCE, LocalMoveMiss, move_local, scan_blocks
 from .items import AIR, MINE_WORKSTATION_FLOORS, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
-from .mining import SOLID_SUPPORT, _mine_column_cells, safe_mine_column
+from .mining import SOLID_SUPPORT, _mine_column_cells, matches_fluid, safe_mine_column
 from .mining_terrain import has_mining_view, mining_block, mining_blocks, section_mining_blocks
+from .nav import overlaps_player_aabb
 from .sightline import DIG_EYE_REACH, can_reach_block
-from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks
+from .voxel_cache import client_get_blocks_batch, has_batch_get_blocks, track_local_mutation
 
 Cell = tuple[int, int, int]
 CARDINALS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 DIAMOND_ORES = frozenset(("diamond_ore", "deepslate_diamond_ore"))
 CONTAINERS = frozenset(("chest", "trapped_chest", "barrel"))
 _STABLE = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | DIAMOND_ORES | MINE_WORKSTATION_FLOORS | {"bedrock", "obsidian"}
-_FLUID = {"water", "lava", "bubble_column", "seagrass", "tall_seagrass", "kelp", "kelp_plant"}
+_FLUID = {"water", "flowing_water", "lava", "flowing_lava", "bubble_column",
+          "seagrass", "tall_seagrass", "kelp", "kelp_plant"}
 _FACES = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+_PATCH_AIR = AIR - {"void_air"}
+_PATCH_FLUID = {"water", "flowing_water", "lava", "flowing_lava"}
+_PATCH_TARGETS = _PATCH_AIR | _PATCH_FLUID
+_PATCH_BLOCKS = ("cobblestone", "cobbled_deepslate", *(
+    name for name in PLACEABLE_BLOCKS if name in SOLID_SUPPORT and name not in {"cobblestone", "cobbled_deepslate"}
+))
+_PLACE_VETOES = {"place_failed", "no_support", "occupied", "out_of_reach", "blocked_by_self",
+                 "protected_region", "not_loaded", "missing_item", "no_los", "los_blocked", "use_window_api"}
+
+
+@dataclass(slots=True)
+class _DescentRejection:
+    reason: str = "unobserved"
+    repairs: tuple[Cell, ...] = ()
 
 
 def _cell(pos) -> Cell:
@@ -43,10 +61,10 @@ def _dry_name(block: dict) -> str:
     return name
 
 
-def _standing(ex, cell: Cell, *, snapshot=None) -> bool:
+def _standing(ex, cell: Cell, *, snapshot=None, force=False) -> bool:
     if snapshot is None:
-        snapshot = section_mining_blocks(ex, (_above(cell, dy) for dy in (-1, 0, 1)))
-    return _standing_with(lambda pos: mining_block(ex, pos, snapshot=snapshot), cell)
+        snapshot = section_mining_blocks(ex, (_above(cell, dy) for dy in (-1, 0, 1)), force=force)
+    return _standing_with(lambda pos: mining_block(ex, pos, force=force, snapshot=snapshot), cell)
 
 
 def _standing_with(read_block, cell: Cell) -> bool:
@@ -99,9 +117,9 @@ def _settled_status(ex, state, dimension: str | None) -> dict:
     return status
 
 
-def _safe_status(ex, state, dimension: str | None = None) -> dict:
+def _safe_status(ex, state, dimension: str | None = None, *, force=False) -> dict:
     status = _settled_status(ex, state, dimension)
-    if not _standing(ex, _cell(status["pos"])):
+    if not _standing(ex, _cell(status["pos"]), force=force):
         raise Replan(_UNSAFE_STANCE)
     return status
 
@@ -169,14 +187,112 @@ def _safe_excavation(ex, origin: Cell, cuts, protected, *, landing: Cell | None 
     return _observe_excavation(ex, origin, cuts, protected, landing=landing) is not None
 
 
+def _descent_obstruction(read, landing: Cell, cuts, protected, *, repair, known_air):
+    """Identify a veto and, only if no other veto exists, the exact cells that could clear it."""
+    support, roof, *column = _mine_column_cells(landing)
+    floor = _dry_name(read(support))
+    ceiling = _dry_name(read(roof))
+    for cut in cuts:
+        block = read(cut)
+        name = _dry_name(block)
+        if not name:
+            return _DescentRejection("cut_fluid" if bare(block.get("name")) else "unobserved")
+        if name not in AIR and (name not in SOLID_SUPPORT or block.get("diggable") is False):
+            return _DescentRejection(f"cut_not_solid:{name}")
+        if name == "void_air":
+            return _DescentRejection("unobserved")
+    if ceiling not in SOLID_SUPPORT | _PATCH_AIR:
+        return _DescentRejection("roof")
+    holes = []
+    reason = None
+    if floor not in SOLID_SUPPORT:
+        if floor not in _PATCH_AIR or support in protected:
+            return _DescentRejection("support")
+        reason = "landing_air"
+        holes.append(support)
+    for cell in column[3:]:
+        block = read(cell)
+        raw = bare(block.get("name"))
+        name = _dry_name(block)
+        if name in ("", "void_air") or matches_fluid(block):
+            if not repair or raw not in _PATCH_FLUID or cell in protected or cell in known_air:
+                return _DescentRejection("face_fluid" if raw and raw != "void_air" else "unobserved")
+            reason = "face_fluid"
+            holes.append(cell)
+        elif (repair and cell not in known_air and cell not in protected
+              and (name == "cave_air" or (name == "air" and ceiling in SOLID_SUPPORT))
+              # An intact wall cannot be plugged from this tread; preserve the ordinary
+              # dry-stair choice until the face is open. Fluid never gets this exception.
+              and _dry_name(read((landing[0], cell[1], landing[2]))) in _PATCH_AIR):
+            reason = reason or "face_air"
+            holes.append(cell)
+    if reason is None:
+        return None
+    if repair and holes:
+        # Never build a tread over liquid or an unobserved block immediately below it.
+        below = _dry_name(read(_above(support, -1)))
+        if not below or below == "void_air":
+            holes.clear()
+    return _DescentRejection(reason, tuple(holes) if repair else ())
+
+
+def _patch_descent_faces(ex, state, origin: Cell, landing: Cell, repairs: tuple[Cell, ...], *, guard):
+    """Place only nominated support/face cells from the unchanged, grounded tread."""
+    if not repairs:
+        return False
+    state.refresh_inventory(ex.client)
+    if sum(state.count(item) for item in _PATCH_BLOCKS) < 8:
+        return False
+    for cell in repairs:
+        status = _safe_status(ex, state, "overworld", force=True)
+        if _cell(status["pos"]) != origin or not guard(status):
+            return False
+        if (overlaps_player_aabb(status["pos"], cell)
+                or not can_reach_block(ex, status, cell, reach=DIG_EYE_REACH, reject_waterlogged=True)):
+            return False
+        block = mining_block(ex, cell, force=True)
+        if bare(block.get("name")) not in _PATCH_TARGETS:
+            return False
+        item = next((name for name in _PATCH_BLOCKS if state.count(name) > 0), None)
+        if item is None:
+            return False
+        pos = list(cell)
+        try:
+            with track_local_mutation(ex, state, cell, kind="place"):
+                receipt = ex.place(item, pos=pos, stop_on=("hurt", "death"), retries=0)
+        except Replan as exc:
+            code, detail = failure(exc)
+            if (code not in _PLACE_VETOES or detail.get("interrupted_by")
+                    or detail.get("dimension_changed") or "抢占" in str(exc)):
+                raise
+            yield rec("place", pos=pos, item=item, reason="diamond_stair_patch", error_code=code)
+            return False
+        yield rec("place", receipt, pos=pos, item=item, reason="diamond_stair_patch")
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("下探补洞期间中断或切换维度")
+        status = _safe_status(ex, state, "overworld", force=True)
+        if (_cell(status["pos"]) != origin or not guard(status)
+                or _dry_name(mining_block(ex, _above(landing, -2), force=True)) in ("", "void_air")
+                or _dry_name(mining_block(ex, cell, force=True)) != item):
+            return False
+        state.refresh_inventory(ex.client)
+    return True
+
+
 def _observe_excavation(
     ex, origin: Cell, cuts, protected, *, landing: Cell | None = None, force: bool = False,
+    rejected: _DescentRejection | None = None, repair=False, known_air=(),
 ) -> dict[Cell, dict] | None:
     """Return the validated block observations, or None if this cut is unsafe."""
+    def reject(reason, repairs=()):
+        if rejected is not None:
+            rejected.reason, rejected.repairs = reason, repairs
+        return None
+
     preserved = {_above(cell, dy) for cell in {origin, *protected} for dy in (-1, 0, 1)}
     cuts = set(cuts)
     if cuts & preserved:
-        return None
+        return reject("protected")
     stances = {origin, *protected[-2:]}
     probe = [_above(cell, dy) for cell in stances for dy in (-1, 0, 1)]
     for x, y, z in cuts:
@@ -191,7 +307,7 @@ def _observe_excavation(
     elif has_batch_get_blocks(ex.client):
         snapshot = None
         if landing is not None:
-            probe.extend(_above(landing, dy) for dy in (-1, 0, 1, 2, 3))
+            probe.extend(_mine_column_cells(landing))
         batch = client_get_blocks_batch(ex.client, probe, use_cache=not force)
     else:
         snapshot, batch = None, {}
@@ -203,26 +319,30 @@ def _observe_excavation(
 
     for cell in stances:
         if not _standing_with(read_blk, cell):
-            return None
+            return reject("support")
     if landing is not None:
+        if rejected is not None:
+            issue = _descent_obstruction(read_blk, landing, cuts, preserved, repair=repair, known_air=known_air)
+            if issue is not None:
+                return reject(issue.reason, issue.repairs)
         try:
             if not safe_mine_column(ex, landing, blocks=batch if section_backed else None, force=force):
-                return None
+                return reject("landing_column")
         except ApiError as exc:
             if exc.code != "not_loaded":
                 raise
-            return None
+            return reject("unobserved")
     for cut in cuts:
         x, y, z = cut
         if _dry_name(read_blk(_above(cut, 1))) not in _STABLE | AIR:
-            return None
+            return reject("roof")
         if not all(_dry_name(read_blk((x + dx, y + dy, z + dz))) for dx, dy, dz in _FACES):
-            return None
+            return reject("face_fluid")
         block = read_blk(cut)
         allowed = AIR | SOLID_SUPPORT if landing is not None else DIAMOND_ORES
         name = _dry_name(block)
         if name not in allowed or (name not in AIR and block.get("diggable") is False):
-            return None
+            return reject(f"cut_not_solid:{name}")
     return batch
 
 
