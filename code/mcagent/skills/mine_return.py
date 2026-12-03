@@ -1176,7 +1176,11 @@ def recover_mine_prep_pick(ex: Executor, state: State, *, stone_plus: bool = Fal
     )) as recovery:
         for step in recovery:
             yield step
-            check(state.refresh_status(ex.client, max_age_s=0))
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if step.get("op") == "move_to" and st.get("on_ground") is False and _dry_stance(st):
+                card_hit("C-781", "井下步行寻台后短等落稳再复核站位")
+                st = settle_local_status(ex, state)
+            check(st)
     pick = best_pickaxe(state)
     return pick in STONE_OR_BETTER_PICKS if stone_plus else pick is not None
 
