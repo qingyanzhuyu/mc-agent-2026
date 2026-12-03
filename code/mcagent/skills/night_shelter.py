@@ -1973,7 +1973,7 @@ class NightShelter(Skill):
     name = "night_shelter"
     description = "夜间/黄昏快速挖洞封口避险并在天亮后安全出坑"
     params = {
-        "max_wait_s": Param(int, "洞内最大等待秒数", default=600, min=5, max=900),
+        "max_wait_s": Param(float, "洞内最大等待秒数，0 表示不等待", default=600, min=0, max=900),
         "poll_interval_s": Param(float, "洞内等待轮询间隔秒", default=2.0, min=0.0, max=10.0),
         "mine_refuge_only": Param(bool, "只沿已知的干燥矿井入口避险，不开挖", default=False),
     }
@@ -4077,6 +4077,8 @@ class NightShelter(Skill):
         if self.prefer_pit and mode in ("dig3_fill1", "dig2_anchor_fill1"):
             card_hit("C-783", f"临时避险优先采用已通过预检的竖坑封口方案 {mode}")
         if mode in ("natural_cover", "sand_pillar"):
+            if self.args["max_wait_s"] == 0:
+                raise Replan("仅封口避险，跳过需等待天亮的露天方案")
             yield from self._wait_exposed(ex, state, origin, plan, dim=dim)
             return
         info = self._shelter_info(plan, snap, fx, fy, fz, dim)
@@ -4148,7 +4150,18 @@ class NightShelter(Skill):
     def _finish_inside(self, ex, state, info):
         if info is None:
             raise Replan("避难状态已失效")
-        outcome = "exit" if info.get("opening") else (yield from self._wait_inside(ex, state))
+        if info.get("opening"):
+            outcome = "exit"
+        elif self.args["max_wait_s"] == 0:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if st.get("alive") is False:
+                outcome = "dead"
+            elif shelter_at_stance(state, st) is None:
+                raise Replan("未确认角色仍在避难站位")
+            else:
+                outcome = "emergency" if shelter_hazard(state, st) else "stay"
+        else:
+            outcome = yield from self._wait_inside(ex, state)
         if outcome == "dead":
             state.set_sealed_shelter(None)
             return

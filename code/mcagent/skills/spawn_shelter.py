@@ -1065,9 +1065,12 @@ class BuildSpawnShelter(Skill):
                         from .brake_remedies import dig_in_shelter_fallback
 
                         check(current)
-                        if (yield from dig_in_shelter_fallback(ex, state)):
+                        if (yield from dig_in_shelter_fallback(ex, state, max_wait_s=0)):
+                            _pause_site_search(state, scope, departure, failed_sites)
+                            card_hit("C-891", "临时避险后不等待天亮，挂起同区域选址并交回调度")
                             # Record the safety outcome without marking the permanent build as complete.
                             yield rec("shelter_dig_in_fallback", {"completed_safely": True})
+                            raise Replan(_SITE_SEARCH_FAILED) from exc
                 raise
             center = site["center"]
             try:

@@ -16,7 +16,7 @@ from mcagent.skills.diamond_site import _standing
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.mine_exit_steps import StepSearch
 from mcagent.skills.registry import make
-from mcagent.skills.shelter_site import ShelterTerrainBlocked
+from mcagent.skills.shelter_site import ShelterTerrainBlocked, _NO_SITE
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import GridWorld, drive
@@ -102,25 +102,6 @@ class _CanopyWorld(GridWorld):
             bottom = max(by for bx, by, bz in self.blocks if (bx, bz) == (x, z) and by < y - 1)
             self.st["pos"][1] = float(bottom + 1)
             self.landings.append(bottom + 1)
-        return receipt
-
-
-class _NightUntilSealedWorld(_ShelterGridWorld):
-    """Keep night through the actual excavation; advance to dawn after the central cap."""
-
-    def inventory(self, timeout=10):
-        return {**super().inventory(timeout=timeout), "held": self.st.get("held", {})}
-
-    def equip(self, item, slot="hand", *, stop_on=None):
-        receipt = super().equip(item, slot, stop_on=stop_on)
-        if slot == "hand":
-            self.st["held"] = {"name": item}
-        return receipt
-
-    def place(self, item, pos=None, *, stop_on=None):
-        receipt = super().place(item, pos, stop_on=stop_on)
-        if tuple(pos) == (0, 63, 0):
-            self.set_dawn(23600)
         return receipt
 
 
@@ -447,21 +428,37 @@ class DispatchRemedyTests(unittest.TestCase):
         self.assertEqual(world.items.get("crafting_table", 0), 0)
         self.assertEqual(len(memo_for(state).stations("crafting_table")), 1)
 
-    def test_build_with_no_flat_site_digs_vertical_pit_at_night_without_claiming_camp(self):
+    def test_build_with_no_flat_site_seals_pit_and_hands_off_before_dawn(self):
         blocks = _flat_terrain()
         blocks.update({(x, y, z): "dirt" for x in (1, 2, 3) for y in (64, 65, 66) for z in (-1, 0, 1)})
-        world = _NightUntilSealedWorld(blocks=blocks, items={"cobblestone": 64, "stone_pickaxe": 1},
-                                      tod_seq=[18000])
-        ex, state = world.session()
-        with patch("mcagent.skills.spawn_shelter.select_shelter_site",
-                   side_effect=ShelterTerrainBlocked((0, 64, 0))) as select:
-            with self.assertRaisesRegex(EnvBlocked, "未找到平坦"):
-                drive(BuildSpawnShelter(), ex, state)
-        self.assertEqual(select.call_count, 1)
-        first_dig = next(args["pos"] for op, args in world.calls if op == "dig")
-        self.assertEqual(first_dig, [0, 63, 0])
-        self.assertTrue(any(op == "place" and args["pos"] == [0, 63, 0] for op, args in world.calls))
-        self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
+        for miss, pause_reason in (
+            (ShelterTerrainBlocked((0, 64, 0)), "此区域未找到可用避难所地基，暂缓重扫"),
+            (EnvBlocked(_NO_SITE, missing_predicate="shelter_flat_site", searched_volume="出生点外缘",
+                        wake_on="chunk_moved"), "此接近区域的避难所地基选址暂挂"),
+        ):
+            with self.subTest(miss=type(miss).__name__):
+                world = _ShelterGridWorld(
+                    blocks=blocks, tod_seq=[18000],
+                    items={"cobblestone": 64, "stone_pickaxe": 1, "raw_iron": 3, "furnace": 1, "coal": 1},
+                )
+                ex, state = world.session()
+                memo_for(state).set_spawn((20, 64, 20))
+                with (patch("mcagent.skills.spawn_shelter.select_shelter_site", side_effect=miss),
+                      patch("mcagent.loop.starter_skills.PROTECTED_ZONES", []),
+                      patch("mcagent.skills.night_shelter.NightShelter._wait_inside",
+                            side_effect=AssertionError("封口后不应等待天亮"))):
+                    with self.assertRaisesRegex(Replan, "多个避难所地基不可达或无法试放") as failed:
+                        drive(BuildSpawnShelter(), ex, state)
+                self.assertNotIsInstance(failed.exception, EnvBlocked)
+                self.assertEqual([args["pos"] for op, args in world.calls if op == "dig"],
+                                 [[0, 63, 0], [0, 62, 0], [0, 61, 0]])
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertEqual(tuple(state.get_sealed_shelter()["cap"]), (0, 63, 0))
+                self.assertNotEqual(world.blocks[(0, 63, 0)], "air")
+                self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
+                self.assertEqual(BuildSpawnShelter.blocked(state), pause_reason)
+                decision = RulePlanner(ledger=(), min_verified="live").choose(state)
+                self.assertEqual(getattr(decision.skill, "name", None), "smelt_shelter_iron", decision.reason)
 
     def test_pit_fallback_does_not_dig_in_daylight(self):
         world = _ShelterGridWorld(blocks=_flat_terrain(), items={"dirt": 4}, tod_seq=[6000])

@@ -531,11 +531,11 @@ def leaf_descent(ex, state):
     return False
 
 
-def dig_in_shelter_fallback(ex, state):
+def dig_in_shelter_fallback(ex, state, *, max_wait_s: float = 600.0):
     from .night_shelter import NightShelter, is_night_shelter_window, shelter_at_stance
 
     st = state.refresh_status(ex.client, max_age_s=0)
-    skill = NightShelter()
+    skill = NightShelter(max_wait_s=max_wait_s)
     if not is_night_shelter_window(st) or shelter_at_stance(state, st) is not None or not skill.can_start(state):
         return False
     skill.prefer_pit = True
