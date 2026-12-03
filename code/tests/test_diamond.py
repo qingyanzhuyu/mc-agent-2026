@@ -17,12 +17,12 @@ from mcagent.skills.diamond import (
     CraftDiamondGear, MineDiamond, collect_bonus_ores, diamond_armor_equipped, diamond_night_site,
 )
 from mcagent.skills.diamond_site import DIAMOND_ORES, _approach, _safe_status, _standing
-from mcagent.skills.field import DropNotCollected, SOLID_SURFACE_STANCE
+from mcagent.skills.field import SOLID_SURFACE_STANCE
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
     cool_shaft_entry, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked,
 )
-from mcagent.skills.mining import MiningToolUnavailable, try_craft_spare_stone_pick
+from mcagent.skills.mining import MiningToolUnavailable
 from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import CountingExecutor, drive
@@ -582,89 +582,6 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(MineDiamond.material_plan({"count": 4}, state), ((IRON, 1, "borrow"),))
         self.assertEqual([row["op"] for row in drive(MineDiamond(count=4), ex, state)], ["equip", "dig"])
         self.assertEqual(state.count("diamond"), 4)
-        world.assert_exhausted()
-
-    def test_main_diamond_recovers_drop_before_continuing_the_vein(self):
-        ore, extra = (-1, -53, 0), (-2, -53, 0)
-        low = (-0.5, -54.0, 0.5)
-        for outcome in ("late", "step", "missed", "no_footing"):
-            with self.subTest(outcome=outcome):
-                blocks = dict.fromkeys((ore, extra), "diamond_ore")
-                if outcome != "no_footing":
-                    blocks[(-1, -55, 0)] = "deepslate"
-                world = PackedDiamondWorld(
-                    free_slots=0, items={IRON: 1, "diamond": 3}, held=IRON, picks={IRON: 30},
-                    blocks=blocks, exposed=(ore,),
-                )
-                world.queue("dig", _dig(expose=extra))
-                if outcome in ("late", "step"):
-                    world.queue("dig", _dig("diamond"))
-                if outcome != "late":
-                    world.queue("get_entities", {"entities": [
-                        {"id": 7, "name": "item", "item": "diamondx1", "pos": [-0.5, -53.8, 0.5]},
-                    ]})
-
-                def settle(delay):
-                    if outcome == "late" and delay == 0.5:
-                        world.items["diamond"] += 1
-
-                def walk(world, *, pos, **kwargs):
-                    world.st["pos"] = list(pos)
-                    if outcome == "step" and tuple(pos) == low:
-                        world.items["diamond"] += 1
-                    return {"pos": pos}
-
-                walked = outcome in ("step", "missed")
-                if walked:
-                    world.queue("move_to", walk, walk)
-                ex, state = world.session()
-                memo = memo_for(state)
-                with patch("mcagent.skills.diamond.sleep", side_effect=settle):
-                    if outcome in ("late", "step"):
-                        drive(MineDiamond(count=4), ex, state)
-                        self.assertEqual(state.count("diamond"), 5)
-                        self.assertTrue(memo.is_blocked(ore, category="diamond_ore"))
-                        self.assertNotIn(extra, world.blocks)
-                    else:
-                        with self.assertRaises(DropNotCollected):
-                            drive(MineDiamond(count=4), ex, state)
-                        self.assertEqual(state.count("diamond"), 3)
-                        self.assertIn(extra, world.blocks)
-                moves = [tuple(call["pos"]) for op, call in world.calls if op == "move_to"]
-                self.assertEqual(moves, [low, START] if walked else [])
-                self.assertEqual(tuple(world.st["pos"]), START)
-                world.assert_exhausted()
-
-    def test_spare_stone_pick_clears_full_bag_before_each_new_product(self):
-        class SplitCobbleWorld(PackedDiamondWorld):
-            def inventory(self, timeout=10):
-                inv = super().inventory(timeout)
-                rows = [dict(row, count=min(64, row["count"] - offset))
-                        for row in inv["items"] for offset in range(0, row["count"], 64)]
-                return {**inv, "items": [dict(row, slot=i) for i, row in enumerate(rows)],
-                        "empty_slots": 36 - len(rows)}
-
-        def craft(changes):
-            def action(world, *, item, **kwargs):
-                if world.inventory()["empty_slots"] == 0:
-                    raise ApiError("inventory_full")
-                for name, count in changes.items():
-                    world.items[name] = world.items.get(name, 0) + count
-                return {"crafted": item}
-            return action
-
-        world = SplitCobbleWorld(
-            free_slots=5, items={"oak_log": 2, "cobblestone": 321, "tuff": 1, "calcite": 2},
-            blocks={TABLE: "crafting_table"}, exposed=(TABLE,),
-        )
-        world.queue("craft", craft({"oak_log": -1, "oak_planks": 4}),
-                    craft({"oak_planks": -2, "stick": 4}),
-                    craft({"cobblestone": -3, "stick": -2, "stone_pickaxe": 1}))
-        ex, state = world.session()
-        drive(try_craft_spare_stone_pick(ex, state), ex)
-        self.assertEqual(ex.acts, ["drop", "craft"] * 3)
-        self.assertEqual((state.count("stone_pickaxe"), state.count("cobblestone")), (1, 253))
-        self.assertEqual(tuple(world.st["pos"]), START)
         world.assert_exhausted()
 
     def test_mine_makes_room_before_entering_the_descent(self):

@@ -11,7 +11,7 @@ from ..client import _is_falling_block
 from ..runtime import Executor, Replan, State, _dry_grounded
 from .base import failure, rec
 from .camp_plan import empty_slot_count
-from .declutter import _PLAIN_FIELDS, drop_junk_in_place, select_junk
+from .declutter import _PLAIN_FIELDS, select_junk
 from .items import AIR, STONE_OR_BETTER_PICKS, bare
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block
 from .voxel_cache import Cell, get_cached_blocks
@@ -57,26 +57,15 @@ def _free_slot_for_furnace(
         if isinstance(row, Mapping) and (name := bare(row.get("name"))) in excess:
             stacks.setdefault(name, []).append(row["count"])
     candidates = []
-    partial_only = set()
     for name, sizes in stacks.items():
         sizes.sort()
         count = sizes[-1]
         # §4.13 drops by name. Clear one slot regardless of stack order, without
         # crossing the allowlisted excess or being able to clear a second slot.
-        if count > excess[name]:
-            partial_only.add(name)
-        elif len(sizes) == 1 or count < sizes[0] + sizes[1]:
+        if count <= excess[name] and (len(sizes) == 1 or count < sizes[0] + sizes[1]):
             candidates.append((count, name))
     if not candidates:
-        # Relax the one-slot limit, not the guarantee that a drop clears at least one.
-        if empty_slot_count(state) != 0 or not (stacks.keys() - partial_only):
-            return False
-        yield from drop_junk_in_place(ex, state, target_slots=1, protected={target_item, *protected, *partial_only})
-        cleared = (not state.inventory_dirty and _output_take_scope(ex, state) == scope
-                   and (empty_slot_count(state) or 0) > 0)
-        if cleared:
-            card_hit("C-801", f"熔炉缺少窄清槽候选，白名单清出空槽供领取 {target_item}")
-        return cleared
+        return False
     count, name = min(candidates)
     before = state.count(name)
     receipt = ex.drop(name, count, stop_on=("hurt", "death"))

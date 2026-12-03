@@ -5,7 +5,6 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.skills.furnace import collect_furnace
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.testing import drive
@@ -112,39 +111,6 @@ class IronFurnaceRecoveryTests(unittest.TestCase):
         drive(SmeltIron(count=1, async_lease=False), ex, state)
 
         self.assert_recovered(world, state, memo, ingots=1)
-
-    def test_full_bag_clears_split_junk_stacks_to_collect_iron(self):
-        class SplitJunkWorld(IronWorld):
-            def inventory(self, timeout=10):
-                inv = super().inventory(timeout)
-                rows = [row for row in inv["items"] if row["name"] != "tuff"]
-                if self.items["tuff"]:
-                    rows.extend({"name": "tuff", "count": count} for count in (1, 1, 64))
-                return {"items": [dict(row, slot=i) for i, row in enumerate(rows)],
-                        "empty_slots": 36 - len(rows)}
-
-            def drop(self, item, count=1, *, stop_on=None):
-                self.items[item] -= count
-                return {"inventory": self.inventory()}
-
-            def window_act(self, target, ops, *, stop_on=None):
-                if self.inventory()["empty_slots"] == 0:
-                    raise ApiError("inventory_full")
-                result = super().window_act(target, ops, stop_on=stop_on)
-                self.last_view = view()
-                return result
-
-        output = view(output=2)
-        world = SplitJunkWorld(
-            items={"tuff": 66, **{f"kept_stack_{i}": 64 for i in range(33)}},
-            blocks={FURNACE: "furnace", (0, 49, 0): "stone"}, views=[view()],
-        )
-        world.st["pos"] = [0.5, 50.0, 0.5]
-        ex, state = world.session()
-        steps = drive(collect_furnace(ex, state, {"pos": list(FURNACE)}, item="iron_ingot", view=output), ex)
-        self.assertEqual([(row["item"], row["count"]) for row in steps if row["op"] == "drop"], [("tuff", 66)])
-        self.assertEqual(state.count("iron_ingot"), 2)
-        self.assertEqual(state.count("tuff"), 0)
 
     def test_partial_iron_pickup_keeps_furnace_and_active_lease(self):
         world, ex, state, memo = self.setup_world([view(input_count=1, output=1), view()], raw_iron=0)
