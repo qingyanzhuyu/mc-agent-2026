@@ -386,21 +386,29 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         world.furnace_fuel[pos] = dict(fuel)
         return world, ex, state, pos
 
-    def test_sealed_food_reuses_queued_fuel_even_without_carried_fuel(self):
-        for carried, fuel in (({"charcoal": 1}, {"coal": 1}), ({}, {"birch_planks": 4})):
-            with self.subTest(carried=carried, fuel=fuel):
-                world, ex, state, pos = self._shelter_furnace({"beef": 6, **carried}, fuel)
+    def test_sealed_batch_reuses_queued_fuel_and_leases_only_the_funded_input(self):
+        for skill_name, raw, output, fuel, carried, batch in (
+            ("gather_food", "beef", "cooked_beef", {"coal": 1}, {"charcoal": 1}, 6),
+            ("gather_food", "beef", "cooked_beef", {"coal": 1}, {}, 6),
+            ("gather_food", "beef", "cooked_beef", {"birch_planks": 4}, {}, 6),
+            ("smelt_shelter_iron", "raw_iron", "iron_ingot", {"coal": 1}, {}, 6),
+            ("smelt_shelter_iron", "raw_iron", "iron_ingot", {"oak_planks": 1}, {}, 1),
+        ):
+            with self.subTest(skill=skill_name, carried=carried, fuel=fuel):
+                world, ex, state, pos = self._shelter_furnace({raw: 6, **carried}, fuel)
                 skill = self.planner.choose(state).skill
-                self.assertEqual(skill.name, "gather_food")
-                self.assertTrue(skill.args["shelter_only"])
+                self.assertEqual(skill.name, skill_name)
+                if skill_name == "gather_food":
+                    self.assertTrue(skill.args["shelter_only"])
                 drive(skill, ex, state)
-                self.assertEqual(world.furnace_in[pos], {"beef": 6})
+                self.assertEqual(world.furnace_in[pos], {raw: batch})
                 self.assertEqual(world.furnace_fuel[pos], fuel)
+                self.assertEqual(state.count(raw), 6 - batch)
                 self.assertEqual([req["ops"] for method, req in world.calls if method == "window_act"],
-                                 [[{"op": "put", "item": "beef", "count": 6, "to": "input"}]])
+                                 [[{"op": "put", "item": raw, "count": batch, "to": "input"}]])
                 lease = lease_book_for(state).get_lease(pos)
-                self.assertEqual((lease.count, lease.expected_output, lease.consumer),
-                                 (6, "cooked_beef", "gather_food"))
+                self.assertEqual((lease.count, lease.expected_output, lease.consumer, lease.burn_fuel),
+                                 (batch, output, skill_name, next(iter(fuel))))
 
     def test_sealed_food_collects_output_then_replaces_inadequate_fuel(self):
         for old_fuel in ("oak_planks", "bucket"):

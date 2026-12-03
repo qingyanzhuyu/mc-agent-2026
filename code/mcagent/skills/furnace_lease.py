@@ -582,7 +582,11 @@ def load_and_lease(
     check_safety: Callable[[], None] | None = None,
     burn_fuel: str | None = None,
 ) -> Generator[dict, None, FurnaceLease]:
-    """Load and lease a batch; None fuel_item uses only the witnessed queued solid fuel."""
+    """Prefer enough queued fuel on an empty batch; use carried fuel as a fallback.
+
+    Explicit replace_fuel forces the carried-fuel path. None fuel_item requires
+    enough queued fuel and never withdraws or deposits fuel.
+    """
     kind = bare(station_kind).strip()
     smelt_seconds_per_item(kind)
     raw, fuel = bare(input_item).strip(), bare(fuel_item).strip()
@@ -600,22 +604,27 @@ def load_and_lease(
         view = yield from window_view(ex, target)
     if bare(view.get("window")).strip() not in (kind, "furnace"):
         raise Replan(f"目标窗口 {view.get('window')!r} 与预期工作站 {kind} 不符")
-    if fuel_item is None:
-        _positive_count(count)
-        queued = queued_fuel_capacity(view)
-        if (queued is None or queued[1] < count or window_section(view, "input")
-                or window_section(view, "output")):
-            raise Replan(f"熔炉 {cell} 未确认空闲且槽内燃料足够，停止装料")
+    _positive_count(count)
+    auto_fuel = (fuel_item is None or not replace_fuel) and bool(window_section(view, "fuel"))
+    if auto_fuel and (window_section(view, "input") or window_section(view, "output")):
+        raise Replan(f"熔炉 {cell} 仍有原料或成品，先处理已有炉批")
+    queued = queued_fuel_capacity(view) if auto_fuel else None
+    if queued is not None and queued[1] >= count:
         if check_safety is not None:
             check_safety()
         yield from _put(ex, state, target, {"op": "put", "item": raw, "count": count, "to": "input"})
-        card_hit("C-746", f"复用炉内 {queued[0]}，仅投入 {count} 个 {raw}")
-        fuel_count = 0
+        fuel, fuel_count, burn_fuel = "", 0, queued[0]
+        card_hit("C-747", f"续烧 {count} 个 {raw}，租约记录槽内燃料 {burn_fuel}")
+        card_hit("C-746", f"复用炉内 {burn_fuel}，仅投入 {count} 个 {raw}")
+    elif fuel_item is None:
+        raise Replan(f"熔炉 {cell} 未确认有足够槽内燃料，停止装料")
     else:
         yield from load_furnace(
             ex, state, target, raw_item=raw, raw_count=count, fuel_item=fuel, fuel_count=fuel_count,
-            view=view, replace_fuel=replace_fuel, output_item=exp_out, check_safety=check_safety,
+            view=view, replace_fuel=replace_fuel or auto_fuel, output_item=exp_out, check_safety=check_safety,
         )
+        if auto_fuel:
+            card_hit("C-747", f"槽内燃料不足或不兼容，已换成 {fuel} 并投入 {count} 个 {raw}")
     try:
         rec_fn = getattr(memo_for(state), "record_station", None)
         if callable(rec_fn):

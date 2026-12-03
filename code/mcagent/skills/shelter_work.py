@@ -919,24 +919,25 @@ def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
         if queued is None and window_section(view, "fuel"):
             raise defer("避难所熔炉燃料槽观测不明确，停止装料")
         capacity = queued[1] if queued else 0
-        fuel_item, fuel_count = None, 0
-        if capacity < count:
-            if carried is None:
-                raise defer("避难所熔炉槽内燃料不足，背包也没有可用燃料")
-            count, fuel = carried
-            if capacity < count:
-                fuel_item, fuel_count = fuel
-        replace_fuel = queued is not None and fuel_item is not None
+        carried_batch = carried[0] if carried else 0
+        funded = max(capacity, carried_batch)
+        if not funded:
+            raise defer("避难所熔炉槽内燃料不足，背包也没有可用燃料")
+        if funded < count:
+            count = funded
+            if count > carried_batch:
+                card_hit("C-747", f"封口炉按槽内燃料缩为 {count} 个 {input_item} 的炉批")
+        fuel_item, fuel_count = carried[1] if carried else (None, 0)
         yield from load_and_lease(
             ex, state, pos, station_kind=kind, input_item=input_item, count=count,
             fuel_item=fuel_item, fuel_count=fuel_count, expected_output=output_item, consumer=consumer,
-            view=view, replace_fuel=replace_fuel, check_safety=check_station,
+            view=view, check_safety=check_station,
         )
     except Replan as exc:
         if failure(exc)[0] in ("no_window", "out_of_reach", "section_full") or _is_inventory_full(exc):
             raise defer(str(exc)) from exc
         raise
-    if replace_fuel:
+    if queued is not None and capacity < count:
         card_hit("C-746", f"封口炉槽内燃料不足或不兼容，换用 {fuel_item}")
     card_hit("C-243", f"封口内装炉 {input_item}")
     return True
