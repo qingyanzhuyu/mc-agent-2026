@@ -157,6 +157,57 @@ class CombatVerticalThreatTests(unittest.TestCase):
                 self.assertIn("stop", [op for op, _ in world.calls])
 
 
+class RelogRockCoverTests(unittest.TestCase):
+    def session(self, *mobs, covered=True):
+        world = CanopyWorld(*mobs, pos=[0.5, 61.0, 0.5], health=20)
+        if covered:
+            world.blocks.update({(x, 60, 0): "stone" for x in range(6)})
+        ex, state = world.session()
+        return world, ex, state
+
+    def test_witch_under_mine_floor_does_not_trigger_alone_or_complete_a_pack(self):
+        witch = {**hostile("witch", -13, dist=13.9), "pos": [5.42, 48, 0.5]}
+        for others in ((), (
+            {**hostile("zombie", 0, eid=2, dist=11), "pos": [-10.5, 61, 0.5]},
+            {**hostile("skeleton", 0, eid=3, dist=11), "pos": [11.5, 61, 0.5]},
+        )):
+            with self.subTest(other_hostiles=len(others)):
+                _, ex, state = self.session(witch, *others)
+                self.assertIsNone(should_relog_clear_hostiles(ex, state, None))
+
+    def test_clear_shot_still_triggers_at_same_level_or_across_open_gap(self):
+        for pos in ([3.5, 61, 0.5], [2.5, 56, 0.5]):
+            with self.subTest(pos=pos):
+                witch = {**hostile("witch", 0), "pos": pos}
+                _, ex, state = self.session(witch, covered=False)
+                trigger = should_relog_clear_hostiles(ex, state, None)
+                self.assertEqual((trigger.reason, trigger.threat), ("unwinnable_hostile", "witch"))
+
+    def test_only_confirmed_attacker_overrides_rock_cover(self):
+        witch = {**hostile("witch", 0, dist=5.4), "pos": [2.5, 56, 0.5]}
+        for source in (None, {"id": 2, "name": "witch"}, {"id": 1, "name": "witch"}):
+            with self.subTest(source=source):
+                world, ex, state = self.session(witch)
+                state.drain(world)
+                world.hurt.append({"seq": 1, "type": "hurt", "damage": 2, "source": "magic",
+                                   "source_entity": source, "likely_attacker": witch})
+                state.drain(world)
+                trigger = should_relog_clear_hostiles(ex, state, None, escape_failed=True)
+                if source is not None and source["id"] == witch["id"]:
+                    self.assertEqual((trigger.reason, trigger.threat), ("escape_failed", "witch"))
+                else:
+                    self.assertIsNone(trigger)
+
+    def test_close_creeper_above_and_wall_phasing_vex_are_not_filtered(self):
+        for name in ("creeper", "vex"):
+            with self.subTest(name=name):
+                mob = {**hostile(name, 0, dist=4.2), "pos": [1.5, 65, 0.5]}
+                world, ex, state = self.session(mob)
+                world.blocks.update({(0, 64, 0): "stone", (1, 64, 0): "stone"})
+                trigger = should_relog_clear_hostiles(ex, state, None)
+                self.assertEqual((trigger.reason, trigger.threat), ("unwinnable_hostile", name))
+
+
 class RelogIdleScanTests(unittest.TestCase):
     def setUp(self):
         self.clock = self.enterContext(patch("mcagent.runtime.time.monotonic", return_value=100.0))

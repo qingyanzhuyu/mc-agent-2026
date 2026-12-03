@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
 from ..client import ApiError, Client
-from ..runtime import Replan, _EDIBLE_FOODS, lower_melee_out_of_reach, needs_lower_melee_observation
+from ..runtime import Replan, _EDIBLE_FOODS, _same_hostile, lower_melee_out_of_reach, needs_lower_melee_observation
 from .base import rec
 from .camp_plan import EDIBLE_FOODS, GEAR_SUFFIX, HIGH_VALUE_ITEMS
 from .encounter import wait_attack_cooldown, weapon_cooldown_s
-from .items import AIR, SkillTerrain, bare, standing_cells
+from .items import AIR, SOLID_SUPPORT, SkillTerrain, bare, standing_cells
+from .sightline import eye_pos, feet_pos, point3, voxel_line_cells
+from .terrain_scan import OCCLUDED
 from .voxel_cache import voxel_cache_for
 
 if TYPE_CHECKING:
@@ -66,6 +68,8 @@ _RELOG_STOCK_ITEMS = EDIBLE_FOODS | _EDIBLE_FOODS | HIGH_VALUE_ITEMS | {
 _RELOG_NEUTRAL_MOBS = frozenset({"enderman", "zombified_piglin"})
 _RELOG_ORDINARY_MOBS = frozenset({"zombie", "skeleton", "drowned"})
 _RAID_MOBS = frozenset({"pillager", "vindicator", "ravager", "evoker", "vex", "witch"})
+_RELOG_THROUGH_COVER_MOBS = frozenset({"vex", "warden", "wither", "ender_dragon"})
+_RELOG_ROCK_COVER = SOLID_SUPPORT | {OCCLUDED}
 _RELOG_GOAL_TARGETS = {
     "kill_a_mob": frozenset({"zombie", "husk", "drowned", "spider", "slime", "silverfish", "endermite"}),
     "deflect_arrow": RANGED_MOBS,
@@ -320,20 +324,42 @@ def _relog_is_day(state: "State") -> Optional[bool]:
     return None
 
 
+def _relog_hostile_blocked(ex: "Executor", st: Mapping, mob: Mapping) -> bool:
+    name = mob["name"]
+    if name not in NEVER_MELEE_MOBS or name in _RELOG_THROUGH_COVER_MOBS:
+        return False
+    if name == "creeper" and mob["dist"] <= 4.5:
+        return False
+    try:
+        x, y, z = point3(mob.get("pos"))
+        if abs(y - feet_pos(st)[1]) < 4.0:
+            return False
+        eye = eye_pos(st)
+    except Replan:
+        return False
+    # Only known whole-block cover counts. A missing block read is not cover.
+    rays = [voxel_line_cells(eye, (x, y + offset, z))[1:-1] for offset in (0.5, 1.5)]
+    terrain = SkillTerrain(ex, chain.from_iterable(rays))
+    return all(any(terrain.geometry_name(cell) in _RELOG_ROCK_COVER for cell in ray) for ray in rays)
+
+
 def observe_active_relog_hostiles(ex: "Executor", state: "State") -> list[dict[str, Any]]:
     """清场前后都要求实体查询成功；nearest_hostile 和 likely_attacker 均不能证明中立怪已激怒。"""
     hostiles = observe_nearby_hostiles(ex, state, radius=RELOG_HOSTILE_RADIUS, require_entities=True)
-    for mob in hostiles:
-        mob["name"] = bare(mob.get("name")).strip().lower()
+    st = state.st
     is_day = _relog_is_day(state)
-    hurt = state.get_recent_hurt(max_age_s=30.0) or {}
-    attacker = hurt.get("source_entity") or {}
-    attacker_id, attacker_name = attacker.get("id"), bare(attacker.get("name"))
-    return [
-        mob for mob in hostiles
-        if (mob["name"] not in _RELOG_NEUTRAL_MOBS and (mob["name"] != "spider" or is_day is False))
-        or (attacker_id is not None and mob.get("id") == attacker_id and mob["name"] == attacker_name)
-    ]
+    attacker = state.confirmed_hurt_entity(max_age_s=30.0)
+    active = []
+    for mob in hostiles:
+        name = mob["name"] = bare(mob.get("name")).strip().lower()
+        if not (attacker and _same_hostile(mob, attacker)):
+            if name in _RELOG_NEUTRAL_MOBS or (name == "spider" and is_day is not False):
+                continue
+            if _relog_hostile_blocked(ex, st, mob):
+                card_hit("C-717", "异层高危怪被整块地形遮挡，不计入重连威胁")
+                continue
+        active.append(mob)
+    return active
 
 
 def _has_relog_stock(ex: "Executor", state: "State") -> bool:
