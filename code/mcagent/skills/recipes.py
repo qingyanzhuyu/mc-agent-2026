@@ -806,6 +806,7 @@ def craft_recipe(
         for retry in range(empty_retries + 1):
             # §4.8 没写 count 的精确单位。统一每次请求 1，再读背包核对一份产出。
             scope = state.world_scope()
+            connection_epoch = state.connection_epoch
             if check_request is not None:
                 check_request()
             try:
@@ -836,6 +837,22 @@ def craft_recipe(
                         slots = inventory["empty_slots"]
                         reported_slots = extra.get("empty_slots")
                         if slots > slots_before or (type(reported_slots) is int and slots > reported_slots):
+                            # §4.8 原料会留在背包；实测合成格退料可能晚于腾格回执。
+                            for poll in range(6):
+                                if all(
+                                    state.count(name) >= bag_before[name]
+                                    for name in input_items if name in bag_before
+                                ):
+                                    break
+                                if poll == 0:
+                                    card_hit("C-828", f"合成 {item} 满包腾格后等待材料退回")
+                                time.sleep(0.4)
+                                if check_request is not None:
+                                    check_request()
+                                state.invalidate_inventory()
+                                inventory = state.refresh_inventory(ex.client)
+                                if state.world_scope() != scope or state.connection_epoch != connection_epoch:
+                                    raise Replan(f"等待合成 {item} 材料退回时切换了世界或会话") from exc
                             card_hit("C-754", "背包满合成失败后复核空槽净增，原地补发合成")
                             slot_clear_rounds += 1
                             after = None
