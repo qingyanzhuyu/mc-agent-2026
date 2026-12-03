@@ -125,12 +125,12 @@ class LiveSubgoalPredicatesTests(unittest.TestCase):
         self.assertTrue(tool_ready(self.state, "pickaxe", "iron"))
         self.assertTrue(tool_ready(self.state, "pickaxe", "diamond"))
 
-        # Durability checks: missing durability only passes min_durability == 0
+        # v1.3.27 omits wear from an undamaged pick.
         self.state.set_inventory({
             "items": [{"name": "iron_pickaxe", "count": 1}],
         })
-        self.assertTrue(tool_ready(self.state, "pickaxe", "iron", 0))
-        self.assertFalse(tool_ready(self.state, "pickaxe", "iron", 1))
+        self.assertTrue(tool_ready(self.state, "pickaxe", "iron", 250))
+        self.assertFalse(tool_ready(self.state, "pickaxe", "iron", 251))
 
         # Explicit durability tuple/list in held/offhand
         self.state.set_inventory({

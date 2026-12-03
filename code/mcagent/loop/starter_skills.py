@@ -4746,7 +4746,8 @@ class MineStone(Skill):
                     vc and vc.mark_unreachable("mine_stone", t_key, dimension=dim, stance_cell=cur_cell)
                     continue
                 before_dig_count = self._collected(state, start_cobble)
-                durability = (state.inventory.get("held", st.get("held")) or {}).get("durability")
+                held = state.inventory.get("held", st.get("held")) or {}
+                durability = held.get("durability")
                 limit = 1
                 if isinstance(durability, (list, tuple)) and durability and isinstance(durability[0], int):
                     remaining = want - before_dig_count
@@ -4757,7 +4758,10 @@ class MineStone(Skill):
                                 and _can_prepare_gear_wood(state, 0, 2, assume_no_table=False)):
                             limit = min(limit, to_upgrade)
                 positions = self._stone_work_face(ex, st, cur, target, cands, limit, vc=vc, dim=dim)
-                for step in batch_dig_and_collect(ex, state, positions, check_stance=self._require_dry_surface_stance):
+                for step in batch_dig_and_collect(
+                    ex, state, positions, check_stance=self._require_dry_surface_stance,
+                    expected_pick=bare(held.get("name")) if len(positions) > 1 else None,
+                ):
                     if step["op"] == "dig":
                         dig_pos = step["pos"]
                         if step["result"] is not None:
