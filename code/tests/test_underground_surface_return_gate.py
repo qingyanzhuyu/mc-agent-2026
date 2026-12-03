@@ -2,18 +2,19 @@
 import unittest
 from unittest.mock import patch
 
-from mcagent.client import ApiError
+from mcagent.client import ApiError, Client, Config
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop, RulePlanner
 from mcagent.loop.policy import PlanDecision
 from mcagent.loop.starter_skills import GatherWood, ScoutIsland
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import base, mine_exit_steps, mine_return, surface_return
 from mcagent.skills.surface_return import ReturnToSurface
 from mcagent.skills.survey import SurveyIsland
-from mcagent.skills.testing import drive
+from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_cooldown_state_machine import _FakeClock, _patch_clock
 from tests.test_loop_soak import RichGridWorld
+from tests.test_terrain_view import _Clock, _Gateway
 
 START = (0.5, 59, 0.5)
 EAST = (1.5, 60, 0.5)
@@ -91,6 +92,108 @@ class PillarExitWorld(ExitWorld):
             self.rest_y += 1
             self.st["pos"][1] = self.rest_y + 1.2
         return result
+
+
+class _ExitTerrainGateway(_Gateway):
+    """Section wire fixture with a held pick and a scripted pair of stair landings."""
+
+    def __init__(self):
+        super().__init__()
+        self.position = [5.5, 55, 5.5]
+        self.motion["on_ground"] = True
+        self.cuts = []
+
+    def __call__(self, path, body=None, method="POST", timeout=30):
+        if path == "inventory":
+            pick = {"name": "stone_pickaxe", "count": 1, "durability": [129, 131]}
+            return {"items": [pick], "held": pick}
+        if path == "move_to":
+            self.position = [body["x"], body["y"], body["z"]]
+            return {"pos": self.position}
+        if path == "dig":
+            self.cuts.append(self._cell(body))
+        return super().__call__(path, body, method, timeout)
+
+
+class TerrainTreadTest(unittest.TestCase):
+    def setUp(self):
+        self.gateway = _ExitTerrainGateway()
+        self.client = Client(Config("http://example.invalid", "", "", max_rps=100000,
+                                    block_cache_ttl_s=15), log=lambda _: None)
+        self.addCleanup(self.client.session.close)
+        self.client._call = self.gateway
+        self.client.terrain_view = type(self.client.terrain_view)(self.client, clock=_Clock())
+        self.client._route_support["control"] = False
+        self.ex = CountingExecutor(self.client, state := State())
+        state.set_status(self.client.status())
+        state.set_inventory(self.client.inventory())
+        self.guard = surface_return._Guard(self.ex, state)
+
+    def test_stair_excavation_uses_sections_without_point_probes(self):
+        start, middle, end = (5, 55, 5), (6, 56, 5), (7, 57, 5)
+        materials = {(6, 56, 5): "stone", (6, 57, 5): "deepslate",
+                     (7, 57, 5): "granite", (7, 58, 5): "dirt"}
+        self.gateway.blocks.update({(5, 54, 5): "stone", (6, 55, 5): "stone", (7, 56, 5): "stone", **materials})
+        stock = (("stone_pickaxe", 129),)
+
+        def plan(origin):
+            return mine_exit_steps.StepSearch(self.ex, set(), set(), {}, set(), 0).new_stairs(origin, stock)
+
+        def climb():
+            for origin, dest in ((start, middle), (middle, end)):
+                steps = plan(origin)
+                self.assertEqual([step.dest for step in steps], [dest])
+                self.assertEqual((yield from mine_exit_steps.execute_step(
+                    self.guard, origin, steps[0], set())), (dest, None))
+
+        # A second decision at the same stance must not refetch the warm section.
+        plan(start)
+        self.assertEqual(self.gateway.sections, {(0, 3, 0): 1})
+        plan(start)
+        self.assertEqual(self.gateway.sections, {(0, 3, 0): 1})
+        drive(climb(), self.ex)
+
+        self.assertEqual(self.gateway.cuts, list(materials))
+        self.assertEqual(tuple(self.gateway.position), (7.5, 57, 5.5))
+        self.assertFalse(self.gateway.reads)
+
+    def test_unknown_blocks_and_explicit_rechecks_use_live_point_evidence(self):
+        cell = (6, 56, 5)
+        for rock, recheck in (("obsidian", False), ("unrecognized_block", False), ("stone", True)):
+            with self.subTest(rock=rock, recheck=recheck):
+                self.gateway.blocks[cell] = rock
+                # Reject authoritative evidence even when a previous check or a type suggests success.
+                with patch.object(self.gateway, "block_at", return_value={
+                    "name": rock, "diggable": True, "harvest_tool_ok": False,
+                }):
+                    before = self.gateway.reads[cell]
+                    self.assertFalse(mine_exit_steps.harvestable(self.ex, cell, {"name": rock}, recheck=recheck))
+                    self.assertEqual(self.gateway.reads[cell], before + 1)
+
+    def test_late_dig_confirmation_invalidates_the_section_read_before_the_update(self):
+        origin, cut = (5, 55, 5), (6, 56, 5)
+        self.gateway.blocks.update({(5, 54, 5): "stone", (6, 55, 5): "stone", cut: "stone"})
+        step = mine_exit_steps.Step(cut, cuts=(cut,), hard=("stone",))
+        attempts = []
+
+        def gateway(path, body, method, timeout):
+            if path == "dig":
+                attempts.append(self.gateway._cell(body))
+                raise ApiError("dig_unconfirmed", "server confirmation timed out")
+            if path == "get_block" and self.gateway._cell(body) == cut:
+                # Recovery gets the update after the section was sampled.
+                self.gateway.blocks[cut] = "air"
+            return self.gateway(path, body, method, timeout)
+
+        def climb():
+            self.assertEqual((yield from mine_exit_steps.execute_step(
+                self.guard, origin, step, set())), (cut, None))
+
+        with patch.object(self.client, "_call", side_effect=gateway):
+            drive(climb(), self.ex)
+
+        self.assertEqual(attempts, [cut])
+        self.assertEqual(self.gateway.reads, {cut: 1})
 
 
 class SurfaceReturnTest(unittest.TestCase):
