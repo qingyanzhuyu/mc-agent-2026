@@ -118,6 +118,40 @@ class NavControlTests(unittest.TestCase):
                     protected_fn=lambda cell: tuple(cell) == protected,
                 ), (False, []))
 
+    def test_flat_walk_can_leave_but_not_enter_an_overlapped_solid_side(self):
+        # Replay the two reported starts: back-side head leaf and side workbench.
+        for pos, obstacle, block, away, into in (
+            ((-25656.7, 72, 17926.7), (-25657, 73, 17927), "oak_leaves",
+             (-25656.5, 72, 17925.5), (-25656.5, 72, 17927.5)),
+            ((-23041.3, 84, 25602.9), (-23041, 84, 25602), "crafting_table",
+             (-23042.5, 84, 25603.5), (-23040.5, 84, 25602.5)),
+        ):
+            x, y, z = map(math.floor, pos)
+            blocks = {(x + dx, y - 1, z + dz): "grass_block" for dx in range(-3, 4) for dz in range(-3, 4)}
+            for target, allowed in ((away, True), (into, False)):
+                with self.subTest(block=block, target=target):
+                    world = ScriptedWorld(pos=pos, blocks=blocks | {obstacle: block})
+                    if allowed:
+                        world.queue("control", at(target), {"released": True})
+                    ok, records = self.run_flow(world, nav_control.control_step_to, target)
+                    self.assertEqual(ok, allowed)
+                    self.assertEqual([r["op"] for r in records], ["control", "control"] if allowed else [])
+
+    def test_flat_walk_leaving_a_solid_side_still_checks_floor_water_and_protection(self):
+        side_head = (0, 65, 1)
+        blocks = floor() | {side_head: "oak_leaves"}
+        for bad, protected in (
+            ({(0, 63, 1): "air"}, False),
+            ({(0, 64, 1): "water"}, False),
+            ({}, True),
+        ):
+            with self.subTest(bad=bad, protected=protected):
+                world = ScriptedWorld(pos=(0.5, 64, 0.7), blocks=blocks | bad)
+                self.assertEqual(self.run_flow(
+                    world, nav_control.control_step_to, (0.5, 64, -0.5),
+                    protected_fn=lambda cell: protected and tuple(cell) == side_head,
+                ), (False, []))
+
     def test_one_cell_walk_shortens_pulse_envelope_at_edge(self):
         world = ScriptedWorld(blocks={(0, 63, 0): "stone", (1, 63, 0): "stone"})
         world.queue("control", at((1.0, 64, 0.5)), at((1.5, 64, 0.5)), {"released": True})

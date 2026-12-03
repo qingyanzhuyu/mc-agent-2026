@@ -311,7 +311,7 @@ class Stage2WorkstationsTests(unittest.TestCase):
                         items={"coast_armor_trim_smithing_template": 1, "iron_chestplate": 1, "emerald": 1},
                     )
                     world.queue("move_to", ApiError("stalled", "stalled_early"), arrive)
-                    world.queue("control", {"pos": world.st["pos"], "moved": 0, "on_ground": True}, {"released": True})
+                    world.queue("control", *([{"moved": 0, "on_ground": True}, {"released": True}] * 3))
                     ex, state = world.session()
                     memo = memo_for(state)
                     if source == "memo":
@@ -340,12 +340,12 @@ class Stage2WorkstationsTests(unittest.TestCase):
             items={"coast_armor_trim_smithing_template": 1, "iron_chestplate": 1, "emerald": 1},
         )
         world.queue("move_to", ApiError("stalled", "stalled_early"))
-        world.queue("control", {"pos": world.st["pos"], "moved": 0, "on_ground": True}, {"released": True})
+        world.queue("control", *([{"moved": 0, "on_ground": True}, {"released": True}] * 3))
         ex, state = world.session()
         with self.assertRaises(EnvBlocked) as caught:
             drive(TrimArmor(), ex, state)
         self.assertEqual(caught.exception.missing_predicate, "station_ready:smithing_table")
-        self.assertEqual(ex.acts, ["move_to", "control", "control"])
+        self.assertEqual(ex.acts, ["move_to"] + ["control"] * 6)
         world.assert_exhausted()
 
     def test_trim_armor_does_not_switch_after_movement_interruption(self):

@@ -149,6 +149,7 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
                      for h in range(y - (2 if unstick or ty != y else 1), top)], names)
     flat_walk = ty == y and not (jump or swim)
     start_cols = _sweep(pos) if flat_walk or unstick or ty < y else ()
+    left_side_obstacle = False
     for x, z in swept:
         tread = landing is not None and (x, z) == (tx, tz)
         past = (x - tx) * sx + (z - tz) * sz > 0
@@ -196,8 +197,16 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
                 # Check the lower supports in one batch after the rest of the sweep passes.
                 shallow_side_floors.append((x, y - 2, z))
                 shallow = True
-            if not (_full(floor) or shallow) or not feet_clear or not head_clear:
+            if not (_full(floor) or shallow):
                 return False
+            if not (feet_clear and head_clear):
+                # Ignore only known solid occupancy being left behind, not the
+                # support, fluids or unknown blocks in the swept footprint.
+                if not (flat_walk and leaving_side
+                        and (feet_clear or _full(feet) or feet == "crafting_table")
+                        and (head_clear or _full(head) or head == "crafting_table")):
+                    return False
+                left_side_obstacle = True
             if ty < y and lip and names[x, y + 1, z] not in _OPEN:
                 return False
     if shallow_side_floors:
@@ -205,6 +214,8 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
         if not all(_full(names[cell]) for cell in shallow_side_floors):
             return False
         card_hit("C-462", "平地短控远离擦边侧格，已确认低一格实底")
+    if left_side_obstacle:
+        card_hit("C-457", "平地短控离开起点擦边实体格，仍核验扫过区承重")
     return True
 
 

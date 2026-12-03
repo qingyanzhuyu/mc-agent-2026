@@ -1,5 +1,6 @@
 import math
 import unittest
+from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import ApiError
@@ -8,7 +9,7 @@ from mcagent.runtime import Replan
 from mcagent.skills import nav
 from mcagent.skills.base import failure, rec
 from mcagent.skills.mine_return import record_mine_trail
-from mcagent.skills.reach_check import known_stair_route, move_or_fallback, reach_hint
+from mcagent.skills.reach_check import _step_approach, known_stair_route, move_or_fallback, reach_hint
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -362,6 +363,89 @@ class ReachCheckTests(unittest.TestCase):
         self.assertEqual(result["pos"], [0.5, 64, 1.5])
         self.assertEqual(events[-1], ("step", True, "arrived"))
         world.assert_exhausted()
+
+    def test_flat_approach_tries_second_waypoint_after_first_control_stalls(self):
+        blocks = {(0, 63, 0): "stone", (1, 63, 0): "stone", (0, 63, 1): "stone"}
+        world = ScriptedWorld(blocks=blocks)
+        world.queue("move_to", ApiError("path_not_found", "直行受阻"))
+        world.queue("control", self._control_to(0.5, 64, 0.5), {"released": True},
+                    self._control_landing((0.5, 64, 1.5)), {"released": True})
+
+        result, events = self._approach(*world.session(), (5.5, 64, 2.5), rng=5.2)
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["pos"], [0.5, 64, 1.5])
+        self.assertEqual(events[-1], ("step", True, "arrived"))
+        headings = [c["yaw"] for op, c in world.calls if op == "control" and c.get("forward")]
+        self.assertAlmostEqual(headings[0], -math.pi / 2)
+        self.assertEqual(len(headings), 2)
+        world.assert_exhausted()
+
+    def test_flat_approach_stops_after_three_stalled_waypoints(self):
+        blocks = {(x, 63, z): "stone" for x in range(-2, 5) for z in range(-2, 5)}
+        world = ScriptedWorld(blocks=blocks)
+        world.queue("move_to", ApiError("path_not_found", "直行受阻"))
+        world.queue("control", *([self._control_to(0.5, 64, 0.5), {"released": True}] * 3))
+
+        result, events = self._approach(*world.session(), (5.5, 64, 2.5), allow_edits=False)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(events[-2], ("step", False, "position_not_reached"))
+        world.assert_exhausted()
+
+    def test_step_approach_waits_once_for_dry_landing(self):
+        target = (1.5, 64, 0.5)
+        for lands in (True, False):
+            with self.subTest(lands=lands):
+                world = ScriptedWorld(pos=(0.5, 64.2, 0.5), blocks={(x, 63, 0): "stone" for x in range(3)})
+                world.st["on_ground"] = False
+                ex, state = world.session()
+                if lands:
+                    world.queue("control", self._control_landing(target), {"released": True})
+
+                def land(delay):
+                    self.assertLessEqual(delay, 0.25)
+                    if lands and delay >= 0.10:
+                        world.st.update(pos=[0.5, 64, 0.5], on_ground=True)
+
+                with patch("mcagent.skills.reach_check.sleep", side_effect=land) as wait:
+                    drive(_step_approach(
+                        ex, state, target, lambda: state.refresh_status(world, max_age_s=0), False,
+                        arrived=lambda st: st["pos"] == list(target), deadline=monotonic() + 10,
+                    ), ex)
+
+                wait.assert_called_once()
+                self.assertEqual(ex.acts, ["control", "control"] if lands else [])
+                if lands:
+                    self.assertEqual(state.pos, list(target))
+                world.assert_exhausted()
+
+    def test_flat_approach_only_clears_leaves_on_an_editable_dry_landing(self):
+        leaf = (0, 65, 1)
+        for rejection in (None, "no_edits", "protected", "no_floor", "water", "solid_feet"):
+            with self.subTest(rejection=rejection):
+                blocks = {(0, 63, 0): "stone", (0, 63, 1): "stone", leaf: "oak_leaves"}
+                if rejection == "no_floor":
+                    blocks.pop((0, 63, 1))
+                if rejection in ("water", "solid_feet"):
+                    blocks[(0, 64, 1)] = "water" if rejection == "water" else "stone"
+                world = ScriptedWorld(blocks=blocks)
+                world.queue("move_to", ApiError("path_not_found", "直行受阻"))
+                if rejection is None:
+                    world.queue("control", self._control_landing((0.5, 64, 1.5)), {"released": True})
+                ex, state = world.session()
+                if rejection == "protected":
+                    memo_for(state).set_spawn(state.pos)
+
+                result, events = self._approach(ex, state, (5.5, 64, 2.5), rng=5.2,
+                                                allow_edits=rejection != "no_edits")
+
+                self.assertEqual(result["ok"], rejection is None, result)
+                self.assertEqual([tuple(fields["pos"]) for op, fields in world.calls if op == "dig"],
+                                 [leaf] if rejection is None else [])
+                if rejection is None:
+                    self.assertEqual(events[-1], ("step", True, "arrived"))
+                world.assert_exhausted()
 
     def test_solid_target_accepts_other_side_in_original_range_only_if_reached(self):
         blocks = {(0, 65, 1): "stone", (1, 64, 1): "stone", (2, 63, -1): "stone",

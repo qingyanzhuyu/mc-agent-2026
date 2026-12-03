@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from itertools import islice
 from time import monotonic, sleep
 from typing import Literal
 
@@ -139,12 +140,16 @@ def _dry_soft_obstacle(block):
             and block.get("diggable") is not False and not nav._wet_block(block))
 
 
+def _dry_leaf(block):
+    return bare(block.get("name")).endswith("_leaves") and _dry_soft_obstacle(block)
+
+
 def _safe_soft_roof(block):
     name = bare(block.get("name"))
     return name and not nav._wet_block(block) and name not in nav._UNSAFE_ROOF_BLOCKS and name != "void_air"
 
 
-def _soft_step(ex, state, landing, check, allow_edits, *, unstick=True, arrived=None):
+def _soft_step(ex, state, landing, check, allow_edits, *, unstick=True, arrived=None, leaf_cells=None):
     if not nav_control.available(ex) or not landing:
         return False
     if (yield from nav_control.control_step_to(ex, state, landing, max_steps=2)):
@@ -156,18 +161,32 @@ def _soft_step(ex, state, landing, check, allow_edits, *, unstick=True, arrived=
     tx, ty, tz = block_cell(landing)
     if allow_edits and abs(tx - x) + abs(tz - z) == 1 and ty in (y, y + 1):
         origin = (x, y, z)
-        for cell in ((tx, ty + 1, tz), (tx, ty, tz), (x, y + 2, z)):
+        leaf_only = leaf_cells is not None
+        if leaf_only and ty != y:
+            return False
+        edits = leaf_cells if leaf_only else ((tx, ty + 1, tz), (tx, ty, tz), (x, y + 2, z))
+        for cell in edits:
             if _protected(state, cell):
+                if leaf_only:
+                    return False
                 continue
             if block_cell(st["pos"]) != origin or st.get("on_ground") is not True or nav._wet(st):
                 return False
             cx, cy, cz = cell
             roof = observe_block(ex, (cx, cy + 1, cz), force=True)
             if not _safe_soft_roof(roof):
+                if leaf_only:
+                    return False
                 continue
             b = observe_block(ex, cell, force=True)
-            if not _dry_soft_obstacle(b) or not can_reach_block(ex, st, cell, reach=4.2):
+            if leaf_only and bare(b.get("name")) in _OPEN and not nav._wet_block(b):
+                continue  # Another actor already cleared it; do not edit the replacement.
+            if not (_dry_leaf(b) if leaf_only else _dry_soft_obstacle(b)) or not can_reach_block(ex, st, cell, reach=4.2):
+                if leaf_only:
+                    return False
                 continue
+            if leaf_only:
+                card_hit("C-457", "短控无可走候选，清除已核验的平地邻格树叶")
             result = ex.dig(list(cell), collect=False, retries=0, stop_on=_STOP)
             yield rec("dig", result, pos=list(cell), reason="reach_soft_step")
             _checked(result)
@@ -186,12 +205,51 @@ def _cardinal_neighbor(a, b):
     return abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
 
 
+def _step_waypoints(ex, state, dim, candidates, sides):
+    for side_step, pending in ((False, candidates), (True, sides)):
+        while pending:
+            waypoint = nav._stand_waypoint(ex, state, dim, pending)
+            if waypoint is None:
+                break
+            yield waypoint, side_step
+            pending = pending[pending.index(block_cell(waypoint)) + 1:]
+
+
+def _leaf_waypoint(ex, state, dim, origin, candidates, sides):
+    for group in (candidates, sides):
+        for cell in group:
+            if (cell[1] != origin[1] or not _cardinal_neighbor(origin, cell)
+                    or nav.is_hop_cluster_blocked(state, cell, dimension=dim)
+                    or fire_landing_blocked(ex, state, cell, dim)):
+                continue
+            feet, head, floor = nav._hop_stance(cell)
+            blocks = _read(state, ex, (feet, head, floor), force=True)
+            leaves = tuple(p for p in (head, feet) if _dry_leaf(blocks[p]))
+            if not leaves or any(_protected(state, p) for p in leaves):
+                continue
+            # Qualify the landing only when removing these leaves restores a dry stance.
+            for p in leaves:
+                blocks[p] = {"name": "air"}
+            if (nav._dry_stance(blocks, cell) and bare(blocks[head].get("name")) in _OPEN
+                    and bare(blocks[feet].get("name")) in nav_control._WALK_CLEAR):
+                return _center(cell), leaves
+    return None, ()
+
+
 def _step_approach(ex, state, goal, check, allow_edits, *, arrived, deadline):
     if not nav_control.available(ex):
         return
     target = block_cell(goal)
     for hop in range(4):
         st = check()
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return
+        if hop == 0 and st.get("on_ground") is False and not nav._wet(st):
+            sleep(min(0.25, remaining))
+            st = check()
+            if st.get("on_ground") is True and not nav._wet(st) and monotonic() < deadline:
+                card_hit("C-457", "短控进场离地，单次短等后确认已干燥落地")
         if monotonic() >= deadline or st.get("on_ground") is not True or nav._wet(st) or arrived(st):
             return
         pos = st["pos"]
@@ -211,24 +269,41 @@ def _step_approach(ex, state, goal, check, allow_edits, *, arrived, deadline):
         candidates = [c for c in candidates if c != origin and (c[1] == y or _cardinal_neighbor(origin, c))
                       and abs(c[1] - target[1]) <= 1 and _horizontal(pos, _center(c)) <= _STEP_RANGE]
         candidates.sort(key=lambda c: not _cardinal_neighbor(origin, c))
-        waypoint = nav._stand_waypoint(ex, state, dim, candidates)
-        side_step = waypoint is None and y == target[1]
-        if side_step:
-            distance = math.dist(center, goal)
+        sides = []
+        if y == target[1]:
             sides = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
+            distance = math.dist(center, goal)
+            sides = [c for c in sides if c not in candidates and math.dist(_center(c), goal) < distance]
             sides.sort(key=lambda c: math.dist(_center(c), goal))
-            waypoint = nav._stand_waypoint(ex, state, dim,
-                                           [c for c in sides if math.dist(_center(c), goal) < distance])
-        if waypoint is None or monotonic() >= deadline:
-            return
-        if far and not hop and not side_step:
-            card_hit("C-405", "近水平寻路失败且目标超出短控范围，先短控到已确认的近格")
-        if side_step:
-            card_hit("C-422", "平地走廊无站位，改走朝向目标的可站四邻格")
-        elif non_cardinal or hop or waypoint[1] != y:
-            card_hit("C-422", "短控先走已确认的中间格，落地后重算下一步")
-        if not (yield from nav_control.control_step_to(ex, state, waypoint, max_steps=2)):
-            return
+
+        waypoints = _step_waypoints(ex, state, dim, candidates, sides)
+        for attempt, (waypoint, side_step) in enumerate(islice(waypoints, 3)):
+            if monotonic() >= deadline:
+                return
+            if attempt:
+                card_hit("C-457", "短控首个落点未走通，改试下一已验干燥落点")
+            elif far and not hop and not side_step:
+                card_hit("C-405", "近水平寻路失败且目标超出短控范围，先短控到已确认的近格")
+            if side_step:
+                card_hit("C-422", "平地走廊无可用短控路径，改走朝向目标的可站四邻格")
+            elif non_cardinal or hop or waypoint[1] != y:
+                card_hit("C-422", "短控先走已确认的中间格，落地后重算下一步")
+            if (yield from nav_control.control_step_to(ex, state, waypoint, max_steps=2)):
+                break
+            st = check()
+            if st.get("on_ground") is not True or nav._wet(st) or arrived(st):
+                return
+            if block_cell(st["pos"]) != origin:
+                break  # A partial move changed the origin; replan from the observed footing.
+        else:
+            if not allow_edits or monotonic() >= deadline:
+                return
+            landing, leaves = _leaf_waypoint(ex, state, dim, origin, candidates, sides)
+            if landing is None or monotonic() >= deadline:
+                return
+            if not (yield from _soft_step(ex, state, landing, check, allow_edits=True, unstick=False,
+                                          arrived=arrived, leaf_cells=leaves)):
+                return
 
 
 def _collect_fill(ex, state, check, deadline, *, max_cuts):
