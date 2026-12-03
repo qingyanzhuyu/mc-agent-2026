@@ -723,7 +723,6 @@ class GatherFood(Skill):
         ever_hit = False
         has_control = control_available(ex)
         sidestep_used = False
-        obstacle_hop_used = False
         for _ in range(_HUNT_MAX_ROUNDS):
             previous_pos = None
             while monotonic() < deadline:
@@ -746,7 +745,6 @@ class GatherFood(Skill):
                     card_hit("C-145", "首次追击前短暂腾空，踩稳并重扫猎物后继续")
                 cur_pos = fresh["pos"]
                 dist = math.dist(before, cur_pos)
-                blocked_hop = False
                 if has_control and dist <= _HUNT_CONTROL_RANGE:
                     yield rec("food_hunt_control", entity_id=eid, reason="enter", initial_dist=dist,
                               remaining_s=max(0, deadline - monotonic()))
@@ -767,14 +765,7 @@ class GatherFood(Skill):
                         continue
                     if chase.reason in ("unsafe_stance", "hostile_near"):
                         raise Replan(f"终止狩猎：{chase.reason}")
-                    grounded = _on_ground(st)
-                    if grounded and chase.reason in ("blocked", "out_of_range"):
-                        cur_pos = chase.target["pos"]
-                        end_feet = feet_pos(st)
-                        dist = math.dist(end_feet, cur_pos)
-                        blocked_hop = (chase.reason == "blocked" and chase.move_steps == 0
-                                       and dist > _HUNT_MELEE_RANGE and not obstacle_hop_used)
-                    if chase.reason != "out_of_range" and not blocked_hop:
+                    if chase.reason != "out_of_range":
                         if chase.reason in ("blocked", "sidestep_failed", "not_arrived"):
                             stalls = self._hunt_stalls(stalls, before, st)
                         elif chase.reason == "missed" and chase.hits <= 0:
@@ -782,10 +773,12 @@ class GatherFood(Skill):
                             if stalls:
                                 card_hit("C-400", "低位移的 control 挥空计入捕猎停滞")
                         return chase.killed, 0 if chase.killed else stalls
-                    if not grounded:
+                    if not _on_ground(st):
                         continue  # The next observation must settle and re-scan before a static hop.
-                    before = end_feet
-                    if not blocked_hop and dist <= _HUNT_CONTROL_RANGE:
+                    cur_pos = chase.target["pos"]
+                    before = feet_pos(st)
+                    dist = math.dist(before, cur_pos)
+                    if dist <= _HUNT_CONTROL_RANGE:
                         continue
                 if dist <= _HUNT_MELEE_RANGE and eye_to_point_dist(st, cur_pos) <= ENTITY_EYE_REACH:
                     break
@@ -800,9 +793,6 @@ class GatherFood(Skill):
                 previous_pos = cur_pos
                 res, error = None, None
                 check_preempted(ex, state, epoch)
-                if blocked_hop:
-                    obstacle_hop_used = True
-                    card_hit("C-478", "实时狩猎零步受阻，向猎物最新坐标绕障一次")
                 try:
                     card_hit("C-400", "坐标追击用 1 格到达半径，避免在挥刀范围外停步")
                     res = ex.move_to(pos=cur_pos, rng=1, timeout=timeout, retries=0, stop_on=("hurt", "death"),

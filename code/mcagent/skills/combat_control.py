@@ -95,23 +95,19 @@ def _solid(name):
     return name in _KNOWN_SUPPORT or name.endswith(("_log", "_wood", "_ore", "_planks", "_wool"))
 
 
-def _column_entries(feet, dx=0, dz=0, *, margin=_HALF_WIDTH):
-    """扫过的列及其进入时刻；margin=0 只取中心线经过的踏面。"""
+def _columns(feet, dx=0, dz=0):
+    """碰撞箱扫过的列，包括斜向擦过的侧格。"""
     x, _, z = feet
-    xs = range(math.floor(min(x, x + dx) - margin), math.floor(max(x, x + dx) + margin) + 1)
-    zs = range(math.floor(min(z, z + dz) - margin), math.floor(max(z, z + dz) + margin) + 1)
+    xs = range(math.floor(min(x, x + dx) - _HALF_WIDTH), math.floor(max(x, x + dx) + _HALF_WIDTH) + 1)
+    zs = range(math.floor(min(z, z + dz) - _HALF_WIDTH), math.floor(max(z, z + dz) + _HALF_WIDTH) + 1)
     for cx, cz in product(xs, zs):
         lo, hi = 0.0, 1.0
         for start, delta, cell in ((x, dx, cx), (z, dz, cz)):
             if delta:
-                a, b = (cell - margin - start) / delta, (cell + 1 + margin - start) / delta
+                a, b = (cell - _HALF_WIDTH - start) / delta, (cell + 1 + _HALF_WIDTH - start) / delta
                 lo, hi = max(lo, min(a, b)), min(hi, max(a, b))
-        if lo < hi or (margin and lo == hi):
-            yield (cx, cz), lo
-
-
-def _columns(feet, dx=0, dz=0):
-    return (cell for cell, _ in _column_entries(feet, dx, dz))
+        if lo <= hi:
+            yield cx, cz
 
 
 def _floors(ex, blocks, y, cols):
@@ -124,29 +120,25 @@ def _lane(ex, feet, yaw, blocks, *, jumping=False):
     """True=登一阶，False=直行，None=未证实安全。距离包含释放按键后的滑行。"""
     x, y, z = block_cell(feet)
     travel = 3.5 if jumping else 2.5
-    dx, dz = -math.sin(yaw) * travel, -math.cos(yaw) * travel
-    entries = dict(_column_entries(feet, dx, dz))
-    cols = tuple(sorted(entries, key=entries.__getitem__))
-    center_entries = dict(_column_entries(feet, dx, dz, margin=0)) if jumping else {}
-    tread_at = math.inf
-    second_riser = False
+    cols = tuple(_columns(feet, -math.sin(yaw) * travel, -math.cos(yaw) * travel))
     drops = []
     for cx, cz, floor, foot, head in _floors(ex, blocks, y, cols):
         if head not in _PASSABLE:
-            # 先让中心越过第一阶边缘；后方实心第二阶仅挡住本次跳跃，不当作落脚点。
-            if not (entries[cx, cz] > tread_at and _solid(foot) and _solid(head)):
-                return None
-            second_riser = True
-        elif foot not in _PASSABLE:
+            return None
+        if foot not in _PASSABLE:
             if (cx, cz) == (x, z) or not _solid(foot) or head not in _OPEN:
                 return None
             if not jumping:
                 return _lane(ex, feet, yaw, blocks, jumping=True)
-            tread_at = min(tread_at, center_entries.get((cx, cz), math.inf))
         elif not _solid(floor):
-            if (cx, cz) == (x, z) or floor not in _PASSABLE or entries[cx, cz] > tread_at:
+            if (cx, cz) == (x, z) or floor not in _PASSABLE:
                 return None
             drops.append((cx, cz))
+    if jumping:
+        clearance = tuple((cx, y + dy, cz) for cx, cz in cols for dy in (2, 3))
+        _read(ex, blocks, clearance)
+        if any(_name(blocks, c) not in _OPEN for c in clearance):
+            return None
     depths = (2,) if jumping else (2, 3)
     _read(ex, blocks, ((cx, y - d, cz) for cx, cz in drops for d in depths))
     for cx, cz in drops:
@@ -158,13 +150,6 @@ def _lane(ex, feet, yaw, blocks, *, jumping=False):
                 return None
         else:
             return None
-    if jumping:
-        clearance = tuple((cx, y + dy, cz) for cx, cz in cols for dy in (2, 3))
-        _read(ex, blocks, clearance)
-        if any(_name(blocks, c) not in _OPEN for c in clearance):
-            return None
-        if second_riser:
-            card_hit("C-478", "连续上坡首阶可登且第二阶净空，先跳首阶")
     return jumping
 
 

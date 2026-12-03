@@ -37,13 +37,6 @@ class PursuitWorld(ScriptedWorld):
         return {"pos": self.st["pos"], "on_ground": self.st["on_ground"]}
 
 
-def two_step_slope(direction=1):
-    w = PursuitWorld(0.5 + 7 * direction, y=68, pos=(0.5, 66, 0.5))
-    w.blocks.update({(col * direction, 65 + rise, 0): "grass_block"
-                     for col in range(10) for rise in range(min(col, 2) + 1)})
-    return w
-
-
 def swing(eid=TARGET, interval=625):
     return {"hits": [{"entity": None if eid is None else {"id": eid}}], "hit_interval_ms": interval}
 
@@ -105,42 +98,6 @@ class PursuitTests(unittest.TestCase):
         w.queue("control", climb, self.kill)
         result, _ = run(control_chase_and_strike(ex, state, TARGET), ex)
         self.assertTrue(result.killed)
-
-    def test_consecutive_steps_are_climbed_one_landing_at_a_time(self):
-        for direction in (1, -1):
-            with self.subTest(direction=direction):
-                w = two_step_slope(direction)
-                ex, state = w.session()
-
-                def first(w, **request):
-                    self.assertTrue(request["forward"] and request["sprint"] and request["jump"])
-                    return w.place_player(0.5 + direction, y=67)
-
-                def second(w, **request):
-                    self.assertTrue(request["forward"] and request["sprint"] and request["jump"])
-                    return w.place_player(0.5 + 3 * direction, y=68)
-
-                def flat(w, **request):
-                    self.assertTrue(request["forward"] and not request["jump"])
-                    return w.place_player(0.5 + 6 * direction, y=68)
-
-                w.queue("control", first, second, flat, self.kill)
-                result, _ = run(control_chase_and_strike(ex, state, TARGET), ex)
-                self.assertTrue(result.killed)
-                self.assertEqual(ex.acts, ["control"] * 4)
-
-    def test_second_riser_requires_prior_tread_solid_support_and_headroom(self):
-        for obstacle in ({(1, 67, 0): "stone"},  # Two blocks high at the first riser.
-                         {(2, 66, 0): "air"},    # An overhang rather than a second riser.
-                         {(2, 68, 0): "stone"},  # No room above the second riser.
-                         {(2, 67, 0): "lava"}):
-            with self.subTest(obstacle=obstacle):
-                w = two_step_slope()
-                w.blocks.update(obstacle)
-                ex, state = w.session()
-                result, _ = run(control_chase_and_strike(ex, state, TARGET), ex)
-                self.assertEqual(result.reason, "blocked")
-                self.assertEqual(ex.acts, [])
 
     def test_hazards_and_unknown_columns_do_not_send_controls(self):
         for blocks in ({(1, 63, 0): "air", (1, 60, 0): "stone"}, {(1, 64, 0): "lava"},
@@ -215,67 +172,6 @@ class PursuitTests(unittest.TestCase):
         self.assertEqual([s["reason"] for s in steps if s["op"] == "control"], ["combat_chase", "combat_strike"])
         self.assertEqual(result, (True, 0))
         w.assert_exhausted()
-
-    def test_food_zero_step_block_uses_one_snapshot_hop_then_rescans(self):
-        for blocked_again in (False, True):
-            with self.subTest(blocked_again=blocked_again):
-                w = two_step_slope()
-                w.blocks[1, 67, 0] = "stone"  # No safe jumping lane or level sidestep.
-                ex, state = w.session()
-
-                def detour(w, pos, entity_id, rng, stop_on, **_):
-                    self.assertEqual((pos, entity_id, rng), ([7.5, 68, 0.5], None, 1))
-                    self.assertEqual(stop_on, ("hurt", "death"))
-                    if blocked_again:
-                        w.entities[TARGET]["pos"] = [11.5, 68, 0.5]
-                        w.blocks[7, 69, 0] = "stone"
-                    else:
-                        w.entities[TARGET]["pos"] = [7.5, 68, 1.5]
-                    return w.place_player(6.5, y=68)
-
-                def hit(w, **request):
-                    self.assertAlmostEqual(request["yaw"], -3 * math.pi / 4)
-                    return self.kill(w, **request)
-
-                w.queue("move_to", detour)
-                if not blocked_again:
-                    w.queue("control", hit)
-                skill = make("gather_food", {"cook": False})
-                result, steps = run(skill._hunt_single_animal(ex, state, TARGET, 0, monotonic() + 5), ex)
-                blocks = [s for s in steps if s["op"] == "food_hunt_control" and s["reason"] == "blocked"]
-                self.assertEqual([(s["move_steps"], s["sidestep_used"]) for s in blocks],
-                                 [(0, False)] * (2 if blocked_again else 1))
-                self.assertEqual(result, (False, 1) if blocked_again else (True, 0))
-                self.assertEqual(ex.acts, ["move_to"] if blocked_again else ["move_to", "control"])
-                w.assert_exhausted()
-
-    def test_food_block_after_forward_control_does_not_use_snapshot_hop(self):
-        w = PursuitWorld(8.5)
-        w.blocks.update({(4, 64, 0): "stone", (4, 65, 0): "stone",
-                         (2, 63, -1): "air", (2, 63, 1): "air"})
-        w.queue("control", lambda w, **_: w.place_player(2.5))
-        ex, state = w.session()
-        skill = make("gather_food", {"cook": False})
-        result, steps = run(skill._hunt_single_animal(ex, state, TARGET, 0, monotonic() + 5), ex)
-        self.assertEqual(result, (False, 0))
-        self.assertEqual((steps[-1]["reason"], steps[-1]["move_steps"]), ("blocked", 1))
-        self.assertEqual(ex.acts, ["control"])
-
-    def test_food_blocked_hop_yields_to_safety_preemption(self):
-        w = two_step_slope()
-        w.blocks[1, 67, 0] = "stone"
-        ex, state = w.session()
-        skill = make("gather_food", {"cook": False})
-
-        def preempt_on_blocked():
-            for step in skill._hunt_single_animal(ex, state, TARGET, 0, monotonic() + 5):
-                if step["op"] == "food_hunt_control" and step["reason"] == "blocked":
-                    ex.emergency("test preemption")
-                yield step
-
-        with self.assertRaisesRegex(Replan, "抢占"):
-            drive(preempt_on_blocked(), ex)
-        self.assertEqual(ex.acts, [])
 
     def test_food_control_zero_hit_bursts_stop_hunt_before_third_prey(self):
         w = PursuitWorld(1.0, name="cow")
