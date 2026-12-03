@@ -267,6 +267,47 @@ def _is_camp_chest_role(role: Optional[str]) -> bool:
                 and role.removeprefix(_CAMP_OVERFLOW_PREFIX).isdecimal())
 
 
+def _camp_primary_chest(camp: Mapping[str, Any]) -> list[int] | None:
+    return camp["chests"].get("kit") or camp["chest"]
+
+
+def _camp_role_cell(camp: Mapping[str, Any], role: str | None) -> list[int] | None:
+    chests = camp["chests"]
+    if not chests and role == "kit":
+        return camp["chest"]
+    return chests.get(role)
+
+
+def _subtract_stored_items(stock: dict[str, int], removed: Mapping[str, int]) -> None:
+    for name, count in removed.items():
+        if (remaining := stock.get(name, 0) - count) > 0:
+            stock[name] = remaining
+        else:
+            stock.pop(name, None)
+
+
+def _clear_replaced_restart_kit(camp: dict[str, Any], previous: Mapping[str, Any]) -> None:
+    kit = camp.pop("restart_kit")
+    cell, tagged = kit["cell"], kit["items"]
+    removed: dict[str, int] = {}
+    for role in tuple(camp["chest_items"]):
+        if _camp_role_cell(previous, role) != cell:
+            continue
+        if _camp_role_cell(camp, role) == cell:
+            stock = camp["chest_items"][role]
+            deduction = {name: min(count, stock[name]) for name, count in tagged.items() if name in stock}
+            _subtract_stored_items(stock, deduction)
+        else:
+            # The new box has not been read; this role's old snapshot cannot follow it.
+            deduction = camp["chest_items"].pop(role)
+        for name, count in deduction.items():
+            removed[name] = removed.get(name, 0) + count
+    # Legacy saves may have only an aggregate snapshot, not a per-role one.
+    for name, count in tagged.items():
+        removed[name] = max(count, removed.get(name, 0))
+    _subtract_stored_items(camp["stored_items"], removed)
+
+
 def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
     chests_raw = camp.get("chests") if isinstance(camp.get("chests"), Mapping) else {}
     chests = {
@@ -280,7 +321,7 @@ def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
         for role, items in chest_items_raw.items()
         if _is_camp_chest_role(str(role)) and isinstance(items, Mapping)
     }
-    return {
+    copied = {
         "pos": list(camp["pos"]),
         "chest": list(camp["chest"]) if camp.get("chest") is not None else None,
         "bed": list(camp["bed"]) if camp.get("bed") is not None else None,
@@ -293,6 +334,13 @@ def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
         "mine_entry": list(camp["mine_entry"]) if camp.get("mine_entry") is not None else None,
         "kit_depleted": bool(camp.get("kit_depleted", False)),
     }
+    if (kit := camp.get("restart_kit")) is not None:
+        copied["restart_kit"] = {
+            "cell": list(kit["cell"]),
+            "items": dict(kit["items"]),
+            "stocked_at": kit["stocked_at"],
+        }
+    return copied
 
 
 def _copy_death(death: Mapping[str, Any]) -> dict[str, Any]:
@@ -1373,10 +1421,14 @@ class WorldResourceMemo:
         camp = self._camps.get(dim)
         if camp is None or (camp.get("chest") is None and not camp.get("chests")):
             return False
-        if any(count > 0 and _is_recovery_kit_item(name) for name, count in camp.get("stored_items", {}).items()):
+        kit = camp.get("restart_kit")
+        tagged = kit["items"] if kit is not None else {}
+        if any(count > tagged.get(name, 0) and _is_recovery_kit_item(name)
+               for name, count in camp["stored_items"].items()):
             return True
-        for items in (camp.get("chest_items") or {}).values():
-            if any(count > 0 and _is_recovery_kit_item(name) for name, count in items.items()):
+        for role, items in camp["chest_items"].items():
+            reserved = tagged if kit is not None and _camp_role_cell(camp, role) == kit["cell"] else {}
+            if any(count > reserved.get(name, 0) and _is_recovery_kit_item(name) for name, count in items.items()):
                 return True
         return False
 
@@ -1444,6 +1496,23 @@ class WorldResourceMemo:
                 self._record_station_locked("chest", cell, dim, scope="camp")
             if "chest" in station_updates and "kit" not in camp["chests"] and norm_role is None:
                 camp["chests"]["kit"] = list(station_updates["chest"])
+            if existing is not None and (kit := existing.get("restart_kit")) is not None:
+                old_cell = kit["cell"]
+                if ("chest" in station_updates and norm_role is None and "kit" not in chest_updates
+                        and existing["chest"] == existing["chests"].get("kit") == old_cell):
+                    # An unlabeled replacement of the legacy primary also moves its kit role.
+                    camp["chests"]["kit"] = list(station_updates["chest"])
+                elif "chest" not in station_updates and existing["chest"] == old_cell:
+                    if "kit" in chest_updates:
+                        camp["chest"] = list(chest_updates["kit"])
+                    elif "kit" not in camp["chests"] and old_cell not in camp["chests"].values():
+                        # If the fallback primary's role moved, follow its new coordinate.
+                        for role, cell in chest_updates.items():
+                            if _camp_role_cell(existing, role) == old_cell:
+                                camp["chest"] = list(cell)
+                                break
+                if _camp_primary_chest(camp) != old_cell:
+                    _clear_replaced_restart_kit(camp, existing)
             if camp["chest"] is None and camp["chests"]:
                 primary = camp["chests"].get("kit") or next(iter(camp["chests"].values()))
                 camp["chest"] = list(primary)
@@ -1489,6 +1558,12 @@ class WorldResourceMemo:
             camp = self._camps.get(dim)
             if camp is None:
                 return
+            kit = camp.get("restart_kit")
+            observes_tagged_box = kit is not None and (
+                _camp_role_cell(camp, norm_role) == kit["cell"]
+                or (norm_role is None and camp["chest"] == kit["cell"]
+                    and all(pos == kit["cell"] for pos in camp["chests"].values()))
+            )
             if _is_camp_chest_role(norm_role):
                 camp.setdefault("chest_items", {})[norm_role] = normalized
                 merged: dict[str, int] = {}
@@ -1498,6 +1573,34 @@ class WorldResourceMemo:
                 camp["stored_items"] = merged
             else:
                 camp["stored_items"] = normalized
+                if observes_tagged_box:
+                    # A single-box read also supersedes older snapshots for that box.
+                    for bucket_role in camp["chest_items"]:
+                        if _camp_role_cell(camp, bucket_role) == kit["cell"]:
+                            camp["chest_items"][bucket_role] = normalized.copy()
+            if observes_tagged_box:
+                clamped = {name: min(count, normalized[name]) for name, count in kit["items"].items()
+                           if name in normalized}
+                if clamped:
+                    kit["items"] = clamped
+                else:
+                    camp.pop("restart_kit")
+
+    def update_camp_restart_kit(self, cell: Cell, items: Mapping[str, int]) -> None:
+        """Replace the reservation for the primary Overworld box with confirmed stock."""
+        parsed_cell = _parse_cell(cell)
+        if parsed_cell is None:
+            return
+        normalized = _normalize_stored_items(items)
+        target = list(parsed_cell)
+        with self._lock:
+            camp = self._camps.get("overworld")
+            if camp is None or _camp_primary_chest(camp) != target:
+                return
+            if normalized:
+                camp["restart_kit"] = {"cell": target, "items": normalized, "stocked_at": float(self._clock())}
+            else:
+                camp.pop("restart_kit", None)
 
     def set_camp_kit_depleted(self, depleted: bool, *, dimension: str = "overworld") -> None:
         """设置指定维度营地热备是否耗尽标记。"""
@@ -2216,6 +2319,19 @@ class WorldResourceMemo:
                     if not isinstance(raw_dep, bool):
                         return False
                     parsed_camp["kit_depleted"] = raw_dep
+                    if "restart_kit" in camp_raw:
+                        kit = camp_raw["restart_kit"]
+                        if dim != "overworld" or not isinstance(kit, Mapping):
+                            return False
+                        kit_cell = _parse_cell(kit.get("cell"))
+                        kit_items = _validate_strict_items(kit.get("items"))
+                        stocked_at = _finite_float(kit.get("stocked_at"))
+                        if (kit_cell is None or list(kit_cell) != _camp_primary_chest(parsed_camp)
+                                or not kit_items or stocked_at is None):
+                            return False
+                        parsed_camp["restart_kit"] = {
+                            "cell": list(kit_cell), "items": kit_items, "stocked_at": stocked_at,
+                        }
                     new_camps[dim] = parsed_camp
 
             new_spawn_pos: dict[str, Cell] = {}

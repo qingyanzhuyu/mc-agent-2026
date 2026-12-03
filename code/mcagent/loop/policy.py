@@ -25,7 +25,7 @@ from ..runtime import (
 from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
-from ..skills.camp_access import withdraw_targets
+from ..skills.camp_access import restart_deposit_site, withdraw_targets
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
@@ -50,7 +50,9 @@ from ..skills.night_shelter import (
     shelter_at_stance, shelter_hazard, should_open_shelter,
     _CAP_BLOCK_ORDER,
 )
-from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_restock
+from ..skills.pick_budget import (
+    IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, iron_pick_count, iron_pick_restock, pre_mine_wood_equivalent,
+)
 from ..skills.safety_escape import BlockReader, head_in_water
 from ..skills.recipes import RECIPES
 from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_trapped
@@ -125,7 +127,6 @@ _CLOSE_HOSTILE_DIST = 6.0
 _CRITICAL_ESCAPE_HP = 4.0
 _HURT_RECEIPT_TTL_S = 1.0
 _SURVIVAL_SWORDS: tuple[str, ...] = ("stone_sword", "iron_sword", "diamond_sword", "netherite_sword")
-_PRE_MINE_LOG_EQUIV = 10
 _PRE_MINE_WOOD_SKILLS = frozenset({"mine_stone", "smelt_iron", "mine_diamond"})
 _PRE_MINE_WOOD_MAX_BACKOFF_S = 30.0
 _LOW_HP_SHIELD_THRESHOLD = 12.0
@@ -2542,6 +2543,9 @@ class RulePlanner:
 
         # 9. 有可用营地箱时优先存富余；包将满且无可派发存仓时就地清包。
         if safe_12:
+            if restart_deposit_site(state, reservations=self.reservations) is not None:
+                if (dep := self._try_make("manage_camp_chest", {"mode": "deposit_restart"}, state)) is not None:
+                    return PlanDecision(dep, "rule", "白天经过可开营地箱，存一份开荒重启包")
             slots = _camp_plan.empty_slot_count(state)
             junk = self._try_make("drop_junk", {}, state) if slots is not None and slots <= PRESSURE_SLOTS else None
             if (
@@ -3792,11 +3796,11 @@ class CampaignPlanner:
             return choice
         if self._pre_mine_surface_status(state, choice.skill) is None:
             return choice
-        logs = total_logs(state) + total_planks(state) // 4 + state.count("stick") // 8
-        if logs >= _PRE_MINE_LOG_EQUIV:
+        logs = pre_mine_wood_equivalent(state.count)
+        if logs >= PRE_MINE_LOG_EQUIV:
             return choice
         wood, _, cooldown = self.rules._diagnose_skill(
-            "gather_wood", {"count": min(4, _PRE_MINE_LOG_EQUIV - logs)}, state,
+            "gather_wood", {"count": min(4, PRE_MINE_LOG_EQUIV - logs)}, state,
         )
         if wood is None and cooldown is None:
             return choice  # 环境挂起等无法补木的情况仍可推进采矿。
@@ -3812,7 +3816,7 @@ class CampaignPlanner:
         self._pre_mine_wood = wood
         return replace(
             choice, skill=wood, source="rule", routine_fallback=False,
-            reason=f"下矿前木料不足 ({logs}/{_PRE_MINE_LOG_EQUIV} 等效原木)，先在地表补木",
+            reason=f"下矿前木料不足 ({logs}/{PRE_MINE_LOG_EQUIV} 等效原木)，先在地表补木",
         )
 
     def _latch_mine_failure(self, state: State, failures: list[str]) -> None:
