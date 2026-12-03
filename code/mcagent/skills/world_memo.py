@@ -1013,6 +1013,22 @@ class WorldResourceMemo:
                 ]
             return [tuple(cell) for cell, _ in self._landmarks.get((dim, k), ())]
 
+    def landmark_accesses(
+        self, kind: str, *, dimension: str = "overworld",
+    ) -> list[tuple[Cell, tuple[Cell, ...], bool]]:
+        """Return (fingerprint, entry-to-room route, completed) snapshots from landmark metadata."""
+        key = (_norm_dim(dimension), bare(kind).strip().lower())
+        routes = []
+        with self._lock:
+            for cell, meta in self._landmarks.get(key, ()):
+                raw = meta.get("access_route")
+                if not isinstance(raw, (list, tuple)):
+                    continue
+                route = tuple(_parse_cell(p) for p in raw)
+                if route and all(p is not None for p in route):
+                    routes.append((cell, route, meta.get("access_complete") is True))
+        return routes
+
     def query_unvisited_radar_direction(self, origin: Any, *, dimension: str = "overworld") -> Optional[RadarDirection]:
         """Nearest unvisited radar hint in this dimension, never a confirmed biome or route."""
         ox, oz = _extract_xz(origin)

@@ -1,0 +1,202 @@
+"""Buried structural fingerprints are clues, not a walkable destination."""
+from __future__ import annotations
+
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.runtime import EnvBlocked
+from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
+from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.observations import completed_advancements
+from mcagent.skills.sightline import block_cell
+from mcagent.skills.survey import DiscoverStructure
+from mcagent.skills.t2_trials_oriented import UnlockTrialVault
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
+
+
+class TrialWorld(GridWorld):
+    start = (-9.5, 70.0, 0.5)
+    bulb = (14, 10, 0)
+    vault = (15, 10, 1)
+    advancement = "adventure/minecraft_trials_edition"
+
+    def __init__(self, *, fluid=None, health=20, pick="iron_pickaxe"):
+        blocks = {(x, y, z): "grass_block" if y == 69 else "stone"
+                  for x in range(-10, 26) for z in range(-12, 13) for y in range(8, 70)}
+        # Intact roof above a two-block-high room; there is no open shaft from above.
+        self.room = {(x, y, z) for x in range(12, 17) for z in range(-2, 3) for y in (10, 11)}
+        for cell in self.room:
+            del blocks[cell]
+        for x, y, z in self.room:
+            blocks[(x, 9, z)] = blocks[(x, 12, z)] = "tuff_bricks"
+        blocks[self.bulb] = "waxed_oxidized_copper_bulb"
+        if fluid:
+            for x in range(7, 23):
+                for z in range(-8, 9):
+                    blocks[x, 68, z] = fluid
+        super().__init__(pos=self.start, blocks=blocks, items={pick: 1})
+        self.st.update(dimension="overworld", health=health)
+        self.pick = pick
+        self.moves = []
+        self.unlocked = False
+
+    def inventory(self, timeout=10):
+        return {**super().inventory(timeout), "held": {"name": self.pick}}
+
+    def find_blocks(self, types=None, radius=16, limit=20, **kwargs):
+        hits = []
+        for cell in (self.bulb, self.vault, (13, 9, 0), (13, 12, 0)):
+            name = self.blocks.get(cell)
+            dist = math.dist(self.st["pos"], tuple(v + 0.5 for v in cell))
+            if name in (types or ()) and dist <= radius:
+                hits.append({"name": name, "pos": cell, "dist": dist})
+        return {"blocks": hits[:limit]}
+
+    def move_to(self, *args, pos=None, **kwargs):
+        current, dest = block_cell(self.st["pos"]), block_cell(pos)
+        x, y, z = dest
+        assert self.blocks.get((x, y - 1, z)) in {"stone", "grass_block", "tuff_bricks"}
+        assert not self.blocks.get(dest) and not self.blocks.get((x, y + 1, z))
+        if current[1] != dest[1]:
+            assert abs(current[1] - dest[1]) == 1
+            assert abs(current[0] - dest[0]) + abs(current[2] - dest[2]) == 1
+        self.moves.append(dest)
+        if dest in self.room:
+            self.unlocked = True
+        return super().move_to(*args, pos=pos, **kwargs)
+
+    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+        assert block_cell(self.st["pos"]) in self.room
+        assert block_cell(pos) == self.vault and item == "trial_key"
+        self.items[item] -= 1
+        return {"changed": True}
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        x, y, z = block_cell(self.st["pos"])
+        tx, ty, tz = pos
+        assert abs(tx - x) + abs(tz - z) == 1 and y - 1 <= ty <= y + 1
+        assert self.blocks[tx, ty, tz] not in {"lava", "water", "waxed_oxidized_copper_bulb"}
+        return super().dig(pos, collect=collect, stop_on=stop_on)
+
+    def advancements(self, status="completed", include_recipes=False):
+        return {"ready": True, "advancements": [
+            {"id": "minecraft:" + self.advancement, "status": "completed"},
+        ] if self.unlocked else []}
+
+
+class BuriedStructureTests(unittest.TestCase):
+    def session(self, world):
+        ex, state = world.session()
+        memo_for(state).record_landmark("trial_chambers", world.bulb, meta={"radar": True})
+        return ex, state
+
+    def test_descends_into_room_and_reuses_persisted_entry_without_digging(self):
+        world = TrialWorld()
+        ex, state = self.session(world)
+        skill = DiscoverStructure(structure="trial_chambers")
+        drive(skill, ex, state, max_steps=400)
+
+        entry, *stairs = world.moves
+        self.assertEqual(entry[1], 70)
+        self.assertLessEqual(math.hypot(entry[0] - world.bulb[0], entry[2] - world.bulb[2]), 8)
+        self.assertEqual(stairs[-1][1], 10)
+        self.assertIn(stairs[-1], world.room)
+        self.assertIn(world.advancement, completed_advancements(ex))
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertIn((13, 12, 0), world.blocks)  # no unverified drop through the roof center
+
+        # A later trial skill starts at the surface without a pick or a session-local trail.
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "memo.json"
+            memo_for(state).save_checkpoint(checkpoint)
+            world.st["pos"] = list(world.start)
+            world.items.clear()
+            world.moves.clear()
+            ex, state = world.session()
+            self.assertTrue(memo_for(state).load_checkpoint(checkpoint))
+            drive(goto_known_landmark_or_biome(ex, state, "trial_chambers"), ex, max_steps=120)
+            self.assertEqual(world.moves, [entry, *stairs])
+            self.assertTrue(ex.acts and all(action == "move_to" for action in ex.acts))
+
+            # The vault is already in scan radius halfway down, but not walkable directly.
+            world.blocks[world.vault] = "vault"
+            world.items["trial_key"] = 1
+            x, y, z = stairs[28]
+            world.st["pos"] = [x + 0.5, y, z + 0.5]
+            world.moves.clear()
+            ex, state = world.session()
+            self.assertTrue(memo_for(state).load_checkpoint(checkpoint))
+            drive(UnlockTrialVault(radius=48, clear_wave=False), ex, state, max_steps=120)
+            self.assertEqual(world.moves, stairs[29:])
+            self.assertEqual(state.count("trial_key"), 0)
+
+            world.blocks[stairs[0]] = "water"
+            world.st["pos"] = list(world.start)
+            world.moves.clear()
+            ex, state = world.session()
+            self.assertTrue(memo_for(state).load_checkpoint(checkpoint))
+            with self.assertRaises(EnvBlocked):
+                drive(goto_known_landmark_or_biome(ex, state, "trial_chambers"), ex)
+            self.assertEqual(world.moves, [entry])
+
+    def test_enters_horizontally_from_connected_main_mine(self):
+        world = TrialWorld()
+        ex, state = self.session(world)
+        entry, low = (8, 70, 0), (8, 10, 0)
+        spiral = ((8, 0), (9, 0), (9, 1), (8, 1))
+        shaft = [entry]
+        for depth in range(1, 61):
+            x, z = spiral[depth % len(spiral)]
+            y = entry[1] - depth
+            for dy in range(3):
+                world.blocks.pop((x, y + dy, z), None)
+            shaft.append((x, y, z))
+        memo_for(state).set_mine_shaft(entry, lowest_pos=low, lowest_y=low[1])
+        record_mine_trail(state, shaft, scope=state.world_scope(), surface_entry=True, dry_descent=True)
+
+        drive(DiscoverStructure(structure="trial_chambers"), ex, state, max_steps=120)
+        self.assertEqual(world.moves[:len(shaft)], shaft)
+        cuts = [args["pos"] for name, args in world.calls if name == "dig"]
+        self.assertTrue(cuts)
+        self.assertTrue(all(y in (10, 11) for _, y, _ in cuts))
+        self.assertIn(world.advancement, completed_advancements(ex))
+
+    def test_water_or_lava_stops_before_opening_the_column(self):
+        for fluid in ("water", "lava"):
+            with self.subTest(fluid=fluid):
+                world = TrialWorld(fluid=fluid)
+                ex, state = self.session(world)
+                with self.assertRaises(EnvBlocked):
+                    drive(DiscoverStructure(structure="trial_chambers"), ex, state)
+                self.assertEqual(ex.acts, ["move_to"])
+                self.assertEqual(state.pos[1], 70)
+                self.assertNotIn(world.advancement, completed_advancements(ex))
+
+    def test_unconfirmed_cut_does_not_retry_after_damage(self):
+        world = TrialWorld()
+        ex, state = self.session(world)
+
+        def unconfirmed(*args, **kwargs):
+            world.st["health"] = 19
+            raise ApiError("dig_unconfirmed", "target remained")
+
+        with patch.object(world, "dig", side_effect=unconfirmed) as dig:
+            with self.assertRaises(EnvBlocked) as caught:
+                drive(DiscoverStructure(structure="trial_chambers"), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "buried_access:trial_chambers")
+        dig.assert_called_once()
+        self.assertEqual(state.pos[1], 70)
+
+    def test_does_not_send_a_deep_move_without_health_or_pick(self):
+        for kwargs in ({"health": 8}, {"pick": "wooden_pickaxe"}):
+            with self.subTest(**kwargs):
+                world = TrialWorld(**kwargs)
+                ex, state = self.session(world)
+                with self.assertRaises(EnvBlocked):
+                    drive(DiscoverStructure(structure="trial_chambers"), ex, state)
+                self.assertEqual(ex.acts, [])

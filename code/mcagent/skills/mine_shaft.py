@@ -86,13 +86,16 @@ def _grounded_dry(status: Mapping[str, Any]) -> bool:
 def _dig_and_record(
     ex: Executor, state: State, pos: list[int], *, collect: bool, dim: str,
     guarded_picks: frozenset[str] | None = None,
+    stop_on: tuple[str, ...] = (),
 ) -> Generator[dict, None, bool]:
     try:
         with track_local_mutation(ex, state, pos, dimension=dim):
-            if guarded_picks is None:
-                res = ex.dig(pos, collect=collect)
-            else:
+            if guarded_picks is not None:
                 res = ex.dig(pos, collect=False, stop_on=("hurt", "death"), retries=0)
+            elif stop_on:
+                res = ex.dig(pos, collect=collect, stop_on=stop_on)
+            else:
+                res = ex.dig(pos, collect=collect)
     except Replan as err:
         code, _ = failure(err)
         if not _is_preemption(err) and code in _DIG_FAIL_CODES:
@@ -101,8 +104,11 @@ def _dig_and_record(
             return False
         raise
     yield rec("dig", res, pos=pos)
-    if guarded_picks is not None and (res.get("interrupted_by") or res.get("dimension_changed")):
-        raise Replan("interrupted: 支道挖掘被中断或切换维度")
+    if guarded_picks is not None:
+        if res.get("interrupted_by") or res.get("dimension_changed"):
+            raise Replan("interrupted: 支道挖掘被中断或切换维度")
+    elif stop_on and (res.get("interrupted_by") or res.get("dimension_changed") or res.get("warning")):
+        raise Replan("水平掘进挖掘中断或工具告警")
     state.refresh_inventory(ex.client)
     if guarded_picks is not None:
         if res.get("warning") or (res.get("tool") and bare(res["tool"]) not in guarded_picks):
@@ -593,6 +599,7 @@ def safe_horizontal_cell(
     known_air: Collection[Sequence[int]] = (),
     player_cell: Sequence[int] | None = None,
     force: bool = False,
+    require_observed: bool = False,
     snapshot: Mapping[Cell, dict] | None = None,
 ) -> bool:
     """校验 1x2 水平步进目标格的支撑、顶板、净空、邻格无水无岩浆与可选自然矿洞避让。"""
@@ -604,6 +611,7 @@ def safe_horizontal_cell(
         bare((blocks.get(floor_c) or {}).get("name")) in solid
         and all(bare((blocks.get(c) or {}).get("name")) in allow for c in (body0, body1, roof_c))
         and not any(matches_fluid(blocks.get(c)) for c in neighbors)
+        and (not require_observed or all((blocks.get(c) or {}).get("name") for c in neighbors))
     )
     if ok and avoid_caves:
         if find_natural_cave_breach_cells(
@@ -629,8 +637,13 @@ def horizontal_step(
     allowed_picks: frozenset[str] = STONE_OR_BETTER_PICKS, solid: frozenset[str] = SOLID_SUPPORT,
     avoid_caves: bool = True, plug_caves: bool = True, known_air: Collection[Sequence[int]] = (),
     before_dig: BeforeMiningDig | None = None, protected: Collection[Cell] = (),
+    before_action: Callable[[dict, Cell | None], None] | None = None,
 ) -> Generator[dict, None, list[float]]:
-    """Cut one adjacent horizontal cell; guarded cuts cannot seal or collect."""
+    """Cut one adjacent horizontal cell; guarded cuts cannot seal or collect.
+
+    before_action(status, cell) runs just before a cut; cell is None before moving.
+    Route cuts require observed faces and do not collect drops.
+    """
     if len(target_cell) != 3:
         raise Replan("水平掘进目标需要三维整数坐标")
     x, y, z = int(target_cell[0]), int(target_cell[1]), int(target_cell[2])
@@ -642,6 +655,7 @@ def horizontal_step(
     known_air_set: set[Cell] = {(int(c[0]), int(c[1]), int(c[2])) for c in known_air} | {(cx, cy, cz), (cx, cy + 1, cz)}
     if not safe_horizontal_cell(
         ex, (x, y, z), solid=solid, avoid_caves=avoid_caves, known_air=known_air_set, player_cell=(cx, cy, cz),
+        require_observed=before_action is not None,
     ):
         raise MineStepUnsafe("cut", "水平掘进目标格存在流体/自然矿洞或缺少支撑/净空")
 
@@ -699,7 +713,7 @@ def horizontal_step(
             or not _same_world(start, cur_st)
             or not safe_horizontal_cell(
                 ex, (x, y, z), solid=solid, avoid_caves=avoid_caves, known_air=known_air_set, player_cell=(cx, cy, cz),
-                force=True,
+                force=True, require_observed=before_action is not None,
             )
         ):
             raise MineStepUnsafe("cut" if cur_c == (cx, cy, cz) else "stance", "水平掘进站位或承重变化，停止挖掘")
@@ -725,9 +739,12 @@ def horizontal_step(
                 raise MiningToolUnavailable(f"支道开凿前手持镐无法采掘 {actual}")
             if ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent":
                 raise Replan("interrupted: 支道开凿前被抢占")
+        if before_action is not None:
+            before_action(cur_st, cell)
         dug = yield from _dig_and_record(
-            ex, state, tpos, collect=actual.endswith("_ore"), dim=dim,
+            ex, state, tpos, collect=actual.endswith("_ore") and before_action is None, dim=dim,
             guarded_picks=picks if before_dig is not None else None,
+            stop_on=("hurt", "death") if before_action is not None else (),
         )
         if before_dig is not None:
             require_guarded_stance(*_cur_cell(ex, state), origin)
@@ -743,7 +760,7 @@ def horizontal_step(
 
     if not safe_horizontal_cell(
         ex, landing, solid=solid, avoid_caves=avoid_caves, known_air=known_air_set,
-        player_cell=origin, force=True,
+        player_cell=origin, force=True, require_observed=before_action is not None,
     ):
         raise MineStepUnsafe("move", "水平掘进移动前净空或支撑变化")
     cleared = section_mining_blocks(ex, cuts, dimension=dim, need_props=False)
@@ -759,6 +776,8 @@ def horizontal_step(
         return dest
     # API §4.1: range=1 can succeed from the adjacent cell without entering the tunnel.
     card_hit("C-336", "水平掘进以 range=0 步入目标格")
+    if before_action is not None:
+        before_action(cur_st, None)
     res = _bounded_move_to(ex, dest, rng=0, timeout=15.0)
     yield rec("move_to", res, pos=dest)
     after, after_c = _cur_cell(ex, state)

@@ -7,6 +7,7 @@ from collections.abc import Generator, Mapping, Sequence
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, rec
+from .buried_landmark import filter_buried_hits
 from .encounter import combat_melee
 from .field import collect_drops, equip_item, place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture, use_item_on
@@ -81,11 +82,14 @@ def _ready_scan(scan: dict) -> dict:
     return scan
 
 def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str, *, skill_name: str = "") -> Generator[dict, None, list[dict]]:
-    blocks = _ready_scan(scan_blocks(ex, state, types, radius=radius, limit=12, skill_name=skill_name))["blocks"]
-    if blocks: return blocks
-    if (yield from goto_known_landmark_or_biome(ex, state, landmark)):
-        blocks = _ready_scan(scan_blocks(ex, state, types, radius=radius, limit=12, skill_name=skill_name))["blocks"]
-        if blocks: return blocks
+    def nearby():
+        hits = _ready_scan(scan_blocks(ex, state, types, radius=radius, limit=12, skill_name=skill_name))["blocks"]
+        return filter_buried_hits(state.st, landmark, hits)
+
+    if blocks := nearby():
+        return blocks
+    if (yield from goto_known_landmark_or_biome(ex, state, landmark)) and (blocks := nearby()):
+        return blocks
     raise _env_blocked(msg, pred, f"半径 {radius} 格")
 
 def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str) -> Generator[dict, None, list[dict]]:

@@ -350,6 +350,16 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         memo.record_landmark("trial_chambers", self.cell)
         return world, ex, state, memo
 
+    def _record_access(self, world, memo, cell):
+        x, y, z = cell
+        entry = (x, y + 1, z + 1)
+        world.blocks[(x, y, z + 1)] = "stone"
+        memo.record_landmark("trial_chambers", cell, meta={
+            "access_route": (entry, (x, y, z + 2)),
+            "access_complete": True,
+        })
+        return [x + 0.5, float(y + 1), z + 1.5]
+
     def _assert_parked(self, error):
         self.assertEqual(error.missing_predicate, "reachable_landmark:trial_chambers")
         self.assertEqual(error.wake_on, "chunk_moved")
@@ -446,15 +456,16 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
             (DecoratedPotSherds(), DiscoverStructure(structure="trial_chambers")),
         ):
             with self.subTest(first=first.name):
-                # Discovery stands above the spawner; a fresh scan can return the original fingerprint again.
+                # Both skills now use a recorded entrance rather than walking to a buried fingerprint.
                 world, ex, state, memo = self._session(pos=(-12810.5, 35.0, 25705.5),
                                                        blocks={self.cell: "trial_spawner"})
+                entry = self._record_access(world, memo, self.cell)
                 with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
                     with self.assertRaises(EnvBlocked) as caught:
                         drive(first, ex, state)
                     self._assert_parked(caught.exception)
                     self.assertTrue(memo.is_blocked(self.cell, category="landmark", error_code="route_blocked"))
-                    self.assertEqual(move.call_args.kwargs["pos"][1], -2 if first.name == "discover_structure" else -3)
+                    self.assertEqual(move.call_args.kwargs["pos"], entry)
                     with self.assertRaises(EnvBlocked) as caught:
                         drive(second, ex, state)
                     self.assertEqual(caught.exception.wake_on, "chunk_moved")
@@ -462,16 +473,16 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
                     self.assertEqual(ex.acts, ["move_to"])
 
     def test_each_skill_tries_an_alternate_uncooled_anchor_before_parking(self):
-        other = (-12799, -3, 25705)
+        other = (-12790, -3, 25705)
         for skill in (DecoratedPotSherds(), DiscoverStructure(structure="trial_chambers")):
             with self.subTest(skill=skill.name):
                 world, ex, state, memo = self._session()
                 memo.record_landmark("trial_chambers", (-12806, 74, 25705))
                 memo.mark_unreachable((-12806, 74, 25705), category="landmark", error_code="route_blocked")
-                memo.record_landmark("trial_chambers", other)
+                entries = [self._record_access(world, memo, cell) for cell in (self.cell, other)]
                 with patch.object(world, "move_to", side_effect=ApiError("path_not_found")) as move:
                     with self.assertRaises(EnvBlocked) as caught:
                         drive(skill, ex, state)
                 self._assert_parked(caught.exception)
-                self.assertEqual([call.kwargs["pos"][0] for call in move.call_args_list], [-12807.5, -12798.5])
+                self.assertEqual([call.kwargs["pos"] for call in move.call_args_list], entries)
                 self.assertTrue(memo.is_blocked(other, category="landmark", error_code="route_blocked"))

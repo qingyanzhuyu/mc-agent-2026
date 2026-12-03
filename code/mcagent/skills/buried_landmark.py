@@ -1,0 +1,244 @@
+"""Open and replay a supported walking route to a buried Overworld structure."""
+from __future__ import annotations
+
+import math
+from collections.abc import Generator, Sequence
+
+from ..cardhit import card_hit
+from ..runtime import EnvBlocked, Executor, Replan, State
+from .base import rec
+from .field import scan_blocks
+from .items import SOLID_SUPPORT, bare
+from .mine_return import record_mine_trail
+from .mine_shaft import horizontal_step, safe_horizontal_cell, shaft_waypoints
+from .mining import (
+    MineStepUnsafe, MiningToolUnavailable, dry_footing, mine_column_lacks_support, mine_step,
+    safe_mine_column,
+)
+from .mining_terrain import mining_blocks
+from .night_shelter import safe_for_night_work
+from .reach_check import _protected
+from .sightline import Cell, block_cell, can_reach_block, can_see_block, feet_pos
+from .world_memo import STRUCTURE_FINGERPRINTS, memo_for
+
+FINGERPRINTS = {
+    "trial_chambers": (*STRUCTURE_FINGERPRINTS["trial_chambers"], "tuff_bricks"),
+    "stronghold": (*STRUCTURE_FINGERPRINTS["stronghold"], "stone_bricks", "mossy_stone_bricks"),
+}
+_ROOM_SHELL = {
+    "trial_chambers": frozenset({
+        "tuff_bricks", "polished_tuff", "chiseled_tuff", "chiseled_tuff_bricks",
+        *(wax + stage + block for wax in ("", "waxed_")
+          for stage in ("", "exposed_", "weathered_", "oxidized_")
+          for block in ("cut_copper", "copper_grate")),
+    }),
+    "stronghold": frozenset({"stone_bricks", "cracked_stone_bricks", "mossy_stone_bricks"}),
+}
+_SOLID = SOLID_SUPPORT.union(*_ROOM_SHELL.values())
+_TURNS = ((1, 0), (0, 1), (-1, 0), (0, -1))
+_MAX_ROUTE_CELLS = 192
+_MAX_ROOF_BYPASS = 8
+_MIN_BURIED_DEPTH = 12
+
+
+def blocked_access(kind: str, reason: str) -> EnvBlocked:
+    return EnvBlocked(reason, missing_predicate=f"buried_access:{kind}", searched_volume=kind,
+                      wake_on="cooldown", retry_after_s=90.0)
+
+
+def is_buried(kind: str, st: dict, target: Cell) -> bool:
+    return kind in FINGERPRINTS and feet_pos(st)[1] - target[1] >= _MIN_BURIED_DEPTH
+
+
+def filter_buried_hits(st: dict, kind: str, hits: list[dict]) -> list[dict]:
+    """A scan can see an exposed block below an intact, unwalkable roof."""
+    if not hits or kind not in FINGERPRINTS:
+        return hits
+    low_y = feet_pos(st)[1] - _MIN_BURIED_DEPTH
+    nearby = [hit for hit in hits if block_cell(hit["pos"])[1] > low_y]
+    if len(nearby) < len(hits):
+        card_hit("C-415", f"{kind} 深埋扫描命中不作为直接行走目标")
+    return nearby
+
+
+def _connected(route: Sequence[Cell]) -> bool:
+    return (1 < len(route) <= _MAX_ROUTE_CELLS and len(set(route)) == len(route)
+            and all(a[1] - b[1] in (0, 1) and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+                    for a, b in zip(route, route[1:])))
+
+
+def access_route(
+    state: State, current: Cell, kind: str, target: Cell, *, partial: bool = False,
+) -> tuple[tuple[Cell, ...], bool] | None:
+    options = ((route, complete) for anchor, route, complete in memo_for(state).landmark_accesses(kind)
+               if (complete or partial) and math.dist(anchor, target) <= 16 and _connected(route))
+    return min(options, key=lambda row: (current not in row[0], not row[1], math.dist(current, row[0][0])),
+               default=None)
+
+
+def nearby_shaft_route(state: State, target: Cell) -> tuple[Cell, ...]:
+    shaft = memo_for(state).get_mine_shaft()
+    if shaft is None:
+        return ()
+    low = block_cell(shaft["lowest_pos"])
+    # A horizontal drift can only open a room at a compatible depth.
+    if low[1] >= 20 or not 0 <= low[1] - target[1] <= 2 or math.dist(low, target) > 64:
+        return ()
+    route = tuple(shaft_waypoints(state, shaft, target_y=low[1]))
+    return route if route[-1] == low and _connected(route) else ()
+
+
+def _center(cell: Cell) -> list[float]:
+    x, y, z = cell
+    return [x + 0.5, float(y), z + 0.5]
+
+
+def _room_at(ex: Executor, st: dict, kind: str, cell: Cell, hits: list[dict], visited: set[Cell]) -> bool:
+    if not any(abs(hit["pos"][1] - cell[1]) <= 3 and can_see_block(ex, st, hit["pos"])
+               for hit in hits):
+        return False
+    x, y, z = cell
+    adjacent = [(x + dx, y, z + dz) for dx, dz in _TURNS]
+    # A tunnel may see into the room before the player has entered. Require a structural
+    # floor, ceiling or wall at the player's own stance, plus space to continue inside.
+    around = [(x, y - 1, z), (x, y + 2, z), *adjacent, *((a, y + 1, c) for a, _, c in adjacent)]
+    shell = _ROOM_SHELL[kind]
+    return (any(bare(block.get("name")) in shell for block in mining_blocks(ex, around, need_props=False).values())
+            and any(other not in visited and dry_footing(ex, other, _SOLID) for other in adjacent))
+
+
+def _bypass_roof(ex: Executor, cell: Cell, target: Cell, seen: set[Cell]) -> list[Cell]:
+    """Stay on the roof until there is a supported one-block drop beside it."""
+    x, y, z = cell
+    options: list[list[Cell]] = []
+    for dx, dz in _TURNS:
+        lateral: list[Cell] = []
+        for distance in range(1, _MAX_ROOF_BYPASS + 1):
+            xx, zz = x + dx * distance, z + dz * distance
+            if math.hypot(xx - target[0], zz - target[2]) > _MAX_ROOF_BYPASS:
+                break
+            down, flat = (xx, y - 1, zz), (xx, y, zz)
+            if down not in seen and safe_mine_column(ex, down, solid=_SOLID):
+                options.append([*lateral, down])
+                break
+            if flat in seen or not safe_horizontal_cell(ex, flat, solid=_SOLID, require_observed=True):
+                break
+            lateral.append(flat)
+    return min(options, key=len, default=[])
+
+
+class BuriedTravel:
+    def __init__(self, ex: Executor, state: State, kind: str, st: dict) -> None:
+        self.ex, self.state, self.kind = ex, state, kind
+        self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
+        self.hp = st.get("health", 20.0)
+        self.check(st)
+
+    def check(self, st: dict, cut: Cell | None = None) -> Cell:
+        if self.state.world_scope() != self.scope or self.ex._preempt_epoch != self.epoch:
+            raise Replan("地下结构通路被抢占或世界已变化")
+        if (self.state.safety_intent or st.get("on_ground") is not True
+                or not safe_for_night_work(self.state, st, clear_dist=8, min_hp=14)
+                or st.get("health", 20.0) < self.hp):
+            raise blocked_access(self.kind, "地下结构通路站位、血量或敌情不安全")
+        if cut is not None and (_protected(self.state, cut)
+                                or not can_reach_block(self.ex, st, cut, reject_waterlogged=True)):
+            raise blocked_access(self.kind, "地下结构通路切点受保护或原地不可达")
+        return block_cell(feet_pos(st))
+
+    def require_dry_entry(self, cell: Cell) -> None:
+        if not dry_footing(self.ex, cell, _SOLID):
+            raise blocked_access(self.kind, f"结构入口净空或承重不安全: {cell}")
+
+    def follow(self, st: dict, route: Sequence[Cell]) -> Generator[dict, None, bool]:
+        ex, state = self.ex, self.state
+        here = self.check(st)
+        if here not in route:
+            raise blocked_access(self.kind, "未到已记录的地下结构入口")
+        self.require_dry_entry(here)
+        index = route.index(here)
+        for i in range(index + 1, len(route)):
+            landing = route[i]
+            if (not dry_footing(ex, landing, _SOLID)
+                    or not safe_horizontal_cell(ex, landing, solid=_SOLID, force=True, require_observed=True)):
+                raise blocked_access(self.kind, f"已记录通路净空、承重或流体变化: {landing}")
+            self.check(state.st)
+            if i == index + 1:
+                card_hit("C-415", f"{self.kind} 沿已记录的干燥入口逐格下行")
+            dest = _center(landing)
+            receipt = ex.move_to(pos=dest, rng=0, timeout=6, retries=0, stop_on=("hurt", "death"))
+            yield rec("move_to", receipt, pos=dest, landmark=self.kind, reason="buried_structure_access")
+            if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                raise Replan("地下结构通路被打断或切换维度")
+            if self.check(state.refresh_status(ex.client, max_age_s=0)) != landing:
+                raise blocked_access(self.kind, f"未到达已确认的地下通路落脚格: {landing}")
+        return index + 1 < len(route)
+
+    def excavate(
+        self, route: list[Cell], target: Cell, *, horizontal_only: bool = False,
+    ) -> Generator[dict, None, None]:
+        ex, state, kind = self.ex, self.state, self.kind
+        memo = memo_for(state)
+        visited = set(route)
+        supports = {(x, y - 1, z) for x, y, z in route}
+        heading = 0
+        if len(route) > 1:
+            a, b = route[-2:]
+            heading = (_TURNS.index((b[0] - a[0], b[2] - a[2])) + 1) % len(_TURNS)
+        complete = False
+        detour: list[Cell] = []
+
+        def before_action(st: dict, cut: Cell | None) -> None:
+            if self.check(st, cut) != route[-1] or cut in supports:
+                raise blocked_access(kind, "开凿会破坏既有台阶承重或站位已偏离")
+
+        try:
+            while len(route) < _MAX_ROUTE_CELLS:
+                hits = scan_blocks(ex, state, types=FINGERPRINTS[kind], radius=10, verify=False)["blocks"]
+                st = state.st
+                x, y, z = self.check(st)
+                if (x, y, z) != route[-1]:
+                    raise blocked_access(kind, "未在已确认的阶梯末端落地")
+                if y <= target[1] + 2 and hits and _room_at(ex, st, kind, route[-1], hits, visited):
+                    complete = True
+                    card_hit("C-415", f"{kind} 已踏入有支撑净空的结构入口，停止开挖")
+                    return
+                if detour:
+                    landing = detour.pop(0)
+                elif horizontal_only or y <= target[1]:
+                    directions = sorted(_TURNS, key=lambda d: abs(x + d[0] - target[0]) + abs(z + d[1] - target[2]))
+                    dx, dz = directions[0]
+                    landing = (x + dx, y, z + dz)
+                    if abs(landing[0] - target[0]) + abs(landing[2] - target[2]) >= abs(x - target[0]) + abs(z - target[2]):
+                        raise blocked_access(kind, "抵达指纹层但未找到可步入的结构空腔")
+                else:
+                    dx, dz = _TURNS[heading]
+                    landing = (x + dx, y - 1, z + dz)
+                    if hits and mine_column_lacks_support(ex, landing, solid=_SOLID):
+                        detour = _bypass_roof(ex, route[-1], target, visited)
+                        if not detour:
+                            raise blocked_access(kind, "结构顶板下方悬空，未找到可安全下阶的侧壁")
+                        landing = detour.pop(0)
+                if landing in visited:
+                    raise blocked_access(kind, "下掘绕回已走过的台阶")
+                if landing[1] < y:
+                    if not safe_mine_column(ex, landing, solid=_SOLID, force=True):
+                        raise blocked_access(kind, f"阶梯列有流体、未知格或缺少承重: {landing}")
+                    yield from mine_step(ex, state, landing, solid=_SOLID, collect_ores=(), plug_caves=False,
+                                         before_action=before_action)
+                    heading = (_TURNS.index((landing[0] - x, landing[2] - z)) + 1) % len(_TURNS)
+                else:
+                    yield from horizontal_step(ex, state, landing, solid=_SOLID, avoid_caves=False,
+                                               plug_caves=False, before_action=before_action)
+                if self.check(state.st) != landing:
+                    raise blocked_access(kind, f"开凿后未确认站稳在 {landing}")
+                route.append(landing)
+                visited.add(landing)
+                supports.add((landing[0], landing[1] - 1, landing[2]))
+            raise blocked_access(kind, "已达地下结构通路的最大阶梯长度")
+        except (MineStepUnsafe, MiningToolUnavailable) as err:
+            raise blocked_access(kind, str(err)) from err
+        finally:
+            if state.world_scope() == self.scope and _connected(route):
+                record_mine_trail(state, route, scope=self.scope, dry_descent=True, surface_entry=True)
+                memo.record_landmark(kind, target, meta={"access_route": tuple(route), "access_complete": complete})

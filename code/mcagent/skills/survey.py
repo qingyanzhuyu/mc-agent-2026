@@ -10,9 +10,12 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
+from .buried_landmark import FINGERPRINTS as BURIED_FINGERPRINTS
 from .field import scan_blocks
 from .items import AIR, PASSABLE_COVER, bare, is_clear_space, is_safe_solid_floor
-from .landmark_nav import LandmarkRouteBlocked, available_landmark_anchors, walk_to_landmark_anchor
+from .landmark_nav import (
+    LandmarkRouteBlocked, approach_buried_structure, available_landmark_anchors, walk_to_landmark_anchor,
+)
 from .observations import observe_block
 from .registry import register
 from .scout_recovery import scout_trapped
@@ -795,15 +798,16 @@ class DiscoverStructure(Skill):
         for target_cell in sorted(available, key=lambda cell: eye_to_block_dist(st, cell)):
             if tried_blocked_route:
                 card_hit("C-414", f"结构探索改试 {structure} 备选锚点")
-            if eye_to_block_dist(st, target_cell) > 3.5:
-                approach = block_cell(_pick_approach_dest(ex, state, target_cell, cur_dim))
-                try:
+            try:
+                entered = yield from approach_buried_structure(ex, state, st, structure, target_cell, excavate=True)
+                if entered is None and eye_to_block_dist(st, target_cell) > 3.5:
+                    approach = block_cell(_pick_approach_dest(ex, state, target_cell, cur_dim))
                     yield from walk_to_landmark_anchor(ex, state, st, target_cell, label=structure, rng=2,
                                                        approach=approach)
-                except LandmarkRouteBlocked:
-                    st = state.st
-                    tried_blocked_route = True
-                    continue
+            except LandmarkRouteBlocked:
+                st = state.st
+                tried_blocked_route = True
+                continue
             st2 = state.st
             memo.record_biome(st2.get("biome", ""), pos=st2.get("pos"), dimension=cur_dim, observed_at=state.status_at)
             memo.record_landmark(structure, target_cell, dimension=cur_dim, meta={"visited": True})
@@ -819,6 +823,8 @@ class DiscoverStructure(Skill):
         req_dim = _REQUIRED_DIM[structure]
         if not memo.has_landmark(structure, dimension=req_dim): return f"尚未记录 {structure} 结构地标"
         if self._done: return ""
+        if structure in BURIED_FINGERPRINTS:
+            return f"尚未确认进入 {structure}"
         try:
             if any(eye_to_block_dist(_state_dict(state), cell) <= 16.0 for cell in memo.landmarks(structure, dimension=req_dim)): return ""
         except Replan:

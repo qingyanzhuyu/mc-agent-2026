@@ -100,16 +100,24 @@ def _mine_column(ex: Executor, pos: Sequence[int], *, force: bool = False,
     return _column_from_blocks(cells, mining_blocks(ex, cells, force=force, snapshot=blocks))
 
 
-def _safe_column(column: _ColumnSnapshot, solid: frozenset[str], *, cleared: bool = False) -> bool:
+def _safe_column(column: _ColumnSnapshot, solid: frozenset[str], *, cleared: bool = False,
+                 support_in: frozenset[str] | None = None) -> bool:
     (support, roof, head, body, feet), dry, _ = column
-    return (dry and support in solid and (roof in solid or roof in _CLEAR_AIR)
+    return (dry and support in (solid if support_in is None else support_in)
+            and (roof in solid or roof in _CLEAR_AIR)
             and all(name in _CLEAR_AIR or (not cleared and name in solid) for name in (head, body, feet)))
 
 
 def safe_mine_column(ex: Executor, pos: Sequence[int], *,
-                     solid: frozenset[str] = SOLID_SUPPORT, blocks: Mapping[Cell, dict] | None = None) -> bool:
+                     solid: frozenset[str] = SOLID_SUPPORT, force: bool = False,
+                     blocks: Mapping[Cell, dict] | None = None) -> bool:
     """Check the support, roof, three cuts and their four horizontal faces."""
-    return _safe_column(_mine_column(ex, pos, blocks=blocks), solid)
+    return _safe_column(_mine_column(ex, pos, force=force, blocks=blocks), solid)
+
+
+def mine_column_lacks_support(ex: Executor, pos: Cell, *, solid: frozenset[str]) -> bool:
+    """A dry column over open air can be bypassed; fluid or unknown blocks cannot."""
+    return _safe_column(_mine_column(ex, pos, force=True), solid, support_in=_CLEAR_AIR)
 
 
 def _best_allowed_pick(state: State, allowed: frozenset[str]) -> str | None:
@@ -462,6 +470,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
               plug_caves: bool = True,
               known_air: Collection[Sequence[int]] = (),
               spare_pick_reserved: Collection[tuple[int, int]] | None = None,
+              before_action: Callable[[dict, Cell | None], None] | None = None,
               ) -> Generator[dict, None, tuple[list[float] | None, Any]]:
     """Descend one column and pass the confirmed landing status to after_step.
 
@@ -472,6 +481,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     before_dig(cell) may yield; only False vetoes with MineStepUnsafe("budget").
     Guarded cuts do not collect drops, seal caves, or craft spare picks.
     An unconfirmed cut may be retried once at the original stance, with a fresh budget check.
+    before_action(status, cell) runs just before a cut; cell is None before descent.
     """
     if len(pos) != 3 or any(type(axis) is not int for axis in pos):
         raise Replan("阶梯落点需要三个整数坐标")
@@ -536,8 +546,11 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         return (grounded_at(status, origin) and guarded_status_ok(status)
                 and bool(status.get("ready")) and status.get("alive", True) and not state.in_safe_mode)
 
-    def dig_cut(target: list[int], collect: bool, *, retry: bool = False) -> Generator[dict, None, dict]:
+    def dig_cut(status: dict, cell: Cell, target: list[int], collect: bool, *,
+                retry: bool = False) -> Generator[dict, None, dict]:
         # Do not let drop pathfinding pull a guarded miner into a half-cut column.
+        if before_action is not None:
+            before_action(status, cell)
         try:
             with track_local_mutation(ex, state, target, dimension=str(start.get("dimension") or "overworld")):
                 if guarded or retry:
@@ -550,10 +563,11 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             raise
 
     def cut_with_confirmation(
-        cell: Cell, target: list[int], name: str, collect: bool, picks: frozenset[str], receipt_pick: str,
+        status: dict, cell: Cell, target: list[int], name: str, collect: bool,
+        picks: frozenset[str], receipt_pick: str,
     ) -> Generator[dict, None, dict]:
         try:
-            return (yield from dig_cut(target, collect))
+            return (yield from dig_cut(status, cell, target, collect))
         except Replan as exc:
             if failure(exc)[0] != "dig_unconfirmed":
                 raise
@@ -588,7 +602,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                             and (not guarded or block.get("harvest_tool_ok") is not False)
                             and recovery_status_ok(state.st)):
                         card_hit("C-506", "目标仍在且原站位安全，探矿阶梯仅补挖一次")
-                        return (yield from dig_cut(target, collect, retry=True))
+                        return (yield from dig_cut(status, cell, target, collect, retry=True))
             if _dry_name(block) in _CLEAR_AIR and recovery_status_ok(state.st):
                 card_hit("C-506", "探矿阶梯复查确认目标已清空，跳过补挖")
                 return {"dug": name, "confirmed_by": "get_block"}
@@ -734,7 +748,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             if required and not collect and name.endswith("_ore"):
                 card_hit("C-281", f"必切副矿 {name} 关闭挖掘内拾取")
         try:
-            result = yield from cut_with_confirmation(cell, target, name, collect, picks, receipt_pick)
+            result = yield from cut_with_confirmation(current, cell, target, name, collect, picks, receipt_pick)
         except MineStepUnsafe:
             raise
         except Replan as exc:
@@ -818,6 +832,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
             return "hurt"
         return None
 
+    if before_action is not None:
+        before_action(current, None)
     move_error = None
     try:
         # The column and its faces are checked. A wet landing must stop, not auto-route to shore.
