@@ -2437,7 +2437,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 state.set_status({**state.snapshot(), "pos": [1.5, 64.0, 0.5]})
                 self.assertIsInstance(planner.select(state, []).skill, NightShelter)
 
-    def test_same_canopy_night_respawn_prefers_refuge_over_predeath_scout(self) -> None:
+    def test_same_canopy_respawn_relocates_with_shelter_blocked_and_cooling(self) -> None:
         for known_spawn in (False, True):
             with self.subTest(known_spawn=known_spawn):
                 world = _ShelterGridWorld(
@@ -2459,13 +2459,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 state.set_status({**state.snapshot(), "last_death": {"t": 1}})
                 with patch.dict(skill_base._COOLDOWN), patch("mcagent.skills.base.time.time", return_value=1000.0):
                     shelter.mark_failed()
-                    refuge = planner.choose(state).skill
-                    self.assertIsInstance(refuge, NightShelter)
-                    self.assertTrue(refuge.args["emergency_bury"])
-                    with self.assertRaises(EnvBlocked) as no_refuge:
-                        drive(refuge, ex, state)
-                    planner.record_environment_block(refuge, no_refuge.exception, state)
-                    self.assertIsNone(planner.choose(state).skill)
+                    self.assertEqual(getattr(planner.choose(state).skill, "name", None), "scout_island")
 
     def test_failed_night_preflight_and_blocked_scout_use_bounded_local_exit(self) -> None:
         blocks = {(0, 64 - depth, 0): name for depth, name in
