@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import suppress
 import math
 import os
 import time
 
 from ..cardhit import card_hit
-from ..client import ApiError
-from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist, safety_proximity_hostile
+from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .buried_landmark import filter_buried_hits
 from .combat_control import entity_dead, world_stamp
@@ -24,7 +22,7 @@ from .furnace_lease import ensure_plank_fuel, lease_book_for
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome
-from .mine_return import ensure_crafting_table_ready, is_in_known_mine
+from .mine_return import ensure_crafting_table_ready
 from .nav import overlaps_player_aabb
 from .observations import completed_advancements, observation_state, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_status
@@ -33,7 +31,7 @@ from .recipes import RECIPES, craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
-    block_center, can_reach_block, eye_pos, eye_to_block_dist, eye_to_point_dist, feet_pos, ray_clear_to_point,
+    block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist,
 )
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
@@ -280,8 +278,7 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
 
 
 def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: bool = False,
-              reach: float = ENTITY_EYE_REACH, filt=None, priority=None, wake_on="chunk_moved",
-              buried_kind: str | None = None):
+              reach: float = ENTITY_EYE_REACH, filt=None, wake_on="chunk_moved", buried_kind: str | None = None):
     scan = scan_entities(ex, state, types, radius=radius) if entity else scan_blocks(ex, state, types, radius=radius, limit=12)
     if scan.get("ready") is False:
         raise Replan("世界加载尚未就绪")
@@ -294,8 +291,6 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
             raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格", wake_on=wake_on)
         return sorted(hits, key=lambda b: eye_to_block_dist(st, b["pos"]))
     targets = sorted((e for e in hits if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"]))
-    if priority is not None:
-        targets.sort(key=priority)
     if targets and eye_to_point_dist(st, targets[0]["pos"]) <= reach:
         return targets[0]
     terrain = _entity_stances(ex, st, targets, reach)
@@ -1097,254 +1092,34 @@ class CatchAquaticMob(_OverworldSkill):
         self._done = True
 
 
-_TAME_FOOD = {"wolf": ("bone",), "cat": ("cod", "salmon")}
-_TAME_MOUNTS = ("horse", "donkey", "llama", "trader_llama")
-TAMING_ENTITY_TYPES = (*_TAME_FOOD, *_TAME_MOUNTS)
-TAMING_RADIUS = 32
-_TAME_ADVANCEMENT = "husbandry/tame_an_animal"
-_MOUNT_POLL_S = 0.25
-_MOUNT_VERIFY_S = 1.5
-_MOUNT_BUDGET_S = 30.0
-
-
-def _taming_food(state, name):
-    return next((item for item in _TAME_FOOD.get(name, ()) if state.count(item)), None)
-
-
-def _untamed(entity):
-    hp = entity.get("health")
-    # §3.5 does not require taming/age metadata. Honor it when present;
-    # otherwise only a later entity update or the advancement can confirm success.
-    return not (
-        entity.get("tamed") or entity.get("baby") or entity.get("is_baby")
-        or (isinstance(hp, (int, float)) and hp <= 0)
-    )
-
-
-def _taming_hazard(state, status):
-    if (status.get("ready") is not True or status.get("alive") is False or state.hp <= 0
-            or any(status.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "is_sleeping"))):
-        return True
-    hostile = safety_proximity_hostile(state, status)
-    dist = hostile.get("dist")
-    return isinstance(dist, (int, float)) and dist <= effective_hostile_flee_dist(state, bare(hostile.get("name")))
-
-
-def _taming_site(state, status):
-    if (state.world_scope()[0] != "overworld" or status.get("on_ground") is not True or status.get("in_vehicle")
-            or state.is_in_sealed_shelter() or _taming_hazard(state, status)):
-        return None
-    try:
-        origin = feet_pos(status)
-    except Replan:
-        return None
-    return None if is_in_known_mine(state, origin) else origin
-
-
-def _empty_taming_hand(state, status):
-    # Java Edition requires an empty hand. §4.4 omitting item leaves the held item unchanged;
-    # §4.10 equips a carried item and cannot select an empty slot.
-    return not status.get("held", state.inventory.get("held"))
-
-
-def observed_taming_target(state, status, memo, *, radius=TAMING_RADIUS):
-    """Roadside evidence only. Never navigate to a persisted animal landmark."""
-    scope = state.world_scope()
-    rows = memo.recent_objective_entities(scope, max_age_s=20)
-    if not rows or (origin := _taming_site(state, status)) is None:
-        return None
-    mounts = _TAME_MOUNTS if _empty_taming_hand(state, status) else ()
-    for row in rows:
-        name = bare(row.get("name"))
-        if (name in mounts or _taming_food(state, name)) and _untamed(row):
-            if math.dist(origin, row["pos"]) <= radius and not memo.is_blocked(row["pos"], dimension=scope[0]):
-                return name
-    return None
-
-
-def _current_taming_target(ex, entity, radius=8):
-    rows = ex.client.get_entities(radius=radius, types=[bare(entity["name"])]).get("entities") or ()
-    return next((row for row in rows if row.get("id") == entity["id"] and row.get("pos")), None)
-
-
-def _taming_confirmed(ex, fresh):
-    return bool(fresh and fresh.get("tamed") is True) or (
-        hasattr(ex.client, "advancements") and _TAME_ADVANCEMENT in completed_advancements(ex)
-    )
-
-
-def _riding(status, entity_id):
-    return (status.get("in_vehicle") or {}).get("id") == entity_id
-
-
-def _dismount_taming(ex):
-    try:
-        return ex.dismount(stop_on=["death"])
-    except (ApiError, Replan) as exc:
-        if failure(exc)[0] != "not_in_vehicle":
-            raise
-        return {"dismounted": False}  # Bucked between status and action.
-
-
-def _watch_taming_ride(ex, state, entity, receipt, hp, hurt_at, deadline):
-    entity_id = entity["id"]
-    mounted = _riding(receipt, entity_id)
-    check_at = time.monotonic() + _MOUNT_VERIFY_S
-    while True:
-        st = state.refresh_status(ex.client, max_age_s=0)
-        if _taming_hazard(state, st) or state.hp < hp or state.last_hurt_at > hurt_at:
-            return st, False, False, True
-        mounted |= _riding(st, entity_id)
-        bucked = mounted and not st.get("in_vehicle") and st.get("on_ground") is True
-        now = time.monotonic()
-        if receipt.get("tamed") is True or bucked or now >= min(check_at, deadline):
-            if receipt.get("tamed") is True or _taming_confirmed(ex, _current_taming_target(ex, entity)):
-                return st, True, False, False
-            if bucked or now >= deadline or not mounted:
-                return st, False, bucked, False
-            check_at = now + _MOUNT_VERIFY_S
-        time.sleep(min(_MOUNT_POLL_S, check_at - now, deadline - now))
-        yield rec("observe_mount")
-
-
 @register
 class TameAnimal(_OverworldSkill):
-    name, description, goal = "tame_animal", "用骨头或生鱼驯服狼猫，或骑乘驯服马、驴与羊驼", "t2:tame"
+    name, description, goal = "tame_animal", "用骨头驯服狼或用生鳕鱼/鲑鱼驯服猫", "t2:tame"
     verified = "live"
-    params = {"radius": Param(int, "搜索动物半径", default=TAMING_RADIUS, min=8, max=64)}
+    params = {"radius": Param(int, "搜索动物半径", default=32, min=8, max=64)}
     _done_msg = "未确认动物驯服完成"
 
     @classmethod
     def blocked(cls, state) -> str:
-        if any(_taming_food(state, name) for name in _TAME_FOOD):
-            return ""
-        if _taming_site(state, state.st) is not None and _empty_taming_hand(state, state.st):
-            return ""
-        return "缺驯服食物，且未在安全干地空手站立"
+        return "" if any(state.count(f) >= 1 for f in ("bone", "cod", "salmon")) else "背包缺少驯服食物（bone/cod/salmon）"
 
-    @classmethod
-    def menu_entry(cls, state):
-        if reason := cls.blocked(state):
-            return reason, cls.params
-        observed = observed_taming_target(state, state.st, memo_for(state))
-        return ("" if observed else "附近未实见可驯服动物"), cls.params
+    def _delta_done(self, state, before: dict) -> bool: return any(state.count(f) < before.get(f, 0) for f in ("bone", "cod", "salmon"))
 
     def run(self, ex, state):
-        state.refresh_status(ex.client, max_age_s=0)
         self._begin(ex, state)
-        if _taming_site(state, state.st) is None:
-            raise Replan("未确认安全地表站位，暂缓驯服")
-        radius = self.args["radius"]
-        hp, hurt_at = state.hp, state.last_hurt_at
-        feedable = tuple(name for name in _TAME_FOOD if _taming_food(state, name))
-        mounts = _TAME_MOUNTS if _empty_taming_hand(state, state.st) else ()
-        ent = _scan_req(
-            ex, state, (*feedable, *mounts), radius, "附近未找到可驯服的坐骑或有对应食物的狼猫",
-            "visible_entity:tameable", entity=True, filt=_untamed,
-            priority=(lambda row: bare(row["name"]) in _TAME_MOUNTS) if feedable else None,
-        )
-        if _taming_site(state, state.st) is None or state.hp < hp or state.last_hurt_at > hurt_at:
-            raise Replan("搜索动物时出现危险，暂缓驯服")
-        if bare(ent["name"]) in _TAME_MOUNTS:
-            yield from self._ride_mount(ex, state, ent, radius)
-        else:
-            yield from self._feed_animal(ex, state, ent, radius)
-
-    def _feed_animal(self, ex, state, entity, radius):
-        hp, hurt_at = state.hp, state.last_hurt_at
-        yield from _approach(ex, state, entity["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
-        species = bare(entity["name"])
-        food = _taming_food(state, species)
-        fresh = _current_taming_target(ex, entity)
-        for attempt in range(4):
-            if food is None or not state.count(food):
-                break
-            st = state.refresh_status(ex.client, max_age_s=0)
-            if _taming_site(state, st) is None or state.hp < hp or state.last_hurt_at > hurt_at:
-                raise Replan("靠近狼猫时出现危险，停止投喂")
-            if not fresh or not _untamed(fresh) or not self._in_entity_reach(ex, st, fresh):
-                raise Replan("投喂前未重见触手可及的同一只狼猫")
-            if not attempt:
-                card_hit("C-613", f"安全近场实见 {species}，使用匹配食物驯服")
-            ev = yield from use_item_on(ex, state, entity["id"], food)
-            receipt = ev["receipt"]
-            if receipt.get("tamed") is not True:
-                fresh = _current_taming_target(ex, entity)
-            if receipt.get("tamed") is True or _taming_confirmed(ex, fresh):
-                self._done = True
-                return
-        raise Replan("投喂后未确认驯服")
-
-    @staticmethod
-    def _in_entity_reach(ex, st, entity):
-        target = entity["pos"]
-        return (eye_to_point_dist(st, target) <= ENTITY_EYE_REACH
-                and ray_clear_to_point(ex, eye_pos(st), target, passable=_PASSABLE))
-
-    def _ride_mount(self, ex, state, entity, radius):
-        entity_id = entity["id"]
-        scope = state.world_scope()
-        hp, hurt_at = state.hp, state.last_hurt_at
-        engaged = False
-        deadline = time.monotonic() + _MOUNT_BUDGET_S
-        try:
-            for attempt in range(10):
-                if time.monotonic() >= deadline:
-                    break
-                yield from _approach(ex, state, entity["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
-                st = state.refresh_status(ex.client, max_age_s=0)
-                if (_taming_site(state, st) is None or not _grounded(ex, st)
-                        or state.hp < hp or state.last_hurt_at > hurt_at):
-                    raise Replan("试乘前未确认安全干地或已受击")
-                if not _empty_taming_hand(state, st):
-                    raise Replan("主手未空，不能继续骑乘驯服")
-                fresh = _current_taming_target(ex, entity)
-                if not fresh or not _untamed(fresh) or not self._in_entity_reach(ex, st, fresh):
-                    raise Replan("试乘前未重见触手可及的同一坐骑")
-                if time.monotonic() >= deadline:
-                    break
-                if st.get("sneaking") or st.get("blocking"):
-                    _clear_posture(ex, state, sneak=False, shield=False)
-                engaged = True
-                card_hit("C-613", "被甩下后重试零材料骑乘" if attempt else "尝试零材料骑乘驯服")
-                receipt = ex.interact(entity_id=entity_id)
-                yield rec("interact", receipt, entity_id=entity_id)
-                st, tamed, bucked, danger = yield from _watch_taming_ride(
-                    ex, state, fresh, receipt, hp, hurt_at, deadline,
-                )
-                if _riding(st, entity_id) and st.get("alive") is not False:
-                    yield rec("dismount", _dismount_taming(ex))
-                engaged = False
-                if danger:
-                    card_hit("C-613", "骑乘中受击或遇险，停止驯服并交还避险")
-                    raise Replan("骑乘中受击或遇险，停止驯服并交还避险")
-                if tamed:
-                    land_by = time.monotonic() + _MOUNT_VERIFY_S
-                    while True:
-                        st = state.refresh_status(ex.client, max_age_s=0)
-                        if _taming_hazard(state, st) or state.hp < hp or state.last_hurt_at > hurt_at:
-                            raise Replan("下马时出现危险，交还避险")
-                        if not st.get("in_vehicle") and _grounded(ex, st):
-                            break
-                        if time.monotonic() >= land_by:
-                            raise Replan("坐骑已驯服，但未确认安全落地")
-                        time.sleep(_MOUNT_POLL_S)
-                        yield rec("observe_mount")
-                    self._done = True
-                    return
-                if not bucked:
-                    break
-                entity = _current_taming_target(ex, fresh, radius)
-                if not entity or not _untamed(entity):
-                    raise Replan("被甩下后未重见同一只可驯服坐骑")
-        finally:
-            # GeneratorExit cannot yield. Only release the vehicle this skill tried to mount.
-            if engaged:
-                with suppress(ApiError, Replan):
-                    st = state.refresh_status(ex.client, max_age_s=0)
-                    if state.world_scope() == scope and st.get("alive") is not False and _riding(st, entity_id):
-                        _dismount_taming(ex)
-        raise Replan("试乘预算耗尽或未成功上马，未确认驯服")
+        species = (["wolf"] if state.count("bone") >= 1 else []) + (["cat"] if state.count("cod") >= 1 or state.count("salmon") >= 1 else [])
+        ent = _scan_req(ex, state, tuple(species), self.args["radius"], "附近未找到可驯服的狼或猫", "visible_entity:tameable", entity=True, filt=lambda e: not e.get("tamed"))
+        yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=self.args["radius"])
+        food = "bone" if bare(ent["name"]) == "wolf" else ("cod" if state.count("cod") >= 1 else "salmon")
+        start_food, tamed = state.count(food), False
+        for _ in range(4):
+            if state.count(food) < 1: break
+            ev = yield from use_item_on(ex, state, ent["id"], food)
+            fresh = next((e for e in scan_entities(ex, state, bare(ent["name"]), radius=8)["entities"] if e["id"] == ent["id"]), None)
+            if (fresh and fresh.get("tamed")) or ev["receipt"].get("tamed") or (hasattr(ex.client, "advancements") and "husbandry/tame_an_animal" in completed_advancements(ex)):
+                tamed = True; break
+        if not tamed and state.count(food) >= start_food: raise Replan("投喂后未消耗食物且未确认驯服")
+        self._done = True
 
 
 @register
