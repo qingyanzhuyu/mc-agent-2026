@@ -1118,9 +1118,12 @@ def dig_with_recovery(
     stop_on: Sequence[str] | None = None,
     allow_step: bool = True,
     before_retry: Callable[[], Iterator[dict]] | None = None,
-    check_stance: Callable[[dict], None] | None = None,
+    check_stance: Callable[[dict], dict | None] | None = None,
 ) -> Generator[dict, None, dict]:
-    """§4.2 确认迟到的方块变化，或在安全站位原地/换位补挖一次。"""
+    """§4.2 确认迟到的方块变化，或在安全站位原地/换位补挖一次。
+
+    站位回调可返回补读后的状态；只校验时返回 None。
+    """
     if has_active_furnace_lease(state, pos):
         raise Replan(f"禁止挖掘活跃熔炉租约 {pos}")
     original = bare(target_name) if target_name is not None else bare(
@@ -1151,7 +1154,7 @@ def dig_with_recovery(
             st = state.refresh_status(ex.client, max_age_s=0)
             guard_interrupt()
             if check_stance is not None:
-                check_stance(st)
+                st = check_stance(st) or st
             if (not st.get("pos") or not st.get("ready") or not st.get("alive", True)
                     or st.get("on_ground") is not True or st.get("sneaking") or _wet(st)
                     or st.get("in_lava") or st.get("on_fire") or not _supported(ex, state, st["pos"])):

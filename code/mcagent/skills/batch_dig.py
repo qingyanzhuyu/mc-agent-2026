@@ -24,14 +24,15 @@ _STONE_DROPS = {"stone": "cobblestone", "deepslate": "cobbled_deepslate"}
 
 def _collect_nearby(
     ex: Executor, state: State, dug: list[tuple[Pos, str]], radius: float, dimension: str | None,
-    check_stance: Callable[[dict], None] | None,
+    check_stance: Callable[[dict], dict | None] | None,
 ) -> Iterator[dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
     cur = st.get("pos")
     if not cur or not st.get("ready") or not st.get("alive", True) or st.get("dimension") != dimension:
         return
     if check_stance is not None:
-        check_stance(st)
+        st = check_stance(st) or st
+        cur = st["pos"]
     sites = [(block_center(pos), _STONE_DROPS.get(name, name)) for pos, name in dug]
     eye = eye_pos(st)
     for drop in ex.client.get_entities(radius=radius, types=["item"]).get("entities") or []:
@@ -64,7 +65,7 @@ def _collect_nearby(
 
 def batch_dig_and_collect(
     ex: Executor, state: State, positions: Sequence[Pos], *, batch_size: int = 4, collect_radius: float = 6.0,
-    check_stance: Callable[[dict], None] | None = None,
+    check_stance: Callable[[dict], dict | None] | None = None,
     expected_pick: str | None = None,
 ) -> Iterator[dict]:
     """Dig ordered work-face cells from one stance per group (API §4.2).
@@ -89,7 +90,8 @@ def batch_dig_and_collect(
             if not cur or not st.get("ready") or not st.get("alive", True):
                 raise Replan("批量挖掘时角色未就绪")
             if check_stance is not None:
-                check_stance(st)
+                st = check_stance(st) or st
+                cur = st["pos"]
             if origin is None:
                 origin = (st.get("dimension"), tuple(cur))
             elif st.get("dimension") != origin[0]:

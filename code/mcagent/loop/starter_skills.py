@@ -26,6 +26,7 @@ from ..skills import escape, nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import REQUIRED, Param, Skill, failure, rec
 from ..skills.copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
+from ..skills.field import settle_local_status
 from ..skills.furnace_lease import has_active_furnace_lease
 from ..skills.items import (
     AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_axe, best_pickaxe, is_clear_space,
@@ -415,7 +416,7 @@ def _touches_fluid(ex: "Executor", pos, *, vc=None, dim: str = "overworld", name
 def _clear_los(
     ex: "Executor", state: "State", st: dict, target, *,
     max_clear: int = 2, reach: float = DIG_EYE_REACH, vc=None, dim: str = "overworld",
-    soft_only: bool = False, protect_fluids: bool = False, check_stance: Callable[[dict], None] | None = None,
+    soft_only: bool = False, protect_fluids: bool = False, check_stance: Callable[[dict], dict | None] | None = None,
 ) -> Generator[dict, None, bool]:
     """优先调用 `reach.clear_line_of_sight` 清理软遮挡，缺失时回退内联软方块清理。"""
     if eye_to_block_dist(st, target) > reach:
@@ -458,7 +459,12 @@ def _clear_los(
         if bname not in _SOFT_LOS_BLOCKS or _is_under_feet(cur, list(cell)) or protected_fn(cell):
             break
         if check_stance is not None:
-            check_stance(state.refresh_status(ex.client, max_age_s=0))
+            fresh = state.refresh_status(ex.client, max_age_s=0)
+            checked = check_stance(fresh)
+            if checked is not None and checked is not fresh and (
+                eye_to_block_dist(checked, cell) > reach or _is_under_feet(checked["pos"], cell)
+            ):
+                break
         try:
             yield from nav.dig_with_recovery(
                 ex, state, list(cell), collect=False, target_name=bname, allow_step=False, check_stance=check_stance,
@@ -4556,13 +4562,29 @@ class MineStone(Skill):
             return None
 
     @staticmethod
-    def _require_dry_surface_stance(st: dict) -> None:
-        if not _on_ground(st):
-            card_hit("C-468", "采石站位未干燥落地，挂起并等待干地")
-            raise EnvBlocked(
-                "采石站位未确认干燥落地，先登岸或落稳再采石",
-                missing_predicate="mine_stone_dry_stance", searched_volume="当前角色站位", wake_on="dry_ground",
-            )
+    def _require_dry_surface_stance(ex: "Executor", state: "State", st: dict, *, settle: bool = True) -> dict:
+        if _on_ground(st):
+            return st
+        if (settle and st.get("on_ground") is not True and st.get("ready") is True and st.get("alive") is True
+                and not any(st.get(k) for k in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))):
+            scope, epoch = state.world_scope(), ex._preempt_epoch
+            hp, hurt_at = state.hp, state.last_hurt_at
+            if state.in_safe_mode or (state.safety_intent or {}).get("severity") == "urgent":
+                raise Replan("采石等待落地前被安全层抢占")
+            landed = settle_local_status(ex, state)
+            if (ex._preempt_epoch != epoch or state.in_safe_mode
+                    or (state.safety_intent or {}).get("severity") == "urgent"
+                    or state.world_scope() != scope or landed.get("server") != st.get("server")
+                    or state.hp < hp or state.last_hurt_at > hurt_at):
+                raise Replan("采石等待落地时被抢占、受伤或世界状态变化")
+            if _on_ground(landed) and landed.get("pos"):
+                card_hit("C-523", "采石站位短等后确认干燥落地，继续作业")
+                return landed
+        card_hit("C-468", "采石站位未干燥落地，挂起并等待干地")
+        raise EnvBlocked(
+            "采石站位未确认干燥落地，先登岸或落稳再采石",
+            missing_predicate="mine_stone_dry_stance", searched_volume="当前角色站位", wake_on="dry_ground",
+        )
 
     @classmethod
     def _refresh_dry_surface_stance(cls, ex: "Executor", state: "State") -> tuple[dict, list[float]]:
@@ -4593,7 +4615,8 @@ class MineStone(Skill):
                     st, cur = _refresh_stance(ex, state, timeout_s=remaining)
                 except TimeoutError:
                     break
-        cls._require_dry_surface_stance(st)
+        # 此路径已有自己的 0.6s 等待预算，不再开启第二轮。
+        cls._require_dry_surface_stance(ex, state, st, settle=False)
         return st, cur
 
     @classmethod
@@ -4800,7 +4823,11 @@ class MineStone(Skill):
         if self.args["night_start"]:
             yield from self._mine_nearby_at_night(ex, state, st, cur)
             return
-        self._require_dry_surface_stance(st)
+
+        def check_surface_stance(status: dict) -> dict:
+            return self._require_dry_surface_stance(ex, state, status)
+
+        check_surface_stance(st)
         trail_scope = state.world_scope()
 
         state.refresh_inventory(ex.client)
@@ -4828,8 +4855,7 @@ class MineStone(Skill):
 
         def approach_stone(stone, dest, *, rng):
             nonlocal surface_move_fails, start_local_stair, stair_origin
-            stance = state.refresh_status(ex.client, max_age_s=0)
-            self._require_dry_surface_stance(stance)
+            stance = check_surface_stance(state.refresh_status(ex.client, max_age_s=0))
             move = self._move(ex, dest, rng=rng, timeout=self._APPROACH_TIMEOUT_S)
             stair_origin = None  # 即使失败也可能有部分位移。
             code = move.get("error_code")
@@ -4869,8 +4895,7 @@ class MineStone(Skill):
                     excluded_bonus_ores=COPPER_ORE_FAMILY,
                 )
                 if ores_mined:
-                    st, cur = _refresh_stance(ex, state)
-                    self._require_dry_surface_stance(st)
+                    st, cur = self._refresh_dry_surface_stance(ex, state)
                     dim = _dim_of(st)
                     cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
                     if self._collected(state, start_cobble) >= want:
@@ -4881,8 +4906,7 @@ class MineStone(Skill):
                     )
                     if copper_attempts:
                         copper_budget -= copper_attempts
-                        st, cur = _refresh_stance(ex, state)
-                        self._require_dry_surface_stance(st)
+                        st, cur = self._refresh_dry_surface_stance(ex, state)
                         dim = _dim_of(st)
                         cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             if stair_origin is not None:
@@ -5161,10 +5185,9 @@ class MineStone(Skill):
                     reobserve_target = True
                     yield from _clear_los(
                         ex, state, st, target, max_clear=1, reach=DIG_EYE_REACH, vc=vc, dim=dim,
-                        protect_fluids=True, check_stance=self._require_dry_surface_stance,
+                        protect_fluids=True, check_stance=check_surface_stance,
                     )
-                    st, cur = _refresh_stance(ex, state)
-                    self._require_dry_surface_stance(st)
+                    st, cur = self._refresh_dry_surface_stance(ex, state)
                 if not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
                     if local_only:
                         bad_positions.add(t_key)
@@ -5213,7 +5236,7 @@ class MineStone(Skill):
                             limit = min(limit, to_upgrade)
                 positions = self._stone_work_face(ex, st, cur, target, cands, limit, vc=vc, dim=dim)
                 for step in batch_dig_and_collect(
-                    ex, state, positions, check_stance=self._require_dry_surface_stance,
+                    ex, state, positions, check_stance=check_surface_stance,
                     expected_pick=bare(held.get("name")) if len(positions) > 1 else None,
                 ):
                     if step["op"] == "dig":

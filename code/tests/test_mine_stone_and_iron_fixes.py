@@ -195,18 +195,48 @@ class MineStoneSurfaceStanceTests(unittest.TestCase):
 
     def test_wet_or_airborne_start_does_not_approach_or_dig_exposed_stone(self):
         near, far = (1, 65, 0), (6, 64, 0)
-        for status in ({"in_water": True, "on_ground": False},
-                       {"submerged": True}, {"on_ground": False}):
+        for status in ({"in_water": True}, {"submerged": True}, {"in_lava": True},
+                       {"in_vehicle": {"id": 1, "name": "boat"}}, {}):
             for target in (near, far):
                 with self.subTest(status=status, target=target):
                     world = MineStoneGridWorld({target: "stone"})
-                    world.st.update(status)
+                    world.st.update(status, on_ground=False)
                     ex, state = world.session()
 
-                    with self.assertRaises(EnvBlocked):
+                    with (
+                        patch("mcagent.skills.field.time"),
+                        patch.object(world, "status", wraps=world.status) as status_read,
+                        self.assertRaises(EnvBlocked),
+                    ):
                         drive(MineStone(count=1), ex, state)
+                    if status:
+                        status_read.assert_called_once()
                     self.assertEqual(ex.acts, [])
                     self.assertEqual(world.blocks[target], "stone")
+
+    def test_stone_started_after_dry_downstep_waits_for_landing(self):
+        target = (1, 65, 0)
+        for wet_landing in (False, True):
+            with self.subTest(wet_landing=wet_landing):
+                world = MineStoneGridWorld({target: "stone"})
+                world.st["pos"] = [0.5, 65.0, -0.5]
+                ex, state = world.session()
+                ex.move_to(pos=[0.5, 64.0, 0.5])
+                world.st.update(pos=[0.5, 64.9, 0.5], on_ground=False, in_water=False)
+
+                def land(_delay):
+                    world.st.update(pos=[0.5, 64.0, 0.5], on_ground=True, in_water=wet_landing)
+
+                with patch("mcagent.skills.field.time.sleep", side_effect=land):
+                    if wet_landing:
+                        with self.assertRaises(EnvBlocked):
+                            drive(MineStone(count=1), ex, state)
+                        self.assertEqual(ex.acts, ["move_to"])
+                        self.assertEqual(world.blocks[target], "stone")
+                    else:
+                        drive(MineStone(count=1), ex, state)
+                        self.assertEqual(ex.acts, ["move_to", "dig"])
+                        self.assertEqual(state.count("cobblestone"), 1)
 
     def test_dry_downstep_settles_after_approach_and_mines_stone(self):
         target = (6, 64, 0)
@@ -312,6 +342,27 @@ class MineStoneSurfaceStanceTests(unittest.TestCase):
             drive(skill, ex, state)
         self.assertEqual(ex.acts, ["dig", "move_to"])
         self.assertEqual(world.blocks[target], "stone")
+
+    def test_unconfirmed_cut_retries_after_dry_recovery_move_lands(self):
+        target = (3, 65, 0)
+        world = MineStoneGridWorld({(0, 63, 0): "dirt", (1, 63, 0): "dirt", target: "stone"})
+        ex, state = world.session()
+        skill = MineStone(count=1)
+        with patch.object(world, "dig", side_effect=ApiError("dig_unconfirmed", "block still exists")):
+            self.assertFalse(skill.step(ex, state))
+        with patch("mcagent.skills.nav.sleep"):
+            self.assertFalse(skill.step(ex, state))
+        self.assertEqual(ex.acts, ["dig", "move_to"])
+        landing = world.st["pos"]
+        world.st.update(pos=[landing[0], landing[1] + 0.4, landing[2]], on_ground=False)
+
+        def land(_delay):
+            world.st.update(pos=landing, on_ground=True)
+
+        with patch("mcagent.skills.field.time.sleep", side_effect=land):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["dig", "move_to", "dig"])
+        self.assertEqual(state.count("cobblestone"), 1)
 
     def test_water_after_equipping_for_line_of_sight_cut_stops_the_cut(self):
         blocker, target = (1, 65, 0), (3, 65, 0)

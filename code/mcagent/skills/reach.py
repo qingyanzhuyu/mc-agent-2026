@@ -172,7 +172,7 @@ def settle_dry_landing(
 def clear_line_of_sight(
     ex: "Executor", state: "State", target_pos: Pos,
     *, max_clear: int = 2, reach: float = DIG_EYE_REACH, protected_fn: Optional[Callable[[list[int]], bool]] = None,
-    soft_only: bool = False, check_stance: Callable[[dict], None] | None = None,
+    soft_only: bool = False, check_stance: Callable[[dict], dict | None] | None = None,
 ) -> Generator[dict, None, bool]:
     """Clear safe blockers along the target ray; soft-only callers leave all hard blockers intact."""
     target = block_cell(target_pos)
@@ -236,16 +236,23 @@ def clear_line_of_sight(
         if needs_pick and blk.get("harvest_tool_ok") is False:
             return False
         if check_stance is not None:
-            check_stance(state.refresh_status(ex.client, max_age_s=0))
+            fresh = state.refresh_status(ex.client, max_age_s=0)
+            checked = check_stance(fresh)
+            if checked is not None and checked is not fresh and not _can_clear_block(
+                ex, checked, cache, cell, blk, name, reach=reach, dimension=dim,
+                protected_fn=protected_fn, soft_only=soft_only,
+            ):
+                return False
 
-        def check_clear_stance(fresh: dict) -> None:
+        def check_clear_stance(fresh: dict) -> dict:
             if check_stance is not None:
-                check_stance(fresh)
+                fresh = check_stance(fresh) or fresh
             if not fresh.get("pos") or not _can_clear_block(
                 ex, fresh, cache, cell, blk, name, reach=reach, dimension=dim,
                 protected_fn=protected_fn, soft_only=soft_only, names={},
             ):
                 raise Replan("清理视线补挖前方块不再安全可挖") from ApiError("out_of_reach")
+            return fresh
 
         try:
             for step in nav.dig_with_recovery(
