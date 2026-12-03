@@ -394,32 +394,39 @@ def _nearby_loot(ex, state, goals: dict[str, int], status):
                 view = taken["view"]
 
 
-def _recover_bonus_drop(ex, state, pos, item, before, stand_cell, protected, *, scope, epoch, hp, last_hurt):
+def _recover_ore_drop(
+    ex, state, pos, item, before, stand_cell, protected, *, scope, epoch, hp, last_hurt, allow_step=True,
+):
+    primary = item == "diamond"
+    label = "主钻" if primary else "副矿"
+    kind = "diamond_ore" if primary else "bonus_ore"
+
     def checked_stance(*allowed):
         status = _safe_status(ex, state, "overworld")
         cell = _cell(status["pos"])
         if (cell not in allowed or state.world_scope() != scope or ex._preempt_epoch != epoch
                 or state.hp < hp or state.last_hurt_at > last_hurt
                 or not all(_standing(ex, step) for step in protected[-2:])):
-            raise Replan("副矿掉落未入包，挖掘后安全站位或健康状态已变化")
+            raise Replan(f"{label}掉落未入包，挖掘后安全站位或健康状态已变化")
         return cell
 
     checked_stance(stand_cell)
-    card_hit("C-792", "副矿掉落未入包且仍在安全原站位，等 0.5 秒鲜读背包")
+    if not primary:
+        card_hit("C-792", "副矿掉落未入包且仍在安全原站位，等 0.5 秒鲜读背包")
     sleep(0.5)
     checked_stance(stand_cell)
     inventory = _fresh_inventory(ex, state)
     if state.count(item) > before:
         return True
 
-    yield rec("bonus_ore_drop_pending", pos=list(pos), item=item, dimension="overworld")
-    if not ((empty_slot_count(state) or 0) > 0 or _ore_stack_room(inventory, item)):
+    yield rec(f"{kind}_drop_pending", pos=list(pos), item=item, dimension="overworld")
+    if not allow_step or not ((empty_slot_count(state) or 0) > 0 or _ore_stack_room(inventory, item)):
         return False
     deadline = monotonic() + 4.0
 
     def approach(drop_pos):
         checked_stance(stand_cell)
-        if is_night_shelter_window(state.st):
+        if is_night_shelter_window(state.st) or not _standing(ex, stand_cell, force=True):
             return False
         x, y, z = _cell(drop_pos)
         sx, sy, sz = stand_cell
@@ -441,19 +448,21 @@ def _recover_bonus_drop(ex, state, pos, item, before, stand_cell, protected, *, 
         timeout = deadline - monotonic()
         if timeout <= 0:
             return False
-        card_hit("C-792", f"向已观测的 {item} 掉落迈一格拾取")
+        if not primary:
+            card_hit("C-792", f"向已观测的 {item} 掉落迈一格拾取")
         yield from forage_move(ex, _center(target), rng=0, timeout=timeout,
-                               reason="bonus_ore_pickup", stop_on=("hurt", "death"))
+                               reason=f"{kind}_pickup", stop_on=("hurt", "death"))
         if checked_stance(stand_cell, target) == target:
             # The next cut must resume on the same verified staircase or branch.
             if not _standing(ex, stand_cell, force=True):
-                raise Replan("副矿拾取后原站位已不安全")
+                raise Replan(f"{label}拾取后原站位已不安全")
             yield from forage_move(ex, _center(stand_cell), rng=0, timeout=4.0,
-                                   reason="bonus_ore_pickup_return", stop_on=("hurt", "death"))
+                                   reason=f"{kind}_pickup_return", stop_on=("hurt", "death"))
             checked_stance(stand_cell)
         return True
 
     yield from collect_visible_drops(ex, state, {item}, deadline=deadline, radius=4, max_targets=1, approach=approach)
+    checked_stance(stand_cell)
     return state.count(item) > before
 
 
@@ -562,7 +571,7 @@ def collect_bonus_ores(
                 max_blocks=1,
             )
         except DropNotCollected:
-            recovered = yield from _recover_bonus_drop(
+            recovered = yield from _recover_ore_drop(
                 ex, state, pos, drop_item, before, stand_cell, protected,
                 scope=scope, epoch=epoch, hp=hp, last_hurt=last_hurt,
             )
@@ -1914,9 +1923,21 @@ class MineDiamond(Skill):
                             or ore_preserved(ore, _cell(stand["pos"]))
                             or not _safe_excavation(ex, _cell(stand["pos"]), (ore,), path)):
                         raise Replan("换镐后钻矿的安全站位或可采性已经变化，请重新观察")
+                    before = state.count("diamond")
+                    scope, epoch = state.world_scope(), ex._preempt_epoch
+                    hp, last_hurt = state.hp, state.last_hurt_at
                     try:
                         yield from mine_block_batch(ex, state, (ore,), block_types=DIAMOND_ORES,
                                                     drop="diamond", count=1, max_blocks=1)
+                    except DropNotCollected:
+                        if not (yield from _recover_ore_drop(
+                            ex, state, ore, "diamond", before, _cell(stand["pos"]), path,
+                            scope=scope, epoch=epoch, hp=hp, last_hurt=last_hurt, allow_step=not night_work,
+                        )):
+                            raise
+                        card_hit("C-801", "主钻掉落经延迟复核或迈步拾取入包")
+                        yield rec("diamond_ore_drop_recovered", pos=list(ore), item="diamond",
+                                  gained=state.count("diamond") - before, dimension="overworld")
                     except Replan as exc:
                         code, _ = failure(exc)
                         if code in _DIAMOND_DIG_SKIPS:

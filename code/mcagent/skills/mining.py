@@ -14,6 +14,8 @@ from mcagent.cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
+from .camp_plan import empty_slot_count
+from .declutter import drop_junk_in_place
 from .items import (
     AIR, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, best_pickaxe,
     is_clear_space, stack_remaining_durability,
@@ -573,6 +575,11 @@ def _try_craft_spare_pick(
     def craft_here(item: str, qty: int, *, table_pos=None) -> Iterator[dict]:
         if craft_window_backoff_reason(state, item):
             raise WorksiteChanged()
+        state.refresh_inventory(ex.client)
+        if empty_slot_count(state) == 0:
+            yield from at_worksite(drop_junk_in_place(ex, state, target_slots=1), table_pos=table_pos)
+            if empty_slot_count(state):
+                card_hit("C-801", f"井下补镐合成 {item} 前就地清出空槽")
         yield from at_worksite(craft_recipe(ex, state, item, goal_qty=qty, table_pos=table_pos), table_pos=table_pos)
 
     dim = scope[0]
