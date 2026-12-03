@@ -165,7 +165,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
         self.assertEqual(planner.select(state, []).skill.name, "gather_food")
         self.assertEqual(planner.rules.choose_proactive_survival(state).skill.name, "gather_food")
 
-    def test_food_source_wakes_at_five_seconds_on_new_live_roadside_prey(self):
+    def test_food_source_wakes_when_new_roadside_prey_comes_near(self):
         now = 0.0
         world = _ForageFoodWorld(items={"stone_sword": 1})
         world.st.update(food=7, health=13)
@@ -194,6 +194,10 @@ class TestProactiveFoodReserve(unittest.TestCase):
             self.assertIsNone(planner.select(state, []).skill)
 
             now = 10.0
+            self.assertIsNone(planner.select(state, []).skill)
+            now = 10.1
+            world.entities[0]["pos"][0] = 24.5
+            loop._maybe_roadside_scan(force=True)
             retry = planner.select(state, []).skill
             self.assertIsNotNone(retry)
             drive(retry, ex, state)

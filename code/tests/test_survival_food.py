@@ -20,6 +20,7 @@ from mcagent.skills.survival_food import (
     FoodSourceBlocked, FoodSourceWait, GatherFood, cooked_food_restore, effective_food_restore,
 )
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from test_food_fallback_sources import ProvisionWorld
 from test_sprint1_survival_food import FoodWorld, _animal
@@ -88,7 +89,39 @@ class TestFurnacePlacement(unittest.TestCase):
         self.assertEqual(world.blocks[pos], "crafting_table")
         self.assertEqual(ex.acts, ["dig"])
 
-    def test_blocked_furnace_falls_back_to_daytime_hunt_even_with_enough_raw_stock(self):
+    def test_blocked_furnace_allows_hunt_but_defers_same_site_cook_only(self):
+        world = FoodWorld(
+            items={"coal": 1, "furnace": 1, "stone_sword": 1, "white_wool": 3},
+            entities=[_animal("chicken", 1, (2.5, 64, 0.5))],
+        )
+        ex, state = world.session()
+        now = 100.0
+        hunt = CampaignPlanner(mode="focus", focus_skill="gather_food",
+                               focus_args={"target_restore": 16, "cook": True, "hunt": True}, clock=lambda: now)
+        cook = CampaignPlanner(mode="focus", focus_skill="gather_food",
+                               focus_args={"target_restore": 16, "cook": True, "hunt": False}, clock=lambda: now)
+        skill = hunt.select(state, []).skill
+        self.assertIsInstance(skill, GatherFood)
+
+        with patch.object(voxel_cache_for(state), "_clock", new=lambda: now):
+            with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
+                with self.assertRaises(FoodSourceBlocked) as blocked:
+                    drive(skill, ex, state)
+            self.assertEqual(state.count("chicken"), 1)
+            self.assertEqual(state.count("cooked_chicken"), 0)
+            hunt.record_environment_block(skill, blocked.exception, state)
+            self.assertIsNone(hunt.select(state, []).skill)
+            self.assertIsNone(cook.select(state, []).skill)
+
+            world.blocks[(2, 64, 0)] = "furnace"
+            now += 15.0
+            retry = cook.select(state, []).skill
+            self.assertIsInstance(retry, GatherFood)
+            with patch("time.sleep"):
+                drive(retry, ex, state)
+            self.assertEqual(state.count("cooked_chicken"), 1)
+
+    def test_blocked_furnace_still_allows_daytime_hunt_with_enough_raw_stock(self):
         world = FoodWorld(
             items={"mutton": 3, "coal": 1, "furnace": 1, "stone_sword": 1, "white_wool": 3},
             entities=[_animal("cow", 1, (2.5, 64, 0.5))],
@@ -98,10 +131,40 @@ class TestFurnacePlacement(unittest.TestCase):
         self.assertTrue(skill.can_start(state))
 
         with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
-            drive(skill, ex, state)
+            with self.assertRaises(FoodSourceBlocked):
+                drive(skill, ex, state)
 
         self.assertEqual(state.count("beef"), 2)
+
+    def test_direct_food_gain_still_completes_when_hunted_meat_cannot_be_cooked(self):
+        world = FoodWorld(
+            items={"coal": 1, "stone_sword": 1, "white_wool": 3},
+            blocks={(-2, 64, 0): "sweet_berry_bush"},
+            block_props={(-2, 64, 0): {"age": 3}},
+            entities=[_animal("chicken", 1, (2.5, 64, 0.5))],
+        )
+        ex, state = world.session()
+        skill = GatherFood(target_restore=16, cook=True, hunt=True)
+
+        drive(skill, ex, state)
+
+        self.assertEqual(state.count("chicken"), 1)
+        self.assertEqual(state.count("sweet_berries"), 3)
         self.assertEqual(skill.verify_done(state), "")
+
+    def test_mixed_gather_cooks_its_new_hunt_before_completing(self):
+        world = FoodWorld(
+            items={"coal": 1, "stone_sword": 1, "white_wool": 3},
+            blocks={(-2, 64, 0): "furnace"},
+            entities=[_animal("chicken", 1, (2.5, 64, 0.5))],
+        )
+        ex, state = world.session()
+
+        with patch("time.sleep"):
+            drive(GatherFood(target_restore=16, cook=True, hunt=True), ex, state)
+
+        self.assertEqual(state.count("chicken"), 0)
+        self.assertEqual(state.count("cooked_chicken"), 1)
 
 
 class TestCookingOutput(unittest.TestCase):
@@ -466,6 +529,44 @@ class TestOpportunisticRabbitHunting(unittest.TestCase):
         rabbit["pos"] = [8.5, 64, 0.5]
         state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [rabbit])
         self.assertTrue(wait.wake_reason(state, state.snapshot(), now=10.0, read_only=True))
+
+
+class TestFoodSourceWait(unittest.TestCase):
+    def test_wait_filters_new_distant_prey_until_moved_or_aged(self):
+        chicken = _animal("chicken", 1, (35.5, 64, 0.5))
+        for distance, moved, elapsed, retry_local, wakes in (
+            (35, 0, 5, False, False),
+            (24.01, 0, 10, False, False),
+            (24, 0, 4.99, False, False),
+            (24, 0, 5, False, True),
+            (35, 15.99, 10, True, False),
+            (35, 16, 10, True, True),  # Still far after moving; the local-food timer is not due.
+            (35, 0, 89.99, False, False),
+            (35, 0, 90, False, True),
+        ):
+            with self.subTest(distance=distance, moved=moved, elapsed=elapsed):
+                world = FoodWorld()
+                _, state = world.session()
+                error = FoodSourceBlocked("无近场食源", seen_prey=set(), empty_scan=False, retry_local=retry_local)
+                wait = FoodSourceWait.observe(error, state, now=0.0, startup=False)
+                world.st["pos"][0] += moved
+                state.set_status(world.status())
+                chicken["pos"][0] = state.pos[0] + distance
+                state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos,
+                                                48, ("animal",), [chicken])
+                self.assertEqual(bool(wait.wake_reason(state, state.snapshot(), now=elapsed, read_only=True)), wakes)
+
+    def test_wait_without_a_failure_position_does_not_count_movement_from_zero(self):
+        world = FoodWorld(pos=(32.5, 64, 0.5))
+        _, state = world.session()
+        status = state.snapshot()
+        del state.st["pos"]
+        error = FoodSourceBlocked("无近场食源", seen_prey=set(), empty_scan=False)
+        wait = FoodSourceWait.observe(error, state, now=0.0, startup=False)
+        state.set_status(status)
+        chicken = _animal("chicken", 1, (67.5, 64, 0.5))
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [chicken])
+        self.assertFalse(wait.wake_reason(state, status, now=10.0, read_only=True))
 
 
 class TestDenseForage(unittest.TestCase):
