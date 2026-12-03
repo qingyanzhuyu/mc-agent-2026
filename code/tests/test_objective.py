@@ -69,12 +69,13 @@ class ObjectiveRankingTests(unittest.TestCase):
     def test_no_pumpkin_excludes_golem_even_if_smelting_could_start(self):
         golem = GOAL_MAP["summon_iron_golem"]
         ledger = (GOAL_MAP["smelt_iron"], golem)
+        completed = ("minecraft:story/iron_tools",)  # No current iron pick after a death.
         for head in (None, "pumpkin", "carved_pumpkin"):
             with self.subTest(head=head):
                 state = _state(stone_pickaxe=1, furnace=1, coal=1, **({head: 1} if head else {}))
-                candidates, _ = collect_objective_candidates(state, ledger=ledger)
+                candidates, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
                 self.assertEqual(golem.id in {c.goal_id for c in candidates}, head is not None)
-                ok, _ = validate_objective({"goal_id": golem.id}, state, ledger=ledger)
+                ok, _ = validate_objective({"goal_id": golem.id}, state, ledger=ledger, completed_advs=completed)
                 self.assertEqual(ok, head is not None)
 
     def test_empty_inventory_starts_wood_and_stone_instead_of_diamond_armor(self) -> None:
@@ -142,7 +143,8 @@ class ObjectiveRankingTests(unittest.TestCase):
     def test_unknown_wax_stays_suspended_until_hive_is_seen(self) -> None:
         wax = replace(GOAL_MAP["wax_on"], prereq_goals=(), est_cost_s=10)
         tools = replace(GOAL_MAP["iron_tools"], prereq_goals=())
-        state = _state(stone_pickaxe=1, shears=1, iron_ingot=6, stick=2, crafting_table=1)
+        # Rebuilding a lost iron pick with advanced loot still permits side opportunities.
+        state = _state(stone_pickaxe=1, obsidian=1, shears=1, iron_ingot=6, stick=2, crafting_table=1)
         planner = CampaignPlanner(strategy="rule", ledger=(wax, tools))
 
         candidates, suspended = collect_objective_candidates(state, ledger=(wax, tools))

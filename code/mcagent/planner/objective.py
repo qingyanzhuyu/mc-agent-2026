@@ -334,6 +334,7 @@ def campaign_tier_exclusions(
 ) -> dict[str, str]:
     """返回本拍战役不可选的战略根及原因；定向测试与战术展开不调用。"""
     from ..loop.goals import IRON_OR_BETTER_PICKS, goal_landmarks_satisfied
+    from ..skills.t2_overworld import MakeSignGlow
 
     pick = best_pickaxe(state)
     if (
@@ -360,20 +361,26 @@ def campaign_tier_exclusions(
                     pending.append(gid)
         return seen
 
-    side_roots = ("minecraft_trials_edition", "craft_decorated_pot_using_only_sherds", "heart_transplanter")
-    late = downstream("iron_tools", "mine_diamond", "form_obsidian", "enter_the_nether", "enchant_item", *side_roots)
+    late = downstream("iron_tools", "mine_diamond", "form_obsidian", "enter_the_nether", "enchant_item")
     late.remove("iron_tools")  # 铁镐是阶段出口，不屏蔽它本身。
     blocked = dict.fromkeys(late, "铁器阶段未解锁（需铁及以上镐、铁镐进度、钻石或黑曜石）")
-    if pick not in STONE_OR_BETTER_PICKS and "minecraft:story/upgrade_tools" not in completed_advs:
-        after_stone = downstream("upgrade_tools")
-        after_stone.remove("upgrade_tools")
-        for goal in ledger_map.values():
-            if goal.tier != "T0_PREP" and (goal.tier != "T1" or goal.id in after_stone):
-                blocked.setdefault(goal.id, "石器阶段未解锁（需石及以上镐或石镐进度）")
-    else:
-        for gid in side_roots:
-            if (goal := ledger_map.get(gid)) is not None and goal_landmarks_satisfied(goal, memo_for(state), state=state):
-                card_hit("C-512", f"石器期屏蔽已有地标的支线 {gid} 及其下游")
+    before_stone = pick not in STONE_OR_BETTER_PICKS and "minecraft:story/upgrade_tools" not in completed_advs
+    after_stone = downstream("upgrade_tools") if before_stone else ()
+    for goal in ledger_map.values():
+        if goal.id in blocked:
+            continue
+        if goal.tier not in ("T0_PREP", "T1"):
+            if goal.id == "make_sign_glow" and not state.inventory_dirty and not MakeSignGlow.blocked(state):
+                card_hit("C-546", "铁镐前放行持荧光墨囊且已知近场告示牌的直接机会")
+                continue
+            blocked[goal.id] = "铁器阶段未解锁（暂缓 T2–T4 支线）"
+            card_hit("C-546", f"铁镐前按 tier 屏蔽 {goal.tier} 支线")
+            if (not before_stone
+                    and goal.id in ("minecraft_trials_edition", "craft_decorated_pot_using_only_sherds", "heart_transplanter")
+                    and goal_landmarks_satisfied(goal, memo_for(state), state=state)):
+                card_hit("C-512", f"石器期屏蔽已有地标的支线 {goal.id} 及其下游")
+        elif goal.tier == "T1" and goal.id != "upgrade_tools" and goal.id in after_stone:
+            blocked[goal.id] = "石器阶段未解锁（需石及以上镐或石镐进度）"
     return blocked
 
 

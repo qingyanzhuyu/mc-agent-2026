@@ -32,9 +32,9 @@ _LANDMARK_SUPPORT = nav._HOP_SUPPORT | {"moss_block", "pale_moss_block", "soul_s
 
 
 class LandmarkRouteBlocked(EnvBlocked):
-    def __init__(self, label: str) -> None:
+    def __init__(self, label: str, *, cooling: bool = False) -> None:
         super().__init__(
-            f"地标 {label} 位于地下或地形阻隔，地表暂不可达",
+            f"地标 {label} 本区块路线冷却中" if cooling else f"地标 {label} 位于地下或地形阻隔，地表暂不可达",
             missing_predicate=f"reachable_landmark:{label}",
             searched_volume="地标锚点分段路线",
             wake_on="chunk_moved",
@@ -192,8 +192,18 @@ def _check_landmark_travel(state: State, st: dict) -> None:
         )
 
 
-def _cool_landmark_route(state: State, cell: Cell, dimension: str, label: str) -> LandmarkRouteBlocked:
-    memo_for(state).mark_unreachable(cell, dimension=dimension, category="landmark", error_code="route_blocked")
+def _landmark_region(state: State, st: dict, label: str) -> tuple[str, tuple[int, ...]]:
+    dimension, death_epoch, dimension_epoch = state.world_scope()
+    x, _, z = block_cell(feet_pos(st))
+    return f"landmark_route:{dimension}:{label}", (death_epoch, dimension_epoch, x // 16, z // 16)
+
+
+def _cool_landmark_route(state: State, st: dict, cell: Cell, dimension: str, label: str) -> LandmarkRouteBlocked:
+    memo = memo_for(state)
+    memo.mark_unreachable(cell, dimension=dimension, category="landmark", error_code="route_blocked")
+    key, chunk = _landmark_region(state, st, label)
+    memo.record_blocked_region(key, chunk, ttl_s=120.0)
+    card_hit("C-546", f"地标 {label} 路线受阻，冷却失败区块 120 秒")
     return LandmarkRouteBlocked(label)
 
 
@@ -241,7 +251,7 @@ def walk_to_landmark_anchor(
             _check_landmark_damage(st, after)
             _check_landmark_travel(state, after)
             card_hit("C-518", f"地标 {label} 分段无已观察到的干燥航点，冷却锚点 {cell}")
-            raise _cool_landmark_route(state, cell, scope[0], label)
+            raise _cool_landmark_route(state, after, cell, scope[0], label)
         if final and exact and st.get("on_ground") is not False and block_cell(cur) == block_cell(target):
             return
         if leg == 0 and not final:
@@ -261,7 +271,7 @@ def walk_to_landmark_anchor(
                     _check_landmark_damage(st, after)
                     _check_landmark_travel(state, after)
                     card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
-                    raise _cool_landmark_route(state, cell, scope[0], label) from err
+                    raise _cool_landmark_route(state, after, cell, scope[0], label) from err
             raise
         after = state.refresh_status(ex.client, max_age_s=0)
         _check_landmark_interruption(ex, state, scope, epoch)
@@ -281,7 +291,7 @@ def walk_to_landmark_anchor(
             if deep_final:
                 _check_landmark_travel(state, st)
                 card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
-                raise _cool_landmark_route(state, cell, scope[0], label)
+                raise _cool_landmark_route(state, st, cell, scope[0], label)
             raise nav.NavRouteBlocked("地标末段未到达接近范围")
         if distance - _horizontal_distance(cur, dest) < 1.0:
             attempted.add(block_cell(target))
@@ -359,9 +369,15 @@ def goto_known_landmark_or_biome(
     - 远距使用已确认可站立的航点，每次移动都先 yield，再复查状态。
     - 有可导航锚点但出行门槛不满足时挂起当前目标，而非回报未找到锚点。
     - 分段无干燥航点或高差末段确认受阻时冷却锚点；允许备选时改试其他未冷却锚点。
+    - 同区块重试受阻地标前检查 120 秒冷却；本次导航仍可尝试备选锚点。
     """
     st = state.refresh_status(ex.client, max_age_s=0)
     label_check = kinds if isinstance(kinds, str) else ",".join(str(k) for k in kinds)
+    if st.get("pos"):
+        key, chunk = _landmark_region(state, st, label_check)
+        if memo_for(state).is_region_blocked(key, chunk):
+            card_hit("C-546", f"本区块仍在冷却，跳过 {label_check} 地标重试")
+            raise LandmarkRouteBlocked(label_check, cooling=True)
     tried: set[Cell] = set()
     blocked = None
     while (anchor := select_landmark_anchor(state, st, kinds, min_dist=min_dist, excluded=tried)) is not None:

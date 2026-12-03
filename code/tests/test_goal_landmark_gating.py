@@ -52,7 +52,7 @@ class GoalLandmarkGatingTests(unittest.TestCase):
     def test_brush_armadillo_stays_out_of_planners_with_only_a_visited_badlands_record(self):
         goal = GOAL_MAP["brush_armadillo"]
         self.state.set_inventory({"items": [
-            {"name": "stone_pickaxe", "count": 1, "slot": 0},
+            {"name": "iron_pickaxe", "count": 1, "slot": 0},
             {"name": "brush", "count": 1, "slot": 1},
         ]})
         self.memo.record_biome("badlands")
@@ -106,9 +106,13 @@ class GoalLandmarkGatingTests(unittest.TestCase):
         self.assertEqual((focused[0].root_goal.id, focused[0].step_goal.id), (remove.id, smelt.id))
         menu, _ = collect_objective_candidates(self.state, ledger=ledger, completed_advs=smelt.done_advancements)
         self.assertEqual([goal.goal_id for goal in menu], [tools.id])
-        menu, _ = collect_objective_candidates(
-            self.state, ledger=ledger, completed_advs=smelt.done_advancements, exclude_goals={tools.id},
-        )
+        kwargs = dict(ledger=ledger, completed_advs=smelt.done_advancements, exclude_goals={tools.id})
+        menu, _ = collect_objective_candidates(self.state, **kwargs)
+        self.assertNotIn(remove.id, {g.goal_id for g in menu})
+        self.state.set_inventory({"items": [
+            *self.state.inventory["items"], {"name": "iron_pickaxe", "count": 1, "slot": 7},
+        ]})
+        menu, _ = collect_objective_candidates(self.state, **kwargs)
         self.assertIn(remove.id, {g.goal_id for g in menu})
 
     def test_dwell_counts_observation_intervals_not_time_away_or_duplicate_sample(self):
@@ -371,7 +375,8 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
                 drive(walk_to_landmark_anchor(ex, state, state.st, self.cell, label="trial_chambers"), ex)
             self._assert_parked(caught.exception)
             self.assertTrue(memo.is_blocked(self.cell, category="landmark", error_code="route_blocked"))
-            drive(landmark_nav.goto_known_landmark_or_biome(ex, state, "trial_chambers"), ex)
+            with self.assertRaisesRegex(EnvBlocked, "冷却"):
+                drive(landmark_nav.goto_known_landmark_or_biome(ex, state, "trial_chambers"), ex)
         waypoint.assert_called_once()
         self.assertEqual(ex.acts, [])
 
@@ -419,6 +424,54 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         self.assertTrue(memo.is_blocked(self.cell, category="landmark", error_code="route_blocked"))
         self.assertFalse(memo.is_blocked(self.cell, dimension="the_nether", category="landmark"))
         move.assert_called_once()
+
+    def test_deep_route_failure_cools_the_label_in_the_origin_chunk_for_120_seconds(self):
+        world = GridWorld(pos=(-1.5, 64, 0.5))
+        world.st["dimension"] = "overworld"
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("deep_dark", (1, 40, 0))
+        now = 1000.0
+
+        def approach(label):
+            return drive(landmark_nav.goto_known_landmark_or_biome(ex, state, label, min_dist=0), ex)
+
+        with (patch.object(memo, "_clock", side_effect=lambda: now),
+              patch.object(world, "move_to", side_effect=ApiError("path_not_found")) as move):
+            with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
+                approach("deep_dark")
+            move.assert_called_once()
+
+            # Another anchor for the same label cannot provoke a move from the same chunk.
+            memo.record_landmark("deep_dark", (1, 12, 0))
+            world.st["pos"] = [-2.5, 64, 0.5]
+            now += 119.99
+            with self.assertRaisesRegex(EnvBlocked, "冷却"):
+                approach("deep_dark")
+            move.assert_called_once()
+
+            now = 1120.0
+            with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
+                approach("deep_dark")
+            self.assertEqual(move.call_count, 2)
+
+            # Neither a different label nor a new origin chunk inherits the regional block.
+            memo.record_landmark("lush_caves", (1, 15, 0))
+            with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
+                approach("lush_caves")
+            world.st["pos"] = [0.5, 64, 0.5]
+            with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
+                approach("deep_dark")
+            self.assertEqual(move.call_count, 4)
+
+            # Returning to the same position after a dimension change makes a new scope.
+            for dim in ("the_nether", "overworld"):
+                world.st["dimension"] = dim
+                state.set_status(world.status())
+            memo.record_landmark("deep_dark", (1, -10, 0))
+            with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
+                approach("deep_dark")
+            self.assertEqual(move.call_count, 5)
 
     def test_deep_final_stall_after_a_surface_hop(self):
         blocks = {(x, 74, z): "stone" for x in range(-12858, -12807) for z in range(25704, 25707)}

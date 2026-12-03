@@ -29,7 +29,7 @@ class OpportunisticT2Tests(unittest.TestCase):
         for item, species in (("bone", "wolf"), ("cod", "cat"), ("salmon", "cat")):
             with self.subTest(item=item):
                 animal = {"id": 33, "name": species, "pos": [2.5, 64.0, 0.5]}
-                world = OverworldTestWorld(blocks=_flat_floor(), items={"stone_pickaxe": 1}, entities=[animal])
+                world = OverworldTestWorld(blocks=_flat_floor(), items={"iron_pickaxe": 1}, entities=[animal])
                 ex, state = world.session()
                 telemetry = []
                 now = 0.0

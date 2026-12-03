@@ -150,7 +150,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         self.assertIn("枢纽目标临时挂起", ctx.render())
 
     def test_no_local_opportunity_even_with_iron_and_a_bucket(self):
-        self.inventory(stone_pickaxe=1, iron_ingot=7, bucket=1)
+        self.inventory(stone_pickaxe=1, obsidian=1, iron_ingot=7, bucket=1)
         eligible, suspended = collect_objective_candidates(self.state)
         reasons = {row.goal_id: row.message for row in suspended}
         for gid, expected in {
@@ -297,7 +297,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
     def test_bee_goals_wait_for_hive_and_do_not_retreat_to_surface_from_mine(self):
         ids = ("safely_harvest_honey", "wax_on")
         ledger = tuple(GOAL_MAP[gid] for gid in ids)
-        self.inventory(stone_pickaxe=1, glass_bottle=1, campfire=1, shears=1)
+        self.inventory(iron_pickaxe=1, glass_bottle=1, campfire=1, shears=1)
         for gid in ids:
             self.assert_suspended_for_opportunity(gid, "site_seen:bee_nest", "未观测到可用蜂巢", ledger=ledger)
 
@@ -510,7 +510,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
 
     def test_honeycomb_bypasses_hive_check_only_for_wax_on(self):
         ledger = (GOAL_MAP["wax_on"], GOAL_MAP["safely_harvest_honey"])
-        self.inventory(stone_pickaxe=1, honeycomb=1, copper_block=1, glass_bottle=1, campfire=1)
+        self.inventory(iron_pickaxe=1, honeycomb=1, copper_block=1, glass_bottle=1, campfire=1)
         eligible, _ = collect_objective_candidates(self.state, ledger=ledger)
         self.assertEqual([row.goal_id for row in eligible], ["wax_on"])
         self.assert_suspended_for_opportunity(

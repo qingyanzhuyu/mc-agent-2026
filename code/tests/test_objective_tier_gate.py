@@ -11,7 +11,7 @@ from mcagent.skills.world_memo import memo_for
 
 
 _LATE_GOALS = {"shiny_gear", "enchant_item", "enter_the_nether", "obtain_ancient_debris"}
-_IRON_ERA_GOALS = {"smelt_iron", "iron_tools", "deflect_arrow", "lava_bucket", "tactical_fishing"}
+_IRON_ERA_GOALS = {"smelt_iron", "iron_tools", "deflect_arrow", "lava_bucket"}
 
 
 class ObjectiveTierGateTests(unittest.TestCase):
@@ -62,6 +62,47 @@ class ObjectiveTierGateTests(unittest.TestCase):
                     self.assertTrue(_IRON_ERA_GOALS <= goals, goals)
                 self.assertFalse((_LATE_GOALS | {"mine_diamond", "prep_diamond_pickaxe",
                                                  "form_obsidian"}) & goals, goals)
+
+    def test_side_tiers_wait_for_iron_even_with_materials_and_local_targets(self) -> None:
+        side_goals = {
+            "ride_a_boat_with_a_goat", "avoid_vibration", "follow_ender_eye", "throw_trident",
+            "obtain_sniffer_egg", "brush_armadillo", "tactical_fishing", "prep_ominous_bottle",
+        }
+        memo = memo_for(self.state)
+        for kind, pos in (("deep_dark", [6, 37, 0]), ("jagged_peaks", [6, 64, 0]),
+                          ("stronghold", [7, 36, 0]), ("warm_ocean_ruins", [8, 60, 0]),
+                          ("pillager_outpost", [12, 64, 0])):
+            memo.record_landmark(kind, pos)
+        memo.record_objective_entities(self.state.world_scope(), [
+            {"id": 3, "name": "armadillo", "pos": [3, 64, 0]},
+            {"id": 4, "name": "goat", "pos": [4, 64, 0]},
+            {"id": 5, "name": "cod", "pos": [4, 64, 0]},
+        ])
+        items = ("oak_boat", "brush", "trident", "bucket", "stone_sword")
+        # Leave independent post-iron core prioritization out of this phase-gate check.
+        self.set_items("iron_pickaxe", *items)
+        goals = self.candidates(exclude_goals=POST_IRON_CORE_GOALS)
+        self.assertTrue(side_goals <= goals, side_goals - goals)
+
+        self.set_items("stone_pickaxe", *items)
+        goals = self.candidates()
+        self.assertFalse(side_goals & goals, side_goals & goals)
+        self.assertTrue({"smelt_iron", "iron_tools"} <= goals, goals)
+        for goal_id in side_goals:
+            with self.subTest(goal_id=goal_id):
+                obj, errors = resolve_objective({"goal_id": goal_id}, self.state)
+                self.assertIsNone(obj)
+                self.assertTrue(any("铁器阶段" in error for error in errors), errors)
+
+    def test_sign_exception_requires_held_ink_and_a_nearby_sign(self) -> None:
+        self.set_items("stone_pickaxe", "glow_ink_sac")
+        self.assertNotIn("make_sign_glow", self.candidates())
+        memo_for(self.state).record_seen("sign", "oak_sign", [2, 64, 0])
+        self.assertIn("make_sign_glow", self.candidates())
+        self.state.invalidate_inventory()
+        self.assertNotIn("make_sign_glow", self.candidates())
+        self.set_items("stone_pickaxe")
+        self.assertNotIn("make_sign_glow", self.candidates())
 
     def test_live_iron_or_better_pick_unlocks_the_full_diamond_chain(self) -> None:
         for items, completed_advs in (
