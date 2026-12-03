@@ -738,7 +738,7 @@ class CooldownStateMachineTests(unittest.TestCase):
         self.assertEqual(scouts, ["flee"])
         self.assertIsNone(state.safety_intent)
 
-    def test_tier2_relocate_falls_back_to_emergency_escape_when_no_scout(self) -> None:
+    def test_tier2_skips_flee_without_scout_or_threat_and_switches_goals(self) -> None:
         clock = _FakeClock()
         client = _StubClient(pos=(0.0, 64.0, 0.0))
         state = _make_state(pos=(0.0, 64.0, 0.0))
@@ -764,8 +764,7 @@ class CooldownStateMachineTests(unittest.TestCase):
 
             def run(self, _ex, _state):
                 counts["escape"] += 1
-                yield rec("escape", {"n": counts["escape"]})
-                # 无实质脱困进展，应保留 Tier 2 状态并在冷却空转后进入 Tier 3。
+                yield rec("escape")
 
         class _WinB(Skill):
             name = "win_b"
@@ -803,7 +802,7 @@ class CooldownStateMachineTests(unittest.TestCase):
 
         self.assertEqual(res.stop_reason, "goal_reached")
         self.assertEqual(loop.failure_escalations, ["local_retry", "relocate", "goal_abandoned"])
-        self.assertEqual(counts["escape"], 1)
+        self.assertEqual(counts["escape"], 0)
         self.assertEqual(counts["win_b"], 1)
         self.assertLess(clock.total_slept, 10.0)
 

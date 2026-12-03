@@ -79,6 +79,7 @@ _FLEE_DIRECTIONS = tuple(
 )
 _WATER_DIRECTION_PENALTY = 22.0
 FLEE_MIN_HORIZONTAL_PROGRESS = 0.35
+FLEE_RELOCATE_MIN_HORIZONTAL = 2.0
 
 
 @dataclass(slots=True)
@@ -611,12 +612,17 @@ def _find_dry_shore(
     max_radius: int = 6,
     max_cols: int = 80,
     avoid_tips: bool = False,
+    min_horizontal: float = 0.0,
 ) -> Optional[Cell]:
     pos = st.get("pos")
     if not pos or len(pos) < 3:
         return None
     fx, fy, fz = block_cell(pos)
     all_cols = _shore_columns(max_radius)
+    if min_horizontal:
+        px, _, pz = pos
+        all_cols = (col for col in all_cols
+                    if math.hypot(fx + col[1] + 0.5 - px, fz + col[2] + 0.5 - pz) >= min_horizontal)
     cols: Iterable[tuple[int, int, int]] = islice(all_cols, max(0, max_cols))
     extra: Sequence[tuple[int, int, int]] = ()
     names: Mapping[Cell, str] = {}
@@ -3417,7 +3423,22 @@ def _flee_hostile(
         under = terrain_block(ex.client, (fx, fy - 1, fz), cache=cache, dimension=dim,
                               reason="坠落风险下当前支撑", need_props=_snow_props, opaque=False)
         if st.get("on_ground") is True and under is not None and is_safe_solid_floor(under):
-            return True
+            if st.get("in_vehicle") or st.get("in_lava") or st.get("on_fire") or state.is_in_sealed_shelter():
+                return False
+            dest = _find_dry_shore(
+                ex, st, cache, dim, set(), max_radius=3, min_horizontal=FLEE_RELOCATE_MIN_HORIZONTAL + 0.15,
+            )
+            if dest is None:
+                return False
+            scope = state.world_scope()
+            card_hit("C-630", "无敌怪且脚下已安全，尝试短距移到另一处已核实的干地")
+            target = [dest[0] + 0.5, float(dest[1]), dest[2] + 0.5]
+            yield rec("move_to", ex.move_to(pos=target, rng=0, timeout=4.0, retries=0, stop_on=("hurt", "death")),
+                      pos=target, purpose="flee_relocate")
+            after = _refresh_status(ex, state)
+            return (state.world_scope() == scope and after.get("alive") is not False
+                    and after.get("on_ground") is True
+                    and not any(after.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle")))
         safe_ground = _find_dry_shore(ex, st, cache, dim, set())
         if safe_ground is not None:
             # 必须使用 rng=0 真正踏上该实心安全格；rng=1 会在角色仍悬空于相邻 4 格坑口上方（距中心 1.0m）时 30ms 误报到达导致坠死

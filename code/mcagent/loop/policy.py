@@ -1649,7 +1649,7 @@ class RulePlanner:
         )
 
     def make_relocate_skill(self, state: State) -> Optional[Skill]:
-        """构造单次外迁/脱困技能（优先 `scout_island`，缺失时退回 `emergency_escape`）。"""
+        """构造单次外迁：常规探路、同坑挂起后的扇区换向，或确有敌怪时应急撤退。"""
         if is_underground(state):
             return (self.choose_urgent_survival_or_safe_mode(state)
                     or self._choose_surface_return(state, "地下不能用地表外迁技能")).skill
@@ -1661,7 +1661,19 @@ class RulePlanner:
         sc = self._try_make("scout_island", {"radius": sc_radius}, state)
         if sc is not None:
             return sc
-        return self._build_emergency_escape("flee", state)
+        st = state.snapshot()
+        if safety_proximity_hostile(state, st, filter_neutral=False):
+            return self._build_emergency_escape("flee", state)
+        blocked = self.environment_block(ScoutIsland.goal)
+        if (blocked is not None and blocked.missing_predicate == "safe_scout_route"
+                and blocked.wake_on == "pit_exit_or_inventory_changed"
+                and _on_ground(st) and not state.in_safe_mode and not state.is_in_sealed_shelter()):
+            survey = self._try_make(SurveyIsland.name, {"sectors": 2, "radius": sc_radius}, state)
+            if isinstance(survey, SurveyIsland):
+                survey.require_relocation = True
+                card_hit("C-630", "同坑探路挂起且无敌怪，改派必须确认位移的扇区换向")
+                return survey
+        return None
 
     def record_close_hurt_receipt(self, state: State, extra: dict) -> None:
         if _close_hostile(extra.get("nearest_hostile")):

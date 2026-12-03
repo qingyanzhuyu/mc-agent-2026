@@ -20,6 +20,7 @@ from .observations import observe_block
 from .registry import register
 from .scout_recovery import scout_trapped
 from .sightline import block_cell, eye_to_block_dist, feet_pos
+from .survival import _on_ground
 from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
 from .world_memo import SPIRAL_RING_RADII, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
@@ -577,6 +578,7 @@ def survey_sector(
 @register
 class SurveyIsland(Skill):
     name, description, goal, verified = "survey_island", "分扇区岛体检并登记结构与群系指纹", "survey:{dimension}", "live"
+    require_relocation = False  # Internal dispatch mode; ordinary surveys may complete by scanning.
     params = {
         "dimension": Param(str, "体检维度", default="overworld", choices=("overworld", "the_nether", "the_end")),
         "sectors": Param(int, "扇区数", default=4, min=1, max=8),
@@ -608,8 +610,18 @@ class SurveyIsland(Skill):
         cur = memo.get_spiral_cursor(dimension=dim)
         return cur["ring"] < len(SPIRAL_RING_RADII) - 1 or cur["sector"] < 8
 
+    @staticmethod
+    def _relocated(state, start, scope) -> bool:
+        st = state.st
+        if not _on_ground(st) or state.world_scope() != scope:
+            return False
+        x, _, z = feet_pos(st)
+        return math.hypot(x - start[0], z - start[2]) >= 2.0
+
     def run(self, ex, state):
         st, dim = _require_ready_dim(ex, state, self.args["dimension"])
+        if self.require_relocation:
+            start, scope = feet_pos(st), state.world_scope()
         sectors, radius, memo = self.args["sectors"], self.args["radius"], memo_for(state)
         spawn = memo.get_spawn(dimension=dim)
         anchor = (float(spawn[0]), float(spawn[1]), float(spawn[2])) if spawn is not None else feet_pos(st)
@@ -622,6 +634,8 @@ class SurveyIsland(Skill):
                 )
                 if isinstance(res, Mapping) and res.get("aborted_threat"):
                     raise Replan("扇区体检期间出现近身威胁或安全意图，立即让位脱险")
+                if self.require_relocation and self._relocated(state, start, scope):
+                    break
             if memo.get_spiral_cursor(dimension=dim)["ring"] == 0 and all(i in memo.done_sectors(dimension=dim) for i in range(sectors)):
                 memo.advance_spiral_cursor(dimension=dim, sectors_per_ring=1)
         else:
@@ -643,6 +657,8 @@ class SurveyIsland(Skill):
                     memo.clear_survey_spiral_block(dimension=dim)
                 cur = memo.advance_spiral_cursor(dimension=dim, steps=1 if any_progress else offset + 1)
                 any_progress = True
+                if self.require_relocation and self._relocated(state, start, scope):
+                    break
             if not any_progress:
                 latest = state.st or st
                 try:
@@ -659,6 +675,11 @@ class SurveyIsland(Skill):
                     searched_volume=f"{dim} 外扩 {sectors} 个扇区（配置半径 {radius} 格）",
                     wake_on="survey_spiral_ready",
                 )
+        if self.require_relocation:
+            state.refresh_status(ex.client, max_age_s=0)
+            if not self._relocated(state, start, scope):
+                card_hit("C-630", "扇区换向未确认干地水平位移，不能记为外迁完成")
+                raise Replan("扇区外迁未完成：未确认干地水平位移至少 2 格")
         self._completed_batch = True
 
     def verify_done(self, state, before_counts=None) -> str:

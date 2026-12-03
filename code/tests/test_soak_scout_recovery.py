@@ -68,6 +68,36 @@ class ScoutRecoveryTests(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
 
+    def test_tier_relocation_after_same_pit_block_requires_real_survey_movement(self):
+        for stationary in (False, True):
+            with self.subTest(stationary=stationary):
+                world = ScoutFailureWorld(blocks={(x, 70, 0): "grass_block" for x in range(9)})
+                world.st["pos"] = [0.5, 71.0, 0.5]
+                world.items["iron_pickaxe"] = 1
+                ex, state = world.session()
+                state.set_safety_intent({"kind": "heal"})
+                scout = make("scout_island")
+                planner = RulePlanner(ledger=())
+                blocked = EnvBlocked(
+                    "探索反复落在同一凹坑", missing_predicate="safe_scout_route",
+                    searched_volume="周围陆地", wake_on="pit_exit_or_inventory_changed",
+                )
+                planner.record_environment_block(scout, blocked, state)
+                scout.mark_failed()
+
+                relocation = planner.make_relocate_skill(state)
+                self.assertEqual(relocation.name, "survey_island")
+                self.assertIs(planner.environment_block(scout.goal), blocked)
+                if stationary:
+                    with patch.object(world, "move_to", return_value={"pos": [8.5, 71.0, 0.5]}):
+                        with self.assertRaisesRegex(Replan, "外迁未完成"):
+                            drive(relocation, ex, state)
+                    self.assertEqual(state.pos, [0.5, 71.0, 0.5])
+                else:
+                    drive(relocation, ex, state)
+                    self.assertGreaterEqual(state.pos[0], 4.5)
+                self.assertIn("move_to", ex.acts)
+
     def test_repeated_roofed_pit_landing_suspends_scout_until_conditions_change(self):
         world = _pit_world()
         # 建材顶板不在应急徒手开阶白名单；获取镐才能恢复这条路线。

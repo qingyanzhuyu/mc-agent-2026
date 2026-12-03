@@ -1,5 +1,7 @@
 """Short-range flee confirms observed retreat, not the last action's displacement."""
+import math
 import unittest
+from unittest.mock import patch
 
 from requests import ReadTimeout
 
@@ -41,6 +43,37 @@ class PursuitWorld(GridWorld):
 
 
 class FleeProgressTests(unittest.TestCase):
+    def test_no_hostile_flee_requires_observed_horizontal_relocation(self):
+        for outcome in ("stationary", "vertical_only", "moved"):
+            with self.subTest(outcome=outcome):
+                world = GridWorld(blocks={(x, 63, z): "stone" for x in range(-3, 4) for z in range(-3, 4)})
+                ex, state = world.session()
+                move_to = world.move_to
+
+                def move(*args, **kwargs):
+                    if outcome == "moved":
+                        return move_to(*args, **kwargs)
+                    if outcome == "vertical_only":
+                        world.st["pos"] = [0.5, 67.0, 0.5]
+                    return {"pos": list(kwargs["pos"])}  # Acknowledged, but /status disagrees.
+
+                skill = EmergencyEscape(intent="flee")
+                with patch.object(world, "move_to", side_effect=move):
+                    if outcome == "moved":
+                        drive(skill, ex, state)
+                        self.assertGreaterEqual(math.hypot(state.pos[0] - 0.5, state.pos[2] - 0.5), 2.0)
+                    else:
+                        with self.assertRaisesRegex(Replan, "水平位移不足"):
+                            drive(skill, ex, state)
+                self.assertEqual(ex.acts.count("move_to"), 1)
+
+    def test_no_hostile_flee_does_not_walk_off_only_observed_support(self):
+        world = GridWorld(blocks={(0, 63, 0): "stone"})
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "水平位移不足"):
+            drive(EmergencyEscape(intent="flee"), ex, state)
+        self.assertEqual(ex.acts, [])
+
     def test_low_health_flee_timeout_with_no_retreat_is_not_completed(self):
         for start_dist, after_dist in ((8.9, 8.9), (8.9, 9.1), (10.0, 10.0)):
             with self.subTest(start_dist=start_dist, after_dist=after_dist):

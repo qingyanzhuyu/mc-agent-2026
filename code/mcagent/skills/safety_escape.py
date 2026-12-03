@@ -371,6 +371,13 @@ class EmergencyEscape(Skill):
                 return ""
             hostile = safety_proximity_hostile(state, st, filter_neutral=False)
             if not hostile:
+                if self._start_hostile_dist is None and (start := self._start_pos) is not None:
+                    from .escape import FLEE_RELOCATE_MIN_HORIZONTAL
+
+                    pos = _valid_pos(st.get("pos"))
+                    if pos is None or math.hypot(pos[0] - start[0], pos[2] - start[2]) < FLEE_RELOCATE_MIN_HORIZONTAL:
+                        card_hit("C-630", "无敌怪起步的逃生未达到外迁位移，不记为完成")
+                        return "脱离未完成：无敌对生物时水平位移不足 2 格"
                 return ""
             if hostile is not st.get("nearest_hostile"):
                 st["nearest_hostile"] = hostile

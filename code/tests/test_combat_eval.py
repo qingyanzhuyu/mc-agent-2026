@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner
-from mcagent.runtime import Safety, SafetyMonitor
+from mcagent.runtime import Replan, Safety, SafetyMonitor
 from mcagent.skills.combat_eval import should_relog_clear_hostiles
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import GridWorld, drive
@@ -56,7 +56,8 @@ class CombatVerticalThreatTests(unittest.TestCase):
                 if name == "creeper":
                     escape = EmergencyEscape(intent="flee")
                     self.assertFalse(escape.can_start(state))
-                    drive(escape, ex, state)
+                    with self.assertRaisesRegex(Replan, "水平位移不足"):
+                        drive(escape, ex, state)
                     self.assertFalse(ex.acts)
 
     def test_keep_reachable_climbing_and_ranged_or_unverified(self):
