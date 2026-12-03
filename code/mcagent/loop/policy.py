@@ -50,8 +50,8 @@ from ..skills.nether_portal import (
 )
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_shelter import (
-    NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
-    is_night_pickaxe_window, is_night_shelter_window, pending_shelter_entry, safe_for_night_work,
+    BURY_MODE, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
+    is_night_pickaxe_window, is_night_shelter_window, night_respawn_eligible, pending_shelter_entry, safe_for_night_work,
     shelter_at_stance, shelter_entry_falling, shelter_entry_in_column, shelter_hazard, should_open_shelter,
     _CAP_BLOCK_ORDER,
 )
@@ -158,6 +158,7 @@ _CRITICAL_ESCAPE_HP = 4.0
 _HURT_RECEIPT_TTL_S = 1.0
 _SURVIVAL_SWORDS: tuple[str, ...] = ("stone_sword", "iron_sword", "diamond_sword", "netherite_sword")
 _PRE_MINE_WOOD_SKILLS = frozenset({"mine_stone", "smelt_iron", "mine_diamond"})
+_NIGHT_RESPAWN_EXPOSED_SKILLS = frozenset({"gather_wood", "scout_island", "survey_island", "mine_stone"})
 _PICKUP_STACK_ITEMS = {
     "smelt_iron": ("raw_iron",),
     "mine_diamond": ("diamond",),
@@ -1733,6 +1734,13 @@ class RulePlanner:
         skill = choice.skill
         if skill is None or choice.mine_recovery:
             return choice
+        if (not choice.safety_escape and skill.name in _NIGHT_RESPAWN_EXPOSED_SKILLS
+                and night_respawn_eligible(state)):
+            card_hit("C-664", f"拒绝已生成的夜死重生露天技能 {skill.name}")
+            guarded = self.choose_urgent_survival_or_safe_mode(state)
+            return replace(guarded or PlanDecision(None, "idle", "夜死重生，暂停露天任务"),
+                           objective=choice.objective, objective_source=choice.objective_source,
+                           objective_trigger=choice.objective_trigger)
         if (not choice.safety_escape and critical_food_shortage(state)
                 and food_sensitive_departure(skill, state, critical=True)):
             gated = (self._choose_surface_return(state, "残血无粮，先返地表补给")
@@ -1769,6 +1777,9 @@ class RulePlanner:
 
     def make_relocate_skill(self, state: State) -> Optional[Skill]:
         """构造单次外迁：常规探路、同坑挂起后的近场脱困或扇区换向、应急撤退。"""
+        if night_respawn_eligible(state):
+            guarded = self.choose_urgent_survival_or_safe_mode(state)
+            return guarded.skill if guarded is not None else None
         if is_underground(state):
             return (self.choose_urgent_survival_or_safe_mode(state)
                     or self._choose_surface_return(state, "地下不能用地表外迁技能")).skill
@@ -1925,7 +1936,7 @@ class RulePlanner:
             if physical_hazard:
                 return _wait_for_physical_escape(why)
             return PlanDecision(None, "idle", "接触火焰未解除，等待安全短控")
-        if not mine_wait and allow_scout:  # Scout may recurse into the mine exit or edit blocks on an unverified stance.
+        if not mine_wait and allow_scout and (physical_hazard or not night_respawn_eligible(state)):
             # 应急技能不可用或在冷却：优先换 scout 的地形脱困路线。
             radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
             sc = self._try_make("scout_island", {"radius": radius}, state)
@@ -2497,6 +2508,13 @@ class RulePlanner:
             card_hit("C-251", "同台阶暂不重派避难或普通作业，等待落脚证据")
         return PlanDecision(None, "idle", "避难进场未确认安全落脚，暂停普通作业")
 
+    def _choose_respawn_refuge(self, state: State) -> PlanDecision:
+        if (skill := self._try_make("night_shelter", {"emergency_bury": True}, state)) is not None:
+            card_hit("C-664", "本夜确认死亡且无甲无镐，优先派发紧急速埋或已知避险")
+            return PlanDecision(skill, "rule", "夜死重生无甲无镐，优先紧急避险", objective_deferred=True)
+        return PlanDecision(None, "idle", "夜死重生无甲无镐，暂停露天作业直到避险条件变化",
+                            safety_escape=True, objective_deferred=True)
+
     def choose_urgent_survival_or_safe_mode(self, state: State) -> Optional[PlanDecision]:
         """在一切目标之上的致命抢占脱险、生存补给、`safe_mode` 避险与软安全意图处理。"""
         self._last_selected_goal_id = None
@@ -2506,6 +2524,7 @@ class RulePlanner:
         if read_block is not None and st.get("in_water") and not st.get("submerged") and _low_oxygen(st, 6.0):
             read_block = cache(read_block)  # At most one read of the same head cell per decision.
         shelter = shelter_at_stance(state, st)
+        respawn = night_respawn_eligible(state)
         if shelter is None:
             if (entry := self._choose_unsettled_shelter(state, st, read_block=read_block)) is not None:
                 return entry
@@ -2556,6 +2575,8 @@ class RulePlanner:
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")
         if shelter is not None:
             return self._choose_shelter_work(state, st, shelter)
+        if respawn and not underground:
+            return self._choose_respawn_refuge(state)
         if underground:
             if _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated) is not None or state.in_safe_mode:
                 return self._choose_safety_escape(
@@ -3545,7 +3566,8 @@ class RulePlanner:
 
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
         opening = info.get("opening") or should_open_shelter(state, st)
-        if not self.target_goal and not info.get("opening") and not shelter_hazard(state, st):
+        if (info.get("kind") != BURY_MODE and not self.target_goal and not info.get("opening")
+                and not shelter_hazard(state, st)):
             if (sleep := choose_sleep_priority(self, state, st, first_iron=self.first_iron_rush(state))) is not None:
                 return sleep
         if opening:
@@ -4708,7 +4730,12 @@ class CampaignPlanner:
         assert self.focus_skill is not None
         self.rules.refresh_environment_blocks(state)
         st = state.snapshot()
-        if shelter_at_stance(state, st) is None:
+        refuge = shelter_at_stance(state, st)
+        if night_respawn_eligible(state) or (refuge is not None and refuge.get("kind") == BURY_MODE):
+            if (survival := self.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
+                self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+                return survival
+        if refuge is None:
             entry = self.rules._choose_unsettled_shelter(state, st, read_block=self.rules._read_block, allow_entry=False)
             if entry is not None:
                 self._last_selected_goal_id = self.rules._last_selected_goal_id = None
