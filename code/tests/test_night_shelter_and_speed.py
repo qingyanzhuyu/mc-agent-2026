@@ -2280,6 +2280,38 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIsNone(hold.skill)
         self.assertTrue(hold.safety_escape, hold.reason)
 
+    def test_thin_stone_over_water_gets_one_wider_night_relocation(self) -> None:
+        world = _ShelterGridWorld(
+            blocks={(x, y, 0): "stone" if y == 63 else "water"
+                    for x in (0, 1) for y in range(60, 64)},
+            items={"stone_pickaxe": 1}, tod_seq=[18000],
+        )
+        ex, state = world.session()
+        planner = RulePlanner(ledger=(), registry={name: REGISTRY[name] for name in ("night_shelter", "scout_island")})
+
+        # The first scout only moves 1.2 blocks within the same chunk.
+        for x, radius in ((0.5, 12), (1.7, 24)):
+            world.st["pos"] = [x, 64.0, 0.5]
+            state.set_status(world.status())
+            shelter = planner.choose(state).skill
+            self.assertIsInstance(shelter, NightShelter)
+            with self.assertRaises(NightShelterSiteBlocked) as failed:
+                drive(shelter, ex, state)
+            self.assertEqual(failed.exception.floor, "stone")
+            planner.record_environment_block(shelter, failed.exception, state)
+            if radius == 24:
+                state.set_status({**state.snapshot(), "nearest_hostile": {"name": "zombie", "dist": 11.0}})
+                self.assertTrue(planner.choose(state).safety_escape)
+                state.set_status(world.status())
+            decision = planner.choose(state)
+            self.assertIsNotNone(decision.skill, decision.reason)
+            self.assertEqual((decision.skill.name, decision.skill.args["radius"]), ("scout_island", radius))
+
+        self.assertNotIn("dig", ex.acts)
+        stalled = planner.choose(state)
+        self.assertIsNone(stalled.skill)
+        self.assertTrue(stalled.env_stalled, stalled.reason)
+
     def test_canopy_shelter_preflight_reopens_after_daybreak(self) -> None:
         world = _ShelterGridWorld(blocks={(0, 63, 0): "oak_leaves"}, tod_seq=[18000])
         ex, state = world.session()

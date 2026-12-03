@@ -1746,13 +1746,14 @@ def _safe_surface_target(
 
 
 class NightShelterSiteBlocked(EnvBlocked):
-    """选址或移位挂起时保留脚下方块，供夜间策略判断能否原地驻留。"""
+    """保留脚下方块及浅层水体证据，供夜间策略选择外迁。"""
 
     def __init__(
         self, message: str, *, floor: str, searched_volume: str, retry_after_s: float = 0.0,
-        route_blocked: bool = False,
+        route_blocked: bool = False, water_underfoot: bool = False,
     ) -> None:
         self.floor = floor
+        self.water_underfoot = water_underfoot
         super().__init__(
             message, missing_predicate="reachable_night_shelter_route" if route_blocked else "safe_night_shelter_site",
             searched_volume=searched_volume,
@@ -3604,13 +3605,14 @@ class NightShelter(Skill):
                 raise self._route_blocked("避难所入口", failed_entries)
             if any(not _block_name(blk) for blk in snap.values()):
                 raise Replan("挖洞避险预检未完成：缺少部分方块观测")
-            column = [_block_name(snap[(fx, fy - depth, fz)]) for depth in range(1, 5)]
+            column = [snap[(fx, fy - depth, fz)] for depth in range(1, 5)]
+            water_underfoot = _is_solid_non_fluid(column[0]) and any(_is_coastal_water(blk) for blk in column[1:])
             retry_after_s = _ROCK_SITE_RETRY_S if rock_floor and searched_rock else 0.0
             if retry_after_s:
                 card_hit("C-355", "无镐岩面首次未确认避险方案，允许同格短暂退避后复检")
             raise NightShelterSiteBlocked(
-                f"当前站位没有通过预检的避难所（脚下 y-1..y-4={','.join(column)}，有镐={has_pick}，封口块={inv_caps}）",
-                floor=column[0],
+                f"当前站位没有通过预检的避难所（脚下 y-1..y-4={','.join(map(_block_name, column))}，有镐={has_pick}，封口块={inv_caps}）",
+                floor=_block_name(column[0]), water_underfoot=water_underfoot,
                 searched_volume=("脚下四格及四向壁龛/阶梯/围盒出口"
                                  + ("、水平 6 格内干地" if searched_landing else "")
                                  + ("、12 格内岛内干地" if near_spawn or sand else "")

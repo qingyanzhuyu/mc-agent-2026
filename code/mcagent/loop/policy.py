@@ -3118,7 +3118,9 @@ class RulePlanner:
         if (shelter := self._try_make("night_shelter", {}, state)) is not None:
             return PlanDecision(shelter, "rule", f"夜间/黄昏主动挖洞封口避险 ({reason})")
         blocked_site = self.environment_block(NightShelter.goal)
-        floor = blocked_site.floor if isinstance(blocked_site, NightShelterSiteBlocked) else ""
+        site_block = blocked_site if isinstance(blocked_site, NightShelterSiteBlocked) else None
+        floor = site_block.floor if site_block is not None else ""
+        water_underfoot = site_block is not None and site_block.water_underfoot
         sealed = state.is_in_sealed_shelter()
         canopy_route_blocked = blocked_site is not None and str(blocked_site).startswith("树冠/悬空避难所移位")
         canopy_site = floor in AIR or floor.endswith("_leaves") or (not floor and canopy_route_blocked)
@@ -3143,9 +3145,15 @@ class RulePlanner:
             # Exposed sites can still use the short scout, subject to its own route suspension and cooldown.
             extra_shore_scout = shore_site and attempts == 1
             scout_limit = self._max_env_recovery_per_cell if blocked_ground else 1
-            if exposed_site or attempts < scout_limit or extra_shore_scout:
-                if (scout := self._try_make("scout_island", {"radius": 12}, state)) is not None:
-                    if extra_shore_scout:
+            if water_underfoot:
+                scout_limit = 2
+            if attempts < scout_limit or extra_shore_scout or (exposed_site and not water_underfoot):
+                wide_scout = water_underfoot and attempts == 1
+                if (scout := self._try_make("scout_island", {"radius": 24 if wide_scout else 12}, state)) is not None:
+                    if wide_scout:
+                        self._env_recovery_counts[cell] = 2
+                        card_hit("C-508", "短迁后脚下浅层仍有水，派发半径 24 格的外迁")
+                    elif extra_shore_scout:
                         self._env_recovery_counts[cell] = 2
                         card_hit("C-364", "新站位脚下是水且无法采石封洞，用一次额外短程外迁")
                     elif blocked_ground:
