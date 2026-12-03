@@ -1,4 +1,5 @@
 import unittest
+from functools import partial
 from unittest.mock import patch
 
 from requests import ReadTimeout
@@ -6,10 +7,11 @@ from requests import ReadTimeout
 from mcagent.client import ApiError
 from mcagent.loop.goals import check_item_expr
 from mcagent.loop.policy import RulePlanner
-from mcagent.loop.starter_skills import KNOWN_TABLES, MineStone, _WoodDigs, reset_world_memo
+from mcagent.loop.starter_skills import GatherWood, KNOWN_TABLES, MineStone, _WoodDigs, reset_world_memo
 from mcagent.runtime import Replan
 from mcagent.skills.base import failure
 from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.reach import settle_dry_landing
 from mcagent.skills.shelter_work import night_pickaxe_target
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
@@ -124,6 +126,85 @@ class WoodDigRecoveryTests(unittest.TestCase):
             self._cut({"on_ground": False}, {"on_ground": True, "health": 19})
         self.assertEqual(failure(caught.exception)[0], "replan")
         self.assertFalse(self.memo.is_blocked(self.target, category="wood"))
+
+
+class WoodTrunkRecoveryTests(unittest.TestCase):
+    lower, upper = (3, 66, 0), (3, 67, 0)
+
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def _gather(self, after_cut, *statuses):
+        world = self.world = RichGridWorld(blocks={
+            (0, 63, 0): "grass_block", (1, 63, 0): "grass_block",
+            (1, 64, 0): "short_grass", (-1, 62, 0): "grass_block",
+            (2, 63, 0): "grass_block", self.lower: "oak_log", self.upper: "oak_log",
+        })
+        ex, self.state = world.session()
+        cuts, updates = [], iter(())
+        read_status, dig, move_to = world.status, world.dig, world.move_to
+        drop = [2.5, 64.0, 0.5]
+
+        def read():
+            world.st.update(next(updates, {}))
+            return read_status()
+
+        def cut(pos, collect, *, stop_on):
+            nonlocal updates
+            result = dig(pos, collect=collect, stop_on=stop_on)
+            if not collect:
+                cuts.append(tuple(pos))
+            if len(cuts) == after_cut:
+                updates = iter(statuses)
+            return result
+
+        def entities(**kwargs):
+            return {"entities": [{"id": 1, "pos": drop, "item": f"oak_logx{len(cuts)}"}] if cuts else []}
+
+        def pick_up(*args, entity_id=None, pos=None, **kwargs):
+            if entity_id == 1:
+                world.items["oak_log"] = len(cuts)
+                pos = drop
+            return move_to(*args, pos=pos, **kwargs)
+
+        with (patch.object(world, "status", side_effect=read),
+              patch.object(world, "dig", side_effect=cut),
+              patch.object(world, "get_entities", side_effect=entities),
+              patch.object(world, "move_to", side_effect=pick_up),
+              patch("mcagent.loop.starter_skills.settle_dry_landing",
+                    partial(settle_dry_landing, sleep_fn=lambda _: None))):
+            drive(GatherWood(count=2)._gather_trunk(
+                ex, self.state, self.lower, "oak_log", 2, dim="overworld", vc=None,
+                wood_digs=_WoodDigs(ex, self.state, WorldResourceMemo(), None), excluded=lambda _: False,
+            ), ex)
+
+    def test_batch_collects_after_transient_airborne_or_safe_shift(self):
+        for after_cut in (1, 2):  # Before the next cut or before pickup.
+            for statuses in (
+                ({"on_ground": False}, {"on_ground": True}),
+                ({"pos": [1.5, 64.0, 0.5]},),
+            ):
+                with self.subTest(after_cut=after_cut, statuses=statuses):
+                    self._gather(after_cut, *statuses)
+                    self.assertEqual(self.state.count("oak_log"), 2)
+
+    def test_batch_uses_landing_position_to_skip_unreachable_top_but_collects_prefix(self):
+        self._gather(1, {"on_ground": False}, {"pos": [-0.1, 63.0, 0.5], "on_ground": True})
+        self.assertEqual(self.world.blocks[self.upper], "oak_log")
+        self.assertEqual(self.state.count("oak_log"), 1)
+
+    def test_batch_rejects_unsafe_stance_before_pickup(self):
+        for statuses in (
+            ({"on_ground": False},),
+            ({"on_ground": False}, {"on_ground": True, "health": 19}),
+            ({"pos": [1.5, 64.0, 1.5]},),  # Diagonal within range but no support.
+            ({"pos": [2.5, 64.0, 0.5]},),  # Solid support but outside the original worksite.
+        ):
+            with self.subTest(statuses=statuses):
+                with self.assertRaisesRegex(Replan, "同树干连挖站位或安全状态变化"):
+                    self._gather(2, *statuses)
+                self.assertEqual(self.state.count("oak_log"), 0)
 
 
 class PickaxeTableReadinessTests(unittest.TestCase):

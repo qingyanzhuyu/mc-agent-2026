@@ -3552,20 +3552,45 @@ class GatherWood(Skill):
         scope, server, epoch = state.world_scope(), st.get("server"), ex._preempt_epoch
         hp, hurt_at = st.get("health", 20), state.last_hurt_at
 
-        def check_site(status):
+        stance_cell = origin_cell
+        unsafe_stance = "同树干连挖站位或安全状态变化"
+
+        def check_safety(status):
             if (ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent"
                     or state.world_scope() != scope or status.get("server") != server or _dim_of(status) != dim
-                    or not _is_valid_pos3(status.get("pos")) or block_cell(status["pos"]) != origin_cell
-                    or status.get("on_ground") is not True
+                    or not _is_valid_pos3(status.get("pos"))
                     or not status.get("ready") or not status.get("alive", True) or state.in_safe_mode
                     or status.get("health", 20) < hp or state.last_hurt_at > hurt_at or nav._wet(status)
                     or any(status.get(flag) for flag in ("in_lava", "in_vehicle", "on_fire"))):
-                raise Replan("同树干连挖站位或安全状态变化")
+                raise Replan(unsafe_stance)
+
+        def check_site(status):
+            nonlocal stance_cell
+            check_safety(status)
+            settling = status.get("on_ground") is False
+            if settling:
+                status = settle_dry_landing(ex, state)
+                check_safety(status)
+            if status.get("on_ground") is not True:
+                raise Replan(unsafe_stance)
             if night_origin is not None:
                 _check_night_starter_stance(state, status, night_origin, radius=night_radius, min_health=night_hp)
+            landing = block_cell(status["pos"])
+            if landing != stance_cell:
+                if landing != origin_cell:
+                    # Bound the shift to the original worksite, not each successive footstep.
+                    dx, dy, dz = (land - start for land, start in zip(landing, origin_cell))
+                    if (dx * dx + dz * dz > 2 or abs(dy) > 1
+                            or not _safe_footing(_footing(ex, landing, force=True), SOLID_SUPPORT, allow_cover=True)):
+                        raise Replan(unsafe_stance)
+                    card_hit("C-799", "同树干连挖短移后确认新脚格干燥承重，继续作业")
+                stance_cell = landing
+            if settling:
+                card_hit("C-799", "同树干连挖短暂离地后确认安全落地，继续作业")
+            return status
 
         def can_cut(cell, status, *, force=False):
-            return (not _is_under_feet(origin, cell) and not _is_protected(cell, state=state)
+            return (not _is_under_feet(status["pos"], cell) and not _is_protected(cell, state=state)
                     and _can_dig_wood(ex, status, cell)
                     and _probe_block_name(ex, cell, vc=vc, dim=dim, force=force) == name
                     and not excluded(cell))
@@ -3589,7 +3614,7 @@ class GatherWood(Skill):
         for cell in positions:
             if dug:
                 st = state.refresh_status(ex.client, max_age_s=0)
-            check_site(st)
+            st = check_site(st)
             if not can_cut(cell, st, force=True):
                 break
             pos = list(cell)
