@@ -347,39 +347,6 @@ def _find_shore_in_ring(
     return None
 
 
-def _shore_water_sides(ex: "Executor", cache: Any, dim: str, shore: Cell) -> set[tuple[int, int]]:
-    x, y, z = shore
-    cells = [(x + dx, h, z + dz) for dx, dz in _CARDINALS for h in (y, y - 1)]
-    blocks = cache.get_blocks_batch(ex.client, cells, dimension=dim, require_snapshot=True)
-    sides = set()
-    for dx, dz in _CARDINALS:
-        body = blocks.get((x + dx, y, z + dz))
-        if _is_water_cell(body) or (_dry_shore_space(body) and _is_water_cell(blocks.get((x + dx, y - 1, z + dz)))):
-            sides.add((dx, dz))
-    return sides
-
-
-def _backed_shore(
-    ex: "Executor", cache: Any, dim: str, approach: Sequence[float], shore: Cell,
-    water_sides: set[tuple[int, int]], excluded: set[Cell] | None = None,
-) -> Optional[Cell]:
-    """Prefer continuing inland, including one step up onto a drier tread."""
-    x, y, z = shore
-    sx, sz = x + 0.5 - approach[0], z + 0.5 - approach[2]
-    directions = sorted(_CARDINALS, key=lambda d: -(sx * d[0] + sz * d[1]))
-    for dx, dz in directions:
-        if (dx, dz) in water_sides:
-            continue
-        for dy in (0, 1):
-            inland = (x + dx, y + dy, z + dz)
-            if ((excluded is None or inland not in excluded)
-                    and _is_dry_standable(cache, ex.client, inland, dim)
-                    and (dy == 0 or _dry_shore_space(_read_block(cache, ex.client, (x, y + 2, z), dim)))
-                    and len(_shore_water_sides(ex, cache, dim, inland)) < len(water_sides)):
-                return inland
-    return None
-
-
 def _find_dry_shore(
     ex: "Executor",
     st: dict,
@@ -389,7 +356,6 @@ def _find_dry_shore(
     *,
     max_radius: int = 6,
     max_cols: int = 80,
-    avoid_tips: bool = False,
 ) -> Optional[Cell]:
     pos = st.get("pos")
     if not pos or len(pos) < 3:
@@ -398,13 +364,6 @@ def _find_dry_shore(
     cols = islice(_shore_columns(max_radius), max(0, max_cols))
     for _, ring_cols in groupby(cols, key=lambda col: col[0]):
         columns = [(fx + dx, fz + dz) for _, dx, dz in ring_cols]
-        if avoid_tips:
-            cells = [(x, fy + dy, z) for x, z in columns for dy in (0, 1, -1)
-                     if (x, fy + dy, z) not in tried_shores]
-            for shore in _standable_shores(ex, cache, dim, cells):
-                if len(_shore_water_sides(ex, cache, dim, shore)) < 3:
-                    return shore
-            continue
         if (shore := _find_shore_in_ring(ex, cache, dim, fy, columns, tried_shores)) is not None:
             return shore
     return None
@@ -483,36 +442,22 @@ def _open_water_heading(
     return yaw, search, False
 
 
-def _find_step_cell(
-    ex: "Executor", st: dict, cache: Any, dim: str, tried_places: set[Cell], *, bank: Optional[Cell] = None,
-) -> Optional[Cell]:
+def _find_step_cell(ex: "Executor", st: dict, cache: Any, dim: str, tried_places: set[Cell]) -> Optional[Cell]:
     pos = _valid_vec3(st.get("pos"))
     if pos is None:
         return None
     fx, fy, fz = block_cell(pos)
-    directions: Sequence[tuple[int, int]] = _CARDINALS
-    if bank is not None:
-        sx, sz = bank[0] - fx, bank[2] - fz
-        directions = sorted((d for d in _CARDINALS if sx * d[0] + sz * d[1] > 0),
-                            key=lambda d: -(sx * d[0] + sz * d[1]))
-    allowed = _WATER_BLOCKS if bank is not None else _COVERED_CLEAR
     for sy in (fy, fy + 1):
         if sy > fy and st.get("submerged"):
             card_hit("C-368", "潜水时跳过头高垫脚层，保留水平通路")
             break
-        for dx, dz in directions:
+        for dx, dz in _CARDINALS:
             x, z = fx + dx, fz + dz
             cand = (x, sy, z)
-            if cand in tried_places or _covered_block_name(_read_block(cache, ex.client, cand, dim)) not in allowed:
+            if cand in tried_places or _covered_block_name(_read_block(cache, ex.client, cand, dim)) not in _COVERED_CLEAR:
                 continue
             if any(_covered_block_name(_read_block(cache, ex.client, (x, y, z), dim)) not in _COVERED_AIR
                    for y in (sy + 1, sy + 2)):
-                continue
-            if bank is not None and (
-                nav.overlaps_player_aabb(pos, cand) or is_protected_cell(cand)
-                or not can_reach_block(ex, st, cand, reach=PLACE_EYE_REACH,
-                                       passable=_COVERED_CLEAR, reject_waterlogged=True)
-            ):
                 continue
             for ox, oy, oz in ((0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
                 if _covered_floor(_read_block(cache, ex.client, (x + ox, sy + oy, z + oz), dim)):
@@ -832,41 +777,21 @@ def _water_landing(ex: "Executor", state: "State", st: dict, dim: str) -> tuple[
 
 
 def _approach_shore(
-    ex: "Executor", state: "State", st: dict, cache: Any, dim: str, shore: Cell, tried_shores: set[Cell], *,
-    covered: bool, keep_tread: bool, try_control: bool, under_hostile_fire: bool, stop_on: tuple[str, ...],
+    ex: "Executor", state: "State", st: dict, cache: Any, dim: str, shore: Cell, *,
+    covered: bool, keep_tread: bool, try_control: bool, timeout: float, stop_on: tuple[str, ...],
     retry_busy: Optional[Callable[[], bool]] = None,
-) -> Generator[dict, None, tuple[dict, Cell]]:
-    pos = _valid_vec3(st.get("pos"))
-    climbable = pos is not None and shore[1] <= block_cell(pos)[1] + 1
-    surface = bool(st.get("in_water") and st.get("submerged") is False)
-    target, rng, narrow = shore, 0.4, False
-    if surface and climbable and not (covered or keep_tread or under_hostile_fire):
-        water_sides = _shore_water_sides(ex, cache, dim, shore)
-        backed = _backed_shore(ex, cache, dim, pos, shore, water_sides, tried_shores) if water_sides else None
-        if backed is not None:
-            target, rng = backed, 1
-        elif len(water_sides) >= 3:
-            tried_shores.add(shore)
-            alternate = _find_dry_shore(ex, st, cache, dim, tried_shores, avoid_tips=True)
-            if alternate is None:
-                narrow = True  # Keep the only exit; just require the exact tread.
-            else:
-                shore = target = alternate
-                card_hit("C-365", "避开三面临水的窄岸尖，改向较宽干地")
-    tried_shores.add(shore)
+) -> Generator[dict, None, tuple[dict, bool]]:
     if try_control and not covered:
-        if narrow:
-            card_hit("C-365", "无更宽的岸格，仍尝试按键攀登唯一窄岸")
-        climbed = yield from nav_control.control_shore_climb(ex, state, shore, inland=not (keep_tread or narrow))
+        climbed = yield from nav_control.control_shore_climb(ex, state, shore, inland=not keep_tread)
         if climbed is not None:
-            return (state.snapshot() if climbed else _refresh_status(ex, state)), shore
+            return (state.snapshot(), True) if climbed else (_refresh_status(ex, state), False)
         st = state.snapshot()
         if not _water_escape_active(st, dim) or not (st.get("in_water") or st.get("submerged")):
-            return st, shore
+            return st, False
 
-    # Preserve the exact second-cell goal on hostile approaches or unclassified banks.
+    target = shore
     pos = _valid_vec3(st.get("pos"))
-    if pos is not None and target == shore and not (covered or keep_tread or narrow):
+    if pos is not None and not (covered or keep_tread):
         x, _, z = block_cell(pos)
         sx, y, sz = shore
         dx, dz = sx - x, sz - z
@@ -874,28 +799,15 @@ def _approach_shore(
             inland = (sx + (1 if dx > 0 else -1), y, sz) if abs(dx) >= abs(dz) else (
                 sx, y, sz + (1 if dz > 0 else -1),
             )
-            if inland not in tried_shores and _is_dry_standable(cache, ex.client, inland, dim):
+            if next(_standable_shores(ex, cache, dim, [inland]), None) is not None:
                 target = inland
                 card_hit("C-367", "寻路目标由水线退到已核验的第二格干地")
-    tried_shores.add(target)
-    if under_hostile_fire:
-        timeout = 2.2
-    elif not climbable:
-        timeout = 4.0
-    elif covered or keep_tread or not (st.get("in_water") and st.get("submerged") is False):
-        timeout = 5.0
-    else:
-        timeout = 7.5
-        card_hit("C-365", "无近敌的水面可攀岸点使用 7.5 秒寻路")
-    if rng == 1:
-        card_hit("C-365", "上岸寻路瞄准水线后方已核验干地")
-    else:
-        card_hit("C-379", "登岸寻路使用精确干燥脚格")
+    card_hit("C-379", "登岸寻路使用精确干燥脚格")
     yield from _move_to_bounded(
-        ex, [target[0] + 0.5, float(target[1]), target[2] + 0.5], rng=rng,
+        ex, [target[0] + 0.5, float(target[1]), target[2] + 0.5], rng=0.4,
         timeout=timeout, stop_on=stop_on, retry_busy=retry_busy,
     )
-    return _refresh_status(ex, state), shore
+    return _refresh_status(ex, state), False
 
 
 def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10) -> Generator[dict, None, bool]:
@@ -915,61 +827,17 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
     def active() -> bool:
         return _water_escape_active(st, dim)
 
-    def hostile_nearby() -> bool:
-        nh = st.get("nearest_hostile")
-        dist = nh.get("dist") if isinstance(nh, dict) else None
-        return ((isinstance(dist, (int, float)) and not isinstance(dist, bool) and dist <= 16.0)
-                or isinstance(state.get_recent_hurt(max_age_s=6.0), dict))
-
-    def check_landing(*, settling: bool = False) -> Optional[bool]:
+    def check_landing() -> Optional[bool]:
         nonlocal st
         st, landed = _water_landing(ex, state, st, dim)
-        if landed and not settling:
+        if landed:
             _OPEN_WATER_SEARCHES.pop(state, None)
         return landed
-
-    def finish_shore(approach: Sequence[float], *, advance: bool = True) -> Generator[dict, None, Optional[bool]]:
-        nonlocal st, steps_left
-        landed = check_landing(settling=True)
-        if landed is not True:
-            return landed
-        if not hostile_nearby():
-            feet = block_cell(st["pos"])
-            water_sides = _shore_water_sides(ex, cache, dim, feet)
-            if water_sides:
-                if advance and steps_left:
-                    inland = _backed_shore(ex, cache, dim, approach, feet, water_sides)
-                    if inland is not None:
-                        steps_left -= 1
-                        card_hit("C-365", "踩到水线落脚格，再精确前往岸内干地")
-                        yield from _move_to_bounded(
-                            ex, [inland[0] + 0.5, float(inland[1]), inland[2] + 0.5], rng=0.4,
-                            timeout=2.2, stop_on=("hurt", "death"), retry_busy=lambda: False,
-                        )
-                card_hit("C-365", "水线落地稍后复查，排除回弹入水")
-                time.sleep(0.45)
-                st = _refresh_status(ex, state)
-                return check_landing()
-        _OPEN_WATER_SEARCHES.pop(state, None)
-        return True
 
     def under_solid_roof() -> bool:
         pos = _valid_vec3(st.get("pos"))
         return bool(st.get("submerged") and pos is not None and _solid_overhead(
             lambda cell: _read_block(cache, ex.client, cell, dim), block_cell(pos),
-        ))
-
-    def place_shore_step(cell: Cell) -> Generator[dict, None, bool]:
-        tried_places.add(cell)
-        step_pos, block = list(cell), pick_placeable(state)
-
-        def remember_step() -> None:
-            nonlocal placed_shore
-            cache.invalidate(cell, dimension=dim)
-            placed_shore = (cell[0], cell[1] + 1, cell[2])
-
-        return (yield from _exec_step(
-            "place", lambda: ex.place(block, pos=step_pos), on_ok=remember_step, item=block, pos=step_pos,
         ))
 
     while True:
@@ -999,14 +867,13 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
             return check_landing() is True
 
         if placed_shore is None and shore_fails >= 2 and failed_shore is not None and not under_solid_roof():
-            approach = _valid_vec3(st.get("pos")) or failed_shore
             used, relocated = yield from nav_control.control_swim_along_shore(
                 ex, state, failed_shore, max_steps=steps_left + 1,
             )
             st = state.snapshot()
-            steps_left -= max(0, used - 1)
             if not relocated:
-                return (yield from finish_shore(approach)) is True
+                return check_landing() is True
+            steps_left -= used - 1
             tried_shores.clear()
             failed_shore, shore_fails = None, 0
             continue
@@ -1044,15 +911,9 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     shore = _find_safe_dry_shore_away(ex, st, cache, dim, threats, tried_shores=tried_shores)
                 if shore is None:
                     shore = _find_dry_shore(ex, st, cache, dim, tried_shores)
-            # Only high banks retain the second attempt that gates long lateral relocation.
-            if shore is None and failed_shore is not None and cur_fy is not None and _is_dry_standable(
-                cache, ex.client, failed_shore, dim,
-            ):
-                if failed_shore[1] > cur_fy + 1:
-                    shore = failed_shore
-                else:
-                    card_hit("C-365", "已试过的低岸唇不原地重撞")
-                    failed_shore = None
+            # Give another observed landing priority; retry only when this is the lone shore.
+            if shore is None and failed_shore is not None and _is_dry_standable(cache, ex.client, failed_shore, dim):
+                shore = failed_shore
             shore_climbable = shore is not None and (cur_fy is None or shore[1] <= cur_fy + 1)
             if not shore_climbable and st.get("submerged"):
                 if under_solid_roof():
@@ -1075,7 +936,22 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                 if step_cell is None and not bank_dug:
                     soft_dig = _find_soft_bank_dig_cell(ex, st, cache, dim, tried_digs, tried_places)
             if step_cell is not None:
-                yield from place_shore_step(step_cell)
+                tried_places.add(step_cell)
+                step_pos = list(step_cell)
+                block = pick_placeable(state)
+
+                def remember_step() -> None:
+                    nonlocal placed_shore
+                    cache.invalidate(step_cell, dimension=dim)
+                    placed_shore = (step_cell[0], step_cell[1] + 1, step_cell[2])
+
+                yield from _exec_step(
+                    "place",
+                    lambda: ex.place(block, pos=step_pos),
+                    on_ok=remember_step,
+                    item=block,
+                    pos=step_pos,
+                )
             elif soft_dig is not None:
                 bank_dug = True
                 card_hit("C-367", "无可用低岸与垫脚，单次开凿已验证的脱困台阶")
@@ -1088,7 +964,9 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     pos=dig_pos,
                 )
             elif shore is not None:
+                tried_shores.add(shore)
                 covered = under_solid_roof()
+                # A failed control press counts as an approach. The next try uses the pathfinder.
 
                 def retry_busy() -> bool:
                     nonlocal st, steps_left
@@ -1108,14 +986,17 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                 ):
                     card_hit("C-362", "水下有溺水风险，登岸寻路不中断于掉血")
                     stop_on = ("death",)
-                keep_tread = shore in tried_digs or (shore[0], shore[1] - 1, shore[2]) in tried_places
-                st, shore = yield from _approach_shore(
-                    ex, state, st, cache, dim, shore, tried_shores, covered=covered, keep_tread=keep_tread,
-                    try_control=shore_climbable and shore != failed_shore, under_hostile_fire=under_hostile_fire,
+                st, climbed = yield from _approach_shore(
+                    ex, state, st, cache, dim, shore, covered=covered,
+                    keep_tread=(shore[0], shore[1] - 1, shore[2]) in tried_places,
+                    try_control=shore_climbable and shore != failed_shore,
+                    timeout=2.2 if under_hostile_fire else (5.0 if shore_climbable else 4.0),
                     stop_on=stop_on, retry_busy=retry_busy,
                 )
-                approach = p_cur or shore
-                landing = yield from finish_shore(approach, advance=not keep_tread)
+                if climbed and active():
+                    _OPEN_WATER_SEARCHES.pop(state, None)
+                    return True
+                landing = check_landing()
                 if landing is not None:
                     return landing
                 shore_fails = shore_fails + 1 if shore == failed_shore else 1
@@ -1124,27 +1005,6 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     st, steps_left, stone_attempted = yield from _escape_covered_water(
                         ex, state, st, cache, dim, steps_left, stone_attempted, protected_steps=tried_places,
                     )
-                elif (shore_climbable and steps_left and not (covered or using_step or under_hostile_fire)
-                      and st.get("in_water") and st.get("submerged") is False and not hostile_nearby()):
-                    state.refresh_inventory(ex.client)
-                    if total_placeable(state) and (
-                        step_cell := _find_step_cell(ex, st, cache, dim, tried_places, bank=failed_shore)
-                    ) is not None:
-                        steps_left -= 1
-                        card_hit("C-365", "登岸失败，在朝岸的水格放一块可攀台阶")
-                        placed = yield from place_shore_step(step_cell)
-                        st = _refresh_status(ex, state)
-                        if placed or not active() or not steps_left or hostile_nearby():
-                            continue
-                    slid = yield from nav_control.control_shore_slide(ex, state, failed_shore)
-                    st = state.snapshot()
-                    if slid is not None:
-                        steps_left -= 1
-                        if slid:
-                            shore_fails = 0  # Rescan from here, retaining rejected shore cells.
-                        landing = yield from finish_shore(approach)
-                        if landing is not None:
-                            return landing
                 continue
             elif control_unsupported:
                 break
@@ -3393,12 +3253,13 @@ def _flee_hostile(
                             continue
 
             if target is not None:
+                tried_shores_flee.add(target)
                 keep_tread = (target[0], target[1] - 1, target[2]) in protected_steps
                 if keep_tread:
                     card_hit("C-367", "避敌水中垫脚后直接登该格上方，避免先游走")
-                st_cur, _ = yield from _approach_shore(
-                    ex, state, st_cur, cache, dim, target, tried_shores_flee, covered=False, keep_tread=keep_tread,
-                    try_control=target != failed_shore, under_hostile_fire=True, stop_on=("death",),
+                st_cur, climbed = yield from _approach_shore(
+                    ex, state, st_cur, cache, dim, target, covered=False, keep_tread=keep_tread,
+                    try_control=target != failed_shore, timeout=2.2, stop_on=("death",),
                 )
                 shore_fails = shore_fails + 1 if target == failed_shore else 1
                 failed_shore = target

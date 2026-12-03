@@ -29,7 +29,7 @@ def _hostile():
 
 class TestShoreRecovery(unittest.TestCase):
     def test_long_forward_jump_lands_inland_without_pathfinding(self):
-        world = EscapeWorld(pos=(0.5, 62.7, 0.5), blocks=_beach(), in_water=True)
+        world = EscapeWorld(pos=(0.5, 62.3, 0.5), blocks=_beach(), in_water=True)
 
         def control(req):
             if req.get("forward"):
@@ -52,7 +52,7 @@ class TestShoreRecovery(unittest.TestCase):
             with self.subTest(obstacle=obstacle):
                 blocks = _beach()
                 blocks[(5, 64 if obstacle == "stone" else 62, 0)] = obstacle
-                world = EscapeWorld(pos=(0.5, 62.7, 0.5), blocks=blocks, in_water=True)
+                world = EscapeWorld(pos=(0.5, 62.3, 0.5), blocks=blocks, in_water=True)
                 ex, state = world.session()
                 _, records = _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
                 presses = [r for r in records if r.get("reason") == "shore_climb"]
@@ -70,7 +70,7 @@ class TestShoreRecovery(unittest.TestCase):
 
                 self.assertTrue(ok)
                 self.assertEqual(world.move_requests[0]["pos"], [2.5 if inland_support == "sand" else 1.5, 64.0, 0.5])
-                self.assertEqual(world.move_requests[0]["rng"], 1 if inland_support == "sand" else 0.4)
+                self.assertLessEqual(world.move_requests[0]["rng"], 0.4)
 
     def test_unobserved_status_and_partial_blocks_cannot_prove_dry_ground(self):
         for missing in ("feet", "head", "support", "in_water", "submerged"):

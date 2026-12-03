@@ -1671,8 +1671,6 @@ _MOVE_DEFAULT_MAX_S = 22.0
 _MOVE_EXPLICIT_MAX_S = 30.0
 _MOVE_STARTUP_GRACE_S = 4.5  # v1.3.21 寻路启动期 thinkTimeout=4s
 _MOVE_STILL_WINDOW_S = 4.0
-_WATER_MOVE_STARTUP_GRACE_S = 7.0
-_WATER_MOVE_STILL_WINDOW_S = 5.0
 _MOVE_STILL_DIST = 0.35
 RECENT_MOVE_STALL_S = 60.0
 
@@ -1728,51 +1726,26 @@ class _MoveAttempt:
     samples: deque[tuple[float, list[float]]] = field(default_factory=deque)
     stop_pending: bool = False
     stopped: Optional[bool] = None  # None: watchdog 尚未尝试 /stop
-    surface_water: bool = False
-    water_grace_blocked: bool = False
-    wet_stop_deferred: bool = False
 
-    def note_water(self, st: dict) -> None:
-        oxygen = st.get("oxygen")
-        if st.get("submerged") or (_move_coordinate(oxygen) and oxygen <= 12):
-            # A dive or low air permanently disqualifies this attempt from the surface allowance.
-            self.water_grace_blocked = True
-        elif st.get("in_water") and st.get("submerged") is False:
-            self.surface_water = True
-
-    def observe(self, at: float, pos: Optional[list[float]], st: dict) -> bool:
+    def observe(self, at: float, pos: Optional[list[float]]) -> bool:
         samples = self.samples
         if at <= self.started_at or (samples and at <= samples[-1][0]):
             return False  # 旧动作或缓存的状态，不计入观察窗口
-        if st.get("ready"):
-            self.note_water(st)
         if not _move_position(pos):
             samples.clear()
             return False
         if samples and at - samples[-1][0] >= _MOVE_STILL_WINDOW_S:
             samples.clear()  # 两个相距过远的观测不能证明连续静止
         samples.append((at, pos))
-        surface_grace = self.surface_water and not self.water_grace_blocked
-        grace = _WATER_MOVE_STARTUP_GRACE_S if surface_grace else _MOVE_STARTUP_GRACE_S
-        window = _WATER_MOVE_STILL_WINDOW_S if surface_grace else _MOVE_STILL_WINDOW_S
-        cutoff = at - window
+        cutoff = at - _MOVE_STILL_WINDOW_S
         while len(samples) > 1 and samples[1][0] <= cutoff:
             samples.popleft()
         oldest, previous_pos = samples[0]
-        elapsed = at - self.started_at
-        stalled = (
-            elapsed >= grace
+        return (
+            at - self.started_at >= _MOVE_STARTUP_GRACE_S
             and oldest <= cutoff
             and math.dist(previous_pos, pos) < _MOVE_STILL_DIST
         )
-        if surface_grace and not stalled and not self.wet_stop_deferred and elapsed >= _MOVE_STARTUP_GRACE_S:
-            for sample_at, sample_pos in reversed(samples):
-                if sample_at <= at - _MOVE_STILL_WINDOW_S:
-                    if math.dist(sample_pos, pos) < _MOVE_STILL_DIST:
-                        self.wet_stop_deferred = True
-                        card_hit("C-365", "水面移动延后陆地看门狗早停")
-                    break
-        return stalled
 
 
 class _EarlyMoveStall(ApiError):
@@ -1948,7 +1921,6 @@ class Executor:
 
     def _run_move_attempt(self, fn: Callable[[], dict], started_at: float, epoch: int) -> dict:
         move = _MoveAttempt(started_at)
-        move.note_water(self.state.st)
         with self._cond:
             self._in_flight_move = move
         self.state._wake_safety()
@@ -1970,14 +1942,12 @@ class Executor:
             raise _EarlyMoveStall(result)
         return result
 
-    def _stop_stalled_move(
-        self, move: _MoveAttempt, at: float, pos: Optional[list[float]], st: dict,
-    ) -> None:
+    def _stop_stalled_move(self, move: _MoveAttempt, at: float, pos: Optional[list[float]]) -> None:
         with self._cond:
             if (
                 self._in_flight_move is not move or self._emergency_pending
                 or move.stop_pending or move.stopped is not None
-                or not move.observe(at, pos, st)
+                or not move.observe(at, pos)
             ):
                 return
             move.stop_pending = True
@@ -2734,7 +2704,7 @@ class SafetyMonitor:
         if move is not None:
             if (hazard and hazard["severity"] == "urgent") or self.state.get_active_escape():
                 pos = None
-            self.executor._stop_stalled_move(move, at, pos, st)
+            self.executor._stop_stalled_move(move, at, pos)
         if (self.refresh_inventory or self.continuous) and (self.state.inventory_dirty or not self.state.inventory):
             self.state.refresh_inventory(self.client)
         return hazard

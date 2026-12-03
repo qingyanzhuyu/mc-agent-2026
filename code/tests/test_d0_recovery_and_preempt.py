@@ -593,57 +593,6 @@ class MoveWatchdogTests(unittest.TestCase):
         self.client.stop.assert_called_once()
         self.assertEqual(self.client.status.call_count, 6)
 
-    def test_surface_water_budget_survives_leaving_water_during_the_move(self) -> None:
-        self.state.set_status({"ready": True, "pos": [0, 64, 0], "in_water": True, "submerged": False})
-        result = self._start_move()
-        for elapsed in (0.5, 1.5, 2.5, 3.5, 4.5, 5.0, 6.0, 6.99):
-            self._poll(elapsed, in_water=False, submerged=False)
-        self.client.stop.assert_not_called()
-        self._poll(7.0, in_water=False, submerged=False)
-        with self.assertRaisesRegex(Replan, "^stalled_early$"):
-            result.result(timeout=1.0)
-        self.client.stop.assert_called_once()
-
-    def test_entering_surface_water_needs_five_seconds_still_after_progress(self) -> None:
-        result = self._start_move()
-        for elapsed in (0.5, 1.5, 2.5, 3.5):
-            self._poll(elapsed, (elapsed, 64, 0), in_water=True, submerged=False)
-        for elapsed in (4.5, 5.5, 6.5, 7.5, 8.49):
-            self._poll(elapsed, (3.5, 64, 0), in_water=True, submerged=False)
-        self.client.stop.assert_not_called()
-        self._poll(8.5, (3.5, 64, 0), in_water=True, submerged=False)
-        with self.assertRaisesRegex(Replan, "^stalled_early$"):
-            result.result(timeout=1.0)
-
-    def test_starting_submerged_keeps_land_budget_even_after_surfacing(self) -> None:
-        self.state.set_status({
-            "ready": True, "pos": [0, 64, 0], "in_water": True, "submerged": True, "oxygen": 13,
-        })
-        result = self._start_move()
-        for elapsed in (0.5, 1.5, 2.5, 3.5):
-            self._poll(elapsed, in_water=True, submerged=False, oxygen=20)
-        self.client.stop.assert_not_called()
-        self._poll(4.5, in_water=True, submerged=False, oxygen=20)
-        with self.assertRaisesRegex(Replan, "^stalled_early$"):
-            result.result(timeout=1.0)
-
-    def test_diving_during_surface_move_revokes_remaining_grace(self) -> None:
-        result = self._start_move()
-        for elapsed in (0.5, 1.5, 2.5, 3.5, 4.5):
-            self._poll(elapsed, in_water=True, submerged=False, oxygen=20)
-        self.client.stop.assert_not_called()
-        self._poll(5.0, in_water=True, submerged=True, oxygen=13)
-        with self.assertRaisesRegex(Replan, "^stalled_early$"):
-            result.result(timeout=1.0)
-
-    def test_low_oxygen_on_surface_does_not_extend_grace(self) -> None:
-        result = self._start_move()
-        for elapsed in (0.5, 1.5, 2.5, 3.5):
-            self._poll(elapsed, in_water=True, submerged=False, oxygen=20)
-        self._poll(4.5, in_water=True, submerged=False, oxygen=12)
-        with self.assertRaisesRegex(Replan, "^stalled_early$"):
-            result.result(timeout=1.0)
-
     def test_recent_vertical_progress_blocks_stop_until_a_full_stationary_window(self) -> None:
         result = self._start_move()
         for tick in range(1, 6):
