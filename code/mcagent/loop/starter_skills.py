@@ -73,7 +73,7 @@ from ..skills.survival import _on_ground
 from ..skills.surface_return import pack_mine_table
 from ..skills.terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_blocks
 from ..skills.voxel_cache import has_batch_get_blocks
-from ..skills.workstations import reclaim_field_station
+from ..skills.workstations import is_station_block, reclaim_field_station
 from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos, structure_tags_for
 from . import wood_canopy
 from .gear_table_wait import gear_table_block, suspend_gear_table
@@ -417,6 +417,7 @@ def _clear_los(
     ex: "Executor", state: "State", st: dict, target, *,
     max_clear: int = 2, reach: float = DIG_EYE_REACH, vc=None, dim: str = "overworld",
     soft_only: bool = False, protect_fluids: bool = False, check_stance: Callable[[dict], dict | None] | None = None,
+    protected_fn: Callable[[list[int]], bool] | None = None,
 ) -> Generator[dict, None, bool]:
     """优先调用 `reach.clear_line_of_sight` 清理软遮挡，缺失时回退内联软方块清理。"""
     if eye_to_block_dist(st, target) > reach:
@@ -434,11 +435,15 @@ def _clear_los(
             return True
         return False
 
-    protected_fn = protected_berm if protect_fluids else _is_protected
+    base_protection = protected_berm if protect_fluids else _is_protected
+
+    def protected_cell(cell: list[int]) -> bool:
+        return base_protection(cell) or (protected_fn is not None and protected_fn(cell))
+
     reach_mod = _reach_mod()
     if reach_mod is not None and hasattr(reach_mod, "clear_line_of_sight"):
         return (yield from reach_mod.clear_line_of_sight(
-            ex, state, target, max_clear=max_clear, reach=reach, protected_fn=protected_fn, soft_only=soft_only,
+            ex, state, target, max_clear=max_clear, reach=reach, protected_fn=protected_cell, soft_only=soft_only,
             check_stance=check_stance,
         ))
     cur, tcell, eye = st.get("pos") or state.pos, (int(target[0]), int(target[1]), int(target[2])), eye_pos(st)
@@ -456,7 +461,7 @@ def _clear_los(
             bname = _probe_block_name(ex, list(cell), vc=vc, dim=dim, force=True)
         if not bname or bname in AIR:
             continue
-        if bname not in _SOFT_LOS_BLOCKS or _is_under_feet(cur, list(cell)) or protected_fn(cell):
+        if bname not in _SOFT_LOS_BLOCKS or _is_under_feet(cur, list(cell)) or protected_cell(list(cell)):
             break
         if check_stance is not None:
             fresh = state.refresh_status(ex.client, max_age_s=0)
@@ -4445,6 +4450,14 @@ class MineStone(Skill):
         self._require_pickaxe(state)
 
     @staticmethod
+    def _supports_station(ex, pos, vc, dim, *, names=None, force=False) -> bool:
+        x, y, z = block_cell(pos)
+        if is_station_block(_probe_block_name(ex, [x, y + 1, z], vc=vc, dim=dim, names=names, force=force)):
+            card_hit("C-507", "跳过营地设施正下方的采石候选")
+            return True
+        return False
+
+    @staticmethod
     def _lava_cells(pos):
         x, y, z = map(int, pos)
         return ((x + 1, y, z), (x - 1, y, z), (x, y, z + 1), (x, y, z - 1), (x, y + 1, z), (x, y - 1, z))
@@ -4488,6 +4501,14 @@ class MineStone(Skill):
         # 挖开三格净空后，不能让顶板流体或落沙/砾石灌入。
         roof = bare(blocks.get(roof_pos, {}).get("name"))
         if not roof or roof in cls._STAIR_FLUIDS or roof in cls._FALLING_BLOCKS:
+            return None
+        if any(is_station_block(blocks.get((x, y + dy, z), {}).get("name")) for dy in range(4)):
+            card_hit("C-507", "采石阶梯避开营地设施及其支撑列")
+            return None
+        if prev_cell is not None and vc is not None and any(
+            vc.is_unreachable("mine_stone", (x, y + dy, z), dimension=dim, stance_cell=prev_cell)
+            for dy in range(3)
+        ):
             return None
         if any(matches_fluid(block, cls._STAIR_FLUIDS) for block in blocks.values()):
             card_hit("C-369", "采石阶梯列内或邻格有流体或含水方块，拒绝下探")
@@ -4656,10 +4677,11 @@ class MineStone(Skill):
                 return True
         return False
 
-    def _stone_available(self, state, pos, memo, bad_positions, dim) -> bool:
+    def _stone_available(self, state, pos, memo, bad_positions, vc, dim, cur_cell) -> bool:
         return (
             tuple(pos) not in bad_positions
             and not self._stone_cell_protected(state, pos, "选石跳过活跃熔炉租约方块")
+            and not (vc and vc.is_unreachable("mine_stone", pos, dimension=dim, stance_cell=cur_cell))
             and not memo.is_blocked(pos, dimension=dim, category="stone", unreachable_cooldown_s=self._STONE_COOLDOWN_S)
             and not memo.is_blocked(pos, dimension=dim)
         )
@@ -4675,9 +4697,7 @@ class MineStone(Skill):
                 continue
             if not (y <= cur[1] + 2.5 or (y <= cur[1] + 4.0 and dist <= 8.0) or dist <= DIG_EYE_REACH):
                 continue
-            if not self._stone_available(state, pos, memo, bad_positions, dim):
-                continue
-            if vc and vc.is_unreachable("mine_stone", pos, dimension=dim, stance_cell=cur_cell):
+            if not self._stone_available(state, pos, memo, bad_positions, vc, dim, cur_cell):
                 continue
             ranked.append((dist, pos))
         ranked.sort(key=lambda item: item[0])
@@ -4688,13 +4708,14 @@ class MineStone(Skill):
         names = section_names(
             ex.client, (
                 cell for p in shallow for x, y, z in (tuple(map(int, p)),)
-                for cell in chain(((x, y, z),),
+                for cell in chain(((x, y, z), (x, y + 1, z)),
                                   (c for dx, dz in CARDINALS for c in self._stair_cells(x + dx, y + 1, z + dz)))
             ),
             dimension=dim, reason="采石浅层接近目标材质与邻列安全",
         )
         for p in shallow:
-            if _probe_block_name(ex, p, vc=vc, dim=dim, names=names) not in STONE_Targets:
+            if (_probe_block_name(ex, p, vc=vc, dim=dim, names=names) not in STONE_Targets
+                    or self._supports_station(ex, p, vc, dim, names=names)):
                 continue
             x, y, z = map(int, p)
             sides = sorted(((x + dx, z + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))),
@@ -4734,7 +4755,8 @@ class MineStone(Skill):
                     continue
                 if not can_reach_block(ex, st, pos, reach=FAST_DIG_REACH, cache=sight_cache):
                     continue
-                if _probe_block_name(ex, pos, vc=vc, dim=dim, names=names) not in STONE_Targets:
+                if (_probe_block_name(ex, pos, vc=vc, dim=dim, names=names) not in STONE_Targets
+                        or self._supports_station(ex, pos, vc, dim, names=names)):
                     rejected.add(cell)
                     continue
                 if _touches_fluid(ex, pos, vc=vc, dim=dim, names=names):
@@ -4778,6 +4800,7 @@ class MineStone(Skill):
             for i, pos in enumerate(candidates):
                 if (_is_under_feet(cur, pos) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH)
                         or (name := _probe_block_name(ex, pos, dim=dim, names=names)) not in STONE_Targets
+                        or self._supports_station(ex, pos, None, dim, names=names)
                         or self._touches_lava(ex, pos, dim=dim, names=names)):
                     continue
                 candidates.pop(i)
@@ -4835,6 +4858,7 @@ class MineStone(Skill):
         yield from self._maybe_upgrade_pick(ex, state, want)
         yield from self._prepare_pickaxe(ex, state, keep_held=True)
         bad_positions: set[tuple[int, int, int]] = set()
+        last_unconfirmed = None
         stair_origin: Optional[tuple[int, int, int, int, int]] = None
         stair_step, stair_steps_taken, approach_moves = 0, 0, 0
         surface_move_fails = 0
@@ -4937,6 +4961,10 @@ class MineStone(Skill):
             target = cands[0] if cands else None
 
             if target is None:
+                if last_unconfirmed is not None:
+                    if self._collected(state, start_cobble) > 0:
+                        return
+                    raise last_unconfirmed
                 require_dry_stair_stance(st)
                 if stair_origin is None and stair_steps_taken < self._STAIR_STEP_LIMIT:
                     ix, fy, iz = math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2])
@@ -4960,8 +4988,6 @@ class MineStone(Skill):
                                 or self._stone_cell_protected(state, cell, "开阶选向跳过活跃熔炉租约列", stair=True)
                                 or (vc and vc.is_unreachable(_STONE_STAND_CACHE, cell, dimension=dim))
                                 or memo.is_blocked(cell, dimension=dim, unreachable_cooldown_s=0)):
-                            continue
-                        if bare(_scan_block(ex, vc, [sx1, fy, sz1], dim, names).get("name")) == "crafting_table":
                             continue
                         blocks = self._read_safe_stair_column(ex, sx1, fy - 1, sz1, vc, dim, prev_cell=cur_cell, names=names)
                         if blocks is not None and self._stair_column_has_tools(ex, state, sx1, fy - 1, sz1, dim, blocks):
@@ -5152,7 +5178,9 @@ class MineStone(Skill):
                     return
                 if not local_only and approach_moves < 3:
                     shallow = self._shallow_stone_approach(
-                        ex, state, cur, [p for p in stones if self._stone_available(state, p, memo, bad_positions, dim)],
+                        ex, state, cur, [
+                            p for p in stones if self._stone_available(state, p, memo, bad_positions, vc, dim, cur_cell)
+                        ],
                         tried_approaches, vc, dim,
                     )
                     if shallow is not None:
@@ -5171,7 +5199,8 @@ class MineStone(Skill):
             t_key = (int(target[0]), int(target[1]), int(target[2]))
             names = section_names(ex.client, chain((t_key,), _fluid_cells(t_key)),
                                   dimension=dim, reason="采石露头目标材质及邻域流体")
-            if _probe_block_name(ex, target, vc=vc, dim=dim, names=names) not in STONE_Targets:
+            if (_probe_block_name(ex, target, vc=vc, dim=dim, names=names) not in STONE_Targets
+                    or self._supports_station(ex, target, vc, dim, names=names)):
                 bad_positions.add(t_key)
                 continue
             if _touches_fluid(ex, t_key, vc=vc, dim=dim, names=names):
@@ -5186,6 +5215,13 @@ class MineStone(Skill):
                     yield from _clear_los(
                         ex, state, st, target, max_clear=1, reach=DIG_EYE_REACH, vc=vc, dim=dim,
                         protect_fluids=True, check_stance=check_surface_stance,
+                        protected_fn=lambda pos: (
+                            tuple(pos) in bad_positions
+                            or (vc is not None and vc.is_unreachable(
+                                "mine_stone", pos, dimension=dim, stance_cell=cur_cell,
+                            ))
+                            or self._supports_station(ex, pos, vc, dim)
+                        ),
                     )
                     st, cur = self._refresh_dry_surface_stance(ex, state)
                 if not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
@@ -5204,6 +5240,7 @@ class MineStone(Skill):
             try:
                 yield from self._prepare_pickaxe(ex, state, ordinary=True)
                 st, cur = self._refresh_dry_surface_stance(ex, state)
+                cur_cell = block_cell(cur)
                 if _is_under_feet(cur, target) or not can_reach_block(ex, st, target, reach=API_DIG_EYE_REACH):
                     bad_positions.add(t_key)
                     vc and vc.mark_unreachable("mine_stone", t_key, dimension=dim, stance_cell=cur_cell)
@@ -5215,7 +5252,8 @@ class MineStone(Skill):
                         ex.client, chain((t_key,), _fluid_cells(t_key)),
                         dimension=dim, force=True, reason="采石接近后复核目标材质及邻域流体",
                     )
-                    if _probe_block_name(ex, target, vc=vc, dim=dim, force=True, names=names) not in STONE_Targets:
+                    if (_probe_block_name(ex, target, vc=vc, dim=dim, force=True, names=names) not in STONE_Targets
+                            or self._supports_station(ex, target, vc, dim, names=names, force=True)):
                         bad_positions.add(t_key)
                         continue
                     if _touches_fluid(ex, t_key, vc=vc, dim=dim, names=names, force=True):
@@ -5244,6 +5282,8 @@ class MineStone(Skill):
                         if step["result"] is not None:
                             dug_res = step["result"]
                             bad_positions.add(tuple(dig_pos))
+                        elif step.get("error_code") == "dig_unconfirmed":
+                            cur_cell = block_cell(state.pos)  # 换位补挖后可能已离开原站位。
                     yield step
             except Replan as e:
                 code, _ = failure(e)
@@ -5256,6 +5296,9 @@ class MineStone(Skill):
                 if code in DIG_TARGET_ERRORS:
                     bad_positions.add(tuple(dig_pos))
                     vc and vc.mark_unreachable("mine_stone", dig_pos, dimension=dim, stance_cell=cur_cell)
+                    if code == "dig_unconfirmed":
+                        card_hit("C-507", "挖掘最终未确认，将单格记入采石冷却并重新选点")
+                        last_unconfirmed = e
                     state.refresh_inventory(ex.client)
                     continue
                 raise
@@ -5276,6 +5319,8 @@ class MineStone(Skill):
                                      for bz in range(t_key[2] - 2, t_key[2] + 3))
 
         if self._collected(state, start_cobble) <= 0:
+            if last_unconfirmed is not None:
+                raise last_unconfirmed
             raise Replan("剥离表土后仍未采集到圆石")
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:

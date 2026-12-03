@@ -1197,7 +1197,12 @@ def dig_with_recovery(
             yield from before_retry()
         guard_interrupt()
         card_hit("C-503", "目标方块仍在且复核安全可达，补挖一次")
-        result = ex.dig(pos, collect=collect, stop_on=stop_on)
+        try:
+            result = ex.dig(pos, collect=collect, stop_on=stop_on)
+        except Replan as retry_err:
+            if failure(retry_err)[0] == "dig_unconfirmed":
+                yield rec("dig", pos=pos, error_code="dig_unconfirmed")
+            raise
     _invalidate_voxel(state, pos)
     yield rec("dig", result, pos=pos, collect=collect)
     return result

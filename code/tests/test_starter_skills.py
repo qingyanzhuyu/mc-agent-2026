@@ -54,10 +54,11 @@ class MineStoneFurnaceLeaseTests(unittest.TestCase):
         lease_book_for(state).register_lease(pos, input_item="beef", count=2, consumer="gather_food")
 
     @staticmethod
-    def _stair_world(furnace, stone):
+    def _stair_world(leased, stone):
         blocks = {(x, y, z): "terracotta" for x in range(-3, 4)
                   for y in range(60, 64) for z in range(-3, 4)}
-        blocks.update({furnace: "furnace", stone: "stone"})
+        # Test lease protection independently of the observed station-block guard.
+        blocks.update({leased: "terracotta", stone: "stone"})
         return StoneWorld(blocks)
 
     def test_surface_does_not_dig_at_a_leased_coordinate(self):
@@ -87,24 +88,24 @@ class MineStoneFurnaceLeaseTests(unittest.TestCase):
     def test_first_stair_avoids_leased_column_at_every_checked_height(self):
         for y in range(63, 67):
             with self.subTest(y=y):
-                furnace, stone = (1, y, 0), (-1, 62, 0)
-                world = self._stair_world(furnace, stone)
+                leased, stone = (1, y, 0), (-1, 62, 0)
+                world = self._stair_world(leased, stone)
                 ex, state = world.session()
-                self._lease(state, furnace)
+                self._lease(state, leased)
 
                 drive(MineStone(count=1), ex, state)
 
                 self.assertEqual(world.moves[0][0], (-0.5, 63.0, 0.5))
                 self.assertFalse(any(op == "dig" and opts["pos"][0] == 1 and opts["pos"][2] == 0
                                      for op, opts in world.calls))
-                self.assertEqual(world.blocks.get(furnace), "furnace")
+                self.assertEqual(world.blocks.get(leased), "terracotta")
                 self.assertEqual(state.count("cobblestone"), 1)
 
     def test_stair_turns_before_clearing_a_leased_later_step(self):
-        furnace, stone = (2, 63, 0), (1, 62, 1)
-        world = self._stair_world(furnace, stone)
+        leased, stone = (2, 63, 0), (1, 62, 1)
+        world = self._stair_world(leased, stone)
         ex, state = world.session()
-        self._lease(state, furnace)
+        self._lease(state, leased)
 
         drive(MineStone(count=1), ex, state)
 
@@ -112,12 +113,12 @@ class MineStoneFurnaceLeaseTests(unittest.TestCase):
         self.assertNotIn((2.5, 62.0, 0.5), [pos for pos, _ in world.moves])
         self.assertFalse(any(op == "dig" and opts["pos"][0] == 2 and opts["pos"][2] == 0
                              for op, opts in world.calls))
-        self.assertEqual(world.blocks.get(furnace), "furnace")
+        self.assertEqual(world.blocks.get(leased), "terracotta")
         self.assertEqual(state.count("cobblestone"), 1)
 
     def test_stair_abandons_clearance_when_a_lease_appears_between_digs(self):
-        first_cut, furnace, stone = (1, 65, 0), (1, 64, 0), (-1, 62, 0)
-        world = self._stair_world(furnace, stone)
+        first_cut, leased, stone = (1, 65, 0), (1, 64, 0), (-1, 62, 0)
+        world = self._stair_world(leased, stone)
         world.blocks[first_cut] = "terracotta"
         ex, state = world.session()
 
@@ -125,12 +126,12 @@ class MineStoneFurnaceLeaseTests(unittest.TestCase):
             for step in MineStone(count=1).run(ex, state):
                 yield step
                 if step["op"] == "dig" and tuple(step["pos"]) == first_cut:
-                    self._lease(state, furnace)
+                    self._lease(state, leased)
 
         drive(run(), ex)
 
         self.assertNotIn(first_cut, world.blocks)
-        self.assertEqual(world.blocks.get(furnace), "furnace")
+        self.assertEqual(world.blocks.get(leased), "terracotta")
         self.assertEqual(world.moves[0][0], (-0.5, 63.0, 0.5))
         self.assertEqual(state.count("cobblestone"), 1)
 

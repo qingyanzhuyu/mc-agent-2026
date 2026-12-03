@@ -17,7 +17,9 @@ if TYPE_CHECKING:
 Pos = Sequence[float]
 # The local bridge approaches targets beyond 4.2 blocks even with collect=False.
 FAST_DIG_REACH = 4.2
-DIG_TARGET_ERRORS = frozenset({"unreachable", "out_of_reach", "dig_timeout", "path_not_found", "nothing_to_dig"})
+DIG_TARGET_ERRORS = frozenset({
+    "unreachable", "out_of_reach", "dig_timeout", "path_not_found", "nothing_to_dig", "dig_unconfirmed",
+})
 _PICKUP_ERRORS = (*NAV_FAIL_CODES, "timeout", "no_such_entity")
 _STONE_DROPS = {"stone": "cobblestone", "deepslate": "cobbled_deepslate"}
 
@@ -125,7 +127,8 @@ def batch_dig_and_collect(
                 code, _ = failure(exc)
                 if "抢占" in str(exc) or code not in (*DIG_TARGET_ERRORS, "protected_region"):
                     raise
-                yield rec("dig", pos=pos, error_code=code)
+                if code != "dig_unconfirmed":  # dig_with_recovery 已逐次记录未确认回执。
+                    yield rec("dig", pos=pos, error_code=code)
                 if code == "protected_region":
                     raise
                 err = exc

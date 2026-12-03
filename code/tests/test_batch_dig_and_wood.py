@@ -138,6 +138,88 @@ class BatchDigAndWoodTests(unittest.TestCase):
         self.assertEqual(state.count("cobblestone"), 4)
         self.assertTrue(all(pos in world.blocks for pos in unsafe))
 
+    def test_stone_skips_the_nearest_camp_support(self):
+        support, spare = (1, 64, 0), (0, 64, 3)
+        for station in ("chest", "crafting_table", "furnace", "red_bed"):
+            with self.subTest(station=station):
+                world = BatchWorld({support: "stone", spare: "stone", (1, 65, 0): station},
+                                   items={"wooden_pickaxe": 1})
+                ex, state = world.session()
+
+                drive(MineStone(count=1), ex, state)
+
+                self.assertEqual(world.digs, [(spare, True)])
+                self.assertEqual(state.count("cobblestone"), 1)
+
+    def test_stone_does_not_clear_camp_support_to_reach_another_target(self):
+        support, hidden, spare = (1, 65, 0), (2, 65, 0), (0, 65, 3)
+        world = BatchWorld({**dict.fromkeys((support, hidden, spare), "stone"), (1, 66, 0): "chest"},
+                           items={"wooden_pickaxe": 1})
+        world.move_failures[hidden] = "path_not_found"
+        ex, state = world.session()
+
+        drive(MineStone(count=1), ex, state)
+
+        self.assertEqual(world.digs, [(spare, True)])
+        self.assertEqual(state.count("cobblestone"), 1)
+
+    def test_stone_excludes_camp_support_when_expanding_a_batch(self):
+        first, support, spare = (1, 65, 0), (2, 65, 0), (0, 65, 3)
+        world = BatchWorld({**dict.fromkeys((first, support, spare), "stone"), (2, 66, 0): "chest"},
+                           items={"wooden_pickaxe": 1})
+        ex, state = world.session()
+
+        drive(MineStone(count=2), ex, state)
+
+        self.assertEqual(world.digs, [(first, True), (spare, True)])
+        self.assertEqual(state.count("cobblestone"), 2)
+
+    def test_stone_cools_failed_cell_after_recovery_retry_and_digs_alternative(self):
+        first, spare, next_spare = (2, 64, 0), (0, 65, 3), (0, 65, 4)
+        world = BatchWorld({first: "stone", spare: "stone", (0, 63, 0): "dirt", (1, 63, 0): "dirt"},
+                           items={"wooden_pickaxe": 1})
+        world.dig_failures[first] = "dig_unconfirmed"
+        ex, state = world.session()
+
+        drive(MineStone(count=1), ex, state)
+
+        self.assertEqual(world.digs, [(first, True), (first, True), (spare, True)])
+        self.assertEqual(state.count("cobblestone"), 1)
+        self.assertTrue(voxel_cache_for(state).is_unreachable(
+            "mine_stone", first, dimension="overworld", stance_cell=(1, 64, 0),
+        ))
+        world.blocks[next_spare] = "stone"
+        drive(MineStone(count=1), ex, state)
+        self.assertEqual(world.digs[3:], [(next_spare, True)])
+        self.assertEqual(state.count("cobblestone"), 2)
+
+    def test_stone_preserves_unconfirmed_error_when_no_candidate_remains(self):
+        first = (1, 63, 0)
+        world = BatchWorld({first: "stone", (1, 62, 0): "dirt"}, items={"wooden_pickaxe": 1})
+        world.dig_failures[first] = "dig_unconfirmed"
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(Replan, "dig_unconfirmed"):
+            drive(MineStone(count=1), ex, state)
+        with self.assertRaises(EnvBlocked):
+            drive(MineStone(count=1), ex, state)
+        self.assertEqual(world.digs, [(first, True)])
+
+    def test_stone_keeps_collected_prefix_when_batch_tail_is_unconfirmed(self):
+        first, last = (1, 65, 0), (2, 65, 0)
+        world = BatchWorld(dict.fromkeys((first, last), "stone"), items={"wooden_pickaxe": 1})
+        world.dig_failures[last] = "dig_unconfirmed"
+        world.visible_drops = [{"id": 17, "item": "cobblestonex1", "pos": [1.5, 65, 0.5]}]
+        world.cobble_on_move[17] = 1
+        ex, state = world.session()
+
+        drive(MineStone(count=2), ex, state)
+
+        self.assertEqual(world.digs, [(first, False), (last, True)])
+        self.assertEqual(state.count("cobblestone"), 1)
+        self.assertTrue(voxel_cache_for(state).is_unreachable("mine_stone", last, stance_cell=(0, 64, 0)))
+        self.assertFalse(voxel_cache_for(state).is_unreachable("mine_stone", first))
+
     def test_stone_collects_before_last_tool_use(self):
         first, second = (1, 65, 0), (2, 65, 0)
         world = BatchWorld(dict.fromkeys((first, second), "stone"),
