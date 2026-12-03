@@ -1,14 +1,21 @@
 """Offline regressions for surface and stair mining at riverbanks, on wet ground and under canopies."""
+from contextlib import closing
+from itertools import islice
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import MineStone, StoneSiteBlocked, reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.iron import SmeltIron, _exhausted_shafts_for, _iron_route_cooling
+from mcagent.skills.mine_return import return_to_surface_from_mine
+from mcagent.skills.mine_shaft import shaft_entry_cooling
 from mcagent.skills.mining import mine_step
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
+from tests.test_iron import ProspectingWorld
 from tests.test_loop_soak import MineStoneGridWorld, RichGridWorld
 from tests.test_starter_skills import StoneWorld
 
@@ -610,3 +617,50 @@ class MineStepSparePickTests(unittest.TestCase):
         self.assertEqual([(tuple(s["pos"]), s["result"]["tool"]) for s in digs],
                          [((1, 25, 0), "copper_pickaxe"), (world.recess, None),
                           ((1, 24, 0), "stone_pickaxe"), (world.landing, "stone_pickaxe")])
+
+
+class IronDeadEndShaftTests(unittest.TestCase):
+    def test_blocked_old_shaft_is_not_reentered_after_surface_relocation(self):
+        for entry_y, bottom_y in ((64, 26), (72, 28), (64, 30)):
+            with self.subTest(entry_y=entry_y, bottom_y=bottom_y):
+                # The dogleg drops more levels than its net horizontal displacement.
+                detour = (entry_y - bottom_y - 20) // 2
+                route = [(0, entry_y - z, z) for z in range(detour + 1)]
+                route += [(x, entry_y - detour - x, detour) for x in range(1, 21)]
+                route += [(20, bottom_y + z, z) for z in range(detour - 1, -1, -1)]
+                entry, bottom = route[0], route[-1]
+                blocks = {(x, y - 1, z): "stone" for x, y, z in route}
+                blocks.update({(x, y + dy, z): "air" for x, y, z in route for dy in range(3)})
+                for x, z in ((19, 0), (21, 0), (20, -1), (20, 1)):
+                    blocks[x, bottom_y - 2, z] = "bedrock"
+                blocks.update({(x, y + 3, z): "stone" for x, y, z in route[1:]})
+                # One chunk away from the entrance there is a workable new stair.
+                blocks[0, entry_y - 1, -16] = "stone"
+                blocks.update({(1, y, -16): "stone" for y in range(entry_y - 2, entry_y + 2)})
+                world = ProspectingWorld(blocks=blocks, items={"stone_pickaxe": 2, "coal": 1, "furnace": 1})
+                world.st.update(pos=[0.5, float(entry_y), 0.5], dimension="overworld",
+                                held={"name": "stone_pickaxe"})
+                ex, state = world.session()
+                memo_for(state).set_mine_shaft(entry, lowest_pos=bottom, route=route)
+
+                with self.assertRaisesRegex(EnvBlocked, r"走完 0/\d+ 级") as blocked:
+                    drive(SmeltIron(count=1), ex, state)
+
+                self.assertEqual(block_cell(state.pos), bottom)
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                self.assertNotIn("dig", ex.acts)
+                self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+                self.assertTrue(_iron_route_cooling(state, entry, "overworld"))
+                expected_chunks = {(0, 0), (1, 0)} if bottom_y <= 28 else set()
+                self.assertEqual(_exhausted_shafts_for(world, "overworld"), expected_chunks)
+
+                drive(return_to_surface_from_mine(ex, state, max_climb_steps=0), ex)
+                self.assertEqual(block_cell(state.pos), entry)
+                world.st["pos"] = [0.5, float(entry_y), -15.5]
+                ex.acts.clear()
+
+                with closing(SmeltIron(count=1).run(ex, state)) as flow:
+                    first, = drive(islice(flow, 1), ex)
+                self.assertEqual(first["op"], "dig")
+                self.assertEqual(tuple(first["pos"]), (1, entry_y + 1, -16))
+                self.assertEqual(ex.acts, ["dig"])
