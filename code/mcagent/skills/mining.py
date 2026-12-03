@@ -1330,9 +1330,20 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                 continue
             picks = _cut_allowed_picks(state, planned, cell, allowed_picks, current)
         cut_name = planned or observed
-        tool, receipt_pick = yield from _prepare_cut_pick(ex, state, cut_name, picks, guarded=restricted)
+        # §4.2 auto tool selection suffices for clearing snow, unless a cut or retry needs held-pick evidence.
+        clear_snow_without_pick = (
+            cut_name == "snow" and cut_name in cover_names
+            and not restricted and dig_resync_stances is None
+            and (collect_ores is None or cut_name not in collect_ores)
+        )
+        if clear_snow_without_pick:
+            tool, receipt_pick = None, ""
+            card_hit("C-876", "薄雪不拾取，跳过预装备镐并由挖掘自动选工具")
+        else:
+            tool, receipt_pick = yield from _prepare_cut_pick(ex, state, cut_name, picks, guarded=restricted)
         current = state.refresh_status(ex.client, max_age_s=0)
-        if spare_columns is not None and not spare_attempted and recovery_status_ok(current):
+        if (not clear_snow_without_pick and spare_columns is not None
+                and not spare_attempted and recovery_status_ok(current)):
             cheap_low = bare(cut_name) in CONSERVATION_BLOCKS and low_conservation_pick_budget(state, picks)
             if cheap_low or _low_pick_budget(state, picks):
                 from .ore_ledger import required_picks_for_ore
@@ -1369,8 +1380,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         if name in _CLEAR_AIR:
             known_air_set.add(cell)
             continue
-        if not restricted and tool is not None and name != cut_name:
-            raise MineStepUnsafe("cut", "探矿目标变化，停止使用指定镐")
+        if not restricted and (tool is not None or clear_snow_without_pick) and name != cut_name:
+            raise MineStepUnsafe("cut", "探矿目标变化，停止挖掘")
         clearing_cover = name in cover_names
         collect = name.endswith("_ore") if collect_ores is None else name in collect_ores
         if restricted:

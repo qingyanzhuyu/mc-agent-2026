@@ -639,17 +639,24 @@ class SoakObserver:
         if not isinstance(res, dict):
             return
 
-        if op == "dig" and res.get("warning"):
-            self._report_incident(
-                code="DIG_TOOL_WARNING",
-                severity="P2",
-                category="strategy",
-                title=f"挖掘带服务端工具告警: {res.get('warning')}",
-                detail={"pos": rec_obj.get("pos"), "dug": res.get("dug"), "warning": res.get("warning")},
-                state=state,
-                outcome="running",
-            )
-            return
+        if op == "dig" and (warning := res.get("warning")):
+            if (
+                warning == "no proper tool: block drops nothing"
+                and rec_obj.get("collect") is False
+                and bare(res.get("dug")) == "snow"
+            ):
+                card_hit("C-876", "清雪不拾取，免报无掉落的工具告警")
+            else:
+                self._report_incident(
+                    code="DIG_TOOL_WARNING",
+                    severity="P2",
+                    category="strategy",
+                    title=f"挖掘带服务端工具告警: {warning}",
+                    detail={"pos": rec_obj.get("pos"), "dug": res.get("dug"), "warning": warning},
+                    state=state,
+                    outcome="running",
+                )
+                return
 
         if op == "move_to" and isinstance(rec_obj.get("pos"), list) and isinstance(res.get("pos"), list):
             tx, _, tz = rec_obj["pos"][0], rec_obj["pos"][1], rec_obj["pos"][2]

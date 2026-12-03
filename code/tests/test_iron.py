@@ -1498,6 +1498,27 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(world.blocks[(0, 67, 0)], "snow_block")  # Original footing is not cut.
         self.assertEqual(state.count("iron_ingot"), 1)
 
+    def test_snow_cut_defers_pick_equip_only_when_discarding_without_a_guard(self):
+        def reserve_pick(_cell):
+            return iter(())
+
+        for collect, before_dig in ((False, None), (True, None), (False, reserve_pick)):
+            with self.subTest(collect=collect, guarded=before_dig is not None):
+                world = SnowProspectingWorld()
+                ex, state = world.session()
+                landing = (1, 67, 0)
+                steps = drive(mine_step(
+                    ex, state, landing, surface=True, plug_caves=False,
+                    collect_ores={"snow"} if collect else (), before_dig=before_dig,
+                ), ex)
+
+                snow, snow_block = (step for step in steps if step["op"] == "dig")
+                self.assertEqual((snow["result"]["dug"], snow["collect"]), ("snow", collect))
+                self.assertEqual(snow_block["result"]["dug"], "snow_block")
+                expected_prefix = ["equip", "dig"] if collect or before_dig else ["dig", "equip"]
+                self.assertEqual(ex.acts[:2], expected_prefix)
+                self.assertEqual(block_cell(state.pos), landing)
+
     def test_long_trip_starts_on_snowpack_and_confirms_the_return_entrance(self):
         world = SnowProspectingWorld()
         ex, state = world.session()

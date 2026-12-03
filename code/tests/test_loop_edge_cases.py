@@ -1025,6 +1025,35 @@ class TestActionZeroRttChecks(unittest.TestCase):
         self.assertEqual(inc["category"], "strategy")
         self.assertIn("Wrong tool used", inc["detail"]["warning"])
 
+    def test_discarded_snow_without_proper_tool_does_not_warn(self):
+        for snow in ("snow", "minecraft:snow"):
+            with self.subTest(snow=snow):
+                self.obs.on_step(self.skill, {
+                    "op": "dig", "pos": [1, 64, 1], "collect": False,
+                    "result": {"dug": snow, "warning": "no proper tool: block drops nothing"},
+                }, self.state)
+                self.assertFalse(self.obs._incidents)
+
+    def test_other_digs_keep_tool_warning(self):
+        warning = "no proper tool: block drops nothing"
+        cases = (
+            ({"collect": True}, "snow", warning),
+            ({}, "snow", warning),
+            ({"collect": False}, "snow", "different warning"),
+            ({"collect": False}, "snow_block", warning),
+            ({"collect": False}, "cobblestone", warning),
+            ({"collect": False}, "minecraft:diamond_ore", warning),
+        )
+        for count, (options, block, message) in enumerate(cases, 1):
+            with self.subTest(block=block, options=options, message=message):
+                self.obs.on_step(self.skill, {
+                    "op": "dig", "pos": [1, 64, 1], **options,
+                    "result": {"dug": block, "warning": message},
+                }, self.state)
+                (incident,) = self.obs._incidents.values()
+                self.assertEqual(incident["code"], "DIG_TOOL_WARNING")
+                self.assertEqual(incident["count"], count)
+
     def test_dig_without_warning_records_no_incident(self):
         rec_obj = {
             "op": "dig",
