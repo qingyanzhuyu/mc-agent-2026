@@ -310,6 +310,24 @@ class BrakeLedgerTests(unittest.TestCase):
         self.assertTrue(self.banned("return_to_surface"))
         self.assertFalse(brake_ledger.area_banned("return_to_surface", self.state, now=self.clock(), safety_return=True))
 
+    def test_surface_return_safety_interruptions_do_not_ban_or_relocate(self):
+        name = "return_to_surface"
+        for code, message in (
+            ("interrupted", "返表遇险，交还安全调度"),
+            ("interrupted", "action stopped"),
+            ("replan", "返表遇险"),
+            ("replan", "交还安全调度"),
+        ):
+            with self.subTest(code=code, message=message):
+                self.state = State()
+                self.shaft()
+                self.inventory(stone_pickaxe=1)
+                for _ in range(3):
+                    response = self.record(name, message, code=code, safety_return=False, main_path=True)
+                self.assertFalse(self.rules.brake_blocks(name, self.state))
+                self.assertIsNone(response)
+                self.assertIsNone(brake_ledger.take_response(self.state, now=self.clock()))
+
     def test_outcomes_that_do_not_count(self):
         for outcome in ("completed", "safety_preempted", "session_interrupted"):
             for _ in range(3):

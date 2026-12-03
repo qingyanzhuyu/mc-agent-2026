@@ -123,8 +123,13 @@ def _pick_replacement(state: State, name: str, code: str, message: str) -> str |
     return None
 
 
-def _exempt(name: str, safety_return: bool) -> bool:
-    return name in _ALWAYS_EXEMPT or (name == "return_to_surface" and safety_return)
+def _exempt(name: str, safety_return: bool, *, code: str = "", message: str = "") -> bool:
+    if name == "return_to_surface":
+        return (
+            safety_return or code == "interrupted"
+            or "返表遇险" in message or "交还安全调度" in message
+        )
+    return name in _ALWAYS_EXEMPT
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +196,10 @@ def record_failure(
 ) -> Response | None:
     if outcome in _UNCOUNTED:
         return None
+    exempt = _exempt(name, safety_return, code=code, message=message)
+    if exempt and name == "return_to_surface" and not safety_return:
+        card_hit("C-884", "常规返表遇险交还安全调度，不记为区域失败")
+        return None
     status = state.st
     pos = position(status)
     if pos is None or (name in _MINING_SKILLS and pos[1] is None):
@@ -241,7 +250,7 @@ def record_failure(
         if code != "inventory_full":
             card_hit("C-782", "同地同因第二次失败转补救")
         return response
-    if n < 3 or _exempt(name, safety_return):
+    if n < 3 or exempt:
         return None
     workings = _mine_workings(state, pos) if name in _MINING_SKILLS else ()
     if workings and n < 5 and not iron_shaft_exhausted(client, state, workings):
