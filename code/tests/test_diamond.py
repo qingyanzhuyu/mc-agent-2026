@@ -80,6 +80,21 @@ class DiamondWorld(ScriptedWorld):
         return {"blocks": [block for block in known if block["name"] in types][:limit]}
 
 
+class PackedDiamondWorld(DiamondWorld):
+    def __init__(self, *, free_slots, items, **kwargs):
+        filler = {f"kept_stack_{i}": 64 for i in range(36 - free_slots - len(items))}
+        super().__init__(items={**items, **filler}, **kwargs)
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        return {**inv, "empty_slots": 36 - len(inv["items"])}
+
+    def drop(self, item, count=1, *, stop_on=None):
+        self.calls.append(("drop", {"item": item, "count": count}))
+        self.items[item] -= count
+        return {"inventory": self.inventory()}
+
+
 class ProspectWorld(DiamondWorld):
     """Reveal exposed targets at their access stances and spend real tool durability."""
 
@@ -553,6 +568,57 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual([row["op"] for row in drive(MineDiamond(count=4), ex, state)], ["equip", "dig"])
         self.assertEqual(state.count("diamond"), 4)
         world.assert_exhausted()
+
+    def test_mine_makes_room_before_entering_the_descent(self):
+        ore = (1, -53, -2)
+        world = PackedDiamondWorld(
+            free_slots=1, items={IRON: 1, "tuff": 3, "raw_iron": 5},
+            held=IRON, picks={IRON: 20},
+            blocks={**dict.fromkeys(CUTS, "deepslate"), (1, -55, 0): "deepslate", ore: "diamond_ore"},
+        )
+
+        def descend(world, *, pos, **kwargs):
+            world.st["pos"] = list(pos)
+            world.items["diorite"] = 1  # Passive pickup filled the slot reserved at the entrance.
+            world.exposed.append(ore)
+            return {"pos": pos}
+
+        world.queue("move_to", descend)
+        world.queue("dig", *[_dig() for _ in CUTS], _dig("diamond"))
+        ex, state = world.session()
+        drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(ex.acts, ["drop", "dig", "dig", "dig", "move_to", "drop", "dig"])
+        self.assertEqual((state.count("tuff"), state.count("diorite"), state.count("raw_iron"),
+                          state.count("diamond")), (0, 0, 5, 1))
+        world.assert_exhausted()
+
+    def test_mine_accepts_a_real_merge_stack_but_not_a_named_diamond(self):
+        for named in (False, True):
+            with self.subTest(named=named):
+                world = PackedDiamondWorld(
+                    free_slots=0, items={IRON: 1, "diamond": 1}, picks={IRON: 20}, held=IRON,
+                    blocks={ORE: "diamond_ore"}, exposed=(ORE,),
+                )
+                if named:
+                    ex, state = world.session()
+                    real_inventory = world.inventory
+
+                    def inventory():
+                        inv = real_inventory()
+                        next(row for row in inv["items"] if row["name"] == "diamond")["custom_name"] = "keepsake"
+                        return inv
+
+                    with patch.object(world, "inventory", side_effect=inventory):
+                        with self.assertRaisesRegex(Replan, "背包已满，先腾格再挖钻"):
+                            drive(MineDiamond(count=2), ex, state)
+                    self.assertIn(ORE, world.blocks)
+                    self.assertEqual(ex.acts, [])
+                else:
+                    world.queue("dig", _dig("diamond"))
+                    ex, state = world.session()
+                    drive(MineDiamond(count=2), ex, state)
+                    self.assertEqual(ex.acts, ["dig"])
+                    self.assertEqual(state.count("diamond"), 2)
 
     def test_mine_sweeps_only_goal_vein_through_already_mined_diamond(self):
         first, left, right, goal = (1, -52, 0), (1, -52, -1), (1, -52, 1), (2, -52, 0)
@@ -2550,6 +2616,67 @@ class DiamondTests(unittest.TestCase):
                          [*branch_cuts[0], side_lapis, *branch_cuts[1], branch_ore])
         self.assertEqual((state.count("diamond"), state.count("lapis_lazuli")), (1, 1))
         world.assert_exhausted()
+
+    def test_bonus_checks_room_again_before_the_second_ore(self):
+        world = PackedDiamondWorld(
+            free_slots=2, items={IRON: 1, "lapis_lazuli": 4}, held=IRON, picks={IRON: 20},
+            blocks={LAPIS: "lapis_ore", REDSTONE: "redstone_ore"}, exposed=(LAPIS, REDSTONE),
+        )
+
+        def first_ore(world, *, pos, **kwargs):
+            world.items["granite"] = 1  # An incidental pickup consumes one of the two free slots.
+            return _dig("lapis_lazuli")(world, pos=pos)
+
+        world.queue("dig", first_ore, _dig("redstone"))
+        ex, state = world.session()
+        drive(collect_bonus_ores(ex, state), ex)
+        self.assertEqual(ex.acts, ["dig", "drop", "dig"])
+        self.assertEqual((state.count("granite"), state.count("lapis_lazuli"), state.count("redstone")), (0, 5, 1))
+        world.assert_exhausted()
+
+    def test_bonus_waits_for_delayed_pickup_or_takes_one_safe_step(self):
+        cell = (0, -53, 1)
+        ore = LAPIS
+        for outcome in ("delayed", "step", "void"):
+            with self.subTest(outcome=outcome):
+                world = PackedDiamondWorld(
+                    free_slots=3, items={IRON: 1}, held=IRON, picks={IRON: 20},
+                    blocks={ore: "lapis_ore", (0, -54, 1): "air" if outcome == "void" else "deepslate"},
+                    exposed=(ore,),
+                )
+                world.queue("dig", _dig())
+
+                def settle(_seconds):
+                    if outcome == "delayed":
+                        world.items["lapis_lazuli"] = 4
+
+                def pick_up(world, *, pos, **kwargs):
+                    self.assertEqual(tuple(map(floor, pos)), cell)
+                    world.st["pos"] = list(pos)
+                    world.items["lapis_lazuli"] = 4
+                    return {"pos": pos}
+
+                def return_to_stance(world, *, pos, **kwargs):
+                    world.st["pos"] = list(pos)
+                    return {"pos": pos}
+
+                if outcome != "delayed":
+                    world.queue("get_entities", {"entities": [
+                        {"id": 7, "name": "item", "item": "lapis_lazulix4", "pos": [0.5, -52.9, 2.1]},
+                    ]})
+                if outcome == "step":
+                    world.queue("move_to", pick_up, return_to_stance)
+                ex, state = world.session()
+                with patch("mcagent.skills.diamond.sleep", side_effect=settle) as wait:
+                    rows = drive(collect_bonus_ores(ex, state), ex)
+                wait.assert_called_once_with(0.5)
+                self.assertEqual(state.count("lapis_lazuli"), 0 if outcome == "void" else 4)
+                self.assertEqual(ex.acts, ["dig", "move_to", "move_to"] if outcome == "step" else ["dig"])
+                self.assertEqual(tuple(state.pos), START)
+                self.assertEqual(any(row["op"] == "bonus_ore_drop_pending" for row in rows), outcome != "delayed")
+                recovered = [row["gained"] for row in rows if row["op"] == "bonus_ore_drop_recovered"]
+                self.assertEqual(recovered, [] if outcome == "void" else [4])
+                world.assert_exhausted()
 
     def test_needed_lapis_has_its_own_bonus_budget_and_scan(self):
         for held_lapis, wet in ((2, False), (3, False), (2, True)):

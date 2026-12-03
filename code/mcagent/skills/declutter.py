@@ -162,6 +162,38 @@ def select_junk(state: State, reservations: ReservationBook | None = None) -> li
     return plan
 
 
+def drop_junk_in_place(ex: Executor, state: State, *, target_slots: int):
+    """Use the same allowlist, reservations and pickup backoff from any safe worksite."""
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    refresh_inventory(ex, state)
+    slots = empty_slot_count(state)
+    if slots is None or slots > PRESSURE_SLOTS:
+        return
+    attempted = set()
+    while slots is not None and slots < target_slots:
+        if state.world_scope() != scope or ex._preempt_epoch != epoch:
+            raise Replan("就地清包被安全状态或世界变更中断")
+        plan = _pickup_backoff(state, [row for row in select_junk(state) if row[0] not in attempted])
+        if not plan:
+            return
+        item, count = plan[0]
+        attempted.add(item)
+        before = state.count(item)
+        pos = _observed_pos(state)
+        receipt = ex.drop(item, count)
+        # A confirmed action can outlive this generator if Safety aborts at the yield.
+        if (pos is not None and not receipt.get("interrupted_by")
+                and state.world_scope() == scope and ex._preempt_epoch == epoch):
+            _remember_drop(state, scope, pos, item)
+        yield rec("drop", receipt, item=item, count=count)
+        if receipt.get("interrupted_by") or state.world_scope() != scope or ex._preempt_epoch != epoch:
+            raise Replan("就地清包被安全状态或世界变更中断")
+        state.refresh_inventory(ex.client)
+        if before - state.count(item) < count:
+            raise Replan(f"丢弃 {item} 后背包未确认减少 {count} 个")
+        slots = empty_slot_count(state)
+
+
 @register
 class DropJunk(Skill):
     name, goal = "drop_junk", "inventory:declutter"
@@ -178,31 +210,4 @@ class DropJunk(Skill):
         return "" if _pickup_backoff(state, plan) else "疑似在原地吸回刚丢的杂物，暂缓重复清包"
 
     def run(self, ex: Executor, state: State):
-        scope, epoch = state.world_scope(), ex._preempt_epoch
-        refresh_inventory(ex, state)
-        slots = empty_slot_count(state)
-        if slots is None or slots > PRESSURE_SLOTS:
-            return
-        attempted = set()
-        while slots is not None and slots < _TARGET_SLOTS:
-            if state.world_scope() != scope or ex._preempt_epoch != epoch:
-                raise Replan("就地清包被安全状态或世界变更中断")
-            plan = _pickup_backoff(state, [row for row in select_junk(state) if row[0] not in attempted])
-            if not plan:
-                return
-            item, count = plan[0]
-            attempted.add(item)
-            before = state.count(item)
-            pos = _observed_pos(state)
-            receipt = ex.drop(item, count)
-            # A confirmed action can outlive this generator if Safety aborts at the yield.
-            if (pos is not None and not receipt.get("interrupted_by")
-                    and state.world_scope() == scope and ex._preempt_epoch == epoch):
-                _remember_drop(state, scope, pos, item)
-            yield rec("drop", receipt, item=item, count=count)
-            if receipt.get("interrupted_by") or state.world_scope() != scope or ex._preempt_epoch != epoch:
-                raise Replan("就地清包被安全状态或世界变更中断")
-            state.refresh_inventory(ex.client)
-            if before - state.count(item) < count:
-                raise Replan(f"丢弃 {item} 后背包未确认减少 {count} 个")
-            slots = empty_slot_count(state)
+        yield from drop_junk_in_place(ex, state, target_slots=_TARGET_SLOTS)

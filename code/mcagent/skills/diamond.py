@@ -6,7 +6,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from itertools import chain
 import math
-from time import monotonic
+from time import monotonic, sleep
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
@@ -14,6 +14,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, State, has_equipped_armor
 from .base import Param, Skill, failure, rec
 from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count
+from .declutter import drop_junk_in_place
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, DiamondStanceBlocked, DiamondStanceUnconfirmed,
     _above, _approach, _cell, _center,
@@ -236,22 +237,34 @@ def _ore_faces(cell):
     return ((x + dx, y + dy, z + dz) for dx, dy, dz in _FACES)
 
 
-def _can_spare_diamond_dig(state, inventory) -> bool:
+def _ore_stack_room(inventory, item):
+    return sum(64 - entry["count"] for entry in inventory.get("items") or ()
+               if bare(entry.get("name")) == item and entry.keys() <= _PLAIN_STACK_FIELDS
+               and type(entry.get("count")) is int and 0 < entry["count"] < 64)
+
+
+def _ensure_ore_space(ex, state, item, *, optional=False):
+    """Call with a fresh bag snapshot; keep two slots or a mergeable ore stack."""
+    slots = empty_slot_count(state)
+    if slots is None or slots >= 2 or _ore_stack_room(state.inventory, item):
+        return True
+    card_hit("C-792", f"采集 {item} 前空格不足且无可合并堆叠，走白名单清包")
+    yield from drop_junk_in_place(ex, state, target_slots=2)
+    if (empty_slot_count(state) or 0) >= 2 or _ore_stack_room(state.inventory, item):
+        return True
+    if optional:
+        return False
+    raise Replan("背包已满，先腾格再挖钻")
+
+
+def _can_spare_diamond_tool(inventory) -> bool:
     held = inventory.get("held") or {}
     if bare(held.get("name")) not in _IRON_PICKS or not _durable(held, 2) or _has_silk(held):
         return False
     # §4.2: Executor's default auto tool can choose a faster harvestable pick.
-    items = inventory.get("items") or ()
-    if any(bare(entry.get("name")) in _IRON_PICKS
-           and (not _durable(entry, 2) or _has_silk(entry)) for entry in items):
-        return False
-    if (empty_slot_count(state) or 0) > 0:
-        return True
-    # Unknown empty slots are not evidence of room, but a plain diamond stack is.
-    room = sum(64 - entry["count"] for entry in items
-               if bare(entry.get("name")) == "diamond" and entry.keys() <= _PLAIN_STACK_FIELDS
-               and type(entry.get("count")) is int and 0 < entry["count"] < 64)
-    return room >= 4  # One Fortune III break can drop up to four diamonds.
+    return not any(bare(entry.get("name")) in _IRON_PICKS
+                   and (not _durable(entry, 2) or _has_silk(entry))
+                   for entry in inventory.get("items") or ())
 
 
 def has_sufficient_iron_pick_wear(state) -> bool:
@@ -379,6 +392,69 @@ def _nearby_loot(ex, state, goals: dict[str, int], status):
                 view = taken["view"]
 
 
+def _recover_bonus_drop(ex, state, pos, item, before, stand_cell, protected, *, scope, epoch, hp, last_hurt):
+    def checked_stance(*allowed):
+        status = _safe_status(ex, state, "overworld")
+        cell = _cell(status["pos"])
+        if (cell not in allowed or state.world_scope() != scope or ex._preempt_epoch != epoch
+                or state.hp < hp or state.last_hurt_at > last_hurt
+                or not all(_standing(ex, step) for step in protected[-2:])):
+            raise Replan("副矿掉落未入包，挖掘后安全站位或健康状态已变化")
+        return cell
+
+    checked_stance(stand_cell)
+    card_hit("C-792", "副矿掉落未入包且仍在安全原站位，等 0.5 秒鲜读背包")
+    sleep(0.5)
+    checked_stance(stand_cell)
+    inventory = _fresh_inventory(ex, state)
+    if state.count(item) > before:
+        return True
+
+    yield rec("bonus_ore_drop_pending", pos=list(pos), item=item, dimension="overworld")
+    if not ((empty_slot_count(state) or 0) > 0 or _ore_stack_room(inventory, item)):
+        return False
+    deadline = monotonic() + 4.0
+
+    def approach(drop_pos):
+        checked_stance(stand_cell)
+        if is_night_shelter_window(state.st):
+            return False
+        x, y, z = _cell(drop_pos)
+        sx, sy, sz = stand_cell
+        if math.dist(pos, (x, y, z)) > 2 or not (1 <= abs(x - sx) + abs(z - sz) <= 2):
+            return False
+        if not sy - 1 <= y <= sy + 1:
+            return False
+        for dx, dz in CARDINALS:
+            target = (sx + dx, min(y, sy), sz + dz)
+            if abs(target[0] - x) + abs(target[2] - z) >= abs(sx - x) + abs(sz - z):
+                continue
+            if not _standing(ex, target, force=True):
+                continue
+            if target[1] < sy and _dry_name(mining_block(ex, _above(target, 2), force=True)) not in AIR:
+                continue
+            break
+        else:
+            return False
+        timeout = deadline - monotonic()
+        if timeout <= 0:
+            return False
+        card_hit("C-792", f"向已观测的 {item} 掉落迈一格拾取")
+        yield from forage_move(ex, _center(target), rng=0, timeout=timeout,
+                               reason="bonus_ore_pickup", stop_on=("hurt", "death"))
+        if checked_stance(stand_cell, target) == target:
+            # The next cut must resume on the same verified staircase or branch.
+            if not _standing(ex, stand_cell, force=True):
+                raise Replan("副矿拾取后原站位已不安全")
+            yield from forage_move(ex, _center(stand_cell), rng=0, timeout=4.0,
+                                   reason="bonus_ore_pickup_return", stop_on=("hurt", "death"))
+            checked_stance(stand_cell)
+        return True
+
+    yield from collect_visible_drops(ex, state, {item}, deadline=deadline, radius=4, max_targets=1, approach=approach)
+    return state.count(item) > before
+
+
 def collect_bonus_ores(
     ex,
     state,
@@ -390,6 +466,7 @@ def collect_bonus_ores(
     observed=None,
     lapis_quota: bool = True,
     keep_last_pick: bool = False,
+    optional_space: bool = False,
 ) -> Generator[dict, None, int]:
     """Spend an independent one-block lapis quota when short, then the ordinary bonus budget."""
     status = _safe_status(ex, state, "overworld")
@@ -459,6 +536,10 @@ def collect_bonus_ores(
             break  # Lapis en route must leave a diamond-capable pick for the main target.
         tried_set.add(pos)
         yield from _hand_pick(ex, state, 1)
+        category, family, drop_item = _BONUS_ORE_INFO[bname]
+        _fresh_inventory(ex, state)
+        if not (yield from _ensure_ore_space(ex, state, drop_item, optional=optional_space)):
+            break
         stand = _safe_status(ex, state, "overworld")
         stand_cell = _cell(stand["pos"])
         if not (_in_reach(ex, stand, pos, reach=DIG_EYE_REACH)
@@ -466,8 +547,8 @@ def collect_bonus_ores(
             status = stand
             origin = stand_cell
             continue
-        category, family, drop_item = _BONUS_ORE_INFO[bname]
-        scope, hp, last_hurt = state.world_scope(), state.hp, state.last_hurt_at
+        before = state.count(drop_item)
+        scope, epoch, hp, last_hurt = state.world_scope(), ex._preempt_epoch, state.hp, state.last_hurt_at
         try:
             yield from mine_block_batch(
                 ex,
@@ -479,19 +560,21 @@ def collect_bonus_ores(
                 max_blocks=1,
             )
         except DropNotCollected:
-            status = _safe_status(ex, state, "overworld")
-            if (_cell(status["pos"]) != stand_cell or state.world_scope() != scope
-                    or state.hp < hp or state.last_hurt_at > last_hurt
-                    or not all(_standing(ex, cell) for cell in protected[-2:])):
-                raise Replan("副矿掉落未入包，挖掘后安全站位或健康状态已变化")
-            if memo is not None:
-                # The source block is gone; this is a pickup clue, not an observed item entity.
+            recovered = yield from _recover_bonus_drop(
+                ex, state, pos, drop_item, before, stand_cell, protected,
+                scope=scope, epoch=epoch, hp=hp, last_hurt=last_hurt,
+            )
+            if recovered:
+                yield rec("bonus_ore_drop_recovered", pos=list(pos), item=drop_item,
+                          gained=state.count(drop_item) - before, dimension="overworld")
+            elif memo is not None:
+                # The source block is gone; leave a clue only for an unconfirmed pickup.
                 memo.record_seen(category, bname, pos, dimension="overworld",
                                  status="depleted", tag=f"drop_pending:{drop_item}")
-            yield rec("bonus_ore_drop_pending", pos=list(pos), item=drop_item, dimension="overworld")
         else:
-            if memo is not None:
-                memo.mark_depleted(pos, dimension="overworld", category=category)
+            recovered = True
+        if memo is not None and recovered:
+            memo.mark_depleted(pos, dimension="overworld", category=category)
         if use_lapis_quota:
             mined_lapis = True
             card_hit("C-623", f"使用独立青金石配额挖出 {bname}，当前持有 {state.count(drop_item)}")
@@ -892,6 +975,7 @@ class MineDiamond(Skill):
             check_worksite(start)
             if _pick(_fresh_inventory(ex, state), _IRON_PICKS, 1) is None:
                 raise Replan("开采暴露钻矿前请补有耐久的铁镐、钻石镐或下界合金镐")
+            yield from within_budget(_ensure_ore_space(ex, state, "diamond"), preserve_prospect=True)
             _, wear = _terrain_pick_stock(state)
             local_only = wear < _PROSPECT_PICK_USES and _can_work_local_diamonds(state, start, "overworld", wear)
             memo = _world_memo(state)
@@ -1438,7 +1522,7 @@ class MineDiamond(Skill):
 
             def can_spare_dig(inventory):
                 return ((not exit_reserve or _terrain_pick_stock(state)[1] > exit_reserve)
-                        and _can_spare_diamond_dig(state, inventory))
+                        and _can_spare_diamond_tool(inventory))
 
             guard_context()
             if monotonic() >= deadline:
@@ -1504,6 +1588,17 @@ class MineDiamond(Skill):
                 if not same_stance(state.st) or (not was_night_work and night_work and ore_preserved(ore, origin)):
                     return False
                 if not can_spare_dig(inventory):
+                    return True
+                if not (yield from within_budget(
+                    _ensure_ore_space(ex, state, "diamond", optional=True), preserve_prospect=True, optional=True,
+                )):
+                    return check_budget(optional=True)
+                guard_context()
+                inventory = state.inventory
+                if (not same_stance(state.st) or not can_spare_dig(inventory)
+                        or (not was_night_work and night_work and ore_preserved(ore, origin))):
+                    return False
+                if not ((empty_slot_count(state) or 0) > 0 or _ore_stack_room(inventory, "diamond") >= 4):
                     return True
                 before = state.count("diamond")
                 tried_ores.add(ore)
@@ -1768,6 +1863,8 @@ class MineDiamond(Skill):
                         visited_columns.add((origin[0], origin[2]))
                     tried_ores.add(ore)
                     yield from _hand_pick(ex, state, 1)
+                    _fresh_inventory(ex, state)
+                    yield from within_budget(_ensure_ore_space(ex, state, "diamond"), preserve_prospect=True)
                     stand = _safe_status(ex, state, "overworld")
                     check_worksite(stand)
                     if night_work and _terrain_pick_stock(state)[1] <= exit_reserve:
@@ -1805,6 +1902,7 @@ class MineDiamond(Skill):
                         if not (night_work or local_only) and stable and landed[1] <= 0:
                             yield from within_budget(collect_bonus_ores(
                                 ex, state, protected=path, lapis_quota=not mined_lapis,
+                                optional_space=True,
                             ), optional=True, preserve_prospect=True)
                         return
                     break
