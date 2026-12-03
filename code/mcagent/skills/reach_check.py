@@ -738,7 +738,7 @@ def _descending(ex, state, dest, arrived, check, allow_edits, deadline):
 
 def move_or_fallback(
     ex, state, target, *, purpose, rng=1, timeout=None, allow_edits=True, reached=None, move_fields=None,
-    allow_direct_after_segments=False,
+    allow_direct_after_segments=False, prefer_segmented_ascent=False,
 ):
     """One bounded approach. Callers own candidate switching, resource identity and hang-up."""
     cell = block_cell(target)
@@ -836,25 +836,34 @@ def move_or_fallback(
     long_move = distance > 12
     dy = dest[1] - st["pos"][1]
     steep_segment = not long_move and ((hint == "too_low" and dy < -6) or (hint == "too_high" and dy > 6))
-    local_high = (not steep_segment and hint == "too_high" and cell[1] - block_cell(st["pos"])[1] <= 6
+    step_rise = cell[1] - block_cell(st["pos"])[1]
+    local_high = (not steep_segment and hint == "too_high" and step_rise <= 6
                   and nav_control.available(ex))
     segment_needed = long_move or steep_segment or (hint != "ok" and distance > 6 and abs(dy) <= 6)
-    segmented = segment_needed and not local_high
-    if local_high and segment_needed:
+    short_ascent = (prefer_segmented_ascent and hint == "too_high" and step_rise <= 6
+                    and not long_move and st.get("on_ground") is True)
+    segmented = short_ascent or (segment_needed and not local_high)
+    if local_high and not segmented and segment_needed:
         card_hit("C-405", "目标高差可局部爬升，跳过对高处终点的分段寻路")
     try_pathfinder = segmented or hint == "ok" or known
     if try_pathfinder:
         try:
             remaining = budget
             if segmented:
-                max_hops = max(3, min(12, math.ceil(distance / 3.0))) if long_move else 3
-                if max_hops > 3:
+                if short_ascent:
+                    max_hops = 4
+                    card_hit("C-598", "租约炉高差不超过六格，沿已观察落脚点短跳回炉")
+                else:
+                    max_hops = max(3, min(12, math.ceil(distance / 3.0))) if long_move else 3
+                if long_move and max_hops > 3:
                     card_hit("C-409", "远距分段寻路使用按距离放宽的跳数上限")
                 if steep_segment:
                     card_hit("C-410", f"近场高差超过六格（{hint}），尝试沿已观察缓坡分段")
                 try:
                     segment_status = yield from nav.move_segmented(
                         ex, state, dest, rng=rng, max_hops=max_hops, hop_timeout=min(8.0, budget),
+                        # A full-length hop samples past the first usable treads of a steep stair.
+                        max_hop=4.0 if short_ascent else 10.0,
                         deadline=began + budget,
                         grade=(-6, 6) if known and not steep_segment else (-3, 2),
                         shore_on_wet=False, reached=reached,
