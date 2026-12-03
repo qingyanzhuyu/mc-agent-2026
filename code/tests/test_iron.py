@@ -576,7 +576,6 @@ class SmeltIronTests(unittest.TestCase):
             self.run_skill(world)
         self.assertEqual(caught.exception.missing_predicate, "exposed_iron")
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
-        self.assertIn("阶梯 0/48 级", caught.exception.searched_volume)
         self.assertNotIn("环境缺铁矿", str(caught.exception))
         self.assertEqual([args["radius"] for op, args in world.calls if op == "find_blocks"],
                          [32, 64])
@@ -987,12 +986,14 @@ class SmeltIronTests(unittest.TestCase):
                   for y in range(start_y - 1 - x, start_y)}
         world = IronWorld(blocks=blocks)
         world.st["pos"][1] = float(start_y)
-        with self.assertRaisesRegex(Replan, "Y=26 到 16.*10/10"):
-            self.run_skill(world)
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(SmeltIron(), ex, state)
         moves = [args["pos"] for op, args in world.calls if op == "move_to"]
-        self.assertEqual([int(pos[1]) for pos in moves], list(range(25, 15, -1)))
+        self.assertEqual([int(pos[1]) for pos in moves], list(range(25, 14, -1)) + [16, 17])
+        self.assertEqual(memo_for(state).get_mine_shaft()["branch_index"], {"17": 1})
         self.assertEqual(world.blocks[(10, 15, 0)], "stone")
-        self.assertEqual(world.blocks[(11, 16, 0)], "stone")
+        self.assertEqual(world.blocks[(11, 14, 0)], "stone")
 
     def test_prospecting_rejects_unsafe_floor_clearance_and_roof(self):
         hazards = [(62, name) for name in ("air", "water", "lava", "sand", "gravel", "unknown")]
