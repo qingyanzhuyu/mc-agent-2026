@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from itertools import chain
 from typing import Any, Callable, Generator, Optional
 
 from ..cardhit import card_hit
@@ -347,10 +346,7 @@ def _pick_overworld_waypoint(
     reason = "体检扇区普通落脚、扩展高度与深层"
     client = ex.client
     terrain = has_terrain_view(client)
-    names = section_names(
-        client, chain(floors, ((x, y, z) for _, _, heights in stages for x, z in columns for y in heights)),
-        dimension="overworld", reason=reason,
-    )
+    names: dict[_Cell, str] = {}
     blocks: dict[_Cell, dict] = {}
 
     def name_at(cell: _Cell) -> str:
@@ -377,6 +373,7 @@ def _pick_overworld_waypoint(
         if not extended:
             probe.extend(floors)
         if terrain:
+            names.update(section_names(client, probe, dimension="overworld", reason=reason))
             blocks.update(terrain_blocks(
                 client, (cell for cell in probe if names.get(cell) in (None, "snow")),
                 names={}, dimension="overworld", reason=reason,
@@ -389,9 +386,18 @@ def _pick_overworld_waypoint(
         candidates = []
         for x, z in columns:
             # Take positive evidence before applying the blacklist, even in a preloaded checkpoint.
-            column = [(x, y, z) for y in ys]
-            if (any(name_at(cell) != OCCLUDED and is_safe_solid_floor(value(cell)) for cell in column)
-                    or any(name_at(cell) == OCCLUDED and safe_floor(cell) for cell in column)):
+            has_safe_floor = has_occluded = False
+            for y in ys:
+                cell = (x, y, z)
+                if name_at(cell) == OCCLUDED:
+                    has_occluded = True
+                elif is_safe_solid_floor(value(cell)):
+                    has_safe_floor = True
+                    break
+            if has_safe_floor or has_occluded:
+                if not has_safe_floor:
+                    # API §3.4.1: occluded proves non-void geometry, not safe support.
+                    card_hit("C-667", "仅凭遮挡实体几何剪枝虚空提示，不逐格查材质")
                 memo.prune_void_edges_near((x, z))
             for dy in offsets:
                 y = oy + dy
@@ -416,6 +422,8 @@ def _pick_overworld_waypoint(
                 card_hit("C-658", "SurveyIsland 优先选择非树冠安全落点")
             if extended:
                 card_hit("C-366", "SurveyIsland 扩大高度探测后找到安全站位")
+            elif terrain:
+                card_hit("C-667", "普通高度找到安全落点，跳过扩展区块段预取")
             return [x + 0.5, float(y), z + 0.5]
 
     if canopy is not None:

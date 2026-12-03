@@ -10,12 +10,12 @@ import unittest
 from typing import Any, Callable, Optional
 from unittest.mock import patch
 
-from mcagent.client import ApiError
+from mcagent.client import ApiError, Client, Config
 from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.planner.skill_choice import validate_choice
-from mcagent.runtime import EnvBlocked, Replan, State
+from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import REGISTRY, bind_args, contract_errors, make
 from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN
 from mcagent.skills.expedition import OverworldExpedition
@@ -25,9 +25,11 @@ from mcagent.skills.survey import (
     NETHER_BIOMES,
     DiscoverStructure,
     SurveyIsland,
+    _pick_overworld_waypoint,
     resolve_eye_bearings,
     survey_sector,
 )
+from mcagent.skills.terrain_scan import OCCLUDED
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import get_cached_blocks, reset_all_voxel_caches, voxel_cache_for
 from mcagent.skills.world_memo import (
@@ -38,6 +40,7 @@ from mcagent.skills.world_memo import (
     reset_all_world_memos,
     structure_tags_for,
 )
+from tests.test_terrain_view import _Clock, _Gateway
 
 _COORD_TRIPLET_RE = re.compile(r"-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+")
 _BRACKETED_COORD_RE = re.compile(r"[\[(]\s*-?\d+[^\]\)\n]*-?\d+[^\]\)\n]*-?\d+\s*[\])]")
@@ -700,6 +703,55 @@ class SurveyIslandSkillTests(unittest.TestCase):
         self.assertIn(0, memo.done_sectors(dimension="overworld"))
         self.assertTrue(memo.biomes(dimension="overworld"))
         self.assertGreater(voxel_cache_for(state).stats()["ingested"], 0)
+
+    def _terrain_session(self):
+        gateway = _Gateway()
+        gateway.position[1] = 69.0
+        gateway.blocks[(0, 68, 0)] = "stone"
+        client = Client(Config("http://example.invalid", "", "", block_cache_ttl_s=15), log=lambda _: None)
+        self.addCleanup(client.session.close)
+        client._call = gateway
+        client.terrain_view = type(client.terrain_view)(client, clock=_Clock())
+        state = State()
+        state.refresh_status(client, max_age_s=0)
+        return Executor(client, state), state, gateway
+
+    def test_ordinary_waypoint_prunes_occluded_column_without_point_reads_or_deep_sections(self):
+        ex, state, gateway = self._terrain_session()
+        origin = tuple(gateway.position)
+        wall, landing = (16, 0), (24, 0)
+        for y in range(48, 72):
+            cell = (wall[0], y, wall[1])
+            gateway.blocks[cell] = "stone"
+            gateway.section_names[cell] = OCCLUDED
+        gateway.blocks[(landing[0], 68, landing[1])] = "stone"
+        memo = memo_for(state)
+        memo.record_void_edge(wall)
+
+        self.assertEqual(
+            _pick_overworld_waypoint(ex, state, origin, (wall, landing), (0, 1, -1), check_void=True),
+            [24.5, 69.0, 0.5],
+        )
+        self.assertEqual(memo.void_edges(), [])
+        self.assertFalse(gateway.reads)
+        self.assertEqual({cy for _, cy, _ in gateway.sections}, {4})
+
+    def test_expanded_waypoint_reads_opaque_support_material_but_not_buried_geometry(self):
+        ex, state, gateway = self._terrain_session()
+        origin = tuple(gateway.position)
+        unsafe_floor, buried, safe_floor = (16, 61, 0), (16, 53, 0), (32, 61, 0)
+        gateway.blocks.update({unsafe_floor: "lava", buried: "stone", safe_floor: "stone"})
+        # C-658: an ordinary canopy landing should still allow the search for ground.
+        gateway.blocks[(24, 68, 0)] = "oak_log"
+        # Model a material change between the section snapshot and the point read.
+        gateway.section_names.update({unsafe_floor: OCCLUDED, buried: OCCLUDED})
+
+        self.assertEqual(
+            _pick_overworld_waypoint(ex, state, origin, ((16, 0), (24, 0), (32, 0)), (0, 1, -1), check_void=True),
+            [32.5, 62.0, 0.5],
+        )
+        self.assertEqual(gateway.reads, {unsafe_floor: 1})
+        self.assertIn((1, 3, 0), gateway.sections)
 
     def test_survey_island_sweeps_all_sectors_avoids_hazards_and_records_landmarks(self) -> None:
         world = self._build_overworld_survey_world()
