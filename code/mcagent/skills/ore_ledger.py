@@ -902,6 +902,32 @@ def _retrace(
         trail.pop()
 
 
+def _plan_dry_walk(
+    ex: "Executor", st: dict, target: Cell, *, radius: float, reach: float,
+    evidence: dict[Cell, dict] | None = None,
+) -> list[Point3] | None:
+    origin = feet_pos(st)
+    if reach:
+        aligned = (target[0] + 0.5, origin[1], target[2] + 0.5)
+        if (eye_to_block_dist(aligned, target, sneaking=st.get("sneaking") is True) > reach
+                or eye_to_block_dist(st, target) > radius + reach):
+            return None
+
+    def reached(stance: dict, evidence: dict[Cell, dict]) -> bool:
+        return (_mining_reach(ex, stance, target, reach, evidence) if reach
+                else block_cell(stance["pos"]) == target)
+
+    return _plan_route(ex, st, reached, origin=origin, radius=radius, steps=int(radius * 2),
+                       aim=target, reach=reach, forbidden_floor=target if reach else None, evidence=evidence)
+
+
+def can_walk_dry_ore_route(
+    ex: "Executor", origin: Point3, target: Cell, *, reach: float, max_radius: float,
+) -> bool:
+    """Estimate reach from a recorded stance without moving or cutting rock."""
+    return _plan_dry_walk(ex, {"pos": origin}, target, radius=max_radius, reach=reach) is not None
+
+
 def walk_dry_ore_route(
     ex: "Executor", state: "State", goal: Sequence[float], *, reach: float = 0.0, max_radius: float = 24.0,
     floor_guard: set[Cell] | None = None,
@@ -927,16 +953,18 @@ def walk_dry_ore_route(
     if not reach and target[1] != block_cell(origin)[1]:
         return False
 
-    def reached(stance: dict, evidence: dict[Cell, dict]) -> bool:
-        return (_reach(ex, stance, target, reach, evidence) if reach else block_cell(stance["pos"]) == target)
-
-    path = _plan_route(ex, st, reached, origin=origin, radius=radius, steps=int(radius * 2), aim=target,
-                       reach=reach, evidence=evidence)
+    forbidden_floor = target if reach else None
+    if forbidden_floor in floors:
+        return False
+    path = _plan_dry_walk(ex, st, target, radius=radius, reach=reach, evidence=evidence)
     if path is None:
         return False
     trail = [origin]
     for dest in path:
-        floor = yield from _walk_edge(ex, state, trail[-1], dest, dim=dim, scope=scope, epoch=epoch, reason="ore_route_step")
+        floor = yield from _walk_edge(
+            ex, state, trail[-1], dest, dim=dim, scope=scope, epoch=epoch, reason="ore_route_step",
+            forbidden_floor=forbidden_floor,
+        )
         if floor is None:
             yield from _retrace(ex, state, trail, dim=dim, scope=scope, epoch=epoch)
             return False
@@ -947,7 +975,7 @@ def walk_dry_ore_route(
         if (not _safe_status(after, dim, grounded=True) or not _at(after, trail[-1]) or _hurt(st, after)
                 or state.world_scope() != scope or _preempted(ex, state, epoch)):
             raise Replan("短步路线终点不再安全")
-        if not _reach(ex, after, target, reach, {}):
+        if not _mining_reach(ex, after, target, reach, {}):
             yield from _retrace(ex, state, trail, dim=dim, scope=scope, epoch=epoch)
             return False
     if floor_guard is not None:

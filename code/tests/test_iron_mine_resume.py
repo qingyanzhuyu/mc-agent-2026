@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.iron import SmeltIron, _session_excluded_for
+from mcagent.skills.iron import SmeltIron, _exhausted_shafts_for, _session_excluded_for
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, resume_iron_mine_trail, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import shaft_entry_cooling
 from mcagent.skills.nav import _HOP_BLACKLIST, _hop_cluster
@@ -188,6 +188,52 @@ class IronMineResumeTests(unittest.TestCase):
         self.assertEqual(tuple(steps[first_dig]["pos"]), FIRST_CUT)
         self.assertEqual(state.count("raw_iron"), 1)
 
+    def test_exhausted_tail_behind_wall_yields_to_another_recorded_shaft(self):
+        world = ResumeWorld()
+        world.st["pos"] = list(SURFACE)
+        blocked_ore = (25, 74, 0)
+        alternative_ore = (26, 74, 17)
+        alternative = [(x, y, 17.5) for x, y, _ in TRAIL]
+        del world.blocks[ORE]
+        world.blocks.update({(x, 95 - x, 17): "stone" for x in range(len(TRAIL))})
+        world.blocks.update({(0, 95, z): "grass_block" for z in range(5, 17)})
+        world.blocks.update({blocked_ore: "iron_ore", alternative_ore: "iron_ore"})
+        ex, state = world.session()
+        for route in (TRAIL, alternative):
+            record_mine_trail(state, route, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        for ore in (blocked_ore, alternative_ore):
+            memo_for(state).record_seen("iron_ore", "iron_ore", ore)
+        _exhausted_shafts_for(world, "overworld").add((1, 0))
+
+        steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
+
+        self.assertFalse(any(tuple(step["pos"]) in TRAIL for step in steps if step["op"] == "move_to"))
+        self.assertIn(alternative[-1], [tuple(step["pos"]) for step in steps if step["op"] == "move_to"])
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], [alternative_ore])
+        self.assertEqual(state.count("raw_iron"), 1)
+
+    def test_exhausted_tail_can_still_harvest_ore_along_a_dry_walk(self):
+        world = ResumeWorld()
+        world.st["pos"] = list(SURFACE)
+        del world.blocks[ORE]
+        ore = (29, 74, 0)
+        world.blocks.update({(x, 73, 0): "stone" for x in range(23, 30)})
+        for y in (74, 75):
+            del world.blocks[(23, y, 0)]
+        world.blocks[ore] = "iron_ore"
+        ex, state = world.session()
+        record_mine_trail(state, TRAIL, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        memo_for(state).record_seen("iron_ore", "iron_ore", ore)
+        _exhausted_shafts_for(world, "overworld").add((1, 0))
+
+        steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
+
+        moves = [tuple(step["pos"]) for step in steps if step["op"] == "move_to"]
+        self.assertIn(TAIL, moves)
+        self.assertGreater(moves[-1][0], TAIL[0])
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], [ore])
+        self.assertEqual(state.count("raw_iron"), 1)
+
     def test_missing_ore_and_unsafe_stairs_do_not_send_bot_down_old_route(self):
         for change in ("depleted", "gone", "water", "unsupported", "unreachable_entry", "dimension"):
             with self.subTest(change=change):
@@ -221,7 +267,9 @@ class IronMineResumeTests(unittest.TestCase):
         )
 
         def resume():
-            result = yield from resume_iron_mine_trail(ex, state, status, excluded=(), flooded_chunks=())
+            result = yield from resume_iron_mine_trail(
+                ex, state, status, excluded=(), flooded_chunks=(), exhausted_shafts=(),
+            )
             self.assertIsNone(result)
 
         steps = drive(resume(), ex)
