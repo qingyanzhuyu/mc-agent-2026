@@ -1564,11 +1564,14 @@ class ScoutIsland(Skill):
     chunk_wake_distance: float = 0.0  # Internal relocation hint, not a model-selectable parameter.
 
     _idle_recovery: Optional[tuple[tuple[str, int, int], tuple[int, int, int], Callable[[], None], Optional[EnvBlocked]]] = None
+    _confirmed_pit_recovery: bool = False
 
     def enable_idle_recovery(self, state: "State", cell: tuple[int, int, int],
-                             on_escape: Callable[[], None], blocked: Optional[EnvBlocked]) -> None:
+                             on_escape: Callable[[], None], blocked: Optional[EnvBlocked], *,
+                             confirmed_pit: bool = False) -> None:
         # Internal dispatch mode, not a model-selectable argument.
         self._idle_recovery = state.world_scope(), cell, on_escape, blocked
+        self._confirmed_pit_recovery = confirmed_pit
 
     def _local_exit(self, ex: "Executor", state: "State", st: dict, cur: list[float]) -> Generator[dict, None, bool]:
         dim, memo = _dim_of(st), memo_for(state)
@@ -1584,6 +1587,7 @@ class ScoutIsland(Skill):
         return (yield from scout_local_exit(
             ex, state, protected=protected, avoid=memo.scout_stalled_headings(cur, dimension=dim),
             may_walk=self._idle_recovery is not None,
+            confirmed_pit=self._confirmed_pit_recovery,
         ))
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:

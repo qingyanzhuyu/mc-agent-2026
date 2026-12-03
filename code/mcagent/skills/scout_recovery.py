@@ -39,6 +39,7 @@ Flow = Generator[dict, None, bool]
 class _Attempts:
     failures: int = 0
     headings: set[int] = field(default_factory=set)
+    pit_opening_tried: bool = False
 
 
 _ATTEMPTS: WeakKeyDictionary[State, dict[tuple[tuple[str, int, int], Cell], _Attempts]] = WeakKeyDictionary()
@@ -47,6 +48,11 @@ _ATTEMPTS: WeakKeyDictionary[State, dict[tuple[tuple[str, int, int], Cell], _Att
 def scout_trapped(state: State, cell: Cell) -> bool:
     sites = _ATTEMPTS.get(state)
     return bool(sites and (site := sites.get((state.world_scope(), cell))) and site.failures >= SCOUT_EXIT_LIMIT)
+
+
+def scout_pit_recovery_available(state: State, cell: Cell) -> bool:
+    site = _ATTEMPTS.get(state, {}).get((state.world_scope(), cell))
+    return not (site and site.pit_opening_tried) and bool(best_pickaxe(state) or total_placeable(state))
 
 
 def _air(block: dict) -> bool:
@@ -61,18 +67,18 @@ def _solid_floor(block: dict) -> bool:
     return not matches_fluid(block) and _floor_name(bare(block.get("name")))
 
 
-def _cut_tier(name: str, *, pit: bool) -> int | None:
-    if name in _SOFT or not pit and (name in _COVER or name.endswith("_leaves")):
+def _cut_tier(name: str, *, pit: bool, allow_cover: bool) -> int | None:
+    if name in _SOFT or allow_cover and (name in _COVER or name.endswith("_leaves")):
         return 1
     if pit and (name in _HARD or name.endswith("_terracotta")):
         return 2
     return None
 
 
-def _cut_cost(block: dict, *, pit: bool) -> int | None:
+def _cut_cost(block: dict, *, pit: bool, allow_cover: bool) -> int | None:
     if _air(block):
         return 0
-    tier = _cut_tier(bare(block.get("name")), pit=pit)
+    tier = _cut_tier(bare(block.get("name")), pit=pit, allow_cover=allow_cover)
     hardness = block.get("hardness")
     if (tier is not None and block.get("diggable") is True and not matches_fluid(block)
             and type(hardness) in (int, float) and 0 <= hardness <= (0.6 if tier == 1 else 1.5)):
@@ -104,10 +110,11 @@ def _dry_stance(st: dict) -> bool:
 
 
 class _LocalExit:
-    def __init__(self, ex: Executor, state: State, st: dict, protected: Callable[[Cell], bool]):
+    def __init__(self, ex: Executor, state: State, st: dict, protected: Callable[[Cell], bool], *, confirmed_pit: bool):
         self.ex, self.state, self.st, self.protected = ex, state, st, protected
         self.start = block_cell(st["pos"])
         self.scope = state.world_scope()
+        self.confirmed_pit = confirmed_pit
         self.seen: dict[Cell, dict] = {}
         self.names: dict[Cell, str] | None = None
         self.headings: list[int] = []
@@ -135,12 +142,14 @@ class _LocalExit:
         return _air(self.read(cell))
 
     def cut_cost(self, cell: Cell, *, pit: bool) -> int | None:
+        # A repeated landing can be blocked by either rock or vegetation/snow.
+        allow_cover = not pit or self.confirmed_pit
         if cell not in self.seen and (name := self.known_name(cell)):
             if name in _AIR:
                 return 0
-            if name != OCCLUDED and _cut_tier(name, pit=pit) is None:
+            if name != OCCLUDED and _cut_tier(name, pit=pit, allow_cover=allow_cover) is None:
                 return None
-        return _cut_cost(self.read(cell, require_dig=True), pit=pit)
+        return _cut_cost(self.read(cell, require_dig=True), pit=pit, allow_cover=allow_cover)
 
     def dry_floor(self, cell: Cell) -> bool:
         name = self.known_name(cell)
@@ -178,7 +187,9 @@ class _LocalExit:
             if (cost is None or self.protected(cell) or not self.dry_cut(cell)
                     or not can_reach_block(self.ex, self.st, cell, reject_waterlogged=True, cache=self.seen)):
                 return False
-            if pit:
+            if pit and self.confirmed_pit:
+                card_hit("C-631", "反复落坑后凿通已核验有承重的邻阶")
+            elif pit:
                 card_hit("C-378", "凹坑优先凿软壁开阶" if cost == 1 else "无镐硬凿一阶，不收集掉落")
             else:
                 card_hit("C-378", "前跳前清除头顶或阶梯上的树叶/软块")
@@ -251,11 +262,12 @@ class _LocalExit:
         overhead = (x, y + 2, z)
         if not self.air(overhead):
             return False
+        allow_hard = not self.confirmed_pit or best_pickaxe(self.state) is not None
         candidates = []
         for heading, foot, head in self.treads(headings, rise=1):
             cells = (foot, head)
             costs = tuple(self.cut_cost(cell, pit=True) for cell in cells)
-            if None in costs or not self.floor((foot[0], y, foot[2])):
+            if None in costs or (not allow_hard and 2 in costs) or not self.floor((foot[0], y, foot[2])):
                 continue
             cuts = [cell for cell, cost in zip(cells, costs) if cost]
             if cuts and (not all(self.dry_cut(cell) for cell in cuts) or not can_reach_block(
@@ -402,26 +414,40 @@ class _LocalExit:
 
 def scout_local_exit(
     ex: Executor, state: State, *, protected: Callable[[Cell], bool],
-    avoid: set[int], may_walk: bool,
+    avoid: set[int], may_walk: bool, confirmed_pit: bool = False,
 ) -> Flow:
     """One bounded exit attempt. Only a verified dry landing outside the origin counts."""
     st = state.refresh_status(ex.client, max_age_s=0)
     if not _dry_stance(st) or state.safety_intent or state.active_escape_intent or state.in_safe_mode:
         return False
-    route = _LocalExit(ex, state, st, protected)
+    route = _LocalExit(ex, state, st, protected, confirmed_pit=confirmed_pit)
     sites = _ATTEMPTS.setdefault(state, {})
     key = (route.scope, route.start)
     site = sites.get(key)
-    if site is not None and site.failures >= SCOUT_EXIT_LIMIT:
+    if confirmed_pit:
+        if not scout_pit_recovery_available(state, route.start):
+            return False
+    elif site is not None and site.failures >= SCOUT_EXIT_LIMIT:
         return False
     if site is None:
         sites[key] = site = _Attempts()
+    if confirmed_pit:
+        site.pit_opening_tried = True
     x, y, z = route.start
     headings = sorted((h for h in range(len(CARDINALS)) if h not in site.headings), key=avoid.__contains__)
     route.headings = headings
     if not route.floor((x, y - 1, z)):
         return False
     refresh_inventory(ex, state)
+    if confirmed_pit:
+        escaped = yield from route.pit(headings, site.headings)
+        if not escaped and route.same_stance():
+            alternate = [h for h in headings if h not in site.headings]
+            escaped = yield from route.slope(alternate, site.headings, may_walk=may_walk)
+        if escaped:
+            card_hit("C-631", "近场外迁确认在凹坑外新脚格落地")
+            del sites[key]
+        return escaped
     enclosed = all(route.floor((x + dx, y, z + dz)) for dx, dz in CARDINALS)
     if enclosed and best_pickaxe(state):
         return False  # The regular mining staircase handles equipped exits.

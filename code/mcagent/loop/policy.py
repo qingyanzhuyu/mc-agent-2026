@@ -61,7 +61,7 @@ from ..skills.pick_budget import (
 )
 from ..skills.safety_escape import BlockReader, head_in_water
 from ..skills.recipes import RECIPES
-from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_trapped
+from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_pit_recovery_available, scout_trapped
 from ..skills.shelter_site import ShelterTerrainBlocked
 from ..skills.shelter_work import (
     NIGHT_FALLBACK_COBBLE_CAP,
@@ -1700,7 +1700,7 @@ class RulePlanner:
         )
 
     def make_relocate_skill(self, state: State) -> Optional[Skill]:
-        """构造单次外迁：常规探路、同坑挂起后的扇区换向，或确有敌怪时应急撤退。"""
+        """构造单次外迁：常规探路、同坑挂起后的近场脱困或扇区换向、应急撤退。"""
         if is_underground(state):
             return (self.choose_urgent_survival_or_safe_mode(state)
                     or self._choose_surface_return(state, "地下不能用地表外迁技能")).skill
@@ -1712,18 +1712,23 @@ class RulePlanner:
         sc = self._try_make("scout_island", {"radius": sc_radius}, state)
         if sc is not None:
             return sc
-        st = state.snapshot()
-        if safety_proximity_hostile(state, st, filter_neutral=False):
-            return self._build_emergency_escape("flee", state)
         blocked = self.environment_block(ScoutIsland.goal)
         if (blocked is not None and blocked.missing_predicate == "safe_scout_route"
-                and blocked.wake_on == "pit_exit_or_inventory_changed"
-                and _on_ground(st) and not state.in_safe_mode and not state.is_in_sealed_shelter()):
-            survey = self._try_make(SurveyIsland.name, {"sectors": 2, "radius": sc_radius}, state)
-            if isinstance(survey, SurveyIsland):
-                survey.require_relocation = True
-                card_hit("C-630", "同坑探路挂起且无敌怪，改派必须确认位移的扇区换向")
-                return survey
+                and blocked.wake_on == "pit_exit_or_inventory_changed"):
+            if (recovery := self._choose_idle_unstick(state, None, pit_block=blocked)) is not None:
+                return recovery.skill
+            st = state.snapshot()
+            if (not safety_proximity_hostile(state, st, filter_neutral=False)
+                    and _on_ground(st) and not state.in_safe_mode and not state.is_in_sealed_shelter()):
+                survey = self._try_make(SurveyIsland.name, {"sectors": 2, "radius": sc_radius}, state)
+                if isinstance(survey, SurveyIsland):
+                    survey.require_relocation = True
+                    card_hit("C-630", "同坑探路挂起且无敌怪，改派必须确认位移的扇区换向")
+                    return survey
+            card_hit("C-631", "同坑探路仍挂起且无新的近场外迁，不用逃敌技能填补 Tier 2/3")
+            return None
+        if safety_proximity_hostile(state, state.snapshot(), filter_neutral=False):
+            return self._build_emergency_escape("flee", state)
         return None
 
     def record_close_hurt_receipt(self, state: State, extra: dict) -> None:
@@ -3782,6 +3787,7 @@ class RulePlanner:
 
     def _choose_idle_unstick(
         self, state: State, previous: Optional[tuple[tuple[str, int, int, int], float]],
+        *, pit_block: Optional[EnvBlocked] = None,
     ) -> Optional[PlanDecision]:
         active = [(key, block, error) for key, block in self._environment_blocks.items()
                   if (error := block.error) is not None]
@@ -3791,6 +3797,9 @@ class RulePlanner:
             or (key.startswith(SurveyIsland.goal.partition("{")[0]) and error.wake_on == "survey_spiral_ready")
             for key, _, error in active
         )):
+            return None
+        tier_pit = pit_block is not None
+        if tier_pit and is_night_shelter_window(state.st):
             return None
         st = state.snapshot()
         pos = st.get("pos")
@@ -3802,22 +3811,26 @@ class RulePlanner:
                 or state.safety_intent or state.active_escape_intent):
             return None
         foot = tuple(map(math.floor, pos))
-        if scout_trapped(state, foot):
+        if tier_pit:
+            if not scout_pit_recovery_available(state, foot):
+                return None
+        elif scout_trapped(state, foot):
             return None
         cell = (state.world_scope()[0], *foot)
-        now = self._clock()
-        since = previous[1] if previous is not None and previous[0] == cell else now
-        self._idle_unstick_since = cell, since
-        if now - since < _IDLE_UNSTICK_AFTER_S:
-            return None
-        for key, history in list(self._idle_unstick_attempts.items()):
-            while history and now - history[0] >= _IDLE_UNSTICK_WINDOW_S:
-                history.popleft()
-            if not history:
-                del self._idle_unstick_attempts[key]
-        history = self._idle_unstick_attempts.get(cell)
-        if history is not None and len(history) >= SCOUT_EXIT_LIMIT:
-            return None
+        if not tier_pit:
+            now = self._clock()
+            since = previous[1] if previous is not None and previous[0] == cell else now
+            self._idle_unstick_since = cell, since
+            if now - since < _IDLE_UNSTICK_AFTER_S:
+                return None
+            for key, history in list(self._idle_unstick_attempts.items()):
+                while history and now - history[0] >= _IDLE_UNSTICK_WINDOW_S:
+                    history.popleft()
+                if not history:
+                    del self._idle_unstick_attempts[key]
+            history = self._idle_unstick_attempts.get(cell)
+            if history is not None and len(history) >= SCOUT_EXIT_LIMIT:
+                return None
         if is_underground(state):
             return self._choose_surface_return(state, "地下不能用地表外迁解除空转")
         # This dispatch has its own local route; the regular scout suspension still applies.
@@ -3836,6 +3849,10 @@ class RulePlanner:
                     if block.pending is None and not block.blocked_cells:
                         del self._environment_blocks[key]
                     card_hit("C-378", f"确认新脚格落地，解除 {key} 环境挂起")
+
+        if tier_pit:
+            scout.enable_idle_recovery(state, foot, on_escape, pit_block, confirmed_pit=True)
+            return PlanDecision(scout, "rule", "探路反复落坑，改用近场破障或垫步", environment_recovery=True)
 
         if history is None:
             history = self._idle_unstick_attempts[cell] = deque()

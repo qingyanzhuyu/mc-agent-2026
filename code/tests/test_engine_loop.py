@@ -1,4 +1,5 @@
 """Offline regressions for main-loop startup and stall recovery."""
+import math
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.runtime import EnvBlocked, State
 from mcagent.skills import Param, Skill, rec
 from mcagent.skills import base as skill_base
+from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.survey import SurveyIsland
 from mcagent.skills.testing import CountingExecutor
 from tests.test_cooldown_state_machine import _FakeClock
@@ -234,3 +236,86 @@ class TestTier3EnvironmentRecovery(unittest.TestCase):
         self.assertEqual(attempts, [1.0, first_retry, second_retry])
         self.assertEqual(moved, [second_retry])
         self.assertEqual(result.skills_completed, 1)
+
+
+class _ShallowPit(RichGridWorld):
+    def __init__(self):
+        blocks = {(0, 63, 0): "stone"}
+        for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            for y in (64, 65):
+                blocks[x, y, z] = "stone" if (x, z) == (1, 0) else "bedrock"
+        blocks.update({(2, 65, 0): "stone", (3, 65, 0): "stone"})
+        super().__init__(blocks=blocks, items={"cobblestone": 8, "iron_pickaxe": 1})
+        # Visible, but not within the normal safety dispatch radius.
+        self.st.update(dimension="overworld", time_of_day=1000, is_day=True,
+                       nearest_hostile={"name": "zombie", "dist": 11.0})
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if block["name"] == "stone":
+            block.update(hardness=1.5, diggable=True)
+        return block
+
+    def move_to(self, *args, pos, **kwargs):
+        x, y, z = dest = tuple(map(math.floor, pos))
+        start = tuple(map(math.floor, self.st["pos"]))
+        if (abs(x - start[0]) + abs(z - start[2]) != 1 or y - start[1] not in (0, 1)
+                or (x, y - 1, z) not in self.blocks or dest in self.blocks or (x, y + 1, z) in self.blocks):
+            raise ApiError("path_not_found", "no supported one-step route")
+        return super().move_to(*args, pos=pos, **kwargs)
+
+
+class TestTierRelocationPit(unittest.TestCase):
+    class _Resume(Skill):
+        def run(self, ex, state):
+            for dest in ([2.5, 66.0, 0.5], [3.5, 66.0, 0.5]):
+                yield rec("move_to", ex.move_to(pos=dest))
+
+    def run_pit(self, *, max_seconds, protected=False):
+        clock = _FakeClock(initial=100.0)
+        world = _ShallowPit()
+        if protected:
+            world.protected_blocks.add((1, 65, 0))
+        ex, state = world.session()
+        planner = CampaignPlanner(clock=clock, ledger=(), strategy="legacy",
+                                  registry={cls.name: cls for cls in (ScoutIsland, EmergencyEscape)})
+        planner.record_environment_block(
+            ScoutIsland(radius=36),
+            EnvBlocked("探索反复落在同一凹坑", missing_predicate="safe_scout_route",
+                       searched_volume="近场落脚点", wake_on="pit_exit_or_inventory_changed"),
+            state,
+        )
+        cfg = LoopConfig(max_steps=30, max_seconds=max_seconds, idle_sleep_s=1.0,
+                         enable_monitor=False, enable_roadside_scan=False, enable_mob_relog=False)
+        loop = MainLoop(world, state, ex, planner, config=cfg, clock=clock, sleep=clock.sleep, log=lambda *_: None)
+
+        def select(state, _failures):
+            if state.pos[0] >= 3.5:
+                return PlanDecision(None, "idle", "正常推进恢复", stop_episode=True)
+            if state.pos[0] >= 1.5:
+                self.assertIsNone(planner.rules.environment_block(ScoutIsland.goal))
+                return PlanDecision(self._Resume(), "rule", "离坑后恢复正常推进")
+            return PlanDecision(None, "idle", "地表站位挂起", env_stalled=True)
+
+        with (patch("mcagent.loop.engine.time.monotonic", clock),
+              patch("mcagent.skills.base.time.time", clock),
+              patch.dict(skill_base._COOLDOWN, clear=True),
+              patch.object(planner, "select", side_effect=select),
+              patch.object(EmergencyEscape, "run", autospec=True, side_effect=EmergencyEscape.run) as flee):
+            result = loop.run()
+        self.assertEqual(flee.call_count, 0)
+        return world, ex, result
+
+    def test_short_breach_escapes_two_block_pit_and_resumes_work(self):
+        world, _, result = self.run_pit(max_seconds=30)
+        self.assertEqual(world.st["pos"], [3.5, 66.0, 0.5])
+        self.assertNotIn((1, 65, 0), world.blocks)
+        self.assertEqual(world.blocks[1, 64, 0], "stone")  # Preserve bearing ground.
+        self.assertEqual(result.skills_completed, 2)
+
+    def test_no_safe_exit_does_not_recycle_flee_across_tier3_backoffs(self):
+        world, ex, result = self.run_pit(max_seconds=130, protected=True)
+        self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(world.blocks[1, 65, 0], "stone")
+        self.assertEqual(result.stop_reason, "max_seconds_reached")

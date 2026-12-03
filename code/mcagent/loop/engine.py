@@ -610,9 +610,8 @@ class MainLoop:
             return decision
 
         self._tier3_last_escape_at = now  # No available skill also consumes this attempt.
-        self._relocated_cells.discard(self._cell_key(self.state))
         reason = f"Tier {self._failure_tier} 白天长停滞外迁"
-        card_hit("C-471", f"{reason}：放开同格外迁限制，停滞 {now - self._tier3_env_idle_since:.1f} 秒")
+        card_hit("C-471", f"{reason}：复核外迁候选，停滞 {now - self._tier3_env_idle_since:.1f} 秒")
         make_relocate = getattr(self.planner, "make_relocate_skill", None)
         # The factory clears tactical cooldowns (including relocation) after its safety guards.
         skill = make_relocate(self.state) if callable(make_relocate) else None
