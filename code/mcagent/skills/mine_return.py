@@ -96,6 +96,7 @@ _SURFACE_ANCHOR_RADIUS = 96.0  # 水平距离，井深不影响地表锚点是�
 _CEILING_SIDES = ((2, 0), (-2, 0), (0, 2), (0, -2))
 _TRAIL_MOVE_TIMEOUT_S = 10.0
 _TRAIL_ENTRY_COOLDOWN_S = 30.0
+_TRAIL_VOID_REENTRY_COOLDOWN_S = 60.0
 _IRON_REENTRY_RADIUS = 48.0
 _IRON_EXACT_ENTRY_RADIUS = 64.0
 _IRON_BOTTOM_APPROACH_RADIUS = 8.0
@@ -141,6 +142,7 @@ class _TrailLog:
     scope: tuple[str, int, int]  # dimension, death_epoch, dimension_epoch
     trails: list[_MineTrail] = field(default_factory=list)
     cooldowns: dict[Cell, float] = field(default_factory=dict)
+    checkpoint_resume_after: dict[tuple[Cell, Cell], float] = field(default_factory=dict)
 
 
 MINE_TRAILS: WeakKeyDictionary[State, _TrailLog] = WeakKeyDictionary()
@@ -831,6 +833,8 @@ def resume_iron_mine_trail(
         return (yield from _follow_iron_mine_trail(ex, state, status, trail, shaft, flooded_chunks, scope, epoch))
     if shaft is None or matched:  # A persisted route must not bypass the live route's cooldown.
         return None
+    if log is not None and log.checkpoint_resume_after.get(shaft, 0.0) > now:
+        return None
     primary = memo.get_mine_shaft(dimension=dim)
     if primary is None or (block_cell(primary["entry"]), block_cell(primary["lowest_pos"])) != shaft:
         return None
@@ -977,8 +981,23 @@ def _follow_iron_mine_trail(
             receipt = ex.move_to(pos=list(wp), rng=0.4, timeout=_TRAIL_MOVE_TIMEOUT_S, retries=0,
                                  stop_on=["hurt", "death"])
         except Replan as err:
+            if _is_preemption(err):
+                if "void_risk" in str(err):
+                    now = monotonic()
+                    trail.resume_after = now + _TRAIL_VOID_REENTRY_COOLDOWN_S
+                    if recovered_route and shaft is not None and state.world_scope() == scope:
+                        # The reconstructed trail is temporary; keep its cooldown without trusting its waypoints.
+                        log = _trail_log(state)
+                        if log is None:
+                            log = MINE_TRAILS[state] = _TrailLog(scope)
+                        log.checkpoint_resume_after = {
+                            key: until for key, until in log.checkpoint_resume_after.items() if until > now
+                        }
+                        log.checkpoint_resume_after[shaft] = trail.resume_after
+                    card_hit("C-752", "旧铁矿阶梯下行触发 void_risk，暂停复走 60 秒")
+                raise
             code, _ = failure(err)
-            if _is_preemption(err) or code not in _ROUTE_ERRS:
+            if code not in _ROUTE_ERRS:
                 raise
             check_context()
             trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S

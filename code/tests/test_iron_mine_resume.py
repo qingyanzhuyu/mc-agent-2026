@@ -2,6 +2,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
@@ -309,6 +310,51 @@ class IronMineResumeTests(unittest.TestCase):
 
         self.assertEqual(tuple(state.pos), ENTRY)
         self.assertFalse(any(op == "dig" for op, _ in world.calls))
+
+    def test_descent_preemption_cools_only_void_risk_and_allows_retry_after_expiry(self):
+        for checkpoint in (False, True):
+            for kind in ("void_risk", "flee"):
+                with self.subTest(checkpoint=checkpoint, kind=kind):
+                    world = ResumeWorld()
+                    if checkpoint:
+                        ex, state = self.restart_with_shaft(world, route=TRAIL)
+                        shaft = (block_cell(ENTRY), block_cell(TAIL))
+                    else:
+                        ex, state = world.return_and_restock()
+                        shaft = None
+
+                    def resume():
+                        status = state.refresh_status(world, max_age_s=0)
+                        return resume_iron_mine_trail(
+                            ex, state, status, excluded=(), flooded_chunks=(), exhausted_shafts=(), shaft=shaft,
+                        )
+
+                    move_to = ex.move_to
+                    preemption = Replan(f"动作被安全层抢占: {kind}: 安全中断")
+
+                    def preempt_first_descent(*args, **kwargs):
+                        if tuple(kwargs["pos"]) == TRAIL[4]:
+                            raise preemption
+                        return move_to(*args, **kwargs)
+
+                    with patch("mcagent.skills.mine_return.monotonic", return_value=100.0) as clock:
+                        with patch.object(ex, "move_to", side_effect=preempt_first_descent):
+                            with self.assertRaises(Replan) as raised:
+                                drive(resume(), ex)
+                        self.assertIs(raised.exception, preemption)
+
+                        if not checkpoint:
+                            trail = MINE_TRAILS[state].trails[-1]
+                            self.assertEqual(trail.resume_after, 160.0 if kind == "void_risk" else 0.0)
+                        if kind == "void_risk":
+                            before = len(ex.acts)
+                            for now in (100.0, 150.0):
+                                clock.return_value = now
+                                self.assertEqual(drive(resume(), ex), [])
+                            self.assertEqual(len(ex.acts), before)
+                            clock.return_value = 160.0
+                        self.assertEqual(drive(resume(), ex)[-1]["op"], "iron_mine_resume")
+                        self.assertEqual(tuple(state.pos), TAIL)
 
     def test_scope_change_during_reentry_stops_before_digging_or_descent(self):
         world = ResumeWorld()
