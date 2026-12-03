@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from functools import partial
 from typing import Any
 
@@ -12,18 +12,25 @@ from ..loop.subgoals import enchantment_ready, mob_collection_ready
 from ..runtime import Executor, Replan, State
 from .base import Param, Skill, failure, rec
 from .interaction import _clear_posture
-from .items import AIR, SkillTerrain, bare, best_pickaxe, pick_placeable, standing_cells, total_placeable
+from .items import AIR, SkillTerrain, bare, best_pickaxe, pick_placeable, total_placeable
 from .nav import step_up_1x2
 from .observations import refresh_inventory
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
 from .t_common import (
+    approach_block_cell as _approach_block,
+    approach_entity as _approach_ent,
     cell_overlaps as _overlaps,
     chunk_env_blocked as _env_blocked,
     equip_hand_if_needed as _equip_hand,
+    inv_entries as _inv_stacks,
+    obs_call as _obs_call,
     place_station_cell,
+    scan_blocks,
+    scan_entities,
     skill_dim as _dim,
+    stack_ench_level as _stack_ench_level,
 )
 from .trade_smith_brew import trade_once
 from .voxel_cache import voxel_cache_for
@@ -48,22 +55,7 @@ def _cur_y(state: State) -> float:
     if isinstance(pos, Sequence) and not isinstance(pos, (str, bytes)) and len(pos) >= 2 and isinstance(pos[1], (int, float)) and not isinstance(pos[1], bool) and math.isfinite(pos[1]):
         return float(pos[1])
     return 0.0
-def _inv_stacks(state: State) -> Iterable[Mapping[str, Any]]:
-    inv = state.inventory or {}
-    return (r for r in (*(inv.get("items") or ()), inv.get("held"), inv.get("offhand"))
-            if isinstance(r, Mapping) and (r.get("count", 1) or 0) >= 1 and bare(r.get("name")))
 def _has_inv(state: State) -> bool: return any(state.count(bare(s.get("name"))) > 0 for s in _inv_stacks(state))
-
-def _stack_ench_level(stack: Mapping[str, Any], ench_id: str) -> int:
-    target, enchants = bare(ench_id).lower(), stack.get("enchantments")
-    if isinstance(enchants, Mapping):
-        return next((v for k, v in enchants.items() if bare(k).lower() == target and type(v) is int), 0)
-    if isinstance(enchants, Iterable) and not isinstance(enchants, (str, bytes)):
-        for row in enchants:
-            if not isinstance(row, Mapping): continue
-            lvl = row.get("level") if row.get("level") is not None else row.get("lvl")
-            if bare(row.get("name") or row.get("id")).lower() == target and type(lvl) is int: return lvl
-    return 0
 
 def _has_multishot_crossbow(state: State) -> bool:
     return any(bare(s.get("name")) == "crossbow" and _stack_ench_level(s, "multishot") >= 1 for s in _inv_stacks(state))
@@ -75,29 +67,11 @@ def _has_piercing_book(state: State) -> bool:
     return any(bare(s.get("name")) == "enchanted_book" and (_stack_ench_level(s, "piercing") >= 1 or not s.get("enchantments"))
                for s in _inv_stacks(state))
 
-def _obs_call(fn, *args, **kwargs):
-    try: res = fn(*args, **kwargs)
-    except ApiError as exc:
-        if exc.code in ("not_ready", "not_loaded"): raise Replan("世界加载尚未就绪（not_ready）") from exc
-        raise
-    if isinstance(res, Mapping) and res.get("ready") is False: raise Replan("世界加载尚未就绪（ready=false）")
-    return res
-
 def _get_entities(ex: Executor, state: State, radius: int = 16, types: Sequence[str] | None = None) -> list[dict]:
-    res = _obs_call(ex.client.get_entities, radius=radius)
-    raw = res.get("entities") if isinstance(res, Mapping) else res
-    wanted = {bare(t) for t in types} if types else None
-    return [dict(e) for e in (raw or ()) if isinstance(e, Mapping) and type(e.get("id")) is int and e.get("pos")
-            and (not wanted or bare(e.get("name")) in wanted or bare(e.get("type")) in wanted)]
+    return scan_entities(ex, radius=radius, types=types, server_filter=False)
 
 def _find_blocks(ex: Executor, types: Sequence[str], radius: int = 16, limit: int = 8) -> list[dict]:
-    res = _obs_call(ex.client.find_blocks, types=[bare(t) for t in types], radius=radius, limit=limit)
-    raw = res.get("blocks") if isinstance(res, Mapping) else res
-    if isinstance(raw, Mapping):
-        return [{"name": bare(k), "pos": list(block_cell(v["nearest"])), "dist": v.get("dist")}
-                for k, v in raw.items() if isinstance(v, Mapping) and v.get("nearest")]
-    return [{"name": bare(b.get("name")), "pos": list(block_cell(b["pos"])), **{k: v for k, v in b.items() if k not in ("name", "pos")}}
-            for b in (raw or ()) if isinstance(b, Mapping) and b.get("pos")]
+    return scan_blocks(ex, types, radius=radius, limit=limit)
 
 def _dig_cell(ex: Executor, state: State, cell: tuple[int, int, int]) -> Generator[dict, None, None]:
     r = ex.dig(list(cell), collect=True); voxel_cache_for(state).invalidate(cell, dimension=_dim(state)); yield rec("dig", r, pos=list(cell))
@@ -115,23 +89,6 @@ def _fill_air_cells(ex: Executor, state: State, cells: Sequence[tuple[int, int, 
         if refresh_before: refresh_inventory(ex, state)
         yield from _place_cell(ex, state, pick_placeable(state), cell); terrain = None
         if not refresh_before: refresh_inventory(ex, state)
-def _approach_block(ex: Executor, state: State, cell: tuple[int, int, int], *, reach: float = STATION_EYE_REACH) -> Generator[dict, None, dict]:
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if can_reach_block(ex, st, cell, reach=reach) and not _overlaps(cell, st): return st
-    tx, ty, tz = cell
-    cells = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-3, 4) for dz in range(-3, 4)
-             if not (dx == 0 and dz == 0 and abs(dy) <= 1)]
-    terrain, origin = SkillTerrain(ex, standing_cells(cells)), feet_pos(st)
-    best = min((c for c in cells if terrain.is_standable(c) and can_reach_block(ex, [c[0] + 0.5, float(c[1]), c[2] + 0.5], cell, reach=reach)),
-               key=lambda c: math.dist((c[0] + 0.5, float(c[1]), c[2] + 0.5), origin), default=None)
-    if best is None: raise Replan(f"目标方块 {list(cell)} 附近无实心承重站位，防坠落中止接近")
-    if terrain.used_section: card_hit("C-489", "区块段筛选高处接近站位")
-    yield rec("move_to", ex.move_to(pos=(dest := [best[0] + 0.5, float(best[1]), best[2] + 0.5]), rng=1), pos=dest)
-    return state.refresh_status(ex.client, max_age_s=0)
-def _approach_ent(ex: Executor, state: State, ent: Mapping[str, Any], *, reach: float = ENTITY_EYE_REACH) -> Generator[dict, None, dict]:
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_point_dist(st, ent["pos"]) <= reach: return st
-    yield rec("move_to", ex.move_to(pos=(dest := [float(v) for v in ent["pos"]]), rng=2), pos=dest); return state.refresh_status(ex.client, max_age_s=0)
 def _nudge_entity_toward(ex: Executor, state: State, ent: Mapping[str, Any], target_pos: Sequence[float]) -> Generator[dict, None, None]:
     ep, tp = [float(v) for v in ent["pos"]], [float(v) for v in target_pos]
     dx, dz = tp[0] - ep[0], tp[2] - ep[2]; norm = math.hypot(dx, dz)

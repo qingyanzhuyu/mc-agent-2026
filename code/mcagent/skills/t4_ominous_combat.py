@@ -10,7 +10,7 @@ from ..client import ApiError
 from ..loop.subgoals import ominous_ready
 from ..runtime import EnvBlocked, Executor, Replan, State, assess_totem_armor, controlled_totem_trigger, validate_controlled_totem_conditions
 from .base import Param, Skill, rec
-from .interaction import _clear_posture, use_item_on
+from .interaction import use_item_on
 from .items import SkillTerrain, bare, pick_placeable, standing_cells, total_placeable
 from .landmark_nav import goto_known_landmark_or_biome
 from .nav import step_up_1x2
@@ -19,7 +19,15 @@ from .registry import register
 from .sightline import DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos
 from .site_terrain import check_totem_pillar_base, find_micro_village_place_site
 from .t2_trials_oriented import _approach_block, _place_cell, clear_trial_wave
-from .t_common import cell_overlaps as _overlaps, skill_dim as _dim
+from .t_common import (
+    cell_overlaps as _overlaps,
+    inv_entries,
+    obs_call as _obs_call,
+    reset_posture,
+    scan_blocks,
+    scan_entities,
+    skill_dim as _dim,
+)
 from .world_memo import BED_BLOCKS, memo_for
 
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -34,9 +42,7 @@ def _server_difficulty(state: State) -> str: return str((state.snapshot() or {})
 def _is_easy_or_peaceful(state: State) -> bool: return _server_difficulty(state) in ("easy", "peaceful") or memo_for(state).has_landmark("raid_no_evoker_easy", dimension=_dim(state))
 def _is_elevated(state: State) -> bool: return bool((state.st or {}).get("elevated_column") or memo_for(state).has_landmark("totem_pillar", dimension=_dim(state)))
 def _inv_stacks(state: State, *, include_armor: bool = True) -> list[Mapping[str, Any]]:
-    inv = state.inventory or {}
-    raw: list[Any] = [*(inv.get("items") or ()), inv.get("held"), inv.get("offhand"), *(inv["armor"].values() if include_armor and isinstance(inv.get("armor"), Mapping) else ())]
-    return [r for r in raw if isinstance(r, Mapping) and bare(r.get("name")) and (r.get("count", 1) or 0) >= 1]
+    return list(inv_entries(state, include_armor=include_armor))
 def _gate_base(state: State, empty_msg: str) -> str:
     if not state.ready: return "世界尚未就绪（ready=false）"
     if (state.st or {}).get("alive") is False: return "角色当前未存活，无法执行不祥战斗技能"
@@ -76,22 +82,10 @@ def _select_lowest_ominous_bottle(state: State) -> Optional[dict]:
     cands = [dict(r) for r in (inv.get("items") or ()) if isinstance(r, Mapping) and bare(r.get("name")).lower() == "ominous_bottle" and (r.get("count", 1) or 0) >= 1]
     if not cands: cands = [dict(r) for k in ("held", "offhand") if isinstance(r := inv.get(k), Mapping) and bare(r.get("name")).lower() == "ominous_bottle" and (r.get("count", 1) or 0) >= 1]
     return min(cands, key=_bottle_rank) if cands else None
-def _obs_call(fn, *args, **kwargs):
-    try: res = fn(*args, **kwargs)
-    except ApiError as exc:
-        if exc.code in ("not_ready", "not_loaded"): raise Replan("世界加载尚未就绪（not_ready）") from exc
-        raise
-    if isinstance(res, Mapping) and res.get("ready") is False: raise Replan("世界加载尚未就绪（ready=false）")
-    return res
 def _find_blocks(ex: Executor, types: Sequence[str], *, radius: int = 48, limit: int = 24) -> list[dict]:
-    res = _obs_call(ex.client.find_blocks, [bare(t) for t in types], radius=radius, limit=limit)
-    raw = res.get("blocks") if isinstance(res, Mapping) else res
-    if isinstance(raw, Mapping): return [{"name": bare(k), "pos": list(block_cell(v["nearest"])), "dist": v.get("dist")} for k, v in raw.items() if isinstance(v, Mapping) and v.get("nearest")]
-    return [{**b, "name": bare(b.get("name")), "pos": list(block_cell(b["pos"]))} for b in (raw or ()) if isinstance(b, Mapping) and b.get("pos")]
+    return scan_blocks(ex, types, radius=radius, limit=limit)
 def _get_entities(ex: Executor, *, radius: int = 32, types: Sequence[str] | None = None) -> list[dict]:
-    wanted = [bare(t) for t in types] if types else None
-    raw, wset = (_obs_call(ex.client.get_entities, radius=radius, types=wanted)).get("entities"), (set(wanted) if wanted else None)
-    return [dict(e) for e in (raw or ()) if isinstance(e, Mapping) and type(e.get("id")) is int and e.get("pos") and (not wset or bare(e.get("name")) in wset or bare(e.get("type")) in wset)]
+    return scan_entities(ex, radius=radius, types=types)
 def _is_ominous_vault(ex: Executor, blk: Mapping[str, Any]) -> bool:
     if bare(blk.get("name")) != "vault": return False
     props = blk.get("properties")
@@ -112,8 +106,7 @@ def _set_posture(ex: Executor, state: State, *, sneak: bool | None = None, shiel
     if sneak is not None: state.st["sneaking"] = sneak
     if shield is not None: state.st["blocking"] = shield
 def _reset_posture(ex: Executor, state: State, *, force: bool = False) -> None:
-    if force or any((state.st or {}).get(k) for k in ("sneaking", "blocking", "jumping")):
-        _clear_posture(ex, state, sneak=False, shield=False, jump=False); state.st.update(sneaking=False, blocking=False, jumping=False)
+    reset_posture(ex, state, force=force, release_jump=True, suppress_errors=False)
 def _retreat_low_hp(ex: Executor, state: State, st: Mapping[str, Any], min_hp: float, away: Sequence[float] | None, msg: str) -> Generator[dict, None, None]:
     if st.get("alive", True) and float(st.get("health", 20)) >= min_hp: return
     if st.get("alive", True):
