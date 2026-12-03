@@ -33,7 +33,7 @@ def crafted_items(world):
 def camp_setup_fixture(*, birch_logs=0):
     table_pos = (1, 64, 1)
     world = SingleWoodChestWorld(
-        blocks={table_pos: "crafting_table", (1, 63, 0): "grass_block"},
+        blocks={table_pos: "crafting_table", (0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
         items={"stone_pickaxe": 1, "furnace": 1, "cooked_beef": 4,
                "oak_planks": 4, "birch_planks": 4, "birch_log": birch_logs},
     )

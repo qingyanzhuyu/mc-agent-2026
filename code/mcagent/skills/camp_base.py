@@ -33,8 +33,8 @@ from .camp_plan import (
     sync_camp_memo as _sync_camp_memo,
 )
 from .field import (
-    _drop_name, _grounded, _observed_block, collect_drops, is_placement_space, place_block, scan_blocks,
-    scan_entities, settle_local_status,
+    _drop_name, _grounded, _observed_block, _support_cells, collect_drops, is_placement_space,
+    place_block, scan_blocks, scan_entities, settle_local_status,
 )
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
 from .mine_return import is_in_known_mine, is_underground_in_mine
@@ -96,11 +96,46 @@ def _no_camp_place_spot() -> EnvBlocked:
     return EnvBlocked("周围未找到可安全放置营地设施的实心支撑空位", missing_predicate="camp_place_spot", searched_volume="角色周围 1 格实心支撑平面", wake_on="chunk_moved")
 
 
+def _is_tree_support(name: str) -> bool:
+    return name in ALL_LOG_BLOCKS or name.endswith("_leaves")
+
+
+def _require_camp_chest_stance(ex: "Executor", state: "State", status: dict) -> dict:
+    unsettled = status.get("on_ground") is False
+    if unsettled:
+        status = settle_local_status(ex, state)
+        unsettled = status.get("on_ground") is not True
+
+    cells = tuple(_support_cells(feet_pos(status)))
+    # While airborne, nearby ground distinguishes a landing delay from a canopy.
+    # A tree block in the first supporting layer cannot be cleared by ground below it.
+    for depth in range(3 if unsettled else 1):
+        solid = False
+        for x, y, z in cells:
+            floor = _observed_block(ex, (x, y - depth, z))
+            if _is_tree_support(bare(floor.get("name"))):
+                break
+            solid |= is_safe_solid_floor(floor)
+        else:
+            if not solid:
+                continue
+            if unsettled:
+                card_hit("C-395", "脚下有非树冠实心支撑，落地未稳仅重规划")
+                raise Replan("建营地箱前站位尚未稳定落地")
+            return status
+        break
+
+    card_hit("C-395", "脚下为树冠或未确认近地实心支撑，挂起建箱")
+    raise EnvBlocked(
+        "身处树冠悬空层，暂缓立营地箱待落回地面后再建",
+        missing_predicate="camp_place_spot", searched_volume="脚底碰撞箱覆盖的近地支撑格", wake_on="chunk_moved",
+    )
+
+
 def _find_place_spot(
-    ex: "Executor", state: "State", *, require_top_air: bool = True, avoid_chests: Sequence[tuple[int, int, int]] = (),
-    exclude: tuple[int, int, int] | None = None,
+    ex: "Executor", status: Mapping[str, Any], *, for_chest: bool, require_top_air: bool = True,
+    avoid_chests: Sequence[Cell] = (), exclude: Cell | None = None,
 ) -> tuple[int, int, int]:
-    status = state.refresh_status(ex.client, max_age_s=0)
     player = feet_pos(status)
     px, py, pz = block_cell(player)
     for dy in (0, 1, -1):
@@ -112,11 +147,15 @@ def _find_place_spot(
                 continue
             if not is_placement_space(_observed_block(ex, cand)):
                 continue
-            if (is_safe_solid_floor(_observed_block(ex, (cand[0], cand[1] - 1, cand[2])))
+            floor = _observed_block(ex, (cand[0], cand[1] - 1, cand[2]))
+            if (is_safe_solid_floor(floor)
                     and (not require_top_air or bare(_observed_block(ex, (cand[0], cand[1] + 1, cand[2])).get("name")) in AIR)
                     and can_reach_block(ex, status, cand, reach=INTERACT_EYE_REACH)):
                 if overlaps_player_aabb(player, cand):
                     card_hit("C-208", "营地选点跳过与玩家碰撞箱相交的合规候选")
+                    continue
+                if for_chest and _is_tree_support(bare(floor.get("name"))):
+                    card_hit("C-395", "跳过由自然原木或树叶承托的箱位")
                     continue
                 return cand
     raise _no_camp_place_spot()
@@ -128,14 +167,19 @@ def _place_with_protection_retry(
 ):
     memo = memo_for(state)
     scope, epoch = state.world_scope(), ex._preempt_epoch
+    for_chest = item == "chest"
     for ring_idx in range(1 if local_only else 4):
         last_ring = local_only or ring_idx == 3
         exclude = None
         ring_origin = None
         for _ in range(2):
+            status = state.refresh_status(ex.client, max_age_s=0)
+            if for_chest:
+                status = _require_camp_chest_stance(ex, state, status)
             try:
                 spot = _find_place_spot(
-                    ex, state, require_top_air=require_top_air, avoid_chests=avoid_chests, exclude=exclude,
+                    ex, status, for_chest=for_chest, require_top_air=require_top_air,
+                    avoid_chests=avoid_chests, exclude=exclude,
                 )
             except EnvBlocked:
                 if last_ring:
@@ -470,6 +514,8 @@ def _find_or_create_camp_chest(
         if blocks := sorted(scan.get("blocks") or (), key=lambda b: eye_to_block_dist(status, b["pos"])):
             chest_pos = block_cell(blocks[0]["pos"])
         else:
+            status = state.refresh_status(ex.client, max_age_s=0)
+            _require_camp_chest_stance(ex, state, status)
             yield from _ensure_chest_item(ex, state, dim)
             existing = [block_cell(p) for p in ((camp.get("chests") or {}).values() if isinstance(camp, Mapping) else ())]
             chest_pos = yield from _place_with_protection_retry(ex, state, "chest", dim, require_top_air=True, avoid_chests=existing)
@@ -544,7 +590,8 @@ def _expand_camp_storage(ex: "Executor", state: State, dim: str, chests: set[Cel
     avoid = tuple(chests)
     try:
         # Check the site before spending wood on a box we cannot place.
-        _find_place_spot(ex, state, avoid_chests=avoid)
+        status = _require_camp_chest_stance(ex, state, status)
+        _find_place_spot(ex, status, for_chest=True, avoid_chests=avoid)
         yield from _ensure_chest_item(ex, state, dim, local_only=True)
         status = state.refresh_status(ex.client, max_age_s=0)
         if not withdraw_safe(state, status) or not _grounded(ex, status):
@@ -835,7 +882,8 @@ class ManageCampChest(Skill):
 
     def _craft_restart_pick(self, ex: Executor, state: State, table: Cell | None):
         if table is None:
-            _find_place_spot(ex, state, require_top_air=False)
+            status = state.refresh_status(ex.client, max_age_s=0)
+            _find_place_spot(ex, status, for_chest=False, require_top_air=False)
             yield from craft_recipe(ex, state, "crafting_table", goal_qty=1)
             table = yield from _place_with_protection_retry(
                 ex, state, "crafting_table", "overworld", require_top_air=False, local_only=True,

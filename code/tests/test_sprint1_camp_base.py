@@ -987,7 +987,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertEqual(sum(block == "short_grass" for block in world.blocks.values()), len(cover) - 2)
 
     def test_setup_suspends_when_fresh_inventory_lacks_eight_planks(self):
-        world = CampGridWorld(items={"oak_planks": 8, "crafting_table": 1})
+        world = CampGridWorld(blocks=self._flat_floor(), items={"oak_planks": 8, "crafting_table": 1})
         ex, state = world.session()
         skill = ManageCampChest(mode="setup")
         self.assertTrue(skill.can_start(state))
