@@ -154,7 +154,9 @@ def _fish(ex: Executor, state: State, *, food_deadline: float | None = None) -> 
         _cast_site(ex, state)
         cast_timeout_ms()
         if not for_food:
-            yield from craft_recipe(ex, state, _ROD, goal_qty=1)
+            crafted = yield from craft_recipe(ex, state, _ROD, goal_qty=1)
+            if crafted["gained"] > 0:
+                card_hit('C-791', '拿到线后合弓射箭或合竿钓鱼')
         else:
             try:
                 yield from craft_recipe(ex, state, _ROD, goal_qty=1, check_request=check_craft_request)

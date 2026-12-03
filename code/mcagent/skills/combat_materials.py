@@ -108,6 +108,14 @@ def shield_plan(state):
     return _loadout(state, "shield", None)
 
 
+def bow_prep_plan(state):
+    if not state.count("bow"):
+        plan = _loadout(state, "bow", None)
+        if not _shortages(state, plan):
+            return plan
+    return None
+
+
 def _ammo_for(state, weapon, *, arrows_only):
     compatible = AMMO if weapon == "crossbow" else ARROWS
     carried = [item for item in compatible if state.count(item)]
@@ -118,10 +126,12 @@ def _ammo_for(state, weapon, *, arrows_only):
     return carried[0]
 
 
-def ranged_plan(state, *, crossbow_only):
+def ranged_plan(state, *, crossbow_only, allow_bow_prep=False):
     """§4.7 未说明自动选弹优先序。无法唯一预留时切换计划或退出。"""
-    weapons = ("crossbow",) if crossbow_only else ("crossbow", "bow")
-    weapons = sorted(weapons, key=lambda item: not state.count(item))
+    # Reuse a carried crossbow for both advancements; otherwise prefer the cheaper bow.
+    weapons = ("crossbow",) if crossbow_only else (
+        ("crossbow", "bow") if state.count("crossbow") else ("bow", "crossbow")
+    )
     plans = []
     for weapon in weapons:
         ammo = _ammo_for(state, weapon, arrows_only=not crossbow_only)
@@ -131,6 +141,8 @@ def ranged_plan(state, *, crossbow_only):
         if not _shortages(state, plan):
             return plan
         plans.append(plan)
+    if allow_bow_prep and not crossbow_only and (prep := bow_prep_plan(state)) is not None:
+        return prep
     return plans[0] if plans else None
 
 
@@ -171,6 +183,8 @@ def prepare_loadout(ex, state, plan):
             card_hit("C-604", "扣下悬刀按实际配方用线，不额外预留钓竿用线")
         elif item == "bow" and not state.count("fishing_rod") and state.count("string") < 5:
             card_hit("C-612", "弓按三根线的实际配方合成，不预留钓竿用线")
-        yield from craft_recipe(ex, state, item, goal_qty=goal_qty)
+        crafted = yield from craft_recipe(ex, state, item, goal_qty=goal_qty)
+        if item == "bow" and crafted["gained"]:
+            card_hit('C-791', '拿到线后合弓射箭或合竿钓鱼')
     if not state.count(plan.weapon) or (plan.ammo is not None and not state.count(plan.ammo)):
         raise Replan("备料后未在背包确认武器和弹药")

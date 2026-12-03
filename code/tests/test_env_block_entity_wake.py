@@ -98,7 +98,7 @@ class ObservationWakeTests(unittest.TestCase):
         self.assertTrue(self.blocked(world, state, key), "unknown retreat does not establish safety")
         for x in range(-3, 1):
             self.cache_column(ex, x, 0)
-        self.see(world, ex, state, spider, mob("zombie", identifier=92, pos=(7.5, 64, 0.5)))
+        self.see(world, ex, state, spider, mob("creeper", identifier=92, pos=(7.5, 64, 0.5)))
         self.assertTrue(self.blocked(world, state, key))
         self.see(world, ex, state, spider)
         self.assertFalse(self.blocked(world, state, key))

@@ -1,14 +1,23 @@
 """Collect recipe string from observed webs or a single daytime spider."""
 from __future__ import annotations
 
-from math import dist, hypot
+from dataclasses import replace
+from math import dist
 from time import monotonic
 
 from ..cardhit import card_hit
+from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
-from .base import Param, Skill, rec
-from .combat_materials import SWORDS, carried_sword
+from .base import Param, Skill, failure, rec
+from .combat_materials import carried_sword
+from .combat_control import check_interrupted, check_preempted
 from .combat_scene import Encounter, _aim, _open_retreat, gate_reason, interrupted
+from .day_hunt import (
+    SPIDER_RADIUS as _SPIDER_RADIUS, STOP_ON as _STOP_ON, STRONG_SWORDS as _STRONG_SWORDS,
+    SpiderApproachMiss, approach_spider, can_swing_spider, day_hunt_clear, living, overworld_day,
+    short_spider_approach, spider_approach_failed, spider_approach_succeeded, spider_candidate, spider_cooling,
+    spider_retry_remaining,
+)
 from .encounter import _retreat_clear, wait_attack_cooldown
 from .field import (
     LocalMoveMiss, _drop_name, _grounded, _standable_cell, collect_drops, equip_item, move_local, scan_blocks,
@@ -18,17 +27,13 @@ from .items import AIR, PASSABLE_COVER, bare
 from .nav import _hop_center
 from .observations import observe_block, refresh_inventory
 from .registry import register
-from .sightline import block_cell, can_reach_block, eye_pos, eye_to_block_dist, feet_pos, point3, ray_clear_to_point
+from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
 from .world_memo import memo_for
 
 _WEB_RADIUS = 24
 _MINE_RADIUS = 32
-_SPIDER_RADIUS = 14
 _WEB_REACH = 4.2
-_SPIDER_REACH = 2.9
 _NO_SOURCE_RETRY_S = 180
-_STRONG_SWORDS = frozenset(SWORDS) - {"wooden_sword", "golden_sword"}
-_STOP_ON = ("hurt", "death")
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _CLEAR = AIR | PASSABLE_COVER
 
@@ -36,7 +41,7 @@ _CLEAR = AIR | PASSABLE_COVER
 def _unavailable(reason, *, retry_after_s=45):
     card_hit("C-612", f"采线暂不可用，退避 {retry_after_s} 秒：{reason}")
     return EnvBlocked(reason, missing_predicate="safe_string_source",
-                      searched_volume="蜘蛛网 24 格；已知矿井 32 格；蜘蛛 14 格",
+                      searched_volume=f"蜘蛛网 24 格；已知矿井 32 格；蜘蛛 {_SPIDER_RADIUS} 格",
                       wake_on="cooldown", retry_after_s=retry_after_s)
 
 
@@ -50,21 +55,6 @@ def _mineshaft_leads(st, memo):
             yield cell
 
 
-def _living(row):
-    health = row.get("health")
-    return health is None or (type(health) in (int, float) and health > 0)
-
-
-def _nearby_spider(row, origin):
-    if bare(row.get("name")) != "spider" or not _living(row) or type(row.get("id")) is not int:
-        return False
-    try:
-        pos = point3(row.get("pos"))
-    except Replan:
-        return False  # /status.nearest_hostile normally has no position; range alone is not a hint.
-    return abs(block_cell(pos)[1] - block_cell(origin)[1]) <= 2 and dist(origin, pos) <= _SPIDER_RADIUS
-
-
 def string_source_observed(state, memo, *, is_day):
     """Planner hint from existing observations; execution verifies each source."""
     st = state.snapshot()
@@ -73,22 +63,16 @@ def string_source_observed(state, memo, *, is_day):
         return False
     if next(_mineshaft_leads(st, memo), None) is not None:
         return True
-    if is_day is not True or sword not in _STRONG_SWORDS or gate_reason(state, st, min_health=16):
+    if (is_day is not True or bare(st.get("dimension")) != "overworld"
+            or sword not in _STRONG_SWORDS or gate_reason(state, st, min_health=12)):
         return False
     try:
         origin = feet_pos(st)
     except Replan:
         return False
     rows = memo.recent_objective_entities(state.world_scope(), max_age_s=12)
-    if len(rows) >= 40:
-        return False
-    threats = [row for row in rows if (row.get("type") == "hostile" or
-               bare(row.get("name")) in ("spider", "cave_spider", "creeper")) and _living(row)
-               and dist(origin, row["pos"]) <= _SPIDER_RADIUS]
-    nearest = st.get("nearest_hostile") or {}
-    return len(threats) == 1 and _nearby_spider(threats[0], origin) and (
-        not nearest or nearest.get("dist", 0) > _SPIDER_RADIUS or nearest.get("id") == threats[0]["id"]
-    )
+    return any(spider_candidate(row, origin) and not spider_cooling(state, row["id"])
+               and day_hunt_clear(None, st, rows, row["id"]) for row in rows)
 
 
 def _require_footing(ex, state, st, *, hp=12):
@@ -212,127 +196,175 @@ def _cut_webs(ex, state, target_count, sword, scope, epoch):
 
 def _threats(ex, st):
     # §3.5: the hostile category need not include a neutral spider.
-    rows = ex.client.get_entities(radius=_SPIDER_RADIUS,
-                                  types=["hostile", "spider", "cave_spider", "creeper"]).get("entities") or ()
+    daylight = overworld_day(st)
+    radius = _SPIDER_RADIUS if daylight else 14
+    result = ex.client.get_entities(radius=radius, types=["hostile", "spider", "cave_spider", "creeper"])
+    rows = result.get("entities")
+    if result.get("ready") is False or not isinstance(rows, list):
+        raise _unavailable("蜘蛛附近实体尚未就绪")
     if len(rows) >= 40:
         raise _unavailable("探测达到实体上限，不能确认落单蜘蛛", retry_after_s=_NO_SOURCE_RETRY_S)
-    threats = [row for row in rows if _living(row)]
-    if (nearest := st.get("nearest_hostile")) and nearest.get("dist", 0) <= _SPIDER_RADIUS:
+    threats = [row for row in rows if living(row)]
+    if not daylight and (nearest := st.get("nearest_hostile")) and nearest.get("dist", 0) <= radius:
         if not any(row.get("id") == nearest.get("id") for row in threats):
             threats.append(nearest)
     return threats
 
 
-def _lone_spider(ex, st, target_id=None):
-    threats = _threats(ex, st)
-    if len(threats) == 1:
-        row = threats[0]
-        if (target_id is None or row.get("id") == target_id) and _nearby_spider(row, feet_pos(st)):
-            return row
+def _lone_spider(ex, st, target_id=None, *, state=None, excluded=()):
+    rows = _threats(ex, st)
+    daylight = overworld_day(st)
+    if not daylight and len(rows) != 1:
+        return None
+    origin = feet_pos(st)
+    for row in sorted((row for row in rows if spider_candidate(row, origin)), key=lambda row: dist(origin, row["pos"])):
+        eid = row["id"]
+        if ((target_id is not None and eid != target_id) or eid in excluded
+                or (state is not None and spider_cooling(state, eid))):
+            continue
+        if daylight and not day_hunt_clear(ex, st, rows, eid, rescan=lambda: _threats(ex, st)):
+            continue
+        if target_id is None and daylight and (len(rows) > 1 or dist(origin, row["pos"]) > 14):
+            card_hit("C-791", "白天按 8 格苦力怕口径确认可猎蜘蛛")
+        return row
     return None
 
 
-def _short_approach(st, spider):
-    start = feet_pos(st)
-    x, y, z = spider["pos"]
-    dx, dz = x - start[0], z - start[2]
-    horizontal = hypot(dx, dz)
-    if block_cell((x, y, z))[1] != block_cell(start)[1] or horizontal <= 2:
-        return None
-    scale = min(5, horizontal - 2) / horizontal
-    dest = block_cell((start[0] + dx * scale, start[1], start[2] + dz * scale))
-    return _hop_center(dest) if dest != block_cell(start) else None
-
-
-def _can_swing(ex, st, aim):
-    eye = eye_pos(st)
-    return dist(eye, aim) <= _SPIDER_REACH and ray_clear_to_point(
-        ex, eye, aim, passable=_CLEAR, reject_waterlogged=True,
-    )
-
-
-def _hunt_spider(ex, state, sword, target_count, scope, epoch):
-    st = state.refresh_status(ex.client, max_age_s=0)
-    _check_attempt(ex, state, scope, epoch)
-    if bare(st.get("dimension")) != "overworld" or st.get("is_day") is not True or sword not in _STRONG_SWORDS:
-        raise _unavailable("没有可采的蜘蛛网；猎蛛需要主世界白天和石剑或更好的剑",
-                           retry_after_s=_NO_SOURCE_RETRY_S)
-    if gate_reason(state, st, min_health=16) or (spider := _lone_spider(ex, st)) is None:
-        raise _unavailable("没有可采的蜘蛛网，也未确认可猎取的落单蜘蛛", retry_after_s=_NO_SOURCE_RETRY_S)
-    _require_footing(ex, state, st, hp=16)
-    aim = _aim(spider)
-    if not _can_swing(ex, st, aim):
-        dest = _short_approach(st, spider)
-        if dest is None or not _retreat_clear(ex, st["pos"], dest):
-            raise _unavailable("无法经确认的干燥平地接近蜘蛛")
-    if (retreat := _open_retreat(ex, st, aim)) is None:
-        raise _unavailable("落单蜘蛛附近未确认干燥平地退路")
-    target_id = spider["id"]
-    scene = Encounter(st, retreat, spider, aim, 0, _SPIDER_RADIUS, 0, open_field=True)
-    before = state.count("string")
+def fight_day_spider(ex, state, scene, sword):
+    """Bounded, stationary swings shared by both daylight callers; retest eyes and retreat every hit."""
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    target_id = scene.target["id"]
     last_hit = float("-inf")
-    moves_left = 3
     try:
+        if not can_swing_spider(ex, scene.origin, scene.aim) and short_spider_approach(
+            ex, scene.origin, scene.target
+        ) is None:
+            spider_approach_failed(state, target_id)
+            raise SpiderApproachMiss("未确认到蜘蛛的干燥台阶路线")
+        check_preempted(ex, state, epoch)
         yield from equip_item(ex, state, sword)
         for hit in range(6):
             wait_attack_cooldown(last_hit, 0.625)
-            while True:
-                st = state.refresh_status(ex.client, max_age_s=0)
+            st = state.refresh_status(ex.client, max_age_s=0)
+            _check_attempt(ex, state, scope, epoch)
+            _require_footing(ex, state, st, hp=12 if hit == 0 else 8)
+            spider = _lone_spider(ex, st, target_id, state=state) if overworld_day(st) else None
+            if spider is None:
+                raise _unavailable("天色已变或蜘蛛不再落单，停止接战")
+            aim = _aim(spider)
+            if not can_swing_spider(ex, st, aim):
+                # The server walks to the last observed position, not an unbounded moving target.
+                dest = short_spider_approach(ex, st, spider)
+                check_preempted(ex, state, epoch)
+                st = yield from approach_spider(ex, state, st, spider, dest)
                 _check_attempt(ex, state, scope, epoch)
-                if st.get("is_day") is not True or (spider := _lone_spider(ex, st, target_id)) is None:
-                    raise _unavailable("天色已变或蜘蛛不再落单，停止接战")
-                _require_footing(ex, state, st, hp=16 if hit == 0 else 12)
+                _require_footing(ex, state, st, hp=12 if hit == 0 else 8)
+                spider = _lone_spider(ex, st, target_id, state=state) if overworld_day(st) else None
+                if spider is None:
+                    raise _unavailable("接近后蜘蛛不再落单或超出高差，停止接战")
                 aim = _aim(spider)
-                if _can_swing(ex, st, aim):
-                    break
-                dest = _short_approach(st, spider)
-                if not moves_left or dest is None or not _retreat_clear(ex, st["pos"], dest):
-                    raise _unavailable("无法经确认的干燥平地接近蜘蛛")
-                if not _retreat_clear(ex, dest, retreat):
-                    retreat = _open_retreat(ex, {**st, "pos": dest}, aim)
-                    if retreat is None:
-                        raise _unavailable("新站位没有干燥退路，停止接近蜘蛛")
-                    scene = Encounter(st, retreat, spider, aim, 0, _SPIDER_RADIUS, 0, open_field=True)
-                moves_left -= 1
-                yield from move_local(ex, state, dest, rng=0, max_distance=6, retries=0, stop_on=_STOP_ON)
+                if not can_swing_spider(ex, st, aim):
+                    spider_approach_failed(state, target_id)
+                    raise SpiderApproachMiss("寻路后未确认挥剑眼距和视线")
+                spider_approach_succeeded(state, target_id)
+            retreat = scene.retreat
             if not _retreat_clear(ex, st["pos"], retreat):
                 retreat = _open_retreat(ex, st, aim)
                 if retreat is None:
                     raise _unavailable("未确认可用退路，停止接战")
-                scene = Encounter(st, retreat, spider, aim, 0, _SPIDER_RADIUS, 0, open_field=True)
+            scene = replace(scene, origin=st, retreat=retreat, target=spider, aim=aim)
+            check_preempted(ex, state, epoch)
             if hit == 0:
                 card_hit("C-612", "白天干地确认单只蜘蛛，开始限次挥剑取线")
-            result = ex.attack(target_id, timeout_ms=750, max_hits=1, chase=False, weapon=sword, stop_on=_STOP_ON)
+            try:
+                result = ex.attack(target_id, timeout_ms=750, max_hits=1, chase=False, weapon=sword, stop_on=_STOP_ON)
+            except (ApiError, Replan) as exc:
+                code, extra = failure(exc)
+                if code != "interrupted" or extra.get("cause") != "hurt":
+                    raise
+                result = {"interrupted_by": "hurt"}
             last_hit = monotonic()
             yield rec("attack", result, entity=target_id)
-            if result.get("interrupted_by"):
-                raise Replan(f"攻击中断（interrupted_by={result['interrupted_by']}）")
+            _check_attempt(ex, state, scope, epoch)
+            if result.get("interrupted_by") != "hurt":
+                check_interrupted(result)
             if result.get("killed"):
-                break
-        else:
-            raise _unavailable("蜘蛛未在挥剑预算内击杀，停止接战")
+                return scene, result
+        raise _unavailable("蜘蛛未在挥剑预算内击杀，停止接战")
+    except (ApiError, Replan) as exc:
+        if isinstance(exc, SpiderApproachMiss) and last_hit == float("-inf"):
+            raise  # Still pre-contact: allow a different candidate instead of retreating from nothing.
+        if (state.world_scope() == scope and ex._preempt_epoch == epoch
+                and (state.safety_intent or {}).get("severity") != "urgent"):
+            yield from interrupted(ex, state, scene, exc)
+        if isinstance(exc, SpiderApproachMiss):
+            raise _unavailable("交战后失去安全接近路线，停止追击") from exc
+        raise
+
+
+def _hunt_spider(ex, state, sword, target_count, scope, epoch):
+    excluded = set()
+    before = state.count("string")
+    while len(excluded) < 3:
         st = state.refresh_status(ex.client, max_age_s=0)
         _check_attempt(ex, state, scope, epoch)
+        if not overworld_day(st) or sword not in _STRONG_SWORDS:
+            raise _unavailable("没有可采的蜘蛛网；猎蛛需要主世界白天和石剑或更好的剑",
+                               retry_after_s=_NO_SOURCE_RETRY_S)
+        if gate_reason(state, st, min_health=12):
+            raise _unavailable("没有可采的蜘蛛网，或还未恢复猎蛛所需的 12 点生命")
+        spider = _lone_spider(ex, st, state=state, excluded=excluded)
+        if spider is None:
+            break
         _require_footing(ex, state, st)
-        if any(row.get("id") != target_id for row in _threats(ex, st)):
-            raise _unavailable("击杀后安全处境改变，停止拾取")
-        refresh_inventory(ex, state)
-        if state.count("string") < target_count:
-            scan = scan_entities(ex, state, "item", radius=4)
-            _check_attempt(ex, state, scope, epoch)
-            st = state.snapshot()
-            if not scan["ready"] or gate_reason(state, st, min_health=12):
-                raise _unavailable("查看掉落物时已无法安全拾取")
-            drops = [row for row in scan["entities"] if _drop_name(row) == "string" and (
-                block_cell(row["pos"]) == block_cell(st["pos"]) or _retreat_clear(ex, st["pos"], row["pos"])
-            )]
-            yield from collect_drops(ex, state, "string", radius=4, max_targets=1, observed=drops)
-    except Replan as exc:
-        if state.world_scope() == scope and ex._preempt_epoch == epoch:
-            yield from interrupted(ex, state, scene, exc)
-        raise
-    if state.count("string") < target_count:
+        target_id = spider["id"]
+        aim = _aim(spider)
+        if (retreat := _open_retreat(ex, st, aim)) is None:
+            raise _unavailable("落单蜘蛛附近未确认干燥平地退路")
+        scene = Encounter(st, retreat, spider, aim, 0, _SPIDER_RADIUS, 0, open_field=True)
+        try:
+            scene, _ = yield from fight_day_spider(ex, state, scene, sword)
+        except SpiderApproachMiss:
+            pass
+        else:
+            try:
+                yield from collect_day_spider_drops(ex, state, target_id, target_count)
+            except (ApiError, Replan) as exc:
+                if state.world_scope() == scope and ex._preempt_epoch == epoch:
+                    yield from interrupted(ex, state, scene, exc)
+                raise
+        if state.count("string") >= target_count:
+            return
+        excluded.add(target_id)
+    if excluded:
         raise _unavailable(f"本次蜘蛛实收 {state.count('string') - before} 根丝线，尚未攒足 {target_count} 根")
+    raise _unavailable("没有可采的蜘蛛网，也未确认可猎取的落单蜘蛛",
+                       retry_after_s=spider_retry_remaining(state) or _NO_SOURCE_RETRY_S)
+
+
+def collect_day_spider_drops(ex, state, target_id, target_count):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    st = state.refresh_status(ex.client, max_age_s=0)
+    _check_attempt(ex, state, scope, epoch)
+    _require_footing(ex, state, st, hp=8)
+    if not overworld_day(st) or not day_hunt_clear(
+        ex, st, _threats(ex, st), target_id, rescan=lambda: _threats(ex, st)
+    ):
+        raise _unavailable("击杀后安全处境改变，停止拾取")
+    refresh_inventory(ex, state)
+    if state.count("string") >= target_count:
+        return 0
+    scan = scan_entities(ex, state, "item", radius=4)
+    _check_attempt(ex, state, scope, epoch)
+    st = state.snapshot()
+    if not scan["ready"] or gate_reason(state, st, min_health=8):
+        raise _unavailable("查看掉落物时已无法安全拾取")
+    drops = [row for row in scan["entities"] if _drop_name(row) == "string" and (
+        block_cell(row["pos"]) == block_cell(st["pos"])
+        or _retreat_clear(ex, st["pos"], row["pos"])
+        or short_spider_approach(ex, st, row, min_distance=0) is not None
+    )]
+    return (yield from collect_drops(ex, state, "string", radius=4, max_targets=1, observed=drops))
 
 
 @register

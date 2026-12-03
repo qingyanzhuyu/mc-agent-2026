@@ -302,7 +302,7 @@ class _MissingVoxels(Replan):
     pass
 
 
-def _sky_obstruction(ex, cell, *, force=True, max_rise=None):
+def _sky_obstruction(ex, cell, *, force=True, max_rise=None, leaves_block=False):
     # §3.4.1 provides geometry, not a sky flag. Scan upward and stop at the first roof.
     x, y, z = cell
     lo = low = y + 2
@@ -369,7 +369,9 @@ def _sky_obstruction(ex, cell, *, force=True, max_rise=None):
         for p, block in zip(cells, blocks):
             if not steps.name(block):
                 raise _MissingVoxels("返表天空列观测未完成")
-            if not (steps.clear(block) or (steps.dry(block) and steps.name(block).endswith("_leaves"))):
+            if not (steps.clear(block) or (
+                not leaves_block and steps.dry(block) and steps.name(block).endswith("_leaves")
+            )):
                 return p
         lo = hi
     return None

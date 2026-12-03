@@ -693,6 +693,114 @@ class RangedTests(CombatTestCase):
         self.assertEqual(shot["ammo_spent"], {"arrow": 1})
         self.assertEqual(progress_records(records), [{SHOOT_ARROW: True}])
 
+    def test_daylight_builds_bow_and_shoots_observed_animal_without_cover(self):
+        cow = mob("cow", category="animal")
+        world = CombatWorld({"string": 3, "stick": 3, "arrow": 1}, entities=[cow])
+        world.st["is_day"] = True
+        world.blocks.pop((1, 65, 2))
+        world.blocks.pop((1, 65, 3))
+        world.workbench()
+        world.craft_batch("bow", {"string": 3, "stick": 3})
+        world.shot(progress=(SHOOT_ARROW,))
+        ex, state, records = self.run_skill(world, ShootMob())
+        self.assertEqual(ex.acts, ["craft", "shoot"])
+        self.assertEqual((state.count("bow"), state.count("arrow")), (1, 0))
+        request = next(args for op, args in world.calls if op == "shoot")
+        self.assertEqual((request["entity_id"], request["pos"]), (cow["id"], None))
+        self.assertEqual(progress_records(records), [{SHOOT_ARROW: True}])
+
+    def test_daylight_builds_bow_and_arrows_to_hit_neutral_spider(self):
+        spider = mob("spider", category="other")
+        world = CombatWorld({"string": 3, "stick": 4, "flint": 1, "feather": 1}, entities=[spider])
+        world.st["is_day"] = True
+        world.workbench()
+        world.craft_batch("bow", {"string": 3, "stick": 3})
+        world.craft_batch("arrow", {"flint": 1, "stick": 1, "feather": 1}, output=4)
+        world.shot(progress=(SHOOT_ARROW,))
+        _, initial = world.session()
+        self.assertIn(("stick", 4, "consume"), ShootMob.material_plan({}, initial))
+        ex, state, records = self.run_skill(world, ShootMob())
+        self.assertEqual(ex.acts, ["craft", "craft", "shoot"])
+        self.assertEqual(state.count("arrow"), 3)
+        request = next(args for op, args in world.calls if op == "shoot")
+        self.assertEqual(request["entity_id"], spider["id"])
+        self.assertEqual(progress_records(records), [{SHOOT_ARROW: True}])
+
+    def test_crafts_bow_but_does_not_dispatch_skeleton_hunt_without_ammo(self):
+        from mcagent.loop.goals import GOAL_MAP, is_goal_achieved
+
+        world = CombatWorld({"string": 3, "stick": 3, "flint": 1, "feather": 1, "stone_sword": 1},
+                            entities=[mob()])
+        world.st["is_day"] = True
+        world.workbench()
+        world.craft_batch("bow", {"string": 3, "stick": 3})
+        goal = GOAL_MAP["shoot_arrow"]
+        planner = RulePlanner(ledger=(goal,), target_goal=goal.id)
+        _, initial = world.session()
+        skill, reason = planner.expand_objective_skill(initial)
+        self.assertIsNotNone(skill, reason)
+        self.assertEqual(skill.name, "shoot_mob")
+        self.assertEqual(set(ShootMob.material_plan({}, initial)), {
+            ("stick", 3, "consume"), ("string", 3, "consume"),
+        })
+        ex, state, records = self.run_skill(world, skill)
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual((state.count("bow"), state.count("arrow")), (1, 0))
+        self.assertEqual(progress_records(records), [])
+        self.assertFalse(is_goal_achieved(goal, state, world.seen))
+        self.assertIsNone(planner.expand_objective_skill(state)[0])
+
+    def test_shoot_mob_keeps_last_arrow_when_only_backstop_is_available(self):
+        for weapon in ("bow", "crossbow"):
+            with self.subTest(weapon=weapon):
+                world = CombatWorld({weapon: 1, "arrow": 1})
+                world.st["is_day"] = True
+                world.blocks[(9, 65, 0)] = "stone"
+                world.visible_blocks.append((9, 65, 0))
+                self.assert_env(world, ShootMob(), "safe_combat_shot")
+                self.assertEqual(world.items["arrow"], 1)
+
+    def test_crafts_bow_but_keeps_arrow_if_there_is_no_safe_target(self):
+        world = CombatWorld({"string": 3, "stick": 3, "arrow": 1})
+        world.st["is_day"] = True
+        world.workbench()
+        world.craft_batch("bow", {"string": 3, "stick": 3})
+        ex, state, records = self.run_skill(world, ShootMob())
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual((state.count("bow"), state.count("arrow")), (1, 1))
+        self.assertEqual(progress_records(records), [])
+
+    def test_daylight_shot_rejects_wet_retreat_or_player_in_lane(self):
+        for hazard in ("retreat", "bystander"):
+            with self.subTest(hazard=hazard):
+                world = CombatWorld({"bow": 1, "arrow": 1}, entities=[mob("cow", category="animal")])
+                world.st["is_day"] = True
+                if hazard == "retreat":
+                    world.blocks.update(dict.fromkeys(((-1, 64, 0), (0, 64, -1), (0, 64, 1)), "water"))
+                else:
+                    world.entities.append(mob("other_team", identifier=3, pos=(2.5, 64, 0.5), category="player"))
+                self.assert_env(world, ShootMob(), "safe_combat_shot")
+                self.assertEqual(world.items["arrow"], 1)
+
+    def test_unconfirmed_daylight_shot_retreats_away_from_spider_on_open_ground(self):
+        world = CombatWorld({"bow": 1, "arrow": 1}, entities=[mob("spider", category="other")])
+        world.st["is_day"] = True
+        world.blocks.pop((1, 65, 2))
+        world.blocks.pop((1, 65, 3))
+        world.shot()
+        self.assert_replan(world, ShootMob(), "未在轮询预算内", ("shoot", "move_to"))
+        self.assertLess(world.st["pos"][0], 0.5)
+
+    def test_daylight_only_shot_does_not_relax_night_or_other_dimensions(self):
+        for daytime, dimension in ((False, "overworld"), (True, "the_nether")):
+            for name, category in (("cow", "animal"), ("spider", "other"), ("skeleton", "hostile")):
+                with self.subTest(daytime=daytime, dimension=dimension, name=name):
+                    world = CombatWorld({"bow": 1, "arrow": 1}, entities=[mob(name, category=category)])
+                    world.st.update(is_day=daytime, dimension=dimension)
+                    world.blocks.pop((1, 65, 2))
+                    world.blocks.pop((1, 65, 3))
+                    self.assert_env(world, ShootMob(), "safe_combat_shot")
+
     def test_fired_and_prediction_without_actual_hit_do_not_finish(self):
         world = CombatWorld({"bow": 1, "arrow": 1}, entities=[mob()])
         world.shot()

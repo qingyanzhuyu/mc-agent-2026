@@ -4,9 +4,10 @@ from unittest.mock import patch
 
 from mcagent.loop import GOAL_MAP, RulePlanner
 from mcagent.runtime import EnvBlocked
-from mcagent.skills.string_gather import GatherString, string_source_observed
+from mcagent.skills.string_gather import GatherString, _lone_spider, string_source_observed
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from mcagent.client import ApiError
 
 
 def mob(name="spider", *, ident=7, pos=(2.5, 64, 0.5), category="other"):
@@ -153,7 +154,7 @@ class GatherStringTests(unittest.TestCase):
         self.assertEqual([a for action, a in world.calls if action == "attack"],
                          [{"id": 7, "max_hits": 1, "chase": False, "weapon": "stone_sword"}] * 2)
 
-    def test_spider_approach_uses_short_dry_legs_and_will_not_cross_a_gap(self):
+    def test_spider_approach_uses_one_bounded_move_and_will_not_cross_a_gap(self):
         for gap in (False, True):
             with self.subTest(gap=gap):
                 world = StringWorld(mobs=[mob(pos=(11.5, 64, 0.5))])
@@ -168,7 +169,7 @@ class GatherStringTests(unittest.TestCase):
                         self.assertEqual(ex.acts, [])
                     else:
                         drive(GatherString(), ex, state)
-                        self.assertEqual(ex.acts, ["equip", "move_to", "move_to", "attack", "attack", "move_to"])
+                        self.assertEqual(ex.acts, ["equip", "move_to", "attack", "attack", "move_to"])
                         self.assertEqual(state.count("string"), 2)
 
     def test_spider_13_blocks_below_is_neither_a_planner_hint_nor_an_engagement(self):
@@ -192,9 +193,9 @@ class GatherStringTests(unittest.TestCase):
         self.assertEqual(err.exception.retry_after_s, 45)
         self.assertEqual(ex.acts, [])
 
-    def test_crowd_low_health_and_unstable_ground_prevent_engagement(self):
+    def test_threat_low_health_and_unstable_ground_prevent_engagement(self):
         for health, second, floor, is_day, sword in (
-            (15, None, "stone", True, "stone_sword"), (20, mob(ident=8), "stone", True, "stone_sword"),
+            (11, None, "stone", True, "stone_sword"),
             (20, mob("creeper", ident=8), "stone", True, "stone_sword"),
             (20, None, "water", True, "stone_sword"), (20, None, "stone", False, "stone_sword"),
             (20, None, "stone", True, "golden_sword"),
@@ -209,7 +210,7 @@ class GatherStringTests(unittest.TestCase):
                 self.assertEqual(ex.acts, [])
 
     def test_new_threat_or_low_health_after_hit_stops_before_second_swing(self):
-        for health, incoming in ((11, None), (20, mob("creeper", ident=8))):
+        for health, incoming in ((7, None), (20, mob("creeper", ident=8))):
             with self.subTest(health=health, incoming=incoming):
                 world = StringWorld(mobs=[mob()])
                 world.health_after_hit = health
@@ -219,3 +220,62 @@ class GatherStringTests(unittest.TestCase):
                     drive(GatherString(), ex, state)
                 self.assertEqual(ex.acts, ["equip", "attack", "move_to"])
                 self.assertLess(state.pos[0], 0.5)
+
+    def test_overworld_day_selects_spider_with_distant_zombie_but_not_near_creeper(self):
+        spider = mob(pos=(9.5, 64, 0.5))
+        zombie = mob("zombie", ident=8, pos=(12.5, 64, 0.5), category="hostile")
+        world = StringWorld(mobs=[spider, zombie])
+        ex, state = world.session()
+        st = state.snapshot()
+        self.assertEqual(_lone_spider(ex, st), spider)
+        self.assertIsNone(_lone_spider(ex, {**st, "is_day": False}))
+        world.mobs.append(mob("creeper", ident=9, pos=(-5.5, 64, 0.5), category="hostile"))
+        self.assertIsNone(_lone_spider(ex, st))
+
+    def test_hp_13_approaches_one_step_and_can_finish_at_hp_8(self):
+        class SlopeWorld(StringWorld):
+            def move_to(self, *args, rng=1, **kwargs):
+                if not kwargs.get("entity_id"):
+                    self.approach_range = rng
+                return super().move_to(*args, rng=rng, **kwargs)
+
+        world = SlopeWorld(mobs=[mob(pos=(8.5, 65, 0.5))])
+        world.blocks.update({(x, 64, z): "stone" for x in range(5, 12) for z in range(-4, 5)})
+        world.st["health"] = 13
+        world.health_after_hit = 8
+        ex, state = world.session()
+        with patch("mcagent.skills.string_gather.wait_attack_cooldown"):
+            drive(GatherString(), ex, state)
+        self.assertEqual(world.approach_range, 2)
+        self.assertEqual(ex.acts, ["equip", "move_to", "attack", "attack", "move_to"])
+        self.assertEqual(state.count("string"), 2)
+
+    def test_three_block_height_difference_is_not_selected(self):
+        world = StringWorld(mobs=[mob(pos=(8.5, 67, 0.5))])
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(GatherString(), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_path_not_found_cools_first_for_60_then_90_seconds(self):
+        class UnreachableWorld(StringWorld):
+            def move_to(self, *args, **kwargs):
+                raise ApiError("path_not_found", "test terrain")
+
+        spider = mob(pos=(8.5, 64, 0.5))
+        world = UnreachableWorld(mobs=[spider])
+        ex, state = world.session()
+        with patch("mcagent.skills.day_hunt.monotonic") as clock:
+            for now, first_available, alternate_at in ((100, 160, 159), (160, 250, 249)):
+                with self.subTest(now=now):
+                    clock.return_value = now
+                    with self.assertRaises(EnvBlocked):
+                        drive(GatherString(), ex, state)
+                    clock.return_value = alternate_at
+                    self.assertIsNone(_lone_spider(ex, state.snapshot(), state=state))
+                    alternative = mob(ident=8, pos=(9.5, 64, 0.5))
+                    world.mobs.append(alternative)
+                    self.assertEqual(_lone_spider(ex, state.snapshot(), state=state), alternative)
+                    world.mobs.remove(alternative)
+                    clock.return_value = first_available
+                    self.assertEqual(_lone_spider(ex, state.snapshot(), state=state), spider)

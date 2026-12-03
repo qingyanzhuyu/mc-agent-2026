@@ -16,17 +16,19 @@ from .combat_materials import (
     ROCKET, SWORDS, MaterialPlan, blocked_loadout, carried_sword, prepare_loadout, ranged_plan, shield_plan,
 )
 from .combat_scene import (
-    DEFLECT, KILL_MOB, OL_BETSY, SHOOT_ARROW, SKELETONS, SOLO_HUNT_CLEARANCE, SOLO_HUNT_DISTANCE,
+    DEFLECT, KILL_MOB, MIN_COMBAT_HEALTH, OL_BETSY, SHOOT_ARROW, SKELETONS, SOLO_HUNT_CLEARANCE, SOLO_HUNT_DISTANCE,
     SOLO_HUNT_MOBS, SOLO_HUNT_SCAN_RADIUS,
     CrowdAmbush, check_after_action, check_solo_hunt, completed, confirm_progress, find_encounter, gate_reason,
     has_open_field_kit, interrupted, prepared_scene, refresh_encounter, select_encounter, stop_activity,
     UnsupportedCombatStart, solo_hunt_area_clear,
 )
+from .day_hunt import STRONG_SWORDS, SpiderApproachMiss, day_hunt_clear, living, overworld_day
 from .encounter import combat_melee, dump_water_crowd_control, pillar_up, shoot_projectile
 from .field import SOLID_SURFACE_STANCE, _cell, _position, collect_drops, equip_item, scan_blocks
 from .items import bare, total_placeable
 from .observations import refresh_inventory as _fresh_inventory
 from .registry import register
+from .string_gather import collect_day_spider_drops, fight_day_spider
 
 _CRITERIA = Path(__file__).resolve().parents[3] / "docs" / "99-原始记录" / "criteria-1.21.11.json"
 _DROPS = ("string", "bone", "arrow", "tipped_arrow", "spectral_arrow")
@@ -101,7 +103,10 @@ def _hunt_rank(entity, origin_pos):
 def _hunt_scene_options(state, requested, allowed, *, first_kill=False):
     candidates = allowed - {"creeper"} if requested == "any" else {requested}
     return dict(
-        predicate=lambda entity: _hostile(entity) and bare(entity.get("name")) in candidates,
+        predicate=lambda entity: bare(entity.get("name")) in candidates and (
+            _hostile(entity) or (overworld_day(state.st) and bare(entity.get("name")) == "spider" and living(entity))
+        ),
+        day_hunt=True,
         max_distance=_HUNT_DISTANCE, rank_key=_hunt_rank, target_isolation_radius=_HUNT_ISOLATION,
         max_pack_size=3, allow_open_field_mobs=_PREFERRED_HUNT_MOBS if has_open_field_kit(state) else (),
         allow_solo_hunt=first_kill and carried_sword(state) in SWORDS[:-2],
@@ -125,12 +130,15 @@ def solo_hunt_seen(state, status):
     target = next((row for row in scan.rows
                    if row["id"] == hostile.get("id") and _hostile(row)
                    and bare(row.get("name")) in SOLO_HUNT_MOBS), None)
-    return bool(target and solo_hunt_area_clear(scan.rows, status["pos"], target))
+    return bool(target and (
+        day_hunt_clear(None, status, scan.rows, target["id"]) if overworld_day(status)
+        else solo_hunt_area_clear(scan.rows, status["pos"], target)
+    ))
 
 
 def hunt_encounter_seen(terrain, state, status, scan, requested, *, first_kill=False):
     """A species-only or truncated sighting cannot prove that a target is isolated."""
-    if gate_reason(state, status):
+    if gate_reason(state, status, min_health=_hunt_start_health(state, status)):
         return False
     if math.dist(scan.origin, status["pos"]) + _HUNT_ISOLATION >= scan.radius:
         return False
@@ -146,6 +154,12 @@ def hunt_encounter_seen(terrain, state, status, scan, requested, *, first_kill=F
     )
     scene, _ = find_encounter(terrain, state, status, scan.rows, **options)
     return scene is not None
+
+
+def _hunt_start_health(state, status):
+    if overworld_day(status) and carried_sword(state) in STRONG_SWORDS:
+        return 12
+    return MIN_COMBAT_HEALTH
 
 
 def _ready_ranged_plan(state):
@@ -204,7 +218,7 @@ def _melee_with_stop(ex, state, scene, *, tactic: str):
         def guard(target, *, status=None, entities=None):
             if state.world_scope() != scope:
                 raise Replan("开阔地交战期间世界已变化")
-            return check_solo_hunt(ex, state, target, status=status, entities=entities)
+            return check_solo_hunt(ex, state, target, status=status, entities=entities, day_hunt=scene.day_hunt)
 
     try:
         evidence = yield from combat_melee(
@@ -245,7 +259,10 @@ class HuntMob(Skill):
 
     @classmethod
     def blocked(cls, state):
-        reason = gate_reason(state, state.snapshot()) or ("" if carried_sword(state) else "背包没有近战剑")
+        st = state.snapshot()
+        reason = gate_reason(state, st, min_health=_hunt_start_health(state, st)) or (
+            "" if carried_sword(state) else "背包没有近战剑"
+        )
         if reason:
             return reason
         try:
@@ -282,36 +299,55 @@ class HuntMob(Skill):
             options["solo_only"] = True
             if not options["allow_solo_hunt"]:
                 raise Replan("首次猎怪需要石剑或更高等级的剑")
-        try:
-            scene = select_encounter(
-                ex, state, description="有安全退路的落单目标敌对生物",
-                missing=f"safe_hostile:{requested}", wake_on="entity_seen", check_start_support=True, **options,
-            )
-        except UnsupportedCombatStart as exc:
-            card_hit("C-206", "猎怪开战前确认站位无安全承重，挂起")
-            raise HuntStanceBlocked(exc) from exc
-        try:
-            yield from equip_item(ex, state, sword)
-            offhand_name = bare(((state.inventory or {}).get("offhand") or {}).get("name"))
-            if state.count("shield") >= 1 and offhand_name not in ("shield", "totem_of_undying"):
-                yield from equip_item(ex, state, "shield", slot="off-hand")
-            before = {name: state.count(name) for name in _DROPS}
-            crowd_defended = False
+        eligible = options["predicate"]
+        excluded = set()
+        options["predicate"] = lambda row: row["id"] not in excluded and eligible(row)
+        before = {name: state.count(name) for name in _DROPS}
+        spider_fought = False
+        while True:
             try:
-                scene = refresh_encounter(ex, state, scene)
-            except CrowdAmbush as ambush:
-                crowd_defended = True
-                evidence = yield from _defend_crowd_and_engage(ex, state, scene, ambush.crowd)
-            if not crowd_defended:
-                if (scene.open_field and not scene.solo_hunt and bare(scene.target.get("name")) == "zombie"
-                        and state.count("shield") < 1 and total_placeable(state) >= 3
-                        and (yield from pillar_up(ex, state, height=3))):
+                scene = select_encounter(
+                    ex, state, description="有安全退路的落单目标敌对生物",
+                    missing=f"safe_hostile:{requested}", wake_on="entity_seen", check_start_support=True, **options,
+                )
+            except UnsupportedCombatStart as exc:
+                card_hit("C-206", "猎怪开战前确认站位无安全承重，挂起")
+                raise HuntStanceBlocked(exc) from exc
+            if not (scene.day_hunt and bare(scene.target["name"]) == "spider" and sword in STRONG_SWORDS):
+                break
+            try:
+                scene, receipt = yield from fight_day_spider(ex, state, scene, sword)
+            except SpiderApproachMiss:
+                excluded.add(scene.target["id"])
+                if len(excluded) >= 3:
+                    raise
+                continue
+            evidence = {"receipt": receipt, "tactic": "day_spider"}
+            spider_fought = True
+            _fresh_inventory(ex, state)
+            break
+        try:
+            crowd_defended = False
+            if not spider_fought:
+                yield from equip_item(ex, state, sword)
+                offhand_name = bare(((state.inventory or {}).get("offhand") or {}).get("name"))
+                if state.count("shield") >= 1 and offhand_name not in ("shield", "totem_of_undying"):
+                    yield from equip_item(ex, state, "shield", slot="off-hand")
+                try:
+                    scene = refresh_encounter(ex, state, scene)
+                except CrowdAmbush as ambush:
                     crowd_defended = True
-                    evidence = yield from combat_melee(
-                        ex, state, scene.target, retreat_pos=None, timeout_ms=3000, radius=6, tactic="bunker_hit")
-                else:
-                    evidence = yield from _melee_with_stop(
-                        ex, state, scene, tactic="kite" if scene.open_field else "auto")
+                    evidence = yield from _defend_crowd_and_engage(ex, state, scene, ambush.crowd)
+                if not crowd_defended:
+                    if (scene.open_field and not scene.solo_hunt and bare(scene.target.get("name")) == "zombie"
+                            and state.count("shield") < 1 and total_placeable(state) >= 3
+                            and (yield from pillar_up(ex, state, height=3))):
+                        crowd_defended = True
+                        evidence = yield from combat_melee(
+                            ex, state, scene.target, retreat_pos=None, timeout_ms=3000, radius=6, tactic="bunker_hit")
+                    else:
+                        evidence = yield from _melee_with_stop(
+                            ex, state, scene, tactic="kite" if scene.open_field else "auto")
             if crowd_defended:
                 after_st = state.refresh_status(ex.client, max_age_s=0)
                 if after_st.get("alive") is not True or after_st.get("dimension") != scene.origin["dimension"]:
@@ -323,13 +359,16 @@ class HuntMob(Skill):
                       if state.count(name) > count}
             yield rec("combat_drops", gained, source="attack_inventory_delta")
             if drop == "none":
-                progress_check = None if crowd_defended else (
+                progress_check = None if crowd_defended or spider_fought else (
                     lambda: check_after_action(ex, state, scene, stay=False, allow_minor_hurt=True)
                 )
                 yield from confirm_progress(ex, (KILL_MOB,), KILL_MOB, initial=initial, check=progress_check)
             elif state.count(drop) < quantity:
-                gained = yield from collect_drops(ex, state, drop, count=quantity - state.count(drop),
-                                                  radius=4, max_targets=1)
+                if spider_fought and drop == "string":
+                    gained = yield from collect_day_spider_drops(ex, state, scene.target["id"], quantity)
+                else:
+                    gained = yield from collect_drops(ex, state, drop, count=quantity - state.count(drop),
+                                                      radius=4, max_targets=1)
                 yield rec("combat_drops", {drop: gained}, source="local_pickup_inventory_delta")
         except (ApiError, Replan) as exc:
             yield from interrupted(ex, state, scene, exc)
@@ -459,16 +498,53 @@ def _backstop_candidates(ex, state):
                  (block["pos"] for block in observed["blocks"]))
 
 
+_DAY_SHOT_TARGETS = frozenset(("cow", "sheep", "pig", "chicken", "spider"))
+
+
+def _day_shot_candidate(entity):
+    if entity is None:
+        return False
+    name = bare(entity.get("name"))
+    category = "other" if name == "spider" else "animal"
+    health = entity.get("health")
+    return (
+        name in _DAY_SHOT_TARGETS and entity.get("type") == category
+        and (health is None or (type(health) in (int, float) and health > 0))
+    )
+
+
+def _arrow_hit_encounter(ex, state, hostile_target):
+    from .combat_scene import _no_entity, _observe
+
+    origin, entities = _observe(ex, state)
+    if bare(origin["dimension"]) == "overworld" and origin.get("is_day") is True and len(entities) < 40:
+        scene, _ = find_encounter(
+            ex, state, origin, entities, _day_shot_candidate, min_distance=4, max_distance=14, aimed=True,
+            allow_open_field_mobs=_DAY_SHOT_TARGETS, target_isolation_radius=6,
+        )
+        if scene is not None:
+            return scene
+    scene, _ = find_encounter(ex, state, origin, entities, hostile_target, max_distance=14, aimed=True)
+    if scene is not None:
+        return scene
+    # shoot_arrow requires player_hurt_entity; a backstop cannot earn this advancement.
+    raise _no_entity("有安全射界和退路的实体目标", "safe_combat_shot")
+
+
 def _shot_encounter(ex, state, *, crossbow_only, rockets):
     if not rockets:
         allowed = _allowed_vanilla_hostiles()
+
+        def hostile_target(entity):
+            return _hostile(entity) and bare(entity["name"]) in allowed
+
+        if not crossbow_only:
+            return _arrow_hit_encounter(ex, state, hostile_target)
         try:
-            return select_encounter(ex, state, lambda entity: _hostile(entity) and bare(entity["name"]) in allowed,
-                                    description="有安全射界和掩体退路的目标",
+            return select_encounter(ex, state, hostile_target, description="有安全射界和掩体退路的目标",
                                     missing="safe_combat_shot", max_distance=14, aimed=True)
         except EnvBlocked:
-            if not crossbow_only:
-                raise
+            pass
     return select_encounter(
         ex, state, lambda entity: False, description="可安全承接弩弹的实心挡墙",
         missing="safe_crossbow_backstop", max_distance=14, aimed=True, backstops=_backstop_candidates(ex, state),
@@ -477,21 +553,41 @@ def _shot_encounter(ex, state, *, crossbow_only, rockets):
 
 
 def _fire(ex, state, *, crossbow_only):
+    from .combat_materials import bow_prep_plan
+    from .combat_scene import _safe_status
+
     primary = OL_BETSY if crossbow_only else SHOOT_ARROW
     initial = completed(ex)
     if bare(primary) in initial:
         return
     _fresh_inventory(ex, state)
-    plan = ranged_plan(state, crossbow_only=crossbow_only)
+    plan = ranged_plan(state, crossbow_only=crossbow_only, allow_bow_prep=True)
     if reason := blocked_loadout(state, plan):
         raise Replan(reason)
+
     def choose():
         return _shot_encounter(ex, state, crossbow_only=crossbow_only, rockets=plan.ammo == ROCKET)
 
-    scene = choose()
+    scene = None
+    if plan.ammo is not None:
+        try:
+            scene = choose()
+        except EnvBlocked:
+            if plan.weapon != "bow" or (prep := bow_prep_plan(state)) is None:
+                raise
+            plan = prep
+    if scene is None:
+        _safe_status(ex, state)
+        yield from prepare_loadout(ex, state, plan)
+        return
+
     try:
         yield from prepare_loadout(ex, state, plan)
-        scene = prepared_scene(ex, state, scene, choose, aimed=True)
+        if _day_shot_candidate(scene.target):
+            check_after_action(ex, state, scene, stay=False)
+            scene = choose()  # Recheck daylight, neutrality and the open escape route after crafting.
+        else:
+            scene = prepared_scene(ex, state, scene, choose, aimed=True)
         _fresh_inventory(ex, state)
         current_plan = ranged_plan(state, crossbow_only=crossbow_only)
         if (current_plan is None or current_plan.crafts or current_plan.weapon != plan.weapon
@@ -508,6 +604,8 @@ def _fire(ex, state, *, crossbow_only):
         spent = {item: count for item, count in evidence["ammo_spent"].items() if count > 0}
         if spent != {plan.ammo: 1}:
             raise Replan("射击后的实际弹药扣减与本次预留不一致")
+        if _day_shot_candidate(scene.target):
+            card_hit('C-791', '拿到线后合弓射箭或合竿钓鱼')
         wanted = (SHOOT_ARROW, OL_BETSY) if plan.weapon == "crossbow" else (SHOOT_ARROW,)
         await_both = len(wanted) == 2 and scene.target is not None and plan.ammo != ROCKET
         yield from confirm_progress(ex, wanted, primary, initial=initial, await_all=await_both,
@@ -523,11 +621,11 @@ class _RangedSkill(Skill):
     @classmethod
     def blocked(cls, state):
         return gate_reason(state, state.snapshot()) or blocked_loadout(
-            state, ranged_plan(state, crossbow_only=cls.crossbow_only))
+            state, ranged_plan(state, crossbow_only=cls.crossbow_only, allow_bow_prep=True))
 
     @classmethod
     def material_plan(cls, args: dict, state) -> MaterialPlan:
-        plan = ranged_plan(state, crossbow_only=cls.crossbow_only)
+        plan = ranged_plan(state, crossbow_only=cls.crossbow_only, allow_bow_prep=True)
         return plan.materials if plan is not None else ()
 
     def run(self, ex, state):

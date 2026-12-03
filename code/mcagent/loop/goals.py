@@ -246,10 +246,11 @@ _ARROW_STOCK = ("arrow|spectral_arrow|tipped_arrow>=1", "hunt_mob",
                 (("target", "skeleton"), ("drop", "arrow"), ("count", 1)))
 
 
-def _stick_fallbacks(count: int):
+def _stick_fallbacks(count: int, *, ranged_weapon_ok: bool = False):
+    prefix = "@ranged_weapon_or:" if ranged_weapon_ok else ""
     return (
-        (f"@stick_stock:{count}>=1", "gather_wood", (("count", 2),)),
-        (f"stick>={count}", "craft_gear", (("item", "stick"),)),
+        (f"{prefix}@stick_stock:{count}>=1", "gather_wood", (("count", 2),)),
+        (f"{prefix}stick>={count}", "craft_gear", (("item", "stick"),)),
     )
 
 
@@ -589,8 +590,7 @@ GOALS: tuple[GoalSpec, ...] = (
         gather_when_blocked=True,
         gather_fallbacks=(
             _BOW_STOCK,
-            _ARROW_STOCK,
-            *_stick_fallbacks(3),
+            *_stick_fallbacks(3, ranged_weapon_ok=True),
         ),
         budget_s=150.0,
         max_fails_per_ep=3,
@@ -2322,6 +2322,11 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
     else:
         lhs = raw
         need = 1
+
+    if lhs.startswith("@ranged_weapon_or:"):
+        if state.count("bow") or state.count("crossbow"):
+            return True, need, need, f"已有弓或弩 ({need}/{need})"
+        lhs = lhs.removeprefix("@ranged_weapon_or:")
 
     if lhs == "@bed_wool_source":
         cur = int(not needs_wool_for_bed(state) or can_shear_for_bed(state, state.snapshot()))
