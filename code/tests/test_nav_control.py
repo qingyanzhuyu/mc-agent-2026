@@ -237,9 +237,38 @@ class NavControlTests(unittest.TestCase):
         world = ScriptedWorld(blocks={(0, 63, 0): "stone", (0, 64, 0): "water",
                                       (1, 64, 0): "dirt", (2, 64, 0): "dirt"})
         world.st.update(in_water=True, submerged=True, on_ground=False)
-        world.queue("control", at((1.5, 65, 0.5), in_water=False, submerged=False, on_ground=True), {"released": True})
+        world.queue("control", at((0.5, 64.75, 0.5), submerged=False),
+                    at((1.5, 65, 0.5), in_water=False, on_ground=True), {"released": True})
         _, records = self.run_flow(world, nav.recover_move, (1.5, 65, 0.5))
-        self.assertEqual([r.get("reason") for r in records], ["shore_climb", None])
+        self.assertEqual([r.get("reason") for r in records], ["shore_float", "shore_climb", None])
+
+    def test_shore_float_without_vertical_progress_never_pushes_into_bank(self):
+        world = ScriptedWorld(pos=(0.7, 62.1, 0.5), blocks={
+            (0, 61, 0): "stone", (0, 62, 0): "water", (1, 62, 0): "dirt", (2, 62, 0): "dirt",
+        })
+        world.st.update(in_water=True, submerged=False, on_ground=False)
+        world.queue("control", at((0.7, 62.1, 0.5)))
+        ok, records = self.run_flow(world, nav_control.control_shore_climb, (1, 63, 0))
+        self.assertFalse(ok)
+        self.assertEqual([r["reason"] for r in records], ["shore_float"])
+        self.assertTrue(records[0]["jump"])
+        self.assertFalse(records[0].get("forward"))
+
+    def test_diagonal_shore_checks_both_corner_columns(self):
+        blocks = {(x, y, z): "water" for x, z in ((0, 0), (1, 0), (0, 1)) for y in (61, 62)}
+        blocks.update({(x, 62, z): "dirt" for x in (1, 2) for z in (1, 2)})
+        for corner in ("water", "stone"):
+            with self.subTest(corner=corner):
+                world = ScriptedWorld(pos=(0.5, 62.8, 0.5), blocks=blocks | {(1, 62, 0): corner})
+                world.st.update(in_water=True, submerged=False, on_ground=False)
+                if corner == "water":
+                    world.queue("control", at((1.5, 63, 1.5), in_water=False, on_ground=True), {"released": True})
+                ok, records = self.run_flow(world, nav_control.control_shore_climb, (1, 63, 1))
+                if corner == "water":
+                    self.assertTrue(ok)
+                    self.assertAlmostEqual(records[0]["yaw"], -3 * math.pi / 4)
+                else:
+                    self.assertEqual((ok, records), (None, []))
 
     def test_escape_burst_or_bounded_unsupported_fallback(self):
         for unsupported in (False, True):

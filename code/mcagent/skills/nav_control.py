@@ -468,36 +468,49 @@ def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *
     return True
 
 
+def _shore_direction(ex: Executor, pos: Pos, shore: Cell, protected_fn: Protect,
+                     seen: dict[Cell, str]) -> tuple[float, float] | None:
+    x, y, z = block_cell(pos)
+    tx, ty, tz = shore
+    if ty - y not in (0, 1) or max(abs(tx - x), abs(tz - z)) != 1:
+        return None
+    dx, dz, dist = _unit(pos, (tx + 0.5, ty, tz + 0.5))
+    if dist > 1.85 or not _guard(ex, pos, dx, dz, min(dist + 0.35, 1.7),
+                                landing=shore, swim=True, jump=True, protected_fn=protected_fn, seen=seen):
+        return None
+    return dx, dz
+
+
 def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protected_fn: Protect = None,
                         inland: bool = False) -> Generator[dict, None, bool | None]:
     """Shore is the dry feet cell. None means no control action was sent."""
     if not available(ex):
         return None
     st, pos = _observe(ex, state)
-    if pos is None or not _wet(st) or st.get("in_lava") or shore_cell[1] - block_cell(pos)[1] not in (0, 1):
+    if pos is None or not _wet(st) or st.get("in_lava") or st.get("dimension_changing"):
         return None
-    # Check the bank before rising, then re-check from the actual position before pressing forward.
+    scope = state.world_scope()
     seen: dict[Cell, str] = {}
-    short_heading = _rise_direction(ex, pos, shore_cell, swim=True, protected_fn=protected_fn, seen=seen)
-    if short_heading is None:
-        return None
-    dimension = st.get("dimension")
-    x, _, z = block_cell(pos)
-    towards_shore = (shore_cell[0] - x, shore_cell[2] - z)
-    if (shore_cell[1] - pos[1] >= 0.5 and stair_face_distance(pos, (x, 0, z), towards_shore) <= 0.4
-            and _can_surface_jump(ex, pos, _SWIM_CLEAR, half_width=0.30 - 1e-9)):
-        card_hit("C-379", "贴岸脚低，先纯跳上浮再前推")
-        if not (yield from _pulse(ex, "shore_lift", jump=True, ms=300, stop_on=("death",))):
-            return False
-        st, pos = _observe(ex, state)
-        if (pos is None or st.get("dimension") != dimension or st.get("in_lava")
-                or abs(shore_cell[1] - block_cell(pos)[1]) > 1):
-            return False
-        seen.clear()
-        short_heading = None
-    heading = short_heading or _rise_direction(ex, pos, shore_cell, swim=True, protected_fn=protected_fn, seen=seen)
+    heading = _shore_direction(ex, pos, shore_cell, protected_fn, seen)
     if heading is None:
-        return False
+        return None
+    needs_float = pos[1] < shore_cell[1] - 0.35
+    if needs_float:
+        if (not _can_surface_jump(ex, pos, _SWIM_CLEAR, half_width=0.30 - 1e-9)
+                or state.world_scope() != scope):
+            return None
+        card_hit("C-365", "登岸脚位偏低，先只按跳上浮 450ms")
+        if not (yield from _pulse(ex, "shore_float", jump=True, ms=450, stop_on=("death",))):
+            return False
+        st, raised = _observe(ex, state)
+        if (raised is None or raised[1] <= pos[1] or state.world_scope() != scope
+                or st.get("in_lava") or st.get("dimension_changing")):
+            return False
+        pos = raised
+        seen.clear()
+        heading = _shore_direction(ex, pos, shore_cell, protected_fn, seen)
+        if heading is None:
+            return False
     dx, dz = heading
     # Bound the longer press (and coast after release) by an observed dry runway.
     if inland and _guard(ex, pos, dx, dz, 7.5, landing=shore_cell, swim=True, jump=True,
@@ -510,19 +523,30 @@ def control_shore_climb(ex: Executor, state: State, shore_cell: Cell, *, protect
         card_hit("C-379", "确认岸内净空及承重后延长前跳")
     else:
         ms = 500
+    if state.world_scope() != scope:
+        return False if needs_float else None
+    x, _, z = block_cell(pos)
+    if x != shore_cell[0] and z != shore_cell[2]:
+        card_hit("C-365", "已核验对角相邻岸格和两侧净空，向岸前跳")
     if not (yield from _pulse(ex, "shore_climb", forward=True, jump=True, yaw=math.atan2(-dx, -dz),
                               ms=ms, stop_on=("death",))):
         return False
     yield from _release(ex)
     st, after = _after_jump(ex, state, pos)
-    return bool(after and st.get("dimension") == dimension
-                and (inland or block_cell(after) == shore_cell) and on_dry_ground(ex, st))
+    if (after is None or state.world_scope() != scope or st.get("dimension_changing")
+            or (not inland and block_cell(after) != shore_cell) or not on_dry_ground(ex, st)):
+        return False
+    if _unit(pos, after)[2] < 0.05 or after[1] < shore_cell[1]:
+        card_hit("C-365", "干地水平位移或高度不足，不确认登岸")
+        return False
+    return True
 
 
-def _swim_lane(ex: Executor, pos: Pos, dx: int, dz: int, reach: float) -> bool:
+def _swim_lane(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
+               seen: dict[Cell, str] | None = None) -> bool:
     y = math.floor(pos[1])
     cols = _sweep(pos, dx, dz, reach, half_width=0.30 - 1e-9)
-    names: dict[Cell, str] = {}
+    names = {} if seen is None else seen
     _read_names(ex, [(x, h, z) for x, z in sorted(cols) for h in range(y - 1, y + 3)], names)
     for x, z in cols:
         floor, feet, head, upper = (names[x, h, z] for h in range(y - 1, y + 3))
@@ -532,6 +556,42 @@ def _swim_lane(ex: Executor, pos: Pos, dx: int, dz: int, reach: float) -> bool:
         if head not in _SWIM_CLEAR or upper not in _SWIM_CLEAR:
             return False
     return True
+
+
+def control_shore_slide(ex: Executor, state: State, blocked_shore: Cell) -> Generator[dict, None, bool | None]:
+    """One guarded side swim. None means no press, False means no verified slide."""
+    if not available(ex):
+        return None
+    st, pos = _observe(ex, state)
+    if (pos is None or not st.get("in_water") or st.get("submerged")
+            or st.get("in_lava") or st.get("dimension_changing")):
+        return None
+    x, y, z = blocked_shore
+    ux, uz, dist = _unit(pos, (x + 0.5, y, z + 0.5))
+    if dist < 0.05:
+        return None
+    tx, tz = -uz, ux
+    scope = state.world_scope()
+    seen: dict[Cell, str] = {}
+    for dx, dz, side in (
+        (tx, tz, 1), (-tx, -tz, -1),
+        ((tx - ux) * _DIAG, (tz - uz) * _DIAG, 1),
+        ((-tx - ux) * _DIAG, (-tz - uz) * _DIAG, -1),
+    ):
+        if not _swim_lane(ex, pos, dx, dz, 2.5, seen=seen):
+            continue
+        if state.world_scope() != scope:
+            return None
+        card_hit("C-365", "沿已核验的切向或外斜水道短移换岸")
+        if not (yield from _pulse(ex, "shore_slide", forward=True, jump=True, yaw=math.atan2(-dx, -dz),
+                                  ms=700, stop_on=("hurt", "death"))):
+            return False
+        st, after = _observe(ex, state)
+        if after is None or state.world_scope() != scope or st.get("in_lava") or st.get("dimension_changing"):
+            return False
+        lateral = (after[0] - pos[0]) * tx + (after[2] - pos[2]) * tz
+        return side * lateral >= 0.4
+    return None
 
 
 def control_swim_along_shore(

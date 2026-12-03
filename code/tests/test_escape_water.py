@@ -559,8 +559,130 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(len(steps), 1)
         self.assertEqual(steps[0]["op"], "move_to")
         self.assertEqual(world.move_requests[0]["pos"], [2.5, 64.0, 0.5])
-        self.assertEqual(world.move_requests[0]["timeout"], 5.0)
+        self.assertEqual(world.move_requests[0]["timeout"], 7.5)
         self.assertLessEqual(world.move_requests[0]["rng"], 0.4)
+
+    def test_aims_one_block_higher_behind_a_three_sided_lip(self) -> None:
+        blocks = {(x, 62, z): "water" for x, z in ((0, 0), (1, 0), (2, -1), (2, 1))}
+        blocks.update({(2, 62, 0): "grass_block", (3, 63, 0): "grass_block"})
+        world = EscapeWorld(pos=(0.5, 62.1, 0.5), blocks=blocks, in_water=True)
+        world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
+        ex, state = world.session()
+
+        self.assertTrue(_drive_result(escape_water_to_shore(ex, state), ex)[0])
+        self.assertEqual(world.move_requests, [{"pos": [3.5, 64.0, 0.5], "rng": 1, "timeout": 7.5}])
+
+    def test_prefers_wider_shore_over_unbacked_tip(self) -> None:
+        blocks = {(x, 62, z): "water" for x, z in ((0, 0), (1, 0), (2, -1), (2, 1))}
+        blocks.update({(2, 62, 0): "sand", (0, 62, 3): "sand"})
+        world = EscapeWorld(pos=(0.5, 62.1, 0.5), blocks=blocks, in_water=True)
+        world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
+        ex, state = world.session()
+
+        self.assertTrue(_drive_result(escape_water_to_shore(ex, state), ex)[0])
+        self.assertEqual([r["pos"] for r in world.move_requests], [[0.5, 63.0, 3.5]])
+
+    def test_only_available_narrow_tip_is_still_climbed(self) -> None:
+        blocks = {(x, y, z): "water" for x, z in ((0, 0), (1, -1), (1, 1)) for y in (61, 62)}
+        blocks[(1, 62, 0)] = "stone"
+        # A wall behind the only low tread stops the pulse without offering another landing.
+        blocks.update({(2, y, 0): "stone" for y in (62, 63, 64)})
+        world = EscapeWorld(pos=(0.7, 62.1, 0.5), blocks=blocks, in_water=True)
+
+        def control(req):
+            if req.get("forward"):
+                world.st.update(pos=[1.5, 63, 0.5], in_water=False, on_ground=True)
+            elif req.get("jump"):
+                world.st["pos"][1] = 62.75
+
+        world.on_control = control
+        ex, state = world.session()
+        with patch("mcagent.skills.escape.time.sleep"):
+            ok, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
+        self.assertTrue(ok)
+        self.assertEqual([s.get("reason") for s in steps], ["shore_float", "shore_climb", None])
+        self.assertEqual(world.move_requests, [])
+
+    def test_range_one_landing_on_lip_takes_another_step_inland(self) -> None:
+        class LipLanding(EscapeWorld):
+            def move_to(self, *args, pos, rng, **kwargs):
+                if rng == 1:
+                    pos = [2.5, 63.0, 0.5]  # GoalNear can stop short of the inland target.
+                return super().move_to(*args, pos=pos, rng=rng, **kwargs)
+
+        blocks = {(1, 62, 0): "water", (2, 62, 0): "grass_block", (3, 62, 0): "grass_block"}
+        world = LipLanding(pos=(0.5, 62.1, 0.5), blocks=blocks, in_water=True)
+        world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
+        ex, state = world.session()
+        with patch("mcagent.skills.escape.time.sleep"):
+            self.assertTrue(_drive_result(escape_water_to_shore(ex, state), ex)[0])
+        self.assertEqual(state.pos, [3.5, 63.0, 0.5])
+        self.assertEqual([r["rng"] for r in world.move_requests], [1, 0.4])
+
+    def test_grounded_waterline_rebound_is_not_a_landing(self) -> None:
+        blocks = {(x, 62, z): "water" for x, z in ((1, 0), (2, -1), (2, 1))}
+        blocks[(2, 62, 0)] = "sand"
+        world = EscapeWorld(pos=(0.5, 62.1, 0.5), blocks=blocks, in_water=True)
+        world.on_move = lambda _: world.st.update(in_water=False, on_ground=True)
+        ex, state = world.session()
+
+        def rebound(_):
+            world.st.update(pos=[1.5, 62.2, 0.5], in_water=True, on_ground=False)
+
+        with patch("mcagent.skills.escape.time.sleep", side_effect=rebound):
+            self.assertFalse(_drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)[0])
+        self.assertTrue(state.snapshot()["in_water"])
+        self.assertEqual(world.move_requests[0]["timeout"], 7.5)
+
+    def test_failed_shore_move_places_reachable_water_tread_before_swimming(self) -> None:
+        blocks = {(x, 62, 0): "water" for x in range(3)}
+        blocks.update({(1, 61, 0): "stone", (3, 62, 0): "grass_block"})
+        world = EscapeWorld(pos=(0.5, 62.1, 0.5), blocks=blocks, items={"dirt": 1}, in_water=True)
+
+        def move(dest):
+            if dest[0] == 3.5:
+                raise ApiError("path_not_found", "waterline obstructed")
+            world.st.update(in_water=False, on_ground=True)
+
+        world.on_move = move
+        ex, state = world.session()
+        with patch("mcagent.skills.escape.time.sleep"):
+            self.assertTrue(_drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)[0])
+        self.assertEqual(world.blocks[(1, 62, 0)], "dirt")
+        self.assertEqual(ex.acts, ["move_to", "place", "move_to"])
+        self.assertEqual([r["pos"] for r in world.move_requests], [[3.5, 63.0, 0.5], [1.5, 63.0, 0.5]])
+
+    def test_first_failed_shore_move_slides_to_a_new_bank_without_a_tread(self) -> None:
+        blocks = {(0, y, z): "water" for y in (61, 62) for z in range(-5, 1)}
+        blocks.update({(2, 62, 0): "stone", (2, 62, -4): "stone"})
+        world = EscapeWorld(pos=(0.5, 62.2, 0.5), blocks=blocks, in_water=True)
+
+        def move(dest):
+            if dest[2] == 0.5:
+                raise ApiError("path_not_found", "blocked bank")
+            world.st.update(in_water=False, on_ground=True)
+
+        def swim(req):
+            self.assertAlmostEqual(req["yaw"], 0.0)
+            self.assertEqual(req["ms"], 700)
+            world.st["pos"][2] -= 2.4
+
+        world.on_move, world.on_control = move, swim
+        ex, state = world.session()
+        ok, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
+        self.assertTrue(ok)
+        self.assertEqual([s.get("reason") for s in steps], [None, "shore_slide", None])
+        self.assertEqual(state.pos, [2.5, 63.0, -3.5])
+
+    def test_hostile_near_shore_does_not_extend_move_budget(self) -> None:
+        world = EscapeWorld(pos=(0.5, 62.1, 0.5), blocks={(0, 62, 0): "water", (3, 62, 0): "grass_block"},
+                            in_water=True, nearest_hostile={
+                                "id": 1, "name": "zombie", "dist": 15.2, "pos": [-14.7, 62, 0.5],
+                            })
+        world.on_move = _unreachable_shore
+        ex, state = world.session()
+        self.assertFalse(_drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)[0])
+        self.assertEqual([r["timeout"] for r in world.move_requests], [2.2])
 
     def test_shore_move_survives_drowning_ticks_but_still_stops_on_other_hurt(self) -> None:
         class HurtDuringMove(EscapeWorld):
@@ -674,6 +796,8 @@ class TestEscapeWater(unittest.TestCase):
                 ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)
 
                 self.assertEqual(ok, landed)
+                self.assertEqual(world.control_requests[0]["ms"], 450)
+                self.assertEqual(world.control_requests[1]["ms"], 850)
                 self.assertTrue(world.control_requests[0]["jump"])
                 self.assertFalse(world.control_requests[0].get("forward", False))
                 self.assertTrue(world.control_requests[1]["forward"] and world.control_requests[1]["jump"])
@@ -824,9 +948,9 @@ class TestEscapeWater(unittest.TestCase):
         ok, steps = _drive_result(escape_water_to_shore(ex, state, max_steps=3), ex)
 
         self.assertFalse(ok)
-        self.assertEqual([s["op"] for s in steps], ["move_to", "move_to"])
+        self.assertEqual([s["pos"] for s in steps if s["op"] == "move_to"], [[1.5, 64.0, 0.5]])
         self.assertTrue(world.st["in_water"])
-        self.assertEqual(world.control_requests, [])  # No verified water corridor to relocate through.
+        self.assertFalse(any(s.get("reason") in {"shore_slide", "shore_tangent"} for s in steps))
 
     def test_control_unsupported_api_and_missing_method_handled_gracefully(self) -> None:
         blocks = _basin_blocks(0, 64, 0, depth=2, radius=0)
