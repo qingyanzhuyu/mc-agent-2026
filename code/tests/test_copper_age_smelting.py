@@ -762,6 +762,9 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                     world.items["birch_planks"] = 1
                     state.set_inventory(world.inventory())
                     self.assertEqual(_work(state, state.snapshot()), (None, 0))
+                    world.st["pos"][0] += 6
+                    state.set_status(world.status())
+                    self.assertEqual(_work(state, state.snapshot()), (None, 0))
 
                     if wake == "table":
                         world.items["crafting_table"] = 1
@@ -775,28 +778,30 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                         now += 1
                     self.assertEqual(_work(state, state.snapshot()), (None, 8))
 
-    def test_table_miss_still_blocks_after_scouting_eight_cells(self):
-        world, ex, state = self.furnace_placement_site(
-            furnaces=1, cobblestone=16, blocks={(x, 63, 0): "stone" for x in range(2, 13)},
-        )
-        now = 5000
-        with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now):
-            with self.assertRaisesRegex(CopperLoadSiteBlocked, "没有找到已核实可达的工作台"):
-                drive(SmeltCopper(), ex, state)
+    def test_table_miss_covers_16_horizontal_cells_only_without_supplies(self):
+        for planks, height, expected in ((0, 16, ((12, 0), (16, 0), (17, 8))),
+                                         (4, 0, ((11, 0), (12, 8)))):
+            with self.subTest(planks=planks):
+                world, ex, state = self.furnace_placement_site(furnaces=1, cobblestone=16)
+                world.items["oak_planks"] = planks
+                state.set_inventory(world.inventory())
+                with patch("mcagent.skills.copper_smelt.monotonic", return_value=5000):
+                    with self.assertRaisesRegex(CopperLoadSiteBlocked, "没有找到已核实可达的工作台"):
+                        drive(SmeltCopper(), ex, state)
 
-            now += 29
-            start_x = world.st["pos"][0]
-            for distance, raw in ((8, 0), (11, 0), (12, 8)):
-                with self.subTest(distance=distance):
-                    world.st["pos"][0] = start_x + distance
-                    state.set_status(world.status())
-                    self.assertEqual(_work(state, state.snapshot()), (None, raw))
+                    x, y, z = world.st["pos"]
+                    for distance, raw in expected:
+                        world.st["pos"] = [x + distance, y + height, z]
+                        state.set_status(world.status())
+                        self.assertEqual(_work(state, state.snapshot()), (None, raw), distance)
 
-    def test_two_failed_table_setups_defer_the_load_stance_for_180_seconds(self):
+    def test_two_failed_table_setups_with_planks_defer_the_load_stance_for_180_seconds(self):
         for table in (False, True):
             with self.subTest(failed_route=table):
                 site = {(0, 63, 0): "stone", (0, 63, 1): "stone"}
-                world = CopperFurnaceWorld({"raw_copper": 8, "coal": 1, "cobblestone": 16}, blocks=site)
+                world = CopperFurnaceWorld(
+                    {"raw_copper": 8, "coal": 1, "cobblestone": 16, "oak_planks": 4}, blocks=site,
+                )
                 if table:
                     world.blocks[(8, 64, 0)] = "crafting_table"
                 ex, state = world.session()
@@ -817,6 +822,52 @@ class CopperAgeSmeltingTests(unittest.TestCase):
                     self.assertEqual(world.ops, [])
                     now += 1
                     self.assertTrue(SmeltCopper().can_start(state))
+
+    def test_two_table_misses_at_different_sites_require_time_and_relocation_or_supplies(self):
+        for supply, count in ((None, 0), ("crafting_table", 1), ("oak_planks", 4)):
+            with self.subTest(supply=supply):
+                world, ex, state = self.furnace_placement_site(
+                    furnaces=1, cobblestone=16, blocks={(x, 63, 0): "stone" for x in range(17, 19)},
+                )
+                planner = RulePlanner()
+                now = 5000
+
+                def move(x):
+                    world.st["pos"][0] = x + 0.5
+                    state.set_status(world.status())
+
+                def choose():
+                    return planner._choose_copper_work(state, state.snapshot())
+
+                with patch("mcagent.skills.copper_smelt.monotonic", side_effect=lambda: now):
+                    for x in (0, 17):  # The second miss is outside the first search radius.
+                        move(x)
+                        choice = choose()
+                        self.assertIsNotNone(choice)
+                        self.assertEqual(choice.skill.name, COPPER_BATCH)
+                        with self.assertRaisesRegex(CopperLoadSiteBlocked, "没有找到已核实可达的工作台") as blocked:
+                            drive(choice.skill, ex, state)
+                        planner.record_environment_block(choice.skill, blocked.exception, state)
+
+                    now += 179
+                    move(34)
+                    self.assertIsNone(choose())  # Moving away alone does not wake the repeated miss.
+                    move(33)
+                    if supply is None:
+                        now += 1
+                        self.assertIsNone(choose())  # Exactly 16 cells away, even after the deadline.
+                        move(34)
+                        self.assertTrue(SmeltCopper().can_start(state))
+                    else:
+                        self.assertIsNone(choose())
+                        world.items[supply] = count
+                        state.set_inventory(world.inventory())
+                        self.assertTrue(SmeltCopper().can_start(state))
+                        del world.items[supply]
+                        state.set_inventory(world.inventory())
+
+                    move(17)
+                    self.assertTrue(SmeltCopper().can_start(state))  # A released backoff stays released.
 
     def test_full_bag_pickup_uses_one_confirmed_slot_without_spending_iron_supplies(self):
         lane_pack = {"cobblestone": 864, "dirt": 157, "diorite": 19, "granite": 22,

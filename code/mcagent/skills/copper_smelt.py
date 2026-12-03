@@ -44,6 +44,8 @@ _SHELTER_PICKUP_PAUSE = 600
 _PICKUP_ROUTE_PAUSES = (300, 600, 1200, 2400)
 _LOAD_PAUSE = 45
 _TABLE_MISS_PAUSE = 30
+_TABLE_MISS_RADIUS = 16  # Match the worktable search in mine_return.
+_TABLE_ROUTE_MISS_RADIUS = 12
 _REPEATED_FAILURE_PAUSE = 180
 _MIN_BATCH = 3
 _MOVE_ERRORS = (*NAV_FAIL_CODES, "stalled_early", "timeout", "read_timeout")
@@ -65,9 +67,17 @@ class _LoadBackoff:
     table_stock: tuple[bool, bool] | None
     first_table_miss: bool
 
+    @property
+    def without_table_supplies(self):
+        return self.table_stock == (False, False)
+
     def matches(self, cell):
+        if self.without_table_supplies:
+            x, _, z = cell
+            return any(math.hypot(x - px, z - pz) <= _TABLE_MISS_RADIUS
+                       for px, _, pz in (self.origin, self.end))
         if self.table_stock is not None:
-            return math.dist(cell, self.origin) < 12 or math.dist(cell, self.end) < 12
+            return min(math.dist(cell, self.origin), math.dist(cell, self.end)) < _TABLE_ROUTE_MISS_RADIUS
         return math.dist(cell, self.origin) <= 2 or math.dist(cell, self.end) <= 2
 
     def stock_still_blocks(self, state, stock):
@@ -79,11 +89,20 @@ class _LoadBackoff:
                 and (had_planks or not _has_table_planks(state)))
 
     def blocks(self, state, cell, stock, now):
-        blocked = self.until > now and self.matches(cell) and self.stock_still_blocks(state, stock)
-        if (blocked and self.table_stock is not None
-                and math.dist(cell, self.origin) >= 4 and math.dist(cell, self.end) >= 4):
-            card_hit("C-685", "移出旧 4 格退避范围后仍跳过铜炉重复寻台")
-        return blocked
+        cooling = now < self.until
+        if self.without_table_supplies and not self.first_table_miss:
+            time_or_site_blocked = cooling or self.matches(cell)
+        else:
+            time_or_site_blocked = cooling and self.matches(cell)
+        if not time_or_site_blocked or not self.stock_still_blocks(state, stock):
+            return False
+        if self.table_stock is not None:
+            distance = min(math.dist(cell, self.origin), math.dist(cell, self.end))
+            if self.without_table_supplies and (not cooling or distance >= _TABLE_ROUTE_MISS_RADIUS):
+                card_hit("C-683", "缺台缺木板，按 16 格水平范围及连败退避跳过重复寻台")
+            elif distance >= 4:
+                card_hit("C-685", "移出旧 4 格退避范围后仍跳过铜炉重复寻台")
+        return True
 
 
 class CopperLoadSiteBlocked(EnvBlocked):
@@ -217,8 +236,18 @@ def _work(state, st, *, mark_remote_gate=False, local_pickup_only=False):
     if not raw or raw < minimum or _fuel_plan(state, raw, {})[0] < minimum:
         return None, 0
     stock = _load_site_stock(state)
-    if any(entry.blocks(state, origin, stock, now) for entry in _load_backoffs.get(state, {}).get(scope, ())):
-        return None, 0
+    if entries := _load_backoffs.get(state, {}).get(scope):
+        blocked = False
+        for i in range(len(entries) - 1, -1, -1):
+            entry = entries[i]
+            if entry.blocks(state, origin, stock, now):
+                blocked = True
+            elif entry.without_table_supplies and (
+                    not entry.first_table_miss or not entry.stock_still_blocks(state, stock)):
+                # A woken regional pause must not reappear on re-entering the site.
+                del entries[i]
+        if blocked:
+            return None, 0
     reuse_radius = STATION_EYE_REACH if shelter else _REUSE_RADIUS
     if (shelter or not any(stock)) and not any(
             eye_to_block_dist(st, pos) <= reuse_radius and book.get_lease(pos, dimension=dim) is None
@@ -247,17 +276,21 @@ def _defer_load(state, st, scope, *, reserve_furnace=False, table_origin=None):
     end = block_cell(st["pos"])
     origin = end if table_origin is None else table_origin
     stock = _load_site_stock(state)
-    # Keep the first miss after its pause so another failure at the same site can escalate.
+    # Keep first misses after their pause so a later failure can escalate.
     entries = [entry for entry in _load_backoffs.get(state, {}).get(scope, ())
-               if entry.first_table_miss or entry.until > now]
+               if entry.without_table_supplies or entry.first_table_miss or entry.until > now]
     table_stock = None
     first_table_miss = False
+    without_table_supplies = False
     if table_origin is None:
         until = now + _LOAD_PAUSE
     else:
         table_stock = (bool(state.count("crafting_table")), _has_table_planks(state))
+        without_table_supplies = table_stock == (False, False)
         first_table_miss = not any(
-            entry.table_stock is not None and entry.matches(origin) and entry.stock_still_blocks(state, stock)
+            entry.table_stock is not None
+            and (entry.matches(origin) or (without_table_supplies and entry.without_table_supplies))
+            and entry.stock_still_blocks(state, stock)
             for entry in entries
         )
         if first_table_miss:
@@ -265,9 +298,13 @@ def _defer_load(state, st, scope, *, reserve_furnace=False, table_origin=None):
             card_hit("C-660", "首次未核实可达工作台，同站位暂停铜炉装料 30 秒")
         else:
             until = now + _REPEATED_FAILURE_PAUSE
-            card_hit("C-473", "同站位连续两次无可达工作台，暂停铜炉装料 180 秒")
+            if without_table_supplies:
+                card_hit("C-683", "同维度再次缺台缺木板，暂停装炉 180 秒，且须离开失败区域或补齐材料")
+            else:
+                card_hit("C-473", "同站位连续两次无可达工作台，暂停铜炉装料 180 秒")
     _load_backoffs[state] = {scope: [
-        *(entry for entry in entries if not entry.matches(origin)),
+        *(entry for entry in entries if not entry.matches(origin)
+          and not (without_table_supplies and entry.without_table_supplies)),
         _LoadBackoff(origin, end, stock, until, table_stock, first_table_miss),
     ]}
     if table_origin is not None:
@@ -411,7 +448,8 @@ def _load_at_stance(ex, state, st, scope, epoch):
             crafted_spare = True
             card_hit("C-602", "用已有工作台合成额外熔炉，留够两座后才允许放铜炉")
         if entries := _load_backoffs.get(state, {}).get(scope):
-            entries[:] = [entry for entry in entries if entry.table_stock is None or not entry.matches(origin)]
+            entries[:] = [entry for entry in entries if entry.table_stock is None
+                          or not (entry.without_table_supplies or entry.matches(origin))]
     st = _fresh_stance(ex, state, scope, epoch)
     state.refresh_inventory(ex.client)
     if (state.inventory_dirty or has_outgrown_copper(state) or not _can_work(state, st, dim)
