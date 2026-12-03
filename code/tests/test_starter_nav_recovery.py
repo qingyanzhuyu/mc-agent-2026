@@ -1085,6 +1085,8 @@ class ScoutMineStallTests(unittest.TestCase):
                 planner.record_environment_block(scout, ctx.exception, state)
                 self.assertIsNone(planner.choose(state).skill)
                 state.set_status({**state.st, "pos": [0.3, 44.0, -0.5]})
+                self.assertIsNone(planner.choose(state).skill)
+                state.set_status({**state.st, "pos": [8.3, 44.0, 0.3]})
                 self.assertEqual(planner.choose(state).skill.name, "scout_island")
 
 

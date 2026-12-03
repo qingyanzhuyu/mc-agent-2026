@@ -130,6 +130,8 @@ class CanopyRecovery:
         now, cell = loop._clock(), block_cell(pos)
         if context != self.context(state, ex) or self._cooling_down(cell, now):
             return None
+        if not on_arrival and isinstance(planner, CampaignPlanner) and planner.rules.brake_blocks(DescendCanopy.name, state):
+            return None
         self._retry_after = {site: until for site, until in self._retry_after.items() if until > now}
         self._retry_after[cell] = now + 45.0
         if on_arrival:

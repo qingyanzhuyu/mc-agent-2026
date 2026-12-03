@@ -298,6 +298,8 @@ class DiamondPushTests(unittest.TestCase):
         world.st["dimension"] = "overworld"
         state = State()
         durations = iter((0.05, 2.0, 0.05, 0.05))
+        # Distinct local causes share the goal-level environment budget, not the same-cause brake.
+        reasons = iter(("unreachable bank", "no visible source", "unsafe floor", "blocked exit"))
         selected = []
 
         class Planner(CampaignPlanner):
@@ -316,7 +318,7 @@ class DiamondPushTests(unittest.TestCase):
         def fail_fast(skill, ex, state):
             nonlocal now
             now += next(durations)
-            raise EnvBlocked("unavailable here", missing_predicate="lava_source", searched_volume="local",
+            raise EnvBlocked(next(reasons), missing_predicate="lava_source", searched_volume="local",
                              wake_on="cooldown", retry_after_s=0.01)
             yield  # pragma: no cover
 

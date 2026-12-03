@@ -1551,6 +1551,7 @@ class ScoutIsland(Skill):
     verified = "live"
     wood_descent: wood_canopy.CanopyLogRouteBlocked | None = None
     chunk_wake_distance: float = 0.0  # Internal relocation hint, not a model-selectable parameter.
+    brake_relocation_distance: float = 0.0
 
     _idle_recovery: Optional[tuple[tuple[str, int, int], tuple[int, int, int], Callable[[], None], Optional[EnvBlocked]]] = None
     _confirmed_pit_recovery: bool = False
@@ -3011,6 +3012,14 @@ class ScoutIsland(Skill):
         if not using_downhill and outer_positions:
             # Keep ordinary land first, but let the new descent compete if those routes cannot be used.
             cands.extend(sorted((c for c in downhill_cands if tuple(c[-1]) in outer_positions), key=scout_order))
+
+        def short_brake_hop(candidate) -> bool:
+            x, _, z = candidate[-1]
+            return math.hypot(x + 0.5 - scout_start_pos[0], z + 0.5 - scout_start_pos[2]) < wake_hop
+
+        if self.brake_relocation_distance:
+            cands.sort(key=short_brake_hop)
+            climb_cands.sort(key=short_brake_hop)
         cooled = memo.scout_stalled_headings(cur, dimension=dim)
 
         def _is_cooled(dest) -> bool:
@@ -3037,6 +3046,7 @@ class ScoutIsland(Skill):
                     ordered = iter(sorted(
                         chain(cands, climb_cands),
                         key=lambda c: (
+                            bool(self.brake_relocation_distance) and short_brake_hop(c),
                             not using_downhill and c[-1][1] + 1 - scout_start_pos[1] < -10.0,
                             steep_anchor(c), seek_chunk_exit and inside_origin_chunk(c[-1]),
                             tuple(c[-1]) in deferred_land,
@@ -3156,6 +3166,10 @@ class ScoutIsland(Skill):
             keep_trying = (revisited or (math.dist(arrived, before_c) < 0.8 and math.dist(arrived, dest) > 3.0)
                            or (direction is not None and projection(direction, before_c, arrived) < 1.0)
                            or (repeated_landing is not None and same_scout_recovery_area(arrived, repeated_landing)))
+            if self.brake_relocation_distance and math.hypot(
+                arrived[0] - scout_start_pos[0], arrived[2] - scout_start_pos[2],
+            ) < self.brake_relocation_distance:
+                keep_trying = True
             if not keep_trying and overworld and _dry_landed():
                 ax, ay, az = block_cell(arrived)
                 floor = (ax, ay - 1, az)

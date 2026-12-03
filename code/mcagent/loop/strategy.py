@@ -726,7 +726,8 @@ class StrategyOrchestrator:
                 # 战术兜底仍不复用跨昼夜的结果。
                 invalidate_pending_async(self, "day_night_changed")
 
-        urgent = p.rules.choose_urgent_survival_or_safe_mode(state) or p.rules._required_surface_return(state)
+        urgent = (p.rules.choose_urgent_survival_or_safe_mode(state) or p.rules._required_surface_return(state)
+                  or p.rules._choose_brake_response(state))
         if urgent is not None:
             if state.in_safe_mode:
                 invalidate_pending_async(self, "safe_mode")

@@ -129,6 +129,7 @@ def _unblocked_registry(planner: "CampaignPlanner", state: State) -> dict[str, t
         name: cls for name, cls in planner.registry.items()
         if (not copper_managed_by_rules or name not in (SmeltCopper.name, CraftCopperGear.name))
         and planner.rules.environment_block(cls.failure_scope(cls.goal, state)) is None
+        and not planner.rules.brake_blocks(name, state)
     }
 
 
@@ -595,6 +596,9 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
             chosen = None
     if chosen is not None and planner.rules.environment_block(chosen.cooldown_key(state)):
         errors.append(f"{chosen.goal} 环境条件尚未变化")
+        chosen = None
+    if chosen is not None and planner.rules.brake_blocks(chosen.name, state):
+        errors.append(f"{chosen.name} 在当前区域因同因连撞暂不可用")
         chosen = None
     if chosen is not None and not planner.rules._materials_ready(chosen, state):
         errors.append("技能所需物资不足、已被预留或库存待刷新")

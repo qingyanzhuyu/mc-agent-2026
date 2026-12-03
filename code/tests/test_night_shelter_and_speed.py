@@ -2405,7 +2405,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertTrue(recovery.environment_recovery, recovery.reason)
                 self.assertEqual((recovery.skill.name, recovery.skill.args["radius"]), ("scout_island", 12))
 
-    def test_canopy_relocation_retries_after_cooldown_then_wakes_shelter_on_new_cell(self) -> None:
+    def test_canopy_relocation_retries_after_cooldown_then_wakes_shelter_at_eight_blocks(self) -> None:
         # ep-000062: two leaf layers over air, and a neighboring leaf wall with no roof.
         terrain = {(0, 63, 0): "oak_leaves", (0, 62, 0): "oak_leaves"}
         for c in ((0, 63, 1), (0, 64, 1), (0, 63, 2), (0, 64, 2), (0, 65, 2)):
@@ -2435,6 +2435,8 @@ class NightShelterSkillTests(unittest.TestCase):
                     now.return_value += scout.cooldown_s
                     self.assertEqual(getattr(planner.select(state, []).skill, "name", None), "scout_island")
                 state.set_status({**state.snapshot(), "pos": [1.5, 64.0, 0.5]})
+                self.assertEqual(getattr(planner.select(state, []).skill, "name", None), "scout_island")
+                state.set_status({**state.snapshot(), "pos": [8.5, 64.0, 0.5]})
                 self.assertIsInstance(planner.select(state, []).skill, NightShelter)
 
     def test_same_canopy_respawn_relocates_with_shelter_blocked_and_cooling(self) -> None:
@@ -2498,6 +2500,8 @@ class NightShelterSkillTests(unittest.TestCase):
         drive(decision.skill, ex, state)
         self.assertEqual(state.pos, [1.5, 64.0, 0.5])
         self.assertIsNone(planner.rules.environment_block(scout.goal))
+        self.assertIs(planner.rules.environment_block(shelter.goal), blocked.exception)
+        state.set_status({**state.snapshot(), "pos": [8.5, 64.0, 0.5]})
         self.assertIsInstance(planner.select(state, []).skill, NightShelter)
 
     def _camp_refuge(self, *, door=False):
@@ -2651,14 +2655,14 @@ class NightShelterSkillTests(unittest.TestCase):
     def test_pickless_grass_shelter_failure_uses_one_medium_scout_after_short_budget(self) -> None:
         world = _ShelterGridWorld(
             blocks={(x, y, 0): "grass_block" if y == 63 else "stone"
-                    for x in (0, 1) for y in range(60, 64)},
+                    for x in (0, 8) for y in range(60, 64)},
             items={"dirt": 1}, tod_seq=[18000],
         )
         ex, state = world.session()
         planner = RulePlanner(ledger=(), registry={name: REGISTRY[name] for name in ("night_shelter", "scout_island")})
 
-        # The first short scout only reaches the adjacent grass block in the same chunk.
-        for x in (0, 1):
+        # The scout finds another grass stance eight blocks away in the same chunk.
+        for x in (0, 8):
             world.st["pos"] = [x + 0.5, 64.0, 0.5]
             state.set_status(world.status())
             shelter = planner.choose(state).skill
@@ -2721,14 +2725,14 @@ class NightShelterSkillTests(unittest.TestCase):
     def test_thin_stone_over_water_gets_one_wider_night_relocation(self) -> None:
         world = _ShelterGridWorld(
             blocks={(x, y, 0): "stone" if y == 63 else "water"
-                    for x in (0, 1) for y in range(60, 64)},
+                    for x in (0, 8) for y in range(60, 64)},
             items={"stone_pickaxe": 1}, tod_seq=[18000],
         )
         ex, state = world.session()
         planner = RulePlanner(ledger=(), registry={name: REGISTRY[name] for name in ("night_shelter", "scout_island")})
 
-        # The first scout only moves 1.2 blocks within the same chunk.
-        for x, radius in ((0.5, 12), (1.7, 24)):
+        # Eight blocks wakes the shelter, but does not reset the chunk's scout budget.
+        for x, radius in ((0.5, 12), (8.5, 24)):
             world.st["pos"] = [x, 64.0, 0.5]
             state.set_status(world.status())
             shelter = planner.choose(state).skill

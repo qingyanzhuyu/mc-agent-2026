@@ -25,7 +25,7 @@ from ..runtime import (
 )
 from ..skills import mine_exit_steps
 from ..skills.allay_approach import AllayApproachDeferred, observe_allay_approach
-from ..skills.base import Skill, failure
+from ..skills.base import Skill, failure, rec
 from ..skills.camp_access import observe_camp_deposit_access, observe_camp_withdraw_access
 from ..skills.canopy_escape import DescendCanopy
 from ..skills.combat_eval import (
@@ -53,6 +53,7 @@ from ..skills.world_memo import (
     BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, PUMPKIN_BLOCKS, SIGN_BLOCKS,
     entity_landmark_tags, memo_for, structure_fingerprints_for,
 )
+from . import brake_ledger
 from .auditor import SoakObserver
 from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
@@ -862,6 +863,8 @@ class MainLoop:
     def _finish_skill_attempt(
         self, skill: Skill, outcome: str, error_code: str, elapsed_s: float, *,
         path_streak: int = 0, ordinary_cooldown: bool = True, session_interrupted: bool = False,
+        error_msg: str = "", error: BaseException | None = None, brake_outcome: str | None = None,
+        main_path: bool = False, safety_return: bool = False,
     ) -> float:
         """Preserve ordinary cooldowns and return the delay before the next dispatch."""
         if outcome != "env_blocked" and not session_interrupted and isinstance(self.planner, CampaignPlanner):
@@ -896,7 +899,21 @@ class MainLoop:
                          f"等待 {delay:g}s，冷却 {cooldown_s:g}s")
         if cooldown_s is not None:
             skill.mark_failed(cooldown_s=cooldown_s)
+        if outcome != "completed" and not session_interrupted:
+            self._record_brake_failure(skill, brake_outcome or outcome, error_code, error_msg, error,
+                                       main_path=main_path, safety_return=safety_return)
         return delay
+
+    def _record_brake_failure(
+        self, skill: Skill, outcome: str, code: str, message: str, error: BaseException | None = None,
+        *, main_path: bool = False, safety_return: bool = False,
+    ) -> None:
+        response = brake_ledger.record_failure(
+            self.state, skill.name, outcome, code, message, error, now=self._clock(),
+            main_path=main_path, safety_return=safety_return,
+        )
+        if response is not None and self.observer is not None:
+            self.observer.on_brake_response(rec("brake_response", response.payload()))
 
     @staticmethod
     def _count_for_stop_loss(skill: Skill) -> bool:
@@ -1593,6 +1610,7 @@ class MainLoop:
             self.observer.tape.end_skill_slice()
         skill.abort()
         code, _ = failure(err)
+        self._record_brake_failure(skill, "fatal", code, str(err), err)
         if self.observer is not None:
             self.observer.on_skill_end(skill, "fatal", self.state, error_code=code, error_msg=str(err))
 
@@ -2238,6 +2256,12 @@ class MainLoop:
                 active_skill = decision.skill
                 if isinstance(self.planner, CampaignPlanner):
                     self.planner.rules.record_goal_skill_start(decision)
+                main_path = isinstance(self.planner, CampaignPlanner) and self.planner.brake_main_path(decision, self.state)
+                if decision.brake_relocation is not None:
+                    response, _ = decision.brake_relocation
+                    card_hit("C-782", "连撞后强制外迁 24 格")
+                    if self.observer is not None:
+                        self.observer.on_brake_response(rec("brake_response", response.payload()))
                 last_env_scope = None
                 escape_before = (
                     self._escape_baseline() if self._failure_tier and active_skill.name in _ESCAPE_PROGRESS_SKILLS
@@ -2260,6 +2284,7 @@ class MainLoop:
                 escape_step_hp = None
 
                 died_during_skill = False
+                safety_preempted = False
                 skill_t0 = self._clock()
                 retry_delay = 0.0
                 goal_reached_now = False
@@ -2271,6 +2296,8 @@ class MainLoop:
                             if self.observer is not None and self.observer.tape is not None:
                                 self.observer.tape.end_skill_slice()
                             active_skill.abort()
+                            self._record_brake_failure(active_skill, "budget_stopped", budget, budget,
+                                                       safety_return=decision.brake_safety_return)
                             if self.observer is not None:
                                 if self.state.st.get("sneaking") or self.state.st.get("blocking"):
                                     try:
@@ -2294,12 +2321,14 @@ class MainLoop:
                             raise Replan("角色已死亡，中断当前技能等待重生")
                         if not fire_escape and self.state.has_contact_fire():
                             card_hit("C-227", "动作边界终止仍在执行的常规技能")
+                            safety_preempted = True
                             raise Replan("接触火焰，交由安全脱险")
                         if self.state.get_in_wall() is not None and not in_wall_escape and not (
                             decision.safety_escape and active_skill.name == "emergency_escape"
                             and active_skill.args.get("intent") in ("surface", "douse")
                         ):
                             card_hit("C-195", "未脱困，抢占普通技能的下一步动作")
+                            safety_preempted = True
                             raise Replan("动作被方块窒息安全意图抢占")
 
                         if steps > steps_at_skill_start and self._maybe_relog_clear_hostiles(active_skill):
@@ -2497,8 +2526,14 @@ class MainLoop:
                                 self._path_failures[scope] = streak
                             elif not session_interrupted:
                                 self._path_failures.pop(scope, None)
+                        safety_preempted |= canopy_context[1] != getattr(self.executor, "_preempt_epoch", None)
+                        brake_outcome = "safety_preempted" if safety_preempted else outcome
                         if route_deferred or sleep_pause is not None:
                             self._fast_fail_streak = None
+                            self._record_brake_failure(
+                                active_skill, brake_outcome, code, str(e), environment or e,
+                                main_path=main_path, safety_return=decision.brake_safety_return,
+                            )
                         else:
                             retry_delay = self._finish_skill_attempt(
                                 active_skill, outcome, code, skill_dt, path_streak=streak,
@@ -2506,6 +2541,8 @@ class MainLoop:
                                     failed_name == "emergency_escape" and code == "busy"
                                 ),
                                 session_interrupted=needs_session_recovery or self._is_dead_now(),
+                                error_msg=str(e), error=environment or e, brake_outcome=brake_outcome,
+                                main_path=main_path, safety_return=decision.brake_safety_return,
                             )
                         if self.observer is not None:
                             if not needs_session_recovery and (self.state.st.get("sneaking") or self.state.st.get("blocking")):
@@ -2574,17 +2611,26 @@ class MainLoop:
                     self._path_failures.pop(finished_skill.attempted_scope, None)
                     if self.observer is not None and self.observer.tape is not None:
                         self.observer.tape.end_skill_slice()
+                    relocation_observed = True
                     try:
                         if monitor is not None and self.config.async_observe_for_llm:
                             if self.state.inventory_dirty:
                                 self.state.refresh_inventory(self.client)
-                            if self.state.st.get("sneaking") or self.state.st.get("blocking"):
+                            if (decision.brake_relocation is not None
+                                    or self.state.st.get("sneaking") or self.state.st.get("blocking")):
                                 self.state.refresh_status(self.client, max_age_s=0)
                         else:
-                            self._refresh_with_backoff()
+                            relocation_observed = self._refresh_with_backoff(
+                                force_status=decision.brake_relocation is not None,
+                            )
                     except ApiError as refresh_err:
+                        relocation_observed = False
                         self._escape_probe_error(refresh_err)
                     post_err = (verifier(self.state, before_counts) or "") if callable(verifier) else ""
+                    if not post_err and decision.brake_relocation is not None:
+                        _, relocation = decision.brake_relocation
+                        if not relocation_observed or not relocation.confirmed(self.state):
+                            post_err = "连撞外迁未完成：未确认离开禁区并在至少 24 格外落地"
                     ok = not post_err
                     if not in_wall_escape and (finished_name == "emergency_escape" or getattr(decision, "safety_escape", False)):
                         self._acknowledge_safety_intent(completed=ok)
@@ -2611,6 +2657,7 @@ class MainLoop:
                     code = "" if ok else "postcondition_failed"
                     retry_delay = self._finish_skill_attempt(
                         finished_skill, outcome, code, skill_dt, session_interrupted=self._is_dead_now(),
+                        error_msg=post_err, main_path=main_path, safety_return=decision.brake_safety_return,
                     )
                     goal_specs = list(self._resolve_target_goal_specs())
                     active_rules_goals = getattr(getattr(self.planner, "rules", None), "active_goals", ()) or ()

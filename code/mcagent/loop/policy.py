@@ -103,6 +103,7 @@ from ..skills.tunnel_seal import tunnel_hostile_isolated
 from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
+from . import brake_ledger
 from .bed_dispatch import BedWindowPause, SleepWait, choose_bed_priority, choose_sleep_priority
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import (
@@ -259,6 +260,8 @@ class PlanDecision:
     env_stalled: bool = False
     routine_goal_explore_exhausted: bool = False
     goal_work_for: str | None = None
+    brake_safety_return: bool = False
+    brake_relocation: tuple[brake_ledger.Response, brake_ledger.Relocation] | None = None
 
     @property
     def mine_recovery(self) -> bool:
@@ -681,10 +684,26 @@ class _EnvironmentFailure:
             return cls(error, False, None, site)
         combined = error.wake_on == "cell_or_inventory_changed" and predicate not in _STANCE_ENV_PREDICATES
         regional = error.wake_on == "chunk_moved" or (combined and predicate not in _LOCAL_ENV_PREDICATES)
-        pos = _environment_position(status) if regional else None
+        pos = _environment_position(status) if regional or combined else None
         observation = None if regional else _local_environment_observation(error, state, status)
         baseline = cls.observe_inventory(error, state) if combined else ()
         return cls(error, regional, pos, observation, baseline)
+
+    @property
+    def combined_wake(self) -> bool:
+        return (self.error.wake_on == "cell_or_inventory_changed"
+                and self.error.missing_predicate not in _STANCE_ENV_PREDICATES)
+
+    def left_combined_site(self, current: _ChunkPosition, *, read_only: bool) -> bool:
+        origin = self.position
+        if origin is None:
+            return False
+        if origin[0][0] != current[0][0]:
+            return True
+        distance = math.hypot(current[1] - origin[1], current[2] - origin[2])
+        if 0.0 < distance < 8.0 and not read_only:
+            card_hit("C-782", "挂起唤醒要求位移 8 格或物品变化")
+        return distance >= 8.0
 
     @staticmethod
     def observe_inventory(error: EnvBlocked, state: State) -> tuple[tuple[str, int], ...]:
@@ -695,13 +714,11 @@ class _EnvironmentFailure:
         return tuple((item, state.count(item)) for item in items)
 
     def update_inventory(self, state: State) -> Optional[_EnvironmentFailure]:
-        if (self.error.wake_on != "cell_or_inventory_changed"
-                or self.error.missing_predicate in _STANCE_ENV_PREDICATES
-                or state.inventory_dirty or state.inventory is None):
+        if not self.combined_wake or state.inventory_dirty or state.inventory is None:
             return self
         if not self.inventory_baseline:
             return replace(self, inventory_baseline=self.observe_inventory(self.error, state))
-        if any(state.count(item) > count for item, count in self.inventory_baseline):
+        if any(state.count(item) != count for item, count in self.inventory_baseline):
             return None
         return self
 
@@ -809,6 +826,8 @@ class _EnvironmentBlock:
                 return failure
             if failure.position is None:
                 return replace(failure, position=current)
+            if failure.combined_wake:
+                return None if failure.left_combined_site(current, read_only=read_only) else failure
             return None if self._left_region(failure.position, current) else failure
         error, previous = failure.error, failure.observation
         if isinstance(error, BedWindowPause):
@@ -942,6 +961,13 @@ class _EnvironmentBlock:
                 return None
             return failure
 
+        if failure.combined_wake:
+            if current is None:
+                return failure
+            if failure.position is None:
+                return replace(failure, position=current)
+            return None if failure.left_combined_site(current, read_only=read_only) else failure
+
         obs = _local_environment_observation(error, state, status)
         if obs is None or obs == previous:
             return failure
@@ -986,11 +1012,16 @@ class _EnvironmentBlock:
         if current is None:
             return
         cell = current[0]
-        if cell in self.blocked_cells:
+        site = self.blocked_sites.get(cell)
+        if site is not None and (
+            not site.combined_wake or not site.left_combined_site(current, read_only=read_only)
+        ):
             self.returned_cell = cell
         elif self.returned_cell is not None:
-            origin = self.blocked_sites[self.returned_cell].position
-            if origin is not None and self._left_region(origin, current):
+            previous = self.blocked_sites[self.returned_cell]
+            origin = previous.position
+            if origin is not None and (previous.left_combined_site(current, read_only=read_only)
+                                       if previous.combined_wake else self._left_region(origin, current)):
                 self.returned_cell = None
 
 
@@ -1694,14 +1725,15 @@ class RulePlanner:
             return cls(**args)
         return self._try_make("emergency_escape", args, state, ignore_cooldown=ignore_cooldown)
 
-    def _choose_surface_return(self, state: State, reason: str) -> PlanDecision:
+    def _choose_surface_return(self, state: State, reason: str, *, safety_return: bool = False) -> PlanDecision:
         if return_deferred(state):
             return PlanDecision(None, "idle", f"当前矿道无可用退路：{reason}", env_stalled=True)
         self._last_selected_goal_id = self._wood_stock_pending = None
-        skill, _, remaining = self._diagnose_skill(ReturnToSurface.name, {}, state)
+        skill, _, remaining = self._diagnose_skill(ReturnToSurface.name, {}, state, safety_return=safety_return)
         if skill is not None:
             card_hit("C-105", reason)
-            return PlanDecision(skill, "rule", f"地下矿道先返表：{reason}", objective_deferred=True)
+            return PlanDecision(skill, "rule", f"地下矿道先返表：{reason}", objective_deferred=True,
+                                brake_safety_return=safety_return)
         if remaining is None:
             remaining = landing_retry_remaining(state)
         if remaining is not None and remaining > 0:
@@ -1714,7 +1746,9 @@ class RulePlanner:
     def _required_surface_return(self, state: State, *, allow_pickaxe_prep: bool = True) -> Optional[PlanDecision]:
         if is_underground(state) and not return_deferred(state):
             if return_pending(state):
-                return self._choose_surface_return(state, "继续已开始的返表任务")
+                return self._choose_surface_return(state, "继续已开始的返表任务",
+                                                   safety_return=not (has_usable_pick(state) or can_make_local_pick(state))
+                                                   or critical_food_shortage(state))
             if not has_usable_pick(state) and not can_make_local_pick(state):
                 # A viable goal-local attempt may make mining possible without an ascent.
                 if (allow_pickaxe_prep and mine_pick_prep_item(state) is not None
@@ -1722,7 +1756,7 @@ class RulePlanner:
                         and goal in self.active_goals
                         and self._diagnose_goal_skill(goal, goal.args_dict, state)[0] is not None):
                     return None
-                return self._choose_surface_return(state, "无可用镐且无法原地补镐")
+                return self._choose_surface_return(state, "无可用镐且无法原地补镐", safety_return=True)
         return None
 
     @staticmethod
@@ -1737,7 +1771,7 @@ class RulePlanner:
             return choice
         if (not choice.safety_escape and critical_food_shortage(state)
                 and food_sensitive_departure(skill, state, critical=True)):
-            gated = (self._choose_surface_return(state, "残血无粮，先返地表补给")
+            gated = (self._choose_surface_return(state, "残血无粮，先返地表补给", safety_return=True)
                      if is_underground(state) and not return_deferred(state) else choose_critical_food(self, state))
             return replace(gated, objective=choice.objective, objective_source=choice.objective_source,
                            objective_trigger=choice.objective_trigger)
@@ -1766,10 +1800,10 @@ class RulePlanner:
             objective_deferred=gated.objective_deferred, env_stalled=gated.env_stalled,
             routine_fallback=False, environment_recovery=False, idle_wake_on=gated.idle_wake_on,
             cooldown_blocked=gated.cooldown_blocked, cooldown_remaining_s=gated.cooldown_remaining_s,
-            goal_work_for=None,
+            goal_work_for=None, brake_safety_return=gated.brake_safety_return,
         )
 
-    def make_relocate_skill(self, state: State) -> Optional[Skill]:
+    def make_relocate_skill(self, state: State, *, minimum_distance: float = 0.0) -> Optional[Skill]:
         """构造单次外迁：常规探路、同坑挂起后的近场脱困或扇区换向、应急撤退。"""
         if is_underground(state):
             return (self.choose_urgent_survival_or_safe_mode(state)
@@ -1777,11 +1811,19 @@ class RulePlanner:
         if mine_exit_recovery_active(state):
             card_hit("C-165", "返表失镐，禁止通用外迁兜底")
             return None
-        self.clear_tactical_cooldowns(state, include_relocate=True)
+        if not minimum_distance:
+            self.clear_tactical_cooldowns(state, include_relocate=True)
         sc_radius = 32 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS else 36
         sc = self._try_make("scout_island", {"radius": sc_radius}, state)
         if sc is not None:
+            if minimum_distance and isinstance(sc, ScoutIsland):
+                sc.chunk_wake_distance = minimum_distance
+                sc.brake_relocation_distance = minimum_distance
             return sc
+        if minimum_distance:
+            return self._try_make(SurveyIsland.name, {
+                "dimension": state.world_scope()[0], "sectors": 2, "radius": sc_radius,
+            }, state)
         blocked = self.environment_block(ScoutIsland.goal)
         if (blocked is not None and blocked.missing_predicate == "safe_scout_route"
                 and blocked.wake_on == "pit_exit_or_inventory_changed"):
@@ -1799,6 +1841,27 @@ class RulePlanner:
             return None
         if safety_proximity_hostile(state, state.snapshot(), filter_neutral=False):
             return self._build_emergency_escape("flee", state)
+        return None
+
+    def _choose_brake_response(self, state: State) -> Optional[PlanDecision]:
+        while (response := brake_ledger.take_response(state, now=self._clock())) is not None:
+            if response.remedy is not None:
+                name, args = response.remedy
+                if (skill := self._try_make(name, args, state)) is not None:
+                    return PlanDecision(skill, "rule", f"同地同因连撞，补条件：{response.skill}")
+                continue
+            if state.is_in_sealed_shelter():
+                brake_ledger.defer_relocation(state, response)
+                return None
+            skill = self.make_relocate_skill(state, minimum_distance=brake_ledger.RELOCATION_DISTANCE)
+            if is_underground(state):
+                brake_ledger.defer_relocation(state, response)
+                if skill is not None:
+                    return PlanDecision(skill, "rule", "连撞外迁前先安全返表", objective_deferred=True)
+                return None
+            if skill is not None and (landing := brake_ledger.Relocation.start(state, response.center)) is not None:
+                return PlanDecision(skill, "rule", f"同地同因连撞，外迁至少 24 格：{response.skill}",
+                                    environment_recovery=True, brake_relocation=(response, landing))
         return None
 
     def record_close_hurt_receipt(self, state: State, extra: dict) -> None:
@@ -2081,6 +2144,8 @@ class RulePlanner:
         cls = self.registry.get(name)
         if cls is None or not skill_choice.meets_verification(cls, self.min_verified) or cls.blocked(state):
             return None
+        if self.brake_blocks(name, state):
+            return None
         inst = cls(**(args or {}))
         if (self.environment_block(inst.cooldown_key(state))
                 or (not ignore_cooldown and inst.is_cooling(state)) or not inst.can_start(state)
@@ -2088,6 +2153,12 @@ class RulePlanner:
             return None
         self.configure_dispatch(inst, state)
         return inst
+
+    def brake_blocks(self, name: str, state: State, *, safety_return: bool = False) -> bool:
+        if brake_ledger.area_banned(name, state, now=self._clock(), safety_return=safety_return):
+            card_hit("C-782", "区域禁用期内拦下同技能")
+            return True
+        return False
 
     def _materials_ready(self, inst: Skill, state: State) -> bool:
         if (inst.name == "craft_iron_gear" and inst.args.get("item") == "bucket"
@@ -2122,7 +2193,8 @@ class RulePlanner:
 
     def _diagnose_skill(self, name: str, args: Optional[dict], state: State, *,
                         ignore_environment: bool = False,
-                        pickaxe_prep: bool = False, stone_plus: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
+                        pickaxe_prep: bool = False, stone_plus: bool = False,
+                        safety_return: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
         """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
         if self._requires_surface_skill(name, state) and return_deferred(state):
             return None, "当前矿道返表暂缓，此技能需要地表", None
@@ -2131,6 +2203,8 @@ class RulePlanner:
             return None, f"技能 {name!r} 未在 REGISTRY 注册", None
         if not skill_choice.meets_verification(cls, self.min_verified):
             return None, f"技能 {name} 验证等级为 {cls.verified}，低于要求 {self.min_verified}", None
+        if self.brake_blocks(name, state, safety_return=safety_return):
+            return None, f"技能 {name} 在当前区域因同因连撞暂不可用", None
         pickaxe_prep = pickaxe_prep and issubclass(cls, CraftGear)
         local_prep = (pickaxe_prep or (stone_plus and issubclass(cls, CraftGear))) and mine_pick_prep_item(
             state, stone_plus=stone_plus,
@@ -3269,7 +3343,7 @@ class RulePlanner:
 
     def choose_survival_or_safe_mode(self, state: State) -> Optional[PlanDecision]:
         return (self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)
-                or self._choose_proactive_dispatch(state))
+                or self._choose_brake_response(state) or self._choose_proactive_dispatch(state))
 
     def choose_for_objective(self, state: State) -> PlanDecision:
         """战术层入口：先处理生存补给与 `safe_mode`，再针对 `target_goal` 展开下一技能。"""
@@ -4214,7 +4288,8 @@ class RulePlanner:
         self.refresh_environment_blocks(state)
         if shelter_fallback is None:
             self._day_shelter.attempt = None
-            urgent = self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)
+            urgent = (self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)
+                      or self._choose_brake_response(state))
             if urgent is not None:
                 return urgent
             postponed: list[PlanDecision] = []
@@ -4730,6 +4805,11 @@ class CampaignPlanner:
             esc = self.rules._choose_safety_escape(state)
             if esc is not None:
                 return esc
+        if (brake := self.rules._choose_brake_response(state)) is not None:
+            self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+            return brake
+        if self.rules.brake_blocks(self.focus_skill, state):
+            return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 在当前区域因连撞暂不可用")
         cls = self.registry.get(self.focus_skill)
         if cls is not None and not skill_choice.meets_verification(cls, self.min_verified):
             return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 需要 verified={self.min_verified}，当前为 {cls.verified}")
@@ -4901,6 +4981,16 @@ class CampaignPlanner:
             latest = failures[-1]
             if not latest.startswith(f"{ReturnToSurface.name}:") and _reports_unreturned_underground(latest):
                 remember_underground(state)
+
+    def brake_main_path(self, decision: PlanDecision, state: State) -> bool:
+        skill = decision.skill
+        if skill is None or decision.objective_deferred or decision.environment_recovery or decision.safety_escape:
+            return False
+        if decision.source == "focus":
+            return skill.name == self.focus_skill
+        gid = self.rules._last_selected_goal_id or self._last_selected_goal_id or decision.goal_work_for
+        goal = self.rules.ledger_map.get(gid)
+        return goal is not None and goal.for_state(state).skill == skill.name
 
     def select(self, state: State, recent_failures: list[str]) -> PlanDecision:
         self._food_prep = None

@@ -921,6 +921,8 @@ class PassiveLandmarkAndEnvironmentTests(unittest.TestCase):
 
                     self.assertEqual(select().skill.name, "scout_island")
                     state.set_status({**state.st, "pos": [1.5, 64, 0.5]})
+                    self.assertEqual(select().skill.name, "scout_island")
+                    state.set_status({**state.st, "pos": [8.5, 64, 0.5]})
                     self.assertEqual(select().skill.name, "night_shelter")
 
     def test_block_scan_summary_unlocks_honey_without_extra_reads(self):
