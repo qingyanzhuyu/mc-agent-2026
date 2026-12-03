@@ -1412,6 +1412,74 @@ class SmeltIronTests(unittest.TestCase):
         state.set_status(world.status())
         self.assertNotIn(goal.id, planner.blocked_targets(state, [goal.id]))
 
+    def test_long_trip_stops_after_mining_the_missing_pick_ingots(self):
+        class DurablePickWorld(ProspectingWorld):
+            def inventory(self, timeout=10):
+                inventory = super().inventory(timeout)
+                for row in inventory["items"]:
+                    if row["name"] == "stone_pickaxe":
+                        row["durability"] = [131, 131]
+                return inventory
+
+        cover = (1, 63, 0)
+        vein = {(2, 63, z): "iron_ore" for z in (-1, 0, 1)}
+        shelf = {(x, 62, z): "stone" for x in (1, 2) for z in (-1, 0, 1)}
+        furnace = (2, 64, 0)
+        shelf.update({(1, 63, -1): "air", (1, 63, 1): "air", furnace: "furnace"})
+        for ingots in (2, 1):
+            with self.subTest(ingots=ingots):
+                shortfall = 3 - ingots
+                world = DurablePickWorld(
+                    items={"stone_pickaxe": 1, "furnace": 1, "coal": 1, "iron_ingot": ingots},
+                    blocks=shelf | vein,
+                    exposed_after=dict.fromkeys(vein, cover), views=[view(), view(output=shortfall), view()],
+                )
+                ex, state = world.session()
+
+                steps = drive(SmeltIron(count=12), ex, state)
+
+                digs = [tuple(step["pos"]) for step in steps if step["op"] == "dig"]
+                self.assertEqual(digs[0], cover)
+                self.assertEqual(len(digs), shortfall + 1)
+                self.assertTrue(all(pos in vein for pos in digs[1:]))
+                puts = [(tuple(args["target"]["pos"]), op["count"]) for kind, args in world.calls if kind == "window_act"
+                        for op in args["ops"] if op["op"] == "put" and op["item"] == "raw_iron"]
+                self.assertEqual(puts, [(furnace, shortfall)])
+                self.assertEqual(state.count("iron_ingot"), 3)
+                self.assertFalse(lease_book_for(state).active_leases())
+
+    def test_short_trip_smelts_only_the_missing_or_requested_ingots_without_sweeping(self):
+        vein = {(2, 64, z): "iron_ore" for z in (-1, 0, 1)}
+        for pick, requested, carried, batch in (
+            ("stone_pickaxe", 6, 0, 2),
+            ("copper_pickaxe", 6, 1, 2),
+            ("stone_pickaxe", 1, 0, 1),
+        ):
+            with self.subTest(pick=pick, requested=requested, carried=carried):
+                world = IronWorld(
+                    items={pick: 1, "furnace": 1, "coal": 1, "iron_ingot": 1, "raw_iron": carried},
+                    blocks=vein, views=[view(), view(output=batch), view()],
+                )
+                ex, state = world.session()
+
+                drive(SmeltIron(count=requested), ex, state)
+
+                self.assertEqual(sum(world.blocks.get(pos) == "iron_ore" for pos in vein), len(vein) - batch + carried)
+                self.assertEqual(state.count("iron_ingot"), 1 + batch)
+                self.assertFalse(lease_book_for(state).active_leases())
+
+    def test_long_trip_with_iron_pick_still_smelts_the_requested_batch(self):
+        world = IronWorld(
+            items={"iron_pickaxe": 1, "furnace": 1, "coal": 2, "raw_iron": 12, "iron_ingot": 2},
+            views=[view(), view(output=12), view()],
+        )
+        ex, state = world.session()
+
+        drive(SmeltIron(count=12), ex, state)
+
+        self.assertEqual(state.count("raw_iron"), 0)
+        self.assertEqual(state.count("iron_ingot"), 14)
+
     def test_start_below_iron_peak_has_no_descent_budget(self):
         for long_trip in (False, True):
             self.assertEqual(_prospect_step_limit(12, long_trip, high_shaft=False), 0)
@@ -1583,6 +1651,7 @@ class SmeltIronTests(unittest.TestCase):
         world.st["pos"] = [0.5, float(y), 0.5]
         ex, state = world.session()
         skill = SmeltIron(count=12)
+        skill._begin_trip(ex, state, state.st)
         self.assertEqual(skill._trip_batch_threshold(state), 3)
 
         with patch("mcagent.skills.iron.card_hit") as hit:
@@ -1602,8 +1671,10 @@ class SmeltIronTests(unittest.TestCase):
         for items in ({"stone_pickaxe": 1, "iron_ingot": 3}, {"iron_pickaxe": 1},
                       {"diamond_pickaxe": 1}, {"netherite_pickaxe": 1}):
             with self.subTest(items=items):
-                _, state = GridWorld(items=items).session()
-                self.assertEqual(SmeltIron(count=12)._trip_batch_threshold(state), FIRST_TRIP_BATCH)
+                ex, state = GridWorld(items=items).session()
+                skill = SmeltIron(count=12)
+                skill._begin_trip(ex, state, state.st)
+                self.assertEqual(skill._trip_batch_threshold(state), FIRST_TRIP_BATCH)
 
     @staticmethod
     def high_stair_blocks(first, last):

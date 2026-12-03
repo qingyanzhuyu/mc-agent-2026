@@ -589,8 +589,8 @@ class LongIronTripTests(unittest.TestCase):
         self.assertEqual(state.count('iron_ingot'), 15)
         self.assertEqual(state.count('raw_iron'), 0)
 
-    def test_first_three_high_ore_are_loaded_before_finishing_the_vein(self):
-        for stair, existing_ingots in ((False, 0), (True, 2)):
+    def test_high_trip_loads_the_first_three_ore_or_finishes_the_pick_deficit(self):
+        for stair, existing_ingots in ((False, 0), (True, 0), (True, 2)):
             with self.subTest(stair=stair, existing_ingots=existing_ingots):
                 x, y = (1, 108) if stair else (9, 109)
                 vein = {(x + dx, y, z) for dx in range(1, 5) for z in (1, 2, 3)}
@@ -598,7 +598,10 @@ class LongIronTripTests(unittest.TestCase):
                 items = {'stone_pickaxe': 1, 'coal': 3, 'furnace': 1}
                 if existing_ingots:
                     items['iron_ingot'] = existing_ingots
-                world = TripWorld(items=items, y=109, views=[view(), view(output=3), view(), view(output=9)],
+                outputs = [view(), view(output=1), view()] if existing_ingots else [
+                    view(), view(output=3), view(), view(output=9),
+                ]
+                world = TripWorld(items=items, y=109, views=outputs,
                                   exposed_after=dict.fromkeys(vein, cover) if stair else None)
                 furnace = (1, 108, -1) if stair else (-1, 109, 0)
                 if stair:
@@ -620,11 +623,17 @@ class LongIronTripTests(unittest.TestCase):
                 loads = [(i, action['count']) for i, (op, args) in enumerate(world.calls)
                          if op == 'window_act' for action in args['ops']
                          if action['op'] == 'put' and action['to'] == 'input' and action['item'] == 'raw_iron']
-                self.assertEqual(len(cuts), 12)
-                self.assertEqual([count for _, count in loads], [3, 9])
-                first_load = loads[0][0]
-                self.assertLess(cuts[2], first_load)
-                self.assertLess(first_load, cuts[3])
+                if existing_ingots:
+                    self.assertEqual(len(cuts), 1)
+                    self.assertEqual([count for _, count in loads], [1])
+                    self.assertLess(cuts[0], loads[0][0])
+                    self.assertFalse(lease_book_for(state).active_leases())
+                else:
+                    self.assertEqual(len(cuts), 12)
+                    self.assertEqual([count for _, count in loads], [3, 9])
+                    first_load = loads[0][0]
+                    self.assertLess(cuts[2], first_load)
+                    self.assertLess(first_load, cuts[3])
                 if stair:
                     opened = next(i for i, (op, args) in enumerate(world.calls)
                                   if op == 'dig' and tuple(args['pos']) == cover)
@@ -632,5 +641,5 @@ class LongIronTripTests(unittest.TestCase):
                                   if op == 'move_to' and args['pos'] == [1.5, 108.0, 0.5])
                     self.assertLess(opened, landed)
                     self.assertLess(landed, cuts[0])
-                self.assertEqual(state.count('iron_ingot'), existing_ingots + 12)
+                self.assertEqual(state.count('iron_ingot'), 3 if existing_ingots else 12)
                 self.assertEqual(state.count('raw_iron'), 0)
