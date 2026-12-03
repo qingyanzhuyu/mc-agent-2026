@@ -26,6 +26,7 @@ from .world_memo import _parse_cell, memo_for
 SMELTING_STATIONS: tuple[str, ...] = ("furnace", "blast_furnace", "smoker")
 STATION_SECONDS_PER_ITEM: dict[str, float] = {"furnace": 10.0, "blast_furnace": 5.0, "smoker": 5.0}
 IRON_LEASE_PICKUP_LEAD_S = 2.0
+IRON_LEASE_RADIUS = 48.0
 _CHECKPOINT_MAX_AGE_S = 2 * 60 * 60
 _IRON_LEASE_PICKUP_RETRY_S = 15.0
 _IRON_LEASE_MAX_PICKUP_FAILURES = 3
@@ -200,6 +201,7 @@ class FurnaceLease:
     approach_failures: int = 0
     food_approach_backoff: tuple[float, Point3] | None = field(default=None, repr=False, compare=False)
     _window_retry_at: float | None = field(default=None, repr=False, compare=False)
+    burn_fuel: str | None = None  # Transient hint; a restored lease can still be collected.
 
 
 class FurnaceLeaseBook:
@@ -219,6 +221,7 @@ class FurnaceLeaseBook:
         count: int, started_at: float | None = None, ready_at: float | None = None,
         consumer: str = "", returns_empty_bucket: bool = False, reservation_book: Any = None,
         state: State | None = None, fuel_item: str | None = None, fuel_count: int = 0,
+        burn_fuel: str | None = None,
     ) -> FurnaceLease:
         """Validate, register, and optionally transfer stock reservations into transit."""
         cell, dim = _norm_pos(pos), _norm_dim(dimension)
@@ -235,6 +238,7 @@ class FurnaceLeaseBook:
             pos=cell, dimension=dim, station_kind=kind, input_item=raw_input,
             expected_output=exp_out, count=count, started_at=started, ready_at=ready,
             consumer=str(consumer), returns_empty_bucket=bool(returns_empty_bucket),
+            burn_fuel=burn_fuel,
         )
         with self._lock:
             self._leases[(dim, cell)] = lease
@@ -405,6 +409,11 @@ class FurnaceLeaseBook:
         with self._lock:
             return lease._window_retry_at is not None and self._clock() < lease._window_retry_at
 
+    def iron_pickup_deferred(self, lease: FurnaceLease) -> bool:
+        """Distinguish route retry delay from a batch still smelting."""
+        with self._lock:
+            return lease.pickup_failures > 0 and lease.ready_at > self._clock() + IRON_LEASE_PICKUP_LEAD_S
+
     def record_iron_window_timeout(self, lease: FurnaceLease) -> float:
         """Back off from the failure receipt; zero means the lease is no longer active."""
         with self._lock:
@@ -515,6 +524,7 @@ def _forget_smelting_station(state: State, pos: Sequence[float], dimension: str)
 @contextmanager
 def checked_smelting_station(
     ex: Executor, state: State, pos: Sequence[float], *, dimension: str | None = None,
+    expected_kind: str | None = None,
 ) -> Generator[None, None, None]:
     """Verify the block before opening, and prune it if it disappears before the open."""
     # field imports reach -> nav, which queries this module's lease book.
@@ -529,6 +539,8 @@ def checked_smelting_station(
     if name not in SMELTING_STATIONS:
         _forget_smelting_station(state, pos, dim)
         raise Replan(f"熔炼工作站 {pos} 已不存在：{name}")
+    if expected_kind is not None and name != expected_kind:
+        raise Replan(f"熔炼工作站 {pos} 已变为 {name}，不再是 {expected_kind}")
     try:
         yield
     except Replan as exc:
@@ -555,6 +567,7 @@ def load_and_lease(
     expected_output: str | None = None, consumer: str = "", reservation_book: Any = None,
     view: dict | None = None, replace_fuel: bool = False,
     check_safety: Callable[[], None] | None = None,
+    burn_fuel: str | None = None,
 ) -> Generator[dict, None, FurnaceLease]:
     """Load a batch and register it without waiting for output."""
     kind = bare(station_kind).strip()
@@ -588,6 +601,7 @@ def load_and_lease(
         cell, dimension=dim, station_kind=kind, input_item=raw, expected_output=exp_out,
         count=count, consumer=consumer, returns_empty_bucket=(fuel == "lava_bucket"),
         reservation_book=reservation_book, state=state, fuel_item=fuel, fuel_count=fuel_count,
+        burn_fuel=burn_fuel,
     )
 
 

@@ -320,6 +320,7 @@ def _mine_reachable_in_place(
     target_ores: Collection[str] = (),
     skip_target_ores: bool = True,
     allow_scan: bool = False,
+    excluded_bonus_ores: Collection[str] = (),
 ) -> Generator[dict, None, int]:
     """Reachable-only, collect-in-place behavior for the original callers."""
     st = _state_snap(state)
@@ -354,6 +355,7 @@ def _mine_reachable_in_place(
         return 0
 
     skip_set = {bare(t).strip().lower() for t in target_ores} if skip_target_ores else set()
+    skip_set.update(bare(name).strip().lower() for name in excluded_bonus_ores)
     excl_set = {(int(c[0]), int(c[1]), int(c[2])) for c in excluded if isinstance(c, Sequence) and len(c) >= 3}
     memo = memo_for(state)
     vc = voxel_cache_for(state)
@@ -388,6 +390,7 @@ def _mine_reachable_in_place(
     if not candidates:
         return 0
 
+    # Fresh evidence before and after equipping also rules out replacement ores.
     def inspect(st_now: dict, cell: Cell) -> Mapping[str, Any]:
         pos_now = st_now.get("pos") or cur_pos
         if _cell(pos_now) is None or under_feet(pos_now, cell) or cell in _floor(feet_pos(pos_now)):
@@ -828,6 +831,7 @@ def mine_reachable_ores_and_record(
     eligible_ores: Collection[str] | None = None, allowed_picks: Collection[str] | None = None,
     before_dig: BeforeOreDig | None = None, after_mine: Callable[[], Iterator[dict]] | None = None,
     collect_in_place: bool = True,
+    excluded_bonus_ores: Collection[str] = (),
 ) -> Generator[dict, None, int]:
     """Return confirmed breaks, recording sightings even when mining is disallowed.
 
@@ -835,6 +839,7 @@ def mine_reachable_ores_and_record(
     then retrace to the same entry stance. Step-mode ``max_mine`` and ``vein_cap``
     limit dig attempts, including failed digs. ``candidates`` supplies memo
     locations, not new sightings. ``collect_in_place=False`` disables pickup.
+    ``excluded_bonus_ores`` filters mining only, not sightings.
 
     ``before_dig(cell)`` can prepare a pick or veto further digs; ``after_mine()``
     runs after each confirmed break and permitted local pickup. Hooks must
@@ -845,6 +850,7 @@ def mine_reachable_ores_and_record(
         return (yield from _mine_reachable_in_place(
             ex, state, blocks=blocks, scan_radius=scan_radius, max_mine=max_mine, dimension=dimension,
             excluded=excluded, target_ores=target_ores, skip_target_ores=skip_target_ores, allow_scan=allow_scan,
+            excluded_bonus_ores=excluded_bonus_ores,
         ))
 
     snapshot = _state_snap(state)
@@ -907,6 +913,7 @@ def mine_reachable_ores_and_record(
     radius = max(0.0, min(step_radius, 6.0)) if allow_step else reach
     remaining = int(radius) if allow_step else 0
     skip = {bare(n).strip().lower() for n in target_ores} if skip_target_ores else set()
+    skip.update(bare(name).strip().lower() for name in excluded_bonus_ores)
     eligible = None if eligible_ores is None else {bare(n).strip().lower() for n in eligible_ores}
     picks = None if allowed_picks is None else {bare(n).strip().lower() for n in allowed_picks}
     pending = set(ores)
@@ -1113,7 +1120,7 @@ def mine_reachable_ores_and_record(
                     if other not in attempted:
                         remember(other, other_name)
                         ores[other] = other_name
-                        if ore_category(other_name) == cat:
+                        if ore_category(other_name) == cat and other_name not in skip:
                             pending.add(other)
                 checked.clear()
         tool = bare(dug.get("tool"))

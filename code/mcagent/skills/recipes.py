@@ -66,6 +66,13 @@ RECIPES: dict[str, Recipe] = {
     "stone_pickaxe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
     "stone_axe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
     "stone_sword": Recipe((("#stone_crafting_materials", 2), ("stick", 1))),
+    # Java 1.21.11 copper equipment uses the 3×3 window.
+    "copper_pickaxe": Recipe((("copper_ingot", 3), ("stick", 2))),
+    "copper_axe": Recipe((("copper_ingot", 3), ("stick", 2))),
+    "copper_helmet": Recipe((("copper_ingot", 5),)),
+    "copper_chestplate": Recipe((("copper_ingot", 8),)),
+    "copper_leggings": Recipe((("copper_ingot", 7),)),
+    "copper_boots": Recipe((("copper_ingot", 4),)),
     "iron_pickaxe": Recipe((("iron_ingot", 3), ("stick", 2))),
     "iron_helmet": Recipe((("iron_ingot", 5),)),
     "iron_chestplate": Recipe((("iron_ingot", 8),)),
@@ -302,6 +309,22 @@ def _record_craft_consumption(consumed: dict[str, int], bag_before: dict[str, in
 def is_empty_craft_receipt(receipt: dict) -> bool:
     """Executor 已解包 ok=True；缺失 gained 或其它回执不能证明空合成。"""
     return type(receipt.get("gained")) is int and receipt["gained"] == 0
+
+
+class EmptyCraftReceipt(Replan):
+    """A guarded craft reported zero output and must be settled without resubmitting."""
+
+    def __init__(self, item: str, inputs_before: dict[str, int], reported_inventory: dict):
+        super().__init__(f"合成 {item} 的回执为零，成品尚未确认")
+        self.inputs_before = inputs_before
+        self.reported_consumed = {
+            name: before - after for name, before in inputs_before.items()
+            if type(after := reported_inventory.get(name)) is int and 0 <= after < before
+        }
+
+    def observed_consumed(self, state: State) -> dict[str, int]:
+        return {name: used for name, before in self.inputs_before.items()
+                if (used := before - state.count(name)) > 0}
 
 
 def _craft_window(item: str) -> str:
@@ -577,8 +600,11 @@ def craft_recipe(
     ex: Executor, state: State, item: str, *, goal_qty: int = 1, shelter_only: bool = False,
     table_pos: Sequence[int] | None = None,
     empty_retries: int = CRAFT_EMPTY_RETRIES,
+    guard_nonstackable_output: bool = False,
+    allow_slot_clear: bool = True,
+    check_request: Callable[[], None] | None = None,
 ) -> Generator[dict, None, dict]:
-    """逐次合成至目标数量；指定工作台只核验不寻路，避难所内仅原地作业。"""
+    """指定工作台只核验不寻路；保护模式要求空位且不重发零产出回执。"""
     from .night_shelter import shelter_at_stance
 
     item = bare(item)
@@ -621,7 +647,9 @@ def craft_recipe(
             if current_status.get("ready") is False or current_status.get("alive") is False:
                 raise Replan(f"角色未就绪，暂停合成 {item}")
             shelter_only = shelter_only or shelter_at_stance(state, current_status) is not None
-            if recipe.requires_table and table is None and table_pos is not None and not shelter_only:
+            if recipe.requires_table and table is None and table_pos is not None and (
+                guard_nonstackable_output or not shelter_only
+            ):
                 table = list(table_pos)
                 table_dimension = current_status.get("dimension")
             if recipe.requires_table and table is None:
@@ -644,9 +672,14 @@ def craft_recipe(
                                           or not _at_table(ex, state, table)):
                 raise Replan(f"合成 {item} 的工作台已不在当前可达范围，需重新核实")
 
-        if _craft_needs_empty_slot(item, inventory):
+        if guard_nonstackable_output:
+            # Copper gear owns slot clearing; input consumption does not prove room for output.
+            slots = inventory.get("empty_slots")
+            if state.inventory_dirty or type(slots) is not int or slots <= 0:
+                raise Replan(f"合成 {item} 前无法确认背包空位（empty_slots={slots}）")
+        elif _craft_needs_empty_slot(item, inventory):
             inventory = yield from clear_craft_slot_before_request(
-                ex, state, item, inventory, can_clear=not cleared_before_craft,
+                ex, state, item, inventory, can_clear=allow_slot_clear and not cleared_before_craft,
             )
             cleared_before_craft = True
             current = state.count(item)
@@ -658,6 +691,8 @@ def craft_recipe(
         for retry in range(empty_retries + 1):
             # §4.8 没写 count 的精确单位。统一每次请求 1，再读背包核对一份产出。
             scope = state.world_scope()
+            if check_request is not None:
+                check_request()
             try:
                 receipt = craft_once(ex, state, item, current, bag_before, table_pos=table)
             except Replan as exc:
@@ -684,6 +719,12 @@ def craft_recipe(
                     ) from exc
                 raise
             yield rec("craft", receipt, item=item, count=1, retry=retry)
+            if guard_nonstackable_output:
+                if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                    raise Replan(f"合成 {item} 被安全状态或世界变更中断")
+                if is_empty_craft_receipt(receipt):
+                    # craft_once already polled for late output. Do not reach recheck_empty_craft.
+                    raise EmptyCraftReceipt(item, stock, receipt.get("inventory") or {})
             inventory = state.refresh_inventory(ex.client)
             after = state.count(item)
             if after - current < expected:

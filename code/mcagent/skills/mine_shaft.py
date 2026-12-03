@@ -623,6 +623,7 @@ def _scan_and_collect_bonus(
     allowed_picks: frozenset[str], scan_radius: int, dimension: str,
     excluded_set: set[Cell], tried_bonus: set[Cell], collect_bonus: bool,
     skip_target: Callable[[Cell], bool] | None,
+    excluded_bonus_ores: Collection[str],
     solid: frozenset[str], protected: Collection[Cell], before_dig: BeforeMiningDig | None,
 ) -> Generator[dict, None, list[list[int]]]:
     types = list(dict.fromkeys([*target_ores, *bonus_ores, *ores_for_dimension(dimension)]))
@@ -686,6 +687,7 @@ def _scan_and_collect_bonus(
         ex, state, blocks=blocks_list, dimension=dim, excluded=bonus_excluded,
         target_ores=target_set, allowed_picks=allowed_picks, max_mine=8, allow_step=True,
         step_radius=6.0, vein_cap=12, before_dig=guard if before_dig is not None else None,
+        excluded_bonus_ores=excluded_bonus_ores,
     ):
         swept = True
         if step.get("op") == "dig" and (pos := step.get("pos")) is not None:
@@ -720,10 +722,12 @@ def branch_mine_level(
     before_dig: BeforeMiningDig | None = None,
     on_landing: Callable[[Cell, Cell], None] | None = None,
     track_primary_shaft: bool = True,
+    excluded_bonus_ores: Collection[str] = (),
 ) -> Generator[dict, None, list[list[int]]]:
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
     周期扫矿始终记账；允许顺采时才收伴生矿。一旦发现目标矿立即返回坐标。
+    excluded_bonus_ores 只过滤顺手采掘，不影响观察记账或主目标。
     提供 prepare_picks 时由调用方检查具体开凿格；返回 None 时停止当前通道，不走隐式水绕行。
     observe_stance 在确认步进/回到主干道后记录落脚点，不接受近似回程或换站重试。
     before_dig(cell) 返回 False 时抛 MineStepUnsafe("budget")，不另开支道。
@@ -774,6 +778,7 @@ def branch_mine_level(
             ex, state, target_ores=target_ores, bonus_ores=bonus_ores, allowed_picks=allowed_picks,
             scan_radius=scan_radius, dimension=dimension, excluded_set=excluded_set, tried_bonus=tried_bonus,
             collect_bonus=collect_bonus, skip_target=skip_target,
+            excluded_bonus_ores=excluded_bonus_ores,
             solid=solid, before_dig=before_dig,
             protected=protected_shaft | {
                 (x, y + dy, z) for x, y, z in known_air_cells for dy in (-1, 0, 1)

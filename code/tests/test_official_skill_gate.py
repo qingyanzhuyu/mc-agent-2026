@@ -8,6 +8,8 @@ from mcagent.skills import REGISTRY
 NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "descend_canopy": "C-359 仅离线验证；树冠短降和红树根缺口需真机验收。",
     "drop_junk": "C-329 仅离线验证；需确认真机丢弃后持久腾格且不损失受保护物品。",
+    "craft_copper_gear": "待真机验证满包腾位、合成及装备槽。",
+    "smelt_copper": "待真机验证限量装炉、同炉让铁及近场回收。",
 }
 
 

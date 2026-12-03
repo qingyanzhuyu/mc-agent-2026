@@ -18,13 +18,18 @@ from ..client import ApiError, _is_falling_block
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, _COOLDOWN, failure, rec
 from .batch_dig import FAST_DIG_REACH
+from .copper_furnace import (
+    COPPER_BATCH, burn_capacity, give_iron_priority, known_burn_fuel, reuse_iron_furnace_for_copper,
+)
+from .copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
 from .field import (
     DropPickupUnconfirmed, LocalMoveMiss, _drop_name, _fresh_block, _grounded, clear_placement_cover,
     collect_drops, is_placement_space, move_local, scan_entities, settle_local_status,
 )
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import (
-    EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, FurnaceLease, IronWindowDeferred, SMELTING_STATIONS,
+    EXTENDED_FUEL_BURNS, IRON_LEASE_PICKUP_LEAD_S, IRON_LEASE_RADIUS, FurnaceLease, IronWindowDeferred,
+    SMELTING_STATIONS,
     checked_smelting_station, collect_leased, lease_book_for, load_and_lease, smelt_seconds_per_item,
     view_iron_lease, window_open_timeout,
 )
@@ -69,7 +74,7 @@ from .survival_food import inventory_food_restore
 from .voxel_cache import (
     Cell, get_block_snapshot, get_cached_blocks, has_batch_get_blocks, track_local_mutation, voxel_cache_for,
 )
-from .windows import window_amount, window_section, window_view
+from .windows import _put, window_amount, window_section, window_view
 from .workstations import reclaim_field_station
 from .world_memo import memo_for
 
@@ -192,7 +197,7 @@ def _nearby_iron_lease(state: "State", *, due_only: bool) -> FurnaceLease | None
     leases = (book.ready_leases(dimension=dim, lead_s=IRON_LEASE_PICKUP_LEAD_S)
               if due_only else book.active_leases(dimension=dim))
     for lease in leases:
-        if lease.expected_output == "iron_ingot" and math.dist(pos, lease.pos) <= 48.0:
+        if lease.expected_output == "iron_ingot" and math.dist(pos, lease.pos) <= IRON_LEASE_RADIUS:
             return lease
     return None
 
@@ -1184,6 +1189,12 @@ def _iron_work_block(state: State, status: dict, *, has_iron_input: bool = False
     return ""
 
 
+def _is_copper_furnace(view: dict, lease: FurnaceLease | None) -> bool:
+    if lease is not None:
+        return lease.consumer == COPPER_BATCH
+    return bool(window_amount(view, "input", "raw_copper") or window_amount(view, "output", "copper_ingot"))
+
+
 class _TripRetreat(EnvBlocked):
     def __init__(self, message: str):
         super().__init__(message, missing_predicate="iron_trip_worksite",
@@ -1209,6 +1220,7 @@ class SmeltIron(Skill):
     verified = "live"
     furnace_scope = f"{goal}:furnace"
     _furnace_phase = False
+    _copper_budget = COPPER_DIG_BUDGET
 
     @staticmethod
     def has_iron_input(state: "State") -> bool:
@@ -1309,7 +1321,11 @@ class SmeltIron(Skill):
         if not has_iron_input and best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
             return "背包无粗铁且缺石镐或更好的镐（木镐、金镐不能采铁）"
         if not any(state.count(n) for n, _ in _fuels_for(state)) and best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
-            return "背包缺煤、木板或原木燃料，且无可采煤的镐"
+            if not (has_iron_input and state.st.get("pos") and any(
+                lease.consumer == COPPER_BATCH and eye_to_block_dist(state.st, lease.pos) <= STATION_EYE_REACH
+                for lease in lease_book_for(state).active_leases(dimension=state.world_scope()[0])
+            )):
+                return "背包缺煤、木板或原木燃料，且无可采煤的镐"
         return _iron_work_block(state, state.st, has_iron_input=has_iron_input)
 
     def can_start(self, state: "State") -> bool:
@@ -1352,6 +1368,7 @@ class SmeltIron(Skill):
         self._trip_batch_attempt = self._trip_gear_attempt = None
         self._trip_smelted = 0
         self._trip_first_ingot = state.count("iron_ingot") > 0
+        self._trip_took_copper_furnace = False
         self._trip_fuel_sites: set[Cell] = set()
         self._trip_fuel_digs = 0
         self._trip_links: dict[Cell, set[Cell]] = {}
@@ -1517,12 +1534,18 @@ class SmeltIron(Skill):
         mined = yield from mine_reachable_ores_and_record(
             ex, state, blocks=blocks, allow_scan=blocks is None, scan_radius=8, max_mine=max_mine,
             excluded=excluded | keep_open, eligible_ores=eligible, allow_step=True,
+            excluded_bonus_ores=COPPER_ORE_FAMILY,
             before_dig=guard, after_mine=after_mine,
         )
         if retreat is not None:
             raise retreat
         if mined and new_batch():
             yield from self._trip_checkpoint(ex, state, excluded)
+        if (self._copper_budget >= 2 and (mined or not iron_only) and self._trip_first_ingot
+                and state.hp > 10 and time.monotonic() < self._trip_deadline
+                and not self._trip_interrupted(ex, state)):
+            spare_uses = sum(trip_picks(state)) - self._trip_reserve(state)
+            yield from self._bonus_copper(ex, state, excluded=excluded | keep_open, max_attempts=spare_uses)
         return mined
 
     def _trip_first_fuel(self, ex, state, excluded):
@@ -1577,7 +1600,8 @@ class SmeltIron(Skill):
         kinds = stations_for_item("raw_iron")
 
         def available(pos):
-            return (book.get_lease(pos, dimension=dim) is None
+            lease = book.get_lease(pos, dimension=dim)
+            return ((lease is None or lease.consumer == COPPER_BATCH)
                     and not book.iron_approach_deferred(pos, dimension=dim, origin=origin)
                     and book.unleased_iron_window_retry_mode(pos, origin, scope=self._trip_scope) != "deferred")
 
@@ -1599,6 +1623,10 @@ class SmeltIron(Skill):
                 raise IronWindowDeferred(str(err)) from err
             raise
         book.clear_unleased_iron_window_backoff(pos, scope=self._trip_scope)
+        copper_lease = book.get_lease(pos, dimension=dim)
+        took_copper_furnace = _is_copper_furnace(view, copper_lease)
+        if took_copper_furnace:
+            view = yield from give_iron_priority(ex, state, pos, kind, view, copper_lease)
         if window_section(view, "input"):
             return False
         if window_amount(view, "output", "iron_ingot"):
@@ -1612,12 +1640,14 @@ class SmeltIron(Skill):
         elif window_section(view, "output"):
             return False
         fuel, fuel_count, batch = plans[0]
+        burn_fuel = known_burn_fuel(view, None, fuel)
         self._trip_lease_since = _smelt_event_cursor(ex, state)
         self._trip_lease = self._phase_lease = lease = yield from load_and_lease(
             ex, state, pos, input_item="raw_iron", count=batch, fuel_item=fuel, fuel_count=fuel_count,
-            station_kind=kind, consumer=self.name, view=view, replace_fuel=True,
+            station_kind=kind, consumer=self.name, view=view, replace_fuel=True, burn_fuel=burn_fuel,
             check_safety=lambda: self._trip_site(ex, state),
         )
+        self._trip_took_copper_furnace = took_copper_furnace
         self._trip_station_anchor = origin
         if placed:
             self._trip_portable = lease.pos
@@ -1697,8 +1727,14 @@ class SmeltIron(Skill):
             self._trip_lease = None
         if not retreat and gained:
             yield from self._trip_upgrade(ex, state, excluded)
-        if self._trip_lease is None and self._trip_portable == lease.pos and (
-                sum(trip_picks(state)) > self._trip_reserve(state) and _ore_batch_reach(ex, state.st, lease.pos)):
+        if (self._trip_lease is None and gained and not resume and not retreat
+                and not self._trip_took_copper_furnace):
+            yield from reuse_iron_furnace_for_copper(
+                ex, state, lease.pos, lease.station_kind, dimension=lease.dimension, burn_fuel=lease.burn_fuel,
+            )
+        if (self._trip_lease is None and self._trip_portable == lease.pos
+                and lease_book_for(state).get_lease(lease.pos, dimension=lease.dimension) is None
+                and sum(trip_picks(state)) > self._trip_reserve(state) and _ore_batch_reach(ex, state.st, lease.pos)):
             view = yield from _inspect_station(ex, state, {"pos": list(lease.pos)}, station_kind=lease.station_kind)
             if not any(window_section(view, section) for section in ("input", "output", "fuel")):
                 if (yield from reclaim_field_station(ex, state, lease.station_kind, lease.pos, dimension=lease.dimension,
@@ -1810,6 +1846,15 @@ class SmeltIron(Skill):
             state.refresh_inventory(ex.client)
             if state.count("raw_iron") <= before:
                 raise Replan("拆解 raw_iron_block 后背包 raw_iron 未增加")
+
+    def _bonus_copper(
+        self, ex: "Executor", state: "State", *, excluded: Collection[Cell],
+        max_attempts: int = COPPER_DIG_BUDGET,
+    ) -> Iterator[dict]:
+        budget = min(self._copper_budget, max_attempts)
+        if budget >= 2:
+            attempts = yield from collect_bonus_copper(ex, state, budget=budget, excluded=excluded)
+            self._copper_budget -= attempts
 
     def _mine(
         self, ex: "Executor", state: "State", pos, ores, drop: str, *,
@@ -2705,8 +2750,10 @@ class SmeltIron(Skill):
                         excluded=excluded.points,
                         target_ores=IRON_ORES,
                         skip_target_ores=True,
+                        excluded_bonus_ores=COPPER_ORE_FAMILY,
                         allow_scan=True,
                     )
+                    yield from self._bonus_copper(ex, state, excluded=excluded.points)
         finally:
             if completed_steps > shaft_start_step:
                 remember_trail(dry=not water_blocked)
@@ -2749,6 +2796,7 @@ class SmeltIron(Skill):
                     dimension=dim,
                     excluded=excluded.points | self._trip_protected() if long_trip else excluded.points,
                     skip_target=skip_target if excluded.caves else None,
+                    excluded_bonus_ores=COPPER_ORE_FAMILY,
                     **options,
                 )
             except MineStepUnsafe as err:
@@ -3348,9 +3396,8 @@ class SmeltIron(Skill):
         if not ready():
             raise Replan(f"观察熔炉 {pos} 等待 {wait_limit}s 后铁未烧完，检查燃料/原料：{view}")
         if first_lease is not None:
-            yield from collect_leased(ex, state, first_lease, view=view,
-                                      check_safety=check_safety if worksite_check is not None else None)
-            return
+            return (yield from collect_leased(ex, state, first_lease, view=view,
+                                             check_safety=check_safety if worksite_check is not None else None))
         result = yield from _collect_station(
             ex,
             state,
@@ -3399,14 +3446,15 @@ class SmeltIron(Skill):
             out_ingot = window_amount(view, "output", "iron_ingot")
             if in_raw > 0:
                 self._furnace_phase = True
+                burn_fuel = None
                 if not (view.get("info") or {}).get("burning") and not window_section(view, "fuel"):
                     yield from self._prepare_fuel(ex, state, in_raw)
                     if _fuel_batches(state.count, _fuels_for(state), in_raw)[1]:
                         yield from self._gather_fuel_wood(ex, state)
                         yield from self._prepare_fuel(ex, state, in_raw)
-                    fuel, fuel_count, _ = self._fuel_plan(state, in_raw)[0]
+                    burn_fuel, fuel_count, _ = self._fuel_plan(state, in_raw)[0]
                     yield from load_furnace(
-                        ex, state, target, fuel_item=fuel, fuel_count=fuel_count, view=view,
+                        ex, state, target, fuel_item=burn_fuel, fuel_count=fuel_count, view=view,
                         output_item="iron_ingot",
                     )
                 view = yield from self._poll_and_take(
@@ -3417,7 +3465,8 @@ class SmeltIron(Skill):
                         ex, state, target, item="bucket", section="fuel", view=view,
                         station_kind=block_name, inspect_after=False, require_empty=False,
                     )
-                return
+                    view = None  # Fuel slot changed; reobserve before reusing.
+                return pos, block_name, dim, view, burn_fuel
             if out_ingot > 0 and not window_section(view, "input"):
                 self._furnace_phase = True
                 yield from _collect_station(
@@ -3429,9 +3478,49 @@ class SmeltIron(Skill):
                         ex, state, target, item="bucket", section="fuel", view=view,
                         station_kind=block_name, inspect_after=False, require_empty=False,
                     )
-                return
+                return pos, block_name, dim, None, None
+
+    def _recover_copper_fuel(self, ex: "Executor", state: "State") -> Iterator[dict]:
+        """Reclaim copper fuel or use its verified residual heat for iron without travel."""
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if not st.get("pos"):
+            return False
+        dim = _station_dimension(st)
+        for lease in lease_book_for(state).active_leases(dimension=dim):
+            if lease.consumer != COPPER_BATCH or not can_reach_block(
+                ex, st, lease.pos, reach=STATION_EYE_REACH, reject_waterlogged=True,
+            ):
+                continue
+            pos, kind = list(lease.pos), lease.station_kind
+            target = {"pos": pos}
+            view = yield from _inspect_station(ex, state, target, station_kind=kind)
+            queued = window_section(view, "fuel")
+            if queued:
+                if bare(queued[0].get("name")) not in EXTENDED_FUEL_BURNS:
+                    continue
+            elif not burn_capacity(view, lease.burn_fuel):
+                continue
+            view = yield from give_iron_priority(ex, state, pos, kind, view, lease)
+            queued = window_section(view, "fuel")
+            if queued and (fuel := bare(queued[0].get("name"))) in EXTENDED_FUEL_BURNS:
+                yield from _collect_station(ex, state, target, item=fuel, section="fuel", view=view,
+                                            station_kind=kind, inspect_after=False)
+                card_hit("C-048", "回收铜炉预装燃料，优先供铁")
+                return False
+            if not queued and burn_capacity(view, lease.burn_fuel):
+                since = _smelt_event_cursor(ex, state)
+                with checked_smelting_station(ex, state, pos, dimension=dim, expected_kind=kind):
+                    receipt = yield from _put(ex, state, target, {
+                        "op": "put", "item": "raw_iron", "count": 1, "to": "input",
+                    })
+                _check_ore_receipt(receipt)
+                card_hit("C-048", "先用铜炉余火熔一锭铁")
+                yield from self._poll_and_take(ex, state, pos, target, 1, since=since, station_kind=kind)
+                return True
+        return False
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
+        self._copper_budget = COPPER_DIG_BUDGET
         self._phase_lease: FurnaceLease | None = None
         self._picked_up_bucket = False
         self._trip_smelted = 0
@@ -3445,16 +3534,25 @@ class SmeltIron(Skill):
             if self.prospecting_cooling():
                 card_hit("C-148", "探矿冷却中，领取到期铁锭租约")
             had_bucket = ready.returns_empty_bucket
-            yield from collect_smelt_lease(ex, state, ready)
+            collected = yield from collect_smelt_lease(ex, state, ready)
             self._phase_lease = ready
             self._picked_up_bucket = had_bucket and not ready.returns_empty_bucket
+            if collected and lease_book_for(state).get_lease(ready.pos, dimension=ready.dimension) is None:
+                yield from reuse_iron_furnace_for_copper(
+                    ex, state, ready.pos, ready.station_kind, dimension=ready.dimension, burn_fuel=ready.burn_fuel,
+                )
             return
         if self.args["collect_only"]:
             raise Replan("附近没有到期的铁锭熔炉租约")
         if (not self.has_iron_input(state)
                 and not any(state.count(s) >= 1 for s in stations_for_item("raw_iron"))):
-            yield from self._recover_placed_furnace(ex, state)
+            recovered = yield from self._recover_placed_furnace(ex, state)
             if state.count("iron_ingot") - start_ingots >= self.args["count"]:
+                if recovered is not None:
+                    pos, kind, dim, view, burn_fuel = recovered
+                    yield from reuse_iron_furnace_for_copper(
+                        ex, state, pos, kind, dimension=dim, view=view, burn_fuel=burn_fuel,
+                    )
                 return
         reason = self.blocked(state)
         if reason:
@@ -3476,6 +3574,8 @@ class SmeltIron(Skill):
         else:
             self._furnace_phase = False
             yield from self._collect(ex, state)
+            if self.has_iron_input(state):
+                yield from self._bonus_copper(ex, state, excluded=_session_excluded_for(ex.client, state).points)
         self._furnace_phase = True
         count = min(remaining_goal, state.count("raw_iron"))
         _, shortage = _fuel_batches(state.count, _fuels_for(state), count)
@@ -3484,6 +3584,12 @@ class SmeltIron(Skill):
             card_hit("C-196", "背包已有足量替代燃料，跳过冶炼寻煤")
         yield from self._prepare_fuel(ex, state, count)
         plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
+        if remaining and count and any(
+            lease.consumer == COPPER_BATCH for lease in lease_book_for(state).active_leases(dimension=state.world_scope()[0])
+        ):
+            if (yield from self._recover_copper_fuel(ex, state)):
+                return
+            plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
         if remaining and best_pickaxe(state) in STONE_OR_BETTER_PICKS:
             yield from self._mine_local_fuel_coal(ex, state, count)
             plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
@@ -3501,13 +3607,17 @@ class SmeltIron(Skill):
         target = {"pos": pos}
         station_kind = getattr(self, "_station_kind", "furnace")
         scope = state.world_scope()
-        dim = str((state.st or {}).get("dimension") or "overworld")
+        dim = scope[0]
         book = lease_book_for(state)
         existing = book.get_lease(pos, dimension=dim)
         if existing is not None and existing.expected_output == "iron_ingot":
             raise Replan(f"熔炉 {pos} 已有活跃铁锭租约，停止开窗和装料")
         view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
         book.clear_unleased_iron_window_backoff(pos, scope=scope)
+        took_copper_furnace = _is_copper_furnace(view, existing)
+        if took_copper_furnace:
+            view = yield from give_iron_priority(ex, state, pos, station_kind, view, existing)
+            existing = None
         if existing is not None:
             # A finished food batch may share the station; never replace an in-flight batch.
             if window_section(view, "input"):
@@ -3518,7 +3628,10 @@ class SmeltIron(Skill):
             view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
         # 每次只放当前批次原料，避免剩余燃烧时间提前吃掉下一批材料。
         # 只给最后一批开异步租约，免得提前返回时后续粗铁仍留在背包。
+        burn_fuel = None
+        reuse_view = None
         for batch_index, (fuel, fuel_count, batch) in enumerate(plan, 1):
+            burn_fuel = known_burn_fuel(view, burn_fuel, fuel)
             if self.args["async_lease"] and batch_index == len(plan) and batch >= 2:
                 if not window_section(view, "input") and window_amount(view, "output", "iron_ingot"):
                     # Do not charge older ingots against the new lease.
@@ -3535,11 +3648,12 @@ class SmeltIron(Skill):
                 lease = yield from load_and_lease(
                     ex, state, pos, input_item="raw_iron", count=batch, fuel_item=fuel,
                     fuel_count=fuel_count, station_kind=station_kind, consumer=self.name,
-                    view=view, replace_fuel=True,
+                    view=view, replace_fuel=True, burn_fuel=burn_fuel,
                 )
                 self._phase_lease = lease
+                collected = 0
                 if since is not None:
-                    yield from self._poll_and_take(
+                    collected = yield from self._poll_and_take(
                         ex, state, pos, target, 1, since=since, station_kind=station_kind, first_lease=lease,
                     )
                 if book.get_lease(pos, dimension=lease.dimension) is lease:
@@ -3548,6 +3662,10 @@ class SmeltIron(Skill):
                         "count": lease.count, "ready_at": lease.ready_at,
                         "returns_empty_bucket": lease.returns_empty_bucket,
                     })
+                elif collected and not took_copper_furnace:
+                    yield from reuse_iron_furnace_for_copper(
+                        ex, state, pos, station_kind, dimension=dim, burn_fuel=burn_fuel,
+                    )
                 return
             since = _smelt_event_cursor(ex, state)
             yield from load_furnace(
@@ -3557,13 +3675,19 @@ class SmeltIron(Skill):
             view = yield from self._poll_and_take(
                 ex, state, pos, target, batch, since=since, station_kind=station_kind,
             )
+            reuse_view = view
             if fuel == "lava_bucket" and view and window_amount(view, "fuel", "bucket") > 0:
                 bucket_res = yield from _collect_station(
                     ex, state, target, item="bucket", section="fuel", view=view,
                     station_kind=station_kind, inspect_after=False, require_empty=False,
                 )
+                reuse_view = None  # Fuel slot changed; reobserve before reusing.
                 if bucket_res.get("view") is not None:
                     view = bucket_res["view"]
+        if not took_copper_furnace and (yield from reuse_iron_furnace_for_copper(
+            ex, state, pos, station_kind, dimension=dim, view=reuse_view, burn_fuel=burn_fuel,
+        )):
+            return
         if getattr(self, "_furnace_newly_placed", False):
             dim_now = str((state.st or {}).get("dimension") or "overworld")
             emptied = (

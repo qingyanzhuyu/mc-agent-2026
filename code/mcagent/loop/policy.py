@@ -8,6 +8,7 @@ from collections import deque
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import cache
+from itertools import chain
 import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, Optional
@@ -27,6 +28,7 @@ from ..skills import camp_plan as _camp_plan
 from ..skills.camp_access import withdraw_targets
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
+from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import best_fuel_for
@@ -1201,9 +1203,8 @@ class RulePlanner:
             self._last_selected_goal_id = None
             return
         self.clear_observation_streak(key)
-        if error.wake_on == "food_lease_ready":
-            # The lease already gates this approach. Do not suspend foraging
-            # or the use of another furnace.
+        if error.wake_on == "food_lease_ready" or isinstance(error, CopperLoadSiteBlocked):
+            # The local station gate already retains the wake evidence.
             self._last_selected_goal_id = None
             return
         now = self._clock()
@@ -2284,7 +2285,7 @@ class RulePlanner:
                 card_hit("C-209", "同冠两簇受阻，交给 ScoutIsland 安全短降")
                 return PlanDecision(scout, "rule", "补木受阻，从旧树冠安全短降", environment_recovery=True)
         if self.target_goal:
-            return None
+            return self._choose_copper_work(state, st)
 
         food = float(st.get("food", 20))
         dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
@@ -2324,6 +2325,9 @@ class RulePlanner:
                     pass  # 无有效玩家坐标时，不能确认是近场工作台。
             if (choice := self._choose_ready_score_craft(state, local_table=local_table)) is not None:
                 return choice
+
+        if (choice := self._choose_copper_work(state, st)) is not None:
+            return choice
 
         # 6.5 Tier 0 Cold-Start Auto Camp Setup (石镐 + 熔炉 + 造箱木料且营地尚无箱时自动建营)
         camp = memo.get_camp(dimension=dim)
@@ -2696,11 +2700,17 @@ class RulePlanner:
         self._last_selected_goal_id = None
         return gid
 
+    def _choose_copper_work(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
+        for name, args in copper_work_candidates(state, st):
+            if (skill := self._try_make(name, args, state)) is not None:
+                return PlanDecision(skill, "rule", "安全时补铜器或就地处理铜炉")
+        return None
+
     def _shelter_work_ready(self, state: State, info: dict, now: float) -> Optional[str]:
         if self._environment_blocks:
             self.refresh_environment_blocks(state)
-        return next((name for name, args in shelter_work_candidates(state, info, now=now)
-                     if self._try_make(name, args, state) is not None), None)
+        candidates = chain(shelter_work_candidates(state, info, now=now), copper_work_candidates(state, state.snapshot()))
+        return next((name for name, args in candidates if self._try_make(name, args, state) is not None), None)
 
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
         opening = info.get("opening") or should_open_shelter(state, st)
@@ -2710,7 +2720,7 @@ class RulePlanner:
             if shelter_hazard(state, st) and (escape := self._choose_safety_escape(state)) is not None:
                 return escape
         else:
-            for name, args in shelter_work_candidates(state, info):
+            for name, args in chain(shelter_work_candidates(state, info), copper_work_candidates(state, st)):
                 if (skill := self._try_make(name, args, state)) is not None:
                     if name == "craft_gear" and args.get("item") == "iron_pickaxe":
                         card_hit("C-328", "封口避难所内派发备用铁镐")

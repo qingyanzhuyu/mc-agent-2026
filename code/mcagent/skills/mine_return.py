@@ -45,7 +45,8 @@ from .nav_control import available as control_available, control_climb_stair, st
 from .observations import refresh_inventory as _fresh_inventory
 from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
 from .recipes import (
-    RECIPES, CraftWindowFault, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason,
+    RECIPES, CraftWindowFault, _ingredient_items, check_craft_window_backoff, craft_recipe, craft_table_cooling,
+    craft_window_backoff_reason,
 )
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, Point3, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import client_get_blocks_batch, get_block_snapshot, get_cached_blocks, has_batch_get_blocks, voxel_cache_for
@@ -795,12 +796,14 @@ def _exit_recipe(state: State, ore: str = "") -> tuple[str | None, tuple[int, ..
     return ("stone_pickaxe" if stone else "wooden_pickaxe"), costs, can_supply, ""
 
 
-def _make_matching_planks(ex: Executor, state: State, needed: int) -> Generator[dict, None, None]:
+def _make_matching_planks(
+    ex: Executor, state: State, needed: int, *, allow_slot_clear: bool = True,
+) -> Generator[dict, None, None]:
     if any(state.count(plank) >= needed for plank in _PLANK_INPUTS):
         return
     for plank, available in zip(_PLANK_INPUTS, _plank_types(state)):
         if available >= needed:
-            yield from craft_recipe(ex, state, plank, goal_qty=needed)
+            yield from craft_recipe(ex, state, plank, goal_qty=needed, allow_slot_clear=allow_slot_clear)
             return
     raise Replan(f"无同种木板 ×{needed}")
 
@@ -2280,6 +2283,8 @@ def _clear_soft_table_spot(ex: Executor, state: State, st: dict) -> Generator[di
 
 def _place_local_crafting_table(
     ex: Executor, state: State, *, mine_local: bool = False,
+    check_local_setup: Callable[[dict], None] | None = None,
+    on_placed: Callable[[list[int]], None] | None = None,
 ) -> Generator[dict, None, Optional[list[int]]]:
     st, _, dim = _cur_status(ex, state)
     scope = state.world_scope()
@@ -2304,6 +2309,9 @@ def _place_local_crafting_table(
         yield rec("dig", error_code=code, reason="clear_crafting_table_spot")
         return None
     if pos is None and mine_local and best_pickaxe(state) is None:
+        if check_local_setup is not None:
+            st, _, _ = _cur_status(ex, state)
+            check_local_setup(st)
         pos = yield from _clear_soft_table_spot(ex, state, st)
     if pos is None and not mine_local and best_pickaxe(state) in STONE_OR_BETTER_PICKS:
         cur = state.pos
@@ -2331,6 +2339,10 @@ def _place_local_crafting_table(
                 break
     if pos is None or state.world_scope() != scope:
         return None
+    if check_local_setup is not None:
+        # A short approach or a yielded space-clearing action may change safety.
+        st, _, _ = _cur_status(ex, state)
+        check_local_setup(st)
     try:
         placed = ex.place("crafting_table", pos=pos)
     except Replan as err:
@@ -2338,6 +2350,9 @@ def _place_local_crafting_table(
             raise
         yield rec("place", item="crafting_table", pos=pos, error_code=failure(err)[0])
         return None
+    if (on_placed is not None and not placed.get("interrupted_by") and not placed.get("dimension_changed")
+            and bare(placed.get("placed")) == "crafting_table" and placed.get("pos") == pos):
+        on_placed(pos)
     vc.invalidate(pos, dimension=dim)
     yield rec("place", placed, item="crafting_table", pos=pos, reason="temp_crafting_table")
     state.refresh_inventory(ex.client)
@@ -2427,6 +2442,9 @@ def _nearby_exit_tables(ex: Executor) -> list[list[int]]:
 def _local_crafting_table(
     ex: Executor, state: State, *, can_supply: bool, budget: _ExitWalkBudget | None = None,
     skip_scan: bool = False,
+    check_local_setup: Callable[[dict], None] | None = None,
+    on_placed: Callable[[list[int]], None] | None = None,
+    ensure_table_space: Callable[[], Generator[dict, None, None]] | None = None,
 ) -> Generator[dict, None, tuple[list[int] | None, str]]:
     st, cur, dim = _cur_status(ex, state)
     scope = state.world_scope()
@@ -2453,6 +2471,10 @@ def _local_crafting_table(
             "mine_return_table", p, stance_cell=stance, dimension=dim,
         )), None)
         if target is not None:
+            if check_local_setup is not None:
+                st, cur, _ = _cur_status(ex, state)
+                check_local_setup(st)
+                stance = block_cell(cur)
             if budget is not None:
                 budget.remaining -= 1
             card_hit("C-165", "井下步行接近眼距外的已观测工作台")
@@ -2467,14 +2489,26 @@ def _local_crafting_table(
     if not can_supply:
         return None, f"无可用工作台（{'候选工作台不可达' if tables else '无备用台材料'}）"
     if state.count("crafting_table") < 1:
+        if check_local_setup is not None:
+            st, _, _ = _cur_status(ex, state)
+            check_local_setup(st)
         if (_find_adjacent_table_spot(ex, state, st, mine_local=True, force=True) is None
                 and (best_pickaxe(state) is not None or _soft_table_cell(ex, state, st) is None)):
             return None, "无可用工作台（放台空间不足）"
-        yield from _make_matching_planks(ex, state, 4)
-        yield from craft_recipe(ex, state, "crafting_table")
+        if ensure_table_space is not None:
+            check_craft_window_backoff(state, "crafting_table")
+            yield from ensure_table_space()
+        allow_slot_clear = ensure_table_space is None
+        yield from _make_matching_planks(ex, state, 4, allow_slot_clear=allow_slot_clear)
+        if check_local_setup is not None:
+            st, _, _ = _cur_status(ex, state)
+            check_local_setup(st)
+        yield from craft_recipe(ex, state, "crafting_table", allow_slot_clear=allow_slot_clear)
     if state.world_scope() != scope:
         raise Replan("井下造台时角色死亡或切维")
-    pos = yield from _place_local_crafting_table(ex, state, mine_local=True)
+    pos = yield from _place_local_crafting_table(
+        ex, state, mine_local=True, check_local_setup=check_local_setup, on_placed=on_placed,
+    )
     return (pos, "") if pos is not None else (None, "无可用工作台（放台空间不足）")
 
 
@@ -2485,15 +2519,21 @@ def ensure_crafting_table_ready(
     reserve_planks: int = 0,
     skip_nearby_scan: bool = False,
     local_only: bool = False,
+    check_local_setup: Callable[[dict], None] | None = None,
+    on_placed: Callable[[list[int]], None] | None = None,
+    ensure_table_space: Callable[[], Generator[dict, None, None]] | None = None,
 ) -> Generator[dict, None, Optional[list[int]]]:
-    """确保工作台可用；local_only 允许一次短步行或就地放台，不调用返表。"""
+    """确保工作台可用；就地模式不返表，可复核走近、准备或放台并记录已确认放台。"""
     if local_only:
         state.refresh_inventory(ex.client)
         stock = _plank_types(state)
         can_supply = bool(state.count("crafting_table")) or (
             sum(stock) >= 4 + max(0, int(reserve_planks)) and max(stock) >= 4
         )
-        pos, _ = yield from _local_crafting_table(ex, state, can_supply=can_supply, skip_scan=skip_nearby_scan)
+        pos, _ = yield from _local_crafting_table(
+            ex, state, can_supply=can_supply, skip_scan=skip_nearby_scan,
+            check_local_setup=check_local_setup, on_placed=on_placed, ensure_table_space=ensure_table_space,
+        )
         return pos
     st, _, dim = _cur_status(ex, state)
     observed = {}

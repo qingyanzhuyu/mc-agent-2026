@@ -25,6 +25,7 @@ from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from ..skills import escape, nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, batch_dig_and_collect
 from ..skills.base import REQUIRED, Param, Skill, failure, rec
+from ..skills.copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
 from ..skills.furnace_lease import has_active_furnace_lease
 from ..skills.items import (
     AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, best_axe, best_pickaxe, is_clear_space,
@@ -4352,6 +4353,7 @@ class MineStone(Skill):
         stair_columns: set[tuple[int, int]] = set()
         tried_approaches: set[tuple[int, int, int]] = set()
         scanned_ores_once = False
+        copper_budget = COPPER_DIG_BUDGET
 
         def require_dry_stair_stance(status):
             nonlocal stair_origin
@@ -4398,6 +4400,7 @@ class MineStone(Skill):
                 ores_mined = yield from mine_reachable_ores_and_record(
                     ex, state, scan_radius=8, max_mine=3, dimension=dim,
                     excluded=bad_positions, skip_target_ores=False, allow_scan=True,
+                    excluded_bonus_ores=COPPER_ORE_FAMILY,
                 )
                 if ores_mined:
                     st, cur = _refresh_stance(ex, state)
@@ -4405,6 +4408,15 @@ class MineStone(Skill):
                     cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
                     if self._collected(state, start_cobble) >= want:
                         return
+                if copper_budget >= 2:
+                    copper_attempts = yield from collect_bonus_copper(
+                        ex, state, budget=copper_budget, excluded=bad_positions,
+                    )
+                    if copper_attempts:
+                        copper_budget -= copper_attempts
+                        st, cur = _refresh_stance(ex, state)
+                        dim = _dim_of(st)
+                        cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             if stair_origin is not None:
                 ox, oy, oz, dx, dz = stair_origin
                 prev = stair_step - 1
