@@ -1,5 +1,6 @@
 """Local food supply, emergency eating and departure policy regressions."""
 import unittest
+from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import ApiError
@@ -7,6 +8,7 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.loop.starter_skills import best_food
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
+from mcagent.skills.food_forage import harvest_oak_apples
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import reset_all_world_memos
 from test_low_hp_eating import _FoodWorld as EatingWorld
@@ -34,9 +36,15 @@ class ProvisionWorld(FoodWorld):
 
     def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         result = super().dig(pos, collect=collect, stop_on=stop_on)
-        if result["dug"] == "oak_leaves" and collect and tool == "hand":
-            self.items["oak_leaves"] -= 1
-            self.items["apple"] = self.items.get("apple", 0) + 1
+        if result["dug"] == "oak_leaves" and tool == "hand":
+            if collect:
+                self.items["oak_leaves"] -= 1
+            x, y, z = pos
+            self.entities.append({
+                "id": self._next_drop_id, "type": "item", "name": "item",
+                "item": "applex1", "pos": [x + 0.5, y - 1, z + 0.5],
+            })
+            self._next_drop_id += 1
         if result["dug"] == "wheat" and collect:
             self.items["wheat_seeds"] = self.items.get("wheat_seeds", 0) + 1
         return result
@@ -129,6 +137,21 @@ class FoodFallbackTests(unittest.TestCase):
         cast.assert_called_once()
         self.assertEqual(state.count("apple"), 1)
         self.assertEqual(world.blocks[(0, 63, 0)], "oak_leaves")
+
+    def test_oak_leaves_disable_auto_collection_but_pick_up_ground_apple(self):
+        world = ProvisionWorld(
+            blocks={(0, 65, 3): "oak_leaves"},
+            entities=[{"id": 1, "type": "item", "name": "item", "item": "stickx1", "pos": [-1.5, 64, 0.5]}],
+        )
+        ex, state = world.session()
+        with patch.object(ex, "dig", wraps=ex.dig) as dig:
+            drive(harvest_oak_apples(ex, state, deadline=monotonic() + 10), ex)
+
+        dig.assert_called_once()
+        self.assertIs(dig.call_args.kwargs["collect"], False)
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "move_to"], [(0.5, 64, 3.5)])
+        self.assertEqual(state.count("apple"), 1)
+        self.assertEqual(state.count("stick"), 0)
 
     def test_interrupted_cast_does_not_continue_to_berries(self):
         bush = (0, 64, 2)

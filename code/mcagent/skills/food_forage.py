@@ -68,7 +68,8 @@ def harvest_oak_apples(ex, state, *, deadline: float):
             continue
         if not dug:
             card_hit("C-701", "从干地挖可见天然橡树叶找苹果")
-        if (yield from _dig_forage(ex, pos, tool="hand")):
+        card_hit("C-880", "挖橡树叶时禁用自动拾取，避免追树冠掉落物")
+        if (yield from _dig_forage(ex, pos, collect=False, tool="hand")):
             dug = True
             state.refresh_inventory(ex.client)
             if state.count("apple") > before:
@@ -77,9 +78,9 @@ def harvest_oak_apples(ex, state, *, deadline: float):
         yield from collect_visible_drops(ex, state, {"apple"}, deadline=deadline, radius=5, max_targets=1)
 
 
-def _dig_forage(ex, pos, *, tool=None):
+def _dig_forage(ex, pos, *, collect: bool = True, tool=None):
     try:
-        res = ex.dig(pos, collect=True, tool=tool, stop_on=("hurt", "death"), retries=0)
+        res = ex.dig(pos, collect=collect, tool=tool, stop_on=("hurt", "death"), retries=0)
     except Replan as exc:
         code, extra = failure(exc)
         if (code not in {"nothing_to_dig", "out_of_reach", "dig_unconfirmed", "protected_region"}
