@@ -16,6 +16,7 @@ from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, RulePlanner
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.starter_skills import ScoutIsland, reset_world_memo
+from mcagent.planner import skill_choice
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY
 from mcagent.skills import base as skill_base
@@ -745,6 +746,42 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
         self.assertIn("未增加", SmeltIron().verify_done(state, {"iron_ingot": 3}))
         self.assertEqual(self.sleep.call_count, 1)
+
+    def test_tactical_menu_only_exposes_public_iron_args(self):
+        _, state = IronWorld().session()
+        registry = {SmeltIron.name: SmeltIron}
+        self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))
+
+        menu = skill_choice.menu(state, registry)
+        self.assertIn("- smelt_iron(count:", menu)
+        self.assertIn("async_lease:", menu)
+        self.assertNotIn("collect_only", menu)
+
+        public_choice = {"skill": "smelt_iron", "args": {}}
+        self.assertEqual(skill_choice.validate_choice(public_choice, state, registry), (True, []))
+        skill = skill_choice.from_choice(public_choice, state, registry)
+        self.assertFalse(skill.args["collect_only"])
+        bad_choice = {**public_choice, "args": {"count": 3, "async_lease": True, "collect_only": True}}
+        ok, errors = skill_choice.validate_choice(bad_choice, state, registry)
+        self.assertFalse(ok)
+        self.assertIn("不认识这些参数: ['collect_only']", errors[0])
+
+    def test_rules_can_dispatch_collect_only_once_iron_lease_is_ready(self):
+        furnace = (2, 64, 0)
+        world = IronWorld(blocks={furnace: "furnace"}, views=[view(output=2), view()])
+        ex, state = world.session()
+        registry = {SmeltIron.name: SmeltIron}
+        rules = RulePlanner(registry=registry, ledger=())
+        self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))
+        args = {"collect_only": True}
+        self.assertIsNone(rules._try_make("smelt_iron", args, state))
+
+        lease_book_for(state).register_lease(furnace, input_item="raw_iron", count=2, ready_at=0.0)
+        pickup = rules._try_make("smelt_iron", args, state)
+        self.assertIsNotNone(pickup)
+        drive(pickup, ex, state)
+        self.assertEqual(state.count("iron_ingot"), 2)
+        self.assertFalse(any(step in ex.acts for step in ("dig", "place", "craft")))
 
     def test_empty_collection_blocks_prospecting_without_opening_a_furnace(self):
         world = IronWorld(views=[view()])

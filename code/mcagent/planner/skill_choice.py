@@ -125,8 +125,13 @@ def menu(state: "State", registry: Optional[dict] = None, min_verified: str = "l
         if reason:
             held.append(f"- {name}：{reason}")
         else:
-            sig = ", ".join(p.describe(n) for n, p in params.items())
-            ready.append(f"- {name}({sig}) — {cls.description}")
+            signature = []
+            for param_name, param in params.items():
+                if param.internal:
+                    card_hit("C-820", f"战术菜单隐藏 {name}.{param_name} 内部参数")
+                else:
+                    signature.append(param.describe(param_name))
+            ready.append(f"- {name}({', '.join(signature)}) — {cls.description}")
     lines = ["可启动技能（只能从这里选）：", *(ready or ["- （无）"])]
     if held:
         lines += ["暂不可启动（原因）：", *held]
@@ -146,7 +151,7 @@ def resolve_choice(obj: Any, state: Optional["State"], registry: Optional[dict],
     cls = usable.get(name) if isinstance(name, str) else None
     if cls is None:
         return None, errs + [f"skill 必须是以下之一: {', '.join(usable) or '（无）'}；收到 {name!r}"], None
-    bound, arg_errs = bind_args(cls, obj.get("args"))
+    bound, arg_errs = bind_args(cls, obj.get("args"), for_model=True)
     errs.extend(arg_errs)
     if errs:
         return None, errs, None

@@ -350,8 +350,10 @@ def dispatch_async_skill_fallback(
             errors = [f"LLMError: {exc}"]
             used = max(1, used)
         dt_ms = round(max(0.0, orch.clock() - t0) * 1000.0, 1)
+        # The main thread revalidates this as model input, not as a bound Skill.
+        args = {n: v for n, v in chosen.args.items() if not chosen.params[n].internal} if chosen else None
         return {
-            "choice": {"skill": chosen.name, "args": dict(chosen.args), "why": "战术兜底"} if chosen else None,
+            "choice": {"skill": chosen.name, "args": args, "why": "战术兜底"} if chosen else None,
             "errors": list(errors),
             "rejected_cooldowns": rejected_cooldowns,
             "attempts": used,

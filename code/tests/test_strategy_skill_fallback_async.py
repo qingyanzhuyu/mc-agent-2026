@@ -12,6 +12,7 @@ from mcagent.planner import llm as llm_mod
 from mcagent.planner.llm import LLMClient, LLMError
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import Skill, base as skill_base
+from mcagent.skills.iron import SmeltIron
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_soak_table_recovery import TableFailureWorld
@@ -96,6 +97,17 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         decision = planner.select(self.state, [])
         self.assertEqual((decision.source, decision.skill.name), ("llm", "side_route"))
         self.assertEqual(len(self.prompts), 1)
+
+    def test_smelt_iron_choice_survives_async_revalidation(self) -> None:
+        self._inventory(stone_pickaxe=1, furnace=1, coal=1)
+        planner = self._planner(SmeltIron, reply="smelt_iron")
+        self.reply["args"] = {"count": 2, "async_lease": False}
+        self.assertIsNone(self._select(planner).skill)
+
+        decision = self._select(planner)
+        self.assertEqual(decision.source, "llm", self.calls)
+        self.assertIsInstance(decision.skill, SmeltIron)
+        self.assertEqual(decision.skill.args, {"count": 2, "async_lease": False, "collect_only": False})
 
     def test_ready_choice_does_not_override_episode_stop(self) -> None:
         goal = GoalSpec("need_wood", "补木", "T1", 5, "gather_wood", stage="graduated", max_fails_per_ep=1)

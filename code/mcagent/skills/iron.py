@@ -1727,7 +1727,7 @@ class SmeltIron(Skill):
     params = {
         "count": Param(int, "期望新增铁锭数（粗铁用完即止）", default=3, min=1, max=16),
         "async_lease": Param(bool, "多锭批次首锭快取，其余异步；关闭则等待整批", default=True),
-        "collect_only": Param(bool, "只领取附近到期的铁锭租约，不采矿或投料", default=False),
+        "collect_only": Param(bool, "只领取附近到期的铁锭租约，不采矿或投料", default=False, internal=True),
     }
     goal = "acq:iron_ingot"
     verified = "live"
