@@ -420,7 +420,7 @@ class IronMineResumeTests(unittest.TestCase):
                     def resume():
                         status = state.refresh_status(world, max_age_s=0)
                         return resume_iron_mine_trail(
-                            ex, state, status, excluded=(), flooded_chunks=(), shaft=shaft,
+                            ex, state, status, excluded=(), flooded_chunks=(), exhausted_shafts=(), shaft=shaft,
                         )
 
                     move_to = ex.move_to
