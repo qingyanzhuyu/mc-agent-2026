@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
 IRON_PICK_INGOTS = 3
 IRON_PICK_STICKS = 2
+IRON_ARMOR_ORDER = ("iron_boots", "iron_chestplate", "iron_leggings", "iron_helmet")
+IRON_SURVIVAL_GEAR = frozenset(("shield", *IRON_ARMOR_ORDER))
 DEEP_DESCENT_TARGET_Y = -54
 _IRON_PICK_TIER = frozenset({"iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"})
 PRE_MINE_LOG_EQUIV = 10
@@ -83,6 +85,10 @@ def iron_pick_status(state: State) -> Literal["ok", "low", "none"]:
     if count == 1 and remaining is not None and remaining < 100:
         return "low"
     return "ok"
+
+
+def core_iron_gear_reserve(state: State) -> int:
+    return 0 if iron_pick_status(state) == "ok" else IRON_PICK_INGOTS
 
 
 def iron_pick_reserve(state: State, item: str) -> int:

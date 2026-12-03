@@ -47,6 +47,18 @@ class DiamondWorld(ScriptedWorld):
         result["armor"] = deepcopy(self.armor)
         return result
 
+    def equip(self, item, slot="hand", *, stop_on=None):
+        result = super().equip(item, slot, stop_on=stop_on)
+        if slot in ("head", "torso", "legs", "feet"):
+            slot = "chest" if slot == "torso" else slot
+            previous = self.armor.get(slot)
+            if previous:
+                name = previous["name"]
+                self.items[name] = self.items.get(name, 0) + 1
+            self.items[item] -= 1
+            self.armor[slot] = {"name": item, "count": 1}
+        return result
+
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
         self.calls.append(("find_blocks", {"types": types, "radius": radius}))
         known = ({"name": self.blocks[pos], "pos": list(pos)} for pos in self.exposed if pos in self.blocks)
@@ -122,9 +134,16 @@ def _dig(drop=None, *, break_pick=False, expose=None, irrigate=None):
     return action
 
 
+_DIAMOND_COST = {
+    "diamond_pickaxe": 3, "diamond_boots": 4, "diamond_chestplate": 8,
+    "diamond_leggings": 7, "diamond_helmet": 5,
+}
+
+
 def _craft(world, *, item, count, **kwargs):
     assert count == 1
-    world.items["diamond"] -= 4 if item == "diamond_boots" else 3
+    assert world.items["diamond"] >= _DIAMOND_COST[item]
+    world.items["diamond"] -= _DIAMOND_COST[item]
     if item == "diamond_pickaxe":
         world.items["stick"] -= 2
         world.picks[item] = 250
@@ -829,23 +848,24 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.st["pos"], list(START))
         world.assert_exhausted()
 
-    def test_existing_armor_and_usable_netherite_pick_skip_actions(self):
+    def test_exact_netherite_piece_and_usable_pick_skip_actions(self):
         world = DiamondWorld(items={"netherite_pickaxe": 1}, picks={"netherite_pickaxe": 40},
-                             armor={"chest": {"name": "diamond_chestplate", "count": 1}})
+                             armor={"chest": {"name": "netherite_chestplate", "count": 1}})
         ex, state = world.session()
-        self.assertEqual(CraftDiamondGear.blocked(state), "")
-        for item in ("diamond_boots", "diamond_pickaxe"):
+        self.assertFalse(CraftDiamondGear(item="diamond_boots").can_start(state))
+        for item in ("diamond_chestplate", "diamond_pickaxe"):
             self.assertEqual(drive(CraftDiamondGear(item=item), ex, state), [])
             self.assertEqual(CraftDiamondGear.material_plan({"item": item}, state), ())
         self.assertEqual(world.calls, [])
 
-    def test_loot_diamond_armor_without_diamonds(self):
+    def test_loot_requested_diamond_armor_without_diamonds(self):
         world = DiamondWorld(blocks={CHEST: "chest"}, exposed=(CHEST,))
         world.queue("window_view", _container("diamond_helmet", 1), _container("diamond_helmet", 0))
         world.queue("window_act", _take)
         ex, state = world.session()
-        steps = drive(CraftDiamondGear(item="diamond_boots"), ex, state)
-        self.assertEqual([row["op"] for row in steps], ["window_view", "window_act", "window_view"])
+        steps = drive(CraftDiamondGear(item="diamond_helmet"), ex, state)
+        self.assertEqual([row["op"] for row in steps], ["window_view", "window_act", "window_view", "equip"])
+        self.assertEqual(state.inventory["armor"]["head"]["name"], "diamond_helmet")
         self.assertEqual(state.count("diamond_helmet"), 1)
         world.assert_exhausted()
 
@@ -863,27 +883,72 @@ class DiamondTests(unittest.TestCase):
         world.queue("window_act", _take)
         world.queue("craft", _craft)
         steps = drive(CraftDiamondGear(item="diamond_boots"), ex, state)
-        self.assertEqual([row["op"] for row in steps], ["window_view", "window_act", "window_view", "craft"])
+        self.assertEqual([row["op"] for row in steps], ["window_view", "window_act", "window_view", "craft", "equip"])
         self.assertEqual(state.count("diamond_boots"), 1)
         world.assert_exhausted()
 
-    def test_recipe_plans_and_confirmed_crafts(self):
-        for item, ingredients in (("diamond_boots", {"diamond": 4}),
-                                  ("diamond_pickaxe", {"diamond": 3, "stick": 2})):
+    def test_craft_and_equip_all_diamond_pieces_after_pickaxe(self):
+        slots = {
+            "diamond_boots": "feet", "diamond_chestplate": "chest",
+            "diamond_leggings": "legs", "diamond_helmet": "head",
+        }
+        world = DiamondWorld(items={"diamond": 27, "stick": 2}, blocks={TABLE: "crafting_table"}, exposed=(TABLE,),
+                             armor={slot: {"name": item.replace("diamond_", "iron_"), "count": 1}
+                                    for item, slot in slots.items()})
+        world.queue("craft", *[_craft] * len(_DIAMOND_COST))
+        ex, state = world.session()
+        for item, cost in _DIAMOND_COST.items():
             with self.subTest(item=item):
-                world = DiamondWorld(items=ingredients, blocks={TABLE: "crafting_table"}, exposed=(TABLE,))
-                world.queue("craft", _craft)
-                ex, state = world.session()
-                self.assertEqual(CraftDiamondGear.material_plan({"item": item}, state),
-                                 tuple((name, count, "consume") for name, count in ingredients.items()))
-                self.assertEqual([row["op"] for row in drive(CraftDiamondGear(item=item), ex, state)], ["craft"])
+                skill = make("craft_diamond_gear", {"item": item})
+                slot = slots.get(item)
+                before = state.count("diamond")
+                plan = (("diamond", cost, "consume"),)
+                if not slot:
+                    plan += (("stick", 2, "consume"),)
+                self.assertTrue(skill.can_start(state))
+                self.assertEqual(CraftDiamondGear.material_plan({"item": item}, state), plan)
+                steps = drive(skill, ex, state)
+                self.assertEqual([row["op"] for row in steps], ["craft", "equip"] if slot else ["craft"])
+                self.assertEqual(state.count("diamond"), before - cost)
                 self.assertEqual(state.count(item), 1)
+                if slot:
+                    self.assertEqual(state.inventory["armor"][slot]["name"], item)
+                    self.assertEqual(state.count(item.replace("diamond_", "iron_")), 1)
                 self.assertEqual(CraftDiamondGear.material_plan({"item": item}, state), ())
-                world.assert_exhausted()
+        self.assertEqual(state.count("diamond"), 0)
+        world.assert_exhausted()
+
+    def test_pickaxe_prepares_sticks_from_planks(self):
+        world = DiamondWorld(items={"diamond": 3, "oak_planks": 2}, blocks={TABLE: "crafting_table"}, exposed=(TABLE,))
+
+        def sticks(fixture, *, item, count, **kwargs):
+            self.assertEqual((item, count), ("stick", 1))
+            fixture.items["oak_planks"] -= 2
+            fixture.items["stick"] = 4
+            return {"crafted": "stick", "gained": 4}
+
+        world.queue("craft", sticks, _craft)
+        ex, state = world.session()
+        skill = CraftDiamondGear(item="diamond_pickaxe")
+        self.assertTrue(skill.can_start(state))
+        self.assertEqual([row["op"] for row in drive(skill, ex, state)], ["craft", "craft"])
+        self.assertEqual((state.count("diamond_pickaxe"), state.count("stick")), (1, 2))
+        world.assert_exhausted()
+
+    def test_unavailable_equip_keeps_successful_craft(self):
+        world = DiamondWorld(items={"diamond": 4}, blocks={TABLE: "crafting_table"}, exposed=(TABLE,))
+        world.queue("craft", _craft)
+        world.queue("equip", ApiError("unsupported_api", "equip unavailable"))
+        ex, state = world.session()
+        drive(CraftDiamondGear(item="diamond_boots"), ex, state)
+        self.assertEqual(state.count("diamond_boots"), 1)
+        self.assertFalse(state.inventory["armor"])
+        world.assert_exhausted()
 
     def test_three_diamonds_are_not_enough_for_boots(self):
         world = DiamondWorld(items={"diamond": 3, "stick": 2}, blocks={TABLE: "crafting_table"}, exposed=(TABLE,))
         ex, state = world.session()
+        self.assertFalse(CraftDiamondGear(item="diamond_boots").can_start(state))
         with self.assertRaisesRegex(Replan, "缺材料"):
             drive(CraftDiamondGear(item="diamond_boots"), ex, state)
         self.assertEqual(ex.acts, [])
@@ -912,7 +977,7 @@ class DiamondTests(unittest.TestCase):
         world.queue("craft", _craft)
         ex, state = world.session()
         steps = drive(CraftDiamondGear(item="diamond_boots"), ex, state)
-        self.assertEqual([row["op"] for row in steps], ["place", "craft"])
+        self.assertEqual([row["op"] for row in steps], ["place", "craft", "equip"])
         self.assertEqual(world.blocks[tuple(steps[0]["result"]["pos"])], "crafting_table")
         self.assertEqual(state.count("diamond_boots"), 1)
         world.assert_exhausted()
@@ -945,14 +1010,14 @@ class DiamondTests(unittest.TestCase):
 
     def test_craft_abort_after_window_read_does_not_mutate(self):
         world = DiamondWorld(blocks={CHEST: "chest"}, exposed=(CHEST,))
-        world.queue("window_view", _container("diamond_helmet", 1))
+        world.queue("window_view", _container("diamond_boots", 1))
         ex, state = world.session()
         skill = CraftDiamondGear(item="diamond_boots")
         self.assertFalse(skill.step(ex, state))
         skill.abort()
         self.assertIsNone(skill._flow)
         self.assertEqual(ex.acts, ["window/view"])
-        self.assertEqual(state.count("diamond_helmet"), 0)
+        self.assertEqual(state.count("diamond_boots"), 0)
         world.assert_exhausted()
 
     def test_unreachable_container_falls_back_to_recipe(self):
@@ -962,7 +1027,7 @@ class DiamondTests(unittest.TestCase):
         world.queue("craft", _craft)
         ex, state = world.session()
         drive(CraftDiamondGear(item="diamond_boots"), ex, state)
-        self.assertEqual(ex.acts, ["window/view", "craft"])
+        self.assertEqual(ex.acts, ["window/view", "craft", "equip"])
         world.assert_exhausted()
 
 

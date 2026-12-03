@@ -9,6 +9,7 @@ from time import monotonic
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from .base import Param, Skill, failure, rec
+from .camp_plan import armor_equip_slot_for
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, _above, _approach, _cell,
     _dry_name, _in_reach, _nearby, _safe_excavation, _safe_status, _stance_hazard,
@@ -37,7 +38,7 @@ from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, eye_to_block_dist
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .workstations import reclaim_field_station
 
-_ARMOR = ("diamond_boots", "diamond_chestplate", "diamond_helmet", "diamond_leggings")
+DIAMOND_ARMOR_ORDER = ("diamond_boots", "diamond_chestplate", "diamond_leggings", "diamond_helmet")
 _DIAMOND_PICKS = ("diamond_pickaxe", "netherite_pickaxe")
 _IRON_PICKS = tuple(pick for pick in PICKAXE_ORDER if pick in (*_DIAMOND_PICKS, "iron_pickaxe"))
 _CLEAR_FAIL_CODES = frozenset({
@@ -939,10 +940,46 @@ class MineDiamond(Skill):
         return None
 
 
+def _gear_alternatives(item: str) -> tuple[str, str]:
+    return item, "netherite_" + item.removeprefix("diamond_")
+
+
 def _already_has_gear(item: str, state) -> bool:
-    if item == "diamond_boots":
-        return any(state.count(armor) for armor in _ARMOR)
-    return _pick(state.inventory, _DIAMOND_PICKS, 1) is not None
+    names = _gear_alternatives(item)
+    if item != "diamond_pickaxe":
+        return any(state.count(name) for name in names)
+    inv = state.inventory
+    return any(
+        row and bare(row.get("name")) in names and row.get("count", 1) > 0
+        and (row.get("durability") is None or _durable(row, 1))
+        for row in (*(inv.get("items") or ()), inv.get("held"), inv.get("offhand"))
+    )
+
+
+def diamond_gear_inputs_ready(item: str, state, *, stored_diamonds: int = 0) -> bool:
+    for ingredient, qty in RECIPES[item].ingredients:
+        if ingredient == "diamond":
+            if state.count(ingredient) + stored_diamonds < qty:
+                return False
+        elif state.count(ingredient) < qty:
+            from ..loop.starter_skills import _can_prepare_gear_wood
+
+            return _can_prepare_gear_wood(state, 0, qty, assume_no_table=False)
+    return True
+
+
+def _equip_diamond_armor(ex, state, names):
+    if (slot := armor_equip_slot_for(names[0])) is None:
+        return
+    if getattr(ex.client, "supports", lambda _: None)("equip") is False:
+        return
+    item = next((name for name in reversed(names) if state.count(name)), None)
+    if item is not None:
+        try:
+            yield from equip_item(ex, state, item, slot)
+        except Replan as exc:
+            if failure(exc)[0] != "unsupported_api":
+                raise
 
 
 def _known_stored_diamonds(state, dimension: str) -> int:
@@ -956,22 +993,32 @@ def _known_stored_diamonds(state, dimension: str) -> int:
 @register
 class CraftDiamondGear(Skill):
     name = "craft_diamond_gear"
-    description = "使用现有钻石甲或钻石级镐，必要时制作钻石靴、钻石镐"
-    params = {"item": Param(str, "钻石装备", choices=("diamond_boots", "diamond_pickaxe"))}
+    description = "寻找或制作指定钻石装备，并穿戴新取得的护甲"
+    params = {"item": Param(str, "钻石装备", choices=("diamond_pickaxe", *DIAMOND_ARMOR_ORDER))}
     goal = "gear:{item}"
     verified = "live"
 
     @classmethod
     def blocked(cls, state) -> str:
-        if any(_already_has_gear(item, state) for item in cls.params["item"].choices):
+        missing = [item for item in cls.params["item"].choices if not _already_has_gear(item, state)]
+        if not missing:
             return ""
         st = state.snapshot()
         if reason := _world_block(st):
             return reason
-        dimension = bare(st.get("dimension"))
-        if state.count("diamond") < 1 and not _known_stored_diamonds(state, dimension):
-            return "背包和已知营地箱均无钻石，先获取钻石"
-        return ""
+        stored = _known_stored_diamonds(state, bare(st.get("dimension")))
+        if any(diamond_gear_inputs_ready(item, state, stored_diamonds=stored) for item in missing):
+            return ""
+        return "背包及已知营地箱的钻石或木料不足，尚不能制作缺少的钻石装备"
+
+    def can_start(self, state) -> bool:
+        item = self.args["item"]
+        if _already_has_gear(item, state):
+            return True
+        st = state.snapshot()
+        return not _world_block(st) and diamond_gear_inputs_ready(
+            item, state, stored_diamonds=_known_stored_diamonds(state, bare(st.get("dimension"))),
+        )
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -979,9 +1026,11 @@ class CraftDiamondGear(Skill):
         if _already_has_gear(item, state):
             return ()
         ingredients = RECIPES[item].ingredients
-        if any(state.count(ingredient) < count for ingredient, count in ingredients):
+        if not diamond_gear_inputs_ready(item, state):
             return ()  # 背包无法自制，这一拍仍可观察容器成品。
-        return tuple((ingredient, count, "consume") for ingredient, count in ingredients)
+        # 缺棍时现做，只预留已在背包的直接配料。
+        return tuple((ingredient, usable, "consume") for ingredient, count in ingredients
+                     if (usable := min(state.count(ingredient), count)))
 
     def run(self, ex, state):
         item = self.args["item"]
@@ -989,7 +1038,7 @@ class CraftDiamondGear(Skill):
         if _already_has_gear(item, state):
             return
         status = _safe_status(ex, state)
-        names = _ARMOR if item == "diamond_boots" else _DIAMOND_PICKS
+        names = _gear_alternatives(item)
         ingredients = RECIPES[item].ingredients
         loot_goals = dict.fromkeys(names, 1)
         diamonds_needed = next(count for ingredient, count in ingredients if ingredient == "diamond")
@@ -998,8 +1047,17 @@ class CraftDiamondGear(Skill):
             loot_goals["diamond"] = diamonds_needed
         yield from _nearby_loot(ex, state, loot_goals, status)
         if _already_has_gear(item, state):
+            yield from _equip_diamond_armor(ex, state, names)
             return
         _fresh_inventory(ex, state)
+        if (item == "diamond_pickaxe" and state.count("stick") < 2
+                and diamond_gear_inputs_ready(item, state)):
+            from ..loop.starter_skills import _prepare_gear_sticks
+
+            card_hit("C-397", "钻石够三颗，就地备木棍制钻镐")
+            yield from _prepare_gear_sticks(
+                ex, state, 2, check_safety=lambda: _safe_status(ex, state, bare(status.get("dimension"))),
+            )
         for ingredient, count in ingredients:
             if state.count(ingredient) < count:
                 raise Replan(f"合成 {item} 缺材料：需要 {count} 个 {ingredient}，请先补足")
@@ -1029,6 +1087,9 @@ class CraftDiamondGear(Skill):
         yield from craft_recipe(ex, state, item, goal_qty=1)
         if not _already_has_gear(item, state):
             raise Replan("钻石装备合成后未确认可用成品，检查背包和耐久")
+        if item in DIAMOND_ARMOR_ORDER:
+            card_hit("C-397", f"确认已合成 {item}，尝试就地穿戴")
+            yield from _equip_diamond_armor(ex, state, names)
         if newly_placed_table and active_table_pos is not None:
             yield from reclaim_field_station(
                 ex, state, "crafting_table", active_table_pos, dimension=dim, newly_placed=True,

@@ -165,7 +165,7 @@ class DiamondSightlineTests(unittest.TestCase):
         world.queue("craft", _diamond_craft)
         ex, state = world.session()
         steps = drive(CraftDiamondGear(item="diamond_boots"), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["craft"])
+        self.assertEqual([s["op"] for s in steps], ["craft", "equip"])
         self.assertEqual(state.count("diamond_boots"), 1)
         world.assert_exhausted()
 

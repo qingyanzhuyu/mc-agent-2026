@@ -11,7 +11,7 @@ import weakref
 from ..cardhit import card_hit
 from ..runtime import Replan, State
 from ..skills.items import bare
-from ..skills.pick_budget import iron_pick_reserve
+from ..skills.pick_budget import IRON_SURVIVAL_GEAR, core_iron_gear_reserve, iron_pick_reserve
 
 ReservationMode = Literal["consume", "borrow", "in_transit"]
 StockMode = Literal["consume", "borrow"]
@@ -98,10 +98,15 @@ class ReservationBook:
 
     @classmethod
     def _fits_pick_floor(cls, state: State, item: str, count: int, available: int,
-                        reserved: Iterable[Reservation] = ()) -> bool:
+                        reserved: Iterable[Reservation] = (), *, craft_item: str | None = None) -> bool:
         if available < count:
             return False
-        if available - cls._pick_floor(state, item, reserved) < count:
+        floor = (core_iron_gear_reserve(state) if item == "iron_ingot" and craft_item in IRON_SURVIVAL_GEAR
+                 else cls._pick_floor(state, item, reserved))
+        if (item == "iron_ingot" and craft_item in IRON_SURVIVAL_GEAR
+                and not floor and available - count < cls._pick_floor(state, item, reserved)):
+            card_hit("C-397", f"铁级镐耐久够，允许用铁锭补 {craft_item} 而不留备镐料")
+        if available - floor < count:
             card_hit("C-328", f"备用铁镐预留挡住 {item}×{count}，可用库存 {available}")
             return False
         return True
@@ -134,7 +139,7 @@ class ReservationBook:
         return True
 
     def _plan_entries(self, state: State, consumer: str, requirements: Iterable[tuple[str, int, StockMode]],
-                      *, for_pick: bool) -> dict[tuple[str, str, ReservationMode], Reservation] | None:
+                      *, for_pick: bool, craft_item: str | None) -> dict[tuple[str, str, ReservationMode], Reservation] | None:
         amounts: dict[tuple[str, StockMode], int] = {}
         for item, count, mode in requirements:
             item = bare(item)
@@ -150,7 +155,9 @@ class ReservationBook:
         planned = {}
         for (item, mode), count in amounts.items():
             available = self._available(state, item, tuple(held))
-            if available < count or (not for_pick and not self._fits_pick_floor(state, item, count, available, held)):
+            if available < count or (not for_pick and not self._fits_pick_floor(
+                state, item, count, available, held, craft_item=craft_item,
+            )):
                 return None
             entry = Reservation(consumer, item, count, mode, for_pick)
             planned[(consumer, item, mode)] = entry
@@ -158,14 +165,14 @@ class ReservationBook:
         return planned
 
     def can_reserve_plan(self, state: State, consumer: str, requirements: Iterable[tuple[str, int, StockMode]],
-                         *, for_pick: bool = False) -> bool:
+                         *, for_pick: bool = False, craft_item: str | None = None) -> bool:
         """Check the whole plan against other consumers and its own combined requests."""
-        return self._plan_entries(state, consumer, requirements, for_pick=for_pick) is not None
+        return self._plan_entries(state, consumer, requirements, for_pick=for_pick, craft_item=craft_item) is not None
 
     def reserve_plan(self, state: State, consumer: str, requirements: Iterable[tuple[str, int, StockMode]],
-                     *, for_pick: bool = False) -> bool:
+                     *, for_pick: bool = False, craft_item: str | None = None) -> bool:
         """Atomically replace this consumer's stock plan, keeping existing container entries."""
-        planned = self._plan_entries(state, consumer, requirements, for_pick=for_pick)
+        planned = self._plan_entries(state, consumer, requirements, for_pick=for_pick, craft_item=craft_item)
         if planned is None:
             return False
         self.release(consumer, mode="consume")
@@ -279,5 +286,7 @@ def check_craft_pick_reserve(state: State, item: str, count: int, client: Any) -
             if mine_exit_recovery_active(state):
                 continue
         available, needed = state.count(name), cost * count
-        if available >= needed and not ReservationBook._fits_pick_floor(state, name, needed, available):
+        if available >= needed and not ReservationBook._fits_pick_floor(
+            state, name, needed, available, craft_item=item,
+        ):
             raise Replan(f"合成 {item} 不能动用备用铁镐预留的 {name}")

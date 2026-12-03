@@ -155,7 +155,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         state.set_status(world.status())
         self.assertIsInstance(planner.select(state, []).skill, PlantSeed)
 
-    def test_night_crafts_and_wears_gear_in_order_before_resuming_mining(self):
+    def test_night_crafts_first_pick_then_equips_shield_boots_and_chestplate_before_mining(self):
         class GearWorld(ScriptedWorld):
             def inventory(self, timeout=10):
                 inv = super().inventory(timeout)
@@ -186,23 +186,24 @@ class FoodAndNightIronTests(unittest.TestCase):
         planks = craft("oak_planks", {"oak_log": 1}, 4)
         world.queue("craft", planks, craft("stick", {"oak_planks": 2}, 4),
                     craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
-                    craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
+                    planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}),
                     craft("iron_boots", {"iron_ingot": 4}),
-                    planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}))
-        for index, item in enumerate(("iron_pickaxe", "iron_pickaxe", "iron_boots", "shield")):
+                    craft("iron_chestplate", {"iron_ingot": 8}))
+        for index, item in enumerate(("iron_pickaxe", "shield", "iron_boots", "iron_chestplate")):
             if index == 1:
-                world.items["iron_ingot"] += 11  # next furnace output
+                world.items["iron_ingot"] += 14  # next furnace output
                 state.set_inventory(world.inventory())
-            selected = self.planner.select(state, []).skill
-            self.assertEqual(selected.name, "craft_gear" if index == 1 else "craft_iron_gear")
-            self.assertEqual(selected.args["item"], item)
+            decision = self.planner.select(state, [])
+            self.assertIsNotNone(decision.skill, decision.reason)
+            selected = decision.skill
+            self.assertEqual((selected.name, selected.args["item"]), ("craft_iron_gear", item), decision.reason)
             drive(selected, ex, state)
-            self.assertEqual(state.count(item), 2 if index == 1 else 1)
+            self.assertEqual(state.count(item), 1)
         world.assert_exhausted()
         equips = [(args["item"], args["slot"]) for op, args in world.calls if op == "equip"]
-        self.assertEqual(equips, [("iron_boots", "feet"), ("shield", "off-hand")])
+        self.assertEqual(equips, [("shield", "off-hand"), ("iron_boots", "feet"), ("iron_chestplate", "torso")])
         self.assertEqual(self.planner.select(state, []).skill.name, "mine_diamond")
-        self.assertEqual(state.count("iron_ingot"), 3)
+        self.assertEqual(state.count("iron_ingot"), 1)
         self.assertEqual(state.count("bucket"), 0)
 
     def test_night_stone_fallback_uses_remaining_stock_after_ore_cooldown(self):

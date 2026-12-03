@@ -51,7 +51,7 @@ from ..skills.night_shelter import (
     _CAP_BLOCK_ORDER,
 )
 from ..skills.pick_budget import (
-    IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, iron_pick_count, iron_pick_restock, pre_mine_wood_equivalent,
+    IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, iron_pick_count, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
 )
 from ..skills.safety_escape import BlockReader, head_in_water
 from ..skills.recipes import RECIPES
@@ -89,7 +89,7 @@ from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from .bed_dispatch import choose_bed_priority
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
-from .diamond_push import SMALL_GOALS, has_spare_pick
+from .diamond_push import SMALL_GOALS, deep_descent_restock_needed, has_spare_pick, next_core_gear_upgrade
 from .floating_surface import FloatingSurfaceBudget
 from .gear_table_wait import GearTableBlocked, gear_table_block
 from .goals import (
@@ -98,7 +98,7 @@ from .goals import (
     IRON_OR_BETTER_PICKS,
     PICKAXE_PREP_GOAL,
     STONE_OR_BETTER_PICKS, GoalPlanStep, GoalSpec,
-    check_item_expr, compute_hub_goal_ids, craft_inputs_ready, day_bed_prep_ready, diagnose_goal_gap, effective_goal_cost,
+    check_item_expr, compute_hub_goal_ids, day_bed_prep_ready, diagnose_goal_gap, effective_goal_cost,
     goal_opportunity_available,
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
     resolve_active_goals,
@@ -1830,6 +1830,7 @@ class RulePlanner:
         plan = _material_plan(inst, state)
         return not plan or (self.reservations or ReservationBook()).can_reserve_plan(
             state, f"candidate:{inst.goal}", plan, for_pick=_uses_pick_reserve(inst),
+            craft_item=inst.args["item"] if inst.name == "craft_iron_gear" else None,
         )
 
     def _diagnose_goal_skill(
@@ -2313,37 +2314,62 @@ class RulePlanner:
     def _has_first_iron(self, state: State) -> bool:
         return is_goal_achieved(GOAL_MAP["smelt_iron"], state, self.completed_advancements)
 
-    def _choose_ready_score_craft(self, state: State, *, local_table: bool) -> Optional[PlanDecision]:
-        """在安全工作台兑现铁镐、铁靴、钻石靴；空桶仅跟随目标排序。"""
-        for gid in ("iron_tools", "obtain_armor", "shiny_gear"):
-            restock = gid == "iron_tools" and iron_pick_restock(state, self.completed_advancements)
-            goal = self.ledger_map.get(gid)
-            if goal is None or goal.stage not in self.include_stages:
-                continue
-            if not restock and (not local_table or gid in self._abandoned_goals or gid in self._hub_suspensions
-                    or is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
-                    or is_prereq_satisfied(goal, state, self.completed_advancements)):
-                continue
-            if not restock and any(
-                (parent := self.ledger_map.get(pid)) is not None
-                and not is_prereq_satisfied(parent, state, self.completed_advancements)
-                for pid in goal.prereq_goals
-            ):
-                continue
-            if restock:
-                name, args = "craft_gear", {"item": "iron_pickaxe"}
-            else:
-                # 铁镐技能可直接用背包木料补齐木棍。
-                if gid != "iron_tools" and not craft_inputs_ready(goal, state):
-                    continue
-                name, args = goal.skill, goal.args_dict
+    def _choose_ready_score_craft(
+        self, state: State, *, local_table: bool, night_mining: bool = False,
+    ) -> Optional[PlanDecision]:
+        """兑现战力升级；首镐、低耐久或深钻补镐仍优先于消耗铁锭的护具。"""
+        upgrade = next_core_gear_upgrade(state, self.completed_advancements) if local_table or night_mining else None
+        pick_first = upgrade is not None and upgrade[0] == "craft_iron_gear" and (
+            iron_pick_status(state) != "ok" or deep_descent_restock_needed(state, is_daytime(state))
+        )
+        if pick_first and (pick := self._choose_funded_iron_pick(state, local_table, night_mining)) is not None:
+            return pick
+        if upgrade is not None:
+            name, args, reason, gid = upgrade
             if (skill := self._try_make(name, args, state)) is not None:
-                if restock:
-                    card_hit("C-328", "派发铁镐补货，补回第一把或制作备用第二把")
-                    self._last_selected_goal_id = None
-                    return PlanDecision(skill, "rule", "用现有铁料补造铁镐")
-                self._last_selected_goal_id = gid
-                return PlanDecision(skill, "rule", f"就地合成，推进目标 {gid}（{goal.title}）")
+                card_hit("C-397", f"材料已齐，派发核心装备 {args['item']}")
+                self._last_selected_goal_id = gid if gid in self.ledger_map else None
+                return PlanDecision(skill, "rule", reason)
+        return None if pick_first else self._choose_funded_iron_pick(state, local_table, night_mining)
+
+    def _choose_funded_iron_pick(self, state: State, local_table: bool, night_mining: bool) -> Optional[PlanDecision]:
+        restock = iron_pick_restock(state, self.completed_advancements)
+        if night_mining:
+            if (wood := self._choose_iron_pick_wood(state, state.snapshot())) is not None:
+                return PlanDecision(wood, "rule", "夜间挖矿前先短程补木制作铁镐")
+            if state.count("iron_ingot") >= IRON_PICK_INGOTS and (restock or not iron_pick_count(state)):
+                gear = self._try_make(
+                    "craft_gear" if restock else "craft_iron_gear", {"item": "iron_pickaxe"}, state,
+                )
+                if gear is not None:
+                    if restock:
+                        card_hit("C-328", "夜间派发铁镐补货，补回第一把或制作备用第二把")
+                    return PlanDecision(gear, "rule", "夜间下矿前先用现有铁锭合成铁镐")
+            return None
+
+        gid = "iron_tools"
+        goal = self.ledger_map.get(gid)
+        if goal is None or goal.stage not in self.include_stages:
+            return None
+        if restock:
+            if (skill := self._try_make("craft_gear", {"item": "iron_pickaxe"}, state)) is not None:
+                card_hit("C-328", "派发铁镐补货，补回第一把或制作备用第二把")
+                self._last_selected_goal_id = None
+                return PlanDecision(skill, "rule", "用现有铁料补造铁镐")
+            return None
+        if (not local_table or gid in self._abandoned_goals or gid in self._hub_suspensions
+                or is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
+                or is_prereq_satisfied(goal, state, self.completed_advancements)):
+            return None
+        if any(
+            (parent := self.ledger_map.get(pid)) is not None
+            and not is_prereq_satisfied(parent, state, self.completed_advancements)
+            for pid in goal.prereq_goals
+        ):
+            return None
+        if (skill := self._try_make(goal.skill, goal.args_dict, state)) is not None:
+            self._last_selected_goal_id = gid
+            return PlanDecision(skill, "rule", f"就地合成，推进目标 {gid}（{goal.title}）")
         return None
 
     def choose_proactive_survival(self, state: State) -> Optional[PlanDecision]:
@@ -2441,7 +2467,7 @@ class RulePlanner:
             return bed_work
 
         if (safe_12 and hp >= 12.0 and not state.in_safe_mode and not state.inventory_dirty
-                and (state.count("iron_ingot") >= 3 or state.count("diamond") >= 4)
+                and (state.count("iron_ingot") >= 1 or state.count("diamond") >= 3)
                 and not state.get_recent_hurt(max_age_s=2.0)
                 and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):
             local_table = state.count("crafting_table") >= 1
@@ -2454,7 +2480,11 @@ class RulePlanner:
                     )
                 except Replan:
                     pass  # 无有效玩家坐标时，不能确认是近场工作台。
-            if (choice := self._choose_ready_score_craft(state, local_table=local_table)) is not None:
+            defer_spare = (
+                not local_table and is_night_pickaxe_window(st) and iron_pick_status(state) == "ok"
+                and (night_safe or safe_for_night_work(state, st, clear_dist=12.0))
+            )
+            if not defer_spare and (choice := self._choose_ready_score_craft(state, local_table=local_table)) is not None:
                 return choice
 
         if (choice := self._choose_copper_work(state, st)) is not None:
@@ -3020,30 +3050,9 @@ class RulePlanner:
 
     def _choose_night_mining_skill(self, state: State) -> Optional[PlanDecision]:
         """已通过夜间安全检查，先兑现铁器，再转入现有地下采矿线。"""
-        st = state.snapshot()
-        if (wood := self._choose_iron_pick_wood(state, st)) is not None:
-            return PlanDecision(wood, "rule", "夜间挖矿前先短程补木制作铁镐")
-
+        if (choice := self._choose_ready_score_craft(state, local_table=False, night_mining=True)) is not None:
+            return choice
         iron_ingots = state.count("iron_ingot")
-        if iron_ingots >= 1:
-            for item in ("iron_pickaxe", "shield", "iron_boots"):
-                restock = item == "iron_pickaxe" and iron_pick_restock(state, self.completed_advancements)
-                cost = IRON_PICK_INGOTS if item == "iron_pickaxe" else _IRON_RESERVE_COSTS[item]
-                if iron_ingots < cost or (not restock and state.count(item)):
-                    continue
-                if item == "iron_pickaxe" and not restock and iron_pick_count(state):
-                    continue
-                if item == "shield" and state.hp >= _LOW_HP_SHIELD_THRESHOLD and has_active_iron_lease(state):
-                    continue
-                if item == "iron_boots" and any(
-                    state.count(piece) for piece in ("iron_chestplate", "iron_leggings", "iron_helmet")
-                ):
-                    continue
-                gear = self._try_make("craft_gear" if restock else "craft_iron_gear", {"item": item}, state)
-                if gear is not None:
-                    if restock:
-                        card_hit("C-328", "夜间派发铁镐补货，补回第一把或制作备用第二把")
-                    return PlanDecision(gear, "rule", f"夜间下矿前先用现有铁锭合成 {item}")
 
         pick = best_pickaxe(state)
         if pick is None:
@@ -3086,7 +3095,7 @@ class RulePlanner:
         site = block.active_failure if block is not None else None
         if (site is not None and not site.relocation_attempted and site.position is not None
                 and isinstance(site.error, StoneSiteBlocked)
-                and site.error.is_canopy_at(st.get("pos")) and not is_underground(state)):
+                and site.error.is_canopy_at(state.snapshot().get("pos")) and not is_underground(state)):
             cell = self._env_recovery_cell(state)
             if cell == site.position[0]:
                 scout, reason, _ = self._choose_explore_fallback(
@@ -3906,7 +3915,10 @@ class CampaignPlanner:
         if choice.skill is None or not (plan := _material_plan(choice.skill, state)):
             return choice
         consumer = f"{self._last_selected_goal_id or 'skill'}:{choice.skill.goal}"
-        if not self.reservations.reserve_plan(state, consumer, plan, for_pick=_uses_pick_reserve(choice.skill)):
+        if not self.reservations.reserve_plan(
+            state, consumer, plan, for_pick=_uses_pick_reserve(choice.skill),
+            craft_item=choice.skill.args["item"] if choice.skill.name == "craft_iron_gear" else None,
+        ):
             return replace(choice, skill=None, source="idle", reason="技能所需物资不足、已被预留或库存待刷新")
         self._active_material_consumer = consumer
         return choice

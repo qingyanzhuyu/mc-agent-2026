@@ -3,6 +3,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from mcagent.loop import GOAL_MAP, CampaignPlanner, LoopConfig, MainLoop, PlanDecision
+from mcagent.loop.diamond_push import next_core_gear_upgrade
 from mcagent.loop.goals import rank_actionable_goals, survival_readiness_multiplier
 from mcagent.planner.objective import collect_objective_candidates, validate_objective
 from mcagent.runtime import EnvBlocked, State
@@ -36,6 +37,70 @@ def see_lava(state, level=0, dimension="overworld"):
 class DiamondPushTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
+
+    def test_iron_surplus_prioritizes_shield_then_boots_and_full_set(self):
+        items = {"iron_ingot": 14, "oak_planks": 6}
+        for piece, cost in (("shield", 1), ("iron_boots", 4), ("iron_chestplate", 8),
+                            ("iron_leggings", 7), ("iron_helmet", 5)):
+            with self.subTest(piece=piece):
+                items["iron_ingot"] = max(items["iron_ingot"], cost)
+                state = state_with(("iron_pickaxe", 200), **items)
+                upgrade = next_core_gear_upgrade(state, set())
+                self.assertIsNotNone(upgrade)
+                self.assertEqual(upgrade[:2], ("craft_iron_gear", {"item": piece}))
+                items[piece] = 1
+                items["iron_ingot"] -= cost
+
+    def test_core_iron_reserve_and_per_slot_replacement(self):
+        state = state_with(("iron_pickaxe", 99), iron_ingot=5, oak_planks=6, shield=1)
+        self.assertIsNone(next_core_gear_upgrade(state, set()))
+        state = state_with(("iron_pickaxe", 200), iron_ingot=8, shield=1, iron_boots=1)
+        state.set_inventory({**state.inventory, "armor": {"chest": {"name": "diamond_chestplate"}}})
+        upgrade = next_core_gear_upgrade(state, set())
+        self.assertIsNotNone(upgrade)
+        self.assertEqual(upgrade[1], {"item": "iron_leggings"})
+
+    def test_day_and_night_dispatch_funded_upgrades_before_spare_pick_or_mining(self):
+        for day in (True, False):
+            for items, want in (
+                ({"iron_ingot": 1, "oak_planks": 6}, "shield"),
+                ({"iron_ingot": 8, "shield": 1, "iron_boots": 1}, "iron_chestplate"),
+                ({"iron_ingot": 9, "diamond": 3, "stick": 2}, "diamond_pickaxe"),
+                ({"diamond": 3, "oak_planks": 2}, "diamond_pickaxe"),
+                ({"diamond": 4, "diamond_pickaxe": 1}, "diamond_boots"),
+            ):
+                with self.subTest(day=day, want=want):
+                    state = state_with(("iron_pickaxe", 200), day=day, crafting_table=1, **items)
+                    if not day:
+                        state.set_status({**state.st, "time_of_day": 16000})
+                    planner = CampaignPlanner(strategy="rule")
+                    planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS})
+                    choice = planner.select(state, [])
+                    self.assertIsNotNone(choice.skill, choice.reason)
+                    self.assertEqual(choice.skill.args.get("item"), want, choice.reason)
+
+    def test_night_without_local_table_still_replaces_lost_first_pick(self):
+        state = state_with(day=False, iron_ingot=3, stick=2, oak_planks=4)
+        state.set_status({**state.st, "time_of_day": 16000})
+        planner = CampaignPlanner(strategy="rule")
+        planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS})
+        choice = planner.select(state, [])
+        self.assertIsNotNone(choice.skill, choice.reason)
+        self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_gear", "iron_pickaxe"))
+
+    def test_diamond_armour_saves_for_the_next_piece_and_replaces_boots_after_death(self):
+        advs = {"minecraft:story/shiny_gear"}
+        for amount, items, want in (
+            (4, {}, "diamond_boots"),
+            (7, {"diamond_boots": 1}, None),
+            (8, {"diamond_boots": 1}, "diamond_chestplate"),
+            (7, {"diamond_boots": 1, "netherite_chestplate": 1}, "diamond_leggings"),
+            (5, {"diamond_boots": 1, "diamond_chestplate": 1, "diamond_leggings": 1}, "diamond_helmet"),
+        ):
+            with self.subTest(amount=amount, want=want):
+                state = state_with(("netherite_pickaxe", 200), diamond=amount, **items)
+                upgrade = next_core_gear_upgrade(state, advs)
+                self.assertEqual(upgrade[1]["item"] if upgrade else None, want)
 
     def test_unarmored_mining_and_pick_prep_require_both_health_and_cooked_food(self):
         for hp, cooked, expected in ((14, 4, 1), (13.9, 4, 0.2), (14, 3, 0.2)):
