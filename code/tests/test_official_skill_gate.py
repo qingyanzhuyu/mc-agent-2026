@@ -11,6 +11,7 @@ NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "craft_copper_gear": "待真机验证满包腾位、合成及装备槽。",
     "smelt_copper": "待真机验证限量装炉、同炉让铁及近场回收。",
     "overworld_expedition": "C-258 仅离线验证；需确认真机陆路跨水、上岸及回收船。",
+    "depart_ocean_spawn": "C-505 仅离线验证；需确认官方网关可游离石台、长距离游泳及登岸。",
 }
 
 

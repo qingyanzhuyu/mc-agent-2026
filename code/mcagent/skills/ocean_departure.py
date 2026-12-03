@@ -1,0 +1,366 @@
+"""Woodless ocean starts: depart a verified islet and find a wooded shore."""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from weakref import WeakKeyDictionary
+
+from ..cardhit import card_hit
+from ..client import ApiError, FATAL
+from ..runtime import Replan
+from .base import Skill, failure, rec
+from .block_table import BLOCK_TABLE
+from .items import AIR, bare, is_clear_space, is_safe_solid_floor, standing_cells
+from .nav_control import _sweep, is_water_block
+from .recipes import BOAT_PLANKS
+from .registry import register
+from .sightline import block_cell, eye_to_block_dist, point3
+from .world_memo import ALL_LOG_BLOCKS
+
+_DIAG = math.sqrt(0.5)
+_DIRECTIONS = ((0, -1), (_DIAG, -_DIAG), (1, 0), (_DIAG, _DIAG),
+               (0, 1), (-_DIAG, _DIAG), (-1, 0), (-_DIAG, -_DIAG))
+_LABELS = ("北", "东北", "东", "东南", "南", "西南", "西", "西北")
+_QUARTER_TURNS = (0, 2, 4, 6)
+_LOGS = tuple(name for name in BLOCK_TABLE if name.endswith("_log"))
+_TREES = (*_LOGS, *(name for name in BLOCK_TABLE if name.endswith("_leaves")), "grass_block")
+_LAND = (*_TREES, "dirt", "podzol")
+_WOOD = (*_LOGS, *BOAT_PLANKS.values(), "warped_planks", "crimson_planks", "wooden_pickaxe",
+         "wooden_axe", "wooden_sword", "wooden_shovel", "wooden_hoe")
+_OPEN = AIR - {"void_air"}
+_MAX_S, _MAX_DISTANCE, _LEG_MIN = 360, 600, 160
+_MISS_CODES = {"path_not_found", "stalled", "timeout", "unreachable", "unreachable_recent"}
+_STOP = ("hurt", "death")
+
+
+@dataclass
+class _Search:
+    scope: tuple
+    used: set[int] = field(default_factory=set)
+    heading: int | None = None
+    previous: int | None = None
+    progress: float = 0.0
+    departed: bool = False
+    probe: tuple | None = None
+
+    def finish_leg(self):
+        self.used.add(self.heading)
+        self.previous, self.heading = self.heading, None
+        self.progress = 0.0
+
+
+_searches = WeakKeyDictionary()
+
+
+def _search(state):
+    scope = state.world_scope(), state.st.get("server")
+    search = _searches.get(state)
+    if search is None or search.scope != scope:
+        search = _searches[state] = _Search(scope)
+    return search
+
+
+def _wet(st):
+    return st.get("in_water") or st.get("submerged")
+
+
+def _position(st):
+    try:
+        return point3(st.get("pos"))
+    except Replan:
+        return None
+
+
+def _rows(client, types, radius, limit=1):
+    return client.find_blocks(types=types, radius=radius, limit=limit)["blocks"]
+
+
+def _floor(name):
+    info = BLOCK_TABLE.get(name)
+    return info is not None and info.collision == "block" and not info.fluid and is_safe_solid_floor(name)
+
+
+def _standable(names, cell):
+    x, y, z = cell
+    return (_floor(names.get((x, y - 1, z))) and is_clear_space(names.get(cell))
+            and is_clear_space(names.get((x, y + 1, z))))
+
+
+def _islet(view, pos):
+    x, fy, z = block_cell(pos)
+    y = min(fy - 1, 63)
+    outer = [(x + dx, y, z + dz) for dx in range(-8, 9) for dz in range(-8, 9)
+             if 4 <= dx * dx + dz * dz <= 64]
+    names = view.prefetch_names((*outer, *((a, h - 1, c) for a, h, c in outer), (x, fy - 1, z)))
+    water = [(a, c) for a, h, c in outer if is_water_block(names.get((a, h, c))) or
+             names.get((a, h, c)) in _OPEN and is_water_block(names.get((a, h - 1, c)))]
+    open_columns = sum(names.get(cell) in _OPEN or is_water_block(names.get(cell)) for cell in outer)
+    return (_floor(names.get((x, fy - 1, z))) and open_columns > len(outer) / 2 and
+            sum(any((a - x) * dx + (c - z) * dz >= 3 for a, c in water)
+                for dx, dz in _DIRECTIONS[::2]) >= 3)
+
+
+def _landed(view, pos):
+    x, y, z = block_cell(pos)
+    cell = (x, y, z)
+    adjacent = [(x + dx, y + dy, z + dz) for dx, dz in _DIRECTIONS[::2] for dy in (0, -1, 1)]
+    names = view.prefetch_names(standing_cells((cell, *adjacent)))
+    return _standable(names, cell) and any(_standable(names, p) for p in adjacent)
+
+
+def _sector(pos, target):
+    angle = math.atan2(target[0] - pos[0], pos[2] - target[2])
+    return round(angle / (math.pi / 4)) % 8
+
+
+def _cues(client, view, st, pos, excluded, *, sections):
+    # Separate beach query so many closer submerged sand blocks cannot hide a far tree.
+    candidates = []
+    for types, limit in ((_TREES, 16), (("sand",), 48)):
+        for row in _rows(client, types, 128, limit):
+            p = _position(row)
+            if (p is not None and math.hypot(p[0] - pos[0], p[2] - pos[2]) > 2
+                    and _sector(pos, p) not in excluded and (types != ("sand",) or p[1] >= 63)):
+                candidates.append(p)
+    if candidates:
+        return min(candidates, key=lambda p: eye_to_block_dist(st, p)), "远距方块"
+    if sections:
+        cx, _, cz = (v >> 4 for v in block_cell(pos))
+        cells = ((x, 63, z) for dx, dz in _DIRECTIONS
+                 for bx, bz in ((16 * (cx + round(dx * 7)), 16 * (cz + round(dz * 7))),)
+                 for x in range(bx, bx + 16) for z in range(bz, bz + 16))
+        names = view.prefetch_names(cells)
+        candidate = min((p for p, name in names.items() if _floor(name) and _sector(pos, p) not in excluded),
+                        key=lambda p: eye_to_block_dist(st, p), default=None)
+        if candidate is not None:
+            return candidate, "远处区块段"
+    return None, "未探方位"
+
+
+def _lane(view, pos, dx, dz, reach):
+    cols = _sweep(pos, dx, dz, reach)
+    y = math.floor(pos[1])
+    # Read the sea surface first; don't spend section slots on empty sky along the entire lane.
+    surface = min(y, 63)
+    names = view.prefetch_names((x, h, z) for x, z in cols for h in (surface - 1, surface))
+    dry_or_unknown = [(x, z) for x, z in cols
+                      if not (is_water_block(names.get((x, surface - 1, z)))
+                              and (names.get((x, surface, z)) in _OPEN
+                                   or is_water_block(names.get((x, surface, z)))))]
+    if not dry_or_unknown:
+        return True
+    names = view.prefetch_names((x, h, z) for x, z in dry_or_unknown for h in range(y - 3, y + 4))
+    return all(any((is_water_block(names.get((x, h, z))) and
+                    (names.get((x, h + 1, z)) in _OPEN or is_water_block(names.get((x, h + 1, z)))))
+                   or _standable(names, (x, h, z)) for h in (y, y - 1, y - 2, y + 1, y + 2))
+               for x, z in dry_or_unknown)
+
+
+def _clear_up(view, pos):
+    y = math.floor(pos[1])
+    cells = [(x, h, z) for x, z in _sweep(pos) for h in range(y, y + 4)]
+    names = view.prefetch_names(cells)
+    return all(names.get(cell) in _OPEN or is_water_block(names.get(cell)) for cell in cells)
+
+
+def _avoid_drowned(dx, dz, pos, threats, dist):
+    for x, _, z in threats:
+        x, z = x - pos[0], z - pos[2]
+        fwd = x * dx + z * dz
+        if fwd <= 0:  # Already swimming away from this mob.
+            continue
+        t = min(dist, fwd)
+        if math.hypot(x - dx * t, z - dz * t) < 5:
+            return False
+    return True
+
+
+def _route(view, pos, dx, dz, reach, threats):
+    for offset in (0, 1, -1, 2, -2):
+        angle = offset * math.pi / 4
+        cos, sin = math.cos(angle), math.sin(angle)
+        a, b = dx * cos - dz * sin, dx * sin + dz * cos
+        if _avoid_drowned(a, b, pos, threats, reach) and _lane(view, pos, a, b, reach):
+            if offset and threats and not _avoid_drowned(dx, dz, pos, threats, reach):
+                card_hit("C-505", "避开溺尸，换到已观测的侧向航线")
+            return a, b
+    return None
+
+
+@register
+class DepartOceanSpawn(Skill):
+    name = "depart_ocean_spawn"
+    description = "无木头的海上落脚点，远游寻找有原木的岸"
+    goal = "explore:wooded_shore"
+    cooldown_s = 0.0  # Next dispatch continues the search rather than reusing the same route.
+
+    @classmethod
+    def blocked(cls, state):
+        st, view = state.st, state.terrain_view
+        if (view is None or state.world_scope()[0] != "overworld" or state.inventory_dirty or state.in_safe_mode
+                or st.get("ready") is not True or st.get("alive") is False
+                or any(st.get(k) for k in ("in_lava", "on_fire", "in_vehicle", "is_sleeping"))
+                or any(state.count(item) for item in _WOOD) or (pos := _position(st)) is None):
+            return "不是可出发的无木主世界站位"
+        search = _search(state)
+        if len(search.used) == len(_DIRECTIONS):
+            return "本次海上搜索已走完八个方位"
+        if search.departed and _wet(st):
+            return ""
+        if st.get("on_ground") is not True or _wet(st) or not 60 <= pos[1] <= 70:
+            return "未确认海面干地起点"
+        return ""
+
+    @classmethod
+    def confirmed_block(cls, state, client):
+        if reason := cls.blocked(state):
+            return reason
+        search = _search(state)
+        if search.departed and _wet(state.st):
+            return ""
+        pos = point3(state.pos)
+        cell = block_cell(pos)
+        now = time.monotonic()
+        if search.probe is not None and search.probe[0] == cell and now - search.probe[1] < 2:
+            return search.probe[2]
+        reason = "未观测到无林海上落脚点"
+        if client is None:  # Strategic menu probes have no observer; don't cache a negative sighting.
+            return reason
+        if _islet(state.terrain_view, pos):
+            try:
+                if not _rows(client, _LAND, 64):
+                    reason = ""
+            except ApiError as err:
+                if err.kind == FATAL:
+                    raise
+        search.probe = cell, now, reason
+        return reason
+
+    def run(self, ex, state):
+        started = time.monotonic()
+        start = _position(state.st)
+        epoch = ex._preempt_epoch
+        direction = "未定"
+        traveled, no_progress = 0.0, 0
+        reason, cue_kind = "被中断", "续游"
+        lead, rescan_at, retry_path_at = None, 24.0, 0.0
+        try:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            start = pos = point3(st.get("pos"))
+            search, view = _search(state), state.terrain_view
+            if (blocked := self.confirmed_block(state, ex.client)):
+                raise Replan(blocked)
+            if not _wet(st):
+                # Preserve a section slot for the departure footing before the eight distant reads.
+                view.prefetch_names(standing_cells((block_cell(pos),)))
+            if search.heading is None:
+                lead, cue_kind = _cues(ex.client, view, st, pos, search.used, sections=True)
+                if lead is not None:
+                    search.heading = _sector(pos, lead)
+                    card_hit("C-505", f"用{cue_kind}确定离岛航向")
+                else:
+                    first = 0 if search.previous is None else (search.previous + 2) % 8
+                    search.heading = next(i for parity in (0, 1) for turn in _QUARTER_TURNS
+                                          if (i := (first + turn + parity) % 8) not in search.used)
+                    card_hit("C-505", "无干岸线索，沿未走过的方位直游")
+            heading = search.heading
+            direction = _LABELS[heading]
+            card_hit("C-505", "无木海上起点或未完成航程，派发离岛远游")
+            ex.log(f"[离岛远游] 派发 起点={start} 方向={direction} 距离=0 停因=未停 ({cue_kind})")
+            while True:
+                if (state.world_scope()[0] != "overworld" or _search(state) is not search or ex._preempt_epoch != epoch
+                        or st.get("ready") is not True or st.get("alive") is False or st.get("in_lava")):
+                    raise Replan("航行遇险或会话变化")
+                if (traveled > 0 and st.get("on_ground") is True and not _wet(st) and _landed(view, pos)
+                        and _rows(ex.client, ALL_LOG_BLOCKS, 32)):
+                    _searches.pop(state, None)
+                    card_hit("C-505", "站稳宽岸且 32 格内有原木，交回补木")
+                    reason = "有原木的干岸已确认，交回补木"
+                    return
+                left = _MAX_DISTANCE - traveled
+                if time.monotonic() - started >= _MAX_S - 0.05 or left <= 0.5:
+                    if search.progress >= _LEG_MIN:
+                        search.finish_leg()
+                        card_hit("C-505", "航段预算已用完，记录走过的方向")
+                    raise Replan("离岛远游达到 360 秒或 600 格预算")
+                oxygen = st.get("oxygen")
+                surfacing = st.get("submerged") and (oxygen is None or oxygen <= 8)
+                if surfacing:
+                    if not _clear_up(view, pos):
+                        raise Replan("氧气不足且无法核验上浮空间")
+                    op, args = "control", {"jump": True, "ms": 600, "stop_on": _STOP}
+                    card_hit("C-505", "头部在水下且氧气不足，暂停前游先换气")
+                else:
+                    if traveled >= rescan_at:
+                        lead, _ = _cues(ex.client, view, st, pos, search.used, sections=False)
+                        rescan_at = traveled + 24
+                    dx, dz = _DIRECTIONS[heading]
+                    reach = min(24.0, left)
+                    if lead is not None:
+                        a, b = lead[0] + 0.5 - pos[0], lead[2] + 0.5 - pos[2]
+                        if (d := math.hypot(a, b)) > 2:
+                            dx, dz = a / d, b / d
+                            reach = min(reach, d)
+                    threats = [p for row in ex.client.get_entities(radius=12, types=("drowned",))["entities"]
+                               if bare(row.get("name")) == "drowned" and (p := _position(row)) is not None]
+                    route = _route(view, pos, dx, dz, reach, threats) if traveled >= retry_path_at else None
+                    if route is not None:
+                        a, b = route
+                        op, args = "move_to", dict(x=pos[0] + reach * a, z=pos[2] + reach * b,
+                                                  rng=1, allow_partial=True, retries=0, stop_on=_STOP)
+                    else:
+                        # Short, automatically released pulses; verify the whole swept lane before pressing.
+                        ms = min(1500, int((left - 0.15) * 150))
+                        if ms < 50 or (route := _route(view, pos, dx, dz, ms / 150 + 0.15, threats)) is None:
+                            search.finish_leg()
+                            raise Replan("没有已观测的安全航道")
+                        a, b = route
+                        op, args = "control", dict(forward=True, jump=True, yaw=math.atan2(-a, -b), pitch=0,
+                                                   ms=ms, stop_on=_STOP)
+                        if traveled < retry_path_at and no_progress <= 1:
+                            card_hit("C-505", "寻路受阻或未移动，改用前进和跳跃短控")
+                seconds_left = _MAX_S - (time.monotonic() - started)
+                if seconds_left < 0.05:
+                    continue
+                if ex._preempt_epoch != epoch:
+                    raise Replan("离岛动作被安全层抢占")
+                if op == "move_to":
+                    args["timeout"] = min(6.0, seconds_left)
+                else:
+                    args["ms"] = min(args["ms"], int(seconds_left * 1000))
+                result = None
+                try:
+                    result = ex.move_to(**args) if op == "move_to" else ex.control(**args)
+                except Replan as err:
+                    code, _ = failure(err)
+                    if op != "move_to" or code not in _MISS_CODES or ex._preempt_epoch != epoch:
+                        raise
+                    yield rec(op, error_code=code, **args)
+                else:
+                    yield rec(op, result, **args)
+                st = state.refresh_status(ex.client, max_age_s=0)
+                after = point3(st.get("pos"))
+                if _search(state) is not search:
+                    raise Replan("航行被安全层或会话中断")
+                mx, mz = after[0] - pos[0], after[2] - pos[2]
+                moved = math.hypot(mx, mz)
+                progress = moved >= 0.3 or surfacing and (not st.get("submerged") or after[1] - pos[1] >= 0.2)
+                traveled += moved
+                pos = after
+                hx, hz = _DIRECTIONS[heading]
+                search.progress += mx * hx + mz * hz
+                search.departed |= bool(_wet(st)) or traveled >= 8
+                if result and (result.get("interrupted_by") or result.get("dimension_changed")):
+                    raise Replan("航行被安全层或会话中断")
+                if op == "move_to" and (result is None or not progress):
+                    retry_path_at = traveled + 24
+                no_progress = 0 if progress else no_progress + 1
+                if no_progress >= 4:
+                    search.finish_leg()
+                    raise Replan("当前方位连续无位移")
+        except Exception as err:
+            reason = str(err)
+            raise
+        finally:
+            ex.log(f"[离岛远游] 结果 起点={start} 方向={direction} 距离={traveled:.1f} 停因={reason}")

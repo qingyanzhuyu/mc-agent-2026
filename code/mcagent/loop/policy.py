@@ -50,6 +50,7 @@ from ..skills.night_shelter import (
     shelter_at_stance, shelter_entry_falling, shelter_entry_in_column, shelter_hazard, should_open_shelter,
     _CAP_BLOCK_ORDER,
 )
+from ..skills.ocean_departure import DepartOceanSpawn
 from ..skills.pick_budget import (
     IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, iron_pick_count, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
 )
@@ -167,6 +168,7 @@ _SURFACE_SKILLS = frozenset({
     "gather_wood", "scout_island", "survey_island", "gather_food", "plant_seed", "breed_animal",
     "build_spawn_shelter", "night_shelter", "sleep_in_bed", "manage_camp_chest", "catch_fish",
     "tame_animal", "harvest_honey_wax", "trade_villager",
+    DepartOceanSpawn.name,
 })
 MINE_RETURN_WAKE = "mine_exit_route_changed"
 
@@ -1691,6 +1693,10 @@ class RulePlanner:
         # Preserve mine-exit handling for physical hazards, not unlimited retries against a close hostile.
         confirmed = relog_reason is not None or (urgent and (fight is None or intent != "flee"))
         floating = intent == "surface" and (why == "in_water_night" or why.startswith("in_water_hostile("))
+        if floating and not (physical_hazard or mine_wait or fight or relog_reason or state.in_safe_mode):
+            if (ocean := self._choose_ocean_departure(state)) is not None:
+                card_hit("C-505", "计划内浮水续航，不折返海中出生石台")
+                return ocean
         defer_surface = floating and self._floating_surface.defers(self._clock())
         esc = None if defer_surface else self._build_emergency_escape(intent, state, confirmed=confirmed)
         if esc is not None:
@@ -1850,6 +1856,12 @@ class RulePlanner:
         if goal.id == PICKAXE_PREP_GOAL:
             return self._diagnose_skill(goal.skill, args, state, pickaxe_prep=True)
         return self._diagnose_skill(goal.skill, args, state)
+
+    def _choose_ocean_departure(self, state: State) -> Optional[PlanDecision]:
+        skill = self._try_make(DepartOceanSpawn.name, {}, state)
+        if skill is not None and not DepartOceanSpawn.confirmed_block(state, self.station_client):
+            return PlanDecision(skill, "rule", "无木海上落脚点，离岛远游", environment_recovery=True)
+        return None
 
     def _diagnose_skill(self, name: str, args: Optional[dict], state: State, *,
                         ignore_environment: bool = False,
@@ -2090,6 +2102,8 @@ class RulePlanner:
                 if rem_inst is not None:
                     self._last_selected_goal_id = g.id
                     return rem_inst, rem_why
+                if g.id == "prep_wood" and (ocean := self._choose_ocean_departure(state)) is not None:
+                    return ocean.skill, ocean.reason
                 inst, why_not, remaining = self._diagnose_goal_skill(g, eff_args, state)
                 if inst is not None:
                     self._last_selected_goal_id = g.id
@@ -2988,6 +3002,8 @@ class RulePlanner:
             and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0.0 if exposed_site or blocked_ground else 16.0)
         )
         if relocation_safe:
+            if state.hp >= 16 and (ocean := self._choose_ocean_departure(state)) is not None:
+                return ocean
             cell = self._env_recovery_cell(state)
             attempts = self._env_recovery_counts.get(cell, 0)
             # Exposed sites can still use the short scout, subject to its own route suspension and cooldown.
@@ -3363,6 +3379,8 @@ class RulePlanner:
     ) -> Optional[PlanDecision]:
         if skill is not None and skill.name not in ("scout_island", "survey_island"):
             return PlanDecision(skill, "rule", reason, objective_deferred=skill.name == ReturnToSurface.name)
+        if (ocean := self._choose_ocean_departure(state)) is not None:
+            return ocean
         if target is None:
             if skill is None:
                 return None
@@ -3407,6 +3425,8 @@ class RulePlanner:
                     if rem_inst is not None:
                         self._last_selected_goal_id = g.id
                         return PlanDecision(rem_inst, "rule", rem_why)
+                    if g.id == "prep_wood" and (ocean := self._choose_ocean_departure(state)) is not None:
+                        return ocean
                     inst, _, remaining = self._diagnose_goal_skill(g, eff_args, state)
                     if inst is not None:
                         self._last_selected_goal_id = g.id
@@ -3441,6 +3461,8 @@ class RulePlanner:
                 if SmeltIron.waiting_for_pick_replacement(state):
                     return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
                 if cooling_goal_id is not None:
+                    if (ocean := self._campaign_explore_decision(state, None, "", None)) is not None:
+                        return ocean
                     if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                         return recovery
                     return PlanDecision(
@@ -3484,6 +3506,8 @@ class RulePlanner:
             if self.blocked_targets(state, self.target_goal, refresh=False):
                 if is_underground(state):
                     return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
+                if (ocean := self._campaign_explore_decision(state, None, "", None)) is not None:
+                    return ocean
                 cell = self._env_recovery_cell(state)
                 if self._env_recovery_counts.get(cell, 0) < self._max_env_recovery_per_cell:
                     scout = self._try_make("scout_island", {"radius": 36}, state)
