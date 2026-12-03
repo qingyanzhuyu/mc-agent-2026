@@ -167,7 +167,6 @@ class StepSearch:
         self.ex, self.known, self.walked = ex, known, walked
         self.failed, self.reserved, self.pad_count = failed, reserved, pad_count
         self.blocks = {}
-        self.failed_open: set[tuple[Cell, Cell]] = set()
 
     def read(self, cells):
         missing = sorted(set(cells) - self.blocks.keys())
@@ -205,14 +204,9 @@ class StepSearch:
             for dest in candidates:
                 if len(seen) >= 32:
                     break
-                if not _open_transition(cell, dest, blocks):
-                    continue
-                step = Step(dest)
-                if not self.allows(cell, step):
-                    self.failed_open.add((cell, dest))
-                    continue
-                seen.add(dest)
-                pending.append((dest, (*path, step)))
+                if _open_transition(cell, dest, blocks) and self.allows(cell, step := Step(dest)):
+                    seen.add(dest)
+                    pending.append((dest, (*path, step)))
 
     def open_route(self, start, *, reconnect=False, worksite=None):
         """Fast nearby rise, then a bounded search including known short descents."""
