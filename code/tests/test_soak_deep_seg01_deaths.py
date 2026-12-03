@@ -434,7 +434,12 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         from mcagent.loop.starter_skills import MineStone
 
         class CobblestoneWorld(_NightStarterWorld):
+            failed = False
+
             def dig(self, pos, collect=True, *, stop_on=None):
+                if not self.failed:
+                    self.failed = True
+                    raise ApiError("dig_unconfirmed", "target remained")
                 result = super().dig(pos, collect, stop_on=stop_on)
                 if result["dug"] == "stone" and collect:
                     self.items["stone"] -= 1
@@ -450,6 +455,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
 
         self.assertEqual(w.scans, [(5, 16)])
         self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(ex.acts.count("dig"), len(near) + 1)
         self.assertEqual({tuple(step["pos"]) for step in steps if step["op"] == "dig"}, near)
         self.assertEqual(state.count("cobblestone"), len(near))
         self.assertEqual(skill.verify_done(state, {}), "")

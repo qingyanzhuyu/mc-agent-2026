@@ -292,14 +292,20 @@ def _check_night_starter(state: "State", st: dict, *, clear_dist: float = 12.0) 
         raise Replan("夜间险情或已在避难所内，停止露天开局作业")
 
 
+def _check_night_starter_stance(
+    state: "State", st: dict, origin: list[float], *, radius: float, min_health: float, clear_dist: float = 12.0,
+) -> None:
+    _check_night_starter(state, st, clear_dist=clear_dist)
+    if (not (cur := st.get("pos")) or st.get("health", 20) < min_health or math.dist(cur, origin) > radius):
+        raise Replan("夜间开局受伤或偏离允许作业范围")
+
+
 def _refresh_night_starter_stance(
     ex: "Executor", state: "State", origin: list[float], *, radius: float, min_health: float,
     clear_dist: float = 12.0,
 ) -> tuple[dict, list[float]]:
     st, cur = _refresh_stance(ex, state)
-    _check_night_starter(state, st, clear_dist=clear_dist)
-    if st.get("health", 20) < min_health or math.dist(cur, origin) > radius:
-        raise Replan("夜间开局受伤或偏离允许作业范围")
+    _check_night_starter_stance(state, st, origin, radius=radius, min_health=min_health, clear_dist=clear_dist)
     return st, cur
 
 
@@ -386,9 +392,9 @@ def _clear_los(
         if check_stance is not None:
             check_stance(state.refresh_status(ex.client, max_age_s=0))
         try:
-            dug = ex.dig(list(cell), collect=False)
-            vc and vc.invalidate(cell, dimension=dim)
-            yield rec("dig", dug, pos=list(cell))
+            yield from nav.dig_with_recovery(
+                ex, state, list(cell), collect=False, target_name=bname, allow_step=False, check_stance=check_stance,
+            )
             cleared += 1
         except Replan as e:
             if (code := failure(e)[0]) in ("unreachable", "dig_timeout", "path_not_found"):
@@ -1885,7 +1891,7 @@ class ScoutIsland(Skill):
                             if refill not in falling_solids:
                                 break
                             try:
-                                yield from nav.dig_with_recovery(ex, state, dig_pos, collect=False)
+                                yield from nav.dig_with_recovery(ex, state, dig_pos, collect=False, target_name=refill)
                             except Replan as e:
                                 if failure(e)[0] == "nothing_to_dig":
                                     vc and vc.invalidate(dig_pos, dimension=dim)
@@ -1978,7 +1984,7 @@ class ScoutIsland(Skill):
                                 yield rec("equip", ex.equip(pick_h, "hand"), item=pick_h)
                                 st, cur = _refresh_stance(ex, state)
                             try:
-                                yield from nav.dig_with_recovery(ex, state, hp, collect=True)
+                                yield from nav.dig_with_recovery(ex, state, hp, collect=True, target_name=hname)
                             except Replan as e:
                                 code_h, _ = failure(e)
                                 if code_h in ("replan", "interrupted") or "抢占" in str(e):
@@ -2710,12 +2716,13 @@ class GatherWood(Skill):
                 st, cur = _refresh_night_starter_stance(ex, state, origin, radius=radius, min_health=hp)
                 if _is_under_feet(cur, pos) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
                     continue
-            if _probe_block_name(ex, pos) not in ALL_LOGS:
+            if (name := _probe_block_name(ex, pos)) not in ALL_LOGS:
                 continue
             yield from nav.prepare_wood_axe(ex, state)
-            result = ex.dig(pos, collect=True, stop_on=("hurt", "death"))
-            vc and vc.invalidate(pos, dimension=dim)
-            yield rec("dig", result, pos=pos)
+            result = yield from nav.dig_with_recovery(
+                ex, state, pos, target_name=name, stop_on=("hurt", "death"), allow_step=False,
+                check_stance=lambda st: _check_night_starter_stance(state, st, origin, radius=radius, min_health=hp),
+            )
             _check_local_action(result)
             digs += 1
             state.refresh_inventory(ex.client)
@@ -3117,6 +3124,7 @@ class GatherWood(Skill):
                         retry_nearest = True
                         continue
 
+            target_name = chosen["name"]
             cached_target = reused_scan and not from_memo
             if cached_target or (from_memo and moved_for_target):
                 if from_memo:
@@ -3130,6 +3138,7 @@ class GatherWood(Skill):
                 if probed is None:
                     bad_positions.add(t_key)
                     continue
+                target_name = probed
 
             no_path_cell, no_path_count = None, 0
             try:
@@ -3139,11 +3148,12 @@ class GatherWood(Skill):
                     if _dim_of(st) != dim or _is_under_feet(cur, target) or not _can_dig_wood(ex, st, target):
                         continue
                     card_hit("C-367", "登岸未成，只砍当前眼距及视线可达原木")
-                    dug_res = ex.dig(target, collect=True, stop_on=("hurt", "death"))
-                    yield rec("dig", dug_res, pos=target)
+                dug_res = yield from nav.dig_with_recovery(
+                    ex, state, target, target_name=target_name, allow_step=not wet,
+                    stop_on=("hurt", "death") if wet else None,
+                )
+                if wet:
                     _check_local_action(dug_res)
-                else:
-                    dug_res = yield from nav.dig_with_recovery(ex, state, target, collect=True)
                 dug_since_scan = bare(dug_res.get("dug")) in ALL_LOGS
                 if vc is not None:
                     vc.invalidate(t_key, dimension=dim)
@@ -4220,7 +4230,7 @@ class MineStone(Skill):
         try:
             yield from prepare()
             with closing(nav.dig_with_recovery(
-                ex, state, pos, collect=name not in PEEL_SURFACE, before_retry=prepare,
+                ex, state, pos, collect=name not in PEEL_SURFACE, target_name=name, before_retry=prepare,
             )) as digging:
                 while True:
                     try:
@@ -4372,8 +4382,6 @@ class MineStone(Skill):
             _refresh_night_starter_stance(ex, state, origin, radius=1.0, min_health=hp)
 
         digs = 0
-        vc = _voxel_cache(state)
-        dim = _dim_of(st)
         if candidates:
             yield from self._maybe_upgrade_pick(ex, state, want, check_safety=check_safety)
 
@@ -4382,16 +4390,24 @@ class MineStone(Skill):
             st, cur = _refresh_night_starter_stance(ex, state, origin, radius=1.0, min_health=hp)
             for i, pos in enumerate(candidates):
                 if (_is_under_feet(cur, pos) or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH)
-                        or _probe_block_name(ex, pos) not in STONE_Targets
+                        or (name := _probe_block_name(ex, pos)) not in STONE_Targets
                         or self._touches_lava(ex, pos)):
                     continue
                 candidates.pop(i)
                 break
             else:
                 break
-            result = ex.dig(pos, collect=True, stop_on=("hurt", "death"))
-            vc and vc.invalidate(pos, dimension=dim)
-            yield rec("dig", result, pos=pos)
+
+            def check_dig_stance(st: dict) -> None:
+                _check_night_starter_stance(state, st, origin, radius=1.0, min_health=hp)
+                if _is_under_feet(st["pos"], pos) or self._touches_lava(ex, pos):
+                    raise Replan("夜间开局采石补挖前目标不再安全")
+
+            result = yield from nav.dig_with_recovery(
+                ex, state, pos, target_name=name, stop_on=("hurt", "death"), allow_step=False,
+                before_retry=lambda: self._prepare_pickaxe(ex, state, ordinary=True),
+                check_stance=check_dig_stance,
+            )
             _check_local_action(result)
             digs += 1
             state.refresh_inventory(ex.client)

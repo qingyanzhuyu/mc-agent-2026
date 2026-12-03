@@ -15,8 +15,9 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Callable, Generator, Iterator, Optional, Sequence
-from time import monotonic
+from time import monotonic, sleep
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Fatal, Replan
 from . import nav_control
@@ -37,9 +38,9 @@ from .items import (
     total_placeable,
 )
 from .mining import SOLID_SUPPORT, MiningToolUnavailable
-from .observations import fire_landing_blocked
+from .observations import fire_landing_blocked, observe_block, refresh_inventory
 from .ore_ledger import DIAMOND_OR_BETTER_PICK_ORDER, required_picks_for_ore
-from .sightline import block_cell, eye_to_block_dist
+from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import get_block_snapshot, voxel_cache_for
 
 if TYPE_CHECKING:
@@ -1014,50 +1015,87 @@ def dig_with_recovery(
     pos: Pos,
     *,
     collect: bool = True,
+    target_name: str | None = None,
+    stop_on: Sequence[str] | None = None,
+    allow_step: bool = True,
     before_retry: Callable[[], Iterator[dict]] | None = None,
     check_stance: Callable[[dict], None] | None = None,
 ) -> Generator[dict, None, dict]:
-    """上游 §4.2：换到安全站位且目标仍在时重挖一次；可在补挖前复查工具。"""
+    """§4.2 确认迟到的方块变化，或在安全站位原地/换位补挖一次。"""
     if has_active_furnace_lease(state, pos):
         raise Replan(f"禁止挖掘活跃熔炉租约 {pos}")
+    original = bare(target_name) if target_name is not None else bare(
+        observe_block(ex, pos, require_snapshot=False).get("name")
+    )
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    hp, hurt_at = state.hp, state.last_hurt_at
+
     try:
-        result = ex.dig(pos, collect=collect)
-    except Replan as e:
-        code, _ = failure(e)
-        if code != "dig_unconfirmed":
+        result = ex.dig(pos, collect=collect, stop_on=stop_on)
+    except Replan as pending:
+        code, _ = failure(pending)
+        if code != "dig_unconfirmed" or "抢占" in str(pending):
             raise
         yield rec("dig", pos=pos, error_code=code)
-        st = state.refresh_status(ex.client, max_age_s=0)
-        if check_stance is not None:
-            check_stance(st)
-        cur = st.get("pos")
-        if (
-            not cur or not st.get("ready") or not st.get("alive", True) or st.get("sneaking")
-            or st.get("on_ground") is not True or st.get("in_water") or st.get("in_lava")
-            or not _supported(ex, cur)
-        ):
-            raise
-        target_name = block_name(ex, pos)
-        if not target_name or target_name in AIR:
-            raise
-        stand = _dig_stand(ex, cur, pos)
-        if stand is None:
-            raise
-        yield rec("move_to", ex.move_to(pos=stand, rng=0.35), pos=stand)
-        after = state.refresh_status(ex.client, max_age_s=0)
-        if check_stance is not None:
-            check_stance(after)
-        arrived = after.get("pos")
-        if (
-            not arrived or not after.get("ready") or not after.get("alive", True)
-            or after.get("on_ground") is not True
-            or after.get("dimension") != st.get("dimension")
-            or math.dist(arrived, stand) > 0.35 or block_name(ex, pos) != target_name
-        ):
+        sleep(0.2)
+
+        def guard_interrupt() -> None:
+            if ex._preempt_epoch != epoch:
+                raise Replan("挖掘恢复被安全层抢占")
+            if state.world_scope() != scope or (
+                stop_on and "hurt" in stop_on and (state.hp < hp or state.last_hurt_at > hurt_at)
+            ):
+                raise pending
+
+        def recovery_stance() -> dict:
+            guard_interrupt()
+            st = state.refresh_status(ex.client, max_age_s=0)
+            guard_interrupt()
+            if check_stance is not None:
+                check_stance(st)
+            if (not st.get("pos") or not st.get("ready") or not st.get("alive", True)
+                    or st.get("on_ground") is not True or st.get("sneaking") or _wet(st)
+                    or st.get("in_lava") or st.get("on_fire") or not _supported(ex, st["pos"])):
+                raise pending
+            return st
+
+        st = recovery_stance()
+        stand = None
+        while True:
+            block = observe_block(ex, pos, force=True)
+            current = bare(block.get("name"))
+            if not current:
+                raise
+            if current in AIR or (original and current != original):
+                guard_interrupt()
+                _invalidate_voxel(state, pos)
+                refresh_inventory(ex, state)
+                guard_interrupt()
+                card_hit("C-503", "挖掘未确认后鲜读证实原目标已消失，不重挖")
+                return {"dug": original, "remaining_block": current}
+            if not original or block.get("diggable") is False:
+                raise
+            if not allow_step or stand is not None:
+                break
+            stand = _dig_stand(ex, st["pos"], pos)
+            if stand is None:
+                break
+            guard_interrupt()
+            moved = ex.move_to(pos=stand, rng=0.35, stop_on=stop_on)
+            yield rec("move_to", moved, pos=stand)
+            if moved.get("interrupted_by"):
+                raise Replan("挖掘恢复换位被中断") from ApiError("interrupted", extra=moved)
+            st = recovery_stance()
+            if math.dist(st["pos"], stand) > 0.35:
+                raise
+
+        if not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
             raise
         if before_retry is not None:
             yield from before_retry()
-        result = ex.dig(pos, collect=collect)
+        guard_interrupt()
+        card_hit("C-503", "目标方块仍在且复核安全可达，补挖一次")
+        result = ex.dig(pos, collect=collect, stop_on=stop_on)
     _invalidate_voxel(state, pos)
-    yield rec("dig", result, pos=pos)
+    yield rec("dig", result, pos=pos, collect=collect)
     return result

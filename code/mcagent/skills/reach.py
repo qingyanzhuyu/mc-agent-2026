@@ -212,16 +212,27 @@ def clear_line_of_sight(
             return False
         if check_stance is not None:
             check_stance(state.refresh_status(ex.client, max_age_s=0))
+
+        def check_clear_stance(fresh: dict) -> None:
+            if check_stance is not None:
+                check_stance(fresh)
+            if not fresh.get("pos") or not _can_clear_block(
+                ex, fresh, cache, cell, blk, name, reach=reach, dimension=dim,
+                protected_fn=protected_fn, soft_only=soft_only,
+            ):
+                raise Replan("清理视线补挖前方块不再安全可挖") from ApiError("out_of_reach")
+
         try:
-            res = ex.dig(list(cell))
+            for step in nav.dig_with_recovery(
+                ex, state, list(cell), target_name=name, allow_step=False, check_stance=check_clear_stance,
+            ):
+                yield {**step, "reason": "clear_los"}
         except Replan as exc:
             if _is_preemption(exc):
                 raise
             code, _ = failure(exc)
             yield rec("dig", pos=list(cell), reason="clear_los", error_code=code)
             return False
-        cache.invalidate(cell, dimension=dim)
-        yield rec("dig", res, pos=list(cell), reason="clear_los")
         st = state.refresh_status(ex.client, max_age_s=0)
         if can_see_block(ex, st, target, face_fallback=True):
             return True

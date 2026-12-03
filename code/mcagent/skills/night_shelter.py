@@ -39,7 +39,7 @@ from .field import _drop_name, collect_drops
 from .items import (
     AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
 )
-from .nav import PLACE_REACH, PLAYER_HEIGHT, overlaps_player_aabb
+from .nav import PLACE_REACH, PLAYER_HEIGHT, dig_with_recovery, overlaps_player_aabb
 from .observations import refresh_inventory
 from .pick_budget import iron_pick_status
 from .recipes import RECIPES, _ingredient_items, craft_recipe
@@ -1858,23 +1858,35 @@ class NightShelter(Skill):
             raise Replan(f"挖掘格 {list(cell)} 被不可挖掘方块 {_block_name(blk)} 阻挡")
         if needs_pick:
             yield from self._ensure_pickaxe(ex, state)
-        yield from self._dig_at(ex, state, cell, collect=collect, dim=dim)
+        yield from self._dig_at(ex, state, cell, target_name=_block_name(blk), collect=collect, dim=dim)
         if needs_pick and not collect:
             # The last pick can break even when the dig wasn't collecting a cap.
             state.refresh_inventory(ex.client)
 
     @staticmethod
-    def _dig_at(ex: "Executor", state: "State", cell: tuple[int, int, int], *, collect: bool, dim: str):
+    def _dig_at(
+        ex: "Executor", state: "State", cell: tuple[int, int, int], *, target_name: str, collect: bool, dim: str,
+    ):
         if _in_spawn_column(cell, memo_for(state).get_spawn(dimension=dim)):
             raise Replan("禁止挖掘精确出生柱")
+        x, _, z = block_cell(state.pos)
+
+        def check_stance(st: dict) -> None:
+            stand = st.get("pos")
+            if not stand or (math.floor(stand[0]), math.floor(stand[2])) != (x, z):
+                raise Replan("避难所补挖前已离开预定站位列")
+
         try:
-            res = ex.dig(list(cell), collect=collect, stop_on=("hurt", "death"))
+            res = yield from dig_with_recovery(
+                ex, state, list(cell), collect=collect, target_name=target_name,
+                stop_on=("hurt", "death"), allow_step=False, check_stance=check_stance,
+            )
         except Replan as exc:
             if failure(exc)[0] == "protected_region":
                 record_protected_cell(cell, memo_for(state), dim)
             raise
-        voxel_cache_for(state).invalidate(cell, dimension=dim)
-        yield rec("dig", res, pos=list(cell), collect=collect)
+        if (remaining := res.get("remaining_block")) and remaining not in AIR:
+            raise Replan(f"避难所挖掘格 {cell} 被 {remaining} 补位")
         if (cause := res.get("interrupted_by")) in ("hurt", "death"):
             # §4: partial success still carries a safety interrupt for the main loop.
             raise Replan(f"避难所挖掘中断：{cause}") from ApiError("interrupted", extra=res)
@@ -1943,7 +1955,7 @@ class NightShelter(Skill):
                 or _is_waterlogged(blk) or blk.get("diggable") is False or is_protected_cell(cell)
             ):
                 raise Replan(f"封口格 {cell} 被不可清理方块 {name} 占用")
-            yield from self._dig_at(ex, state, cell, collect=False, dim=dim)
+            yield from self._dig_at(ex, state, cell, target_name=name, collect=False, dim=dim)
             if _block_name(shelter_block(
                 ex.client, cell, dimension=dim, force=True, reason="清除地被后鲜读确认空气格",
             )) not in AIR:
@@ -2753,7 +2765,7 @@ class NightShelter(Skill):
                 continue
             if _block_name(blk) != placed[cell] or not can_reach_block(ex, st, cell, passable=_CAP_SIGHT_PASSABLE):
                 raise Replan("围盒出口方块已变化或不可原地触达")
-            yield from self._dig_at(ex, state, cell, collect=False, dim=dim)
+            yield from self._dig_at(ex, state, cell, target_name=placed[cell], collect=False, dim=dim)
             if not _box_replaceable(point_block(ex.client, cell, force=True)):
                 raise Replan("围盒出口拆除后未确认净空")
         if prepare:
@@ -2889,7 +2901,7 @@ class NightShelter(Skill):
             before = state.count(prop)
             if not can_reach_block(ex, st, prop_cell):
                 raise Replan("围盒临时支柱不可原地回收")
-            yield from self._dig_at(ex, state, prop_cell, collect=True, dim=dim)
+            yield from self._dig_at(ex, state, prop_cell, target_name=prop, collect=True, dim=dim)
             if state.count(prop) <= before:
                 raise Replan("未回收围盒临时支柱")
             yield from self._box_move(ex, state, base, dim)
@@ -3255,7 +3267,7 @@ class NightShelter(Skill):
             if self._ground_cell(st) != pit or not is_night_shelter_window(st):
                 raise Replan("第二格挖掘前站位或时段已变，停止加深")
         card_hit("C-479", "首格未拾到封顶块，复核干燥实底后下挖第二格取料")
-        yield from self._dig_at(ex, state, cell, collect=True, dim=dim)
+        yield from self._dig_at(ex, state, cell, target_name=drop, collect=True, dim=dim)
         snap[floor] = observed[floor]
 
         def check_stance():
@@ -3334,7 +3346,7 @@ class NightShelter(Skill):
                     or not _dry_surface(snap, base) or not _sand_source_ok(snap, source, item, spawn)
                     or not can_reach_block(ex, st, source, cache=snap, reject_waterlogged=True)):
                 raise Replan("沙洲取料条件已变，停止开挖")
-            yield from self._dig_at(ex, state, source, collect=True, dim=dim)
+            yield from self._dig_at(ex, state, source, target_name=item, collect=True, dim=dim)
             here = self._ground_cell(self._entry_status(ex, state, guard))
             if here != base:
                 if here != source or not _dry_shore_route(ex, state, here, base, dim):

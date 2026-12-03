@@ -446,6 +446,35 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertEqual(w.blocks.get((0, 63, 0)), None if partial else "grass_block")
                 self.assertIsNone(state.get_sealed_shelter())
 
+    def test_unconfirmed_first_pit_cut_still_seals_shelter(self) -> None:
+        first = (0, 63, 0)
+        for broke_late in (False, True):
+            with self.subTest(broke_late=broke_late):
+                world = _ShelterGridWorld(blocks=_flat_terrain(), items={"dirt": 4},
+                                          tod_seq=[18000] * 14 + [23600])
+                ex, state = world.session()
+                original = world.dig
+                attempts = []
+
+                def unconfirmed_once(pos, collect=True, *, stop_on=None):
+                    self.assertEqual(stop_on, ("hurt", "death"))
+                    attempts.append(tuple(pos))
+                    if len(attempts) == 1:
+                        if broke_late:
+                            original(pos, collect, stop_on=stop_on)
+                        raise ApiError("dig_unconfirmed")
+                    return original(pos, collect, stop_on=stop_on)
+
+                shelter = NightShelter(max_wait_s=10, poll_interval_s=0)
+                with patch.object(world, "dig", side_effect=unconfirmed_once):
+                    steps = drive(shelter, ex, state)
+
+                self.assertEqual(attempts[:attempts.index((0, 62, 0))], [first] * (1 if broke_late else 2))
+                self.assertIn((0, 61, 0), attempts)
+                self.assertTrue(any(op == "place" and tuple(args["pos"]) == first for op, args in world.calls))
+                self.assertIn("shelter_wait", [step["op"] for step in steps])
+                self.assertEqual(shelter.verify_done(state), "")
+
     def test_dig3_fill1_full_cycle_and_lazy_batch_budget(self) -> None:
         # 挖三填一完整闭环：预检 -> 下挖 3 格 -> 封顶 y-1 -> 洞内等待 -> 天亮拆顶并沿阶梯安全出坑
         w = _ShelterGridWorld(

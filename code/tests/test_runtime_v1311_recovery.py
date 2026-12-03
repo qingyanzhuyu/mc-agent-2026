@@ -446,21 +446,17 @@ class DigRecoveryAndNavGuardTests(unittest.TestCase):
 
     def test_unsafe_preconditions_raise_dig_unconfirmed_without_move(self) -> None:
         cases = (
-            "no_adjacent_footing",
             "sneaking",
             "in_water",
             "in_lava",
             "not_on_ground",
             "unsupported_current_footing",
-            "target_already_air",
         )
         for case in cases:
             with self.subTest(case=case):
                 world = self._base_world()
                 world.dig_errors = [ApiError("dig_unconfirmed", "unconfirmed")]
-                if case == "no_adjacent_footing":
-                    world.blocks.pop((1, 63, 0), None)
-                elif case == "sneaking":
+                if case == "sneaking":
                     world.st["sneaking"] = True
                 elif case == "in_water":
                     world.st["in_water"] = True
@@ -470,17 +466,6 @@ class DigRecoveryAndNavGuardTests(unittest.TestCase):
                     world.st["on_ground"] = False
                 elif case == "unsupported_current_footing":
                     world.blocks.pop((0, 63, 0), None)
-                elif case == "target_already_air":
-                    orig_get_block = world.get_block
-                    calls = {"n": 0}
-
-                    def get_block_air(p, orig=orig_get_block, state_c=calls):
-                        if list(p) == [2, 64, 0]:
-                            state_c["n"] += 1
-                            return {"name": "air"}
-                        return orig(p)
-
-                    world.get_block = get_block_air  # type: ignore[method-assign]
 
                 ex, state = world.session()
                 with self.assertRaises(Replan) as ctx:
@@ -488,7 +473,7 @@ class DigRecoveryAndNavGuardTests(unittest.TestCase):
                 self.assertEqual(failure(ctx.exception)[0], "dig_unconfirmed")
                 self.assertEqual(ex.acts, ["dig"])
 
-    def test_post_move_guards_abort_without_second_dig(self) -> None:
+    def test_changed_stance_or_target_after_move_never_sends_second_dig(self) -> None:
         for guard_case in ("short_move", "dimension_changed", "target_changed"):
             with self.subTest(guard_case=guard_case):
                 world = self._base_world()
@@ -507,9 +492,13 @@ class DigRecoveryAndNavGuardTests(unittest.TestCase):
 
                 world.on_move_to = bad_move
                 ex, state = world.session()
-                with self.assertRaises(Replan) as ctx:
+                if guard_case == "target_changed":
                     drive(nav.dig_with_recovery(ex, state, [2, 64, 0]), ex)
-                self.assertEqual(failure(ctx.exception)[0], "dig_unconfirmed")
+                    self.assertEqual(world.blocks[(2, 64, 0)], "cobblestone")
+                else:
+                    with self.assertRaises(Replan) as ctx:
+                        drive(nav.dig_with_recovery(ex, state, [2, 64, 0]), ex)
+                    self.assertEqual(failure(ctx.exception)[0], "dig_unconfirmed")
                 self.assertEqual(ex.acts, ["dig", "move_to"])
 
     def test_non_dig_unconfirmed_error_propagates_without_shifting(self) -> None:
