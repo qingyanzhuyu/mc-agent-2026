@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, Iterator, Sequence
 
 from ..runtime import Replan
 from . import nav
@@ -23,14 +23,11 @@ _STONE_DROPS = {"stone": "cobblestone", "deepslate": "cobbled_deepslate"}
 
 def _collect_nearby(
     ex: Executor, state: State, dug: list[tuple[Pos, str]], radius: float, dimension: str | None,
-    check_stance: Callable[[dict], None] | None,
 ) -> Iterator[dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
     cur = st.get("pos")
     if not cur or not st.get("ready") or not st.get("alive", True) or st.get("dimension") != dimension:
         return
-    if check_stance is not None:
-        check_stance(st)
     sites = [(block_center(pos), _STONE_DROPS.get(name, name)) for pos, name in dug]
     eye = eye_pos(st)
     for drop in ex.client.get_entities(radius=radius, types=["item"]).get("entities") or []:
@@ -63,7 +60,6 @@ def _collect_nearby(
 
 def batch_dig_and_collect(
     ex: Executor, state: State, positions: Sequence[Pos], *, batch_size: int = 4, collect_radius: float = 6.0,
-    check_stance: Callable[[dict], None] | None = None,
 ) -> Iterator[dict]:
     """Dig ordered work-face cells from one stance per group (API §4.2).
 
@@ -85,8 +81,6 @@ def batch_dig_and_collect(
             cur = st.get("pos")
             if not cur or not st.get("ready") or not st.get("alive", True):
                 raise Replan("批量挖掘时角色未就绪")
-            if check_stance is not None:
-                check_stance(st)
             if origin is None:
                 origin = (st.get("dimension"), tuple(cur))
             elif st.get("dimension") != origin[0]:
@@ -100,7 +94,7 @@ def batch_dig_and_collect(
 
             collect = i == end - 1
             try:
-                result = yield from nav.dig_with_recovery(ex, state, pos, collect=collect, check_stance=check_stance)
+                result = yield from nav.dig_with_recovery(ex, state, pos, collect=collect)
             except Replan as exc:
                 code, _ = failure(exc)
                 if "抢占" in str(exc) or code not in (*DIG_TARGET_ERRORS, "protected_region"):
@@ -122,7 +116,7 @@ def batch_dig_and_collect(
                 break
 
         if dug:
-            yield from _collect_nearby(ex, state, dug, collect_radius, origin[0], check_stance)
+            yield from _collect_nearby(ex, state, dug, collect_radius, origin[0])
         if err is not None:
             raise err
         if stopped:

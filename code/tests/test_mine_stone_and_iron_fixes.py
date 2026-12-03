@@ -1,14 +1,13 @@
-"""Offline regressions for surface and stair mining at a riverbank."""
+"""Offline regressions for MineStone stairs at a riverbank."""
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import MineStone, reset_world_memo
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import Replan
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
-from tests.test_loop_soak import MineStoneGridWorld
 
 
 class _Riverbank(GridWorld):
@@ -129,87 +128,3 @@ class MineStoneRiverbankTests(unittest.TestCase):
                         actions += [("dig", last), ("move_to", (1.5, 63.0, 0.5))]
                     self.assertEqual(world.cuts_and_steps(), actions)
                     self.assertIsNone(memo_for(state).get_mine_shaft(dimension="overworld"))
-
-
-class MineStoneSurfaceStanceTests(unittest.TestCase):
-    def setUp(self):
-        reset_world_memo()
-        self.addCleanup(reset_world_memo)
-
-    def test_wet_or_airborne_start_does_not_approach_or_dig_exposed_stone(self):
-        near, far = (1, 65, 0), (6, 64, 0)
-        for status in ({"in_water": True, "on_ground": False},
-                       {"submerged": True}, {"on_ground": False}):
-            for target in (near, far):
-                with self.subTest(status=status, target=target):
-                    world = MineStoneGridWorld({target: "stone"})
-                    world.st.update(status)
-                    ex, state = world.session()
-
-                    with self.assertRaises(EnvBlocked):
-                        drive(MineStone(count=1), ex, state)
-                    self.assertEqual(ex.acts, [])
-                    self.assertEqual(world.blocks[target], "stone")
-
-    def test_wet_or_airborne_approach_result_does_not_dig(self):
-        target = (6, 64, 0)
-        for status in ({"in_water": True}, {"on_ground": False}):
-            with self.subTest(status=status):
-                world = MineStoneGridWorld({target: "stone"})
-                ex, state = world.session()
-                skill = MineStone(count=1)
-                self.assertFalse(skill.step(ex, state))
-                self.assertEqual(ex.acts, ["move_to"])
-                # Even a successful approach can end in water or before landing.
-                world.st.update(pos=[4.5, 64.0, 0.5], **status)
-
-                with self.assertRaises(EnvBlocked):
-                    drive(skill, ex, state)
-                self.assertEqual(ex.acts, ["move_to"])
-                self.assertEqual(world.blocks[target], "stone")
-
-    def test_flooding_without_displacement_stops_remaining_batch_cuts(self):
-        first, second = (1, 65, 0), (2, 65, 0)
-        world = MineStoneGridWorld({first: "stone", second: "stone"}, pick_uses={"stone_pickaxe": 25})
-        ex, state = world.session()
-        skill = MineStone(count=2)
-        self.assertFalse(skill.step(ex, state))
-        self.assertEqual(skill.last["pos"], list(first))
-        world.st["in_water"] = True
-
-        with self.assertRaises(EnvBlocked):
-            drive(skill, ex, state)
-        self.assertEqual(ex.acts, ["dig"])
-        self.assertEqual(world.blocks[second], "stone")
-
-    def test_unconfirmed_cut_does_not_retry_from_wet_recovery_stance(self):
-        target = (3, 65, 0)
-        world = MineStoneGridWorld({(0, 63, 0): "dirt", (1, 63, 0): "dirt", target: "stone"})
-        ex, state = world.session()
-        skill = MineStone(count=1)
-        with patch.object(world, "dig", side_effect=ApiError("dig_unconfirmed", "block still exists")):
-            self.assertFalse(skill.step(ex, state))
-        self.assertFalse(skill.step(ex, state))
-        self.assertEqual(ex.acts, ["dig", "move_to"])
-        world.st["submerged"] = True
-
-        with self.assertRaises(EnvBlocked):
-            drive(skill, ex, state)
-        self.assertEqual(ex.acts, ["dig", "move_to"])
-        self.assertEqual(world.blocks[target], "stone")
-
-    def test_water_after_equipping_for_line_of_sight_cut_stops_the_cut(self):
-        blocker, target = (1, 65, 0), (3, 65, 0)
-        world = MineStoneGridWorld({blocker: "oak_log", target: "stone"})
-        world.items["wooden_axe"] = 1
-        ex, state = world.session()
-        skill = MineStone(count=1)
-        self.assertFalse(skill.step(ex, state))
-        self.assertEqual(ex.acts, ["equip"])
-        self.assertEqual(world.st["held"]["name"], "wooden_axe")
-        world.st["in_water"] = True
-
-        with self.assertRaises(EnvBlocked):
-            drive(skill, ex, state)
-        self.assertEqual(ex.acts, ["equip"])
-        self.assertEqual(world.blocks[blocker], "oak_log")

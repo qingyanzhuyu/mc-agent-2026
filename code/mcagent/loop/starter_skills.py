@@ -66,7 +66,6 @@ from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH,
     block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells,
 )
-from ..skills.survival import _on_ground
 from ..skills.voxel_cache import client_get_blocks_batch, get_cached_blocks
 from ..skills.workstations import reclaim_field_station
 from ..skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos, structure_tags_for
@@ -359,7 +358,7 @@ def _probe_block_name(ex: "Executor", pos: list, vc=None, dim: str = "overworld"
 def _clear_los(
     ex: "Executor", state: "State", st: dict, target, *,
     max_clear: int = 2, reach: float = DIG_EYE_REACH, vc=None, dim: str = "overworld",
-    soft_only: bool = False, check_stance: Callable[[dict], None] | None = None,
+    soft_only: bool = False,
 ) -> Generator[dict, None, bool]:
     """优先调用 `reach.clear_line_of_sight` 清理软遮挡，缺失时回退内联软方块清理。"""
     if eye_to_block_dist(st, target) > reach:
@@ -368,7 +367,6 @@ def _clear_los(
     if reach_mod is not None and hasattr(reach_mod, "clear_line_of_sight"):
         return (yield from reach_mod.clear_line_of_sight(
             ex, state, target, max_clear=max_clear, reach=reach, protected_fn=_is_protected, soft_only=soft_only,
-            check_stance=check_stance,
         ))
     cur, tcell, eye = st.get("pos") or state.pos, (int(target[0]), int(target[1]), int(target[2])), eye_pos(st)
     ecell, cleared = (math.floor(eye[0]), math.floor(eye[1]), math.floor(eye[2])), 0
@@ -380,8 +378,6 @@ def _clear_los(
             continue
         if bname not in _SOFT_LOS_BLOCKS or _is_protected(cell) or _is_under_feet(cur, list(cell)):
             break
-        if check_stance is not None:
-            check_stance(state.refresh_status(ex.client, max_age_s=0))
         try:
             dug = ex.dig(list(cell), collect=False)
             vc and vc.invalidate(cell, dimension=dim)
@@ -4224,15 +4220,6 @@ class MineStone(Skill):
         except MineStepUnsafe:
             return None
 
-    @staticmethod
-    def _require_dry_surface_stance(st: dict) -> None:
-        if not _on_ground(st):
-            card_hit("C-468", "采石站位未干燥落地，挂起并等待干地")
-            raise EnvBlocked(
-                "采石站位未确认干燥落地，先登岸或落稳再采石",
-                missing_predicate="mine_stone_dry_stance", searched_volume="当前角色站位", wake_on="dry_ground",
-            )
-
     @classmethod
     def _move(cls, ex, pos, *, rng, timeout) -> dict:
         try:
@@ -4391,7 +4378,6 @@ class MineStone(Skill):
         if self.args["night_start"]:
             yield from self._mine_nearby_at_night(ex, state, st, cur)
             return
-        self._require_dry_surface_stance(st)
         trail_scope = state.world_scope()
 
         state.refresh_inventory(ex.client)
@@ -4419,8 +4405,6 @@ class MineStone(Skill):
 
         def approach_stone(stone, dest, *, rng):
             nonlocal surface_move_fails, start_local_stair, stair_origin
-            stance = state.refresh_status(ex.client, max_age_s=0)
-            self._require_dry_surface_stance(stance)
             move = self._move(ex, dest, rng=rng, timeout=self._APPROACH_TIMEOUT_S)
             stair_origin = None  # 即使失败也可能有部分位移。
             code = move.get("error_code")
@@ -4430,7 +4414,7 @@ class MineStone(Skill):
                 if vc is not None:
                     key = self.name if dest is stone else _STONE_STAND_CACHE
                     vc.mark_unreachable(key, dest, dimension=dim)
-            if code is not None and eye_to_block_dist(stance, stone) > DIG_EYE_REACH:
+            if code is not None and eye_to_block_dist(st, stone) > DIG_EYE_REACH:
                 self._block_stone_cluster(memo, bad_positions, tuple(map(int, stone)), dim, code)
                 surface_move_fails += 1
                 start_local_stair = surface_move_fails == self._SURFACE_FAIL_LIMIT
@@ -4449,7 +4433,6 @@ class MineStone(Skill):
                 return
             yield from self._maybe_upgrade_pick(ex, state, remaining)
             st, cur = _refresh_stance(ex, state)
-            self._require_dry_surface_stance(st)
             dim = _dim_of(st)
             cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             vc and vc.clear_stance_blacklist_if_moved(cur)
@@ -4462,7 +4445,6 @@ class MineStone(Skill):
                 )
                 if ores_mined:
                     st, cur = _refresh_stance(ex, state)
-                    self._require_dry_surface_stance(st)
                     dim = _dim_of(st)
                     cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
                     if self._collected(state, start_cobble) >= want:
@@ -4474,7 +4456,6 @@ class MineStone(Skill):
                     if copper_attempts:
                         copper_budget -= copper_attempts
                         st, cur = _refresh_stance(ex, state)
-                        self._require_dry_surface_stance(st)
                         dim = _dim_of(st)
                         cur_cell = (math.floor(cur[0]), math.floor(cur[1]), math.floor(cur[2]))
             if stair_origin is not None:
@@ -4712,12 +4693,8 @@ class MineStone(Skill):
                 continue
             if not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
                 if eye_to_block_dist(st, target) <= DIG_EYE_REACH:
-                    yield from _clear_los(
-                        ex, state, st, target, max_clear=1, reach=DIG_EYE_REACH, vc=vc, dim=dim,
-                        check_stance=self._require_dry_surface_stance,
-                    )
+                    yield from _clear_los(ex, state, st, target, max_clear=1, reach=DIG_EYE_REACH, vc=vc, dim=dim)
                     st, cur = _refresh_stance(ex, state)
-                    self._require_dry_surface_stance(st)
                 if not can_reach_block(ex, st, target, reach=DIG_EYE_REACH):
                     if local_only:
                         bad_positions.add(t_key)
@@ -4733,7 +4710,6 @@ class MineStone(Skill):
             try:
                 yield from self._prepare_pickaxe(ex, state, ordinary=True)
                 st, cur = _refresh_stance(ex, state)
-                self._require_dry_surface_stance(st)
                 if _is_under_feet(cur, target) or not can_reach_block(ex, st, target, reach=API_DIG_EYE_REACH):
                     bad_positions.add(t_key)
                     vc and vc.mark_unreachable("mine_stone", t_key, dimension=dim, stance_cell=cur_cell)
@@ -4750,7 +4726,7 @@ class MineStone(Skill):
                                 and _can_prepare_gear_wood(state, 0, 2, assume_no_table=False)):
                             limit = min(limit, to_upgrade)
                 positions = self._stone_work_face(ex, st, cur, target, cands, limit, vc=vc, dim=dim)
-                for step in batch_dig_and_collect(ex, state, positions, check_stance=self._require_dry_surface_stance):
+                for step in batch_dig_and_collect(ex, state, positions):
                     if step["op"] == "dig":
                         dig_pos = step["pos"]
                         if step["result"] is not None:

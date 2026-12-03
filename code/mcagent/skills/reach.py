@@ -154,7 +154,7 @@ def settle_dry_landing(
 def clear_line_of_sight(
     ex: "Executor", state: "State", target_pos: Pos,
     *, max_clear: int = 2, reach: float = DIG_EYE_REACH, protected_fn: Optional[Callable[[list[int]], bool]] = None,
-    soft_only: bool = False, check_stance: Callable[[dict], None] | None = None,
+    soft_only: bool = False,
 ) -> Generator[dict, None, bool]:
     """Clear safe blockers along the target ray; soft-only callers leave all hard blockers intact."""
     target = block_cell(target_pos)
@@ -210,8 +210,6 @@ def clear_line_of_sight(
                 return False
         if needs_pick and blk.get("harvest_tool_ok") is False:
             return False
-        if check_stance is not None:
-            check_stance(state.refresh_status(ex.client, max_age_s=0))
         try:
             res = ex.dig(list(cell))
         except Replan as exc:
