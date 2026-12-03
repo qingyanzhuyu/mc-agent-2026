@@ -1,4 +1,4 @@
-"""Woodless ocean starts: depart a verified islet and find a wooded shore."""
+"""Depart a verified ocean islet and find a wooded shore."""
 from __future__ import annotations
 
 import math
@@ -14,6 +14,7 @@ from .block_table import BLOCK_TABLE
 from .escape import bypassed_ocean_bank
 from .items import AIR, bare, is_clear_space, is_safe_solid_floor, standing_cells
 from .nav_control import _sweep, is_water_block
+from .night_shelter import is_night_shelter_window
 from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
 from .recipes import BOAT_PLANKS
 from .registry import register
@@ -27,11 +28,14 @@ _LABELS = ("北", "东北", "东", "东南", "南", "西南", "西", "西北")
 _QUARTER_TURNS = (0, 2, 4, 6)
 _LOGS = tuple(name for name in BLOCK_TABLE if name.endswith("_log"))
 _TREES = (*_LOGS, *(name for name in BLOCK_TABLE if name.endswith("_leaves")))
+_ISLET_RESOURCES = (*_TREES, *(name for name in BLOCK_TABLE if name.endswith("_ore")))
 _SOIL = ("grass_block", "dirt", "podzol")
 _SAND = ("sand",)
 _SAND_CUE_MIN, _SANDBAR_EXIT_REACH = 24, 12
 _WOOD = (*_LOGS, *BOAT_PLANKS.values(), "warped_planks", "crimson_planks", "wooden_pickaxe",
          "wooden_axe", "wooden_sword", "wooden_shovel", "wooden_hoe")
+_RECOVERY_SCAN_RADIUS = 24
+_RECOVERY_COLLAR_RADIUS = 5
 _OPEN = AIR - {"void_air"}
 _SEA_ICE = ("ice", "packed_ice", "blue_ice")
 _ICE_RING = _OPEN | {*_SEA_ICE, "snow"}
@@ -104,9 +108,9 @@ def _standable(names, cell):
             and is_clear_space(names.get((x, y + 1, z))))
 
 
-def _islet(view, pos, *, wet):
+def _islet(view, pos, *, wet, recovery=False):
     x, fy, z = block_cell(pos)
-    y = SEA_SURFACE_Y if wet else min(fy - 1, SEA_SURFACE_Y)
+    y = SEA_SURFACE_Y if wet or recovery else min(fy - 1, SEA_SURFACE_Y)
     outer = [(x + dx, y, z + dz) for dx in range(-8, 9) for dz in range(-8, 9)
              if 4 <= dx * dx + dz * dz <= 64]
     footing = (x, fy - 1, z)
@@ -114,11 +118,20 @@ def _islet(view, pos, *, wet):
     base = names.get(footing)
     water = [(a, c) for a, h, c in outer if is_water_block(names.get((a, h, c))) or
              names.get((a, h, c)) in _OPEN and is_water_block(names.get((a, h - 1, c)))]
-    open_columns = sum(names.get(cell) in _OPEN or is_water_block(names.get(cell)) for cell in outer)
-    # Three wet directions also occur at a continuous coastline.
-    if open_columns <= len(outer) / 2 or not all(
-        any((a - x) * dx + (c - z) * dz >= 3 for a, c in water) for dx, dz in _DIRECTIONS[::2]
-    ):
+    if recovery:
+        # Water in several directions alone does not rule out a narrow spit.
+        if len(water) * 10 < len(outer) * 9:
+            return False
+        collar = [(a, y + 1, c) for a, _, c in outer if max(abs(a - x), abs(c - z)) == _RECOVERY_COLLAR_RADIUS]
+        if not {(a, c) for a, _, c in collar}.issubset(water):
+            return False
+        above = view.prefetch_names(collar)
+        if not all(above.get(cell) in _OPEN for cell in collar):
+            return False
+    elif (sum(names.get(cell) in _OPEN or is_water_block(names.get(cell)) for cell in outer) <= len(outer) / 2
+          or not all(any((a - x) * dx + (c - z) * dz >= 3 for a, c in water)
+                     for dx, dz in _DIRECTIONS[::2])):
+        # Three wet directions also occur at a continuous coastline.
         if wet or base not in _SEA_ICE or not _floor(base):
             return False
         below = view.prefetch_names((x, fy - dy, z) for dy in (2, 3, 4)).values()
@@ -139,6 +152,12 @@ def _islet(view, pos, *, wet):
         return True
     if not wet:
         return _floor(base)
+    if recovery:
+        # A reconnect can leave us in the water beside a raised rock ledge.
+        nearby = [(x + dx, h, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
+                  for h in range(SEA_SURFACE_Y + 1, 71)]
+        names = view.prefetch_names(standing_cells(nearby))
+        return any(_standable(names, cell) for cell in nearby)
     # Recover an accidental fall (or a reconnect already in water) only beside
     # a verified floating foothold, not in an arbitrary river or near a bank.
     nearby = [(x + dx, y + dy, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
@@ -146,6 +165,15 @@ def _islet(view, pos, *, wet):
     names = view.prefetch_names(nearby)
     return any(h == y and _floor(name) and is_water_block(names.get((a, h - 1, b)))
                and names.get((a, h + 1, b)) in _OPEN for (a, h, b), name in names.items())
+
+
+def _islet_resources_clear(client):
+    try:
+        return not _rows(client, _ISLET_RESOURCES, _RECOVERY_SCAN_RADIUS)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return False
 
 
 def _open_water(view, cols):
@@ -340,7 +368,7 @@ def _dodge_route(view, pos, dx, dz, reach, threats):
 @register
 class DepartOceanSpawn(Skill):
     name = "depart_ocean_spawn"
-    description = "无木头的海上落脚点，远游寻找有原木的岸"
+    description = "离开海上孤立落脚点，远游寻找有原木的岸"
     goal = "explore:wooded_shore"
     cooldown_s = 0.0  # Next dispatch continues the search rather than reusing the same route.
 
@@ -354,8 +382,8 @@ class DepartOceanSpawn(Skill):
         if (state.world_scope()[0] != "overworld" or state.inventory_dirty or state.in_safe_mode
                 or st.get("ready") is not True or st.get("alive") is False
                 or any(st.get(k) for k in ("in_lava", "on_fire", "in_vehicle", "is_sleeping"))
-                or any(state.count(item) for item in _WOOD) or (pos := _position(st)) is None):
-            return "不是可出发的无木主世界站位"
+                or (pos := _position(st)) is None):
+            return "不是可出发的主世界站位"
         search = _search(state) if state.terrain_view is not None else None
         if search is not None and len(search.used) == len(_DIRECTIONS):
             return "本次海上搜索已走完八个方位"
@@ -366,7 +394,7 @@ class DepartOceanSpawn(Skill):
         return ""
 
     @classmethod
-    def confirmed_block(cls, state):
+    def confirmed_block(cls, state, *, allow_islet_recovery=True):
         if reason := cls.blocked(state):
             return reason
         view = state.terrain_view
@@ -375,29 +403,45 @@ class DepartOceanSpawn(Skill):
             return reason
         search = _search(state)
         wet = _wet(state.st)
+        has_wood = any(state.count(item) for item in _WOOD)
         if search.departed and wet:
+            if has_wood:
+                card_hit("C-689", "已在海上航行，带木也继续离岛")
             return ""
+        recovery = has_wood
+        if recovery:
+            if not allow_islet_recovery or is_night_shelter_window(state.st):
+                return "带木离岛仅用于白天孤岛脱困"
+            reason = "未确认海面无资源孤岛"
         pos = point3(state.pos)
-        site = block_cell(pos), bool(wet), search.departed
+        site = block_cell(pos), bool(wet), search.departed, recovery
         now = time.monotonic()
         if search.probe is not None and search.probe[0] == site and now - search.probe[1] < 2:
             return search.probe[2]
-        exits = _sandbar_exits(view, pos) if search.departed and not wet else ()
+        exits = _sandbar_exits(view, pos) if search.departed and not wet and not recovery else ()
         if exits:
             reason = ""
             card_hit("C-521", "已远游且 64 格无原木，确认两向出海后放行沙洲再出发")
-        elif _islet(view, pos, wet=wet):
+        elif _islet(view, pos, wet=wet, recovery=recovery) and (
+            not recovery or _islet_resources_clear(view._client)
+        ):
+            if recovery:
+                card_hit("C-689", "确认水环包围的无资源孤岛，允许带木离岛")
             reason = ""
             if wet:
                 search.departed = True
-                card_hit("C-515", "已观测浮空石台且角色落水，直接接续离岛")
+                if not recovery:
+                    card_hit("C-515", "已观测浮空石台且角色落水，直接接续离岛")
         elif wet and (bank := bypassed_ocean_bank(state)) is not None and (
             math.hypot(pos[0] - bank[0] - 0.5, pos[2] - bank[2] - 0.5) <= 16
-            and _islet(view, (bank[0] + 0.5, bank[1], bank[2] + 0.5), wet=True)
+            and _islet(view, (bank[0] + 0.5, bank[1], bank[2] + 0.5), wet=True, recovery=recovery)
+            and (not recovery or _islet_resources_clear(view._client))
         ):
             search.departed = True
             reason = ""
             card_hit("C-566", "应急换岸后已离开浮台近场，沿已验证浮台续接离岛")
+            if recovery:
+                card_hit("C-689", "带木且应急换岸后仍在孤岛外水域，接续离岛")
         search.probe = site, now, reason, exits
         return reason
 
@@ -458,7 +502,7 @@ class DepartOceanSpawn(Skill):
                 heading = search.heading
                 if direction == "未定":
                     direction = _LABELS[heading]
-                    card_hit("C-505", "无木海上起点或未完成航程，派发离岛远游")
+                    card_hit("C-505", "确认海上起点或未完成航程，派发离岛远游")
                     ex.log(f"[离岛远游] 派发 起点={start} 方向={direction} 距离=0 停因=未停 ({cue_kind})")
                 left = _MAX_DISTANCE - traveled
                 if time.monotonic() - started >= _MAX_S - 0.05 or left <= 0.5:

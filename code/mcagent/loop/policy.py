@@ -2021,10 +2021,10 @@ class RulePlanner:
             return self._diagnose_skill(goal.skill, args, state, pickaxe_prep=True)
         return self._diagnose_skill(goal.skill, args, state)
 
-    def _choose_ocean_departure(self, state: State) -> Optional[PlanDecision]:
+    def _choose_ocean_departure(self, state: State, *, allow_islet_recovery: bool = False) -> Optional[PlanDecision]:
         skill = self._try_make(DepartOceanSpawn.name, {}, state)
-        if skill is not None and not DepartOceanSpawn.confirmed_block(state):
-            return PlanDecision(skill, "rule", "无木海上落脚点，离岛远游", environment_recovery=True)
+        if skill is not None and not DepartOceanSpawn.confirmed_block(state, allow_islet_recovery=allow_islet_recovery):
+            return PlanDecision(skill, "rule", "确认海上落脚点或未完成航程，离岛寻岸", environment_recovery=True)
         return None
 
     def _diagnose_skill(self, name: str, args: Optional[dict], state: State, *,
@@ -3908,7 +3908,8 @@ class RulePlanner:
     ) -> Optional[PlanDecision]:
         if skill is not None and skill.name not in ("scout_island", "survey_island"):
             return PlanDecision(skill, "rule", reason, objective_deferred=skill.name == ReturnToSurface.name)
-        if (ocean := self._choose_ocean_departure(state)) is not None:
+        # A terrain-confirmed islet can explain dry_ground blocks that aren't relocation targets.
+        if (ocean := self._choose_ocean_departure(state, allow_islet_recovery=True)) is not None:
             return ocean
         if target is None:
             if skill is None:
