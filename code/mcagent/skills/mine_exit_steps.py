@@ -17,10 +17,11 @@ from .items import (
     total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick, recenter_for_dig
-from .mining_terrain import has_mining_view, mining_blocks, section_mining_blocks
+from .mining_terrain import has_mining_view, mining_blocks
 from .nav import overlaps_player_aabb
 from .night_shelter import hostile_clear
 from .ore_ledger import required_picks_for_ore
+from .shelter_terrain import needs_dry_state
 from .sightline import DIG_EYE_REACH, Cell, block_cell, can_reach_block, feet_pos
 from .voxel_cache import get_block_snapshot
 
@@ -28,6 +29,12 @@ STOP_ON = ("hurt", "death")
 MOVE_ERRORS = mine_return._ROUTE_ERRS | {"target_solid", "target_unloaded"}
 _STEP_ERRORS = MOVE_ERRORS | mine_return._STEP_DIG_ERRORS | mine_return._STEP_PLACE_ERRORS
 _SOFT = mine_return._SOFT_HAND_DIG - mine_return._FALLING_ROOF
+_STATIC_HARVESTABLE = _SOFT | mine_return._TABLE_RECESS_ROCK | {
+    "cobblestone", "deepslate", "cobbled_deepslate", "calcite", "dripstone_block",
+    "sandstone", "red_sandstone", "terracotta", "netherrack", "basalt", "smooth_basalt",
+    "blackstone", "mossy_cobblestone", "stone_bricks",
+    "coal_ore", "copper_ore", "iron_ore", "deepslate_coal_ore", "deepslate_copper_ore", "deepslate_iron_ore",
+}
 _MINEABLE = _SOFT | SOLID_SUPPORT
 _UNSAFE = mine_return._FALLING_ROOF | {"void_air", "powder_snow", "fire", "soul_fire", "magma_block", "cactus",
                                       "campfire", "soul_campfire", "pointed_dripstone", "suspicious_sand", "suspicious_gravel"}
@@ -46,8 +53,30 @@ LAST_LINK_ROCK = mine_return._TABLE_RECESS_ROCK | {
 LAST_LINK_MAX_ROCK = 2
 
 
-def read(ex, cells, *, snapshot=None):
-    return mining_blocks(ex, cells, force=True, snapshot=snapshot)
+def _needs_section_props(kind):
+    # A deepslate axis or grass_block snowy flag cannot change dry footing or dig safety.
+    return kind not in _STATIC_HARVESTABLE or needs_dry_state(kind)
+
+
+def _section_blocks(ex, cells, *, force=False):
+    blocks = ex.client.terrain_view.blocks(
+        cells, dimension=ex.state.st.get("dimension"), need_props=_needs_section_props,
+        need_harvest=False, max_age_s=0 if force else None,
+    )
+    for block in blocks.values():
+        # The view's synthesized reach field is not a live harvest observation.
+        block.pop("harvest_tool_ok", None)
+    return blocks
+
+
+def read(ex, cells, *, snapshot=None, force=False):
+    if not has_mining_view(ex):
+        # Preserve fresh observations on the legacy path without section invalidation.
+        return mining_blocks(ex, cells, force=True)
+    if snapshot is None:
+        cells = tuple(cells)
+        snapshot = _section_blocks(ex, cells, force=force)
+    return mining_blocks(ex, cells, force=force, snapshot=snapshot)
 
 
 def name(block):
@@ -64,21 +93,24 @@ def dry(block):
 
 
 def harvestable(ex, cell, block, *, recheck=False):
-    if not has_mining_view(ex):
-        if recheck:
-            block = read(ex, (cell,))[cell]
-    elif recheck or "harvest_tool_ok" not in block:
-        # The section knows the rock, not the currently held tool's harvest result.
-        try:
-            live = get_block_snapshot(ex.client, list(cell), force=True)
-        except ApiError as err:
-            if err.code in ("not_loaded", "bad_args"):
-                return False
-            raise
-        if name(live) != name(block) or not dry(live) or live.get("diggable") is False:
+    if not recheck:
+        if not dry(block) or block.get("diggable") is False:
             return False
-        block = live
-    return block.get("harvest_tool_ok") is not False
+        if not has_mining_view(ex):
+            return block.get("harvest_tool_ok") is not False
+        if name(block) in _STATIC_HARVESTABLE:
+            # Cut callers already checked reach and the available pick tier.
+            if "harvest_tool_ok" not in block:
+                card_hit("C-572", "常见干燥岩土已核验可达与镐级，省去逐格采掘复核")
+            return block.get("harvest_tool_ok") is not False
+    try:
+        live = get_block_snapshot(ex.client, list(cell), force=True)
+    except ApiError as err:
+        if err.code in ("not_loaded", "bad_args"):
+            return False
+        raise
+    return (name(live) == name(block) and dry(live) and live.get("diggable") is not False
+            and live.get("harvest_tool_ok") is not False)
 
 
 def floor(block):
@@ -492,7 +524,9 @@ class StepSearch:
         snapshot = None
         if has_mining_view(self.ex):
             probes = {p for dest in transitions for p in (*_transition(origin, dest), above(dest, -2))}
-            snapshot = section_mining_blocks(self.ex, sorted(probes - self.blocks.keys()), force=True)
+            snapshot = _section_blocks(self.ex, sorted(probes - self.blocks.keys()))
+            if snapshot:
+                card_hit("C-572", "短阶规划采用区段快照，按有效期和挖放失效刷新")
         for dest in transitions:
             pad, feet, head = stance_cells(dest)
             takeoff = above(origin, 2)
@@ -510,7 +544,7 @@ class StepSearch:
             faces_snapshot = None
             if cuts and has_mining_view(self.ex):
                 probes = {face for p in cuts for face in faces(p)}
-                faces_snapshot = section_mining_blocks(self.ex, sorted(probes - self.blocks.keys()), force=True)
+                faces_snapshot = _section_blocks(self.ex, sorted(probes - self.blocks.keys()))
             if any(not dry(self.read(faces(p), snapshot=faces_snapshot)[face]) for p in cuts for face in faces(p)):
                 continue
             hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _SOFT)
@@ -689,7 +723,7 @@ def _recover_step_dig(guard, origin, p, expected, *, support, retry):
         st = guard.check()
         if (st.get("on_ground") is not True or block_cell(st["pos"]) != origin
                 or st.get("jumping") or st.get("held_controls")
-                or not footing(origin, read(ex, stance_cells(origin)))):
+                or not footing(origin, read(ex, stance_cells(origin), force=True))):
             raise Replan("返表凿阶未确认，原脚格不适合回中")
         return st
 
@@ -704,7 +738,7 @@ def _recover_step_dig(guard, origin, p, expected, *, support, retry):
         time.sleep(0.2)
         stance()
         checks = (*faces(p), *support)
-        blocks = read(ex, checks)
+        blocks = read(ex, checks, force=True)
         block = blocks[p]
         if name(block) == expected and _can_cut(p, block):
             guard.check()
@@ -713,7 +747,7 @@ def _recover_step_dig(guard, origin, p, expected, *, support, retry):
             st = stance()
             if math.dist(feet_pos(st), point) > 0.15:
                 raise Replan("返表凿阶回中未确认落点")
-            blocks = read(ex, checks)
+            blocks = read(ex, checks, force=True)
             block = blocks[p]
             if (name(block) == expected and _safe_cut(ex, st, p, blocks)
                     and (not support or floor(blocks[support[0]]) and _stable_roof(blocks[above(p, 1)]))):
@@ -721,6 +755,9 @@ def _recover_step_dig(guard, origin, p, expected, *, support, retry):
                 card_hit("C-516", "凿阶未确认，原站位复核后仅补挖一次")
                 return (yield from retry())
     if clear(block):
+        if has_mining_view(ex):
+            # A section sampled before the late confirmation may still contain the cut.
+            ex.client.invalidate_block_cache(p)
         card_hit("C-516", "凿阶未确认后复查已净空，继续登阶")
         return True
     raise Replan("返表凿阶未确认，目标或支撑已变化，重新观察")
