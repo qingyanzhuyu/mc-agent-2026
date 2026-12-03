@@ -13,7 +13,9 @@ from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import make
 from mcagent.skills.base import rec
-from mcagent.skills.diamond import CraftDiamondGear, MineDiamond, diamond_armor_equipped, diamond_night_site
+from mcagent.skills.diamond import (
+    CraftDiamondGear, MineDiamond, collect_bonus_ores, diamond_armor_equipped, diamond_night_site,
+)
 from mcagent.skills.diamond_site import DIAMOND_ORES, _standing
 from mcagent.skills.field import SOLID_SURFACE_STANCE
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints, return_to_surface_from_mine
@@ -1625,7 +1627,7 @@ class DiamondTests(unittest.TestCase):
                 self.assertGreater(world.picks[IRON], 230)
                 world.assert_exhausted()
 
-    def test_descent_records_lapis_without_mining_before_new_diamond(self):
+    def test_descent_collects_lapis_once_without_sweeping_other_ores_before_diamond(self):
         deep_ore = (4, -56, -2)
         deep_redstone = (4, -56, 2)
         landings = [(x, -53 - x, 0) for x in range(1, 5)]
@@ -1640,8 +1642,7 @@ class DiamondTests(unittest.TestCase):
         ex, state = world.session()
 
         def descend(world, *, pos, **kwargs):
-            self.assertEqual([entry.pos for entry in memo_for(state).query("lapis_ore")], [LAPIS])
-            self.assertEqual(state.count("lapis_lazuli"), 0)
+            self.assertEqual(state.count("lapis_lazuli"), 1)
             world.st["pos"] = pos
             if pos[0] == 4.5:
                 world.exposed.extend((deep_ore, deep_redstone))
@@ -1653,42 +1654,59 @@ class DiamondTests(unittest.TestCase):
             self.assertEqual(state.count("redstone"), 0)
             return _dig("diamond")(world, pos=pos)
 
-        world.queue("dig", *[_dig() for _ in cuts], mine_diamond, _dig("redstone"))
+        world.queue("dig", _dig("lapis_lazuli"), *[_dig() for _ in cuts], mine_diamond, _dig("redstone"))
         world.queue("move_to", *[descend for _ in landings])
         steps = drive(MineDiamond(count=1), ex, state)
         self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"],
-                         [*cuts, deep_ore, deep_redstone])
+                         [LAPIS, *cuts, deep_ore, deep_redstone])
         self.assertEqual((state.count("diamond"), state.count("redstone")), (1, 1))
-        self.assertIn(LAPIS, world.blocks)
+        self.assertTrue(memo_for(state).is_blocked(LAPIS, category="lapis_ore"))
         world.assert_exhausted()
 
-    def test_branch_scan_leaves_bonus_unmined_until_diamond_is_exposed(self):
-        side_lapis = (0, -53, -2)
-        branch_ore = (0, -53, 2)
-        branch_cut = ((0, -53, 1), (0, -54, 1))
+    def test_branch_collects_newly_exposed_lapis_before_next_cut(self):
+        side_lapis = (1, -53, 1)
+        branch_ore = (0, -53, 3)
+        branch_cuts = [((0, -53, z), (0, -54, z)) for z in (1, 2)]
         walls = {(x, y, z): "deepslate" for x in (-1, 0, 1)
-                 for y in range(-55, -51) for z in (1, 2)}
+                 for y in range(-55, -51) for z in (1, 2, 3)}
         world = DiamondWorld(
             items={IRON: 1}, held=IRON, picks={IRON: 20},
             blocks={**walls, (0, -54, 0): "air", (0, -55, 0): "deepslate",
-                    side_lapis: "lapis_ore", branch_ore: "deepslate_diamond_ore"},
-            exposed=(side_lapis,),
+                    side_lapis: "deepslate_lapis_ore", branch_ore: "deepslate_diamond_ore"},
         )
         world.st["pos"] = [0.5, -54.0, 0.5]
 
         def advance(world, *, pos, **kwargs):
             world.st["pos"] = pos
-            world.exposed.append(branch_ore)
+            world.exposed.append(side_lapis if pos[2] == 1.5 else branch_ore)
             return {"pos": pos}
 
-        world.queue("move_to", advance)
-        world.queue("dig", _dig(), _dig(), _dig("diamond"), _dig("lapis_lazuli"))
+        world.queue("move_to", advance, advance)
+        world.queue("dig", _dig(), _dig(), _dig("lapis_lazuli"), _dig(), _dig(), _dig("diamond"))
         ex, state = world.session()
         steps = drive(MineDiamond(count=1), ex, state)
         self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"],
-                         [*branch_cut, branch_ore, side_lapis])
+                         [*branch_cuts[0], side_lapis, *branch_cuts[1], branch_ore])
         self.assertEqual((state.count("diamond"), state.count("lapis_lazuli")), (1, 1))
         world.assert_exhausted()
+
+    def test_needed_lapis_has_its_own_bonus_budget_and_scan(self):
+        for held_lapis, wet in ((2, False), (3, False), (2, True)):
+            with self.subTest(held_lapis=held_lapis, wet=wet):
+                other_ores = [(1, -52, 0), (0, -52, -1), (0, -53, -1), (-1, -52, 0)]
+                world = DiamondWorld(
+                    items={IRON: 1, "lapis_lazuli": held_lapis}, held=IRON, picks={IRON: 20},
+                    blocks={**dict.fromkeys(other_ores, "redstone_ore"), LAPIS: "deepslate_lapis_ore",
+                            **({(0, -53, 2): "water"} if wet else {})},
+                    exposed=(*other_ores, LAPIS),
+                )
+                needs_lapis = held_lapis < 3 and not wet
+                world.queue("dig", *([_dig("lapis_lazuli")] if needs_lapis else []), _dig("redstone"))
+                ex, state = world.session()
+                drive(collect_bonus_ores(ex, state, max_blocks=1), ex)
+                self.assertEqual(state.count("lapis_lazuli"), held_lapis + int(needs_lapis))
+                self.assertEqual(state.count("redstone"), 1)
+                world.assert_exhausted()
 
     def test_bonus_at_stable_stop_does_not_complete_short_diamond_batch(self):
         world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
