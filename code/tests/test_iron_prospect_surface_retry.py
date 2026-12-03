@@ -198,15 +198,16 @@ class IronProspectSurfaceRetryTests(unittest.TestCase):
                 self.prospect(ex, state)
             self.assertIn(((1.5, 101., 0.5), 1), world.move_requests)
 
-    def test_deep_dry_shaft_exhausts_its_entry_and_exit_chunks(self):
-        world = _dry_shaft(10, 38, 12)
-        ex, state = world.session()
+    def test_dry_shaft_exhausts_both_chunks_only_after_an_empty_iron_layer_branch(self):
+        for start_y, length, expected in ((38, 12, set()), (32, 17, {(0, 0), (1, 0)})):
+            with self.subTest(start_y=start_y):
+                world = _dry_shaft(10, start_y, length)
+                ex, state = world.session()
 
-        with self.assertRaises(EnvBlocked):
-            self.prospect(ex, state)
+                with self.assertRaises(EnvBlocked):
+                    self.prospect(ex, state)
 
-        self.assertLessEqual(world.st["pos"][1], 28)
-        self.assertEqual(_exhausted_shafts_for(world, "overworld"), {(0, 0), (1, 0)})
+                self.assertEqual(_exhausted_shafts_for(world, "overworld"), expected)
 
     def test_seven_steps_in_the_ore_band_still_do_not_exhaust_the_chunk(self):
         world = _dry_shaft(0, 33, 7)
@@ -219,10 +220,10 @@ class IronProspectSurfaceRetryTests(unittest.TestCase):
         self.assertNotIn((0, 0), _exhausted_shafts_for(world, "overworld"))
 
     def test_complete_six_step_shaft_at_iron_level_is_exhausted(self):
-        world = _dry_shaft(0, 21, 6)
+        world = _dry_shaft(0, 18, 6)
         ex, state = world.session()
 
-        with self.assertRaisesRegex(EnvBlocked, "Y=21 到 15，走完 6/6 级"):
+        with self.assertRaisesRegex(EnvBlocked, "Y=18 到 12，走完 6/6 级"):
             self.prospect(ex, state)
 
         self.assertEqual(_exhausted_shafts_for(world, "overworld"), {(0, 0)})
