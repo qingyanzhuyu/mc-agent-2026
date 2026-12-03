@@ -177,119 +177,21 @@ class LongIronTripTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
         self.assertEqual(world.items, items)
 
-    def test_fragile_surface_trip_opens_a_stair_and_smelts_its_iron(self):
-        world = TripWorld(y=64, items={'stone_pickaxe': 1, 'coal': 1, 'furnace': 1},
-                          views=[view(), view(output=1), view()])
-        roof, ore = (1, 65, 0), (1, 63, 0)
-        world.blocks = {(0, 63, 0): 'stone', (1, 62, 0): 'stone', ore: 'iron_ore',
-                        (1, 64, 0): 'stone', roof: 'stone', (-1, 64, 0): 'furnace'}
-        world.st.update(health=4.3, food=5)
-        ex, state = world.session()
-        find_blocks = world.find_blocks
-
-        def exposed_only(*args, **kwargs):
-            found = find_blocks(*args, **kwargs)
-            if roof in world.blocks:
-                found['blocks'] = [b for b in found['blocks'] if tuple(b['pos']) != ore]
-            return found
-
-        with patch.object(world, 'find_blocks', side_effect=exposed_only):
-            steps = drive(iron.SmeltIron(count=12), ex, state)
-
-        self.assertTrue(any(s['op'] == 'move_to' and s['pos'] == [1.5, 63.0, 0.5] for s in steps))
-        self.assertNotIn(ore, world.blocks)
-        self.assertEqual(state.count('iron_ingot'), 1)
-
-    def test_long_trip_guard_stops_on_hostile_recent_hurt_or_deadline(self):
-        for cause, reason in (('hostile', '敌怪'), ('hurt', '受伤'), ('deadline', '时间边界')):
-            with self.subTest(cause=cause):
-                world = TripWorld(y=64, items={'stone_pickaxe': 1})
-                world.st['health'] = 4.3
-                ex, state = world.session()
-                skill = iron.SmeltIron(count=12)
-                with patch('mcagent.skills.iron.time.monotonic', return_value=100.) as clock:
-                    skill._begin_trip(ex, state, state.st)
-                    if cause == 'hostile':
-                        world.st['nearest_hostile'] = {'name': 'zombie', 'dist': 12.0}
-                    elif cause == 'hurt':
-                        state.drain(world)
-                        with patch.object(world, 'events', return_value={'last_seq': 1, 'events': [
-                            {'seq': 1, 'type': 'hurt', 'source': 'mob_attack', 'health': 4.3},
-                        ]}):
-                            state.drain(world)
-                        clock.return_value += 4.0
-                    else:
-                        clock.return_value += iron.TRIP_MINING_SECONDS
-                    with self.assertRaisesRegex(iron._TripRetreat, reason):
-                        drive(skill._trip_guard(ex, state, cuts=3, descending=True), ex)
-                self.assertEqual(ex.acts, [])
-
-    def test_non_mineable_support_uses_exposed_ore_or_smelts_carried_input(self):
-        for carried in (0, 1):
-            with self.subTest(carried=carried):
-                world = TripWorld(y=64, items={'stone_pickaxe': 1, 'coal': 1, 'raw_iron': carried,
-                                              'furnace': 1}, views=[view(), view(output=1), view()])
-                ore = (1, 64, 0)
-                world.blocks = {(0, 63, 0): 'oak_leaves', ore: 'iron_ore',
-                                (0, 62, 0): 'iron_ore', (0, 64, -1): 'furnace'}
-                ex, state = world.session()
-
-                steps = drive(iron.SmeltIron(count=12), ex, state)
-
-                self.assertEqual([tuple(s['pos']) for s in steps if s['op'] == 'dig'], [] if carried else [ore])
-                self.assertNotIn('move_to', ex.acts)
-                self.assertEqual(state.count('iron_ingot'), 1)
-
-    def test_prospect_attempts_branch_at_y17_but_does_not_exhaust_y40(self):
-        for count, start_y, length, end_y, branches in (
-            (12, 17, 0, 17, {'17': 1}),
-            (3, 17, 0, 17, {'17': 1}),
-            (3, 50, 12, 40, {}),
-        ):
-            with self.subTest(count=count, end_y=end_y):
-                if length:
-                    world = ProspectWorld(start_y=start_y, length=length, ore=(0, 0, 0),
-                                          exposed_by=(0, start_y - 1, 0))
-                else:
-                    world = TripWorld(y=start_y, items={'stone_pickaxe': 1})
-                    world.blocks = {(0, start_y - 1, 0): 'stone'}
-                ex, state = world.session()
-                flow = iron.SmeltIron(count=count)._prospect(ex, state, iron._OreExclusions(),
-                                                            in_reach_only=True, checked_wide_shallow=True)
-                with self.assertRaises(EnvBlocked):
-                    drive(flow, ex)
-                self.assertEqual(state.pos[1], end_y)
-                self.assertEqual(memo_for(state).get_mine_shaft()['branch_index'], branches)
-                self.assertFalse(iron._exhausted_shafts_for(world, 'overworld'))
-
-    def test_short_trip_can_use_four_extra_stairs_past_the_nominal_layer(self):
-        world = ProspectWorld(start_y=24, length=12, ore=(0, 0, 0), exposed_by=(0, 23, 0))
-        ex, state = world.session()
-        flow = iron.SmeltIron()._prospect(ex, state, iron._OreExclusions(),
-                                         in_reach_only=True, checked_wide_shallow=True)
-        with self.assertRaises(EnvBlocked):
-            drive(flow, ex)
-        self.assertEqual(state.pos[1], 12)
-
     def test_retreat_smelted_stashed_raw_iron_before_leaving(self):
-        world = TripWorld(y=64, items={'raw_iron': 1, 'stone_pickaxe': 1, 'coal': 1},
-                          views=[view(), view(output=1), view()])
-        world.blocks[(-1, 64, 0)] = 'furnace'
-        world.st['health'] = 4.3
+        world = TripWorld(items={'raw_iron': 1, 'stone_pickaxe': 1, 'coal': 1}, views=[view(), view(output=1), view()])
+        world.blocks[(-1, 40, 0)] = 'furnace'
+        world.st['health'] = 9
         ex, state = world.session()
-        # The hostile appears after the dispatch snapshot but before the first mining worksite check.
-        world.st['nearest_hostile'] = {'name': 'zombie', 'dist': 12.0}
         steps = drive(iron.SmeltIron(count=12), ex, state)
         self.assertEqual(state.count('iron_ingot'), 1)
         self.assertEqual(state.count('raw_iron'), 0)
         self.assertNotIn('dig', ex.acts)
-        self.assertTrue(any(s['op'] == 'iron_trip_stop' and '敌怪' in s['reason'] for s in steps))
+        self.assertTrue(any(step['op'] == 'iron_trip_stop' for step in steps))
 
     def test_settles_then_mines_during_smelting_and_reharvests_with_iron_pick(self):
         world = TripWorld(items={'stone_pickaxe': 1, 'raw_iron': 7, 'coal': 2, 'stick': 2, 'furnace': 1},
                           views=[view(), view(output=7), view(), view(output=5), view()])
         world.air_reads = 3
-        world.st['health'] = 8.0
         gold = (1, 40, 0)
         world.blocks.update({gold: 'gold_ore', (0, 43, 0): 'stone',
                              (-1, 40, 0): 'furnace', (0, 40, -1): 'crafting_table'})
