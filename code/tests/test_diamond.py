@@ -12,7 +12,7 @@ from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond, diamond_armor_equipped, diamond_night_site
-from mcagent.skills.diamond_site import _standing
+from mcagent.skills.diamond_site import DIAMOND_ORES, _standing
 from mcagent.skills.field import SOLID_SURFACE_STANCE
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
@@ -69,7 +69,7 @@ class DiamondWorld(ScriptedWorld):
         return result
 
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
-        self.calls.append(("find_blocks", {"types": types, "radius": radius}))
+        self.calls.append(("find_blocks", {"types": types, "radius": radius, "y": floor(self.st["pos"][1])}))
         known = ({"name": self.blocks[pos], "pos": list(pos)} for pos in self.exposed if pos in self.blocks)
         return {"blocks": [block for block in known if block["name"] in types][:limit]}
 
@@ -504,6 +504,59 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(world.st["pos"], dest)
                 world.assert_exhausted()
 
+    def test_high_descent_skips_empty_diamond_scans_but_stops_at_new_water(self):
+        for start_y, wide_scan_heights in ((60, set()), (50, {48, 47})):
+            with self.subTest(start_y=start_y):
+                landings = [(x, start_y - x, 0) for x in range(1, 5)]
+                cuts = [(x, y + dy, z) for x, y, z in landings for dy in (2, 1, 0)]
+                world = DiamondWorld(
+                    items={IRON: 1}, held=IRON, picks={IRON: 50},
+                    blocks={**dict.fromkeys(cuts, "stone"), (0, start_y - 1, 0): "stone",
+                            **{(x, y - 1, z): "stone" for x, y, z in landings}},
+                )
+                world.st["pos"] = [0.5, start_y, 0.5]
+                world.queue("dig", *[_dig() for _ in cuts[:9]], _dig(irrigate=(5, start_y - 2, 0)))
+                ex, state = world.session()
+
+                with self.assertRaises(EnvBlocked):
+                    drive(MineDiamond(count=1), ex, state)
+
+                calls = world.calls
+                self.assertEqual(
+                    {(args["y"], args["radius"]) for op, args in calls
+                     if op == "find_blocks" and DIAMOND_ORES.intersection(args["types"])},
+                    {(y, 32) for y in wide_scan_heights},
+                )
+                self.assertEqual([tuple(map(floor, args["pos"])) for op, args in calls if op == "move_to"],
+                                 landings[:3])
+                self.assertEqual([tuple(args["pos"]) for op, args in calls if op == "dig"], cuts[:10])
+                world.assert_exhausted()
+
+    def test_diamond_scans_resume_at_y21_and_harvest_a_newly_exposed_ore(self):
+        landings = [(x, 21 - x, 0) for x in range(1, 5)]
+        cuts = [(x, y + dy, z) for x, y, z in landings for dy in (2, 1, 0)]
+        ore = (3, 16, 1)
+        world = DiamondWorld(
+            items={IRON: 1}, held=IRON, picks={IRON: 50},
+            blocks={**dict.fromkeys(cuts, "stone"), (0, 20, 0): "stone", ore: "diamond_ore",
+                    **{(x, y - 1, z): "stone" for x, y, z in landings}},
+        )
+        world.st["pos"] = [0.5, 21, 0.5]
+        world.queue("dig", *[_dig() for _ in cuts[:9]], _dig(expose=ore), _dig("diamond"))
+        ex, state = world.session()
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual(
+            {(args["y"], args["radius"]) for op, args in world.calls
+             if op == "find_blocks" and DIAMOND_ORES.intersection(args["types"])},
+            {(y, radius) for y in range(18, 22) for radius in (5, 32)},
+        )
+        self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "dig"], [*cuts[:10], ore])
+        self.assertEqual(tuple(map(floor, state.pos)), landings[2])  # No move into the half-cut stair.
+        self.assertEqual(state.count("diamond"), 1)
+        world.assert_exhausted()
+
     def _sealed_diamond_pit(self, *, cap="cobblestone", pick_uses=20):
         cap_pos = (0, -51, 0)
         blocks = {(x, y, z): "deepslate" for x in range(-3, 4)
@@ -687,7 +740,21 @@ class DiamondTests(unittest.TestCase):
                               exposures={upper[-1]: (hint,), lower[-1]: (ore,)})
         ex, state = world.session()
 
-        steps = drive(MineDiamond(count=1), ex, state)
+        detour_cuts = [((x, y + 1, z), (x, y, z)) for x, y, z in detour]
+        section_reads = []
+
+        def section_blocks(_, cells):
+            if cells not in detour_cuts:
+                return {}
+            section_reads.append(cells)
+            return {cell: {"name": world.blocks[cell], "diggable": True} for cell in cells}
+
+        with (
+            patch("mcagent.skills.diamond.section_mining_blocks", side_effect=section_blocks),
+            patch("mcagent.skills.diamond.observe_block", side_effect=AssertionError("unexpected point read")),
+        ):
+            steps = drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(section_reads, detour_cuts)
 
         route = upper + detour + lower
         self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"], route)
@@ -1071,12 +1138,12 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(restarted.count("diamond"), 2)
 
     def test_mine_descends_from_leaf_litter_without_clearing_it(self):
-        feet, landing, ore = (0, 64, 0), (1, 63, 0), (2, 63, 0)
+        feet, landing, ore = (0, 17, 0), (1, 16, 0), (2, 16, 0)
         world = ProspectWorld(
-            start=(0.5, 64.0, 0.5),
+            start=(0.5, 17.0, 0.5),
             blocks={
-                (0, 63, 0): "grass_block", feet: "leaf_litter", ore: "deepslate_diamond_ore",
-                **{(1, y, 0): "stone" for y in range(62, 66)},
+                (0, 16, 0): "grass_block", feet: "leaf_litter", ore: "deepslate_diamond_ore",
+                **{(1, y, 0): "stone" for y in range(15, 19)},
             },
             exposures={landing: (ore,)},
         )

@@ -61,6 +61,8 @@ _HOLLOW_STRAIGHT_LIMIT = 4
 _DETOUR_ROCK = SOLID_SUPPORT - DIAMOND_ORES
 _PROSPECT_BUDGET_S = 420.0  # Match the mine_diamond GoalSpec attempt budget.
 _SCAN_RADIUS = 32
+_CUT_SCAN_RADIUS = 5
+_DIAMOND_MAX_GEN_Y = 16  # Vanilla Overworld, Minecraft 1.21.
 
 LAPIS_ORES = frozenset(("lapis_ore", "deepslate_lapis_ore"))
 REDSTONE_ORES = frozenset(("redstone_ore", "deepslate_redstone_ore"))
@@ -703,6 +705,7 @@ class MineDiamond(Skill):
         dry_waypoints = []
         surface_checked = surface_entry = track_primary = False
         tried_ores = set()
+        skipped_high_scan = False
         surveyed_bonus = False
         descent_stopped = False
         hollow_detours = 0
@@ -919,7 +922,13 @@ class MineDiamond(Skill):
                 if not dry_waypoints:
                     align_descent(status["pos"], origin)
                 prospect_lava(status)
-                ores = _nearby(ex, state, DIAMOND_ORES, radius=_SCAN_RADIUS, limit=_MAX_ORES)
+                if origin[1] <= _DIAMOND_MAX_GEN_Y + _SCAN_RADIUS:
+                    ores = _nearby(ex, state, DIAMOND_ORES, radius=_SCAN_RADIUS, limit=_MAX_ORES)
+                else:
+                    ores = []
+                    if not skipped_high_scan:
+                        card_hit("C-513", "Y>48 跳过够不到钻石生成层的 32 格扫描")
+                        skipped_high_scan = True
                 ores.extend(cell for raw in branch_hits if (cell := tuple(raw)) not in ores)
                 branch_hits = []
                 if vc is not None and ores:
@@ -1248,10 +1257,15 @@ class MineDiamond(Skill):
                 ):
                     continue
                 cuts = tuple(_above(target, dy) for dy in (1, 0))
-                blocks = [observe_block(ex, cell) for cell in cuts]
-                if any(block.get("diggable") is False and _dry_name(block) not in AIR for block in blocks):
+                snapshot = section_mining_blocks(ex, cuts)
+                blocks = [mining_block(ex, cell, snapshot=snapshot) for cell in cuts]
+                names = [_dry_name(block) for block in blocks]
+                if any(name not in AIR and (name not in _DETOUR_ROCK or block.get("diggable") is False)
+                       for name, block in zip(names, blocks)):
                     continue
-                picks = yield from _terrain_picks(ex, state, [_dry_name(block) for block in blocks], path=path, cuts=cuts)
+                if snapshot:
+                    card_hit("C-513", "中层绕洞使用区块段快照复用开凿格")
+                picks = yield from _terrain_picks(ex, state, names, path=path, cuts=cuts)
                 if _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
                     raise Replan("中层绕洞开凿前站位变化，停止掘进")
                 try:
@@ -1394,8 +1408,11 @@ class MineDiamond(Skill):
                     ))):
                 prospect_lava(status, changed=True)
                 raise MineStepUnsafe("cut", "阶梯开凿时出现流体或支撑变化，停止使用该列")
+            if origin[1] > _DIAMOND_MAX_GEN_Y + _CUT_SCAN_RADIUS:
+                card_hit("C-513", "挖后安全检查通过，Y>21 跳过 5 格钻矿扫描")
+                return None
             # The callback can pause the movement before the next cell is dug.
-            ores = _nearby(ex, state, DIAMOND_ORES, radius=5, limit=6)
+            ores = _nearby(ex, state, DIAMOND_ORES, radius=_CUT_SCAN_RADIUS, limit=6)
             yield from ()
             return any(_in_reach(ex, status, ore, reach=4)
                        and (ore_preserved is None or not ore_preserved(ore, origin))
