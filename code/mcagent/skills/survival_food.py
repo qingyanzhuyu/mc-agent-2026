@@ -609,6 +609,9 @@ class GatherFood(Skill):
         if hostile_near(st):
             card_hit("C-424", "附近有敌怪，拒绝启动狩猎补粮")
             return False
+        if is_night_shelter_window(st):
+            card_hit("C-725", "夜间窗口拒绝混合狩猎补粮，仅允许单独烹煮或取炉")
+            return False
         if self._food_stock(state) < self._target:
             return True
         if self.args["cook"] and (
@@ -633,8 +636,9 @@ class GatherFood(Skill):
         if bare(st.get("dimension") or "overworld") != "overworld":
             return "仅在主世界执行地表补粮"
         has_cookable = has_cookable_food(state)
-        if is_night_shelter_window(st) and not has_cookable:
-            return "夜晚停止地表狩猎补粮"
+        if is_night_shelter_window(st):
+            # This class-level check is shared by cook-only; can_start gates the bound hunt flag.
+            return "" if has_cookable else "夜晚停止地表狩猎补粮"
         has_weapon = any(state.count(w) > 0 for w in _WEAPONS)
         if (not has_weapon and not has_cookable and float(st.get("food", 20)) >= 18
                 and float(st.get("health", 20)) >= 18 and not _nearby_hay_seen(state, st)
@@ -659,6 +663,19 @@ class GatherFood(Skill):
         return (not self.args["cook"] or self.args["hunt"]) and (
             inventory_food_restore(state) > self._before_restore
             or effective_food_restore(state) > self._before_effective
+        )
+
+    def _raise_cooking_blocked(self):
+        if self._window_deferred:
+            raise EnvBlocked(
+                "熟食炉开窗未就绪，待短暂冷却后重试", missing_predicate="station_ready:furnace",
+                searched_volume="附近熔炉或烟熏炉", wake_on="cooldown", retry_after_s=_FOOD_WINDOW_BACKOFF_S,
+            )
+        raise EnvBlocked(
+            self._lease_pickup_failure or "未能装炉烹煮食物或取回熟食",
+            missing_predicate="station_ready:furnace",
+            searched_volume="半径 16 格熔炉或烟熏炉、已知工作站与就绪租约",
+            wake_on="food_lease_ready" if self._lease_unreachable else "chunk_moved",
         )
 
     def _open_food_window(self, ex, state, target: dict, deadline: float):
@@ -883,8 +900,9 @@ class GatherFood(Skill):
             return
         if (self.args["hunt"] and is_night_shelter_window(state.refresh_status(ex.client, max_age_s=0))
                 and not self._made_progress(state)):
-            raise EnvBlocked("附近未找到可用熔炉或烟熏炉以烹煮食物", missing_predicate="station_ready:furnace",
-                             searched_volume="半径 16 格熔炉或烟熏炉", wake_on="chunk_moved")
+            if self._window_deferred or self._lease_unreachable:
+                card_hit("C-725", "夜间烹煮失败保留开窗冷却或租约唤醒")
+            self._raise_cooking_blocked()
 
     @staticmethod
     def _observe_prey(ex, st, eid: int) -> tuple[Optional[dict], bool]:
@@ -1516,25 +1534,19 @@ class GatherFood(Skill):
             )
         else:
             yield from self._cook_food(ex, state, deadline)
-        if not self.args["hunt"]:
+        hunt = self.args["hunt"]
+        if hunt:
+            st = state.refresh_status(ex.client, max_age_s=0)
+        if not hunt or is_night_shelter_window(st):
             if not self._made_progress(state):
-                if self._window_deferred:
-                    raise EnvBlocked(
-                        "熟食炉开窗未就绪，待短暂冷却后重试", missing_predicate="station_ready:furnace",
-                        searched_volume="附近熔炉或烟熏炉", wake_on="cooldown", retry_after_s=_FOOD_WINDOW_BACKOFF_S,
-                    )
-                raise EnvBlocked(
-                    self._lease_pickup_failure or "未能装炉烹煮食物或取回熟食",
-                    missing_predicate="station_ready:furnace",
-                    searched_volume="半径 16 格熔炉或烟熏炉、已知工作站与就绪租约",
-                    wake_on="food_lease_ready" if self._lease_unreachable else "chunk_moved",
-                )
+                if hunt:
+                    card_hit("C-725", "夜间跳过狩猎且烹煮无进展，改为环境挂起")
+                self._raise_cooking_blocked()
             return
-        st = state.refresh_status(ex.client, max_age_s=0)
         if self._food_stock(state) >= self._target:
             if not portion_target:
                 yield from self._top_up_wool(ex, state, deadline)
-        elif not is_night_shelter_window(st):
+        else:
             drops = FOOD_RESTORE
             if portion_target:
                 drops = _COOKED_TARGET_DROPS if self.args["cook"] else COOKED_FOODS

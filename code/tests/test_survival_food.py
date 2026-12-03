@@ -14,6 +14,7 @@ from mcagent.skills import make
 from mcagent.skills.base import rec
 from mcagent.skills.combat_control import ChaseResult
 from mcagent.skills.field import place_block
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -317,6 +318,68 @@ class TestHuntSafety(unittest.TestCase):
                 self.assertIsNone(planner.select(state, []).skill)
         now = 115.0
         self.assertEqual(planner.select(state, []).skill.name, "gather_food")
+
+
+class TestNightCooking(unittest.TestCase):
+    def test_furnace_collision_after_dusk_suspends_hunt_at_same_stance(self):
+        world = FoodWorld(items={"beef": 2, "coal": 1, "furnace": 1},
+                          entities=[_animal("cow", 1, (3.5, 64, 0.5))])
+        ex, state = world.session()
+        now = 100.0
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_food", clock=lambda: now,
+                                  focus_args={"target_restore": 16, "cook": True, "hunt": True})
+        skill = planner.select(state, []).skill
+        self.assertIsInstance(skill, GatherFood)
+
+        # The dispatch was legal in daylight; the night window opens before execution.
+        world.st["time_of_day"] = 13000
+        with patch.object(world, "place", side_effect=ApiError("blocked_by_self")) as place:
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(skill, ex, state)
+            self.assertTrue(any(call.args[0] == "furnace" for call in place.call_args_list))
+
+        self.assertEqual(blocked.exception.missing_predicate, "station_ready:furnace")
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertNotIn("attack", ex.acts)
+        planner.record_environment_block(skill, blocked.exception, state)
+        for now in (100.01, 100.02):
+            self.assertIsNone(planner.select(state, []).skill)
+
+        # Even if daylight permits hunting again, the same-site failure is still recorded.
+        world.st["time_of_day"] = 1000
+        state.set_status(world.status())
+        self.assertIsNone(planner.select(state, []).skill)
+
+    def test_night_dispatch_rejects_mixed_mode_but_leaves_cook_only_available(self):
+        _, state = FoodWorld(items={"beef": 1, "coal": 1, "furnace": 1}, time_of_day=13000).session()
+        hunt = CampaignPlanner(mode="focus", focus_skill="gather_food", focus_args={"hunt": True})
+        cook = CampaignPlanner(mode="focus", focus_skill="gather_food", focus_args={"hunt": False})
+
+        self.assertIsNone(hunt.select(state, []).skill)
+        self.assertIsInstance(cook.select(state, []).skill, GatherFood)
+
+    def test_night_hunt_with_no_lease_output_is_not_completed_by_effective_stock(self):
+        pos = (2, 64, 0)
+        world = FoodWorld(blocks={pos: "furnace"}, time_of_day=13000)
+        world.furnace["input"] = [{"name": "beef", "count": 2}]
+        ex, state = world.session()
+        lease_book_for(state).register_lease(pos, input_item="beef", count=2, ready_at=0, consumer="gather_food")
+
+        with self.assertRaisesRegex(EnvBlocked, "尚无可取成品") as blocked:
+            drive(GatherFood(target_restore=16, cook=True, hunt=True), ex, state)
+
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+
+    def test_night_hunt_preserves_window_backoff(self):
+        world = FoodWorld(items={"beef": 1, "coal": 1}, blocks={(2, 64, 0): "furnace"}, time_of_day=13000)
+        ex, state = world.session()
+
+        with patch.object(world, "window_view", side_effect=ApiError("no_window")), patch("time.sleep"):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(GatherFood(target_restore=16, cook=True, hunt=True), ex, state)
+
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertEqual(blocked.exception.retry_after_s, 15.0)
 
 
 class TestEmergencyForage(unittest.TestCase):
