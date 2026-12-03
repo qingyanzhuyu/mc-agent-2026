@@ -1346,7 +1346,9 @@ class MineDiamond(Skill):
                 raise Replan("下探补洞期间角色状态变化或安全抢占")
             return not night_work and not is_night_shelter_window(status)
 
-        def down_step(origin, heading, *, recover_water=True, ore_hint=None, directions=None):
+        def down_step(
+            origin, heading, *, recover_water=True, mark_water_recovery=False, ore_hint=None, directions=None,
+        ):
             nonlocal mark_shaft_air
             guarded_night = night_work
 
@@ -1370,7 +1372,7 @@ class MineDiamond(Skill):
                 allow_cave_fallback=night_shaft, recover_water=recover_water, ore_hint=ore_hint,
                 reasons=descent_reasons, patch_guard=guard_day_patch if patch_allowed else None,
                 patch_air=patch_air, fluid_guard=guard_fluid_patch,
-                directions=directions,
+                directions=directions, mark_water_recovery=mark_water_recovery,
             )
             if step and _cell(step)[1] < origin[1] and mark_shaft_air:
                 card_hit("C-585", "夜间复用已知矿道净空后确认下阶落脚")
@@ -1489,18 +1491,18 @@ class MineDiamond(Skill):
                     or not _safe_excavation(ex, current, (ore,), path))
 
         def prospect_branch(origin, *, partial_recovery):
-            nonlocal branch_heading, branches_done
+            nonlocal branch_heading, branch_hits, branch_level, branches_done, mark_extended_branch
             check_budget()
             _fresh_inventory(ex, state)
             # §4.2: a held stone pick does not guarantee the gateway spares the iron pick.
             if _terrain_pick_stock(state)[1] <= exit_reserve + 1:
                 raise MiningToolUnavailable("支道开凿须保留采钻和原出口的镐耐久")
+            mark_extended_branch = branches_done >= 2 or origin[1] > -54
             if branch_level != origin[1]:
                 branch_heading = heading
-                if origin[1] > _DEEP_BRANCH_Y:
-                    reason = "已采到钻石" if partial_recovery else "已下掘至少 12 级"
-                    card_hit("C-589", f"Y={origin[1]} 下阶受阻且{reason}，优先正交鱼骨续探")
-            hits = yield from within_budget(branch_mine_level(
+                if origin[1] > _DEEP_BRANCH_Y and partial_recovery:
+                    card_hit("C-589", f"Y={origin[1]} 下阶受阻且已采到钻石，优先正交鱼骨续探")
+            branch_hits = yield from within_budget(branch_mine_level(
                 ex,
                 state,
                 level_y=origin[1],
@@ -1528,18 +1530,21 @@ class MineDiamond(Skill):
             end = path[-1]
             hx, hz = branch_heading
             advance = (end[0] - origin[0]) * hx + (end[2] - origin[2]) * hz
-            if hits:
-                reported_branch_hits.update((end, tuple(ore)) for ore in hits)
+            advanced = branch_progress.advanced
+            if branch_hits or advanced:
+                branch_level = origin[1]
+            if branch_hits:
+                reported_branch_hits.update((end, tuple(ore)) for ore in branch_hits)
                 if advance == 0:
-                    return hits  # Mining a face interrupted the current rib, not a new group.
+                    return True  # Mining a face interrupted the current rib, not a new group.
             branches_done += 1
-            if branch_progress.advanced and branches_done < _MAX_BRANCH_GROUPS:
+            if advanced and branches_done < _MAX_BRANCH_GROUPS:
                 if branch_progress.turn is not None:
                     branch_heading = branch_progress.turn
                 elif advance % HERRINGBONE_RIB_SPACING:
                     # A short spine is not a full interval: turn instead of crowding parallel ribs.
                     branch_heading = (-hz, hx)
-            return hits
+            return bool(branch_hits or advanced)
 
         def mark_diamond_depleted(ore):
             if vc is not None:
@@ -2026,10 +2031,12 @@ class MineDiamond(Skill):
                         surveyed_bonus = True
                     partial_recovery = origin[1] <= _PARTIAL_BRANCH_Y and state.count("diamond") > initial
                     at_branch_level = branch_level == origin[1]
-                    can_branch = branches_done < _MAX_BRANCH_GROUPS and (
-                        at_branch_level or origin[1] <= _DEEP_BRANCH_Y or partial_recovery
-                        or (origin[1] <= _DIAMOND_MAX_GEN_Y and stairs >= DEEP_SHAFT_MIN_DROP)
+                    branch_room = branches_done < _MAX_BRANCH_GROUPS
+                    deep = origin[1] <= _DEEP_BRANCH_Y
+                    long_middle_descent = (
+                        _DEEP_BRANCH_Y < origin[1] <= _DIAMOND_MAX_GEN_Y and stairs >= DEEP_SHAFT_MIN_DROP
                     )
+                    deferred_branch = branch_room and long_middle_descent and not partial_recovery
                     stop_descent = origin != path[-1] or origin[1] <= _MIN_Y or at_branch_level
                     if not stop_descent:
                         if not stairs:
@@ -2052,16 +2059,15 @@ class MineDiamond(Skill):
                         directions = None
                     if step is None and not stop_descent:
                         step = yield from within_budget(
-                            down_step(origin, heading, recover_water=not can_branch,
+                            down_step(origin, heading, recover_water=not deep,
+                                      mark_water_recovery=not deep and branch_room
+                                      and (partial_recovery or long_middle_descent),
                                       ore_hint=downhill_ore if directions is None else None, directions=directions),
                             descending=True,
                         )
-                    if (step is None and can_branch
+                    if (step is None and branch_room and (at_branch_level or deep or partial_recovery)
                             and _cell(_safe_status(ex, state, "overworld")["pos"]) == path[-1] == origin):
-                        mark_extended_branch = branches_done >= 2 or origin[1] > -54
-                        branch_hits = yield from prospect_branch(origin, partial_recovery=partial_recovery)
-                        if branch_hits or branch_progress.advanced:
-                            branch_level = origin[1]
+                        if (yield from prospect_branch(origin, partial_recovery=partial_recovery)):
                             continue
                         if partial_recovery and not stop_descent and shelter is None:
                             card_hit("C-589", "正交鱼骨无可用落脚，回退干地绕洞")
@@ -2070,6 +2076,8 @@ class MineDiamond(Skill):
                         origin = _cell(status["pos"])
                         if origin == path[-1] and origin[1] > _DEEP_BRANCH_Y:
                             tip, original_heading = len(path) - 1, heading
+                            if deferred_branch:
+                                card_hit("C-841", f"Y={origin[1]} 下阶受阻，先核查绕洞及回退分叉")
                             if hollow_detours < _MAX_HOLLOW_DETOURS:
                                 hollow_detours += 1
                                 if hollow_detours == _MAX_HOLLOW_DETOURS:
@@ -2091,6 +2099,14 @@ class MineDiamond(Skill):
                                     tip, original_heading, prospect_lava,
                                 ), preserve_prospect=True)
                             origin = path[-1]
+                            if (step is None and deferred_branch
+                                    and _cell(_safe_status(ex, state, "overworld")["pos"]) == origin):
+                                if origin[1] > _PARTIAL_BRANCH_Y:
+                                    card_hit("C-841", f"Y={origin[1]} 绕洞和分叉不可用，浅于 {_PARTIAL_BRANCH_Y} 不开鱼骨")
+                                else:
+                                    card_hit("C-841", f"Y={origin[1]} 绕洞和分叉不可用，兜底开鱼骨")
+                                    if (yield from prospect_branch(origin, partial_recovery=False)):
+                                        continue
                     if step is None:
                         # Cuts or branch traversal may have exposed a new diamond at this stance.
                         descent_stopped = True
@@ -2452,7 +2468,7 @@ class MineDiamond(Skill):
         recover_water=True, exit_reserve=None, before_dig=None, ore_preserved=None,
         known_air=None, allow_cave_fallback=False, before_action=None, ore_hint=None,
         reasons=None, patch_guard=None, patch_air=None, fluid_guard=None,
-        directions=None,
+        directions=None, mark_water_recovery=False,
     ):
         x, y, z = origin
         dirs = directions or (heading, *(d for d in CARDINALS if d != heading))
@@ -2615,6 +2631,8 @@ class MineDiamond(Skill):
             and column_has_water(ex, [x + dx, y - 1, z + dz])
             for dx, dz in dirs
         ):
+            if mark_water_recovery:
+                card_hit("C-841", f"Y={y} 中层保留水障绕行，不提前切换鱼骨")
             picks = yield from _terrain_picks(ex, state, (), path=path, water_detour=True)
             recovered, new_heading = yield from plug_or_detour_water(
                 ex, state, origin, heading, allowed_picks=picks, visited=visited_columns, plug=False,

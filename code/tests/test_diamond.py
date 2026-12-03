@@ -2144,6 +2144,38 @@ class DiamondTests(unittest.TestCase):
                          [start, *route])
         self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], list(lower[-1]))
 
+    def test_middle_hollow_after_69_stairs_resumes_descent_before_fishbone(self):
+        for obstacle in ("air", "water"):
+            with self.subTest(obstacle=obstacle):
+                tip_y = -2
+                upper = [(x, 67 - x, 0) for x in range(1, 70)]
+                blocks = {(x, y, z): "deepslate" for x in range(66, 74)
+                          for y in range(-6, 2) for z in range(-2, 5)}
+                for x, y, z in [(0, 67, 0), *upper]:
+                    blocks[x, y - 1, z] = "stone"
+                    blocks.update({(x, y + dy, z): "air" for dy in (0, 1, 2)})
+                blocks.update({(69, -4, -1): "air", (69, -4, 1): "air", (70, -4, 0): obstacle})
+                if obstacle == "water":
+                    detour, lower, ore = (69, -2, 1), (69, -3, 2), (69, -2, 3)
+                else:
+                    detour, lower, ore = (70, -2, 0), (71, -3, 0), (71, -2, 1)
+                blocks[ore] = "deepslate_diamond_ore"
+                world = ProspectWorld(start=(0.5, 67.0, 0.5), blocks=blocks, exposures={lower: (ore,)})
+                ex, state = world.session()
+
+                steps = drive(MineDiamond(count=1), ex, state, max_steps=500)
+
+                moves = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
+                self.assertEqual(moves, [*upper, detour, lower])
+                self.assertEqual(state.count("diamond"), 1)
+                if obstacle == "air":
+                    blocked = next(row["result"]["reasons"] for row in steps
+                                   if row["op"] == "descent_blocked" and row["result"]["y"] == tip_y)
+                    self.assertEqual(blocked, dict(east="landing_air", south="landing_air",
+                                                   north="landing_air", west="visited"))
+                self.assertFalse(any(op == "find_blocks" and args["y"] == tip_y and args["radius"] == 6
+                                     and DIAMOND_ORES.intersection(args["types"]) for op, args in world.calls))
+
     def _midlevel_fork_world(self):
         upper = [(x, 24 - x, 0) for x in range(6)]
         fork = upper[3]
@@ -2710,26 +2742,38 @@ class DiamondTests(unittest.TestCase):
         self.assertTrue(any(op == "find_blocks" and args["y"] == y and args["radius"] == 6
                             and DIAMOND_ORES.intersection(args["types"]) for op, args in world.calls))
 
-    def test_twelve_stairs_into_diamond_band_can_switch_before_first_diamond(self):
-        y = -15
-        landings = [(x, y + 12 - x, 0) for x in range(1, 13)]
-        branch = (12, y, 1)
-        ore = (12, y + 1, 2)
-        blocks = {(x, by + dy, 0): "deepslate" for x, by, _ in landings for dy in (-1, 0, 1, 2)}
-        blocks.update({(x, by, z): "deepslate" for x in range(11, 14)
-                       for by in range(y - 1, y + 3) for z in (1, 2, 3)})
-        blocks.update({(0, y + 11, 0): "deepslate", ore: "deepslate_diamond_ore"})
-        world = ProspectWorld(start=(0.5, y + 12, 0.5), blocks=blocks, exposures={branch: (ore,)})
-        ex, state = world.session()
+    def test_middle_fishbone_requires_failed_bypasses_and_y_at_most_minus_16(self):
+        for y in (-15, -16):
+            with self.subTest(y=y):
+                landings = [(x, y + 12 - x, 0) for x in range(1, 13)]
+                branch, ore = (12, y, 1), (12, y + 1, 2)
+                blocks = {(x, by + dy, 0): "deepslate" for x, by, _ in landings for dy in (-1, 0, 1, 2)}
+                blocks.update({(x, by, z): "deepslate" for x in range(11, 14)
+                               for by in range(y - 1, y + 3) for z in (1, 2, 3)})
+                blocks.update({(0, y + 11, 0): "deepslate", ore: "deepslate_diamond_ore"})
+                world = ProspectWorld(start=(0.5, y + 12, 0.5), blocks=blocks, exposures={branch: (ore,)})
+                ex, state = world.session()
+                recovery = []
 
-        steps = drive(MineDiamond(count=1), ex, state)
+                def blocked_route(name):
+                    def blocked(*args, **kwargs):
+                        recovery.append(name)
+                        yield from ()
+                    return blocked
 
-        moves = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
-        self.assertEqual(moves, [*landings, branch])
-        self.assertEqual(state.count("diamond"), 1)
-        # 6 is the fishbone scan radius; the legacy hollow detour would target another stair.
-        self.assertTrue(any(op == "find_blocks" and args["y"] == y and args["radius"] == 6
-                            and DIAMOND_ORES.intersection(args["types"]) for op, args in world.calls))
+                # Force both dry routes to fail without editing the terrain available to the fishbone.
+                with (patch.object(MineDiamond, "_detour_around_hollow", blocked_route("detour")),
+                      patch.object(MineDiamond, "_fork_after_hollow", blocked_route("fork"))):
+                    if y == -15:
+                        with self.assertRaises(EnvBlocked):
+                            drive(MineDiamond(count=1), ex, state)
+                    else:
+                        drive(MineDiamond(count=1), ex, state)
+
+                self.assertEqual(recovery, ["detour", "fork"])
+                moves = [tuple(map(floor, args["pos"])) for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves, landings if y == -15 else [*landings, branch])
+                self.assertEqual(state.count("diamond"), int(y == -16))
 
     def test_prospect_budget_stops_before_second_cut(self):
         for branch in (False, True):
