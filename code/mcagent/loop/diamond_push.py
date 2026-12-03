@@ -176,9 +176,20 @@ def side_target_confirmed_reachable(goal, state, status, memo) -> str:
                for pos in memo.entity_landmark_positions(species, dimension=dim)):
             return ""
         return "附近未观察到可达的成对动物" if gid == "breed_an_animal" else "附近未实见可达的对应动物"
+    from ..skills.nether_return import overworld_return_needed
+
+    returning = bool(goal.requires_landmarks and overworld_return_needed(goal, state))
+    if returning and goal.skill == "brew_potion":
+        return ""  # The fortress supplies the rod; the brewing station is not a fortress target.
+    if returning:
+        dim = "overworld"
+    origins = memo.active_portals(dimension=dim) if returning else (origin,)
     for req in goal.requires_landmarks:
-        if not any(_near_unblocked(memo, dim, origin, pos, 48, block=True)
-                   for pos in memo.biome_or_landmark_positions(req, dimension=dim)):
+        if not any(
+            (any(_near_unblocked(memo, dim, at, pos, 48, block=True) for at in origins)
+             if origins else not memo.is_blocked(pos, dimension=dim))
+            for pos in memo.biome_or_landmark_positions(req, dimension=dim)
+        ):
             return f"附近没有已记录且未受阻的目标地标：{req}"
     return ""
 

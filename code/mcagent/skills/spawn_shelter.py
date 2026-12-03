@@ -930,10 +930,10 @@ class BuildSpawnShelter(Skill):
         if st.get("alive") is False:
             return "角色未存活，无法建造避难所"
         dim = bare(st.get("dimension") or "overworld").strip() or "overworld"
-        if dim not in ("overworld", "the_nether"):
+        if dim not in ("overworld", "the_nether", "nether"):
             return f"维度 {dim} 不支持避难所建造"
         stock = _blast_block_count(state)
-        if dim == "the_nether" and stock < _MIN_BUNKER_COBBLE:
+        if dim in ("the_nether", "nether") and stock < _MIN_BUNKER_COBBLE:
             return f"防爆建材不足（需至少 {_MIN_BUNKER_COBBLE} 块）"
         if dim == "overworld":
             pos = st.get("pos")
@@ -965,7 +965,7 @@ class BuildSpawnShelter(Skill):
             return False
         mode, dim = self.args["mode"], state_dim(state)
         if mode == "nether_bunker":
-            return dim == "the_nether"
+            return dim in ("the_nether", "nether")
         return mode == "tier1_shelter" and dim == "overworld"
 
     def run(self, ex: "Executor", state: "State"):
@@ -975,7 +975,7 @@ class BuildSpawnShelter(Skill):
             raise Replan("世界未就绪或角色未存活，停止建造避难所")
         dim, memo = state_dim(state), memo_for(state)
         if self.args["mode"] == "nether_bunker":
-            if dim != "the_nether":
+            if dim not in ("the_nether", "nether"):
                 raise Replan("nether_bunker 模式仅在下界执行")
             self._build_result = yield from build_nether_bunker_flow(ex, state, memo, skill_name=self.name)
             return

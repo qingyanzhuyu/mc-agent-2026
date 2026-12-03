@@ -48,6 +48,7 @@ from ..skills.nether_portal import (
     NETHER_BLOCK_REQUIREMENT, NETHER_FOOD_MIN, NETHER_FOOD_REQUIREMENT,
     nether_blast_block_shortfall, nether_preflight_missing,
 )
+from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_shelter import (
     NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
     is_night_pickaxe_window, is_night_shelter_window, pending_shelter_entry, safe_for_night_work,
@@ -2008,6 +2009,8 @@ class RulePlanner:
     def _diagnose_goal_skill(
         self, goal: GoalSpec, args: dict, state: State,
     ) -> tuple[Optional[Skill], str, Optional[float]]:
+        if overworld_return_needed(goal, state):
+            return self._diagnose_skill(ReturnToOverworld.name, {}, state)
         if goal.id == PICKAXE_PREP_GOAL:
             return self._diagnose_skill(goal.skill, args, state, pickaxe_prep=True)
         return self._diagnose_skill(goal.skill, args, state)
@@ -2259,7 +2262,8 @@ class RulePlanner:
                 card_hit("C-372", "采铁前一次补齐石器与熔炉")
                 return kit, "一次备齐开局石器与熔炉"
             ready = all(check_item_expr(state, expr) for expr in g.prereq_items)
-            if ready:
+            needs_return = overworld_return_needed(g, state)
+            if ready or needs_return:
                 rem_inst, rem_why, eff_args = self._apply_nether_preflight(state, g.skill, g.args_dict)
                 if rem_inst is not None:
                     self._last_selected_goal_id = g.id
@@ -2269,8 +2273,10 @@ class RulePlanner:
                 inst, why_not, remaining = self._diagnose_goal_skill(g, eff_args, state)
                 if inst is not None:
                     self._last_selected_goal_id = g.id
+                    if inst.name == ReturnToOverworld.name:
+                        return inst, f"先经下界门返回主世界，再推进 {g.id}"
                     return inst, f"推进目标 {g.id}（{g.title}）"
-                if remaining is None:
+                if remaining is None and not needs_return:
                     rec_inst, rec_why = self._recover_blocked_skill_prereq(g.skill, state)
                     if rec_inst is not None:
                         return rec_inst, rec_why
@@ -2278,7 +2284,7 @@ class RulePlanner:
                 if remaining is not None and cooling is None:
                     cooling = g.id, remaining
                 mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining)
-            if not ready or g.gather_when_blocked:
+            if not needs_return and (not ready or g.gather_when_blocked):
                 matched_fb = False
                 for req_expr, fb_skill, fb_args in _supplies(g, state, completed_advs=self.completed_advancements):
                     matched_fb = True
@@ -2314,7 +2320,7 @@ class RulePlanner:
         """Prioritize building a 3x3 blast-resistant portal bunker immediately after Nether arrival."""
         st = state.snapshot()
         dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower() or "overworld"
-        if dim != "the_nether":
+        if dim not in ("the_nether", "nether"):
             return None
         hostile = st.get("nearest_hostile") or {}
         hdist = 99.0
@@ -2332,6 +2338,8 @@ class RulePlanner:
         if nether_tier < 1 and _nether_blast_blocks(state) >= 20:
             nb_sk = self._try_make("build_spawn_shelter", {"mode": "nether_bunker"}, state)
             if nb_sk is not None:
+                if dim == "nether":
+                    card_hit("C-609", "nether 维度别名正确派发下界落点碉堡")
                 return PlanDecision(nb_sk, "rule", "刚入下界尚未建防恶魂碉堡，优先在传送门周圈建 3×3 圆石碉堡与应急箱")
         return None
 
@@ -2746,6 +2754,10 @@ class RulePlanner:
                 if self.target_goal:
                     card_hit("C-432", "重生缺装且近处有可取补给，保留目标并优先取箱")
                 return PlanDecision(wd, "rule", "重生/缺装回营地箱取装备")
+        if overworld_resupply_needed(state, st):
+            if (return_skill := self._try_make(ReturnToOverworld.name, {}, state)) is not None:
+                card_hit("C-609", "下界缺补给且主世界营地有存货，先派发返门")
+                return PlanDecision(return_skill, "rule", "先经下界门返回主世界营地补给")
         wood_block = self.environment_block(GatherWood.goal)
         if (not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked):
             scout = self._try_make("scout_island", {"radius": 12}, state)
@@ -3101,6 +3113,8 @@ class RulePlanner:
             return replace(urgent, objective_deferred=True) if urgent.skill is None else urgent
         inst, reason = self.expand_objective_skill(state)
         if inst is not None:
+            if inst.name == ReturnToOverworld.name:
+                card_hit("C-609", "主世界战役目标先执行返门，保留原目标")
             return self._gate_surface_dispatch(state, self._goal_decision(inst, reason))
         if (wait := _wait_for_mine_retry(state, self._last_expand_mine_retry)) is not None:
             return wait
@@ -3971,7 +3985,8 @@ class RulePlanner:
                     card_hit("C-372", "采铁前一次补齐石器与熔炉")
                     return self._goal_decision(kit, "一次备齐开局石器与熔炉")
                 ready = all(check_item_expr(state, expr) for expr in g.prereq_items)
-                if ready:
+                needs_return = overworld_return_needed(g, state)
+                if ready or needs_return:
                     rem_inst, rem_why, eff_args = self._apply_nether_preflight(state, g.skill, g.args_dict)
                     if rem_inst is not None:
                         self._last_selected_goal_id = g.id
@@ -3981,6 +3996,9 @@ class RulePlanner:
                     inst, _, remaining = self._diagnose_goal_skill(g, eff_args, state)
                     if inst is not None:
                         self._last_selected_goal_id = g.id
+                        if inst.name == ReturnToOverworld.name:
+                            card_hit("C-609", "规则队列的主世界目标先执行返门")
+                            return self._goal_decision(inst, f"先经下界门返回主世界，再推进 {g.id}")
                         if iron_cooling and g.id not in FIRST_IRON_GOALS:
                             card_hit("C-372", f"首镐环境冷却，推进支线 {g.id}")
                         return self._goal_decision(inst, f"推进目标 {g.id}（{g.title}）")
@@ -3988,7 +4006,7 @@ class RulePlanner:
                         cooling_goal_id = cooling_goal_id or g.id
                         shortest_cooldown = min(shortest_cooldown or remaining, remaining)
                         mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining)
-                if not ready or g.gather_when_blocked:
+                if not needs_return and (not ready or g.gather_when_blocked):
                     for req_expr, fb_skill, fb_args in _supplies(g, state, completed_advs=self.completed_advancements):
                         inst, why, remaining, owner = self._diagnose_supply(g, req_expr, fb_skill, fb_args, state)
                         if inst is not None:

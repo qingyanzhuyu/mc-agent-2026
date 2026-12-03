@@ -56,6 +56,7 @@ _UTILITY_SURVIVAL_SKILLS: frozenset[str] = frozenset({
 })
 _NON_OBJECTIVE_BUDGET_SKILLS = _UTILITY_SURVIVAL_SKILLS | {
     "night_shelter", "emergency_escape", "build_spawn_shelter", "heal_up", "sleep_in_bed",
+    "return_to_overworld",
 }
 
 

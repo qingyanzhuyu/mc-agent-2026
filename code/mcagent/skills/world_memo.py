@@ -1093,6 +1093,11 @@ class WorldResourceMemo:
         with self._lock:
             return bool(self._portals.get(dim))
 
+    def active_portals(self, *, dimension: str = "overworld") -> tuple[Cell, ...]:
+        """Return the recorded coordinates for the requested dimension only."""
+        with self._lock:
+            return tuple(self._portals.get(_norm_dim(dimension), ()))
+
     def _observe_biome_locked(self, dim: str, biome: str, cell: Cell, now: float) -> bool:
         """Promote a biome once, from short same-biome sample intervals or two observed chunks."""
         key = (dim, biome)
