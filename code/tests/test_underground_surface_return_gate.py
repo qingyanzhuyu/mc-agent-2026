@@ -195,6 +195,41 @@ class TerrainTreadTest(unittest.TestCase):
         self.assertEqual(attempts, [cut])
         self.assertEqual(self.gateway.reads, {cut: 1})
 
+    def test_pillar_skylines_reuse_section_reads_for_higher_landings(self):
+        origin = (15, 56, 0)
+        first, second = (16, 59, 0), (16, 63, 0)
+        roof = (15, 73, 0)
+        self.gateway.position = [15.5, 56, 0.5]
+        self.gateway.blocks.update(
+            {(15, 55, 0): "stone", roof: "stone", (16, 58, 0): "stone", (16, 62, 0): "stone",
+             (16, 83, 0): "stone"},
+        )
+        # Opaque geometry over both side landings, in a section not used for their footing.
+        self.gateway.section_names[(16, 83, 0)] = "occluded"
+        state = self.ex.state
+        state.refresh_status(self.client, max_age_s=0)
+        state.set_inventory({"items": [{"name": "cobblestone", "count": 20, "slot": 0}]})
+
+        self.assertEqual(surface_return._sky_obstruction(self.ex, origin), roof)
+        self.assertEqual(
+            surface_return._pillar_exit(self.ex, state, state.st, origin, roof, known=(first, second)), first,
+        )
+        # The higher landing's near roof shares the section already read for its stance.
+        self.assertEqual(self.gateway.sections[(1, 4, 0)], 1)
+        self.assertEqual(self.gateway.sections[(1, 5, 0)], 1)
+        self.assertFalse(self.gateway.reads)
+
+    def test_skyline_checks_waterlogging_before_ignoring_leaves(self):
+        leaf, roof = (0, 74, 0), (0, 76, 0)
+        self.gateway.blocks[roof] = "stone"
+        self.gateway.section_names[leaf] = "oak_leaves"
+        wet = {"name": "oak_leaves", "properties": {"waterlogged": True}}
+        dry = {"name": "oak_leaves", "properties": {"waterlogged": False}}
+        with patch.object(self.gateway, "block_at", side_effect=(dry, wet)):
+            self.assertEqual(surface_return._sky_obstruction(self.ex, (0, 72, 0)), roof)
+            self.assertEqual(surface_return._sky_obstruction(self.ex, (0, 72, 0)), leaf)
+        self.assertEqual(self.gateway.reads, {leaf: 2})
+
 
 class SurfaceReturnTest(unittest.TestCase):
     def setUp(self):

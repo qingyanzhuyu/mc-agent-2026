@@ -16,6 +16,7 @@ from .base import Skill, failure, rec
 from .items import bare, total_placeable
 from .registry import register
 from .sightline import Cell, block_cell, feet_pos
+from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS, has_terrain_view, section_names, terrain_block
 from .voxel_cache import get_cached_blocks
 from .world_memo import memo_for
 from .workstations import can_reclaim_station
@@ -211,19 +212,33 @@ class _MissingVoxels(Replan):
     pass
 
 
-def _sky_obstruction(ex, cell):
-    # §3.4 supplies blocks, not a sky flag. Revalidate the nearby roof every time.
+def _sky_obstruction(ex, cell, *, force=True):
+    # §3.4.1 provides geometry, not a sky flag. Scan upward and stop at the first roof.
     x, y, z = cell
-    low = y + 2
-    for lo in range(low, 320, 24):
-        cells = [(x, h, z) for h in range(lo, min(lo + 24, 320))]
-        blocks = get_cached_blocks(ex, cells, force=lo == low)
-        for p in cells:
-            block = blocks.get(p) or {}
+    lo = low = y + 2
+    client = ex.client
+    use_sections = has_terrain_view(client)
+    reason = "返表天空列读取区块段"
+    while lo < 320:
+        span = 16 - lo % 16 if use_sections else 24
+        hi = min(lo + span, 320)
+        cells = [(x, h, z) for h in range(lo, hi)]
+        refresh = force and lo < low + 24
+        if use_sections:
+            names = section_names(client, cells, reason=reason, dimension="overworld", force=refresh)
+            if names:
+                card_hit("C-594", "返表天空列使用区块段验证净空与顶板")
+            blocks = (terrain_block(client, p, reason=reason, names=names, force=refresh,
+                                    need_props=WATERLOGGABLE_OR_SNOW_PROPS) for p in cells)
+        else:
+            snapshots = get_cached_blocks(ex, cells, force=refresh)
+            blocks = (snapshots.get(p) or {} for p in cells)
+        for p, block in zip(cells, blocks):
             if not steps.name(block):
                 raise _MissingVoxels("返表天空列观测未完成")
             if not (steps.clear(block) or (steps.dry(block) and steps.name(block).endswith("_leaves"))):
                 return p
+        lo = hi
     return None
 
 
@@ -235,9 +250,17 @@ def _pillar_exit(ex, state, st, cell, obstruction, known=()):
     if limit < steps.MIN_PILLAR_RISE or not steps.pillar_threat_clear(st):
         return None
     known_exit = None
+    refreshed = set() if has_terrain_view(ex.client) else None
     for dest in steps.pillar_landings(ex, cell, limit, sky_open=obstruction is None):
+        column = dest[::2]
+        force = refreshed is None or column not in refreshed
+        if refreshed is not None:
+            if force:
+                refreshed.add(column)
+            else:
+                card_hit("C-594", "搭柱同列更高落点复用天空快照，不强刷")
         try:
-            if _sky_obstruction(ex, dest) is None:
+            if _sky_obstruction(ex, dest, force=force) is None:
                 return dest
         except _MissingVoxels:
             pass
