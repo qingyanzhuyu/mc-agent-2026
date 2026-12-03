@@ -1644,6 +1644,54 @@ class DiamondTests(unittest.TestCase):
         self.assertNotIn(iron, world.blocks)
         self.assertEqual(state.count("diamond"), 1)
 
+    def test_descent_rejoins_verified_treads_after_pick_restock_moves_back(self):
+        start = (0.5, 24.0, 0.5)
+        first, tip, lower = (1, 23, 0), (2, 22, 0), (3, 21, 0)
+        diamond = (3, 22, 1)
+        for missing_support in (False, True):
+            with self.subTest(missing_support=missing_support):
+                world = ProspectWorld(
+                    start=start,
+                    blocks={
+                        (0, 23, 0): "stone", diamond: "deepslate_diamond_ore",
+                        **{(x, y + dy, z): "stone" for x, y, z in (first, tip, lower)
+                           for dy in (-1, 0, 1, 2)},
+                    },
+                    exposures={lower: (diamond,)},
+                )
+                ex, state = world.session()
+
+                def restock(_ex, _state, **kwargs):
+                    if tuple(map(floor, world.st["pos"])) == tip:
+                        # Collecting the reclaimed table moves the bot two treads back.
+                        world.items[STONE], world.picks[STONE] = 1, 100
+                        world.st["pos"] = list(start)
+                        if missing_support:
+                            world.blocks.pop((2, 21, 0))
+                            world.invalidate_block_cache((2, 21, 0))
+                        return True
+                    yield from ()
+                    return False
+
+                with patch("mcagent.skills.diamond.restock_conservation_pick", new=restock):
+                    if missing_support:
+                        with self.assertRaisesRegex(Replan, "备镐后未能安全返回阶梯末端"):
+                            drive(MineDiamond(count=1), ex, state)
+                    else:
+                        drive(MineDiamond(count=1), ex, state)
+
+                moves = [tuple(map(floor, req["pos"])) for op, req in world.calls if op == "move_to"]
+                cuts = [req for op, req in world.calls
+                        if op == "dig" and (req["pos"][0], req["pos"][2]) == (lower[0], lower[2])]
+                if missing_support:
+                    self.assertEqual(moves, [first, tip, first])
+                    self.assertFalse(cuts)
+                else:
+                    self.assertEqual(moves, [first, tip, first, tip, lower])
+                    self.assertEqual([(tuple(req["pos"]), req["stance"]) for req in cuts],
+                                     [((3, y, 0), tip) for y in (23, 22, 21)])
+                    self.assertEqual(state.count("diamond"), 1)
+
     def test_descent_redstone_quota_is_independent_of_gold_spare_pick_gate(self):
         gold, redstone, diamond = (1, -53, 1), (1, -53, -1), (2, -53, 0)
         ores = {gold: "deepslate_gold_ore", redstone: "deepslate_redstone_ore"}

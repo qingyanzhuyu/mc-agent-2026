@@ -2503,7 +2503,7 @@ class MineDiamond(Skill):
         column = (landing[0], landing[2])
         cuts = tuple(_above(landing, dy) for dy in (0, 1, 2))
         visited_columns.add(column)
-        if _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
+        if origin != path[-1] or _cell(_safe_status(ex, state, "overworld")["pos"]) != origin:
             return None
         if (initial_observed is not None
                 and initial_observed.origin == origin and initial_observed.landing == landing
@@ -2518,7 +2518,37 @@ class MineDiamond(Skill):
             if observed is None:
                 return None
         names = [_dry_name(observed[cell]) for cell in cuts]
+        scope, epoch = state.world_scope(), ex._preempt_epoch
         picks = yield from _terrain_picks(ex, state, names, path=path, cuts=cuts, exit_reserve=exit_reserve)
+        status = _safe_status(ex, state, "overworld")
+        if not _same_descent_context(ex, state, scope, epoch):
+            raise Replan("采钻下阶备镐期间角色状态变化或安全抢占")
+        actual = _cell(status["pos"])
+        if actual != origin:
+            # Reclaiming the table can walk back up the shaft to collect it.
+            error = f"采钻备镐后未能安全返回阶梯末端: actual={actual} expected={origin}"
+            start = next((i for i in range(len(path) - 2, -1, -1) if path[i] == actual), None)
+            if start is None:
+                raise Replan(error)
+            src = tuple(status["pos"])
+            for i in range(start, len(path) - 1):
+                target = path[i + 1]
+                if not _stair_edge(path[i], target):
+                    raise Replan(error)
+                dest = _center(target)
+                if not (yield from _walk_edge(
+                    ex, state, src, dest, dim="overworld", scope=scope, epoch=epoch, single_step=True,
+                    reason="diamond_restock_rejoin",
+                )):
+                    raise Replan(error)
+                src = dest
+            status = _safe_status(ex, state, "overworld")
+            if _cell(status["pos"]) != origin or not _same_descent_context(ex, state, scope, epoch):
+                raise Replan(error)
+            card_hit("C-892", "备镐移位后沿核验过的干阶回到下探末端")
+            observed = _observe_excavation(ex, origin, cuts, path, landing=landing, force=True)
+            if observed is None or names != [_dry_name(observed[cell]) for cell in cuts]:
+                raise MineStepUnsafe("cut", "返回阶梯末端后原开凿列已变化，重新选向")
 
         def guard_fork_action(status, _cell_to_cut):
             if _cell(status["pos"]) != origin:
