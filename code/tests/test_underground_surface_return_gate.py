@@ -1260,6 +1260,62 @@ class SurfaceReturnTest(unittest.TestCase):
                     self.assertEqual(world.cuts, [*first_wall, *second_wall, (2, 61, 0)])
                     self.assertEqual(world.moves, [ENTRY, first, second, exit_pos])
 
+    def test_worn_pick_restock_opens_five_column_bypass_beneath_water(self):
+        route = tuple((x + 0.5, 45, 0.5) for x in range(6)) + ((6.5, 46, 0.5),)
+        walls = [(x, y, 0) for x in range(1, 6) for y in (45, 46)]
+        recess = (0, 46, -1)
+        blocks = {
+            **{(x, 44, 0): "stone" for x in range(6)},
+            **{(x, 47, 0): "stone" for x in range(1, 6)},
+            **{(x, 48, 0): "water" for x in range(5)},
+            **dict.fromkeys(walls, "stone"),
+            (0, 47, 0): "water", (6, 45, 0): "stone",
+            **dict.fromkeys((recess, (0, 45, -1), (0, 47, -1),
+                             (0, 46, -2), (1, 46, -1), (-1, 46, -1)), "stone"),
+        }
+
+        class BypassWorld(ExitWorld):
+            def inventory(self, timeout=10):
+                inv = super().inventory(timeout)
+                for entry in inv["items"]:
+                    if entry["name"] == "wooden_pickaxe":
+                        entry["durability"] = [6, 59]
+                    elif entry["name"] == "stone_pickaxe" and entry["count"] == 2:
+                        entry["count"] = 1
+                if self.items["stone_pickaxe"] == 2:
+                    inv["items"].append({"name": "stone_pickaxe", "count": 1, "slot": len(self.items),
+                                         "durability": [131, 131]})
+                return inv
+
+        materials = {"spruce_log": 3, "stick": 4, "cobblestone": 423, "stone_pickaxe": 1}
+        for stone_left, wood_count, restock in ((7, 1, True), (19, 0, False), (14, 1, False)):
+            with self.subTest(stone_left=stone_left):
+                world = BypassWorld(blocks, {**materials, "wooden_pickaxe": wood_count},
+                                    start=route[0], route=route)
+                world.pick_left = stone_left
+                ex, state = world.session()
+                surface_return.remember_underground(state)
+                if stone_left == 14:  # Total wear budget is exactly 20, though no single pick covers the route.
+                    with self.assertRaisesRegex(EnvBlocked, "工位：无需补镐"):
+                        drive(ReturnToSurface(), ex, state)
+                    self.assertFalse(world.placed)
+                    self.assertFalse(world.cuts)
+                    continue
+
+                records = drive(ReturnToSurface(), ex, state)
+
+                self.assertEqual(records[-1]["op"], "surface_confirmed")
+                self.assertEqual(world.moves, list(route[1:]))
+                crafts = [args["item"] for op, args in world.calls if op == "craft"]
+                self.assertEqual(crafts, ["spruce_planks", "crafting_table", "stone_pickaxe"] if restock else [])
+                self.assertEqual(world.placed, [("crafting_table", recess)] if restock else [])
+                self.assertEqual(world.cuts, ([recess, recess] if restock else []) + walls + [(5, 47, 0)])
+                if restock:
+                    restored = next(i for i, r in enumerate(records) if r["op"] == "mine_pick_restored")
+                    first_move = next(i for i, r in enumerate(records) if r["op"] == "move_to")
+                    self.assertLess(restored, first_move)
+                    self.assertEqual(world.blocks.get(recess, "air"), "air")
+
     def test_sandstone_bypass_finds_stair_six_columns_away(self):
         route = tuple((x + 0.5, 58, 0.5) for x in range(7)) + ((7.5, 59, 0.5),)
         blocks = {(x, 57, 0): "sandstone" for x in range(7)}

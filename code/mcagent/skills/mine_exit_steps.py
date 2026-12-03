@@ -51,6 +51,7 @@ _PILLAR_READ_LAYERS = 4
 _MIN_ASCENT_RUN = 3
 _MAX_ASCENT_RUN = 4
 LEVEL_BYPASS_HOPS = 8
+_BYPASS_PICK_BUDGET = 20
 _LEVEL_ESCAPE_HOPS = 4
 _LEVEL_ESCAPE_PICK = 16
 LAST_LINK_ROCK = mine_return._TABLE_RECESS_ROCK | {
@@ -185,6 +186,11 @@ def has_exit_pick(stock, hard):
         return bool(capable_picks(stock, hard))
     # With no visible short tread, a healthy stone-or-better pick is enough.
     return any(item in STONE_OR_BETTER_PICKS and (left is None or left > PICK_RESERVE) for item, left in stock)
+
+
+def has_bypass_pick_budget(stock):
+    """Treat unknown wear as unproven shortage, as for a single exit tread."""
+    return sum(left if left is not None else _BYPASS_PICK_BUDGET for _, left in stock) >= _BYPASS_PICK_BUDGET
 
 
 def capable_picks(stock, hard, *, reserve=PICK_RESERVE):

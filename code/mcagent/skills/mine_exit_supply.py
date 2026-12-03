@@ -40,9 +40,10 @@ def _reachable(ex, st, table, blocks):
 
 
 class Supply:
-    def __init__(self, ex, state, st, hard, reserved, failed, *, entries, approaches):
+    def __init__(self, ex, state, st, hard, reserved, failed, *, entries, approaches, for_bypass=False):
         self.ex, self.state, self.st, self.reserved, self.failed = ex, state, st, reserved, failed
         self.hard = hard
+        self.for_bypass = for_bypass
         self.entries, self.approaches = entries, approaches
         self.tables = None
         self.blocks = {}
@@ -54,11 +55,16 @@ class Supply:
         ore = min((n for n in self.hard if required_picks_for_ore(n)),
                   key=lambda n: len(required_picks_for_ore(n)), default="")
         self.item, self.costs, self.can_place, _ = mine_return._exit_recipe(state, ore)
+        if for_bypass and self.item != "stone_pickaxe":
+            self.item, self.can_place = None, False
         if self.item and craft_window_backoff_reason(state, self.item):
             self.item = None
 
     def covered(self):
-        return steps.has_exit_pick(steps.pick_stock(self.state), self.hard)
+        stock = steps.pick_stock(self.state)
+        if self.for_bypass:
+            return steps.has_bypass_pick_budget(stock)
+        return steps.has_exit_pick(stock, self.hard)
 
     def read(self, cells, *, snapshot=None):
         blocks = steps.read(self.ex, cells, snapshot=snapshot)

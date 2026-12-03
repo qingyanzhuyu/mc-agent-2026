@@ -75,6 +75,7 @@ class _Hold:
     no_route_with_pick: bool = False
     stalled_band: _TreadBand | None = None
     cell_retry_at: float | None = None
+    for_bypass: bool = False
 
     @property
     def released(self) -> bool:
@@ -494,9 +495,9 @@ def _remember_route(state, mine):
     mine.reserved.update(mine.entries)
 
 
-def _worksites(ex, state, st, hard, mine):
+def _worksites(ex, state, st, hard, mine, *, for_bypass=False):
     return supply.Supply(ex, state, st, hard, mine.reserved, mine.failed_work,
-                         entries=mine.entries, approaches=mine.approaches)
+                         entries=mine.entries, approaches=mine.approaches, for_bypass=for_bypass)
 
 
 def _near_shaft(state, cell):
@@ -521,7 +522,7 @@ def _hold_changed(ex, state, st, cell, mine, hold):
     if hold.inventory != state.inventory:
         return True
     if hold.worksites:
-        station = _worksites(ex, state, st, hold.hard, mine)
+        station = _worksites(ex, state, st, hold.hard, mine, for_bypass=hold.for_bypass)
         work_changed = any(station.at(p, actual=p == cell) != job for p, job in hold.worksites.items())
         return work_changed and station.complete
     return False
@@ -1010,6 +1011,7 @@ class ReturnToSurface(Skill):
             station = None
             hard = ()
             need_pick = False
+            for_bypass = False
             reserve = steps.PICK_RESERVE
             last_link = False
             if not route:
@@ -1054,6 +1056,15 @@ class ReturnToSurface(Skill):
                             relocated.add(endpoint.dest)
                             if len(relocated) == 4:
                                 card_hit("C-616", "继续第四次干燥换柱")
+                if (not route and job is None and not need_pick and not hard
+                        and len(relocated) < _RELOCATION_LIMIT and not steps.has_bypass_pick_budget(stock)):
+                    # A pick that covers one tread can still be too worn to cut a whole bypass.
+                    need_pick = for_bypass = True
+                    if repairs < _REPAIR_LIMIT:
+                        station = _worksites(ex, state, st, hard, mine, for_bypass=True)
+                        job = station.at(cell, actual=True)
+                        if job is None and station.item:
+                            route, job, _ = search.open_route(cell, reconnect=True, worksite=station.at)
                 if not route and job is None and station and not mine.last_link_used:
                     route, job = _last_link(ex, search, cell, candidates, station)
                     if route:
@@ -1102,6 +1113,8 @@ class ReturnToSurface(Skill):
                 repairs += 1
                 try:
                     yield from supply.craft_pick(guard, cell, job, station, mine.temporary)
+                    if for_bypass:
+                        card_hit("C-889", "常规短阶和平绕均不可用时补造石镐，重新搜索平绕")
                     card_hit("C-105", "到达安全工位并确认替换镐入包")
                 except (ApiError, Replan) as err:
                     if (job.table in mine.temporary or mine_return._is_preemption(err)
@@ -1131,5 +1144,5 @@ class ReturnToSurface(Skill):
                               state.inventory, hard, station.checked if station else {},
                               failed_open=search.failed_open, no_resupply=no_resupply,
                               no_route_with_pick=observed and not need_pick, stalled_band=stalled_band,
-                              cell_retry_at=next_cell_retry(state, search.blocks)))
+                              cell_retry_at=next_cell_retry(state, search.blocks), for_bypass=for_bypass))
         raise Replan("地下矿道尚未返表，从已核验落点继续")
