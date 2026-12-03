@@ -44,6 +44,10 @@ def remedy_for(skill_name: str, reason: str, error: BaseException | Mapping | No
     code = str(detail.get("code") or getattr(error, "code", "")).lower()
     if code in ("interrupted", "dead", "not_connected", "server_changed") or "抢占" in reason:
         return None
+    # Placing an empty furnace cannot recover output from an existing lease.
+    if pred == "leased_furnace_reachable" or "未到达交互距离" in reason or "接近格仍在退避" in reason:
+        card_hit("C-815", "租约炉接近失败不派工位补救")
+        return None
     if skill_name == "build_spawn_shelter" and "平坦" in reason and "地基" in reason:
         condition = "pit"
     elif skill_name == "descend_canopy" and ("树冠脱困短阶" in reason or "安全落点" in reason):

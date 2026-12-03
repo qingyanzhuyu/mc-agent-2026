@@ -1203,8 +1203,9 @@ def _approach_furnace(
         return stance
     if _furnace_cell_blocked(state, "move_to", pos):
         if lease is not None:
+            card_hit("C-815", "租约炉接近格退避不再报缺炉")
             raise EnvBlocked(
-                f"租约炉 {pos} 接近格仍在退避", missing_predicate="station_ready:furnace",
+                f"租约炉 {pos} 接近格仍在退避", missing_predicate="leased_furnace_reachable",
                 searched_volume=f"从 {origin} 至租约炉位 {tuple(pos)} 的接近路线",
                 wake_on="cooldown", retry_after_s=SmeltIron.cooldown_s,
             )
@@ -1262,8 +1263,9 @@ def _approach_furnace(
         if reason != "unreachable_recent":
             book.record_iron_pickup_failure(lease, origin=origin)
         # Keep the usual retry delay; a stance-only wake could strand a deferred lease.
+        card_hit("C-815", "未进入租约炉交互范围不再报缺炉")
         raise EnvBlocked(
-            message, missing_predicate="station_ready:furnace",
+            message, missing_predicate="leased_furnace_reachable",
             searched_volume=f"从 {origin} 至租约炉位 {tuple(pos)} 的接近路线",
             wake_on="cooldown", retry_after_s=SmeltIron.cooldown_s,
         ) from err

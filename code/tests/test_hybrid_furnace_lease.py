@@ -651,6 +651,7 @@ class HybridFurnaceTests(unittest.TestCase):
         with patch("mcagent.skills.iron.move_or_fallback", side_effect=cached_miss):
             with self.assertRaises(EnvBlocked) as blocked:
                 drive(SmeltIron(collect_only=True), ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "leased_furnace_reachable")
         self.assertEqual(blocked.exception.wake_on, "cooldown")
         self.assertIs(book.get_lease(FURNACE), lease)
         self.assertEqual((lease.pickup_failures, lease.ready_at), (0, 0.0))

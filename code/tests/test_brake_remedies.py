@@ -256,11 +256,30 @@ class DispatchRemedyTests(unittest.TestCase):
             ("descend_canopy", "没有可确认的树冠脱困短阶或安全落点", None, "leaves"),
             ("smelt_copper", "缺少可验证工位", {"missing_predicate": "station_ready:crafting_table"}, "crafting_table"),
             ("smelt_copper", "附近没有可达空炉或安全放炉位", None, "furnace"),
+            ("smelt_iron", "背包缺熔炉，附近及台账没有可用的熔炉",
+             {"missing_predicate": "station_ready:furnace"}, "furnace"),
         )
         for skill, reason, error, condition in cases:
             with self.subTest(condition=condition):
                 self.assertEqual(remedy_for(skill, reason, error), ("remedy_condition", {"condition": condition}))
         self.assertIsNone(remedy_for("build_spawn_shelter", "背包已满", ApiError("inventory_full")))
+
+    def test_second_lease_approach_failure_does_not_queue_a_remedy(self):
+        cases = (
+            ("熔炉 [1, 2, 3] 未到达交互距离", "station_ready:furnace"),
+            ("租约炉 [1, 2, 3] 接近格仍在退避", "station_ready:furnace"),
+            ("接近租约炉的落点不稳", "leased_furnace_reachable"),
+        )
+        for reason, predicate in cases:
+            with self.subTest(reason=reason, predicate=predicate):
+                _, state = GridWorld().session()
+                error = EnvBlocked(reason, missing_predicate=predicate, searched_volume="租约炉接近路线",
+                                   wake_on="cooldown", retry_after_s=30)
+                for now in (10.0, 40.0):
+                    self.assertIsNone(record_failure(
+                        state, "smelt_iron", "env_blocked", "env_blocked", reason, error, now=now,
+                        args={"collect_only": True},
+                    ))
 
     def test_second_failure_dispatches_the_internal_remedy_with_live_gate(self):
         world = _StationWorld(blocks=_flat_terrain(radius=2), items={"crafting_table": 1})
