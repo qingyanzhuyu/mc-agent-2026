@@ -73,7 +73,10 @@ class TripWorld(ProspectingWorld):
         self.items[item] = self.items.get(item, 0) + gained
         return {'crafted': item, 'gained': gained}
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tool is not None:
+            self._need(tool)
+            self.held = tool
         name = self.blocks[tuple(pos)]
         if name == 'gold_ore':
             assert self.held == 'iron_pickaxe'
@@ -81,6 +84,8 @@ class TripWorld(ProspectingWorld):
             assert self.held == 'stone_pickaxe' and not collect and self.uses > 0
             self.uses -= 1
         result = GridWorld.dig(self, pos, collect=False, stop_on=stop_on)
+        if tool is not None:
+            result["tool"] = tool
         if drop := {'coal_ore': 'coal', 'gold_ore': 'raw_gold', 'iron_ore': 'raw_iron'}.get(name):
             self.items[drop] = self.items.get(drop, 0) + 1
             result['gained'] = {drop: 1}

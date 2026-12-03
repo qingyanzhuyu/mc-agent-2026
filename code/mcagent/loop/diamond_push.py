@@ -42,7 +42,8 @@ _MIN_PICK_USES = 80
 
 
 POST_IRON_CORE_ORDER = (
-    "iron_tools", "obtain_armor", "mine_diamond", "shiny_gear", "prep_diamond_pickaxe",
+    "iron_tools", "mine_diamond", "shiny_gear", "obtain_armor",  # card_hit: 无（仅调整静态核心目标顺序）
+    "prep_diamond_pickaxe",
     "summon_iron_golem",
     "form_obsidian", "enter_the_nether", FULL_DIAMOND_ARMOR,
 )

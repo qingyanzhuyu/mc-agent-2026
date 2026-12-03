@@ -16,6 +16,7 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State, _move_coordinate, safety_proximity_hostile
 from .base import failure, rec
 from .block_table import NAV_STATE_BLOCKS
+from .camp_plan import empty_slot_count
 from .field import settle_local_status
 from .iron_trip import _trip_hostile_position
 from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, pick_placeable
@@ -33,6 +34,7 @@ from .mining_terrain import (
 from .nav import NavRouteBlocked, _move_hop, is_hop_cluster_blocked, move_segmented, overlaps_player_aabb
 from .observations import fire_landing_blocked
 from .ore_ledger import (
+    IRON_OR_BETTER_PICK_ORDER,
     _hurt as _ore_sweep_hurt,
     _interrupted as _ore_sweep_interrupted,
     _safe_status as _ore_sweep_safe_status,
@@ -41,6 +43,7 @@ from .ore_ledger import (
     ores_for_dimension,
     record_ore_observations,
 )
+from .pick_budget import IRON_PICK_INGOTS, iron_pick_entries
 from .sightline import (
     DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist,
     ray_clear_to_point, voxel_line_cells,
@@ -51,6 +54,7 @@ from .world_memo import memo_for
 _LOG = logging.getLogger(__name__)
 
 Cell = tuple[int, int, int]
+SideOreSweep = Callable[[Cell, Collection[Cell], Sequence[Mapping[str, Any]]], Generator[dict, None, int]]
 IRON_LAYER_Y, DIAMOND_LAYER_Y = 16, -58
 DEEP_SHAFT_MAX_Y = 32
 DEEP_SHAFT_MIN_DROP = 12
@@ -59,6 +63,10 @@ HERRINGBONE_RIB_SPACING = 3
 BONUS_BRANCH_ORES: tuple[str, ...] = (
     "coal_ore", "deepslate_coal_ore", "lapis_ore", "deepslate_lapis_ore", "redstone_ore", "deepslate_redstone_ore",
 )
+_SIDE_IRON = frozenset(("iron_ore", "deepslate_iron_ore", "raw_iron_block"))
+_SIDE_GOLD = frozenset(("gold_ore", "deepslate_gold_ore", "raw_gold_block"))
+DESCENT_SIDE_ORES = _SIDE_IRON | _SIDE_GOLD | frozenset(BONUS_BRANCH_ORES)
+_CHEAP_SIDE_PICKS = ("stone_pickaxe", "copper_pickaxe")
 PLACE_EYE_REACH: float = DIG_EYE_REACH
 _NATURAL_CAVE_AIR: frozenset[str] = frozenset({"cave_air"})
 _SOLID_ENCLOSURE: frozenset[str] = SOLID_SUPPORT | frozenset({"bedrock", "obsidian", "netherrack", "basalt", "blackstone"})
@@ -1081,6 +1089,47 @@ def plug_or_detour_water(
             return False, (dx, dz)
     return False, (dx, dz)
 
+
+def sweep_descent_side_ores(
+    ex: Executor, state: State, *, origin: Cell, protected: Collection[Cell],
+    target_ores: Collection[str], eligible_ores: Collection[str], allowed_picks: Collection[str],
+    min_high_uses: int, blocks: Sequence[Mapping[str, Any]] | None = None,
+    before_dig: BeforeMiningDig | None = None, skip_ore: Callable[[Cell], bool] | None = None,
+) -> Generator[dict, None, int]:
+    """Dig exposed ore from the landing; use the ledger's dry paths only for pickup."""
+    def side_picks(name: str) -> tuple[str, ...]:
+        if empty_slot_count(state) == 0:
+            return ()
+        kind = ore_category(name)
+        if kind == "coal_ore":
+            return _CHEAP_SIDE_PICKS if state.count("coal") + state.count("charcoal") < 2 else ()
+
+        high = tuple((pick, qty, uses) for pick, qty, uses in iron_pick_entries(state, include_offhand=False)
+                     if pick in allowed_picks and uses is not None and uses > 0)
+        total = sum(qty * uses for _, qty, uses in high)
+        # §4.2 can keep the held instance even when another same-name pick has more wear left.
+        strong = tuple(pick for pick in IRON_OR_BETTER_PICK_ORDER
+                       if any(p == pick for p, _, _ in high)
+                       and all(uses > 1 for p, _, uses in high if p == pick)) if total > min_high_uses else ()
+        if kind == "iron_ore":
+            iron_supply = state.count("iron_ingot") + state.count("raw_iron") + 9 * state.count("raw_iron_block")
+            return (*_CHEAP_SIDE_PICKS, *strong) if iron_supply < IRON_PICK_INGOTS else _CHEAP_SIDE_PICKS
+        if kind == "diamond_ore":
+            return strong
+        if not high:
+            return ()
+        spare = sum(qty for _, qty, uses in high if uses > 1) >= 2
+        surplus = tuple(p for p in strong if p != "iron_pickaxe" or spare)
+        return (*_CHEAP_SIDE_PICKS, *surplus) if kind == "lapis_ore" else surplus
+
+    return (yield from mine_reachable_ores_and_record(
+        ex, state, blocks=blocks, allow_scan=blocks is None, scan_radius=5, dimension="overworld",
+        excluded=protected, target_ores=target_ores, eligible_ores=eligible_ores, allowed_picks=allowed_picks,
+        allow_step=False, pickup_origin=origin, max_mine=6, pick_order=side_picks,
+        before_dig=before_dig, skip_ore=skip_ore,
+    ))
+
+
 def _scan_and_collect_bonus(
     ex: Executor, state: State, st: dict, cur_cell: Cell, *,
     target_ores: Collection[str], bonus_ores: Collection[str],
@@ -1089,6 +1138,7 @@ def _scan_and_collect_bonus(
     skip_target: Callable[[Cell], bool] | None,
     excluded_bonus_ores: Collection[str],
     solid: frozenset[str], protected: Collection[Cell], before_dig: BeforeMiningDig | None,
+    side_sweep: SideOreSweep | None,
 ) -> Generator[dict, None, tuple[list[list[int]], bool]]:
     """Return target hits and whether the bonus sweep changed the terrain."""
     types = list(dict.fromkeys([*target_ores, *bonus_ores, *ores_for_dimension(dimension)]))
@@ -1150,12 +1200,14 @@ def _scan_and_collect_bonus(
     edited = False
     missed_ore = miss_code = miss_error = None
     try:
-        for step in mine_reachable_ores_and_record(
-            ex, state, blocks=blocks_list, dimension=dim, excluded=bonus_excluded,
-            target_ores=target_set, allowed_picks=allowed_picks, max_mine=8, allow_step=True,
-            step_radius=6.0, vein_cap=12, before_dig=guard if before_dig is not None else None,
-            excluded_bonus_ores=excluded_bonus_ores,
-        ):
+        flow = (side_sweep(cur_cell, bonus_excluded, blocks_list) if side_sweep is not None
+                else mine_reachable_ores_and_record(
+                    ex, state, blocks=blocks_list, dimension=dim, excluded=bonus_excluded,
+                    target_ores=target_set, allowed_picks=allowed_picks, max_mine=8, allow_step=True,
+                    step_radius=6.0, vein_cap=12, before_dig=guard if before_dig is not None else None,
+                    excluded_bonus_ores=excluded_bonus_ores,
+                ))
+        for step in flow:
             swept = True
             if step.get("op") == "dig" and (pos := step.get("pos")) is not None:
                 tried_bonus.add(block_cell(pos))
@@ -1163,7 +1215,10 @@ def _scan_and_collect_bonus(
                 if isinstance(result, Mapping) and bare(result.get("dug")) == step.get("item"):
                     edited = True
                     if not result.get("warning"):
-                        card_hit("C-237", "沿已核验短路顺采支道伴生矿")
+                        if side_sweep is not None:
+                            card_hit("C-593", "支道从落脚格顺采伴生矿")
+                        else:
+                            card_hit("C-237", "沿已核验短路顺采支道伴生矿")
             elif step.get("op") == "place":
                 edited = True
             elif (ore_pos := step.get("ore_pos")) is not None:
@@ -1231,6 +1286,7 @@ def branch_mine_level(
     excluded_bonus_ores: Collection[str] = (),
     heading_override: tuple[int, int] | None = None,
     progress: BranchProgress | None = None,
+    side_sweep: SideOreSweep | None = None,
 ) -> Generator[dict, None, list[list[int]]]:
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
@@ -1307,6 +1363,7 @@ def branch_mine_level(
             collect_bonus=collect_bonus, skip_target=skip_target,
             excluded_bonus_ores=excluded_bonus_ores,
             solid=solid, before_dig=before_dig,
+            side_sweep=side_sweep,
             protected=protected_shaft | {
                 (x, y + dy, z) for x, y, z in known_air_cells for dy in (-1, 0, 1)
             } if collect_bonus else protected_shaft,

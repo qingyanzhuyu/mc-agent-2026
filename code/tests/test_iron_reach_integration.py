@@ -59,8 +59,14 @@ class _ReachIronWorld(GridWorld):
             ][:limit]
         }
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tool is not None:
+            self._need(tool)
+            if self.track_held:
+                self.st["held"] = {"name": tool}
         result = super().dig(pos, collect=collect, stop_on=stop_on)
+        if tool is not None:
+            result["tool"] = tool
         name = result["dug"]
         if name in ("iron_ore", "deepslate_iron_ore", "coal_ore", "deepslate_coal_ore"):
             if collect:

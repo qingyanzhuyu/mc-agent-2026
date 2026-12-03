@@ -30,6 +30,7 @@ from mcagent.skills.iron import (
 )
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
+from mcagent.skills.iron_trip import MIN_EXIT_USES
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
     branch_mine_level, column_has_water, horizontal_step, navigate_to_shaft, safe_horizontal_cell,
@@ -166,6 +167,50 @@ class ProspectingWorld(IronWorld):
         return result
 
 
+class LandingSweepWorld(ProspectingWorld):
+    """Expose side ores after a real stair cut; optionally delay the diamond until pickup."""
+
+    def __init__(self, ores, *, picks, y=42, blocks=None, items=None, views=None, delayed_diamond=None):
+        self.landing = (1, y - 1, 0)
+        self.landing_pos = [1.5, float(y - 1), 0.5]
+        floor = {(0, y - 1, 0): "stone", (1, y - 2, 0): "stone"}
+        super().__init__(blocks=floor | {self.landing: "stone"} | ores | (blocks or {}),
+                         items={**{pick: len(uses) for pick, uses in picks.items()},
+                                "charcoal": 1, **(items or {})},
+                         exposed_after=dict.fromkeys(ores, self.landing), views=views)
+        self.st["pos"][1] = float(y)
+        self.pick_uses = picks
+        self.delayed_diamond = delayed_diamond
+        self.pending_diamond = None
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        rows = [row for row in inv["items"] if row["name"] not in self.pick_uses]
+        for pick, uses in self.pick_uses.items():
+            for life in uses:
+                rows.append({"name": pick, "count": 1, "slot": len(rows), "durability": [life, 250]})
+        inv["items"] = rows
+        return inv
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        receipt = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+        self.calls[-1][1].update(stance=tuple(self.st["pos"]), on_ground=self.st["on_ground"])
+        if tuple(pos) == self.delayed_diamond:
+            self.pending_diamond = (pos[0], self.landing[1], pos[2])
+        elif drop := {"diamond_ore": "diamond", "gold_ore": "raw_gold"}.get(receipt["dug"]):
+            self.items[drop] = self.items.get(drop, 0) + 1
+            receipt["gained"] = {drop: 1}
+        return receipt
+
+    def move_to(self, *args, pos=None, rng=1, **kwargs):
+        receipt = super().move_to(*args, pos=pos, rng=rng, **kwargs)
+        self.calls[-1][1]["range"] = rng
+        if block_cell(receipt["pos"]) == self.pending_diamond:
+            self.items["diamond"] = self.items.get("diamond", 0) + 1
+            self.pending_diamond = None
+        return receipt
+
+
 class SnowProspectingWorld(ProspectingWorld):
     def __init__(self):
         # The scripted scan lists exposed surface blocks before hidden rock.
@@ -195,8 +240,8 @@ class SnowProspectingWorld(ProspectingWorld):
         next(row for row in inv["items"] if row["name"] == "stone_pickaxe")["durability"] = [131, 131]
         return inv
 
-    def dig(self, pos, collect=True, *, stop_on=None):
-        result = super().dig(pos, collect=collect, stop_on=stop_on)
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        result = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
         if result["dug"] in ("snow", "snow_block"):
             result["warning"] = "Tool may not harvest drops"
         return result
@@ -234,9 +279,9 @@ class BlockedIronBranchWorld(IronBranchWorld):
         self.blocks[self.coal] = "coal_ore"
         self.blocks.pop((2, 18, 2))  # Exposed above, but not reachable from the tunnel.
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         if tuple(pos) in self.allow_digs:
-            return super().dig(pos, collect, stop_on=stop_on)
+            return super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
         self.calls.append(("dig", {"pos": list(pos)}))
         code = "protected_region" if pos[2] < 0 else "dig_unconfirmed"
         raise ApiError(code, "test cut remained intact")
@@ -276,11 +321,11 @@ class ProspectPickWorld(ProspectingWorld):
         self.held = item
         return result
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         cell = tuple(pos)
-        self.dug_with[cell] = self.held
-        result = super().dig(pos, collect=collect, stop_on=stop_on)
-        result["tool"] = self.held
+        self.dug_with[cell] = tool or self.held
+        result = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+        result["tool"] = self.dug_with[cell]
         if cell == self.first_cut:
             self.items["stone_pickaxe"] -= 1
             if not self.items["stone_pickaxe"]:
@@ -1503,6 +1548,7 @@ class SmeltIronTests(unittest.TestCase):
 
         cover = (1, 63, 0)
         vein = {(2, 63, z): "iron_ore" for z in (-1, 0, 1)}
+        coal = (0, 65, -1)
         shelf = {(x, 62, z): "stone" for x in (1, 2) for z in (-1, 0, 1)}
         furnace = (2, 64, 0)
         shelf.update({(1, 63, -1): "air", (1, 63, 1): "air", furnace: "furnace"})
@@ -1511,8 +1557,8 @@ class SmeltIronTests(unittest.TestCase):
                 shortfall = 3 - ingots
                 world = DurablePickWorld(
                     items={"stone_pickaxe": 1, "furnace": 1, "coal": 1, "iron_ingot": ingots},
-                    blocks=shelf | vein,
-                    exposed_after=dict.fromkeys(vein, cover), views=[view(), view(output=shortfall), view()],
+                    blocks=shelf | vein | {coal: "coal_ore"},
+                    exposed_after=dict.fromkeys([*vein, coal], cover), views=[view(), view(output=shortfall), view()],
                 )
                 ex, state = world.session()
 
@@ -1522,6 +1568,7 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual(first, cover)
                 self.assertEqual(len(ores), shortfall)
                 self.assertTrue(all(pos in vein for pos in ores))
+                self.assertEqual(world.blocks[coal], "coal_ore")
                 self.assertEqual(reclaimed, furnace)
                 puts = [(tuple(args["target"]["pos"]), op["count"]) for kind, args in world.calls if kind == "window_act"
                         for op in args["ops"] if op["op"] == "put" and op["item"] == "raw_iron"]
@@ -1879,13 +1926,132 @@ class SmeltIronTests(unittest.TestCase):
                     _blacklist_hop(state, "overworld", front, front)
                 drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
                 digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
-                self.assertEqual(digs, [front, side] if cool_after_cut else [side])
+                self.assertEqual(digs, [front, side, ore] if cool_after_cut else [side, ore])
                 self.assertEqual(world.blocks[wet], "stone")
                 moves = [args["pos"] for op, args in world.calls if op == "move_to"]
                 self.assertEqual(moves, [[3.5, 63.0, 1.5]])
                 self.assertEqual(state.pos, [3.5, 63.0, 1.5])
                 self.assertTrue(state.st["on_ground"])
                 self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], list(side))
+
+    def test_prospect_sweeps_after_confirmed_landing_and_returns_from_dry_pickup(self):
+        iron, coal, gold = (1, 42, -1), (2, 43, -1), (2, 42, 0)
+        floor, excluded = (1, 40, 0), (2, 43, 1)
+        for gap in (False, True):
+            with self.subTest(gap=gap):
+                diamond = (1, 42, 2 if gap else 1)
+                world = LandingSweepWorld(
+                    {iron: "iron_ore", coal: "coal_ore", gold: "gold_ore",
+                     diamond: "diamond_ore", floor: "diamond_ore", excluded: "diamond_ore"},
+                    picks={"stone_pickaxe": (120,), "iron_pickaxe": (200, 180)},
+                    blocks={(diamond[0], 40, diamond[2]): "stone"}, delayed_diamond=diamond,
+                )
+                ex, state = world.session()
+                drive(SmeltIron()._prospect(
+                    ex, state, _OreExclusions(points={excluded}), in_reach_only=False,
+                ), ex)
+
+                actions = [(op, args) for op, args in world.calls if op in ("dig", "move_to")]
+                self.assertEqual([(op, a["pos"]) for op, a in actions[:2]],
+                                 [("dig", list(world.landing)), ("move_to", world.landing_pos)])
+                self.assertCountEqual(
+                    [(tuple(a["pos"]), a.get("tool"), a["collect"], a["stance"], a["on_ground"])
+                     for op, a in actions[2:] if op == "dig"],
+                    [(cell, pick, False, tuple(world.landing_pos), True) for cell, pick in
+                     ((diamond, "iron_pickaxe"), (gold, "iron_pickaxe"),
+                      (iron, "stone_pickaxe"), (coal, "stone_pickaxe"))],
+                )
+                cut = next(i for i, (op, a) in enumerate(actions) if op == "dig" and tuple(a["pos"]) == diamond)
+                moves = [(a["pos"], a["range"]) for op, a in actions[2:] if op == "move_to"]
+                if gap:
+                    self.assertEqual(moves, [])
+                else:
+                    self.assertEqual(moves, [([1.5, 41.0, 1.5], 0), (world.landing_pos, 0)])
+                    self.assertEqual([op for op, _ in actions[cut + 1:cut + 4]], ["move_to", "move_to", "dig"])
+                self.assertEqual(state.count("diamond"), int(not gap))
+                self.assertEqual((state.count("raw_gold"), state.count("raw_iron"), state.count("coal")), (1, 1, 1))
+                self.assertEqual(world.blocks[floor], "diamond_ore")
+                self.assertEqual(world.blocks[excluded], "diamond_ore")
+                self.assertEqual(state.pos, world.landing_pos)
+                self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], list(world.landing))
+
+    def test_prospect_sweep_preserves_high_tier_ores_without_the_right_reserve(self):
+        iron, coal, gold, diamond = (1, 42, -1), (2, 43, -1), (2, 42, 0), (1, 42, 1)
+        for cheap, high_uses, collect_diamond in (
+            ("copper_pickaxe", (), False),
+            ("stone_pickaxe", (8, MIN_EXIT_USES - 8), False),
+            ("stone_pickaxe", (200,), True),
+        ):
+            with self.subTest(cheap=cheap, high_uses=high_uses):
+                picks = {cheap: (120,)}
+                if high_uses:
+                    picks["iron_pickaxe"] = high_uses
+                world = LandingSweepWorld(
+                    {iron: "iron_ore", coal: "coal_ore", gold: "gold_ore", diamond: "diamond_ore"},
+                    picks=picks,
+                )
+                ex, state = world.session()
+                drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
+
+                expected = [(iron, cheap, False), (coal, cheap, False)]
+                if collect_diamond:
+                    expected.append((diamond, "iron_pickaxe", False))
+                self.assertCountEqual(
+                    [(tuple(a["pos"]), a.get("tool"), a["collect"]) for op, a in world.calls
+                     if op == "dig" and tuple(a["pos"]) != world.landing],
+                    expected,
+                )
+                self.assertEqual(world.blocks[gold], "gold_ore")
+                self.assertEqual(world.blocks.get(diamond), None if collect_diamond else "diamond_ore")
+                self.assertEqual((state.count("raw_gold"), state.count("diamond")), (0, int(collect_diamond)))
+                self.assertEqual((state.count("raw_iron"), state.count("coal")), (1, 1))
+
+    def test_prospect_skips_opportunistic_sweep_while_restoring_pick(self):
+        iron, coal = (1, 42, -1), (2, 43, -1)
+        world = LandingSweepWorld({iron: "iron_ore", coal: "coal_ore"}, picks={"stone_pickaxe": (120,)})
+        ex, state = world.session()
+        hits = []
+
+        def prospect():
+            hits.extend((yield from SmeltIron()._prospect(
+                ex, state, _OreExclusions(), in_reach_only=False, pick_target=1,
+            )))
+
+        drive(prospect(), ex)
+
+        self.assertEqual([tuple(a["pos"]) for op, a in world.calls if op == "dig"], [world.landing])
+        self.assertEqual(hits, [list(iron)])
+        self.assertEqual(state.pos, world.landing_pos)
+        self.assertEqual((state.count("raw_iron"), state.count("coal")), (0, 0))
+
+    def test_long_trip_stair_sweep_checks_in_at_first_iron_batch(self):
+        vein = {(1, 109, -1), (1, 109, 1)}
+        furnace = (2, 108, 0)
+        world = LandingSweepWorld(
+            dict.fromkeys(vein, "iron_ore"), y=109, blocks={furnace: "furnace", (2, 107, 0): "stone"},
+            picks={"stone_pickaxe": (120,), "iron_pickaxe": (200,)},
+            items={"raw_iron": FIRST_TRIP_BATCH - 1},
+            views=[view(), view(input_count=FIRST_TRIP_BATCH)],
+        )
+        ex, state = world.session()
+        drive(SmeltIron(count=12, async_lease=True)._prospect(
+            ex, state, _OreExclusions(), in_reach_only=False,
+        ), ex)
+
+        cuts = [a for op, a in world.calls if op == "dig"]
+        self.assertEqual(len(cuts), 2)
+        self.assertEqual(tuple(cuts[0]["pos"]), world.landing)
+        self.assertIn(tuple(cuts[1]["pos"]), vein)
+        self.assertEqual((cuts[1].get("tool"), cuts[1]["collect"], cuts[1]["stance"]),
+                         ("stone_pickaxe", False, tuple(world.landing_pos)))
+        self.assertEqual(sum(world.blocks.get(cell) == "iron_ore" for cell in vein), 1)
+        self.assertEqual(state.pos, world.landing_pos)
+        puts = [(tuple(a["target"]["pos"]), op["count"]) for kind, a in world.calls if kind == "window_act"
+                for op in a["ops"] if op["op"] == "put" and op["item"] == "raw_iron"]
+        self.assertEqual(puts, [(furnace, FIRST_TRIP_BATCH)])
+        self.assertEqual(state.count("raw_iron"), 0)
+        self.assertEqual([(lease.pos, lease.count) for lease in lease_book_for(state).active_leases()],
+                         [(furnace, FIRST_TRIP_BATCH)])
 
     def test_promotes_dry_shaft_after_airborne_start_and_first_cooldown_expiry(self):
         dim = "overworld"
@@ -3076,8 +3242,8 @@ class SmeltIronTests(unittest.TestCase):
         )
         orig_dig = world.dig
 
-        def flood_on_granite(pos, collect=True, *, stop_on=None):
-            res = orig_dig(pos, collect=collect, stop_on=stop_on)
+        def flood_on_granite(pos, **kwargs):
+            res = orig_dig(pos, **kwargs)
             if list(pos) == [2, 64, 0]:
                 world.blocks[(2, 65, 0)] = "water"
             return res

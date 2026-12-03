@@ -31,6 +31,16 @@ class _ProspectWorld(GridWorld):
                            for cell in visible if self.blocks.get(cell) in (types or ())
                            and math.dist(self.st["pos"], cell) <= radius][:limit]}
 
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tool is not None:
+            self._need(tool)
+            assert not collect and tuple(pos) == self.exposed_ore
+        receipt = super().dig(pos, collect=collect, stop_on=stop_on)
+        if tool is not None:
+            self.items["raw_iron"] = 1
+            receipt.update(tool=tool, gained={"raw_iron": 1})
+        return receipt
+
     def move_to(self, *args, pos=None, rng=1, **kwargs):
         target = tuple(pos)
         self.move_requests.append((target, rng))
@@ -118,7 +128,9 @@ class IronProspectSurfaceRetryTests(unittest.TestCase):
 
         world.st["pos"] = [16.5, 64, 0.5]
         ores, _ = self.prospect(ex, state)
-        self.assertEqual(ores, [list(world.exposed_ore)])
+        self.assertEqual(ores, [])
+        self.assertEqual(state.count("raw_iron"), 1)
+        self.assertNotIn(world.exposed_ore, world.blocks)
         self.assertEqual(world.move_requests[1:], [((17.5, 63, 0.5), 1), ((18.5, 62, 0.5), 1)])
         self.assertEqual(memo.get_mine_shaft()["entry"], [6, 64, 0])
 
@@ -136,7 +148,9 @@ class IronProspectSurfaceRetryTests(unittest.TestCase):
 
                 ores, records = self.prospect(ex, state)
 
-                self.assertEqual(ores, [[5, 98, z]])
+                self.assertEqual(ores, [])
+                self.assertEqual(state.count("raw_iron"), 1)
+                self.assertNotIn(world.exposed_ore, world.blocks)
                 self.assertEqual([(r["pos"], r["completed_steps"]) for r in records
                                   if r["op"] == "iron_prospect_restart"], [([0, 102, z], 2)])
                 self.assertEqual([rng for dest, rng in world.move_requests if dest == target],

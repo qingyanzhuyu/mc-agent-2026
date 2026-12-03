@@ -27,6 +27,7 @@ from .copper_furnace import (
     COPPER_BATCH, burn_capacity, give_iron_priority, known_burn_fuel, reuse_iron_furnace_for_copper,
 )
 from .copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
+from .diamond_site import DIAMOND_ORES
 from .field import (
     DropPickupUnconfirmed, LocalMoveMiss, _drop_name, _grounded, clear_placement_cover,
     collect_drops, is_placement_space, move_local, scan_entities, settle_local_status,
@@ -57,9 +58,11 @@ from .mine_return import (
 from .mine_return import _entry_cooling as trail_entry_cooling
 from .mine_shaft import (
     BranchProgress,
-    DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, branch_mine_level, column_has_water, column_touches_natural_cave,
+    DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DESCENT_SIDE_ORES,
+    branch_mine_level, column_has_water, column_touches_natural_cave,
     cool_shaft_entry, horizontal_step, navigate_to_shaft, plug_or_detour_water, remember_shaft_descent, saved_shaft_route,
     shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
+    sweep_descent_side_ores,
 )
 from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, MINE_FLUIDS, SOLID_SUPPORT, SURFACE_MINE_COVER, WATER_BLOCKS,
@@ -99,6 +102,7 @@ if TYPE_CHECKING:
 _IRON_VEIN_ORES = SHORT_IRON_ORES
 IRON_ORES = (*_IRON_VEIN_ORES, "raw_iron_block")
 _COAL_ORES = ("coal_ore", "deepslate_coal_ore")
+_IRON_TRIP_SIDE_ORES = DESCENT_SIDE_ORES | DIAMOND_ORES
 _BATCH_VEIN_ORES = (*_IRON_VEIN_ORES, *_COAL_ORES)
 _VEIN_BATCH_CAP = 12
 _VEIN_FLUIDS = MINE_FLUIDS | {"kelp", "kelp_plant", "seagrass", "tall_seagrass"}
@@ -3765,6 +3769,34 @@ class SmeltIron(Skill):
         cave_edges = _cave_edges_for(state, trail_scope)
         pickup_attempted = False
 
+        def sweep_side(origin, protected=(), blocks=None, *, target_ores=()):
+            batch_end = (self._trip_batch_threshold(state) if long_trip else
+                         min(self.args["count"], _first_pick_batch(state)) if high_shaft else 0)
+
+            def side_budget(cell):
+                _check_ore_context(ex, state, prospect_epoch, trail_scope)
+                if long_trip:
+                    if (self._trip_total(state) >= self._trip_target
+                            or (self._trip_lease is None and state.count("raw_iron") >= batch_end)):
+                        return False
+                    yield from self._trip_guard(ex, state, cuts=1, protected=(cell,), prepare=False)
+                elif batch_end and state.count("raw_iron") + 9 * state.count("raw_iron_block") >= batch_end:
+                    return False
+                return True
+
+            stairs = {(x, y + dy, z) for x, y, z in map(block_cell, waypoints) for dy in (-1, 0, 1, 2)}
+            stairs.update(excluded.points)
+            if long_trip:
+                stairs.update(self._trip_protected())
+            return sweep_descent_side_ores(
+                ex, state, origin=origin, protected=stairs.union(protected), target_ores=target_ores,
+                eligible_ores=_IRON_TRIP_SIDE_ORES, allowed_picks=STONE_OR_BETTER_PICKS, blocks=blocks,
+                min_high_uses=self._trip_reserve(state) if long_trip else MIN_EXIT_USES, before_dig=side_budget,
+            )
+
+        def sweep_branch(origin, protected, blocks):
+            return sweep_side(origin, protected, blocks, target_ores=IRON_ORES)
+
         def observe_step(status: dict) -> Generator[dict, None, list[list[int]] | None]:
             candidates, targets = scan(radius=PROSPECT_RADIUS, reach_only=in_reach_only, status=status)
             if (resume_target is not None and resume_target in excluded.walk_failed
@@ -4172,6 +4204,11 @@ class SmeltIron(Skill):
                     len(waypoints) == 2 or dest[1] in (DEEP_SHAFT_MAX_Y, waypoints[0][1] - DEEP_SHAFT_MIN_DROP)
                 ):
                     remember_trail(checkpoint=True)
+                side_iron = False
+                if dim == "overworld" and not restoring_pick:
+                    before = (state.count("raw_iron"), state.count("raw_iron_block"))
+                    yield from sweep_side(block_cell(dest))
+                    side_iron = before != (state.count("raw_iron"), state.count("raw_iron_block"))
                 if coal_cut and not pickup_attempted:
                     landing = block_cell(dest)
                     pickup_cell = yield from _pickup_stair_drop(
@@ -4195,11 +4232,15 @@ class SmeltIron(Skill):
                         self._trip_landing(landing, pickup_cell)
                 if restoring_pick and pick_target_reached():
                     return []
+                if long_trip and side_iron:
+                    yield from self._trip_checkpoint(ex, state, excluded.points)
+                    if high_shaft or self._trip_total(state) >= self._trip_target:
+                        return []
                 if long_trip and (high_shaft or completed_steps % 2 == 0):
                     if high_shaft and iron_cut:
                         yield from self._trip_checkpoint(ex, state, excluded.points)
                     mined = yield from self._trip_sweep(
-                        ex, state, excluded.points, max_mine=6, iron_only=high_shaft,
+                        ex, state, excluded.points, max_mine=6, iron_only=high_shaft or dim == "overworld",
                         short_attempts=short_attempts, exclusions=excluded,
                     )
                     if (high_shaft and mined) or self._trip_total(state) >= self._trip_target:
@@ -4210,18 +4251,12 @@ class SmeltIron(Skill):
                         yield from self._unpack_raw_iron_blocks(ex, state)
                     return observation
                 if not long_trip and not restoring_pick and completed_steps > 0 and completed_steps % 4 == 0:
-                    yield from mine_reachable_ores_and_record(
-                        ex,
-                        state,
-                        scan_radius=8,
-                        max_mine=2,
-                        dimension=dim,
-                        excluded=excluded.points,
-                        target_ores=IRON_ORES,
-                        skip_target_ores=True,
-                        excluded_bonus_ores=COPPER_ORE_FAMILY,
-                        allow_scan=True,
-                    )
+                    if dim != "overworld":
+                        yield from mine_reachable_ores_and_record(
+                            ex, state, scan_radius=8, max_mine=2, dimension=dim, excluded=excluded.points,
+                            target_ores=IRON_ORES, skip_target_ores=True, excluded_bonus_ores=COPPER_ORE_FAMILY,
+                            allow_scan=True,
+                        )
                     yield from self._bonus_copper(ex, state, excluded=excluded.points)
         finally:
             if completed_steps > shaft_start_step:
@@ -4332,7 +4367,7 @@ class SmeltIron(Skill):
                         state,
                         level_y=cur_end[1],
                         target_ores=IRON_ORES,
-                        bonus_ores=_COAL_ORES,
+                        bonus_ores=_IRON_TRIP_SIDE_ORES if dim == "overworld" else _COAL_ORES,
                         scan_radius=12 if long_trip else 16,
                         max_length=16,
                         scan_stride=3,
@@ -4342,7 +4377,8 @@ class SmeltIron(Skill):
                         skip_target=skip_target if excluded.caves else None,
                         track_primary_shaft=track_shaft,
                         excluded_bonus_ores=COPPER_ORE_FAMILY,
-                        collect_bonus=not restoring_pick and (not long_trip or self._trip_first_ingot),
+                        collect_bonus=not restoring_pick and (dim == "overworld" or not long_trip or self._trip_first_ingot),
+                        side_sweep=sweep_branch if dim == "overworld" else None,
                         on_landing=self._trip_landing if long_trip else None,
                         before_dig=guard_branch if long_trip or progress is not None else None,
                         observe_stance=observe_branch if progress is not None else None,

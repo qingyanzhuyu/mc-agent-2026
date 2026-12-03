@@ -25,7 +25,7 @@ from .diamond_site import (
 from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, place_block, scan_blocks
 from .food_forage import collect_visible_drops, forage_move
 from .iron_lava import mine_lava_sources, try_fill_mine_lava
-from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare
 from .mine_return import (
     _dry_reentry_cells, _natural_mine_roof, _stair_edge, carve_crafting_table_recess,
     continuing_dry_descent, has_open_mine_ceiling,
@@ -33,11 +33,12 @@ from .mine_return import (
     recorded_mine_waypoints, recorded_workings, redirect_directions,
 )
 from .mine_shaft import (
-    DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DIAMOND_LAYER_Y, _same_descent_context,
+    DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DESCENT_SIDE_ORES, DIAMOND_LAYER_Y, _same_descent_context,
     HERRINGBONE_RIB_SPACING, BranchProgress,
     branch_mine_level, column_has_water, column_touches_natural_cave, cool_shaft_entry,
     horizontal_step, navigate_to_shaft, plug_descent_fluids, plug_or_detour_water, remember_shaft_descent,
     safe_horizontal_cell, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
+    sweep_descent_side_ores,
 )
 from .mining import (
     CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable,
@@ -887,9 +888,11 @@ class MineDiamond(Skill):
 
         def within_budget(flow, *, descending=False, preserve_prospect=False, optional=False):
             move_target = None
+            pickup_in_progress = False
             with closing(flow):
                 while True:
-                    if not check_budget(optional=optional):
+                    # Timing out must not interrupt a dry pickup before its retrace.
+                    if not pickup_in_progress and not check_budget(optional=optional):
                         return
                     check_worksite(move_target=move_target)
                     if preserve_prospect and not same_prospect():
@@ -900,6 +903,9 @@ class MineDiamond(Skill):
                         return done.value
                     move_target = (_cell(pos) if descending and not night_work and action["op"] == "move_to"
                                    and not action.get("error_code") and (pos := action.get("pos")) else None)
+                    pickup_in_progress = action.get("reason") in (
+                        "ore_sweep_pickup", "ore_sweep_collect_drop", "ore_sweep_return",
+                    )
                     yield action
 
         goal_qty = self.args["count"]
@@ -1280,6 +1286,25 @@ class MineDiamond(Skill):
                     or (night_work and column_touches_natural_cave(ex, (ore,), prev_cell=origin,
                                                                   known_air=known_work_air())))
 
+        def sweep_side(origin, protected=(), blocks=None):
+            def side_budget(_):
+                check_budget()
+                check_worksite()
+                if not same_prospect():
+                    raise Replan("顺采伴生矿前角色状态变化或安全抢占")
+                yield from ()
+                return True
+
+            floors_and_stairs = {_above(cell, dy) for cell in path for dy in (-1, 0, 1, 2)}
+            mined = yield from sweep_descent_side_ores(
+                ex, state, origin=origin, protected=floors_and_stairs.union(protected),
+                target_ores=DIAMOND_ORES, eligible_ores=DESCENT_SIDE_ORES, allowed_picks=STONE_OR_BETTER_PICKS,
+                blocks=blocks, min_high_uses=max(15, exit_reserve), before_dig=side_budget,
+                skip_ore=lambda cell: ore_preserved(cell, origin),
+            )
+            check_budget()
+            return mined
+
         def known_work_air():
             return verified_air.union(_above(cell, dy) for cell in path for dy in (0, 1))
 
@@ -1356,7 +1381,6 @@ class MineDiamond(Skill):
         def prepare_branch_picks(cuts):
             if (cuts[0][0], cuts[0][2]) in shelter_columns:
                 return None
-            yield from sweep_lapis(_cell(state.pos))
             snapshot = section_mining_blocks(ex, cuts, force=True)
             names = [_dry_name(mining_block(ex, cell, force=True, snapshot=snapshot)) for cell in cuts]
             if any(name in DIAMOND_ORES for name in names):
@@ -1472,8 +1496,8 @@ class MineDiamond(Skill):
                 state,
                 level_y=origin[1],
                 target_ores=DIAMOND_ORES,
-                bonus_ores=tuple(BONUS_ORES),
-                collect_bonus=False,
+                bonus_ores=DESCENT_SIDE_ORES,
+                collect_bonus=True,
                 allowed_picks=frozenset(_IRON_PICKS),
                 scan_stride=1,
                 scan_radius=6,
@@ -1485,6 +1509,7 @@ class MineDiamond(Skill):
                 prepare_picks=prepare_branch_picks,
                 before_dig=guard_enclosed_cut if night_work else None,
                 on_scan=fill_prospect_lava,
+                side_sweep=sweep_side,
                 track_primary_shaft=(
                     shelter is None and (resume_workings or (track_primary and origin == _cell(dry_waypoints[-1])))
                 ),
@@ -1915,7 +1940,8 @@ class MineDiamond(Skill):
                         if marked_group and goal_qty >= 4:
                             card_hit("C-589", f"鱼骨续挖后确认钻石达标 {state.count('diamond')}/{goal_qty}")
                         stable = yield from sweep_vein(ore, after_mine)
-                        if not (night_work or local_only) and stable and landed[1] <= 0:
+                        if (stable and landed[1] <= 0
+                                and not (night_work or local_only or stairs or branched or branches_done)):
                             yield from within_budget(collect_bonus_ores(
                                 ex, state, protected=path, lapis_quota=not mined_lapis,
                                 optional_space=True,
@@ -1968,7 +1994,7 @@ class MineDiamond(Skill):
                             descent_stopped = False
                             continue
                     if descent_stopped:
-                        if not night_work and origin == path[-1] and origin[1] <= 0:
+                        if not (night_work or stairs or branched or branches_done) and origin == path[-1] and origin[1] <= 0:
                             yield from collect_bonus_ores(ex, state, protected=path, lapis_quota=not mined_lapis)
                         break
                     if origin[1] <= 0 and not surveyed_bonus:
@@ -1985,7 +2011,8 @@ class MineDiamond(Skill):
                     )
                     stop_descent = origin != path[-1] or origin[1] <= _MIN_Y or at_branch_level
                     if not stop_descent:
-                        yield from sweep_lapis(origin)
+                        if not stairs:
+                            yield from sweep_lapis(origin)
                         align_descent(status["pos"], origin, before_cut=True)
                     downhill_ore = ore_hint if ore_hint is not None and ore_hint[1] < origin[1] else None
                     step = None
@@ -2065,16 +2092,17 @@ class MineDiamond(Skill):
                         card_hit("C-413", "双铁镐开钻后确认落脚至 Y=-54 或更深")
                         yield rec("diamond_pick_budget", {"y": path[-1][1], "remaining_durability": wear},
                                   pos=list(path[-1]))
-                    if path[-1][1] < origin[1] and stairs % 4 == 0:
-                        observed = scan_blocks(ex, state, OVERWORLD_ALL_ORES, radius=8, limit=12, verify=False)
-                        if bare(observed["dimension"]) == "overworld" and observed["blocks"]:
-                            record_ore_observations(
-                                state,
-                                observed["blocks"],
-                                dimension="overworld",
-                                origin={"pos": list(waypoints[-1])},
-                            )
-                            yield rec("diamond_prospect", observed)
+                    if path[-1][1] < origin[1]:
+                        if stairs % 4 == 0:
+                            observed = scan_blocks(ex, state, OVERWORLD_ALL_ORES, radius=8, limit=12, verify=False)
+                            if bare(observed["dimension"]) != "overworld":
+                                raise Replan("阶梯扫矿期间切换维度")
+                            yield from within_budget(sweep_side(path[-1], blocks=observed["blocks"]),
+                                                     preserve_prospect=True)
+                            if observed["blocks"]:
+                                yield rec("diamond_prospect", observed)
+                        else:
+                            yield from within_budget(sweep_side(path[-1]), preserve_prospect=True)
         except Replan:
             collected = state.count("diamond")
             if initial < collected < goal_qty:

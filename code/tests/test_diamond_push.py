@@ -3,7 +3,9 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from mcagent.loop import GOAL_MAP, CampaignPlanner, LoopConfig, MainLoop, PlanDecision
-from mcagent.loop.diamond_push import FULL_DIAMOND_ARMOR, diamond_survival_ready, next_core_gear_upgrade
+from mcagent.loop.diamond_push import (
+    FULL_DIAMOND_ARMOR, diamond_push_ready, diamond_survival_ready, next_core_gear_upgrade,
+)
 from mcagent.loop.goals import is_goal_achieved, rank_actionable_goals, survival_readiness_multiplier
 from mcagent.planner.objective import collect_objective_candidates, validate_objective
 from mcagent.runtime import EnvBlocked, State
@@ -84,6 +86,26 @@ class DiamondPushTests(unittest.TestCase):
                     choice = planner.select(state, [])
                     self.assertIsNotNone(choice.skill, choice.reason)
                     self.assertEqual(choice.skill.args.get("item"), want, choice.reason)
+
+    def test_unfunded_iron_armor_waits_for_first_diamond_and_diamond_boots(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in (
+            "smelt_iron", "iron_tools", "obtain_armor", "mine_diamond", "shiny_gear",
+        ))
+        for diamonds, expected in ((0, "mine_diamond"), (1, "shiny_gear")):
+            with self.subTest(diamonds=diamonds):
+                state = state_with(
+                    ("iron_pickaxe", 79), ("stone_pickaxe", 100), diamond=diamonds,
+                    crafting_table=1, furnace=1, oak_log=10, shield=1,
+                )
+                self.assertFalse(diamond_push_ready(state, True))
+                candidates, suspended = collect_objective_candidates(
+                    state, ledger=ledger, completed_advs={SMELTED, IRON_TOOLS},
+                )
+                self.assertEqual([candidate.goal_id for candidate in candidates], [expected])
+                self.assertIn(
+                    ("obtain_armor", "post_iron_core_priority"),
+                    {(row.goal_id, row.missing_predicate) for row in suspended},
+                )
 
     def test_funded_iron_armor_still_dispatches_when_not_ready_for_diamonds(self):
         for day in (True, False):

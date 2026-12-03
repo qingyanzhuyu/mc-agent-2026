@@ -256,14 +256,14 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     if pick == "diamond_pickaxe":
                         self.assertEqual(step.path_cost, cost)
 
-    def test_iron_stage_prioritizes_pickaxe_and_armor_then_diamond_over_lava(self):
+    def test_iron_stage_ranks_pickaxe_then_diamonds_ahead_of_armor_and_lava(self):
         completed = {"minecraft:story/smelt_iron"}
         state = self._empty_state()
         state.set_status({**state.st, "is_day": True})
         memo_for(state).record_seen("lava_source", "lava", [5, 64, 0])
         for stock, first in (
             ({"iron_ingot": 10}, "iron_tools"),
-            ({"iron_pickaxe": 1, "iron_ingot": 7}, "obtain_armor"),
+            ({"iron_pickaxe": 1, "iron_ingot": 7}, "mine_diamond"),
             ({"iron_pickaxe": 1, "iron_boots": 1, "iron_ingot": 3}, "mine_diamond"),
         ):
             with self.subTest(stock=stock):
@@ -277,6 +277,8 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 ids = [s.step_goal.id for s in ranked]
                 self.assertEqual(ids[0], first)
                 self.assertEqual(ranked[0].root_goal.id, first)
+                if stock.get("iron_pickaxe") and not stock.get("iron_boots"):
+                    self.assertLess(ids.index("mine_diamond"), ids.index("obtain_armor"))
                 self.assertIn("lava_bucket", ids)
 
     def test_campaign_crafts_the_full_loadout_before_optional_work(self):
