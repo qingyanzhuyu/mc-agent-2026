@@ -12,6 +12,7 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from . import nav
 from .base import Skill, failure, rec
 from .field import scan_blocks, scan_entities
+from .interaction import _clear_posture
 from .items import NAV_FAIL_CODES, SkillTerrain, bare, is_safe_solid_floor, standing_cells, total_placeable
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import refresh_inventory
@@ -20,13 +21,7 @@ from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, block_center,
     can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos,
 )
-from .t_common import (
-    equip_hand_if_needed as _equip_hand,
-    inv_names as _inv_names,
-    is_preemption as _is_preemption,
-    portal_skill_dim as _dim,
-    reset_posture as _reset_posture,
-)
+from .t_common import equip_hand_if_needed as _equip_hand, portal_skill_dim as _dim
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -80,6 +75,15 @@ def _is_empty_bag(state: State) -> bool:
     extras = (*(armor.values() if isinstance(armor, dict) else ()), inv.get("held"), inv.get("offhand"))
     return not any(isinstance(eq, dict) and eq.get("name") and int(eq.get("count", 1)) > 0 for eq in extras)
 
+def _is_preemption(exc: BaseException) -> bool: return failure(exc)[0] in ("replan", "interrupted") or "抢占" in str(exc)
+
+def _inv_names(state: State) -> list[str]:
+    inv, out, seen = state.inventory or {}, [], set()
+    for row in (*(inv.get("items") or ()), inv.get("held"), inv.get("offhand")):
+        if isinstance(row, Mapping) and (n := bare(row.get("name"))) and n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
 
 def _pick_weapon(state: State) -> tuple[str, str] | None:
     melee = next((w for w in _MELEE_WEAPONS if state.count(w) >= 1), None) or next(
@@ -91,6 +95,15 @@ def _pick_weapon(state: State) -> tuple[str, str] | None:
         return None
     return next(((r, "ranged") for r in ("crossbow", "bow") if state.count(r) >= 1), None)
 
+def _reset_posture(ex: Executor, state: State, *, force: bool = False) -> None:
+    st = state.st or {}
+    if force or st.get("sneaking") or st.get("blocking"):
+        try:
+            _clear_posture(ex, state, sneak=False, shield=False)
+            if isinstance(state.st, dict):
+                state.st.update(sneaking=False, blocking=False)
+        except Exception:
+            pass
 
 def _scan_ready(ex: Executor, state: State, types: Any, radius: int, *, entity: bool = False, limit: int = 16, skill: str = "") -> list[dict]:
     scan = scan_entities(ex, state, types, radius=radius) if entity else scan_blocks(ex, state, types, radius=radius, limit=limit, skill_name=skill)

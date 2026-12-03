@@ -10,14 +10,14 @@ from ..runtime import Replan
 from . import nav
 from .base import Param, Skill, failure, rec
 from .field import scan_blocks, scan_entities
-from .interaction import use_item_on
+from .interaction import _clear_posture, use_item_on
 from .items import AIR, SkillTerrain, bare, is_safe_solid_floor, standing_cells, total_placeable
 from .nether_portal import Entry
 from .nether_site import _center, _hazard, _neighbors
 from .observations import observe_block, refresh_inventory
 from .registry import register
 from .sightline import STATION_EYE_REACH, block_cell, block_center, can_reach_block, can_see_block, eye_to_block_dist, feet_pos
-from .t_common import chunk_env_blocked as _env_blocked, portal_skill_dim as _dim, reset_posture
+from .t_common import chunk_env_blocked as _env_blocked, portal_skill_dim as _dim
 from .world_memo import STRUCTURE_FINGERPRINTS, memo_for
 
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -113,7 +113,9 @@ def _require_end(state, min_hp: float = 8.0) -> str:
     if _dim(state) != "the_end": return "需先进入末地"
     return f"生命值低于 {min_hp:g}，暂不执行末地高风险动作" if state.hp < min_hp else ""
 def _cleanup_posture(ex, state) -> None:
-    reset_posture(ex, state, update_status=False)
+    if (st := state.st or {}).get("sneaking") or st.get("blocking"):
+        try: _clear_posture(ex, state, sneak=False, shield=False)
+        except Exception: pass
 
 def bridge_segment(ex, state, blocks: Sequence, *, item: Optional[str] = None, max_blocks: int = 16) -> Iterator[dict]:
     """L2 原语：带虚空承重保护与材料止损的安全潜行搭桥（不进注册表）。"""
