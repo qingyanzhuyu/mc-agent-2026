@@ -402,12 +402,13 @@ def clear_placement_cover(ex, state, pos, stance):
         raise Replan(f"清理覆盖物后 {pos} 空位未确认")
 
 
-def place_block(ex, state, item, pos, *, expected_block=None, properties=None):
+def place_block(ex, state, item, pos, *, expected_block=None, properties=None, check_status=None, on_confirmed=None):
     """§3.4、§4.2–4.3：必要时清理落点覆盖物，以世界方块确认放置。"""
     item = bare(item)
     pos = _cell(pos)
     names = {bare(expected_block or item)}
-    before = _fresh_block(ex, pos) if properties else _observed_block(ex, pos)
+    before = (_fresh_block(ex, pos) if properties
+              else _observed_block(ex, pos, force=check_status is not None))
     if _block_matches(before, names, properties):
         return before
     if not is_placement_space(before):
@@ -416,19 +417,58 @@ def place_block(ex, state, item, pos, *, expected_block=None, properties=None):
     if state.count(item) < 1:
         raise Replan(f"缺少要放置的 {item}")
     stance = state.refresh_status(ex.client, max_age_s=0)
+    if check_status is not None:
+        check_status(stance)
     if overlaps_player_aabb(_position(stance.get("pos")), pos):
         raise Replan(f"放置点 {pos} 与自身站位重叠") from ApiError("blocked_by_self")
     if bare(before.get("name")) not in AIR:
+        if check_status is not None:
+            raise Replan(f"放置前 {pos} 空位已变化") from ApiError("occupied")
         yield from clear_placement_cover(ex, state, pos, stance)
         stance = state.refresh_status(ex.client, max_age_s=0)
         if overlaps_player_aabb(_position(stance.get("pos")), pos):
             raise Replan(f"放置点 {pos} 与自身站位重叠") from ApiError("blocked_by_self")
-    receipt = ex.place(item, pos=list(pos))
-    voxel_cache_for(state).invalidate(pos, dimension=_state_dim(state))
-    yield rec("place", receipt, item=item, pos=list(pos))
-    after = _fresh_block(ex, pos) if properties else _observed_block(ex, pos)
-    if not _block_matches(after, names, properties):
-        raise Replan(f"放置后 {pos} 未确认 {expected_block or item} 及要求属性")
+    cache = voxel_cache_for(state)
+    dimension = _state_dim(state)
+    if check_status is None:
+        receipt = ex.place(item, pos=list(pos))
+        cache.invalidate(pos, dimension=dimension)
+        yield rec("place", receipt, item=item, pos=list(pos))
+        after = _fresh_block(ex, pos) if properties else _observed_block(ex, pos)
+        if not _block_matches(after, names, properties):
+            raise Replan(f"放置后 {pos} 未确认 {expected_block or item} 及要求属性")
+    else:
+        # Commit verified progress before yielding: Safety may discard the generator at that boundary.
+        step = rec("place", item=item, pos=list(pos))
+        try:
+            uncertain = None
+            try:
+                receipt = ex.place(item, pos=list(pos), stop_on=("hurt", "death"))
+                step = rec("place", receipt, item=item, pos=list(pos))
+            except Replan as exc:
+                code, detail = failure(exc)
+                step["error_code"] = code
+                if (code not in ("place_failed", "timeout", "read_timeout") or detail.get("dimension_changed")
+                        or detail.get("interrupted_by") or detail.get("cause") in ("hurt", "death") or "抢占" in str(exc)):
+                    raise
+                receipt, uncertain = {}, exc
+            finally:
+                cache.invalidate(pos, dimension=dimension)
+            if receipt.get("dimension_changed"):
+                raise Replan("放置期间切换维度") from ApiError("dimension_changed", extra=receipt)
+            if cause := receipt.get("interrupted_by"):
+                raise Replan(f"放置中断：{cause}") from ApiError("interrupted", str(cause), {"cause": cause})
+            after = _fresh_block(ex, pos) if properties else _observed_block(ex, pos, force=True)
+            if not _block_matches(after, names, properties):
+                if uncertain is not None:
+                    raise uncertain
+                raise Replan(f"放置后 {pos} 未确认 {expected_block or item}") from ApiError("place_failed")
+            if uncertain is not None:
+                step["confirmed_after_error"] = step.pop("error_code")
+            if on_confirmed is not None:
+                on_confirmed(pos, after)
+        finally:
+            yield step
     from .workstations import record_placed_station
     record_placed_station(state, after.get("name") or item, pos, dimension=_state_dim(state))
     return after

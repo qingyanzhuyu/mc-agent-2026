@@ -64,7 +64,9 @@ from ..skills.shelter_work import (
     shelter_work_candidates,
 )
 from ..skills.sightline import STATION_EYE_REACH, block_cell, eye_to_block_dist
-from ..skills.spawn_shelter import BuildSpawnShelter, near_complete_shelter_offer
+from ..skills.spawn_shelter import (
+    BuildSpawnShelter, near_complete_shelter_offer, near_complete_shelter_ready, shelter_resume_paused,
+)
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
     landing_retry_remaining, return_deferred,
@@ -554,7 +556,9 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
     wake_on = error.wake_on
     if wake_on == "inventory_changed":
         return None if state.inventory_dirty else _inv_fingerprint(state.inventory)
-    if wake_on in ("wheat_seed_search_ready", "shelter_hard_face", "dry_ground", "health_or_clear_area"):
+    if wake_on in (
+        "wheat_seed_search_ready", "shelter_hard_face", "dry_ground", "health_or_clear_area", "shelter_resume_ready",
+    ):
         return None  # Each of these owns its own wake evidence.
     if wake_on == "survey_spiral_ready":
         return status.get("dimension") or "overworld"
@@ -827,6 +831,8 @@ class _EnvironmentBlock:
             return None if wheat_seed_search_ready(state) else failure
         if wake_on == "shelter_hard_face":
             return None if not shelter_mining_suspended(shelter_at_stance(state, status)) else failure
+        if wake_on == "shelter_resume_ready":
+            return failure if shelter_resume_paused(state, observe=not read_only) else None
         if wake_on == "survey_spiral_ready":
             dim = status.get("dimension") or "overworld"
             ready = dim != previous or not memo_for(state).is_survey_spiral_blocked(
@@ -2666,12 +2672,14 @@ class RulePlanner:
             and safe_12
             and near_surface_for_camp
             and shelter_tier < 1
-            and total_cobble(state) >= 48
             and (
-                (night and (day is False or not has_existing_or_held_bed))
-                or "minecraft:story/smelt_iron" in self.completed_advancements
-                or state.count("iron_pickaxe") >= 1
-                or state.count("shield") >= 1
+                near_complete_shelter_ready(state)
+                or (total_cobble(state) >= 48 and (
+                    (night and (day is False or not has_existing_or_held_bed))
+                    or "minecraft:story/smelt_iron" in self.completed_advancements
+                    or state.count("iron_pickaxe") >= 1
+                    or state.count("shield") >= 1
+                ))
             )
         ):
             sh_sk = self._try_make("build_spawn_shelter", {"mode": "tier1_shelter"}, state)
@@ -2681,7 +2689,7 @@ class RulePlanner:
                     postponed.append(PlanDecision(sh_sk, "rule", "无其它可推进事项，继续建造出生点 Tier 1 避难所"))
                     sh_sk = None
             if sh_sk is not None:
-                return PlanDecision(sh_sk, "rule", "圆石充足，建造出生点 5x5 圆石防爆避难所(Tier 1)")
+                return PlanDecision(sh_sk, "rule", "建造或续建出生点 5x5 圆石防爆避难所 (Tier 1)")
 
         # 7. Food Reserve Gate & Ready Food Lease Retrieval
         # 床料/剪毛仍由前面的备床分支派发；这里仅派补粮，已知食源由技能在近场搜空后处理。

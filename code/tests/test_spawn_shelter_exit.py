@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
@@ -89,7 +90,7 @@ class _ExitWorld(GridWorld):
             for dx, dz in ((0, 1), (0, -1), (1, 0), (-1, 0)):
                 cell = x + dx, y, z + dz
                 cx, cy, cz = cell
-                if cell in seen or self.blocks.get((cx, cy - 1, cz)) != "grass_block":
+                if cell in seen or self.blocks.get((cx, cy - 1, cz)) not in {"grass_block", "cobblestone"}:
                     continue
                 clear = {"air", "oak_door"} if self.open else {"air"}
                 if all(self.blocks.get((cx, cy + dy, cz), "air") in clear for dy in (0, 1)):
@@ -181,3 +182,53 @@ class SpawnShelterExitTests(unittest.TestCase):
         self.assertIsNotNone(world.door)
         actual = block_cell(world.st["pos"])
         self.assertTrue(any(world._connected(actual, (x, 64, z)) for x, z in ((3, 0), (-3, 0), (0, -3))))
+
+    def test_exit_crossing_does_not_promote_if_a_confirmed_wall_disappears(self):
+        wall = (-2, 64, -2)
+
+        class DamagedShellWorld(_ExitWorld):
+            def move_to(self, *args, pos=None, **kwargs):
+                receipt = super().move_to(*args, pos=pos, **kwargs)
+                if block_cell(pos) == (0, 64, 3):
+                    del self.blocks[wall]
+                return receipt
+
+        world = DamagedShellWorld()
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "shell_not_verified"):
+            drive(BuildSpawnShelter(), ex, state)
+        self.assertEqual(world.walks[-1], ((0, 64, 2), (0, 64, 3)))
+        self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
+
+    def test_trial_is_recoverable_even_if_skill_is_cut_at_first_place_yield(self):
+        world = _ExitWorld()
+        ex, state = world.session()
+        skill = BuildSpawnShelter()
+        self.assertFalse(skill.step(ex, state))
+        self.assertEqual(skill.last["op"], "place")
+        trial = tuple(skill.last["pos"])
+        skill.abort()
+        self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
+        with patch("mcagent.skills.spawn_shelter.select_shelter_site", side_effect=AssertionError("selected a new site")):
+            drive(BuildSpawnShelter(), ex, state)
+        self.assertEqual(sum(op == "place" and tuple(args["pos"]) == trial for op, args in world.calls), 1)
+        self.assertEqual(memo_for(state).get_camp(dimension="overworld")["shelter_tier"], 1)
+
+    def test_trial_and_wall_place_use_observed_block_after_timeout_without_repeating(self):
+        delayed = {(-2, 64, -2), (2, 64, 2)}
+
+        class DelayedConfirmationWorld(_ExitWorld):
+            def place(self, item, pos=None, *, stop_on=None):
+                receipt = super().place(item, pos, stop_on=stop_on)
+                if tuple(pos) in delayed:
+                    raise ApiError("place_failed", "blockUpdate did not fire within timeout")
+                return receipt
+
+        world = DelayedConfirmationWorld()
+        ex, state = world.session()
+        skill = BuildSpawnShelter()
+        steps = drive(skill, ex, state)
+        recovered = [tuple(step["pos"]) for step in steps if step.get("confirmed_after_error")]
+        self.assertCountEqual(recovered, delayed)
+        self.assertEqual(ex.acts.count("place"), 55)
+        self.assertEqual(skill.verify_done(state), "")
