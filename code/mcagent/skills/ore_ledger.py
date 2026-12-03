@@ -13,7 +13,7 @@ import time
 from collections import ChainMap
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from heapq import heappop, heappush
-from itertools import chain, product
+from itertools import chain, pairwise, product
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
@@ -585,14 +585,29 @@ def _fill(
         evidence.update(mining_blocks(ex, missing, force=force, max_age_s=MINING_PROBE_MAX_AGE_S, snapshot=snapshot))
 
 
-def _edge_geometry(src: Point3, dest: Point3) -> tuple[set[Cell], set[Cell], set[Cell]] | None:
+def _edge_geometry(
+    src: Point3, dest: Point3, *, single_step: bool = False,
+) -> tuple[set[Cell], set[Cell], set[Cell]] | None:
     here, there = block_cell(src), block_cell(dest)
-    if (here[1] != there[1] or abs(here[0] - there[0]) + abs(here[2] - there[2]) > 1
-            or max(abs(src[1] - here[1]), abs(dest[1] - there[1])) > 0.05):
+    horizontal = abs(here[0] - there[0]) + abs(here[2] - there[2])
+    height = abs(here[1] - there[1])
+    if horizontal > 1 or max(abs(src[1] - here[1]), abs(dest[1] - there[1])) > 0.05:
         return None
-    feet = set(_footprint(src, dest))
-    body = feet | {(x, y + 1, z) for x, y, z in feet}
-    floor = {(x, y - 1, z) for x, y, z in feet}
+    if height:
+        if (not single_step or height != 1 or horizontal != 1
+                or any(c != here for c in _footprint(src, src))
+                or any(c != there for c in _footprint(dest, dest))):
+            return None
+        lower, upper = (here, there) if here[1] < there[1] else (there, here)
+        x, y, z = lower
+        xx, yy, zz = upper
+        # The lower column needs extra headroom for the step up or down.
+        body = {lower, (x, y + 1, z), (x, y + 2, z), upper, (xx, yy + 1, zz)}
+        floor = {(x, y - 1, z), (xx, yy - 1, zz)}
+    else:
+        feet = set(_footprint(src, dest))
+        body = feet | {(x, y + 1, z) for x, y, z in feet}
+        floor = {(x, y - 1, z) for x, y, z in feet}
     shell = {n for c in body for n in _neighbors(c)} - body - floor
     return body, floor, shell
 
@@ -612,10 +627,11 @@ def _check_dry_edge(
 
 
 def _dry_edge(
-    ex: "Executor", src: Point3, dest: Point3, evidence: dict[Cell, dict], *, force: bool = False,
+    ex: "Executor", src: Point3, dest: Point3, evidence: dict[Cell, dict], *,
+    force: bool = False, single_step: bool = False,
 ) -> set[Cell] | None:
-    """Prove a level cardinal edge has full footing, clear headroom and dry faces."""
-    if (geometry := _edge_geometry(src, dest)) is None:
+    """Prove a cardinal edge has full footing, clear headroom and dry faces."""
+    if (geometry := _edge_geometry(src, dest, single_step=single_step)) is None:
         return None
     snapshot = None
     if has_mining_view(ex):
@@ -731,6 +747,11 @@ def _mining_reach(
             and _reach(ex, st, cell, reach, evidence, snapshot=snapshot))
 
 
+def _near_ore_pickup(here: Cell, ore: Cell) -> bool:
+    # Aim range is not pickup range; a diagonal can still be behind a wall.
+    return abs(here[0] - ore[0]) + abs(here[2] - ore[2]) <= 1 and abs(here[1] - ore[1]) <= 1
+
+
 def _plan_route(
     ex: "Executor", st: dict, goal: Callable[[dict, dict[Cell, dict]], bool], *, origin: Point3,
     radius: float, steps: int, aim: Cell, reach: float = 0.0, forbidden_floor: Cell | None = None,
@@ -807,14 +828,14 @@ def _check_receipt(receipt: Mapping[str, Any]) -> None:
 
 def _walk_edge(
     ex: "Executor", state: "State", src: Point3, dest: Point3, *, dim: str, scope: tuple[str, int, int],
-    epoch: int, reason: str, forbidden_floor: Cell | None = None,
+    epoch: int, reason: str, forbidden_floor: Cell | None = None, single_step: bool = False,
 ) -> Generator[dict, None, set[Cell] | None]:
     before = state.refresh_status(ex.client, max_age_s=0)
     if (not _safe_status(before, dim, grounded=True) or not _at(before, src)
             or state.world_scope() != scope or _preempted(ex, state, epoch)):
         raise Replan("短步移动前离开已确认的安全站位")
     start = feet_pos(before)
-    floor = _dry_edge(ex, start, dest, {})
+    floor = _dry_edge(ex, start, dest, {}, single_step=single_step)
     if floor is None or forbidden_floor in floor:
         return None
     if _preempted(ex, state, epoch):
@@ -844,7 +865,8 @@ def _walk_edge(
         raise Replan("短步移动后站位不再安全")
     finish = feet_pos(after)
     if arrived and _at(after, dest):
-        landing = _dry_edge(ex, finish, finish, {})
+        stepped = single_step and block_cell(start)[1] != block_cell(dest)[1]
+        landing = _dry_edge(ex, start if stepped else finish, finish, {}, single_step=stepped)
         if landing is None or forbidden_floor in landing:
             raise Replan("短步移动后无法确认落脚格安全")
         state.invalidate_inventory()
@@ -911,7 +933,7 @@ def _dry_walk_floor(
 
 def _plan_dry_walk(
     ex: "Executor", st: dict, target: Cell, *, radius: float, reach: float,
-    evidence: dict[Cell, dict],
+    evidence: dict[Cell, dict], require_pickup: bool = False,
 ) -> list[Point3] | None:
     origin = feet_pos(st)
     radius = max(0.0, min(radius, 24.0))
@@ -924,11 +946,15 @@ def _plan_dry_walk(
             return None
 
     def reached(stance: dict, evidence: dict[Cell, dict]) -> bool:
-        return (_mining_reach(ex, stance, target, reach, evidence) if reach
-                else block_cell(stance["pos"]) == target)
+        here = block_cell(stance["pos"])
+        if not reach:
+            return here == target
+        return ((not require_pickup or _near_ore_pickup(here, target))
+                and _mining_reach(ex, stance, target, reach, evidence))
 
     return _plan_route(ex, st, reached, origin=origin, radius=radius, steps=int(radius * 2),
-                       aim=target, reach=reach, forbidden_floor=target if reach else None, evidence=evidence)
+                       aim=target, reach=1.0 if require_pickup else reach,
+                       forbidden_floor=target if reach else None, evidence=evidence)
 
 
 def can_walk_dry_ore_route(
@@ -945,7 +971,8 @@ def can_walk_dry_ore_route(
 
 def walk_dry_ore_route(
     ex: "Executor", state: "State", goal: Sequence[float], *, reach: float = 0.0, max_radius: float = 24.0,
-    floor_guard: set[Cell] | None = None,
+    floor_guard: set[Cell] | None = None, require_pickup: bool = False,
+    on_landing: Callable[[Cell, Cell], None] | None = None,
 ) -> Generator[dict, None, bool]:
     """Walk to a cell or unobstructed eye range, without digging or changing level.
 
@@ -965,7 +992,8 @@ def walk_dry_ore_route(
     floors = _dry_walk_floor(ex, origin, forbidden_floor, evidence)
     if floors is None:
         return False
-    path = _plan_dry_walk(ex, st, target, radius=max_radius, reach=reach, evidence=evidence)
+    path = _plan_dry_walk(ex, st, target, radius=max_radius, reach=reach, evidence=evidence,
+                          require_pickup=require_pickup)
     if path is None:
         return False
     trail = [origin]
@@ -984,11 +1012,15 @@ def walk_dry_ore_route(
         if (not _safe_status(after, dim, grounded=True) or not _at(after, trail[-1]) or _hurt(st, after)
                 or state.world_scope() != scope or _preempted(ex, state, epoch)):
             raise Replan("短步路线终点不再安全")
-        if not _mining_reach(ex, after, target, reach, {}):
+        if ((require_pickup and not _near_ore_pickup(block_cell(after["pos"]), target))
+                or not _mining_reach(ex, after, target, reach, {})):
             yield from _retrace(ex, state, trail, dim=dim, scope=scope, epoch=epoch)
             return False
     if floor_guard is not None:
         floor_guard.update(floors)
+    if on_landing is not None:
+        for src, dst in pairwise(trail):
+            on_landing(block_cell(src), block_cell(dst))
     return True
 
 
@@ -1104,6 +1136,8 @@ def mine_reachable_ores_and_record(
     before_dig: BeforeOreDig | None = None, after_mine: Callable[[], Iterator[dict]] | None = None,
     collect_in_place: bool = True,
     excluded_bonus_ores: Collection[str] = (),
+    dig_guard: Callable[[Cell, str], bool] | None = None, dig_reason: str = "opportunistic_ore",
+    collect_on_dig: str | None = None,
 ) -> Generator[dict, None, int]:
     """Return confirmed breaks, recording sightings even when mining is disallowed.
 
@@ -1118,9 +1152,12 @@ def mine_reachable_ores_and_record(
     ``before_dig(cell)`` can prepare a pick or veto further digs; ``after_mine()``
     runs after each confirmed break and permitted local pickup. Hooks must
     restore their entry stance. Both may yield Executor actions.
+    ``dig_guard`` rechecks excavation after equipping. ``collect_on_dig`` requires
+    a near pickup stance and confirms collection of that item in inventory.
     """
     if (not allow_step and not candidates and eligible_ores is None and allowed_picks is None
-            and before_dig is None and after_mine is None and collect_in_place):
+            and before_dig is None and after_mine is None and dig_guard is None
+            and dig_reason == "opportunistic_ore" and collect_in_place and collect_on_dig is None):
         return (yield from _mine_reachable_in_place(
             ex, state, blocks=blocks, scan_radius=scan_radius, max_mine=max_mine, dimension=dimension,
             excluded=excluded, target_ores=target_ores, skip_target_ores=skip_target_ores, allow_scan=allow_scan,
@@ -1177,9 +1214,9 @@ def mine_reachable_ores_and_record(
     if allow_step and _dry_edge(ex, origin, origin, {}) is None:
         return 0
 
-    collect = collect_in_place and not allow_step
+    collect = collect_in_place and (not allow_step or collect_on_dig is not None)
     reach = DIG_EYE_REACH
-    if not collect:
+    if not collect or allow_step:
         from .batch_dig import FAST_DIG_REACH
 
         # §4.2: stay comfortably inside the API's auto-approach threshold.
@@ -1300,6 +1337,7 @@ def mine_reachable_ores_and_record(
                       and (not allow_step or (geometry is not None and _check_dry_edge(
                           ex, geometry, evidence, force=False, snapshot=snapshot,
                       ) is not None))
+                      and (collect_on_dig is None or _near_ore_pickup(block_cell(pos), cell))
                       and _mining_reach(ex, st, cell, reach, evidence, snapshot=snapshot))
         return block, safe_reach
 
@@ -1309,7 +1347,7 @@ def mine_reachable_ores_and_record(
             return preferred
         return next((p for p in legal if (picks is None or p in picks) and _has_usable_pick(state, p)), None)
 
-    while (mined if collect else len(attempted)) < max_mine:
+    while (len(attempted) if allow_step or not collect else mined) < max_mine:
         ranked = None
         for cell in pending:
             name = ores[cell]
@@ -1329,7 +1367,7 @@ def mine_reachable_ores_and_record(
         name = ores[cell]
         if allow_step and _vein_at_cap(cell, ores, attempted, cap):
             continue
-        if not refresh(trail[-1] if not collect else None):
+        if not refresh(trail[-1] if allow_step or not collect else None):
             break
         block, in_reach = inspect(cell, name)
         if not block:
@@ -1337,9 +1375,14 @@ def mine_reachable_ores_and_record(
         if not in_reach:
             if remaining <= 0:
                 continue
+
+            def dig_stance(status: dict, blocks: dict[Cell, dict]) -> bool:
+                return ((collect_on_dig is None or _near_ore_pickup(block_cell(status["pos"]), cell))
+                        and _mining_reach(ex, status, cell, reach, blocks))
+
             path = _plan_route(
-                ex, st, lambda stance, blocks: _mining_reach(ex, stance, cell, reach, blocks),
-                origin=origin, radius=radius, steps=remaining, aim=cell, reach=reach, forbidden_floor=cell,
+                ex, st, dig_stance, origin=origin, radius=radius, steps=remaining, aim=cell,
+                reach=1.0 if collect_on_dig is not None else reach, forbidden_floor=cell,
             )
             if not path:
                 continue
@@ -1391,13 +1434,17 @@ def mine_reachable_ores_and_record(
         if (_held_pick(inv, st, equipped) != pick or not _has_usable_pick(state, pick)
                 or block.get("harvest_tool_ok") is False):
             continue
+        if dig_guard is not None and not dig_guard(cell, name):
+            continue
         if _preempted(ex, state, epoch):
             raise Replan("interrupted: 顺手采矿开凿前被抢占")
 
         attempted.add(cell)
         cat = _BLOCK_TO_ORE_CAT[name]
         drops: Collection[str] = ()
-        if allow_step and collect_in_place:
+        if collect_on_dig is not None:
+            drops = (collect_on_dig,)
+        elif allow_step and collect_in_place:
             product = _ORE_PRODUCTS.get(name.removeprefix("deepslate_"))
             drops = (product, name) if product and product != name else (name,) if product else _ANY_ORE_DROPS
         drop_before = sum(state.count(item) for item in drops)
@@ -1407,7 +1454,7 @@ def mine_reachable_ores_and_record(
                 dug = ex.dig(pos, collect=collect, stop_on=_STOP_ON, retries=0)
         except (Replan, ApiError) as exc:
             code, extra = failure(exc)
-            yield rec("dig", pos=pos, collect=collect, item=name, reason="opportunistic_ore", error_code=code)
+            yield rec("dig", pos=pos, collect=collect, item=name, reason=dig_reason, error_code=code)
             if _interrupted(exc, code, extra):
                 raise
             if code == "protected_region":
@@ -1419,12 +1466,12 @@ def mine_reachable_ores_and_record(
             if not refresh(stance, after_dig=True):
                 break
             continue
-        yield rec("dig", dug, pos=pos, collect=collect, item=name, reason="opportunistic_ore")
+        yield rec("dig", dug, pos=pos, collect=collect, item=name, reason=dig_reason)
         _check_receipt(dug)
         confirmed = bare(dug.get("dug")) == name
         # Start a new probe after the edit; dig invalidation covers cells we have not read yet.
         post_edit: dict[Cell, dict] = {}
-        if not confirmed and dug.get("recovered") is True:
+        if not confirmed and dig_guard is None and dug.get("recovered") is True:
             post_edit = mining_blocks(ex, (cell,), dimension=dim, force=True, snapshot={})
             confirmed = _open(post_edit.get(cell, {}))
         if confirmed:
@@ -1432,12 +1479,19 @@ def mine_reachable_ores_and_record(
             mined += 1
             if allow_step:
                 card_hit("C-237", "ore_sweep_mine")
-        if not refresh(stance, after_dig=True):
+        if not refresh(None if collect_on_dig is not None else stance, after_dig=True):
             break
         if allow_step:
             current = feet_pos(st)
             if _dry_edge(ex, current, current, post_edit, force=not confirmed) is None:
                 raise Replan("顺手采矿后矿道站位不再安全")
+            if collect_on_dig is not None and not _at(st, stance):
+                floor = yield from _walk_edge(
+                    ex, state, current, stance, dim=dim, scope=scope, epoch=epoch, reason="ore_sweep_return",
+                )
+                if floor is None or not refresh(stance):
+                    raise Replan("采集矿石后未能返回已确认的矿道站位")
+                protected.update(floor)
             if confirmed:
                 card_hit("C-532", "开凿后复用本次落脚、暴露矿面与拾取探测证据")
                 for other, other_name in _exposed_neighbors(ex, cell, post_edit):
@@ -1451,13 +1505,16 @@ def mine_reachable_ores_and_record(
         if dug.get("warning") or (tool and tool != pick):
             break
         if not confirmed:
+            if dig_guard is not None:
+                break
             continue
 
         pickup_missed = False
         gained = dug.get("gained") or {}
-        if (drops and not any(gained.get(item, 0) > 0 for item in drops)
+        gained_ore = any(gained.get(item, 0) > 0 for item in drops)
+        if (drops and (collect_on_dig is not None or not gained_ore)
                 and sum(state.count(item) for item in drops) <= drop_before):
-            if gained:
+            if gained and not gained_ore:
                 card_hit("C-753", "挖掘回执含杂物但没有目标矿产，仍检查掉落")
             path = _pickup_route(ex, st, cell, origin=origin, radius=radius, steps=remaining,
                                  evidence=post_edit)
@@ -1477,6 +1534,12 @@ def mine_reachable_ores_and_record(
                 if sum(state.count(item) for item in drops) <= drop_before:
                     yield from collect_observed(cell, src, drops, blocked_step)
                     pickup_missed = pickup_missed and sum(state.count(item) for item in drops) <= drop_before
+        if collect_on_dig is not None:
+            if state.count(collect_on_dig) <= drop_before:
+                yield rec("ore_route_skip", pos=pos, error_code="drop_uncollected", reason=dig_reason)
+                break
+            if dig_reason == "short_ore_vein":
+                card_hit("C-298", "确认短隧揭开的铁矿已拾取入包")
         if after_mine is not None:
             stance = feet_pos(st)
             if _preempted(ex, state, epoch):

@@ -880,10 +880,11 @@ class SmeltIronTests(unittest.TestCase):
         world = ProspectingWorld(blocks={cover: "dirt", seed: "iron_ore", neighbor: "iron_ore"},
                                  exposed_after={neighbor: cover})
         ex, state = world.session()
-        drive(SmeltIron(count=2)._collect(ex, state), ex)
+        drive(SmeltIron(count=2)._mine(ex, state, list(seed), ("iron_ore",), "raw_iron", max_blocks=2), ex)
         self.assertNotIn("move_to", ex.acts)
         self.assertEqual([(tuple(a["pos"]), a["collect"]) for op, a in world.calls if op == "dig"],
                          [(cover, True), (seed, False), (neighbor, True)])
+        self.assertEqual(state.count("raw_iron"), 2)
 
     def test_first_ore_dig_equips_spare_from_fresh_inventory_after_approach(self):
         class ToolSwapWorld(IronWorld):
@@ -3349,7 +3350,7 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_fake_mining_arrival_skips_route_across_retries_until_dimension_changes(self):
-        ore = [6, 64, 0]
+        ore = [9, 64, 0]  # Beyond the short dry approach; exercise the segmented route blacklist.
         world = IronWorld(blocks={tuple(ore): "iron_ore"})
         world.st["dimension"] = "overworld"
         attempts = []
