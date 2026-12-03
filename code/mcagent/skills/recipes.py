@@ -38,9 +38,7 @@ _BED_COLORS = (
     "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
     "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
 )
-_INGREDIENT_TAGS = {
-    "#planks": tuple(f"{wood}_planks" for wood in _WOODS),
-    "#stone_crafting_materials": ("cobblestone", "blackstone", "cobbled_deepslate"),
+_WOOD_INPUTS = {
     **{
         f"#{wood}_logs": (f"{wood}_log", f"{wood}_wood", f"stripped_{wood}_log", f"stripped_{wood}_wood")
         for wood in _LOG_WOODS
@@ -49,6 +47,13 @@ _INGREDIENT_TAGS = {
         f"#{wood}_stems": (f"{wood}_stem", f"{wood}_hyphae", f"stripped_{wood}_stem", f"stripped_{wood}_hyphae")
         for wood in _STEM_WOODS
     },
+}
+_INGREDIENT_TAGS = {
+    "#planks": tuple(f"{wood}_planks" for wood in _WOODS),
+    "#stone_crafting_materials": ("cobblestone", "blackstone", "cobbled_deepslate"),
+    **_WOOD_INPUTS,
+    "#logs": tuple(item for items in _WOOD_INPUTS.values() for item in items),
+    "#coals": ("coal", "charcoal"),
     "#bamboo_blocks": ("bamboo_block", "stripped_bamboo_block"),
 }
 BOAT_PLANKS = {**{f"{wood}_boat": f"{wood}_planks" for wood in _LOG_WOODS},
@@ -64,6 +69,9 @@ RECIPES: dict[str, Recipe] = {
     **{boat: Recipe(((planks, 5),)) for boat, planks in BOAT_PLANKS.items()},
     "pumpkin_seeds": Recipe((("pumpkin", 1),), output=4, requires_table=False),
     "furnace": Recipe((("#stone_crafting_materials", 8),)),
+    "campfire": Recipe((("stick", 3), ("#logs", 3), ("#coals", 1))),
+    "glass_bottle": Recipe((("glass", 3),), output=3),
+    "copper_block": Recipe((("copper_ingot", 9),)),
     "wooden_pickaxe": Recipe((("#planks", 3), ("stick", 2))),
     "stone_pickaxe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
     "stone_axe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
@@ -169,7 +177,7 @@ _STACKABLE_CRAFT_OUTPUTS = frozenset({
     "stick", "crafting_table", "pumpkin_seeds", "furnace", "compass", "arrow",
     "tripwire_hook", "book", "paper", "enchanting_table", "stone_bricks",
     "stone_brick_slab", "chiseled_stone_bricks", "lodestone", "hay_block", "target",
-    "gold_ingot",
+    "gold_ingot", "campfire", "glass_bottle", "copper_block",
 })
 
 

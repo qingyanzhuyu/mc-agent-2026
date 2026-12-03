@@ -456,7 +456,10 @@ def _ensure_campfire(ex, state) -> str:
     if not _can_craft_campfire(state):
         raise Replan("背包缺少营火或合成材料（3原木+3木棍+1煤炭/木炭）")
     yield from _ensure_sticks(ex, state, 3, reserve_logs=3)
-    yield from _craft_with_table(ex, state, "campfire", "合成营火未增加数量", reserve_planks=12)
+    table = yield from _ready_crafting_table(ex, state, "campfire", reserve_planks=12)
+    result = yield from craft_recipe(ex, state, "campfire", table_pos=table)
+    if result["gained"] > 0:
+        card_hit("C-697", "使用原木、木棍和煤或木炭合成营火")
     return "campfire"
 
 
@@ -977,7 +980,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
 
     @classmethod
     def _can_wax_on(cls, state) -> bool:
-        return state.count("honeycomb") >= 1 or state.count("shears") >= 1
+        return state.count("honeycomb") >= 1 or state.count("shears") >= 1 or state.count("iron_ingot") >= 2
 
     @classmethod
     def _can_wax_off(cls, state) -> bool:
@@ -1003,12 +1006,18 @@ class HarvestHoneyAndWax(_OverworldSkill):
         )
         memo, dimension = memo_for(state), _dim(state)
         unknown_level = False
-        for hit in hits:
+        for idx, hit in enumerate(hits):
             level = str((hit.get("properties") or {}).get("honey_level"))
+            if level not in ("0", "1", "2", "3", "4", "5") and idx < 3:
+                observed = observe_block(ex, hit["pos"], force=True)
+                if bare(observed.get("name")) in ("bee_nest", "beehive"):
+                    level = str((observed.get("properties") or {}).get("honey_level"))
+                    if level in ("0", "1", "2", "3", "4", "5"):
+                        card_hit("C-697", f"鲜读确认扫描缺失的蜂巢蜜量：{level}")
             if level == "5":
                 npos = tuple(hit["pos"])
                 memo.record_landmark("bee_nest", npos, dimension=dimension)
-                if hit is not hits[0]:
+                if idx > 0:
                     card_hit("C-308", "跳过较近的未确认满巢，改为接近满巢")
                 return npos
             if level not in ("0", "1", "2", "3", "4"):
@@ -1024,9 +1033,11 @@ class HarvestHoneyAndWax(_OverworldSkill):
     def _shear_honeycomb_from_nest(self, ex, state, radius: int):
         if state.count("honeycomb") >= 1:
             return
-        if state.count("shears") < 1:
-            raise Replan("背包缺少蜜脾与剪刀，无法采集蜜脾")
         npos = yield from self._find_full_nest(ex, state, radius)
+        if state.count("shears") < 1:
+            result = yield from craft_recipe(ex, state, "shears")
+            if result["gained"] > 0:
+                card_hit("C-697", "用 2 个铁锭就地合剪刀以采蜜脾")
         yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius,
                              is_block=True, passable=_PASSABLE)
         yield from _ensure_campfire_under_nest(ex, state, npos)
@@ -1058,7 +1069,10 @@ class HarvestHoneyAndWax(_OverworldSkill):
             if state.count("copper_ingot") < 9:
                 yield from _smelt_copper_ingots(ex, state, 9, radius)
             if state.count("copper_ingot") >= 9:
-                yield from _craft_with_table(ex, state, "copper_block", "合成铜块未增加数量")
+                table = yield from _ready_crafting_table(ex, state, "copper_block")
+                result = yield from craft_recipe(ex, state, "copper_block", table_pos=table)
+                if result["gained"] > 0:
+                    card_hit("C-697", "用 9 个铜锭合成待涂蜡的铜块")
                 bag_copper = "copper_block"
         if bag_copper is not None:
             if (cpos := _clear_floor_site(ex, state, 3)) is None:
@@ -1072,13 +1086,24 @@ class HarvestHoneyAndWax(_OverworldSkill):
             return cpos
         raise _blocked("附近未找到可涂蜡的铜方块", "visible_block:copper_block", f"半径 {radius} 格")
 
+    def _scrape_wax(self, ex, state, pos, axe: str):
+        yield from _use_check(
+            ex, state, pos, axe,
+            lambda ev: bare(ev["after"]["block"].get("name")) in _UNWAXED_COPPER
+            or ev["receipt"].get("changed") is True,
+            "刮蜡后未确认铜块脱蜡",
+        )
+
     def run(self, ex, state):
         self._begin(ex, state); mode, radius = self.args["mode"], self.args["radius"]
         if mode == "honey":
             if state.count("glass_bottle") < 1:
                 if state.count("glass") < 3:
                     raise Replan("背包缺少玻璃瓶或 3 块玻璃")
-                yield from _craft_with_table(ex, state, "glass_bottle", "合成玻璃瓶未增加数量")
+                table = yield from _ready_crafting_table(ex, state, "glass_bottle")
+                result = yield from craft_recipe(ex, state, "glass_bottle", table_pos=table)
+                if result["gained"] > 0:
+                    card_hit("C-697", "把 3 块玻璃合成为一批采蜜用玻璃瓶")
             npos = yield from self._find_full_nest(ex, state, radius)
             yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
             yield from _ensure_campfire_under_nest(ex, state, npos)
@@ -1091,7 +1116,11 @@ class HarvestHoneyAndWax(_OverworldSkill):
             cpos = yield from self._obtain_unwaxed_copper(ex, state, radius)
             before_hc = state.count("honeycomb")
             yield from _use_check(ex, state, cpos, "honeycomb", lambda ev: state.count("honeycomb") < before_hc or _obs(ex, cpos).startswith("waxed_") or ev["receipt"].get("changed") is True, "涂蜡后未确认生效")
-            memo_for(state).record_landmark("waxed_copper", cpos, dimension=_dim(state))
+            if (axe := _inv_item(state, lambda n: n.endswith("_axe"))) is not None:
+                yield from self._scrape_wax(ex, state, cpos, axe)
+                card_hit("C-697", "用随身斧立即刮掉同一铜块的蜡")
+            else:
+                memo_for(state).record_landmark("waxed_copper", cpos, dimension=_dim(state))
         else:
             axe = _inv_item(state, lambda n: n.endswith("_axe"))
             if axe is None:
@@ -1111,7 +1140,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 if bag_waxed is None or (wpos := _clear_floor_site(ex, state, 3)) is None:
                     raise
                 yield from place_block(ex, state, bag_waxed, wpos)
-            yield from _use_check(ex, state, wpos, axe, lambda ev: not _obs(ex, wpos).startswith("waxed_") or ev["receipt"].get("changed") is True, "刮蜡后方块仍带蜡")
+            yield from self._scrape_wax(ex, state, wpos, axe)
         self._done = True
 
 
