@@ -82,6 +82,8 @@ _MAX_FOOD_LEASE_DIST = 48.0
 _MAX_FOOD_LEASE_ELEVATION_DELTA = 18.0
 _FOOD_LEASE_RETRY_S = 120.0
 _FOOD_LEASE_HEIGHT_GAIN = 4.0
+_FOOD_LEASE_CHUNK_GAIN = 8.0
+_FOOD_LEASE_FAR_DIST = 16.0
 _CHUNK_WIDTH = 16
 _HUNT_ATTACK_TIMEOUT_MS = 2500
 _HUNT_MAX_ROUNDS: int = 4
@@ -183,7 +185,8 @@ def _food_approach_deferred(lease: FurnaceLease, feet: Point3 | None, now: float
         return False
     if feet is None:
         return True
-    _, (x, y, z) = backoff
+    _, old_feet = backoff
+    x, y, z = old_feet
     fx, fy, fz = feet
     if abs(y - lease.pos[1]) - abs(fy - lease.pos[1]) >= _FOOD_LEASE_HEIGHT_GAIN:
         return False
@@ -192,6 +195,9 @@ def _food_approach_deferred(lease: FurnaceLease, feet: Point3 | None, now: float
         (fx // _CHUNK_WIDTH != x // _CHUNK_WIDTH or fz // _CHUNK_WIDTH != z // _CHUNK_WIDTH)
         and math.hypot(fx - x, fz - z) >= _CHUNK_WIDTH
     )
+    if moved_chunk and math.dist(feet, lease.pos) + _FOOD_LEASE_CHUNK_GAIN >= math.dist(old_feet, lease.pos):
+        card_hit("C-449", "跨区块但未实质靠近熟食炉，保留退避")
+        return True
     return not moved_chunk
 
 
@@ -504,6 +510,10 @@ class GatherFood(Skill):
                         raise
                     yield rec("window_view", target=target, error_code="out_of_reach")
                 else:
+                    if lease.approach_failures:
+                        lease.approach_failures = 0
+                        lease.food_approach_backoff = None
+                        card_hit("C-449", "熟食炉成功开窗，清零连续接近失败")
                     if monotonic() >= deadline:
                         return
                     if (not window_section(view, "input") and not window_section(view, "output")
@@ -520,9 +530,16 @@ class GatherFood(Skill):
             except Replan:
                 feet = None
             if feet is not None:
-                lease.food_approach_backoff = (monotonic() + _FOOD_LEASE_RETRY_S, feet)
                 self._lease_unreachable = True
-                card_hit("C-300", "确认熟食炉不可达，按炉记录可达性退避")
+                lease.approach_failures += 1
+                if lease.approach_failures >= 3 or (
+                    lease.approach_failures == 2 and math.dist(feet, lease.pos) > _FOOD_LEASE_FAR_DIST
+                ):
+                    book.complete_lease(pos, dimension=dim)
+                    card_hit("C-449", f"熟食炉连续不可达，放弃租约 {lease.pos}")
+                else:
+                    lease.food_approach_backoff = (monotonic() + _FOOD_LEASE_RETRY_S, feet)
+                    card_hit("C-300", "确认熟食炉不可达，按炉记录可达性退避")
             self._lease_pickup_failure = f"熟食熔炉 {lease.pos} 无法到达交互距离"
 
     def _cook_food(self, ex, state, deadline: float):

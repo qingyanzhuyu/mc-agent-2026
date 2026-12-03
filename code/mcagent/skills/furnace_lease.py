@@ -197,6 +197,7 @@ class FurnaceLease:
     consumer: str
     returns_empty_bucket: bool = False
     pickup_failures: int = 0
+    approach_failures: int = 0
     food_approach_backoff: tuple[float, Point3] | None = field(default=None, repr=False, compare=False)
     _window_retry_at: float | None = field(default=None, repr=False, compare=False)
 

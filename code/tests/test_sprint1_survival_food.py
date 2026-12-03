@@ -798,11 +798,11 @@ class TestFurnaceCooking(unittest.TestCase):
         self.assertEqual({tuple(req["target"]["pos"]) for op, req in world.calls if op == "window_act"}, {low})
 
     def test_unreachable_food_lease_stays_deferred_after_small_moves(self):
-        high = (21, 76, 0)
+        high = (34, 76, 0)
         args = {"cook": True, "hunt": False}
         wake_cases = {
             "new_lease": (105.0, (17.5, 64.0, 0.5)),
-            "chunk_move": (105.0, (35.5, 64.0, 0.5)),
+            "closer_chunk": (105.0, (35.5, 64.0, 0.5)),
             "closer_height": (105.0, (17.5, 68.0, 0.5)),
             "expiry": (121.0, (17.5, 64.0, 0.5)),
         }
@@ -855,6 +855,75 @@ class TestFurnaceCooking(unittest.TestCase):
                         with self.assertRaisesRegex(EnvBlocked, "无法到达交互距离"):
                             drive(pickup, ex, state)
                         self.assertEqual(move.call_count, 2)
+
+    def test_crossing_away_keeps_food_lease_deferred_and_second_far_failure_releases_it(self):
+        pos = (2, 64, 0)
+        world = FoodWorld(pos=(24.5, 64.0, 0.5), blocks={pos: "furnace"})
+        ex, state = world.session()
+        planner = RulePlanner()
+        book = lease_book_for(state)
+        lease = book.register_lease(pos, input_item="beef", count=2, ready_at=0, consumer="gather_food")
+        now = 1000.0
+        with patch("mcagent.skills.survival_food.monotonic", side_effect=lambda: now), \
+             patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
+            first = planner.choose_proactive_survival(state).skill
+            with self.assertRaisesRegex(EnvBlocked, "无法到达交互距离") as blocked:
+                drive(first, ex, state)
+            planner.record_environment_block(first, blocked.exception, state)
+            self.assertIs(book.get_lease(pos), lease)
+
+            now += 119.0
+            world.st["pos"] = [41.5, 64.0, 0.5]
+            state.set_status(world.status())
+            self.assertIsNone(planner.choose_proactive_survival(state))
+            self.assertEqual(effective_food_restore(state), 0)
+            move.assert_called_once()
+
+            now += 2.0
+            retry = planner.choose_proactive_survival(state).skill
+            with self.assertRaisesRegex(EnvBlocked, "无法到达交互距离") as blocked:
+                drive(retry, ex, state)
+            planner.record_environment_block(retry, blocked.exception, state)
+            self.assertEqual(move.call_count, 2)
+
+            now += 121.0
+            world.st["pos"] = [0.5, 64.0, 0.5]
+            state.set_status(world.status())
+            self.assertIsNone(book.get_lease(pos))
+            self.assertIsNone(planner.choose_proactive_survival(state))
+            self.assertEqual(effective_food_restore(state), 0)
+
+    def test_opening_food_furnace_resets_nearby_approach_failures(self):
+        pos = (2, 64, 0)
+        origin = (10.5, 64.0, 0.5)
+        world = FoodWorld(pos=origin, blocks={pos: "furnace"})
+        world.furnace["input"] = [{"name": "beef", "count": 2}]
+        ex, state = world.session()
+        book = lease_book_for(state)
+        lease = book.register_lease(pos, input_item="beef", count=2, ready_at=0, consumer="gather_food")
+        now = 1000.0
+        with patch("mcagent.skills.survival_food.monotonic", side_effect=lambda: now), \
+             patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")):
+            with self.assertRaisesRegex(EnvBlocked, "无法到达交互距离"):
+                drive(GatherFood(cook=True, hunt=False), ex, state)
+
+            now += 121.0
+            world.st["pos"] = [0.5, 64.0, 0.5]
+            state.set_status(world.status())
+            with self.assertRaisesRegex(EnvBlocked, "尚无可取成品"):
+                drive(GatherFood(cook=True, hunt=False), ex, state)
+            self.assertEqual(effective_food_restore(state), 16)
+
+            world.st["pos"] = list(origin)
+            state.set_status(world.status())
+            for attempt in range(1, 4):
+                with self.subTest(attempt=attempt):
+                    now += 121.0
+                    skill = GatherFood(cook=True, hunt=False)
+                    self.assertTrue(skill.can_start(state))
+                    with self.assertRaisesRegex(EnvBlocked, "无法到达交互距离"):
+                        drive(skill, ex, state)
+                    self.assertIs(book.get_lease(pos), lease if attempt < 3 else None)
 
     def test_cooks_raw_meat_in_smoker(self):
         class SmokerWorld(FoodWorld):
