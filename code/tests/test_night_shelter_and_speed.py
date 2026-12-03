@@ -160,22 +160,6 @@ class _FirstShelterDropWorld(_ShelterGridWorld):
         return super().move_to(x, z, y, entity_id, rng, pos, timeout, stop_on=stop_on)
 
 
-class _SecondShelterDropWorld(_ShelterGridWorld):
-    def dig(self, pos, collect=True, *, stop_on=None):
-        if tuple(pos) in ((0, 63, 0), (0, 62, 0)):
-            return {**super().dig(pos, collect=False, stop_on=stop_on), "gained": {}}
-        return super().dig(pos, collect=collect, stop_on=stop_on)
-
-    def craft(self, item, count=1, *, stop_on=None):
-        self.calls.append(("craft", {"item": item, "count": count}))
-        if item != "dark_oak_planks" or count != 1:
-            raise ApiError("no_recipe", "夹具只支持一批深色橡木板")
-        self._need("dark_oak_log")
-        self.items["dark_oak_log"] -= 1
-        self.items[item] = self.items.get(item, 0) + 4
-        return {"crafted": item, "gained": 4, "used_table": False}
-
-
 class _CapPlacementWorld(_ShelterGridWorld):
     def __init__(self, *, first: str, items: dict[str, int]):
         super().__init__(blocks=_flat_terrain(), items=items, tod_seq=[18000, 18000, 23600])
@@ -551,112 +535,20 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["dig"])
         self.assertIsNone(state.get_sealed_shelter())
 
-    def test_first_cap_skips_out_of_range_drop_and_collects_second_dirt(self):
-        w = _FirstShelterDropWorld(offset=2.5)
-        ex, state = w.session()
-        skill = NightShelter(poll_interval_s=0.0)
-        with patch("mcagent.skills.night_shelter.time.sleep") as sleep:
-            steps = drive(skill, ex, state)
-        self.assertEqual(sleep.call_count, 3)
-        self.assertEqual(w.pickup_moves, [])
-        self.assertEqual([(s["op"], s["pos"], s["collect"]) for s in steps[:2]], [
-            ("dig", [0, 63, 0], True), ("dig", [0, 62, 0], True),
-        ])
-        self.assertIn(("place", {"item": "dirt", "pos": [0, 63, 0]}), w.calls)
-        self.assertEqual(skill.verify_done(state), "")
-
-    def test_first_cap_stops_after_hurt_during_pickup(self):
-        w = _FirstShelterDropWorld(hurt_on_pickup=True)
-        ex, state = w.session()
-        with self.assertRaisesRegex(Replan, "局部移动已中断"):
-            drive(NightShelter(poll_interval_s=0.0), ex, state)
-        self.assertEqual(w.pickup_moves, [w.drop["id"]])
-        self.assertEqual(ex.acts, ["dig", "move_to"])
-        self.assertEqual(w.blocks[(0, 62, 0)], "dirt")
-        self.assertIsNone(state.get_sealed_shelter())
-
-    def test_second_cap_waits_for_delayed_drop_and_keeps_the_log(self):
-        w = _SecondShelterDropWorld(blocks=_flat_terrain(), items={"dark_oak_log": 1},
-                                    tod_seq=[18000] * 20 + [23600])
-        ex, state = w.session()
-        skill = NightShelter(poll_interval_s=0.0)
-
-        def deliver_dirt(seconds):
-            if seconds > 0 and w.st["pos"][1] == 62.0:
-                w.items["dirt"] = 1
-
-        with patch("mcagent.skills.night_shelter.time.sleep", side_effect=deliver_dirt):
-            drive(skill, ex, state)
-        self.assertNotIn("craft", ex.acts)
-        self.assertEqual(w.items["dark_oak_log"], 1)
-        self.assertIn(("place", {"item": "dirt", "pos": [0, 63, 0]}), w.calls)
-        self.assertEqual(skill.verify_done(state), "")
-
-    def test_both_drops_missing_crafts_one_log_in_place_and_seals(self):
-        for shallow in (False, True):
-            with self.subTest(shallow=shallow):
-                blocks = _flat_terrain(y3_block="stone" if shallow else "dirt")
-                w = _SecondShelterDropWorld(blocks=blocks, items={"dark_oak_log": 1, "shield": 1, "bread": 1},
-                                            tod_seq=[18000] * 20 + [23600])
+    def test_first_cap_does_not_chase_out_of_range_or_continue_after_hurt(self):
+        for offset, hurt in ((2.5, False), (1.5, True)):
+            with self.subTest(offset=offset, hurt=hurt):
+                w = _FirstShelterDropWorld(offset=offset, hurt_on_pickup=hurt)
                 ex, state = w.session()
-                skill = NightShelter(poll_interval_s=0.0)
-                with patch("mcagent.skills.night_shelter.time.sleep"):
-                    steps = drive(skill, ex, state)
-                self.assertEqual([s["op"] for s in steps[:3]], ["dig", "dig", "craft"])
-                self.assertEqual(steps[1]["pos"], [0, 62, 0])
-                self.assertTrue(steps[1]["collect"])
-                self.assertEqual([(op, args) for op, args in w.calls if op == "craft"], [
-                    ("craft", {"item": "dark_oak_planks", "count": 1}),
-                ])
-                placed = [(args["item"], args["pos"]) for op, args in w.calls if op == "place"]
-                self.assertEqual(len(placed), 2 if shallow else 1)
-                self.assertEqual(placed[-1], ("dark_oak_planks", [0, 64 if shallow else 63, 0]))
-                if shallow:
-                    self.assertEqual(w.blocks[(0, 61, 0)], "stone")
-                self.assertEqual([w.items[item] for item in ("dark_oak_log", "shield", "bread")], [0, 1, 1])
-                self.assertEqual(skill.verify_done(state), "")
-
-    def test_shallow_second_dirt_can_seal_without_anchor_if_cap_has_support(self):
-        w = _FirstShelterDropWorld(offset=4.0)
-        w.blocks.update(_flat_terrain(y3_block="stone"))
-        w.blocks[(-1, 64, 0)] = "bedrock"  # A full face at the cap height, not an alcove.
-        ex, state = w.session()
-        skill = NightShelter(poll_interval_s=0.0)
-        with patch("mcagent.skills.night_shelter.time.sleep"):
-            drive(skill, ex, state)
-        self.assertEqual([args for op, args in w.calls if op == "place"], [
-            {"item": "dirt", "pos": [0, 64, 0]},
-        ])
-        self.assertEqual(w.blocks[(0, 61, 0)], "stone")
-        self.assertEqual(skill.verify_done(state), "")
-
-    def test_first_cap_does_not_deepen_after_second_cell_or_surroundings_change(self):
-        for cell, block in (((0, 62, 0), "water"), ((0, 61, 0), "air"), ((1, 62, 0), "lava")):
-            with self.subTest(cell=cell, block=block):
-                w = _FirstShelterDropWorld(offset=4.0)
-                ex, state = w.session()
-                dig = w.dig
-
-                def change_terrain(pos, collect=True, *, stop_on=None):
-                    result = dig(pos, collect=collect, stop_on=stop_on)
-                    w.blocks[cell] = block
-                    return result
-
-                with patch.object(w, "dig", side_effect=change_terrain), patch(
-                    "mcagent.skills.night_shelter.time.sleep",
-                ), self.assertRaisesRegex(Replan, "停止加深"):
+                with patch("mcagent.skills.night_shelter.time.sleep") as sleep, self.assertRaisesRegex(
+                    Replan, "局部移动已中断" if hurt else "停止加深",
+                ):
                     drive(NightShelter(poll_interval_s=0.0), ex, state)
-                self.assertEqual([args["pos"] for op, args in w.calls if op == "dig"], [[0, 63, 0]])
+                self.assertEqual(sleep.call_count, 0 if hurt else 3)
+                self.assertEqual(len(w.pickup_moves), int(hurt))
+                self.assertEqual(ex.acts, ["dig", "move_to"])
+                self.assertEqual(w.blocks[(0, 62, 0)], "dirt")
                 self.assertIsNone(state.get_sealed_shelter())
-
-    def test_both_drops_missing_without_wood_exits_without_digging_third_cell(self):
-        w = _SecondShelterDropWorld(blocks=_flat_terrain(), tod_seq=[18000] * 20)
-        ex, state = w.session()
-        with patch("mcagent.skills.night_shelter.time.sleep"), self.assertRaisesRegex(Replan, "第二格"):
-            drive(NightShelter(poll_interval_s=0.0), ex, state)
-        self.assertEqual(w.blocks[(0, 61, 0)], "dirt")
-        self.assertGreaterEqual(w.st["pos"][1], 63)
-        self.assertIsNone(state.get_sealed_shelter())
 
     def test_pit_uses_planks_at_dawn_even_if_last_pick_broke_during_entry(self):
         for pickaxes in (0, 1):

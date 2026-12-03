@@ -9,7 +9,7 @@
 
 出生点两格内不下挖；外迁无解时可在距出生格至少两格处用侧龛或围盒。
 沙柱与天然岩壁是露天临时避险，不视为封口避难所；沙子只作有支撑的脚下垫块。
-缺少封顶块时先短等首格掉落；未入包仅在复核安全后再挖第二格取料，仍不足可原地合一批木板。
+依赖掉落封顶时须先核实首格掉落入包；已知有可用掉落时，原地短暂复查背包与近场实体。
 Y≤63 时，只有水线附近的四向邻格均已核验无水才允许垂直下挖。
 低位临水站位不能竖挖时，优先退向预检通过的高处干地；到位后复检再建造。
 树冠/悬空站位无可用方案时，有界预检干地的避难方案后才尝试换向寻路或一格短降；站稳并重新预检后才开挖。
@@ -41,7 +41,6 @@ from .items import (
 from .nav import PLACE_REACH, overlaps_player_aabb
 from .observations import refresh_inventory
 from .pick_budget import iron_pick_status
-from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .registry import register
 from .sightline import Cell, Point3, block_cell, can_reach_block, feet_pos
 from .voxel_cache import voxel_cache_for
@@ -3006,7 +3005,8 @@ class NightShelter(Skill):
             refresh_inventory(ex, state)
         st = self._entry_status(ex, state, guard)
         if _pick_cap_block(state) is None:
-            return False
+            yield from self._leave_shallow_pit(ex, state, origin, dim=dim)
+            raise Replan("首格下挖后背包仍无非重力封顶方块，停止加深")
         if self._ground_cell(st) != pit:
             cells = _landing_cells(pit)
             snap = voxel_cache_for(state).get_blocks_batch(ex.client, cells, dimension=dim, force=True)
@@ -3017,86 +3017,6 @@ class NightShelter(Skill):
             yield from self._move_to_surface(ex, pit)
             if self._ground_cell(self._entry_status(ex, state, guard)) != pit:
                 raise Replan("拾取封顶块后未站稳在原浅坑，停止加深")
-        return True
-
-    def _recover_second_cap(self, ex, state, info, snap, *, guard):
-        """Try the already planned second cut, without committing to the third without a cap."""
-        plan, origin, dim = info["exit_plan"], info["entrance"], info["dim"]
-        x, y, z = cell = plan["dig_cells"][1]
-        pit, floor = (x, y + 1, z), (x, y - 1, z)
-        walls = tuple((x + dx, wy, z + dz) for dx, dz in _CARDINAL_DIRS for wy in (y, y + 1))
-        observed = voxel_cache_for(state).get_blocks_batch(
-            ex.client, (cell, floor, *walls), dimension=dim, force=True,
-        )
-        blk = observed[cell]
-        has_pick = best_pickaxe(state) is not None
-        diggable, needs_pick = _can_dig_cell(blk, has_pick=has_pick)
-        drop = _block_name(blk)
-        place_anchor = plan["mode"] == "dig2_anchor_fill1"
-        st = self._entry_status(ex, state, guard)
-        if not (
-            self._ground_cell(st) == pit and is_night_shelter_window(st) and not is_protected_cell(cell)
-            and diggable and _guaranteed_cap_drop(blk, has_pick=has_pick)
-            and _is_usable_cap(_CAP_DROP_ALIASES.get(drop, drop), has_pick=has_pick)
-            and all(_box_solid(observed[pos]) for pos in (floor, *walls))
-            and (place_anchor or _can_dig_cell(observed[floor], has_pick=has_pick)[0])
-            and can_reach_block(ex, st, cell, cache=observed, reject_waterlogged=True)
-        ):
-            yield from self._leave_shallow_pit(ex, state, origin, dim=dim)
-            raise Replan("首格未取得封顶块，第二格未通过安全取料检查，停止加深")
-        if needs_pick:
-            yield from self._ensure_pickaxe(ex, state)
-            st = self._entry_status(ex, state, guard)
-            if self._ground_cell(st) != pit or not is_night_shelter_window(st):
-                raise Replan("第二格挖掘前站位或时段已变，停止加深")
-        card_hit("C-479", "首格未拾到封顶块，复核干燥实底后下挖第二格取料")
-        yield from self._dig_at(ex, state, cell, collect=True, dim=dim)
-        snap[floor] = observed[floor]
-
-        def check_stance():
-            if self._ground_cell(self._entry_status(ex, state, guard)) != cell:
-                raise Replan("第二格下挖后未站稳于预定格，停止挖放")
-
-        check_stance()
-        if place_anchor:
-            # 浅坑的头部占据 y-1；只在 y 层已有真实贴面时才能省掉人工锚点。
-            cap = plan["cap_cell"]
-            refs = tuple(pos for pos in _box_neighbors(cap) if pos != pit)
-            supports = voxel_cache_for(state).get_blocks_batch(ex.client, refs, dimension=dim, force=True)
-            place_anchor = not any(_box_solid(supports[pos]) for pos in refs)
-            if not place_anchor:
-                card_hit("C-479", "浅坑封顶格已有实体贴面，无需另放锚点")
-        required = 2 if place_anchor else 1
-        for _ in range(_FIRST_CAP_SYNC_RETRIES):
-            if _count_cap_blocks(state) >= required:
-                return place_anchor
-            time.sleep(_FIRST_CAP_SYNC_INTERVAL_S)
-            check_stance()
-            refresh_inventory(ex, state)
-
-        if _count_cap_blocks(state) < required:
-            for planks in _ingredient_items("#planks"):
-                recipe = RECIPES[planks]
-                if recipe.output != 4 or not any(
-                    state.count(log) for log in _ingredient_items(recipe.ingredients[0][0])
-                ):
-                    continue
-
-                def craft_guard():
-                    check_stance()
-                    card_hit("C-479", "第二格取料仍不足，原地用一根原木合四块封顶木板")
-
-                yield from craft_recipe(
-                    ex, state, planks, goal_qty=state.count(planks) + recipe.output,
-                    empty_retries=0, allow_slot_clear=False, check_request=craft_guard,
-                )
-                check_stance()
-                break
-            if _count_cap_blocks(state) < required:
-                # 出口已经过竖坑预检；走原阶梯，但不登记一个未封顶的避难所。
-                yield from self._exit_shelter(ex, state, {**info, "opening": True}, prepare=False)
-                raise Replan("第二格下挖后封顶材料仍不足，已沿预检阶梯退出")
-        return place_anchor
 
     def _leave_shallow_pit(self, ex: "Executor", state: "State", origin: tuple[int, int, int], *, dim: str):
         fx, fy, fz = origin
@@ -3430,26 +3350,19 @@ class NightShelter(Skill):
                 ):
                     raise self._route_blocked("避难所入口", (*failed_entries, origin))
 
-            place_anchor = mode == "dig2_anchor_fill1"
-            req_caps = 2 if place_anchor else 1
-            recover_second = False
+            req_caps = 1 if mode == "dig3_fill1" else 2
             for depth, cell in enumerate(plan["dig_cells"], 1):
-                if depth == 2 and recover_second:
-                    place_anchor = yield from self._recover_second_cap(ex, state, info, snap, guard=guard)
-                    continue
                 need_collect = _count_cap_blocks(state) < req_caps
                 if depth == 1:
                     guard = state.world_scope(), state.hp, state.last_hurt_at
                 yield from self._dig_cell(ex, state, cell, snap[cell], collect=need_collect, dim=dim)
                 # 挖掘成功不代表入包；硬块挖完也可能已经没有镐可拆岩石封口。
                 if depth == 1 and _pick_cap_block(state) is None:
-                    recover_second = not (yield from self._recover_first_cap(
-                        ex, state, origin, _block_name(snap[cell]), dim=dim, guard=guard,
-                    ))
+                    yield from self._recover_first_cap(ex, state, origin, _block_name(snap[cell]), dim=dim, guard=guard)
 
             stand_cell = (fx, int(plan["stand_y"]), fz)
 
-            if place_anchor:
+            if mode == "dig2_anchor_fill1":
                 anchor_item = _pick_cap_block(state)
                 if anchor_item is None:
                     raise Replan("缺少锚点方块")
