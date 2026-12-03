@@ -5,6 +5,7 @@ import math
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.runtime import Replan
 from mcagent.skills.iron import IRON_ORES, SmeltIron, _OreExclusions
 from mcagent.skills.mining import mine_step
@@ -31,6 +32,41 @@ class ProspectWorld(GridWorld):
         if self.exposed_by not in self.blocks and math.dist(self.st["pos"], self.ore) <= radius:
             return {"blocks": [{"name": "iron_ore", "pos": list(self.ore)}]}
         return {"blocks": []}
+
+
+class UnconfirmedProspectWorld(ProspectWorld):
+    def __init__(self, *, unconfirmed, late_break=(), **kwargs):
+        super().__init__(**kwargs)
+        self.unconfirmed = dict(unconfirmed)
+        self.late_break = late_break
+
+    def status(self, timeout=10):
+        st = super().status(timeout)
+        return {**st, "held": {**st["held"], "durability": [80, 131]}}
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        for row in inv["items"]:
+            if row["name"] == "stone_pickaxe":
+                row["durability"] = [80, 131]
+            elif row["name"] == "iron_pickaxe":
+                row["durability"] = [200, 250]
+        return inv
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        cell = tuple(pos)
+        if tool is not None:
+            self._need(tool)
+        if not self.unconfirmed.get(cell):
+            result = super().dig(pos, collect=collect, stop_on=stop_on)
+            self.calls[-1][1]["tool"] = result["tool"] = tool
+            return result
+        self.calls.append(("dig", {"pos": list(pos), "tool": tool}))
+        self.unconfirmed[cell] -= 1
+        if cell in self.late_break:
+            del self.blocks[cell]
+        self.st["pos"][0] = math.floor(self.st["pos"][0]) + 0.2
+        raise ApiError("dig_unconfirmed", "missing server block update")
 
 
 class IronStairScanTests(unittest.TestCase):
@@ -63,6 +99,74 @@ class IronStairScanTests(unittest.TestCase):
         self.assertEqual(self.prospect(world), [[2, 63, 0]])
         self.assertEqual(world.iron_scans, [(0, 64), (1, 8)])
         self.assertEqual(world.st["pos"], [1.5, 63.0, 0.5])
+
+    @staticmethod
+    def mining_actions(world):
+        return [(op, tuple(args["pos"])) for op, args in world.calls if op in ("dig", "move_to")]
+
+    def test_unconfirmed_stair_cut_recenters_before_retry_and_lands(self):
+        cut = (1, 65, 0)
+        world = UnconfirmedProspectWorld(
+            start_y=64, length=1, ore=(2, 63, 0), exposed_by=cut, unconfirmed={cut: 1},
+        )
+        world.items["iron_pickaxe"] = 1
+        self.assertEqual(self.prospect(world), [[2, 63, 0]])
+        self.assertEqual(self.mining_actions(world)[:3], [
+            ("dig", cut), ("move_to", (0.5, 64.0, 0.5)), ("dig", cut),
+        ])
+        self.assertEqual([args["tool"] for op, args in world.calls if op == "dig"
+                          and tuple(args["pos"]) == cut], ["stone_pickaxe", "stone_pickaxe"])
+        self.assertEqual(world.st["pos"], [1.5, 63.0, 0.5])
+
+    def test_stair_turns_after_retry_fails_or_same_footing_budget_is_used(self):
+        cut, lower_cut, alternate = (1, 65, 0), (1, 64, 0), (-1, 65, 0)
+        for failures in ({cut: 2}, {cut: 1, lower_cut: 1}):
+            with self.subTest(failures=failures):
+                world = UnconfirmedProspectWorld(
+                    start_y=64, length=1, ore=(-2, 63, 0), exposed_by=alternate, unconfirmed=failures,
+                )
+                world.blocks.update({(-1, y, 0): "stone" for y in range(62, 66)})
+                self.assertEqual(self.prospect(world), [[-2, 63, 0]])
+                attempts = [("dig", cut), ("move_to", (0.5, 64.0, 0.5)), ("dig", cut)]
+                if lower_cut in failures:
+                    attempts.append(("dig", lower_cut))
+                self.assertEqual(self.mining_actions(world)[:len(attempts) + 1], attempts + [("dig", alternate)])
+                self.assertEqual(world.st["pos"], [-0.5, 63.0, 0.5])
+
+    def test_confirmed_late_break_does_not_resync_or_retry(self):
+        cut = (1, 65, 0)
+        world = UnconfirmedProspectWorld(
+            start_y=64, length=1, ore=(2, 63, 0), exposed_by=cut, unconfirmed={cut: 1}, late_break=(cut,),
+        )
+        self.assertEqual(self.prospect(world), [[2, 63, 0]])
+        self.assertEqual(self.mining_actions(world), [
+            ("dig", cut), ("dig", (1, 64, 0)), ("dig", (1, 63, 0)), ("move_to", (1.5, 63.0, 0.5)),
+        ])
+
+    def test_branch_cut_resyncs_once_before_extending_or_trying_other_rib(self):
+        cut = (0, 17, 1)
+        for failures, direction, late_break in ((1, 1, False), (2, -1, False), (1, 1, True)):
+            with self.subTest(failures=failures, late_break=late_break):
+                ore = (0, 16, direction * 2)
+                world = UnconfirmedProspectWorld(
+                    start_y=16, length=0, ore=ore, exposed_by=(0, 17, direction),
+                    unconfirmed={cut: failures}, late_break=(cut,) if late_break else (),
+                )
+                world.items["iron_pickaxe"] = 1
+                world.blocks.update({(x, y, z): "stone"
+                                     for x in range(-2, 3) for y in range(15, 20) for z in range(-3, 4)
+                                     if (x, y, z) not in ((0, 16, 0), (0, 17, 0))})
+                world.blocks[ore] = "iron_ore"
+                next_cut = (0, 16, 1) if direction == 1 else (0, 17, -1)
+                self.assertEqual(self.prospect(world), [list(ore)])
+                expected = [("dig", cut)]
+                if not late_break:
+                    expected.extend([("move_to", (0.5, 16.0, 0.5)), ("dig", cut)])
+                expected.append(("dig", next_cut))
+                self.assertEqual(self.mining_actions(world)[:len(expected)], expected)
+                self.assertEqual([args["tool"] for op, args in world.calls if op == "dig"
+                                  and tuple(args["pos"]) == cut], ["stone_pickaxe"] * (1 if late_break else 2))
+                self.assertEqual(world.st["pos"], [0.5, 16.0, direction + 0.5])
 
 
 class MineStepRecoveryTests(unittest.TestCase):

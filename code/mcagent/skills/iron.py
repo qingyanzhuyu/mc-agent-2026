@@ -3851,6 +3851,7 @@ class SmeltIron(Skill):
             if (observed := (yield from observe_step(st0))) is not None:
                 return observed
         stance_retries = 0
+        dig_resync_stances: set[tuple[int, int, int]] = set()
         last_drift_step = -1
         try:
             while completed_steps < max_steps:
@@ -4110,6 +4111,7 @@ class SmeltIron(Skill):
                     coal_cut = iron_cut = False
                     with closing(mine_step(
                         ex, state, pos, collect_ores=_IRON_VEIN_ORES, spare_pick_reserved=visited, surface=surface,
+                        dig_resync_stances=dig_resync_stances,
                         **budget,
                     )) as cuts_flow:
                         while True:
@@ -4386,6 +4388,7 @@ class SmeltIron(Skill):
                         on_scan=fill_prospect_lava if at_iron_layer else None,
                         heading_override=heading_override,
                         progress=progress,
+                        dig_resync_stances=dig_resync_stances,
                     )
                 except MineStepUnsafe as err:
                     if branch_stop is not None and err.stage == "budget":

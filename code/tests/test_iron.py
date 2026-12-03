@@ -1671,14 +1671,14 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(hits, [list(ore)])
         self.assertNotIn("move_to", ex.acts)
 
-    def test_failed_zero_step_fishbone_does_not_retry_or_exhaust_the_shaft(self):
+    def test_failed_zero_step_fishbone_stops_after_one_resync_without_exhausting_the_shaft(self):
         world = BlockedIronBranchWorld()
         ex, state = world.session()
         with self.assertRaisesRegex(EnvBlocked, "保留原井") as blocked:
             drive(SmeltIron(count=1)._prospect(ex, state, _OreExclusions(), in_reach_only=True), ex)
 
         self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"],
-                         [(0, 17, 1), (0, 17, -1), (1, 17, 0)])
+                         [(0, 17, 1), (0, 17, 1), (0, 17, -1), (1, 17, 0)])
         self.assertEqual(blocked.exception.wake_on, "cooldown")
         self.assertFalse(_exhausted_shafts_for(world, "overworld"))
 
@@ -1694,11 +1694,14 @@ class SmeltIronTests(unittest.TestCase):
                 ex, state, _OreExclusions(), in_reach_only=True,
             )))
 
-        drive(prospect(), ex)
+        steps = drive(prospect(), ex)
 
         self.assertEqual(hits, [list(ore)])
-        self.assertEqual([block_cell(args["pos"]) for op, args in world.calls if op == "move_to"],
-                         [(0, 16, 1), (0, 16, 0)])
+        self.assertEqual(
+            [(block_cell(step["pos"]), step.get("reason") == "dig_position_resync")
+             for step in steps if step["op"] == "move_to"],
+            [((0, 16, 1), False), ((0, 16, 1), True), ((0, 16, 0), False), ((0, 16, 0), True)],
+        )
 
     def test_first_zero_round_checks_the_fourth_direction_before_exhaustion(self):
         ore = (-3, 16, 1)

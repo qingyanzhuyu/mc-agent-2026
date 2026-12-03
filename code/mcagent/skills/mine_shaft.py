@@ -25,14 +25,15 @@ from .mine_return import (
 )
 from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, WATER_BLOCKS, BeforeMiningDig, MineStepUnsafe, MiningToolUnavailable,
-    _cut_allowed_picks, _mine_column_cells, _prepare_cut_pick, _require_mining_pick, dry_footing,
-    low_conservation_pick_budget, matches_fluid, restock_conservation_pick, safe_mine_column, under_feet,
+    _CLEAR_AIR, _cut_allowed_picks, _dry_name, _mine_column_cells, _prepare_cut_pick, _require_mining_pick,
+    dry_footing, low_conservation_pick_budget, matches_fluid, recenter_for_dig, restock_conservation_pick,
+    safe_mine_column, under_feet,
 )
 from .mining_terrain import (
     MINING_PROBE_MAX_AGE_S, has_mining_view, mining_block, mining_blocks, mining_name, mining_names, section_mining_blocks,
 )
 from .nav import NavRouteBlocked, _move_hop, is_hop_cluster_blocked, move_segmented, overlaps_player_aabb
-from .observations import fire_landing_blocked
+from .observations import fire_landing_blocked, observe_block
 from .ore_ledger import (
     IRON_OR_BETTER_PICK_ORDER,
     _hurt as _ore_sweep_hurt,
@@ -125,11 +126,14 @@ def _dig_and_record(
     tool: str | None = None,
     guarded_picks: frozenset[str] | None = None,
     stop_on: tuple[str, ...] = (),
-) -> Generator[dict, None, bool]:
+    recoverable: bool = False,
+) -> Generator[dict, None, str | None]:
     try:
         with track_local_mutation(ex, state, pos, dimension=dim):
             if guarded_picks is not None:
                 res = ex.dig(pos, collect=False, tool=tool, stop_on=("hurt", "death"), retries=0)
+            elif recoverable:
+                res = ex.dig(pos, collect=collect, tool=tool, stop_on=("hurt", "death"), retries=0)
             elif stop_on:
                 res = ex.dig(pos, collect=collect, tool=tool, stop_on=stop_on)
             else:
@@ -137,9 +141,9 @@ def _dig_and_record(
     except Replan as err:
         code, _ = failure(err)
         if not _is_preemption(err) and code in _DIG_FAIL_CODES:
-            if guarded_picks is not None:
+            if guarded_picks is not None or recoverable:
                 yield rec("dig", pos=pos, error_code=code)
-            return False
+            return code
         raise
     used = bare(res.get("tool"))
     if tool is not None and used == tool and not (
@@ -147,7 +151,7 @@ def _dig_and_record(
     ):
         card_hit("C-491", f"水平掘进确认使用 {tool}，保留铁级镐耐久")
     yield rec("dig", res, pos=pos)
-    if guarded_picks is not None or tool is not None:
+    if guarded_picks is not None or tool is not None or recoverable:
         if res.get("interrupted_by") or res.get("dimension_changed"):
             raise Replan("interrupted: 支道挖掘被中断或切换维度")
     elif stop_on and (res.get("interrupted_by") or res.get("dimension_changed") or res.get("warning")):
@@ -157,7 +161,7 @@ def _dig_and_record(
         mismatch = used and (used != tool if tool is not None else used not in guarded_picks)
         if res.get("warning") or mismatch:
             raise MiningToolUnavailable("支道挖掘工具告警，停止开凿")
-    return True
+    return None
 
 
 def resolve_shaft_entry(
@@ -733,6 +737,7 @@ def horizontal_step(
     before_dig: BeforeMiningDig | None = None, protected: Collection[Cell] = (),
     before_action: Callable[[dict, Cell | None], None] | None = None,
     spare_pick_reserved: Collection[tuple[int, int]] | None = None,
+    dig_resync_stances: set[Cell] | None = None,
 ) -> Generator[dict, None, list[float]]:
     """Cut one adjacent horizontal cell; guarded cuts cannot seal or collect.
 
@@ -759,6 +764,7 @@ def horizontal_step(
     origin = (cx, cy, cz)
     landing = (x, y, z)
     cuts = ((x, y + 1, z), landing)
+    recoverable = dig_resync_stances is not None and before_action is None
     scope, epoch = state.world_scope(), ex._preempt_epoch
     spare_attempted = False
 
@@ -872,14 +878,61 @@ def horizontal_step(
             require_uninterrupted()
         if before_action is not None:
             before_action(cur_st, cell)
-        dug = yield from _dig_and_record(
-            ex, state, tpos, collect=actual.endswith("_ore") and before_action is None, dim=dim, tool=tool,
-            guarded_picks=picks if before_dig is not None else None,
-            stop_on=("hurt", "death") if before_action is not None else (),
+        collect = actual.endswith("_ore") and before_action is None
+        guarded_picks = picks if before_dig is not None else None
+        code = yield from _dig_and_record(
+            ex, state, tpos, collect=collect, dim=dim, tool=tool, guarded_picks=guarded_picks,
+            stop_on=("hurt", "death") if before_action is not None else (), recoverable=recoverable,
         )
+        if code == "dig_unconfirmed" and recoverable:
+            assert dig_resync_stances is not None
+
+            def recovery_stance() -> dict:
+                st, here = _cur_cell(ex, state)
+                require_guarded_stance(st, here, origin)
+                if not st.get("ready") or state.in_safe_mode:
+                    raise Replan("支道补挖前角色未就绪或处于安全冷却")
+                return st
+
+            recovery_stance()
+            block = observe_block(ex, cell, force=True)
+            observed = _dry_name(block)
+            if observed in _CLEAR_AIR:
+                card_hit("C-606", "探铁支道复查确认目标已清空，不补挖")
+                code = None
+            elif (observed == actual and block.get("diggable") is not False
+                  and origin not in dig_resync_stances):
+                home = [cx + 0.5, float(cy), cz + 0.5]
+                dig_resync_stances.add(origin)
+                card_hit("C-606", "探铁支道目标仍在，补挖前回原脚格中心")
+                yield from recenter_for_dig(ex, home)
+                st = recovery_stance()
+                if math.dist(st["pos"], home) > 0.15:
+                    raise Replan("支道回中未确认安全落点")
+                if before_dig is not None:
+                    if (yield from before_dig(cell)) is False:
+                        raise MineStepUnsafe("budget", "支道余量不足，停止补挖")
+                    st = recovery_stance()
+                if safe_horizontal_cell(ex, landing, solid=solid, avoid_caves=avoid_caves,
+                                        known_air=known_air_set, player_cell=origin, force=True):
+                    block = observe_block(ex, cell, force=True)
+                    observed = _dry_name(block)
+                    if observed in _CLEAR_AIR:
+                        code = None
+                    elif (observed == actual and block.get("diggable") is not False
+                          and _cut_reachable(ex, st, cell)):
+                        _require_mining_pick(ex, state, st, picks, receipt_pick)
+                        if block.get("harvest_tool_ok") is False:
+                            raise MiningToolUnavailable(f"支道补挖前手持镐无法采掘 {actual}")
+                        require_uninterrupted()
+                        code = yield from _dig_and_record(
+                            ex, state, tpos, collect=collect, dim=dim, tool=tool,
+                            guarded_picks=guarded_picks, recoverable=True,
+                        )
+                        recovery_stance()
         if before_dig is not None:
             require_guarded_stance(*_cur_cell(ex, state), origin)
-        if not dug or mining_name(ex, cell, dimension=dim, force=True, strict=True, snapshot={}) not in AIR:
+        if code is not None or mining_name(ex, cell, dimension=dim, force=True, strict=True, snapshot={}) not in AIR:
             raise MineStepUnsafe("cut", f"水平掘进开凿 {tpos} 失败或方块未清除")
         if before_dig is not None:
             if (category := ore_category(actual)) is not None:
@@ -1286,6 +1339,7 @@ def branch_mine_level(
     excluded_bonus_ores: Collection[str] = (),
     heading_override: tuple[int, int] | None = None,
     progress: BranchProgress | None = None,
+    dig_resync_stances: set[Cell] | None = None,
     side_sweep: SideOreSweep | None = None,
 ) -> Generator[dict, None, list[list[int]]]:
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
@@ -1495,6 +1549,7 @@ def branch_mine_level(
                     avoid_caves=True, plug_caves=before_dig is None, known_air=known_air_cells,
                     before_dig=before_dig, protected=protected_shaft if before_dig is not None else (),
                     spare_pick_reserved=corridor_visited if prepare_picks is None else None,
+                    dig_resync_stances=dig_resync_stances,
                 ):
                     if step["op"] == "dig" and (dug := bare((step.get("result") or {}).get("dug"))) and dug not in AIR:
                         last_empty_scan = None
