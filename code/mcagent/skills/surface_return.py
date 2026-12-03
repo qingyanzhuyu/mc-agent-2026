@@ -269,6 +269,18 @@ def _pillar_exit(ex, state, st, cell, obstruction, known=()):
     return known_exit
 
 
+def _cut_pillar_exit(ex, cell, limit, stock, known):
+    for dest, cut_top in steps.cut_pillar_landings(ex, cell, limit, stock):
+        if dest in known:
+            return dest, cut_top
+        try:
+            if _sky_obstruction(ex, dest) is None:
+                return dest, cut_top
+        except _MissingVoxels:
+            pass
+    return None
+
+
 def _edge_footing(ex, st, cell, blocks):
     """Verify an already grounded stance whose center column has no floor."""
     support, feet, head = steps.stance_cells(cell)
@@ -719,6 +731,7 @@ class ReturnToSurface(Skill):
         repairs = 0
         relocated = set()
         tried_pillars = set()
+        tried_cut_pillars = set()
         allow_batch = True
         for _ in range(_ASCENT_STEP_BUDGET):
             mine.walked.add(cell)
@@ -761,6 +774,19 @@ class ReturnToSurface(Skill):
                 # Replan one individual tread from the observed landing.
                 allow_batch = cell == route[-1].dest
                 continue
+            if not route and obstruction is not None and column not in tried_cut_pillars:
+                tried_cut_pillars.add(column)
+                stock = steps.pick_stock(state)
+                limit = steps.cut_pillar_limit(state, cell, stock)
+                if (limit >= steps.CUT_PILLAR_MIN_RISE and not state.inventory_dirty
+                        and steps.pillar_threat_clear(st)
+                        and not (mine.known and search.open_route(cell, reconnect=True)[0])
+                        and (pillar := _cut_pillar_exit(ex, cell, limit, stock, mine.known))):
+                    dest, cut_top = pillar
+                    tried_pillars.add(column)
+                    st, cell = yield from steps.execute_pillar(guard, cell, dest, cut_top=cut_top)
+                    # Rebuild StepSearch even on a same-cell failure: the roof may have changed.
+                    continue
             station = None
             hard = ()
             need_pick = False

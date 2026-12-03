@@ -1,5 +1,6 @@
 """Offline regressions for underground dispatch and verified mine-exit treads."""
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError, Client, Config
@@ -92,6 +93,40 @@ class PillarExitWorld(ExitWorld):
             self.rest_y += 1
             self.st["pos"][1] = self.rest_y + 1.2
         return result
+
+
+class CutPillarWorld(PillarExitWorld):
+    bottom = (0.5, 40, 0.5)
+    rim = (1.5, 64, 0.5)
+
+    def __init__(self, *, stock=40, pick_left=30):
+        super().__init__(stock=stock)
+        self.blocks = {(0, 39, 0): "stone"}
+        self.blocks.update({(0, y, 0): "stone" for y in range(42, 64)})
+        for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            self.blocks.update({(x, y, z): "stone" for y in range(40, 64)})
+        self.st["pos"] = list(self.bottom)
+        self.rest_y = 40
+        self.edges = {((0.5, 64, 0.5), self.rim)}
+        self.items["stone_pickaxe"] = 1
+        self.pick_left = pick_left
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        if self.st.get("jumping"):
+            raise AssertionError("must dig from a grounded stance")
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        if result["dug"] == "stone":
+            self.pick_left -= 1
+            if not self.pick_left:
+                del self.items["stone_pickaxe"]
+        return result
+
+    def place(self, item, pos=None, *, stop_on=None):
+        if self.st.get("jumping"):
+            x, y, z = pos
+            if any(self.blocks.get((x, y + dy, z), "air") != "air" for dy in (1, 2, 3)):
+                raise AssertionError("full jump needs clearance through y+3")
+        return super().place(item, pos, stop_on=stop_on)
 
 
 class _ExitTerrainGateway(_Gateway):
@@ -276,6 +311,104 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertEqual(world.cuts, [])
         self.assertEqual(records[-1]["op"], "surface_confirmed")
         self.assertEqual(surface_return.confirmed_surface(state), (2, 70, 0))
+
+    def test_cut_pillar_reaches_surface_on_thirty_pick_uses(self):
+        world = CutPillarWorld()
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+
+        records = drive(ReturnToSurface(), ex, state)
+
+        self.assertEqual(world.cuts, [(0, y, 0) for y in range(42, 64)])
+        self.assertEqual(world.placed, [("cobblestone", (0, y, 0)) for y in range(40, 64)])
+        self.assertEqual(world.moves, [world.rim])
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(surface_return.confirmed_surface(state), (1, 64, 0))
+        self.assertEqual(world.pick_left, 8)
+        self.assertFalse(world.st["jumping"])
+
+    def test_cut_pillar_rejoins_a_covered_known_landing(self):
+        world = CutPillarWorld()
+        tread, outside = (1.5, 50, 0.5), (2.5, 51, 0.5)
+        for y in range(50, 54):
+            world.blocks.pop((1, y, 0))
+        world.blocks[2, 50, 0] = "stone"
+        world.edges = {((0.5, 50, 0.5), tread), (tread, outside)}
+        ex, state = world.session()
+        mine_return.record_mine_trail(state, (outside, tread, world.bottom), scope=state.world_scope())
+
+        records = drive(ReturnToSurface(), ex, state)
+
+        self.assertEqual(world.cuts, [(0, y, 0) for y in range(42, 53)])
+        self.assertEqual(world.moves, [tread, outside])
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(surface_return.confirmed_surface(state), (2, 51, 0))
+
+    def test_cut_pillar_rejects_unsafe_column_and_insufficient_reserves(self):
+        for stock, pick_left, hazard in (
+            (40, 30, ((1, 43, 0), "water")),
+            (40, 30, ((0, 58, 0), "gravel")),
+            (40, 30, ((1, 55, 0), "sand")),
+            (31, 30, None),
+            (40, 29, None),
+        ):
+            with self.subTest(stock=stock, pick_left=pick_left, hazard=hazard):
+                world = CutPillarWorld(stock=stock, pick_left=pick_left)
+                if hazard:
+                    world.blocks[hazard[0]] = hazard[1]
+                ex, state = world.session()
+                surface_return.remember_underground(state)
+
+                with self.assertRaises(EnvBlocked):
+                    drive(ReturnToSurface(), ex, state)
+
+                self.assertFalse(any(x == z == 0 for _, (x, _, z) in world.placed))
+                if hazard:
+                    self.assertNotIn(hazard[0], world.cuts)
+                self.assertIsNone(surface_return.confirmed_surface(state))
+
+    def test_cut_pillar_uses_exact_wall_evidence_when_section_masks_it(self):
+        world, gateway = CutPillarWorld(), _Gateway()
+        gateway.position = list(world.bottom)
+        gateway.blocks.update(world.blocks)
+        wall = (1, 55, 0)
+        gateway.section_names[wall] = "occluded"
+        client = Client(Config("http://example.invalid", "", "", max_rps=100000, block_cache_ttl_s=15))
+        self.addCleanup(client.session.close)
+        client._call = gateway
+        client.status()
+        ex = SimpleNamespace(client=client)
+        for material in ("stone", "sand"):
+            with self.subTest(material=material):
+                gateway.blocks[wall] = material
+                client.invalidate_block_cache(wall)
+                plans = list(mine_exit_steps.cut_pillar_landings(ex, (0, 40, 0), 24, [("stone_pickaxe", 30)]))
+                self.assertEqual(bool(plans), material == "stone")
+
+    def test_cut_pillar_falls_back_from_its_landing_when_wall_becomes_wet(self):
+        class FloodAfterPad(CutPillarWorld):
+            outside = (-0.5, 42, 0.5)
+
+            def place(self, item, pos=None, *, stop_on=None):
+                result = super().place(item, pos, stop_on=stop_on)
+                if tuple(pos) == (0, 40, 0):
+                    self.blocks[1, 44, 0] = "water"
+                    for y in range(42, 64):
+                        del self.blocks[-1, y, 0]
+                    self.edges.add(((0.5, 41, 0.5), self.outside))
+                return result
+
+        world = FloodAfterPad()
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+
+        records = drive(ReturnToSurface(), ex, state)
+
+        self.assertEqual([(x, y, z) for _, (x, y, z) in world.placed if x == z == 0], [(0, 40, 0)])
+        self.assertFalse(world.st["jumping"])
+        self.assertEqual(world.cuts, [(0, 42, 0), (0, 43, 0)])
+        self.assertEqual(world.moves, [world.outside])
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
 
     def test_pillar_does_not_start_without_reserve_or_dry_clearance(self):
         for stock, overhead in ((14, None), (20, "water")):

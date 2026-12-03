@@ -43,6 +43,8 @@ PICK_RESERVE = 6
 PILLAR_RESERVE = 2
 MIN_PILLAR_RISE = 3
 MAX_PILLAR_RISE = 24
+CUT_PILLAR_MIN_RISE = 6
+CUT_PILLAR_RESERVE = 8
 _MIN_ASCENT_RUN = 3
 _MAX_ASCENT_RUN = 4
 LEVEL_BYPASS_HOPS = 3
@@ -270,6 +272,61 @@ def pillar_landings(ex, origin, limit, *, sky_open):
                 yield dest
 
 
+def _pillar_dry(block):
+    n = name(block)
+    return (dry(block) and n not in {"occluded", "unknown", "anvil", "dragon_egg", "scaffolding",
+                                    "kelp", "kelp_plant", "seagrass", "tall_seagrass"}
+            and not n.endswith(("_concrete_powder", "_anvil")))
+
+
+def _pillar_pick_uses(stock, allowed=STONE_OR_BETTER_PICKS):
+    return sum(left for kind, left in stock if left is not None and kind in allowed)
+
+
+def cut_pillar_limit(state, origin, stock):
+    return min(total_placeable(state) - CUT_PILLAR_RESERVE,
+               _pillar_pick_uses(stock) - PICK_RESERVE, 316 - origin[1])
+
+
+def cut_pillar_landings(ex, origin, limit, stock):
+    """Inspect the column and four walls up to the first viable rim or old tread."""
+    x, y, z = origin
+    sides = tuple((x + dx, y, z + dz) for dx, dz in CARDINALS)
+    support = above(origin, -1)
+    blocks = mining_blocks(ex, (support,))
+    if not floor(blocks[support]):
+        return
+    allowed = STONE_OR_BETTER_PICKS
+    cuts = 0
+    cut_top = None
+    # Section occlusion is not proof of dry, stable rock. Use the normal block
+    # fallback for missing evidence, and revalidate the local envelope before cuts.
+    for lo in range(y // 16 * 16, y + limit + 4, 16):
+        band = range(max(y, lo) - y, min(lo + 16, y + limit + 4) - y)
+        blocks.update(mining_blocks(ex, (above(p, h) for h in band for p in (origin, *sides))))
+        for h in band:
+            p = above(origin, h)
+            block = blocks.get(p, {})
+            if not _pillar_dry(block) or not all(_pillar_dry(blocks.get(above(side, h), {})) for side in sides):
+                return
+            rise = h - 3  # Last takeoff needs y+rise+2 clear; inspect one roof cell higher.
+            if rise >= CUT_PILLAR_MIN_RISE and cut_top is not None:
+                if _pillar_pick_uses(stock, allowed) < max(rise, cuts) + PICK_RESERVE:
+                    return
+                for side in sides:
+                    if footing(dest := above(side, rise), blocks):
+                        yield dest, cut_top
+            if not _pillar_air(block):
+                if h < 2 or not _can_cut(p, block):
+                    return
+                cuts += 1
+                cut_top = p[1]
+                if tier := required_picks_for_ore(name(block)):
+                    allowed = allowed.intersection(tier)
+            elif is_protected_cell(p):
+                return
+
+
 def pillar_threat_clear(st):
     return hostile_clear(st, 8.0)
 
@@ -297,7 +354,7 @@ def _pillar_place_window(guard, cell, support, blocks):
         time.sleep(0.05)
 
 
-def execute_pillar(guard, origin, dest):
+def execute_pillar(guard, origin, dest, *, cut_top=None):
     """§4.11: hold jump, place one verified pad per takeoff, then step onto the rim."""
     ex = guard.ex
     st, actual = guard.landing()
@@ -310,7 +367,7 @@ def execute_pillar(guard, origin, dest):
         st, actual = guard.landing()
         if actual != origin or not _pillar_centered(feet_pos(st), origin) or not pillar_threat_clear(st):
             return st, actual
-    yield from guard.flow(_build_pillar(guard, origin, dest))
+    yield from guard.flow(_build_pillar(guard, origin, dest, cut_top=cut_top))
     st, actual = guard.landing()
     if actual == (origin[0], dest[1], origin[2]) and pillar_threat_clear(st):
         yield from _move_step(guard, actual, dest, PICK_RESERVE, clear_roof=False)
@@ -318,35 +375,93 @@ def execute_pillar(guard, origin, dest):
     return st, actual
 
 
-def _build_pillar(guard, origin, dest):
+def _pillar_space(ex, cell, *, cut_column):
+    support = above(cell, -1)
+    body = tuple(above(cell, dy) for dy in range(4))
+    shell = ()
+    if cut_column:
+        x, y, z = cell
+        shell = (above(cell, 4), *((x + dx, y + dy, z + dz) for dy in range(4) for dx, dz in CARDINALS))
+    blocks = read(ex, (support, *body, *shell))
+    if (is_protected_cell(cell) or not floor(blocks[support])
+            or not all(_pillar_dry(blocks.get(p, {})) for p in shell)):
+        return None
+    return blocks
+
+
+def _cut_pillar_takeoff(guard, cell, blocks, cut_top, *, bootstrap):
     ex, state = guard.ex, guard.state
+    # A full jump needs y+3 clear. Bootstrap with two cuts if both are solid;
+    # thereafter the previous takeoff has already cleared the lower cell.
+    for dy in (2, 3):
+        roof = above(cell, dy)
+        if _pillar_air(blocks[roof]):
+            continue
+        if (dy == 2 and not bootstrap) or roof[1] > cut_top:
+            return None
+        tier = required_picks_for_ore(name(blocks[roof]))
+        allowed = STONE_OR_BETTER_PICKS.intersection(tier) if tier else STONE_OR_BETTER_PICKS
+        state.refresh_inventory(ex.client)
+        if state.inventory_dirty or _pillar_pick_uses(pick_stock(state), allowed) <= PICK_RESERVE:
+            return None
+        st = guard.check()
+        pos = feet_pos(st)
+        if (not pillar_threat_clear(st) or not st.get("on_ground") or block_cell(pos) != cell
+                or not _pillar_centered(pos, cell) or not _safe_cut(ex, st, roof, blocks)):
+            return None
+        card_hit("C-577", "水砂与耐久复核通过，单列破顶后垫脚")
+        if not (yield from action("dig", lambda: ex.dig(
+                list(roof), collect=False, stop_on=STOP_ON, retries=0), roof, reason="mine_pillar_cut")):
+            return None
+        blocks = _pillar_space(ex, cell, cut_column=True)
+        if blocks is None or not _pillar_air(blocks[roof]):
+            return None
+    return blocks
+
+
+def _build_pillar(guard, origin, dest, *, cut_top):
+    ex, state = guard.ex, guard.state
+    jumping = False
+    last_cut_takeoff = max(origin[1], cut_top - 3) if cut_top is not None else origin[1] - 1
+    reserve = CUT_PILLAR_RESERVE if cut_top is not None else PILLAR_RESERVE
     try:
-        ex.posture(jump=True)
         for y in range(origin[1], dest[1]):
             cell = origin[0], y, origin[2]
             state.refresh_inventory(ex.client)
-            if total_placeable(state) < dest[1] - y + PILLAR_RESERVE:
+            if total_placeable(state) < dest[1] - y + reserve or (cut_top is not None and state.inventory_dirty):
                 break
-            support = above(cell, -1)
-            body = tuple(above(cell, dy) for dy in range(4))
-            blocks = read(ex, (support, *body))
-            if (is_protected_cell(cell) or not floor(blocks[support])
-                    or not all(_pillar_air(blocks[p]) for p in body)
-                    or not _pillar_place_window(guard, cell, support, blocks)):
+            if y <= last_cut_takeoff and guard.landing()[1] != cell:
+                break
+            blocks = _pillar_space(ex, cell, cut_column=cut_top is not None)
+            if blocks is None or not all(_pillar_air(blocks[above(cell, h)]) for h in (0, 1)):
+                break
+            if y <= last_cut_takeoff:
+                blocks = yield from _cut_pillar_takeoff(guard, cell, blocks, cut_top, bootstrap=cell == origin)
+            if blocks is None or not all(_pillar_air(blocks[above(cell, h)]) for h in (2, 3)):
+                break
+            if not jumping:
+                jumping = True
+                ex.posture(jump=True)
+            if not _pillar_place_window(guard, cell, above(cell, -1), blocks):
                 break
             item = pick_placeable(state)
-            if cell == origin:
+            if cell == origin and cut_top is None:
                 card_hit("C-519", "已核验腾空与干燥承重，开始在脚下垫柱返表")
             if not (yield from action("place", lambda: ex.place(item, pos=list(cell), stop_on=STOP_ON),
                                       cell, reason="mine_pillar_up")):
                 break
-    finally:
-        try:
-            latest = state.refresh_status(ex.client, max_age_s=0)
-            if latest.get("ready") and latest.get("alive") and state.world_scope() == guard.scope[0]:
+            # Past the last rock, hold jump and finish with C-519's open-column placement.
+            if y < last_cut_takeoff:
                 ex.posture(jump=False)
-        except (ApiError, Replan):
-            pass  # Session recovery owns posture if the gateway is no longer reachable.
+                jumping = False
+    finally:
+        if jumping:
+            try:
+                latest = state.refresh_status(ex.client, max_age_s=0)
+                if latest.get("ready") and latest.get("alive") and state.world_scope() == guard.scope[0]:
+                    ex.posture(jump=False)
+            except (ApiError, Replan):
+                pass  # Session recovery owns posture if the gateway is no longer reachable.
 
 
 class StepSearch:
