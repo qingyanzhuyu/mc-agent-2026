@@ -578,6 +578,7 @@ class GatherFood(Skill):
     goal = "survival:gather_food"
     verified = "live"
     cooldown_s = 15.0
+    idle_hunt_radius: int | None = None  # Rule-only short hunt; never follow old food landmarks.
 
     def __init__(self, **args):
         super().__init__(**args)
@@ -1227,7 +1228,8 @@ class GatherFood(Skill):
             return hunted, False, None
         scope, observed_at = state.world_scope(), monotonic()
         try:
-            entities = ex.client.get_entities(radius=FOOD_SOURCE_SCAN_RADIUS).get("entities") or []
+            radius = self.idle_hunt_radius or FOOD_SOURCE_SCAN_RADIUS
+            entities = ex.client.get_entities(radius=radius).get("entities") or []
         except ApiError as exc:
             if exc.code == "not_ready":
                 raise Replan("世界实体加载尚未就绪（not_ready），请稍后再试") from exc
@@ -1236,8 +1238,8 @@ class GatherFood(Skill):
         st = state.refresh_status(ex.client, max_age_s=0)
         self._validate_hunt_stance(ex, state, st, before_forage, epoch)
         origin = feet_pos(st)
-        state.record_entity_observation(scope, observed_at, origin, FOOD_SOURCE_SCAN_RADIUS, (), entities)
-        need_wool = self._can_top_up_wool(state, st)
+        state.record_entity_observation(scope, observed_at, origin, radius, (), entities)
+        need_wool = self.idle_hunt_radius is None and self._can_top_up_wool(state, st)
         cooldowns = _hunt_prey_cooldowns(state)
         prey = []
         nearby_prey = {}
@@ -1248,6 +1250,8 @@ class GatherFood(Skill):
             try:
                 pos = point3(ent["pos"])
                 dist = math.dist(origin, pos)
+                if self.idle_hunt_radius is not None and (dist > self.idle_hunt_radius or abs(pos[1] - origin[1]) > 2):
+                    continue
                 if rabbit and dist > _RABBIT_HUNT_RADIUS:
                     card_hit("C-724", "跳过 8 格外的兔子")
                     continue
@@ -1270,7 +1274,7 @@ class GatherFood(Skill):
             except Replan:
                 continue
         herd = set()
-        if (_daylight_clear(st) and len(nearby_prey) > _BASE_HUNT_ANIMALS
+        if (self.idle_hunt_radius is None and _daylight_clear(st) and len(nearby_prey) > _BASE_HUNT_ANIMALS
                 and not any(math.dist(origin, point3(h["pos"])) < 12 for h in hostiles)):
             herd = {eid for eid, pos in nearby_prey.items() if _standable_cell(ex, pos)}
             if len(herd) <= _BASE_HUNT_ANIMALS:
@@ -1279,6 +1283,8 @@ class GatherFood(Skill):
         for rabbit, _, _, _, _, eid in sorted(prey):
             if (monotonic() >= deadline or hunted >= MAX_HUNT_ANIMALS_PER_RUN
                     or len(attempted) - hunted >= MAX_HUNT_ATTEMPTS):
+                break
+            if self.idle_hunt_radius is not None and attempted:
                 break
             if herd and effective_food_restore(state) >= NEAR_HERD_FOOD_RESTORE:
                 break
@@ -1315,6 +1321,8 @@ class GatherFood(Skill):
                 )
                 if not killed:
                     _cool_hunt_prey(state, eid, "rabbit_short_attempt")
+            elif self.idle_hunt_radius is not None:
+                killed, stalls = yield from self._hunt_single_animal(ex, state, eid, stalls, deadline, herd_origin=origin)
             else:
                 killed, stalls = yield from self._hunt_single_animal(ex, state, eid, stalls, deadline)
             if stalls >= _HUNT_STALL_LIMIT:
@@ -1621,6 +1629,14 @@ class GatherFood(Skill):
         self._window_deferred = False
         portion_target = self.args["target_cooked"]
         if portion_target and self._food_stock(state) >= self._target:
+            return
+        if self.idle_hunt_radius is not None:
+            if is_night_shelter_window(st) or shelter_at_stance(state, st) is not None or is_underground_in_mine(ex, state):
+                raise Replan("不在安全的白天地表，停止近场狩猎")
+            yield from self._hunt_animals(ex, state, set(), 0, min(deadline, monotonic() + 30.0),
+                                          before_forage=st, epoch=ex._preempt_epoch, seen_prey=set())
+            if not self._made_progress(state):
+                raise Replan("近场狩猎未取得食物")
             return
         if self.args["shelter_only"] or shelter_at_stance(state, st) is not None:
             if not self.args["cook"] or self.args["hunt"]:

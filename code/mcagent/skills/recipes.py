@@ -63,6 +63,7 @@ BOAT_PLANKS = {**{f"{wood}_boat": f"{wood}_planks" for wood in _LOG_WOODS},
 # diamond_tool_materials 已展开，wooden_tool_materials 引用的标签为 planks。
 RECIPES: dict[str, Recipe] = {
     "stick": Recipe((("#planks", 2),), output=4, requires_table=False),
+    "torch": Recipe((("#coals", 1), ("stick", 1)), output=4, requires_table=False),
     **{f"{wood}_planks": Recipe(((f"#{wood}_logs", 1),), output=4, requires_table=False) for wood in _LOG_WOODS},
     **{f"{wood}_planks": Recipe(((f"#{wood}_stems", 1),), output=4, requires_table=False) for wood in _STEM_WOODS},
     "bamboo_planks": Recipe((("#bamboo_blocks", 1),), output=2, requires_table=False),

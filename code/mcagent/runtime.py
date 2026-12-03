@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 import requests
 
 from .cardhit import card_hit
-from .client import ApiError, FATAL, REPLAN, RETRY, Client
+from .client import ApiError, FATAL, REPLAN, RETRY, Client, request_budget_active
 
 if TYPE_CHECKING:
     from .skills.terrain_view import TerrainView
@@ -2094,7 +2094,7 @@ class Executor:
         busy_interval_s: float = 0.1,
     ) -> tuple[str, Optional[dict]]:
         """网络超时/断流后核实服务端状态：先等 busy 结束，再比对背包确认副作用是否已发生。"""
-        still_busy = False
+        still_busy = request_budget_active()  # If the timeout consumed the budget, stop without waiting for another poll.
         for _ in range(busy_polls):
             try:
                 st = self.client.status()
@@ -2375,7 +2375,7 @@ class Executor:
                     retryable = e.kind == RETRY and not (
                         e.code in ("timeout", "window_timeout") and attempt_elapsed >= _NO_RETRY_TIMEOUT_ELAPSED_S
                     ) and not (e.code == "window_timeout" and name in NON_IDEMPOTENT_ACTIONS)
-                    if retryable and attempt <= retries:
+                    if retryable and attempt <= retries and not request_budget_active():
                         try:
                             wait_s = self._recover_session_if_needed(e, backoff, attempt)
                         except ApiError as rec_err:
