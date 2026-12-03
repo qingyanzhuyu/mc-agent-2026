@@ -16,7 +16,7 @@ from mcagent.cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import failure, rec
-from .furnace import load_furnace
+from .furnace import _take_with_space, load_furnace
 from .items import bare
 from .items import norm_dim as _norm_dim
 from .recipes import craft_recipe
@@ -672,9 +672,10 @@ def collect_leased(
         available = window_amount(view, "output", out_item)
         collected = 0
         if available > 0:
-            if check_safety is not None:
-                check_safety()
-            _, collected, _ = yield from _take(ex, state, target, "output", out_item, available)
+            _, collected, _ = yield from _take_with_space(
+                ex, state, target, view, "output", out_item, available, check_safety=check_safety,
+                on_recovered=lambda: card_hit("C-735", f"满包清槽后取回熔炉租约产物 {out_item}"),
+            )
         remaining = max(0, lease.count - collected)
         batch_done = remaining == 0 or not window_section(view, "input")
         wait_for_bucket = lease.returns_empty_bucket

@@ -72,10 +72,21 @@ def _free_slot_for_furnace(
             and before - state.count(name) == count)
 
 
+def _is_inventory_full(exc: Replan) -> bool:
+    code, _ = failure(exc)  # Already follows explicit __cause__ links through windows._take.
+    if code == "inventory_full":
+        return True
+    if code == "replan" and "inventory_full" in str(exc):
+        card_hit("C-735", "无结构化错误码，按 Replan 消息识别熔炉满包")
+        return True
+    return False
+
+
 def _take_with_space(
     ex: Executor, state: State, target: dict, view: dict, section: str, item: str, count: int, *,
     failure_message: str | None = None, allow_partial_on_full: bool = False,
     check_safety: Callable[[], None] | None = None, protected: Collection[str] = (),
+    on_recovered: Callable[[], None] | None = None,
 ) -> Generator[dict, None, tuple[dict, int, bool]]:
     if check_safety is not None:
         check_safety()
@@ -84,7 +95,7 @@ def _take_with_space(
         return (yield from _take(ex, state, target, section, item, count,
                                  failure_message=failure_message, allow_partial_on_full=allow_partial_on_full))
     except Replan as exc:
-        if failure(exc)[0] != "inventory_full" or scope is None or _output_take_scope(ex, state) != scope:
+        if scope is None or _output_take_scope(ex, state) != scope or not _is_inventory_full(exc):
             raise
         # The rejection may not carry window reconciliation metadata. Yield
         # before a drop even when the failed take did not produce a step record.
@@ -103,10 +114,12 @@ def _take_with_space(
             result = yield from _take(ex, state, target, section, item, count,
                                       failure_message=failure_message, allow_partial_on_full=allow_partial_on_full)
         except Replan as retry:
-            if failure(retry)[0] != "inventory_full" or _output_take_scope(ex, state) != scope:
+            if _output_take_scope(ex, state) != scope or not _is_inventory_full(retry):
                 raise
         else:
             card_hit("C-563", f"熔炉满包就地清槽后取回 {section} 的 {result[1]} 个 {item}")
+            if on_recovered is not None:
+                on_recovered()
             return result
         raise
 
@@ -186,7 +199,7 @@ def load_furnace(
                 check_safety=check_safety, protected=required,
             )
         except Replan as exc:
-            if failure(exc)[0] == "inventory_full":
+            if _is_inventory_full(exc):
                 state.refresh_inventory(ex.client)
                 raise Replan(f"背包已满（inventory_full），熔炉 {pos} 换燃料无法取出 {old_item}；物品留在燃料槽") from exc
             raise
