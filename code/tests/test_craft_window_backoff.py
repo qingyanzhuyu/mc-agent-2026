@@ -3,6 +3,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.loop.starter_skills import CraftGear, _craft_with_space
 from mcagent.runtime import Replan
 from mcagent.skills.camp_base import ManageCampChest
@@ -50,13 +51,16 @@ class CraftWindowBackoffTests(TestCase):
 
     def test_full_craft_preserves_recent_pickups_and_recipe_materials(self):
         world = FullCraftWorld(
-            {"cobblestone": 256, "raw_copper": 64, "flint": 128, "iron_ingot": 2},
+            {"cobblestone": 256, "raw_copper": 64, "flint": 128, "iron_ingot": 2, "iron_pickaxe": 1},
             craft_pickups=[{"poppy": 4}],
         )
         world.items["moss_block"] -= 64
         world.crafts.clear()
         world.crafts.append(({"gained": 1}, {"flint": -1, "iron_ingot": -1, "flint_and_steel": 1}))
         ex, state = world.session()
+        book = ReservationBook()
+        self.assertTrue(book.reserve(state, "smelt", "raw_copper", 64))
+        bind_reservation_book(state, book)
 
         steps = drive(craft_recipe(ex, state, "flint_and_steel"), ex)
 

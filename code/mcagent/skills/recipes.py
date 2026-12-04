@@ -390,6 +390,10 @@ def ensure_craft_slot(
                         return None
                     continue  # Re-select against the bag after the turn, and recheck safety before dropping.
             name, count = stack
+            if aggressive:
+                from .declutter import note_emergency_drop
+
+                note_emergency_drop(state, name, count)
             result = ex.drop(name, count)
             if aggressive:
                 card_hit("C-961", f"合成 {item} 紧急腾格，丢弃富余 {name} {count} 个")
@@ -410,7 +414,7 @@ def ensure_craft_slot(
         if type(new_slots) is not int or new_slots <= slots:
             if target_slots > 1:
                 card_hit("C-754", "尝试预留两格时空槽未净增，停止原地清槽")
-            return None
+            return inv if type(new_slots) is int and new_slots > 0 else None
         if food is None and aggressive:
             from .declutter import SURPLUS_MASONRY
 
@@ -421,6 +425,14 @@ def ensure_craft_slot(
             recent.update(_craft_junk_pickups(inv, reported))
 
     return inv if slots > 0 else None
+
+
+def craft_slot_error(item: str, state: State) -> Replan:
+    message = f"合成 {item} 前背包已满（inventory_full），未能安全腾出空槽，请先清理杂物"
+    if not state.inventory_dirty and type(slots := state.inventory.get("empty_slots")) is int and slots == 0:
+        card_hit("C-1103", f"合成 {item} 未能腾出任何空槽，挂起直至背包变化")
+        return CraftSlotUnavailable(message)
+    return Replan(message)
 
 
 def clear_craft_slot_before_request(
@@ -443,7 +455,7 @@ def clear_craft_slot_before_request(
             return inventory
     # 实测网关可能返回 gained=0 并扣光整批材料，不能以 /craft 试探满包。
     card_hit("C-360", f"合成 {item} 前无法安全腾格，保留材料")
-    raise CraftSlotUnavailable(f"合成 {item} 前背包已满（inventory_full），未能安全腾出空槽，请先清理杂物")
+    raise craft_slot_error(item, state)
 
 
 def craft_bag_counts(state: State, inventory: dict) -> dict[str, int]:
@@ -1003,6 +1015,8 @@ def craft_recipe(
                             slot_clear_rounds += 1
                             after = None
                             break
+                    if allow_slot_clear and not guard_nonstackable_output and slots_before == 0:
+                        raise craft_slot_error(item, state) from exc
                     raise Replan(
                         f"合成 {item} 时背包已满（inventory_full，现持 {after}/{goal_qty}），请先清理杂物"
                     ) from exc

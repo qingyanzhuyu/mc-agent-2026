@@ -24,7 +24,7 @@ from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from ..skills import escape, nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, _STONE_DROPS, batch_dig_and_collect
-from ..skills.base import REQUIRED, CraftSlotUnavailable, Param, Skill, failure, rec
+from ..skills.base import REQUIRED, Param, Skill, failure, rec
 from ..skills.camp_plan import empty_slot_count, full_without_pickup_stack
 from ..skills.copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
 from ..skills.declutter import DropUnconfirmed, drop_junk_in_place
@@ -65,8 +65,8 @@ from ..skills.recipes import (
     CRAFT_EMPTY_RETRIES, EDIBLE_FOODS, EMERGENCY_HEAL_FOODS, KNOWN_TABLES, LAST_RESORT_FOODS, RECIPES,
     CraftWindowFault, _craft_needs_empty_slot,
     check_craft_window_backoff, clear_craft_slot_before_request, craft_bag_counts, craft_once,
-    confirm_craft_window, craft_recipe, craft_table_cooling, craft_window_backoff_reason, ensure_craft_slot,
-    has_craft_materials,
+    confirm_craft_window, craft_recipe, craft_slot_error, craft_table_cooling, craft_window_backoff_reason,
+    ensure_craft_slot, has_craft_materials,
     is_empty_craft_receipt, recheck_empty_craft,
 )
 from ..skills.registry import register
@@ -1132,12 +1132,16 @@ def _craft_with_space(
                 if table_pos is None or _wait_craft_inventory_sync(ex, state, item, before) > before:
                     return
                 raise Replan(f"合成 {item} 后背包数量未增加") from e
+            if cleared_before_craft and inv.get("empty_slots") == 0:
+                raise craft_slot_error(item, state) from e
             if cleared_before_craft:
                 raise
             has_space = yield from ensure_craft_slot(ex, state, inv, check_safety, item=item)
             if state.count(item) > before:
                 return
             if not has_space:
+                if state.inventory.get("empty_slots") == 0:
+                    raise craft_slot_error(item, state) from e
                 raise
             retried_for_space = True
             continue
@@ -1172,7 +1176,7 @@ def _craft_with_space(
             slots = inventory.get("empty_slots")
             if can_retry and type(slots) is int and slots == 0:
                 if cleared_before_craft:
-                    raise Replan(f"合成 {item} 后背包仍满，未确认产出（gained=0）")
+                    raise craft_slot_error(item, state)
                 has_space = yield from ensure_craft_slot(ex, state, inventory, check_safety, item=item)
                 if state.count(item) > before:
                     return
@@ -1181,6 +1185,8 @@ def _craft_with_space(
                     retried_for_space = True
                     retry += 1
                     continue
+                if state.inventory.get("empty_slots") == 0:
+                    raise craft_slot_error(item, state)
             elif can_retry and retry < empty_retries:
                 retry += 1
                 continue
@@ -4713,16 +4719,8 @@ class CraftGear(Skill):
             yield from craft_recipe(ex, state, "stick", goal_qty=state.count("stick") + 1)
             return
         if target == "crafting_table":
-            try:
-                yield from _prepare_recipe_planks(ex, state, _GEAR_NEEDS[target][0], target, check_safety=check_safety)
-                yield from _craft_with_space(ex, state, target, check_safety=check_safety)
-            except CraftSlotUnavailable as exc:
-                card_hit("C-1120", "无安全合成空槽，挂起随身工作台直至背包变化")
-                raise EnvBlocked(
-                    "背包已满，无法安全腾出工作台或备板的产物槽，等待背包变化",
-                    missing_predicate="craft_output_slot", searched_volume="当前背包及安全腾格选项",
-                    wake_on="inventory_changed",
-                ) from exc
+            yield from _prepare_recipe_planks(ex, state, _GEAR_NEEDS[target][0], target, check_safety=check_safety)
+            yield from _craft_with_space(ex, state, target, check_safety=check_safety)
             return
         p_need, s_need, c_need = _GEAR_NEEDS[target]
         dim = _dim_of(st)
