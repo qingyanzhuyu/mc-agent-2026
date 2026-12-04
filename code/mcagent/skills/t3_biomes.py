@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import math, sys
 from collections.abc import Generator, Mapping, Sequence
-from functools import partial
 from time import monotonic
 
 from ..client import ApiError
@@ -22,11 +21,11 @@ from .items import PICKAXE_ORDER, STONE_OR_BETTER_PICKS, SkillTerrain, bare, sta
 from .landmark_nav import goto_known_landmark_or_biome
 from .mine_return import ensure_crafting_table_ready
 from .observations import refresh_inventory
-from .reach_check import _protected
+from .reach_check import _protected, move_or_fallback
 from .recipes import RECIPES, craft_item_verified, craft_recipe, crafting_table_unavailable
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
-                        block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist)
+                        block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
 from .t2_overworld import _find_level_retreat
 from .t_common import (
     _block_approach_cells,
@@ -46,7 +45,30 @@ from .voxel_cache import voxel_cache_for
 from .workstations import find_known_station, reclaim_field_station, record_placed_station
 from .world_memo import WorldResourceMemo, memo_for
 
-_approach_ent = partial(approach_entity, stand_radius=2)
+
+def _approach_ent(
+    ex: Executor, state: State, ent: Mapping, *, reach: float = ENTITY_EYE_REACH,
+) -> Generator[dict, None, dict]:
+    st = state.refresh_status(ex.client, max_age_s=0)
+    pos = ent["pos"]
+    if eye_to_point_dist(st, pos) <= reach:
+        return st
+    x, y, z = feet_pos(st)
+    if abs(pos[1] - y) <= 4 and math.hypot(pos[0] - x, pos[2] - z) <= 8:
+        return (yield from approach_entity(ex, state, ent, reach=reach, stand_radius=2))
+    stand = _standable_near(ex, pos, (x, y, z), 2)
+    dest = _pt(stand) if stand is not None else pos
+    card_hit("C-940", "远距或高差实体接近改用有界导航，不开凿或垫高")
+    result = yield from move_or_fallback(
+        ex, state, dest, purpose="biome_entity_approach", rng=2, allow_edits=False,
+        max_direct_dy=4, deadline=monotonic() + 8, reached=lambda s: eye_to_point_dist(s, pos) <= reach,
+    )
+    if not result["ok"]:
+        raise result["error"]
+    if eye_to_point_dist(state.st, pos) > reach:
+        raise Replan("有界接近后实体仍超出眼距")
+    return state.st
+
 
 _MELEE = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "netherite_axe", "diamond_axe", "iron_axe", "stone_axe", "mace", "wooden_sword")
 _AQUATIC_PREY = ("drowned", "guardian", "elder_guardian", "squid", "glow_squid", "cod", "salmon", "pufferfish", "tropical_fish", "tadpole")
@@ -402,8 +424,21 @@ class AssistAxolotlHunt(_BiomeSkill):
                     axos = _scan_axolotls(ex, state, radius)
         if not axos: raise _env_blocked(f"半径 {radius} 格内未发现美西螈", "visible_entity:axolotl", f"半径 {radius} 格实体")
         axo = min(axos, key=lambda e: eye_to_point_dist(st, e["pos"]))
-        preys = [e for e in _ready(scan_entities(ex, state, _AQUATIC_PREY, radius=radius))["entities"] if math.dist(e["pos"], axo["pos"]) <= 16.0]
-        if not preys: raise _env_blocked("美西螈 16 格内未发现水生猎物", "visible_entity:aquatic_prey", "美西螈 16 格内")
+        observed = _ready(scan_entities(ex, state, _AQUATIC_PREY, radius=radius))["entities"]
+        feet_y = feet_pos(state.st)[1]
+        preys = []
+        off_layer = False
+        for entity in observed:
+            if math.dist(entity["pos"], axo["pos"]) > 16.0:
+                continue
+            if abs(entity["pos"][1] - feet_y) > 6:
+                off_layer = True
+                continue
+            preys.append(entity)
+        if off_layer:
+            card_hit("C-940", "跳过与玩家高差超过 6 格的水生猎物")
+        if not preys:
+            raise _env_blocked("美西螈 16 格内未发现同层水生猎物", "visible_entity:aquatic_prey", "美西螈 16 格内且玩家上下 6 格")
         prey = min(preys, key=lambda e: math.dist(e["pos"], axo["pos"]))
         if (weapon := _pick_melee(state, allow_trident=True)) is None: raise Replan("背包缺少近战武器")
         yield from equip_item(ex, state, weapon, "hand")

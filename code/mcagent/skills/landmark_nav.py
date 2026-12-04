@@ -21,8 +21,10 @@ from .buried_landmark import (
     access_route, blocked_access, is_buried, is_buried_route_failure, nearby_shaft_route, underground_start,
 )
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
+from .mine_return import is_underground_in_mine
 from .mining import dry_footing
 from .night_shelter import is_night_shelter_window, safe_for_night_work
+from .reach_check import move_or_fallback
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, feet_pos
 from .world_memo import WorldResourceMemo, memo_for
 
@@ -390,6 +392,23 @@ def _recover_surface_entry(
     return None
 
 
+def _cave_connection(
+    travel: BuriedTravel, current: Cell, target: Cell, path: Sequence[Cell],
+) -> tuple[Point3 | None, bool]:
+    """Select an observed same-level entry into a recorded path, or a stance by the anchor."""
+    ex, state, dim = travel.ex, travel.state, travel.scope[0]
+    y = current[1]
+    entries = sorted((p for p in path if p[1] == y and _horizontal_distance(current, p) <= _BURIED_ENTRY_RADIUS),
+                     key=lambda p: _horizontal_distance(current, p))
+    if entries and (dest := nav._stand_waypoint(ex, state, dim, entries, support=travel.solid)) is not None:
+        return dest, True
+    if abs(y - target[1]) > 2 or _horizontal_distance(current, target) > _MAX_LEG:
+        return None, False
+    x, _, z = target
+    stands = [(x + dx, y, z + dz) for dx, dz in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))]
+    return nav._stand_waypoint(ex, state, dim, stands, support=travel.solid), False
+
+
 def approach_buried_structure(
     ex: Executor, state: State, st: dict, kind: str, target: Cell, *, excavate: bool,
 ) -> Generator[dict, None, bool | None]:
@@ -404,25 +423,38 @@ def approach_buried_structure(
         and _horizontal_distance(current, target) <= _GEODE_DESCENT_RADIUS
     )
     local_start = excavate and not (access and current in access[1]) and underground_start(ex, current, target)
-    if not (local_geode_descent or local_start or access or is_buried(kind, st, target)):
+    cave_underground = kind in CAVE_LANDMARK_FINGERPRINTS and is_underground_in_mine(ex, state)
+    if not (cave_underground or local_geode_descent or local_start or access or is_buried(kind, st, target)):
         return None
     travel = BuriedTravel(ex, state, kind, st, target=target, check_now=False)
-    if not access and not excavate:
+    if not access and not excavate and not cave_underground:
         card_hit("C-415", f"{kind} 未登记入口，后续技能不直走地下坐标")
         raise travel.blocked("地下地标尚未登记可安全通行的入口", route_failed=False)
     travel.check(st)
-    shaft = nearby_shaft_route(state, kind, target) if not access else ()
+    shaft = nearby_shaft_route(state, kind, target) if excavate and not access else ()
     path = access[1] if access else shaft
     if local_geode_descent and current not in path:
         # Reuse known stairs we are already on, not a remote entrance above or behind us.
         access, shaft, path = None, (), ()
     complete = access is not None and access[2]
-    if not complete:
+    connection = None
+    joins_path = False
+    if cave_underground and current not in path and not local_geode_descent:
+        connection, joins_path = _cave_connection(travel, current, target, path)
+        if connection is None:
+            if local_start and target[1] < current[1] and not complete:
+                # Preserve the existing covered descent without retreating to a shaft mouth.
+                path = ()
+            else:
+                card_hit("C-940", f"{kind} 无同层衔接，井下挂起而不走地表路线")
+                raise travel.blocked(f"洞穴地标 {kind} 无同层安全通路", route_failed=False)
+    local_only = connection is not None and not joins_path
+    if not (complete or local_only):
         state.refresh_inventory(ex.client)
         if not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS):
             raise travel.blocked("开凿地下结构入口需要石镐或更好的镐", route_failed=False)
     entry = path[0] if path else current
-    if local_start and path and current not in path:
+    if connection is None and local_start and path and current not in path:
         # Rejoin an existing access at a nearby tread instead of climbing back to its mouth.
         # A complete route is already the preferred way in, even if the rejoin is farther away.
         rejoin = min((cell for cell in path if cell[1] <= current[1] + 2),
@@ -432,6 +464,27 @@ def approach_buried_structure(
         elif not complete:
             path = ()
     try:
+        joined = False
+        if connection is not None:
+            dest_cell = block_cell(connection)
+            joined = current != dest_cell
+            if joined:
+                travel.require_dry_entry(current)
+                card_hit("C-940", f"{kind} 井下接入{'已知阶梯' if joins_path else '锚点附近'}的同层落脚格")
+                result = yield from move_or_fallback(
+                    ex, state, connection, purpose="cave_landmark_connection", rng=0, allow_edits=False,
+                    max_direct_dy=2, deadline=monotonic() + _LEG_TIMEOUT,
+                )
+                if not result["ok"]:
+                    raise travel.blocked(f"洞穴地标 {kind} 同层衔接受阻", route_failed=False) from result["error"]
+                current = travel.check(state.st)
+                if current != dest_cell:
+                    raise travel.blocked(f"未确认到达 {kind} 同层落脚格", route_failed=False)
+            if local_only:
+                travel.clear_backoff()
+                return joined
+        elif cave_underground and current in shaft and not is_buried(kind, st, target):
+            card_hit("C-940", f"{kind} 井下近层地标复用脚下已知通路")
         if path:
             approached = current not in path
             if approached:
@@ -440,7 +493,7 @@ def approach_buried_structure(
             moved = yield from travel.follow(state.st, path)
             if complete:
                 travel.clear_backoff()
-                return approached or moved
+                return joined or approached or moved
             route = list(path)
             if access:
                 card_hit("C-705", f"{kind} 从已保存的地下通路末端续挖")

@@ -97,16 +97,25 @@ def is_buried(kind: str, st: dict, target: Cell) -> bool:
 
 
 def filter_buried_hits(st: dict, kind: str, hits: list[dict]) -> list[dict]:
-    """An exposed block or observed entity below us is not a direct walking target."""
+    """Treat large vertical gaps as different travel layers, even for exposed hits."""
     if not hits or kind not in FINGERPRINTS:
         return hits
-    low_y = feet_pos(st)[1] - _MIN_BURIED_DEPTH
-    nearby = [hit for hit in hits if block_cell(hit["pos"])[1] > low_y]
-    if len(nearby) < len(hits):
-        if kind in CAVE_LANDMARK_FINGERPRINTS:
-            card_hit("C-696", f"{kind} 隔层扫描命中不作为直接行走目标")
+    y = feet_pos(st)[1]
+    cave = kind in CAVE_LANDMARK_FINGERPRINTS
+    nearby = []
+    below = above = False
+    for hit in hits:
+        dy = block_cell(hit["pos"])[1] - y
+        if dy <= -_MIN_BURIED_DEPTH:
+            below = True
+        elif cave and dy >= _MIN_BURIED_DEPTH:
+            above = True
         else:
-            card_hit("C-415", f"{kind} 深埋扫描命中不作为直接行走目标")
+            nearby.append(hit)
+    if below:
+        card_hit("C-696" if cave else "C-415", f"{kind} 下方隔层扫描命中不作为直接行走目标")
+    if above:
+        card_hit("C-940", f"{kind} 过滤上方至少 12 格的隔层扫描命中")
     return nearby
 
 

@@ -11,7 +11,7 @@ from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
 from mcagent.runtime import EnvBlocked, Replan, State, _EarlyMoveStall
 from mcagent.skills import landmark_nav, t3_biomes, t4_quick_exploits
-from mcagent.skills.buried_landmark import BuriedRouteBlocked, BuriedTravel, is_buried
+from mcagent.skills.buried_landmark import BuriedRouteBlocked, BuriedTravel, filter_buried_hits, is_buried
 from mcagent.skills.field import scan_blocks
 from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
 from mcagent.skills.recipes import RECIPES
@@ -468,6 +468,58 @@ class BuriedBiomeNavigationTests(unittest.TestCase):
                 self.assertTrue(is_buried(kind, st, (0, 52, 0)))
                 self.assertFalse(is_buried(kind, st, (0, 53, 0)))
 
+    def test_cave_scan_keeps_only_hits_less_than_twelve_blocks_above_or_below(self):
+        st = {"pos": [0.5, 6, 0.5]}
+        hits = [{"pos": [0, y, 0]} for y in (-6, -5, 17, 18, 30)]
+        for kind in ("lush_caves", "deep_dark", "amethyst_geode"):
+            with self.subTest(kind=kind):
+                self.assertEqual(filter_buried_hits(st, kind, hits), hits[1:3])
+        self.assertEqual(filter_buried_hits(st, "trial_chambers", hits), hits[1:])
+
+    def test_underground_cave_anchor_above_without_local_connection_cools_without_moving(self):
+        for kind, start_y, target_y in (("lush_caves", 6, 30), ("deep_dark", -20, -8)):
+            with self.subTest(kind=kind):
+                world = BiomeWorld(pos=(0.5, start_y, 0.5), blocks={(0, start_y + 2, 0): "stone"})
+                ex, state = world.session()
+                memo_for(state).record_landmark(kind, (9, target_y, 0))
+                with self.assertRaisesRegex(EnvBlocked, "同层") as caught:
+                    drive(goto_known_landmark_or_biome(ex, state, kind, allow_excavate=True), ex)
+                self.assertEqual(caught.exception.wake_on, "cooldown")
+                self.assertEqual(caught.exception.missing_predicate, f"buried_access:{kind}")
+                self.assertEqual(ex.acts, [])
+
+    def test_underground_same_layer_anchor_uses_a_dry_neighbor(self):
+        world = BiomeWorld(
+            pos=(0.5, 6, 0.5),
+            blocks={**_flat_floor(x0=0, x1=10, z0=0, z1=0, y=5),
+                    (0, 8, 0): "stone", (10, 6, 0): "sculk_catalyst"},
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("deep_dark", (10, 6, 0))
+        moved = _run_gen(goto_known_landmark_or_biome(ex, state, "deep_dark"), ex)
+        self.assertTrue(moved)
+        self.assertEqual(state.pos, [9.5, 6, 0.5])
+
+    def test_underground_cave_joins_recorded_shaft_at_current_level(self):
+        route = [(x, 10 - x, 0) for x in range(5)]
+        world = BiomeWorld(
+            pos=(2.5, 8, 1.5),
+            blocks={**{(x, y - 1, z): "stone" for x, y, z in route},
+                    (2, 7, 1): "stone", (2, 10, 1): "stone"},
+            items={"stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+        memo.record_landmark("lush_caves", (11, 6, 0))
+        gen = goto_known_landmark_or_biome(ex, state, "lush_caves", allow_excavate=True)
+        try:
+            drive(takewhile(lambda _: state.pos[1] > 6, gen), ex)
+        finally:
+            gen.close()
+        self.assertEqual([tuple(map(math.floor, move["pos"])) for op, move in world.calls if op == "move_to"],
+                         route[2:])
+
     def test_skills_reach_the_dry_excavation_entry_instead_of_walking_to_depth(self):
         cases = (
             (CatchAquaticMob(target="axolotl", radius=64), "lush_caves", "lush_caves", 20, None),
@@ -621,6 +673,24 @@ class BiomeContractTests(unittest.TestCase):
                     ex, state = GridWorld(blocks=blocks).session()
                     steps = drive(module._approach_ent(ex, state, entity), ex)
                     self.assertEqual([(s["op"], s["pos"]) for s in steps], [("move_to", expected)])
+
+    def test_biome_entity_approach_uses_observed_hops_for_a_distant_target(self):
+        world = BiomeWorld(blocks=_flat_floor(x0=0, x1=20, z0=-2, z1=2))
+        ex, state = world.session()
+        entity = {"pos": [18.5, 64, 0.5]}
+        steps = drive(t3_biomes._approach_ent(ex, state, entity), ex)
+        points = [s["pos"] for s in steps if s["op"] == "move_to"]
+        self.assertGreater(len(points), 1)
+        self.assertLessEqual(math.dist((0.5, 64, 0.5), points[0]), 10)
+        self.assertLessEqual(t3_biomes.eye_to_point_dist(state.st, entity["pos"]), t3_biomes.ENTITY_EYE_REACH)
+
+    def test_biome_entity_approach_does_not_direct_move_through_overhead_rock(self):
+        blocks = {(0, 5, 0): "stone", (0, 8, 0): "stone", (0, 29, 0): "stone"}
+        world = BiomeWorld(pos=(0.5, 6, 0.5), blocks=blocks)
+        ex, state = world.session()
+        with self.assertRaises(Replan):
+            drive(t3_biomes._approach_ent(ex, state, {"pos": [0.5, 30, 0.5]}), ex)
+        self.assertEqual(ex.acts, [])
 
     def test_abort_cleans_up_active_posture(self):
         world = BiomeWorld(
@@ -781,6 +851,43 @@ class AssistAxolotlHuntTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked) as failure:
             drive(AssistAxolotlHunt(), ex2, st2)
         self.assertEqual(failure.exception.missing_predicate, "visible_entity:aquatic_prey")
+
+    def test_axolotl_hunt_and_capture_do_not_chase_an_upper_cave(self):
+        for skill in (AssistAxolotlHunt(), CatchAquaticMob(target="axolotl")):
+            with self.subTest(skill=skill.name):
+                world = BiomeWorld(
+                    pos=(0.5, 6, 0.5),
+                    blocks={(0, 8, 0): "stone"},
+                    items={"iron_sword": 1, "water_bucket": 1},
+                    entities=[
+                        {"id": 1, "name": "axolotl", "type": "animal", "pos": [0.5, 30, 0.5]},
+                        {"id": 2, "name": "cod", "type": "animal", "pos": [0.5, 28, 0.5]},
+                    ],
+                )
+                ex, state = world.session()
+                memo_for(state).record_landmark("lush_caves", (0, 30, 0))
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(skill, ex, state)
+                self.assertEqual(caught.exception.wake_on, "cooldown")
+                self.assertEqual(caught.exception.missing_predicate, "buried_access:lush_caves")
+                self.assertEqual(ex.acts, [])
+
+    def test_assist_hunt_skips_closer_prey_above_and_below_the_player_layer(self):
+        for outside_y in (-1, 13):
+            with self.subTest(outside_y=outside_y):
+                world = BiomeWorld(
+                    pos=(0.5, 6, 0.5), blocks={(0, 5, 0): "stone"}, items={"trident": 1},
+                    entities=[
+                        {"id": 1, "name": "axolotl", "type": "animal", "pos": [2.5, outside_y, 0.5]},
+                        {"id": 2, "name": "squid", "type": "animal", "pos": [2.5, outside_y, 0.5]},
+                        {"id": 3, "name": "salmon", "type": "animal", "pos": [2.5, 6, 0.5]},
+                    ],
+                )
+                ex, state = world.session()
+                memo_for(state).record_objective_entities(state.world_scope(), world.entities)
+                drive(AssistAxolotlHunt(), ex, state)
+                self.assertEqual([args["entity_id"] for op, args in world.calls if op == "attack"], [3])
+                self.assertNotIn("move_to", ex.acts)
 
 
 class ManageWolfArmorTests(unittest.TestCase):
