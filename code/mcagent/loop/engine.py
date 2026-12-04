@@ -47,7 +47,7 @@ from ..skills.mine_return import _natural_mine_roof, death_mine_route, is_in_kno
 from ..skills.mine_shelter import mine_transition_relog_protected
 from ..skills.mining_terrain import mining_blocks
 from ..skills.night_shelter import (
-    SHELTER_DAWN_TICK, NightShelter, is_night_pickaxe_window, is_night_shelter_window,
+    SHELTER_DAWN_TICK, BuryFailure, NightShelter, is_night_pickaxe_window, is_night_shelter_window,
     _in_spawn_column, safe_for_night_work, shelter_at_stance,
 )
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
@@ -730,20 +730,25 @@ class MainLoop:
                     raise
         self._observe_breakout(force=True)
 
-    def _breakout_failure(self, skill, decision, goal, code, reason, start) -> None:
+    def _breakout_failure(self, skill, decision, goal, code, reason, start, *, error=None) -> None:
         if code == "envblocked" and skill.name == "breakout_terrain" and getattr(skill, "breakout_level", 0) == 4:
             self._breakout.hold_skill(self._clock(), skill.name, chunk_of(self.state),
                                       self.config.breakout.remedy_retry_s)
             card_hit("C-1353", "L4 未确认安全脱困，按区块冷却")
             return
-        if decision.safety_escape and skill.name != "emergency_escape":
+        bury_failure = isinstance(error, BuryFailure)
+        if decision.safety_escape and skill.name != "emergency_escape" and not bury_failure:
             return
         if skill.name == "breakout_travel":
             if (level := getattr(skill, "breakout_level", 0)) in (3, 6):
                 self._breakout.retry_route(level, self._clock())
             return
         self._observe_breakout(poll=True)
-        self._breakout.failure(self._clock(), goal, skill.name, failure_cause(code, reason),
+        cause = failure_cause(code, reason)
+        if bury_failure:
+            goal, cause = NightShelter.goal, ("replan", "速埋失败")
+            card_hit("C-1409", "速埋预检、封口落脚或垫出失败纳入同一破局计数")
+        self._breakout.failure(self._clock(), goal, skill.name, cause,
                                confirm=self._confirm_breakout_progress)
         if "扇区外扩全部移动受阻" in reason:
             self._breakout.move(None, None, "blocked_sector", blocked=True)
@@ -3263,7 +3268,9 @@ class MainLoop:
                                 self._breakout.move(self._pos_tuple({"pos": origin}),
                                                     self._pos_tuple(self.state.st), move_code)
                         if not (needs_session_recovery or safety_preempted or sleep_pause is not None):
-                            self._breakout_failure(active_skill, decision, failure_goal, code, str(e), skill_start_pos)
+                            self._breakout_failure(
+                                active_skill, decision, failure_goal, code, str(e), skill_start_pos, error=e,
+                            )
                         if flee_scope is not None and not (
                             isinstance(active_skill, EmergencyEscape) and active_skill.stalled_flee_acted
                         ):

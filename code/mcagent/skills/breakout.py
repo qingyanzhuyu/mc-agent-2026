@@ -317,13 +317,14 @@ class BreakoutTravel(Skill):
 class _BreakoutPit(NightShelter):
     """Use the existing two-block seal/dawn exit but never relocate to build it."""
 
-    def _bury_stand(self, ex, state, cell, dim, scope):
+    def _bury_stand(self, ex, state, cell, dim, scope, *, allow_lower=False):
+        # Breakout crafting reserves exactly two exit blocks, so require the planned depth.
         st = self._cap_status(ex, state, cell, dim)
         _check_status(state, st, scope)
         if (shelter_hazard(state, st) or not hostile_clear(st, 8.0)
                 or state.get_recent_hurt(max_age_s=3.0) or _horizontal(_center(cell), feet_pos(st)) > 0.15):
             raise Replan("突围封坑站位已不安全或不再居中")
-        return st
+        return st, cell
 
     def _box_move(self, ex, state, cell, dim):
         raise Replan("突围封坑不寻路调整站位")
