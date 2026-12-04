@@ -677,7 +677,7 @@ def _try_harvest(op: str, fn, pos):
 
 def _reach_block(
     ex, state, pos, reach: float, *, deadline: float = math.inf, local_only=False, stationary=False,
-    station_cache_key: str | None = None,
+    station_cache_key: str | None = None, remembered_cook_station: bool = False,
 ):
     if monotonic() >= deadline:
         return False
@@ -690,16 +690,29 @@ def _reach_block(
     if local_only and stand is None:
         return False
     timeout = min(5.0, deadline - monotonic())
-    if (yield from forage_move(ex, list(stand or pos), rng=1 if stand else 2,
-                              timeout=timeout, reason="food_reach_block",
-                              stop_on=("hurt", "death") if local_only else None)):
+    if timeout <= 0:
+        return False
+    move_error = None
+    for step in forage_move(ex, list(stand or pos), rng=1 if stand else 2,
+                            timeout=timeout, reason="food_reach_block",
+                            stop_on=("hurt", "death") if local_only else None):
+        move_error = step.get("error_code")
+        yield step
+    if move_error is None:
         after = state.refresh_status(ex.client, max_age_s=0)
         if _state_dim(after) != _state_dim(st):
             return False
         if can_reach_block(ex, after, pos, reach=reach):
             return True
 
-    if station_cache_key is not None and st.get("pos") and monotonic() < deadline:
+    if (station_cache_key is not None and remembered_cook_station and move_error in ("timeout", "read_timeout")
+            and eye_to_block_dist(st, pos) > TEMP_STATION_REACH):
+        # A timed-out approach can end several cells away from its origin.
+        voxel_cache_for(state).mark_unreachable(
+            station_cache_key, pos, dimension=_state_dim(st), ttl_s=_FOOD_STATION_RETRY_S,
+        )
+        card_hit("C-1198", "远距记忆熟食炉寻路超时，按维度和炉位退避")
+    elif station_cache_key is not None and st.get("pos") and monotonic() < deadline:
         # Cache the failed approach from its starting stance, not where it may have stopped.
         voxel_cache_for(state).mark_unreachable(
             station_cache_key, pos, dimension=_state_dim(st), stance_cell=block_cell(st["pos"]),
@@ -1029,7 +1042,18 @@ class GatherFood(Skill):
         return ((not self.args["cook"] or self.args["hunt"])
                 and inventory_food_restore(state) > self._before_restore)
 
-    def _raise_cooking_blocked(self):
+    @staticmethod
+    def _raise_temp_furnace_blocked(state, error: TempStationUnavailable):
+        st = state.snapshot()
+        if st.get("pos") and not _cook_site_cooling(state, st):
+            _cool_cook_site(state, backoff_s=_FOOD_COOK_SITE_BACKOFF_S)
+        card_hit("C-1198", "临时熟食炉不可用且未补足食物，挂起至站位或背包变化")
+        raise EnvBlocked(
+            str(error), missing_predicate="station_ready:furnace",
+            searched_volume="当前站位的临时熟食炉", wake_on="cell_or_inventory_changed",
+        ) from error
+
+    def _raise_cooking_blocked(self, state):
         predicate = "station_ready:furnace"
         if self._lease_unreachable:
             predicate = "leased_furnace_reachable"
@@ -1040,7 +1064,7 @@ class GatherFood(Skill):
                 searched_volume="附近熔炉或烟熏炉", wake_on="cooldown", retry_after_s=_FOOD_WINDOW_BACKOFF_S,
             )
         if self._temp_furnace_miss is not None and not self._lease_unreachable:
-            raise self._temp_furnace_miss
+            self._raise_temp_furnace_blocked(state, self._temp_furnace_miss)
         raise EnvBlocked(
             self._lease_pickup_failure or "未能装炉烹煮食物或取回熟食",
             missing_predicate=predicate,
@@ -1195,7 +1219,7 @@ class GatherFood(Skill):
                 attempted.add(pos)
                 if not (yield from _reach_block(
                     ex, state, pos, TEMP_STATION_REACH, deadline=deadline, stationary=stationary,
-                    station_cache_key=self.name,
+                    station_cache_key=self.name, remembered_cook_station=remembered,
                 )):
                     continue
                 if book.get_lease(pos, dimension=dim) is None and (yield from self._cook_at_food_station(
@@ -1244,15 +1268,15 @@ class GatherFood(Skill):
                     return
                 self._temp_furnace_miss = TempStationUnavailable("临时熟食炉未装料")
             except TempStationUnavailable as exc:
-                self._temp_furnace_miss = exc
                 if exc.nearby_hostile:
                     raise
+                self._temp_furnace_miss = exc
 
         if (self.args["hunt"] and is_night_shelter_window(state.refresh_status(ex.client, max_age_s=0))
                 and not (self._made_progress(state) or self._target_reached(state))):
             if self._window_deferred or self._lease_unreachable:
                 card_hit("C-725", "夜间烹煮失败保留开窗冷却或租约唤醒")
-            self._raise_cooking_blocked()
+            self._raise_cooking_blocked(state)
         if defer_if_blocked and cooked_food_count(state) <= self._before_cooked:
             if not self._window_deferred:
                 st = state.snapshot()
@@ -2373,7 +2397,7 @@ class GatherFood(Skill):
             if not self._made_progress(state) and not (night and self._target_reached(state)):
                 if hunt:
                     card_hit("C-725", "夜间跳过狩猎且烹煮无进展，改为环境挂起")
-                self._raise_cooking_blocked()
+                self._raise_cooking_blocked(state)
             return
         if self._target_reached(state):
             if not portion_target:
@@ -2555,7 +2579,7 @@ class GatherFood(Skill):
                     if (not wide and cook_deferred and cooked_food_count(state) <= self._before_cooked
                             and _direct_food_restore(state) <= before_direct_food):
                         if self._temp_furnace_miss is not None:
-                            raise self._temp_furnace_miss
+                            self._raise_temp_furnace_blocked(state, self._temp_furnace_miss)
                         card_hit("C-899", "只有生肉且无可用炉位，不报补粮完成")
                         raw_only_blocked = True
                         break
@@ -2608,7 +2632,7 @@ class GatherFood(Skill):
                 )
             if (not wide and self._temp_furnace_miss is not None and empty_scan is None
                     and not seen_prey and monotonic() >= deadline):
-                raise self._temp_furnace_miss
+                self._raise_temp_furnace_blocked(state, self._temp_furnace_miss)
             raw_only_blocked = raw_only_blocked or raw_stock_blocked()
             cook_wait = None
             if raw_only_blocked:

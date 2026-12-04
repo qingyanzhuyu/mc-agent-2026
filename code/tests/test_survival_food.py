@@ -11,7 +11,7 @@ from requests import ReadTimeout
 
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP
-from mcagent.loop.policy import CampaignPlanner
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make, nav
 from mcagent.skills.base import failure, rec
@@ -118,6 +118,66 @@ class TestFurnacePlacement(unittest.TestCase):
         self.assertEqual(world.blocks[pos], "crafting_table")
         self.assertEqual(ex.acts, ["dig"])
 
+    def test_remembered_furnace_timeout_after_moving_defers_cooking(self):
+        furnace = (12, 60, 0)
+        world = FoodWorld(
+            items={"beef": 1, "coal": 1, "furnace": 1}, blocks={furnace: "furnace"},
+            is_day=False, time_of_day=15000,
+        )
+        ex, state = world.session()
+        memo_for(state).record_station("furnace", furnace, dimension="overworld")
+        planner = RulePlanner(min_verified="offline")
+        planner.completed_advancements.add("minecraft:story/smelt_iron")
+        cook = planner.choose_proactive_survival(state).skill
+        self.assertEqual(cook.name, "gather_food")
+        self.assertTrue(cook.args["cook"])
+        self.assertFalse(cook.args["hunt"])
+
+        def timeout_after_moving(*args, **kwargs):
+            world.st.update(pos=[3.5, 64, 0.5], on_ground=False, in_water=True)
+            raise ApiError("timeout", extra={"pos": world.st["pos"]})
+
+        with (patch.object(world, "move_to", side_effect=timeout_after_moving) as move,
+              self.assertRaisesRegex(EnvBlocked, "当前站位不适合") as blocked):
+            drive(cook, ex, state)
+        move.assert_called_once()
+        self.assertEqual(blocked.exception.wake_on, "cell_or_inventory_changed")
+        self.assertNotIn("place", ex.acts)
+        planner.record_environment_block(cook, blocked.exception, state)
+        self.assertIs(planner.environment_block(cook.attempted_scope), blocked.exception)
+
+        # Landing in the same cell removes the stance guard, not the cook-site backoff.
+        world.st.update(on_ground=True, in_water=False)
+        state.set_status(world.status())
+        self.assertFalse(cook.can_start(state))
+        next_pick = planner.choose_proactive_survival(state)
+        self.assertTrue(next_pick is None or next_pick.skill.name != "gather_food")
+
+        # A different cell wakes cooking, but neither the memo nor a fresh scan may
+        # send the bot back to the same furnace during its dimension-scoped backoff.
+        world.st.update(pos=[4.5, 64, 0.5])
+        state.set_status(world.status())
+        planner.refresh_environment_blocks(state)
+        retry = planner.choose_proactive_survival(state).skill
+        self.assertEqual(retry.name, "gather_food")
+        with patch("time.sleep"):
+            drive(retry, ex, state)
+        self.assertEqual(ex.acts.count("move_to"), 1)
+        self.assertEqual(state.count("cooked_beef"), 1)
+
+    def test_nearby_hostile_does_not_cool_the_cook_site(self):
+        world = FoodWorld(items={"beef": 1, "coal": 1, "furnace": 1})
+        ex, state = world.session()
+        cook = GatherFood(cook=True, hunt=False)
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 2.0}
+        with self.assertRaises(TempStationUnavailable) as blocked:
+            drive(cook, ex, state)
+        self.assertTrue(blocked.exception.nearby_hostile)
+        self.assertNotIn("place", ex.acts)
+        del world.st["nearest_hostile"]
+        state.set_status(world.status())
+        self.assertTrue(cook.can_start(state))
+
     def test_blocked_furnace_allows_hunt_but_defers_same_site_cook_only(self):
         world = FoodWorld(
             items={"coal": 1, "furnace": 1, "stone_sword": 1, "white_wool": 3},
@@ -134,8 +194,9 @@ class TestFurnacePlacement(unittest.TestCase):
 
         with patch.object(voxel_cache_for(state), "_clock", new=lambda: now):
             with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
-                with self.assertRaises(TempStationUnavailable):
+                with self.assertRaises(EnvBlocked) as caught:
                     drive(skill, ex, state)
+            self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
             self.assertEqual(state.count("chicken"), 1)
             self.assertEqual(state.count("cooked_chicken"), 0)
             self.assertIsInstance(hunt.select(state, []).skill, GatherFood)
@@ -159,8 +220,9 @@ class TestFurnacePlacement(unittest.TestCase):
         self.assertTrue(skill.can_start(state))
 
         with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
-            with self.assertRaises(TempStationUnavailable):
+            with self.assertRaisesRegex(EnvBlocked, "临时 furnace") as caught:
                 drive(skill, ex, state)
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
 
         self.assertEqual(state.count("beef"), 2)
 
@@ -941,9 +1003,10 @@ class TestNightCooking(unittest.TestCase):
         # The dispatch was legal in daylight; the night window opens before execution.
         world.st["time_of_day"] = 13000
         with patch.object(world, "place", side_effect=ApiError("blocked_by_self")) as place:
-            with self.assertRaises(TempStationUnavailable):
+            with self.assertRaises(EnvBlocked) as caught:
                 drive(skill, ex, state)
             self.assertTrue(any(call.args[0] == "furnace" for call in place.call_args_list))
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
 
         self.assertNotIn("window_act", ex.acts)
         self.assertNotIn("attack", ex.acts)
