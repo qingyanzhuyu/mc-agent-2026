@@ -401,6 +401,15 @@ def _parse_shaft_route(value: Sequence[Any], entry: Cell) -> tuple[Cell, ...] | 
     return tuple(cells) if len(cells) > 1 and cells[0] == entry else None
 
 
+def _parse_diamond_spine(value: Sequence[Any], bottom: Cell) -> tuple[Cell, ...] | None:
+    route = _parse_shaft_route(value, bottom)
+    if (route is None or len(set(route)) != len(route)
+            or any(y != by or abs(x - bx) + abs(z - bz) != 1
+                   for (x, y, z), (bx, by, bz) in zip(route, route[1:]))):
+        return None
+    return route
+
+
 def _copy_shaft(shaft: Mapping[str, Any]) -> dict[str, Any]:
     raw_bi = shaft.get("branch_index")
     branch_index = {str(k): int(v) for k, v in raw_bi.items()} if isinstance(raw_bi, Mapping) else {}
@@ -413,6 +422,10 @@ def _copy_shaft(shaft: Mapping[str, Any]) -> dict[str, Any]:
     }
     if route := shaft.get("route"):
         out["route"] = [list(cell) for cell in route]
+    if spine := shaft.get("diamond_spine"):
+        out["diamond_spine"] = [list(cell) for cell in spine]
+    if face := shaft.get("diamond_face"):
+        out["diamond_face"] = [list(cell) for cell in face]
     return out
 
 
@@ -1965,6 +1978,29 @@ class WorldResourceMemo:
         """主世界主矿井档案的防御性副本，未记录时返回 `None`。"""
         return self.get_mine_shaft(dimension="overworld")
 
+    def remember_diamond_spine(
+        self, entry: Cell, route: Sequence[Cell], *, face: Sequence[Cell] = (), dimension: str = "overworld",
+    ) -> bool:
+        """Save confirmed level treads without moving the shaft's bottom anchor."""
+        with self._lock:
+            shaft = self._mine_shafts.get(_norm_dim(dimension))
+            if shaft is None or tuple(shaft["entry"]) != entry:
+                return False
+            bottom = tuple(shaft["lowest_pos"])
+            spine = _parse_diamond_spine(route, bottom) if len(route) > 1 else None
+            if spine is None and tuple(route) != (bottom,):
+                return False
+            if face:
+                tail = _parse_diamond_spine(face, route[-1])
+                if tail is None or set(route[:-1]).intersection(tail):
+                    return False
+                shaft["diamond_face"] = tail
+            else:
+                shaft.pop("diamond_face", None)
+            if spine:
+                shaft["diamond_spine"] = spine
+            return True
+
     def set_mine_shaft(
         self,
         entry: Any,
@@ -2053,6 +2089,7 @@ class WorldResourceMemo:
                 saved = existing.get("route")
                 if not saved or cells[-1][1] < saved[-1][1]:
                     existing["route"] = cells
+            old_bottom = tuple(existing["lowest_pos"])
             if new_low_y is not None and new_low_y < int(existing["lowest_y"]):
                 existing["lowest_y"] = new_low_y
                 if lp is not None:
@@ -2062,6 +2099,9 @@ class WorldResourceMemo:
                 existing["lowest_y"] = int(lp[1])
             elif lp is not None and lp[1] < int(existing["lowest_pos"][1]):
                 existing["lowest_pos"] = list(lp)
+            if lp is not None and old_bottom != tuple(existing["lowest_pos"]):
+                existing.pop("diamond_spine", None)
+                existing.pop("diamond_face", None)
             if parsed_heading is not None:
                 existing["heading"] = parsed_heading
             if parsed_branch_level is not None and parsed_branch_idx is not None:
@@ -2802,6 +2842,20 @@ class WorldResourceMemo:
                             return False
                         # Legacy lowest_pos may be deeper than the verified staircase.
                         new_mine_shafts[dim]["route"] = route
+                    if "diamond_spine" in shaft_raw:
+                        raw_spine = shaft_raw["diamond_spine"]
+                        if (not isinstance(raw_spine, list)
+                                or (spine := _parse_diamond_spine(raw_spine, lowest_pos_cell)) is None):
+                            return False
+                        new_mine_shafts[dim]["diamond_spine"] = spine
+                    if "diamond_face" in shaft_raw:
+                        stored_spine = new_mine_shafts[dim].get("diamond_spine", (lowest_pos_cell,))
+                        raw_face = shaft_raw["diamond_face"]
+                        if (not isinstance(raw_face, list)
+                                or (face := _parse_diamond_spine(raw_face, stored_spine[-1])) is None
+                                or set(stored_spine[:-1]).intersection(face)):
+                            return False
+                        new_mine_shafts[dim]["diamond_face"] = face
 
             new_station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
             if "station_meta" in data:

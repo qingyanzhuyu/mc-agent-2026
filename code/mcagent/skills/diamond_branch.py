@@ -1,0 +1,66 @@
+"""Resume C-589 fishbones on the confirmed primary-shaft floor."""
+from __future__ import annotations
+
+from ..cardhit import card_hit
+from ..runtime import Replan
+from .diamond_site import _cell, _center
+from .mine_return import recorded_mine_waypoints
+from .mine_shaft import DIAMOND_LAYER_Y, shaft_waypoints
+from .ore_ledger import _walk_edge
+from .world_memo import memo_for
+
+
+def primary_diamond_spine(shaft):
+    if shaft is None or shaft["lowest_y"] > DIAMOND_LAYER_Y:
+        return []
+    return list(map(_cell, shaft.get("diamond_spine") or (shaft["lowest_pos"],)))
+
+
+def spine_rejoin(state, here, spine, working_path=(), saved_face=()):
+    """Use only the walked rib and main spine, not a pathfinder shortcut across openings."""
+    if here in spine:
+        return spine[spine.index(here):]
+    for trail in (working_path, saved_face, *reversed(tuple(recorded_mine_waypoints(state)))):
+        cells = list(map(_cell, trail))
+        if here not in cells:
+            continue
+        i = cells.index(here)
+        for j in range(i - 1, -1, -1):
+            a, b = cells[j:j + 2]
+            if a[1] != b[1] or abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1:
+                break
+            if a in spine:
+                return cells[i:j:-1] + spine[spine.index(a):]
+    return []
+
+
+def nearby_shaft_tread(here, route):
+    """Bound the dry same-level join; never seek a route via the surface."""
+    x, y, z = here
+    return min((cell for cell in route if cell[1] == y and abs(x - cell[0]) + abs(z - cell[2]) <= 6),
+               key=lambda cell: abs(x - cell[0]) + abs(z - cell[2]), default=None)
+
+
+def can_resume_primary_diamond_branch(state):
+    st = state.st
+    if state.world_scope()[0] != "overworld" or not st.get("pos"):
+        return False
+    shaft = memo_for(state).get_mine_shaft()
+    spine = primary_diamond_spine(shaft)
+    if not spine:
+        return False
+    here = _cell(st["pos"])
+    return bool(nearby_shaft_tread(here, shaft_waypoints(state, shaft, target_y=DIAMOND_LAYER_Y)) is not None
+                or spine_rejoin(state, here, spine, saved_face=shaft.get("diamond_face", ())))
+
+
+def walk_spine_rejoin(ex, state, route, *, scope, epoch):
+    """Recheck each level edge before moving; old waypoints are not safety proof."""
+    for dest in route[1:]:
+        if not (yield from _walk_edge(
+            ex, state, tuple(state.pos), _center(dest), dim=scope[0], scope=scope, epoch=epoch,
+            reason="diamond_spine_resume", single_step=True,
+        )):
+            raise Replan(f"主井鱼骨旧支道在 {dest} 无法确认干燥退路，保留断点")
+    if len(route) > 1:
+        card_hit("C-968", "沿重新核验的旧支道踏格回到鱼骨断点")

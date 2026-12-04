@@ -31,6 +31,7 @@ from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
+from ..skills.diamond_branch import can_resume_primary_diamond_branch
 from ..skills.diamond import (
     MineDiamond, diamond_craft_hold_released, diamond_stance_retry_remaining, nearby_deep_diamond_shaft,
 )
@@ -4371,6 +4372,16 @@ class RulePlanner:
             prior = self.choose_urgent_survival_or_safe_mode(state) or self._wait_for_iron_before_surface(state)
             if prior is not None:
                 return prior
+            if not return_pending(state) and can_resume_primary_diamond_branch(state):
+                if self.target_goal:
+                    mine, _ = self.expand_objective_skill(state)
+                    selected = self._last_selected_goal_id
+                else:
+                    mine, selected = self._priority_diamond_work(state) or (None, None)
+                if isinstance(mine, MineDiamond) and state.count("diamond") < mine.args["count"]:
+                    self._last_selected_goal_id = selected
+                    card_hit("C-968", "地下探索兜底改为回主井继续当前采钻配额")
+                    return self._goal_decision(mine, "地下留在主井续挖鱼骨支道")
             if not self.target_goal:
                 # Even an empty ranking can hide a cooling mining skill (e.g. its advancement is done).
                 retry = None
