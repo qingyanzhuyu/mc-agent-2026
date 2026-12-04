@@ -17,7 +17,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, GoalSpec, LoopConfig, MainLoop, RulePlanner, SoakObserver, reset_world_memo
 from mcagent.loop.policy import PlanDecision
-from mcagent.loop.starter_skills import ScoutIsland
+from mcagent.loop.starter_skills import CraftGear, ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Param, Skill
 from mcagent.skills import base as skill_base
@@ -25,6 +25,7 @@ from mcagent.skills.base import rec
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.scout_recovery import SCOUT_EXIT_LIMIT
 from mcagent.skills.survey import SurveyIsland
+from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 
 
@@ -221,6 +222,20 @@ class CooldownStateMachineTests(unittest.TestCase):
                 self.assertEqual(loop._path_failures.get(goal_key), 3)
                 self.assertEqual(observed_delays, expected_seq)
                 self.assertEqual(clock.sleeps, [0.5] if duration < 1.0 else [])
+
+    def test_fast_temporary_worksite_failure_does_not_cool_down_gear(self):
+        clock = _FakeClock()
+        state = _make_state()
+        client = _StubClient()
+        loop = MainLoop(client, state, _StubExecutor(client), CampaignPlanner(strategy="legacy"),
+                        clock=clock, log=lambda *_: None)
+        error = TempStationUnavailable("4 格内未能放置临时 crafting_table")
+        with _patch_clock(clock), patch.dict(skill_base._COOLDOWN, {}, clear=True):
+            for _ in range(4):
+                gear = CraftGear(item="stone_pickaxe")
+                delay = loop._finish_skill_attempt(gear, "replan", "replan", 0.0, error_msg=str(error), error=error)
+                self.assertFalse(gear.is_cooling(state))
+            self.assertGreater(delay, 0.0)  # No goal cooldown; instantaneous loops still yield.
 
     def test_fast_physical_escape_interrupts_bypass_retry_delay(self) -> None:
         for hazard, intent, error_code, expect_backoff in (

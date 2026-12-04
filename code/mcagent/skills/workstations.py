@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from itertools import product
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -22,10 +23,14 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
+from .block_table import BLOCK_TABLE
 from .camp_plan import _PLAIN_STACK_FIELDS, empty_slot_count
 from .furnace_lease import lease_book_for
-from .items import PICKAXE_ORDER, SOLID_SUPPORT, SkillTerrain, bare, best_axe, best_pickaxe, norm_dim, stack_remaining_durability
-from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .items import (
+    AIR, PASSABLE_COVER, PICKAXE_ORDER, SOLID_SUPPORT, SkillTerrain, bare, best_axe, best_pickaxe,
+    norm_dim, stack_remaining_durability,
+)
+from .sightline import DIG_EYE_REACH, TEMP_STATION_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, feet_pos
 from .voxel_cache import voxel_cache_for
 from .world_memo import BED_BLOCKS, CATEGORY_BLOCKS, memo_for
 
@@ -306,7 +311,7 @@ def _reclaim_interrupted(ex: "Executor", epoch: int, exc: Replan | ApiError) -> 
     )
 
 
-def _recover_crafting_table(ex, state, before, origin, scope, epoch):
+def _recover_station_drop(ex, state, kind, before, origin, scope, epoch, *, check=None):
     from .combat_control import dry_combat_stance
     from .food_forage import collect_visible_drops, forage_move
     from .mining import dry_footing
@@ -314,15 +319,19 @@ def _recover_crafting_table(ex, state, before, origin, scope, epoch):
     def check_scope():
         if (ex._preempt_epoch != epoch or state.world_scope() != scope
                 or (state.safety_intent or {}).get("severity") == "urgent"):
-            raise Replan("工作台掉落复核被抢占或原世界已变化")
+            raise Replan(f"{kind} 掉落复核被抢占或原世界已变化")
 
     check_scope()
-    card_hit("C-842", "拆下工作台未确认入包，等 0.3 秒后复读背包")
-    sleep(0.3)
+    if check is None:
+        card_hit("C-842", "拆下工作台未确认入包，等 0.3 秒后复读背包")
+        sleep(0.3)
+    else:
+        sleep(0.5)
+        check()
     check_scope()
     state.invalidate_inventory()
     state.refresh_inventory(ex.client)
-    if state.count("crafting_table") > before:
+    if state.count(kind) > before:
         return True
 
     deadline = monotonic() + 2.0
@@ -333,7 +342,7 @@ def _recover_crafting_table(ex, state, before, origin, scope, epoch):
         st = _state_snap(state)  # collect_visible_drops just refreshed status for the scan.
         feet = feet_pos(st)
         if (block_cell(feet) != origin or math.dist(feet, drop) > (1.6 if approached else 2.0)
-                or st.get("on_ground") is not True or not _reclaim_stance_safe(st)
+                or st.get("on_ground") is not True or (check is None and not _reclaim_stance_safe(st))
                 or not dry_combat_stance(st) or state.in_safe_mode
                 or not dry_footing(ex, origin, SOLID_SUPPORT, allow_cover=True)):
             return False
@@ -353,17 +362,20 @@ def _recover_crafting_table(ex, state, before, origin, scope, epoch):
         approached = True
         if not (0.32 <= dx <= 0.68 and 0.32 <= dz <= 0.68):
             card_hit("C-952", "在原干燥承重脚格内贴向工作台掉落一侧")
-        card_hit("C-842", "在已核实承重的原脚格内靠近工作台掉落")
+        if check is None:
+            card_hit("C-842", "在已核实承重的原脚格内靠近工作台掉落")
+        else:
+            check()
         yield from forage_move(ex, dest, rng=0, timeout=timeout, reason="reclaim_station_pickup",
                                stop_on=("hurt", "death"))
         return True  # Even a failed move can pick up the item en route.
 
     # Re-scan once if the first approach missed: the drop may have shifted as it landed.
     for _ in range(2):
-        yield from collect_visible_drops(ex, state, {"crafting_table"}, deadline=deadline,
+        yield from collect_visible_drops(ex, state, {kind}, deadline=deadline,
                                          radius=2, max_targets=1, approach=approach)
         check_scope()
-        if state.count("crafting_table") > before:
+        if state.count(kind) > before:
             return True
         if not approached or monotonic() >= deadline:
             break
@@ -493,7 +505,436 @@ def reclaim_field_station(
                 raise
     yield rec("dig", res_dig, pos=list(cell), collect=collect, item=k, reason="reclaim_station")
     if before is not None and state.count(k) <= before:
-        if not (yield from _recover_crafting_table(ex, state, before, block_cell(st["pos"]), scope, epoch)):
+        if not (yield from _recover_station_drop(ex, state, k, before, block_cell(st["pos"]), scope, epoch)):
             yield rec("station_drop_pending", pos=list(cell), item=k, dimension=dim)
             return False
     return True
+
+
+_TEMP_FACES = ((0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0))
+_TEMP_AIR = AIR - {"void_air"}
+TEMP_STATION_PASSABLE = _TEMP_AIR | PASSABLE_COVER | {"snow", "grass", "sunflower", "lilac", "rose_bush", "peony"}
+_TEMP_SOFT = frozenset({
+    "dirt", "coarse_dirt", "rooted_dirt", "grass_block", "sand", "red_sand", "gravel", "clay",
+    "mud", "podzol", "mycelium", "snow_block", "moss_block", "pale_moss_block",
+})
+_TEMP_EXCAVATABLE = SOLID_SUPPORT | _TEMP_SOFT
+_TEMP_CELL_MISSES = frozenset({
+    "blocked_by_self", "dig_unconfirmed", "no_support", "not_diggable", "occupied",
+    "out_of_reach", "place_failed", "protected_region", "unreachable_recent", "use_window_api",
+})
+
+
+class TempStationUnavailable(Replan):
+    """Local station failure; not evidence that the goal or area is unreachable."""
+
+    def __init__(self, message, *, nearby_hostile=False, missing_supplies=False):
+        super().__init__(message)
+        self.nearby_hostile = nearby_hostile
+        self.missing_supplies = missing_supplies
+
+
+def require_temp_station_clear(st):
+    from .night_shelter import _hostile_dist
+
+    if isinstance(hostile := st.get("nearest_hostile"), Mapping):
+        if (distance := _hostile_dist(hostile, st.get("pos"))) is not None and distance <= 3.0:
+            raise TempStationUnavailable("近敌在 3 格内，暂停临时工位", nearby_hostile=True)
+
+
+def _temp_faces(cell):
+    x, y, z = cell
+    return ((x + dx, y + dy, z + dz) for dx, dy, dz in _TEMP_FACES)
+
+
+def _temp_solid(name):
+    info = BLOCK_TABLE.get(name)
+    return info is not None and info.collision == "block" and not info.fluid and name not in TEMP_STATION_PASSABLE
+
+
+def _temp_wet(block):
+    info = BLOCK_TABLE.get(bare(block.get("name")))
+    return bool(info and info.fluid) or (block.get("properties") or {}).get("waterlogged") in (True, "true")
+
+
+def _temp_reachable(ex, st, cell, *, read_block=None):
+    return eye_to_block_dist(st, cell) <= TEMP_STATION_REACH and can_reach_block(
+        ex, st, cell, reach=TEMP_STATION_REACH, passable=TEMP_STATION_PASSABLE,
+        reject_waterlogged=True, read_block=read_block,
+    )
+
+
+def _existing_temp_station(ex, state, st, kind, allowed):
+    from .recipes import craft_table_cooling
+
+    dim = state.world_scope()[0]
+    cells = set(memo_for(state).stations(kind, dimension=dim))
+    found = ex.client.find_blocks(types=[kind], radius=6, limit=24) or {}
+    cells.update(block_cell(row["pos"]) for row in found.get("blocks") or () if row.get("pos") is not None)
+    nearby = sorted((cell for cell in cells if eye_to_block_dist(st, cell) <= TEMP_STATION_REACH),
+                    key=lambda cell: (eye_to_block_dist(st, cell), cell))
+    terrain = SkillTerrain(ex, nearby, fresh=True)
+    for cell in nearby:
+        if (allowed(cell) and not (kind == "crafting_table" and craft_table_cooling(state, cell))
+                and _temp_reachable(ex, st, cell, read_block=terrain.block)
+                and _verify_station_cell(terrain, state, kind, cell, dim, (kind,))):
+            return cell
+    return None
+
+
+def _make_temp_station(ex, state, st, kind, check, reserve_planks, reserve_inputs, ensure_space):
+    from .recipes import RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_recipe
+
+    def craft(item, *, qty=1, table=None):
+        if ensure_space is not None and _craft_needs_empty_slot(item, state.refresh_inventory(ex.client)):
+            yield from ensure_space()
+        return (yield from craft_recipe(
+            ex, state, item, goal_qty=qty, table_pos=table, allow_slot_clear=ensure_space is None, check_request=check,
+        ))
+
+    if kind == "furnace":
+        stone, count = RECIPES[kind].ingredients[0]
+        if sum(state.count(name) for name in _ingredient_items(stone)) < count:
+            raise TempStationUnavailable("临时熔炉缺少 8 块造炉石料", missing_supplies=True)
+        yield from temp_station(ex, state, st, work=lambda pos: craft(kind, table=pos),
+                               check=check, ensure_space=ensure_space)
+        return
+    if kind != "crafting_table":
+        raise TempStationUnavailable(f"背包没有便携 {kind}", missing_supplies=True)
+
+    planks = _ingredient_items("#planks")
+    needed = 4 + reserve_planks
+    total = sum(state.count(name) for name in planks)
+    if total < needed or max(state.count(name) for name in planks) < 4:
+        def convertible(name):
+            inputs = _ingredient_items(RECIPES[name].ingredients[0][0])
+            stock = sum(state.count(log) for log in inputs)
+            for ingredient, quantity in reserve_inputs:
+                reserved = _ingredient_items(ingredient)
+                if any(log in reserved and state.count(log) for log in inputs):
+                    stock = min(stock, sum(state.count(log) for log in reserved) - quantity)
+            return max(0, stock)
+
+        sources = [(name, RECIPES[name].output, convertible(name)) for name in planks]
+        if (total + sum(out * count for _, out, count in sources) < needed
+                or max(state.count(name) + out * count for name, out, count in sources) < 4):
+            raise TempStationUnavailable(f"临时工作台缺少可用的 {needed} 块木板（含配方预留）", missing_supplies=True)
+        # The gateway may reject a table recipe paid with mixed species.
+        sources.sort(key=lambda row: (state.count(row[0]) + row[1] * row[2] >= 4, state.count(row[0])), reverse=True)
+        for name, out, _ in sources:
+            required = max(needed - total, 4 - state.count(name) if max(state.count(p) for p in planks) < 4 else 0)
+            count = min(convertible(name), (required + out - 1) // out)
+            if count > 0:
+                yield from craft(name, qty=state.count(name) + count * out)
+                total = sum(state.count(p) for p in planks)
+            if total >= needed and max(state.count(p) for p in planks) >= 4:
+                break
+        else:
+            raise TempStationUnavailable("合成临时工作台会消耗目标配方预留材料", missing_supplies=True)
+    yield from craft(kind)
+
+
+def _temp_sites(ex, state, st, allowed, excavate, hand_stone=False):
+    from .field import _support_cells
+    from .nav import overlaps_player_aabb
+    from .night_shelter import shelter_at_stance
+
+    pos = feet_pos(st)
+    feet, eye = block_cell(pos), eye_pos(st)
+    supports = set(_support_cells(pos))
+    reach = TEMP_STATION_REACH
+    cells = [cell for cell in product(*(range(math.ceil(a - reach - 0.5), math.floor(a + reach - 0.5) + 1)
+                                       for a in eye))
+             if cell not in supports and eye_to_block_dist(st, cell) <= reach
+             and not overlaps_player_aabb(pos, cell) and not _is_protected_cell(cell)]
+    cells.sort(key=lambda p: (eye_to_block_dist(st, p), p))
+    terrain = SkillTerrain(ex, (p for cell in cells for p in (cell, *_temp_faces(cell))), fresh=True)
+    dig_sites = []
+    for cell in cells:
+        name = terrain.geometry_name(cell)
+        if name in TEMP_STATION_PASSABLE:
+            if ((excavate or name in _TEMP_AIR) and any(_temp_solid(terrain.geometry_name(p)) for p in _temp_faces(cell))
+                    and _temp_reachable(ex, st, cell, read_block=terrain.block) and allowed(cell)):
+                yield cell, name, False
+        elif (excavate and name in _TEMP_EXCAVATABLE and feet[1] <= cell[1] <= feet[1] + 1
+              and abs(cell[0] - feet[0]) + abs(cell[2] - feet[2]) == 1):
+            dig_sites.append((cell, name))
+    if not dig_sites:
+        return
+    # Do not break a purpose-built shelter seal just to create a recess.
+    seals = ()
+    if (shelter := shelter_at_stance(state, st)) is not None:
+        if shelter.get("kind") == "spawn_shelter":
+            from .spawn_shelter import spawn_shelter_shell_cells
+
+            seals = spawn_shelter_shell_cells(block_cell(shelter.get("center") or shelter["pos"]))
+        else:
+            from .shelter_work import _seal_cells
+
+            seals = _seal_cells(shelter)
+    pick = best_pickaxe(state)
+    for cell, name in dig_sites:
+        if (cell not in seals and (name in _TEMP_SOFT or pick or hand_stone and name == "stone")
+                and _temp_reachable(ex, st, cell, read_block=terrain.block) and allowed(cell)):
+            yield cell, name, True
+
+
+def temp_station_site(ex, state, st, *, excavate=True, available=None):
+    """Read-only worksite evidence; actions always revalidate the cell."""
+    return next((p for p, _, _ in _temp_sites(ex, state, st, available or (lambda _: True), excavate)), None)
+
+
+def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool):
+    from .field import _fresh_block, _support_cells
+    from .nav import overlaps_player_aabb
+
+    dim = state.world_scope()[0]
+    epoch = ex._preempt_epoch
+    memo = memo_for(state)
+    carried = state.count(kind)
+
+    def usable(cell, now):
+        feet = feet_pos(now)
+        return (not _is_protected_cell(cell) and allowed(cell) and not overlaps_player_aabb(feet, cell)
+                and cell not in _support_cells(feet) and _temp_reachable(ex, now, cell))
+
+    def has_anchor(cell):
+        return any(_temp_solid(bare(_fresh_block(ex, p).get("name"))) for p in _temp_faces(cell))
+
+    def usable_recess(faces):
+        names = [bare(block.get("name")) for block in faces]
+        roof = BLOCK_TABLE.get(names[-1])
+        return (any(_temp_solid(name) for name in names) and all(
+            name in BLOCK_TABLE and not _temp_wet(block) for name, block in zip(names, faces)
+        ) and roof is not None and not roof.falling)
+
+    excavated = False
+    for cell, name, dig in _temp_sites(ex, state, st, allowed, excavate, hand_stone):
+        if dig and excavated:
+            break
+        pos = list(cell)
+        now = checked_stance()
+        if not usable(cell, now):
+            continue
+        before = _fresh_block(ex, cell)
+        if _temp_wet(before):
+            continue
+        actual = bare(before.get("name"))
+        tool = None
+        if dig:
+            faces = [_fresh_block(ex, p) for p in _temp_faces(cell)]
+            if actual != name or before.get("diggable") is False or not usable_recess(faces):
+                continue
+            if name not in _TEMP_SOFT:
+                if excavation_tool is not None:
+                    tool = excavation_tool(name)
+                    if tool is None:
+                        continue
+                elif name.endswith("_ore"):
+                    from .ore_ledger import pickaxe_for_ore
+
+                    tool = pickaxe_for_ore(state, name)
+                    if tool is None:
+                        continue
+                else:
+                    from .mine_return import _exit_conservation_pick
+
+                    tool = _exit_conservation_pick(name, state.inventory) or best_pickaxe(state)
+                    if tool is None and not (hand_stone and name == "stone" and all(
+                        _temp_solid(bare(b.get("name"))) for p, b in zip(_temp_faces(cell), faces)
+                        if p[::2] != block_cell(now["pos"])[::2]
+                    )):
+                        continue
+        elif actual not in TEMP_STATION_PASSABLE or (not excavate and actual not in _TEMP_AIR) or not has_anchor(cell):
+            continue
+
+        if dig or actual not in _TEMP_AIR:
+            try:
+                receipt = ex.dig(pos, collect=False, retries=0, stop_on=("hurt", "death"), tool=tool)
+            except (ApiError, Replan) as exc:
+                code, _ = failure(exc)
+                if code not in _TEMP_CELL_MISSES or _reclaim_interrupted(ex, epoch, exc):
+                    raise
+                if code == "protected_region":
+                    _record_protected_cell(cell, memo, dim)
+                yield rec("dig", pos=pos, reason="temp_station_site", error_code=code)
+                continue
+            voxel_cache_for(state).invalidate(cell, dimension=dim)
+            excavated |= dig
+            yield rec("dig", receipt, pos=pos, reason="temp_station_site")
+            if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                raise Replan("临时工位清理中断") from ApiError("interrupted", extra=receipt)
+            if tool is not None and receipt.get("tool") is not None and bare(receipt["tool"]) != tool:
+                raise Replan(f"临时工位开凿未使用指定工具 {tool}")
+            now = checked_stance()
+            if dig and not usable_recess([_fresh_block(ex, p) for p in _temp_faces(cell)]):
+                raise Replan("开凿临时工位后相邻方块变动，停止放置")
+            if not usable(cell, now) or bare(_fresh_block(ex, cell).get("name")) not in _TEMP_AIR or not has_anchor(cell):
+                continue
+
+        try:
+            receipt = ex.place(kind, pos=pos, retries=0, stop_on=("hurt", "death"))
+        except (ApiError, Replan) as exc:
+            code, extra = failure(exc)
+            if (code not in _TEMP_CELL_MISSES | {"timeout", "read_timeout"} or extra.get("interrupted_by")
+                    or _reclaim_interrupted(ex, epoch, exc)):
+                raise
+            if code == "protected_region":
+                _record_protected_cell(cell, memo, dim)
+            receipt = {"confirmed_after_error": code}
+        voxel_cache_for(state).invalidate(cell, dimension=dim)
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            yield rec("place", receipt, item=kind, pos=pos, reason="temp_station")
+            raise Replan("临时工位放置中断") from ApiError("interrupted", extra=receipt)
+
+        confirmed = bare(_fresh_block(ex, cell).get("name")) == kind
+        if confirmed and bare(receipt.get("placed")) == kind and receipt.get("pos") == pos:
+            owned = True
+        else:
+            state.invalidate_inventory()
+            state.refresh_inventory(ex.client)
+            owned = state.count(kind) < carried
+        if owned and confirmed:
+            placed.append(cell)
+            record_placed_station(state, kind, cell, dimension=dim, scope="field")
+            if dig:
+                card_hit("C-981", f"没有可放空格，单格开凿并放置临时 {kind}")
+        yield rec("place", receipt, item=kind, pos=pos, reason="temp_station")
+        if confirmed and owned:
+            return cell
+        if owned:
+            raise Replan(f"放置临时 {kind} 后数量变化但未确认方块")
+    raise TempStationUnavailable(f"4 格内未能放置临时 {kind}")
+
+
+def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance):
+    from .field import _fresh_block, _support_cells
+    from .furnace import _take_with_space
+    from .windows import window_section, window_view
+
+    dim = scope[0]
+    memo = memo_for(state)
+    book = lease_book_for(state) if kind in _SMELTING_STATIONS else None
+
+    def reserved():
+        camp_pos = (memo.get_camp(dimension=dim) or {}).get("furnace" if book is not None else kind)
+        return (camp_pos is not None and block_cell(camp_pos) == cell) or (
+            book is not None and book.get_lease(cell, dimension=dim) is not None
+        )
+
+    def check():
+        now = checked_stance()
+        if (now.get("on_ground") is False
+                or any(now.get(key) for key in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire"))
+                or reserved() or cell in _support_cells(feet_pos(now)) or not _temp_reachable(ex, now, cell)
+                or bare(_fresh_block(ex, cell).get("name")) != kind):
+            raise TempStationUnavailable(f"临时 {kind} 不再可原地回收")
+        return now
+
+    if reserved() or bare(_fresh_block(ex, cell).get("name")) != kind:
+        return
+    tool = None
+    if book is not None:
+        state.refresh_inventory(ex.client)
+        if (tool := best_pickaxe(state)) is None:
+            return
+        check()
+        target = {"pos": list(cell)}
+        view = yield from window_view(ex, target)
+        sections = view.get("sections") or {}
+        if (bare(view.get("window")) not in _SMELTING_STATIONS or not {"input", "fuel", "output"} <= sections.keys()
+                or window_section(view, "input") or window_section(view, "output")):
+            return
+        if fuel := window_section(view, "fuel"):
+            if len(fuel) != 1:
+                return
+            row = fuel[0]
+            check()
+            yield from _take_with_space(ex, state, target, view, "fuel", bare(row.get("name")), row["count"],
+                                        check_safety=check)
+            check()
+            view = yield from window_view(ex, target)
+            if any((view.get("sections") or {}).get(slot) != [] for slot in ("input", "output", "fuel")):
+                return
+    now = check()
+    state.refresh_inventory(ex.client)
+    before = state.count(kind)
+    receipt = ex.dig(list(cell), collect=True, tool=tool, stop_on=("hurt", "death"), retries=0)
+    interrupted = receipt.get("interrupted_by") or receipt.get("dimension_changed")
+    removed = bare(receipt.get("dug")) == kind and not interrupted
+    if removed:
+        voxel_cache_for(state).invalidate(cell, dimension=scope[0])
+        memo_for(state).remove_station(kind, cell, dimension=scope[0], exact=True)
+        shelter = state.get_sealed_shelter()
+        stations = shelter.get("work_stations", {}) if shelter else {}
+        if stations.get(kind) == cell:
+            state.set_sealed_shelter({**shelter, "work_stations": {k: p for k, p in stations.items() if k != kind}})
+    yield rec("dig", receipt, pos=list(cell), item=kind, reason="temp_station_reclaim")
+    if interrupted:
+        raise Replan("临时工位回收中断") from ApiError("interrupted", extra=receipt)
+    if removed:
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        if state.count(kind) <= before and not (yield from _recover_station_drop(
+                ex, state, kind, before, block_cell(now["pos"]), scope, epoch, check=checked_stance)):
+            yield rec("station_drop_pending", pos=list(cell), item=kind, dimension=scope[0])
+
+
+def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, available=None,
+                 excavate=True, check=None, reserve_planks=0, ensure_space=None, hand_stone=False,
+                 excavation_tool=None, reserve_inputs=()):
+    """Run ``work(cell)`` in reach, reclaiming only blocks owned by this invocation."""
+    if kind != "crafting_table" and kind not in _SMELTING_STATIONS:
+        raise ValueError(f"不支持的临时工位：{kind}")
+    allowed = available or (lambda _: True)
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    health, hurt_at = state.hp, state.last_hurt_at
+
+    def checked_stance():
+        now = state.refresh_status(ex.client, max_age_s=0)
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch
+                or now.get("ready") is False or now.get("alive") is False
+                or (state.safety_intent or {}).get("severity") == "urgent"):
+            raise Replan("临时工位被安全调度抢占或会话变化")
+        if state.hp < health or state.last_hurt_at > hurt_at:
+            raise Replan("临时工位受到伤害，交还安全调度") from ApiError("interrupted", "hurt", {"cause": "hurt"})
+        require_temp_station_clear(now)
+        if check is not None:
+            check()
+        return now
+
+    def cleanup(cell):
+        if state.world_scope() != scope or ex._preempt_epoch != epoch:
+            return
+        try:
+            yield from _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance)
+        except (ApiError, Replan) as exc:
+            if _reclaim_interrupted(ex, epoch, exc):
+                raise
+            yield rec("temp_station_retained", item=kind, pos=list(cell), error_code=failure(exc)[0])
+
+    st = checked_stance()
+    if reuse and (cell := _existing_temp_station(ex, state, st, kind, allowed)) is not None:
+        checked_stance()
+        return (yield from work(cell))
+    state.refresh_inventory(ex.client)
+    if not state.count(kind):
+        yield from _make_temp_station(ex, state, st, kind, checked_stance, reserve_planks, reserve_inputs, ensure_space)
+        st = checked_stance()
+    placed = []
+    try:
+        cell = yield from _temp_position(
+            ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
+        )
+        checked_stance()
+        result = yield from work(cell)
+        if placed and result is not False:
+            card_hit("C-981", f"完成临时 {kind} 作业，交回收")
+    except (ApiError, Replan) as exc:
+        if placed and not _reclaim_interrupted(ex, epoch, exc):
+            yield from cleanup(placed[0])
+        raise
+    # Do not emit actions on GeneratorExit; safety owns the executor on abort.
+    if placed:
+        yield from cleanup(cell)
+    return result

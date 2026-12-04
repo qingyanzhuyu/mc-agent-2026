@@ -216,7 +216,7 @@ class IronTableRouteTests(unittest.TestCase):
         self.assertNotIn("craft", ex.acts)
         self.assertIn(table, memo.stations("crafting_table"))
 
-    def test_recorded_table_handoff_crafts_without_another_search(self):
+    def test_recorded_table_handoff_crafts_at_the_verified_station(self):
         table = (20, 64, 0)
         world = _TableRouteWorld([table], lambda *_: (18.5, 64, 0.5))
         ex, state = world.session()
@@ -224,8 +224,63 @@ class IronTableRouteTests(unittest.TestCase):
         steps = drive(CraftIronGear(item="iron_pickaxe"), ex, state)
         self.assertEqual([s["op"] for s in steps], ["move_to", "craft"])
         self.assertEqual(world.move_targets, [list(table)])
-        self.assertEqual([op for op, _ in world.calls if op == "find_blocks"], ["find_blocks"])
+        self.assertEqual(world.blocks[table], "crafting_table")
         self.assertEqual(state.count("iron_pickaxe"), 1)
+
+    def test_iron_reinforcement_retains_reserve_and_rechecks_safety_before_equip(self):
+        class ReinforcementWorld(_MineWorld):
+            def __init__(self):
+                super().__init__(pos=(0.5, 64, 0.5),
+                                 blocks={(0, 63, 0): "stone", (1, 63, 0): "stone"},
+                                 items={"crafting_table": 1, "iron_ingot": 11})
+                self.st.update(is_day=True, time_of_day=1000)
+                self.armor = {}
+
+            def inventory(self, timeout=10):
+                return {**super().inventory(timeout), "armor": self.armor.copy()}
+
+            def craft(self, item, count=1, *, stop_on=None):
+                self.calls.append(("craft", {"item": item, "count": count}))
+                assert (item, count) == ("iron_chestplate", 1)
+                assert "crafting_table" in self.blocks.values()
+                self.items["iron_ingot"] -= 8
+                self.items[item] = 1
+                return {"crafted": item, "gained": 1}
+
+            def equip(self, item, slot="hand", *, stop_on=None):
+                receipt = super().equip(item, slot, stop_on=stop_on)
+                assert slot == "torso"
+                self.items[item] -= 1
+                self.armor["chest"] = {"name": item, "count": 1}
+                return receipt
+
+        for change in ("reserve_lost", "hostile_after_craft", "none"):
+            with self.subTest(change=change):
+                world = ReinforcementWorld()
+                ex, state = world.session()
+                skill = CraftIronGear(item="iron_chestplate", reinforce=True)
+                self.assertFalse(skill.step(ex, state))  # Place.
+                if change == "reserve_lost":
+                    world.items["iron_ingot"] = 10
+                    with self.assertRaisesRegex(Replan, "备用铁镐"):
+                        drive(skill, ex, state)
+                    self.assertEqual(ex.acts, ["place", "dig"])
+                    self.assertEqual(state.count("iron_ingot"), 10)
+                    self.assertEqual(state.count("iron_chestplate"), 0)
+                elif change == "hostile_after_craft":
+                    self.assertFalse(skill.step(ex, state))  # Craft.
+                    world.st["nearest_hostile"] = {"name": "zombie", "dist": 8}
+                    with self.assertRaises(Replan):
+                        drive(skill, ex, state)
+                    self.assertEqual(ex.acts, ["place", "craft"])
+                    self.assertFalse(world.armor)
+                    self.assertEqual(state.count("iron_ingot"), 3)
+                else:
+                    drive(skill, ex, state)
+                    self.assertEqual(ex.acts, ["place", "craft", "dig", "equip"])
+                    self.assertEqual(state.count("iron_ingot"), 3)
+                    self.assertEqual(world.armor["chest"]["name"], "iron_chestplate")
+                    self.assertEqual(state.count("crafting_table"), 1)
 
 
 class _HillyShelterWorld(GridWorld):

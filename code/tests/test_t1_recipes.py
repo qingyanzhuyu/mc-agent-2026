@@ -13,6 +13,7 @@ from mcagent.skills.recipes import _table_position, craft_recipe, craft_table_co
 from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from mcagent.skills.workstations import TempStationUnavailable
 
 
 class CraftWorld(GridWorld):
@@ -215,8 +216,16 @@ class CraftRecipeTests(unittest.TestCase):
 
         self.assertEqual(world.calls, [])
 
-    def test_table_requirement_reports_bounded_search_and_wake_condition(self):
-        world = CraftWorld(items={"iron_ingot": 3, "stick": 2, "crafting_table": 1})
+    def test_table_requirement_distinguishes_no_local_site_from_no_station_or_supplies(self):
+        items = {"iron_ingot": 3, "stick": 2}
+        world = CraftWorld(items={**items, "crafting_table": 1})
+        with self.assertRaises(TempStationUnavailable) as caught:
+            self.run_recipe(world, "iron_pickaxe")
+        self.assertFalse(caught.exception.missing_supplies)
+        self.assertEqual(world.items, {**items, "crafting_table": 1})
+        self.assertFalse(any(op in ("craft", "place") for op, _ in world.calls))
+
+        world = CraftWorld(items=items)
 
         with self.assertRaises(EnvBlocked) as caught:
             self.run_recipe(world, "iron_pickaxe")
@@ -224,7 +233,7 @@ class CraftRecipeTests(unittest.TestCase):
         self.assertEqual(caught.exception.missing_predicate, "station_ready:crafting_table")
         self.assertIn("半径 16 格", caught.exception.searched_volume)
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
-        self.assertEqual([name for name, _ in world.calls], ["find_blocks"])
+        self.assertFalse(any(op in ("craft", "place") for op, _ in world.calls))
 
     def test_no_craft_until_real_position_enters_reach_after_failed_and_false_moves(self):
         world = CraftWorld(
@@ -433,7 +442,7 @@ class EmptyCraftRecoveryTests(unittest.TestCase):
                 ex, state = world.session()
                 memo_for(state).set_spawn([0, 64, 0])
                 steps = drive(CraftGear(item=item), ex, state)
-                self.assertEqual([step["op"] for step in steps], ["place", "craft", "craft", "craft", "equip", "dig"])
+                self.assertEqual([step["op"] for step in steps], ["place", "craft", "craft", "craft", "dig"])
                 self.assertEqual([step["retry"] for step in steps[1:4]], [0, 1, 2])
                 self.assertEqual(state.count(item), 1)
                 self.assertEqual(state.count("crafting_table"), 1)
@@ -468,8 +477,10 @@ class EmptyCraftRecoveryTests(unittest.TestCase):
                 flow = CraftGear(item=item) if starter else craft_recipe(ex, state, item)
                 with self.assertRaises(Replan):
                     drive(flow, ex, state)
-                self.assertEqual(ex.acts, (["place"] if starter else []) + ["craft"] * 3)
-                self.assertEqual(world.blocks[pos], "crafting_table")
+                self.assertEqual(ex.acts, ["place", "craft", "craft", "craft", "dig"] if starter else ["craft"] * 3)
+                self.assertEqual(world.blocks.get(pos), None if starter else "crafting_table")
+                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertEqual((state.count("cobblestone"), state.count("iron_ingot"), state.count("stick")), (3, 3, 2))
 
     def test_both_paths_stop_if_materials_were_spent_or_table_was_lost(self):
         for starter in (True, False):
@@ -676,17 +687,17 @@ class CraftWindowTimeoutTests(unittest.TestCase):
                     self.assertTrue(memo.is_blocked(old, category="station"))
                     self.assertNotIn(old, KNOWN_TABLES)
                     self.assertFalse(memo.is_blocked(old, dimension="the_nether", category="station"))
-                    for table_pos in (old, None):
-                        with self.assertRaises(EnvBlocked):
-                            drive(craft_recipe(ex, state, item, table_pos=table_pos), ex)
+                    with self.assertRaises(EnvBlocked):
+                        drive(craft_recipe(ex, state, item, table_pos=old), ex)
                     self.assertEqual(ex.acts, ["craft"])
 
-                    gear = CraftGear(item=item)
-                    self.assertTrue(gear.can_start(state))
-                    steps = drive(gear, ex, state)
-                    self.assertEqual([step["op"] for step in steps], ["place", "craft"] if carried else
-                                     ["craft", "place", "craft"])
-                    self.assertEqual(steps[-2]["pos"], list(new))
+                    flow = CraftGear(item=item) if starter else craft_recipe(ex, state, item)
+                    steps = drive(flow, ex, state)
+                    expected = [] if carried else ["craft"]
+                    self.assertEqual([step["op"] for step in steps], expected + ["place", "craft", "dig"])
+                    self.assertEqual(steps[-1]["pos"], steps[-3]["pos"])
+                    self.assertNotIn(tuple(steps[-1]["pos"]), world.blocks)
+                    self.assertEqual(state.count("crafting_table"), 1)
                     self.assertEqual(world.blocks[old], "crafting_table")
                     self.assertTrue(memo.is_blocked(old, category="station"))
                     self.assertEqual(state.count(item), 1)
@@ -732,8 +743,9 @@ class CraftWindowTimeoutTests(unittest.TestCase):
         self.assertTrue(memo_for(state).is_blocked(old, category="station"))
 
         steps = drive(try_craft_spare_stone_pick(ex, state, surface_spare=True), ex)
-        self.assertEqual([step["op"] for step in steps], ["place", "craft"])
-        self.assertEqual(steps[0]["pos"], [1, 64, 0])
+        self.assertEqual([step["op"] for step in steps], ["place", "craft", "dig"])
+        self.assertEqual(steps[-1]["pos"], steps[0]["pos"])
+        self.assertEqual(state.count("crafting_table"), 1)
         self.assertEqual(state.count("stone_pickaxe"), 2)
 
     def test_late_output_recovers_but_spent_material_without_output_never_resends(self):

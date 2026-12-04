@@ -927,6 +927,7 @@ class MainLoop:
             return 0.0
         if outcome != "env_blocked" and not session_interrupted and isinstance(self.planner, CampaignPlanner):
             self.planner.rules.clear_observation_streak(skill.attempted_scope)
+        temporary_worksite = brake_ledger.temporary_worksite_failure(error_msg, error)
         cooldown_s = None
         defense_acted = isinstance(skill, EmergencyEscape) and skill.stalled_flee_acted
         fast_failure = (not session_interrupted and outcome != "completed" and elapsed_s < 1.0
@@ -939,7 +940,7 @@ class MainLoop:
                 card_hit("C-970", "已有实际攻防动作的快退出不累计探路退避")
         elif fast_escape and ordinary_cooldown:
             card_hit("C-825", "应急技能快失败后不写入冷却")
-        elif outcome != "completed" and ordinary_cooldown:
+        elif outcome != "completed" and ordinary_cooldown and not temporary_worksite:
             cap = self.config.failure_cooldown_cap_s
             if path_streak >= 3:
                 cooldown_s = 3 * skill.cooldown_s if cap is None else min(cap, 1.5 * skill.cooldown_s)
@@ -969,9 +970,10 @@ class MainLoop:
                     card_hit("C-825", "连续快失败，允许下轮尝试一次逃生兜底但不封锁应急技能")
             elif streak >= 3:
                 delay = 0.5 * 2 ** min(streak - 3, 4)
-                cooldown_s = max(cooldown_s or 0.0, skill.cooldown_s, min(30.0, 4.0 * streak))
-                self.log(f"[loop] 快失败退避 {skill.name} ({outcome}/{error_code}) ×{streak}: "
-                         f"等待 {delay:g}s，冷却 {cooldown_s:g}s")
+                if not temporary_worksite:
+                    cooldown_s = max(cooldown_s or 0.0, skill.cooldown_s, min(30.0, 4.0 * streak))
+                    self.log(f"[loop] 快失败退避 {skill.name} ({outcome}/{error_code}) ×{streak}: "
+                             f"等待 {delay:g}s，冷却 {cooldown_s:g}s")
         if cooldown_s is not None:
             skill.mark_failed(cooldown_s=cooldown_s)
         if outcome != "completed" and not session_interrupted:
@@ -2679,7 +2681,7 @@ class MainLoop:
                         if decision.filler:
                             if not needs_session_recovery and not safety_preempted and code != "interrupted":
                                 record_idle_filler_miss(self.state, filler_site, self._clock())
-                                if isinstance(e, Replan):
+                                if isinstance(e, Replan) and not brake_ledger.temporary_worksite_failure(str(e), e):
                                     cooldown_s = max(60.0, active_skill.cooldown_s,
                                                      getattr(environment, "retry_after_s", 0.0) or 0.0)
                                     active_skill.mark_failed(cooldown_s=cooldown_s)
@@ -2726,7 +2728,8 @@ class MainLoop:
                                 failed_name,
                                 ok=False,
                                 elapsed_s=skill_dt,
-                                count_for_stop_loss=not route_deferred and self._count_for_stop_loss(active_skill),
+                                count_for_stop_loss=(not route_deferred and self._count_for_stop_loss(active_skill)
+                                                     and not brake_ledger.temporary_worksite_failure(str(e), e)),
                                 completed_advs=(
                                     set(self.observer.server_advancements)
                                     if self.observer is not None

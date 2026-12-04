@@ -18,11 +18,10 @@ from .landmark_nav import (
     LandmarkRouteBlocked, goto_known_landmark_or_biome, landmark_travel_ready,
     select_landmark_anchor, walk_to_landmark_anchor,
 )
-from .mine_return import open_crafting_table_spot
 from .night_shelter import _hostile_dist, is_night_shelter_window
 from .observations import observe_block, refresh_inventory
 from .reach_check import move_or_fallback
-from .recipes import WOODEN_SLAB_PLANKS, _table_position, craft_item_verified, craft_recipe, crafting_table_unavailable
+from .recipes import RECIPES, WOODEN_SLAB_PLANKS, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH,
@@ -43,7 +42,7 @@ from .t_common import (
     require_scan_ready as _ready_scan,
 )
 from .voxel_cache import voxel_cache_for
-from .workstations import reclaim_field_station
+from .workstations import temp_station
 from .world_memo import memo_for
 
 _place_cell = partial(place_station_cell, dimension_of=_dim, record_station=False)
@@ -603,22 +602,17 @@ def _bookshelf_craft_plan(state: State) -> tuple[list[tuple[str, int]], str]:
 
 
 def _craft_bookshelf_parts(ex: Executor, state: State, st: dict, steps: list[tuple[str, int]]):
-    portable = False
-    try:
-        table = yield from _table_position(ex, state, local_only=True)
-    except EnvBlocked:
-        if not state.count("crafting_table") or (
-            table := open_crafting_table_spot(ex, state, st, excluded=(), preserve_exit=True)
-        ) is None:
-            raise crafting_table_unavailable(supplies_can_wake=True) from None
-        yield from _place_cell(ex, state, "crafting_table", block_cell(table))
-        portable = True
-    card_hit("C-965", "工作台已就位，按库存缺额自合比较器或雕纹书架")
-    for item, qty in steps:
-        yield from craft_recipe(ex, state, item, goal_qty=qty, table_pos=table)
-    if portable:
-        state.refresh_status(ex.client, max_age_s=0)
-        yield from reclaim_field_station(ex, state, "crafting_table", table, newly_placed=True, portable_table=True)
+    reserve = sum(
+        count for item, _ in steps for name, count in RECIPES[item].ingredients
+        if name == "#planks" or name == WOODEN_SLAB_PLANKS.get(item)
+    )
+
+    def craft_at(table):
+        card_hit("C-965", "工作台已就位，按库存缺额自合比较器或雕纹书架")
+        for item, qty in steps:
+            yield from craft_recipe(ex, state, item, goal_qty=qty, table_pos=table)
+
+    yield from temp_station(ex, state, st, work=craft_at, reserve_planks=reserve)
 
 
 @register
@@ -820,23 +814,14 @@ class TransplantCreakingHeart(_TrialSkill):
         try:
             result = yield from craft_recipe(ex, state, item)
         except EnvBlocked as err:
-            if err.missing_predicate != "station_ready:crafting_table":
+            if err.missing_predicate != "station_ready:crafting_table" or state.count("crafting_table"):
                 raise
-            if not state.count("crafting_table"):
-                if not any((name := bare(row.get("name"))).endswith("_planks") and state.count(name) >= 4
-                           for row in _inv_entries(state)):
-                    # Reserve four logs for the heart and its two placement blocks.
-                    need = 5 if item == "creaking_heart" else 1
-                    if state.count("pale_oak_log") < need:
-                        yield from self._harvest_pale_oak_logs(ex, state, need, radius)
-                    yield from craft_recipe(ex, state, "pale_oak_planks", goal_qty=4)
-                yield from craft_recipe(ex, state, "crafting_table")
-            st = state.refresh_status(ex.client, max_age_s=0)
-            if (table := _find_place_cell(ex, st)) is None:
-                raise crafting_table_unavailable() from err
-            yield from place_block(ex, state, "crafting_table", table)
-            card_hit("C-702", f"无可用工作台，就地放台合成 {item}")
-            result = yield from craft_recipe(ex, state, item, table_pos=table)
+            # Keep two heart ingredients and two installation logs after making planks.
+            need = 5 if item == "creaking_heart" else 1
+            if state.count("pale_oak_log") < need:
+                yield from self._harvest_pale_oak_logs(ex, state, need, radius)
+            yield from craft_recipe(ex, state, "pale_oak_planks", goal_qty=4)
+            result = yield from craft_recipe(ex, state, item)
         if result["gained"] > 0:
             card_hit("C-702", f"嘎枝之心配方链合成并入包 {item}")
 

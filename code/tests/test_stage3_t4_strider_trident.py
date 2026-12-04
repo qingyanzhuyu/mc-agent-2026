@@ -11,6 +11,7 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.t4_strider_and_trident import RideStriderBoost
 from mcagent.skills.testing import drive
+from mcagent.skills.workstations import TempStationUnavailable
 from test_stage3_wave_d import WaveDWorld, _flat
 
 _ADV = "minecraft:nether/ride_strider"
@@ -84,7 +85,7 @@ class RideStriderSupplyTests(unittest.TestCase):
     def test_saddle_and_fungus_rod_use_different_crafting_windows(self):
         world = StriderSupplyWorld(items={**_MATERIALS, "warped_fungus": 1})
         ex, state = world.session()
-        with self.assertRaises(EnvBlocked):
+        with self.assertRaises(TempStationUnavailable):
             drive(craft_recipe(ex, state, "saddle"), ex)
         self.assertFalse(ex.acts)
         drive(craft_recipe(ex, state, "warped_fungus_on_a_stick"), ex)

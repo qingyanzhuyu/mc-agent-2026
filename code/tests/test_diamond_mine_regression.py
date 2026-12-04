@@ -60,6 +60,8 @@ class MiningWorld(GridWorld):
         return {"crafted": item}
 
     def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if self.blocks.get(tuple(pos)) == "crafting_table" and tool is None:
+            return super().dig(pos, collect, stop_on=stop_on)
         used = IRON if tool is None or self.ignores_tool else tool
         slot = self._slot(used)
         name, left = self.tools[slot]
@@ -217,10 +219,15 @@ class ConservationDigTests(unittest.TestCase):
             )
             yield from mine_step(ex, state, landing, plug_caves=False, allowed_picks=picks)
 
-        drive(descend(), ex)
+        steps = drive(descend(), ex)
         self.assertEqual(world.tools, [(IRON, 36), (STONE, 0), (STONE, 128)])
         self.assertEqual(world.items["stick"], 1)
         self.assertEqual([tool for _, tool, *_ in world.digs], [STONE] * 4)
+        table, = (tuple(step["pos"]) for step in steps if step["op"] == "place")
+        self.assertEqual([tuple(step["pos"]) for step in steps
+                          if step.get("reason") == "temp_station_reclaim"], [table])
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertNotIn(table, world.blocks)
         self.assertEqual(world.blocks[0, y - 1, 0], "deepslate")
         self.assertEqual(world.blocks[-1, y, 0], "deepslate")
 

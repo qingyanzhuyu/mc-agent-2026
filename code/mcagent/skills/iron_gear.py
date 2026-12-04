@@ -5,15 +5,13 @@ import math
 import time
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from contextlib import closing
 from dataclasses import replace
 from typing import Any
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import EnvBlocked, Replan, State
+from ..runtime import Replan, State
 from .base import Param, Skill, rec
-from .brake_remedies import place_own_station, reclaim_own_station, remember_own_station
 from .camp_plan import armor_equip_slot_for, empty_slot_count, is_near_camp
 from .declutter import select_junk
 from .diamond import _already_has_gear, has_sufficient_iron_pick_wear
@@ -41,9 +39,9 @@ from .recipes import (
     has_craft_materials,
 )
 from .registry import register
-from .shelter_work import mark_shelter_craft_path_blocked
-from .sightline import Cell, DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .workstations import reclaim_field_station
+from .shelter_work import mark_shelter_craft_path_blocked, require_shelter_worksite, shelter_crafting_table
+from .sightline import TEMP_STATION_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .workstations import TEMP_STATION_PASSABLE, TempStationUnavailable, temp_station
 from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 
@@ -60,8 +58,6 @@ _COPPER_GEAR = (*_COPPER_AUTO_GEAR, "copper_axe", "copper_leggings")
 _STICK_TOOLS = frozenset({"iron_pickaxe", "copper_pickaxe", "copper_axe"})
 _COPPER_CRAFT_PAUSE_S = 30.0
 _COPPER_CRAFT_PAUSES: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
-_COPPER_TABLE_BACKOFF_S = 120.0
-_COPPER_TABLE_BACKOFFS: WeakKeyDictionary[State, tuple[tuple[str, int, int], Cell, float, int]] = WeakKeyDictionary()
 _DISCARDABLE_RUBBLE = frozenset({"andesite", "diorite", "granite", "tuff", "dirt", "cobblestone"})
 _KEEP_BUILDING_BLOCKS = 32
 _BUILDING_BLOCKS = frozenset(name for name in PLACEABLE_BLOCKS if not name.endswith("_planks"))
@@ -327,14 +323,13 @@ class CraftIronGear(_ExactGear):
         shelter = shelter_at_stance(state, st)
         indoor = shelter is not None
         reinforce = self.args["reinforce"]
+        scope, connection, epoch = state.world_scope(), state.connection_epoch, ex._preempt_epoch
         if reinforce:
             state.refresh_inventory(ex.client)
             if item != next_iron_armor(state) or not _reinforcement_work_safe(state, st, shelter):
                 raise Replan("补甲条件已变化，须预留三块铁锭且确认安全站位")
             if state.count(item):
                 if indoor:
-                    from .shelter_work import require_shelter_worksite
-
                     require_shelter_worksite(ex, state)
                 yield from equip_item(ex, state, item, armor_equip_slot_for(item))
                 card_hit("C-971", f"穿回背包中已有的 {item}")
@@ -346,16 +341,21 @@ class CraftIronGear(_ExactGear):
             raise Replan("避难所当前不适合继续制作铁器")
         if needs_gear and _affordable(item, state):
             yield from _prepare_ingredients(ex, state, item, indoor=indoor)
-        ready_pos = temporary = None
-        scope, epoch = state.world_scope(), ex._preempt_epoch
+        goal_qty = 1
+        if item == "iron_pickaxe" and not _has_gear(item, state):
+            goal_qty += state.count(item)
+            if goal_qty > 1:
+                card_hit("C-226", "库存铁镐耐久不足，按净增一把补造")
 
-        def placed(pos):
-            nonlocal temporary
-            remember_own_station(state, "crafting_table", pos)
-            temporary = pos
+        def craft_at(table=None):
+            return (yield from craft_recipe(
+                ex, state, item, goal_qty=goal_qty, shelter_only=indoor, table_pos=table,
+                check_request=check_reinforcement if reinforce else None,
+            ))
 
         def check_setup(status):
-            if not _reinforcement_work_safe(state, status, shelter):
+            if (state.world_scope() != scope or state.connection_epoch != connection or ex._preempt_epoch != epoch
+                    or not _reinforcement_work_safe(state, status, shelter)):
                 raise Replan("补甲站位已不安全")
 
         def check_reinforcement():
@@ -364,48 +364,58 @@ class CraftIronGear(_ExactGear):
                 raise Replan("补甲会用掉备用铁镐预留")
 
         try:
-            if not indoor and RECIPES[item].requires_table:
-                state.invalidate_inventory()
-                inventory = state.refresh_inventory(ex.client)
-                if not _has_gear(item, state) and has_craft_materials(item, craft_bag_counts(state, inventory)):
-                    check_craft_window_backoff(state, item)
-                    ready_pos = yield from ensure_crafting_table_ready(
-                        ex, state, reserve_planks=(6 if item == "shield" else 0), on_placed=placed,
-                        local_only=reinforce,
+            state.invalidate_inventory()
+            inventory = state.refresh_inventory(ex.client)
+            if indoor and reinforce and needs_gear:
+                st, _ = require_shelter_worksite(ex, state)
+                check_reinforcement()
+                check_craft_window_backoff(state, item)
+                table = shelter_crafting_table(ex, state, st)
+                if table is None:
+                    def check_indoor_setup():
+                        now, _ = require_shelter_worksite(ex, state)
+                        check_setup(now)
+
+                    # Reclaim needs the stance check, not the pre-craft ingot budget.
+                    crafted = yield from temp_station(
+                        ex, state, st, work=craft_at, reuse=False, check=check_indoor_setup,
+                    )
+                else:
+                    crafted = yield from craft_at(table)
+            elif (not indoor and needs_gear and RECIPES[item].requires_table
+                  and has_craft_materials(item, craft_bag_counts(state, inventory))):
+                check_craft_window_backoff(state, item)
+
+                def check_field_setup():
+                    check_setup(state.refresh_status(ex.client, max_age_s=0))
+
+                try:
+                    crafted = yield from temp_station(
+                        ex, state, state.st, work=craft_at, reserve_planks=6 if item == "shield" else 0,
+                        check=check_field_setup if reinforce else None,
+                    )
+                except TempStationUnavailable as exc:
+                    if exc.nearby_hostile:
+                        raise
+                    table = yield from ensure_crafting_table_ready(
+                        ex, state, existing_only=True, local_only=reinforce,
                         check_local_setup=check_setup if reinforce else None,
                     )
-                    if not reinforce and ready_pos is None and temporary is None and state.world_scope() == scope:
-                        ready_pos = yield from place_own_station(ex, state, "crafting_table", allow_craft=False)
-                    if ready_pos is None:
-                        raise crafting_table_unavailable(
-                            supplies_can_wake=item == "iron_pickaxe" and not state.count("crafting_table"),
-                        )
-            goal_qty = 1
-            if item == "iron_pickaxe" and not _has_gear(item, state):
-                goal_qty += state.count(item)
-                if goal_qty > 1:
-                    card_hit("C-226", "库存铁镐耐久不足，按净增一把补造")
-            crafted = yield from craft_recipe(
-                ex, state, item, goal_qty=goal_qty, shelter_only=indoor, table_pos=ready_pos,
-                check_request=check_reinforcement if reinforce else None,
-            )
+                    if table is None:
+                        if exc.missing_supplies:
+                            raise crafting_table_unavailable(supplies_can_wake=item == "iron_pickaxe") from exc
+                        raise
+                    crafted = yield from craft_at(table)
+            else:
+                crafted = yield from craft_at()
             if reinforce:
                 check_setup(state.refresh_status(ex.client, max_age_s=0))
                 yield from equip_item(ex, state, item, armor_equip_slot_for(item))
                 card_hit("C-971", f"保留备用铁镐铁锭并已穿上 {item}")
-        except GeneratorExit:
-            temporary = ready_pos = None
-            raise
         except Replan as exc:
             if RECIPES[item].requires_table:
                 mark_shelter_craft_path_blocked(ex, state, shelter, exc, item=item)
             raise
-        finally:
-            if state.world_scope() == scope and ex._preempt_epoch == epoch:
-                if temporary is not None:
-                    yield from reclaim_own_station(ex, state, "crafting_table", temporary)
-                if ready_pos is not None and (temporary is None or tuple(ready_pos) != tuple(temporary)):
-                    yield from reclaim_own_station(ex, state, "crafting_table", ready_pos)
         if not reinforce and isinstance(crafted, dict) and int(crafted.get("gained", 0) or 0) > 0:
             slot = armor_equip_slot_for(item)
             if slot is not None and state.count(item) >= 1:
@@ -560,18 +570,6 @@ def _disposable_stack(state: State) -> tuple[str, int] | None:
     return (chosen[1], chosen[0]) if chosen is not None else None
 
 
-def _copper_table_backoff(state, st):
-    if (entry := _COPPER_TABLE_BACKOFFS.get(state)) is None:
-        return False
-    scope, origin, until, table_count = entry
-    if (scope != state.world_scope() or time.monotonic() >= until
-            or math.dist(origin, block_cell(st["pos"])) >= 3
-            or state.count("crafting_table") > table_count):
-        _COPPER_TABLE_BACKOFFS.pop(state, None)
-        return False
-    return True
-
-
 def _copper_recipe_ready(item, state, st, *, check_space=True):
     if has_outgrown_copper(state):
         if state.count(item) or state.count("copper_ingot") >= dict(RECIPES[item].ingredients)["copper_ingot"]:
@@ -590,9 +588,6 @@ def _copper_recipe_ready(item, state, st, *, check_space=True):
     if item == "copper_pickaxe" and not _copper_pick_needed(state):
         return False
     if not _can_craft(item, state, shelter_at_stance(state, st)):
-        return False
-    if _copper_table_backoff(state, st):
-        card_hit("C-587", "同一站位没有可用工作台，跳过其他待造铜器")
         return False
     if not check_space:
         return True
@@ -644,28 +639,9 @@ def _confirm_empty_receipt(ex, state, item, slot, receipt, *, scope, stance, slo
     raise Replan(detail) from receipt
 
 
-def _reclaim_aborted_table(ex, state, pos, *, scope, item, epoch):
-    with closing(reclaim_field_station(
-        ex, state, "crafting_table", pos, dimension=scope[0], newly_placed=True, portable_table=True,
-    )) as reclaim:
-        for step in reclaim:
-            yield step
-            if step["op"] == "dig":
-                card_hit("C-048", f"放台后中止 {item}，已回收临时工作台")
-            elif step["op"] == "equip":
-                # The reclaim helper may equip an axe before digging. Recheck after that yield.
-                st = state.refresh_status(ex.client, max_age_s=0)
-                refresh_inventory(ex, state)
-                if (state.world_scope() != scope or ex._preempt_epoch != epoch
-                        or not copper_work_safe(state, st, local_table=True, client=ex.client)
-                        or state.inventory_dirty or not empty_slot_count(state)
-                        or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH)
-                        or mining_name(ex, pos, dimension=scope[0], force=True) != "crafting_table"):
-                    return
-
-
 def _verified_table(ex, st, pos):
-    return (can_reach_block(ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
+    return (can_reach_block(ex, st, pos, reach=TEMP_STATION_REACH,
+                            passable=TEMP_STATION_PASSABLE, reject_waterlogged=True)
             and mining_name(ex, pos, force=True) == "crafting_table")
 
 
@@ -692,34 +668,17 @@ class CraftCopperGear(_ExactGear):
     def _craft(self, ex, state, item, slot, st, scope, epoch):
         shelter = shelter_at_stance(state, st)
         indoor = shelter is not None
-        newly_placed = None
         discarded = False
 
         def active(now, *, local_table=False):
             return (state.world_scope() == scope and ex._preempt_epoch == epoch
                     and copper_work_safe(state, now, local_table=local_table, client=ex.client))
 
-        def suspend_missing_table(err, now, *, local_table=False):
-            if (not isinstance(err, EnvBlocked) or err.missing_predicate not in (
-                "station_ready:crafting_table", "covered_station:crafting_table",
-            ) or state.inventory_dirty or not active(now, local_table=local_table)):
-                return None
-            from ..loop.starter_skills import CraftTableStanceBlocked
-
-            until = time.monotonic() + _COPPER_TABLE_BACKOFF_S
-            _COPPER_TABLE_BACKOFFS[state] = (scope, block_cell(now["pos"]), until, state.count("crafting_table"))
-            # The planner's stance wake must not extend our backoff to the whole chunk.
-            return CraftTableStanceBlocked(until)
-
-        def check_setup(now):
-            check_craft_window_backoff(state, item)
-            if not active(now):
-                card_hit("C-048", f"{item} 复核警戒后停止走近或放置工作台")
+        def check_setup():
+            now = require_shelter_worksite(ex, state)[0] if indoor else state.refresh_status(ex.client, max_age_s=0)
+            if not active(now, local_table=not indoor):
+                card_hit("C-048", f"{item} 复核警戒后停止准备或使用工作台")
                 raise Replan(f"当前位置已不适合准备工作台制作 {item}")
-
-        def on_placed(pos):
-            nonlocal newly_placed
-            newly_placed = pos
 
         def check_prep(table=None):
             now = state.refresh_status(ex.client, max_age_s=0)
@@ -771,27 +730,11 @@ class CraftCopperGear(_ExactGear):
                 yield from _prepare_ingredients(
                     ex, state, item, indoor=indoor, check=check_prep, allow_slot_clear=False,
                 )
-        try:
-            if indoor:
-                from .shelter_work import shelter_crafting_table
 
-                now = state.refresh_status(ex.client, max_age_s=0)
-                check_setup(now)
-                table = shelter.get("work_stations", {}).get("crafting_table")
-                if (not empty_slot_count(state) and not state.count("crafting_table")
-                        and (table is None or craft_table_cooling(state, table) or not _verified_table(ex, now, table))):
-                    check_craft_window_backoff(state, "crafting_table")
-                    yield from ensure_slot()
-                # A shelter workstation is part of the shelter, not a portable table.
-                ready_pos = yield from shelter_crafting_table(ex, state)
-            else:
-                ready_pos = yield from ensure_crafting_table_ready(
-                    ex, state, local_only=True, check_local_setup=check_setup, on_placed=on_placed,
-                    ensure_table_space=ensure_slot,
-                )
+        def craft_at_table(ready_pos):
             refresh_inventory(ex, state)
             now = state.refresh_status(ex.client, max_age_s=0)
-            if state.inventory_dirty or not active(now, local_table=ready_pos is not None):
+            if state.inventory_dirty or not active(now, local_table=True):
                 raise Replan(f"当前位置已不适合制作 {item}")
             if _slot_name(state, slot) == item:
                 return empty_slot_count(state)
@@ -799,8 +742,6 @@ class CraftCopperGear(_ExactGear):
                 raise Replan(_copper_backoff_reason(item, state) or f"铜器合成前装备槽或材料已变化：{item}")
             if state.count(item):
                 return empty_slot_count(state)
-            if ready_pos is None:
-                raise crafting_table_unavailable()
             if prep_after_table:
                 yield from ensure_slot(ready_pos)
                 if state.count(item):
@@ -819,42 +760,41 @@ class CraftCopperGear(_ExactGear):
                 if (_slot_name(state, slot) != item
                         and not _copper_recipe_ready(item, state, now, check_space=False)):
                     raise Replan(f"铜器合成前装备槽或材料已变化：{item}")
-        except Replan as err:
-            now = state.snapshot()
-            blocked = suspend_missing_table(err, now)
-            if (newly_placed is not None and not state.inventory_dirty
-                    and empty_slot_count(state) and active(now, local_table=True)):
-                yield from _reclaim_aborted_table(ex, state, newly_placed, scope=scope, item=item, epoch=epoch)
-            if blocked is not None:
-                raise blocked from err
-            raise
-        slots = empty_slot_count(state)
-        if state.count(item):
-            return slots
-        if not copper_work_safe(state, now, client=ex.client):
-            card_hit("C-048", f"在已就位工作台按近场警戒完成 {item} 合成准备")
+            slots = empty_slot_count(state)
+            if state.count(item):
+                return slots
+            if not copper_work_safe(state, now, client=ex.client):
+                card_hit("C-048", f"在已就位工作台按近场警戒完成 {item} 合成准备")
 
-        def check_request():
-            # The recipe primitive has refreshed the bag and status again.
-            now = state.st
-            if (state.inventory_dirty or not active(now, local_table=True)
-                    or not _copper_recipe_ready(item, state, now, check_space=False)):
-                raise Replan(f"铜器提交前站位、装备槽或材料已变化：{item}")
+            def check_request():
+                # The recipe primitive has refreshed the bag and status again.
+                now = state.st
+                if (state.inventory_dirty or not active(now, local_table=True)
+                        or not _copper_recipe_ready(item, state, now, check_space=False)):
+                    raise Replan(f"铜器提交前站位、装备槽或材料已变化：{item}")
+
+            try:
+                yield from craft_recipe(
+                    ex, state, item, goal_qty=1, shelter_only=indoor, table_pos=ready_pos,
+                    guard_nonstackable_output=True, check_request=check_request,
+                )
+            except EmptyCraftReceipt as receipt:
+                _confirm_empty_receipt(ex, state, item, slot, receipt, scope=scope, stance=now["pos"],
+                                       slots=slots, epoch=epoch)
+            return slots
 
         try:
-            yield from craft_recipe(
-                ex, state, item, goal_qty=1, shelter_only=indoor, table_pos=ready_pos,
-                guard_nonstackable_output=True, check_request=check_request,
-            )
-        except EmptyCraftReceipt as receipt:
-            _confirm_empty_receipt(ex, state, item, slot, receipt, scope=scope, stance=now["pos"], slots=slots,
-                                   epoch=epoch)
+            if indoor:
+                check_setup()
+                if (ready_pos := shelter_crafting_table(ex, state, state.st)) is not None:
+                    return (yield from craft_at_table(ready_pos))
+            now = state.refresh_status(ex.client, max_age_s=0)
+            return (yield from temp_station(
+                ex, state, now, work=craft_at_table, check=check_setup, reuse=not indoor, ensure_space=ensure_slot,
+            ))
         except Replan as err:
             mark_shelter_craft_path_blocked(ex, state, shelter, err, item=item)
-            if (blocked := suspend_missing_table(err, state.snapshot(), local_table=True)) is not None:
-                raise blocked from err
             raise
-        return slots
 
     def run(self, ex, state):
         item = self.args["item"]

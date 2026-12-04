@@ -8,14 +8,14 @@ from ..runtime import Replan, State
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import stations_for_item
 from ..skills.items import bare
-from ..skills.mine_return import _find_adjacent_table_spot
 from ..skills.mining_terrain import mining_name, section_mining_blocks
 from ..skills.night_shelter import hostile_clear
 from ..skills.recipes import craft_window_backoff_reason
-from ..skills.sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from ..skills.sightline import TEMP_STATION_REACH, block_cell, can_reach_block, eye_to_block_dist
 from ..skills.world_memo import memo_for
+from ..skills.workstations import TEMP_STATION_PASSABLE, temp_station_site
 from .starter_skills import (
-    _craft_floor, _craft_tables_at, _dry_craft_stance, _excluded_table_spots,
+    _craft_floor, _craft_tables_at, _dry_craft_stance,
     _is_protected, _table_world, can_afford_gear,
 )
 
@@ -68,25 +68,22 @@ def furnace_worksite(state: State, client, *, check_table: bool) -> tuple[bool, 
                 continue
             candidates.append((kind, pos))
         names = section_mining_blocks(
-            terrain, (pos for _, pos in candidates if eye_to_block_dist(st, pos) <= STATION_EYE_REACH),
+            terrain, (pos for _, pos in candidates if eye_to_block_dist(st, pos) <= TEMP_STATION_REACH),
             dimension=dim, force=True, need_props=False,
         )
         rays = {}
         for kind, pos in candidates:
             if kind == "crafting_table" and table_ready:
                 continue
-            if (can_reach_block(terrain, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True, cache=rays)
+            if (can_reach_block(terrain, st, pos, reach=TEMP_STATION_REACH, passable=TEMP_STATION_PASSABLE,
+                                reject_waterlogged=True, cache=rays)
                     and mining_name(terrain, pos, dimension=dim, force=True, snapshot=names) == kind):
                 if kind != "crafting_table":
                     return still_here(), False
                 table_ready = True
         if (check_table and not table_ready and can_afford_gear(state, "furnace")
                 and (state.count("crafting_table") or not craft_window_backoff_reason(state, "crafting_table"))):
-            table_ready = _find_adjacent_table_spot(
-                terrain, state, st, clear_cover=False, preserve_route=True,
-                preserve_exit=True,
-                excluded=_excluded_table_spots(state, (scope, st.get("server"), feet)).union(cooled_tables),
-            ) is not None
+            table_ready = temp_station_site(terrain, state, st, available=lambda cell: cell not in cooled_tables) is not None
         return False, table_ready and still_here()
     except ApiError as exc:
         if exc.code not in ("not_loaded", "not_ready"):

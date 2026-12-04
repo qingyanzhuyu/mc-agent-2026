@@ -25,7 +25,7 @@ from .diamond_site import (
     _standing, _standing_with, ensure_stable_diamond_stance,
 )
 from .field import (
-    DropNotCollected, LocalMoveMiss, _slot_item, equip_item, mine_block_batch, move_local, place_block, scan_blocks,
+    DropNotCollected, LocalMoveMiss, _slot_item, equip_item, mine_block_batch, move_local, scan_blocks,
 )
 from .food_forage import collect_visible_drops, forage_move
 from .gravel import GravelSweep
@@ -36,10 +36,9 @@ from .items import (
     stack_remaining_durability,
 )
 from .mine_return import (
-    _dry_reentry_cells, _natural_mine_roof, _stair_edge, carve_crafting_table_recess,
-    continuing_dry_descent, has_open_mine_ceiling,
-    is_in_known_mine, observed_missing_mine_roof, prepare_crafting_table_spot, record_mine_trail,
-    recorded_mine_waypoints, recorded_workings, redirect_directions, resume_iron_mine_trail,
+    _dry_reentry_cells, _natural_mine_roof, _stair_edge, continuing_dry_descent, has_open_mine_ceiling,
+    is_in_known_mine, observed_missing_mine_roof, record_mine_trail, recorded_mine_waypoints,
+    recorded_workings, redirect_directions, resume_iron_mine_trail,
 )
 from .mine_shaft import (
     DEEP_SHAFT_MAX_Y, DEEP_SHAFT_MIN_DROP, DESCENT_SIDE_ORES, DIAMOND_LAYER_Y, _same_descent_context,
@@ -80,15 +79,14 @@ from .shelter_work import (
     _seal_cells, mark_shelter_craft_path_blocked, require_shelter_worksite,
     shelter_mining_safety_pause, shelter_seals_intact,
 )
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, eye_to_block_dist, feet_pos
+from .sightline import DIG_EYE_REACH, eye_to_block_dist, feet_pos
 from .voxel_cache import VoxelCache
 from .windows import is_storage_window, take_container_item, window_amount, window_view
-from .workstations import reclaim_field_station
+from .workstations import temp_station
 
 DIAMOND_ARMOR_ORDER = ("diamond_boots", "diamond_chestplate", "diamond_leggings", "diamond_helmet")
 _DIAMOND_PICKS = ("diamond_pickaxe", "netherite_pickaxe")
 _IRON_PICKS = tuple(pick for pick in PICKAXE_ORDER if pick in (*_DIAMOND_PICKS, "iron_pickaxe"))
-_RECESS_SPARE_PICKS = ("stone_pickaxe", "copper_pickaxe")
 _FULL_PICK_USES = {"iron_pickaxe": 250, "diamond_pickaxe": 1561, "netherite_pickaxe": 2031}
 _MAX_TERRAIN_CUT_USES = 4
 _PROSPECT_PICK_USES = 16
@@ -189,16 +187,6 @@ def _bounded_move_to(ex, pos, *, rng=1, timeout=30.0):
         return ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0)
     except TypeError:
         return ex.move_to(pos=pos, rng=rng)
-
-
-def _record_station(state, kind: str, pos, dimension: str = "overworld") -> None:
-    try:
-        from .world_memo import memo_for
-    except ImportError:
-        return
-    fn = getattr(memo_for(state), "record_station", None)
-    if callable(fn):
-        fn(kind, pos, dimension=dimension)
 
 
 def _safe_side_cut(ex, origin, ore, protected, *, materials) -> bool:
@@ -3920,13 +3908,13 @@ class CraftDiamondGear(Skill):
                 enclosed = _shelter_trail(state, status)[0]
             elif _shelter_trail(state, status)[0] is not None:
                 card_hit("C-778", "白天在旧避难矿道按正常矿道流程合成钻装")
-        scope, stance = state.world_scope(), _cell(status["pos"])
+        scope, epoch, stance = state.world_scope(), ex._preempt_epoch, _cell(status["pos"])
         start_actions = ex.n_actions
 
         def check_local_worksite():
             st = _safe_status(ex, state, dim)
-            if state.world_scope() != scope or _cell(st["pos"]) != stance:
-                raise Replan("钻石装备合成期间工作站位已变化")
+            if state.world_scope() != scope or ex._preempt_epoch != epoch or _cell(st["pos"]) != stance:
+                raise Replan("钻石装备合成期间工作站位已变化或被抢占")
             if (sealed_site := shelter or enclosed) is not None:
                 _require_diamond_shelter_seal(ex, state, sealed_site, st)
             if night_work or enclosed is not None:
@@ -3959,95 +3947,47 @@ class CraftDiamondGear(Skill):
         for ingredient, count in ingredients:
             if state.count(ingredient) < count:
                 raise Replan(f"合成 {item} 缺材料：需要 {count} 个 {ingredient}，请先补足")
-        current = _safe_status(ex, state, dim)
-        newly_placed_table = False
-        portable_table = in_mine or not state.count("crafting_table")
-        active_table_pos = None
-        if shelter is None:
-            tables = _nearby(ex, state, ("crafting_table",), radius=4, limit=5)
-            active_table_pos = next((c for c in tables if _in_reach(ex, current, c, reach=STATION_EYE_REACH)), None)
-            if active_table_pos is None:
-                active_table_pos = yield from _diamond_table_spot(
-                    ex, state, current, in_mine=in_mine, enclosed=enclosed, check_safety=check_local_worksite,
-                )
-                if active_table_pos is None:
-                    raise EnvBlocked("缺少可达工作台或可保留退路的放台位，请携带工作台并换站位",
-                                     missing_predicate="station_ready:crafting_table",
-                                     searched_volume="半径 4 格工作台和相邻放台位",
-                                     wake_on="chunk_moved")
+
+        def craft_and_equip(pos=None):
+            yield from craft_recipe(ex, state, item, table_pos=pos, shelter_only=shelter is not None,
+                                    check_request=check_local_worksite)
+            if not _already_has_gear(item, state):
+                raise Replan("钻石装备合成后未确认可用成品，检查背包和耐久")
+            if item in DIAMOND_ARMOR_ORDER:
+                card_hit("C-397", f"确认已合成 {item}，尝试就地穿戴")
                 check_local_worksite()
-                yield from place_block(ex, state, "crafting_table", active_table_pos)
-                newly_placed_table = True
-            _record_station(state, "crafting_table", active_table_pos, dimension=dim)
+                equipped = yield from _equip_diamond_armor(ex, state, item)
+                if equipped and (shelter is not None or in_mine):
+                    card_hit("C-475", f"在矿道或封口避难所合成并穿戴 {item}")
+
         try:
-            yield from craft_recipe(ex, state, item, goal_qty=1, table_pos=active_table_pos,
-                                    shelter_only=shelter is not None, check_request=check_local_worksite)
+            if shelter is not None:
+                check_local_worksite()
+                yield from craft_and_equip()
+            else:
+                exit_reserve = (enclosed.get("exit_pick_uses") or 0) if enclosed is not None else 0
+                can_excavate = enclosed is None or _exit_pick_stock(state) > exit_reserve + 1
+
+                def spare_excavation_tool(rock):
+                    if _exit_pick_stock(state) <= exit_reserve + 1:
+                        return None
+                    required = required_picks_for_ore(rock)
+                    picks = ("stone_pickaxe", "copper_pickaxe")
+                    if required:
+                        picks = tuple(pick for pick in picks if pick in required)
+                    if tool := _pick(state.inventory, picks, 2):
+                        card_hit("C-943", f"用 {tool} 开工作台侧龛，保留铁级返程镐")
+                        return tool
+                    return None
+
+                # If the iron stock is reserved for the return, only cut with a durable spare.
+                conserve_iron = enclosed is not None and can_excavate and not (
+                    _pick(state.inventory, _IRON_PICKS, 2) and _terrain_pick_stock(state)[1] > exit_reserve + 1
+                )
+                yield from temp_station(
+                    ex, state, state.st, work=craft_and_equip, check=check_local_worksite,
+                    excavate=can_excavate, excavation_tool=spare_excavation_tool if conserve_iron else None,
+                )
         except Replan as exc:
             mark_shelter_craft_path_blocked(ex, state, shelter, exc, item=item)
             raise
-        if not _already_has_gear(item, state):
-            raise Replan("钻石装备合成后未确认可用成品，检查背包和耐久")
-        if item in DIAMOND_ARMOR_ORDER:
-            card_hit("C-397", f"确认已合成 {item}，尝试就地穿戴")
-            check_local_worksite()
-            equipped = yield from _equip_diamond_armor(ex, state, item)
-            if equipped and (shelter is not None or in_mine):
-                card_hit("C-475", f"保留原退路，在矿道或封口避难所合成并穿戴 {item}")
-        if newly_placed_table and active_table_pos is not None:
-            if enclosed is not None:
-                check_local_worksite()
-                _fresh_inventory(ex, state)
-                if _terrain_pick_stock(state)[1] <= (enclosed.get("exit_pick_uses") or 0):
-                    return  # Leave the verified table in place rather than risk the exit reserve.
-            yield from reclaim_field_station(
-                ex, state, "crafting_table", active_table_pos, dimension=dim, newly_placed=True,
-                portable_table=portable_table,
-            )
-
-
-def _diamond_table_spot(ex, state, st, *, in_mine, enclosed, check_safety):
-    if not state.count("crafting_table"):
-        from ..loop.starter_skills import _prepare_recipe_planks, can_afford_gear
-
-        if not can_afford_gear(state, "crafting_table"):
-            return None
-        if not in_mine:
-            card_hit("C-911", "地表无可达工作台，用随身木料就地合成临时工作台")
-        yield from _prepare_recipe_planks(ex, state, 4, "crafting_table", check_safety=check_safety)
-        yield from craft_recipe(ex, state, "crafting_table", check_request=check_safety)
-    x, y, z = _cell(st["pos"])
-    if in_mine:
-        excluded = ()
-        reserve = 0
-        if enclosed is not None:
-            excluded = {(a, y + dy, b) for a, b in _shelter_columns(enclosed) for dy in (0, 1)}
-            reserve = enclosed.get("exit_pick_uses") or 0
-        spot = yield from prepare_crafting_table_spot(
-            ex, state, st, clear_cover=False, preserve_route=True, preserve_exit=True, excluded=excluded,
-        )
-        if spot is not None:
-            return spot
-        inv = _fresh_inventory(ex, state)
-        choose_tool = None
-        if not (_pick(inv, _IRON_PICKS, 2) and _terrain_pick_stock(state)[1] > reserve + 1):
-            if _exit_pick_stock(state) <= reserve + 1 or not _pick(inv, _RECESS_SPARE_PICKS, 2):
-                return None
-
-            def choose_tool(rock, inventory):
-                required = required_picks_for_ore(rock)
-                allowed = (
-                    tuple(pick for pick in _RECESS_SPARE_PICKS if pick in required) if required else _RECESS_SPARE_PICKS
-                )
-                tool = _pick(inventory, allowed, 2)
-                if tool and _exit_pick_stock(state) > reserve + 1:
-                    card_hit("C-943", f"用 {tool} 开工作台侧龛，保留铁级返程镐")
-                    return tool
-                return None
-
-        return (yield from carve_crafting_table_recess(
-            ex, state, st, check_safety=check_safety, preserve_route=True, excluded=excluded, choose_tool=choose_tool,
-        ))
-    neighbors = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
-    snapshot = section_mining_blocks(ex, (_above(cell, dy) for cell in neighbors for dy in (-1, 0, 1)))
-    sites = [cell for cell in neighbors if _standing(ex, cell, snapshot=snapshot)]
-    return sites[0] if len(sites) >= 2 else None

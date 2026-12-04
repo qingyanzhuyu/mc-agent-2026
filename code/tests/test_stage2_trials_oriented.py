@@ -1262,7 +1262,8 @@ class TransplantCreakingHeartTests(unittest.TestCase):
         steps = drive(skill, ex, state)
         crafted = [s.get("item") for s in steps if s["op"] == "craft"]
         self.assertEqual(crafted, ["resin_block", "creaking_heart"])
-        self.assertIn("crafting_table", world.blocks.values())
+        self.assertNotIn("crafting_table", world.blocks.values())
+        self.assertEqual(state.count("crafting_table"), 1)
         mid = next(p for p, name in world.blocks.items() if name == "creaking_heart")
         self.assertEqual(world.blocks[(mid[0], mid[1] - 1, mid[2])], "pale_oak_log")
         self.assertEqual(world.blocks[(mid[0], mid[1] + 1, mid[2])], "pale_oak_log")

@@ -303,7 +303,7 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         self.assertIn((30.0, 64.0, 0.0), KNOWN_TABLES)
         self.assertEqual(memo_for(state).query("station")[0].status, "reachable")
 
-        # 2) 台账工作台已被打掉：自动标记 depleted 后原地造新工作台完成合成
+        # 2) 远台不阻止在当前脚格临时合成。
         reset_world_memo()
         _COOLDOWN.clear()
         world2 = MemoSkillWorld(
@@ -312,17 +312,16 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         )
         ex2, state2 = world2.session()
         memo2 = memo_for(state2)
-        # 保留矿道入口，使技能先检查旧台，再启用备用放台位。
-        memo2.set_camp(state2.pos, mine_entry=(1, 64, 0))
         memo2.record_seen("station", "crafting_table", [30, 64, 0], dist=30.0)
 
         steps2 = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex2, state2)
-        self.assertEqual([s["op"] for s in steps2], ["craft", "place", "craft"])
-        self.assertTrue(memo2.is_blocked((30, 64, 0), category="station"))
+        self.assertEqual([s["op"] for s in steps2], ["craft", "place", "craft", "dig"])
+        self.assertFalse(memo2.is_blocked((30, 64, 0), category="station"))
         self.assertEqual(state2.count("stone_pickaxe"), 1)
-        self.assertEqual(memo2.stations("crafting_table"), [tuple(steps2[1]["result"]["pos"])])
+        self.assertFalse(memo2.stations("crafting_table"))
+        self.assertEqual(state2.count("crafting_table"), 1)
 
-        # 3) 寻路失败的工作台标记 unreachable 后，下一次重入不再重复尝试撞该工作台
+        # 3) 随身工作台在后续合成中复用，不寻路到远台。
         reset_world_memo()
         _COOLDOWN.clear()
         world3 = MemoSkillWorld(
@@ -337,15 +336,15 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         ex3, state3 = world3.session()
         memo_for(state3).set_camp(state3.pos, mine_entry=(1, 64, 0))
         steps3 = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex3, state3)
-        self.assertEqual([s["op"] for s in steps3], ["move_to", "craft", "place", "craft"])
-        self.assertTrue(memo_for(state3).is_blocked((6, 66, 0), category="station"))
+        self.assertEqual([s["op"] for s in steps3], ["craft", "place", "craft", "dig"])
+        self.assertEqual(world3.blocks[(6, 66, 0)], "crafting_table")
 
         world3.items.update({"stick": 1, "cobblestone": 2})
         state3.invalidate_inventory()
         ex3.acts.clear()
         steps3_retry = drive(make("craft_gear", {"item": "stone_sword"}), ex3, state3)
-        # 无斧保留的临时台应原地复用，不再尝试走向失败的旧台。
-        self.assertEqual([s["op"] for s in steps3_retry], ["craft"])
+        self.assertEqual([s["op"] for s in steps3_retry], ["place", "craft", "dig"])
+        self.assertEqual(state3.count("crafting_table"), 1)
         self.assertEqual(state3.count("stone_sword"), 1)
         self.assertNotIn("move_to", ex3.acts)
 

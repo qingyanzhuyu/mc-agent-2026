@@ -29,7 +29,7 @@ from ..skills.camp_access import restart_deposit_site, withdraw_targets
 from ..skills.camp_base import NETHER_BACKUP_MODE
 from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
-from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
+from ..skills.copper_smelt import copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
 from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
 from ..skills.diamond_branch import can_resume_primary_diamond_branch
@@ -108,6 +108,7 @@ from ..skills.survival_food import (
     PASSIVE_FOOD_MOBS,
     TWO_DAY_FOOD_RESTORE,
     FoodSourceWait,
+    can_prepare_food_furnace,
     cooked_food_count,
     cooked_food_restore,
     effective_food_restore,
@@ -1438,6 +1439,10 @@ class RulePlanner:
             skill.name, False, elapsed_s or 0.0, self.completed_advancements, self.active_goals, skill=skill,
         )
         self._extract_pos(state)
+        if brake_ledger.temporary_worksite_failure(str(error), error):
+            card_hit("C-981", "临时工位旧环境失败不写目标冷却")
+            self._last_selected_goal_id = None
+            return
         if isinstance(skill, ReturnToSurface) or (
             skill.name == "gather_wood" and error.missing_predicate == "mine_exit_route"
         ):
@@ -1495,7 +1500,7 @@ class RulePlanner:
             self._last_selected_goal_id = None
             return
         self.clear_observation_streak(key)
-        if error.wake_on == "food_lease_ready" or isinstance(error, (CopperLoadSiteBlocked, ShelterTerrainBlocked)):
+        if error.wake_on == "food_lease_ready" or isinstance(error, ShelterTerrainBlocked):
             # The skill owns wake conditions; a generic block would outlive them.
             self._last_selected_goal_id = None
             return
@@ -3622,7 +3627,7 @@ class RulePlanner:
             (raw_meat_count(state) > 0 or state.count("kelp") > 0)
             and cooked_food_restore(state) < TWO_DAY_FOOD_RESTORE
             and best_fuel_for(state, 1, allow_lava_bucket=False) is not None
-            and has_furnace_ready
+            and (has_furnace_ready or can_prepare_food_furnace(state, st))
             and safe_12
         ):
             if defer_food:
@@ -3631,7 +3636,7 @@ class RulePlanner:
                 "target_restore": TWO_DAY_FOOD_RESTORE, "cook": True, "hunt": False,
             }, state)) is not None:
                 if near_surface_for_camp or _needs_surface_food(food, hp) or not is_underground(state):
-                    return PlanDecision(gf_cook, "rule", "营地有熔炉、食材与燃料，仅烹煮食物(不狩猎)")
+                    return PlanDecision(gf_cook, "rule", "有可用熔炉或就地造炉材料，仅烹煮食物(不狩猎)")
                 card_hit("C-584", "井下血量与饱食充足，推迟仅烹煮，不为生肉返表")
 
         if (craft := self._choose_night_pickaxe(state, st)) is not None:

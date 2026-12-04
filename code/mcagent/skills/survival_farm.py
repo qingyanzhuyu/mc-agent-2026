@@ -15,8 +15,7 @@ from .camp_plan import state_dim
 from .combat_control import check_preempted, hostile_near
 from .field import (
     SOLID_SURFACE_STANCE, LocalMoveMiss, _KNOWN_SUPPORT, _drop_name, _ground_support, _grounded, _same_support_stance,
-    _standable_cell, _support_cells, clear_placement_cover, is_placement_space, move_local,
-    place_block, scan_blocks, scan_entities, settle_local_status,
+    _standable_cell, _support_cells, move_local, scan_blocks, scan_entities, settle_local_status,
 )
 from .interaction import use_item_on
 from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare
@@ -29,17 +28,15 @@ from .observations import CachedTerrain, observe_block
 from .recipes import RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .registry import register
 from .sightline import (
-    DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist,
-    feet_pos,
+    DIG_EYE_REACH, ENTITY_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos,
 )
 from .survival import (
-    _BREED_PROGRESS, _PASSABLE, _PLANKS, _PLANT_PROGRESS, _SUPPORT, _above, _approach, _block,
-    _can_reach, _cell, _center, _fresh_inventory, _has_progress, _neighbors, _on_ground,
+    _BREED_PROGRESS, _PASSABLE, _PLANKS, _PLANT_PROGRESS, _above, _approach, _block,
+    _can_reach, _cell, _center, _fresh_inventory, _has_progress, _on_ground,
     _plank_plan, _require_ready, _site_missing, _stand_for,
 )
 from .surface_return import confirmed_surface
 from .voxel_cache import voxel_cache_for
-from .workstations import reclaim_field_station
 from .world_memo import memo_for
 
 
@@ -108,7 +105,7 @@ def _has_farm_tools(state):
     return _total_planks(state) + _raw_wood_plank_potential(state) >= _hoe_planks_needed(state)
 
 
-def _hoe_craft_backoff(state) -> str:
+def _hoe_craft_backoff(state, *, check_table=True) -> str:
     if reason := craft_window_backoff_reason(state, "wooden_hoe"):
         return reason
     planks = _total_planks(state)
@@ -118,10 +115,11 @@ def _hoe_craft_backoff(state) -> str:
         return reason
     if state.count("stick") < 2 and (reason := craft_window_backoff_reason(state, "stick")):
         return reason
-    if (reason := craft_window_backoff_reason(state, "crafting_table")) and state.count("crafting_table") < 1:
-        from ..loop.starter_skills import has_known_table
+    if (check_table and not state.count("crafting_table")
+            and (reason := craft_window_backoff_reason(state, "crafting_table"))):
+        from ..loop.starter_skills import known_gear_table
 
-        if not has_known_table(state.pos):
+        if not known_gear_table(state):
             card_hit("C-348", "木锄需要新制工作台，2×2 槽位退避中不派发播种")
             return reason
     return ""
@@ -143,78 +141,15 @@ def _craft_planks_from_logs(ex, state, needed_planks: int):
             break
 
 
-def _safe_table_spot(ex, stance, pos, *, terrain=None):
-    if overlaps_player_aabb(stance["pos"], pos):
-        return False
-    floor = _above(pos, -1)
-    if terrain is None:
-        terrain = SkillTerrain(ex, (floor,), fresh=True)
-    return (terrain.name(floor) in _SUPPORT
-            and can_reach_block(ex, stance, pos, reach=STATION_EYE_REACH, reject_waterlogged=True))
-
-
-def _place_local_table(ex, state):
-    stance = state.refresh_status(ex.client, max_age_s=0)
-    if not _on_ground(stance):
-        raise Replan("未确认安全落地，暂停放置工作台")
-    cover = None
-    candidates = _neighbors(_cell(stance["pos"]))
-    terrain = SkillTerrain(ex, (*candidates, *(_above(p, -1) for p in candidates)), fresh=True)
-    for pos in candidates:
-        name = terrain.geometry_name(pos)
-        if name not in AIR and (cover is not None or name != "leaf_litter" or not is_placement_space(terrain.block(pos))):
-            continue
-        if not _safe_table_spot(ex, stance, pos, terrain=terrain):
-            continue
-        if terrain.used_section:
-            card_hit("C-489", "农牧工作台用新取区块段复核四邻候选")
-        if name in AIR:
-            break
-        cover = pos
-    else:
-        if cover is None:
-            raise EnvBlocked(
-                "当前站位四邻无安全工作台放置位，请换站位",
-                missing_predicate="safe_placement_site:crafting_table",
-                searched_volume="当前站位同高四邻",
-                wake_on="cell_or_inventory_changed",
-            )
-        pos = cover
-        yield from clear_placement_cover(ex, state, pos, stance)
-        after = state.refresh_status(ex.client, max_age_s=0)
-        if (not _on_ground(after) or after.get("dimension") != stance.get("dimension")
-                or not _safe_table_spot(ex, after, pos)):
-            raise Replan("清理地被后工作台放置位已不安全，请重新观察")
-
-    newly_placed = False
-    for record in place_block(ex, state, "crafting_table", pos):
-        newly_placed |= record["op"] == "place"
-        yield record
-    return pos, newly_placed
-
-
 def _craft_wooden_hoe(ex, state):
-    if reason := _hoe_craft_backoff(state):
+    if reason := _hoe_craft_backoff(state, check_table=False):
         raise Replan(reason)
     planks_needed = _hoe_planks_needed(state)
     if _total_planks(state) + _raw_wood_plank_potential(state) >= planks_needed:
         yield from _craft_planks_from_logs(ex, state, planks_needed)
         if state.count("stick") < 2 and _total_planks(state) >= 2:
             yield from craft_recipe(ex, state, "stick", goal_qty=2)
-    try:
-        yield from craft_recipe(ex, state, "wooden_hoe", goal_qty=1)
-        return
-    except EnvBlocked as exc:
-        if exc.missing_predicate != "station_ready:crafting_table":
-            raise
-        if state.count("crafting_table") < 1:
-            if _total_planks(state) + _raw_wood_plank_potential(state) < 6:
-                raise
-            yield from _craft_planks_from_logs(ex, state, 6)
-            yield from craft_recipe(ex, state, "crafting_table", goal_qty=1)
-    tpos, newly_placed = yield from _place_local_table(ex, state)
-    yield from craft_recipe(ex, state, "wooden_hoe", goal_qty=1, table_pos=tpos)
-    yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=newly_placed)
+    yield from craft_recipe(ex, state, "wooden_hoe")
 
 
 def _seed_scope(state, status):
