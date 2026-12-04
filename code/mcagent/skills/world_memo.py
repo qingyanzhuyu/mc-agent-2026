@@ -817,6 +817,7 @@ class WorldResourceMemo:
         self._mine_shafts: dict[str, dict[str, Any]] = {}
         self._mine_shelter_exit: tuple[tuple[str, int, int], Cell, tuple[Cell, ...]] | None = None
         self._death_ledger: dict[str, list[dict[str, Any]]] = {}
+        self._diamond_pick_seen = False
         self._death_position: tuple[str, Point3, float] | None = None
         self._spawn_pos: dict[str, Cell] = {}
         self._respawn_beds: dict[str, dict[str, Any]] = {}
@@ -862,6 +863,7 @@ class WorldResourceMemo:
             self._mine_shafts.clear()
             self._mine_shelter_exit = None
             self._death_ledger.clear()
+            self._diamond_pick_seen = False
             self._death_position = None
             self._spawn_pos.clear()
             self._respawn_beds.clear()
@@ -2735,6 +2737,19 @@ class WorldResourceMemo:
             card_hit("C-1102", f"死亡#{death['id']}入账 {dim} {cell}: {death['lost_items']}")
             return _copy_death(death)
 
+    def record_diamond_pick(self) -> None:
+        with self._lock:
+            if not self._diamond_pick_seen:
+                self._diamond_pick_seen = True
+                self.checkpoint_revision += 1
+
+    def has_diamond_pick_history(self) -> bool:
+        with self._lock:
+            return self._diamond_pick_seen or any(
+                row["lost_items"].get("diamond_pickaxe") or row["lost_items"].get("netherite_pickaxe")
+                for ledger in self._death_ledger.values() for row in ledger
+            )
+
     def death_ledger(self, *, dimension: str = "overworld") -> tuple[dict[str, Any], ...]:
         with self._lock:
             return tuple(map(_copy_death, self._death_ledger.get(_norm_dim(dimension), ())))
@@ -3068,6 +3083,8 @@ class WorldResourceMemo:
                     list(pt) for pt, verified in self._void_edges.get("overworld", {}).items() if verified
                 ],
             }
+            if self._diamond_pick_seen:
+                payload["diamond_pick_seen"] = True
             if self._barren_areas:
                 payload["barren_areas"] = [
                     {"origin": origin, "evidence": area.evidence.copy(), "arrival": area.arrival}
@@ -3132,6 +3149,9 @@ class WorldResourceMemo:
                 return False
             lv = data.get("landmark_version")
             if not isinstance(lv, int) or isinstance(lv, bool) or lv < 0:
+                return False
+            diamond_pick_seen = data.get("diamond_pick_seen", False)
+            if type(diamond_pick_seen) is not bool:
                 return False
 
             stations_raw = data.get("stations")
@@ -3717,6 +3737,7 @@ class WorldResourceMemo:
                 self._mine_shafts = new_mine_shafts
                 self._mine_shelter_exit = None
                 self._death_ledger = new_death_ledger
+                self._diamond_pick_seen = diamond_pick_seen
                 self._death_position = None
                 self._spawn_pos = new_spawn_pos
                 self._respawn_beds = new_respawn_beds

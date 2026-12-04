@@ -62,8 +62,12 @@ from .diamond_push import (
     QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
     diamond_armor_is_optional, diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
-    diamond_milestone_reached, iron_armor_earned, post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
+    diamond_milestone_reached, diamond_pick_available, iron_armor_earned, post_iron_core_active, post_iron_core_priority,
+    side_target_confirmed_reachable,
     tactical_fishing_opportunity_reason,
+)
+from .gear_rebuild import (
+    campaign_rebuild_goal, focus_gear_prerequisite, rebuild_armor_spec, recovery_stock_ready, trial_gear_gated,
 )
 from .goal_environment import goal_env_rank, goal_env_scope
 from .objective_opportunities import (
@@ -115,9 +119,6 @@ CORE_MAINLINE_GOALS = frozenset({
 
 IRON_OR_BETTER_PICKS: frozenset[str] = frozenset({
     "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe",
-})
-DIAMOND_OR_BETTER_PICKS: frozenset[str] = frozenset({
-    "diamond_pickaxe", "netherite_pickaxe",
 })
 
 FIRST_IRON_GOALS = frozenset({
@@ -178,6 +179,7 @@ class GoalSpec:
     requires_biome_visit: bool = False         # 地标门控仅接受 /status 已到访群系，不接受指纹地标
     est_cost_without_items_s: Optional[float] = None  # 缺料时保留补料成本
     requires_prereq_items_to_plan: bool = False       # 缺触发物资时不展开整条机会链
+    rebuild_armor: bool = False               # Live recovery view; not part of the static scoring graph.
 
     @property
     def args_dict(self) -> dict[str, Any]:
@@ -218,7 +220,8 @@ class GoalSpec:
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
-        if self.id == REINFORCE_IRON_ARMOR and (piece := next_iron_armor(state)) is not None:
+        if (self.id == REINFORCE_IRON_ARMOR and not self.rebuild_armor
+                and (piece := next_iron_armor(state)) is not None):
             return replace(self, skill_args=(("item", piece), ("reinforce", True)))
         if self.id == "spyglass_at_ghast" and state.count("spyglass"):
             return replace(self, gather_fallbacks=())  # Observation failures do not call for more copper.
@@ -291,6 +294,7 @@ class GoalPlanStep:
     roi: float                                 # path_score / path_cost
     shared_dependents: int = 1                 # 共享 step_goal 的可执行计分目标数
     marginal_roi: Optional[float] = None       # 共享子图分摊后的边际性价比（无共享时等于 roi）
+    gear_prereq: Optional[str] = None
 
 
 # ============================================================================
@@ -2520,7 +2524,7 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         cur = int(iron_pick_count(state) > 0)
         label = "铁镐及以上"
     elif lhs == "@diamond_plus_pickaxe":
-        cur = 1 if best_pickaxe(state) in DIAMOND_OR_BETTER_PICKS else 0
+        cur = int(diamond_pick_available(state))
         label = "钻石镐及以上"
     elif lhs == "@wood_for_pickaxe":
         ready = (
@@ -2641,13 +2645,9 @@ def goal_opportunity_available(
         if state.world_scope()[0] == "the_end" or state.count("ender_eye"):
             return True
         return known_end_entry(memo if memo is not None else memo_for(state))
-    if "trial_chambers" in goal.requires_landmarks and (
-        goal.id == "minecraft_trials_edition" or "minecraft_trials_edition" in goal.prereq_goals
-    ):
+    if trial_gear_gated(goal):
         # Live gear, not an advancement or a reason for this side chain to start smelting.
-        armor = state.st.get("armor_points")
-        if not (type(armor) in (int, float) and 6 <= armor <= 20
-                and not state.inventory_dirty and iron_pick_count(state)):
+        if not (not state.inventory_dirty and iron_pick_count(state) and subgoals.effective_armor_points(state) >= 6):
             known = memo_for(state) if memo is None else memo
             if goal.id == "minecraft_trials_edition":
                 if _trial_tunnel_opportunity(state, known):
@@ -2677,6 +2677,8 @@ def goal_opportunity_available(
     if goal.id == "adventuring_time":
         return not OverworldExpedition.blocked(state, destination="frontier")
     if goal.id == "prep_spyglass":
+        if "copper_ingot>=2" in goal.prereq_items:
+            return True  # A fixed target may source copper/chest stock before finding a shard.
         return SpyglassObserve.preparation_opportunity(state, memo)
     if (goal.id in ("ol_betsy", "shoot_arrow", "fishy_business")
             and bare(state.st.get("dimension") or "overworld") == "overworld"
@@ -2728,6 +2730,8 @@ def goal_opportunity_available(
             card_hit("C-330", "未持有首把铁级镐，延后需要新桶的目标")
             return False
     if goal.id == REINFORCE_IRON_ARMOR:
+        if goal.rebuild_armor:
+            return not state.inventory_dirty
         return iron_armor_earned(state, completed_advs) and next_iron_armor(state) is not None
     if not allow_diamond_prereqs and diamond_goal_needs_pick(goal.id, state):
         return False
@@ -2815,6 +2819,8 @@ def is_prereq_satisfied(
     memo: Any = None,
 ) -> bool:
     """作为下游目标前置时的满足判定：工具/工作站类前置要求当前背包确实持有（兼容 keepInventory=False）。"""
+    if goal.id in ("iron_tools", "prep_diamond_pickaxe", "prep_spyglass") and state.inventory_dirty:
+        return False
     if goal.must_hold_for_children and (goal.held_items or goal.done_items):
         return is_goal_held_in_state(goal, state)
     return is_goal_achieved(goal, state, completed_advs, memo=memo)
@@ -3659,6 +3665,30 @@ def survival_readiness_multiplier(
     return mult
 
 
+def gear_preparation_view(goal: GoalSpec, state: State, completed_advs: Collection[str]) -> GoalSpec:
+    """Keep recovery on the existing ledger IDs without reopening their scoring history."""
+    if goal.id == "iron_tools":
+        restore = iron_pick_restore_spec(goal, state)
+        goal = restore if any(adv in completed_advs for adv in goal.done_advancements) else replace(
+            restore, score=goal.score, done_advancements=goal.done_advancements,
+        )
+    elif goal.id == REINFORCE_IRON_ARMOR:
+        goal = rebuild_armor_spec(goal, state)
+    elif goal.id == "prep_diamond_pickaxe":
+        goal = replace(goal, prereq_goals=("iron_tools",) if not iron_pick_count(state)
+                       and state.count("diamond") < 3 else ())
+    elif goal.id == "prep_spyglass":
+        goal = replace(goal, prereq_items=("copper_ingot>=2",))
+    if goal.prereq_goals and recovery_stock_ready(goal, state):
+        return replace(goal, prereq_goals=())  # Take observed supplies before checking acquisition sites.
+    if (goal.id in (REINFORCE_IRON_ARMOR, "prep_diamond_pickaxe", "prep_spyglass") and not goal.prereq_goals
+            and goal.prereq_items and all(check_item_expr(state, need) for need in goal.prereq_items)
+            and not state.count(goal.args_dict.get("item") or "spyglass")
+            and not known_gear_table(state) and not can_afford_gear(state, "crafting_table")):
+        return replace(goal, prereq_goals=("prep_wood",))
+    return goal
+
+
 def rank_actionable_goals(
     state: State,
     active_goals: tuple[GoalSpec, ...],
@@ -3675,6 +3705,9 @@ def rank_actionable_goals(
     chain_available: Optional[Callable[[Sequence[GoalSpec]], bool]] = None,
     first_iron_only: bool = False,
     portal_step_cooling: Optional[Callable[[GoalSpec], bool]] = None,
+    focused_gear: bool = True,
+    armor_rebuild_goal: Optional[GoalSpec] = None,
+    rebuild_goal: Optional[str] = None,
 ) -> list[GoalPlanStep]:
     """对所有尚未达成且未触发止损的目标计算未满足前置链，按共享子图边际性价比降序返回可执行步列表。"""
     resolved_memo = memo if memo is not None else memo_for(state)
@@ -3682,15 +3715,39 @@ def rank_actionable_goals(
     by_id = {g.id: g for g in active_goals}
     order_idx = {g.id: idx for idx, g in enumerate(active_goals)}
     target_ids = set(normalize_goal_ids(target_goal))
+    backoff_memo = resolved_memo if isinstance(resolved_memo, WorldResourceMemo) else memo_for(state)
+    if not target_ids and not first_iron_only:
+        rebuild_goal = campaign_rebuild_goal(state, backoff_memo, completed_advs, _resolve_is_day(state, is_day))
+    focus_preps = {}
+    if target_ids and focused_gear:
+        if all(gid in suspended_goals or (
+            (g := by_id.get(gid)) is not None and is_goal_stopped_out(g, ep_goal_fails, ep_goal_elapsed)
+        ) for gid in target_ids):
+            return []
+        if armor_rebuild_goal is not None:
+            by_id[REINFORCE_IRON_ARMOR] = armor_rebuild_goal
+        if "prep_diamond_pickaxe" in target_ids and not diamond_pick_available(state):
+            rebuild_goal = "prep_diamond_pickaxe"
+        for gid in target_ids:
+            if (g := by_id.get(gid)) is not None:
+                if (prep := focus_gear_prerequisite(g, state, resolved_memo, completed_advs)) in by_id:
+                    focus_preps[gid] = prep
+    gear_views = set(focus_preps.values()) | {rebuild_goal}
+    if "prep_diamond_pickaxe" in gear_views and not iron_pick_count(state):
+        gear_views.add("iron_tools")
+    for gid in gear_views:
+        if gid in by_id:
+            by_id[gid] = gear_preparation_view(by_id[gid], state, completed_advs)
     restore = None
     if "iron_tools" in by_id and iron_pick_restore_needed(
-        state, active_goals, completed_advs, target_ids=target_ids, memo=resolved_memo,
+        state, active_goals, completed_advs, target_ids=target_ids, memo=backoff_memo,
     ):
-        restore = iron_pick_restore_spec(by_id["iron_tools"], state)
+        base_pick = by_id["iron_tools"]
+        restore = gear_preparation_view(base_pick, state, completed_advs) if base_pick.done_advancements else base_pick
+        by_id["iron_tools"] = restore
     core_active = not target_ids and post_iron_core_active(state, completed_advs)
     diamond_ready = not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day))
     status = state.snapshot() if core_active or diamond_ready else None
-    backoff_memo = resolved_memo if isinstance(resolved_memo, WorldResourceMemo) else memo_for(state)
     scope = goal_env_scope(state)
     env_ranks = {}
     defer_armor_to_recovery = not target_ids and diamond_armor_is_optional(state, completed_advs)
@@ -3730,11 +3787,14 @@ def rank_actionable_goals(
         node_available = allow_first_iron_node
 
     # 第 1 遍：收集所有可执行、未达成、未止损的 (root_goal, chain)，并统计共享子图依赖度
-    actionable_chains: list[tuple[GoalSpec, list[GoalSpec]]] = []
+    actionable_chains: list[tuple[GoalSpec, list[GoalSpec], Optional[str]]] = []
     node_dependents: dict[str, set[str]] = {}
     node_downstream_score: dict[str, int] = {}
     for spec in active_goals:
-        g = restore if restore is not None and spec.id == restore.id else spec
+        g = by_id[spec.id]
+        prep = focus_preps.get(g.id)
+        if prep and (g.id in suspended_goals or is_goal_stopped_out(g, ep_goal_fails, ep_goal_elapsed)):
+            continue
         if is_goal_achieved(g, state, completed_advs, memo=resolved_memo):
             continue
         if g.id not in target_ids and goal_defers_to_smelting(g, state, completed_advs):
@@ -3748,7 +3808,7 @@ def rank_actionable_goals(
         ):
             continue
         chain = _collect_unmet_chain(
-            g, state, by_id, completed_advs=completed_advs, ep_goal_fails=ep_goal_fails,
+            by_id[prep] if prep else g, state, by_id, completed_advs=completed_advs, ep_goal_fails=ep_goal_fails,
             ep_goal_elapsed=ep_goal_elapsed, suspended_goals=suspended_goals, memo=resolved_memo,
             allow_diamond_prereqs=allow_diamond_prereqs,
             node_available=node_available,
@@ -3794,7 +3854,9 @@ def rank_actionable_goals(
             if core_active:
                 card_hit("C-387", f"战术排序暂缓缺少近场目标证据的 {g.id}")
             continue
-        actionable_chains.append((g, chain))
+        if prep:
+            chain.append(g)
+        actionable_chains.append((g, chain, prep))
         if g.score > 0:
             for x in chain:
                 deps = node_dependents.setdefault(x.id, set())
@@ -3805,8 +3867,8 @@ def rank_actionable_goals(
     # 第 2 遍：保留原始 path_score / path_cost / roi，同时按共享子图分摊成本计算 marginal_roi 排序
     raw_candidates: list[tuple[tuple[bool, int, int, int, float, float, int], GoalPlanStep]] = []
     direct_end_entry = not target_ids and end_entry_priority(state, resolved_memo)
-    for g, chain in actionable_chains:
-        env_retry = any(env_ranks[node.id] == GoalEnvRank.RETRY_LAST for node in chain)
+    for g, chain, prep in actionable_chains:
+        env_retry = any(env_ranks.get(node.id) == GoalEnvRank.RETRY_LAST for node in chain)
         p_score = sum(x.score for x in chain if not is_goal_achieved(x, state, completed_advs, memo=resolved_memo))
         p_cost = amortized_cost = 0.0
         for x in chain:
@@ -3873,6 +3935,7 @@ def rank_actionable_goals(
             roi=round(roi, 4),
             shared_dependents=step_shared,
             marginal_roi=round(m_roi, 4),
+            gear_prereq=prep or (g.id if g.id == rebuild_goal else None),
         )
         if g.id == step.step_goal.id == "leash_all_frog_variants" and "minecraft:story/enter_the_end" not in completed_advs:
             card_hit("C-337", "未进末地也可直接推进青蛙变体")
@@ -3933,7 +3996,8 @@ def rank_actionable_goals(
                 elif root_id in READY_SCORE_OPPORTUNITY_GOALS:
                     card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
             return (direct_end_entry and prio[0] and root_id == step_id == "enter_the_end",
-                    step.root_goal is restore, not defer_armor(step), prio[0], sleep_now,
+                    step.root_goal.id == rebuild_goal or step.root_goal is restore,
+                    not defer_armor(step), prio[0], sleep_now,
                     diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 
         raw_candidates.sort(key=core_rank, reverse=True)
@@ -3951,7 +4015,8 @@ def rank_actionable_goals(
         raw_candidates.sort(
             key=lambda item: (
                 direct_end_entry and item[0][0] and item[1].root_goal.id == item[1].step_goal.id == "enter_the_end",
-                item[1].root_goal is restore, not defer_armor(item[1]), item[0],
+                item[1].root_goal.id == rebuild_goal or item[1].root_goal is restore,
+                not defer_armor(item[1]), item[0],
             ), reverse=True,
         )
 
