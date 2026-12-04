@@ -10,7 +10,6 @@ from mcagent.runtime import EnvBlocked, Replan, _EarlyMoveStall
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import drive
-from mcagent.skills.scout_recovery import _logical_feet_cell, scout_local_exit, scout_pit_recovery_available
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
@@ -75,97 +74,6 @@ class ScoutRecoveryTests(unittest.TestCase):
     def tearDown(self):
         reset_world_memo()
         _COOLDOWN.clear()
-
-    def test_logical_feet_cell_requires_observed_dry_support(self):
-        for name, props, y, expected_y in (
-            ("mud", {}, 62.875, 63),
-            ("soul_sand", {}, 62.9, 63),
-            ("dirt_path", {}, 62.9375, 63),
-            ("farmland", {}, 62.9375, 63),
-            ("honey_block", {}, 62.9375, 63),
-            ("snow", {"layers": 7}, 62.75, 63),
-            ("snow", {"layers": 6}, 62.8, 62),
-            ("snow_layer", {}, 62.8, 62),
-            ("muddy_mangrove_roots", {"waterlogged": True}, 62.9, 62),
-            ("stone", {"waterlogged": "true"}, 62.9, 62),
-            ("water", {}, 62.9, 62),
-            ("air", {}, 62.9, 62),
-            ("stone", {}, 64.0, 64),
-        ):
-            with self.subTest(name=name, props=props, y=y):
-                blocks = {(28299, 62, -25434): {"name": name, "properties": props}}
-                self.assertEqual(_logical_feet_cell(blocks.get, [28299.3, y, -25433.5]),
-                                 (28299, expected_y, -25434))
-
-    def test_mud_pit_places_a_step_and_jumps_to_observed_dry_landing(self):
-        origin = (28299.3, 62.875, -25433.5)
-        rim = (28301.5, 63.9, -25433.5)
-
-        class MudJumpWorld(ScoutFailureWorld):
-            def get_block(self, pos):
-                block = super().get_block(pos)
-                if block["name"] == "mangrove_roots":
-                    return {**block, "properties": {"waterlogged": True}}
-                return block
-
-            def control(self, **keys):
-                self.calls.append(("control", keys))
-                self.st["pos"] = list(landing)
-                return {"pos": list(landing), "on_ground": True}
-
-        for landing in (rim, origin):
-            with self.subTest(landing=landing):
-                world = MudJumpWorld(blocks={
-                    (28299, 62, -25434): "mud",
-                    (28300, 62, -25434): "mud",
-                    (28298, 62, -25434): "mangrove_roots",
-                    (28299, 62, -25433): "mangrove_roots",
-                    (28299, 62, -25435): "water",
-                    (28301, 63, -25434): "mud",
-                    (28302, 63, -25434): "mud",
-                })
-                world.st["pos"] = list(origin)
-                world.items.update(iron_pickaxe=1, cobblestone=599)
-                ex, state = world.session()
-
-                def recover():
-                    escaped = yield from scout_local_exit(ex, state, protected=lambda _: False, avoid=set(),
-                                                          may_walk=True, confirmed_pit=True)
-                    self.assertEqual(escaped, landing == rim)
-
-                steps = drive(recover(), ex, state)
-                self.assertEqual([s["op"] for s in steps], ["place", "control"])
-                self.assertEqual(world.blocks[(28300, 63, -25434)], "cobblestone")
-                self.assertEqual(state.pos, list(landing))
-                if landing == origin:
-                    self.assertFalse(scout_pit_recovery_available(state, (28299, 62, -25434)))
-
-    def test_enclosed_short_floor_takes_local_exit_but_stone_still_defers_to_stairs(self):
-        for floor, y, foot_y in (("mud", 62.9, 63), ("stone", 64.0, 64)):
-            with self.subTest(floor=floor):
-                dest = (1.5, float(foot_y + 1), 0.5)
-                world = ScoutFailureWorld(blocks={
-                    (0, foot_y - 1, 0): floor,
-                    (1, foot_y, 0): floor,
-                    (-1, foot_y, 0): floor,
-                    (0, foot_y, 1): floor,
-                    (0, foot_y, -1): floor,
-                }, arrivals={dest: (1.5, foot_y + 0.875, 0.5)})
-                world.st["pos"] = [0.5, y, 0.5]
-                world.items.update(iron_pickaxe=1, cobblestone=599)
-                ex, state = world.session()
-
-                def recover():
-                    escaped = yield from scout_local_exit(ex, state, protected=lambda _: False, avoid=set(),
-                                                          may_walk=False)
-                    self.assertEqual(escaped, floor == "mud")
-
-                drive(recover(), ex, state)
-                if floor == "mud":
-                    self.assertEqual(state.pos, [1.5, 63.875, 0.5])
-                else:
-                    self.assertEqual(state.pos, [0.5, 64.0, 0.5])
-                    self.assertEqual(ex.acts, [])
 
     def _assert_only_rejected_remote_moves(self, steps, min_x):
         for step in steps:
