@@ -179,6 +179,8 @@ class GoalSpec:
             return ()  # Existing stone stock can replace a lost pick without first crafting a wooden one.
         if self.id == "enchant_item" and enchant_inputs_ready(state, state.st):
             return ()  # Already holding all inputs; don't expand their acquisition chain.
+        if self.id == "lava_bucket" and state.count("bucket"):
+            return tuple(pid for pid in self.prereq_goals if pid != "iron_tools")
         if self.id == "form_obsidian" and not state.count("obsidian") and ruined_portal_site(state) is not None:
             return ()  # Chest loot can unlock the advancement without a diamond pick.
         if self.id == "enter_the_nether":
@@ -556,7 +558,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=15,
         skill="fill_lava_bucket",
-        prereq_goals=("smelt_iron",),
+        prereq_goals=("smelt_iron", "iron_tools"),
         prereq_items=("bucket>=1",),
         done_advancements=("minecraft:story/lava_bucket",),
         done_items=("lava_bucket>=1",),

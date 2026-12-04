@@ -370,7 +370,9 @@ def campaign_tier_exclusions(
     # 用完整台账反向走传递前置；判科技阶段不因中间节点已达成或未入菜单而跳过。
     dependents: dict[str, list[str]] = defaultdict(list)
     for goal in ledger_map.values():
-        for pid in goal.prereq_goals:
+        # An already-held bucket can be filled before the iron-pick phase.
+        prereqs = goal.active_prereqs(state) if goal.id == "lava_bucket" else goal.prereq_goals
+        for pid in prereqs:
             dependents[pid].append(goal.id)
 
     def downstream(*seeds: str) -> set[str]:
@@ -508,6 +510,8 @@ def collect_objective_candidates(
         sleep_now = g.id == "sleep_in_bed" and prereqs_met and immediate_opportunity_ready(g.id, state, status, memo)
         progression_priority = (PICK_RESTORE_PRIORITY if restoring else
                                 diamond_goal_priority(g.id, chain[0].id, state) if diamond_ready else 0)
+        if restoring and focused == {"lava_bucket"}:
+            card_hit("C-1085", "定向取岩浆缺桶且已丢铁镐，将补镐纳入可执行目标")
         if g.id in QUICK_OPPORTUNITY_GOALS and prereqs_met and immediate_opportunity_ready(
             g.id, state, status, memo, animal=g.args_dict.get("animal", "auto"),
         ):

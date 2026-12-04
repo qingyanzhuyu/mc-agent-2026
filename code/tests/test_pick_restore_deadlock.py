@@ -5,7 +5,7 @@ from mcagent.loop import GOAL_MAP, CampaignPlanner, RulePlanner
 from mcagent.loop.goals import goal_opportunity_available, is_goal_achieved
 from mcagent.runtime import State
 from mcagent.skills import base
-
+from mcagent.skills.world_memo import memo_for
 
 _IRON_TOOLS = "minecraft:story/iron_tools"
 _COMPLETED = {_IRON_TOOLS, "minecraft:story/smelt_iron", "minecraft:story/mine_stone",
@@ -41,6 +41,45 @@ def _set_items(state, items):
 class PickRestoreDeadlockTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
+
+    def test_focused_lava_continues_after_furnace_recovery_with_a_lost_pick(self):
+        state = _state(furnace=0, cobblestone=4, stone_sword=1)
+        planner = CampaignPlanner(strategy="rule", target_goal="lava_bucket")
+        planner.rules.completed_advancements.update(_COMPLETED)
+        memo_for(state).record_seen("lava_source", "lava", (4, 64, 0))
+
+        first = planner.select(state, [])
+        self.assertEqual(first.skill.name, "mine_stone")
+        self.assertEqual(first.goal_work_for, "prep_furnace")
+        stocked = {item["name"]: item["count"] for item in state.inventory["items"]}
+        _set_items(state, dict(stocked, furnace=1))
+
+        restore = planner.select(state, [])
+        self.assertFalse(restore.stop_episode)
+        self.assertEqual((restore.skill.name, restore.skill.args["count"]), ("smelt_iron", 3))
+        self.assertFalse(restore.skill.args["async_lease"])
+        _set_items(state, dict(stocked, furnace=1, iron_ingot=3))
+        craft_pick = planner.select(state, []).skill
+        self.assertEqual((craft_pick.name, craft_pick.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
+
+        _set_items(state, dict(stocked, furnace=1, iron_pickaxe=1))
+        smelt_for_bucket = planner.select(state, [])
+        self.assertEqual(smelt_for_bucket.skill.name, "smelt_iron")
+        self.assertEqual(smelt_for_bucket.goal_work_for, "lava_bucket")
+
+        _set_items(state, dict(stocked, furnace=1, iron_pickaxe=1, iron_ingot=3))
+        craft_bucket = planner.select(state, []).skill
+        self.assertEqual((craft_bucket.name, craft_bucket.args["item"]), ("craft_iron_gear", "bucket"))
+        _set_items(state, dict(stocked, furnace=1, iron_pickaxe=1, bucket=1))
+        self.assertEqual(planner.select(state, []).skill.name, "fill_lava_bucket")
+
+    def test_focused_lava_with_empty_bucket_does_not_require_a_pick(self):
+        state = _state(pick=None, furnace=0, bucket=1)
+        planner = CampaignPlanner(strategy="rule", target_goal="lava_bucket")
+        planner.rules.completed_advancements.update(_COMPLETED)
+        memo_for(state).record_seen("lava_source", "lava", (4, 64, 0))
+
+        self.assertEqual(planner.select(state, []).skill.name, "fill_lava_bucket")
 
     def test_campaign_replaces_lost_iron_pick_before_ready_side_goal(self):
         for already_held in (0, 2):
