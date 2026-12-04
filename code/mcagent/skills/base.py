@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import EnvBlocked
 
 if TYPE_CHECKING:  # 只用于类型提示，避免循环导入
     from ..runtime import Executor, State
@@ -108,8 +108,12 @@ def rec(op: str, result: Any = None, **fields: Any) -> dict:
     return {"op": op, **fields, "result": result}
 
 
-class CraftSlotUnavailable(Replan):
-    """Local preflight blocked crafting because no output slot was confirmed."""
+class CraftSlotUnavailable(EnvBlocked):
+    """A confirmed full bag stopped crafting before the output could fit."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, missing_predicate="inventory:space", searched_volume="当前背包及安全腾格选项",
+                         wake_on="inventory_changed")
 
 
 def failure(e: BaseException) -> tuple[str, dict]:
@@ -121,8 +125,7 @@ def failure(e: BaseException) -> tuple[str, dict]:
         if isinstance(cur, ApiError):
             return cur.code, dict(cur.extra)
         cur = cur.__cause__
-    # Keep the existing local replan classification for callers that require the craft.
-    return ("replan" if isinstance(e, CraftSlotUnavailable) else type(e).__name__.lower()), {}
+    return type(e).__name__.lower(), {}
 
 
 class Skill:

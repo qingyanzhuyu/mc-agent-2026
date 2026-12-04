@@ -713,7 +713,7 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
         if state.inventory_dirty:
             return None
         stock = _inv_fingerprint(state.inventory)
-        if error.missing_predicate == "craft_output_slot":
+        if error.missing_predicate == "inventory:space":
             return state.inventory.get("empty_slots"), stock
         return stock
     if wake_on in (

@@ -978,7 +978,7 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
         self.assertEqual(state.count("cobblestone"), 64)
         self.assertEqual(state.count("diamond"), 2)
 
-    def test_full_travel_table_does_not_discard_reserved_or_needed_masonry(self) -> None:
+    def test_full_travel_table_releases_only_unreserved_masonry(self) -> None:
         for cobble, reserve in ((64, 1), (63, 0)):
             with self.subTest(cobble=cobble, reserve=reserve):
                 world = _SlottedCraftWorld({"oak_planks": 5, "stone_bricks": 3, "cobblestone": cobble})
@@ -987,10 +987,16 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
                     book = ReservationBook()
                     self.assertTrue(book.reserve(state, "build", "stone_bricks", reserve))
                     bind_reservation_book(state, book)
-                with self.assertRaises(EnvBlocked):
+                    with self.assertRaises(EnvBlocked):
+                        drive(make("craft_gear", {"item": "crafting_table"}), ex, state)
+                    self.assertEqual(ex.acts, [])
+                    self.assertEqual(state.count("stone_bricks"), 3)
+                else:
                     drive(make("craft_gear", {"item": "crafting_table"}), ex, state)
-                self.assertEqual(ex.acts, [])
-                self.assertEqual(state.count("stone_bricks"), 3)
+                    self.assertEqual(ex.acts, ["drop", "craft"])
+                    self.assertEqual(state.count("stone_bricks"), 0)
+                    self.assertEqual(state.count("crafting_table"), 1)
+                self.assertEqual(state.count("cobblestone"), cobble)
 
     def test_full_travel_table_does_not_keep_replacing_the_diamond_plan(self) -> None:
         world = _SlottedCraftWorld({"oak_planks": 5, "oak_log": 5, "diamond_pickaxe": 1, "bread": 4})

@@ -744,6 +744,11 @@ def _try_craft_spare_pick(
             for action in flow:
                 yield action
                 check_worksite(table_pos)
+        if empty_slot_count(state) == 0:
+            yield from clear_craft_slot_before_request(
+                ex, state, item, state.inventory, can_clear=True,
+                check_safety=lambda: check_worksite(table_pos), target_slots=1,
+            )
         if empty_slot_count(state):
             card_hit("C-801", f"井下补镐合成 {item} 前就地清出空槽")
 
@@ -805,7 +810,7 @@ def _try_craft_spare_pick(
     except (TempStationUnavailable, WorksiteChanged):
         return False
     except (ApiError, Replan) as err:
-        if failure(err)[0] not in _WORKSITE_FAILURES:
+        if isinstance(err, CraftSlotUnavailable) or failure(err)[0] not in _WORKSITE_FAILURES:
             raise
         if iron:
             raise MiningToolUnavailable("井下补造铁镐失败，停止开凿以保留铁镐耐久") from err
@@ -1232,7 +1237,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                             # §4.2: clear only the confirmed thin layer, not its supporting tread.
                             snow_pos = list(origin)
                             card_hit("C-1109", "凿阶回中后清掉可能挡住下挖射线的脚下薄雪")
-                            cleared = yield from dig_cut(status, origin, snow_pos, False, None, retry=True)
+                            cleared = yield from dig_cut(status, origin, snow_pos, "snow", False, None, retry=True)
                             yield rec("dig", cleared, pos=snow_pos, collect=False)
                             if cleared.get("interrupted_by") or cleared.get("dimension_changed"):
                                 raise Replan("清理脚下薄雪中断或切换维度")
