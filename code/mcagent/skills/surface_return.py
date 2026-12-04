@@ -1148,13 +1148,13 @@ class ReturnToSurface(Skill):
                 # Replan one individual tread from the observed landing.
                 allow_batch = cell == route[-1].dest
                 continue
-            if not route and obstruction is not None and column not in tried_cut_pillars:
+            reconnect = search.open_route(cell, reconnect=True)[0] if not route and mine.known else ()
+            if not (route or reconnect) and obstruction is not None and column not in tried_cut_pillars:
                 tried_cut_pillars.add(column)
                 stock = steps.pick_stock(state)
                 limit = steps.cut_pillar_limit(state, cell, stock)
                 if (limit >= steps.MIN_PILLAR_RISE and not state.inventory_dirty
                         and steps.pillar_threat_clear(st)
-                        and not (mine.known and search.open_route(cell, reconnect=True)[0])
                         and (pillar := _cut_pillar_exit(ex, state, cell, limit, stock, mine.known))):
                     dest, cut_top = pillar
                     if dest[1] - cell[1] < steps.CUT_PILLAR_MIN_RISE:
@@ -1173,7 +1173,7 @@ class ReturnToSurface(Skill):
             last_link = False
             if not route:
                 stock = steps.pick_stock(state)
-                candidates = search.new_stairs(cell, stock)
+                candidates = () if reconnect else search.new_stairs(cell, stock)
                 ready = next((step for step in candidates if not step.hard or steps.has_exit_pick(stock, step.hard)), None)
                 if ready is not None:
                     route = (ready,)
@@ -1184,9 +1184,13 @@ class ReturnToSurface(Skill):
                         station = _worksites(ex, state, st, hard, mine)
                         job = station.at(cell, actual=True)
                     if job is None:
-                        route, job, _ = search.open_route(cell, reconnect=True, worksite=station.at if station else None)
-                        if route:
-                            card_hit("C-105", "沿核验短路回连补镐工位" if job else "沿核验短路回连上行阶梯")
+                        if reconnect:
+                            route = reconnect
+                            card_hit("C-1004", "开凿前优先走已核验的回连路接旧矿梯")
+                        elif station is not None:
+                            route, job, _ = search.open_route(cell, reconnect=True, worksite=station.at)
+                            if route:
+                                card_hit("C-105", "沿核验短路回连补镐工位" if job else "沿核验短路回连上行阶梯")
                 if not route and job is None and (trip := mine.return_trip) is not None and trip[0] == cell:
                     mine.return_trip = None
                     if steps.capable_picks(stock, trip[2]):

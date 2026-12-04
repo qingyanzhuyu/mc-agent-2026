@@ -343,6 +343,12 @@ def record_mine_trail(
                 if len(previous.waypoints) <= len(route):
                     log.trails.remove(previous)
                     break
+        # The promoted route supersedes any live escape prefix it fully covers.
+        for previous in tuple(log.trails):
+            if (not previous.dry_reentry and not previous.shelter and previous.return_end == -1
+                    and len(previous.waypoints) <= len(route)
+                    and all(block_cell(a) == block_cell(b) for a, b in zip(previous.waypoints, route))):
+                log.trails.remove(previous)
         target = memo_for(state).nearest_iron_for_mine_tail(route[-1], dimension=scope[0], radius=_IRON_TAIL_RADIUS)
         log.trails.append(_MineTrail(route, now, dry_reentry=True, ore_target=target[0] if target else None))
     elif joined_tail is not None and not joined_tail.dry_reentry:

@@ -10,7 +10,7 @@ from mcagent.skills import mine_return, surface_return
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.survival_farm import PlantSeed
-from mcagent.skills.testing import drive
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 
 
@@ -158,6 +158,31 @@ class CheckpointSurfaceReturnTest(unittest.TestCase):
             drive(surface_return.ReturnToSurface(), ex, state)
         self.assertEqual(block_cell(state.pos), start)
         self.assertNotIn("move_to", ex.acts)
+
+
+class RecordedStairReconnectTest(unittest.TestCase):
+    def test_reconnects_at_y35_through_a_flat_approach_to_the_bent_staircase(self):
+        stair = [(x, 64 - x, 0) for x in range(21)] + [(20, 44 - z, z) for z in range(1, 18)]
+        approach = [(x, 35, 9) for x in range(14, 20)]
+        blocks = {(x, y - 1, z): "stone" for x, y, z in stair + approach}
+        blocks.update({(x, y + 4, z): "stone" for x, y, z in stair[1:] + approach})
+        # A shorter but unnecessary excavated tread is available next to the starting cell.
+        blocks.update({(14, y, 10): "stone" for y in range(35, 39)})
+        world = GridWorld(pos=(14.5, 35, 9.5), blocks=blocks,
+                          items={"stone_pickaxe": 1, "cobblestone": 64})
+        ex, state = world.session()
+        points = [(x + 0.5, y, z + 0.5) for x, y, z in stair]
+        mine_return.record_mine_trail(state, points, scope=state.world_scope(), dry_descent=True)
+        surface_return.remember_underground(state)
+
+        records = drive(surface_return.ReturnToSurface(), ex, state)
+
+        moves = [block_cell(req["pos"]) for op, req in world.calls if op == "move_to"]
+        self.assertEqual(moves[:len(approach)], [*approach[1:], (20, 35, 9)])
+        self.assertIn((20, 44, 0), moves)
+        self.assertFalse({"dig", "place"}.intersection(ex.acts))
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(block_cell(state.pos), stair[0])
 
 
 class SurfaceReturnHandoffTest(unittest.TestCase):

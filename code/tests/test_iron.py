@@ -33,7 +33,9 @@ from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.iron_trip import MIN_EXIT_USES, SURFACE_RETRY_Y
 from mcagent.skills.landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
-from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, return_to_surface_from_mine
+from mcagent.skills.mine_return import (
+    MINE_TRAILS, record_mine_trail, recorded_mine_waypoints, return_to_surface_from_mine,
+)
 from mcagent.skills.mine_shaft import (
     branch_mine_level, column_has_water, horizontal_step, navigate_to_shaft, safe_horizontal_cell,
     plug_or_detour_water,
@@ -791,6 +793,9 @@ class MineStairRetreatTests(unittest.TestCase):
         move = world.move_to
 
         def move_and_open_new_cut(*args, pos, **kwargs):
+            if block_cell(pos) == fork and block_cell(world.st["pos"]) == approach:
+                self.assertTrue(any(tuple(map(block_cell, trail)) == ((0, 26, -1), approach)
+                                    for trail in recorded_mine_waypoints(state)))
             receipt = move(*args, pos=pos, **kwargs)
             if block_cell(pos) == tip:
                 # Script a side column becoming available after the first pass through the fork.

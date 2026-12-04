@@ -4116,6 +4116,12 @@ class SmeltIron(Skill):
                     card_hit("C-574", "回退后沿已封洞口的正交方向确认下阶")
                 blocked_heading = None
                 waypoints.append(dest)
+                previous = waypoints[-2]
+                if (dest[1] < previous[1] and _stair_edge(block_cell(previous), block_cell(dest))
+                        and state.world_scope() == trail_scope and state.st.get("alive") is not False):
+                    # Extend the live escape trail without replaying the whole prefix on each landing.
+                    record_mine_trail(state, (previous, dest), scope=trail_scope, extend=True, dry_descent=True)
+                    card_hit("C-1004", "探铁确认下阶后立即续记实走矿道")
                 completed_steps += 1
                 if high_shaft:
                     old_limit = _prospect_step_limit(start_y, long_trip, high_shaft=False)
