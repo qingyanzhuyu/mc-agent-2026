@@ -519,7 +519,7 @@ class BuriedBiomeNavigationTests(unittest.TestCase):
         ):
             drive(goto_known_landmark_or_biome(ex, state, "lush_caves", allow_excavate=True), ex)
         self.assertEqual(dig.call_args.args[1:], (route, target))
-        self.assertIs(dig.call_args.kwargs["underground"], True)
+        self.assertIs(dig.call_args.kwargs["horizontal_only"], True)
         self.assertEqual([tuple(map(math.floor, m["pos"])) for op, m in world.calls if op == "move_to"], route[1:])
 
     def test_geode_fingerprint_completes_a_supported_route_through_the_roof(self):

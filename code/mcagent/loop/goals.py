@@ -30,7 +30,7 @@ from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
 from ..skills.recipes import RECIPES
-from ..skills.sightline import block_cell, block_center, eye_to_block_dist, feet_pos
+from ..skills.sightline import block_center, eye_to_block_dist, feet_pos
 from ..skills.string_gather import string_source_observed
 from ..skills.strider_supply import strider_rod_supplied, strider_saddle_supplied
 from ..skills.survival_camp import (
@@ -2513,10 +2513,9 @@ def goal_opportunity_available(
         if not (type(armor) in (int, float) and 6 <= armor <= 20
                 and not state.inventory_dirty and iron_pick_count(state)):
             known = memo_for(state) if memo is None else memo
-            if not (goal.id == "minecraft_trials_edition" and _trial_tunnel_opportunity(state, known)):
-                if goal_landmarks_satisfied(goal, known, state=state):
-                    card_hit("C-638", f"暂缓已有地标的 {goal.id}：等待当前护甲值 ≥6 和铁级镐")
-                return False
+            if goal_landmarks_satisfied(goal, known, state=state):
+                card_hit("C-638", f"暂缓已有地标的 {goal.id}：等待当前护甲值 ≥6 和铁级镐")
+            return False
     if goal.id == "summon_iron_golem":
         if not golem_opportunity_ready(state, completed_advs, memo=memo):
             return False  # This opportunity never expands into a mining/smelting prerequisite.
@@ -2744,25 +2743,6 @@ def goal_defers_to_smelting(
 
 _RISKY_LANDMARKS = frozenset({"trial_chambers", "trial_vault_ominous", "pillager_outpost", "deep_dark", "ancient_city"})
 _NEARBY_LANDMARK_RADIUS = 128.0
-
-
-def _trial_tunnel_opportunity(state: State, memo: Any) -> bool:
-    st = state.st
-    pos = st.get("pos")
-    if (not pos or pos[1] > 24 or state.world_scope()[0] != "overworld" or state.hp < 14
-            or state.safety_intent or st.get("on_ground") is False
-            or best_pickaxe(state) not in STONE_OR_BETTER_PICKS
-            or not safe_for_night_work(state, st, clear_dist=8, min_hp=14)):
-        return False
-    from ..skills.surface_return import confirmed_surface
-
-    # Ranking uses cached evidence only; excavation must independently confirm a roof and dry footing.
-    x, y, z = block_cell(pos)
-    return confirmed_surface(state) != (x, y, z) and any(
-        (cell[0] - x) ** 2 + (cell[2] - z) ** 2 <= 96 ** 2
-        and not memo.is_blocked(cell, dimension="overworld", category="landmark")
-        for cell in memo.landmarks("trial_chambers", dimension="overworld")
-    )
 
 
 def _locality_bonus_multiplier(
@@ -3350,13 +3330,8 @@ def survival_readiness_multiplier(
 
     mult = 1.0
 
-    # (a) Nearby trial entry needs no combat equipment; other risky goals keep the readiness gate.
-    if (step_goal.id == root_goal.id == "minecraft_trials_edition"
-            and not any(adv in completed_advs for adv in root_goal.done_advancements)
-            and _trial_tunnel_opportunity(state, resolved_memo)):
-        card_hit("C-705", "低处持镐且 96 格内有试炼密室，提权只需踏入的探索目标")
-        mult *= 1.6
-    elif not betsy_ready and not (has_sword and has_food_reserve) and root_goal.id in _EARLY_RISKY_ROOT_GOALS:
+    # (a) Early Readiness Gate
+    if not betsy_ready and not (has_sword and has_food_reserve) and root_goal.id in _EARLY_RISKY_ROOT_GOALS:
         mult *= 0.35
 
     # (b) Post-Iron Survival Foundation Gate
@@ -3596,7 +3571,6 @@ def rank_actionable_goals(
                 node, state, status if status is not None else state.snapshot(), resolved_memo,
                 completed_advs=completed_advs,
             )
-            and not (node.id == g.id == "minecraft_trials_edition" and _trial_tunnel_opportunity(state, resolved_memo))
             for node in chain
         ):
             if core_active:

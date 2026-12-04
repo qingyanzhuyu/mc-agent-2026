@@ -11,8 +11,8 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .field import scan_blocks
 from .items import AIR, NAV_FAIL_CODES, SOLID_SUPPORT, bare, total_placeable
-from .mine_return import _ceiling_cells, _ceiling_has, record_mine_trail, recorded_mine_waypoints
-from .mine_shaft import horizontal_step, safe_horizontal_cell, saved_shaft_route, shaft_waypoints
+from .mine_return import record_mine_trail
+from .mine_shaft import horizontal_step, safe_horizontal_cell, shaft_waypoints
 from .mining import (
     SURFACE_MINE_COVER, MineStepUnsafe, MiningToolUnavailable, _CLEAR_WITH_COVER, _footing,
     _safe_footing, dry_footing, matches_fluid, mine_step, safe_mine_column,
@@ -23,7 +23,6 @@ from .night_shelter import safe_for_night_work
 from .observations import observe_block
 from .reach_check import _protected
 from .sightline import Cell, block_cell, can_reach_block, can_see_block, feet_pos
-from .terrain_scan import OCCLUDED
 from .world_memo import STRUCTURE_FINGERPRINTS, memo_for
 
 CAVE_LANDMARK_FINGERPRINTS = {
@@ -54,10 +53,7 @@ _ROOM_SHELL = {
 _SOLID = SOLID_SUPPORT.union(_ROOM_SHELL["trial_chambers"], _ROOM_SHELL["stronghold"])
 _CAVE_SOLID = _SOLID.union(*(_ROOM_SHELL[kind] for kind in CAVE_LANDMARK_FINGERPRINTS))
 _TURNS = ((1, 0), (0, 1), (-1, 0), (0, -1))
-_MAX_ROUTE_CELLS = 384  # 160 horizontal blocks can take 226 cardinal steps, plus the shaft.
-_SEGMENT_CELLS = 32
-_CHECKPOINT_CELLS = 8
-_UNDERGROUND_Y = 24
+_MAX_ROUTE_CELLS = 192
 _MAX_ROOF_BYPASS = 8
 _MIN_BURIED_DEPTH = 12
 _FINGERPRINT_SCAN_HEIGHT = 14
@@ -120,30 +116,20 @@ def access_route(
 
 
 def nearby_shaft_route(state: State, kind: str, target: Cell) -> tuple[Cell, ...]:
-    def close_enough(low: Cell) -> bool:
-        return (low[1] <= _UNDERGROUND_Y and -4 <= low[1] - target[1] <= 48
-                and math.hypot(low[0] - target[0], low[2] - target[2]) <= 160)
-
     shaft = memo_for(state).get_mine_shaft()
-    if shaft is not None and close_enough(low := block_cell(shaft["lowest_pos"])):
-        route = tuple(saved_shaft_route(shaft) or shaft_waypoints(state, shaft, target_y=low[1]))
-        if _connected(route) and route[-1] == low:
-            if kind in CAVE_LANDMARK_FINGERPRINTS and low[1] >= 20 and 0 <= low[1] - target[1] <= 2:
-                card_hit("C-696", f"{kind} 复用 Y={low[1]} 的同层矿井")
-            return route
-    routes = (tuple(map(block_cell, trail)) for trail in recorded_mine_waypoints(state)
-              if trail and close_enough(block_cell(trail[-1])))
-    return min((route for route in routes if _connected(route)),
-               key=lambda route: math.dist(route[-1], target), default=())
-
-
-def underground_start(ex: Executor, current: Cell, target: Cell) -> bool:
-    """Low altitude alone is not proof of a cave on a void island."""
-    return (current[1] <= _UNDERGROUND_Y
-            and math.hypot(current[0] - target[0], current[2] - target[2]) <= 128
-            and _ceiling_has(ex, _ceiling_cells(*current),
-                             lambda name: name in _SOLID or name in (OCCLUDED, "bedrock"),
-                             opaque_roof=True) is True)
+    if shaft is None:
+        return ()
+    low = block_cell(shaft["lowest_pos"])
+    # Cave landmarks can match an existing mine level above the structure-only cutoff.
+    if (low[1] >= 20 and kind not in CAVE_LANDMARK_FINGERPRINTS
+            or not 0 <= low[1] - target[1] <= 2 or math.dist(low, target) > 64):
+        return ()
+    route = tuple(shaft_waypoints(state, shaft, target_y=low[1]))
+    if route[-1] != low or not _connected(route):
+        return ()
+    if low[1] >= 20:
+        card_hit("C-696", f"{kind} 复用 Y={low[1]} 的同层矿井")
+    return route
 
 
 def _center(cell: Cell) -> list[float]:
@@ -303,7 +289,7 @@ class BuriedTravel:
         return index + 1 < len(route)
 
     def excavate(
-        self, route: list[Cell], target: Cell | None = None, *, underground: bool = False,
+        self, route: list[Cell], target: Cell | None = None, *, horizontal_only: bool = False,
     ) -> Generator[dict, None, None]:
         ex, state, kind = self.ex, self.state, self.kind
         geode = kind == "amethyst_geode"
@@ -320,15 +306,8 @@ class BuriedTravel:
             heading = (_TURNS.index((b[0] - a[0], b[2] - a[2])) + 1) % len(_TURNS)
         complete = False
         resumable = True
-        start_len = saved_len = len(route)
-        marked_descent = False
         detour: list[Cell] = []
         skipped_scan = False
-
-        def save_route(*, complete: bool = False) -> None:
-            nonlocal saved_len
-            memo.record_landmark(kind, target, meta={"access_route": tuple(route), "access_complete": complete})
-            saved_len = len(route)
 
         def before_action(st: dict, cut: Cell | None) -> None:
             if self.check(st) != route[-1]:
@@ -355,7 +334,7 @@ class BuriedTravel:
                     yield step
 
         try:
-            while True:
+            while len(route) < _MAX_ROUTE_CELLS:
                 here = route[-1]
                 if geode:
                     # Shell fingerprints can crowd reachable clusters out of a mixed scan.
@@ -369,7 +348,7 @@ class BuriedTravel:
                         card_hit("C-670", "阶梯上已能安全触达成熟簇，停止开路")
                         return
                 hits = []
-                scan_in_range = here[1] <= target[1] + _FINGERPRINT_SCAN_HEIGHT
+                scan_in_range = horizontal_only or here[1] <= target[1] + _FINGERPRINT_SCAN_HEIGHT
                 if scan_in_range and (not geode or here[1] <= target[1] + 2):
                     hits = scan_blocks(ex, state, types=FINGERPRINTS[kind], radius=10, verify=False)["blocks"]
                 elif not scan_in_range and not skipped_scan:
@@ -383,23 +362,14 @@ class BuriedTravel:
                     complete = True
                     card_hit("C-415", f"{kind} 已踏入有支撑净空的结构入口，停止开挖")
                     return
-                if len(route) >= _MAX_ROUTE_CELLS:
-                    raise self.blocked("已达地下结构通路的最大阶梯长度")
-                if underground and len(route) - start_len >= _SEGMENT_CELLS:
-                    card_hit("C-705", f"{kind} 已到本趟掘进上限，保留入口至新落脚点供下一趟续挖")
-                    raise self._access_error("本段地下掘进已到步数上限，可沿已确认的通路续挖",
-                                             2.0, route_failed=False)
                 landing = None
-                surface = len(route) <= 3 and not underground
+                surface = len(route) <= 3 and not horizontal_only
                 # Once a fingerprint is in scan range, a breach may be the room entrance.
                 seal_incidental_caves = kind in CAVE_LANDMARK_FINGERPRINTS and not hits
-                if not detour and y > target[1]:
-                    turns = _TURNS[heading:] + _TURNS[:heading]
-                    if underground:
-                        turns = sorted(turns, key=lambda d: abs(x + d[0] - target[0]) + abs(z + d[1] - target[2]))
-                    else:
-                        turns = sorted(turns,
-                                       key=lambda d: (x + d[0] - target[0]) ** 2 + (z + d[1] - target[2]) ** 2)
+                if not detour and not horizontal_only and y > target[1]:
+                    # Keep the previous turn order to break equal horizontal distances.
+                    turns = sorted(_TURNS[heading:] + _TURNS[:heading],
+                                   key=lambda d: (x + d[0] - target[0]) ** 2 + (z + d[1] - target[2]) ** 2)
                     last_unsafe = None
                     for dx, dz in turns:
                         candidate = (x + dx, y - 1, z + dz)
@@ -420,11 +390,6 @@ class BuriedTravel:
                             last_unsafe = err
                             continue
                         landing = candidate
-                        if (underground and not marked_descent
-                                and abs(candidate[0] - target[0]) + abs(candidate[2] - target[2])
-                                < abs(x - target[0]) + abs(z - target[2])):
-                            card_hit("C-705", f"{kind} 从地下沿接近指纹的安全方向下阶")
-                            marked_descent = True
                         if last_unsafe is not None:
                             card_hit("C-637", f"{kind} 开阶失败后仍在安全原脚格，换向下阶成功")
                         elif (dx, dz) != _TURNS[heading]:
@@ -461,8 +426,7 @@ class BuriedTravel:
                 route.append(landing)
                 visited.add(landing)
                 supports.add((landing[0], landing[1] - 1, landing[2]))
-                if underground and len(route) - saved_len >= _CHECKPOINT_CELLS:
-                    save_route()
+            raise self.blocked("已达地下结构通路的最大阶梯长度")
         except MiningToolUnavailable as err:
             raise self.blocked(str(err), route_failed=False) from err
         except MineStepUnsafe as err:
@@ -473,13 +437,11 @@ class BuriedTravel:
             raise
         finally:
             if state.world_scope() == self.scope and _connected(route):
-                # An underground branch can extend a known exit but cannot assert a new surface entry.
-                surface_entry = not underground and (not geode or route[0][1] >= GEODE_UNDERGROUND_Y)
+                # A geode branch can extend a known exit, but never asserts a new surface entry underground.
+                surface_entry = not geode or route[0][1] >= GEODE_UNDERGROUND_Y
                 record_mine_trail(state, route, scope=self.scope, dry_descent=True, surface_entry=surface_entry,
-                                  extend=underground or not surface_entry, allow_level=underground or not surface_entry)
-                if resumable and (complete or len(route) != saved_len):
-                    save_route(complete=complete)
-                elif not resumable:
-                    if saved_len > start_len:
-                        memo.record_landmark(kind, target, meta={"access_route": None, "access_complete": False})
+                                  extend=not surface_entry, allow_level=not surface_entry)
+                if resumable:
+                    memo.record_landmark(kind, target, meta={"access_route": tuple(route), "access_complete": complete})
+                else:
                     card_hit("C-674", f"{kind} 开凿死路的已走台阶只保留作返程")
