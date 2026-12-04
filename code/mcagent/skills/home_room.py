@@ -1,7 +1,7 @@
 """Persistent Overworld room: one entrance and reserved fixture cells off the stairs."""
 from dataclasses import dataclass, field
 from itertools import pairwise
-from math import hypot
+from math import dist, hypot
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
@@ -211,7 +211,8 @@ def home_approach(ex, state, entry, anchor, check, *, prefix=()):
     from .mine_return import is_in_known_mine, return_to_surface_from_mine
     from .mine_shaft import saved_shaft_route
 
-    here = block_cell(check()['pos'])
+    st = check()
+    here = block_cell(st['pos'])
     if here == anchor:
         return
     shaft = memo_for(state).get_mine_shaft()
@@ -222,17 +223,32 @@ def home_approach(ex, state, entry, anchor, check, *, prefix=()):
         raise Replan('未保存通往室内据点的矿梯')
     end = route.index(anchor)
     if here not in route:
-        if is_in_known_mine(state, check()['pos'], require_record=True):
+        if is_in_known_mine(state, st['pos'], require_record=True):
             yield from return_to_surface_from_mine(ex, state)
-            here = block_cell(check()['pos'])
+            st = check()
+            here = block_cell(st['pos'])
         if here not in route:
-            if not dry_footing(ex, entry, SOLID_SUPPORT, allow_cover=True):
-                raise Replan('返家前未确认井口落脚')
+            entry_pos = foot_center(entry)
+            entry_checked = dist(st['pos'], entry_pos) <= 24
+
+            def check_entry():
+                if not dry_footing(ex, entry, SOLID_SUPPORT, force=True, allow_cover=True):
+                    raise Replan('返家前未确认井口落脚')
+
+            if entry_checked:
+                check_entry()
+
             def on_hop(st):
+                nonlocal entry_checked
                 check(st)
+                # Verify the loaded entrance before the exact hop can target it.
+                if not entry_checked and dist(st['pos'], entry_pos) <= 16:
+                    card_hit('C-1290', '远距返家分段接近后，才鲜读井口实底与净空')
+                    check_entry()
+                    entry_checked = True
                 return False
 
-            yield from move_segmented(ex, state, foot_center(entry), rng=0, max_hops=18,
+            yield from move_segmented(ex, state, entry_pos, rng=0, max_hops=18,
                                       shore_on_wet=False, reached=on_hop)
             here = block_cell(check()['pos'])
     if here not in route:

@@ -82,7 +82,7 @@ from ..skills.shelter_work import (
 )
 from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH, TEMP_STATION_REACH,
-    block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells,
+    block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, foot_center, voxel_line_cells,
 )
 from ..skills.spawn_shelter import recorded_spawn_shelter, spawn_shelter_shell_cells
 from ..skills.survival import _on_ground
@@ -5026,18 +5026,6 @@ class CraftGear(Skill):
                     yield from finish_gear(tpos, avoid_on_timeout=True)
             return True
 
-        from ..skills.home_room import active_home, ensure_home_fixture
-
-        if (room := active_home(state, st)) is not None and local_pick is None and (
-                not night_starter or block_cell(st["pos"]) == room.stand):
-            table = yield from ensure_home_fixture(ex, state, room, "crafting_table", reserve_planks=p_need)
-            st = state.snapshot()
-            if table is not None and not skip_cooled_table(table) and (
-                    yield from reuse_local_table(list(table), verify_landing=True)):
-                card_hit("C-1241", "常规工具合成回室内据点，不另放临时台")
-                return
-            raise suspend_gear_table(state, st, target)
-
         def reachable_local_table(now: dict, *, recovering: bool = False) -> list | None:
             nearby = sorted(
                 (dist, pos) for row in valid_tables if tuple(pos := row["pos"]) not in skipped_tables
@@ -5060,11 +5048,48 @@ class CraftGear(Skill):
                     return pos
             return None
 
+        from ..skills.home_room import active_home, ensure_home_fixture
+
+        room = active_home(state, st) if local_pick is None else None
+        if room is not None and night_starter and block_cell(st["pos"]) != room.stand:
+            room = None
+
         # 先复用眼前的台，不让同一批候选里的高处旧台触发返表。
         # 涉水时即使眼距够也不备料，交给下面的接近路径先尝试登岸。
         if not nav._wet(st) and (tpos := reachable_local_table(st)) is not None:
-            if (yield from reuse_local_table(tpos)):
+            fixed_table = room is not None and tuple(tpos) == room.crafting_table
+            if (yield from reuse_local_table(tpos, verify_landing=fixed_table)):
+                if room is not None and not fixed_table:
+                    card_hit("C-1290", "复用眼前工作台，不为常规合成返家")
                 return
+
+        if room is not None:
+            if not room.contains(st["pos"]) and math.dist(st["pos"], foot_center(room.entry)) > 32:
+                card_hit("C-1290", "据点超出常规合成返家距离，继续就地找台或摆台")
+            else:
+                epoch, health, hurt_at = ex._preempt_epoch, state.hp, state.last_hurt_at
+                try:
+                    table = yield from ensure_home_fixture(ex, state, room, "crafting_table", reserve_planks=p_need)
+                except (CraftWindowFault, EnvBlocked):
+                    raise
+                except Replan as exc:
+                    code, extra = failure(exc)
+                    if code == "interrupted" or any(extra.get(k) for k in ("interrupted_by", "cause", "dimension_changed")):
+                        raise
+                    st, _ = _refresh_stance(ex, state)
+                    if (ex._preempt_epoch != epoch or _table_world(state, st) != table_world
+                            or state.hp < health or state.last_hurt_at > hurt_at
+                            or (state.safety_intent or {}).get("severity") == "urgent"
+                            or not local_placement_allowed(st) or shelter_at_stance(state, st) is not None):
+                        raise
+                    table = None
+                else:
+                    st = state.snapshot()
+                if table is not None and not skip_cooled_table(table) and (
+                        yield from reuse_local_table(list(table), verify_landing=True)):
+                    card_hit("C-1241", "常规工具合成回室内据点，不另放临时台")
+                    return
+                card_hit("C-1290", "室内固定台不可用，恢复常规就地合成流程")
 
         def on_local_level(pos: list) -> bool:
             cur = st.get("pos") or state.pos
