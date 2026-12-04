@@ -23,7 +23,7 @@ from mcagent.skills.mine_shaft import (
 )
 from mcagent.skills.recipes import _record_window_failure
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.string_gather import GatherString, string_source_observed
+from mcagent.skills.string_gather import GatherString, _stand_near, string_source_observed
 from mcagent.skills.survival_camp import SleepInBed
 from mcagent.skills.survival_farm import BreedAnimal
 from mcagent.skills.testing import GridWorld, drive
@@ -655,6 +655,25 @@ class Sprint2GatherStringLeadTests(unittest.TestCase):
                     self.assertEqual(state.count("string"), 1)
                     moves = [args["pos"] for action, args in world.calls if action == "move_to"]
                     self.assertEqual(moves, [[x + 0.5, 64 + x * slope, 0.5] for x in range(1, 11)])
+
+    def test_gathers_ceiling_web_from_two_blocks_below_in_a_mine_corridor(self):
+        web = (6, 6, 1)
+        blocks = {(x, y, z): "granite" for x in range(7) for y in (3, 7) for z in (0, 1)}
+        blocks[web] = "cobweb"
+        world = _StringWebWorld(pos=(0.5, 4, 1.5), blocks=blocks, items={"stone_sword": 1})
+        world.st.update(dimension="overworld", is_day=False)
+        ex, state = world.session()
+        memo_for(state).record_landmark("mineshaft", web)
+        stand = (5.5, 4, 1.5)
+
+        self.assertIsNone(_stand_near(ex, state.snapshot(), web, reach_web=False))
+        self.assertEqual(_stand_near(ex, state.snapshot(), web, reach_web=True), stand)
+
+        drive(GatherString(count=1), ex, state)
+
+        self.assertEqual(tuple(world.st["pos"]), stand)
+        self.assertNotIn(web, world.blocks)
+        self.assertEqual(state.count("string"), 1)
 
 
 if __name__ == "__main__":
