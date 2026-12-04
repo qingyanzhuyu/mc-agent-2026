@@ -1865,11 +1865,101 @@ def _water_landing(ex: "Executor", state: "State", st: dict, dim: str) -> tuple[
     return st, nav_control.on_dry_ground(ex, st)
 
 
+def _shallow_tunnel_inlet(ex: "Executor", st: dict, cache: Any, dim: str, feet: Cell) -> Cell | None:
+    """Find a single falling-water feed that can be capped above walking height."""
+    pos = _valid_vec3(st.get("pos"))
+    if (pos is None or block_cell(pos) != feet or st.get("on_ground") is not True
+            or st.get("in_water") is not True or st.get("submerged") is not False or st.get("in_vehicle")):
+        return None
+    x, y, z = feet
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        ((x + dx, h, z + dz) for dx in range(-2, 3) for dz in range(-2, 3) for h in range(y - 1, y + 3)),
+        reason="核验浅水矿道的唯一来水与封堵后的净空", need_props=True, fresh=True, opaque=False,
+    )
+
+    def level(cell: Cell) -> str:
+        block = read(cell)
+        if _covered_block_name(block) not in ("water", "flowing_water"):
+            return ""
+        return str((block.get("properties") or {}).get("level"))
+
+    if (level(feet) not in ("1", "2", "3", "4", "5", "6", "7")
+            or _covered_block_name(read((x, y - 1, z))) not in SOLID_SUPPORT
+            or _covered_block_name(read((x, y + 1, z))) not in _COVERED_AIR
+            or _covered_block_name(read((x, y + 2, z))) not in SOLID_SUPPORT):
+        return None
+    inlet = None
+    falling = ("8", "9", "10", "11", "12", "13", "14", "15")
+    for dx, dz in _CARDINALS:
+        side = (x + dx, y, z + dz)
+        if _covered_block_name(read(side)) in SOLID_SUPPORT:
+            continue
+        if inlet is not None or level(side) not in falling:
+            return None
+        inlet = side
+    if inlet is None:
+        return None
+    ix, _, iz = inlet
+    if (level((ix, y + 1, iz)) not in falling
+            or _covered_block_name(read((ix, y - 1, iz))) not in SOLID_SUPPORT):
+        return None
+    cap = (ix, y + 2, iz)
+    if (_covered_block_name(read(cap)) not in _WATER_BLOCKS or is_protected_cell(cap)
+            or nav.overlaps_player_aabb(pos, cap)):
+        return None
+    # No side feed can replace the falling column immediately below the cap.
+    # Its solid neighbor also supplies a placement face without filling either tread cell.
+    for dx, dz in _CARDINALS:
+        lower = _covered_block_name(read((ix + dx, y + 1, iz + dz)))
+        upper = _covered_block_name(read((ix + dx, y + 2, iz + dz)))
+        if lower not in SOLID_SUPPORT and (lower not in _COVERED_AIR or upper not in SOLID_SUPPORT):
+            return None
+    if can_reach_block(ex, st, cap, reach=PLACE_EYE_REACH, passable=_COVERED_CLEAR,
+                       reject_waterlogged=True, read_block=lambda cell: read(cell) or {}):
+        return cap
+    return None
+
+
+def _cap_shallow_tunnel(
+    ex: "Executor", state: "State", st: dict, cache: Any, dim: str, feet: Cell,
+) -> Generator[dict, None, dict | None]:
+    scope = state.world_scope()
+    cap = _shallow_tunnel_inlet(ex, st, cache, dim, feet)
+    if cap is None:
+        return None
+    state.refresh_inventory(ex.client)
+    if not total_placeable(state):
+        return None
+    latest = _refresh_status(ex, state)
+    if (state.world_scope() != scope or not _water_escape_active(latest, dim)
+            or latest.get("pos") != st.get("pos") or latest.get("in_water") is not True
+            or latest.get("submerged") is not False or latest.get("on_ground") is not True
+            or latest.get("in_vehicle") or latest.get("sneaking") != st.get("sneaking")):
+        raise Replan("堵水前站位变化，重新确认脱险路线")
+
+    item, target = pick_placeable(state), list(cap)
+    card_hit("C-1065", "干岸寻路失败，封住已核验的唯一落水入口，保留两格净空")
+    placed = yield from _exec_step(
+        "place", lambda: ex.place(item, pos=target, stop_on=("hurt", "death"), retries=0),
+        on_ok=lambda: cache.invalidate(cap, dimension=dim), item=item, pos=target, reason="cap_shallow_water_inlet",
+    )
+    for attempt in range(7):
+        if attempt:
+            time.sleep(0.25)
+        st = _refresh_status(ex, state)
+        if state.world_scope() != scope or not _water_escape_active(st, dim) or st.get("in_vehicle"):
+            raise Replan("堵水后脱险处境已变化")
+        if not placed or st.get("submerged") or (st.get("in_water") is False and st.get("on_ground") is True):
+            break
+    return st
+
+
 def _approach_shore(
     ex: "Executor", state: "State", st: dict, cache: Any, dim: str, shore: Cell, tried_shores: set[Cell], *,
     covered: bool, keep_tread: bool, try_control: bool, under_hostile_fire: bool, stop_on: tuple[str, ...],
     retry_busy: Optional[Callable[[], bool]] = None,
-) -> Generator[dict, None, tuple[dict, Cell]]:
+) -> Generator[dict, None, tuple[dict, Cell, str]]:
     pos = _valid_vec3(st.get("pos"))
     climbable = pos is not None and shore[1] <= block_cell(pos)[1] + 1
     surface = bool(st.get("in_water") and st.get("submerged") is False)
@@ -1893,10 +1983,10 @@ def _approach_shore(
             card_hit("C-365", "无更宽的岸格，仍尝试按键攀登唯一窄岸")
         climbed = yield from nav_control.control_shore_climb(ex, state, shore, inland=not (keep_tread or narrow))
         if climbed is not None:
-            return (state.snapshot() if climbed else _refresh_status(ex, state)), shore
+            return (state.snapshot() if climbed else _refresh_status(ex, state)), shore, ""
         st = state.snapshot()
         if not _water_escape_active(st, dim) or not (st.get("in_water") or st.get("submerged")):
-            return st, shore
+            return st, shore, ""
 
     # Preserve the exact second-cell goal on hostile approaches or unclassified banks.
     pos = _valid_vec3(st.get("pos"))
@@ -1925,11 +2015,11 @@ def _approach_shore(
         card_hit("C-365", "上岸寻路瞄准水线后方已核验干地")
     else:
         card_hit("C-379", "登岸寻路使用精确干燥脚格")
-    yield from _move_to_bounded(
+    code = yield from _move_to_error(
         ex, [target[0] + 0.5, float(target[1]), target[2] + 0.5], rng=rng,
         timeout=timeout, stop_on=stop_on, retry_busy=retry_busy,
     )
-    return _refresh_status(ex, state), shore
+    return _refresh_status(ex, state), shore, code
 
 
 def _board_emergency_boat(ex: "Executor", state: "State", st: dict, cache: Any, dim: str) -> Generator[dict, None, bool]:
@@ -2013,6 +2103,7 @@ def escape_water_to_shore(
     steps_left = max(0, int(max_steps))
     roof_attempted = bank_dug = False
     surface_pulsed = False
+    checked_inlet = False
     boat_attempted = False
     night_open_water = False
     extra_swim_pulses = _NIGHT_SWIM_EXTRA_PULSES
@@ -2284,7 +2375,7 @@ def escape_water_to_shore(
                     card_hit("C-362", "水下有溺水风险，登岸寻路不中断于掉血")
                     stop_on = ("death",)
                 keep_tread = shore in tried_digs or (shore[0], shore[1] - 1, shore[2]) in tried_places
-                st, shore = yield from _approach_shore(
+                st, shore, shore_error = yield from _approach_shore(
                     ex, state, st, cache, dim, shore, tried_shores, covered=covered, keep_tread=keep_tread,
                     try_control=shore_climbable and shore != failed_shore, under_hostile_fire=under_hostile_fire,
                     stop_on=stop_on, retry_busy=retry_busy,
@@ -2293,6 +2384,16 @@ def escape_water_to_shore(
                 landing = yield from finish_shore(approach, advance=not keep_tread)
                 if landing is not None:
                     return landing
+                if (shore_error == "path_not_found" and steps_left and not (checked_inlet or shore_only)
+                        and cur_cell is not None):
+                    checked_inlet = True
+                    after = yield from _cap_shallow_tunnel(ex, state, st, cache, dim, cur_cell)
+                    if after is not None:
+                        st = after
+                        landed = check_landing()
+                        if landed is False:
+                            raise Replan("堵水后未确认干地承重")
+                        return landed is True
                 shore_fails = shore_fails + 1 if shore == failed_shore else 1
                 failed_shore = shore
                 if st.get("submerged") and (covered or under_solid_roof()):
@@ -5463,7 +5564,7 @@ def _flee_hostile(
                 keep_tread = (target[0], target[1] - 1, target[2]) in protected_steps
                 if keep_tread:
                     card_hit("C-367", "避敌水中垫脚后直接登该格上方，避免先游走")
-                st_cur, _ = yield from _approach_shore(
+                st_cur, _, _ = yield from _approach_shore(
                     ex, state, st_cur, cache, dim, target, tried_shores_flee, covered=False, keep_tread=keep_tread,
                     try_control=target != failed_shore, under_hostile_fire=True, stop_on=("death",),
                 )

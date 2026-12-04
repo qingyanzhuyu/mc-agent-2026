@@ -198,6 +198,31 @@ def _unreachable_shore(_dest) -> None:
     raise ApiError("path_not_found", "blocked")
 
 
+def _flooded_tunnel_pocket() -> EscapeWorld:
+    blocks = _basin_blocks(0, 51, 0, radius=0)
+    # A one-block-deep film arrives from a falling column. The dry chamber
+    # behind the wall has a safe floor but no path from the flooded stance.
+    blocks.update({
+        (0, 51, 0): {"name": "water", "properties": {"level": 1}},
+        (0, 53, 0): "diorite",
+        (0, 51, -1): {"name": "water", "properties": {"level": 8}},
+        (0, 52, -1): {"name": "water", "properties": {"level": "8"}},
+        (0, 53, -1): {"name": "water", "properties": {"level": 1}},
+        (0, 50, -2): "stone",
+        (0, 51, -2): "cobblestone",
+        (0, 53, -2): "diorite",
+        (0, 50, -3): "stone",
+        (-1, 52, -1): "air",
+        (-1, 53, -1): "stone",
+        (1, 52, -1): "cobblestone",
+        (1, 53, -1): "water",
+    })
+    world = EscapeWorld(pos=(0.7, 51, 0.7), blocks=blocks, items={"cobblestone": 3},
+                        in_water=True, nearest_hostile={"id": 1, "name": "skeleton", "dist": 10.6})
+    world.on_move = _unreachable_shore
+    return world
+
+
 def _river_bank_world() -> EscapeWorld:
     x, z = -25598, 15390
     blocks = {(x, y, z): name for y, name in enumerate(("water", "water", "air", "air"), start=59)}
@@ -213,6 +238,45 @@ class TestEscapeWater(unittest.TestCase):
 
     def tearDown(self) -> None:
         reset_all_voxel_caches()
+
+    def test_failed_shore_path_drains_single_falling_inlet_above_headroom(self) -> None:
+        world = _flooded_tunnel_pocket()
+        ex, state = world.session()
+
+        def water_update(_seconds: float) -> None:
+            if world.blocks[(0, 53, -1)] == "cobblestone":
+                for cell in ((0, 51, 0), (0, 51, -1), (0, 52, -1)):
+                    world.blocks[cell] = "air"
+                world.st["in_water"] = False
+
+        skill = EmergencyEscape(intent="surface")
+        with patch("mcagent.skills.escape.time.sleep", side_effect=water_update):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["move_to", "place"])
+        self.assertEqual(world.blocks[(0, 53, -1)], "cobblestone")
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_inlet_plug_without_confirmed_drain_is_not_escape(self) -> None:
+        world = _flooded_tunnel_pocket()
+        ex, state = world.session()
+        with patch("mcagent.skills.escape.time.sleep"), self.assertRaisesRegex(Replan, "仍处于水中"):
+            drive(EmergencyEscape(intent="surface"), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "place"])
+
+    def test_inlet_plug_requires_proof_of_a_single_drainable_feed(self) -> None:
+        for cell, block in (
+            ((0, 51, 0), {"name": "water", "properties": {"level": 0}}),
+            ((0, 51, -1), None),
+            ((1, 52, -1), "water"),
+            ((0, 50, 0), "lava"),
+        ):
+            with self.subTest(cell=cell, block=block):
+                world = _flooded_tunnel_pocket()
+                world.blocks[cell] = block
+                ex, state = world.session()
+                ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+                self.assertFalse(ok)
+                self.assertNotIn("place", ex.acts)
 
     def test_trident_flee_turns_to_a_dry_neighbor_on_three_by_three_platform(self) -> None:
         blocks = {
