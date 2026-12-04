@@ -564,14 +564,13 @@ def try_craft_spare_stone_pick(
     ex: Executor, state: State, *, reserved_columns: Collection[tuple[int, int]] = (),
     surface_spare: bool = False, can_carve: bool = False, preemptive: bool = False,
     replace_worn: bool = False, night_local: bool = False,
-    on_carve: Callable[[], None] | None = None,
 ) -> Generator[dict, None, bool]:
     if night_local:
         return (yield from _try_craft_night_gear(ex, state, "stone_pickaxe"))
     return (yield from _try_craft_spare_pick(
         ex, state, "stone_pickaxe", reserved_columns=reserved_columns, surface_spare=surface_spare,
         can_carve=can_carve, preemptive=preemptive,
-        replace_worn=replace_worn, on_carve=on_carve,
+        replace_worn=replace_worn,
     ))
 
 
@@ -668,7 +667,6 @@ def _try_craft_spare_pick(
     ex: Executor, state: State, pick: str, *, reserved_columns: Collection[tuple[int, int]],
     surface_spare: bool = False, can_carve: bool = False, preemptive: bool = False,
     replace_worn: bool = False,
-    on_carve: Callable[[], None] | None = None,
 ) -> Generator[dict, None, bool]:
     """Make one pick at the current stance; reclaim only a table placed for this craft."""
     from .mine_return import _table_route_columns, is_underground_in_mine
@@ -807,7 +805,6 @@ def _try_craft_spare_pick(
         return (yield from temp_station(
             ex, state, now, work=craft_at_table, reuse=False, excavate=can_carve,
             available=available, check=check_worksite, ensure_space=lambda: ensure_space(_TABLE),
-            on_carve=on_carve,
         ))
 
     try:
