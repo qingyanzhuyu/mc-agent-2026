@@ -15,7 +15,7 @@ class _EscapeGateway(_Gateway):
         super().__init__()
         self.position = [8.5, 65.0, 8.5]
         self.threat = {"id": 7, "name": "spider", "dist": 3.2}
-        self.motion = {"on_ground": True, "health": 5.6, "nearest_hostile": self.threat}
+        self.motion = {"on_ground": True, "is_day": False, "health": 5.6, "nearest_hostile": self.threat}
         self.moves = []
         self.before_move = None
 

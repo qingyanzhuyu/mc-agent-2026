@@ -12,8 +12,10 @@ from mcagent.skills import mine_shaft
 from mcagent.skills.base import failure
 from mcagent.skills.mine_shaft import BranchProgress, branch_mine_level, horizontal_step
 from mcagent.skills.mining import MineStepUnsafe
+from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 
 class BranchWorld(GridWorld):
@@ -181,6 +183,98 @@ class DescentFluidTests(unittest.TestCase):
             ex, state, self.origin, self.landing, protected=protected, max_blocks=budget, guard=guard,
         ), ex)
 
+    def scoop_world(self, *, stock=10, filled=0, level=0, source=water):
+        flow = (1, 64, 0)
+        world = ScriptedWorld(blocks={(0, 63, 0): "stone", source: "water", flow: "water"},
+                              items={"cobblestone": stock, "bucket": 1, "water_bucket": filled})
+        get_block = world.get_block
+
+        def observe(pos):
+            block = get_block(pos)
+            if block["name"] == "water":
+                block["properties"] = {"level": level if tuple(pos) == source else 1}
+            return block
+
+        world.get_block = observe
+        return world, flow
+
+    def scoop(self, world, *, pos, item, **_):
+        self.assertEqual((tuple(pos), item), (self.water, "bucket"))
+        world.blocks.pop(self.water)
+        world.items["bucket"] -= 1
+        world.items["water_bucket"] += 1
+        return {"target": pos, "used": {"bucket": 1}, "gained": {"water_bucket": 1}}
+
+    def test_scoops_before_plug_budget_and_waits_for_flow_to_drain(self):
+        for stock, budget in ((10, 6), (0, 0)):
+            with self.subTest(stock=stock, budget=budget):
+                world, flow = self.scoop_world(stock=stock)
+                world.queue("interact", self.scoop)
+
+                def drain(_):
+                    if self.water not in world.blocks:
+                        world.blocks.pop(flow)
+
+                with patch.object(mine_shaft, "sleep", drain):
+                    steps = self.plug(world, budget=budget)
+                self.assertEqual([step["op"] for step in steps], ["scoop_water"])
+                self.assertEqual((world.items["bucket"], world.items["water_bucket"]), (0, 1))
+                self.assertEqual(world.items["cobblestone"], stock)
+                self.assertNotIn(flow, world.blocks)
+
+    def test_plugs_residual_flow_after_scoop(self):
+        world, flow = self.scoop_world()
+        world.queue("interact", self.scoop)
+        with patch.object(mine_shaft, "sleep"):
+            steps = self.plug(world)
+        self.assertEqual([step["op"] for step in steps], ["scoop_water", "place"])
+        self.assertEqual(world.blocks[flow], "cobblestone")
+
+    def test_existing_water_bucket_or_only_flow_uses_plugs(self):
+        for filled, level in ((1, 0), (0, 2)):
+            with self.subTest(filled=filled, level=level):
+                world, flow = self.scoop_world(filled=filled, level=level)
+                with patch.object(mine_shaft, "sleep"):
+                    steps = self.plug(world)
+                self.assertEqual([step["op"] for step in steps], ["place", "place"])
+                self.assertEqual([world.blocks[cell] for cell in (self.water, flow)], ["cobblestone"] * 2)
+                self.assertEqual((world.items["bucket"], world.items["water_bucket"]), (1, filled))
+
+    def test_unisolated_lava_next_to_source_prevents_scoop(self):
+        for source, lava in ((self.water, (1, 66, 0)), ((1, 65, 1), (1, 66, 1))):
+            with self.subTest(lava=lava):
+                world, _ = self.scoop_world(source=source)
+                world.blocks[lava] = "lava"
+                with patch.object(mine_shaft, "sleep"):
+                    steps = self.plug(world)
+                self.assertNotIn("scoop_water", [step["op"] for step in steps])
+                self.assertEqual(world.blocks[lava], "lava")
+                self.assertEqual((world.items["bucket"], world.items["water_bucket"]), (1, 0))
+
+    def test_does_not_scoop_through_rock_or_from_wet_footing(self):
+        source = (2, 65, 0)
+        world, _ = self.scoop_world(source=source)
+        world.blocks[1, 65, 0] = "stone"
+        self.plug(world)
+        self.assertEqual(world.blocks[source], "water")
+
+        world, _ = self.scoop_world()
+        world.st["in_water"] = True
+        steps = self.plug(world)
+        self.assertEqual(steps[-1]["result"]["why"], "stance")
+        self.assertEqual(world.blocks[self.water], "water")
+
+    def test_failed_or_unconfirmed_scoop_falls_back_to_plugs(self):
+        for receipt in (ApiError("cannot_interact", "water not collected"),
+                        {"changed": True, "used": {"bucket": 1}, "gained": {"water_bucket": 1}}):
+            with self.subTest(receipt=receipt):
+                world, flow = self.scoop_world()
+                world.queue("interact", receipt)
+                with patch.object(mine_shaft, "sleep"):
+                    steps = self.plug(world)
+                self.assertEqual([step["op"] for step in steps], ["scoop_water", "place", "place"])
+                self.assertEqual([world.blocks[cell] for cell in (self.water, flow)], ["cobblestone"] * 2)
+
     def test_plug_skip_reasons_leave_target_untouched(self):
         for why in ("no_stock", "budget", "protected", "stance", "lava_isolation",
                     "guard", "overlap", "reach", "no_item", "verify"):
@@ -284,6 +378,71 @@ class DescentFluidTests(unittest.TestCase):
                     "why": "budget", "landing": self.landing, "targets": 7, "stock": 4, "remaining": 5,
                 }])
                 self.assertTrue(all(world.blocks[cell] == ("air" if drains else "water") for cell in flows))
+
+
+class SavedShaftEntryTests(unittest.TestCase):
+    route = [(x, 70 - x, 0) for x in range(20)]
+
+    def shaft(self, changes, *, start=0):
+        blocks = {(x, y - 1, z): "stone" for x, y, z in self.route}
+        blocks.update(changes)
+        x, y, z = self.route[start]
+        world = GridWorld(pos=(x + 0.5, y, z + 0.5), blocks=blocks, items={"stone_pickaxe": 1})
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(self.route[0], lowest_pos=self.route[-1], lowest_y=self.route[-1][1],
+                                       heading=(1, 0), route=self.route)
+        return world, ex, state
+
+    def test_reopens_third_tread_of_saved_route_and_keeps_descending(self):
+        blocked = self.route[2]
+        world, ex, state = self.shaft({blocked: "cobblestone"})
+        steps = drive(mine_shaft.navigate_to_shaft(ex, state, target_y=self.route[-1][1]), ex)
+        self.assertNotIn("shaft_nav_fallback", [step["op"] for step in steps])
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], [blocked])
+        self.assertIn(self.route[3], [block_cell(step["pos"]) for step in steps if step["op"] == "move_to"])
+        self.assertEqual(block_cell(world.st["pos"]), self.route[-1])
+        self.assertEqual(mine_shaft.saved_shaft_route(memo_for(state).get_mine_shaft()), self.route)
+
+    def test_reopens_two_consecutive_treads_including_snow_in_descent_headroom(self):
+        x, y, z = self.route[1]
+        snow = (x, y + 2, z)
+        blocked = self.route[2]
+        world, ex, state = self.shaft({snow: "snow", blocked: "gravel"})
+        steps = drive(mine_shaft.navigate_to_shaft(ex, state, target_y=self.route[-1][1]), ex)
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], [snow, blocked])
+        self.assertEqual(block_cell(world.st["pos"]), self.route[-1])
+
+    def test_unrepairable_or_deep_obstruction_preserves_fallback(self):
+        x, y, z = first = self.route[1]
+        for start, changes in (
+            (0, {first: "bedrock"}),
+            (0, {first: "water"}),
+            (0, {first: "cobblestone", (x, y, z + 1): "lava"}),
+            (0, {first: "cobblestone", (x, y - 1, z): "air"}),
+            (0, {cell: "cobblestone" for cell in self.route[1:4]}),
+            (6, {self.route[7]: "cobblestone"}),
+        ):
+            with self.subTest(start=start, changes=changes):
+                world, ex, state = self.shaft(changes, start=start)
+                steps = drive(mine_shaft.navigate_to_shaft(ex, state, target_y=self.route[-1][1]), ex)
+                self.assertEqual(steps[-1]["op"], "shaft_nav_fallback")
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(block_cell(world.st["pos"]), self.route[start])
+
+    def test_preemption_after_cut_stops_before_descending(self):
+        world, ex, state = self.shaft({self.route[1]: "cobblestone"})
+        dig = world.dig
+
+        def preempt_after_dig(*args, **kwargs):
+            result = dig(*args, **kwargs)
+            ex._preempt_epoch += 1
+            return result
+
+        with patch.object(world, "dig", side_effect=preempt_after_dig):
+            with self.assertRaisesRegex(Replan, "抢占"):
+                drive(mine_shaft.navigate_to_shaft(ex, state, target_y=self.route[-1][1]), ex)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(block_cell(world.st["pos"]), self.route[0])
 
 
 class MineShaftTests(unittest.TestCase):

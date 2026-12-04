@@ -6,13 +6,14 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import Replan
 from mcagent.skills import base as skill_base
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.night_shelter import NightShelter
-from mcagent.skills.shelter_work import shelter_crafting_table
+from mcagent.skills.shelter_work import require_shelter_worksite, shelter_crafting_table
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.workstations import TempStationUnavailable, temp_station
 from mcagent.skills.world_memo import reset_all_world_memos
 from tests.test_night_shelter_and_speed import _ShelterGridWorld, _flat_terrain, _make_state
 from tests.test_sprint15_shelter_and_fixes import _Sprint15World
@@ -240,22 +241,41 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         self.assertEqual((chosen.name, chosen.args["item"]), ("craft_gear", "stone_pickaxe"))
         with patch.object(world, "dig", wraps=world.dig) as dig:
             steps = drive(chosen, ex, state)
-        self.assertEqual([step["op"] for step in steps], ["dig", "place", "craft"])
+        self.assertEqual([step["op"] for step in steps], ["dig", "place", "craft", "dig"])
         cell = tuple(steps[0]["pos"])
         self.assertIn(cell, ((-1, 86, 0), (0, 86, -1), (0, 86, 1)))
-        dig.assert_called_once_with(list(cell), collect=False, stop_on=("hurt", "death"))
-        self.assertEqual(world.blocks, {**before, cell: "crafting_table"})
-        self.assertEqual(state.get_sealed_shelter()["work_stations"]["crafting_table"], cell)
+        self.assertEqual(dig.call_count, 2)
+        self.assertEqual(world.blocks, {p: name for p, name in before.items() if p != cell})
+        self.assertEqual(state.count("crafting_table"), 1)
         self.assertEqual(state.count("stone_pickaxe"), 1)
 
-    def test_no_pick_prefers_supported_eye_level_soft_wall(self):
+    def _corner_table(self, ex, state):
+        st, _ = require_shelter_worksite(ex, state)
+
+        def work(_):
+            yield {"op": "test_work"}
+
+        yield from temp_station(ex, state, st, work=work, check=lambda: require_shelter_worksite(ex, state))
+
+    def test_no_pick_clears_one_soft_wall_without_opening_the_seal(self):
+        world, ex, state, seals = self._sealed_alcove()
+        soft = {(0, 86, -1), (-1, 85, 0)}
+        world.blocks.update(dict.fromkeys(soft, "dirt"))
+        steps = drive(self._corner_table(ex, state), ex)
+        self.assertEqual([step["op"] for step in steps], ["dig", "place", "test_work", "dig"])
+        cell = tuple(steps[0]["pos"])
+        self.assertIn(cell, soft)
+        self.assertTrue(all(world.blocks[p] == "dirt" for p in seals))
+        self.assertEqual(state.count("crafting_table"), 1)
+
+    def test_shelter_table_observation_never_places_or_crafts(self):
         world, ex, state, _ = self._sealed_alcove()
-        soft_wall = (0, 86, -1)
-        world.blocks.update({soft_wall: "dirt", (-1, 85, 0): "dirt"})
-        before = dict(world.blocks)
-        steps = drive(shelter_crafting_table(ex, state), ex)
-        self.assertEqual([step["op"] for step in steps], ["dig", "place"])
-        self.assertEqual(world.blocks, {**before, soft_wall: "crafting_table"})
+        self.assertIsNone(shelter_crafting_table(ex, state, state.st))
+        table = (-1, 86, 0)
+        world.blocks[table] = "crafting_table"
+        voxel_cache_for(state).invalidate(table, dimension="overworld")
+        self.assertEqual(shelter_crafting_table(ex, state, state.st), table)
+        self.assertEqual(ex.acts, [])
 
     def test_no_pick_station_rejects_unsafe_shelter(self):
         for case in ("low_health", "hostile", "surface_box", "broken_seal"):
@@ -269,12 +289,13 @@ class NightProductiveAndBoxTests(unittest.TestCase):
                 elif case == "broken_seal":
                     del world.blocks[seals[0]]
                 with self.assertRaises(Replan):
-                    drive(shelter_crafting_table(ex, state), ex)
+                    drive(self._corner_table(ex, state), ex)
                 self.assertEqual(ex.acts, [])
 
     def test_no_pick_reuses_slot_if_health_drops_after_dig(self):
         world, ex, state, _ = self._sealed_alcove()
-        flow = shelter_crafting_table(ex, state)
+        world.blocks[(-1, 86, 0)] = "dirt"
+        flow = self._corner_table(ex, state)
         cut = next(flow)
         self.assertEqual(cut["op"], "dig")
         cell = tuple(cut["pos"])
@@ -285,9 +306,9 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["dig"])
 
         world.st["health"] = 14.2
-        steps = drive(shelter_crafting_table(ex, state), ex)
-        self.assertEqual([step["op"] for step in steps], ["place"])
-        self.assertEqual(world.blocks[cell], "crafting_table")
+        steps = drive(self._corner_table(ex, state), ex)
+        self.assertEqual([step["op"] for step in steps], ["place", "test_work", "dig"])
+        self.assertNotIn(cell, world.blocks)
 
     def test_no_pick_station_does_not_punch_stone_without_materials_or_cover(self):
         for case in ("no_pick_recipe", "open_backing", "non_stone_wall"):
@@ -300,8 +321,8 @@ class NightProductiveAndBoxTests(unittest.TestCase):
                             del world.blocks[x, y, z]
                 elif case == "non_stone_wall":
                     world.blocks[0, 86, -1] = "andesite"
-                with self.assertRaises(EnvBlocked):
-                    drive(shelter_crafting_table(ex, state), ex)
+                with self.assertRaises(TempStationUnavailable):
+                    drive(self._corner_table(ex, state), ex)
                 self.assertEqual(ex.acts, [])
 
     def test_other_nearer_mob_does_not_hide_creeper_from_wake_check(self):
@@ -387,6 +408,47 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         state.set_sealed_shelter({**state.get_sealed_shelter(), "work_stations": {"furnace": pos}})
         world.furnace_fuel[pos] = dict(fuel)
         return world, ex, state, pos
+
+    def test_temporary_sealed_furnace_waits_for_both_food_and_iron_batches(self):
+        for name, raw, output in (
+            ("gather_food", "beef", "cooked_beef"),
+            ("smelt_shelter_iron", "raw_iron", "iron_ingot"),
+        ):
+            with self.subTest(raw=raw):
+                world = _ProductiveWorld(
+                    blocks=_rock_floor(), items={raw: 1, "coal": 1, "furnace": 1, "stone_pickaxe": 1}, dawn_at=180,
+                )
+                world.st.update(health=20, nearest_hostile=None)
+                world.hostiles.clear()
+                ex, state = world.cave()
+                cell = (0, 65, -1)
+                world.blocks.pop(cell)
+                world.blocks.update(dict.fromkeys(((0, 66, -1), (0, 65, -2), (-1, 65, -1), (1, 65, -1)), "stone"))
+                origin = state.pos
+                book = lease_book_for(state)
+
+                def wait(seconds):
+                    lease, = book.active_leases()
+                    self.assertEqual((lease.consumer, lease.pos, lease.newly_placed), (name, cell, True))
+                    world.pending_smelt = lease
+                    world.sleep(seconds)
+
+                with (
+                    patch.object(book, "_clock", lambda: world.now),
+                    patch("mcagent.skills.shelter_work.monotonic", lambda: world.now),
+                    patch("mcagent.skills.shelter_work.sleep", side_effect=wait),
+                ):
+                    skill = self.planner.choose(state).skill
+                    self.assertEqual(skill.name, name)
+                    steps = drive(skill, ex, state)
+
+                self.assertIn("wait_shelter_smelt", [step["op"] for step in steps])
+                self.assertEqual([step["pos"] for step in steps if step["op"] in ("place", "dig")], [list(cell)] * 2)
+                self.assertEqual(state.pos, origin)
+                self.assertEqual(state.count(output), 1)
+                self.assertEqual(state.count("furnace"), 1)
+                self.assertFalse(book.active_leases())
+                self.assertNotIn(cell, world.blocks)
 
     def test_sealed_batch_reuses_queued_fuel_and_leases_only_the_funded_input(self):
         for skill_name, raw, output, fuel, carried, batch in (

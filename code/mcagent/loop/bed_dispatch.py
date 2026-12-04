@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass
+from time import time
 
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
@@ -9,11 +10,13 @@ from ..runtime import EnvBlocked, Replan, State
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.observations import CachedTerrain, observe_block
 from ..skills.sightline import STATION_EYE_REACH, Point3, block_center, can_reach_block, feet_pos
+from ..skills.sleep_safety import WakeTimedOutSleeper
 from ..skills.spawn_bed import BindSpawnBed
 from ..skills.survival_camp import (
-    BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BEDS, _can_sleep_now, _held_bed, _nearby_known_bed, _sleep_window,
-    bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, dusk_bed_target, has_existing_bed,
-    nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance,
+    BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BED_RADIUS, _BEDS, _CAMP_BED_RADIUS, _can_sleep_now, _held_bed,
+    _local_sleep_beds_only, _sleep_window, bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, defer_sleep_skip,
+    dusk_bed_target, known_bed_for_sleep, nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance,
+    sleep_skip_deferred,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
 from ..skills.voxel_cache import voxel_cache_for
@@ -24,6 +27,9 @@ from .objective_opportunities import immediate_opportunity_ready
 
 
 _MAX_SLEEP_WAIT_S = 20.0
+_SLEEP_SKIP_FAILED_S = 15.0
+# §3.1 gives time of day, not elapsed player ticks. Use two nominal days at 20 TPS.
+_RECENT_BED_TOUCH_S = 2 * 24000 / 20
 _SLEEP_MOVE_DIST = 2.0
 _SLEEP_BED_RADIUS = 4
 
@@ -36,6 +42,8 @@ class _SleepEpisode:
     bed: Point3 | None = None
     confirmed: bool = False
     rejected: str = ""
+    timed_out: bool = False
+    wake_pending: bool = False
 
 
 class SleepWait:
@@ -44,12 +52,29 @@ class SleepWait:
     def __init__(self, clock):
         self._clock = clock
         self._episode: _SleepEpisode | None = None
+        self._skip_failed = set()
+        self._last_sleep_at = {}
+
+    @staticmethod
+    def _bed_history_key(state, st):
+        # Keep match evidence across relogs, deaths and dimension changes, not across servers.
+        return state, st.get("server"), st.get("username")
+
+    def repeat_skip_reason(self, state, st, bound):
+        key = self._bed_history_key(state, st)
+        if key in self._skip_failed:
+            return "本局曾确认入睡超过 15 秒仍未跳夜"
+        last_touch = max(bound["bound_at"], self._last_sleep_at.get(key, 0.0))
+        if time() - last_touch < _RECENT_BED_TOUCH_S:
+            return "距上次确认点床不足两个标称游戏日"
+        return ""
 
     @staticmethod
     def _scope(state):
         return state, state.world_scope(), state.connection_epoch
 
     def observe(self, state, st):
+        sleep_skip_deferred(state, st)  # Clear the same-night backoff on a confirmed closed window.
         if st.get("is_sleeping") is not True:
             self._episode = None
             return
@@ -57,13 +82,15 @@ class SleepWait:
         episode = self._episode
         if episode is None or episode.scope != scope:
             episode = self._episode = _SleepEpisode(scope, now)
+        if (not episode.timed_out and now - episode.started_at > _SLEEP_SKIP_FAILED_S
+                and self._live_sleep_window(st, episode)
+                and (episode.confirmed or state.has_live_sleep_event())):
+            self._skip_failed.add(self._bed_history_key(state, st))
         # A rejected true streak never re-arms through moving back or another night.
         if episode.rejected:
             return
         if scope[1][0] != "overworld" or _can_sleep_now(st) is not True:
             episode.rejected = "不在主世界睡眠时段"
-        elif now - episode.started_at >= _MAX_SLEEP_WAIT_S:
-            episode.rejected = "连续睡眠标志已达 20 秒"
         else:
             try:
                 pos = feet_pos(st)
@@ -90,6 +117,7 @@ class SleepWait:
             self._episode.rejected = "点床回执未确认仍在睡眠"
         else:
             self._episode.confirmed = True
+            self._last_sleep_at[self._bed_history_key(state, state.st)] = time()
 
     @staticmethod
     def _find_bed(client):
@@ -110,22 +138,39 @@ class SleepWait:
         episode = self._episode
         if episode is None or st.get("is_sleeping") is not True:
             return False
+        state = episode.scope[0]
+        if self._clock() - episode.started_at >= _MAX_SLEEP_WAIT_S:
+            if not episode.timed_out:
+                episode.timed_out = True
+                if (self._live_sleep_window(st, episode)
+                        and (episode.confirmed or state.has_live_sleep_event())):
+                    defer_sleep_skip(state, st)
+                    episode.wake_pending = True
+                    card_hit("C-1061", "确认入睡满 20 秒未跳夜，结束等待并暂停本夜重睡")
+            return False
         if not episode.rejected and not episode.confirmed:
             if episode.bed is None:
                 episode.bed = self._find_bed(client)
             if episode.bed is None or math.dist(st["pos"], episode.bed) > _SLEEP_BED_RADIUS:
                 episode.rejected = "4 格内未确认有床"
         if episode.rejected:
-            # The 20 s and position checks only discredit an uncorroborated status flag.
-            # A live sleep event can precede the receipt or occur during a spawn-bed click.
-            state = episode.scope[0]
-            if (st.get("ready") is True and st.get("alive") is True and episode.scope[1][0] == "overworld"
-                    and _can_sleep_now(st) is True and state.has_live_sleep_event()):
-                card_hit("C-985", "同会话 sleep 事件仍有效，不因超时或位置漂移派发挖洞")
+            # Within the deadline, a live event can still corroborate a disputed status flag.
+            if self._live_sleep_window(st, episode) and state.has_live_sleep_event():
+                card_hit("C-985", "等待上限内，同会话 sleep 事件可覆盖位置漂移")
                 return True
             card_hit("C-772", f"忽略残留 is_sleeping，恢复派发：{episode.rejected}")
             return False
         return True
+
+    @staticmethod
+    def _live_sleep_window(st, episode):
+        return (st.get("ready") is True and st.get("alive") is True
+                and episode.scope[1][0] == "overworld" and _can_sleep_now(st) is True)
+
+    def take_timeout_wake(self):
+        if (episode := self._episode) is not None and episode.wake_pending:
+            episode.wake_pending = False
+            return WakeTimedOutSleeper(episode.scope[1:])
 
 
 class BedWindowPause(EnvBlocked):
@@ -189,13 +234,19 @@ def choose_sleep_priority(
     repeat = is_goal_achieved(goal, state, rules.completed_advancements)
     if not repeat and is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed):
         return None
-    bound = memo_for(state).get_respawn_bed()
+    memo = memo_for(state)
+    bound = memo.get_respawn_bed()
     sheltered = sealed_stance or state.is_in_sealed_shelter()
+    held = _held_bed(state)
+    local_only = held is None and (sheltered or _local_sleep_beds_only(state, st.get("pos")))
     if bound is not None:
-        if not st.get("pos") or (bound_dist := math.dist(st["pos"], block_center(bound["pos"]))) > 48:
+        if not st.get("pos") or (bound_dist := math.dist(st["pos"], block_center(bound["pos"]))) > _CAMP_BED_RADIUS:
             return None
         if sealed_stance and bound_dist > 6:
             card_hit("C-865", "封口洞内跳过 6 格外的已绑定重生床")
+            return None
+        if local_only and (bound_dist > _BED_RADIUS or memo.is_blocked(bound["pos"], category="station")):
+            card_hit("C-974", "矿道或封口不为超距或被阻断的绑定床派睡眠")
             return None
     if sheltered and bound is not None:
         if not _sheltered_bed_reachable(rules, state, st, bound["pos"]):
@@ -203,7 +254,7 @@ def choose_sleep_priority(
             return None
         existing = True
     else:
-        existing = (_held_bed(state) or _nearby_known_bed(state, st)) if sheltered else has_existing_bed(state)
+        existing = held is not None or known_bed_for_sleep(state, memo=memo, local_only=local_only)
     ready = (
         first_iron_can_sleep(state) if first_iron and not sheltered else existing or (
             check_item_expr(state, "@bed_wood>=3")
@@ -216,6 +267,9 @@ def choose_sleep_priority(
         except Replan:
             return None
         else:
+            if repeat and bound is not None and (reason := rules._sleep_wait.repeat_skip_reason(state, st, bound)):
+                card_hit("C-1064", f"{reason}，跳过已得分且已绑床的重复睡眠")
+                return None
             if (skill := rules._try_make(goal.skill, {**goal.args_dict, "repeat": repeat}, state)) is not None:
                 if collect_food_first and has_ready_food_lease(state):
                     pickup = rules._try_make("gather_food", {"target_restore": TWO_DAY_FOOD_RESTORE, "hunt": False}, state)

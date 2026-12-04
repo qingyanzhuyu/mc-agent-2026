@@ -1,16 +1,17 @@
 """Regressions for returning to the surface and handing off to surface skills."""
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.runtime import EnvBlocked
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import mine_return, surface_return
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.survival_farm import PlantSeed
-from mcagent.skills.testing import drive
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 
 
@@ -158,6 +159,134 @@ class CheckpointSurfaceReturnTest(unittest.TestCase):
             drive(surface_return.ReturnToSurface(), ex, state)
         self.assertEqual(block_cell(state.pos), start)
         self.assertNotIn("move_to", ex.acts)
+
+
+class RecordedStairReconnectTest(unittest.TestCase):
+    def test_reconnects_at_y35_through_a_flat_approach_to_the_bent_staircase(self):
+        stair = [(x, 64 - x, 0) for x in range(21)] + [(20, 44 - z, z) for z in range(1, 18)]
+        approach = [(x, 35, 9) for x in range(14, 20)]
+        blocks = {(x, y - 1, z): "stone" for x, y, z in stair + approach}
+        blocks.update({(x, y + 4, z): "stone" for x, y, z in stair[1:] + approach})
+        # A shorter but unnecessary excavated tread is available next to the starting cell.
+        blocks.update({(14, y, 10): "stone" for y in range(35, 39)})
+        world = GridWorld(pos=(14.5, 35, 9.5), blocks=blocks,
+                          items={"stone_pickaxe": 1, "cobblestone": 64})
+        ex, state = world.session()
+        points = [(x + 0.5, y, z + 0.5) for x, y, z in stair]
+        mine_return.record_mine_trail(state, points, scope=state.world_scope(), dry_descent=True)
+        surface_return.remember_underground(state)
+
+        records = drive(surface_return.ReturnToSurface(), ex, state)
+
+        moves = [block_cell(req["pos"]) for op, req in world.calls if op == "move_to"]
+        self.assertEqual(moves[:len(approach)], [*approach[1:], (20, 35, 9)])
+        self.assertIn((20, 44, 0), moves)
+        self.assertFalse({"dig", "place"}.intersection(ex.acts))
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(block_cell(state.pos), stair[0])
+
+
+class SurfaceReturnThreatTest(unittest.TestCase):
+    def _stair(self, *, dy=6, name="skeleton", dist=9.7, wall="stone"):
+        blocks = {(0, 39, 0): "stone", (0, 43, 0): "stone", (1, 40, 0): "stone"}
+        if wall:
+            blocks.update({(2, y, 0): wall for y in range(32, 50)})
+        world = ScriptedWorld(pos=(0.5, 40, 0.5), blocks=blocks)
+        world.supports = lambda _: False  # This fixture uses GridWorld.move_to, not /control.
+        nearest = {"id": 42, "name": name, "dist": dist}
+        mob = {**nearest, "pos": [0.5 + (dist ** 2 - dy ** 2) ** 0.5, 40 + dy, 0.5],
+               "type": "hostile"}
+        world.st.update(nearest_hostile=nearest, is_day=True)
+        self.enterContext(patch.object(world, "get_entities", return_value={"entities": [mob]}))
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+        return world, ex, state
+
+    def test_covered_skeleton_above_or_below_allows_the_next_tread(self):
+        for dy in (-6, 6):
+            with self.subTest(dy=dy):
+                _, ex, state = self._stair(dy=dy)
+                self.assertFalse(surface_return._danger(state, state.st, ex=ex))
+                self.assertEqual(surface_return.ReturnToSurface.blocked(state), "")
+                records = drive(surface_return.ReturnToSurface(), ex, state)
+                self.assertEqual(records[-1]["op"], "surface_confirmed")
+                self.assertEqual(surface_return.confirmed_surface(state), (1, 41, 0))
+
+    def test_visible_threat_creeper_and_close_hostile_still_interrupt(self):
+        for opts in ({"wall": None}, {"wall": "stone_slab"}, {"name": "creeper"}, {"dy": 0, "dist": 3.9}):
+            with self.subTest(opts=opts):
+                _, ex, state = self._stair(**opts)
+                if opts.get("name") == "creeper":
+                    state.config = replace(state.config, hostile_flee_dist=10.0)
+                self.assertTrue(surface_return._danger(state, state.st, ex=ex))
+                with self.assertRaisesRegex(Replan, "返表遇险") as err:
+                    surface_return._Guard(ex, state).check()
+                self.assertEqual(err.exception.__cause__.extra["cause"], "safety")
+
+    def test_recent_hurt_and_health_loss_override_rock_cover(self):
+        for recent in (True, False):
+            with self.subTest(recent=recent):
+                world, ex, state = self._stair()
+                guard = surface_return._Guard(ex, state)
+                if not recent:
+                    world.st["health"] = 19
+                with patch.object(state, "get_recent_hurt", return_value={"source": "arrow"} if recent else None):
+                    if recent:
+                        self.assertTrue(surface_return._danger(state, state.st, ex=ex))
+                    with self.assertRaisesRegex(Replan, "返表遇险") as err:
+                        guard.check()
+                self.assertEqual(err.exception.__cause__.extra["cause"], "hurt")
+
+    def test_unobserved_voxels_are_not_cover(self):
+        for code in ("not_loaded", "rate_limited"):
+            with self.subTest(code=code):
+                world, ex, state = self._stair(wall=None)
+                with patch.object(world, "get_block", side_effect=ApiError(code, "no observation")):
+                    with self.assertRaisesRegex(Replan, "返表遇险"):
+                        surface_return._Guard(ex, state).check()
+
+    def test_neutral_and_lower_melee_do_not_block_return(self):
+        for name, dy, distance in (("enderman", 0, 5), ("zombified_piglin", 0, 5),
+                                   ("spider", 0, 5), ("zombie", -6, 8)):
+            with self.subTest(name=name):
+                _, ex, state = self._stair(name=name, dy=dy, dist=distance, wall=None)
+                self.assertFalse(surface_return._danger(state, state.st, ex=ex))
+
+    def test_repeated_hostile_stops_back_off_until_movement_or_expiry(self):
+        for move in (False, True):
+            with self.subTest(move=move):
+                world, ex, state = self._stair(wall=None)
+                with patch.object(surface_return, "monotonic", return_value=100.0) as clock:
+                    for reason in ("", "返表遇敌短暂退避"):
+                        with self.assertRaisesRegex(Replan, "返表遇险"):
+                            drive(surface_return.ReturnToSurface(), ex, state)
+                        self.assertEqual(surface_return.ReturnToSurface.blocked(state), reason)
+                    self.assertEqual(surface_return.landing_retry_remaining(state), 15.0)
+                    if move:
+                        world.st["pos"] = [1.5, 41, 0.5]
+                        state.set_status(world.status())
+                    else:
+                        clock.return_value = 115.0
+                    self.assertIsNone(surface_return.landing_retry_remaining(state))
+                    self.assertEqual(surface_return.ReturnToSurface.blocked(state), "")
+
+    def test_non_hostile_interrupt_breaks_the_backoff_streak(self):
+        for status in ({"in_water": True}, {"in_lava": True}, {"food": 0}, {"health": 19}):
+            with self.subTest(status=status):
+                world, ex, state = self._stair(wall=None)
+                with self.assertRaisesRegex(Replan, "返表遇险"):
+                    drive(surface_return.ReturnToSurface(), ex, state)
+                before = world.status()
+                world.st.update(status)
+                with self.assertRaisesRegex(Replan, "返表遇险"):
+                    drive(surface_return.ReturnToSurface(), ex, state)
+                world.st.update({key: before[key] for key in status if key in before})
+                for key in status.keys() - before.keys():
+                    del world.st[key]
+                with self.assertRaisesRegex(Replan, "返表遇险"):
+                    drive(surface_return.ReturnToSurface(), ex, state)
+                self.assertIsNone(surface_return.landing_retry_remaining(state))
+                self.assertEqual(surface_return.ReturnToSurface.blocked(state), "")
 
 
 class SurfaceReturnHandoffTest(unittest.TestCase):

@@ -31,7 +31,8 @@ STOP_ON = ("hurt", "death")
 HURT_WINDOW_S = 2.0
 STARVATION_TICK_LIMIT = 1.5
 MOVE_ERRORS = mine_return._ROUTE_ERRS | {"target_solid", "target_unloaded"}
-_STEP_ERRORS = MOVE_ERRORS | mine_return._STEP_DIG_ERRORS | mine_return._STEP_PLACE_ERRORS
+_STEP_ERRORS = (MOVE_ERRORS | mine_return._STEP_DIG_ERRORS
+                | (mine_return._STEP_PLACE_ERRORS - mine_return._STEP_PLACE_BLOCK_ON))
 _SOFT = mine_return._SOFT_HAND_DIG - mine_return._FALLING_ROOF
 _GRAVITY_CAP = mine_return._FALLING_ROOF
 _NO_PICK = _SOFT | _GRAVITY_CAP
@@ -47,6 +48,10 @@ _UNSAFE = mine_return._FALLING_ROOF | {"void_air", "powder_snow", "fire", "soul_
                                       "campfire", "soul_campfire", "pointed_dripstone", "suspicious_sand",
                                       "suspicious_gravel", "kelp", "kelp_plant", "seagrass", "tall_seagrass"}
 _FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | MINE_WORKSTATION_FLOORS | {"bedrock", "obsidian"}
+# A workstation can support walking, but is not a reference for jump placement (§4.3).
+_PILLAR_INTERACTIVE_SUPPORT = MINE_WORKSTATION_FLOORS | {
+    "chest", "trapped_chest", "barrel", "ender_chest", "anvil", "chipped_anvil", "damaged_anvil",
+}
 PICK_RESERVE = 6
 PILLAR_RESERVE = 2
 MIN_PILLAR_RISE = 3
@@ -261,6 +266,20 @@ def _dry_gravity(block):
     return name(block) in _GRAVITY_CAP and not matches_fluid(block)
 
 
+def intact_gravity_footing(read, cell, blocks):
+    """Standing or walking on intact sand/gravel doesn't need a skyward cut path."""
+    base = above(cell, -1)
+    if not (_dry_gravity(blocks.get(base, {})) and footing(cell, blocks, surface=True, gravity_cap=True)):
+        return False
+    column = tuple(above(base, -dy) for dy in range(1, _MAX_CAP_LAYERS + 1))
+    under = read(column)
+    for p in column:
+        block = under[p]
+        if not _dry_gravity(block):
+            return floor(block) or (dry(block) and name(block).endswith("_terracotta"))
+    return False
+
+
 def _surface_gravity_cap(read, cell, sky_open):
     """Return the first air Y of a dry one- or two-block cap, not a buried seam."""
     if sky_open is None:
@@ -392,6 +411,15 @@ def _pillar_air(block):
     return name(block) in AIR and dry(block)
 
 
+def _pillar_floor(block):
+    if not floor(block):
+        return False
+    if name(block) in _PILLAR_INTERACTIVE_SUPPORT:
+        card_hit("C-1047", "交互工位可落脚但不可作为返表搭柱支撑")
+        return False
+    return True
+
+
 def pillar_landings(ex, origin, limit, *, sky_open, state=None):
     """Yield actual side landings, not arbitrary heights in an already open sky column."""
     x, y, z = origin
@@ -407,7 +435,7 @@ def pillar_landings(ex, origin, limit, *, sky_open, state=None):
             return
     column = tuple(above(origin, h) for h in range(-1, limit + 3))
     blocks = read(ex, column)
-    if not floor(blocks[column[0]]):
+    if not _pillar_floor(blocks[column[0]]):
         return
     first_blocked = next((p[1] for p in column[1:] if not _pillar_air(blocks[p])), y + limit + 3)
     # At the apex, the player's head briefly enters the third block above takeoff.
@@ -469,7 +497,7 @@ def cut_pillar_landings(ex, origin, limit, stock, *, state=None, sky_open=None):
     columns = (origin, *sides)
     support = above(origin, -1)
     blocks = mining_blocks(ex, (support,))
-    if not floor(blocks[support]):
+    if not _pillar_floor(blocks[support]):
         return
     allowed = STONE_OR_BETTER_PICKS
     cuts = 0
@@ -604,7 +632,7 @@ def _pillar_space(ex, cell, *, cut_column, sky_open=None):
         x, y, z = cell
         shell = (above(cell, 4), *((x + dx, y + dy, z + dz) for dy in range(4) for dx, dz in CARDINALS))
     blocks = read(ex, (support, *body, *shell))
-    if (is_protected_cell(cell) or not floor(blocks[support])
+    if (is_protected_cell(cell) or not _pillar_floor(blocks[support])
             or not all(_pillar_dry(blocks[p]) or (_dry_gravity(blocks[p])
                            and _surface_gravity_cap(lambda cells: read(ex, cells), p, sky_open) is not None)
                        for p in shell)):
@@ -793,7 +821,8 @@ class StepSearch:
             for dest in candidates:
                 if len(seen) >= 32:
                     break
-                if not _open_transition(cell, dest, blocks, gravity_floor=self._gravity_floor(dest, blocks)):
+                if not _open_transition(cell, dest, blocks,
+                                        gravity_floor=intact_gravity_footing(self.read, dest, blocks)):
                     continue
                 step = Step(dest)
                 if not self.allows(cell, step):
@@ -828,8 +857,13 @@ class StepSearch:
                 best = tuple(run)
         return best
 
-    def open_route(self, start, *, reconnect=False, worksite=None, batch=True):
-        """Return (route, worksite, batched), preferring a verified known ascent."""
+    def open_route(self, start, *, reconnect=False, worksite=None, batch=True, surface_exit=None):
+        """Return (route, worksite, batched), preferring a proven exit when requested."""
+        if surface_exit is not None:
+            for cell, path in self._open_paths(start, max_hops=8, min_y=start[1] - 1, new_descents=True):
+                if surface_exit(cell):
+                    card_hit("C-1075", "无镐从有承重砂砾的棚檐沿干路绕至露天")
+                    return path, None, False
         if batch and not reconnect and (run := self._known_ascent(start)):
             return run, None, True
         for cell, path in self._open_paths(start, max_hops=12 if reconnect else 4, min_y=start[1] - 1):
@@ -838,6 +872,18 @@ class StepSearch:
             if worksite is not None and (job := worksite(cell)) is not None:
                 return path, job, False
         return (), None, False
+
+    def adjacent_pillar_route(self, start, viable):
+        """Find a verified one-step approach off an excluded pillar takeoff."""
+        support = above(start, -1)
+        if (not _blocked(self.state, "place", start)
+                and name(self.read((support,))[support]) not in _PILLAR_INTERACTIVE_SUPPORT):
+            return ()
+        for cell, path in self._open_paths(start, max_hops=1, min_y=start[1] - 1, new_descents=True):
+            if viable(cell):
+                card_hit("C-1047", "原柱起跳位不可用，沿核验短步切到相邻可搭柱列")
+                return path
+        return ()
 
     def relocate_for_stairs(self, start, stock, tried, *, max_hops=6, min_y):
         """Return a dry approach and its first buildable tread as one route."""
@@ -1060,12 +1106,18 @@ class StepSearch:
 
 
 def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_drops=False, recover_unconfirmed=None):
+    block_on = mine_return._STEP_PLACE_BLOCK_ON if op == "place" else ()
     try:
-        result = call() if state is None else attempt_cell_action(state, op, pos, call)
+        result = call() if state is None else attempt_cell_action(state, op, pos, call, block_on=block_on)
     except (ApiError, Replan) as err:
         code, _ = failure(err)
-        if code not in _STEP_ERRORS or mine_return._is_preemption(err):
+        if mine_return._is_preemption(err) or (code not in _STEP_ERRORS and code not in block_on):
             raise
+        if code in block_on:
+            if reason == "mine_pillar_up":
+                card_hit("C-1047", f"搭柱放置遇到 {code}，立即退避该格并交回返表规划")
+            else:
+                card_hit("C-1050", f"返表放置遇到 {code}，向调用方返回失败：{reason}")
         yield rec(op, pos=list(pos), error_code=code, reason=reason)
         if code == "dig_unconfirmed" and recover_unconfirmed is not None:
             return (yield from recover_unconfirmed())
@@ -1216,8 +1268,7 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
                         for dx, dz in CARDINALS if (dx, dz) != (-direction[0], -direction[1]))
 
     def transition_open(blocks):
-        gravity = (_dry_gravity(blocks[above(dest, -1)]) and _surface_gravity_floor(
-            lambda cells: read(ex, cells, force=True), dest, guard.sky_open))
+        gravity = intact_gravity_footing(lambda cells: read(ex, cells, force=True), dest, blocks)
         return (_open_transition(origin, dest, blocks, gravity_floor=gravity)
                 and (dest[::2] not in guard.breach_rims or not _falling_in_column(ex, dest)))
 

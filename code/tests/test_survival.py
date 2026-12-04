@@ -1,10 +1,11 @@
 """Explicit observations for P3. No simulated advancement is inferred from an action."""
+import time
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import EnvBlocked, Replan, Safety, safety_proximity_hostile
 from mcagent.skills import make, surface_return
 from mcagent.skills.field import scan_entities
 from mcagent.skills.observations import observe_block
@@ -14,6 +15,7 @@ from mcagent.skills.survival_farm import BreedAnimal, PlantSeed
 from mcagent.skills.survival_fish import CatchFish
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal
 
@@ -80,6 +82,13 @@ def place_table(world, *, item, pos, **_):
     return {"placed": item, "pos": pos}
 
 
+def reclaim_table(world, *, pos, collect, **_):
+    removed = world.blocks.pop(tuple(pos))
+    assert collect and removed == "crafting_table"
+    world.items["crafting_table"] += 1
+    return {"dug": "crafting_table"}
+
+
 def craft_hoe(world, *, item, **_):
     world.items["oak_planks"] -= 2
     world.items["stick"] -= 2
@@ -114,6 +123,65 @@ def catch(world, **_):
     return {"caught": {"name": "minecraft:salmon"}, "wait_ms": 30000}
 
 
+class NeutralHostileSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.piglin = {"id": 73, "name": "minecraft:zombified_piglin", "dist": 7.0}
+        self.world = SurvivalWorld(is_day=True, nearest_hostile=self.piglin)
+        _, self.state = self.world.session()
+        self.safety = Safety(self.state.config)
+
+    def proximity(self, **kwargs):
+        return safety_proximity_hostile(self.state, self.state.st, **kwargs)
+
+    def flees(self):
+        return [h for h in self.safety.hazards(self.state) if h["kind"] == "flee"]
+
+    def hurt(self, source, **details):
+        self.state.drain(self.world)
+        self.world.queue("events", {"last_seq": 1, "events": [
+            {"seq": 1, "type": "hurt", "source": source, "health": 18, "damage": 2, **details},
+        ]})
+        self.state.drain(self.world)
+        self.state.set_status({**self.state.st, "health": 18})
+
+    def test_unhurt_piglin_at_seven_blocks_does_not_trigger_flee(self):
+        self.assertEqual(self.proximity(filter_neutral=True), {})
+        self.assertEqual(self.flees(), [])
+        self.assertEqual(self.proximity(filter_neutral=False), self.piglin)
+
+    def test_confirmed_attacking_piglin_still_triggers_distance_flee(self):
+        self.hurt("mob_attack", source_entity={"id": 73, "name": "zombified_piglin"})
+        self.assertEqual(self.proximity(filter_neutral=True), self.piglin)
+        self.assertEqual([(h["hostile"], h["dist"]) for h in self.flees()],
+                         [("minecraft:zombified_piglin", 7.0)])
+
+    def test_cached_creeper_is_not_masked_by_neutral_piglin(self):
+        self.state.record_entity_observation(self.state.world_scope(), time.monotonic(),
+                                             self.state.pos, 14, ("hostile",), [
+            {**self.piglin, "type": "hostile", "pos": [7.5, 64.0, 0.5]},
+            {"id": 74, "name": "creeper", "type": "hostile", "pos": [8.5, 64.0, 0.5]},
+        ])
+        self.assertEqual([(h["hostile"], h["dist"]) for h in self.flees()], [("creeper", 8.0)])
+
+    def test_nearest_spider_uses_day_flag_or_time_of_day(self):
+        spider = {"id": 75, "name": "spider", "dist": 7.0}
+        for is_day, tod, neutral in ((True, 15000, True), (False, 1000, False),
+                                     (None, 1000, True), (None, 15000, False)):
+            with self.subTest(is_day=is_day, tod=tod):
+                self.state.set_status({**self.state.st, "nearest_hostile": spider,
+                                       "is_day": is_day, "time_of_day": tod})
+                self.assertEqual(self.proximity(), {} if neutral else spider)
+
+    def test_fall_does_not_turn_likely_piglin_into_attacker(self):
+        self.hurt("fall", likely_attacker=self.piglin)
+        self.assertEqual(self.flees(), [])
+
+    def test_unattributed_mob_hit_still_triggers_generic_flee(self):
+        self.hurt("mob_attack", likely_attacker=self.piglin)
+        self.assertEqual([(h["hostile"], h.get("hurt_triggered")) for h in self.flees()],
+                         [("hostile", True)])
+
+
 class SurvivalTests(unittest.TestCase):
     def run_skill(self, world, name, **kwargs):
         ex, state = world.session()
@@ -143,8 +211,13 @@ class SurvivalTests(unittest.TestCase):
         world.queue("find_blocks", blocks((FIELD, base)))
         return world
 
-    def plant_with_owned_table(self, extra, **status):
-        plot = (0, 63, 2)
+    def plant_with_owned_table(self, extra, *, isolated=False, **status):
+        plot = (0, 63, 6) if isolated else (0, 63, 2)
+        if isolated:
+            outside = {(x, y, z): "void_air" for x in range(-5, 6) for y in range(60, 70) for z in range(-5, 6)}
+            # The plot has a valid stand, but cannot support a station at the starting stance.
+            extra = {**outside, (0, 63, 0): "stone", (0, 64, 0): "air", (0, 65, 0): "air",
+                     (1, 63, 6): "stone", **extra}
         world = SurvivalWorld(
             {"wheat_seeds": 1, "crafting_table": 1, "oak_planks": 2, "stick": 2},
             extra={plot: "dirt", **extra}, **status,
@@ -167,19 +240,23 @@ class SurvivalTests(unittest.TestCase):
                     world.queue("dig", cut_grass)
                 world.queue("place", place_table)
                 world.queue("craft", craft_hoe)
+                world.queue("dig", reclaim_table)
                 world.queue("interact", till, plant)
 
                 actions, steps = self.run_skill(world, "plant_seed")
 
                 self.assertEqual(actions, (["dig"] if needs_clear else []) +
-                                 ["place", "craft", "interact", "interact"])
+                                 ["place", "craft", "dig", "interact", "interact"])
                 placed = next(req for op, req in world.calls if op == "place")
                 table_pos = tuple(placed["pos"])
-                self.assertEqual(world.blocks[table_pos], "crafting_table")
+                self.assertNotIn(table_pos, world.blocks)
+                dig_calls = [req for op, req in world.calls if op == "dig"]
+                self.assertEqual(tuple(dig_calls[-1]["pos"]), table_pos)
+                self.assertTrue(dig_calls[-1]["collect"])
+                self.assertEqual(world.items["crafting_table"], 1)
                 if needs_clear:
-                    dig = next(req for op, req in world.calls if op == "dig")
-                    self.assertEqual(tuple(dig["pos"]), table_pos)
-                    self.assertFalse(dig["collect"])
+                    self.assertEqual(tuple(dig_calls[0]["pos"]), table_pos)
+                    self.assertFalse(dig_calls[0]["collect"])
                 else:
                     self.assertEqual(table_pos, (-1, 64, 0))
                 self.assertEqual(world.items["wooden_hoe"], 1)
@@ -187,14 +264,14 @@ class SurvivalTests(unittest.TestCase):
                 self.assertEqual(world.blocks[(plot[0], plot[1] + 1, plot[2])], "wheat")
                 self.assertEqual(steps[-1]["result"], {"crop": "wheat", "advancement_confirmed": True})
 
-    def test_plant_suspends_on_no_safe_table_spot_without_digging_or_placing(self):
+    def test_plant_replans_on_no_temporary_table_site_without_digging_or_placing(self):
         wet = (0, 64, -1)
         world, _ = self.plant_with_owned_table({
-            (1, 64, 0): "leaf_litter",   # Overlaps the player at x=0.8.
-            (-1, 64, 0): "leaf_litter", (-1, 63, 0): "magma_block",
-            (0, 63, 1): "air",          # No support under the only air candidate.
-            wet: "leaf_litter",
-        }, pos=[0.8, 64.0, 0.5])
+            (1, 64, 0): "leaf_litter", (1, 65, 0): "air", (1, 63, 0): "stone",  # Overlaps the player.
+            (-1, 64, 0): "air", (-1, 65, 0): "air",                            # No support.
+            wet: "leaf_litter", (0, 65, -1): "air", (0, 63, -1): "stone",
+        }, isolated=True, pos=[0.8, 64.0, 0.5])
+        world.queue("find_blocks", blocks())
         get_block = world.get_block
 
         def with_waterlogged(pos):
@@ -205,23 +282,29 @@ class SurvivalTests(unittest.TestCase):
 
         ex, state = world.session()
         with (patch.object(world, "get_block", side_effect=with_waterlogged),
-              self.assertRaisesRegex(EnvBlocked, "无安全工作台放置位") as ctx):
+              self.assertRaises(TempStationUnavailable) as ctx):
             drive(make("plant_seed", {}), ex, state)
 
         world.assert_exhausted()
         self.assertEqual(ex.acts, [])
-        self.assertEqual(ctx.exception.missing_predicate, "safe_placement_site:crafting_table")
-        self.assertEqual(ctx.exception.wake_on, "cell_or_inventory_changed")
+        self.assertFalse(ctx.exception.missing_supplies)
+        self.assertEqual((state.count("wheat_seeds"), state.count("crafting_table"),
+                          state.count("oak_planks"), state.count("stick")), (1, 1, 2, 2))
 
     def test_plant_does_not_place_if_leaf_litter_remains_after_dig(self):
-        leaves = dict.fromkeys(((1, 64, 0), (-1, 64, 0), (0, 64, 1), (0, 64, -1)), "leaf_litter")
-        world, _ = self.plant_with_owned_table(leaves)
+        cover = (1, 64, 0)
+        world, _ = self.plant_with_owned_table({
+            cover: "leaf_litter", (1, 63, 0): "stone", (1, 65, 0): "air",
+        }, isolated=True)
+        world.queue("find_blocks", blocks())
         world.queue("dig", {"dug": "leaf_litter"})
         ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "清理覆盖物后.+空位未确认"):
+        with self.assertRaises(TempStationUnavailable):
             drive(make("plant_seed", {}), ex, state)
         world.assert_exhausted()
         self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(world.blocks[cover], "leaf_litter")
+        self.assertEqual(state.count("crafting_table"), 1)
 
     def test_plant_reuses_farmland_and_verifies_seed_debit_and_crop(self):
         world = self.plant_world()
@@ -408,6 +491,31 @@ class SurvivalTests(unittest.TestCase):
         world.queue("interact", *([feed] * action_count))
         return world
 
+    def test_breed_requires_safe_daylight_on_the_overworld_surface(self):
+        for case, status in (
+            ("low health", {"health": 8}),
+            ("dusk", {"time_of_day": 12600}),
+            ("night", {"is_day": False, "time_of_day": 16000}),
+            ("underground", {"pos": [0.5, 13, 0.5]}),
+            ("sealed", {}),
+            ("safety intent", {}),
+            ("nearby hostile", {"nearest_hostile": {"name": "zombie", "dist": 7.0}}),
+            ("nether", {"dimension": "the_nether"}),
+        ):
+            with self.subTest(case=case):
+                daylight = {"is_day": True, "time_of_day": 6000}
+                world = SurvivalWorld({"wheat": 2}, **(daylight | status))
+                _, state = world.session()
+                if case == "underground":
+                    memo_for(state).set_mine_shaft((0, 64, 0), lowest_pos=(0, 13, 0))
+                elif case == "sealed":
+                    state.set_sealed_shelter({"dim": "overworld", "pos": world.st["pos"]})
+                elif case == "safety intent":
+                    state.set_safety_intent({"kind": "flee"})
+
+                self.assertTrue(BreedAnimal.blocked(state))
+                self.assertFalse(make("breed_animal", {"animal": "sheep"}).can_start(state))
+
     def test_breed_two_distinct_parents_and_read_advancement(self):
         world = self.breeding_world(confirmed=BREED, extra_polls=1)
         actions, steps = self.run_skill(world, "breed_animal")
@@ -418,7 +526,7 @@ class SurvivalTests(unittest.TestCase):
 
     def test_breed_sheep_with_wheat_from_one_hay_block(self):
         sheep = [_animal("sheep", i, pos) for i, pos in ((21, FIRST["pos"]), (22, SECOND["pos"]))]
-        world = SurvivalWorld({"hay_block": 1})
+        world = SurvivalWorld({"hay_block": 1}, is_day=True, time_of_day=6000, health=12)
         world.queue("advancements", progress(), progress(BREED))
         world.queue("get_entities", *([entities(*sheep)] * 5))
 
@@ -526,7 +634,7 @@ class SurvivalTests(unittest.TestCase):
             ("mine", {"pos": [0.5, 61, 0.5]}),
             ("sealed shelter", {}),
             ("safety intent", {}),
-            ("weak at night", {"time_of_day": 15000, "is_day": False, "health": 13}),
+            ("weak at night", {"time_of_day": 15000, "is_day": False, "health": 9}),
         ):
             with self.subTest(case=case):
                 day = {"is_day": True, "time_of_day": 6000}
@@ -550,7 +658,7 @@ class SurvivalTests(unittest.TestCase):
                 self.assertEqual(ex.acts, [])
                 world.assert_exhausted()
 
-    def test_breed_skips_the_recently_empty_flock_and_feeds_at_the_next_anchor(self):
+    def test_breed_cools_empty_flock_and_visits_another_after_skill_retry(self):
         empty, occupied = (10, 64, 0), (20, 64, 0)
         world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,
                               extra={(x, 63, z): "stone" for x in range(9, 25) for z in range(-1, 2)})
@@ -563,18 +671,28 @@ class SurvivalTests(unittest.TestCase):
         world.queue("get_entities", *([observe_flock] * 8))
         world.queue("interact", feed, feed)
         ex, state = world.session()
-        origin = list(world.st["pos"])
         memo = memo_for(state)
         for pos in (empty, occupied):
             memo.record_landmark("sheep_flock", pos)
 
-        with self.assertRaises(EnvBlocked) as ctx:
-            drive(make("breed_animal", {}), ex, state)
-        self.assertEqual(ctx.exception.wake_on, "entity_seen")
-        self.assertEqual(tuple(world.st["pos"]), (10.5, 64, 0.5))
-        world.st["pos"] = origin
+        now = 100.0
+        planner = RulePlanner(clock=lambda: now)
+        skill = make("breed_animal", {})
+        with patch.object(memo, "_clock", new=lambda: now):
+            with self.assertRaises(EnvBlocked) as ctx:
+                drive(skill, ex, state)
+            self.assertEqual(tuple(world.st["pos"]), (10.5, 64, 0.5))
+            planner.record_environment_block(skill, ctx.exception, state)
+            for elapsed, expected in ((89, True), (90, False)):
+                now = 100.0 + elapsed
+                planner.refresh_environment_blocks(state)
+                self.assertEqual(planner.environment_block(skill.goal) is not None, expected)
 
-        steps = drive(make("breed_animal", {}), ex, state)
+            steps = drive(make("breed_animal", {}), ex, state)
+            for elapsed, expected in ((299, True), (300, False)):
+                now = 100.0 + elapsed
+                self.assertEqual(memo.is_blocked(empty, category="landmark", error_code="empty_flock_anchor"), expected)
+
         world.assert_exhausted()
         self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "move_to"],
                          [(10.5, 64, 0.5), (20.5, 64, 0.5)])

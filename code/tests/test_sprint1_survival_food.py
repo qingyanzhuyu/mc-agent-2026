@@ -281,7 +281,9 @@ class FoodWorld(GridWorld):
             })
         return {"killed": True, "hits": 1}
 
-    def dig(self, pos, collect=True, *, stop_on=None) -> dict:
+    def dig(self, pos, collect=True, *, stop_on=None, tool=None) -> dict:
+        if tool is not None:
+            self._need(tool)
         res = super().dig(pos, collect=collect, stop_on=stop_on)
         cell = tuple(int(math.floor(v)) for v in pos)
         self.block_props.pop(cell, None)
@@ -864,28 +866,86 @@ class TestFurnaceCooking(unittest.TestCase):
         self.assertTrue(any(op.get("item") == "beef" and op.get("to") == "input" for op in put_ops))
         self.assertEqual(skill.verify_done(state), "")
 
-    def test_places_held_furnace_and_cooks_raw_meat(self):
+    def test_places_held_furnace_waits_and_recovers_it_after_cooking(self):
         world = FoodWorld(
-            items={"beef": 2, "coal": 1, "furnace": 1},
-            blocks={},
-            is_day=True,
+            items={"beef": 2, "coal": 1, "furnace": 1, "stone_pickaxe": 1},
+            delayed_furnace=True,
         )
         ex, state = world.session()
         skill = make("gather_food", {"target_restore": 16, "cook": True})
 
-        with patch("time.sleep", return_value=None):
-            drive(skill, ex, state)
+        def finish_batch(_seconds):
+            self.assertEqual(world.furnace["input"], [{"name": "beef", "count": 2}])
+            self.assertEqual(world.furnace["fuel"], [{"name": "coal", "count": 1}])
+            world.furnace.update(input=[], fuel=[], output=[{"name": "cooked_beef", "count": 2}])
 
-        places = [req["item"] for op, req in world.calls if op == "place"]
-        self.assertIn("furnace", places)
-        self.assertEqual(world.items.get("cooked_beef", 0), 2)
-        self.assertTrue(memo_for(state).has_station("furnace", dimension="overworld"))
+        with patch("time.sleep", side_effect=finish_batch) as wait:
+            steps = drive(skill, ex, state)
+        wait.assert_called_once()
+
+        placed, = [step["pos"] for step in steps if step["op"] == "place"]
+        self.assertEqual([step["pos"] for step in steps if step["op"] == "dig"], [placed])
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(state.count("cooked_beef"), 2)
+        self.assertEqual(state.count("furnace"), 1)
+        self.assertFalse(lease_book_for(state).active_leases())
+        self.assertFalse(memo_for(state).has_station("furnace", dimension="overworld"))
         self.assertEqual(skill.verify_done(state), "")
+
+    def test_temporary_furnace_registers_batch_before_safety_can_abort(self):
+        world = FoodWorld(items={"beef": 2, "coal": 1, "furnace": 1, "stone_pickaxe": 1}, delayed_furnace=True)
+        ex, state = world.session()
+        skill = GatherFood(hunt=False)
+        self.addCleanup(skill.abort)
+
+        for _ in range(10):
+            self.assertFalse(skill.step(ex, state))
+            if world.furnace["input"]:
+                break
+        else:
+            self.fail("temporary furnace never received its batch")
+
+        book = lease_book_for(state)
+        lease, = book.active_leases()
+        ex._preempt_epoch += 1
+        skill.abort()
+        self.assertIs(book.get_lease(lease.pos), lease)
+        self.assertEqual(lease.count, 2)
+        self.assertTrue(lease.newly_placed)
+        self.assertEqual(world.blocks[lease.pos], "furnace")
+        self.assertNotIn("dig", ex.acts)
+
+    def test_cook_only_crafts_portable_furnace_at_nearby_table(self):
+        table = (2, 64, 0)
+        world = FoodWorld(blocks={table: "crafting_table"},
+                          items={"beef": 2, "coal": 1, "cobblestone": 8, "stone_pickaxe": 1})
+        ex, state = world.session()
+
+        drive(GatherFood(hunt=False), ex, state)
+
+        self.assertEqual(state.count("cooked_beef"), 2)
+        self.assertEqual(state.count("furnace"), 1)
+        self.assertEqual(world.blocks[table], "crafting_table")
+        self.assertNotIn("move_to", ex.acts)
+
+    def test_cooking_reuses_nearby_furnace_before_placing_portable_one(self):
+        furnace = (3, 64, 2)
+        world = FoodWorld(
+            blocks={furnace: "furnace"}, items={"beef": 2, "coal": 1, "furnace": 1, "stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        with patch("time.sleep"):
+            drive(GatherFood(hunt=False), ex, state)
+
+        self.assertEqual(state.count("cooked_beef"), 2)
+        self.assertEqual(state.count("furnace"), 1)
+        self.assertEqual(world.blocks[furnace], "furnace")
+        self.assertFalse({"move_to", "place", "dig"}.intersection(ex.acts))
 
     def test_cook_only_places_held_furnace_on_leaf_litter_and_cooks(self):
         world = FoodWorld(
             items={"beef": 2, "coal": 1, "furnace": 1},
-            blocks={(x, 64, z): "minecraft:leaf_litter" for x in range(-1, 2) for z in range(-1, 2)},
+            blocks={(x, 64, z): "minecraft:leaf_litter" for x in range(-5, 6) for z in range(-5, 6)},
         )
         ex, state = world.session()
         skill = make("gather_food", {"target_restore": 16, "cook": True, "hunt": False})

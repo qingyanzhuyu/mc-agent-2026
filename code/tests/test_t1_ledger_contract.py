@@ -213,7 +213,7 @@ class ReservationIntegrationTests(unittest.TestCase):
 
     def test_real_focus_dispatch_observes_contention_then_releases_when_finished(self):
         planner = CampaignPlanner(mode="focus", focus_skill="craft_iron_gear", focus_args={"item": "iron_boots"})
-        stock(self.state, iron_ingot=6, iron_pickaxe=2)
+        stock(self.state, iron_ingot=6, iron_pickaxe=2, bucket=2, shield=1)
         self.assertTrue(planner.reservations.reserve(self.state, "pick", "iron_ingot", 3))
         self.assertIsNone(planner.select(self.state, []).skill)
         planner.reservations.release("pick")

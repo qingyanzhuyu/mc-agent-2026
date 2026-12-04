@@ -21,8 +21,10 @@ from .site_terrain import check_totem_pillar_base, find_micro_village_place_site
 from .t2_trials_oriented import _approach_block, _place_cell, clear_trial_wave
 from .t_common import (
     cell_overlaps as _overlaps,
+    gate_ready,
     inv_entries,
     obs_call as _obs_call,
+    pick_melee,
     reset_posture,
     scan_blocks,
     scan_entities,
@@ -34,7 +36,6 @@ _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _WEAK_TRIAL_MOBS = frozenset({"silverfish", "slime", "zombie", "spider", "husk", "bogged", "cave_spider"})
 _RAIDERS = ("pillager", "vindicator", "ravager", "evoker", "witch", "vex")
 _RAIDER_PRIO = {"evoker": 0, "witch": 1, "vindicator": 2, "pillager": 3, "ravager": 4, "vex": 5}
-_MELEE = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "netherite_axe", "diamond_axe", "iron_axe", "stone_axe", "mace", "wooden_sword")
 _RANGED, _ARROWS = ("crossbow", "bow"), ("arrow", "spectral_arrow", "tipped_arrow")
 _RAID_WAVE_POLL_S, _TOTEM_FALL_POLL_S = 1.0, 0.25
 
@@ -43,8 +44,8 @@ def _is_easy_or_peaceful(state: State) -> bool: return _server_difficulty(state)
 def _is_elevated(state: State) -> bool: return bool((state.st or {}).get("elevated_column") or memo_for(state).has_landmark("totem_pillar", dimension=_dim(state)))
 def _inv_stacks(state: State, *, include_armor: bool = True) -> list[Mapping[str, Any]]:
     return list(inv_entries(state, include_armor=include_armor))
-def _gate_base(state: State, empty_msg: str) -> str:
-    if not state.ready: return "世界尚未就绪（ready=false）"
+def _ominous_gate(state: State, empty_msg: str) -> str:
+    if reason := gate_ready(state, True, ""): return reason
     if (state.st or {}).get("alive") is False: return "角色当前未存活，无法执行不祥战斗技能"
     return "" if _inv_stacks(state) else empty_msg
 def _has_effect(source: Any, names: Iterable[str]) -> bool:
@@ -62,12 +63,10 @@ def _won_hero(ex: Executor, st: Mapping[str, Any]) -> bool:
     if isinstance(comp, Iterable) and not isinstance(comp, (str, bytes)):
         return any(bare(r.get("id") or r.get("name") if isinstance(r, Mapping) else r).strip() == "adventure/hero_of_the_village" for r in comp)
     return False
-def _pick_melee(state: State) -> Optional[str]:
-    return next((w for w in _MELEE if state.count(w) >= 1), None) or next((n for s in _inv_stacks(state, include_armor=False) if (n := bare(s.get("name")).lower()).endswith(("_sword", "_axe")) or n == "mace"), None)
 def _pick_ranged(state: State) -> Optional[str]:
     has_arrow = any(state.count(a) >= 1 for a in _ARROWS)
     return "crossbow" if (state.count("crossbow") >= 1 and (has_arrow or state.count("firework_rocket") >= 1)) else ("bow" if (state.count("bow") >= 1 and has_arrow) else None)
-def _has_weapon(state: State) -> bool: return _pick_melee(state) is not None or any(state.count(r) >= 1 for r in _RANGED)
+def _has_weapon(state: State) -> bool: return pick_melee(state, normalized_stacks=True) is not None or any(state.count(r) >= 1 for r in _RANGED)
 def _find_bed(state: State) -> Optional[str]:
     return next((b for b in BED_BLOCKS if state.count(b) >= 1), None) or next((n for s in _inv_stacks(state, include_armor=False) if (n := bare(s.get("name")).lower()).endswith("_bed")), None)
 def _bottle_rank(stack: Mapping[str, Any]) -> int:
@@ -138,7 +137,7 @@ class UnlockOminousVault(_OminousCombatSkill):
     params: dict[str, Param] = {}
     @classmethod
     def blocked(cls, state: State) -> str:
-        if msg := _gate_base(state, "背包为空，缺少不祥试炼钥匙或不祥之瓶与武器"): return msg
+        if msg := _ominous_gate(state, "背包为空，缺少不祥试炼钥匙或不祥之瓶与武器"): return msg
         if state.count("ominous_trial_key") >= 1 or ominous_ready(state, "trial"): return ""
         if _has_weapon(state) and (state.count("ominous_bottle") >= 1 or _has_effect(state.st, ("trial_omen", "bad_omen"))): return ""
         return "缺少不祥试炼钥匙，且未具备不祥之瓶与战斗武器"
@@ -206,7 +205,7 @@ class WinMicroVillageRaid(_OminousCombatSkill):
     params = {"prep_only": Param(bool, "仅搭建微型隔离村碉堡前置不触发袭击", default=False)}
     @classmethod
     def blocked(cls, state: State) -> str:
-        if msg := _gate_base(state, "背包为空，缺少微型村碉堡材料或袭击战斗装备"): return msg
+        if msg := _ominous_gate(state, "背包为空，缺少微型村碉堡材料或袭击战斗装备"): return msg
         has_combat = _has_weapon(state) and (state.count("ominous_bottle") >= 1 or _has_effect(state.st, ("raid_omen", "bad_omen")))
         has_prep = total_placeable(state) >= 12 and (_find_bed(state) is not None or state.count("bell") >= 1)
         return "" if (has_combat or has_prep) else "缺少袭击战斗条件（武器+不祥之瓶/袭击之兆）或微型村碉堡材料（>=12方块+床或钟）"
@@ -294,7 +293,7 @@ class WinMicroVillageRaid(_OminousCombatSkill):
                     yield from _equip_slot(ex, state, ranged, "hand")
                     receipt = ex.shoot(entity_id=tid, weapon=ranged); yield rec("shoot", receipt, entity_id=tid, weapon=ranged)
                 else:
-                    if (melee := _pick_melee(state)) is not None: yield from _equip_slot(ex, state, melee, "hand")
+                    if (melee := pick_melee(state, normalized_stacks=True)) is not None: yield from _equip_slot(ex, state, melee, "hand")
                     if eye_to_point_dist(st, tgt["pos"]) > ENTITY_EYE_REACH: yield rec("move_to", ex.move_to(pos=tpos, rng=2), pos=tpos)
                     receipt = ex.attack(entity_id=tid, max_hits=6); yield rec("attack", receipt, entity_id=tid, max_hits=6)
                 if (isinstance(receipt, Mapping) and receipt.get("killed") is True) or all(e["id"] != tid for e in _get_entities(ex, radius=48, types=(tname,))):
@@ -327,7 +326,7 @@ class TriggerTotemSafely(_OminousCombatSkill):
     params: dict[str, Param] = {}
     @classmethod
     def blocked(cls, state: State) -> str:
-        if msg := _gate_base(state, "背包为空，缺少不死图腾与垫高方块"): return msg
+        if msg := _ominous_gate(state, "背包为空，缺少不死图腾与垫高方块"): return msg
         if state.count("totem_of_undying") >= 1:
             armor_ok, _, req_height, _, _ = assess_totem_armor(state.inventory, state.st)
             return "" if (not armor_ok or total_placeable(state) >= req_height or _is_elevated(state)) else f"背包垫高方块不足 {req_height} 个，无法搭设受控坠落高柱"

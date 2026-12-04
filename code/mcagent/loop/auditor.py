@@ -529,6 +529,11 @@ class SoakObserver:
             "event": record["op"], "elapsed_s": self._elapsed_s(), **record["result"],
         })
 
+    def on_relocate_none(self, record: dict) -> None:
+        self._append_jsonl(self.timeline_path, {
+            "event": record["op"], "elapsed_s": self._elapsed_s(), **record["result"],
+        })
+
     def on_step(self, skill, record: Optional[dict], state: State, client=None) -> None:
         if self._skill_ctx is not None:
             self._skill_ctx["steps"] += 1
@@ -643,9 +648,12 @@ class SoakObserver:
             if (
                 warning == "no proper tool: block drops nothing"
                 and rec_obj.get("collect") is False
-                and bare(res.get("dug")) == "snow"
+                and (dug := bare(res.get("dug"))) in ("snow", "snow_block")
             ):
-                card_hit("C-876", "清雪不拾取，免报无掉落的工具告警")
+                if dug == "snow_block":
+                    card_hit("C-1094", "清除雪块不拾取，免报无掉落的工具告警")
+                else:
+                    card_hit("C-876", "清雪不拾取，免报无掉落的工具告警")
             else:
                 self._report_incident(
                     code="DIG_TOOL_WARNING",

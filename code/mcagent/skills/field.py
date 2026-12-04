@@ -10,7 +10,9 @@ from mcagent.cardhit import card_hit
 from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare, is_clear_space
+from .items import (
+    AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare, is_clear_space, is_standable_top,
+)
 from .mining import dry_footing, recenter_for_dig
 from .nav import overlaps_player_aabb
 from .observations import fire_landing_blocked, observation_state
@@ -171,7 +173,7 @@ def scan_blocks(
 
 def scan_entities(ex, state, types=None, *, radius=32, limit=40):
     """§3.1、§3.5：ready=true 后区块和实体已到齐；重生/切维度期间 ready=false 返回未就绪空快照。"""
-    _bounded(radius, 1, 64, "实体搜索半径")
+    _bounded(radius, 1, 128, "实体搜索半径")
     _bounded(limit, 1, 40, "实体搜索条数")
     names = [bare(types)] if isinstance(types, str) else [bare(name) for name in types or ()]
     snapshot = state.refresh_status(ex.client, max_age_s=0)
@@ -241,7 +243,8 @@ def _standable_cell(ex, pos, *, names=None, allow_surface_snow=False):
     if names is None:
         names = _support_snapshot(ex, cells, dimension=dim)
     floor = _support_name(ex, cells[0], names, dimension=dim)
-    if not _is_safe_support(floor):
+    known_floor = _is_safe_support(floor)
+    if not (known_floor or is_standable_top(floor)):
         return False
     if not all(_support_name(ex, cell, names, dimension=dim, opaque=True) in _PASSABLE for cell in cells[1:]):
         if not allow_surface_snow or not dry_footing(ex, (x, y, z), SOLID_SUPPORT, surface=True):
@@ -249,6 +252,8 @@ def _standable_cell(ex, pos, *, names=None, allow_surface_snow=False):
         card_hit("C-741", "探铁移位前复核干燥薄雪，不把它当作净空阻挡")
     if floor in _NEW_MINE_SUPPORT:
         card_hit("C-442", "局部站位通过新增地下岩石承重与净空检查")
+    if not known_floor:
+        card_hit("C-1100", "局部移动站位通过新增表面的承重与净空检查")
     return True
 
 
@@ -275,14 +280,14 @@ def _ground_support(ex, status, *, force=False, names=None) -> bool | None:
                     continue
                 if not is_clear_space(block):
                     continue
-        if _is_safe_support(name):
+        if _is_safe_support(name) or is_standable_top(name):
             if name in _WINTER_SUPPORT:
                 card_hit("C-687", "整块雪或坚冰通过当前落脚承重复核")
             return True
         if name in ("ice", "snow"):
             x, y, z = cell
             below = _support_name(ex, (x, y - 1, z), names, dimension=dim, force=force)
-            if _is_safe_support(below):
+            if _is_safe_support(below) or is_standable_top(below):
                 if name == "ice":
                     card_hit("C-687", "普通冰正下方有实心承重")
                 else:

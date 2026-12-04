@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.bed_dispatch import choose_sleep_priority
+from mcagent.loop.bed_dispatch import _MAX_SLEEP_WAIT_S, choose_sleep_priority
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan, SafetyMonitor
@@ -122,6 +122,47 @@ class SleepSafetyTests(unittest.TestCase):
     def hostile(name, dx, *, entity_id=10):
         return {"id": entity_id, "type": "hostile", "name": name,
                 "pos": [0.5 + dx, 64, -0.6], "health": 20}
+
+    def test_sleep_timeout_wakes_once_and_defers_sleep_until_next_night(self):
+        for naturally_wakes in (False, True):
+            with self.subTest(naturally_wakes=naturally_wakes):
+                now = 0.0
+                world = SleepingBedWorld()
+                world.items.update(white_bed=1, bread=1)
+                world.st.update(food=8, armor_points=6)
+                ex, state = world.session()
+                rules = RulePlanner(clock=lambda: now, station_client=world)
+                rules._sleep_wait.observe_step(state, {"op": "interact", "result": {"slept": True}})
+                self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+
+                now = _MAX_SLEEP_WAIT_S
+                decision = rules.choose(state)
+                self.assertIsNotNone(decision.skill, decision.reason)
+                scan = world.find_blocks
+
+                def scan_bed(**kwargs):
+                    result = scan(**kwargs)
+                    if naturally_wakes:
+                        world.st["is_sleeping"] = False
+                    return result
+
+                with patch.object(world, "find_blocks", side_effect=scan_bed):
+                    drive(decision.skill, ex, state)
+                self.assertEqual(ex.acts, [] if naturally_wakes else ["interact"])
+                self.assertFalse(state.st["is_sleeping"])
+                state.refresh_inventory(world)
+                self.assertEqual(rules.choose(state).skill.name, "eat_food")
+                self.assertIsNone(choose_sleep_priority(rules, state, state.snapshot()))
+                self.assertFalse(make("sleep_in_bed", {"repeat": True}).can_start(state))
+                self.assertTrue(BindSpawnBed.blocked(state))
+
+                world.st.update(is_day=True, time_of_day=1000)
+                state.set_status(world.status())
+                rules.choose(state)
+                world.st.update(is_day=False, time_of_day=15000)
+                state.set_status(world.status())
+                self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name, "sleep_in_bed")
+                self.assertFalse(BindSpawnBed.blocked(state))
 
     def test_approaching_creeper_wakes_and_moves_before_damage(self):
         world = SleepingBedWorld()

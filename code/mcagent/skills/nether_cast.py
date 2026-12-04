@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 from itertools import chain, islice
+from math import dist
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
@@ -10,11 +11,12 @@ from .base import failure, rec
 from .field import place_block, scan_blocks
 from .interaction import use_item_on
 from .items import AIR, bare
+from .nether_cast_access import lava_anchors
 from .mining_terrain import mining_block, mining_name
-from .nether_mining import _fetch_water, _water_source, _work_corridor, _work_route_to, _work_standing
+from .nether_mining import _water_source, _work_corridor, _work_route_to, _work_standing
 from .nether_site import (
     OBSIDIAN, SOLID, _above, _cell, _center, _dimension, _flag, _ground, _near,
-    _neighbors, _pos, _standable, _walk,
+    _neighbors, _pos, _standable, _walk, portal_igniter,
 )
 from .sightline import block_center, can_reach_block, eye_pos, ray_clear_to_point
 from .world_memo import is_lava_bucket_source, memo_for
@@ -38,12 +40,12 @@ def cast_supplied(state) -> bool:
     """Cheap dispatch evidence only. The caster rechecks sources, stance, and containment."""
     if not state.ready or _dimension(state.st) != "overworld":
         return False
-    if not (state.count("flint_and_steel") or (state.count("flint") and state.count("iron_ingot"))):
+    if not (portal_igniter(state) or (state.count("flint") and state.count("iron_ingot"))):
         return False
     if not (state.count("water_bucket") or (state.count("bucket") and _local(
             state.st, _anchors(state, "water", "water_source")))):
         return False
-    return bool(state.count("lava_bucket") or _local(state.st, _anchors(state, "lava_source", "lava_source")))
+    return bool(state.count("lava_bucket") or lava_anchors(state))
 
 
 def _fresh(ex, cell):
@@ -78,7 +80,7 @@ def _reach(ex, status, pos, *, passable=AIR):
 def _put(ex, state, pos, item, owned, check):
     if _solid(ex, pos):
         return
-    if (mining_name(ex, pos, force=True) not in AIR or not _reach(ex, check(), pos)
+    if (not item or mining_name(ex, pos, force=True) not in AIR or not _reach(ex, check(), pos)
             or not any(_solid(ex, p) for p in (*_neighbors(pos), _ground(pos), _above(pos)))):
         raise Replan("未确认铸门模具的干燥空格、贴面或触达")
     yield from place_block(ex, state, item, pos, check_status=lambda _: check(),
@@ -132,6 +134,19 @@ def _bucket(ex, state, pos, used, gained, check, *, target=None):
         raise Replan("铸门桶操作未确认预期的流体位置或背包变化")
 
 
+def _interact_here(status, target):
+    # Gateway goNear uses distance from the feet to the integer argument, not eye reach.
+    return dist(_pos(status), target) <= 3.5 and _near(status, target, radius=_REACH)
+
+
+def _top_visible(ex, status, pos, *, passable=AIR):
+    x, y, z = pos
+    aim = (x + 0.5, y + 0.01, z + 0.5)
+    return (_interact_here(status, pos) and dist(eye_pos(status), aim) <= _REACH
+            and ray_clear_to_point(ex, eye_pos(status), aim, passable=passable, reject_waterlogged=True,
+                                   read_block=lambda cell: _fresh(ex, cell)))
+
+
 def _pour_air(ex, state, pos, item, check):
     status = check()
     x, y, z = pos
@@ -164,11 +179,13 @@ def _source_routes(ex, start, sources, status, reserved):
     for source in sources:
         x, _, z = source
         options = [(x + dx, start[1], z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
-                   if 2 <= abs(dx) + abs(dz) <= 3]
+                   if 1 <= abs(dx) + abs(dz) <= 3]
         options.sort(key=lambda p: abs(p[0] - start[0]) + abs(p[2] - start[2]))
         for stand in options:
+            stance = {**status, "pos": _center(stand)}
             if (abs(stand[0] - start[0]) + abs(stand[2] - start[2]) > _RADIUS
-                    or not _standable(ex, stand) or not _reach(ex, {**status, "pos": _center(stand)}, source)):
+                    or stand in reserved or not _standable(ex, stand)
+                    or not _interact_here(stance, source) or not _reach(ex, stance, source)):
                 continue
             for axes in ((0, 2), (2, 0)):
                 route = _work_corridor(start, stand, axes)
@@ -187,10 +204,10 @@ def _lava_routes(ex, state, start, needed, reserved):
     hits = scan_blocks(ex, state, "lava", radius=_RADIUS, limit=_LIMIT,
                        properties={"level": "0"}, verify=False)["blocks"]
     candidates = dict.fromkeys(chain((tuple(hit["pos"]) for hit in hits),
-                                     _anchors(state, "lava_source", "lava_source")))
-    sources = [p for p in islice((p for p in candidates if _near(status, p, radius=_RADIUS)), _LIMIT)
-               if _lava(_fresh(ex, p))]
-    routes = list(_source_routes(ex, start, sources, status, reserved))
+                                     lava_anchors(state)))
+    sources = [p for p in islice((p for p in candidates if p not in reserved
+                                 and _near(status, p, radius=_RADIUS)), _LIMIT) if _lava(_fresh(ex, p))]
+    routes = list(islice(_source_routes(ex, start, sources, status, reserved), needed - state.count("lava_bucket")))
     if len(routes) + state.count("lava_bucket") < needed:
         raise _blocked("未确认足够可往返装桶的静止岩浆源", "portal_lava_sources")
     return routes
@@ -205,7 +222,7 @@ def _reservoir(ex, state, home, front, frame, rows, work, item, owned, health):
     unavailable = set(frame.ring) | set(frame.inside)
     unavailable.update(cell for source, route in rows for cell in (source, *route))
     unavailable.update(cell for stairs, route in work for cell in (*stairs, *route))
-    for side in ((front[1], -front[0]), (-front[1], front[0])):
+    for side in ((front[1], -front[0]), (-front[1], front[0]), front, (-front[0], -front[1])):
         pos = _shift(home, side, 3)
         near_wall = _shift(home, side, 2)
         bank = _shift(home, side)
@@ -213,7 +230,7 @@ def _reservoir(ex, state, home, front, frame, rows, work, item, owned, health):
         if (unavailable.intersection((pos, *walls)) or not _standable(ex, bank)
                 or mining_name(ex, pos, force=True) not in AIR or not _solid(ex, _ground(pos))
                 or any(not _solid(ex, wall) and (
-                    mining_name(ex, wall, force=True) not in AIR or not _solid(ex, _ground(wall))
+                    not item or mining_name(ex, wall, force=True) not in AIR or not _solid(ex, _ground(wall))
                 ) for wall in walls)):
             continue
         # Place the near wall last; leave its line of sight open to the other walls.
@@ -248,6 +265,8 @@ def _collect_lava(ex, state, home, rows, health):
             continue
         stand = route[-1] if route else home
         yield from _walk(ex, state, route, "overworld")
+        if not _interact_here(_guard(ex, state, stand, health), source):
+            raise Replan("装岩浆前未确认不会触发自动寻路")
         yield from _fill(ex, state, source, "lava_bucket", lambda: _guard(ex, state, stand, health), _lava)
         yield from _walk(ex, state, _reverse_route(home, route), "overworld")
         return
@@ -296,31 +315,57 @@ def _water_face(ex, pos, back, front, stance):
 
 def _cool(ex, state, pos, back, front, lower_check):
     water = _water_face(ex, pos, back, front, lower_check())
+    yield from _cool_at(ex, state, pos, back, water, lower_check, allow_pending=True)
+
+
+def _cool_at(ex, state, pos, click, water, lower_check, *, allow_pending=False, pool=False):
     if not _lava(_fresh(ex, pos)):
-        raise Replan("倒水前未确认模具中的静止岩浆")
-    yield from _bucket(ex, state, back, "water_bucket", "bucket", lower_check, target=water)
-    card_hit("C-1012", "高一格水源下流冷却岩浆")
+        raise Replan("倒水前未确认静止岩浆")
+    if pool:
+        card_hit("C-984", "池边岩浆源直接浇成门底")
+    yield from _bucket(ex, state, click, "water_bucket", "bucket", lower_check, target=water)
+    if allow_pending:
+        card_hit("C-1012", "高一格水源下流冷却岩浆")
     deadline = time.monotonic() + 1.5
     while True:
         lower_check()
-        if mining_name(ex, pos, force=True) == OBSIDIAN:
+        converted = mining_name(ex, pos, force=True) == OBSIDIAN
+        if converted or time.monotonic() >= deadline:
             break
-        if time.monotonic() >= deadline:
-            raise Replan("未确认目标格的静止岩浆凝成黑曜石")
         yield rec("wait_portal_cast", pos=list(pos))
         if (remaining := deadline - time.monotonic()) > 0:
             time.sleep(min(0.15, remaining))
+    if allow_pending and not converted:
+        raise Replan("未确认目标格的静止岩浆凝成黑曜石")
     try:
         yield from _fill(ex, state, water, "water_bucket", lower_check, _water)
     except Replan as err:
         code, _ = failure(err)
-        if "抢占" in str(err) or code not in ("replan", "cannot_interact", "out_of_reach", "out_of_range"):
+        if (not allow_pending or "抢占" in str(err)
+                or code not in ("replan", "cannot_interact", "out_of_reach", "out_of_range")):
             raise
         lower_check()
         yield rec("portal_cast_water_pending", pos=list(water), error_code=code, error=str(err))
     else:
-        card_hit("C-1012", "冷却后收回水源")
+        if not converted:
+            raise Replan("未确认目标格的静止岩浆凝成黑曜石，已收回水源")
+        if allow_pending:
+            card_hit("C-1012", "冷却后收回水源")
         card_hit("C-908", "门框格确认凝成黑曜石并收回水桶")
+
+
+def _wait_dry(ex, cells, check, *, stands=False):
+    predicate = _standable if stands else lambda ex, p: mining_name(ex, p, force=True) in AIR
+    deadline = time.monotonic() + 1.5
+    while True:
+        check()
+        if all(predicate(ex, p) for p in cells):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Replan("施工退路未恢复干燥，留在安全站位")
+        yield rec("wait_portal_cast", reason="dry_retreat")
+        time.sleep(min(0.15, remaining))
 
 
 def _work_steps(ex, pos, home, front):
@@ -396,7 +441,11 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work)
     yield from _walk(ex, state, _reverse_route(home, route), "overworld")
 
 
-def plan_cast_access(ex, start, front, missing):
+def plan_cast_access(ex, state, start, front, missing, *, wall_stand=None, item=None, direct=()):
+    if wall_stand is not None:
+        from .nether_cast_wall import plan_wall_access
+
+        return plan_wall_access(ex, state, start, wall_stand, front, missing, item, direct)
     side = (front[1], -front[0])
     # The gateway's interact calls goNear(s, p, 3) before choosing the face.
     # The lower step stays inside its 3.5-block no-walk radius on the negative
@@ -414,13 +463,20 @@ def plan_cast_access(ex, start, front, missing):
     return None
 
 
-def cast_frame_cells(ex, state, frame, start, front, item, missing, access):
+def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, wall=False, pool_work=()):
     health = state.refresh_status(ex.client, max_age_s=0).get("health", 20)
+    if pool_work:
+        from .nether_cast_pool import cast_pool_bottom
+
+        yield from cast_pool_bottom(ex, state, start, pool_work, item)
+    if not missing:
+        return
     approach, work, cast_front = access
-    if missing and not state.count("water_bucket"):
-        if not (yield from _fetch_water(ex, state, "overworld")):
-            raise _blocked("空桶没有可安全舀取的近场水源", "portal_cast_water")
-        card_hit("C-908", "从近场水源装好铸门水桶")
+    caster = _cast_cell
+    if wall:
+        from .nether_cast_wall import cast_wall_cell
+
+        caster = cast_wall_cell
     home = approach[-1]
     yield from _walk(ex, state, approach, "overworld")
     rows = _lava_routes(ex, state, home, len(missing), {*frame.ring, *map(_ground, frame.ring)})
@@ -429,7 +485,7 @@ def cast_frame_cells(ex, state, frame, start, front, item, missing, access):
     if rows and not (state.count("lava_bucket") or state.count("bucket")):
         reservoir = yield from _reservoir(ex, state, home, front, frame, rows, work, item, owned, health)
     for pos, work_step in zip(missing, work):
-        yield from _cast_cell(ex, state, pos, home, cast_front, item, rows, health, reservoir, work_step)
+        yield from caster(ex, state, pos, home, cast_front, item, rows, health, reservoir, work_step)
     if reservoir is not None:
         bank = reservoir[1]
         yield from _walk(ex, state, (bank,), "overworld")

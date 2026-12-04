@@ -2,46 +2,48 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import suppress
 import math
 import os
 import time
 
 from ..cardhit import card_hit
-from ..runtime import EnvBlocked, Replan
+from ..client import ApiError
+from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist, safety_proximity_hostile
 from .base import Param, Skill, failure, rec
 from .buried_landmark import filter_buried_hits
 from .combat_control import entity_dead, world_stamp
-from .deep_dark import AVOID_GOAL, SENSORS, entry_block as deep_dark_entry_block, underground_trip
+from .deep_dark import AVOID_GOAL, SENSORS, covered_avoid_ready, entry_block as deep_dark_entry_block, underground_trip
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
+from .entity_search import WIDE_ENTITY_RADIUS, search_entities
 from .field import (
-    LocalMoveMiss, _NEW_MINE_SUPPORT, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell,
-    _state_dim, _support_cells,
+    LocalMoveMiss, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell, _support_cells,
     approach_move_limit, collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import ensure_plank_fuel, lease_book_for
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
-from .landmark_nav import goto_known_landmark_or_biome
+from .landmark_nav import goto_known_landmark_or_biome, pending_landmark_route
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .nav import overlaps_player_aabb
 from .night_shelter import is_night_pickaxe_window, safe_for_night_work
-from .observations import completed_advancements, observation_state, observe_block, refresh_inventory
+from .observations import completed_advancements, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_status, iron_pick_stock_covered
 from .reach_check import move_or_fallback
-from .recipes import RECIPES, craft_item_verified, craft_recipe
+from .recipes import RECIPES, _craft_needs_empty_slot, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
     block_center, can_reach_block, eye_pos, eye_to_block_dist, eye_to_point_dist, feet_pos, ray_clear_to_point,
 )
 from .surface_return import is_underground
+from .t_common import cell_point, find_level_retreat, find_retreat, section_standable_cell
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
 from .world_memo import PUMPKIN_BLOCKS, SIGN_BLOCKS, memo_for
 from .workstations import find_known_station, reclaim_field_station
 
-_CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _OVERWORLD_WOODS = ("oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 _STEM_WOODS = ("crimson", "warped")
 _LOG_TO_PLANK = {
@@ -190,26 +192,6 @@ def _can_craft_crossbow(state) -> bool:
     return avail_planks >= 1 and _can_craft_sticks(state, 4, reserve_planks=1)
 
 
-def _centered_stance(cell):
-    x, y, z = cell
-    return x + 0.5, float(y), z + 0.5
-
-
-def _section_standable_cell(ex, terrain, cell):
-    x, y, z = cell
-    if (state := observation_state(ex)) is not None:
-        dim = _state_dim(state)
-        if state.is_known_fire_cell(cell, dim) or state.is_known_fire_cell((x, y + 1, z), dim):
-            # A remembered fire landing must be actively rechecked, not read from the section.
-            return _standable_cell(ex, cell)
-    floor = terrain.name((x, y - 1, z))
-    if not _is_safe_support(floor) or not all(terrain.geometry_name((x, y + dy, z)) in _PASSABLE for dy in (0, 1)):
-        return False
-    if floor in _NEW_MINE_SUPPORT:
-        card_hit("C-442", "局部站位通过新增地下岩石承重与净空检查")
-    return True
-
-
 def _stance_cells(pt, *, target_block=None):
     tx, ty, tz = _cell(target_block if target_block is not None else pt)
     return ((tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, 2) for dx in range(-3, 4) for dz in range(-3, 4)
@@ -223,9 +205,9 @@ def _standable_near(ex, pt, origin, reach: float = STATION_EYE_REACH, *,
         terrain = SkillTerrain(ex, standing_cells(cells))
     cands = []
     for cell in cells:
-        if not _section_standable_cell(ex, terrain, cell):
+        if not section_standable_cell(ex, terrain, cell):
             continue
-        cand = _centered_stance(cell)
+        cand = cell_point(cell)
         ok = (can_reach_block(ex, cand, target_block, reach=reach, passable=passable)
               if target_block is not None else eye_to_point_dist(cand, pt) <= reach)
         if ok:
@@ -283,11 +265,29 @@ def _reach_dest(ex, st, target_pos, reach: float, *, is_block: bool = False, pas
 
 def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_distance: int = 32,
               is_block: bool = False, passable=_PASSABLE):
-    need, dest = _reach_dest(ex, state.refresh_status(ex.client, max_age_s=0), target_pos, reach, is_block=is_block, passable=passable)
+    st = state.refresh_status(ex.client, max_age_s=0)
+    need, dest = _reach_dest(ex, st, target_pos, reach, is_block=is_block, passable=passable)
     if need:
         if dest is None:
             raise _blocked("目标附近无安全站位", "standable_approach", "目标附近")
         # The scan bounds the target, not its safe stance or drift since the scan.
+        if not is_block:
+            origin = feet_pos(st)
+            max_distance = max(max_distance, min(WIDE_ENTITY_RADIUS, math.ceil(math.dist(origin, target_pos))))
+            distance = math.dist(origin, dest)
+            if distance > 64:  # move_local has a hard 64-block bound.
+                if distance > approach_move_limit(max_distance, reach=reach, cap=math.inf):
+                    raise LocalMoveMiss("目标超出已观察实体的接近范围")
+                card_hit("C-1081", "宽扫实体超过近场移动上限，改走有界分段路线")
+                moved = yield from move_or_fallback(
+                    ex, state, dest, purpose="overworld_entity_approach", rng=0.5, allow_edits=False,
+                    reached=lambda status: eye_to_point_dist(status, target_pos) <= reach,
+                )
+                if not moved["ok"]:
+                    raise moved["error"]
+                if not _grounded(ex, state.st, force=True) or eye_to_point_dist(state.st, target_pos) > reach:
+                    raise LocalMoveMiss("分段移动后未确认可触达实体的安全站位")
+                return
         move_limit = int(approach_move_limit(max_distance, reach=reach))
         check_start = None
         if move_limit > max_distance and os.getenv("MCAGENT_CARD_HITS"):
@@ -298,9 +298,36 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
         yield from move_local(ex, state, dest, rng=1, max_distance=move_limit, check_start=check_start)
 
 
+def _select_entity(ex, st, hits, radius, *, reach, filt, priority=None, entity_passable=None):
+    targets = sorted(
+        (e for e in hits if not entity_dead(e) and (filt is None or filt(e))),
+        key=lambda e: eye_to_point_dist(st, e["pos"]),
+    )
+    if priority is not None:
+        targets.sort(key=priority)
+    if not targets:
+        return None
+
+    def usable(stance, ent):
+        return entity_passable is None or (
+            math.dist(st["pos"], ent["pos"]) <= radius
+            and math.dist(st["pos"], feet_pos(stance)) <= radius
+            and ray_clear_to_point(ex, eye_pos(stance), ent["pos"], passable=entity_passable)
+        )
+
+    if eye_to_point_dist(st, targets[0]["pos"]) <= reach and usable(st, targets[0]):
+        return targets[0]
+    terrain = _entity_stances(ex, st, targets, reach)
+    for ent in targets:
+        need, dest = _reach_dest(ex, st, ent["pos"], reach, terrain=terrain)
+        if (stance := dest if need else st) is not None and usable(stance, ent):
+            return ent
+    return None
+
+
 def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: bool = False,
-              reach: float = ENTITY_EYE_REACH, filt=None, wake_on="chunk_moved", buried_kind: str | None = None,
-              entity_passable=None):
+              reach: float = ENTITY_EYE_REACH, filt=None, priority=None, wake_on="chunk_moved",
+              buried_kind: str | None = None, entity_passable=None):
     scan = scan_entities(ex, state, types, radius=radius) if entity else scan_blocks(ex, state, types, radius=radius, limit=12)
     if scan.get("ready") is False:
         raise Replan("世界加载尚未就绪")
@@ -312,58 +339,45 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
         if not hits:
             raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格", wake_on=wake_on)
         return sorted(hits, key=lambda b: eye_to_block_dist(st, b["pos"]))
-    targets = sorted((e for e in hits if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"]))
-
-    def usable(stance, ent):
-        return entity_passable is None or (
-            math.dist(st["pos"], ent["pos"]) <= radius
-            and math.dist(st["pos"], feet_pos(stance)) <= radius
-            and ray_clear_to_point(ex, eye_pos(stance), ent["pos"], passable=entity_passable)
-        )
-
-    if targets and eye_to_point_dist(st, targets[0]["pos"]) <= reach and usable(st, targets[0]):
-        return targets[0]
-    terrain = _entity_stances(ex, st, targets, reach)
-    for ent in targets:
-        need, dest = _reach_dest(ex, st, ent["pos"], reach, terrain=terrain)
-        if (stance := dest if need else st) is not None and usable(stance, ent):
-            return ent
+    ent = _select_entity(ex, st, hits, radius, reach=reach, filt=filt, priority=priority, entity_passable=entity_passable)
+    if ent is not None:
+        return ent
     raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格实体", wake_on=wake_on)
 
 
 def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
                           landmark: str | Sequence[str] | None = None, entity: bool = False,
                           reach: float = ENTITY_EYE_REACH, filt=None, buried_kind: str | None = None,
-                          allow_excavate: bool = False):
+                          allow_excavate: bool = False, wake_on="chunk_moved", resume_key: str | None = None):
+    if entity:
+        def select(rows, scan_radius):
+            st = state.st
+            if buried_kind is not None:
+                rows = filter_buried_hits(st, buried_kind, rows)
+            ent = _select_entity(ex, st, rows, scan_radius, reach=reach, filt=filt)
+            return [ent] if ent is not None else []
+
+        landmarks = landmark if isinstance(landmark, str) else "|".join(landmark or ())
+        hits = yield from search_entities(
+            ex, state, types, radius, msg, pred, landmarks=landmarks, select=select,
+            wake_on=wake_on, allow_excavate=allow_excavate,
+        )
+        return hits[0]
+
+    def nearby():
+        return _scan_req(ex, state, types, radius, msg, pred, buried_kind=buried_kind, wake_on=wake_on)
+
+    if landmark and pending_landmark_route(state, resume_key, landmark):
+        yield from goto_known_landmark_or_biome(ex, state, landmark, resume_key=resume_key)
+        return nearby()
     try:
-        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
-                         buried_kind=buried_kind)
+        return nearby()
     except EnvBlocked:
         if not landmark or not (yield from goto_known_landmark_or_biome(
-            ex, state, landmark, allow_excavate=allow_excavate,
+            ex, state, landmark, allow_excavate=allow_excavate, resume_key=resume_key,
         )):
             raise
-        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
-                         buried_kind=buried_kind)
-
-
-def _find_level_retreat(ex, start, away_from):
-    ox, oy, oz = start_cell = _cell(start)
-    candidates = [(ox + dx, oy, oz + dz) for dx, dz in _CARDINAL]
-    candidates.sort(key=lambda c: math.dist(_centered_stance(c), away_from), reverse=True)
-    # A same-level cardinal step visits exactly the start and destination, with no corner cells.
-    terrain = SkillTerrain(ex, standing_cells((start_cell, *candidates)))
-    dest = None
-    if _section_standable_cell(ex, terrain, start_cell):
-        dest = next((_centered_stance(c) for c in candidates if _section_standable_cell(ex, terrain, c)), None)
-    if terrain.used_section:
-        card_hit("C-489", "同高撤离使用分节地形复核起点与相邻站位")
-    return dest
-
-
-def _find_retreat(ex, state, away_from):
-    st = state.refresh_status(ex.client, max_age_s=0)
-    return _find_level_retreat(ex, st["pos"], away_from)
+        return nearby()
 
 
 def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
@@ -399,15 +413,21 @@ def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
     raise _blocked(f"合成 {item} 附近缺少可用工作台", "station_ready:crafting_table", "半径 16 格")
 
 
-def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True, reserve_planks: int = 0):
+def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True, reserve_planks: int = 0,
+                      slot_clear_protected: Sequence[str] | None = None):
     table_pos = None
     if require_table:
         table_pos = yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks)
-    if not (yield from craft_item_verified(ex, state, item, table_pos=table_pos)):
+    if (slot_clear_protected is not None and os.getenv("MCAGENT_CARD_HITS")
+            and _craft_needs_empty_slot(item, state.refresh_inventory(ex.client))):
+        card_hit("C-1126", f"合成营火前置 {item} 需要空槽，走合成前腾槽")
+    if not (yield from craft_item_verified(ex, state, item, table_pos=table_pos,
+                                          slot_clear_protected=slot_clear_protected)):
         raise Replan(err_msg)
 
 
-def _ensure_planks(ex, state, need_planks: int, *, reserve_logs: int = 0):
+def _ensure_planks(ex, state, need_planks: int, *, reserve_logs: int = 0,
+                   slot_clear_protected: Sequence[str] | None = None):
     while _count_planks(state) < need_planks:
         if _count_logs(state) <= reserve_logs:
             raise Replan("木板不足且保留原木后无法继续分解木板")
@@ -415,14 +435,18 @@ def _ensure_planks(ex, state, need_planks: int, *, reserve_logs: int = 0):
         if log is None:
             raise Replan("背包缺少可分解的原木")
         plank = _LOG_TO_PLANK[log]
-        yield from _craft_with_table(ex, state, plank, f"合成 {plank} 未增加数量", require_table=False)
+        yield from _craft_with_table(ex, state, plank, f"合成 {plank} 未增加数量", require_table=False,
+                                     slot_clear_protected=slot_clear_protected)
 
 
-def _ensure_sticks(ex, state, need_sticks: int, *, reserve_logs: int = 0, reserve_planks: int = 0):
+def _ensure_sticks(ex, state, need_sticks: int, *, reserve_logs: int = 0, reserve_planks: int = 0,
+                   slot_clear_protected: Sequence[str] | None = None):
     while state.count("stick") < need_sticks:
         if state.count("bamboo") < 2 and _count_planks(state) < 2 + reserve_planks:
-            yield from _ensure_planks(ex, state, 2 + reserve_planks, reserve_logs=reserve_logs)
-        yield from _craft_with_table(ex, state, "stick", "合成木棍未增加数量", require_table=False)
+            yield from _ensure_planks(ex, state, 2 + reserve_planks, reserve_logs=reserve_logs,
+                                      slot_clear_protected=slot_clear_protected)
+        yield from _craft_with_table(ex, state, "stick", "合成木棍未增加数量", require_table=False,
+                                     slot_clear_protected=slot_clear_protected)
 
 
 def _clear_floor_site(ex, state, radius: int = 3):
@@ -561,7 +585,8 @@ def _ensure_campfire(ex, state) -> str:
         return "soul_campfire"
     if not _can_craft_campfire(state):
         raise Replan("背包缺少营火或合成材料（3原木+3木棍+1煤炭/木炭）")
-    yield from _ensure_sticks(ex, state, 3, reserve_logs=3)
+    # Keep the copper supply while making room for the intermediate planks and sticks.
+    yield from _ensure_sticks(ex, state, 3, reserve_logs=3, slot_clear_protected=("raw_copper",))
     table = yield from _ready_crafting_table(ex, state, "campfire", reserve_planks=12)
     result = yield from craft_recipe(ex, state, "campfire", table_pos=table)
     if result["gained"] > 0:
@@ -1135,12 +1160,12 @@ class SniperDuel(_OverworldSkill):
                 rx, rz = ux * math.cos(rad) - uz * math.sin(rad), ux * math.sin(rad) + uz * math.cos(rad)
                 for dy in (0, 1, -1):
                     cell = (math.floor(target_pos[0] + rx * dist), math.floor(py) + dy, math.floor(target_pos[2] + rz * dist))
-                    dest = _centered_stance(cell)
+                    dest = cell_point(cell)
                     if (self._min_range <= _hdist(dest, target_pos) <= self._max_range
                             and math.dist(st["pos"], dest) <= (6 if short else 64)):
                         candidates.append((cell, dest))
         terrain = SkillTerrain(ex, standing_cells(c for c, _ in candidates))
-        dest = next((p for c, p in candidates if _section_standable_cell(ex, terrain, c)
+        dest = next((p for c, p in candidates if section_standable_cell(ex, terrain, c)
                      and (not short or _retreat_clear(ex, st["pos"], p))), None)
         if terrain.used_section:
             card_hit("C-489", "狙击后退使用分节地形筛选远距安全站位")
@@ -1207,7 +1232,7 @@ class SniperDuel(_OverworldSkill):
             refresh_inventory(ex, state)
             if not state.count(weapon) or not any(state.count(a) for a in _ARROWS):
                 raise Replan("狙击已没有可用弓弩或箭矢")
-            retreat = _find_level_retreat(ex, st["pos"], target["pos"])
+            retreat = find_level_retreat(ex, st["pos"], target["pos"])
             x, y, z = target["pos"]
             lane = verify_shot_lane(ex, state, (x, y + 0.5, z), retreat_pos=retreat,
                                     min_horizontal=self._min_range, max_distance=64)
@@ -1319,65 +1344,302 @@ class CatchAquaticMob(_OverworldSkill):
     def run(self, ex, state):
         self._begin(ex, state)
         target, radius = self.args["target"], self.args["radius"]
-        species, buckets = (_FISH_SPECIES, _FISH_BUCKETS) if target == "fish" else (("axolotl",), ("axolotl_bucket",))
-        if target == "fish":
-            craft_bucket = not (state.count("bucket") or state.count("water_bucket"))
-            if craft_bucket:
-                radius = min(radius, TACTICAL_FISHING_RADIUS)
-            ent = _scan_req(
-                ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish", entity=True,
-                wake_on="entity_seen", filt=live_fish, entity_passable=_WATER_PASSABLE if craft_bucket else None,
+        fish = target == "fish"
+        species, buckets = (_FISH_SPECIES, _FISH_BUCKETS) if fish else (("axolotl",), ("axolotl_bucket",))
+        msg, pred = f"未找到可达的 {target}", f"visible_entity:{target}"
+        entity_wake = "entity_seen" if fish else "chunk_moved"
+        water_wake = "site_seen" if fish else "chunk_moved"
+        fill_radius = radius
+
+        def find_target():
+            return (yield from _scan_req_or_landmark(
+                ex, state, species, radius, msg, pred, entity=True,
+                landmark="water|river|ocean" if fish else "axolotl|lush_caves",
+                wake_on=entity_wake, filt=live_fish if fish else None,
+                buried_kind=None if fish else "lush_caves", allow_excavate=not fish,
+            ))
+
+        if fish and not (state.count("bucket") or state.count("water_bucket")):
+            # On-demand crafting requires fresh, strictly local fish and a clear line of sight.
+            fill_radius = min(radius, TACTICAL_FISHING_RADIUS)
+            _scan_req(
+                ex, state, species, fill_radius, msg, pred, entity=True,
+                wake_on=entity_wake, filt=live_fish, entity_passable=_WATER_PASSABLE,
             )
-            if craft_bucket:
-                yield from self._craft_fishing_bucket(ex, state)
-        else:
-            ent = yield from _scan_req_or_landmark(
-                ex, state, species, radius, "未找到可达的 axolotl", "visible_entity:axolotl",
-                landmark=("axolotl", "lush_caves"), entity=True, buried_kind="lush_caves", allow_excavate=True,
-            )
+            yield from self._craft_fishing_bucket(ex, state)
+
+        ent = yield from find_target()
         if state.count("water_bucket") < 1:
-            yield from _fill_water_bucket(ex, state, radius, wake_on="site_seen" if target == "fish" else "chunk_moved")
-            if target == "fish":
-                ent = _scan_req(ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish",
-                                entity=True, wake_on="entity_seen", filt=live_fish)
-            else:
-                refreshed = scan_entities(ex, state, species, radius=radius)
-                if refreshed.get("ready") is not False:
-                    ent = next((e for e in refreshed["entities"] if e["id"] == ent["id"]), ent)
+            try:
+                yield from _fill_water_bucket(ex, state, fill_radius, wake_on=water_wake)
+            except EnvBlocked as err:
+                # A wide entity hit can be beside water outside the local block scan.
+                if (err.missing_predicate != "visible_block:water"
+                        or math.dist(feet_pos(state.st), ent["pos"]) <= min(fill_radius, 32)):
+                    raise
+                yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
+                yield from _fill_water_bucket(ex, state, fill_radius, wake_on=water_wake)
+            ent = yield from find_target()
         yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
         before_b = sum(state.count(b) for b in buckets)
         yield from _use_check(ex, state, ent["id"], "water_bucket", lambda _: sum(state.count(b) for b in buckets) > before_b, "捕捉水生生物后未确认获得对应生物桶")
         self._done = True
 
 
+_TAME_FOOD = {"wolf": ("bone",), "cat": ("cod", "salmon")}
+_TAME_MOUNTS = ("horse", "donkey", "llama", "trader_llama")
+TAMING_ENTITY_TYPES = (*_TAME_FOOD, *_TAME_MOUNTS)
+TAMING_RADIUS = 32
+_TAME_ADVANCEMENT = "husbandry/tame_an_animal"
+_MOUNT_POLL_S = 0.25
+_MOUNT_VERIFY_S = 1.5
+_MOUNT_BUDGET_S = 30.0
+
+
+def _taming_food(state, name):
+    return next((item for item in _TAME_FOOD.get(name, ()) if state.count(item)), None)
+
+
+def _untamed(entity):
+    # §3.5 does not guarantee age/taming metadata. Skip known babies and pets;
+    # if metadata is absent, require an explicit outcome before claiming success.
+    hp = entity.get("health")
+    return not (
+        entity.get("tamed") or entity.get("baby") or entity.get("is_baby")
+        or (isinstance(hp, (int, float)) and hp <= 0)
+    )
+
+
+def _taming_hazard(state, status):
+    if (status.get("ready") is not True or status.get("alive") is False or state.hp <= 0
+            or any(status.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "is_sleeping"))):
+        return True
+    hostile = safety_proximity_hostile(state, status)
+    dist = hostile.get("dist")
+    return isinstance(dist, (int, float)) and dist <= effective_hostile_flee_dist(state, bare(hostile.get("name")))
+
+
+def _taming_site(state, status):
+    if (state.world_scope()[0] != "overworld" or status.get("on_ground") is not True or status.get("in_vehicle")
+            or state.is_in_sealed_shelter() or _taming_hazard(state, status)):
+        return None
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return None
+    return None if is_in_known_mine(state, origin) else origin
+
+
+def _empty_taming_hand(state, status):
+    # §4.4 omitting item leaves the main hand unchanged; §4.10 cannot equip an empty slot.
+    return not status.get("held", state.inventory.get("held"))
+
+
+def observed_taming_target(state, status, memo, *, radius=TAMING_RADIUS):
+    """Use only recent roadside evidence; skill execution independently rechecks the entity."""
+    scope = state.world_scope()
+    rows = memo.recent_objective_entities(scope, max_age_s=20)
+    if not rows or (origin := _taming_site(state, status)) is None:
+        return None
+    mounts = _TAME_MOUNTS if _empty_taming_hand(state, status) else ()
+    for row in rows:
+        name = bare(row.get("name"))
+        if ((name in mounts or _taming_food(state, name)) and _untamed(row)
+                and math.dist(origin, row["pos"]) <= radius and not memo.is_blocked(row["pos"], dimension=scope[0])):
+            return name
+    return None
+
+
+def _current_taming_target(ex, entity, radius=8):
+    rows = ex.client.get_entities(radius=radius, types=[bare(entity["name"])]).get("entities") or ()
+    return next((row for row in rows if row.get("id") == entity["id"] and row.get("pos")), None)
+
+
+def _tame_advancement_done(ex):
+    return hasattr(ex.client, "advancements") and _TAME_ADVANCEMENT in completed_advancements(ex)
+
+
+def _taming_confirmed(ex, fresh, *, advancement_was_done):
+    return bool(fresh and fresh.get("tamed") is True) or (not advancement_was_done and _tame_advancement_done(ex))
+
+
+def _riding(status, entity_id):
+    return (status.get("in_vehicle") or {}).get("id") == entity_id
+
+
+def _dismount_taming(ex):
+    try:
+        return ex.dismount(stop_on=["death"])
+    except (ApiError, Replan) as exc:
+        if failure(exc)[0] != "not_in_vehicle":
+            raise
+        return {"dismounted": False}  # Bucked between status and action.
+
+
+def _watch_taming_ride(ex, state, entity, receipt, hp, hurt_at, deadline, *, advancement_was_done):
+    entity_id = entity["id"]
+    mounted = _riding(receipt, entity_id)
+    check_at = time.monotonic() + _MOUNT_VERIFY_S
+    while True:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if _taming_hazard(state, st) or state.hp < hp or state.last_hurt_at > hurt_at:
+            return st, False, False, True
+        mounted |= _riding(st, entity_id)
+        bucked = mounted and not st.get("in_vehicle") and st.get("on_ground") is True
+        now = time.monotonic()
+        if receipt.get("tamed") is True:
+            return st, True, False, False
+        if bucked or now >= min(check_at, deadline):
+            fresh = _current_taming_target(ex, entity)
+            if _taming_confirmed(ex, fresh, advancement_was_done=advancement_was_done):
+                return st, True, False, False
+            if bucked or now >= deadline or not mounted:
+                return st, False, bucked, False
+            check_at = now + _MOUNT_VERIFY_S
+        time.sleep(max(0.0, min(_MOUNT_POLL_S, check_at - now, deadline - now)))
+        yield rec("observe_mount")
+
+
 @register
 class TameAnimal(_OverworldSkill):
-    name, description, goal = "tame_animal", "用骨头驯服狼或用生鳕鱼/鲑鱼驯服猫", "t2:tame"
-    verified = "live"
-    params = {"radius": Param(int, "搜索动物半径", default=32, min=8, max=64)}
+    name, description, goal = "tame_animal", "用骨头或生鱼驯服狼猫，或骑乘驯服马、驴与羊驼", "t2:tame"
+    verified = "offline"
+    params = {"radius": Param(int, "搜索动物半径", default=TAMING_RADIUS, min=8, max=64)}
     _done_msg = "未确认动物驯服完成"
 
     @classmethod
     def blocked(cls, state) -> str:
-        return "" if any(state.count(f) >= 1 for f in ("bone", "cod", "salmon")) else "背包缺少驯服食物（bone/cod/salmon）"
+        if any(_taming_food(state, name) for name in _TAME_FOOD):
+            return ""
+        if _empty_taming_hand(state, state.st) and _taming_site(state, state.st) is not None:
+            return ""
+        return "缺驯服食物，且未在安全干地空手站立"
 
-    def _delta_done(self, state, before: dict) -> bool: return any(state.count(f) < before.get(f, 0) for f in ("bone", "cod", "salmon"))
+    @classmethod
+    def menu_entry(cls, state):
+        if reason := cls.blocked(state):
+            return reason, cls.params
+        observed = observed_taming_target(state, state.st, memo_for(state))
+        return ("" if observed else "附近未实见可驯服动物"), cls.params
 
     def run(self, ex, state):
+        state.refresh_status(ex.client, max_age_s=0)
         self._begin(ex, state)
-        species = (["wolf"] if state.count("bone") >= 1 else []) + (["cat"] if state.count("cod") >= 1 or state.count("salmon") >= 1 else [])
-        ent = _scan_req(ex, state, tuple(species), self.args["radius"], "附近未找到可驯服的狼或猫", "visible_entity:tameable", entity=True, filt=lambda e: not e.get("tamed"))
-        yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=self.args["radius"])
-        food = "bone" if bare(ent["name"]) == "wolf" else ("cod" if state.count("cod") >= 1 else "salmon")
-        start_food, tamed = state.count(food), False
-        for _ in range(4):
-            if state.count(food) < 1: break
-            ev = yield from use_item_on(ex, state, ent["id"], food)
-            fresh = next((e for e in scan_entities(ex, state, bare(ent["name"]), radius=8)["entities"] if e["id"] == ent["id"]), None)
-            if (fresh and fresh.get("tamed")) or ev["receipt"].get("tamed") or (hasattr(ex.client, "advancements") and "husbandry/tame_an_animal" in completed_advancements(ex)):
-                tamed = True; break
-        if not tamed and state.count(food) >= start_food: raise Replan("投喂后未消耗食物且未确认驯服")
-        self._done = True
+        if _taming_site(state, state.st) is None:
+            raise Replan("未确认安全地表站位，暂缓驯服")
+        radius = self.args["radius"]
+        hp, hurt_at = state.hp, state.last_hurt_at
+        feedable = tuple(name for name in _TAME_FOOD if _taming_food(state, name))
+        mounts = _TAME_MOUNTS if _empty_taming_hand(state, state.st) else ()
+        ent = _scan_req(
+            ex, state, (*feedable, *mounts), radius, "附近未找到可驯服的坐骑或有对应食物的狼猫",
+            "visible_entity:tameable", entity=True, filt=_untamed,
+            priority=(lambda row: bare(row["name"]) in _TAME_MOUNTS) if feedable and mounts else None,
+        )
+        advancement_was_done = _tame_advancement_done(ex)
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if _taming_site(state, st) is None or state.hp < hp or state.last_hurt_at > hurt_at:
+            raise Replan("搜索动物时出现危险，暂缓驯服")
+        if bare(ent["name"]) in _TAME_MOUNTS:
+            yield from self._ride_mount(ex, state, ent, radius, advancement_was_done=advancement_was_done)
+        else:
+            yield from self._feed_animal(ex, state, ent, radius, advancement_was_done=advancement_was_done)
+
+    def _feed_animal(self, ex, state, entity, radius, *, advancement_was_done):
+        hp, hurt_at = state.hp, state.last_hurt_at
+        yield from _approach(ex, state, entity["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
+        species = bare(entity["name"])
+        fresh = _current_taming_target(ex, entity)
+        for attempt in range(4):
+            if (food := _taming_food(state, species)) is None:
+                break
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if _taming_site(state, st) is None or state.hp < hp or state.last_hurt_at > hurt_at:
+                raise Replan("靠近狼猫时出现危险，停止投喂")
+            if not fresh or not _untamed(fresh) or not self._in_entity_reach(ex, st, fresh):
+                raise Replan("投喂前未重见触手可及的同一只狼猫")
+            if not attempt:
+                card_hit("C-613", f"安全近场实见 {species}，使用匹配食物驯服")
+            ev = yield from use_item_on(ex, state, entity["id"], food)
+            if ev["receipt"].get("tamed") is True:
+                self._done = True
+                return
+            fresh = _current_taming_target(ex, entity)
+            if _taming_confirmed(ex, fresh, advancement_was_done=advancement_was_done):
+                self._done = True
+                return
+        raise Replan("投喂后未确认驯服")
+
+    @staticmethod
+    def _in_entity_reach(ex, st, entity):
+        target = entity["pos"]
+        return (eye_to_point_dist(st, target) <= ENTITY_EYE_REACH
+                and ray_clear_to_point(ex, eye_pos(st), target, passable=_PASSABLE))
+
+    def _ride_mount(self, ex, state, entity, radius, *, advancement_was_done):
+        entity_id = entity["id"]
+        scope = state.world_scope()
+        hp, hurt_at = state.hp, state.last_hurt_at
+        engaged = False
+        deadline = time.monotonic() + _MOUNT_BUDGET_S
+        try:
+            for attempt in range(10):
+                if time.monotonic() >= deadline:
+                    break
+                yield from _approach(ex, state, entity["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if (_taming_site(state, st) is None or not _grounded(ex, st)
+                        or state.hp < hp or state.last_hurt_at > hurt_at):
+                    raise Replan("试乘前未确认安全干地或已受击")
+                if not _empty_taming_hand(state, st):
+                    raise Replan("主手未空，不能继续骑乘驯服")
+                fresh = _current_taming_target(ex, entity)
+                if not fresh or not _untamed(fresh) or not self._in_entity_reach(ex, st, fresh):
+                    raise Replan("试乘前未重见触手可及的同一坐骑")
+                if time.monotonic() >= deadline:
+                    break
+                if st.get("sneaking") or st.get("blocking"):
+                    _clear_posture(ex, state, sneak=False, shield=False)
+                engaged = True
+                card_hit("C-613", "被甩下后重试零材料骑乘" if attempt else "尝试零材料骑乘驯服")
+                receipt = ex.interact(entity_id=entity_id)
+                yield rec("interact", receipt, entity_id=entity_id)
+                st, tamed, bucked, danger = yield from _watch_taming_ride(
+                    ex, state, fresh, receipt, hp, hurt_at, deadline, advancement_was_done=advancement_was_done,
+                )
+                if _riding(st, entity_id) and st.get("alive") is not False:
+                    yield rec("dismount", _dismount_taming(ex))
+                engaged = False
+                if danger:
+                    card_hit("C-613", "骑乘中受击或遇险，停止驯服并交还避险")
+                    raise Replan("骑乘中受击或遇险，停止驯服并交还避险")
+                if tamed:
+                    land_by = time.monotonic() + _MOUNT_VERIFY_S
+                    while True:
+                        st = state.refresh_status(ex.client, max_age_s=0)
+                        if _taming_hazard(state, st) or state.hp < hp or state.last_hurt_at > hurt_at:
+                            raise Replan("下马时出现危险，交还避险")
+                        if not st.get("in_vehicle") and _grounded(ex, st):
+                            break
+                        if time.monotonic() >= land_by:
+                            raise Replan("坐骑已驯服，但未确认安全落地")
+                        time.sleep(_MOUNT_POLL_S)
+                        yield rec("observe_mount")
+                    self._done = True
+                    return
+                if not bucked:
+                    break
+                entity = _current_taming_target(ex, fresh, radius)
+                if not entity or not _untamed(entity):
+                    raise Replan("被甩下后未重见同一只可驯服坐骑")
+        finally:
+            # GeneratorExit cannot yield. Never release a different vehicle/session.
+            if engaged:
+                with suppress(ApiError, Replan):
+                    st = state.refresh_status(ex.client, max_age_s=0)
+                    if state.world_scope() == scope and st.get("alive") is not False and _riding(st, entity_id):
+                        _dismount_taming(ex)
+        raise Replan("试乘预算耗尽或未成功上马，未确认驯服")
 
 
 @register
@@ -1415,7 +1677,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
     def _find_full_nest(self, ex, state, radius: int):
         scanned = yield from _scan_req_or_landmark(
             ex, state, ("bee_nest", "beehive"), radius, "未找到蜂巢或蜂箱",
-            "visible_block:bee_nest", landmark="bee_nest",
+            "visible_block:bee_nest", landmark="bee_nest", resume_key=self.goal,
         )
         memo, dimension = memo_for(state), _dim(state)
         hits = []
@@ -1487,6 +1749,9 @@ class HarvestHoneyAndWax(_OverworldSkill):
             raise Replan("剪取蜂巢后背包仍无蜜脾")
 
     def _obtain_unwaxed_copper(self, ex, state, radius: int) -> tuple[int, int, int]:
+        landmarks = ("trial_chambers", "bee_nest")
+        if pending_landmark_route(state, self.goal, landmarks):
+            yield from goto_known_landmark_or_biome(ex, state, landmarks, resume_key=self.goal)
         scan = scan_blocks(ex, state, _UNWAXED_COPPER, radius=radius, limit=12)
         if scan.get("ready") is False:
             raise Replan("世界加载尚未就绪")
@@ -1509,7 +1774,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 raise _blocked("附近缺少放置铜方块的空地", "clear_site:copper_block", "半径 3 格平面")
             yield from place_block(ex, state, bag_copper, cpos)
             return cpos
-        if (yield from goto_known_landmark_or_biome(ex, state, ("trial_chambers", "bee_nest"))):
+        if (yield from goto_known_landmark_or_biome(ex, state, landmarks, resume_key=self.goal)):
             hits = _scan_req(ex, state, _UNWAXED_COPPER, radius, "附近未找到可涂蜡的铜方块", "visible_block:copper_block")
             cpos = tuple(hits[0]["pos"])
             yield from _approach(ex, state, cpos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
@@ -1560,11 +1825,13 @@ class HarvestHoneyAndWax(_OverworldSkill):
             try:
                 hits = yield from _scan_req_or_landmark(
                     ex, state, _WAXED_COPPER, radius, "未找到已涂蜡铜方块", "visible_block:waxed_copper",
-                    landmark=("waxed_copper", "bee_nest", "trial_chambers"),
+                    landmark=("waxed_copper", "bee_nest", "trial_chambers"), resume_key=self.goal,
                 )
                 wpos = tuple(hits[0]["pos"])
                 yield from _approach(ex, state, wpos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
             except EnvBlocked:
+                if pending_landmark_route(state, self.goal, ("waxed_copper", "bee_nest", "trial_chambers")):
+                    raise
                 bag_waxed = next((c for c in _WAXED_COPPER if state.count(c) >= 1), None)
                 if bag_waxed is None or (wpos := _clear_floor_site(ex, state, 3)) is None:
                     raise
@@ -1600,7 +1867,7 @@ class BiomeQuickAction(_OverworldSkill):
     def can_start(self, state) -> bool:
         a = self.args["action"]
         if a == "avoid_vibration":
-            return not deep_dark_entry_block(state)
+            return not deep_dark_entry_block(state, allow_covered=True)
         if a == "powder_snow":
             return _can_get_leather_boots(state)
         if a == "brush_armadillo":
@@ -1620,9 +1887,9 @@ class BiomeQuickAction(_OverworldSkill):
         return False
 
     def _avoid_vibration(self, ex, state, radius: int):
-        if reason := deep_dark_entry_block(state):
+        if reason := deep_dark_entry_block(state, allow_covered=True):
             raise Replan(reason)
-        if is_underground(state):
+        if is_underground(state) or covered_avoid_ready(state):
             yield from underground_trip(ex, state, AVOID_GOAL, radius=48)
             return
         yield from _scan_req_or_landmark(
@@ -1734,7 +2001,7 @@ class BiomeQuickAction(_OverworldSkill):
         try:
             ent = yield from _scan_req_or_landmark(
                 ex, state, "armadillo", radius, "未找到可达犰狳", "visible_entity:armadillo",
-                landmark="savanna|badlands", entity=True,
+                landmark="armadillo|savanna|badlands", entity=True,
             )
         except EnvBlocked:
             if needs_brush:
@@ -1747,7 +2014,7 @@ class BiomeQuickAction(_OverworldSkill):
             if result["gained"] > 0:
                 card_hit("C-321", "共享配方流程确认刷子已入包")
             # Crafting can move the bot to a table while the original target moves away.
-            ent = _scan_req(
+            ent = yield from _scan_req_or_landmark(
                 ex, state, "armadillo", radius, "合成刷子后未找到可达犰狳",
                 "visible_entity:armadillo", entity=True,
             )
@@ -1768,7 +2035,7 @@ class BiomeQuickAction(_OverworldSkill):
             yield from _craft_with_table(ex, state, "crossbow", "合成弩未增加数量")
         ent = yield from _scan_req_or_landmark(ex, state, "pillager", radius, "未找到可达掠夺者", "visible_entity:pillager", landmark="pillager_outpost", entity=True, reach=24.0)
         yield from _approach(ex, state, ent["pos"], reach=24.0, max_distance=radius)
-        if (retreat := _find_retreat(ex, state, ent["pos"])) is None: raise Replan("缺少同高水平撤离格")
+        if (retreat := find_retreat(ex, state, ent["pos"])) is None: raise Replan("缺少同高水平撤离格")
         yield from shoot_projectile(ex, state, entity=ent, weapon="crossbow", charge_ms=1300, retreat_pos=retreat, max_distance=32)
 
     def run(self, ex, state):

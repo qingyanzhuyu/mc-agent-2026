@@ -13,7 +13,7 @@ from .furnace_lease import (
 )
 from .iron_gear import copper_ingot_demand, copper_work_safe, has_outgrown_copper
 from .items import bare
-from .sightline import STATION_EYE_REACH, can_reach_block
+from .sightline import STATION_EYE_REACH, TEMP_STATION_REACH, can_reach_block
 from .windows import _put, _take, apply_window_ops, window_amount, window_section, window_view
 from .world_memo import memo_for
 
@@ -112,8 +112,13 @@ def known_burn_fuel(view, active, queued):
     return active if queued is None or active == queued else None
 
 
-def _reachable(ex, st, pos):
-    return can_reach_block(ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
+def _reachable(ex, st, pos, *, temporary=False):
+    if not temporary:
+        return can_reach_block(ex, st, pos, reach=STATION_EYE_REACH, reject_waterlogged=True)
+    from .workstations import TEMP_STATION_PASSABLE
+
+    return can_reach_block(ex, st, pos, reach=TEMP_STATION_REACH, passable=TEMP_STATION_PASSABLE,
+                           reject_waterlogged=True)
 
 
 def _require_current_stance(ex, state, st, scope, epoch):
@@ -145,9 +150,10 @@ def nearby_copper_lease(state, dim, cell):
                for lease in lease_book_for(state).active_leases(dimension=dim))
 
 
-def _can_load(ex, state, st, pos, dim, *, target_ingots=0):
+def _can_load(ex, state, st, pos, dim, *, target_ingots=0, temporary=False):
     if (_outgrown_copper_blocks(state, target_ingots) or not _can_work(ex, state, st, dim)
-            or not _reachable(ex, st, pos) or lease_book_for(state).get_lease(pos, dimension=dim) is not None):
+            or not _reachable(ex, st, pos, temporary=temporary)
+            or lease_book_for(state).get_lease(pos, dimension=dim) is not None):
         return False
     if nearby_copper_lease(state, dim, pos):
         card_hit("C-602", "目标炉附近已有活跃铜炉租约，不再装第二炉")
@@ -165,14 +171,15 @@ def _inspect(ex, state, pos, kind, dim):
 
 
 def _load(ex, state, pos, kind, view, *, scope, epoch, minimum, source, burn_fuel=None, iron_handoff=False,
-          newly_placed=False, target_ingots=0):
+          target_ingots=0, check_setup=None):
     from ..loop.reserve import reserved_item_counts
 
     dim = scope[0]
-    st = _fresh_stance(ex, state, scope, epoch, settle=True)
+    st = _fresh_stance(ex, state, scope, epoch, settle=True) if check_setup is None else check_setup()
     state.invalidate_inventory()
     state.refresh_inventory(ex.client)
-    if (state.inventory_dirty or not _can_load(ex, state, st, pos, dim, target_ingots=target_ingots)
+    if (state.inventory_dirty or not _can_load(ex, state, st, pos, dim, target_ingots=target_ingots,
+                                               temporary=check_setup is not None)
             or window_section(view, "input") or window_section(view, "output")):
         return None
     if not (deficit := _load_deficit(state, source, target_ingots)):
@@ -204,8 +211,9 @@ def _load(ex, state, pos, kind, view, *, scope, epoch, minimum, source, burn_fue
         with checked_smelting_station(ex, state, pos, dimension=dim, expected_kind=kind):
             receipt = yield from _put(ex, state, target, {"op": "put", "item": fuel, "count": qty, "to": "fuel"})
         _check_receipt(receipt)
-        st = _fresh_stance(ex, state, scope, epoch)
-        if state.inventory_dirty or not _can_load(ex, state, st, pos, dim, target_ingots=target_ingots):
+        st = _fresh_stance(ex, state, scope, epoch) if check_setup is None else check_setup()
+        if state.inventory_dirty or not _can_load(ex, state, st, pos, dim, target_ingots=target_ingots,
+                                                   temporary=check_setup is not None):
             return None
         if not (deficit := _load_deficit(state, source, target_ingots)):
             return None
@@ -228,10 +236,12 @@ def _load(ex, state, pos, kind, view, *, scope, epoch, minimum, source, burn_fue
             # Record the committed deposit before yielding to Safety.
             lease = book.register_lease(
                 pos, dimension=dim, station_kind=kind, input_item="raw_copper", count=count, consumer=COPPER_BATCH,
-                burn_fuel=known_burn_fuel(view, burn_fuel, queued_fuel), newly_placed=newly_placed,
+                burn_fuel=known_burn_fuel(view, burn_fuel, queued_fuel),
             )
-            memo_for(state).record_station(kind, pos, dimension=dim)
-            card_hit("C-048", f"{source}：异步装炉 {count} 粗铜")
+            if check_setup is None:
+                memo_for(state).record_station(kind, pos, dimension=dim)
+            mode = "临时炉" if check_setup is not None else "异步"
+            card_hit("C-048", f"{source}：{mode}装炉 {count} 粗铜")
             if target_ingots:
                 card_hit("C-670", f"望远镜定向投炉 {count} 粗铜，不受铜器阶段停炉限制")
         yield rec("window_act", receipt, target=target, reason=source)

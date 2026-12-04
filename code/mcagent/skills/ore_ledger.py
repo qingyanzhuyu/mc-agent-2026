@@ -31,9 +31,10 @@ from .sightline import (
     DIG_EYE_REACH, Point3, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
     sight_envelope, voxel_line_cells,
 )
+from .stronghold import STRONGHOLD_SCAN_BLOCKS, record_stronghold
 from .terrain_scan import OCCLUDED, terrain_blocks
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
-from .world_memo import CATEGORY_BLOCKS, memo_for
+from .world_memo import CATEGORY_BLOCKS, ledger_dimension, memo_for
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -210,12 +211,6 @@ def _state_snap(state: Any) -> dict:
     return dict(st) if isinstance(st, Mapping) else {}
 
 
-def _norm_dim(state: Any, dimension: Optional[str]) -> str:
-    if dimension:
-        return bare(dimension).strip().lower() or "overworld"
-    return bare(_state_snap(state).get("dimension") or "overworld").strip().lower() or "overworld"
-
-
 def record_ore_observations(
     state: "State",
     blocks: Iterable[Mapping[str, Any]],
@@ -224,7 +219,7 @@ def record_ore_observations(
     origin: Any = None,
 ) -> int:
     """将扫描见到的所有矿石（含当前镐级挖不动的矿）统一写入 `WorldResourceMemo` 台账。"""
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     memo = memo_for(state)
     stance = origin if origin is not None else _state_snap(state)
     added = 0
@@ -261,7 +256,7 @@ def query_harvestable_memo_ores(
     origin: Any = None,
 ) -> list[tuple[str, Cell]]:
     """查询台账中此前记下、且当前镐级已足够开采的矿石坐标，按距离从近到远返回 `[(block_name, cell), ...]`。"""
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     memo = memo_for(state)
     stance = origin if origin is not None else _state_snap(state)
     raw_pos = stance.get("pos") if isinstance(stance, Mapping) else stance
@@ -306,7 +301,7 @@ def verify_or_deplete_memo_ore(
     dimension: Optional[str] = None,
 ) -> bool:
     """回访台账矿点时核验矿块是否仍在；若已被挖走或消失则立即标记 `depleted`。"""
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     cell = block_cell(pos)
     allowed = {bare(n).strip().lower() for n in expected_names}
     try:
@@ -366,7 +361,7 @@ def _mine_reachable_in_place(
     st = _state_snap(state)
     if st.get("alive") is False:
         return 0
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     cur_pos = st.get("pos") or getattr(state, "pos", None)
     stance = st if st.get("pos") is not None else cur_pos
 
@@ -1240,6 +1235,7 @@ def mine_reachable_ores_and_record(
     ``pickup_origin`` anchors digs to a confirmed dry landing but permits a short
     pickup and immediate return. If a dig drifts to a freshly verified landing
     on a recorded Overworld mine route, stop there and keep the confirmed breaks.
+    Skip an anchored side ore if its drop cannot fit after safe local decluttering.
     ``pick_order`` ranks and restricts the tools passed to /dig by ore name,
     independently of the current hand.
 
@@ -1269,14 +1265,15 @@ def mine_reachable_ores_and_record(
     snapshot = _state_snap(state)
     if snapshot.get("alive") is False:
         return 0
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     cache = voxel_cache_for(state)
     if blocks is None and allow_scan:
         ore_types = sorted(eligible_ores) if anchored and eligible_ores is not None else ores_for_dimension(dim)
         find = getattr(ex.client, "find_blocks", None)
         if ore_types and callable(find):
             try:
-                found = find(types=list(ore_types), radius=max(1, int(scan_radius)), limit=24)
+                types = [*ore_types, *STRONGHOLD_SCAN_BLOCKS] if anchored and dim == "overworld" else list(ore_types)
+                found = find(types=types, radius=max(1, int(scan_radius)), limit=24)
             except ApiError as exc:
                 if _interrupted(exc, exc.code, exc.extra):
                     raise
@@ -1289,6 +1286,11 @@ def mine_reachable_ores_and_record(
             if (name := bare(raw).strip().lower()) in _BLOCK_TO_ORE_CAT and (cell := _cell(pos)) is not None}
     if blocks is not None:
         rows = blocks if isinstance(blocks, Sequence) else tuple(blocks)
+        if anchored and dim == "overworld":
+            record_stronghold(memo_for(state), (
+                (row.get("name"), row.get("pos"), row.get("properties"))
+                for row in rows if isinstance(row, Mapping)
+            ), dimension=dim)
         record_ore_observations(state, rows, dimension=dim, origin=snapshot)
         for row in rows:
             if isinstance(row, Mapping) and (name := _name(row)) in _BLOCK_TO_ORE_CAT:
@@ -1558,12 +1560,15 @@ def mine_reachable_ores_and_record(
                                    or block.get("harvest_tool_ok") is False):
             continue
         product = _ORE_PRODUCTS.get(name.removeprefix("deepslate_"))
+        full_side_bag = anchored and collect_in_place and empty_slot_count(state) == 0
         if collect_in_place:
             try:
                 ready_stance = yield from ensure_ore_pickup_space(
                     ex, state, collect_on_dig or product or name, st, epoch=epoch, scope=scope,
                 )
             except OrePickupFull as err:
+                if anchored:
+                    continue  # The next ore may have a mergeable stack.
                 pickup_blocked = err
                 break  # Retrace the already-verified detour before handing inventory pressure to the caller.
             if ready_stance is not st:
@@ -1594,6 +1599,8 @@ def mine_reachable_ores_and_record(
         try:
             with track_local_mutation(ex, state, cell, dimension=dim):
                 options = {"tool": pick} if pick_order is not None else {}
+                if full_side_bag:
+                    card_hit("C-1070", f"满包时确认可拾取 {product or name}，放行落脚点顺采")
                 dug = ex.dig(pos, collect=collect, stop_on=_STOP_ON, retries=0, **options)
         except (Replan, ApiError) as exc:
             code, extra = failure(exc)

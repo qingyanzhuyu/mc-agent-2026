@@ -156,6 +156,68 @@ class NightRespawnBuryTests(unittest.TestCase):
                 self.assertIsNone(state.get_sealed_shelter())
                 self.assertFalse(world.st.get("jumping"))
 
+    def test_anchor_drop_missing_uses_one_pillar_and_steps_to_dry_surface(self):
+        world = RespawnWorld(blocks={**shaft(("grass_block", "dirt")), (1, 66, 0): "stone"})
+        world.missing_drop = ANCHOR
+        world.dawn_on_seal = CAP
+        ex, state = world.session()
+        self.death(world, state)
+
+        drive(shelter.NightShelter(emergency_bury=True), ex, state)
+
+        self.assertEqual(edits(world), [("dig", D1), ("place", ANCHOR), ("dig", D2), ("place", CAP),
+                                        ("dig", CAP), ("dig", ANCHOR), ("place", D2)])
+        self.assertEqual(tuple(state.pos), (-0.5, 64.0, 0.5))
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_short_exit_resumes_after_placing_its_only_block(self):
+        world = RespawnWorld(blocks={**shaft(("grass_block", "dirt")), (1, 66, 0): "stone"})
+        world.missing_drop = ANCHOR
+        world.dawn_on_seal = CAP
+        ex, state = world.session()
+        self.death(world, state)
+        leave = shelter.NightShelter(emergency_bury=True)
+        self.addCleanup(leave.abort)
+        for _ in range(10):
+            self.assertFalse(leave.step(ex, state))
+            if edits(world)[-1:] == [("place", D2)]:
+                break
+        self.assertEqual(edits(world)[-1], ("place", D2))
+        leave.abort()
+
+        drive(shelter.NightShelter(), ex, state)
+
+        self.assertEqual(edits(world)[-2:], [("dig", ANCHOR), ("place", D2)])
+        self.assertEqual(tuple(state.pos), (-0.5, 64.0, 0.5))
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_short_stock_without_safe_side_preserves_cap_and_waits_for_stock(self):
+        world = RespawnWorld(blocks={**shaft(("grass_block", "dirt")), **{(x, 66, z): "stone" for x, z in SIDES}})
+        ex, state = world.session()
+        self.death(world, state)
+        enter = shelter.NightShelter(emergency_bury=True, max_wait_s=0)
+        drive(enter, ex, state)
+        del world.blocks[ANCHOR]
+        world.set_dawn(24000)
+        state.set_status(world.status())
+        planner = RulePlanner()
+        leave = planner.choose(state).skill
+        before = len(edits(world))
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(leave, ex, state)
+        planner.record_environment_block(leave, blocked.exception, state)
+
+        self.assertEqual(edits(world)[before:], [])
+        self.assertEqual(world.blocks[CAP], "dirt")
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertIsNone(planner.choose(state).skill)
+
+        world.items["dirt"] = 1
+        state.set_inventory(world.inventory())
+        drive(planner.choose(state).skill, ex, state)
+        self.assertEqual(edits(world)[before:], [("dig", CAP), ("place", D2), ("place", D1)])
+        self.assertIsNone(state.get_sealed_shelter())
+
     def test_first_drop_missing_does_not_deepen_pit(self):
         world = RespawnWorld(blocks=shaft())
         world.missing_drop = D1

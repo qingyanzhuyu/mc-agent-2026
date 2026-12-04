@@ -379,7 +379,8 @@ def chest_approach_cells(ex: Executor, status: Mapping, cell: Cell, *, short_ste
     origin = point3(status.get("pos"))
     stands = sorted(
         ((x + dx + 0.5, y + dy, z + dz + 0.5)
-         for dx, dy, dz in product(range(-2, 3), repeat=3)),
+         for dx, dy, dz in product(range(-2, 3), repeat=3)
+         if (dx, dy, dz) != (0, 1, 0)),  # Do not path onto the container we intend to open.
         key=lambda pos: math.dist(origin, pos),
     )
     cache = {}

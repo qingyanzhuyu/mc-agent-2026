@@ -8,6 +8,7 @@ from weakref import WeakSet
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import rec
+from .buried_landmark import DEFAULT_BURIED_MIN_HP
 from .field import place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture
 from .items import AIR, SOLID_SUPPORT, bare, standing_cells
@@ -15,9 +16,11 @@ from .mine_return import recorded_workings
 from .mine_shaft import CARDINALS, horizontal_step, safe_horizontal_cell
 from .mining import MineStepUnsafe, dry_footing
 from .mining_terrain import mining_blocks
+from .night_shelter import covered_landmark_mine, mine_side_trip_seals, safe_for_night_work
 from .observations import observe_block
 from .sightline import block_cell, block_center, eye_pos, eye_to_point_dist, feet_pos, ray_clear_to_point
 from .surface_return import is_underground, return_pending
+from .t_common import pick_melee
 from .world_memo import SCULK_LANDMARKS, memo_for
 
 SENSOR, CATALYST, SHRIEKER = "sculk_sensor", "sculk_catalyst", "sculk_shrieker"
@@ -64,12 +67,22 @@ def _neighbors(cell, dy=0):
     return ((x + dx, y + dy, z + dz) for dx, dz in CARDINALS)
 
 
-def entry_block(state):
+def covered_avoid_ready(state):
+    st = state.st
+    return (("minecraft:story/mine_diamond" in state.completed_advancements
+             or (not state.inventory_dirty and state.count("diamond") > 0))
+            and covered_landmark_mine(state, st) and not state.safety_intent
+            and safe_for_night_work(state, st, clear_dist=12.0))
+
+
+def entry_block(state, *, allow_covered=False):
     if state in _ALARMED:
         return "本段深暗之域已因监守者迹象封锁"
-    if state.hp < 14:
-        return "深暗之域需要至少 14 点生命"
-    if state.in_safe_mode or state.is_in_sealed_shelter() or return_pending(state):
+    if state.hp < DEFAULT_BURIED_MIN_HP:
+        return f"深暗之域需要至少 {DEFAULT_BURIED_MIN_HP:g} 点生命"
+    if state.in_safe_mode or return_pending(state) or (
+        state.is_in_sealed_shelter() and not (allow_covered and covered_avoid_ready(state))
+    ):
         return "避难或返表期间不进入深暗之域"
     return ""
 
@@ -84,11 +97,6 @@ def _scan_sculk(ex, state, radius):
     if not scan["ready"]:
         raise Replan("深暗之域方块扫描未就绪")
     return scan["blocks"]
-
-
-def _melee(state):
-    from .t3_biomes import _pick_melee
-    return _pick_melee(state)
 
 
 class _Trip:
@@ -146,7 +154,7 @@ class _Trip:
                     if str((block.get("properties") or {}).get("shrieking")).lower() == "true":
                         raise _Alarm("观测到尖啸体正在尖啸")
         st = self.status()
-        if self.state.hp < 14 or self.state.get_recent_hurt():
+        if self.state.hp < DEFAULT_BURIED_MIN_HP or self.state.get_recent_hurt():
             raise _NoRoute("深暗之域失去安全血量或受到伤害")
         return st, hits, mobs["entities"]
 
@@ -288,7 +296,7 @@ class _Trip:
                 and ray_clear_to_point(self.ex, eye_pos(st), aim))
 
     def explore(self, target, radius):
-        weapon = _melee(self.state) if self.mode == KILL_GOAL else None
+        weapon = pick_melee(self.state) if self.mode == KILL_GOAL else None
         if self.mode == KILL_GOAL and weapon is None:
             raise _NoRoute("顺手催发体击杀需要近战武器")
         strikes, waits = 0, 0
@@ -421,8 +429,10 @@ def underground_catalyst_ready(state, radius):
 def underground_trip(ex, state, mode, *, radius, protected=(), cut_allowed=None, scanned=False,
                      deadline=math.inf):
     state.refresh_status(ex.client, max_age_s=0)
-    if reason := entry_block(state):
+    if reason := entry_block(state, allow_covered=mode == AVOID_GOAL):
         raise Replan(reason)
+    if state.hp < 14:
+        card_hit("C-1079", "深暗之域支线按十血门槛从当前站位出发")
     radius = min(radius, 48 if mode == AVOID_GOAL else 24)
     if not scanned:
         _scan_sculk(ex, state, radius)
@@ -431,6 +441,7 @@ def underground_trip(ex, state, mode, *, radius, protected=(), cut_allowed=None,
         raise EnvBlocked("附近无已观察的深暗之域目标", missing_predicate="deep_dark_near_mine",
                          searched_volume=f"水平 {radius} 格、上下 16 格", wake_on="chunk_moved")
     exit_cells = (_offset(cell, dy) for cell in recorded_workings(state, state.pos) for dy in (-1, 0, 1, 2))
+    protected = (*protected, *mine_side_trip_seals(state, state.st))
     trip = _Trip(ex, state, mode=mode, protected=(*protected, *exit_cells), cut_allowed=cut_allowed,
                  deadline=deadline)
     memo = memo_for(state)
@@ -469,7 +480,7 @@ def diamond_opportunity(ex, state, goals, *, protected=(), cut_allowed=None, dea
         if (mode not in goals or f"minecraft:adventure/{mode}" in state.completed_advancements
                 or memo.is_region_blocked(mode, region) or _candidate(state, kind, radius) is None):
             continue
-        if mode == KILL_GOAL and (_melee(state) is None or not scan_entities(ex, state, _FOLLOWERS, radius=10)["entities"]):
+        if mode == KILL_GOAL and (pick_melee(state) is None or not scan_entities(ex, state, _FOLLOWERS, radius=10)["entities"]):
             continue
         memo.record_blocked_region(mode, region, ttl_s=180)
         try:

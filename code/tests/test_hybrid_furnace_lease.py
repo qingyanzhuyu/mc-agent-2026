@@ -531,6 +531,7 @@ class HybridFurnaceTests(unittest.TestCase):
             self.assertIsNone(book.get_lease(FURNACE))
             self.assertIsNone(planner.choose_proactive_survival(state))
             self.assertTrue(SmeltIron().can_start(state))
+            world.views[:] = [_station_view(), _station_view(output=4), _station_view()]
             drive(SmeltIron(count=4), ex, state)
             clock.return_value = 459.9
             self.assertTrue(book.iron_approach_deferred(FURNACE, dimension="overworld", origin=(8, 64, 0)))
@@ -542,11 +543,13 @@ class HybridFurnaceTests(unittest.TestCase):
         self.assertEqual(world.ops(), [
             {"op": "put", "to": "input", "item": "raw_iron", "count": 4},
             {"op": "put", "to": "fuel", "item": "coal", "count": 1},
+            {"op": "take", "from": "output", "item": "iron_ingot", "count": 4},
         ])
         self.assertEqual([tuple(req["target"]["pos"]) for op, req in world.calls if op == "window_act"],
-                         [local, local])
+                         [local, local, local])
         self.assertIn(FURNACE, memo.stations("furnace"))
         self.assertEqual(world.blocks[FURNACE], "furnace")
+        self.assertEqual(state.count("iron_ingot"), 5)
 
     def test_collect_lease_six_steps_up_from_unrecorded_side_branch(self):
         target = (7, 70, 0)

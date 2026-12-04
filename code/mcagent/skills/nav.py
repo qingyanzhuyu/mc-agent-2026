@@ -297,7 +297,8 @@ def escape_water_to_dry_shore(ex: "Executor", state: "State") -> Generator[dict,
     return not _wet(after) and not after.get("in_lava") and block_cell(after["pos"]) == block_cell(target)
 
 
-def _corridor_waypoints(cur: Pos, dest: Pos, limit: float, grade: tuple[int, int] = (-6, 6)) -> list[tuple[int, int, int]]:
+def _corridor_waypoints(cur: Pos, dest: Pos, limit: float, grade: tuple[int, int] = (-6, 6),
+                        *, offsets: tuple[int, ...] = (0, -1, 1)) -> list[tuple[int, int, int]]:
     dx, dy, dz = (b - a for a, b in zip(cur, dest))
     dist = math.dist(cur, dest)
     scale = min(1.0, limit / dist, 6 / abs(dy) if dy else 1.0)
@@ -307,7 +308,7 @@ def _corridor_waypoints(cur: Pos, dest: Pos, limit: float, grade: tuple[int, int
         x, y, z = block_cell((cur[0] + dx * scale * fraction, cur[1] + dy * scale * fraction,
                               cur[2] + dz * scale * fraction))
         for dy_off in (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6):
-            for off in (0, -1, 1):
+            for off in offsets:
                 cell = (x + off * ox, y + dy_off, z + off * oz)
                 point = _hop_center(cell)
                 if (grade[0] <= point[1] - cur[1] <= grade[1] and math.dist(point, cur) <= limit
@@ -323,6 +324,7 @@ def move_segmented(
     shore_on_wet: bool = True,
     reached: Callable[[dict], bool] | None = None,
     track_move_cells: bool = False,
+    widen_dry_corridor: bool = False,
 ) -> Generator[dict, None, dict]:
     """Bound each request, pick observed intermediate stances and recheck arrival (§4.1)."""
     if max_hop <= 0 or hop_timeout <= 0:
@@ -381,6 +383,11 @@ def move_segmented(
                     card_hit("C-783", "分段接近熔炉时跳过退避中的落点")
                 candidates = open_cells
             target = _stand_waypoint(ex, state, dim, candidates)
+            if target is None and widen_dry_corridor:
+                banks = _corridor_waypoints(cur, point, limit, grade, offsets=(-2, 2, -3, 3))
+                target = _stand_waypoint(ex, state, dim, banks, shore=True, reason="捡尸分段绕开非干地中间点")
+                if target is not None:
+                    card_hit("C-1102", "直行中间点无干地，改走旁边已确认的干地")
             if target is None:
                 error = NavRouteBlocked if hops else NoObservedWaypoint
                 raise error(f"向 {cell} 无已观察到的安全短跳落点")
@@ -1133,6 +1140,7 @@ def dig_with_recovery(
     *,
     collect: bool = True,
     target_name: str | None = None,
+    tool: str | None = None,
     stop_on: Sequence[str] | None = None,
     allow_step: bool = True,
     before_retry: Callable[[], Iterator[dict]] | None = None,
@@ -1149,9 +1157,12 @@ def dig_with_recovery(
     )
     scope, epoch = state.world_scope(), ex._preempt_epoch
     hp, hurt_at = state.hp, state.last_hurt_at
+    dig_args = {"collect": collect, "stop_on": stop_on}
+    if tool is not None:
+        dig_args["tool"] = tool
 
     try:
-        result = ex.dig(pos, collect=collect, stop_on=stop_on)
+        result = ex.dig(pos, **dig_args)
     except Replan as pending:
         code, _ = failure(pending)
         if code != "dig_unconfirmed" or "抢占" in str(pending):
@@ -1216,10 +1227,22 @@ def dig_with_recovery(
         guard_interrupt()
         card_hit("C-503", "目标方块仍在且复核安全可达，补挖一次")
         try:
-            result = ex.dig(pos, collect=collect, stop_on=stop_on)
+            result = ex.dig(pos, **dig_args)
         except Replan as retry_err:
-            if failure(retry_err)[0] == "dig_unconfirmed":
-                yield rec("dig", pos=pos, error_code="dig_unconfirmed")
+            retry_code, _ = failure(retry_err)
+            if retry_code == "dig_unconfirmed":
+                yield rec("dig", pos=pos, error_code=retry_code)
+            elif retry_code == "nothing_to_dig" and "抢占" not in str(retry_err):
+                yield rec("dig", pos=pos, error_code=retry_code)
+                guard_interrupt()
+                current = bare(observe_block(ex, pos, force=True).get("name"))
+                if current and (current in AIR or (original and current != original)):
+                    guard_interrupt()
+                    _invalidate_voxel(state, pos)
+                    refresh_inventory(ex, state)
+                    guard_interrupt()
+                    card_hit("C-1030", "补挖返回 nothing_to_dig 后鲜读证实原目标已消失")
+                    return {"dug": original, "remaining_block": current}
             raise
     _invalidate_voxel(state, pos)
     yield rec("dig", result, pos=pos, collect=collect)

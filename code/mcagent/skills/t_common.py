@@ -10,8 +10,10 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, EnvironmentWake, Executor, Replan, State
 from .base import failure, rec
+from .field import _NEW_MINE_SUPPORT, _PASSABLE, _cell, _is_safe_support, _standable_cell, _state_dim
 from .interaction import _clear_posture
 from .items import SkillTerrain, bare, standing_cells
+from .observations import observation_state
 from .reach_check import move_or_fallback
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, Cell, Point3, block_cell,
@@ -23,6 +25,12 @@ from .workstations import record_placed_station
 DimensionSource = State | Mapping[str, object]
 P = ParamSpec("P")
 T = TypeVar("T")
+
+_MELEE_WEAPONS = (
+    "netherite_sword", "diamond_sword", "iron_sword", "stone_sword",
+    "netherite_axe", "diamond_axe", "iron_axe", "stone_axe", "mace", "wooden_sword",
+)
+_MELEE_WITH_TRIDENT = ("trident", *_MELEE_WEAPONS)
 
 
 def _dimension_value(source: DimensionSource) -> object:
@@ -77,6 +85,21 @@ def require_scan_ready(scan: dict) -> dict:
         card_hit("C-620", "共用扫描检查在未就绪时重规划")
         raise Replan("世界加载尚未就绪（ready=false）")
     return scan
+
+
+def gate_ready(
+    state: State, ok: bool, msg: str, *, guard: Callable[[State], str] | None = None,
+) -> str:
+    if not state.ready:
+        card_hit("C-885", "共用门禁拒绝未就绪世界")
+        return "世界尚未就绪（ready=false）"
+    if guard is not None and (reason := guard(state)):
+        card_hit("C-885", "共用门禁保留技能特定止损原因")
+        return reason
+    if not ok:
+        card_hit("C-885", "共用门禁返回原技能前置缺失原因")
+        return msg
+    return ""
 
 
 def is_preemption(exc: BaseException) -> bool:
@@ -169,6 +192,28 @@ def inv_names(state: State, *, dict_only: bool = False) -> list[str]:
     return names
 
 
+def pick_melee(
+    state: State, *, allow_trident: bool = False, normalized_stacks: bool = False,
+) -> str | None:
+    """Prefer ranked weapons; ominous combat falls back to normalized positive stacks."""
+    ranked = _MELEE_WITH_TRIDENT if allow_trident else _MELEE_WEAPONS
+    for name in ranked:
+        if state.count(name) >= 1:
+            card_hit("C-885", "共用近战选择命中原武器优先表")
+            return name
+    rows = list(inv_entries(state)) if normalized_stacks else inv_dict_entries(state)
+    for row in rows:
+        name = bare(row.get("name"))
+        if normalized_stacks:
+            name = name.lower()
+        elif not name or state.count(name) < 1:
+            continue
+        if name.endswith(("_sword", "_axe")) or name == "mace" or (allow_trident and name == "trident"):
+            card_hit("C-885", "共用近战选择按原堆叠口径找到备用武器")
+            return name
+    return None
+
+
 def stack_ench_level(stack: Mapping[str, Any], ench_id: str) -> int:
     target, enchants = bare(ench_id).lower(), stack.get("enchantments")
     if isinstance(enchants, Mapping):
@@ -217,6 +262,48 @@ def _nearby_cells(center: Cell, radius: int, heights: tuple[int, ...]) -> Iterat
 _STAND_HEIGHTS = (0, -1, 1, -2, 2)
 _BLOCK_STAND_ROUTE = "t_common_block_approach"
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
+
+def section_standable_cell(ex: Executor, terrain: SkillTerrain, cell: Cell) -> bool:
+    x, y, z = cell
+    if (state := observation_state(ex)) is not None:
+        dim = _state_dim(state)
+        if state.is_known_fire_cell(cell, dim) or state.is_known_fire_cell((x, y + 1, z), dim):
+            # A remembered fire landing must be actively rechecked, not read from the section.
+            return _standable_cell(ex, cell)
+    floor = terrain.name((x, y - 1, z))
+    if not _is_safe_support(floor) or not all(terrain.geometry_name((x, y + dy, z)) in _PASSABLE for dy in (0, 1)):
+        return False
+    if floor in _NEW_MINE_SUPPORT:
+        card_hit("C-442", "局部站位通过新增地下岩石承重与净空检查")
+    return True
+
+
+def find_retreat(
+    ex: Executor, state_or_st: State | Mapping[str, Any], away_from: Sequence[float],
+) -> Point3 | list[float] | None:
+    """Find a same-level cardinal retreat; only a State input requests fresh status."""
+    from_snapshot = isinstance(state_or_st, Mapping)
+    st = state_or_st if from_snapshot else state_or_st.refresh_status(ex.client, max_age_s=0)
+    dest = find_level_retreat(ex, st["pos"], away_from)
+    return list(dest) if from_snapshot and dest is not None else dest
+
+
+def find_level_retreat(ex: Executor, pos: Sequence[float], away_from: Sequence[float]) -> Point3 | None:
+    """Select a supported same-height neighbor from an already observed position."""
+    ox, oy, oz = start = _cell(pos)
+    candidates = [(ox + dx, oy, oz + dz) for dx, dz in _CARDINALS]
+    candidates.sort(key=lambda c: math.dist(cell_point(c), away_from), reverse=True)
+    # A same-level cardinal step visits exactly the start and destination, with no corner cells.
+    terrain = SkillTerrain(ex, standing_cells((start, *candidates)))
+    dest = None
+    if section_standable_cell(ex, terrain, start):
+        dest = next((cell_point(c) for c in candidates if section_standable_cell(ex, terrain, c)), None)
+    if terrain.used_section:
+        card_hit("C-489", "同高撤离使用分节地形复核起点与相邻站位")
+    if dest is not None:
+        card_hit("C-885", "共用撤退选点确认同高安全站位")
+    return dest
 
 
 def _block_approach_cells(ex: Executor, target: Cell, *, reach: float, section_hit: str) -> list[Cell]:
@@ -362,12 +449,24 @@ def _approach_block(
 
 def approach_entity(
     ex: Executor, state: State, ent: Mapping[str, Any], *, reach: float = ENTITY_EYE_REACH,
-    stand_radius: int | None = None,
+    stand_radius: int | None = None, wide: bool = False,
 ) -> Generator[dict, None, dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_point_dist(st, ent["pos"]) <= reach:
+    distance = eye_to_point_dist(st, ent["pos"])
+    if distance <= reach:
         return st
     stand = standable_near(ex, ent["pos"], st["pos"], stand_radius) if stand_radius is not None else None
+    if wide and distance > 32:
+        if stand is None:
+            raise Replan("远距实体附近未确认安全站位")
+        card_hit("C-1081", "扩大搜索后沿已观察航点接近远距实体")
+        moved = yield from move_or_fallback(
+            ex, state, cell_point(stand), purpose="wide_entity_approach", rng=1, allow_edits=False,
+            max_direct_dy=4, reached=lambda s: eye_to_point_dist(s, ent["pos"]) <= reach,
+        )
+        if not moved["ok"]:
+            raise moved["error"]
+        return state.st
     dest = list(cell_point(stand)) if stand is not None else [float(v) for v in ent["pos"]]
     card_hit("C-750", "共用实体接近发出一次移动")
     yield rec("move_to", ex.move_to(pos=dest, rng=2), pos=dest)

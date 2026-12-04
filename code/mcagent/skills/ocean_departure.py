@@ -36,6 +36,7 @@ _WOOD = (*_LOGS, *BOAT_PLANKS.values(), "warped_planks", "crimson_planks", "wood
          "wooden_axe", "wooden_sword", "wooden_shovel", "wooden_hoe")
 _RECOVERY_SCAN_RADIUS = 24
 _RECOVERY_COLLAR_RADIUS = 5
+_ISLET_RING = tuple((dx, dz) for dx in range(-8, 9) for dz in range(-8, 9) if 4 <= dx * dx + dz * dz <= 64)
 _DRIFT_RADIUS = 18
 _ISLET_MAX_FOOT_Y = 70
 _OPEN = AIR - {"void_air"}
@@ -129,8 +130,7 @@ def _islet(view, pos, *, wet, recovery=False):
     if wet and not _near_wet_foothold(view, x, z, recovery):
         return False
     y = SEA_SURFACE_Y if wet or recovery else min(fy - 1, SEA_SURFACE_Y)
-    outer = [(x + dx, y, z + dz) for dx in range(-8, 9) for dz in range(-8, 9)
-             if 4 <= dx * dx + dz * dz <= 64]
+    outer = [(x + dx, y, z + dz) for dx, dz in _ISLET_RING]
     footing = (x, fy - 1, z)
     names = view.prefetch_names((*outer, *((a, h - 1, c) for a, h, c in outer), footing))
     base = names.get(footing)
@@ -171,6 +171,22 @@ def _islet(view, pos, *, wet, recovery=False):
     return wet or _floor(base)
 
 
+def _water_backed_ice_patch(view, pos):
+    x, fy, z = block_cell(pos)
+    y = fy - 1
+    if not SEA_SURFACE_Y - 1 <= y <= SEA_SURFACE_Y:
+        return False
+    floor, below = (x, y, z), (x, y - 1, z)
+    names = view.prefetch_names((floor, below))
+    if names.get(floor) not in _SEA_ICE or not is_water_block(names.get(below)):
+        return False
+    # The open-water collar cannot recognize a continuous frozen surface.
+    # Require the same coverage at the ice layer; unknown and dry land do not count.
+    names = view.prefetch_names((x + dx, y, z + dz) for dx, dz in _ISLET_RING)
+    frozen_or_wet = sum(name in _SEA_ICE or is_water_block(name) for name in names.values())
+    return frozen_or_wet * 10 >= len(_ISLET_RING) * 9
+
+
 def _islet_resources_clear(client, *, types=_ISLET_RESOURCES, radius=_RECOVERY_SCAN_RADIUS):
     try:
         result = client.find_blocks(types=types, radius=radius, limit=250)
@@ -192,6 +208,16 @@ def _open_water(view, cols):
     return all(is_water_block(names.get((x, SEA_SURFACE_Y - 1, z)))
                and (names.get((x, SEA_SURFACE_Y, z)) in _OPEN
                     or is_water_block(names.get((x, SEA_SURFACE_Y, z)))) for x, z in cols)
+
+
+def _isolated_waterline_log(view, x, z):
+    # A trunk through the waterline with a verified open-water collar can be a
+    # wreck mast, not evidence of land. Leave unobserved columns undecided.
+    stem = ((x, SEA_SURFACE_Y - 1, z), (x, SEA_SURFACE_Y, z))
+    names = view.prefetch_names(stem)
+    return all(names.get(cell) in _LOGS for cell in stem) and _open_water(
+        view, tuple((x + dx, z + dz) for dx in range(-2, 3) for dz in range(-2, 3) if dx or dz),
+    )
 
 
 def _drifted_islet(view, pos, spawn):
@@ -256,6 +282,16 @@ def _cues(client, view, st, pos, excluded, *, sections, sandbar=None):
     if sandbar is not None and 2 < math.hypot(sandbar[0] - pos[0], sandbar[2] - pos[2]) <= 128:
         sandbar_sector = _sector(pos, sandbar)
     skipped_sand = False
+    isolated_logs = {}
+
+    def afloat(p):
+        x, _, z = block_cell(p)
+        column = x, z
+        if column not in isolated_logs:
+            isolated_logs[column] = _isolated_waterline_log(view, x, z)
+            if isolated_logs[column]:
+                card_hit("C-1090", "水线原木柱四周实测为开水，排除伪林岸航向")
+        return isolated_logs[column]
 
     def eligible(p, *, sand):
         nonlocal skipped_sand
@@ -287,7 +323,13 @@ def _cues(client, view, st, pos, excluded, *, sections, sandbar=None):
         if sections and seabed_soil:
             card_hit("C-515", "忽略海平面下的泥土，不再误判有岸并取消远游")
         if candidates:
-            best = min(candidates, key=lambda p: eye_to_block_dist(st, p))
+            if types == _TREES:
+                candidates.sort(key=lambda p: eye_to_block_dist(st, p))
+                best = next((p for p in candidates if not afloat(p)), None)
+                if best is None:
+                    continue
+            else:
+                best = min(candidates, key=lambda p: eye_to_block_dist(st, p))
             card_hit("C-521", "分级定向：" + ("林木" if types == _TREES else "草土" if types == _SOIL else "远沙"))
             return best, "近处陆地" if math.dist(pos, best) <= 64 else "远距方块"
     if sections:
@@ -297,7 +339,8 @@ def _cues(client, view, st, pos, excluded, *, sections, sandbar=None):
                  for x in range(bx, bx + 16) for z in range(bz, bz + 16))
         names = view.prefetch_names(cells)
         candidate = min((p for p, name in names.items() if _floor(name)
-                         and eligible(p, sand=name in ("sand", "red_sand"))),
+                         and eligible(p, sand=name in ("sand", "red_sand"))
+                         and (name not in _LOGS or not afloat(p))),
                         key=lambda p: eye_to_block_dist(st, p), default=None)
         if candidate is not None:
             return candidate, "远处区块段"
@@ -474,6 +517,9 @@ class DepartOceanSpawn(Skill):
                 search.departed = True
                 if not recovery:
                     card_hit("C-515", "已观测浮空石台且角色落水，直接接续离岛")
+        elif recovery and not wet and _water_backed_ice_patch(view, pos) and _islet_resources_clear(view._client):
+            reason = ""
+            card_hit("C-1091", "脚下为覆水海冰、近场无地表资源，允许带木离冰寻岸")
         elif wet and (bank := bypassed_ocean_bank(state)) is not None and (
             math.hypot(pos[0] - bank[0] - 0.5, pos[2] - bank[2] - 0.5) <= 16
             and _islet(view, (bank[0] + 0.5, bank[1], bank[2] + 0.5), wet=True, recovery=recovery)

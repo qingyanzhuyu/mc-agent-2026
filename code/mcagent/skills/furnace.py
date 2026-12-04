@@ -324,6 +324,13 @@ def _blocks_shaft(state: State, dimension: str, cell: Cell, *, capped: bool) -> 
     return False
 
 
+def furnace_slots_empty(view: dict) -> bool:
+    """Only a complete, non-interrupted observation proves that all three slots are empty."""
+    return (not view.get("interrupted_by") and not view.get("dimension_changed")
+            and isinstance(sections := view.get("sections"), dict)
+            and all(sections.get(slot) == [] for slot in ("input", "fuel", "output")))
+
+
 def reclaim_empty_furnace(
     ex: Executor, state: State, kind: str, pos: Sequence[int], *,
     scope: tuple[str, int, int], view: dict | None = None, newly_placed: bool = False,
@@ -356,11 +363,9 @@ def reclaim_empty_furnace(
             ):
                 return False
             observed = yield from window_view(ex, {"pos": list(cell)}, retries=0)
-        if (observed.get("interrupted_by") or observed.get("dimension_changed")
-                or bare(observed.get("window")) != kind
+        if (bare(observed.get("window")) != kind
                 or (require_extinguished and (observed.get("info") or {}).get("burning") is not False)
-                or not isinstance(sections := observed.get("sections"), dict)
-                or any(sections.get(slot) != [] for slot in ("input", "fuel", "output"))):
+                or not furnace_slots_empty(observed)):
             return False
 
         st = state.refresh_status(ex.client, max_age_s=0)

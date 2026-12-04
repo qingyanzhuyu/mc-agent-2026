@@ -54,8 +54,8 @@ def next_cell_retry(state, cells):
                 if strikes == 3 and until > now and cell in cells), default=None)
 
 
-def attempt_cell_action(state, op, pos, call):
-    """Wrap one Executor call; callers choose alternatives before invoking it."""
+def attempt_cell_action(state, op, pos, call, *, block_on=()):
+    """Wrap one Executor call; codes in block_on skip straight to cell backoff."""
     key = op, block_cell(pos)
     entries = _entries(state)
     entry = _active(entries, key, monotonic())
@@ -70,14 +70,14 @@ def attempt_cell_action(state, op, pos, call):
                 or detail.get("cause") in ("hurt", "death", "stop", "server_changed") or "抢占" in str(err)):
             entries.pop(key, None)
         else:
-            strikes = entry[1] + 1 if entry is not None and entry[0] == code else 1
+            strikes = 3 if code in block_on else entry[1] + 1 if entry is not None and entry[0] == code else 1
             entries.pop(key, None)
             if len(entries) >= _LIMIT:
                 # Prefer evicting a partial streak over an active five-minute ban.
                 evict = next((k for k, (_, n, _) in entries.items() if n < 3), next(iter(entries)))
                 del entries[evict]
             entries[key] = code, strikes, monotonic() + _PAUSE
-            if strikes == 3:
+            if strikes == 3 and code not in block_on:
                 card_hit("C-783", "同格同动作连错三次拉黑")
         raise
     entries.pop(key, None)

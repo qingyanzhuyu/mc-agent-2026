@@ -27,8 +27,8 @@ from ..skills.survival_farm import (
     BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _available_feed, _baby, _live_parent, breeding_flock_anchor, can_feed_species,
 )
 from ..skills.t2_overworld import (
-    TACTICAL_FISHING_RADIUS, CatchAquaticMob, SniperDuel, _FISH_SPECIES, _can_craft_campfire, _can_craft_sticks,
-    _count_logs, _count_planks, _has_campfire,
+    TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, CatchAquaticMob, SniperDuel, _FISH_SPECIES,
+    _can_craft_campfire, _can_craft_sticks, _count_logs, _count_planks, _has_campfire, observed_taming_target,
 )
 from ..skills.target import HitBullseye, bullseye_target_ready
 from ..skills.t4_quick_exploits import CrafterChain
@@ -36,6 +36,7 @@ from ..skills.voxel_cache import voxel_cache_for
 from .diamond_push import (
     HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, NATURAL_OPPORTUNITY_GOALS, READY_SCORE_OPPORTUNITY_GOALS, _surface_blocked,
     hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
+    diamond_milestone_reached, side_landmark_travel,
 )
 from .goal_environment import record_goal_env_failure
 
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
 
 
 # Piggyback on the existing overworld roadside read, not on menu construction.
-OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "cat", *_FEEDS, *_FISH_SPECIES)
+OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", *TAMING_ENTITY_TYPES, *_FEEDS, *_FISH_SPECIES)
 BREED_PAIR_MISSING = "附近没观察到成对动物"
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
@@ -316,6 +317,8 @@ def immediate_opportunity_ready(
         return bool(state.count("shield") and nearby_hostile_observed(
             state, status, memo, names=_ARROW_OPPORTUNITY_MOBS, radius=_DEFLECT_RADIUS,
         ))
+    if goal_id == "tame_an_animal":
+        return observed_taming_target(state, status, memo, radius=24) is not None
     dim = state.world_scope()[0]
     try:
         origin = feet_pos(status)
@@ -354,6 +357,11 @@ def local_opportunity_reason(
     record_env_miss: bool = False,
 ) -> str:
     if goal.id in HIVE_GOALS and not _has_hive_opportunity(goal, state, status, memo):
+        if (diamond_milestone_reached(state, completed_advs)
+                and status.get("alive") is not False and state.world_scope()[0] == "overworld"
+                and side_landmark_travel(goal, state, status, memo) is not None):
+            card_hit("C-1082", f"{goal.id} 按记忆蜂巢展开长距离导航")
+            return ""
         card_hit("C-387", f"{goal.id} 缺少近场可达蜂巢，暂不派发")
         return "未观测到可用蜂巢（距离、高差、不可达冷却或身处地下矿道/封口洞）"
     if goal.id == "lava_bucket" and goal.skill == FillLavaBucket.name:

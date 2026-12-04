@@ -5,7 +5,8 @@ from itertools import chain
 import math
 
 from ..cardhit import card_hit
-from ..runtime import Replan
+from ..runtime import Replan, is_night_shelter_window
+from ..skills.archaeology_sniffer import ARCHAEOLOGY_LANDMARKS
 from ..skills.axolotl_hunt import axolotl_hunt_blocked
 from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_armor_equipped, diamond_gear_inputs_ready, diamond_night_site,
@@ -13,10 +14,10 @@ from ..skills.diamond import (
 from ..skills.iron_gear import EARLY_IRON_GEAR, _affordable, next_early_iron_gear, next_iron_armor
 from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
-from ..skills.night_shelter import is_night_pickaxe_window
+from ..skills.night_shelter import covered_landmark_mine, is_night_pickaxe_window, safe_for_night_work
 from ..skills.pick_budget import (
-    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count, iron_pick_reserve,
-    iron_pick_status, total_iron_pick_durability,
+    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count,
+    iron_pick_replacement_due, iron_pick_reserve, iron_pick_status, total_iron_pick_durability,
 )
 from ..skills.recipes import RECIPES
 from ..skills.sightline import block_center, feet_pos
@@ -25,8 +26,10 @@ from ..skills.survival_farm import _FEEDS, breeding_flock_anchor
 from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
-    TACTICAL_FISHING_RADIUS, SummonIronGolem, fishing_bucket_ready, fishing_stance_safe, live_fish,
+    TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS, SummonIronGolem,
+    fishing_bucket_ready, fishing_stance_safe, live_fish, observed_taming_target,
 )
+from ..skills.t3_biomes import SilkTouchBeeNest
 from .subgoals import tool_ready
 
 DIAMOND_DEFERRED_GOALS = frozenset({
@@ -66,7 +69,7 @@ NATURAL_OPPORTUNITY_GOALS = HIVE_GOALS | {"tadpole_in_a_bucket"}
 READY_SCORE_OPPORTUNITY_GOALS = frozenset({"use_lodestone", "crafters_crafting_crafters", "enchant_item"})
 QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GOALS | {"tactical_fishing", "breed_an_animal"}
 # Sleep has its own timed opportunity.
-IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "lava_bucket"}
+IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "lava_bucket", "tame_an_animal"}
 _ANIMAL_TARGETS = {
     "brush_armadillo": ("armadillo",),
     "tadpole_in_a_bucket": ("tadpole",),
@@ -75,7 +78,7 @@ _ANIMAL_TARGETS = {
     "ride_a_boat_with_a_goat": ("goat",),
     "spyglass_at_parrot": ("parrot",),
     "leash_all_frog_variants": ("frog", "tadpole"),
-    "tame_an_animal": ("wolf", "cat"),
+    "tame_an_animal": TAMING_ENTITY_TYPES,
     "breed_an_animal": tuple(_FEEDS),
 }
 EXACT_SIDE_TARGET_GOALS = frozenset((*_ANIMAL_TARGETS, "heart_transplanter"))
@@ -87,6 +90,153 @@ _SURFACE_LANDMARKS = frozenset({
     "savanna", "badlands", "swamp", "mangrove_swamp", "jungle", "goat", "jagged_peaks",
     "frozen_peaks", "snowy_slopes", "pale_garden", "warm_ocean", "warm_ocean_ruins",
 })
+_UNDERGROUND_LANDMARKS = frozenset({
+    "deep_dark", "ancient_city", "lush_caves", "axolotl", "trial_chambers",
+    "trial_chambers_entrance", "trial_vault_ominous", "amethyst_geode", "mineshaft",
+})
+_OCEAN_SURFACE_Y = 63
+SIDE_TRIP_MAX_S = 600.0
+SIDE_TRIP_COOLDOWN_S = 1800.0
+SIDE_TRIP_SURVEY_BUDGET_S = 120.0
+
+
+def diamond_milestone_reached(state, completed_advs):
+    return ("minecraft:story/mine_diamond" in completed_advs
+            or "minecraft:story/mine_diamond" in state.completed_advancements
+            or (not state.inventory_dirty and state.count("diamond") > 0))
+
+
+def _side_landmark_requirements(goal, state):
+    if goal.id == "prep_spyglass" and not state.count("amethyst_shard") and not state.count("spyglass"):
+        return ("amethyst_geode",)
+    if goal.id == "wax_on" and state.count("honeycomb"):
+        return ()  # In-hand wax is handled by the immediate-opportunity path.
+    return goal.requires_landmarks
+
+
+def _water_breathing_ready(status):
+    return any(
+        bare(effect.get("name")) == "water_breathing"
+        and type(duration := effect.get("duration_s")) in (int, float) and duration > 0
+        for effect in status.get("effects") or () if isinstance(effect, dict)
+    )
+
+
+def side_landmark_travel(goal, state, status, memo):
+    """Estimate travel on an available route; memory evidence alone does not clear a route veto."""
+    from ..skills.landmark_nav import available_landmark_anchors, landmark_route_cooling
+
+    requirements = _side_landmark_requirements(goal, state)
+    if not requirements:
+        return None
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return None
+    dim = state.world_scope()[0]
+    underground = dim == "overworld" and (covered_landmark_mine(state, status) or is_underground(state))
+    travel, needs_surface = 0.0, False
+    for req in requirements:
+        if landmark_route_cooling(state, status, req, memo):
+            return None
+        best = None
+        nearest = math.inf
+        tags = req.split("|")
+        archaeology = "archaeology" in tags
+        arch_cooling = archaeology and landmark_route_cooling(state, status, ARCHAEOLOGY_LANDMARKS, memo)
+        # The brush skill tries actual ruins before falling back to the biome.
+        known_ruins = archaeology and "warm_ocean" in tags and memo.biome_or_landmark_positions(
+            ARCHAEOLOGY_LANDMARKS, dimension=dim,
+        )
+        needs_breath = archaeology and not _water_breathing_ready(status)
+        wet_cells = (
+            {pos for pos in memo.biome_or_landmark_positions("warm_ocean_ruins", dimension=dim)
+             if pos[1] < _OCEAN_SURFACE_Y} if needs_breath else ()
+        )
+        for tag in tags:
+            if (arch_cooling and tag in ("archaeology", "warm_ocean_ruins", "warm_ocean")
+                    or tag == "warm_ocean" and known_ruins
+                    or ("|" in req and landmark_route_cooling(state, status, tag, memo))):
+                continue
+            buried = dim == "overworld" and tag in _UNDERGROUND_LANDMARKS
+            for pos in available_landmark_anchors(
+                memo, memo.biome_or_landmark_positions(tag, dimension=dim), dimension=dim,
+            ):
+                if tag == "bee_nest" and memo.is_region_blocked(f"nest_campfire:{dim}", pos):
+                    continue
+                distance = math.dist(origin, block_center(pos))
+                if distance < nearest:
+                    wet = tag == "warm_ocean" or (tag in ("archaeology", "warm_ocean_ruins") and pos in wet_cells)
+                    nearest, best = distance, (pos, buried, wet)
+        if best is None:
+            return None
+        pos, buried, wet = best
+        # Do not price a dry fallback when the brush skill would head to the nearer wet anchor.
+        if needs_breath and wet:
+            return None
+        surface = not buried or not underground
+        needs_surface |= surface
+        if buried and underground:
+            travel += nearest * 2.0
+        elif dim == "overworld" and (buried or underground):
+            # A mixed trip walks horizontally and cuts (or retraces) the height change.
+            travel += math.hypot(origin[0] - pos[0] - 0.5, origin[2] - pos[2] - 0.5) / 4.0
+            travel += 2.0 * abs(origin[1] - pos[1] - 0.5)
+        else:
+            travel += nearest / 4.0
+    return travel, needs_surface
+
+
+def side_trip_estimate(goal, chain, state, status, memo, *, telemetry, failed, timed_out):
+    """Return (ROI, full ETA), a reason to suspend, or None for a non-trip objective."""
+    from .goals import check_item_expr, effective_goal_cost
+
+    if (goal.score <= 0 and goal.id != "prep_spyglass") or goal.id in POST_IRON_CORE_GOALS:
+        return None
+    requirements = _side_landmark_requirements(goal, state)
+    if not requirements:
+        return None
+    route = side_landmark_travel(goal, state, status, memo)
+    if route is None:
+        if any(memo.biome_or_landmark_positions(req, dimension=state.world_scope()[0]) for req in requirements):
+            return "已知地标无可用路线（冷却或水下呼吸未就绪）"
+        return None  # No remembered route; ordinary local-opportunity gates still apply.
+    travel, surface = route
+    if goal.id == "prep_spyglass" and surface:
+        return None  # Zero-score geode prep only takes the local underground work slot.
+    for node in chain:
+        if node.skill == SilkTouchBeeNest.name and (state.inventory_dirty or SilkTouchBeeNest.blocked(state)):
+            return "精准采集工具未就绪，不为支线展开随机附魔链"
+        if node.id in ("prep_diamond_pickaxe", FULL_DIAMOND_ARMOR):
+            return "钻石镐或全套钻甲未就绪，不为支线展开采钻链"
+    # Count each outstanding dependency once, including work already identified by the ledger.
+    eta = travel + sum(max(node.est_cost_s, effective_goal_cost(node, telemetry, state=state)) for node in chain)
+    prereqs_met = len(chain) == 1 and all(check_item_expr(state, expr) for expr in chain[0].prereq_items)
+    confidence = 0.5 * (0.5 if failed else 1.0) * (1.5 if prereqs_met else 1.0)
+    if timed_out:
+        confidence *= 0.25
+    if surface and state.world_scope()[0] == "overworld" and (
+        status.get("is_day") is False or is_night_shelter_window(status)
+    ):
+        confidence *= 0.5
+    return goal.score * confidence / max(1.0, eta), eta
+
+
+def underground_side_work(goal, step, state, status, memo):
+    """Only a covered, local tactical step may take the mine-work slot at night."""
+    if not (state.world_scope()[0] == "overworld"
+            and (covered_landmark_mine(state, status) or is_underground(state, recorded_only=True))
+            and status.get("on_ground") is True and safe_for_night_work(state, status, clear_dist=12.0)):
+        return False
+    if step.id == "prep_spyglass":
+        if state.count("amethyst_shard"):
+            return True  # Finish the local craft after collecting the shard.
+        route = side_landmark_travel(step, state, status, memo)
+        return route is not None and not route[1]
+    if step.id != goal.id and not step.requires_landmarks:
+        return False
+    route = side_landmark_travel(step, state, status, memo)
+    return route is not None and not route[1]
 
 
 def _golem_diamond_ready(state, completed_advs):
@@ -214,12 +364,10 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
         from .objective_opportunities import local_opportunity_reason
 
         return local_opportunity_reason(goal, state, status, memo, completed_advs=completed_advs)
-    tame = gid == "tame_an_animal"
-    if tame:
-        from .goals import has_taming_items
-
-        if not has_taming_items(state):
-            return "背包缺少驯服食物（bone/cod/salmon）"
+    if gid == "tame_an_animal":
+        if observed_taming_target(state, status, memo):
+            return ""
+        return f"附近未实见 {TAMING_RADIUS} 格内可安全试乘的坐骑或有对应食物的狼猫"
     species = _ANIMAL_TARGETS.get(gid)
     if species is None and gid not in _SURFACE_GOALS and not goal.requires_landmarks:
         return ""
@@ -246,23 +394,14 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
             return ""
         return "附近未实见可达嘎枝之心，仅有苍白之园线索不足"
     if species is not None:
-        if tame:
-            species = (("wolf",) if state.count("bone") else ()) + (
-                ("cat",) if state.count("cod") or state.count("salmon") else ()
-            )
-        elif gid == "breed_an_animal" and (animal := goal.args_dict.get("animal", "auto")) != "auto":
+        if gid == "breed_an_animal" and (animal := goal.args_dict.get("animal", "auto")) != "auto":
             species = (animal,)
         for row in memo.recent_objective_entities(scope, max_age_s=50):
             health = row.get("health")
             if bare(row.get("name")) not in species or (isinstance(health, (int, float)) and health <= 0):
                 continue
-            if tame and row.get("tamed"):
-                continue
             if _near_unblocked(memo, dim, origin, row["pos"], 48):
                 return ""
-        if tame:
-            # An entity landmark doesn't preserve recency or taming state.
-            return "附近未实见水平 48 格内可驯服的狼或猫"
         if gid == "breed_an_animal" and breeding_flock_anchor(
             state, status, goal.args_dict.get("animal", "auto"), memo, max_dist=48,
         ):
@@ -355,11 +494,6 @@ def _deep_descent_deficit_with_iron(state):
             and deep_descent_pick_deficit(state, pos[1]))
 
 
-def deep_descent_restock_needed(state, is_day, completed_advs=()):
-    return (_deep_descent_deficit_with_iron(state) and _diamond_push_context_ready(state, is_day)
-            and next_early_iron_gear(state, lava_done="minecraft:story/lava_bucket" in completed_advs) is None)
-
-
 def diamond_armor_is_optional(state, completed_advs) -> bool:
     return (not state.inventory_dirty and _SHINY_GEAR in completed_advs and state.count("diamond_pickaxe") > 0
             and not state.count("netherite_upgrade_smithing_template"))
@@ -375,10 +509,10 @@ def diamond_push_ready(state, is_day):
         if next_diamond_armor(state) is not None:
             card_hit("C-943", "钻石护体和钻镐已达成，解除全套钻甲的矿道直推")
         return False
-    if _deep_descent_deficit_with_iron(state) and next_early_iron_gear(state) is None:
+    if iron_pick_replacement_due(state) and _deep_descent_deficit_with_iron(state):
         from .starter_skills import CraftGear
 
-        # Defer the push for deep restock only after the early iron upgrades.
+        # Defer only for a replacement the current pick and bucket budgets permit.
         spare = CraftGear(item="iron_pickaxe")
         if spare.can_start(state) and not spare.is_cooling(state):
             card_hit("C-413", "深钻耐久不足且可补铁镐，暂不加权直推采钻")
@@ -407,7 +541,7 @@ def is_protection_upgrade(upgrade) -> bool:
 def iron_armor_upgrade(state, *, earned: bool):
     if earned and (item := next_iron_armor(state)) is not None:
         return ("craft_iron_gear", {"item": item, "reinforce": True},
-                f"预留备用铁镐，补齐并穿戴 {item}", REINFORCE_IRON_ARMOR)
+                f"按当前铁料预算补齐并穿戴 {item}", REINFORCE_IRON_ARMOR)
     return None
 
 
@@ -439,7 +573,7 @@ def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str |
     if surplus <= 0:
         return None
     armor_goal = None if armor_earned else "obtain_armor"
-    item = next_early_iron_gear(state, lava_done="minecraft:story/lava_bucket" in completed_advs)
+    item = next_early_iron_gear(state)
     if item and not (armor_earned and item == "iron_helmet"):
         if surplus < _EARLY_IRON_COST[item] or not _affordable(item, state):
             return None
@@ -448,7 +582,7 @@ def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str |
             armor_goal if item == "iron_helmet" else None
         )
     if armor_earned:
-        return None  # Post-advancement iron armor goes through the spare-pick budget above.
+        return None  # Subsequent armor uses the reinforcement budget above.
     for item, cost in _IRON_UPGRADES:
         if surplus >= cost and not state.count(item) and not _already_has_gear(
             "diamond_" + item.removeprefix("iron_"), state,

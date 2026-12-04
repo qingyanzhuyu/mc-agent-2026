@@ -26,6 +26,13 @@ _NATURAL_STANCE_SUPPORT = SOLID_SUPPORT | {"mud", "moss_block", "snow_block", "m
 _STANCE_COVER = PASSABLE_COVER | {"snow"}
 
 
+def portal_igniter(state) -> str | None:
+    """Prefer the reusable igniter over a consumable fire charge."""
+    if state.count("flint_and_steel") > 0:
+        return "flint_and_steel"
+    return "fire_charge" if state.count("fire_charge") > 0 else None
+
+
 def _block(ex, pos):
     return observe_block(ex, list(pos))
 

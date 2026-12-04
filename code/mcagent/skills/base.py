@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from ..client import ApiError
+from ..runtime import EnvBlocked
 
 if TYPE_CHECKING:  # 只用于类型提示，避免循环导入
     from ..runtime import Executor, State
@@ -105,6 +106,14 @@ def bind_args(cls: "type[Skill]", args: Any, *, for_model: bool = False) -> tupl
 def rec(op: str, result: Any = None, **fields: Any) -> dict:
     """一步的记录：`yield rec("dig", ex.dig(pos), pos=pos)`。probe 报告和失败摘要都读它。"""
     return {"op": op, **fields, "result": result}
+
+
+class CraftSlotUnavailable(EnvBlocked):
+    """A confirmed full bag stopped crafting before the output could fit."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, missing_predicate="inventory:space", searched_volume="当前背包及安全腾格选项",
+                         wake_on="inventory_changed")
 
 
 def failure(e: BaseException) -> tuple[str, dict]:

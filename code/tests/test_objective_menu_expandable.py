@@ -667,7 +667,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
             menu, _ = collect_objective_candidates(self.state, ledger=(core, GOAL_MAP[gid]), registry=registry)
             return {row.goal_id for row in menu}
 
-        self.inventory(iron_pickaxe=1, bucket=1, shield=1)
+        self.inventory(iron_pickaxe=1, bucket=2, shield=1)
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 6000})
         memo.record_seen("lava_source", "lava", [17, 64, 0])
         self.assertEqual(offered("lava_bucket"), {core.id})
@@ -781,16 +781,19 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         loop = MainLoop(world, self.state, None, planner, config=LoopConfig(enable_monitor=False), log=lambda *_: None)
         self.inventory(iron_pickaxe=1, stone_sword=1, wheat_seeds=2, water_bucket=1, white_bed=1)
         hostile = dict(id=4, name="zombie", type="hostile", pos=[5.5, 64, 0.5], health=20)
-        self.state.set_status({**self.status, "nearest_hostile": {**hostile, "dist": 5}})
+        guarded_night = {**self.status, "nearest_hostile": {**hostile, "dist": 5}}
+        self.state.set_status(guarded_night)
         world.entities = [
             dict(id=1, name="chicken", type="animal", pos=[3.5, 64, 0.5], health=4),
             dict(id=2, name="chicken", type="animal", pos=[5.5, 64, 0.5], health=4),
             dict(id=3, name="cod", type="other", pos=[9.5, 64, 0.5], health=3), hostile,
         ]
         loop._maybe_roadside_scan(force=True)
-        self.assertEqual({row.goal_id for row in planner.build_context(self.state).eligible_goals},
-                         {"breed_an_animal", "kill_a_mob"})
+        self.assertEqual({row.goal_id for row in planner.build_context(self.state).eligible_goals}, {"kill_a_mob"})
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
+        self.assertIn("breed_an_animal", {row.goal_id for row in planner.build_context(self.state).eligible_goals})
         self.assertEqual(world.calls, 1)
+        self.state.set_status(guarded_night)
 
         world.entities[1]["baby"] = True
         world.entities.append(dict(id=5, name="zombie", type="hostile", pos=[6.5, 64, 0.5], health=20))
@@ -921,6 +924,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
 
     def test_breeding_requires_the_observed_pair_to_match_available_feed(self):
         goal = GOAL_MAP["breed_an_animal"]
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 5000})
         self.inventory(wheat_seeds=2)
         memo_for(self.state).record_objective_entities(self.state.world_scope(), [
             dict(id=i, name="cow", type="animal", pos=[i + 2, 64, 1], health=10) for i in (1, 2)

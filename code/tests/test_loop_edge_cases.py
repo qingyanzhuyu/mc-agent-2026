@@ -1026,7 +1026,7 @@ class TestActionZeroRttChecks(unittest.TestCase):
         self.assertIn("Wrong tool used", inc["detail"]["warning"])
 
     def test_discarded_snow_without_proper_tool_does_not_warn(self):
-        for snow in ("snow", "minecraft:snow"):
+        for snow in ("snow", "minecraft:snow", "snow_block", "minecraft:snow_block"):
             with self.subTest(snow=snow):
                 self.obs.on_step(self.skill, {
                     "op": "dig", "pos": [1, 64, 1], "collect": False,
@@ -1040,7 +1040,9 @@ class TestActionZeroRttChecks(unittest.TestCase):
             ({"collect": True}, "snow", warning),
             ({}, "snow", warning),
             ({"collect": False}, "snow", "different warning"),
-            ({"collect": False}, "snow_block", warning),
+            ({"collect": True}, "snow_block", warning),
+            ({}, "minecraft:snow_block", warning),
+            ({"collect": False}, "snow_block", "different warning"),
             ({"collect": False}, "cobblestone", warning),
             ({"collect": False}, "minecraft:diamond_ore", warning),
         )

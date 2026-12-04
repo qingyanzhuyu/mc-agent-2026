@@ -14,9 +14,13 @@ from .field import equip_item, place_block, scan_blocks
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mining_terrain import mining_name
 from .nether_cast import cast_frame_cells, plan_cast_access
+from .nether_cast_access import lava_anchors
+from .nether_cast_pool import plan_pool_bottom, pool_bases
+from .nether_cast_wall import clear_wall_inside, wall_backing
+from .nether_mining import _obsidian_underground
 from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
-    _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _walk,
+    _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _walk, portal_igniter,
 )
 from .shelter_repair import BLAST_BLOCKS
 from .survival_food import cooked_food_count
@@ -234,21 +238,30 @@ def cast_scaffold(state):
 
 
 def _cast_portal_frame_from_lava(ex, state, start):
-    """Choose an observed dry portal plane; finish and remove molds before ignition."""
+    """Prefer a pool sill; in caves, a backed stone face replaces the temporary mold."""
+    underground = _obsidian_underground(ex, state)
     scaffold = cast_scaffold(state)
-    if not scaffold:
-        raise Replan("铸门需要 24 块整块临时模具和阶梯建材")
+    wall_item = max((p for p in PLACEABLE_BLOCKS if p in SCAFFOLDS and not p.endswith("_planks")
+                     and state.count(p)), key=state.count, default=None) if underground else None
+    lava = scan_blocks(ex, state, "lava", radius=8, limit=32, properties={"level": "0"}, verify=False)
+    sources = dict.fromkeys((*[tuple(row["pos"]) for row in lava["blocks"]],
+                            *(p for p in lava_anchors(state) if _near(state.st, p, radius=8))))
+    pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
+                                if base[1] in (start[1], start[1] - 1))
     observed = scan_blocks(ex, state, OBSIDIAN, radius=12, limit=12)["blocks"]
-    frames = (*_frame_candidates(tuple(row["pos"]) for row in observed), *_new_frames(start))
-    for frame in frames:
-        if frame.base[1] != start[1]:
+    frames = (*pool_frames, *_frame_candidates(tuple(row["pos"]) for row in observed), *_new_frames(start))
+    for frame in dict.fromkeys(frames):
+        direct = frame.ring[:2] if frame in pool_frames else ()
+        if frame.base[1] != start[1] and not (direct and frame.base[1] == start[1] - 1):
             continue
         ring = {p: mining_name(ex, p, force=True) for p in frame.ring}
-        missing = [p for p, name in ring.items() if name in AIR]
-        if (any(name not in AIR | {OBSIDIAN} for name in ring.values())
-                or any(mining_name(ex, p, force=True) not in AIR for p in frame.inside)
-                or any(not _stable(ex, _ground(p)) for p in frame.ring[:2])
-                or any(mining_name(ex, _above(p), force=True) not in AIR for p in missing)):
+        missing = [p for p, name in ring.items() if name != OBSIDIAN and p not in direct]
+        if not underground and (
+            (missing and not scaffold) or any(ring[p] not in AIR for p in missing)
+            or any(mining_name(ex, p, force=True) not in AIR for p in frame.inside)
+            or any(not _stable(ex, _ground(p)) for p in frame.ring[:2] if p not in direct)
+            or any(mining_name(ex, _above(p), force=True) not in AIR for p in missing)
+        ):
             continue
         entries = [entry for u in (1, 2) for entry in _entry_options(ex, start, frame.at(u, 1), frame.axis)
                    if entry.foot != start and not ring.keys() & {start, *entry.route}]
@@ -257,18 +270,30 @@ def _cast_portal_frame_from_lava(ex, state, start):
             front = (stand[0] - entry.foot[0], stand[2] - entry.foot[2])
             if abs(front[0]) + abs(front[1]) != 1:
                 continue
-            if missing:
-                access = plan_cast_access(ex, start, front, missing)
-                if access is None:
-                    continue
-                yield from cast_frame_cells(ex, state, frame, start, front, scaffold, missing, access)
-                card_hit("C-908", "浇铸门框施工完成，交回点火和进门")
+            if underground and (not best_pickaxe(state) or not wall_backing(ex, frame, front, direct)):
+                continue
+            item = wall_item if underground else scaffold
+            access = plan_cast_access(ex, state, start, front, missing, wall_stand=stand if underground else None,
+                                      item=item, direct=direct) if missing else None
+            if missing and access is None:
+                continue
+            pool_work = plan_pool_bottom(ex, state, start, direct, item) if direct else ()
+            if pool_work is None:
+                continue
+            health = state.st.get("health", 20)
+            if missing or pool_work:
+                yield from cast_frame_cells(ex, state, frame, start, front, item, missing, access,
+                                            wall=underground, pool_work=pool_work)
             if any(mining_name(ex, p, force=True) != OBSIDIAN for p in frame.ring):
                 raise Replan("铸门后未确认十格黑曜石框架")
             yield from _walk(ex, state, entry.route, "overworld")
+            if underground:
+                yield from clear_wall_inside(ex, state, frame, stand, front, health)
+            if missing or pool_work:
+                card_hit("C-908", "浇铸门框施工完成，交回点火和进门")
             return entry.foot, stand
     raise EnvBlocked("未确认干燥净空且可进入的铸门位置", missing_predicate="safe_portal_site",
-                     searched_volume="最多 16 处残框及 8 处邻近新门位", wake_on="chunk_moved")
+                     searched_volume="池边源格对、最多 16 处残框及 8 处邻近新门位", wake_on="chunk_moved")
 
 
 def build_pattern(ex, state, frame, *, stand):
@@ -431,7 +456,7 @@ def nether_preflight_missing(state) -> list[str]:
         ("shield", state.count("shield") >= 1 or "shield" in equipped),
         (NETHER_FOOD_REQUIREMENT, food >= NETHER_FOOD_MIN),
         (NETHER_BLOCK_REQUIREMENT, blast_blocks >= NETHER_BLAST_BLOCK_MIN),
-        ("flint_and_steel", state.count("flint_and_steel") >= 1),
+        ("flint_and_steel", portal_igniter(state) is not None),
     )
     missing = [code for code, ok in checks if not ok]
     if not missing and (

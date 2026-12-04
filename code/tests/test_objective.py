@@ -168,7 +168,7 @@ class ObjectiveRankingTests(unittest.TestCase):
 
     def test_timeout_prefers_ready_known_score_to_deep_chain_or_unscouted_wax(self) -> None:
         # No local table: exercise objective timeout, not the proactive crafting path.
-        state = _state(oak_log=3, iron_pickaxe=2, iron_ingot=6, stick=2, shears=1, shield=1)
+        state = _state(oak_log=3, iron_pickaxe=2, iron_ingot=6, stick=2, shears=1, shield=1, bucket=2)
         stalled = replace(GOAL_MAP["shiny_gear"], prereq_goals=())
         quick = replace(GOAL_MAP["obtain_armor"], prereq_goals=())
         wax = replace(GOAL_MAP["wax_on"], prereq_goals=(), est_cost_s=10)

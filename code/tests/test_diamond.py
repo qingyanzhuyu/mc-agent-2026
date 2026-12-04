@@ -16,19 +16,20 @@ from mcagent.skills import diamond, make
 from mcagent.skills.base import rec
 from mcagent.skills.canopy_escape import CanopyRouteUnavailable, DescendCanopy
 from mcagent.skills.diamond import (
-    CraftDiamondGear, MineDiamond, collect_bonus_ores, diamond_armor_equipped, diamond_night_site,
-    _diamond_table_spot, _ensure_ore_space,
+    CraftDiamondGear, MineDiamond, collect_bonus_ores, diamond_armor_equipped, diamond_night_site, _ensure_ore_space,
 )
 from mcagent.skills.diamond_site import DIAMOND_ORES, DiamondStanceBlocked, _approach, _safe_status, _standing
 from mcagent.skills.field import DropNotCollected, SOLID_SURFACE_STANCE
 from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
     cool_shaft_entry, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked,
+    sweep_descent_side_ores,
 )
 from mcagent.skills.mining import MiningToolUnavailable, try_craft_spare_stone_pick
 from mcagent.skills.nav import NavRouteBlocked
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import CountingExecutor, drive
+from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 from test_declutter import BagWorld
 from test_terrain_view import _Clock
@@ -66,6 +67,12 @@ class DiamondWorld(ScriptedWorld):
         result["held"] = next((deepcopy(entry) for entry in result["items"] if entry["name"] == self.held), None)
         result["armor"] = deepcopy(self.armor)
         return result
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tool is not None:
+            self._need(tool)
+        result = super().dig(pos, collect, stop_on=stop_on)
+        return result if tool is None or "tool" in result else {**result, "tool": tool}
 
     def equip(self, item, slot="hand", *, stop_on=None):
         result = super().equip(item, slot, stop_on=stop_on)
@@ -146,6 +153,8 @@ class ProspectWorld(DiamondWorld):
     def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         cell = tuple(pos)
         name = self.blocks[cell]
+        if name == "crafting_table":
+            return super().dig(pos, collect, stop_on=stop_on)
         used = tool or IRON
         assert self.picks[used] > 0
         self.picks[used] -= 1
@@ -761,6 +770,70 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(tuple(state.pos), stand_center)
         world.assert_exhausted()
 
+    def test_ore_pickup_waits_at_closest_footing_before_retracing(self):
+        first, closest = (0.5, -53, 1.5), (1.5, -53, 1.5)
+        drop = (2.1, -53, 2.1)  # Four horizontal Manhattan steps from START.
+        ore = (2, -53, 1)
+        for remaining, hurt in ((4.0, False), (0.35, False), (4.0, True)):
+            with self.subTest(remaining=remaining, hurt=hurt):
+                world = PackedDiamondWorld(free_slots=3, items={}, blocks={
+                    (0, -54, 1): "deepslate", (1, -54, 1): "deepslate",
+                })
+                world.queue("get_entities", {"entities": [
+                    {"id": 7, "name": "item", "item": "diamondx1", "pos": drop},
+                ]})
+                clock = _Clock()
+                arrived_at = None
+                retreat_delays = []
+
+                def walk(world, *, pos, **kwargs):
+                    nonlocal arrived_at
+                    if tuple(pos) == closest:
+                        clock.advance(4.0 - remaining)
+                        arrived_at = clock()
+                    elif tuple(world.st["pos"]) == closest:
+                        retreat_delays.append(clock() - arrived_at)
+                    world.st["pos"] = list(pos)
+                    return {"pos": pos}
+
+                def settle(delay):
+                    clock.advance(delay)
+                    if tuple(world.st["pos"]) == closest and clock() - arrived_at >= 0.3:
+                        if hurt:
+                            world.st["health"] -= 1
+                        else:
+                            world.items["diamond"] = 1
+
+                world.queue("move_to", *[walk] * (2 if hurt else 4))
+                ex, state = world.session()
+                outcomes = []
+
+                def recover():
+                    outcomes.append((yield from diamond._recover_ore_drop(
+                        ex, state, ore, "diamond", 0, (0, -53, 0), (),
+                        scope=state.world_scope(), epoch=ex._preempt_epoch,
+                        hp=state.hp, last_hurt=state.last_hurt_at,
+                    )))
+
+                with (patch("mcagent.skills.diamond.monotonic", clock),
+                      patch("mcagent.skills.food_forage.monotonic", clock),
+                      patch("mcagent.skills.diamond.sleep", settle),
+                      patch("mcagent.skills.food_forage.sleep", settle)):
+                    if hurt:
+                        with self.assertRaisesRegex(Replan, "安全站位或健康状态已变化"):
+                            drive(recover(), ex, state)
+                        self.assertEqual(tuple(state.pos), closest)
+                    else:
+                        drive(recover(), ex, state)
+                        self.assertEqual(outcomes, [True])
+                        self.assertEqual(state.count("diamond"), 1)
+                        self.assertAlmostEqual(retreat_delays[0], min(0.45, remaining))
+                        self.assertEqual(tuple(state.pos), START)
+
+                moves = [tuple(call["pos"]) for op, call in world.calls if op == "move_to"]
+                self.assertEqual(moves, [first, closest] if hurt else [first, closest, first, START])
+                world.assert_exhausted()
+
     def test_night_diamond_pickup_stays_in_roofed_mine_and_retraces(self):
         ore = (1, -53, 0)
         route = ((0.5, -53, 1.5), (0.5, -53, 2.5), (0.5, -53, 3.5))
@@ -1340,6 +1413,70 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[(0, -54, 0)], "stone")
         world.assert_exhausted()
 
+    def test_deep_budget_renews_once_with_enough_wear_and_stops_at_570_seconds(self):
+        ores = ((2, -54, 0), (1, -53, 2), (1, -53, -2))
+        for elapsed, wear, expected_dug, budget in (
+            (420.0, 12, 3, 570),
+            (421.0, 20, 3, 570),  # A late check does not shift the cap or permit another renewal.
+            (420.0, 11, 1, 420),
+        ):
+            with self.subTest(elapsed=elapsed, wear=wear):
+                world = DiamondWorld(items={IRON: 1}, held=IRON, picks={IRON: 20},
+                                     blocks={**dict.fromkeys(CUTS, "deepslate"), (1, -55, 0): "deepslate",
+                                             **dict.fromkeys(ores, "deepslate_diamond_ore")})
+                now = 0.0
+                times = (elapsed, 569.0, 570.0)
+
+                def move(world, *, pos, **kwargs):
+                    self.assertEqual(tuple(map(floor, pos)), STAIR)
+                    world.st["pos"] = pos
+                    world.exposed.extend(ores)
+                    return {"pos": pos}
+
+                def mine(world, *, pos, **kwargs):
+                    nonlocal now
+                    self.assertEqual(floor(world.st["pos"][1]), -54)
+                    dug = world.items.get("diamond", 0)
+                    now = times[dug]
+                    world.picks[IRON] = wear - dug
+                    return _dig("diamond")(world, pos=pos)
+
+                world.queue("move_to", move)
+                world.queue("dig", *(_dig() for _ in CUTS), *(mine for _ in range(expected_dug)))
+                ex, state = world.session()
+                with patch("mcagent.skills.diamond.monotonic", side_effect=lambda: now):
+                    with self.assertRaisesRegex(Replan, rf"采钻已用完本轮 {budget} 秒预算"):
+                        drive(MineDiamond(count=4), ex, state)
+                self.assertEqual(state.count("diamond"), expected_dug)
+                world.assert_exhausted()
+
+    def test_budget_at_y40_requires_40_confirmed_stairs(self):
+        for stairs in (0, 39, 40):
+            with self.subTest(stairs=stairs):
+                route = [(x, 40 + stairs - x, 0) for x in range(stairs + 2)]
+                blocks = {}
+                for x, y, z in route:
+                    blocks[x, y - 1, z] = "stone"
+                    blocks.update({(x, y + dy, z): "air" for dy in (0, 1, 2)})
+                world = ProspectWorld(start=(0.5, route[0][1], 0.5), blocks=blocks, exposures={})
+                ex, state = world.session()
+                now = 0.0
+                find = world.find_blocks
+
+                def scan(*, radius, **kwargs):
+                    nonlocal now
+                    if radius == 32 and world.st["pos"][1] in (40, 39):
+                        now = 420.0 if world.st["pos"][1] == 40 else 570.0
+                    return find(radius=radius, **kwargs)
+
+                budget = 570 if stairs == 40 else 420
+                with patch.object(world, "find_blocks", side_effect=scan), \
+                        patch("mcagent.skills.diamond.monotonic", side_effect=lambda: now):
+                    with self.assertRaisesRegex(Replan, rf"采钻已用完本轮 {budget} 秒预算"):
+                        drive(MineDiamond(count=4), ex, state)
+                landings = [tuple(map(floor, row["pos"])) for op, row in world.calls if op == "move_to"]
+                self.assertEqual(landings, route[1:] if stairs == 40 else route[1:-1])
+
     def _blocked_stair_world(self, *, y=60, fill=0, hazard="cave_air"):
         blocks = {(x, by, z): "stone" for x in range(-3, 4)
                   for by in range(y - 3, y + 4) for z in range(-3, 4)}
@@ -1432,6 +1569,88 @@ class DiamondTests(unittest.TestCase):
         # Revalidate the deferred cave fallback after the plug, without probing west or north.
         self.assertEqual([call.kwargs["landing"] for call in probe.call_args_list], [east, south, east])
         self.assertTrue(probe.call_args.kwargs["force"])
+
+    def test_descent_clears_gravity_seam_in_only_supported_direction(self):
+        y = -5
+        origin, landing = (0, y, 0), (1, y - 1, 0)
+        top, middle = (1, y + 1, 0), (1, y, 0)
+        floor_cell, roof = (1, y - 2, 0), (1, y + 2, 0)
+        for names in (("stone", "gravel", "stone"), ("gravel", "sand", "red_sand")):
+            with self.subTest(names=names):
+                world = self._blocked_stair_world(y=y, hazard="stone")
+                world.blocks.update(zip((top, middle, landing), names))
+                world.blocks[-1, y - 2, 0] = "gravel"
+                world.blocks[-1, y - 3, 0] = "air"
+                ex, state = world.session()
+                reasons = {}
+                drive(MineDiamond(count=1)._down_step(
+                    ex, state, origin, [origin], {(0, 0), (0, 1), (0, -1)}, (-1, 0), lambda *_: None,
+                    recover_water=False, reasons=reasons,
+                ), ex)
+                self.assertEqual(reasons, {"west": "support"})
+                digs = [args for op, args in world.calls if op == "dig"]
+                self.assertEqual([tuple(args["pos"]) for args in digs], [top, middle, landing])
+                self.assertTrue(all(args["stance"] == origin and not args["collect"] for args in digs))
+                self.assertEqual(tuple(map(floor, state.pos)), landing)
+                self.assertEqual((world.blocks[floor_cell], world.blocks[roof]), ("stone", "stone"))
+
+    def test_descent_does_not_open_gravity_seam_without_dry_stable_envelope(self):
+        y = -5
+        origin, middle = (0, y, 0), (1, y, 0)
+        roof, floor_cell, face = (1, y + 2, 0), (1, y - 2, 0), (2, y, 0)
+        for cell, name, fields, reason in (
+            (roof, "gravel", {}, "roof"),
+            (roof, "cave_air", {}, "roof"),
+            (roof, "stone", {"properties": {"waterlogged": True}}, "roof"),
+            (floor_cell, "gravel", {}, "support"),
+            (face, "lava", {}, "face_fluid"),
+            (middle, "bedrock", {}, "cut_not_solid:bedrock"),
+            (middle, "gravel", {"diggable": False}, "cut_not_solid:gravel"),
+        ):
+            with self.subTest(cell=cell, name=name, fields=fields):
+                world = self._blocked_stair_world(y=y, hazard="stone")
+                world.blocks[middle] = "gravel"
+                world.blocks[cell] = name
+                get_block = world.get_block
+
+                def observe(pos, **kwargs):
+                    block = get_block(pos, **kwargs)
+                    return {**block, **fields} if tuple(pos) == cell else block
+
+                ex, state = world.session()
+                reasons = {}
+                with patch.object(world, "get_block", observe):
+                    drive(MineDiamond(count=1)._down_step(
+                        ex, state, origin, [origin], {(0, 0), (0, 1), (0, -1), (-1, 0)}, (1, 0),
+                        lambda *_: None, recover_water=False, reasons=reasons,
+                    ), ex)
+                self.assertEqual(reasons["east"], reason)
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(tuple(map(floor, state.pos)), origin)
+
+    def test_descent_rechecks_gravity_seam_roof_even_after_last_gravel_is_cut(self):
+        y = -5
+        origin = (0, y, 0)
+        top, middle, roof = (1, y + 1, 0), (1, y, 0), (1, y + 2, 0)
+        world = self._blocked_stair_world(y=y, hazard="stone")
+        world.blocks[top] = "gravel"
+        ex, state = world.session()
+
+        def change_roof():
+            with closing(MineDiamond(count=1)._down_step(
+                ex, state, origin, [origin], {(0, 0), (0, 1), (0, -1), (-1, 0)}, (1, 0),
+                lambda *_, **__: None, recover_water=False,
+            )) as flow:
+                for step in flow:
+                    yield step
+                    if step["op"] == "dig":
+                        world.blocks[roof] = "cave_air"
+                        world.invalidate_block_cache(roof)
+
+        steps = drive(change_roof(), ex)
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], [top])
+        self.assertEqual(tuple(map(floor, state.pos)), origin)
+        self.assertEqual(world.blocks[middle], "stone")
 
     def test_surface_descent_clears_only_dry_ground_cover(self):
         y = 60
@@ -1596,6 +1815,38 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(plugged[3], (1, 50, 0))
         self.assertTrue(all(world.blocks[cell] == "cobblestone" for cell in plugged[:3]))
         self.assertEqual(world.st["pos"], [1.5, 48.0, 0.5])
+
+    def test_south_descent_scoops_water_and_reprobes_without_placing(self):
+        origin, landing = (0, 49, 0), (0, 48, 1)
+        source, flow = (0, 50, 1), (0, 49, 1)
+        world = self._blocked_stair_world(y=49, fill=10, hazard="stone")
+        world.items["bucket"] = 1
+        world.blocks.update({source: "water", flow: "water"})
+        get_block = world.get_block
+
+        def observe(pos, **kwargs):
+            block = get_block(pos, **kwargs)
+            if block["name"] == "water":
+                block["properties"] = {"level": "0" if tuple(pos) == source else 1}
+            return block
+
+        def collect(world, *, pos, item, **_):
+            self.assertEqual((tuple(pos), item), (source, "bucket"))
+            world.items["bucket"], world.items["water_bucket"] = 0, 1
+            world.blocks[source] = world.blocks[flow] = "air"
+            return {"target": pos, "gained": {"water_bucket": 1}, "used": {"bucket": 1}}
+
+        world.get_block = observe
+        world.queue("interact", collect)
+        ex, state = world.session()
+        steps = drive(MineDiamond(count=1)._down_step(
+            ex, state, origin, [origin], {(0, 0)}, (0, 1), lambda *_: None,
+            directions=((0, 1),), recover_water=False,
+        ), ex)
+        self.assertEqual(steps[0]["result"]["reasons"]["south"], "cut_fluid")
+        self.assertEqual(ex.acts, ["interact", "dig", "move_to"])
+        self.assertEqual((state.count("bucket"), state.count("water_bucket"), state.count("cobblestone")), (0, 1, 10))
+        self.assertEqual(tuple(map(floor, state.pos)), landing)
 
     def test_descent_plugs_inflow_beside_shaft_even_with_no_face_patch_budget(self):
         world = self._fluid_stair_world(fill=10)
@@ -1946,7 +2197,10 @@ class DiamondTests(unittest.TestCase):
             if route == "inventory":
                 inventory_reads.append((gateway.sections.copy(), gateway.reads.copy()))
                 return {"items": [pick], "held": pick}
-            return gateway(route, body, method, timeout)
+            result = gateway(route, body, method, timeout)
+            if route == "dig":
+                result["tool"] = IRON  # This fixture's inventory exposes only an iron pick.
+            return result
 
         client = Client(Config("http://example.invalid", "", "", max_rps=100000,
                                block_cache_ttl_s=15), log=lambda _: None)
@@ -2533,6 +2787,43 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(tuple(state.count(item) for item in ("raw_iron", "coal", "diamond")), (1, 1, 1))
         self.assertEqual(world.picks, {IRON: 249, STONE: 95})
 
+    def test_descent_side_sweep_checks_pickup_space_for_each_ore(self):
+        origin = tuple(map(floor, START))
+        gem, iron = (1, -52, 0), (0, -52, 1)
+        for case, stock, expected_cell, loot, ops in (
+            ("merge", {"diamond": 4, "tuff": 3}, gem, "diamond", ["dig"]),
+            ("no_space_for_diamond", {"diamond": 64, "raw_iron": 1}, iron, "raw_iron", ["dig"]),
+            ("clear_slot", {"tuff": 3}, gem, "diamond", ["drop", "dig"]),
+        ):
+            with self.subTest(case=case):
+                ores = {gem: "diamond_ore"}
+                if expected_cell == iron:
+                    ores[iron] = "iron_ore"
+                world = PackedDiamondWorld(
+                    free_slots=0, items={IRON: 1, **stock}, picks={IRON: 40}, held=IRON, blocks=ores,
+                )
+                ex, state = world.session()
+
+                def dig(pos, *, collect, tool, stop_on):
+                    # A nearby drop enters pickup range without a gateway chase.
+                    cell = tuple(pos)
+                    item = "diamond" if cell == gem else "raw_iron"
+                    return {**_dig(item)(world, pos=pos), "tool": tool}
+
+                with patch.object(world, "dig", new=dig):
+                    steps = drive(sweep_descent_side_ores(
+                        ex, state, origin=origin, protected=(), target_ores=(),
+                        eligible_ores=tuple(ores.values()), allowed_picks=(IRON,), min_high_uses=15,
+                        blocks=[{"name": name, "pos": cell} for cell, name in ores.items()],
+                    ), ex)
+
+                self.assertEqual(ex.acts, ops)
+                self.assertEqual(tuple(steps[-1]["pos"]), expected_cell)
+                self.assertEqual(steps[-1]["result"]["tool"], IRON)
+                self.assertEqual(state.count(loot), stock.get(loot, 0) + 1)
+                if expected_cell == iron:
+                    self.assertEqual(world.blocks[gem], "diamond_ore")
+
     def test_descent_continues_after_side_dig_slips_to_previous_tread(self):
         first, tip, lower = STAIR, (2, -55, 0), (3, -56, 0)
         iron, diamond = (2, -54, 1), (3, -55, 1)
@@ -2631,7 +2922,7 @@ class DiamondTests(unittest.TestCase):
 
                 digs = [(tuple(req["pos"]), req["collect"], req["tool"], req["stance"])
                         for op, req in world.calls if op == "dig"]
-                self.assertEqual(digs[:3], [(cell, False, None, (0, -53, 0)) for cell in CUTS])
+                self.assertEqual(digs[:3], [(cell, False, IRON, (0, -53, 0)) for cell in CUTS])
                 self.assertEqual(digs[3:-1],
                                  [(gold, False, IRON, STAIR)] * gold_bonus
                                  + [(redstone, True, None, STAIR)] * redstone_bonus)
@@ -3113,8 +3404,8 @@ class DiamondTests(unittest.TestCase):
                     blocks[x, y, z] = blocks[x, y + 1, z] = "air"
                 world = ProspectWorld(start=(0.5, 3, 0.5), blocks=blocks, exposures={})
                 world.items["cobblestone"] = 8
-                # Enough food to seal, but below the deep sealed-work threshold.
-                world.st.update(is_day=True, time_of_day=12599, health=13.8, food=13)
+                # Low health permits sealing the recorded tread; food 7 still bars excavation.
+                world.st.update(is_day=True, time_of_day=12599, health=13.8, food=7)
                 ex, state = world.session()
                 memo_for(state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
 
@@ -3944,12 +4235,12 @@ class DiamondTests(unittest.TestCase):
                 self.assertFalse(set(memo.landmarks("surface_lava")) & {source, blocked, flowing})
 
     def test_mine_diamond_fills_reachable_lava_then_keeps_mining(self):
-        stance, source, ore = (0, -55, 0), (0, -55, 4), (-2, -54, 0)
-        blocks = {(0, y, z): "deepslate" for z in range(-1, 5) for y in (-57, -56, -53)}
+        stance, source, ore = (0, -55, 0), (0, -55, 3), (-2, -54, 0)
+        blocks = {(0, y, z): "deepslate" for z in range(-1, 4) for y in (-57, -56, -53)}
         blocks.update({(0, -54, 0): "air", source: "lava", ore: "deepslate_diamond_ore"})
         world = ProspectWorld(start=(0.5, -55, 0.5), blocks=blocks, exposures={})
         world.exposed.extend((ore, source))
-        world.items.update(bucket=1, cobblestone=8)
+        world.items.update(bucket=1, water_bucket=1, cobblestone=8)
         world.st.update(time_of_day=6000)
 
         def scoop(w, *, pos, item, **_):
@@ -3966,6 +4257,7 @@ class DiamondTests(unittest.TestCase):
 
         self.assertLess(ex.acts.index("interact"), ex.acts.index("dig"))
         self.assertEqual((state.count("lava_bucket"), state.count("diamond")), (1, 1))
+        self.assertEqual(state.count("water_bucket"), 1)
         self.assertEqual(tuple(map(floor, state.pos)), stance)
         world.assert_exhausted()
 
@@ -4064,7 +4356,7 @@ class DiamondTests(unittest.TestCase):
                     return dig(pos, **kwargs)
 
                 def now():
-                    return 421.0 if limit == "deadline" and world.st["pos"][2] >= 2.5 else 0.0
+                    return 570.0 if limit == "deadline" and world.st["pos"][2] >= 2.5 else 0.0
 
                 with (patch.object(world, "dig", side_effect=unconfirmed) as dig_calls,
                       patch("mcagent.skills.mining.time.sleep"),
@@ -4159,7 +4451,7 @@ class DiamondTests(unittest.TestCase):
 
                 def expire_after_cut(world, *, pos, **kwargs):
                     nonlocal now
-                    now = 421.0
+                    now = 570.0
                     return _dig()(world, pos=pos)
 
                 world.queue("dig", expire_after_cut)
@@ -4226,12 +4518,14 @@ class DiamondTests(unittest.TestCase):
                 if worksite == "craft_table":
                     world.items["oak_log"] = 2
 
+                table_cell = ledge
+
                 def place_table(world, *, item, pos, **kwargs):
-                    self.assertEqual((item, tuple(pos)), ("crafting_table", ledge))
-                    self.assertEqual(world.blocks.get(ledge, "air"), "air")
-                    world.items[item] -= 1
-                    world.blocks[ledge] = item
-                    return {"placed": item, "pos": pos}
+                    nonlocal table_cell
+                    table_cell = tuple(pos)
+                    self.assertEqual(item, "crafting_table")
+                    self.assertEqual(world.blocks.get(table_cell, "air"), "air")
+                    return _place_table(world, item=item, pos=pos)
 
                 def craft(world, *, item, count, **kwargs):
                     self.assertEqual(tuple(map(floor, world.st["pos"])), start)
@@ -4246,7 +4540,7 @@ class DiamondTests(unittest.TestCase):
                         self.assertGreaterEqual(world.items[ingredient], needed)
                         world.items[ingredient] -= needed
                     if item == IRON:
-                        self.assertEqual(world.blocks[ledge], "crafting_table")
+                        self.assertEqual(world.blocks[table_cell], "crafting_table")
                         world.spare_iron.append(250)
                     world.items[item] = world.items.get(item, 0) + output
                     return {"crafted": item, "gained": output}
@@ -4280,6 +4574,15 @@ class DiamondTests(unittest.TestCase):
                 steps = drive(MineDiamond(count=1), ex, state)
                 self.assertEqual([tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"],
                                  landings)
+                if worksite == "reuse_table":
+                    self.assertEqual(world.blocks[ledge], "crafting_table")
+                else:
+                    self.assertNotIn(table_cell, world.blocks)
+                    self.assertEqual(state.count("crafting_table"), 1)
+                    reclaimed = next(i for i, row in enumerate(steps)
+                                     if row["op"] == "dig" and tuple(row["pos"]) == table_cell
+                                     and row.get("item") == "crafting_table")
+                    self.assertLess(reclaimed, next(i for i, row in enumerate(steps) if row["op"] == "move_to"))
                 self.assertEqual(state.count("diamond"), 1)
                 self.assertGreater(world.picks[IRON], 230)
                 world.assert_exhausted()
@@ -4361,10 +4664,12 @@ class DiamondTests(unittest.TestCase):
 
                 actions = [(op, tuple(map(floor, req["pos"])), req.get("collect"), req.get("tool"))
                            for op, req in world.calls if op in ("dig", "move_to")]
+                cut_pick = IRON if pick == IRON else STONE  # The gold case carries 450 iron uses.
                 self.assertEqual(actions, [
-                    ("dig", (0, -57, 1), False, STONE), ("dig", rib, False, STONE), ("move_to", rib, None, None),
+                    ("dig", (0, -57, 1), False, cut_pick), ("dig", rib, False, cut_pick),
+                    ("move_to", rib, None, None),
                     ("dig", ore, False, pick), ("move_to", pickup, None, None), ("move_to", rib, None, None),
-                    ("dig", (0, -57, 2), False, STONE), ("dig", next_rib, False, STONE),
+                    ("dig", (0, -57, 2), False, cut_pick), ("dig", next_rib, False, cut_pick),
                     ("move_to", next_rib, None, None), ("dig", diamond, True, None),
                 ])
                 self.assertEqual(next(req["stance"] for op, req in world.calls
@@ -4833,8 +5138,7 @@ class DiamondTests(unittest.TestCase):
     def test_mine_craft_uses_backed_recess_and_recovers_portable_table_without_axe(self):
         blocks = {(x, y, z): "deepslate" for x in range(-2, 3)
                   for y in range(-55, -49) for z in range(-3, 3)}
-        exit_cell = (0, -52, -1)
-        for cell in ((0, -53, 0), (0, -52, 0), exit_cell, (0, -51, -1)):
+        for cell in ((0, -53, 0), (0, -52, 0)):
             blocks[cell] = "air"
         world = DiamondWorld(items={IRON: 1, "crafting_table": 1, "diamond": 8},
                              blocks=blocks, picks={IRON: 250}, held=IRON)
@@ -4842,53 +5146,65 @@ class DiamondTests(unittest.TestCase):
         world.queue("place", _place_table)
         world.queue("craft", _craft)
         ex, state = world.session()
-        record_mine_trail(state, ((0.5, -51, -1.5), (0.5, -52, -0.5), START), scope=state.world_scope())
 
         steps = drive(CraftDiamondGear(item="diamond_chestplate"), ex, state)
 
         self.assertEqual([step["op"] for step in steps], ["dig", "place", "craft", "equip", "dig"])
-        self.assertIn(steps[0]["pos"], [[1, -53, 0], [-1, -53, 0], [0, -53, 1]])
-        self.assertEqual(world.blocks[exit_cell], "air")
+        self.assertIn(steps[0]["pos"], [
+            [x, y, z] for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1)) for y in (-53, -52)
+        ])
+        self.assertEqual(steps[0]["pos"], steps[1]["pos"])
+        self.assertEqual(steps[1]["pos"], steps[-1]["pos"])
+        self.assertNotIn(tuple(steps[1]["pos"]), world.blocks)
         self.assertEqual(world.blocks[(0, -54, 0)], "deepslate")
         self.assertEqual(state.count("crafting_table"), 1)
         self.assertEqual(state.count("diamond"), 0)
         self.assertTrue(diamond_armor_equipped("diamond_chestplate", state))
         world.assert_exhausted()
 
-    def test_diamond_table_recess_uses_stone_without_spending_the_exit_pick(self):
-        for stone_uses, rock, opens in ((2, "deepslate", True), (1, "deepslate", False),
-                                        (2, "deepslate_diamond_ore", False)):
-            with self.subTest(stone_uses=stone_uses, rock=rock):
-                blocks = {(x, y, z): rock for x in range(-2, 3)
-                          for y in range(-55, -49) for z in range(-2, 3)}
-                exit_cell = (0, -52, -1)
-                for cell in ((0, -53, 0), (0, -52, 0), exit_cell, (0, -51, -1)):
-                    blocks[cell] = "air"
-                world = ProspectWorld(start=START, blocks=blocks, exposures={})
-                world.items.update({STONE: 1, "crafting_table": 1})
-                world.picks.update({IRON: 5, STONE: stone_uses})
-                ex, state = world.session()
-                record_mine_trail(state, ((0.5, -52, -0.5), START), scope=state.world_scope())
+    def test_diamond_table_recess_uses_stone_or_copper_without_spending_the_exit_pick(self):
+        for spare in (STONE, "copper_pickaxe"):
+            for uses, rock, opens in ((2, "deepslate", True), (1, "deepslate", False),
+                                      (2, "deepslate_diamond_ore", False)):
+                with self.subTest(spare=spare, uses=uses, rock=rock):
+                    world, ex, state = self._sealed_diamond_pit(pick_uses=5)
+                    landing = (0.5, -55.0, 2.5)
+                    world.st["pos"] = list(landing)
+                    world.blocks.update({(0, -55, 2): "air", (0, -54, 2): "air"})
+                    # The old approach is no longer open; the covered stance needs a side recess.
+                    for x, z in ((1, 2), (-1, 2), (0, 1), (0, 3)):
+                        for y in (-55, -54):
+                            world.blocks[x, y, z] = rock
+                    world.items.update({spare: 1, "crafting_table": 1, "diamond": 4})
+                    world.picks[spare] = uses
+                    state.set_status(world.status())
+                    record_mine_trail(state, (START, (0.5, -54.0, 1.5), landing),
+                                      scope=state.world_scope(), extend=True, shelter=True)
 
-                def prepare_table():
-                    spot = yield from _diamond_table_spot(
-                        ex, state, state.st, in_mine=True, check_safety=lambda: None,
-                        enclosed={"pos": (0.5, -52, -0.5), "cap": (0, -50, -1), "exit_pick_uses": 5},
-                    )
-                    if spot is not None:
-                        yield rec("place", ex.place("crafting_table", spot), pos=spot)
-
-                if opens:
-                    world.queue("place", _place_table)
-                steps = drive(prepare_table(), ex)
-                self.assertEqual([step["op"] for step in steps], ["dig", "place"] if opens else [])
-                if opens:
-                    self.assertEqual(world.blocks[tuple(steps[-1]["pos"])], "crafting_table")
-                    self.assertEqual(world.picks[STONE], 1)
-                    self.assertEqual(world.held, STONE)
-                self.assertEqual(world.blocks[exit_cell], "air")
-                self.assertEqual(world.picks[IRON], 5)
-                world.assert_exhausted()
+                    skill = CraftDiamondGear(item="diamond_boots")
+                    if opens:
+                        world.queue("place", _place_table)
+                        world.queue("craft", _craft)
+                        steps = drive(skill, ex, state)
+                        self.assertEqual([step["op"] for step in steps], ["dig", "place", "craft", "equip", "dig"])
+                        cell = steps[0]["pos"]
+                        self.assertEqual(steps[1]["pos"], cell)
+                        self.assertEqual(steps[-1]["pos"], cell)
+                        self.assertNotIn(tuple(cell), world.blocks)
+                        dig = next(args for op, args in world.calls if op == "dig")
+                        self.assertEqual(dig["tool"], spare)
+                        self.assertEqual(world.picks[spare], 1)
+                        self.assertTrue(diamond_armor_equipped("diamond_boots", state))
+                    else:
+                        with self.assertRaises(TempStationUnavailable):
+                            drive(skill, ex, state)
+                        self.assertEqual(ex.acts, [])
+                        self.assertEqual(state.count("diamond"), 4)
+                        self.assertEqual(world.picks[spare], uses)
+                    self.assertEqual(state.count("crafting_table"), 1)
+                    self.assertEqual(world.blocks[0, -51, 0], "cobblestone")
+                    self.assertEqual(world.picks[IRON], 5)
+                    world.assert_exhausted()
 
     def test_night_mine_mouth_blocks_diamond_crafting_before_any_action(self):
         table, stance = (6, 69, 5), (5.5, 69.0, 5.5)
@@ -5104,44 +5420,47 @@ class DiamondTests(unittest.TestCase):
             drive(CraftDiamondGear(item="diamond_boots"), ex, state)
         self.assertEqual(ex.acts, [])
 
-    def test_no_table_environment_fields(self):
+    def test_no_table_supplies_report_local_shortage(self):
         world = DiamondWorld(items={"diamond": 4})
         ex, state = world.session()
-        with self.assertRaises(EnvBlocked) as blocked:
+        with self.assertRaises(TempStationUnavailable) as blocked:
             drive(CraftDiamondGear(item="diamond_boots"), ex, state)
-        self.assertEqual(blocked.exception.missing_predicate, "station_ready:crafting_table")
-        self.assertIn("半径", blocked.exception.searched_volume)
-        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertTrue(blocked.exception.missing_supplies)
+        self.assertFalse(blocked.exception.nearby_hostile)
         self.assertEqual(ex.acts, [])
+        self.assertEqual(state.count("diamond"), 4)
 
-    def test_place_workbench_locally_leaves_another_exit(self):
-        world = DiamondWorld(items={"diamond": 4, "crafting_table": 1},
-                             blocks={(1, -54, 0): "stone", (0, -54, 1): "stone"})
+    def test_local_workbench_can_use_open_tread_and_reclaim_it_after_use(self):
+        for exits in (((1, -53, 0), (0, -53, 1)), ((1, -53, 0),)):
+            with self.subTest(exits=exits):
+                floor_blocks = {(x, y - 1, z): "stone" for x, y, z in exits}
+                world = DiamondWorld(items={"diamond": 4, "crafting_table": 1}, blocks=floor_blocks)
 
-        world.queue("place", _place_table)
-        world.queue("craft", _craft)
-        ex, state = world.session()
-        steps = drive(CraftDiamondGear(item="diamond_boots"), ex, state)
-        self.assertEqual([row["op"] for row in steps], ["place", "craft", "equip"])
-        self.assertEqual(world.blocks[tuple(steps[0]["result"]["pos"])], "crafting_table")
-        self.assertEqual(state.count("diamond_boots"), 1)
-        world.assert_exhausted()
+                world.queue("place", _place_table)
+                world.queue("craft", _craft)
+                world.queue("dig", _dig("crafting_table"))
+                ex, state = world.session()
+                steps = drive(CraftDiamondGear(item="diamond_boots"), ex, state)
 
-    def test_never_places_table_in_only_exit(self):
-        world = DiamondWorld(items={"diamond": 4, "crafting_table": 1}, blocks={(1, -54, 0): "stone"})
-        ex, state = world.session()
-        with self.assertRaises(EnvBlocked):
-            drive(CraftDiamondGear(item="diamond_boots"), ex, state)
-        self.assertEqual(ex.acts, [])
+                self.assertEqual([row["op"] for row in steps], ["place", "craft", "equip", "dig"])
+                table = tuple(steps[0]["pos"])
+                self.assertIn(table, exits)
+                self.assertEqual(tuple(steps[-1]["pos"]), table)
+                self.assertTrue(all(cell not in world.blocks for cell in exits))
+                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertEqual(state.count("diamond"), 0)
+                self.assertTrue(diamond_armor_equipped("diamond_boots", state))
+                world.assert_exhausted()
 
     def test_opaque_or_remote_table_does_not_trigger_unobserved_route(self):
-        distant_table = (8, -53, 0)
-        world = DiamondWorld(items={"diamond": 4}, exposed=(distant_table, TABLE),
-                             blocks={distant_table: "crafting_table", TABLE: "crafting_table",
-                                     (1, -52, 0): "deepslate", (1, -53, 0): "crafting_table"})
+        distant_table, hidden_table = (8, -53, 0), (2, -53, 0)
+        wall = {(1, y, z): "deepslate" for y in range(-54, -50) for z in range(-1, 2)}
+        world = DiamondWorld(items={"diamond": 4}, exposed=(distant_table, hidden_table),
+                             blocks={**wall, distant_table: "crafting_table", hidden_table: "crafting_table"})
         ex, state = world.session()
-        with self.assertRaises(EnvBlocked):
+        with self.assertRaises(TempStationUnavailable) as blocked:
             drive(CraftDiamondGear(item="diamond_boots"), ex, state)
+        self.assertTrue(blocked.exception.missing_supplies)
         self.assertEqual(ex.acts, [])
 
     def test_false_craft_receipt_fails_inventory_postcondition(self):

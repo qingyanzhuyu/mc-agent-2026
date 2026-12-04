@@ -13,7 +13,7 @@ from .buried_landmark import FINGERPRINTS as BURIED_FINGERPRINTS
 from .field import scan_blocks
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, SOLID_SUPPORT, bare, is_clear_space, is_safe_solid_floor
 from .landmark_nav import (
-    LandmarkRouteBlocked, approach_buried_structure, available_landmark_anchors, walk_to_landmark_anchor,
+    LandmarkRouteBlocked, approach_buried_structure, available_landmark_anchors, walk_or_excavate_landmark,
 )
 from .mine_shaft import horizontal_step, safe_horizontal_cell
 from .mining import MINE_FLUIDS, MineStepUnsafe, MiningToolUnavailable, matches_fluid
@@ -23,6 +23,7 @@ from .registry import register
 from .scout_breakout import forward_waypoint
 from .scout_recovery import scout_trapped
 from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .stronghold import STRONGHOLD_SCAN_BLOCKS, stronghold_detail_types
 from .survival import _on_ground
 from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
@@ -141,6 +142,7 @@ def _sweep_blocks(
         res = scan_blocks(ex, state, types=types, radius=eff_r, limit=eff_l, verify=False)
         if res.get("ready") is False:
             return [], set(), 0
+        dim, origin = _norm_dim(res.get("dimension")), res.get("origin")
         hits = list(res.get("blocks") or [])
     except TypeError:
         for fn in (lambda: find_fn(types=type_list, radius=eff_r, limit=eff_l), lambda: find_fn(types=type_list, radius=eff_r), find_fn):
@@ -161,12 +163,20 @@ def _sweep_blocks(
         if not bname or hpos is None:
             continue
         for tag in structure_tags_for((bname,), dimension=dim):
+            if tag == "stronghold":
+                continue  # Memo ingestion owns mixed fingerprints and separate portal evidence.
             try:
                 if not memo.is_blocked(hpos, dimension=dim) and memo.record_landmark(tag, hpos, dimension=dim, meta={"block": bname, **(landmark_meta or {})}):
                     new_tags.add(tag)
             except (Replan, ValueError):
                 continue
-    return hits, new_tags, memo.ingest_find_blocks(payload, dimension=dim, origin=origin)
+    ingested = memo.ingest_find_blocks(payload, dimension=dim, origin=origin, discoveries=new_tags)
+    if dim == "overworld" and types is None and (detail := stronghold_detail_types(hits)):
+        _, confirmed, extra = _sweep_blocks(ex, state, types=detail, radius=eff_r, limit=eff_l,
+                                            landmark_meta=landmark_meta)
+        new_tags.update(confirmed)
+        ingested += extra
+    return hits, new_tags, ingested
 
 def _sweep_entities(ex: Any, state: Any, dim: str) -> set[str]:
     """扫描周边实体并把结构/群系相关实体地标写入 WorldResourceMemo。"""
@@ -797,9 +807,11 @@ class SurveyIsland(Skill):
         "radius": Param(int, "扫描半径", default=48, min=16, max=64),
     }
 
-    def __init__(self, *, minimum_distance: int = 0, **args: Any) -> None:
+    def __init__(self, *, minimum_distance: int = 0, retry_sector: int | None = None, **args: Any) -> None:
         super().__init__(**args)
         self.minimum_distance = minimum_distance  # Internal food-recovery dispatch, not a model argument.
+        self.retry_sector = retry_sector  # Local food recovery, independent of the global map cursor.
+        self.on_relocation_result: Callable[[int | None], None] | None = None
         self._completed_batch: bool = False
 
     @classmethod
@@ -817,6 +829,8 @@ class SurveyIsland(Skill):
         dim = _norm_dim(self.args["dimension"])
         if _norm_dim((state.st or {}).get("dimension")) != dim: return False
         memo = memo_for(state)
+        if self.retry_sector is not None:
+            return True
         if memo.is_island_survey_exhausted(dimension=dim):
             return False
         if any(i not in memo.done_sectors(dimension=dim) for i in range(self.args["sectors"])): return True
@@ -844,8 +858,20 @@ class SurveyIsland(Skill):
         else:
             spawn = memo.get_spawn(dimension=dim)
             anchor = (float(spawn[0]), float(spawn[1]), float(spawn[2])) if spawn is not None else feet_pos(st)
-        missing = [i for i in range(sectors) if i not in memo.done_sectors(dimension=dim)]
-        if missing:
+        if self.retry_sector is not None:
+            # Food recovery needs a safe landing, independently of global map coverage.
+            card_hit("C-1055", "扇区外迁未走满后换向再派")
+            for offset in range(sectors):
+                idx = (self.retry_sector + offset) % 8
+                res = yield from survey_sector(
+                    ex, state, sector_idx=idx, total_sectors=8, radius=radius, ring_radius=radius, anchor=anchor,
+                )
+                if isinstance(res, Mapping) and res.get("aborted_threat"):
+                    raise Replan("扇区体检期间出现近身威胁或安全意图，立即让位脱险")
+                if self._relocated(state, start, scope, distance):
+                    break
+            next_sector = (idx + 1) % 8
+        elif missing := [i for i in range(sectors) if i not in memo.done_sectors(dimension=dim)]:
             for offset, idx in enumerate(missing):
                 res = yield from survey_sector(
                     ex, state, sector_idx=idx, total_sectors=sectors, radius=radius,
@@ -855,6 +881,7 @@ class SurveyIsland(Skill):
                     raise Replan("扇区体检期间出现近身威胁或安全意图，立即让位脱险")
                 if distance and self._relocated(state, start, scope, distance):
                     break
+            next_sector = ((idx * 8 // sectors) + 1) % 8
             if memo.get_spiral_cursor(dimension=dim)["ring"] == 0 and all(i in memo.done_sectors(dimension=dim) for i in range(sectors)):
                 memo.advance_spiral_cursor(dimension=dim, sectors_per_ring=1)
         else:
@@ -864,8 +891,9 @@ class SurveyIsland(Skill):
                 # 首次获得移动或地标进展前只预览，失败整批不会空耗扇区或环数。
                 if offset and not any_progress:
                     cur = memo.get_spiral_cursor(dimension=dim, sectors_ahead=offset)
+                idx = cur["sector"]
                 res = yield from survey_sector(
-                    ex, state, sector_idx=cur["sector"], total_sectors=8, radius=radius,
+                    ex, state, sector_idx=idx, total_sectors=8, radius=radius,
                     ring_radius=cur["radius"], anchor=anchor, prefer_radar=offset == 0,
                 )
                 if isinstance(res, Mapping) and res.get("aborted_threat"):
@@ -894,13 +922,18 @@ class SurveyIsland(Skill):
                     searched_volume=f"{dim} 外扩 {sectors} 个扇区（配置半径 {radius} 格）",
                     wake_on="survey_spiral_ready",
                 )
+            next_sector = (idx + 1) % 8
         if distance:
             state.refresh_status(ex.client, max_age_s=0)
             if not self._relocated(state, start, scope, distance):
                 if not self.minimum_distance:
                     card_hit("C-630", "扇区换向未确认干地水平位移，不能记为外迁完成")
+                elif self.on_relocation_result is not None and state.world_scope() == scope:
+                    self.on_relocation_result(next_sector)
                 raise Replan(f"扇区外迁未完成：未确认干地水平位移至少 {distance} 格")
             if self.minimum_distance:
+                if self.on_relocation_result is not None:
+                    self.on_relocation_result(None)
                 card_hit("C-931", "扇区寻粮已确认同维度干地水平位移至少 32 格")
         self._completed_batch = True
 
@@ -928,7 +961,7 @@ class DiscoverStructure(Skill):
         return not self.blocked(state) and _norm_dim((state.st or {}).get("dimension")) == _REQUIRED_DIM[self.args["structure"]]
 
     def _collect_targets(self, ex: Any, state: Any, structure: str, dim: str, radius: int) -> list[tuple[int, int, int]]:
-        fp_blocks = STRUCTURE_FINGERPRINTS.get(structure, ())
+        fp_blocks = STRONGHOLD_SCAN_BLOCKS if structure == "stronghold" else STRUCTURE_FINGERPRINTS.get(structure, ())
         hits, _, _ = _sweep_blocks(ex, state, types=fp_blocks or None, radius=radius, limit=64)
         anchors = memo_for(state).landmarks(structure, dimension=dim)
         cells: dict[tuple[int, int, int], None] = dict.fromkeys(anchors)
@@ -1051,8 +1084,8 @@ class DiscoverStructure(Skill):
                 entered = yield from approach_buried_structure(ex, state, st, structure, target_cell, excavate=True)
                 if entered is None and eye_to_block_dist(st, target_cell) > 3.5:
                     approach = block_cell(_pick_approach_dest(ex, state, target_cell, cur_dim))
-                    yield from walk_to_landmark_anchor(ex, state, st, target_cell, label=structure, rng=2,
-                                                       approach=approach)
+                    yield from walk_or_excavate_landmark(ex, state, st, target_cell, label=structure, rng=2,
+                                                         approach=approach, dig_kind=structure)
             except LandmarkRouteBlocked:
                 st = state.st
                 tried_blocked_route = True

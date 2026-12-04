@@ -72,7 +72,7 @@ class PostIronFastTrackTests(unittest.TestCase):
             self.assertEqual((item, count), (product, 1))
             for name, consumed in ingredients.items():
                 fixture.items[name] -= consumed
-            fixture.items[item] = 1
+            fixture.items[item] = fixture.items.get(item, 0) + 1
             return {"crafted": item, "gained": 1}
 
         world.queue("craft", craft_receipt)
@@ -112,11 +112,16 @@ class PostIronFastTrackTests(unittest.TestCase):
         skill = self.assert_next_skill(planner, state, "craft_iron_gear")
         self.assertEqual(skill.args["item"], "iron_boots")
 
-    def test_first_pickaxe_then_boots_from_the_remaining_four_ingots(self):
+    def test_first_pickaxe_then_bucket_kit_and_shield_before_boots(self):
         planner = self.planner("iron_tools", "obtain_armor")
-        world = self.world({"iron_ingot": 7, "stick": 2})
+        world = self.world({"iron_ingot": 14, "stick": 2, "oak_planks": 6})
 
         state = self.craft(planner, world, "iron_pickaxe", {"iron_ingot": 3, "stick": 2})
+        self.assertEqual(state.count("iron_ingot"), 11)
+        for count in (1, 2):
+            state = self.craft(planner, world, "bucket", {"iron_ingot": 3})
+            self.assertEqual(state.count("bucket"), count)
+        state = self.craft(planner, world, "shield", {"iron_ingot": 1, "oak_planks": 6})
         self.assertEqual(state.count("iron_ingot"), 4)
         state = self.craft(planner, world, "iron_boots", {"iron_ingot": 4})
         self.assertTrue(is_goal_achieved(_ARMOR, state))
@@ -128,17 +133,20 @@ class PostIronFastTrackTests(unittest.TestCase):
                 _, state = self.world({item: 1}).session()
                 self.assertEqual(is_goal_achieved(_ARMOR, state), achieved)
 
-    def test_funded_pickaxe_crafts_before_shield(self):
+    def test_funded_pickaxe_and_two_buckets_craft_before_shield(self):
         planner = self.planner("iron_tools", "deflect_arrow")
         ingredients = {"iron_ingot": 1, "oak_planks": 6}
         world = self.world(
-            {**ingredients, "iron_ingot": 7, "raw_iron": 3, "coal": 1, "stick": 2},
+            {**ingredients, "iron_ingot": 10, "raw_iron": 3, "coal": 1, "stick": 2},
             nearest_hostile={"name": "skeleton", "dist": 5},
         )
         state = self.craft(planner, world, "iron_pickaxe", {"iron_ingot": 3, "stick": 2})
-        self.assertEqual(state.count("iron_ingot"), 4)
+        self.assertEqual(state.count("iron_ingot"), 7)
+        for count in (1, 2):
+            state = self.craft(planner, world, "bucket", {"iron_ingot": 3})
+            self.assertEqual(state.count("bucket"), count)
         state = self.craft(planner, world, "shield", ingredients)
-        self.assertEqual(state.count("iron_ingot"), 3)
+        self.assertEqual(state.count("iron_ingot"), 0)
         self.assert_next_skill(planner, state, "deflect_skeleton_arrow")
 
     def test_resmelts_for_missing_shield_after_iron_advancement(self):

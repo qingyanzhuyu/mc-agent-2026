@@ -4,7 +4,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
 from mcagent.skills import nav, reach
-from mcagent.skills.base import failure
+from mcagent.skills.base import failure, rec
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 
@@ -54,6 +54,38 @@ class DigRecoveryTests(unittest.TestCase):
 
         self.assertEqual(ex.acts, ["dig", "dig"])
         self.assertNotIn(target, world.blocks)
+
+    def test_nothing_to_dig_after_recentering_requires_fresh_evidence_of_change(self):
+        target = (0, 66, 0)
+        for observed in ("air", "bedrock", "stone", ""):
+            with self.subTest(observed=observed):
+                world = GridWorld(pos=(0.4, 64, 0.5), blocks={(0, 63, 0): "stone", target: "stone"})
+                ex, state = world.session()
+                result = {}
+
+                def recenter():
+                    moved = ex.move_to(pos=[0.5, 64, 0.5], rng=0)
+                    world.blocks[target] = observed
+                    world.items["cobblestone"] = 1
+                    yield rec("move_to", moved)
+
+                def dig():
+                    result.update((yield from nav.dig_with_recovery(
+                        ex, state, target, allow_step=False, before_retry=recenter,
+                    )))
+
+                with patch.object(world, "dig", side_effect=[
+                    ApiError("dig_unconfirmed"), ApiError("nothing_to_dig"),
+                ]):
+                    if observed in ("air", "bedrock"):
+                        drive(dig(), ex)
+                        self.assertEqual(result, {"dug": "stone", "remaining_block": observed})
+                        self.assertEqual(state.count("cobblestone"), 1)
+                    else:
+                        with self.assertRaises(Replan) as raised:
+                            drive(dig(), ex)
+                        self.assertEqual(failure(raised.exception)[0], "nothing_to_dig")
+                self.assertEqual(ex.acts, ["dig", "move_to", "dig"])
 
     def test_recovery_does_not_replay_after_hurt_or_unknown_observation(self):
         target = (1, 65, 0)

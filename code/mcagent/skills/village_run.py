@@ -7,7 +7,7 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .camp_plan import is_protected_cell
-from .expedition import VILLAGE_APPROACH_RADIUS, VILLAGE_HANDOFF, OverworldExpedition, village_lead_distance
+from .expedition import VILLAGE_APPROACH_RADIUS, VILLAGE_HANDOFF, OverworldExpedition, village_lead, village_lead_distance
 from .field import _grounded, scan_entities
 from .items import bare
 from .landmark_nav import goto_known_landmark_or_biome
@@ -39,13 +39,9 @@ def safe_village_run(state, st):
 
 
 def village_run_anchor(state, st, memo=None, *, include_blocked=False):
-    if bare(st.get("dimension")) != "overworld" or not st.get("pos"):
-        return None
-    memo = memo_for(state) if memo is None else memo
-    return min((cell for cell in memo.landmarks("village")
-                if eye_to_block_dist(st, cell) <= VILLAGE_RUN_DISTANCE
-                and (include_blocked or not memo.is_blocked(cell, category="landmark"))),
-               key=lambda cell: eye_to_block_dist(st, cell), default=None)
+    # The include-blocked lookup is for detecting a cooled anchor already occupied by the bot.
+    return village_lead(state, st, memo, max_distance=VILLAGE_RUN_DISTANCE,
+                        block_category="landmark", include_blocked=include_blocked)
 
 
 def village_plan_ready(state, st, anchor):
@@ -116,12 +112,25 @@ class VillageRun(VillageSupplies):
         paths = self._cells("dirt_path", 24)
         for _ in range(3):
             here = feet_pos(self._status())
-            nearby = [cell for cell in paths if 4 <= math.dist(here, block_center(cell)) <= 12]
-            for cell in sorted(nearby, key=lambda cell: -math.dist(here, block_center(cell)))[:3]:
+
+            def distance(cell):
+                return math.dist(here, block_center(cell))
+
+            nearby = [cell for cell in paths if 4 <= distance(cell) <= 12]
+            if nearby:
+                candidates = sorted(nearby, key=distance, reverse=True)
+                max_step = None
+            else:
+                candidates = sorted((cell for cell in paths if 12 < distance(cell) <= self.radius), key=distance)
+                max_step = self.radius
+            for cell in candidates[:3]:
                 paths.remove(cell)
                 if bare(observe_block(ex, cell, force=True).get("name")) != "dirt_path":
                     continue
-                if (yield from self._reach(cell, STATION_EYE_REACH, clear=lambda pos: math.dist(here, pos) >= 4)):
+                if (yield from self._reach(cell, STATION_EYE_REACH, max_step=max_step,
+                                           clear=lambda pos: math.dist(here, pos) >= 4)):
+                    if max_step is not None:
+                        card_hit("C-1095", "沿 12 格外村路走到安全站位，复扫村民")
                     if rows := scan():
                         return rows, True
                     break

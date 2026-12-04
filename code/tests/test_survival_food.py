@@ -14,7 +14,7 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make, nav
-from mcagent.skills.base import rec
+from mcagent.skills.base import failure, rec
 from mcagent.skills.combat_control import ChaseResult
 from mcagent.skills.field import place_block
 from mcagent.skills.furnace_lease import lease_book_for
@@ -23,9 +23,36 @@ from mcagent.skills.survival_food import (
 )
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 from test_food_fallback_sources import ProvisionWorld, ShoreKelpWorld
 from test_sprint1_survival_food import FoodWorld, _animal
+
+
+class StackedFoodWorld(FoodWorld):
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        stacks = [
+            {"name": item, "count": min(64, total - offset)}
+            for item, total in self.items.items() for offset in range(0, total, 64)
+        ]
+        inv["items"] = [dict(stack, slot=i) for i, stack in enumerate(stacks)]
+        inv["empty_slots"] = 36 - len(stacks)
+        return inv
+
+    def drop(self, item, count=1, *, stop_on=None):
+        self.calls.append(("drop", {"item": item, "count": count}))
+        self.items[item] -= count
+        return {"inventory": self.inventory()}
+
+
+class FullBreadWorld(StackedFoodWorld):
+    def craft(self, item, count=1, *, stop_on=None):
+        inv = self.inventory()
+        if item == "bread" and inv["empty_slots"] == 0 and not self.items.get("bread"):
+            self.calls.append(("craft", {"item": item, "count": count}))
+            raise ApiError("inventory_full", "no room for bread", {"gained": 0, "empty_slots": 0})
+        return super().craft(item, count, stop_on=stop_on)
 
 
 class MovingCowWorld(FoodWorld):
@@ -107,12 +134,11 @@ class TestFurnacePlacement(unittest.TestCase):
 
         with patch.object(voxel_cache_for(state), "_clock", new=lambda: now):
             with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
-                with self.assertRaises(FoodSourceBlocked) as blocked:
+                with self.assertRaises(TempStationUnavailable):
                     drive(skill, ex, state)
             self.assertEqual(state.count("chicken"), 1)
             self.assertEqual(state.count("cooked_chicken"), 0)
-            hunt.record_environment_block(skill, blocked.exception, state)
-            self.assertIsNone(hunt.select(state, []).skill)
+            self.assertIsInstance(hunt.select(state, []).skill, GatherFood)
             self.assertIsNone(cook.select(state, []).skill)
 
             world.blocks[(2, 64, 0)] = "furnace"
@@ -133,7 +159,7 @@ class TestFurnacePlacement(unittest.TestCase):
         self.assertTrue(skill.can_start(state))
 
         with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
-            with self.assertRaises(FoodSourceBlocked):
+            with self.assertRaises(TempStationUnavailable):
                 drive(skill, ex, state)
 
         self.assertEqual(state.count("beef"), 2)
@@ -352,6 +378,43 @@ class TestCookingOutput(unittest.TestCase):
 
         self.assertEqual(state.count("cooked_beef"), 0)
         self.assertNotEqual(skill.verify_done(state), "")
+
+
+class TestFoodStationApproach(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.0
+        self.enterContext(patch("mcagent.skills.survival_food.monotonic", new=lambda: self.now))
+
+    def blocked_station(self, kind, items):
+        pos = (8, 64, 0)  # Outside interaction reach, inside both memo and fresh scan range.
+        world = FoodWorld(blocks={pos: kind}, items=items)
+        ex, state = world.session()
+        memo_for(state).record_station(kind, pos, dimension="overworld")
+        self.enterContext(patch.object(voxel_cache_for(state), "_clock", new=lambda: self.now))
+
+        def timeout_move(*args, timeout, **kwargs):
+            self.now += timeout
+            raise ApiError("timeout", "station approach timed out")
+
+        move = self.enterContext(patch.object(world, "move_to", side_effect=timeout_move))
+        return ex, state, move
+
+    def test_cook_skips_timed_out_memo_furnace_until_cooldown_expires(self):
+        ex, state, move = self.blocked_station("furnace", {"beef": 1, "coal": 1})
+        for delay, expected_calls in ((0, 1), (179.0, 1), (1.0, 2)):
+            self.now += delay
+            with self.assertRaises(EnvBlocked):
+                drive(GatherFood(cook=True, hunt=False), ex, state)
+            self.assertEqual(move.call_count, expected_calls)
+
+    def test_bread_retries_when_budget_cut_off_move_then_cools_full_timeout(self):
+        ex, state, move = self.blocked_station("crafting_table", {"wheat": 3})
+
+        drive(GatherFood()._craft_hay(ex, state, deadline=self.now + 2.0), ex)
+        drive(GatherFood()._craft_hay(ex, state, deadline=self.now + 20.0), ex)
+        drive(GatherFood()._craft_hay(ex, state, deadline=self.now + 20.0), ex)
+
+        self.assertEqual([call.kwargs["timeout"] for call in move.call_args_list], [2.0, 5.0])
 
 
 class TestStaticHunting(unittest.TestCase):
@@ -706,6 +769,82 @@ class TestDenseForage(unittest.TestCase):
         self.assertGreaterEqual(state.count("bread") * 5, 32)
         self.assertEqual(state.count("hay_block") * 9 + state.count("wheat") + state.count("bread") * 3, 72)
 
+    def test_full_bag_collects_roadside_hay_after_dropping_junk_or_into_existing_stack(self):
+        hay = (1, 64, 0)
+        for item, count, actions in (
+            ("andesite", 8, ["drop", "dig"]),
+            ("hay_block", 1, ["dig"]),
+        ):
+            with self.subTest(item=item):
+                world = StackedFoodWorld(blocks={hay: "hay_block"}, items={"stone": 35 * 64, item: count})
+                ex, state = world.session()
+                memo_for(state).record_seen("structure", "hay_block", hay)
+                self.assertEqual(state.inventory["empty_slots"], 0)
+                skill = GatherFood(hay_only=True, hunt=False, cook=False)
+
+                self.assertTrue(skill.can_start(state))
+                drive(skill, ex, state)
+
+                self.assertEqual(ex.acts, actions)
+                self.assertEqual(state.count("hay_block"), 1 + (count if item == "hay_block" else 0))
+                self.assertEqual(state.count("andesite"), 0)
+                self.assertEqual(state.count("stone"), 35 * 64)
+
+    def test_full_bag_makes_room_for_ripe_berries(self):
+        bush = (1, 64, 0)
+        world = StackedFoodWorld(
+            blocks={bush: "sweet_berry_bush"}, block_props={bush: {"age": 3}},
+            items={"stone": 35 * 64, "andesite": 8},
+        )
+        ex, state = world.session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+
+        drive(GatherFood(target_restore=4, cook=False), ex, state)
+
+        self.assertEqual(ex.acts, ["drop", "interact"])
+        self.assertEqual(state.count("sweet_berries"), 3)
+
+    def test_full_bag_clears_junk_and_bakes_bread_at_existing_table(self):
+        world = FullBreadWorld(blocks={(1, 64, 0): "crafting_table"},
+                               items={"diamond": 34 * 64, "andesite": 8, "wheat": 9}, food=16)
+        ex, state = world.session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+        skill = GatherFood(target_restore=8)
+
+        drive(skill, ex, state)
+
+        actions = [(op, req["item"]) for op, req in world.calls if op in ("craft", "drop")]
+        self.assertEqual(actions, [("craft", "bread"), ("drop", "andesite"),
+                                   ("craft", "bread"), ("craft", "bread")])
+        self.assertEqual(state.count("bread"), 2)
+        self.assertEqual(state.count("diamond"), 34 * 64)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_full_bag_with_protected_items_waits_for_space_not_raw_hay(self):
+        for harvest in (False, True):
+            with self.subTest(harvest=harvest):
+                blocks = {(1, 64, 0): "crafting_table"}
+                items = {"diamond": 35 * 64, "wheat": 9}
+                if harvest:
+                    blocks[(-1, 64, 0)] = "hay_block"
+                    items.update(diamond=34 * 64, hay_block=1)
+                world = FullBreadWorld(blocks=blocks, items=items, food=16)
+                ex, state = world.session()
+                self.assertEqual(state.inventory["empty_slots"], 0)
+                skill = GatherFood(target_restore=8)
+
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(skill, ex, state)
+
+                self.assertEqual((blocked.exception.missing_predicate, blocked.exception.wake_on),
+                                 ("inventory:space", "inventory_changed"))
+                self.assertEqual([op for op in ex.acts if op in ("drop", "craft")], ["craft"])
+                self.assertEqual(state.count("bread"), 0)
+                self.assertEqual(state.count("wheat"), 9)
+                if harvest:
+                    self.assertEqual(state.count("hay_block"), 2)
+                    self.assertTrue(skill.verify_done(state))
+
     def test_near_herd_is_not_cut_short_at_the_normal_food_target(self):
         world = FoodWorld(items={"stone_sword": 1}, entities=[
             _animal("cow", i, (x, 64, 0.5))
@@ -787,7 +926,7 @@ class TestHuntSafety(unittest.TestCase):
 
 
 class TestNightCooking(unittest.TestCase):
-    def test_furnace_collision_after_dusk_suspends_hunt_at_same_stance(self):
+    def test_furnace_collision_after_dusk_does_not_hunt_or_block_the_goal(self):
         world = FoodWorld(items={"mutton": 3, "coal": 1, "furnace": 1, "stone_sword": 1},
                           entities=[_animal("cow", 1, (2.5, 64, 0.5))])
         ex, state = world.session()
@@ -802,26 +941,19 @@ class TestNightCooking(unittest.TestCase):
         # The dispatch was legal in daylight; the night window opens before execution.
         world.st["time_of_day"] = 13000
         with patch.object(world, "place", side_effect=ApiError("blocked_by_self")) as place:
-            with self.assertRaisesRegex(EnvBlocked, "blocked_by_self") as blocked:
+            with self.assertRaises(TempStationUnavailable):
                 drive(skill, ex, state)
             self.assertTrue(any(call.args[0] == "furnace" for call in place.call_args_list))
 
-        self.assertEqual(blocked.exception.missing_predicate, "station_ready:furnace")
-        self.assertEqual(blocked.exception.wake_on, "cooldown")
-        self.assertEqual(blocked.exception.retry_after_s, skill.cooldown_s)
         self.assertNotIn("window_act", ex.acts)
         self.assertNotIn("attack", ex.acts)
         self.assertNotEqual(skill.verify_done(state), "")
-        planner.record_environment_block(skill, blocked.exception, state)
-        for offset in (0.005, 0.010, 0.015, 0.020, 0.025, 0.030):
-            now = 100.0 + offset
-            self.assertIsNone(planner.select(state, []).skill)
-
-        # Even if daylight permits hunting again, the same-site failure is still recorded.
-        world.st["time_of_day"] = 1000
         state.set_status(world.status())
         self.assertIsNone(planner.select(state, []).skill)
-        now = 100.0 + skill.cooldown_s
+
+        # The local placement miss does not block hunting once daylight returns.
+        world.st["time_of_day"] = 1000
+        state.set_status(world.status())
         self.assertIsInstance(planner.select(state, []).skill, GatherFood)
 
     def test_night_dispatch_rejects_mixed_mode_but_leaves_cook_only_available(self):
@@ -1012,7 +1144,32 @@ class TestFoodLandmarkForage(unittest.TestCase):
         self.assertGreaterEqual(state.pos[0], 46.5)
         self.assertEqual(memo.landmarks("village"), [anchor])
 
-    def test_timeout_outside_confirmation_range_keeps_flock_with_short_backoff(self):
+    def test_full_bag_without_junk_does_not_cool_a_village_with_hay(self):
+        anchor, hay = (70, 64, 0), (48, 64, 1)
+        world = StackedFoodWorld(
+            blocks={**{(x, 63, 0): "stone" for x in range(13, 71)}, hay: "hay_block"},
+            items={"stone": 36 * 64}, health=4.3, food=16,
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("village", anchor)
+        self.assertEqual(state.inventory["empty_slots"], 0)
+
+        with self.assertRaises(EnvBlocked) as raised:
+            drive(GatherFood(cook=False), ex, state)
+
+        error = raised.exception
+        self.assertEqual(failure(error)[0], "inventory_full")
+        self.assertEqual(error.missing_predicate, "inventory:space")
+        self.assertEqual(error.wake_on, "inventory_changed")
+        self.assertGreaterEqual(state.pos[0], 46.5)
+        self.assertNotIn("drop", ex.acts)
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(world.blocks[hay], "hay_block")
+        self.assertEqual(memo.landmarks("village"), [anchor])
+        self.assertFalse(voxel_cache_for(state).is_unreachable(_FOOD_LANDMARK_KEY, anchor))
+
+    def test_timeout_outside_confirmation_range_keeps_flock_with_five_minute_backoff(self):
         world = self.field()
         ex, state = world.session()
         memo = memo_for(state)
@@ -1024,7 +1181,7 @@ class TestFoodLandmarkForage(unittest.TestCase):
             raise ApiError("timeout")
 
         with patch.object(world, "move_to", side_effect=partial_move_then_timeout) as move:
-            self.landmark_miss(ex, state, anchor, 60.0)
+            self.landmark_miss(ex, state, anchor, 300.0)
 
         self.assertTrue(move.called)
         self.assertLess(state.pos[0], 46.5)
@@ -1037,7 +1194,7 @@ class TestFoodLandmarkForage(unittest.TestCase):
         memo = memo_for(state)
         memo.record_landmark("sheep_flock", anchor)
 
-        self.landmark_miss(ex, state, anchor, 60.0)
+        self.landmark_miss(ex, state, anchor, 300.0)
 
         self.assertGreaterEqual(state.pos[0], 46.5)
         self.assertEqual(memo.landmarks("sheep_flock"), [anchor])

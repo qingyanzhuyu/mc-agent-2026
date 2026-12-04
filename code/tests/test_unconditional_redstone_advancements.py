@@ -79,12 +79,6 @@ class RedstoneWorld(WaveAWorld):
                   for name, count in self.items.items() for start in range(0, count, 64)]
         result["items"] = [{**stack, "slot": slot} for slot, stack in enumerate(stacks)]
         result["empty_slots"] = max(0, 36 - len(stacks))
-        if self.bound:
-            for row in [*result["items"], result.get("held") or {}]:
-                if row.get("name") == "compass":
-                    row["components"] = {"minecraft:lodestone_tracker": {
-                        "target": {"pos": list(self.bound), "dimension": "minecraft:overworld"}, "tracked": True,
-                    }}
         return result
 
     def hopper_window(self):

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from math import cos, dist, inf, isfinite, pi, sin, tau
+from itertools import chain
+from math import cos, dist, inf, isfinite, pi, remainder, sin, tau
 from time import monotonic, sleep
 from typing import NamedTuple, TYPE_CHECKING
 from weakref import WeakKeyDictionary
@@ -12,9 +13,9 @@ from ..client import ApiError
 from ..runtime import Replan
 from .base import Skill, rec
 from .block_table import BLOCK_TABLE
-from .camp_plan import empty_slot_count
-from .items import bare
-from .observations import refresh_inventory
+from .camp_plan import SWORD_ORDER, empty_slot_count
+from .items import AIR, AXE_ORDER, PICKAXE_ORDER, SOLID_SUPPORT, bare, stack_remaining_durability
+from .observations import observe_block, refresh_inventory
 from .registry import register
 from .sightline import Cell, Point3, block_cell, feet_pos
 from .terrain_scan import OCCLUDED, section_names
@@ -43,12 +44,22 @@ _KEEP_FOUR = frozenset({
 _MINING_BYPRODUCT_KEEP = {"raw_copper": 64, "gravel": 32, "flint": 16}
 _KEEP = {**dict.fromkeys(_DROP_ALL, 0), **dict.fromkeys(_KEEP_FOUR, 4),
          "dirt": 64, "sand": 64, "rotten_flesh": 8, **_MINING_BYPRODUCT_KEEP}
-_AGGRESSIVE_KEEP = {**_KEEP, **dict.fromkeys(_KEEP_FOUR, 0),
-                    "dirt": 16, "raw_copper": 16, "rotten_flesh": 0,
-                    "sand": 16, "gravel": 8, "flint": 4}
+_EMERGENCY_MINING_KEEP = {
+    "raw_copper": 0, "raw_gold": 0, "smooth_basalt": 0, "stone_bricks": 0, "stone_brick_slab": 0,
+    "lapis_lazuli": 64, "redstone": 64,
+}
+_AGGRESSIVE_KEEP = {**_KEEP, **dict.fromkeys(_KEEP_FOUR, 0), **_EMERGENCY_MINING_KEEP,
+                    "dirt": 16, "rotten_flesh": 0, "sand": 16, "gravel": 8, "flint": 4}
 _POST_IRON_RAW_COPPER_KEEP = 16
 _BRIDGE_STONE = ("cobblestone", "cobbled_deepslate")
+_BRIDGE_OFFCUT = 16
+_EMERGENCY_TOOL_ORDERS = (PICKAXE_ORDER, AXE_ORDER, SWORD_ORDER)
+_LOW_TIER_TOOLS = frozenset(name for order in _EMERGENCY_TOOL_ORDERS for name in order
+                            if name.startswith(("wooden_", "golden_", "stone_")))
+# Ordinary masonry is replaceable, but not part of the working scaffold stock.
+SURPLUS_MASONRY = ("stone_bricks", "deepslate_bricks")
 _PLAIN_FIELDS = frozenset({"name", "count", "slot"})
+_PLAIN_TOOL_FIELDS = _PLAIN_FIELDS | {"durability", "durability_used"}
 PRESSURE_SLOTS = 2
 _TARGET_SLOTS = 4
 _PICKUP_BACKOFF_S = 25.0
@@ -56,6 +67,7 @@ _PICKUP_BACKOFF_CAP_S = 300.0
 _PICKUP_BACKOFF_MAX_HITS = 5  # The fifth hit reaches the 300s cap.
 _PICKUP_WINDOW_S = 45.0
 _PICKUP_BACKOFF_RADIUS = 3.0
+_THROW_AXES = ((0, -1, 0.0), (-1, 0, pi / 2), (0, 1, pi), (1, 0, -pi / 2))
 
 
 _WorldScope = tuple[str, int, int]
@@ -70,6 +82,7 @@ class _RecentDrop(NamedTuple):
 
 
 _RECENT_DROPS: WeakKeyDictionary[State, _RecentDrop] = WeakKeyDictionary()
+_THROW_AIMS: WeakKeyDictionary[State, tuple[_WorldScope, Cell, float, int]] = WeakKeyDictionary()
 
 
 def _observed_pos(state: State) -> Point3 | None:
@@ -124,6 +137,38 @@ def pickup_backoff_remaining(state: State) -> float:
     return 0.0
 
 
+def _emergency_tool_quotas(inv: Mapping) -> dict[str, int]:
+    usable = {
+        bare(row.get("name")) for row in chain(inv.get("items") or (), (inv.get("offhand"), inv.get("held")))
+        if (isinstance(row, Mapping) and type(row.get("count")) is int and row["count"] > 0
+            and (stack_remaining_durability(row) or 0) > 0)
+    }
+    quotas = {}
+    for order in _EMERGENCY_TOOL_ORDERS:
+        best = next((i for i, name in enumerate(order) if name in usable), len(order))
+        for name in order[best + 1:]:
+            if name in _LOW_TIER_TOOLS:
+                quotas[name] = int(name == "stone_pickaxe")
+    return quotas
+
+
+def _split_bridge_offcut(totals: Mapping[str, int], keep: int) -> str | None:
+    a, b = _BRIDGE_STONE
+    qa, qb = totals.get(a, 0), totals.get(b, 0)
+    if qa > 0 and qb > 0 and qa + qb <= keep and min(qa, qb) <= _BRIDGE_OFFCUT:
+        return a if qa <= qb else b
+    return None
+
+
+def note_emergency_drop(state: State, item: str, count: int) -> None:
+    if item in _EMERGENCY_MINING_KEEP or item in _LOW_TIER_TOOLS:
+        card_hit("C-1103", f"紧急腾格丢弃新增候选 {item} ×{count}")
+    elif item in _BRIDGE_STONE:
+        totals = {name: state.count(name) for name in _BRIDGE_STONE}
+        if item == _split_bridge_offcut(totals, 64) and count == totals[item]:
+            card_hit("C-1103", f"保留主石料，整组丢弃零头 {item} ×{count}")
+
+
 def select_junk(
     state: State, reservations: ReservationBook | None = None, *, aggressive: bool = False,
 ) -> list[tuple[str, int]]:
@@ -131,31 +176,37 @@ def select_junk(
     from ..loop.reserve import reserved_item_counts
 
     reserved = reserved_item_counts(state, reservations)
-    quotas = _AGGRESSIVE_KEEP if aggressive else _KEEP
     inv = state.inventory
+    tool_quotas = _emergency_tool_quotas(inv) if aggressive else {}
+    quotas = _AGGRESSIVE_KEEP if aggressive else _KEEP
+    masonry = SURPLUS_MASONRY if aggressive and inv.get("empty_slots") == 0 else ()
     totals: dict[str, int] = {}
     protected = set()
     for stack in inv.get("items") or ():
         if not isinstance(stack, Mapping):
             continue
         item = bare(stack.get("name"))
-        if item not in quotas and item not in _BRIDGE_STONE:
+        if item not in quotas and item not in tool_quotas and item not in _BRIDGE_STONE and item not in masonry:
             continue
         count = stack.get("count")
-        if stack.keys() <= _PLAIN_FIELDS and type(count) is int and count > 0:
+        fields = _PLAIN_TOOL_FIELDS if item in tool_quotas else _PLAIN_FIELDS
+        if (stack.keys() <= fields and type(count) is int and count > 0
+                and (item not in tool_quotas or (stack_remaining_durability(stack) or 0) > 0)):
             totals[item] = totals.get(item, 0) + count
         else:
             # §4.13 cannot choose which same-name stack to drop.
             protected.add(item)
     for slot in ("held", "offhand"):
         stack = inv.get(slot)
-        if isinstance(stack, Mapping) and (slot == "offhand" or not stack.keys() <= _PLAIN_FIELDS):
-            protected.add(bare(stack.get("name")))
+        if isinstance(stack, Mapping):
+            item = bare(stack.get("name"))
+            if slot == "offhand" or item in tool_quotas or not stack.keys() <= _PLAIN_FIELDS:
+                protected.add(item)
 
     free = {item: total - reserved.get(item, 0) for item, total in totals.items() if item not in protected}
     plan = []
     for item, qty in free.items():
-        carry = quotas.get(item)
+        carry = tool_quotas.get(item, quotas.get(item))
         if carry is None:
             continue
         if not aggressive and item == "raw_copper" and qty > _POST_IRON_RAW_COPPER_KEEP:
@@ -166,26 +217,55 @@ def select_junk(
         if qty > carry:
             plan.append((item, qty - carry))
     keep = 64 if aggressive else 4 * 64
+    offcut = _split_bridge_offcut(totals, keep) if aggressive else None
     for item in _BRIDGE_STONE:
         qty = max(0, free.get(item, 0))
+        if item == offcut and qty == totals[item] and any(
+            other != item and free.get(other, 0) > 0 for other in _BRIDGE_STONE
+        ):
+            plan.append((item, qty))
+            continue
         retained = min(qty, keep)
         keep -= retained
         if qty > retained:
             plan.append((item, qty - retained))
+    if keep == 0:  # Keep the entire emergency scaffold quota in unreserved working blocks.
+        for item in masonry:
+            if item not in quotas and (qty := free.get(item, 0)) > 0:
+                plan.append((item, qty))
     # Prefer clearing whole item names over partial drops which may not free a slot.
     plan.sort(key=lambda row: (row[1] != totals[row[0]], row[1]))
     return plan
 
 
-def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> float | None:
-    if type(yaw) not in (float, int) or not isfinite(yaw):
+def _facing_axis(yaw: object) -> int | None:
+    if type(yaw) in (float, int) and isfinite(yaw):
+        return round((yaw % tau) / (pi / 2)) % 4
+    return None
+
+
+def _pre_throw_axis(state: State, scope: _WorldScope, cell: Cell, yaw: float) -> int | None:
+    aim = _THROW_AIMS.get(state)
+    if aim is not None and aim[:2] == (scope, cell) and abs(remainder(yaw - aim[2], tau)) < 0.01:
+        return aim[3]
+    return None
+
+
+def _open_throw_yaw(
+    ex: Executor, state: State, pos: Point3, yaw: object,
+) -> tuple[float, float, int, bool] | None:
+    """Return yaw, pitch, original facing axis, and whether this is a proactive rear throw."""
+    if (facing := _facing_axis(yaw)) is None:
         return None
 
-    def body(columns: Collection[Cell]) -> tuple[Cell, ...]:
-        return tuple((x, y + dy, z) for x, y, z in columns for dy in (0, 1))
+    def flat_clear(name: str | None) -> bool:
+        info = BLOCK_TABLE.get(name)
+        return info is not None and info.collision == "empty" and not info.fluid and not info.danger
 
     x, _, z = pos
-    fx, fy, fz = block_cell(pos)
+    origin = block_cell(pos)
+    bx, by, bz = origin
+    fx, fz = bx, bz
     dx, dz = -sin(yaw), -cos(yaw)
     sx, sz = 1 if dx > 0 else -1, 1 if dz > 0 else -1
     tx = (fx + (sx > 0) - x) / dx if abs(dx) > 1e-9 else inf
@@ -200,57 +280,93 @@ def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> flo
         else:
             fz += sz
             tz += 1 / abs(dz)
-        ahead.append((fx, fy, fz))
-    front = body(ahead)
-    bx, by, bz = block_cell(pos)
-    facing = round((yaw % tau) / (pi / 2))
-    axes = ((0, -1, 0.0), (-1, 0, pi / 2), (0, 1, pi), (1, 0, -pi / 2))
-    lanes = []
-    for offset in (2, 1, 3, 0):  # Prefer the rear of the corridor, then try the sides.
-        dx, dz, angle = axes[(facing + offset) % 4]
-        lanes.append((angle, body(((bx + dx, by, bz + dz), (bx + 2 * dx, by, bz + 2 * dz)))))
+        ahead.extend(((fx, by, fz), (fx, by + 1, fz)))
+    scope = state.world_scope()
+    directions = tuple(_THROW_AXES[(facing + offset) % 4] for offset in (2, 1, 3, 0))  # Rear, sides, front.
+    lanes = [
+        (angle, pitch, tuple((bx + step * dx, by + dy, bz + step * dz) for step, dy in offsets))
+        for pitch, offsets in (
+            (0.0, ((1, 0), (1, 1), (2, 0), (2, 1))),
+            # Extra headroom allows a steeper throw over the second riser.
+            (0.60, ((0, 2), (1, 1), (1, 2), (1, 3), (2, 2))),
+            (0.45, ((1, 1), (1, 2), (2, 2))),
+            (-0.35, ((1, 0), (1, 1), (2, -1), (2, 0))),
+        )
+        for dx, dz, angle in directions
+    ]
+    names = section_names(ex.client, (*ahead, *(cell for _, _, lane in lanes for cell in lane)),
+                          reason="清包抛投走廊快照", dimension=scope[0])
 
-    names = section_names(ex.client, (*front, *(cell for _, lane in lanes for cell in lane)),
-                          reason="清包抛投走廊快照", dimension=state.world_scope()[0])
-    # On a section miss, bound point reads to two columns ahead and two behind.
-    missing = tuple(cell for cell in dict.fromkeys((*front, *lanes[0][1])) if cell not in names)
-    if missing:
-        for cell, block in get_cached_blocks(ex, missing, state=state).items():
+    def read_missing(cells: tuple[Cell, ...]) -> None:
+        for cell, block in get_cached_blocks(ex, cells, state=state).items():
             names[cell] = bare(block.get("name"))
+
+    # On a section miss, the first batch still covers only two columns ahead and two behind.
+    missing = tuple(cell for cell in dict.fromkeys((*ahead, *lanes[0][2])) if cell not in names)
+    if missing:
+        read_missing(missing)
 
     if not any((name := names.get(cell)) == OCCLUDED
                or ((info := BLOCK_TABLE.get(name)) is not None and info.collision == "block")
-               for cell in front):
+               for cell in ahead):
+        # Chained normal/aggressive cleanup and crafting must not reverse the previous throw.
+        if _pre_throw_axis(state, scope, origin, yaw) is not None:
+            return None
+        angle, pitch, rear = lanes[0]
+        if all(flat_clear(names.get(cell)) for cell in rear):
+            if by < 0 and scope[0] == "overworld":
+                return angle, pitch, facing, True
+            roof = (bx, by + 2, bz)
+            roof_name = names.get(roof)
+            if roof_name is None:
+                roof_name = bare(observe_block(ex, roof, require_snapshot=False).get("name"))
+            if roof_name in SOLID_SUPPORT:
+                return angle, pitch, facing, True
         return None
-    for angle, lane in lanes:
-        if all((info := BLOCK_TABLE.get(names.get(cell))) is not None
-               and info.collision == "empty" and not info.fluid and not info.danger for cell in lane):
-            return angle
+    for angle, pitch, lane in lanes:
+        clear = flat_clear if pitch == 0.0 else AIR.__contains__
+        missing = tuple(cell for cell in lane if cell not in names)
+        if missing:
+            if any(cell in names and not clear(names[cell]) for cell in lane):
+                continue
+            read_missing(missing)
+        if all(clear(names.get(cell)) for cell in lane):
+            return angle, pitch, facing, False
     return None
 
 
 def aim_open_throw_direction(ex: Executor, state: State, *, scope: _WorldScope, epoch: int):
-    """Turn away from a wall using the caller's freshly observed stance."""
+    """Aim down a clear corridor and return the applied (yaw, pitch), or None if unchanged."""
     pos = _observed_pos(state)
-    yaw = _open_throw_yaw(ex, state, pos, state.st.get("yaw")) if pos is not None else None
+    aim = _open_throw_yaw(ex, state, pos, state.st.get("yaw")) if pos is not None else None
     if state.world_scope() != scope or ex._preempt_epoch != epoch:
         raise Replan("抛投转向被安全状态或世界变更中断")
-    if yaw is None:
-        return False
+    if aim is None:
+        return None
+    yaw, pitch, facing, rear = aim
     try:
-        turn = ex.look(yaw=yaw, pitch=0.0)
+        turn = ex.look(yaw=yaw, pitch=pitch)
     except ApiError as err:
         if err.code != "unsupported_api":
             raise
-        return False
-    yield rec("look", turn, yaw=yaw, pitch=0.0)
+        return None
+    yield rec("look", turn, yaw=yaw, pitch=pitch)
     if turn.get("interrupted_by") or turn.get("dimension_changed"):
         raise Replan("抛投转向被安全状态或世界变更中断")
+    if pitch > 0.0:
+        card_hit("C-973", "抛投前抬头朝上阶梯转向")
+    elif pitch < 0.0:
+        card_hit("C-973", "抛投前低头朝下阶梯转向")
     # /look can return before Mineflayer sends the rotation on its next 50 ms physics tick.
     sleep(0.1)
     if state.world_scope() != scope or ex._preempt_epoch != epoch:
         raise Replan("抛投转向被安全状态或世界变更中断")
-    return True
+    _THROW_AIMS[state] = scope, block_cell(pos), yaw, facing
+    if rear:
+        card_hit("C-1015", "地下或有岩顶时前方未见阻挡，仍朝身后两格净空抛投")
+    elif pitch == 0.0:
+        card_hit("C-942", "抛投前避开矿壁，转向两格通畅走廊")
+    return yaw, pitch
 
 
 def drop_with_pickup_tracking(ex: Executor, state: State, item: str, count: int, *, stop_on=None) -> dict:
@@ -269,11 +385,60 @@ class DropUnconfirmed(Replan):
     """A drop returned, but the bag did not confirm losing the requested items."""
 
 
+def _leave_pickup_site(ex: Executor, state: State, *, scope: _WorldScope, epoch: int):
+    # Lazy import: ore_ledger uses declutter for stationary ore pickup space.
+    from .ore_ledger import _dry_edge, _preempted, _safe_status, _walk_edge
+
+    st = state.st
+    if not _safe_status(st, scope[0], grounded=True) or _preempted(ex, state, epoch):
+        return False
+    yaw = st.get("yaw")
+    facing = _facing_axis(yaw)
+    recent = _RECENT_DROPS.get(state)
+    if facing is None or recent is None:
+        return False
+    origin = feet_pos(st)
+    cell = block_cell(origin)
+    bx, by, bz = cell
+    # Our own /look can still be live. Use the working heading, not the toss heading.
+    before_throw = _pre_throw_axis(state, scope, cell, yaw)
+    if before_throw is not None:
+        facing = before_throw
+    evidence: dict[Cell, dict] = {}
+    for offset in (1, 3, 2):  # Stay off the forward work lane.
+        dx, dz, _ = _THROW_AXES[(facing + offset) % 4]
+        path = []
+        src = origin
+        for step in range(1, 4):
+            # §4.1 exact moves can finish 0.15 m short; bias candidate exit treads along the corridor.
+            stride = step + 0.16 if step >= 2 else step
+            dest = (bx + stride * dx + 0.5, by, bz + stride * dz + 0.5)
+            if not _dry_edge(ex, src, dest, evidence):
+                break
+            path.append(dest)
+            if step >= 2 and dist(dest, recent.pos) >= _PICKUP_BACKOFF_RADIUS:
+                break
+            src = dest
+        if len(path) < 2 or dist(path[-1], recent.pos) < _PICKUP_BACKOFF_RADIUS:
+            continue
+        src = origin
+        for dest in path:
+            if not (yield from _walk_edge(ex, state, src, dest, dim=scope[0], scope=scope, epoch=epoch,
+                                          reason="declutter_escape_pickup")):
+                return False
+            src = dest
+        if dist(feet_pos(state.st), recent.pos) >= _PICKUP_BACKOFF_RADIUS:
+            card_hit("C-1015", "满包回吸退避，沿已核验的干燥走廊换位后重试清包")
+            return True
+        return False
+    return False
+
+
 def drop_junk_in_place(
     ex: Executor, state: State, *, target_slots: int, protected: Collection[str] = (), aggressive: bool = False,
-    allow_recent_pickup: bool = False, stop_on=None,
+    allow_recent_pickup: bool = False, relocate_on_pickup: bool = False, stop_on=None,
 ):
-    """Drop surplus within carry quotas. Only furnace recovery may override the site pickup backoff."""
+    """Drop surplus; opt-in callers may leave a locked site once, not bypass its backoff."""
     scope, epoch = state.world_scope(), ex._preempt_epoch
     refresh_inventory(ex, state)
     slots = empty_slot_count(state)
@@ -290,18 +455,29 @@ def drop_junk_in_place(
                 raise Replan("就地清包被安全状态或世界变更中断")
         plan = [row for row in select_junk(state, aggressive=aggressive)
                 if row[0] not in attempted and row[0] not in protected]
-        if not plan or (not allow_recent_pickup and pickup_backoff_remaining(state) > 0):
+        if not plan:
             return
+        if not allow_recent_pickup and pickup_backoff_remaining(state) > 0:
+            if not relocate_on_pickup or slots != 0:
+                return
+            relocate_on_pickup = False
+            if not (yield from _leave_pickup_site(ex, state, scope=scope, epoch=epoch)):
+                return
+            aimed = False
+            refresh_inventory(ex, state)
+            slots = empty_slot_count(state)
+            continue
         if not aimed:
             aimed = True
-            if (yield from aim_open_throw_direction(ex, state, scope=scope, epoch=epoch)):
-                card_hit("C-942", "抛投前避开矿壁，转向两格通畅走廊")
+            if (yield from aim_open_throw_direction(ex, state, scope=scope, epoch=epoch)) is not None:
                 refresh_inventory(ex, state)
                 slots = empty_slot_count(state)
                 continue
         item, count = plan[0]
         attempted.add(item)
         before = state.count(item)
+        if aggressive:
+            note_emergency_drop(state, item, count)
         receipt = drop_with_pickup_tracking(ex, state, item, count, stop_on=stop_on)
         yield rec("drop", receipt, item=item, count=count)
         if (receipt.get("interrupted_by") or receipt.get("dimension_changed")
@@ -316,13 +492,16 @@ def drop_junk_in_place(
 
             if has_outgrown_copper(state):
                 card_hit("C-832", f"铁后清包确认丢弃富余粗铜 {count} 个，剩余 {remaining} 个")
+        new_slots = empty_slot_count(state)
         if aggressive:
+            if item in SURPLUS_MASONRY and slots == 0 and new_slots is not None and new_slots > 0:
+                card_hit("C-1120", f"满包清理富余砌块 {item} 后确认腾格")
             card_hit("C-837", f"按紧急配额清包，已丢弃 {item}")
             if item in ("sand", "gravel", "flint"):
                 card_hit("C-926", f"按降低后的紧急配额丢弃 {count} 个 {item}")
         elif item in _MINING_BYPRODUCT_KEEP:
             card_hit("C-837", f"按新增矿副产物配额清包，已丢弃多余 {item}")
-        slots = empty_slot_count(state)
+        slots = new_slots
 
 
 @register
@@ -335,10 +514,14 @@ class DropJunk(Skill):
         slots = empty_slot_count(state)
         if slots is None or slots > PRESSURE_SLOTS:
             return "背包未确认将满"
-        plan = select_junk(state)
-        if not plan:
+        if not select_junk(state) and not select_junk(state, aggressive=True):
             return "没有可安全丢弃的杂物"
         return "疑似在原地吸回刚丢的杂物，暂缓重复清包" if pickup_backoff_remaining(state) > 0 else ""
 
     def run(self, ex: Executor, state: State):
         yield from drop_junk_in_place(ex, state, target_slots=_TARGET_SLOTS)
+        slots = empty_slot_count(state)
+        if slots is not None and slots <= PRESSURE_SLOTS:
+            yield from drop_junk_in_place(ex, state, target_slots=_TARGET_SLOTS, aggressive=True)
+            if (after := empty_slot_count(state)) is not None and after > slots:
+                card_hit("C-1069", f"常规清包后仍背包紧张，紧急配额将空槽从 {slots} 增至 {after}")

@@ -1,7 +1,7 @@
 """Offline regression for local bag relief and per-container deposit fuses."""
 from copy import deepcopy
 import time
-from math import pi
+from math import dist, floor, pi
 import unittest
 from unittest.mock import patch
 
@@ -9,14 +9,17 @@ from mcagent.client import ApiError, Client, Config
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.loop.starter_skills import _ensure_wood_space
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.declutter import DropJunk, drop_junk_in_place, select_junk
+from mcagent.skills.diamond import _ensure_ore_space
 from mcagent.skills.furnace import _free_slot_for_furnace
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.ore_ledger import ensure_ore_pickup_space
+from mcagent.skills.survival_food import GatherFood
+from mcagent.skills.t4_quick_exploits import CrafterChain
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
 from mcagent.skills.windows import _output_take_scope
@@ -84,8 +87,64 @@ class DeclutterTests(unittest.TestCase):
                                 "dandelion": 2, "poppy": 3})
         self.assertEqual(dict(select_junk(state, book, aggressive=True)), {
             "cobblestone": 120, "cobbled_deepslate": 128, "dirt": 55, "sand": 49,
-            "raw_copper": 16, "rotten_flesh": 16, "oak_sapling": 4, "birch_sapling": 6,
+            "raw_copper": 32, "rotten_flesh": 16, "oak_sapling": 4, "birch_sapling": 6,
             "dandelion": 6, "poppy": 7,
+        })
+
+    def test_full_bag_emergency_cleanup_frees_real_slots_for_crafter_chain(self):
+        world = BagWorld([
+            ("cobblestone", 52), ("cobbled_deepslate", 12), ("redstone", 64), ("redstone", 22),
+            ("smooth_basalt", 4), ("iron_ingot", 15), ("oak_planks", 32), *(("diamond", 64),) * 29,
+        ])
+        ex, state = world.session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+        self.assertEqual(select_junk(state), [])
+        self.assertEqual(dict(select_junk(state, aggressive=True)), {
+            "smooth_basalt": 4, "cobbled_deepslate": 12, "redstone": 22,
+        })
+
+        drive(CrafterChain()._ensure_bag_space(ex, state), ex)
+
+        self.assertGreaterEqual(state.inventory["empty_slots"], 2)
+        self.assertEqual(state.count("cobblestone"), 52)
+        self.assertEqual(state.count("cobbled_deepslate"), 0)
+        self.assertEqual(state.count("redstone"), 64)
+
+    def test_emergency_drops_only_replaced_plain_tools_and_keeps_a_working_stone_pick(self):
+        _, state = BagWorld([
+            ("diamond_pickaxe", 1, {"durability_used": 237}),
+            ("wooden_pickaxe", 1, {"durability_used": 26}),
+            ("stone_pickaxe", 1, {"durability": [115, 131]}),
+            ("stone_pickaxe", 1), ("iron_sword", 1, {"durability_used": 91}),
+            ("stone_sword", 1, {"durability_used": 16}),
+            ("stone_axe", 1), ("wooden_axe", 1, {"enchantments": [{"name": "mending", "level": 1}]}),
+            ("wooden_axe", 1), ("golden_axe", 1, {"custom_name": "Souvenir"}),
+        ]).session()
+        self.assertEqual(dict(select_junk(state, aggressive=True)), {
+            "wooden_pickaxe": 1, "stone_pickaxe": 1, "stone_sword": 1,
+        })
+
+    def test_emergency_drops_a_plain_spare_axe_but_not_the_held_one(self):
+        world = BagWorld([("stone_axe", 1, {"durability_used": 74}), ("iron_axe", 1)])
+        _, state = world.session()
+        self.assertEqual(select_junk(state, aggressive=True), [("stone_axe", 1)])
+
+        held = world.inventory()
+        held["held"] = held["items"][0]
+        state.set_inventory(held)
+        self.assertEqual(select_junk(state, aggressive=True), [])
+
+    def test_emergency_keeps_reserved_ore_and_an_entire_reserved_small_stone_group(self):
+        _, state = BagWorld([
+            ("raw_gold", 14), ("raw_copper", 16), ("lapis_lazuli", 64), ("lapis_lazuli", 36),
+            ("cobbled_deepslate", 52), ("cobblestone", 12), ("stone_bricks", 3), ("stone_brick_slab", 2),
+        ]).session()
+        book = ReservationBook()
+        self.assertTrue(book.reserve(state, "smelt", "raw_copper", 5))
+        self.assertTrue(book.reserve(state, "bridge", "cobblestone", 1))
+        self.assertEqual(dict(select_junk(state, book, aggressive=True)), {
+            "raw_gold": 14, "raw_copper": 11, "lapis_lazuli": 36,
+            "stone_bricks": 3, "stone_brick_slab": 2,
         })
 
     def test_full_bag_drops_post_iron_copper_to_sixteen(self):
@@ -142,11 +201,105 @@ class DeclutterTests(unittest.TestCase):
             ("drop", {"item": "granite", "count": 1}),
         ])
 
-    def test_uses_section_snapshot_to_throw_along_a_side_corridor(self):
+    def test_covered_cleanup_throws_behind_clear_front_without_flipping_on_next_pass(self):
+        world = BagWorld(
+            [("diorite", 1), ("granite", 1), *(("stone", 64),) * 34],
+            pos=(0.5, 24, 0.5), blocks={(0, 26, 0): "stone"},
+        )
+        world.st["yaw"] = 0.0
+        ex, state = world.session()
+
+        drive(drop_junk_in_place(ex, state, target_slots=1), ex)
+        drive(drop_junk_in_place(ex, state, target_slots=2, aggressive=True), ex)
+
+        self.assertEqual(world.calls, [
+            ("look", {"yaw": pi, "pitch": 0.0}),
+            ("drop", {"item": "diorite", "count": 1}),
+            ("drop", {"item": "granite", "count": 1}),
+        ])
+        self.assertEqual(state.inventory["empty_slots"], 2)
+
+    def test_diamond_full_after_pickup_uses_only_a_continuous_supported_escape_lane(self):
+        for dx, dz, gap in ((1, 0, False), (0, 1, False), (1, 0, True)):
+            with self.subTest(dx=dx, dz=dz, gap=gap):
+                blocks = {(dx * i, -54, dz * i): "deepslate" for i in range(4) if not (gap and i == 2)}
+                world = BagWorld(
+                    [("diorite", 64), *(("stone", 64),) * 35],
+                    pos=(0.5, -53, 0.5), blocks=blocks,
+                )
+                world.st["yaw"] = 0.0
+                ex, state = world.session()
+                full_bag = deepcopy(world.stacks)
+                with patch("mcagent.skills.declutter.monotonic", return_value=100.0) as clock:
+                    drive(DropJunk(), ex, state)
+                    self.assertEqual(state.inventory["empty_slots"], 1)
+                    world.stacks = full_bag
+                    state.set_inventory(world.inventory())
+                    world.calls.clear()
+                    clock.return_value = 102.0
+
+                    if gap:
+                        with self.assertRaises(EnvBlocked) as blocked:
+                            drive(_ensure_ore_space(ex, state, "diamond", relocate_on_pickup=True), ex)
+                        self.assertEqual(blocked.exception.wake_on, "cooldown")
+                        self.assertFalse(world.calls)
+                    else:
+                        drive(_ensure_ore_space(ex, state, "diamond", relocate_on_pickup=True), ex)
+                        self.assertEqual([op for op, _ in world.calls if op != "look"],
+                                         ["move_to", "move_to", "move_to", "drop"])
+                        self.assertEqual(tuple(map(floor, state.pos)), (dx * 3, -53, dz * 3))
+                        self.assertGreaterEqual(dist(state.pos, (0.5, -53, 0.5)), 3.0)
+                        self.assertEqual(state.inventory["empty_slots"], 1)
+
+    def test_throws_up_the_mine_stairs_after_waiting_for_rotation(self):
+        walls = {(0, 64, -1), (0, 65, -1), (-1, 64, 0), (-1, 65, 0),
+                 (1, 64, 0), (1, 65, 0), (0, 63, 0), (0, 64, 1), (0, 65, 2)}
+        for ceiling, pitch in ((67, 0.60), (66, 0.45)):
+            with self.subTest(ceiling=ceiling, pitch=pitch):
+                world = BagWorld(
+                    [("diorite", 1), ("granite", 1), *(("stone", 64),) * 34],
+                    blocks=dict.fromkeys(walls | {(0, ceiling + step, step) for step in range(3)}, "stone"),
+                )
+                world.st["yaw"] = 0.0
+                ex, state = world.session()
+
+                with patch("mcagent.skills.declutter.sleep",
+                           side_effect=lambda delay: world.calls.append(("settle", delay))):
+                    drive(drop_junk_in_place(ex, state, target_slots=2), ex)
+
+                self.assertEqual(world.calls, [
+                    ("look", {"yaw": pi, "pitch": pitch}),
+                    ("settle", 0.1),
+                    ("drop", {"item": "diorite", "count": 1}),
+                    ("drop", {"item": "granite", "count": 1}),
+                ])
+
+    def test_throws_down_when_the_second_steps_roof_blocks_a_flat_throw(self):
+        world = BagWorld(
+            [("diorite", 1), *(("stone", 64),) * 35],
+            blocks=dict.fromkeys(((0, 64, 1), (0, 65, 1), (-1, 64, 0), (-1, 65, 0),
+                                  (1, 64, 0), (1, 65, 0), (0, 63, 0), (0, 66, 0),
+                                  (0, 62, -1), (0, 66, -1), (0, 61, -2), (0, 65, -2)), "stone"),
+        )
+        world.st["yaw"] = 0.0
+        ex, state = world.session()
+
+        with patch("mcagent.skills.declutter.sleep",
+                   side_effect=lambda delay: world.calls.append(("settle", delay))):
+            drive(drop_junk_in_place(ex, state, target_slots=1), ex)
+
+        self.assertEqual(world.calls, [
+            ("look", {"yaw": 0.0, "pitch": -0.35}),
+            ("settle", 0.1),
+            ("drop", {"item": "diorite", "count": 1}),
+        ])
+
+    def test_section_snapshot_prefers_a_flat_side_corridor_to_stairs_behind(self):
         world = BagWorld([("diorite", 1), *(("stone", 64),) * 35], pos=(5.5, 64, 5.5))
         world.st["yaw"] = 0.0
         terrain = _Gateway()
-        terrain.blocks.update({(5, 65, 4): "stone", (5, 65, 6): "stone", (4, 65, 5): "stone"})
+        terrain.blocks.update({(5, 65, 4): "stone", (5, 64, 6): "stone",
+                               (5, 65, 7): "stone", (4, 65, 5): "stone"})
 
         def request(path, body=None, method="POST", timeout=30):
             if path == "look":
@@ -173,8 +326,9 @@ class DeclutterTests(unittest.TestCase):
     def test_does_not_turn_into_a_one_cell_recess(self):
         world = BagWorld(
             [("diorite", 1), *(("stone", 64),) * 35],
-            blocks={(0, 65, -1): "stone", (0, 64, 2): "stone",
-                    (-1, 64, 0): "stone", (1, 64, 0): "stone"},
+            blocks={(0, 65, -1): "stone", (0, 64, 2): "stone", (0, 66, 1): "stone",
+                    (-1, 64, 0): "stone", (-1, 65, 0): "stone",
+                    (1, 64, 0): "stone", (1, 65, 0): "stone"},
         )
         world.st["yaw"] = 0.0
         ex, state = world.session()
@@ -188,15 +342,75 @@ class DeclutterTests(unittest.TestCase):
                           ("gravel", 64), ("bread", 16), *(("stone", 64),) * 31])
         ex, state = world.session()
         drive(DropJunk(), ex, state)
-        self.assertEqual([args for op, args in world.calls if op == "drop"],
-                         [{"item": "tuff", "count": 3}, {"item": "rotten_flesh", "count": 4},
-                          {"item": "gravel", "count": 32}])
-        self.assertEqual(state.inventory["empty_slots"], 1)
-        self.assertEqual(state.count("gravel"), 32)
+        self.assertEqual([args for op, args in world.calls if op == "drop"], [
+            {"item": "tuff", "count": 3}, {"item": "rotten_flesh", "count": 4}, {"item": "gravel", "count": 32},
+            {"item": "rotten_flesh", "count": 8}, {"item": "gravel", "count": 24},
+        ])
+        self.assertEqual(state.inventory["empty_slots"], 2)
+        self.assertEqual(state.count("gravel"), 8)
         self.assertFalse(DropJunk().can_start(state))
 
 
 class AggressiveDeclutterTests(unittest.TestCase):
+    def test_drop_junk_is_dispatchable_with_only_emergency_surplus(self):
+        ex, state = BagWorld([
+            *(("cobblestone", 64),) * 4, ("dirt", 64), ("dandelion", 1), ("wildflowers", 4),
+            *(("stone", 64),) * 29,
+        ]).session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+        self.assertEqual(select_junk(state), [])
+        self.assertEqual(DropJunk.blocked(state), "")
+
+        drive(DropJunk(), ex, state)
+
+        self.assertGreaterEqual(state.inventory["empty_slots"], 2)
+        self.assertEqual(state.count("cobblestone"), 64)
+        self.assertEqual(state.count("stone"), 29 * 64)
+
+    def test_full_bag_hunt_requires_space_for_the_prey_meat(self):
+        for meat, junk, expected in (
+            (("beef", 1), "dandelion", ["drop", "attack"]),
+            (("mutton", 64), "dandelion", ["drop", "attack"]),
+            (("mutton", 1), "dandelion", ["attack"]),
+            (("beef", 1), "raw_iron", []),
+        ):
+            with self.subTest(meat=meat, junk=junk):
+                sheep = dict(id=1, name="sheep", type="passive", pos=[1.5, 64, 0.5])
+                world = BagWorld([meat, (junk, 1), *(("stone", 64),) * 34],
+                                 blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
+                                 drops=[sheep])
+                world.st["is_day"] = True
+                ex, state = world.session()
+                before = state.count("mutton")
+
+                def attack(entity_id, *_args, **_kwargs):
+                    self.assertEqual(entity_id, sheep["id"])
+                    world.drops.remove(sheep)
+                    # Script meat pickup at the kill site only if the bag can accept it.
+                    for stack in world.stacks:
+                        if stack["name"] == "mutton" and stack["count"] < 64:
+                            stack["count"] += 1
+                            break
+                    else:
+                        free = set(range(36)) - {stack["slot"] for stack in world.stacks}
+                        if free:
+                            world.stacks.append({"name": "mutton", "count": 1, "slot": min(free)})
+                    return {"killed": True, "hits": 1}
+
+                skill = GatherFood(cook=False, target_restore=192)
+                skill.idle_hunt_radius = 8
+                with patch.object(world, "attack", attack, create=True):
+                    if expected:
+                        steps = drive(skill, ex, state)
+                        self.assertEqual([step["gained"] for step in steps if step["op"] == "food_hunt_pickup"],
+                                         [{"mutton": 1}])
+                        self.assertEqual(state.count("mutton"), before + 1)
+                    else:
+                        with self.assertRaises(Replan):
+                            drive(skill, ex, state)
+                        self.assertEqual(world.drops, [sheep])
+                self.assertEqual(ex.acts, expected)
+
     def test_sand_gravel_and_flint_use_lower_emergency_quotas(self):
         # Positive quotas retain one stack per item; splitting sand allows a slot to clear.
         world = BagWorld([("sand", 32), ("sand", 32), ("gravel", 32), ("flint", 16),

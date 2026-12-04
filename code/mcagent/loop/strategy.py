@@ -10,30 +10,34 @@ from dataclasses import dataclass, replace
 import math
 import os
 import time
-from typing import TYPE_CHECKING, Callable, Collection, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Collection, Mapping, Optional, Sequence
 
 from mcagent.cardhit import card_hit
 
 from ..planner import objective
 from ..planner.objective import Objective
 from ..planner.scheduler import DecisionScheduler
-from ..runtime import State, _inv_fingerprint
+from ..runtime import State, _inv_fingerprint, is_mine_night_window
 from ..skills.base import _COOLDOWN
-from ..skills.night_shelter import is_night_shelter_window
-from ..skills.surface_return import ReturnToSurface
+from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
+from ..skills.surface_return import ReturnToSurface, is_underground
 from ..skills.world_memo import memo_for
-from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
+from .context import (
+    DEFAULT_MATCH_SECONDS, DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime,
+)
 from .diamond_push import (
-    DIAMOND_DEFERRED_GOALS, FULL_DIAMOND_ARMOR, diamond_armor_is_optional,
+    DIAMOND_DEFERRED_GOALS, FULL_DIAMOND_ARMOR, POST_IRON_CORE_GOALS, diamond_armor_is_optional,
     post_iron_core_active, post_iron_core_priority,
+    SIDE_TRIP_COOLDOWN_S, SIDE_TRIP_SURVEY_BUDGET_S, diamond_milestone_reached, side_trip_estimate,
 )
 from .goals import (
     CORE_MAINLINE_GOALS,
-    GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
-    is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
+    GoalSpec, _locality_bonus_multiplier, end_entry_priority, goal_landmarks_satisfied,
+    has_taming_items, is_goal_achieved, is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
 from .mine_cooldown import MINE_RETRY_WAKE, in_mine_retry_location
-from .pick_restore import iron_pick_restore_needed
+from .objective_opportunities import immediate_opportunity_ready
+from .pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed
 from .routine_explore import ROUTINE_EXPLORE_WAKE
 from .shelter_yield import record_shelter_yield
 from .strategy_async import (
@@ -51,6 +55,9 @@ _STALLED_OBJECTIVE_RETRY_S = (*_EMPTY_OBJECTIVE_RETRY_S, 60.0, 120.0)
 _EMPTY_OBJECTIVE_WAKE_DIST = 2.0
 _EXPANSION_RETRY_S = 30.0
 _POST_IRON_SIDE_RETRY_S = 300.0
+_SIDE_TRIP_CORE_REVIEW_S = 5.0
+_SIDE_TRIP_SURVEY_RETRY_S = 240.0
+_SIDE_TRIP_EXITS = frozenset({"side_trip_timeout", "side_trip_failed", "side_trip_core_resumed", "side_trip_unavailable"})
 _POST_IRON_SIDE_RETRY_DIST = 32.0
 _EXPANSION_STATUS_KEYS = ("ready", "alive", "on_ground", "in_water", "submerged", "in_lava",
                           "on_fire", "is_sleeping", "health", "food")
@@ -113,6 +120,12 @@ class StrategyOrchestrator:
         self._reset_empty_retry()
         self._expansion_holds: dict[str, _ExpansionHold] = {}
         self._side_retry_holds: dict[str, tuple[float, str, Optional[tuple[float, ...]]]] = {}
+        self._side_trip_fails: dict[str, int] = {}
+        self._side_trip_failed_once: dict[str, int] = {}
+        self.side_trip_timeouts: set[str] = set()
+        self._last_side_core_check = float("-inf")
+        self._last_post_diamond = False
+        self._last_side_survey_at = float("-inf")
         self._expansion_inventory: Optional[dict] = None
         self._expansion_counts: Optional[dict[str, int]] = None
         self.recent_objectives: deque[ObjectiveRecord] = deque(maxlen=10)
@@ -121,6 +134,7 @@ class StrategyOrchestrator:
         self._deaths_initialized, self._last_deaths_marker = False, (0, None)
         self._last_is_day, self._deferred_trigger, self._seen_failure_str = None, None, ""
         self._had_taming_items = False
+        self._had_taming_opportunity = False
         self._last_landmark_version: Optional[int] = None
         self._landmark_features = None
         self._landmark_goals: frozenset[str] = frozenset()
@@ -194,6 +208,7 @@ class StrategyOrchestrator:
             self._last_objective_decision_at = self.clock() if now is None else float(now)
 
     def _reset_objective_tracking(self) -> None:
+        self._last_side_core_check = float("-inf")
         self._tracked_objective = self.current_objective
         self._objective_skill_elapsed_s = 0.0
         self._objective_step = None
@@ -213,6 +228,86 @@ class StrategyOrchestrator:
             self._reset_empty_retry()
             if self.current_objective is not None and self._last_objective_decision_at == float("-inf"):
                 self._last_objective_decision_at = self.current_objective.started_at
+
+    def remaining_match_s(self, now: float) -> float:
+        p = self.planner
+        return max(0.0, (p.max_seconds or DEFAULT_MATCH_SECONDS) - max(0.0, now - p._started_mono))
+
+    def side_trip_holds(self, now: float) -> Collection[str]:
+        holds = self.planner.rules._side_trip_holds
+        if not holds:
+            return holds.keys()
+        for gid in [gid for gid, until in holds.items() if now >= until]:
+            del holds[gid]
+            self._empty_retry_at = now
+        return holds.keys()
+
+    def side_trip_fail_history(self) -> Mapping[str, int]:
+        return self._side_trip_failed_once
+
+    def _side_trip(self) -> Optional[Objective]:
+        obj = self.current_objective
+        return obj if obj is not None and obj.side_trip_core_floor is not None else None
+
+    def records_side_attempt(self, skill_name: str) -> bool:
+        return self._side_trip() is not None and skill_name == self._objective_skill_name
+
+    def _side_trip_status(self, state: State, now: float, *, in_skill: bool = False) -> Optional[str]:
+        if (trip := self._side_trip()) is None:
+            return None
+        if self._side_trip_fails.get(trip.goal_id, 0) >= 2:
+            return "side_trip_failed"
+        if now >= trip.started_at + trip.budget_s:
+            return "side_trip_timeout"
+        if in_skill and now - self._last_side_core_check < _SIDE_TRIP_CORE_REVIEW_S:
+            return None
+        # Reuse the latest mainline comparison until the next action-boundary refresh.
+        self._last_side_core_check = now
+        rules = self.planner.rules
+        for gid in rules.refresh_environment_blocks(state):
+            self._consecutive_goal_fails[gid] = 0
+        spec = rules.ledger_map[trip.goal_id]
+        memo = memo_for(state)
+        chain = objective._remaining_chain(spec, state, rules.ledger_map, rules.completed_advancements, memo)
+        estimate = side_trip_estimate(
+            spec, chain, state, state.st, memo, telemetry=rules.telemetry,
+            failed=trip.goal_id in self._side_trip_failed_once or rules.ep_goal_fails.get(trip.goal_id, 0),
+            timed_out=trip.goal_id in self.side_trip_timeouts,
+        )
+        if isinstance(estimate, str):
+            return "side_trip_unavailable"
+        core_roi = objective.current_core_roi(self._rule_candidates(state, now, (), core_only=True))
+        if core_roi > max(trip.side_trip_core_floor, estimate[0] if estimate else 0.0):
+            return "side_trip_core_resumed"
+        return None
+
+    def side_trip_interrupt(self, state: State, decision: PlanDecision) -> Optional[str]:
+        trip = self._side_trip()
+        if (trip is not None and decision.objective is trip and decision.skill is not None
+                and self.records_side_attempt(decision.skill.name)):
+            return self._side_trip_status(state, self.clock(), in_skill=True)
+        return None
+
+    def _choose_side_survey(self, state: State, now: float) -> Optional[PlanDecision]:
+        from .policy import PlanDecision
+
+        rules = self.planner.rules
+        st = state.st
+        if (self.planner.target_goal or self.current_objective is None
+                or self.current_objective.goal_id != FULL_DIAMOND_ARMOR
+                or not diamond_armor_is_optional(state, rules.completed_advancements)
+                or now - self._last_side_survey_at < _SIDE_TRIP_SURVEY_RETRY_S
+                or state.world_scope()[0] != "overworld" or is_daytime(state) is not True
+                or is_night_shelter_window(st) or is_mine_night_window(st) or is_underground(state)
+                or st.get("food", 0) < 14 or not safe_for_night_work(state, st, clear_dist=12.0)):
+            return None
+        if (skill := rules._try_make("survey_island", {"sectors": 4, "radius": 64}, state)) is None:
+            return None
+        self._last_side_survey_at = now
+        rules._last_selected_goal_id = self.planner._last_selected_goal_id = None
+        card_hit("C-1082", "无可推进计分目标，先做有界白昼地标勘探，不直接兜底钻甲")
+        return PlanDecision(skill, "rule", "钻石后正分目标受阻，短途勘探新机会",
+                            objective_deferred=True, work_budget_s=SIDE_TRIP_SURVEY_BUDGET_S)
 
     def current_objective_elapsed(self, _now: float) -> float:
         """无进展窗口内的目标技能耗时，不含避险、空闲与规划墙钟。"""
@@ -283,9 +378,38 @@ class StrategyOrchestrator:
                 card_hit("C-193", "暂避条件变化或到期，立即复核战略目标")
         return holds.keys()
 
+    @staticmethod
+    def _taming_opportunity_ready(state: State) -> bool:
+        return not state.inventory_dirty and immediate_opportunity_ready(
+            "tame_an_animal", state, state.st, memo_for(state),
+        )
+
+    def _first_iron_exclusions(self, state: State) -> set[str]:
+        excluded = self.planner.rules.first_iron_exclusions(state)
+        if "tame_an_animal" in excluded and self._taming_opportunity_ready(state):
+            excluded.remove("tame_an_animal")
+        return excluded
+
+    def _rule_candidates(self, state: State, now: float, exclude_goals: Collection[str], *, core_only=False,
+                         focus_goals=None):
+        p = self.planner
+        rules = p.rules
+        return objective.collect_objective_candidates(
+            state, ledger=rules.ledger, registry=p.registry, min_verified=p.min_verified,
+            include_stages=rules.include_stages, focus_goals=p.target_goal if focus_goals is None else focus_goals,
+            completed_advs=rules.completed_advancements,
+            ep_goal_fails=rules.ep_goal_fails, ep_goal_elapsed=rules.ep_goal_elapsed, telemetry=rules.telemetry,
+            environment_blocks=rules._environment_blocks, reservation_book=p.reservations,
+            hub_suspensions=rules._hub_suspensions, abandoned_goals=rules._abandoned_goals | self.side_trip_holds(now),
+            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, now) | self._first_iron_exclusions(state),
+            remaining_match_s=self.remaining_match_s(now), side_trip_fails=self.side_trip_fail_history(),
+            side_trip_timeouts=self.side_trip_timeouts,
+            core_only=core_only,
+        )[0]
+
     def rule_objective(
         self, state: State, *, exclude_goals: Collection[str] = (), now: Optional[float] = None,
-        prefer_near_term: bool = False, direct_goal: Optional[str] = None,
+        prefer_near_term: bool = False, direct_goal: Optional[str] = None, prefer_core: bool = False,
     ) -> Optional[Objective]:
         """独立比较可展开的根目标，避免共用首个战术步的短链被长链挤掉。"""
         p = self.planner
@@ -293,14 +417,16 @@ class StrategyOrchestrator:
         t_now = self.clock() if now is None else float(now)
         for gid in rules.refresh_environment_blocks(state):
             self._consecutive_goal_fails[gid] = 0
-        candidates, _ = objective.collect_objective_candidates(
-            state, ledger=rules.ledger, registry=p.registry, min_verified=p.min_verified,
-            include_stages=rules.include_stages, focus_goals=p.target_goal, completed_advs=rules.completed_advancements,
-            ep_goal_fails=rules.ep_goal_fails, ep_goal_elapsed=rules.ep_goal_elapsed, telemetry=rules.telemetry,
-            environment_blocks=rules._environment_blocks, reservation_book=p.reservations,
-            hub_suspensions=rules._hub_suspensions, abandoned_goals=rules._abandoned_goals,
-            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now) | rules.first_iron_exclusions(state),
-        )
+        focus = None
+        if direct_goal is not None:
+            if not any(g.id == direct_goal for g in rules.active_goals):
+                return None
+            if direct_goal in objective.campaign_tier_exclusions(state, rules.ledger_map, rules.completed_advancements):
+                # Probe only the live opportunity across the campaign tier gate.
+                focus = direct_goal
+        candidates = self._rule_candidates(state, t_now, exclude_goals, focus_goals=focus)
+        if prefer_core and (core := [c for c in candidates if c.core_step_roi is not None and not c.env_retry]):
+            candidates = core
         if not candidates:
             return None
 
@@ -309,7 +435,9 @@ class StrategyOrchestrator:
         bootstrap = not self.is_iron_complete(state)
         core_active = not focused and post_iron_core_active(state, rules.completed_advancements)
 
-        def rank_key(c: objective.ObjectiveCandidate) -> tuple[bool, bool, bool, int, bool, float]:
+        def rank_key(c: objective.ObjectiveCandidate) -> tuple:
+            if c.side_trip and c.score > 0:
+                return not c.env_retry, False, False, False, True, 0, False, c.marginal_roi
             root = rules.ledger_map[c.goal_id]
             step = rules.ledger_map[c.missing_prereqs[0]] if c.missing_prereqs else root
             is_focused = root.id in focused
@@ -333,46 +461,58 @@ class StrategyOrchestrator:
                 not c.env_retry,
                 is_focused,
                 c.sleep_now,
+                c.progression_priority == PICK_RESTORE_PRIORITY,
+                False,
                 c.progression_priority or (post_iron_core_priority(root.id) if core_active else 0),
                 prefer_near_term and c.score > 0 and len(c.missing_prereqs) <= 1,
                 (c.marginal_roi or 0.0) * mult,
             )
 
-        best = max(candidates, key=rank_key)
-        if direct_goal is not None:
-            if best.goal_id != direct_goal or not best.prereqs_met:
-                return None  # 不抢占排序更高的目标，也不抢占去补前置。
+        if direct_goal is None:
+            best = max(candidates, key=rank_key)
+        else:
+            best = next((c for c in candidates if c.goal_id == direct_goal and c.prereqs_met), None)
+            if best is None or any(c.sleep_now or c.progression_priority == PICK_RESTORE_PRIORITY for c in candidates):
+                return None
             skill, _ = rules.for_objective(direct_goal).expand_objective_skill(state)
             if skill is None or skill.name != rules.ledger_map[direct_goal].skill:
                 return None
-        budget_s = max(best.default_budget_s, min(600.0, best.est_remaining_cost_s * 1.4))
+        if best.side_trip:
+            card_hit("C-1082", f"规则按记忆地标收益选择 {best.goal_id}，限时 {best.default_budget_s:g} 秒")
+        budget_s = (best.default_budget_s if best.side_trip
+                    else max(best.default_budget_s, min(600.0, best.est_remaining_cost_s * 1.4)))
         return Objective(
             goal_id=best.goal_id, budget_s=budget_s, source="rule", started_at=t_now,
+            side_trip_core_floor=best.side_trip_core_floor if best.side_trip else None,
             why=f"规则贴现 ROI={(best.marginal_roi or 0.0):.4f}（预计剩余{best.est_remaining_cost_s:.0f}s）",
         )
 
-    def _take_taming_opportunity(self, state: State, now: float) -> bool:
+    def _take_taming_opportunity(self, state: State, now: float) -> Optional[str]:
         if self.planner.target_goal or state.inventory_dirty:
-            return False
+            return None
         held = has_taming_items(state)
         gained = held and not self._had_taming_items
         self._had_taming_items = held
+        ready = self._taming_opportunity_ready(state)
+        appeared = ready and not self._had_taming_opportunity
+        self._had_taming_opportunity = ready
         previous = self.current_objective
-        if not gained or (previous is not None and previous.goal_id == "tame_an_animal"):
-            return False
+        if not ready or not (gained or appeared) or (previous is not None and previous.goal_id == "tame_an_animal"):
+            return None
         candidate = self.rule_objective(state, now=now, direct_goal="tame_an_animal")
         if candidate is None:
-            return False
+            return None
         if previous is not None:
             self.record_objective_history(previous, outcome="switched", failure_kind="none", now=now)
-        trigger = "t2_inventory_opportunity"
+        trigger = "t2_inventory_opportunity" if gained else "t2_roadside_opportunity"
+        card_hit("C-613", "及时发现可驯服动物，在技能边界切换到驯服")
         invalidate_pending_async(self, trigger)
         self.apply_objective(candidate, now=now)
         self.emit_objective_telemetry(
             trigger=trigger, source="rule", obj=candidate, ms=0.0, adopted=True,
             replaced_goal_id=previous.goal_id if previous is not None else None,
         )
-        return True
+        return trigger
 
     def build_context(
         self, state: State, *, current_objective: Optional[Objective] = None,
@@ -391,14 +531,14 @@ class StrategyOrchestrator:
             environment_blocks=p.rules._environment_blocks, current_objective=obj,
             current_objective_elapsed_s=obj_elapsed, recent_objectives=tuple(self.recent_objectives),
             elapsed_match_s=max(0.0, t_now - p._started_mono), max_match_seconds=p.max_seconds,
+            side_trip_fails=self.side_trip_fail_history(),
+            side_trip_timeouts=self.side_trip_timeouts,
             subgoal_predicates=p.subgoal_provider(state) if p.subgoal_provider is not None else None,
             reservations=p.reserve_provider(state) if p.reserve_provider is not None else None,
             reservation_book=p.reservations,
             hub_suspensions=p.rules._hub_suspensions,
-            abandoned_goals=p.rules._abandoned_goals,
-            exclude_goals=(
-                set(exclude_goals) | self.active_expansion_holds(state, t_now) | p.rules.first_iron_exclusions(state)
-            ),
+            abandoned_goals=p.rules._abandoned_goals | self.side_trip_holds(t_now),
+            exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, t_now) | self._first_iron_exclusions(state),
         )
 
     def emit_objective_telemetry(
@@ -447,6 +587,14 @@ class StrategyOrchestrator:
                 self._objective_skill_elapsed_s += float(elapsed_s)
         self._observe_advancement_progress()
         if not count_for_stop_loss:
+            return
+        if self._side_trip() is not None:
+            if for_objective:
+                if ok:
+                    self._side_trip_fails.pop(gid, None)
+                else:
+                    self._side_trip_failed_once[gid] = 1
+                    self._side_trip_fails[gid] = self._side_trip_fails.get(gid, 0) + 1
             return
 
         if skill_name in _NON_OBJECTIVE_BUDGET_SKILLS and not for_objective:
@@ -499,10 +647,11 @@ class StrategyOrchestrator:
         p = self.planner
         if self._deferred_trigger:
             trig, self._deferred_trigger = self._deferred_trigger, None
-            return trig, ("respawn" if trig == "respawn" else "switched"), ("combat_or_death" if trig == "respawn" else "none")
+            if trig != "day_night_changed" or self._side_trip() is None:
+                return trig, ("respawn" if trig == "respawn" else "switched"), ("combat_or_death" if trig == "respawn" else "none")
         if died_since_last:
             return "respawn", "respawn", "combat_or_death"
-        if day_night_flipped:
+        if day_night_flipped and self._side_trip() is None:
             return "day_night_changed", "switched", "none"
         if self.current_objective is None:
             if landmark is not None and self._empty_retry_origin is not None:
@@ -516,7 +665,20 @@ class StrategyOrchestrator:
         )
         if not restoring_pick and is_goal_achieved(spec, state, p.rules.completed_advancements):
             return "goal_achieved", "achieved", "none"
-        if spec.id in p.rules.first_iron_exclusions(state):
+        if self._side_trip() is not None:
+            trip_status = self._side_trip_status(state, now)
+            if trip_status == "side_trip_timeout":
+                return trip_status, "budget_exceeded", "timeout"
+            if trip_status == "side_trip_failed":
+                return trip_status, "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
+            if trip_status == "side_trip_core_resumed":
+                return trip_status, "switched", "none"
+            if trip_status == "side_trip_unavailable":
+                return trip_status, "env_blocked", "env_blocked"
+            if p.rules.blocked_targets(state, spec.id, refresh=False):
+                return "env_blocked", "env_blocked", "env_blocked"
+            return None  # Landmark/periodic reviews must not restart the trip or extend its cap.
+        if spec.id in self._first_iron_exclusions(state):
             card_hit("C-372", f"首镐主轴可推进，切换已持有的支线目标 {spec.id}")
             return "first_iron_rush", "switched", "none"
         if spec.id in p.rules._abandoned_goals or spec.id in p.rules._hub_suspensions:
@@ -524,8 +686,8 @@ class StrategyOrchestrator:
         if p.rules.blocked_targets(state, spec.id, refresh=False):
             return "env_blocked", "env_blocked", "env_blocked"
         if (spec.id == FULL_DIAMOND_ARMOR and not p.target_goal
-                and not state.is_in_sealed_shelter()
-                and diamond_armor_is_optional(state, p.rules.completed_advancements)
+                and (diamond_armor_is_optional(state, p.rules.completed_advancements)
+                     or diamond_milestone_reached(state, p.rules.completed_advancements))
                 and (next_objective := self.rule_objective(state, now=now)) is not None
                 and p.rules.ledger_map[next_objective.goal_id].score > 0):
             card_hit("C-943", f"中断兜底全套钻甲，转向正分目标 {next_objective.goal_id}")
@@ -542,7 +704,28 @@ class StrategyOrchestrator:
             self._consecutive_goal_fails.get(spec.id, 0), p.rules.ep_goal_fails.get(spec.id, 0),
         ) >= spec.max_fails_per_ep:
             return "max_fails_reached", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
+        if (not p.target_goal and spec.id in POST_IRON_CORE_GOALS
+                and diamond_milestone_reached(state, p.rules.completed_advancements)
+                and now - self._last_side_core_check >= _SIDE_TRIP_CORE_REVIEW_S):
+            self._last_side_core_check = now
+            wall_now = time.time()
+            if landmark is not None or any(
+                _COOLDOWN.get(key, 0.0) > wall_now
+                for gid in dict.fromkeys((spec.id, step.id if step is not None else spec.id))
+                for key in p.rules._goal_cooldown_keys(gid, state)
+            ):
+                next_objective = self.rule_objective(state, now=now)
+                if next_objective is not None and next_objective.side_trip_core_floor is not None:
+                    return "side_trip_available", "switched", "none"
         if landmark is not None:
+            portal_goal = p.rules.ledger_map.get("enter_the_end")
+            if (spec.id in CORE_MAINLINE_GOALS and in_mine_retry_location(state) and not p.target_goal
+                    and portal_goal in p.rules.active_goals
+                    and end_entry_priority(state, memo_for(state))
+                    and not is_goal_achieved(portal_goal, state, p.rules.completed_advancements)
+                    and self.rule_objective(state, now=now, direct_goal="enter_the_end") is not None):
+                card_hit("C-1078", "矿道内新地标机会可直接进末地，不推迟到返表")
+                return "landmark_opportunity", "switched", "none"
             if spec.id in CORE_MAINLINE_GOALS and in_mine_retry_location(state):
                 if landmark is not self._deferred_landmark:
                     self._deferred_landmark = landmark
@@ -573,6 +756,8 @@ class StrategyOrchestrator:
         p = self.planner
         prev_obj, prev_elapsed = self.current_objective, self.current_objective_elapsed(now)
         replaced_gid = prev_obj.goal_id if prev_obj is not None else None
+        leaving_trip = self._side_trip() is not None
+        prefer_core = leaving_trip and (trigger in _SIDE_TRIP_EXITS or trigger == "goal_achieved")
         held = self.active_expansion_holds(state, now)
         excluded = set(exclude_goals) | held
         if landmark is not None:
@@ -599,7 +784,22 @@ class StrategyOrchestrator:
                 detail = failure_detail
             self.record_objective_history(prev_obj, outcome=old_outcome, failure_kind=failure_kind, now=now, detail=detail)
             spec = p.rules.ledger_map.get(prev_obj.goal_id)
-            if trigger in ("max_fails_reached", "goal_abandoned") and spec is not None:
+            if trigger in ("side_trip_timeout", "side_trip_failed"):
+                if trigger == "side_trip_timeout":
+                    self.side_trip_timeouts.add(replaced_gid)
+                    card_hit("C-1082", f"{replaced_gid} 超时：本局后续支线收益按四分之一计算")
+                p.rules._side_trip_holds[replaced_gid] = now + SIDE_TRIP_COOLDOWN_S
+                self._side_trip_fails.pop(replaced_gid, None)
+                excluded.add(replaced_gid)
+                card_hit("C-1082", f"{replaced_gid} {trigger}，冷却 30 分钟")
+            elif trigger == "side_trip_core_resumed":
+                self._side_trip_fails.pop(replaced_gid, None)
+                excluded.add(replaced_gid)
+                card_hit("C-1082", f"{replaced_gid} 收工，恢复更高收益的主线一步")
+            elif trigger == "side_trip_unavailable":
+                excluded.add(replaced_gid)
+                card_hit("C-1082", f"{replaced_gid} 地标路线或前置已不可用，交回主线选择")
+            elif trigger in ("max_fails_reached", "goal_abandoned") and spec is not None:
                 if p.rules.is_hub_goal(spec.id):
                     p.rules.suspend_hub_goal(spec.id, state=state, reason=trigger)
                     if spec.id in CORE_MAINLINE_GOALS:
@@ -618,7 +818,9 @@ class StrategyOrchestrator:
 
         timed_out = trigger == "budget_exceeded"
         if landmark is None:
-            rule_obj = self.rule_objective(state, exclude_goals=excluded, now=now, prefer_near_term=timed_out)
+            rule_obj = self.rule_objective(
+                state, exclude_goals=excluded, now=now, prefer_near_term=timed_out, prefer_core=prefer_core,
+            )
             if rule_obj is None and excluded and timed_out and replaced_gid in CORE_MAINLINE_GOALS:
                 rule_obj = self.rule_objective(state, now=now, prefer_near_term=True)
                 if rule_obj is not None:
@@ -627,7 +829,8 @@ class StrategyOrchestrator:
         if rule_obj is None:
             reopened = p.rules.recover_exhausted_goals(
                 state, now=now,
-                exclude_goals=excluded | self._side_recovery_holds(state, now) | p.rules.first_iron_exclusions(state),
+                exclude_goals=(excluded | self._side_recovery_holds(state, now) | self.side_trip_holds(now)
+                               | self._first_iron_exclusions(state)),
             )
             if reopened is not None:
                 self._consecutive_goal_fails.pop(reopened, None)
@@ -645,7 +848,9 @@ class StrategyOrchestrator:
             trigger=trigger, source="rule", obj=rule_obj, ms=0.0,
             adopted=rule_obj is not None, replaced_goal_id=replaced_gid,
         )
-        if p.strategy == "llm":
+        if self._side_trip() is not None or leaving_trip:
+            invalidate_pending_async(self, "landmark_side_trip")
+        elif p.strategy == "llm":
             dispatch_async_objective(
                 self, state, trigger=trigger, prev_objective=prev_obj, prev_elapsed_s=prev_elapsed,
                 now=now, exclude_goals=excluded,
@@ -657,11 +862,15 @@ class StrategyOrchestrator:
 
         assert self.current_objective is not None
         tactical = self.planner.rules.for_objective(self.current_objective.goal_id)
-        dec = tactical.choose_for_objective(state)
-        if dec.mine_recovery:
+        side_trip = self._side_trip() is not None
+        dec = tactical.choose_for_objective(state, side_trip=True) if side_trip else tactical.choose_for_objective(state)
+        if dec.mine_recovery or (side_trip and dec.skill is not None and dec.objective_deferred):
             return replace(dec, objective=self.current_objective, objective_source=self.current_objective.source,
                            objective_trigger=fired_trigger)
         if dec.skill is None:
+            if side_trip and dec.cooldown_blocked:
+                return replace(dec, objective=self.current_objective, objective_source=self.current_objective.source,
+                               objective_trigger=fired_trigger, objective_deferred=True)
             mine_wait = dec.idle_wake_on == MINE_RETRY_WAKE
             if mine_wait or dec.objective_deferred:
                 if mine_wait:
@@ -697,6 +906,7 @@ class StrategyOrchestrator:
         self.sync_external_objective()
         self._objective_skill_name = None
         now = self.clock()
+        self.side_trip_holds(now)
         woken_hubs = p.rules.refresh_environment_blocks(state)
         for gid in woken_hubs:
             self._consecutive_goal_fails[gid] = 0
@@ -736,7 +946,11 @@ class StrategyOrchestrator:
                 # 战术兜底仍不复用跨昼夜的结果。
                 invalidate_pending_async(self, "day_night_changed")
 
-        urgent = (p.rules.choose_urgent_survival_or_safe_mode(state) or p.rules._required_surface_return(state)
+        post_diamond = not p.target_goal and diamond_milestone_reached(state, p.rules.completed_advancements)
+        survival = (p.rules.choose_urgent_survival_or_safe_mode(state, defer_mine_work=True)
+                    if post_diamond else p.rules.choose_urgent_survival_or_safe_mode(state))
+        urgent = (survival
+                  or p.rules._required_surface_return(state)
                   or p.rules._choose_brake_response(state))
         if urgent is not None:
             if state.in_safe_mode:
@@ -752,6 +966,10 @@ class StrategyOrchestrator:
                 objective_source=self.current_objective.source if self.current_objective else None,
             )
 
+        if (post_diamond and not self._last_post_diamond and self.current_objective is not None
+                and self._side_trip() is None):
+            self._deferred_trigger = self._deferred_trigger or "diamond_milestone"
+        self._last_post_diamond = post_diamond
         self.active_expansion_holds(state, now)
 
         # 轮询前记录 pending（含已完成但未取走的结果），让模型目标先用于本拍。
@@ -759,13 +977,18 @@ class StrategyOrchestrator:
             self._deferred_landmark, landmark = landmark, None
         before_poll = self.current_objective
         fallback_skill_decision = poll_async_scheduler(self, state, now)
-        fired_trigger: Optional[str] = None
-        if (trig_info := self._detect_trigger(
+        trig_info = self._detect_trigger(
             state, now,
             died_since_last=died_since_last,
             day_night_flipped=day_night_flipped,
             landmark=landmark,
-        )) is not None:
+        )
+        fired_trigger = None
+        if self._side_trip() is None and (trig_info is None or trig_info[0] in (
+            "initial", "periodic_review", "landmark_opportunity",
+        )):
+            fired_trigger = self._take_taming_opportunity(state, now)
+        if fired_trigger is None and trig_info is not None:
             trigger, old_outcome, f_kind = trig_info
             if landmark is not None:
                 self._deferred_landmark = None
@@ -777,11 +1000,14 @@ class StrategyOrchestrator:
                 landmark=landmark if trigger == "landmark_opportunity" else None, deferred=was_deferred,
             ):
                 fired_trigger = trigger
-        if fired_trigger is None and self._take_taming_opportunity(state, now):
-            fired_trigger = "t2_inventory_opportunity"
 
         postponed_shelter: list[PlanDecision] = []
-        proactive = p.rules._choose_proactive_dispatch(state, shelter_fallback=postponed_shelter)
+        if self._side_trip() is not None:
+            proactive = p.rules._choose_proactive_dispatch(
+                state, shelter_fallback=postponed_shelter, prefer_side_work=True,
+            )
+        else:
+            proactive = p.rules._choose_proactive_dispatch(state, shelter_fallback=postponed_shelter)
         if proactive is not None:
             p._last_selected_goal_id = p.rules._last_selected_goal_id
             return replace(
@@ -795,6 +1021,8 @@ class StrategyOrchestrator:
         for _ in range(2):
             if self.current_objective is None:
                 break
+            if post_diamond and (survey := self._choose_side_survey(state, now)) is not None:
+                return survey
             expanded = self._try_expand_current(state, fired_trigger, now)
             if expanded.skill is not None or expanded.objective_deferred:
                 return record_shelter_yield(expanded) if shelter_fallback is not None else expanded

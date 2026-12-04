@@ -76,6 +76,56 @@ class GravityExitWorld(ExitWorld):
 
 
 class SurfaceGravityReturnTest(unittest.TestCase):
+    def test_already_grounded_on_red_sand_over_colored_terracotta(self):
+        world = ExitWorld({(0, 70, 0): "red_sand", (0, 69, 0): "orange_terracotta"},
+                          start=(0.9, 71, 0.9))
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+
+        records = drive(surface_return.ReturnToSurface(), ex, state)
+
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(surface_return.confirmed_surface(state), (0, 71, 0))
+        self.assertFalse(surface_return.is_underground(state))
+        self.assertFalse(world.moves or world.cuts or world.placed)
+
+    def test_empty_inventory_can_walk_off_a_backed_sand_ledge_under_an_overhang(self):
+        # A one-block descent then a flat step around the roof, without cutting the cap.
+        route = ((0.5, 73, 0.5), (1.5, 72, 0.5), (2.5, 72, 0.5))
+        world = ExitWorld({
+            (0, 72, 0): "red_sand", (0, 71, 0): "orange_terracotta",
+            (1, 71, 0): "red_sand", (1, 70, 0): "red_sand", (1, 69, 0): "orange_terracotta",
+            (2, 71, 0): "red_sand", (2, 70, 0): "orange_terracotta",
+            (0, 75, 0): "terracotta", (1, 75, 0): "terracotta",
+        }, route=route, start=route[0])
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+
+        records = drive(surface_return.ReturnToSurface(), ex, state)
+
+        self.assertEqual(world.moves, list(route[1:]))
+        self.assertFalse(world.cuts or world.placed)
+        self.assertEqual(records[-1]["op"], "surface_confirmed")
+        self.assertEqual(surface_return.confirmed_surface(state), (2, 72, 0))
+        self.assertFalse(surface_return.is_underground(state))
+
+    def test_does_not_walk_onto_sand_without_known_dry_backing(self):
+        for backing in ("air", "water", "occluded"):
+            with self.subTest(backing=backing):
+                route = ((0.5, 73, 0.5), (1.5, 73, 0.5))
+                world = ExitWorld({
+                    (0, 72, 0): "red_sand", (0, 71, 0): "orange_terracotta", (0, 75, 0): "terracotta",
+                    (1, 72, 0): "red_sand", (1, 71, 0): backing,
+                }, route=route, start=route[0])
+                ex, state = world.session()
+                surface_return.remember_underground(state)
+
+                with self.assertRaises(EnvBlocked):
+                    drive(surface_return.ReturnToSurface(), ex, state)
+
+                self.assertFalse(world.moves or world.cuts or world.placed)
+                self.assertIsNone(surface_return.confirmed_surface(state))
+
     def test_climbs_to_the_rim_without_support_blocks(self):
         for material, layers in (("sand", 1), ("red_sand", 1), ("gravel", 2)):
             with self.subTest(material=material, layers=layers), patch.object(steps.time, "sleep"):

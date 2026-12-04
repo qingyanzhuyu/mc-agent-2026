@@ -35,6 +35,7 @@ from ..skills.combat_eval import (
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
+from ..skills.landmark_nav import LandmarkTravelPaused, pending_landmark_route
 from ..skills.mine_return import _natural_mine_roof, death_mine_route, is_in_known_mine, observe_mine_exit_recovery
 from ..skills.mine_shelter import mine_transition_relog_protected
 from ..skills.mining_terrain import mining_blocks
@@ -51,6 +52,7 @@ from ..skills.string_gather import mine_web_survey_needed
 from ..skills.surface_return import (
     confirmed_surface, observe_surface_return, reset_pending_return, surface_return_hold,
 )
+from ..skills.survival_food import GatherFood
 from ..skills.voxel_cache import get_block_snapshot
 from ..skills.world_memo import (
     BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, PUMPKIN_BLOCKS, SIGN_BLOCKS,
@@ -116,6 +118,8 @@ _RELOG_ESCAPE_FAILURE_S = 15.0
 _RELOG_CHUNK_BACKOFF_S = 180.0
 _RELOG_PHANTOM_BACKOFF_S = 300.0
 _RELOG_SPAWN_BACKOFF_S = 600.0
+_RELOG_DEADLOCK_RETRY_S = 120.0
+_RELOG_RETURN_IDLE_S = 45.0
 _RECONNECT_RESET_HORIZONTAL = 12.0
 _SPAWN_STALL_CONNECT_AFTER_S = 20.0
 _SPAWN_STALL_DEADLINE_S = 35.0
@@ -261,6 +265,7 @@ class MainLoop:
         self.planner = planner
         if isinstance(planner, CampaignPlanner):
             planner.rules.station_client = client
+            planner.rules._food_search.on_relocate_none = getattr(observer, "on_relocate_none", None)
         self.config = config or LoopConfig(mode=planner.mode)
         self.observer = observer
         if observer is not None and isinstance(executor, Executor):
@@ -269,7 +274,7 @@ class MainLoop:
         self.log = log
         self.recent_failures: deque[str] = deque(maxlen=12)
         self._path_failures: dict[str, int] = {}
-        self._seen_deaths_len = 0
+        self._seen_death_epoch = 0
         self._server_advancements: set[str] = set()
         self._custom_sleep = sleep
         self._sleep = self._do_sleep
@@ -314,13 +319,14 @@ class MainLoop:
         self._radar_needs_panorama = True
         self._radar_retry: tuple[_RadarCell, float] | None = None
         self._unreleased_busy_streak: int = 0
-        self._relog_after = -math.inf
+        self._relog_cooldown_since = -math.inf
         self._relog_scan: tuple[float, tuple, float, float] | None = None
         self._relog_teleports_to_spawn = False
         self._relog_chunk_after: dict[tuple[str, int, int], float] = {}
         self._relog_phantom_after: dict[tuple[str, int, int], float] = {}
         self._relog_escape_chunk: Optional[tuple[str, int, int]] = None
         self._relog_escape_failure: Optional[tuple[float, tuple[str, int, int]]] = None
+        self._relog_return_idle: tuple[tuple[tuple[str, int, int], int], float] | None = None
 
     def _recover_stuck_busy_session(self) -> bool:
         """连续多次 /stop 仍未释放服务端 busy 锁时，执行 /disconnect + 重连自愈，防整场僵死。"""
@@ -406,7 +412,12 @@ class MainLoop:
             )
             if not escape_failed:
                 self._relog_escape_failure = None
-        if now < self._relog_after or not st.get("ready") or nearest_dist > RELOG_HOSTILE_RADIUS:
+        if not st.get("ready") or nearest_dist > RELOG_HOSTILE_RADIUS:
+            return False
+        spawn_backoff = self._relog_teleports_to_spawn
+        elapsed = now - self._relog_cooldown_since
+        in_backoff = elapsed < (_RELOG_SPAWN_BACKOFF_S if spawn_backoff else _RELOG_COOLDOWN_S)
+        if in_backoff and (not spawn_backoff or elapsed < _RELOG_DEADLOCK_RETRY_S):
             return False
         if self.state.has_contact_fire(st) or any(st.get(flag) for flag in ("in_lava", "submerged", "on_fire")):
             return False  # Physical hazards need in-world escape.
@@ -425,10 +436,19 @@ class MainLoop:
         # A newly exhausted flee budget warrants a fresh scan, even with unchanged enemy and position.
         physical_hazard = _requires_physical_escape(st)
         oscillating_flee = not physical_hazard and flee_oscillation_active(self.state)
+        return_stalled = False
+        if not physical_hazard and active_skill is None and self._relog_return_idle is not None:
+            scope, since = self._relog_return_idle
+            return_stalled = (
+                now - since >= _RELOG_RETURN_IDLE_S and scope == flee_retry_scope(self.state)
+                and brake_ledger.area_banned("return_to_surface", self.state, now=now)
+            )
+        if in_backoff and (physical_hazard or not (escape_failed or oscillating_flee or return_stalled)):
+            return False
         stalled_flee = not (physical_hazard or oscillating_flee) and flee_stall_active(self.state)
         key = (hostile_id, pos[0], round(pos[1], 1), pos[2], st.get("on_ground"),
                self.state.last_hurt_seq, self.state.world_scope(), self.state.connection_epoch,
-               stalled_flee, oscillating_flee)
+               stalled_flee, oscillating_flee, return_stalled)
         hp = self.state.hp
         if self._relog_scan is not None and active_skill is None and not escape_failed and type(hostile_id) is int:
             last_at, last_key, last_dist, last_hp = self._relog_scan
@@ -445,7 +465,7 @@ class MainLoop:
         try:
             trigger = should_relog_clear_hostiles(
                 self.executor, self.state, goal, target_mob=target_mob,
-                escape_failed=escape_failed or oscillating_flee,
+                escape_failed=escape_failed or oscillating_flee or return_stalled,
                 stalled_flee=stalled_flee,
             )
             if trigger is None:
@@ -478,6 +498,10 @@ class MainLoop:
                 self.observer.on_skill_end(active_skill, "safety_preempted", self.state)
         if oscillating_flee and not escape_failed and trigger.reason == "escape_failed":
             card_hit("C-764", "区域逃生退避期间复核敌情与落脚后启动清怪重连")
+        if return_stalled and not (escape_failed or oscillating_flee) and trigger.reason == "escape_failed":
+            card_hit("C-848", "返表区域禁用且连续 45 秒未派发，启动清怪重连")
+        elif in_backoff:
+            card_hit("C-848", f"逃生死锁提前结束出生点退避：{trigger.reason}")
         self._relog_clear_hostiles(trigger, chunk)
         return True
 
@@ -510,8 +534,7 @@ class MainLoop:
         self._failure_tier_scope = None
         self._fast_fail_streak = None
         self._canopy_recovery.reset()
-        cooldown_s = _RELOG_SPAWN_BACKOFF_S if self._relog_teleports_to_spawn else _RELOG_COOLDOWN_S
-        self._relog_after = self._clock() + cooldown_s
+        self._relog_cooldown_since = self._clock()
         self.log(f"[loop] relog_mob_clear: {trigger.reason} ({len(trigger.hostiles)} hostiles, threat={trigger.threat})")
         remaining = None
         backoff_s = 0.0
@@ -555,8 +578,11 @@ class MainLoop:
                         and (spawn := memo_for(self.state).get_spawn(dimension=chunk[0])) is not None
                         and math.hypot(after[0] - spawn[0], after[2] - spawn[2]) <= 8.0):
                     teleported_to_spawn = self._relog_teleports_to_spawn = True
-                    self._relog_after = ready_at + _RELOG_SPAWN_BACKOFF_S
+                    self._relog_cooldown_since = ready_at
                     card_hit("C-391", "重连返回出生点，清怪重连全局退避 600 秒")
+                elif self._relog_teleports_to_spawn:
+                    self._relog_teleports_to_spawn = False
+                    card_hit("C-848", "活着重连且未回出生点，恢复常规清怪冷却")
                 if trigger.threat == "phantom" and (landed_chunk := self._relog_chunk()) is not None:
                     # An empty scan after reconnect does not mean insomnia has reset.
                     self._relog_phantom_after = {
@@ -926,6 +952,17 @@ class MainLoop:
             return 0.0
         if outcome != "env_blocked" and not session_interrupted and isinstance(self.planner, CampaignPlanner):
             self.planner.rules.clear_observation_streak(skill.attempted_scope)
+            if (brake_outcome != "safety_preempted" and error_code not in ("safety_preempted", "void_risk")
+                    and isinstance(skill, GatherFood)):
+                self.planner.rules._food_search.record_gather_result(self.state, skill, missing_food=False)
+        if (ordinary_cooldown and not session_interrupted and isinstance(skill, GatherFood) and skill.wide_search
+                and (brake_outcome == "safety_preempted" or error_code in ("safety_preempted", "void_risk"))):
+            card_hit("C-969", "宽域补粮被安全层抢占，脱险后立即重新评估食源")
+            if isinstance(self.planner, CampaignPlanner):
+                self.planner.rules._food_search.preempted_wide_scope = self.state.world_scope()
+            self._fast_fail_streak = None
+            return 0.0
+        temporary_worksite = brake_ledger.temporary_worksite_failure(error_msg, error)
         cooldown_s = None
         defense_acted = isinstance(skill, EmergencyEscape) and skill.stalled_flee_acted
         fast_failure = (not session_interrupted and outcome != "completed" and elapsed_s < 1.0
@@ -938,7 +975,7 @@ class MainLoop:
                 card_hit("C-970", "已有实际攻防动作的快退出不累计探路退避")
         elif fast_escape and ordinary_cooldown:
             card_hit("C-825", "应急技能快失败后不写入冷却")
-        elif outcome != "completed" and ordinary_cooldown:
+        elif outcome != "completed" and ordinary_cooldown and not temporary_worksite:
             cap = self.config.failure_cooldown_cap_s
             if path_streak >= 3:
                 cooldown_s = 3 * skill.cooldown_s if cap is None else min(cap, 1.5 * skill.cooldown_s)
@@ -968,9 +1005,10 @@ class MainLoop:
                     card_hit("C-825", "连续快失败，允许下轮尝试一次逃生兜底但不封锁应急技能")
             elif streak >= 3:
                 delay = 0.5 * 2 ** min(streak - 3, 4)
-                cooldown_s = max(cooldown_s or 0.0, skill.cooldown_s, min(30.0, 4.0 * streak))
-                self.log(f"[loop] 快失败退避 {skill.name} ({outcome}/{error_code}) ×{streak}: "
-                         f"等待 {delay:g}s，冷却 {cooldown_s:g}s")
+                if not temporary_worksite:
+                    cooldown_s = max(cooldown_s or 0.0, skill.cooldown_s, min(30.0, 4.0 * streak))
+                    self.log(f"[loop] 快失败退避 {skill.name} ({outcome}/{error_code}) ×{streak}: "
+                             f"等待 {delay:g}s，冷却 {cooldown_s:g}s")
         if cooldown_s is not None:
             skill.mark_failed(cooldown_s=cooldown_s)
         if outcome != "completed" and not session_interrupted:
@@ -1680,7 +1718,7 @@ class MainLoop:
     def _is_dead_now(self) -> bool:
         if _status_dead(self.state.st):
             return True
-        if len(self.state.deaths) > self._seen_deaths_len:
+        if self.state.death_epoch > self._seen_death_epoch:
             return True
         return False
 
@@ -1697,7 +1735,7 @@ class MainLoop:
             self.observer.on_skill_end(skill, "fatal", self.state, error_code=code, error_msg=str(err))
 
     def _remember_session_origin(self) -> None:
-        if len(self.state.deaths) > self._seen_deaths_len:
+        if self.state.death_epoch > self._seen_death_epoch:
             return  # An already-respawned status is not the previous life's dimension.
         st = self.state.st
         pos = st.get("pos")
@@ -1748,7 +1786,7 @@ class MainLoop:
                 self.state.set_status(st)
                 last_st = st
                 alive = not _status_dead(st)
-                observed_death = not alive or len(self.state.deaths) > self._seen_deaths_len
+                observed_death = not alive or self.state.death_epoch > self._seen_death_epoch
                 pending.death_confirmed |= observed_death
                 ready = alive and st.get("ready", False)
                 if pending.awaiting_death_status and not observed_death:
@@ -1832,9 +1870,9 @@ class MainLoop:
 
         recovery_ms = (self._clock() - t0) * 1000.0
         self.state.drain(self.client)
-        deaths_len = len(self.state.deaths)
-        pending.death_confirmed |= deaths_len > self._seen_deaths_len
-        self._seen_deaths_len = deaths_len
+        death_epoch = self.state.death_epoch
+        pending.death_confirmed |= death_epoch > self._seen_death_epoch
+        self._seen_death_epoch = death_epoch
         self._pending_session_recovery = None
         self._canopy_recovery.mark_arrival(self)
         self._last_ready_session_status = last_st
@@ -1879,6 +1917,8 @@ class MainLoop:
                 )
             except Exception:
                 pass
+            else:
+                self._save_checkpoint_if_configured(only_if_leases_changed=True)
         self.log(f"[loop] 重生就绪 ({recovery_ms:.0f}ms) pos={self.state.pos} cause={cause!r}")
 
         if self.observer is not None:
@@ -1913,7 +1953,7 @@ class MainLoop:
             self.state.drain(self.client)
         except Exception:
             pass
-        self._seen_deaths_len = len(self.state.deaths)
+        self._seen_death_epoch = self.state.death_epoch
 
         ld = (last_st.get("last_death") or {}) if isinstance(last_st, dict) else {}
         ev_death = self.state.deaths[-1] if self.state.deaths else {}
@@ -1939,6 +1979,8 @@ class MainLoop:
                     cause=cause,
                     lost_items=dict(pre_death_inv or {}),
                     dimension=dim,
+                    now=self.state.deaths[-1] if self.state.deaths else None,
+                    mine_route=death_mine_route(self.state, death_pos, bare(dim)),
                 )
             except Exception:
                 pass
@@ -1957,8 +1999,22 @@ class MainLoop:
                 triggered_death_loop=triggered_death_loop,
             )
 
+    def _track_relog_return_idle(self) -> None:
+        if (self._relog_teleports_to_spawn
+                and brake_ledger.area_banned("return_to_surface", self.state, now=(now := self._clock()))):
+            scope = flee_retry_scope(self.state)
+            if self._relog_return_idle is None or self._relog_return_idle[0] != scope:
+                self._relog_return_idle = (scope, now)
+        else:
+            self._relog_return_idle = None
+
     def _end_dispatch_idle(self, reason: str) -> None:
         self._tier3_env_idle_since = None
+        if reason == "safety_escape":
+            # Telemetry excludes safety waits, but they still have no dispatched skill.
+            self._track_relog_return_idle()
+        else:
+            self._relog_return_idle = None
         if (finish := getattr(self.observer, "end_dispatch_idle", None)) is not None:
             finish(self.state, reason)
 
@@ -2057,7 +2113,7 @@ class MainLoop:
                     raise
                 self.state.invalidate_inventory()  # 留给第一拍的刷新补读
                 self._note_outage(e)
-            self._seen_deaths_len = len(self.state.deaths)
+            self._seen_death_epoch = self.state.death_epoch
             self._canopy_recovery.mark_arrival(self)
             if st.get("ready") and self._pos_tuple(st) is not None:
                 try:
@@ -2230,6 +2286,8 @@ class MainLoop:
                         not self.state.in_safe_mode
                         and not night_hold
                         and wake not in ("day", MINE_RETURN_WAKE) and wake not in HEALTH_RECOVERY_WAKES
+                        and not (decision.objective_deferred and decision.objective is not None
+                                 and decision.objective.side_trip_core_floor is not None)
                         and (
                             getattr(decision, "cooldown_blocked", False)
                             or env_stalled
@@ -2327,6 +2385,7 @@ class MainLoop:
                         else:
                             decision = self.planner._choose_idle_filler(self.state, decision) or decision
                     if decision.skill is None:
+                        self._track_relog_return_idle()
                         self._observe_dispatch_idle(decision, last_env_scope)
                         observe_mine_exit_recovery(self.executor, self.state)
                         self._maybe_radar_scan(idle=True)
@@ -2368,6 +2427,7 @@ class MainLoop:
                 filled_gap = decision.filler
 
                 active_skill = decision.skill
+                self._relog_return_idle = None
                 filler_site = idle_filler_site(self.state, active_skill) if decision.filler else None
                 if active_skill.shaft_redirect:
                     brake_ledger.start_redirect(self.state, active_skill)
@@ -2462,6 +2522,26 @@ class MainLoop:
                             raise Replan("动作被方块窒息安全意图抢占")
 
                         if steps > steps_at_skill_start and self._maybe_relog_clear_hostiles(active_skill):
+                            active_skill = None
+                            force_observation = True
+                            break
+
+                        review = None
+                        if decision.work_budget_s is not None and self._clock() >= skill_t0 + decision.work_budget_s:
+                            review = "work_budget_exceeded"
+                        elif (decision.objective is not None and decision.objective.side_trip_core_floor is not None
+                              and isinstance(self.planner, CampaignPlanner)):
+                            review = self.planner.side_trip_interrupt(self.state, decision)
+                        if review is not None:
+                            if self.observer is not None and self.observer.tape is not None:
+                                self.observer.tape.end_skill_slice()
+                            active_skill.abort()
+                            self.planner.release_skill_materials()
+                            last_work_end = self._clock()
+                            if self.observer is not None:
+                                self.observer.on_skill_end(active_skill, "budget_stopped", self.state,
+                                                           error_code=review, died_or_disconnected=False)
+                            card_hit("C-1082", f"动作边界停止战略作业：{review}")
                             active_skill = None
                             force_observation = True
                             break
@@ -2566,8 +2646,11 @@ class MainLoop:
                                     self._note_outage(refresh_err)
                             is_real_death |= self._is_dead_now()
                             needs_session_recovery |= is_real_death
+                        safety_paused = isinstance(e, (SmeltSafetyInterrupted, LandmarkTravelPaused)) or (
+                            safety_preempted and pending_landmark_route(self.state, active_skill.goal) is not None
+                        )
                         if (needs_session_recovery or decision.safety_escape or failed_name == "emergency_escape"
-                                or isinstance(active_skill, DescendCanopy) or isinstance(e, SmeltSafetyInterrupted)
+                                or isinstance(active_skill, DescendCanopy) or safety_paused
                                 or ("抢占" in str(e) or (extra.get("cause") in ("hurt", "death", "stop")
                                                         and str(e) != "stalled_early"))):
                             self._canopy_recovery.reset()
@@ -2575,7 +2658,7 @@ class MainLoop:
                             if canopy_start is not None:
                                 canopy_start = self._canopy_recovery.sample(self, canopy_start, extra)
                             self._canopy_recovery.record_failure(self, canopy_context, canopy_start, code, str(e))
-                        if isinstance(e, SmeltSafetyInterrupted) and not needs_session_recovery:
+                        if safety_paused and not needs_session_recovery:
                             self._unreleased_busy_streak = 0
                             self._fast_fail_streak = None
                             self.planner.release_skill_materials()
@@ -2652,6 +2735,13 @@ class MainLoop:
                         if sleep_pause is not None:
                             environment = sleep_pause
                         route_deferred = isinstance(e, AllayApproachDeferred)
+                        safety_preempted |= canopy_context[1] != getattr(self.executor, "_preempt_epoch", None)
+                        if isinstance(active_skill, GatherFood) and active_skill.wide_search and not needs_session_recovery:
+                            intent = self.state.safety_intent or {}
+                            if (safety_preempted or code in ("safety_preempted", "void_risk")
+                                    or intent.get("severity") == "urgent"):
+                                # An aborted scan is not evidence that this area has no food.
+                                safety_preempted, environment = True, None
                         outcome = "env_blocked" if environment is not None else (
                             "session_interrupted" if session_interrupted else "replan"
                         )
@@ -2673,12 +2763,11 @@ class MainLoop:
                                 self._path_failures[scope] = streak
                             elif not session_interrupted:
                                 self._path_failures.pop(scope, None)
-                        safety_preempted |= canopy_context[1] != getattr(self.executor, "_preempt_epoch", None)
                         brake_outcome = "safety_preempted" if safety_preempted else outcome
                         if decision.filler:
                             if not needs_session_recovery and not safety_preempted and code != "interrupted":
                                 record_idle_filler_miss(self.state, filler_site, self._clock())
-                                if isinstance(e, Replan):
+                                if isinstance(e, Replan) and not brake_ledger.temporary_worksite_failure(str(e), e):
                                     cooldown_s = max(60.0, active_skill.cooldown_s,
                                                      getattr(environment, "retry_after_s", 0.0) or 0.0)
                                     active_skill.mark_failed(cooldown_s=cooldown_s)
@@ -2725,7 +2814,8 @@ class MainLoop:
                                 failed_name,
                                 ok=False,
                                 elapsed_s=skill_dt,
-                                count_for_stop_loss=not route_deferred and self._count_for_stop_loss(active_skill),
+                                count_for_stop_loss=(not route_deferred and self._count_for_stop_loss(active_skill)
+                                                     and not brake_ledger.temporary_worksite_failure(str(e), e)),
                                 completed_advs=(
                                     set(self.observer.server_advancements)
                                     if self.observer is not None

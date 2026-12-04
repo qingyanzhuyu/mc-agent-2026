@@ -305,7 +305,7 @@ class BrakeLedgerTests(unittest.TestCase):
     def test_sealed_shelter_blocks_local_remedies_even_with_supplies(self):
         self.inventory(crafting_table=1, furnace=1, dirt=1)
         cases = (
-            ("smelt_copper", "铜炉装料没有找到已核实可达的工作台", "crafting_table"),
+            ("craft_gear", "附近缺少可用工作台", "crafting_table"),
             ("smelt_copper", "附近没有可达空炉", "furnace"),
             ("return_to_surface", "返表落点不稳", "footing"),
             ("descend_canopy", "没有可确认的树冠脱困短阶或安全落点", "leaves"),
@@ -322,7 +322,7 @@ class BrakeLedgerTests(unittest.TestCase):
 
     def test_station_remedy_requires_the_station_or_enough_recipe_materials(self):
         for condition, reason, stocks in (
-            ("crafting_table", "铜炉装料没有找到已核实可达的工作台",
+            ("crafting_table", "附近缺少可用工作台",
              ({"oak_planks": 3}, {"birch_planks": 4}, {"crafting_table": 1})),
             ("furnace", "附近没有可达空炉",
              ({"cobblestone": 7}, {"cobbled_deepslate": 8}, {"furnace": 1})),

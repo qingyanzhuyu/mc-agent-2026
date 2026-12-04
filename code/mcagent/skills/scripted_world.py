@@ -70,8 +70,11 @@ class ScriptedWorld(GridWorld):
         return self._reply("move_to", dict(x=x, z=z, y=y, entity_id=entity_id, rng=rng, pos=pos,
                                           timeout=timeout, stop_on=stop_on), fallback=super().move_to)
 
-    def dig(self, pos, collect=True, *, stop_on=None):
-        return self._reply("dig", dict(pos=pos, collect=collect, stop_on=stop_on), fallback=super().dig)
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        req = dict(pos=pos, collect=collect, stop_on=stop_on)
+        if tool is not None:
+            req["tool"] = tool
+        return self._reply("dig", req, fallback=super().dig)
 
     def place(self, item, pos=None, *, stop_on=None):
         return self._reply("place", dict(item=item, pos=pos, stop_on=stop_on), fallback=super().place)

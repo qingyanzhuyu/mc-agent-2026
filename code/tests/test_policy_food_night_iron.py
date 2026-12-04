@@ -3,6 +3,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.bed_dispatch import SleepWait, _MAX_SLEEP_WAIT_S
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import FIRST_IRON_GOALS, GOALS, GOAL_MAP, GOAL_STAGES
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
@@ -103,7 +104,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         state.set_status(world.status())
         with patch.object(world, "events", return_value={"events": [{"type": "sleep", "seq": 1}], "last_seq": 1}):
             state.drain(world)
-        for self.now in (0, 20, 150):
+        for self.now in (0, _MAX_SLEEP_WAIT_S - 0.1):
             decision = rules.choose(state)
             self.assertIsNone(decision.skill, decision.reason)
             self.assertEqual(decision.reason, "已入睡，等服务端唤醒")
@@ -112,6 +113,20 @@ class FoodAndNightIronTests(unittest.TestCase):
         with patch.object(world, "events", return_value={"events": [{"type": "wake", "seq": 2}], "last_seq": 2}):
             state.drain(world)
         self.assert_dispatch(rules.choose(state), "night_shelter")
+
+    def test_live_sleep_event_cannot_extend_wait_past_deadline(self):
+        world = FoodWorld(is_day=False, time_of_day=16000, is_sleeping=True, health=13)
+        _, state = world.session()
+        state.drain(world)
+        with patch.object(world, "events", return_value={"events": [{"type": "sleep", "seq": 1}], "last_seq": 1}):
+            state.drain(world)
+        wait = SleepWait(lambda: self.now)
+        wait.observe(state, state.st)
+        self.assertTrue(wait.waiting(state.st, world))
+        for self.now in (_MAX_SLEEP_WAIT_S, 310.0):
+            wait.observe(state, state.st)
+            self.assertTrue(state.has_live_sleep_event())
+            self.assertFalse(wait.waiting(state.st, world))
 
     def test_prior_session_sleep_event_does_not_suspend_new_session(self):
         world = FoodWorld(is_day=False, time_of_day=16000, is_sleeping=True, health=13)
@@ -204,7 +219,7 @@ class FoodAndNightIronTests(unittest.TestCase):
                 world = self.ready_stone_world(shield=1, **stock)
                 world.st.update(is_day=False, time_of_day=12600)
                 _, state = world.session()
-                self.assert_dispatch(RulePlanner(gate_first_iron=True).choose(state), "night_shelter")
+                self.assert_dispatch(RulePlanner(gate_first_iron=True).choose(state), "night_mine_entry")
 
     def test_food_recovery_threshold_takes_priority_over_first_pick(self):
         for food, hp, name in (
@@ -748,11 +763,11 @@ class FoodAndNightIronTests(unittest.TestCase):
         ex, state = world.session()
         remember_underground(state)
         table = {"blocks": [{"name": "crafting_table", "pos": [1, 40, 0]}]}
-        world.queue("find_blocks", *[table] * 5)
+        world.queue("find_blocks", *[table] * 6)
 
         def craft(item, consumes, output=1):
             def apply(fixture, **request):
-                self.assertEqual(request["item"], item)
+                self.assertEqual((request["item"], request["count"]), (item, 1))
                 for name, amount in consumes.items():
                     self.assertGreaterEqual(fixture.items.get(name, 0), amount)
                     fixture.items[name] -= amount
@@ -763,31 +778,29 @@ class FoodAndNightIronTests(unittest.TestCase):
         planks = craft("oak_planks", {"oak_log": 1}, 4)
         world.queue("craft", planks, craft("stick", {"oak_planks": 2}, 4),
                     craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
-                    planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}),
                     craft("bucket", {"iron_ingot": 3}),
+                    craft("bucket", {"iron_ingot": 3}),
+                    planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}),
                     craft("iron_helmet", {"iron_ingot": 5}),
                     craft("iron_chestplate", {"iron_ingot": 8}))
-        for index, item in enumerate(("iron_pickaxe", "shield", "bucket", "iron_helmet", "iron_chestplate")):
+        loadout = ("iron_pickaxe", "bucket", "bucket", "shield", "iron_helmet", "iron_chestplate")
+        for index, item in enumerate(loadout):
             if index == 1:
-                world.items["iron_ingot"] += 22  # next furnace output
+                world.items["iron_ingot"] += 23  # next furnace output
                 state.set_inventory(world.inventory())
             decision = self.planner.select(state, [])
             self.assertIsNotNone(decision.skill, decision.reason)
             selected = decision.skill
             self.assertEqual((selected.name, selected.args["item"]), ("craft_iron_gear", item), decision.reason)
             drive(selected, ex, state)
-            self.assertEqual(state.count(item), 1)
+            self.assertEqual(state.count(item), loadout[:index + 1].count(item))
         world.assert_exhausted()
         equips = [(args["item"], args["slot"]) for op, args in world.calls if op == "equip"]
         self.assertEqual(equips, [("shield", "off-hand"), ("iron_helmet", "head"), ("iron_chestplate", "torso")])
         memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0))
-        restock = self.planner.select(state, []).skill
-        self.assertEqual((restock.name, restock.args["item"]), ("craft_gear", "iron_pickaxe"))
-        self.assertEqual(state.count("iron_ingot"), 5)
-        world.items.update(iron_pickaxe=2, iron_ingot=2)
-        state.set_inventory(world.inventory())
         self.assertEqual(self.planner.select(state, []).skill.name, "mine_diamond")
-        self.assertEqual(state.count("bucket"), 1)
+        self.assertEqual(state.count("iron_ingot"), 3)
+        self.assertEqual(state.count("bucket"), 2)
 
     def night_iron_state(self, *, equipped=True, **stock):
         world = GridWorld(pos=(0.5, 40.0, 0.5), items={
@@ -847,14 +860,14 @@ class FoodAndNightIronTests(unittest.TestCase):
         make("craft_iron_gear", {"item": "shield"}).mark_failed(cooldown_s=60)
         for stock in ({"shield": 1}, {"iron_ingot": 1, "oak_planks": 6}, {"oak_planks": 5}):
             with self.subTest(stock=stock):
-                state = self.night_iron_state(**stock)
+                state = self.night_iron_state(bucket=2, **stock)
                 self.assertIsNone(self.planner.rules._choose_night_mining_skill(state))
 
     def test_night_fallback_still_supplies_missing_pick_armor_or_one_iron_for_shield(self):
         for equipped, stock, count in (
             (True, {"iron_pickaxe": 0, "stone_pickaxe": 1, "shield": 1}, 12),
-            (False, {"iron_boots": 1, "shield": 1}, 12),
-            (True, {"oak_log": 1, "oak_planks": 2}, 1),
+            (False, {"iron_boots": 1, "shield": 1, "bucket": 2}, 12),
+            (True, {"oak_log": 1, "oak_planks": 2, "bucket": 2}, 1),
         ):
             with self.subTest(equipped=equipped, stock=stock):
                 state = self.night_iron_state(equipped=equipped, **stock)

@@ -69,6 +69,7 @@ def batch_dig_and_collect(
     ex: Executor, state: State, positions: Sequence[Pos], *, batch_size: int = 4, collect_radius: float = 6.0,
     check_stance: Callable[[dict], dict | None] | None = None,
     expected_pick: str | None = None,
+    tool: str | None = None,
 ) -> Iterator[dict]:
     """Dig ordered work-face cells from one stance per group (API §4.2).
 
@@ -122,7 +123,9 @@ def batch_dig_and_collect(
 
             collect = i == end - 1
             try:
-                result = yield from nav.dig_with_recovery(ex, state, pos, collect=collect, check_stance=check_stance)
+                result = yield from nav.dig_with_recovery(
+                    ex, state, pos, collect=collect, check_stance=check_stance, tool=tool,
+                )
             except Replan as exc:
                 code, _ = failure(exc)
                 if "抢占" in str(exc) or code not in (*DIG_TARGET_ERRORS, "protected_region"):

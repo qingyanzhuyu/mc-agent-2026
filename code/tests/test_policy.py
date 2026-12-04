@@ -1,0 +1,230 @@
+import unittest
+from unittest.mock import patch
+
+from mcagent.loop import CampaignPlanner, brake_ledger
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision, RulePlanner
+from mcagent.runtime import Replan, State
+from mcagent.skills import surface_return
+from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.iron import SmeltIron
+from mcagent.skills.mine_shelter import mine_night_site, mine_shelter_retreat
+from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
+from tests.test_cooldown_state_machine import _FakeClock
+from tests.test_loop_soak import RichGridWorld
+from tests.test_t1_recipes import CraftWorld
+from tests.test_underground_night import MineWorld
+
+
+class DeferredMinePolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = _FakeClock()
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def ban_return(self, state):
+        for _ in range(3):
+            response = brake_ledger.record_failure(
+                state, "return_to_surface", "replan", "stalled", "无安全短阶", None, now=self.clock(),
+            )
+        self.assertEqual(response.action, "area_ban")
+        return response.until
+
+    def test_night_mine_deferrals_admit_local_work(self):
+        for blocked_seal, released_hold in ((True, False), (False, False), (True, True)):
+            with self.subTest(blocked_seal=blocked_seal, released_hold=released_hold):
+                _, state = MineWorld(cobble=0, pick="iron_pickaxe").underground_session()
+                surface_return.remember_underground(state)
+                if blocked_seal:
+                    memo_for(state).mark_unreachable(state.pos, category="mine_shelter", error_code="unsafe_enclosure")
+                self.assertEqual(mine_shelter_retreat(state, state.st), blocked_seal)
+                self.assertIsNotNone(mine_night_site(state, state.st, shaft_only=True))
+                if released_hold:
+                    surface_return._mine(state).hold = surface_return._Hold(
+                        (0, 12, 0), "无原路可上行", no_route_with_pick=True, retry_count=1,
+                    )
+                else:
+                    self.ban_return(state)
+                    surface_return._mine(state).pending = True
+                planner = CampaignPlanner(ledger=(), clock=self.clock)
+
+                decision = planner.select(state, [])
+
+                self.assertIsNotNone(decision.skill, decision.reason)
+                self.assertEqual(decision.skill.name, "mine_stone")
+                self.assertFalse(surface_return.return_pending(state))
+
+    def test_area_banned_night_return_falls_through_to_local_smelting(self):
+        for failed_seal in (True, False):
+            with self.subTest(failed_seal=failed_seal):
+                world = MineWorld(cobble=int(failed_seal))
+                world.items.update(raw_iron=3, coal=1, furnace=1)
+                ex, state = world.underground_session()
+                planner = CampaignPlanner(clock=self.clock)
+                self.assertTrue(surface_return.is_underground(state))
+                self.assertIsNotNone(mine_night_site(state, state.st, shaft_only=True))
+                if failed_seal:
+                    shelter = planner.select(state, []).skill
+                    self.assertEqual(shelter.name, "night_shelter")
+                    with self.assertRaisesRegex(Replan, "保留原矿道"):
+                        drive(shelter, ex, state)
+                self.assertEqual(mine_shelter_retreat(state, state.st), failed_seal)
+                self.assertIsInstance(planner.select(state, []).skill, surface_return.ReturnToSurface)
+
+                self.ban_return(state)
+                choice = planner.select(state, [])
+
+                self.assertIsInstance(choice.skill, SmeltIron, choice.reason)
+
+    def test_surface_only_focus_waits_until_return_area_ban_expires(self):
+        world = MineWorld(pick="iron_pickaxe")
+        world.st.update(is_day=True, time_of_day=4000)
+        _, state = world.underground_session()
+        until = self.ban_return(state)
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_wood", clock=self.clock)
+
+        wait = planner.select(state, [])
+
+        self.assertIsNone(wait.skill)
+        self.assertFalse(wait.env_stalled)
+        self.assertEqual(wait.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertAlmostEqual(wait.cooldown_remaining_s, until - self.clock())
+        self.clock.advance(wait.cooldown_remaining_s)
+        self.assertEqual(planner.select(state, []).skill.name, "return_to_surface")
+
+    def test_idle_ore_does_not_retry_empty_stance_but_can_work_from_next_stance(self):
+        world = RichGridWorld(pos=(0.5, 12, 0.5), blocks={
+            (0, 11, 0): "stone", (5, 11, 0): "stone", (6, 13, 0): "coal_ore",
+        }, items={"iron_pickaxe": 1})
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+        planner = CampaignPlanner(ledger=(), clock=self.clock)
+        idle = PlanDecision(None, "idle", "等待返表", cooldown_remaining_s=20, idle_wake_on=MINE_RETURN_WAKE)
+        first = planner._choose_idle_filler(state, idle)
+        self.assertEqual(first.skill.name, "idle_ore")
+        with self.assertRaises(Replan):
+            drive(first.skill, ex, state)
+
+        for _ in range(3):
+            self.assertIsNone(planner._choose_idle_filler(state, idle))
+
+        world.st["pos"] = [5.5, 12, 0.5]
+        state.refresh_status(world, max_age_s=0)
+        second = planner._choose_idle_filler(state, idle)
+        self.assertEqual(second.skill.name, "idle_ore")
+        drive(second.skill, ex, state)
+        self.assertEqual(state.count("coal_ore"), 1)
+
+
+class IronBucketPriorityTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def test_funded_iron_spending_order(self):
+        for pick, wear, backup, stock, expected in (
+            ("diamond_pickaxe", 150, None, {}, "bucket"),
+            ("iron_pickaxe", 63, None, {}, "bucket"),
+            ("iron_pickaxe", 200, None, {"bucket": 1}, "bucket"),
+            ("diamond_pickaxe", 150, None, {"water_bucket": 1, "lava_bucket": 1}, "shield"),
+            ("iron_pickaxe", 62, None, {}, "iron_pickaxe"),
+            ("iron_pickaxe", 62, "stone_pickaxe", {}, "bucket"),
+            ("iron_pickaxe", 62, "stone_pickaxe", {"bucket": 2}, "shield"),
+            ("iron_pickaxe", 62, "stone_pickaxe", {"bucket": 2, "shield": 1}, "iron_pickaxe"),
+            (None, 0, "stone_pickaxe", {}, "iron_pickaxe"),
+        ):
+            with self.subTest(pick=pick, wear=wear, backup=backup, stock=stock):
+                state = State()
+                state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "alive": True,
+                                  "on_ground": True, "is_day": True, "health": 20, "food": 20})
+                items = {"iron_ingot": 3, "stick": 2, "oak_planks": 6, "cooked_beef": 4,
+                         "crafting_table": 1, **stock}
+                if backup:
+                    items[backup] = 1
+                rows = [{"name": name, "count": qty} for name, qty in items.items()]
+                if pick:
+                    rows.append({"name": pick, "count": 1,
+                                 "durability": [wear, 250 if pick == "iron_pickaxe" else 1561]})
+                state.set_inventory({"items": rows})
+                planner = CampaignPlanner(strategy="rule")
+                planner.rules.completed_advancements.add("minecraft:story/smelt_iron")
+                decision = planner.select(state, [])
+                self.assertIsNotNone(decision.skill, decision.reason)
+                self.assertEqual(decision.skill.args.get("item"), expected, decision.reason)
+
+    def test_crafting_a_second_empty_bucket_increases_the_existing_stack(self):
+        world = CraftWorld(items={"iron_pickaxe": 1, "iron_ingot": 6, "cooked_beef": 4},
+                           tables=((1, 64, 0),),
+                           crafts=[({"crafted": "bucket", "gained": 1}, {"iron_ingot": -3, "bucket": 1})] * 2)
+        world.blocks[(0, 63, 0)] = "stone"
+        world.st.update(is_day=True, dimension="overworld")
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", (1, 64, 0))
+        planner = CampaignPlanner(strategy="rule")
+        for expected_count in (1, 2):
+            decision = planner.select(state, [])
+            self.assertIsNotNone(decision.skill, decision.reason)
+            self.assertEqual((decision.skill.name, decision.skill.args.get("item")),
+                             ("craft_iron_gear", "bucket"), decision.reason)
+            drive(decision.skill, ex, state)
+            self.assertEqual(state.count("bucket"), expected_count)
+        self.assertEqual([args for op, args in world.calls if op == "craft"],
+                         [{"item": "bucket", "count": 1}] * 2)
+        self.assertEqual(state.count("iron_ingot"), 0)
+
+
+class ObsidianSupplyPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def select(self, *, evidence=None, **items):
+        state = State()
+        state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,
+                          "alive": True, "health": 20, "food": 20, "dimension": "overworld"})
+        state.set_inventory({"items": [
+            {"name": "diamond_pickaxe", "count": 1, "durability": [100, 1561]},
+            *({"name": name, "count": count} for name, count in items.items()),
+        ]})
+        if evidence == "ruined_portal":
+            memo_for(state).record_landmark(evidence, (6, 64, 0))
+        elif evidence:
+            memo_for(state).record_seen("obsidian", evidence, (6, 64, 0))
+        planner = RulePlanner(ledger=(GOAL_MAP["form_obsidian"],), min_verified="live")
+        skill, reason = planner.for_objective("form_obsidian").expand_objective_skill(state)
+        self.assertIsNotNone(skill, reason)
+        return skill
+
+    def test_lava_goal_crafts_a_second_bucket_without_spending_the_water_bucket(self):
+        state = State()
+        state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,
+                          "alive": True, "health": 20, "food": 20, "dimension": "overworld"})
+        memo_for(state).record_seen("lava_source", "lava", (3, 64, 0))
+        planner = RulePlanner(ledger=(GOAL_MAP["lava_bucket"],), target_goal="lava_bucket")
+        for empties, expected in ((0, "craft_iron_gear"), (1, "fill_lava_bucket")):
+            with self.subTest(empties=empties):
+                state.set_inventory({"items": [
+                    {"name": name, "count": qty} for name, qty in {
+                        "iron_pickaxe": 1, "water_bucket": 1, "bucket": empties, "iron_ingot": 3,
+                    }.items() if qty
+                ]})
+                skill, reason = planner.expand_objective_skill(state)
+                self.assertIsNotNone(skill, reason)
+                self.assertEqual(skill.name, expected)
+                if not empties:
+                    self.assertEqual(skill.args["item"], "bucket")
+
+    def test_form_obsidian_dispatches_bucket_craft_or_fill_before_mining(self):
+        craft = self.select(iron_ingot=3)
+        self.assertEqual((craft.name, craft.args["item"]), ("craft_iron_gear", "bucket"))
+        fill = self.select(bucket=1)
+        self.assertEqual((fill.name, fill.args.get("fill_bucket")), ("mine_obsidian", True))
+        second = self.select(water_bucket=1, iron_ingot=3)
+        self.assertEqual((second.name, second.args.get("item")), ("craft_iron_gear", "bucket"))
+        mine = self.select(water_bucket=1, lava_bucket=1, iron_ingot=3)
+        self.assertEqual((mine.name, mine.args.get("fill_bucket")), ("mine_obsidian", False))
+
+    def test_form_obsidian_can_mine_existing_sources_without_a_water_bucket(self):
+        for evidence in ("obsidian", "ruined_portal"):
+            with self.subTest(evidence=evidence):
+                mine = self.select(bucket=1, evidence=evidence)
+                self.assertEqual(mine.name, "mine_obsidian")
+                self.assertFalse(mine.args["fill_bucket"])

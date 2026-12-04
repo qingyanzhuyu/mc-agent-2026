@@ -26,10 +26,12 @@ class Ocean(GridWorld):
     _block_cache_key = staticmethod(Client._block_cache_key)
 
     def __init__(self, trees=(), *, land=False, beach=False, islet_radius=1, sand_height=None,
-                 islet_material="stone", islet_substrate="water", origin=(0, 0), islet_top=63):
+                 islet_material="stone", islet_substrate="water", origin=(0, 0), islet_top=63, mast=None):
         super().__init__(pos=(origin[0] + 0.5, islet_top + 1, origin[1] + 0.5))
         self.st.update(dimension="overworld", time_of_day=3000, in_water=False, submerged=False, oxygen=20)
         self.trees = dict(trees)
+        self.mast = {} if mast is None else dict.fromkeys(mast, "spruce_log")
+        self.trees.update(self.mast)
         self.sections = []
         self.drowned = []
         self.land = land
@@ -65,6 +67,8 @@ class Ocean(GridWorld):
         ox, oy, oz = (v * 16 for v in section)
         palette = ["air", "water", "stone", "sand"]
         palette.extend(name for name in (self.islet_material, self.islet_substrate) if name not in palette)
+        if self.mast:
+            palette.append("spruce_log")
         surface, substrate = palette.index(self.islet_material), palette.index(self.islet_substrate)
         data = []
         sand = {(x, z): self.sand_height(x, z) for z in range(oz, oz + 16) for x in range(ox, ox + 16)}
@@ -72,12 +76,14 @@ class Ocean(GridWorld):
             for z in range(oz, oz + 16):
                 for x in range(ox, ox + 16):
                     dx, dz = x - self.origin[0], z - self.origin[1]
-                    if self.land and dx >= 1 and y <= 63:
+                    if (x, y, z) in self.mast:
+                        idx = len(palette) - 1
+                    elif self.land and dx >= 1 and y <= 63:
                         idx = 2
                     elif 63 <= sand[x, z] and y <= sand[x, z]:
                         idx = 3
                     elif 60 <= y <= self.islet_top and max(abs(dx), abs(dz)) <= self.islet_radius:
-                        idx = surface if y >= 63 else substrate
+                        idx = surface if y >= min(63, self.islet_top) else substrate
                     else:
                         idx = 1 if y <= 62 else 0
                     if data and data[-1][0] == idx:
@@ -300,6 +306,42 @@ class OceanDepartureTests(unittest.TestCase):
         _, state = world.session()
         self.assertTrue(DepartOceanSpawn.confirmed_block(state))
 
+    def test_stalled_iron_opening_with_wood_leaves_sea_level_ice_for_wooded_shore(self):
+        world = Ocean({(74, 65, 0): "spruce_log", (2, 13, 2): "oak_log"}, beach=True,
+                      islet_radius=12, islet_material="ice", islet_top=62)
+        world.items.update(spruce_log=1, spruce_planks=2, stone_pickaxe=1, stone_sword=1, furnace=1)
+        ex, state = world.session()
+        planner = RulePlanner(REGISTRY, ledger=(replace(GOAL_MAP["smelt_iron"], prereq_goals=()),),
+                              target_goal="smelt_iron", station_client=world)
+        planner.record_environment_block(REGISTRY["smelt_iron"](), EnvBlocked(
+            "探铁未找到可作业的干燥实底", missing_predicate="dry_ground",
+            searched_volume="当前落点", wake_on="cooldown", retry_after_s=120,
+        ), state)
+        planner.record_environment_block(REGISTRY["scout_island"](), EnvBlocked(
+            "探索反复落在同一凹坑", missing_predicate="safe_scout_route",
+            searched_volume="可见陆地", wake_on="pit_exit_or_inventory_changed",
+        ), state)
+
+        choice = planner.choose(state)
+        self.assertIsInstance(choice.skill, DepartOceanSpawn, choice.reason)
+        drive(choice.skill, ex, state)
+        self.assertGreaterEqual(state.pos[0], 65)
+        self.assertTrue(state.st["on_ground"])
+        self.assertFalse(state.st["in_water"])
+
+    def test_equipped_ice_recovery_rejects_solid_substrate_nearby_shore_and_local_resources(self):
+        for substrate, shore, trees in (
+            ("stone", False, {}),
+            ("water", True, {}),
+            ("water", False, {(2, 65, 2): "spruce_log"}),
+        ):
+            with self.subTest(substrate=substrate, shore=shore, trees=trees):
+                world = Ocean(trees, land=shore, islet_radius=12, islet_top=62,
+                              islet_material="ice", islet_substrate=substrate)
+                world.items["spruce_log"] = 1
+                _, state = world.session()
+                self.assertTrue(DepartOceanSpawn.confirmed_block(state))
+
     def test_woodless_sea_ice_departs_across_ice_and_swims_to_wooded_shore(self):
         for ice, substrate in (("ice", "water"), ("packed_ice", "water"),
                                ("blue_ice", "water"), ("packed_ice", "packed_ice")):
@@ -385,6 +427,27 @@ class OceanDepartureTests(unittest.TestCase):
         self.assertTrue(state.st["on_ground"])
         self.assertGreaterEqual(state.pos[0], 65)
         self.assertEqual(planner.choose(state).skill.name, "gather_wood")
+
+    def test_departure_bypasses_wreck_mast_and_lands_on_wooded_shore(self):
+        world = Ocean({(74, 65, 0): "oak_log"}, beach=True,
+                      mast=[(0, y, -40) for y in range(57, 67)])
+        choice, ex, state, _ = self.choose(world)
+        drive(choice.skill, ex, state, max_steps=8)
+        # The closer mast is not a landfall, even when rescanning mid-voyage.
+        self.assertGreater(world.calls[0][1]["x"], 15)
+        self.assertGreaterEqual(state.pos[0], 65)
+        self.assertTrue(state.st["on_ground"])
+        self.assertFalse(state.st["in_water"])
+
+    def test_section_fallback_does_not_reselect_a_mast_but_respects_nearby_land(self):
+        for shore in (False, True):
+            with self.subTest(shore=shore):
+                world = Ocean(mast=[(112, y, 0) for y in range(57, 67)],
+                              sand_height=lambda x, z: 63 if shore and (x, z) == (113, 0) else 0)
+                world.trees.clear()  # Only the section probe sees this mast.
+                _, state = world.session()
+                cue, _ = ocean_departure._cues(world, world.view, state.st, state.pos, set(), sections=True)
+                self.assertEqual(cue, (112, 63, 0) if shore else None)
 
     def test_unloaded_sections_do_not_prove_ocean(self):
         world = Ocean()

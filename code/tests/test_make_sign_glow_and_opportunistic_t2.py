@@ -17,10 +17,15 @@ class OpportunisticT2Tests(unittest.TestCase):
     def test_boost_applies_to_direct_taming_not_its_prerequisites(self):
         wood = GOAL_MAP["prep_wood"]
         sign = GOAL_MAP["make_sign_glow"]
-        for item, multiplier in (("bone", 3.5), ("cod", 3.5), ("salmon", 3.5),
-                                 ("bone_meal", 1.0), ("cooked_cod", 1.0), ("glow_ink_sac", 1.0)):
+        for item, species, multiplier in (("bone", "wolf", 3.5), ("cod", "cat", 3.5), ("salmon", "cat", 3.5),
+                                          ("bone_meal", "wolf", 1.0), ("cooked_cod", "cat", 1.0),
+                                          ("glow_ink_sac", "cat", 1.0)):
             with self.subTest(item=item):
                 _, state = OverworldTestWorld(items={item: 1}).session()
+                self.assertEqual(survival_readiness_multiplier(_TAME, _TAME, state, ()), 1.0)
+                memo_for(state).record_objective_entities(state.world_scope(), [
+                    {"id": 33, "name": species, "pos": [2.5, 64, 0.5]},
+                ])
                 self.assertEqual(survival_readiness_multiplier(_TAME, _TAME, state, ()), multiplier)
                 self.assertEqual(survival_readiness_multiplier(wood, _TAME, state, ()), 1.0)
                 self.assertEqual(survival_readiness_multiplier(sign, sign, state, ()), 1.0)

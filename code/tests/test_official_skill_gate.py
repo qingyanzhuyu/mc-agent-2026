@@ -16,8 +16,12 @@ NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "enter_spawn_shelter": "C-472 仅离线验证；需验收实际回营寻路、关门及临时封口出入。",
     "return_to_overworld": "C-609 仅离线验证；待真机验收返门寻路、切维度就绪及主世界落点。",
     "gather_string": "C-612 仅离线验证；待确认剑砍网掉落及白天孤蛛接近、撤退和拾取。",
+    "tame_animal": "C-613 仅离线验证；待确认坐骑试乘、被甩落后的重新接近及遇险下马。",
     "remedy_condition": "C-783 仅离线验证；由确定性失败补救派发，不进入模型选技菜单。",
     "bind_spawn_bed": "C-800 仅离线验证；待确认官方网关的白天绑定、迁床及跨段落点。",
+    "night_mine_entry": "C-986 仅离线验证；夜间旧井接近及新井下阶待真机验收。",
+    "night_mine_branch": "C-986 仅离线验证；同层支道、补封与原地顺采待真机验收。",
+    "night_mine_materials": "C-986 仅离线验证；隔离凹槽桶交互及原地掉落拾取待真机验收。",
 }
 
 

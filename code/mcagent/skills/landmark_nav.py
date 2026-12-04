@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from time import monotonic, sleep
 
 from requests import Timeout
@@ -25,7 +26,7 @@ from .buried_landmark import (
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
 from .mine_return import is_underground_in_mine
 from .mining import dry_footing
-from .night_shelter import is_night_shelter_window, safe_for_night_work
+from .night_shelter import covered_landmark_mine, hostile_clear, is_night_shelter_window, safe_for_night_work
 from .reach_check import move_or_fallback
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, feet_pos
 from .world_memo import WorldResourceMemo, memo_for
@@ -45,10 +46,49 @@ _BURIED_ENTRY_RADIUS = 8
 SURFACE_LAVA_MIN_Y = 50  # Matches passive surface_lava registration in world_memo.
 _GEODE_DESCENT_RADIUS = 48
 _GEODE_INTERRUPTION_COOLDOWN_S = 180.0
+_MAX_RESUMES = 3
+_MIN_DAY_HP = 6.0
+_SAFETY_PAUSE = "地标分段导航遇险或受伤，交由避险"
+
+
+class LandmarkTravelPaused(Replan):
+    """A checked-in route, not a failed skill attempt."""
+
+
+@dataclass
+class _LandmarkResume:
+    scope: tuple[str, int, int]
+    label: str
+    anchor: Cell
+    resumes: int
+    leg: int
+    attempted: set[Cell]
+    stalled_hops: int
+    failed_final: Cell | None
+    # Keep the exact in-flight target, including its arrival rules, across an escape.
+    pending: tuple[Point3, bool, int, bool, bool] | None
+
+
+def _landmark_label(kinds: str | Sequence[str]) -> str:
+    return kinds if isinstance(kinds, str) else ",".join(kinds)
+
+
+def pending_landmark_route(
+    state: State, resume_key: str | None, kinds: str | Sequence[str] | None = None,
+) -> _LandmarkResume | None:
+    routes = getattr(state, "_landmark_resume", None)
+    saved = routes.get(resume_key) if routes and resume_key is not None else None
+    if saved is not None:
+        if saved.scope != state.world_scope():
+            routes.pop(resume_key)
+        elif kinds is None or saved.label == _landmark_label(kinds):
+            return saved
+    return None
 
 
 class LandmarkRouteBlocked(EnvBlocked):
     def __init__(self, label: str, *, cooling: bool = False) -> None:
+        self.label = label
         super().__init__(
             f"地标 {label} 本区块路线冷却中" if cooling else f"地标 {label} 位于地下或地形阻隔，地表暂不可达",
             missing_predicate=f"reachable_landmark:{label}",
@@ -57,16 +97,21 @@ class LandmarkRouteBlocked(EnvBlocked):
         )
 
 
-def _norm_dim(state: State) -> str:
+def _landmark_dimension(state: State) -> str:
+    """Fold short vanilla aliases only when matching navigable landmark anchors."""
     dim = norm_dim((state.st or {}).get("dimension")).lower()
-    if dim in ("nether", "the_nether"):
+    if dim == "nether":
+        card_hit("C-885", "地标路线保留下界短别名映射")
         return "the_nether"
-    if dim in ("end", "the_end"):
+    if dim == "end":
+        card_hit("C-885", "地标路线保留末地短别名映射")
         return "the_end"
     return dim
 
 
-def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension: str) -> list[tuple[int, int, int]]:
+def _collect_anchor_cells(
+    state: State, kinds: str | Sequence[str], *, dimension: str, underground_lava: bool = False,
+) -> list[Cell]:
     memo = memo_for(state)
     reqs = (kinds,) if isinstance(kinds, str) else tuple(kinds)
     cells: list[tuple[int, int, int]] = []
@@ -80,10 +125,10 @@ def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension
             if callable(query_fn)
             else memo.landmarks(req, dimension=dimension)
         )
-        if req == "lava_source":
-            # Confirmed sources are resource entries, not passive surface landmarks.
+        if req in ("lava_source", "water"):
+            # Known liquid sources can be resource entries rather than landmarks.
             found.extend(entry.pos for entry in memo.query(req, dimension=dimension))
-        if dimension == "overworld" and req in ("lava_source", "surface_lava"):
+        if not underground_lava and dimension == "overworld" and req in ("lava_source", "surface_lava"):
             # Older memo files can contain low cells tagged as surface lava as well.
             found = [cell for cell in found if cell[1] >= SURFACE_LAVA_MIN_Y]
         for cell in found:
@@ -94,10 +139,10 @@ def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension
 
 
 def _nearby_landmark_anchors(
-    state: State, kinds: str | Sequence[str], cell: Cell, *, dimension: str,
+    state: State, kinds: str | Sequence[str], cell: Cell, *, dimension: str, underground_lava: bool = False,
 ) -> Iterator[Cell]:
     x, y, z = cell
-    for neighbor in _collect_anchor_cells(state, kinds, dimension=dimension):
+    for neighbor in _collect_anchor_cells(state, kinds, dimension=dimension, underground_lava=underground_lava):
         nx, ny, nz = neighbor
         if (neighbor != cell and abs(ny - y) <= _ANCHOR_CLUSTER_HEIGHT
                 and max(abs(nx - x), abs(nz - z)) <= _ANCHOR_CLUSTER_RADIUS):
@@ -119,7 +164,7 @@ def select_landmark_anchor(
     max_distance: float = math.inf, excluded: Collection[Cell] = (), only_anchor: Cell | None = None,
 ) -> tuple[str, tuple[int, int, int]] | None:
     """Select the nearest available anchor in (min_dist, max_distance] without refreshing status."""
-    dim = _norm_dim(state)
+    dim = _landmark_dimension(state)
     best_dist = float("inf")
     best_cell = None
     cells = (cell for cell in _collect_anchor_cells(state, kinds, dimension=dim)
@@ -134,18 +179,20 @@ def select_landmark_anchor(
     return (dim, best_cell) if best_cell is not None else None
 
 
-def _landmark_leg(ex: Executor, dest: Point3, *, rng: int, timeout: float, label: str) -> Generator[dict, None, None]:
+def _landmark_leg(
+    ex: Executor, dest: Point3, *, rng: int, timeout: float, label: str, stop_on: tuple[str, ...] = (),
+) -> Generator[dict, None, None]:
     pos = list(dest)
     try:
-        receipt = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0)
+        kwargs = {"stop_on": stop_on} if stop_on else {}
+        receipt = ex.move_to(pos=pos, rng=rng, timeout=timeout, retries=0, **kwargs)
     except Replan as err:
         yield rec("move_to", pos=pos, landmark=label, timeout=timeout, error_code=failure(err)[0])
         raise
     yield rec("move_to", receipt, pos=pos, landmark=label, timeout=timeout)
     if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
-        if label == "amethyst_geode":
-            raise Replan("晶洞导航被打断或切换维度") from ApiError("interrupted", extra=receipt)
-        raise Replan("地标导航被打断或切换维度")
+        message = "晶洞导航被打断或切换维度" if label == "amethyst_geode" else "地标导航被打断或切换维度"
+        raise Replan(message) from ApiError("interrupted", extra=receipt)
 
 
 def _horizontal_distance(a: Point3, b: Point3) -> float:
@@ -154,7 +201,8 @@ def _horizontal_distance(a: Point3, b: Point3) -> float:
 
 def _surface_waypoint(
     ex: Executor, state: State, dim: str, cur: Point3, cell: Cell, *, label: str, excluded: Cell | None = None,
-    surface_support: frozenset[str] = _LANDMARK_SUPPORT,
+    surface_support: frozenset[str] = _LANDMARK_SUPPORT, near_anchor_height: bool = False,
+    buried_entry: bool = False,
 ) -> Point3 | None:
     x, anchor_y, z = cell
     y = math.floor(cur[1])
@@ -162,9 +210,13 @@ def _surface_waypoint(
                      key=lambda d: abs(d[0]) + abs(d[1]))
     ys = (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6)
     candidates = [(x + dx, y + dy, z + dz) for dx, dz in offsets for dy in ys
-                  if (x + dx, y + dy, z + dz) != excluded]
+                  if (x + dx, y + dy, z + dz) != excluded
+                  and (not buried_entry or y + dy > anchor_y)
+                  and (not near_anchor_height or (abs(y + dy - anchor_y) <= _ANCHOR_CLUSTER_HEIGHT
+                       and math.dist(cur, nav._hop_center((x + dx, y + dy, z + dz))) <= _MAX_LEG))]
     waypoint = nav._stand_waypoint(ex, state, dim, candidates, support=surface_support)
-    if waypoint is None and abs(anchor_y - y) > 6 and not is_buried(label, {"pos": cur}, cell):
+    if (waypoint is None and not buried_entry and not near_anchor_height and abs(anchor_y - y) > 6
+            and not is_buried(label, {"pos": cur}, cell)):
         anchor_ys = [anchor_y + dy for dy in (0, 1, -1, 2, -2, 3, -3) if abs(anchor_y + dy - y) > 6]
         candidates = [(x + dx, ny, z + dz) for dx, dz in offsets for ny in anchor_ys
                       if (x + dx, ny, z + dz) != excluded]
@@ -188,33 +240,72 @@ def _toward_landmark(cur: Point3, dest: Point3, distance: float, attempted: set[
             if cell not in attempted and _horizontal_distance(cur, nav._hop_center(cell)) >= _MIN_HOP]
 
 
-def landmark_travel_ready(state: State, st: dict, *, night: bool) -> bool:
+def _short_surface_waypoint(
+    ex: Executor, state: State, dim: str, cur: Point3, dest: Point3,
+    excluded: Collection[Cell | None], support: frozenset[str],
+) -> Point3 | None:
+    """Probe closer and slightly off-axis when the standard corridor has no safe stance."""
+    dx, dy, dz = (b - a for a, b in zip(cur, dest))
+    remaining = math.dist(cur, dest)
+    horizontal = math.hypot(dx, dz)
+    side_x, side_z = (0, 4) if abs(dx) >= abs(dz) else (4, 0)
+    candidates = {}
+    for limit in (12.0, 6.0):
+        fraction = min(1.0, limit / horizontal) if horizontal else 1.0
+        for side in (0, -1, 1):
+            guide = (cur[0] + dx * fraction + side * side_x,
+                     cur[1] + max(-4.0, min(4.0, dy * fraction)),
+                     cur[2] + dz * fraction + side * side_z)
+            if guide == cur:
+                continue
+            for cell in nav._corridor_waypoints(cur, guide, limit):
+                point = nav._hop_center(cell)
+                if cell not in excluded and math.dist(point, dest) <= remaining - 1:
+                    candidates[cell] = None
+    return nav._stand_waypoint(ex, state, dim, list(candidates), support=support,
+                              reason="复查地表短段和偏移干燥落点")
+
+
+def landmark_travel_ready(
+    state: State, st: dict, *, night: bool, ignore_recent_hurt: bool = False,
+) -> bool:
     return (st.get("on_ground") is not False
-            and safe_for_night_work(state, st, clear_dist=12.0 if night else 8.0,
-                                    min_hp=14.0 if night else 8.0)
-            and (night or st.get("health", 20.0) > 8.0))
+            and safe_for_night_work(state, st, clear_dist=8.0, min_hp=10.0 if night else _MIN_DAY_HP,
+                                    ignore_recent_hurt=ignore_recent_hurt)
+            and (night or st.get("health", 20.0) > _MIN_DAY_HP))
 
 
-def _check_landmark_interruption(ex: Executor, state: State, scope: tuple[str, int, int], epoch: int) -> None:
-    if state.world_scope() != scope or ex._preempt_epoch != epoch:
+def _check_landmark_interruption(
+    ex: Executor, state: State, scope: tuple[str, int, int], epoch: int,
+    pause: Callable[[], Replan],
+) -> None:
+    if state.world_scope() != scope or not state.st.get("alive", True):
         raise Replan("地标分段导航被抢占或世界已变化")
-    if state.safety_intent:
-        raise Replan("地标分段导航遇险或受伤，交由避险")
+    if state.safety_intent or state.get_active_escape() or ex._preempt_epoch != epoch:
+        raise pause()
 
 
-def _check_landmark_damage(before: dict, after: dict) -> None:
+def _check_landmark_damage(
+    before: dict, after: dict, pause: Callable[[], Replan], *, reported_hp=None,
+) -> bool:
     hp, previous_hp = after.get("health", 20.0), before.get("health", 20.0)
+    if type(hp) in (float, int) and type(reported_hp) in (float, int):
+        hp = min(hp, reported_hp)
     if type(hp) in (float, int) and type(previous_hp) in (float, int) and hp < previous_hp:
-        raise Replan("地标分段导航遇险或受伤，交由避险")
+        if previous_hp - hp >= 4.0 or hp <= _MIN_DAY_HP:
+            raise pause()
+        card_hit("C-1080", "地标航段小伤后继续走")
+        return True
+    return False
 
 
 def _sample_landmark_landing(
-    ex: Executor, state: State, st: dict, scope: tuple[str, int, int], epoch: int,
+    ex: Executor, state: State, st: dict, check_interruption: Callable[[], None],
 ) -> dict:
     deadline = monotonic() + 0.4
     while st.get("on_ground") is False and deadline - monotonic() > 0.1:
         sleep(0.1)
-        _check_landmark_interruption(ex, state, scope, epoch)
+        check_interruption()
         remaining = deadline - monotonic()
         if remaining <= 0:
             break
@@ -226,16 +317,18 @@ def _sample_landmark_landing(
             if err.code != "network" or not isinstance(err.__cause__, Timeout):
                 raise
             break
-        _check_landmark_interruption(ex, state, scope, epoch)
+        check_interruption()
     if st.get("on_ground") is True:
         card_hit("C-417", "地标出发短时复读确认落地")
     return st
 
 
-def _check_landmark_travel(state: State, st: dict, *, passive_geode: bool) -> None:
+def _check_landmark_travel(
+    state: State, st: dict, *, passive_geode: bool, ignore_recent_hurt: bool = False,
+) -> None:
     night = is_night_shelter_window(st)
     ready = (buried_work_ready(state, st, min_hp=PASSIVE_GEODE_MIN_HP) if passive_geode
-             else landmark_travel_ready(state, st, night=night))
+             else landmark_travel_ready(state, st, night=night, ignore_recent_hurt=ignore_recent_hurt))
     if not ready:
         wake_on = "day" if night else "health_or_clear_area"
         card_hit("C-417", f"地标安全出行门槛不满足，挂起至 {wake_on}")
@@ -243,20 +336,32 @@ def _check_landmark_travel(state: State, st: dict, *, passive_geode: bool) -> No
             "地标安全出行条件不足", missing_predicate="safe_landmark_travel",
             searched_volume="地标安全出行门槛", wake_on=wake_on,
         )
+    if not passive_geode:
+        hp = st.get("health", 20.0)
+        if (night and (hp < 14.0 or not hostile_clear(st, 12.0))) or (not night and hp <= 8.0):
+            card_hit("C-1080", "按放宽后的血量或敌距门槛允许地标出行")
 
 
-def _landmark_region(state: State, st: dict, label: str) -> tuple[str, tuple[int, ...]]:
+def _landmark_region(state: State, st: Mapping, label: str) -> tuple[str, tuple[int, ...]]:
     dimension, death_epoch, dimension_epoch = state.world_scope()
     x, _, z = block_cell(feet_pos(st))
     return f"landmark_route:{dimension}:{label}", (death_epoch, dimension_epoch, x // 16, z // 16)
 
 
-def _cool_landmark_route(state: State, st: dict, cell: Cell, dimension: str, label: str) -> LandmarkRouteBlocked:
+def landmark_route_cooling(state: State, st: Mapping, label: str, memo: WorldResourceMemo) -> bool:
+    return bool(st.get("pos")) and memo.is_region_blocked(*_landmark_region(state, st, label))
+
+
+def _cool_landmark_route(
+    state: State, st: dict, cell: Cell, dimension: str, label: str, *, underground_lava: bool = False,
+) -> LandmarkRouteBlocked:
     memo = memo_for(state)
     memo.mark_unreachable(cell, dimension=dimension, category="landmark",
                           error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
     cooled_neighbors = 0
-    for neighbor in _nearby_landmark_anchors(state, label.split(","), cell, dimension=dimension):
+    for neighbor in _nearby_landmark_anchors(
+        state, label.split(","), cell, dimension=dimension, underground_lava=underground_lava,
+    ):
         if memo.is_blocked(neighbor, dimension=dimension, category="landmark"):
             continue
         memo.mark_unreachable(neighbor, dimension=dimension, category="landmark",
@@ -274,53 +379,175 @@ def walk_to_landmark_anchor(
     ex: Executor, state: State, st: dict, cell: Cell, *, label: str, rng: int = 4, approach: Cell | None = None,
     surface: bool = False, surface_support: frozenset[str] = _LANDMARK_SUPPORT,
     before_leg: Callable[[], None] | None = None, passive_geode: bool = False,
+    check_status: Callable[[dict], None] | None = None,
+    final_stands: Callable[[Point3], list[Cell]] | None = None,
+    follow_surface_grade: bool = False, resume_key: str | None = None,
+    buried: BuriedTravel | None = None, cool_on_failure: bool = True,
 ) -> Generator[dict, None, None]:
     # Some callers select a stand cell beside the landmark; cooldown still belongs to the anchor.
-    pinned_approach = approach is not None and not surface
+    pinned_approach = (approach is not None and not surface) or final_stands is not None
     approach = cell if approach is None else approach
     cx, _, cz = block_center(approach)
-    dest = (cx, float(approach[1]), cz)
+    anchor_dest = (cx, float(approach[1]), cz)
+    dest = anchor_dest
     field_travel = not any(tag in label.lower() for tag in ("shelter", "bunker", "camp"))
     rng = max(0, int(rng))
     scope, epoch = state.world_scope(), ex._preempt_epoch
-    attempted: set[Cell] = set()
-    stalled_hops = 0
-    failed_final: Cell | None = None
-    for leg in range(_MAX_LEGS):
-        _check_landmark_interruption(ex, state, scope, epoch)
+    saved = pending_landmark_route(state, resume_key, label)
+    if saved is not None and saved.anchor != cell:
+        saved = None
+    resumes = saved.resumes if saved else 0
+    next_leg = saved.leg if saved else 0
+    attempted = saved.attempted if saved else set()
+    stalled_hops = saved.stalled_hops if saved else 0
+    failed_final = saved.failed_final if saved else None
+    pending = saved.pending if saved else None
+    minor_hurt = False
+    max_legs = 16 if follow_surface_grade else _MAX_LEGS
+
+    def cool(status):
+        if not cool_on_failure:
+            return LandmarkRouteBlocked(label)
+        return _cool_landmark_route(state, status, cell, scope[0], label, underground_lava=final_stands is not None)
+
+    def pause() -> Replan:
+        if resume_key is None:
+            return Replan(_SAFETY_PAUSE)
+        if saved is None:
+            routes = getattr(state, "_landmark_resume", None)
+            if routes is None:
+                routes = state._landmark_resume = {}
+            routes[resume_key] = _LandmarkResume(
+                scope, label, cell, resumes, next_leg, attempted, stalled_hops, failed_final, pending,
+            )
+            card_hit("C-1080", f"保留地标 {label} 第 {next_leg + 1} 航段，交由避险")
+        return LandmarkTravelPaused(_SAFETY_PAUSE)
+
+    def check_interruption() -> None:
+        _check_landmark_interruption(ex, state, scope, epoch, pause)
+
+    def check_damage(before: dict, after: dict, *, reported_hp=None) -> bool:
+        nonlocal minor_hurt
+        minor = _check_landmark_damage(before, after, pause, reported_hp=reported_hp)
+        minor_hurt |= minor
+        return minor
+
+    def guard(status: dict) -> Generator[dict, None, dict]:
+        if buried is not None:
+            yield from buried.ready(status)
+            return state.st
+        _check_landmark_travel(state, status, passive_geode=passive_geode, ignore_recent_hurt=minor_hurt)
+        return status
+
+    if saved is not None and (state.safety_intent or state.get_active_escape()):
+        raise EnvBlocked(
+            "地标行程仍在等避险结束", missing_predicate="safe_landmark_travel",
+            searched_volume="地标路线断点", wake_on="health_or_clear_area",
+        )
+    # At most one attempt spends a resume, and only once the departure guard passes.
+    for leg in range(min(next_leg, max_legs - 1), max_legs):
+        check_interruption()
         if field_travel and st.get("on_ground") is False:
-            landed = _sample_landmark_landing(ex, state, st, scope, epoch)
-            _check_landmark_interruption(ex, state, scope, epoch)
+            landed = _sample_landmark_landing(ex, state, st, check_interruption)
+            check_interruption()
             if leg:
-                _check_landmark_damage(st, landed)
+                check_damage(st, landed)
             st = landed
+        # A nearby shelter allows retreat; a segmented trip still needs safe departure.
+        if field_travel or leg or surface or _horizontal_distance(feet_pos(st), dest) > _MAX_LEG:
+            st = yield from guard(st)
         cur = feet_pos(st)
         if surface:
             dest = (cx, cur[1], cz)
         distance = _horizontal_distance(cur, dest)
+        progress_start = math.dist(cur, anchor_dest) if follow_surface_grade else distance
         final = distance <= _MAX_LEG
         direct = leg == 0 and final and not surface
-        arrival_rng = 0 if surface else (2 if failed_final is not None else rng)
+        arrival_rng = 0 if surface or final_stands is not None else (2 if failed_final is not None else rng)
         exact = arrival_rng == 0
         deep_final = final and abs(cur[1] - dest[1]) >= _DEEP_VERTICAL_GAP
-        # A nearby shelter allows retreat; a segmented trip still needs safe departure.
-        if field_travel or not direct:
-            _check_landmark_travel(state, st, passive_geode=passive_geode)
-        if final:
-            # Surface travel aims for a dry stand cell, not the buried block.
-            target = (_surface_waypoint(ex, state, scope[0], cur, approach, label=label, excluded=failed_final,
-                                        surface_support=surface_support) if surface else dest)
+        if check_status is not None:
+            check_status(st)
+        resuming = saved is not None
+        if resuming:
+            state._landmark_resume.pop(resume_key)
+            saved = None
+            if resumes >= _MAX_RESUMES or next_leg >= max_legs:
+                card_hit("C-1080", f"地标 {label} 续走预算耗尽，冷却锚点")
+                raise cool(st)
+            resumes += 1
+            card_hit("C-1080", f"地标 {label} 从第 {leg + 1} 航段继续（第 {resumes} 次）")
+        next_leg = leg
+        if pending is not None:
+            target, final, arrival_rng, direct, deep_final = pending
+            exact = arrival_rng == 0
+            reached = (block_cell(cur) == block_cell(target) if exact or not final
+                       else math.dist(cur, target) <= arrival_rng or math.dist(block_cell(cur), approach) <= arrival_rng)
+            if reached and st.get("on_ground") is not False:
+                if final:
+                    return
+                pending = None
+                attempted.clear()
+                stalled_hops = 0
+                continue
+            if resuming and (not final or surface or final_stands is not None):
+                # Revalidate just the saved stance, without searching for a new waypoint.
+                support = surface_support if follow_surface_grade or final else _LANDMARK_SUPPORT
+                target = nav._stand_waypoint(ex, state, scope[0], [block_cell(target)], support=support)
         else:
-            candidates = _toward_landmark(cur, dest, distance, attempted)
-            target = nav._stand_waypoint(ex, state, scope[0], candidates, support=_LANDMARK_SUPPORT)
-        _check_landmark_interruption(ex, state, scope, epoch)
+            if final:
+                # Surface travel aims for a dry stand cell, not the buried block.
+                if final_stands is not None:
+                    target = nav._stand_waypoint(ex, state, scope[0], final_stands(cur), support=surface_support)
+                else:
+                    target = (_surface_waypoint(ex, state, scope[0], cur, approach, label=label, excluded=failed_final,
+                                                surface_support=surface_support,
+                                                near_anchor_height=follow_surface_grade,
+                                                buried_entry=buried is not None) if surface else dest)
+                if target is None and surface and buried is not None:
+                    # A cliff or water directly over the anchor may leave a dry rim nearby.
+                    x, y, z = approach[0], math.floor(cur[1]), approach[2]
+                    radius = _BURIED_ENTRY_RADIUS
+                    offsets = sorted(((dx, dz) for dx in range(-radius, radius + 1)
+                                      for dz in range(-radius, radius + 1) if dx * dx + dz * dz <= radius * radius),
+                                     key=lambda d: d[0] * d[0] + d[1] * d[1])
+                    stands = [(x + dx, y + dy, z + dz) for dx, dz in offsets for dy in (0, 1, -1, 2, -2, 3, -3)
+                              if (x + dx, y + dy, z + dz) != failed_final and y + dy > approach[1]]
+                    target = nav._stand_waypoint(ex, state, scope[0], stands, support=surface_support)
+                    if target is not None:
+                        card_hit("C-1079", f"{label} 正上方无干地，选附近干燥实底开挖")
+            else:
+                candidates = _toward_landmark(cur, anchor_dest if follow_surface_grade else dest, distance, attempted)
+                support = surface_support if follow_surface_grade else _LANDMARK_SUPPORT
+                target = nav._stand_waypoint(ex, state, scope[0], candidates, support=support)
+                if target is None and surface and buried is not None:
+                    target = _short_surface_waypoint(ex, state, scope[0], cur, dest, attempted, surface_support)
+                    if target is not None:
+                        card_hit("C-1079", f"{label} 地表远段受阻，沿较短干燥航点接近开挖点")
+            if follow_surface_grade and (target is None or (not final and stalled_hops)):
+                short = _short_surface_waypoint(ex, state, scope[0], cur, anchor_dest,
+                                                attempted | {failed_final}, surface_support)
+                if short is not None:
+                    card_hit("C-989", "废弃门常规航段受阻，改走已核实的近程干地")
+                    target, final = short, False
+        pending = None if target is None else (target, final, arrival_rng, direct, deep_final)
+        check_interruption()
         if target is None:
             after = state.refresh_status(ex.client, max_age_s=0)
-            _check_landmark_interruption(ex, state, scope, epoch)
-            _check_landmark_damage(st, after)
-            _check_landmark_travel(state, after, passive_geode=passive_geode)
+            check_interruption()
+            if field_travel and after.get("on_ground") is False:
+                after = _sample_landmark_landing(ex, state, after, check_interruption)
+                check_interruption()
+                if after.get("on_ground") is True:
+                    card_hit("C-1138", "无航点退出前短时复读确认落地")
+            check_damage(st, after)
+            after = yield from guard(after)
+            if check_status is not None:
+                check_status(after)
             card_hit("C-518", f"地标 {label} 分段无已观察到的干燥航点，冷却锚点 {cell}")
-            raise _cool_landmark_route(state, after, cell, scope[0], label)
+            if follow_surface_grade:
+                raise cool(after) from nav.NoObservedWaypoint("常规走廊与短距偏移均无干燥航点")
+            raise cool(after)
         if final and exact and st.get("on_ground") is not False and block_cell(cur) == block_cell(target):
             return
         if leg == 0 and not final:
@@ -329,30 +556,54 @@ def walk_to_landmark_anchor(
             before_leg()
         try:
             yield from _landmark_leg(ex, target, rng=arrival_rng if final else 0,
-                                     timeout=30.0 if direct else _LEG_TIMEOUT, label=label)
+                                     timeout=30.0 if direct else _LEG_TIMEOUT, label=label,
+                                     stop_on=("hurt", "death") if check_status is not None or buried is not None else ())
+        except GeneratorExit:
+            if (resume_key is not None and scope == state.world_scope() and state.st.get("alive", True)
+                    and (state.safety_intent or state.get_active_escape() or ex._preempt_epoch != epoch
+                         or state.get_in_wall() is not None or state.has_contact_fire())):
+                pause()
+            raise
         except Replan as err:
+            code, extra = failure(err)
+            cause = extra.get("cause") or extra.get("interrupted_by")
+            if code == "dead" or cause == "death" or extra.get("dimension_changed"):
+                raise
+            check_interruption()
+            if code == "interrupted" and cause == "hurt" and check_status is None and not passive_geode:
+                after = state.refresh_status(ex.client, max_age_s=0)
+                check_interruption()
+                if check_damage(st, after, reported_hp=extra.get("health")):
+                    st = after
+                    continue  # A bounded leg retry, retaining the actual target.
             # Allay delivery owns its outpost backoff and allows an early retry from a mine exit.
             if label == "pillager_outpost" and not deep_final:
                 raise
-            code, extra = failure(err)
             timed_out = code in ("timeout", "read_timeout")
-            if extra.get("target_unloaded") or not (
+            if (extra.get("target_unloaded") and final_stands is None) or not (
                 isinstance(err, nav.NavRouteBlocked) or code in ("stalled", "path_not_found") or timed_out
             ):
                 raise
-            _check_landmark_interruption(ex, state, scope, epoch)
             after = state.refresh_status(ex.client, max_age_s=0)
-            _check_landmark_interruption(ex, state, scope, epoch)
-            _check_landmark_damage(st, after)
-            _check_landmark_travel(state, after, passive_geode=passive_geode)
+            check_interruption()
+            if field_travel and after.get("on_ground") is False:
+                after = _sample_landmark_landing(ex, state, after, check_interruption)
+                check_interruption()
+                if after.get("on_ground") is True:
+                    card_hit("C-1138", "航段超时或受阻后短时复读确认落地")
+            check_damage(st, after)
+            if check_status is not None:
+                check_status(after)
+            after = yield from guard(after)
+            pending = None
             if not final:
                 attempted.add(block_cell(target))
                 stalled_hops += 1
-                if stalled_hops < 2 and leg + 1 < _MAX_LEGS:
+                if stalled_hops < 2 and leg + 1 < max_legs:
                     card_hit("C-695", f"地标 {label} 中段受阻，排除航点后改走偏移航点")
                     st = after
                     continue
-            elif (failed_final is None and arrival_rng < 2 and leg + 1 < _MAX_LEGS
+            elif (failed_final is None and arrival_rng < 2 and leg + 1 < max_legs
                   and not (pinned_approach and exact)):
                 # A caller-pinned exact entry cannot be replaced by a nearby stance.
                 failed_final = block_cell(target)
@@ -365,10 +616,22 @@ def walk_to_landmark_anchor(
                 card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
             if not deep_final or failed_final is not None:
                 card_hit("C-695", f"地标 {label} 航段受阻，冷却锚点 {cell}")
-            raise _cool_landmark_route(state, after, cell, scope[0], label) from err
+            raise cool(after) from err
         after = state.refresh_status(ex.client, max_age_s=0)
-        _check_landmark_interruption(ex, state, scope, epoch)
-        _check_landmark_damage(st, after)
+        if (not final and after.get("on_ground") is not False
+                and block_cell(feet_pos(after)) == block_cell(target)):
+            # A verified hop is already complete, even if escape later backs away from it.
+            pending = None
+            next_leg = leg + 1
+            attempted.clear()
+            stalled_hops = 0
+        check_interruption()
+        check_damage(st, after)
+        pending = None
+        if buried is not None:
+            after = yield from guard(after)
+        if check_status is not None:
+            check_status(after)
         if direct and not deep_final and not exact:
             return
         st = after
@@ -380,17 +643,20 @@ def walk_to_landmark_anchor(
             return
         if final:
             if failed_final is not None:
-                _check_landmark_travel(state, st, passive_geode=passive_geode)
+                st = yield from guard(st)
                 card_hit("C-695", f"地标 {label} 补试末段仍未到达，冷却锚点 {cell}")
-                raise _cool_landmark_route(state, st, cell, scope[0], label)
+                raise cool(st)
             if surface:
                 raise nav.NavRouteBlocked("未到达深埋地标上方的开工站位")
             if deep_final:
-                _check_landmark_travel(state, st, passive_geode=passive_geode)
+                st = yield from guard(st)
                 card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
-                raise _cool_landmark_route(state, st, cell, scope[0], label)
+                raise cool(st)
+            if final_stands is not None:
+                raise cool(st)
             raise nav.NavRouteBlocked("地标末段未到达接近范围")
-        if distance - _horizontal_distance(cur, dest) < 1.0:
+        progress_end = math.dist(cur, anchor_dest) if follow_surface_grade else _horizontal_distance(cur, dest)
+        if progress_start - progress_end < 1.0:
             attempted.add(block_cell(target))
             if len(attempted) >= 2:
                 raise nav.NavRouteBlocked("地标分段导航连续两段无进展")
@@ -449,9 +715,10 @@ def _cave_connection(
 
 def approach_buried_structure(
     ex: Executor, state: State, st: dict, kind: str, target: Cell, *, excavate: bool,
+    force_descent: bool = False,
 ) -> Generator[dict, None, bool | None]:
     """None leaves normal landmark navigation in charge; a bool means the recorded route handled it."""
-    dim = _norm_dim(state)
+    dim = _landmark_dimension(state)
     if kind not in FINGERPRINTS or dim != "overworld":
         return None
     current = block_cell(feet_pos(st))
@@ -460,9 +727,15 @@ def approach_buried_structure(
         excavate and kind == "amethyst_geode" and target[1] < current[1] < GEODE_UNDERGROUND_Y
         and _horizontal_distance(current, target) <= _GEODE_DESCENT_RADIUS
     )
-    local_start = excavate and not (access and current in access[1]) and underground_start(ex, current, target)
-    cave_underground = kind in CAVE_LANDMARK_FINGERPRINTS and is_underground_in_mine(ex, state)
-    if not (cave_underground or local_geode_descent or local_start or access or is_buried(kind, st, target)):
+    covered = covered_landmark_mine(state, st)
+    cave_underground = kind in CAVE_LANDMARK_FINGERPRINTS and (covered or is_underground_in_mine(ex, state))
+    local_start = excavate and not (access and current in access[1]) and (
+        (cave_underground and target[1] <= current[1] and _horizontal_distance(current, target) <= 128)
+        or underground_start(ex, current, target)
+        or (kind == "stronghold" and is_underground_in_mine(ex, state) and _horizontal_distance(current, target) <= 128)
+    )
+    if not (cave_underground or local_geode_descent or local_start or access or is_buried(kind, st, target)
+            or (excavate and force_descent and target[1] < current[1])):
         return None
     passive_geode = excavate and kind == "amethyst_geode"
     travel = BuriedTravel(
@@ -473,7 +746,8 @@ def approach_buried_structure(
     if not access and not excavate and not cave_underground:
         card_hit("C-415", f"{kind} 未登记入口，后续技能不直走地下坐标")
         raise travel.blocked("地下地标尚未登记可安全通行的入口", route_failed=False)
-    travel.check(st)
+    current = yield from travel.ready(st)
+    st = state.st
     shaft = nearby_shaft_route(state, kind, target) if excavate and not access else ()
     path = access[1] if access else shaft
     if local_geode_descent and current not in path:
@@ -485,7 +759,7 @@ def approach_buried_structure(
     if cave_underground and current not in path and not local_geode_descent:
         connection, joins_path = _cave_connection(travel, current, target, path)
         if connection is None:
-            if local_start and target[1] < current[1] and not complete:
+            if local_start and target[1] <= current[1] and not complete:
                 # Preserve the existing covered descent without retreating to a shaft mouth.
                 path = ()
             else:
@@ -521,7 +795,7 @@ def approach_buried_structure(
                 )
                 if not result["ok"]:
                     raise travel.blocked(f"洞穴地标 {kind} 同层衔接受阻", route_failed=False) from result["error"]
-                current = travel.check(state.st)
+                current = yield from travel.ready(state.st)
                 if current != dest_cell:
                     raise travel.blocked(f"未确认到达 {kind} 同层落脚格", route_failed=False)
             if local_only:
@@ -535,7 +809,7 @@ def approach_buried_structure(
                 travel.require_dry_entry(entry)
                 yield from walk_to_landmark_anchor(
                     ex, state, st, target, label=kind, rng=0, approach=entry,
-                    before_leg=travel.check_budget, passive_geode=passive_geode,
+                    before_leg=travel.check_budget, buried=travel,
                 )
             moved = yield from travel.follow(state.st, path)
             if complete:
@@ -555,15 +829,28 @@ def approach_buried_structure(
         elif local_start:
             travel.require_dry_entry(current)
             route = [current]
+            if cave_underground and target[1] == current[1]:
+                card_hit("C-1079", f"{kind} 井下无已知衔接，在目标同层开路")
             card_hit("C-705", f"{kind} 从低处有顶板的干燥站位就地开挖")
         else:
+            if covered:
+                raise travel.blocked("封口矿道无地下接线，不为地标返表", route_failed=False)
             card_hit("C-415", f"{kind} 深埋地标改走地表入口")
-            yield from walk_to_landmark_anchor(
-                ex, state, st, target, label=kind, rng=0, surface=True, surface_support=travel.solid,
-                before_leg=travel.check_budget, passive_geode=passive_geode,
-            )
-            entry = travel.check(state.st)
-            if _horizontal_distance(entry, target) > _BURIED_ENTRY_RADIUS:
+            try:
+                yield from walk_to_landmark_anchor(
+                    ex, state, st, target, label=kind, rng=0, surface=True, surface_support=travel.solid,
+                    before_leg=travel.check_budget, buried=travel, cool_on_failure=False,
+                )
+            except (LandmarkRouteBlocked, nav.NavRouteBlocked) as err:
+                # When the exact overhead column is unreachable, keep the last dry tread nearby.
+                entry = yield from travel.ready(state.refresh_status(ex.client, max_age_s=0))
+                if (entry[1] <= target[1] or _horizontal_distance(entry, target) > _BURIED_ENTRY_RADIUS
+                        or not travel.has_dry_entry(entry)):
+                    raise _cool_landmark_route(state, state.st, target, dim, kind) from err
+                card_hit("C-1079", f"{kind} 地表末段不通，从已抵达的干燥近邻 {entry} 下掘")
+            else:
+                entry = travel.check(state.st)
+            if entry[1] <= target[1] or _horizontal_distance(entry, target) > _BURIED_ENTRY_RADIUS:
                 raise travel.blocked("未到达地标正上方 8 格")
             if not travel.has_dry_entry(entry):
                 neighbor = yield from _recover_surface_entry(travel, entry, target)
@@ -571,6 +858,8 @@ def approach_buried_structure(
                     raise travel.blocked(f"结构入口净空或承重不安全: {entry}")
                 entry = neighbor
             route = [entry]
+            if not access and not shaft:
+                card_hit("C-1079", f"{kind} 无登记入口或相近矿井，在干燥地表站位 {entry} 开挖阶梯")
         anchor = access[0] if access and path else target
         if kind in CAVE_LANDMARK_FINGERPRINTS:
             card_hit("C-696", f"{kind} 已确认开凿站位，开始{'同层平推' if route[-1][1] <= anchor[1] else '阶梯下掘'}")
@@ -593,6 +882,35 @@ def approach_buried_structure(
         raise travel.blocked(str(err)) from err
 
 
+def walk_or_excavate_landmark(
+    ex: Executor, state: State, st: dict, cell: Cell, *, label: str, rng: int, approach: Cell | None = None,
+    dig_kind: str | None = None, passive_geode: bool = False, resume_key: str | None = None,
+) -> Generator[dict, None, bool]:
+    """Try a normal route, but defer its cooldown while a downhill dig is possible."""
+    dim, scope, epoch = _landmark_dimension(state), state.world_scope(), ex._preempt_epoch
+    may_dig = dig_kind in FINGERPRINTS and dim == "overworld" and feet_pos(st)[1] > cell[1]
+    try:
+        yield from walk_to_landmark_anchor(
+            ex, state, st, cell, label=label, rng=rng, approach=approach, passive_geode=passive_geode,
+            cool_on_failure=not may_dig, resume_key=resume_key,
+        )
+    except Replan as err:
+        if not may_dig or not (isinstance(err, LandmarkRouteBlocked) or is_buried_route_failure(err)):
+            raise
+        after = state.refresh_status(ex.client, max_age_s=0)
+        pause = lambda: Replan(_SAFETY_PAUSE)
+        _check_landmark_interruption(ex, state, scope, epoch, pause)
+        _check_landmark_damage(st, after, pause)
+        if feet_pos(after)[1] > cell[1]:
+            card_hit("C-1079", f"{dig_kind} 直达路线受阻，先尝试开凿阶梯再冷却")
+            entered = yield from approach_buried_structure(ex, state, after, dig_kind, cell, excavate=True,
+                                                          force_descent=True)
+            if entered is not None:
+                return entered
+        raise _cool_landmark_route(state, after, cell, dim, label) from err
+    return True
+
+
 def goto_known_landmark_or_biome(
     ex: Executor,
     state: State,
@@ -602,8 +920,10 @@ def goto_known_landmark_or_biome(
     min_dist: float = 8.0,
     max_distance: float = math.inf,
     try_alternate_anchors: bool = False,
-    allow_excavate: bool = False,
+    allow_excavate: bool = True,
     only_anchor: Cell | None = None,
+    resume_key: str | None = None,
+    respect_region_cooldown: bool = True,
 ) -> Generator[dict, None, bool]:
     """L2 原语：若当前维度台账已记录目标地标或群系锚点，导航至最近锚点并返回 `True`。
 
@@ -614,16 +934,38 @@ def goto_known_landmark_or_biome(
     - 远距使用已确认可站立的航点，每次移动都先 yield，再复查状态。
     - 有可导航锚点但出行门槛不满足时挂起当前目标，而非回报未找到锚点。
     - 分段无干燥航点或确认受阻时冷却锚点和同簇近邻；允许备选时每簇只试一个锚点，最多尝试三簇。
-    - 同区块重试受阻地标前检查 120 秒冷却；本次导航仍可尝试备选锚点。
-    - 仅在 `allow_excavate=True` 时允许为已识别的地下地标开凿未登记通路。
+    - 同区块重试前检查 120 秒冷却；已按锚点独立管理回退的调用方可关闭区域门槛。
+    - 地下锚点默认可开凿；`allow_excavate=False` 的调用者只使用已经验证的通路。
     """
     st = state.refresh_status(ex.client, max_age_s=0)
-    label_check = kinds if isinstance(kinds, str) else ",".join(str(k) for k in kinds)
-    if st.get("pos"):
-        key, chunk = _landmark_region(state, st, label_check)
-        if memo_for(state).is_region_blocked(key, chunk):
-            card_hit("C-546", f"本区块仍在冷却，跳过 {label_check} 地标重试")
-            raise LandmarkRouteBlocked(label_check, cooling=True)
+    label_check = _landmark_label(kinds)
+
+    def buried_kind_for(dim: str, cell: Cell) -> str | None:
+        if dim == "overworld":
+            for req in label_check.replace("|", ",").split(","):
+                tag = bare(req).strip().lower()
+                kind = "lush_caves" if allow_excavate and tag == "axolotl" else tag
+                if kind in FINGERPRINTS and (
+                    cell in _collect_anchor_cells(state, tag, dimension=dim)
+                    or access_route(state, block_cell(feet_pos(st)), kind, cell, partial=allow_excavate) is not None
+                ):
+                    if tag != kind:
+                        card_hit("C-696", "使用美西螈锚点查找繁茂洞穴通路")
+                    return kind
+        return None
+
+    if (saved := pending_landmark_route(state, resume_key, label_check)) is not None:
+        if only_anchor is None or only_anchor == saved.anchor:
+            dim = _landmark_dimension(state)
+            return (yield from walk_or_excavate_landmark(
+                ex, state, st, saved.anchor, label=label_check, rng=rng,
+                dig_kind=buried_kind_for(dim, saved.anchor) if allow_excavate else None,
+                passive_geode=allow_excavate and label_check == "amethyst_geode" and dim == "overworld",
+                resume_key=resume_key,
+            ))
+    if respect_region_cooldown and landmark_route_cooling(state, st, label_check, memo_for(state)):
+        card_hit("C-546", f"本区块仍在冷却，跳过 {label_check} 地标重试")
+        raise LandmarkRouteBlocked(label_check, cooling=True)
     tried: set[Cell] = set()
     blocked = None
     failed_clusters = 0
@@ -636,28 +978,19 @@ def goto_known_landmark_or_biome(
         if geode_attempt:
             scope, epoch = state.world_scope(), ex._preempt_epoch
             hp, hurt_at = st.get("health", 20.0), state.last_hurt_at
+        buried_kind = buried_kind_for(*anchor)
         try:
-            if anchor[0] == "overworld":
-                for req in label_check.replace("|", ",").split(","):
-                    tag = bare(req).strip().lower()
-                    kind = "lush_caves" if allow_excavate and tag == "axolotl" else tag
-                    if kind in FINGERPRINTS and (
-                        anchor[1] in memo_for(state).landmarks(tag)
-                        or access_route(state, block_cell(feet_pos(st)), kind, anchor[1],
-                                        partial=allow_excavate) is not None
-                    ):
-                        if allow_excavate:
-                            card_hit("C-695", f"地标 {kind} 启用地下通路开凿")
-                        if tag != kind:
-                            card_hit("C-696", "使用美西螈锚点查找繁茂洞穴通路")
-                        entered = yield from approach_buried_structure(
-                            ex, state, st, kind, anchor[1], excavate=allow_excavate,
-                        )
-                        if entered is not None:
-                            return entered
-            yield from walk_to_landmark_anchor(
-                ex, state, st, anchor[1], label=label_check, rng=rng, passive_geode=geode_attempt,
-            )
+            if buried_kind is not None:
+                entered = yield from approach_buried_structure(
+                    ex, state, st, buried_kind, anchor[1], excavate=allow_excavate,
+                )
+                if entered is not None:
+                    return entered
+            return (yield from walk_or_excavate_landmark(
+                ex, state, st, anchor[1], label=label_check, rng=rng,
+                dig_kind=buried_kind if allow_excavate else None, passive_geode=geode_attempt,
+                resume_key=resume_key,
+            ))
         except LandmarkRouteBlocked as err:
             if not try_alternate_anchors:
                 raise
@@ -691,11 +1024,9 @@ def goto_known_landmark_or_biome(
                             retry_after_s=_GEODE_INTERRUPTION_COOLDOWN_S,
                         ) from err
             raise
-        else:
-            return True
     if blocked is not None:
         raise blocked
-    if allow_excavate and (dim := _norm_dim(state)) == "overworld":
+    if allow_excavate and (dim := _landmark_dimension(state)) == "overworld":
         tags = (bare(req).strip().lower() for req in label_check.replace("|", ",").split(","))
         kind = next(("lush_caves" if tag == "axolotl" else tag
                      for tag in tags if tag in FINGERPRINTS or tag == "axolotl"), None)

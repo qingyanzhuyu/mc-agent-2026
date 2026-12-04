@@ -329,13 +329,13 @@ class LandmarkRouteRecoveryTests(unittest.TestCase):
         self.assertEqual(state.pos, [16.5, 64.0, -0.5])
         self.assertFalse(memo.is_blocked(target, category="landmark"))
 
-    def test_stalled_middle_leg_that_costs_health_does_not_retry_or_cool(self):
+    def test_stalled_middle_leg_with_heavy_damage_does_not_retry_or_cool(self):
         world, ex, state, memo, _ = self.session(
             self.target, blocks={(27, 63, 0): "stone", (27, 63, -1): "stone"},
         )
 
         def stall_and_take_damage(*args, **kwargs):
-            world.st["health"] -= 1
+            world.st["health"] -= 4
             raise ApiError("stalled", "stalled_early")
 
         with patch.object(world, "move_to", side_effect=stall_and_take_damage) as move:
@@ -363,12 +363,12 @@ class BuriedLandmarkCooldownTests(unittest.TestCase):
         memo.record_landmark(self.kind, self.target)
         return ex, state, memo, clock
 
-    def test_goto_only_opens_unregistered_buried_access_when_excavation_is_allowed(self):
+    def test_explicit_excavation_opt_out_preserves_unregistered_ground(self):
         cut = (3, 64, 0)
         ex, state, _, clock = self.session({(2, 63, 0): "stone", (3, 62, 0): "stone", cut: "stone"})
         with patch("time.monotonic", clock):
             with self.assertRaisesRegex(EnvBlocked, "尚未登记"):
-                drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
+                drive(goto_known_landmark_or_biome(ex, state, self.kind, allow_excavate=False), ex)
             with self.assertRaisesRegex(EnvBlocked, "冷却"):
                 drive(goto_known_landmark_or_biome(ex, state, self.kind, allow_excavate=True), ex)
             self.assertEqual(ex.client.blocks[cut], "stone")
@@ -376,7 +376,7 @@ class BuriedLandmarkCooldownTests(unittest.TestCase):
             clock.advance(90.0)
             # The first tread is safe, but the void below it rules out further descent.
             with self.assertRaisesRegex(EnvBlocked, "缺少承重"):
-                drive(goto_known_landmark_or_biome(ex, state, self.kind, allow_excavate=True), ex)
+                drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
         self.assertNotIn(cut, ex.client.blocks)
         self.assertEqual(state.pos, [3.5, 63.0, 0.5])
 

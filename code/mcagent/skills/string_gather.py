@@ -206,10 +206,12 @@ def _web_reachable(ex, st, cell):
 
 def _stand_near(ex, st, anchor, *, reach_web):
     x, y, z = anchor
-    for dy in (0, -1):
+    for dy in ((0, -1, -2) if reach_web else (0, -1)):
         for dx, dz in _CARDINAL:
             dest = _hop_center((x + dx, y + dy, z + dz))
             if _standable_cell(ex, dest) and (not reach_web or _web_reachable(ex, {**st, "pos": dest}, anchor)):
+                if dy == -2:
+                    card_hit("C-1060", "顶层蜘蛛网下两格找到安全且可砍网的站位")
                 return dest
     return None
 

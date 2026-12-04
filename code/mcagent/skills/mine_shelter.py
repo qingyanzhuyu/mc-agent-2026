@@ -1,30 +1,32 @@
 """Seal a recorded mine tread and keep excavation on the enclosed side of its plugs."""
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import chain
 from time import monotonic
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import Replan, is_mine_night_window
 from .base import rec
+from .block_table import BLOCK_TABLE
 from .camp_plan import is_protected_cell
 from .diamond_site import DIAMOND_ORES
-from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability
-from .mine_return import is_in_known_mine, recorded_mine_waypoints
-from .mine_shaft import DIAMOND_LAYER_Y, branch_mine_level, saved_shaft_route
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability
+from .mine_return import _stair_edge, is_in_known_mine, recorded_mine_waypoints
+from .mine_shaft import IRON_LAYER_Y, branch_mine_level, saved_shaft_route
 from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, MineStepUnsafe, dry_footing, matches_fluid, mine_step,
-    prepare_mining_pick,
 )
 from .nav import overlaps_player_aabb
 from .night_shelter import (
-    DEEP_MINE_WORK_CLEARANCE, _box_solid, _is_solid_stable, deep_sealed_mine, hostile_clear, is_night_shelter_window,
+    DEEP_MINE_NO_FOOD_MINE_FLOOR, DEEP_MINE_WORK_CLEARANCE, DEEP_MINE_WORK_MAX_Y, DEEP_MINE_WORK_MIN_FOOD,
+    _box_solid, _is_solid_stable, deep_sealed_mine, hostile_clear, is_night_shelter_window,
     safe_for_night_work, shelter_at_stance, shelter_hazard,
 )
-from .ore_ledger import mine_reachable_ores_and_record
+from .ore_ledger import IRON_OR_BETTER_PICK_ORDER, mine_reachable_ores_and_record
 from .shelter_terrain import needs_dry_state, shelter_blocks
-from .sightline import block_cell, can_reach_block
+from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .surface_return import confirmed_surface, has_surface_exemption
 from .voxel_cache import track_local_mutation
 from .world_memo import memo_for
 
@@ -33,6 +35,23 @@ MINE_WORK_MIN_FOOD = 18
 _BUILDING_BLOCK = 'cobblestone'
 _AIR = AIR - {'void_air'}
 _STONE_PICK = frozenset({'stone_pickaxe'})
+_REFUGE_PICKS = frozenset(PICKAXE_ORDER)
+_IRON_DESCENT_START_Y = 24
+_DIAMOND_DESCENT_START_Y = -16
+_SEALED_DIAMOND_Y = -54
+_SIDE_WALL_UNSAFE = '矿道横向存在未确认实体的侧壁或液体'
+
+
+class MineSealUnavailable(Replan):
+    """The full seal was rejected before placing any blocks."""
+
+
+class _UnsafeSideWall(MineSealUnavailable):
+    pass
+
+
+class _WideSideOpening(MineSealUnavailable):
+    pass
 
 
 def _up(cell, n=1):
@@ -56,21 +75,38 @@ def _air(block):
 
 def mine_night_site(state, st, *, shaft_only=False):
     """Return the uphill neighbor on an actual recorded route, not a depth-only hint."""
-    if (not isinstance(st, Mapping) or not is_night_shelter_window(st) or st.get('on_ground') is not True
-            or not st.get('pos') or state.world_scope()[0] != 'overworld'
-            or not is_in_known_mine(state, st['pos'], recorded_only=True)):
+    match = _mine_night_route(state, st, shaft_only=shaft_only)
+    if match is not None:
+        route, i = match
+        return block_cell(route[i - 1])
+    return None
+
+
+def _surface_blocks_seal(state, cell):
+    if confirmed_surface(state) == cell or has_surface_exemption(state, cell):
+        card_hit("C-1031", "已确认返表落点或其露天邻域，跳过矿道封口")
+        return True
+    return False
+
+
+def _mine_night_route(state, st, *, shaft_only=False):
+    if (not isinstance(st, Mapping) or not is_mine_night_window(st) or st.get('on_ground') is not True
+            or not st.get('pos') or state.world_scope()[0] != 'overworld'):
         return None
     here = block_cell(st['pos'])
+    if _surface_blocks_seal(state, here):
+        return None
+    if not is_in_known_mine(state, st['pos'], recorded_only=True):
+        return None
     routes = () if shaft_only else recorded_mine_waypoints(state)
     if shaft := saved_shaft_route(memo_for(state).get_mine_shaft()):
         routes = chain((shaft,), routes)
     for route in routes:
         prev = None
-        for wp in route:
+        for i, wp in enumerate(route):
             cell = block_cell(wp)
-            if (cell == here and prev is not None and 0 <= prev[1] - here[1] <= 1
-                    and abs(prev[0] - here[0]) + abs(prev[2] - here[2]) == 1):
-                return prev
+            if cell == here and prev is not None and _stair_edge(prev, here):
+                return route, i
             prev = cell
     return None
 
@@ -85,8 +121,27 @@ def _picks(state, uses, allowed=STONE_OR_BETTER_PICKS):
                      and (stack_remaining_durability(held if name == held_name else row) or 0) >= uses)
 
 
+def mine_plug_pick(state, uses=1):
+    # Cobblestone plugs don't require the tier used to harvest the surrounding ores.
+    available = _picks(state, uses, PICKAXE_ORDER)
+    return next((pick for pick in PICKAXE_ORDER if pick in available), None)
+
+
+def mine_needs_dusk_resupply(state, st):
+    """Avoid closing a mine before dark if hunger would prevent all sealed work."""
+    if not is_mine_night_window(st) or is_night_shelter_window(st) or not (pos := st.get('pos')):
+        return False
+    floor = DEEP_MINE_WORK_MIN_FOOD if pos[1] < DEEP_MINE_WORK_MAX_Y else MINE_WORK_MIN_FOOD
+    if st.get('food', 0) >= floor:
+        return False
+    from ..loop.starter_skills import best_food
+
+    return best_food(state) is None
+
+
 def can_seal_mine(state, st):
-    return (isinstance(st, Mapping) and is_night_shelter_window(st) and st.get('on_ground') is True
+    return (isinstance(st, Mapping) and is_mine_night_window(st) and st.get('on_ground') is True
+            and not mine_needs_dusk_resupply(state, st)
             and not mine_shelter_retreat(state, st)
             and state.count(_BUILDING_BLOCK) > 0 and bool(_picks(state, 1))
             and safe_for_night_work(state, st, clear_dist=12.0, min_hp=0)
@@ -113,7 +168,7 @@ def mine_work_scope(goal, info):
 
 def mine_transition_relog_protected(state, st):
     info = mine_shelter_at_stance(state, st)
-    return (info is not None and not info.get('retreat') and not info.get('building')
+    return (info is not None and not any(info.get(k) for k in ('retreat', 'building', 'refuge_only'))
             and (info.get('opening') or (info.get('pending_cut') and hostile_clear(st, 12.0)))
             and not mine_shelter_hazard(state, st, info) and not shelter_hazard(state, st))
 
@@ -137,12 +192,12 @@ def check_mine_seals(ex, state, info):
     return True
 
 
-def mine_work_safe(state, st, info):
+def mine_work_safe(state, st, info, *, in_place=False):
     return (not any(info.get(k) for k in ('opening', 'building', 'pending_cut', 'retreat'))
-            and state.is_in_sealed_shelter() and is_night_shelter_window(st)
+            and state.is_in_sealed_shelter() and is_mine_night_window(st)
             and st.get('on_ground') is True
             and (st.get('food', 0) >= MINE_WORK_MIN_FOOD or deep_sealed_mine(state, st))
-            and safe_for_night_work(state, st, clear_dist=12.0))
+            and safe_for_night_work(state, st, clear_dist=12.0, in_place=in_place))
 
 
 def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS):
@@ -151,33 +206,61 @@ def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS):
             and bool(_picks(state, info['exit_pick_uses'] + 1, picks)))
 
 
-def mine_work_candidates(state, st, info):
-    if deep_sealed_mine(state, st) and mine_work_safe(state, st, info):
-        from .shelter_work import SmeltShelterIron
+def _descent_target(state, info, y):
+    # Entry thresholds only start a stair; keep following it across later dispatches.
+    committed = info.get('descent_target_y')
+    if (y > _SEALED_DIAMOND_Y and (y > _DIAMOND_DESCENT_START_Y or committed == _SEALED_DIAMOND_Y)
+            and _picks(state, info['exit_pick_uses'] + 1, IRON_OR_BETTER_PICK_ORDER)):
+        return _SEALED_DIAMOND_Y
+    if y > _IRON_DESCENT_START_Y or (y > IRON_LAYER_Y and committed is not None):
+        return IRON_LAYER_Y
+    return None
 
-        if state.count('raw_iron') or info.get('work_stations'):
+
+def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8):
+    stations = info.get('work_stations') or {}
+    static_safe = mine_work_safe(state, st, info, in_place=True)
+    bucket = False
+    if static_safe:
+        from .iron_gear import _can_craft
+        from .pick_budget import bucket_kit_priority
+        from .shelter_work import SmeltShelterIron, _gear_candidates
+
+        if state.count('raw_iron') or stations:
             yield SmeltShelterIron.name, {}
+        bucket = (st['food'] >= DEEP_MINE_NO_FOOD_MINE_FLOOR
+                  and bucket_kit_priority(state) and _can_craft("bucket", state, info))
+        if bucket:
+            yield "craft_iron_gear", {"item": "bucket"}
     if mine_work_ready(state, st, info):
-        if block_cell(st['pos'])[1] <= -16 and state.count('diamond') < 4:
-            yield 'mine_diamond', {'count': 4}
-        if state.count('raw_iron') < 8:
-            yield 'smelt_iron', {}
+        y = block_cell(st['pos'])[1]
+        if state.count('diamond') < diamond_count and (
+                y <= _DIAMOND_DESCENT_START_Y or _descent_target(state, info, y) == _SEALED_DIAMOND_Y):
+            yield 'mine_diamond', {'count': diamond_count}
+        if state.count('raw_iron') < iron_count:
+            yield 'smelt_iron', {} if iron_count == 8 else {'count': iron_count}
+    if (static_safe and st['food'] < DEEP_MINE_WORK_MIN_FOOD and not info.get('craft_worksite_blocked')
+            and (table := stations.get('crafting_table')) is not None
+            and eye_to_block_dist(st, table) <= STATION_EYE_REACH):
+        for skill, args in _gear_candidates(state, has_table=True):
+            if not bucket or args['item'] != 'bucket':
+                yield skill, args
 
 
 def _can_place_from(ex, st, cell, *, cache=None):
     return not overlaps_player_aabb(st['pos'], cell) and can_reach_block(ex, st, cell, cache=cache)
 
 
-def _place(ex, state, st, cell):
+def _place(ex, state, st, cell, item=_BUILDING_BLOCK):
     if is_protected_cell(cell) or not _can_place_from(ex, st, cell):
         raise Replan('矿道封口格不可原地安全触达')
     with track_local_mutation(ex, state, cell, kind='place', dimension='overworld'):
-        result = ex.place(_BUILDING_BLOCK, pos=list(cell), stop_on=('hurt', 'death'), retries=0)
-    yield rec('place', result, pos=list(cell), item=_BUILDING_BLOCK)
+        result = ex.place(item, pos=list(cell), stop_on=('hurt', 'death'), retries=0)
+    yield rec('place', result, pos=list(cell), item=item)
     if result.get('interrupted_by') or result.get('dimension_changed'):
         raise Replan('矿道封口受到安全中断')
-    if bare(_read(ex, (cell,))[cell].get('name')) != _BUILDING_BLOCK:
-        raise Replan('未确认矿道圆石封口落位')
+    if bare(_read(ex, (cell,))[cell].get('name')) != item:
+        raise Replan('未确认矿道封口落位')
 
 
 def _mark_retreat(state, info):
@@ -188,6 +271,32 @@ def _avoid_reseal(state, root):
     memo_for(state).mark_unreachable(root, category='mine_shelter', error_code='unsafe_enclosure')
 
 
+@contextmanager
+def _building_seal(state, info, rear_plugs):
+    scope, root = info['scope'], info['pos']
+    memo_for(state).record_mine_shelter_exit(scope, root, rear_plugs)
+    state.set_sealed_shelter({**info, 'building': True})
+    built = False
+    try:
+        yield
+        built = True
+    finally:
+        if state.world_scope() == scope:
+            if built:
+                state.set_sealed_shelter(info)
+            else:
+                _mark_retreat(state, info)
+
+
+def _solid_side(block):
+    info = BLOCK_TABLE.get(bare(block.get('name')))
+    return info is not None and info.collision == 'block' and not info.transparent and _is_solid_stable(block)
+
+
+def _tread_center(cell):
+    return [cell[0] + 0.5, float(cell[1]), cell[2] + 0.5]
+
+
 def _seal_plan(ex, state, root, rear):
     """Validate the enclosure independently of the player's sub-block position."""
     x, y, z = root
@@ -196,41 +305,90 @@ def _seal_plan(ex, state, root, rear):
     sides = tuple((x + a, h, z + b) for a, b in CARDINALS for h in levels)
     column = tuple(_up(root, k) for k in (-1, 0, 1, 2, 3))
     exit_col = tuple(_up(rear, k) for k in (-1, 0, 1))
-    snap = _read(ex, (*column, *sides, *exit_col))
+    lateral = ((-dz, dx), (dz, -dx))
+    side_floors = tuple((x + a, y - 1, z + b) for a, b in lateral)
+    snap = _read(ex, (*column, *sides, *exit_col, *side_floors))
     height = 3 if _air(snap[column[3]]) else 2
     air = column[1:1 + height]
     if (not all(_air(snap[p]) for p in air) or not _is_solid_stable(snap[column[0]])
             or not _is_solid_stable(snap[column[1 + height]]) or not _is_solid_stable(snap[exit_col[0]])
             or not all(_air(snap[p]) for p in exit_col[1:])):
-        raise Replan('矿道封口前未确认干燥地板、顶板及原路出口')
+        raise MineSealUnavailable('矿道封口前未确认干燥地板、顶板及原路出口')
     walls = []
-    for a, b in ((dx, dz), (-dx, -dz), (-dz, dx), (dz, -dx)):
+    for a, b in ((dx, dz), (-dx, -dz), *lateral):
+        is_side = (a, b) in lateral
         holes = []
         for h in levels[:height]:
             cell = x + a, h, z + b
-            if _is_solid_stable(snap[cell]):
+            if (_solid_side if is_side else _is_solid_stable)(snap[cell]):
                 continue
-            if not _air(snap[cell]) or (a, b) not in ((dx, dz), (-dx, -dz)):
-                raise Replan('矿道横向存在未确认实体的侧壁或液体')
+            if not _air(snap[cell]):
+                raise _UnsafeSideWall(_SIDE_WALL_UNSAFE)
             holes.append(cell)
-        if len(holes) > 2:
-            raise Replan('矿道开口高于两格，不能安全封堵')
         walls.append(tuple(holes))
     rear_plugs, front_plugs = walls[:2]
-    plugs = rear_plugs + front_plugs
-    if (not rear_plugs or state.count(_BUILDING_BLOCK) < len(plugs) or not _picks(state, len(plugs))
+    side_plugs = walls[2] + walls[3]
+    if len(side_plugs) > 2:
+        raise _WideSideOpening(_SIDE_WALL_UNSAFE)
+    if len(rear_plugs) > 2 or len(front_plugs) > 2:
+        raise MineSealUnavailable('矿道开口高于两格，不能安全封堵')
+    for cell in side_plugs:  # From bottom to top; a lower plug can support the next one.
+        below = _up(cell, -1)
+        if below not in side_plugs and not _solid_side(snap[below]):
+            if not _air(snap[below]):
+                raise _UnsafeSideWall(_SIDE_WALL_UNSAFE)
+            raise MineSealUnavailable(_SIDE_WALL_UNSAFE)
+    plugs = front_plugs + side_plugs + rear_plugs
+    reserve = 4 if side_plugs else 0
+    if (not rear_plugs or state.count(_BUILDING_BLOCK) < len(plugs) + reserve or not _picks(state, len(plugs))
             or any(is_protected_cell(p) for p in plugs)):
-        raise Replan('圆石、可拆出口耐久或可放置开口不足，保留原矿道')
-    return air, rear_plugs, front_plugs, (-dz, dx), snap
+        raise MineSealUnavailable('圆石、可拆出口耐久或可放置开口不足，保留原矿道')
+    return air, rear_plugs, front_plugs, side_plugs, lateral[0], snap
+
+
+def _dry_retreat_step(ex, origin, dest):
+    floor = _up(dest, -1)
+    clearance = (dest, _up(dest))
+    if dest[1] > origin[1]:
+        clearance += (_up(origin, 2),)
+    snap = _read(ex, (floor, *clearance))
+    return _solid_side(snap[floor]) and all(_air(snap[p]) for p in clearance)
+
+
+def _seal_retreat(ex, state, st, route, index):
+    """Probe at most two treads uphill on the same route before taking a step."""
+    path = []
+    origin = block_cell(route[index])
+    for i in range(index - 1, max(0, index - 3), -1):
+        dest, rear = block_cell(route[i]), block_cell(route[i - 1])
+        if _surface_blocks_seal(state, dest):
+            break
+        if not _stair_edge(dest, origin) or not _dry_retreat_step(ex, origin, dest):
+            break
+        path.append(dest)
+        origin = dest
+        if not _stair_edge(rear, dest):
+            break
+        try:
+            _, rear_plugs, front_plugs, side_plugs, _, snap = _seal_plan(ex, state, dest, rear)
+        except _UnsafeSideWall:
+            break
+        except MineSealUnavailable:
+            continue
+        centered = {**st, 'pos': _tread_center(dest)}
+        if all(_can_place_from(ex, centered, p, cache=snap) for p in (*front_plugs, *side_plugs, *rear_plugs)):
+            return path, rear
+    return (), None
 
 
 def seal_mine(ex, state, st):
-    """Close only the two ends of the recorded route; prove all other faces solid."""
+    """Close a recorded mine tread while preserving a verified uphill exit."""
     state.refresh_inventory(ex.client)
-    if not can_seal_mine(state, st):
+    if not can_seal_mine(state, st) or (match := _mine_night_route(state, st)) is None:
         raise Replan('当前不满足就地封矿道条件')
-    rear = mine_night_site(state, st)
-    root = block_cell(st['pos'])
+    route, index = match
+    rear = block_cell(route[index - 1])
+    root = start = block_cell(st['pos'])
     scope, epoch = state.world_scope(), ex._preempt_epoch
 
     def live_stance():
@@ -238,7 +396,7 @@ def seal_mine(ex, state, st):
         if (state.world_scope() != scope or ex._preempt_epoch != epoch
                 or (state.safety_intent or {}).get('severity') == 'urgent'
                 or not live.get('pos') or block_cell(live['pos']) != root
-                or not is_night_shelter_window(live) or live.get('on_ground') is not True
+                or not is_mine_night_window(live) or live.get('on_ground') is not True
                 or not safe_for_night_work(state, live, clear_dist=12.0, min_hp=0)):
             raise Replan('封矿道期间站位、时段或敌情变化')
         return live
@@ -247,20 +405,40 @@ def seal_mine(ex, state, st):
         _avoid_reseal(state, root)
         card_hit('C-646', '未证实矿道可封且可拆，保留原路撤离')
 
-    center = [root[0] + 0.5, float(root[1]), root[2] + 0.5]
+    center = _tread_center(root)
     recentered = False
     while True:
         try:
-            air, rear_plugs, front_plugs, heading, snap = _seal_plan(ex, state, root, rear)
-        except Replan:
+            air, rear_plugs, front_plugs, side_plugs, heading, snap = _seal_plan(ex, state, root, rear)
+        except _WideSideOpening:
+            path, new_rear = _seal_retreat(ex, state, st, route, index) if root == start else ((), None)
+            if not path:
+                reject_plan()
+                raise
+            for dest in path:
+                live_stance()
+                if not _dry_retreat_step(ex, root, dest):
+                    raise Replan('回退落脚不再干燥可站')
+                center = _tread_center(dest)
+                result = ex.move_to(pos=center, rng=0, timeout=4.0, retries=0, stop_on=('hurt', 'death'))
+                yield rec('move_to', result, pos=center, reason='mine_seal_backtrack')
+                if result.get('interrupted_by') or result.get('dimension_changed'):
+                    raise Replan('矿道封口回退受到安全中断')
+                root = dest
+                st = live_stance()
+            rear = new_rear
+            recentered = False
+            card_hit('C-976', '侧口超过两格，沿记录矿道回退到可封断面')
+            continue
+        except MineSealUnavailable:
             reject_plan()
             raise
-        plugs = rear_plugs + front_plugs
+        plugs = front_plugs + side_plugs + rear_plugs
         if all(_can_place_from(ex, st, p, cache=snap) for p in plugs):
             break
         if recentered or max(abs(st['pos'][i] - center[i]) for i in (0, 2)) <= 0.12:
             reject_plan()
-            raise Replan('站位无法安全触达封口，保留原矿道')
+            raise MineSealUnavailable('站位无法安全触达封口，保留原矿道')
         live_stance()
         try:
             result = ex.move_to(pos=center, rng=0, timeout=4.0, retries=0, stop_on=('hurt', 'death'))
@@ -278,24 +456,23 @@ def seal_mine(ex, state, st):
 
     # Keep the ascent free until the far wall is closed. Record partial construction before the first action.
     info = {'kind': KIND, 'scope': scope, 'dim': 'overworld', 'pos': root, 'cap': rear_plugs[-1],
-            'mine_cells': {root: None}, 'work_air': air, 'exit_cells': (rear,), 'building': True,
-            'exit_pick_uses': len(plugs), 'exit_plan': {'seal_cells': plugs}, 'breach_plugs': (),
+            'mine_cells': {root: None}, 'work_air': air, 'exit_cells': (rear,),
+            'exit_pick_uses': len(plugs), 'exit_plan': {'seal_cells': rear_plugs + front_plugs + side_plugs},
+            'breach_plugs': (),
             'heading': heading, 'entered_at': monotonic()}
-    memo_for(state).record_mine_shelter_exit(scope, root, rear_plugs)
-    state.set_sealed_shelter(info)
-    built = False
-    try:
-        for cell in (*front_plugs, *rear_plugs):
+    with _building_seal(state, info, rear_plugs):
+        for cell in plugs:
             live = live_stance()
-            if not _air(_read(ex, (cell,))[cell]):
+            is_side = cell in side_plugs
+            below = _up(cell, -1)
+            blocks = _read(ex, (cell, below) if is_side else (cell,))
+            if not _air(blocks[cell]):
                 raise Replan('计划封堵的开口已变化')
+            if is_side and not _solid_side(blocks[below]):
+                raise Replan('侧向封口失去实心支撑')
             yield from _place(ex, state, live, cell)
-        built = True
-    finally:
-        if not built and state.world_scope() == scope:
-            _mark_retreat(state, info)
-    del info['building']
-    state.set_sealed_shelter(info)
+            if side_plugs and cell == side_plugs[-1]:
+                card_hit('C-976', '圆石补齐有支撑的一至两格纯空气侧口')
     state.refresh_inventory(ex.client)
     card_hit('C-646', '确认自家矿道前后封口，留在地下过夜')
 
@@ -368,9 +545,10 @@ def open_mine_shelter(ex, state, info):
         yield from _move_inside(ex, state, info, here)
     tread = info['exit_cells'][0]
     floor, head = _up(tread, -1), _up(tread)
+    materials = info['exit_plan'].get('materials', {})
     exit_blocks = _read(ex, (floor, tread, head))
     if (not _is_solid_stable(exit_blocks[floor]) or not all(
-        _air(exit_blocks[p]) or (p in rear and bare(exit_blocks[p].get('name')) == _BUILDING_BLOCK)
+        _air(exit_blocks[p]) or (p in rear and bare(exit_blocks[p].get('name')) == materials.get(p, _BUILDING_BLOCK))
         for p in (tread, head)
     )):
         raise Replan('记录的上行出口不再干燥可通行')
@@ -379,14 +557,20 @@ def open_mine_shelter(ex, state, info):
         block = _read(ex, (cell,))[cell]
         if _air(block):
             continue  # May have been opened before a preemption.
-        if bare(block.get('name')) != _BUILDING_BLOCK or is_protected_cell(cell):
-            raise Replan('记录出口的圆石已变化，不拆未知块')
+        if bare(block.get('name')) != materials.get(cell, _BUILDING_BLOCK) or is_protected_cell(cell):
+            raise Replan('记录的矿道封口材料已变化，不拆未知块')
         state.refresh_inventory(ex.client)
-        pick = yield from prepare_mining_pick(ex, state, allowed=_picks(state, 1))
+        pick = mine_plug_pick(state)
         st = state.refresh_status(ex.client, max_age_s=0)
         if (state.world_scope() != scope or not st.get('pos') or block_cell(st['pos']) != root
                 or not can_reach_block(ex, st, cell)):
             raise Replan('返回矿道出口时站位或视线变化')
+        if pick is None:
+            # Only dismantle the verified plug; no harvest is needed to leave.
+            pick = 'hand'
+            card_hit('C-1083', '无可用镐，不换主手拆已核验的矿道封口')
+        elif pick not in STONE_OR_BETTER_PICKS:
+            card_hit('C-1083', f'以 {pick} 拆已核验的矿道封口')
         with track_local_mutation(ex, state, cell, kind='dig', dimension='overworld'):
             result = ex.dig(list(cell), tool=pick, collect=False, stop_on=('hurt', 'death'), retries=0)
         yield rec('dig', result, pos=list(cell))
@@ -399,17 +583,25 @@ def open_mine_shelter(ex, state, info):
 
 
 def mine_shelter_retreat(state, st):
-    return bool(is_night_shelter_window(st) and st.get('pos') and memo_for(state).is_blocked(
+    return bool(is_mine_night_window(st) and st.get('pos') and memo_for(state).is_blocked(
         st['pos'], category='mine_shelter', error_code='unsafe_enclosure'))
 
 
-def mine_enclosed_branch(ex, state, info, *, ores, picks):
-    """Use the existing fishbone routing, but reserve the exit and repair every new face."""
+def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_only=False):
+    """Mine enclosed ore, optionally extending the reversible stair without reopening the shelter."""
     st = state.refresh_status(ex.client, max_age_s=0)
     reserve = info['exit_pick_uses'] + 1
     state.refresh_inventory(ex.client)
     allowed = _picks(state, reserve, picks)
-    if not mine_work_ready(state, st, info, picks):
+
+    def ready(st):
+        return mine_work_ready(state, st, info, picks)
+
+    def check_budget():
+        if deadline is not None and monotonic() >= deadline:
+            raise Replan('本趟封口支道作业预算已用完')
+
+    if not ready(st):
         raise Replan('当前不宜继续开挖封口矿段')
     start = block_cell(st['pos'])
     if not check_mine_seals(ex, state, info):
@@ -430,6 +622,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
 
     def prepare_branch_picks(cuts):
         nonlocal cut_picks
+        check_budget()
         yield from ()  # Read-only implementation of the fishbone pick preparation hook.
         names = {bare(block.get('name')) for block in _read(ex, cuts).values()} - _AIR
         if names & DIAMOND_ORES:
@@ -444,11 +637,12 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
         return cut_picks or None
 
     def before_cut(cell, *, descending=False):
+        check_budget()
         # A previous guard can precede an equip/validation failure without actually digging.
         yield from repair_mine_cut(ex, state, info)
         state.refresh_inventory(ex.client)
         st = state.refresh_status(ex.client, max_age_s=0)
-        if (not mine_work_ready(state, st, info, picks)
+        if (not ready(st)
                 or not cut_picks.issubset(_picks(state, reserve, cut_picks))):
             raise Replan('保留封口材料、出口耐久或补粮，暂停支线开挖')
         if not candidate(cell, descending=descending):
@@ -457,7 +651,8 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
         state.set_sealed_shelter(info)
 
     def before_move(st, dest):
-        if (state.world_scope() != info['scope'] or not mine_work_ready(state, st, info, picks)
+        check_budget()
+        if (state.world_scope() != info['scope'] or not ready(st)
                 or not st.get('pos') or block_cell(st['pos']) not in info['mine_cells']
                 or dest not in info['work_air'] or _up(dest) not in info['work_air']):
             raise Replan('矿道移动须留在已核验的封闭段')
@@ -486,35 +681,59 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
                 if step['op'] == 'dig' and (yield from repair_mine_cut(ex, state, info)):
                     return None
 
-    hits = yield from guarded(branch_mine_level(
-        ex, state, level_y=start[1], target_ores=ores, collect_bonus=False, allowed_picks=allowed,
-        max_length=5, scan_stride=1, scan_radius=5, prepare_picks=prepare_branch_picks,
-        skip_target=lambda cell: not candidate(cell), before_dig=before_cut, before_move=before_move,
-        track_primary_shaft=False, heading_override=info['heading'], interior_air=info['work_air'],
-    ))
-    mined = 0
-    if hits:
-        blocks = _read(ex, map(tuple, hits))
+    def mine_hits(*, blocks=None, candidates=()):
+        nonlocal cut_picks
         cut_picks = _picks(state, reserve, picks)
-        mined = yield from guarded(mine_reachable_ores_and_record(
-            ex, state, candidates=((bare(b.get('name')), c) for c, b in blocks.items()),
-            eligible_ores=ores, allowed_picks=cut_picks, before_dig=before_cut, max_mine=4,
+        return (yield from guarded(mine_reachable_ores_and_record(
+            ex, state, eligible_ores=ores, allowed_picks=cut_picks, before_dig=before_cut, max_mine=4,
+            blocks=blocks, candidates=candidates, skip_ore=(lambda cell: not candidate(cell)) if blocks else None,
             in_place_hostile_clearance=DEEP_MINE_WORK_CLEARANCE if deep_sealed_mine(state, state.st) else 8.0,
-        ))
+        ))) or 0
 
-    if (not mined and ores == DIAMOND_ORES and deep_sealed_mine(state, state.st)
-            and block_cell(state.pos)[1] > DIAMOND_LAYER_Y):
-        origin = x, y, z = block_cell(state.pos)
+    def mine_branch():
+        hits = yield from guarded(branch_mine_level(
+            ex, state, level_y=start[1], target_ores=ores, collect_bonus=False, allowed_picks=allowed,
+            max_length=5, scan_stride=1, scan_radius=5, prepare_picks=prepare_branch_picks,
+            skip_target=lambda cell: not candidate(cell), before_dig=before_cut, before_move=before_move,
+            track_primary_shaft=False, heading_override=info['heading'], interior_air=info['work_air'],
+        ))
+        if not hits:
+            return 0
+        blocks = _read(ex, map(tuple, hits))
+        return (yield from mine_hits(candidates=((bare(b.get('name')), c) for c, b in blocks.items())))
+
+    # Probe existing ore at each new tread, not five more horizontal cuts at every Y.
+    stair_in_progress = (not level_only and info.get('descent_target_y') is not None
+                         and _descent_target(state, info, start[1]) is not None)
+    if stair_in_progress:
+        blocks = ex.client.find_blocks(types=list(ores), radius=5, limit=32).get('blocks') or ()
+        mined = yield from mine_hits(blocks=blocks)
+    else:
+        mined = yield from mine_branch()
+
+    may_descend = not level_only and not mined and ready(state.st)
+    origin = x, y, z = block_cell(state.pos) if may_descend else start
+    target = _descent_target(state, info, y) if may_descend else None
+    if may_descend and (target is not None or (
+            ores == DIAMOND_ORES and y > _SEALED_DIAMOND_Y and deep_sealed_mine(state, state.st))):
         # One bounded step per batch; the next dispatch can eat, smelt, or change jobs.
-        for dx, dz in CARDINALS:
+        parent = info['mine_cells'][origin]
+        if target is not None:
+            forward = (x - parent[0], z - parent[2]) if parent and parent[1] == y + 1 else info['heading']
+            directions = (forward, *(d for d in CARDINALS if d != forward))
+        else:
+            directions = CARDINALS
+        stair_ores = DIAMOND_ORES.union(ores)
+        for dx, dz in directions:
             landing = (x + dx, y - 1, z + dz)
             cuts = (landing, _up(landing), _up(landing, 2))
             if any(c in info['exit_plan']['seal_cells'] or c in info['breach_plugs']
-                   or _up(c) in info['mine_cells'] or is_protected_cell(c) for c in cuts):
+                   or _up(c) in info['mine_cells'] or _up(c) in info['exit_cells'] or is_protected_cell(c)
+                   for c in cuts):
                 continue
             if any(c in info['mine_cells'] for c in cuts):
                 continue
-            if any(foreign or bare(block.get('name')) in DIAMOND_ORES
+            if any(foreign or bare(block.get('name')) in stair_ores
                    for block, foreign in (_boundary_open(ex, c, info['work_air']) for c in cuts)):
                 continue
             cut_picks = yield from prepare_branch_picks(cuts)
@@ -525,14 +744,18 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
                 return True if (yield from repair_mine_cut(ex, state, info)) else None
 
             def before_action(st, cell):
-                if cell is None and (not mine_work_ready(state, st, info, picks)
-                                     or not all(c in info['work_air'] for c in cuts)):
+                if cell is None and (not ready(st) or not all(c in info['work_air'] for c in cuts)):
                     raise Replan('下阶前未确认封口矿段仍可安全作业')
 
             def after_step(_st):
                 info['mine_cells'][landing] = origin
+                if target is not None:
+                    info['descent_target_y'] = target
                 state.set_sealed_shelter(info)
-                card_hit('C-967', '保留原封口和上行落点，确认深层矿道下阶')
+                if target is not None:
+                    card_hit('C-980', '封口内安全下探一阶，记入黎明回程')
+                else:
+                    card_hit('C-967', '保留原封口和上行落点，确认深层矿道下阶')
 
             try:
                 dest, plugged = yield from mine_step(
@@ -547,8 +770,11 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
                 continue
             if dest is not None or plugged:
                 break
+    if (stair_in_progress and not mined and len(info['breach_plugs']) == repairs_before
+            and len(info['mine_cells']) == size_before):
+        mined = yield from mine_branch()  # A blocked stair can still leave horizontal work.
     progress = mined or len(info['mine_cells']) > size_before or len(info['breach_plugs']) > repairs_before
-    if not progress:
+    if not progress and not level_only:
         info['mining_exhausted'] = True
         state.set_sealed_shelter(info)
     return bool(progress)

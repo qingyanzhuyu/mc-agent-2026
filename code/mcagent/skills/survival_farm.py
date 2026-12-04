@@ -15,8 +15,7 @@ from .camp_plan import state_dim
 from .combat_control import check_preempted, hostile_near
 from .field import (
     SOLID_SURFACE_STANCE, LocalMoveMiss, _KNOWN_SUPPORT, _drop_name, _ground_support, _grounded, _same_support_stance,
-    _standable_cell, _support_cells, clear_placement_cover, is_placement_space, move_local,
-    place_block, scan_blocks, scan_entities, settle_local_status,
+    _standable_cell, _support_cells, move_local, scan_blocks, scan_entities, settle_local_status,
 )
 from .interaction import use_item_on
 from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare
@@ -24,22 +23,20 @@ from .landmark_nav import _landmark_region, available_landmark_anchors, landmark
 from .mine_return import is_in_known_mine, is_underground_in_mine
 from .mining import dry_footing
 from .nav import overlaps_player_aabb
-from .night_shelter import is_night_shelter_window
+from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .observations import CachedTerrain, observe_block
 from .recipes import RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .registry import register
 from .sightline import (
-    DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist,
-    feet_pos,
+    DIG_EYE_REACH, ENTITY_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos,
 )
 from .survival import (
-    _BREED_PROGRESS, _PASSABLE, _PLANKS, _PLANT_PROGRESS, _SUPPORT, _above, _approach, _block,
-    _can_reach, _cell, _center, _fresh_inventory, _has_progress, _neighbors, _on_ground,
+    _BREED_PROGRESS, _PASSABLE, _PLANKS, _PLANT_PROGRESS, _above, _approach, _block,
+    _can_reach, _cell, _center, _fresh_inventory, _has_progress, _on_ground,
     _plank_plan, _require_ready, _site_missing, _stand_for,
 )
-from .surface_return import confirmed_surface
+from .surface_return import confirmed_surface, is_underground
 from .voxel_cache import voxel_cache_for
-from .workstations import reclaim_field_station
 from .world_memo import memo_for
 
 
@@ -62,7 +59,9 @@ _BREED_WHEAT_READS = 8
 _BREED_RETRY_S = 30.0
 _FLOCK_LANDMARKS = ("sheep_flock", "sheep")
 _FLOCK_ROUTE = ",".join(_FLOCK_LANDMARKS)
-_FLOCK_MISS = "breed_empty_flock"
+_FLOCK_LOCAL_RESCAN_DIST = 8
+_FLOCK_RETRY_S = 90.0
+_EMPTY_FLOCK_COOLDOWN_S = 300.0
 _GRASS_RADIUS, _GRASS_LIMIT, _GRASS_BATCH = 20, 32, 6
 MAX_APPROACH_FAILS = 3
 _SEED_MISS_TTL_S = 120
@@ -108,7 +107,7 @@ def _has_farm_tools(state):
     return _total_planks(state) + _raw_wood_plank_potential(state) >= _hoe_planks_needed(state)
 
 
-def _hoe_craft_backoff(state) -> str:
+def _hoe_craft_backoff(state, *, check_table=True) -> str:
     if reason := craft_window_backoff_reason(state, "wooden_hoe"):
         return reason
     planks = _total_planks(state)
@@ -118,10 +117,11 @@ def _hoe_craft_backoff(state) -> str:
         return reason
     if state.count("stick") < 2 and (reason := craft_window_backoff_reason(state, "stick")):
         return reason
-    if (reason := craft_window_backoff_reason(state, "crafting_table")) and state.count("crafting_table") < 1:
-        from ..loop.starter_skills import has_known_table
+    if (check_table and not state.count("crafting_table")
+            and (reason := craft_window_backoff_reason(state, "crafting_table"))):
+        from ..loop.starter_skills import known_gear_table
 
-        if not has_known_table(state.pos):
+        if not known_gear_table(state):
             card_hit("C-348", "木锄需要新制工作台，2×2 槽位退避中不派发播种")
             return reason
     return ""
@@ -143,78 +143,15 @@ def _craft_planks_from_logs(ex, state, needed_planks: int):
             break
 
 
-def _safe_table_spot(ex, stance, pos, *, terrain=None):
-    if overlaps_player_aabb(stance["pos"], pos):
-        return False
-    floor = _above(pos, -1)
-    if terrain is None:
-        terrain = SkillTerrain(ex, (floor,), fresh=True)
-    return (terrain.name(floor) in _SUPPORT
-            and can_reach_block(ex, stance, pos, reach=STATION_EYE_REACH, reject_waterlogged=True))
-
-
-def _place_local_table(ex, state):
-    stance = state.refresh_status(ex.client, max_age_s=0)
-    if not _on_ground(stance):
-        raise Replan("未确认安全落地，暂停放置工作台")
-    cover = None
-    candidates = _neighbors(_cell(stance["pos"]))
-    terrain = SkillTerrain(ex, (*candidates, *(_above(p, -1) for p in candidates)), fresh=True)
-    for pos in candidates:
-        name = terrain.geometry_name(pos)
-        if name not in AIR and (cover is not None or name != "leaf_litter" or not is_placement_space(terrain.block(pos))):
-            continue
-        if not _safe_table_spot(ex, stance, pos, terrain=terrain):
-            continue
-        if terrain.used_section:
-            card_hit("C-489", "农牧工作台用新取区块段复核四邻候选")
-        if name in AIR:
-            break
-        cover = pos
-    else:
-        if cover is None:
-            raise EnvBlocked(
-                "当前站位四邻无安全工作台放置位，请换站位",
-                missing_predicate="safe_placement_site:crafting_table",
-                searched_volume="当前站位同高四邻",
-                wake_on="cell_or_inventory_changed",
-            )
-        pos = cover
-        yield from clear_placement_cover(ex, state, pos, stance)
-        after = state.refresh_status(ex.client, max_age_s=0)
-        if (not _on_ground(after) or after.get("dimension") != stance.get("dimension")
-                or not _safe_table_spot(ex, after, pos)):
-            raise Replan("清理地被后工作台放置位已不安全，请重新观察")
-
-    newly_placed = False
-    for record in place_block(ex, state, "crafting_table", pos):
-        newly_placed |= record["op"] == "place"
-        yield record
-    return pos, newly_placed
-
-
 def _craft_wooden_hoe(ex, state):
-    if reason := _hoe_craft_backoff(state):
+    if reason := _hoe_craft_backoff(state, check_table=False):
         raise Replan(reason)
     planks_needed = _hoe_planks_needed(state)
     if _total_planks(state) + _raw_wood_plank_potential(state) >= planks_needed:
         yield from _craft_planks_from_logs(ex, state, planks_needed)
         if state.count("stick") < 2 and _total_planks(state) >= 2:
             yield from craft_recipe(ex, state, "stick", goal_qty=2)
-    try:
-        yield from craft_recipe(ex, state, "wooden_hoe", goal_qty=1)
-        return
-    except EnvBlocked as exc:
-        if exc.missing_predicate != "station_ready:crafting_table":
-            raise
-        if state.count("crafting_table") < 1:
-            if _total_planks(state) + _raw_wood_plank_potential(state) < 6:
-                raise
-            yield from _craft_planks_from_logs(ex, state, 6)
-            yield from craft_recipe(ex, state, "crafting_table", goal_qty=1)
-    tpos, newly_placed = yield from _place_local_table(ex, state)
-    yield from craft_recipe(ex, state, "wooden_hoe", goal_qty=1, table_pos=tpos)
-    yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=newly_placed)
+    yield from craft_recipe(ex, state, "wooden_hoe")
 
 
 def _seed_scope(state, status):
@@ -803,27 +740,23 @@ def _replant_harvested_wheat(ex, state, soils, check_stance, *, deadline=math.in
     return planted
 
 
-def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, bool]:
-    """Harvest up to three local wheat crops; return whether a seed was planted.
-
-    Wheat yield is measured in inventory, not from the dig receipt. Bread
-    crafting and source cooldowns are the caller's responsibility.
-    """
+def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, tuple[bool, bool]]:
+    """Harvest local wheat; return (planted_seed, observed_field)."""
     if monotonic() >= deadline:
-        return False
+        return False, False
     status = state.refresh_status(ex.client, max_age_s=0)
     _require_ready(status)
     check_stance = _wheat_work_guard(ex, state, status)
     state.refresh_inventory(ex.client)
     before = state.count("wheat")
     if monotonic() >= deadline:
-        return False
+        return False, False
     # Keep immature rows as evidence to revisit this field after its cooldown.
     scan = scan_blocks(ex, state, ("wheat",), radius=_BLOCK_RADIUS, limit=_BLOCK_LIMIT, verify=False)
     if not scan["ready"]:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描成熟小麦")
     if not scan["blocks"] and not state.count(_WHEAT):
-        return False
+        return False, False
     status = check_stance(state.snapshot())
     candidates = dict.fromkeys(tuple(row["pos"]) for row in scan["blocks"] if row["name"] == "wheat")
     harvested, attempts = yield from _harvest_wheat_crops(
@@ -837,7 +770,7 @@ def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, bool
 
     planted = yield from _replant_harvested_wheat(ex, state, harvested, check_stance, deadline=deadline)
     if planted or not state.count(_WHEAT) or monotonic() >= deadline:
-        return planted
+        return planted, bool(candidates)
     for _ in range(_FOOD_WHEAT_BATCH - len(candidates) + len(harvested)):
         if not state.count(_WHEAT) or monotonic() >= deadline:
             break
@@ -850,7 +783,7 @@ def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, bool
             check_stance(state.snapshot())
             break  # Includes an occupied/immature field with no suitable free soil.
         planted = True
-    return planted
+    return planted, bool(candidates)
 
 
 @register
@@ -1035,8 +968,6 @@ def breeding_flock_anchor(state, status, requested, memo, *, max_dist=math.inf):
     best = None
     cells = memo.biome_or_landmark_positions("|".join(_FLOCK_LANDMARKS), dimension=dim)
     for cell in available_landmark_anchors(memo, cells, dimension=dim):
-        if memo.is_region_blocked(f"{_FLOCK_MISS}:{dim}", cell):
-            continue
         x, y, z = cell
         dist = math.dist(origin, (x + 0.5, y, z + 0.5))
         if dist <= max_dist and (best is None or dist < best[0]):
@@ -1165,6 +1096,21 @@ def _new_baby(observed, baseline, parents):
                for row in observed)
 
 
+def _breeding_safety_blocker(state, status):
+    if state.world_scope()[0] != "overworld":
+        reason = "只在主世界地表繁殖动物"
+    elif is_night_shelter_window(status):
+        reason = "夜间避难时段，等天亮再繁殖动物"
+    elif state.is_in_sealed_shelter() or is_underground(state):
+        reason = "仍在封口避难所或地下矿道，先安全返表"
+    elif state.safety_intent or not safe_for_night_work(state, status, clear_dist=8, min_hp=12):
+        reason = "先恢复至至少 12 点生命值并确认近场安全，再繁殖动物"
+    else:
+        return ""
+    card_hit("C-938", reason)
+    return reason
+
+
 @register
 class BreedAnimal(Skill):
     name = "breed_animal"
@@ -1180,14 +1126,20 @@ class BreedAnimal(Skill):
         if status.get("ready") is False:
             return "世界正在加载区块和实体（ready=false），请稍候"
         if _feeding_route({}, state) or _can_gather_seeds(state) or _cached_wheat_feed(state, status):
-            return ""
+            return _breeding_safety_blocker(state, status)
         return "先备两份匹配饲料，或找到成熟小麦"
 
     def can_start(self, state):
+        status = state.snapshot()
+        if status.get("ready") is False:
+            return False
         requested = self.args["animal"]
-        return bool(_feeding_route(self.args, state)
-                    or (requested in ("auto", "chicken") and _can_gather_seeds(state))
-                    or (requested in ("auto", "sheep", "cow") and _cached_wheat_feed(state, state.snapshot())))
+        return bool(
+            (_feeding_route(self.args, state)
+             or (requested in ("auto", "chicken") and _can_gather_seeds(state))
+             or (requested in ("auto", "sheep", "cow") and _cached_wheat_feed(state, status)))
+            and not _breeding_safety_blocker(state, status)
+        )
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -1211,14 +1163,21 @@ class BreedAnimal(Skill):
             status = state.snapshot()
             if anchor := breeding_flock_anchor(state, status, requested, memo):
                 dim, pos = anchor
+                scope = state.world_scope()
                 card_hit("C-698", "原地无可喂双亲，带小麦饲料前往已知羊群")
-                if eye_to_block_dist(status, pos) <= 8:
+                if eye_to_block_dist(status, pos) <= _FLOCK_LOCAL_RESCAN_DIST:
                     card_hit("C-824", "原地未见可喂双亲，复查八格内羊群锚点")
                 yield from walk_to_landmark_anchor(ex, state, status, pos, label=_FLOCK_ROUTE)
                 species, parents, food, crops = _scan_animal_pairs(ex, state, requested)
-                if food is None:
-                    card_hit("C-698", "羊群地标复扫无可喂双亲，短暂冷却此锚点")
-                    memo.record_blocked_region(f"{_FLOCK_MISS}:{dim}", pos, ttl_s=_BREED_RETRY_S)
+                if (food is None and state.world_scope() == scope
+                        and eye_to_block_dist(state.snapshot(), pos) <= _FLOCK_LOCAL_RESCAN_DIST):
+                    memo.mark_unreachable(pos, dimension=dim, category="landmark",
+                                          error_code="empty_flock_anchor", cooldown_s=_EMPTY_FLOCK_COOLDOWN_S)
+                    card_hit("C-938", "羊群锚点复扫无可喂双亲，锚点退避 300 秒，繁殖退避 90 秒")
+                    raise EnvBlocked("羊群地标附近未观察到可喂的成对亲本",
+                                     missing_predicate=f"reachable_pair:{requested}",
+                                     searched_volume=f"羊群地标附近半径 {_ANIMAL_RADIUS} 格",
+                                     wake_on="cooldown", retry_after_s=_FLOCK_RETRY_S)
         if parents is None:
             raise _pair_missing(requested)
         if food is None:

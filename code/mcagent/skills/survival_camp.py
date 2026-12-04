@@ -23,7 +23,9 @@ from .items import AIR, PASSABLE_COVER, SkillTerrain, bare, standing_cells
 from .nav import overlaps_player_aabb
 from .night_shelter import safe_for_night_work
 from .observations import observe_block
-from .recipes import RECIPES, _ingredient_items, craft_item_verified, craft_recipe, crafting_table_unavailable
+from .recipes import (
+    RECIPES, _ingredient_items, craft_item_verified, craft_recipe, craft_table_cooling, crafting_table_unavailable,
+)
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
@@ -31,7 +33,7 @@ from .sightline import (
 from .survival import (
     _PLANKS, _SLEEP_PROGRESS, _SUPPORT, _above, _approach, _can_reach, _cell,
     _fresh_inventory, _has_progress, _neighbors, _on_ground, _plank_plan,
-    _site_missing, _stand_for, _standable,
+    _site_missing, _stand_for,
 )
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
@@ -55,8 +57,11 @@ BED_DUSK_TICK, BED_NIGHT_START, _NIGHT_END = 11500, 12542, 23459
 _BED_CRAFT_HURT_BACKOFF_S = 30.0
 _BED_CRAFT_HURT_UNTIL: WeakKeyDictionary[State, float] = WeakKeyDictionary()
 _BOUND_BED_RETRY_S = 30.0
-_BOUND_BED_RETRY: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
+_FAR_BED_RETRY_S = 60.0
+_MISSING_BED_WOOL = "自制床需要 3 块同色羊毛，请剪同色羊或补齐同色羊毛"
+_BED_RETRY: WeakKeyDictionary[State, tuple[tuple[str, int, int], float, str]] = WeakKeyDictionary()
 _BED_TO_RECLAIM: WeakKeyDictionary[State, tuple[tuple[str, int, int], tuple[int, int, int], str]] = WeakKeyDictionary()
+_SLEEP_SKIP_BACKOFF: WeakKeyDictionary[State, str | None] = WeakKeyDictionary()
 _VILLAGE_BED_RADIUS = 16
 _VILLAGE_BED_TAG = "village_bed"
 _BED_FACING = {"east": (1, 0), "west": (-1, 0), "south": (0, 1), "north": (0, -1)}
@@ -194,6 +199,20 @@ def _can_sleep_now(status):
     return (not status["is_day"]) if isinstance(status.get("is_day"), bool) else None
 
 
+def defer_sleep_skip(state, status):
+    _SLEEP_SKIP_BACKOFF[state] = status.get("server")
+
+
+def sleep_skip_deferred(state, status):
+    if (state not in _SLEEP_SKIP_BACKOFF or _SLEEP_SKIP_BACKOFF[state] != status.get("server")
+            or bare(status.get("dimension")) != "overworld"):
+        return False
+    if status.get("ready") is True and _can_sleep_now(status) is False:
+        _SLEEP_SKIP_BACKOFF.pop(state, None)
+        return False
+    return True
+
+
 _DAYTIME_DENIAL = re.compile(r"白天|\b(?:not night|can only sleep at night)\b", re.IGNORECASE)
 
 
@@ -211,6 +230,8 @@ def _sleep_window(status, state=None, *, travelling=False):
         raise Replan("世界加载尚未就绪或角色未存活（not_ready），请等 ready=true 后再睡")
     if bare(status.get("dimension")) != "overworld":
         raise Replan("只有确认在主世界才能点床睡觉，请先返回主世界")
+    if state is not None and sleep_skip_deferred(state, status):
+        raise Replan("本夜跳夜超时，暂缓再次入睡")
     can_sleep = _can_sleep_now(status)
     if can_sleep is False and not travelling:
         if status.get("is_day") is False:
@@ -249,7 +270,15 @@ def _remembered_bed_cells(memo):
     return cells
 
 
-def known_bed_for_sleep(state, *, memo=None) -> bool:
+def _local_sleep_beds_only(state, pos):
+    from .mine_return import is_in_known_mine
+
+    return state.is_in_sealed_shelter() or (
+        pos is not None and is_in_known_mine(state, pos, require_record=True)
+    )
+
+
+def known_bed_for_sleep(state, *, memo=None, local_only=None) -> bool:
     status = state.snapshot()
     if bare(status.get("dimension")) != "overworld":
         return False
@@ -260,13 +289,19 @@ def known_bed_for_sleep(state, *, memo=None) -> bool:
     memo = memo_for(state) if memo is None else memo
     if _nearby_village_beds(status, memo):
         return True
+    if local_only is None:
+        local_only = _local_sleep_beds_only(state, origin)
     borrowed = _village_bed_rows(memo, include_unreachable=True)
     for pos in _remembered_bed_cells(memo):
         if any(math.dist(pos, row.pos) <= 1.5 for row in borrowed):
             continue
-        if (math.dist(origin, block_center(pos)) > _CAMP_BED_RADIUS
+        dist = math.dist(origin, block_center(pos))
+        if (dist > _CAMP_BED_RADIUS
                 or memo.is_blocked(pos, dimension="overworld", category="station")):
             card_hit("C-995", "睡眠派发忽略超距或已阻塞的台账床位")
+            continue
+        if local_only and dist > _BED_RADIUS:
+            card_hit("C-974", "矿道或封口不把 12 格外的自有床当作可用近床")
             continue
         return True
     return False
@@ -285,6 +320,22 @@ def _nearby_known_bed(state, status):
     return any(math.dist(origin, block_center(pos)) <= _BED_RADIUS
                and not memo.is_blocked(pos, dimension="overworld", category="station")
                for pos in memo.stations("bed", dimension="overworld"))
+
+
+def _cool_sleep_after_missing_far_bed(state, status, memo):
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    radius = _BED_RADIUS if _local_sleep_beds_only(state, origin) else _CAMP_BED_RADIUS
+    if not (any(math.dist(origin, block_center(pos)) > radius for pos in _remembered_bed_cells(memo))
+            or any(eye_to_block_dist(status, row.pos) > _VILLAGE_BED_RADIUS
+                   for row in _village_bed_rows(memo, include_unreachable=True))):
+        return False
+    _BED_RETRY[state] = (state.world_scope(), monotonic() + _FAR_BED_RETRY_S,
+                         "已知床位超距且缺少自制床料，暂缓重试")
+    card_hit("C-974", "远床不可用且缺少可用羊毛，暂停睡眠重试 60 秒")
+    return True
 
 
 def _bed_craft_blocker(state, status):
@@ -348,6 +399,12 @@ def bed_planks_available(state):
     total = sum(stock)
     if total < 3 or state.count("crafting_table"):
         return total
+    if state.is_in_sealed_shelter():
+        info = state.get_sealed_shelter()
+        if info and info.get("exit_plan", {}).get("bed_cells"):
+            table = info.get("work_stations", {}).get("crafting_table")
+            if table is not None and not craft_table_cooling(state, table):
+                return total
     status = state.snapshot()
     memo = memo_for(state)
     try:
@@ -358,6 +415,39 @@ def bed_planks_available(state):
     except Replan:
         pass  # No valid player position for a remembered table.
     return total - 4 if max(stock, default=0) >= 4 else 0
+
+
+def bed_shelter_supply(state, status):
+    """Return (must craft bed, can supply wall table), with the bed wood reserved."""
+    tick = bed_day_tick(status)
+    if (_can_sleep_now(status) is not True or (tick is not None and tick > _NIGHT_END - 400)
+            or memo_for(state).get_respawn_bed() is not None):
+        return None
+    held_table = bool(state.count("crafting_table"))
+    if _held_bed(state):
+        return False, held_table
+    if not _wool_bed(state) or max(map(state.count, _PLANKS)) < 3:
+        return None
+    if monotonic() < _BED_CRAFT_HURT_UNTIL.get(state, 0.0):
+        return None
+    from .mine_return import _can_spend_planks, _plank_types
+
+    table_stock = held_table or (state.inventory.get("empty_slots") != 0 and (
+        _can_spend_planks(tuple(map(state.count, _PLANKS)), (4, 3)) or max(_plank_types(state)) >= 7
+    ))
+    return True, table_stock
+
+
+def prepare_shelter_bed_table(ex, state, *, check_safety):
+    from ..loop.starter_skills import _prepare_recipe_planks
+    from .mine_return import _can_spend_planks
+
+    if not _can_spend_planks(tuple(map(state.count, _PLANKS)), (4, 3)):
+        yield from _prepare_recipe_planks(ex, state, 7, "crafting_table", check_safety=check_safety)
+    yield from craft_recipe(ex, state, "crafting_table", allow_slot_clear=False,
+                            empty_retries=0, check_request=check_safety)
+    if max(map(state.count, _PLANKS)) < 3:
+        raise Replan("嵌台后未确认留有自制床的木板")
 
 
 def _record_bed_memo(state, pos, bed) -> None:
@@ -402,7 +492,7 @@ def nearby_village_bed(state) -> bool:
     return bool(_nearby_village_beds(state.snapshot(), memo_for(state)))
 
 
-def _recorded_bed_target(status, memo):
+def _recorded_bed_target(status, memo, *, local_only=False):
     if bare(status.get("dimension")) != "overworld":
         return None
     try:
@@ -410,13 +500,14 @@ def _recorded_bed_target(status, memo):
     except Replan:
         return None
     dim = "overworld"
+    radius = _BED_RADIUS if local_only else _CAMP_BED_RADIUS
     if (bound := memo.get_respawn_bed(dimension=dim)) is not None:
         pos = bound["pos"]
         dist = math.dist(origin, block_center(pos))
-        return (pos, dist) if dist <= _CAMP_BED_RADIUS else None
+        return (pos, dist) if dist <= radius else None
     borrowed = _village_bed_rows(memo, include_unreachable=True)
     nearest = None
-    distance = _CAMP_BED_RADIUS
+    distance = radius
     for pos in _remembered_bed_cells(memo):
         dist = math.dist(origin, block_center(pos))
         if (dist <= distance and not memo.is_blocked(pos, dimension=dim, category="station")
@@ -430,7 +521,8 @@ def dusk_bed_target(state, status, *, memo=None):
     if tick is None or not BED_DUSK_TICK <= tick < BED_NIGHT_START or _can_sleep_now(status):
         return None
     memo = memo_for(state) if memo is None else memo
-    if (target := _recorded_bed_target(status, memo)) is None:
+    local_only = _held_bed(state) is None and _local_sleep_beds_only(state, status.get("pos"))
+    if (target := _recorded_bed_target(status, memo, local_only=local_only)) is None:
         return None
     if memo.get_respawn_bed() is None and _nearby_village_beds(status, memo):
         return None
@@ -669,14 +761,18 @@ def _bed_head(status, foot):
     return x, y, z + (1 if dz > 0 else -1)
 
 
-def _bed_placement(ex, status, *, accepts=None):
-    """Pick two same-height cells within three blocks of the current stance."""
+def _bed_placement(ex, status, *, accepts=None, pair=None):
+    """Pick two same-height cells, or recheck a shelter's reserved bed pair."""
     origin = _cell(status["pos"])
-    x, y, z = origin
-    feet = dict.fromkeys((*_neighbors(origin, radius=2), *(
-        (x + dx, y, z + dz) for dx in range(-2, 3) for dz in range(-2, 3) if dx or dz
-    )))
-    pairs = [(foot, head) for foot in feet if (head := _bed_head(status, foot)) is not None]
+    if pair is not None:
+        pairs = [pair] if _bed_head(status, pair[0]) == pair[1] else []
+        feet = (pair[0],)
+    else:
+        x, y, z = origin
+        feet = dict.fromkeys((*_neighbors(origin, radius=2), *(
+            (x + dx, y, z + dz) for dx in range(-2, 3) for dz in range(-2, 3) if dx or dz
+        )))
+        pairs = [(foot, head) for foot in feet if (head := _bed_head(status, foot)) is not None]
     terrain = SkillTerrain(ex, standing_cells((origin, *feet, *(head for _, head in pairs))))
 
     def open_slot(cell):
@@ -938,11 +1034,15 @@ class SleepInBed(Skill):
         status = state.snapshot()
         if not (status.get("ready") is True and bare(status.get("dimension")) == "overworld"):
             return "缺少已就绪的主世界状态"
-        if status.get("is_sleeping") is True or bed_reclaim_ready(state, status):
+        if bed_reclaim_ready(state, status):
             return ""
-        retry = _BOUND_BED_RETRY.get(state)
+        if sleep_skip_deferred(state, status):
+            return "本夜跳夜超时，暂缓再次入睡"
+        if status.get("is_sleeping") is True:
+            return ""
+        retry = _BED_RETRY.get(state)
         if retry is not None and retry[0] == state.world_scope() and monotonic() < retry[1]:
-            return "已绑定重生床不可达，暂缓重试"
+            return retry[2]
         needs_wool = needs_wool_for_bed(state)
         if needs_wool and state.count("shears") and _can_sleep_now(status) is True:
             if can_shear_for_bed(state, status):
@@ -961,8 +1061,9 @@ class SleepInBed(Skill):
         st = state.snapshot()
         if self.args["reclaim"]:
             return bed_reclaim_ready(state, st)
-        return (st.get("is_sleeping") is True or _can_sleep_now(st) is True
-                or dusk_bed_target(state, st) is not None)
+        return not sleep_skip_deferred(state, st) and (
+            st.get("is_sleeping") is True or _can_sleep_now(st) is True or dusk_bed_target(state, st) is not None
+        )
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -1001,6 +1102,15 @@ class SleepInBed(Skill):
             return
         memo = memo_for(state)
         sheltered = state.is_in_sealed_shelter()
+        room_pair = None
+        if sheltered and memo.get_respawn_bed() is None and (info := state.get_sealed_shelter()):
+            room_pair = info.get("exit_plan", {}).get("bed_cells")
+            if room_pair:
+                from .shelter_work import require_shelter_worksite
+
+                _, info = require_shelter_worksite(ex, state)
+                if _cell(state.pos) != tuple(info["pos"]):
+                    raise Replan("睡床围盒内未确认独立摆床站位")
         dusk_bed = None if sheltered else dusk_bed_target(state, status, memo=memo)
         _sleep_window(status, state, travelling=dusk_bed is not None)
         if dusk_bed is not None:
@@ -1016,11 +1126,17 @@ class SleepInBed(Skill):
             return
         if already_achieved and not self.args["repeat"]:
             return
-        existing = _existing_bed(ex, state, local_only=sheltered)
+        if room_pair:
+            foot, head = room_pair
+            name = bare(observe_block(ex, foot, force=True).get("name"))
+            existing = (foot, name) if name in _BEDS and _bed_observed(ex, foot, name, head) else None
+        else:
+            existing = _existing_bed(ex, state, local_only=sheltered)
         target = None
         if existing is None:
             status = _fresh_sleep_status(ex, state)
-            target = _recorded_bed_target(status, memo)
+            local_only = _held_bed(state) is None and _local_sleep_beds_only(state, status.get("pos"))
+            target = _recorded_bed_target(status, memo, local_only=local_only)
             if not sheltered and target is not None and target[1] > 6:
                 try:
                     yield from self._travel_to_bed(ex, state, target[0], status)
@@ -1032,12 +1148,15 @@ class SleepInBed(Skill):
         if bound is not None and existing is None:
             # Clicking any other bed would overwrite the server's verified spawn point.
             # The loop caps generic failures below this bed-specific retry window.
-            _BOUND_BED_RETRY[state] = (state.world_scope(), monotonic() + _BOUND_BED_RETRY_S)
+            _BED_RETRY[state] = (state.world_scope(), monotonic() + _BOUND_BED_RETRY_S,
+                                 "已绑定重生床不可达，暂缓重试")
             card_hit("C-860", "保留未确认被毁的重生床，暂停重试 30 秒")
             raise Replan("已绑定的重生床当前不可达，保留重生点")
         head = None
         if existing:
             pos, bed = existing
+            if room_pair:
+                head = room_pair[1]
             if bound is not None:
                 head = bound["foot"]  # _bed_observed takes the opposite half as its last argument.
         else:
@@ -1050,22 +1169,29 @@ class SleepInBed(Skill):
             _fresh_inventory(ex, state)
             bed = _held_bed(state)
             if bed is None:
-                _fresh_bed_craft_status(ex, state)
-                if self.ready_materials_only and _wool_bed(state) is None:
+                craft_status = _fresh_bed_craft_status(ex, state)
+                bed = _wool_bed(state)
+                dye_plan = plan_wool_dyeing(state) if bed is None else None
+                far_bed_retry = (bed is None and dye_plan is None and not state.count("shears")
+                                 and _cool_sleep_after_missing_far_bed(state, craft_status, memo))
+                if self.ready_materials_only and bed is None:
                     card_hit("C-372", "现场复核无床或同色羊毛不足，不转染色或剪羊")
                     raise Replan("首镐前只用已核实的床或 3 块同色羊毛")
+                if far_bed_retry:
+                    raise Replan(_MISSING_BED_WOOL)
                 if not _plank_plan(state, 3):
                     yield from _craft_planks_from_log(ex, state)
                     if not _plank_plan(state, 3):
                         raise Replan("自制床缺 3 块木板，请补料或寻找可复用床")
-                bed = _wool_bed(state)
-                if bed is None and plan_wool_dyeing(state) is not None:
+                if bed is None and dye_plan is not None:
                     bed = yield from _dye_mixed_wool_for_bed(ex, state)
                 if bed is None and state.count("shears"):
                     bed = yield from _shear_for_wool(ex, state, _partial_wool(state))
+                    if bed is None:
+                        _cool_sleep_after_missing_far_bed(state, state.snapshot(), memo)
                 if bed is None:
-                    raise Replan("自制床需要 3 块同色羊毛，请剪同色羊或补齐同色羊毛")
-                _bed_placement(ex, _fresh_bed_craft_status(ex, state))
+                    raise Replan(_MISSING_BED_WOOL)
+                _bed_placement(ex, _fresh_bed_craft_status(ex, state), pair=room_pair)
                 sheltered = state.is_in_sealed_shelter()
                 table = None
                 if sheltered:
@@ -1078,7 +1204,7 @@ class SleepInBed(Skill):
                     if table is None:
                         raise crafting_table_unavailable()
                 yield from _craft_bed(ex, state, bed, table, shelter_only=sheltered)
-            pos, head = _bed_placement(ex, _fresh_sleep_status(ex, state))
+            pos, head = _bed_placement(ex, _fresh_sleep_status(ex, state), pair=room_pair)
             before = state.count(bed)
             yield from _place_bed(ex, state, bed, pos, head)
             _fresh_inventory(ex, state)
@@ -1086,6 +1212,8 @@ class SleepInBed(Skill):
                 raise Replan("摆床后未确认消耗一张床")
             if not _bed_observed(ex, pos, bed, head):
                 raise Replan("摆床后未确认预定方向的两格床体")
+            if room_pair:
+                card_hit("C-681", "封口内从独立站位摆床，两格床体已验收")
         _record_bed_memo(state, pos, bed)
         status = _fresh_sleep_status(ex, state)
         bed_target = block_center(pos)

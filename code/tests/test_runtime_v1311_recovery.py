@@ -16,10 +16,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from mcagent.client import ApiError, Client, Config
-from mcagent.loop import reset_world_memo
+from mcagent.loop import CampaignPlanner, reset_world_memo
+from mcagent.loop.policy import PlanDecision
+from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.loop.starter_skills import KNOWN_TABLES, _craft_with_space, has_known_table
 from mcagent.loop.tape import ReplayClient
-from mcagent.runtime import Executor, Replan, RuntimeConfig, SafetyMonitor, State
+from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, SafetyMonitor, State
 from mcagent.skills import make, nav
 from mcagent.skills.base import _COOLDOWN, failure
 from mcagent.skills.recipes import craft_recipe
@@ -958,6 +960,72 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["use_item", "craft"])
         self.assertEqual(state.count("crafting_table"), 1)
         self.assertEqual(state.count("leaf_litter"), 14)
+
+    def test_full_table_craft_can_release_unreserved_masonry_with_bridge_stock_intact(self) -> None:
+        world = _SlottedCraftWorld({
+            "oak_planks": 5, "oak_log": 5, "dirt": 16, "cobblestone": 64,
+            "raw_copper": 16, "gravel": 3, "stone_bricks": 3, "diamond": 2,
+        }, food=15, debit_when_full=True)
+        ex, state = world.session()
+
+        drive(make("craft_gear", {"item": "crafting_table"}), ex, state)
+
+        self.assertEqual(world.calls, [("drop", {"item": "stone_bricks", "count": 3}),
+                                      ("craft", {"item": "crafting_table", "count": 1})])
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertEqual(state.count("oak_planks"), 1)
+        self.assertEqual(state.count("oak_log"), 5)
+        self.assertEqual(state.count("cobblestone"), 64)
+        self.assertEqual(state.count("diamond"), 2)
+
+    def test_full_travel_table_releases_only_unreserved_masonry(self) -> None:
+        for cobble, reserve in ((64, 1), (63, 0)):
+            with self.subTest(cobble=cobble, reserve=reserve):
+                world = _SlottedCraftWorld({"oak_planks": 5, "stone_bricks": 3, "cobblestone": cobble})
+                ex, state = world.session()
+                if reserve:
+                    book = ReservationBook()
+                    self.assertTrue(book.reserve(state, "build", "stone_bricks", reserve))
+                    bind_reservation_book(state, book)
+                    with self.assertRaises(EnvBlocked):
+                        drive(make("craft_gear", {"item": "crafting_table"}), ex, state)
+                    self.assertEqual(ex.acts, [])
+                    self.assertEqual(state.count("stone_bricks"), 3)
+                else:
+                    drive(make("craft_gear", {"item": "crafting_table"}), ex, state)
+                    self.assertEqual(ex.acts, ["drop", "craft"])
+                    self.assertEqual(state.count("stone_bricks"), 0)
+                    self.assertEqual(state.count("crafting_table"), 1)
+                self.assertEqual(state.count("cobblestone"), cobble)
+
+    def test_full_travel_table_does_not_keep_replacing_the_diamond_plan(self) -> None:
+        world = _SlottedCraftWorld({"oak_planks": 5, "oak_log": 5, "diamond_pickaxe": 1, "bread": 4})
+        world.st.update(is_day=True, time_of_day=4000)
+        ex, state = world.session()
+        planner = CampaignPlanner(mode="campaign", min_verified="offline", mine_surface_observer=lambda _: True)
+        mine = PlanDecision(make("mine_diamond", {}), "rule", "开始采钻")
+
+        with patch.object(planner, "_select_skill", return_value=mine):
+            prep = planner.select(state, []).skill
+            self.assertEqual(prep.goal, "craft:crafting_table")
+            with self.assertRaises(EnvBlocked) as caught:
+                drive(prep, ex, state)
+            planner.record_environment_block(prep, caught.exception, state)
+            self.assertEqual(ex.acts, [])
+            self.assertEqual(state.count("oak_planks"), 5)
+
+            planner.rules.refresh_environment_blocks(state)
+            self.assertIs(planner.select(state, []).skill, mine.skill)
+
+            del world.items["bread"]
+            state.invalidate_inventory()
+            state.refresh_inventory(world)
+            planner.rules.refresh_environment_blocks(state)
+            prep = planner.select(state, []).skill
+            self.assertEqual(prep.goal, "craft:crafting_table")
+            drive(prep, ex, state)
+            self.assertEqual(ex.acts, ["craft"])
+            self.assertEqual(state.count("crafting_table"), 1)
 
     def test_full_craft_does_not_submit_without_confirmed_slot(self) -> None:
         world = _SlottedCraftWorld({"oak_planks": 8, "leaf_litter": 14, "diorite": 64})

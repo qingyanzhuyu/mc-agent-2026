@@ -3,9 +3,11 @@ import math
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.flee_retry import flee_retry_scope, record_flee_result
 from mcagent.loop.policy import CampaignPlanner
+from mcagent.runtime import Replan
 from mcagent.skills.base import Param, Skill, _COOLDOWN, rec
 from mcagent.skills.combat_eval import HostileRelog
 from mcagent.skills.safety_escape import EmergencyEscape
@@ -181,6 +183,107 @@ class FleeStuckFightBackTests(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
         self.assertEqual(ex.acts, ["equip", "attack", "place"])
         self.assertEqual(state.pos[1], 65.0)
+
+    def test_two_short_retreats_prioritize_two_block_cover_at_six_hp(self):
+        world, ex, state, planner = self.setup_session(
+            mob="spider", health=6, items={"stone_sword": 1, "cobblestone": 4},
+        )
+        world.mob["pos"][0] = 2.9  # 2.6 m after two 0.1 m retreats.
+        for _ in range(2):
+            self.record_retreat(world, state, 0.1)
+        start_x, _, start_z = state.pos
+        skill = planner.select(state, []).skill
+        drive(skill, ex, state)
+
+        self.assertEqual(ex.acts, ["place", "place"])
+        self.assertEqual(state.pos, [start_x, 66.0, start_z])
+        self.assertEqual([world.blocks[math.floor(start_x), y, math.floor(start_z)] for y in (64, 65)],
+                         ["cobblestone", "cobblestone"])
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertFalse(world.st["jumping"])
+
+    def test_pillar_defense_strikes_from_the_top_without_chasing(self):
+        world, ex, state, planner = self.setup_session(
+            mob="spider", items={"stone_sword": 1, "cobblestone": 4},
+        )
+        for _ in range(2):
+            self.record_retreat(world, state, 0.1)
+        place = world.place
+
+        def approach_pillar(item, pos=None, **kw):
+            result = place(item, pos, **kw)
+            if world.st["pos"][1] == 66:
+                world.mob["pos"][0] = world.st["pos"][0] + 1.6
+            return result
+
+        start_x, _, start_z = state.pos
+        skill = planner.select(state, []).skill
+        with patch.object(world, "place", side_effect=approach_pillar):
+            drive(skill, ex, state)
+
+        self.assertEqual(ex.acts, ["place", "place", "attack"])
+        hit, = [args for action, args in world.calls if action == "attack"]
+        self.assertEqual((hit["entity_id"], hit["max_hits"], hit["chase"], hit["weapon"]),
+                         (7, 1, False, "stone_sword"))
+        self.assertIsNone(world.mob)
+        self.assertEqual(state.pos, [start_x, 66.0, start_z])
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_outer_ranged_threat_vetoes_exposed_pillar(self):
+        world, ex, state, planner = self.setup_session(
+            mob="spider", items={"stone_sword": 1, "cobblestone": 4},
+        )
+        for _ in range(2):
+            self.record_retreat(world, state, 0.1)
+        scan = world.get_entities
+        skeleton = {"id": 8, "type": "hostile", "name": "skeleton", "pos": [11.5, 64.0, 0.5]}
+
+        def mixed_hostiles(radius=10, **kw):
+            result = scan(radius=radius, **kw)
+            if math.dist(world.st["pos"], skeleton["pos"]) <= radius:
+                result["entities"].append(skeleton)
+            return result
+
+        with patch.object(world, "get_entities", side_effect=mixed_hostiles):
+            drive(planner.select(state, []).skill, ex, state)
+        self.assertEqual(world.items["cobblestone"], 4)
+        self.assertEqual(state.pos[1], 64.0)
+
+    def test_only_one_clear_overhead_cell_keeps_the_ground_defense(self):
+        world, ex, state, planner = self.setup_session(items={"stone_sword": 1, "cobblestone": 4})
+        for _ in range(2):
+            self.record_retreat(world, state, 0.1)
+        x, _, z = state.pos
+        world.blocks[math.floor(x), 67, math.floor(z)] = "stone"
+
+        drive(planner.select(state, []).skill, ex, state)
+        self.assertEqual(ex.acts[:2], ["equip", "attack"])
+        self.assertEqual(world.items["cobblestone"], 4)
+        self.assertEqual(state.pos[1], 64.0)
+
+    def test_partial_pillar_does_not_waive_retreat_verification(self):
+        world, ex, state, planner = self.setup_session(items={"stone_sword": 1, "cobblestone": 4})
+        for _ in range(2):
+            self.record_retreat(world, state, 0.1)
+        place = world.place
+
+        def fail_second_block(item, pos=None, **kw):
+            if pos[1] == 65:
+                raise ApiError("place_failed", "second block not placed")
+            return place(item, pos, **kw)
+
+        def stuck_again(ex, state, intent):
+            yield rec("escape_noop", {})
+            return False
+
+        skill = planner.select(state, []).skill
+        with patch.object(world, "place", side_effect=fail_second_block), \
+                patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=stuck_again):
+            with self.assertRaisesRegex(Replan, "水平位移不足"):
+                drive(skill, ex, state)
+        self.assertEqual(state.pos[1], 65.0)
+        self.assertFalse(world.st["jumping"])
+        self.assertNotIn("attack", ex.acts)
 
     def test_creeper_builds_a_pillar_and_completes_without_attacking(self):
         world, ex, state, planner = self.setup_session(mob="creeper", items={"iron_sword": 1, "cobblestone": 4})

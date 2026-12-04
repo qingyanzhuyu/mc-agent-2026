@@ -17,12 +17,13 @@ from mcagent.loop.policy import CampaignPlanner, PlanDecision, _is_urgent_escape
 from mcagent.runtime import Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.escape import (
-    _flee_hostile, _solid_overhead, escape_hazard_step, escape_water_to_shore, open_water_surface_cooling,
+    _escape_covered_water, _flee_hostile, _solid_overhead, escape_hazard_step, escape_water_to_shore,
+    open_water_surface_cooling,
 )
 from mcagent.skills.nav_control import control_surface_jump
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
-from mcagent.skills.voxel_cache import get_block_snapshot, reset_all_voxel_caches
+from mcagent.skills.voxel_cache import get_block_snapshot, reset_all_voxel_caches, voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
 
@@ -198,6 +199,31 @@ def _unreachable_shore(_dest) -> None:
     raise ApiError("path_not_found", "blocked")
 
 
+def _flooded_tunnel_pocket() -> EscapeWorld:
+    blocks = _basin_blocks(0, 51, 0, radius=0)
+    # A one-block-deep film arrives from a falling column. The dry chamber
+    # behind the wall has a safe floor but no path from the flooded stance.
+    blocks.update({
+        (0, 51, 0): {"name": "water", "properties": {"level": 1}},
+        (0, 53, 0): "diorite",
+        (0, 51, -1): {"name": "water", "properties": {"level": 8}},
+        (0, 52, -1): {"name": "water", "properties": {"level": "8"}},
+        (0, 53, -1): {"name": "water", "properties": {"level": 1}},
+        (0, 50, -2): "stone",
+        (0, 51, -2): "cobblestone",
+        (0, 53, -2): "diorite",
+        (0, 50, -3): "stone",
+        (-1, 52, -1): "air",
+        (-1, 53, -1): "stone",
+        (1, 52, -1): "cobblestone",
+        (1, 53, -1): "water",
+    })
+    world = EscapeWorld(pos=(0.7, 51, 0.7), blocks=blocks, items={"cobblestone": 3},
+                        in_water=True, nearest_hostile={"id": 1, "name": "skeleton", "dist": 10.6})
+    world.on_move = _unreachable_shore
+    return world
+
+
 def _river_bank_world() -> EscapeWorld:
     x, z = -25598, 15390
     blocks = {(x, y, z): name for y, name in enumerate(("water", "water", "air", "air"), start=59)}
@@ -213,6 +239,45 @@ class TestEscapeWater(unittest.TestCase):
 
     def tearDown(self) -> None:
         reset_all_voxel_caches()
+
+    def test_failed_shore_path_drains_single_falling_inlet_above_headroom(self) -> None:
+        world = _flooded_tunnel_pocket()
+        ex, state = world.session()
+
+        def water_update(_seconds: float) -> None:
+            if world.blocks[(0, 53, -1)] == "cobblestone":
+                for cell in ((0, 51, 0), (0, 51, -1), (0, 52, -1)):
+                    world.blocks[cell] = "air"
+                world.st["in_water"] = False
+
+        skill = EmergencyEscape(intent="surface")
+        with patch("mcagent.skills.escape.time.sleep", side_effect=water_update):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["move_to", "place"])
+        self.assertEqual(world.blocks[(0, 53, -1)], "cobblestone")
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_inlet_plug_without_confirmed_drain_is_not_escape(self) -> None:
+        world = _flooded_tunnel_pocket()
+        ex, state = world.session()
+        with patch("mcagent.skills.escape.time.sleep"), self.assertRaisesRegex(Replan, "仍处于水中"):
+            drive(EmergencyEscape(intent="surface"), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "place"])
+
+    def test_inlet_plug_requires_proof_of_a_single_drainable_feed(self) -> None:
+        for cell, block in (
+            ((0, 51, 0), {"name": "water", "properties": {"level": 0}}),
+            ((0, 51, -1), None),
+            ((1, 52, -1), "water"),
+            ((0, 50, 0), "lava"),
+        ):
+            with self.subTest(cell=cell, block=block):
+                world = _flooded_tunnel_pocket()
+                world.blocks[cell] = block
+                ex, state = world.session()
+                ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=2), ex)
+                self.assertFalse(ok)
+                self.assertNotIn("place", ex.acts)
 
     def test_trident_flee_turns_to_a_dry_neighbor_on_three_by_three_platform(self) -> None:
         blocks = {
@@ -682,6 +747,65 @@ class TestEscapeWater(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
         self.assertEqual(ex.acts[:7], ["control"] * 7)
 
+    def test_surface_reaches_air_four_treads_above_covered_water_floor(self) -> None:
+        blocks = _basin_blocks(fy=58, depth=5, radius=0)
+        for x in range(4):
+            for y in range(57, 66):
+                for z in (-1, 0, 1):
+                    blocks[x, y, z] = "bedrock"
+        # Low entry, then a riser and a second lateral transfer to the air pocket.
+        water = {(x, y, 0) for x, heights in enumerate((range(58, 60), range(58, 62), range(60, 63)))
+                 for y in heights}
+        blocks.update(dict.fromkeys(water, "water"))
+        blocks.update({(2, 63, 0): "air", (2, 64, 0): "air"})
+        world = EscapeWorld(pos=(0.5, 58, 0.5), blocks=blocks, in_water=True, submerged=True)
+        world.st.update(on_ground=False, oxygen=7)
+
+        def swim(req):
+            if req.get("jump"):
+                world.st["pos"][1] += 1
+            else:
+                _swim_one_block(world, req)
+            cell = tuple(map(math.floor, world.st["pos"]))
+            self.assertIn(cell, water)
+            if cell == (2, 62, 0):
+                world.st.update(submerged=False, oxygen=20)
+
+        world.on_control = swim
+        world.on_move = _unreachable_shore
+        ex, state = world.session()
+        skill = EmergencyEscape(intent="surface")
+
+        drive(skill, ex, state)
+
+        self.assertEqual(skill.verify_done(state), "")
+        self.assertEqual(tuple(map(math.floor, state.pos)), (2, 62, 0))
+        self.assertEqual(ex.acts, ["control"] * 6)
+
+    def test_covered_water_surfaces_before_feet_reach_upper_water_block(self) -> None:
+        for surfaced_y, top, expected in ((61.8, "air", True), (61.3, "air", False), (61.8, None, False)):
+            with self.subTest(surfaced_y=surfaced_y, top=top):
+                blocks = _basin_blocks(fy=61, depth=2, radius=0)
+                world = EscapeWorld(pos=(0.5, 61.1, 0.5), blocks=blocks, in_water=True, submerged=True)
+
+                def ascend(req):
+                    self.assertTrue(req.get("jump"))
+                    world.st.update(pos=[0.5, surfaced_y, 0.5], submerged=False)
+                    world.blocks[(0, 64, 0)] = top  # Post-action observation can lose the upper air cell.
+
+                world.on_control = ascend
+                ex, state = world.session()
+                flow = _escape_covered_water(
+                    ex, state, state.snapshot(), voxel_cache_for(state), "overworld", 2, False,
+                    protected_steps=set(),
+                )
+                if expected:
+                    drive(flow, ex)
+                else:
+                    with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                        drive(flow, ex)
+                self.assertEqual(ex.acts, ["control"])
+
     def test_no_complete_route_probes_water_toward_overhead_clearance(self) -> None:
         blocks = _basin_blocks(depth=2, radius=1)
         for x in range(-1, 2):
@@ -706,7 +830,7 @@ class TestEscapeWater(unittest.TestCase):
         for x in range(-1, 2):
             for z in range(-1, 2):
                 blocks[(x, 66, z)] = "bedrock"
-        for y in range(66, 69):
+        for y in range(66, 70):
             blocks[(0, y, 1)] = "water"  # The surface is above the covered route's ascent limit.
         world = EscapeWorld(pos=(0.7, 64, 0.0), blocks=blocks, in_water=True, submerged=True)
 
@@ -716,7 +840,7 @@ class TestEscapeWater(unittest.TestCase):
                 world.st["pos"] = [0.5, 64.0, 1.5]
             elif req.get("jump"):
                 self.assertEqual(world.st["pos"], [0.5, 64.0, 1.5])
-                world.st.update(pos=[0.5, 68.0, 1.5], submerged=False)
+                world.st.update(pos=[0.5, 69.0, 1.5], submerged=False)
 
         world.on_control = swim
         world.on_move = _unreachable_shore

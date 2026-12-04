@@ -272,9 +272,13 @@ class MineStoneGridWorld(RichGridWorld):
             raise ApiError("place_failed", "block is still air")
         return super().place(item, pos, stop_on=stop_on)
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         cell = tuple(pos)
-        tool = self.st["held"].get("name", "hand")
+        if tool in (None, "auto", "hand"):
+            tool = self.st["held"].get("name", "hand")
+        else:
+            self._need(tool)
+            self.st["held"] = {"name": tool}
         name = self.blocks.get(cell)
         warning = name in ("coal_ore", "terracotta") and tool == "dirt"
         warning |= name == "redstone_ore" and tool != "iron_pickaxe"
@@ -428,11 +432,11 @@ class MineStoneStairToolTests(unittest.TestCase):
         ex, state = world.session()
         dig, move_to = world.dig, world.move_to
 
-        def dig_unconfirmed_once(pos, collect=True, *, stop_on=None):
+        def dig_unconfirmed_once(pos, collect=True, *, tool=None, stop_on=None):
             if tuple(pos) == ore and not any(op == "dig" for op, _ in world.calls):
                 world.calls.append(("dig", {"pos": list(pos)}))
                 raise ApiError("dig_unconfirmed", "block still exists")
-            return dig(pos, collect=collect, stop_on=stop_on)
+            return dig(pos, collect=collect, tool=tool, stop_on=stop_on)
 
         def lose_pick_during_recovery(*args, **kwargs):
             if kwargs.get("rng") == 0.35:
@@ -593,7 +597,7 @@ class MainLoopDeathAndProgressionTests(unittest.TestCase):
         reset_world_memo()
 
     def _make_island_blocks(self) -> dict:
-        blocks = {(x, 63, 0): "grass_block" for x in range(-1, 10)}
+        blocks = {(x, 63, z): "grass_block" for x in range(-1, 16) for z in (0, 1, 2)}
         for i in range(14):  # 两轮起步批次：首次采集及清包重生后再采集
             blocks[(2 + i, 64, 0)] = "oak_log"
         for i in range(12):

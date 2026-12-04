@@ -356,7 +356,7 @@ class LandmarkNavigationTests(unittest.TestCase):
 
     def test_route_hands_back_control_before_next_move_on_new_danger(self):
         for change in (
-            {"health": 19},
+            {"health": 16},
             {"health": 8},
             {"nearest_hostile": {"name": "creeper", "dist": 5}},
             {"dimension": "the_nether"},
@@ -373,7 +373,7 @@ class LandmarkNavigationTests(unittest.TestCase):
                 self.assertEqual(ex.acts, ["move_to"])
 
     def test_critical_hp_or_no_observed_dry_hop_prevents_departure(self):
-        for kwargs in ({"hp": 8}, {"blocks": _flat_floor(x1=19)}):
+        for kwargs in ({"hp": 6}, {"blocks": _flat_floor(x1=19)}):
             with self.subTest(kwargs=kwargs.keys()):
                 _, ex, _, route = self._route(**kwargs)
                 with self.assertRaises(Replan):
@@ -1201,6 +1201,82 @@ class BoatWithGoatTests(unittest.TestCase):
         self.assertIn("dismount", ex.acts)
         self.assertFalse(world.st["in_vehicle"])
 
+    def test_clears_thin_snow_before_placing_away_from_a_high_blocker(self):
+        class SnowWorld(BiomeWorld):
+            def get_block(self, pos):
+                block = super().get_block(pos)
+                if block["name"] == "snow":
+                    block["properties"] = {"layers": "1"}
+                return block
+
+        wall = (3, 65, 0)
+        cover = _flat_floor(x0=-1, x1=7, z0=-4, z1=4, y=64, block="snow")
+        world = SnowWorld(
+            blocks={**cover, wall: "stone"},
+            items={"spruce_boat": 1},
+            entities=[{"id": 61, "name": "goat", "pos": [3.5, 64.0, 0.5]}],
+        )
+        ex, state = world.session()
+        steps = drive(BoatWithGoat(), ex, state)
+        floor_place = next(s for s in steps if s["op"] == "interact" and s.get("item") == "spruce_boat")
+        x, y, z = floor_place["pos"]
+        self.assertGreater(max(abs(x - wall[0]), abs(z - wall[2])), 1)
+        dig = next(s for s in steps if s["op"] == "dig")
+        self.assertEqual(tuple(dig["pos"]), (x, y + 1, z))
+        self.assertLess(steps.index(dig), steps.index(floor_place))
+        self.assertEqual(world.get_block((x, y + 1, z))["name"], "air")
+        self.assertEqual(state.count("snow"), 0)
+
+    def test_unchanged_placement_retries_other_cell_before_luring_or_boarding(self):
+        class RejectedSiteWorld(BiomeWorld):
+            def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+                if pos is not None and item == "spruce_boat" and not any(
+                    op == "interact" for op, _ in self.calls
+                ):
+                    self.calls.append(("interact", {"pos": pos, "item": item}))
+                    self.entities.append({"id": 88, "name": "oak_boat", "pos": [0.5, 64.0, 2.5]})
+                    return {"changed": False}
+                return super().interact(pos, entity_id, item, stop_on=stop_on)
+
+        world = RejectedSiteWorld(
+            items={"spruce_boat": 1, "wheat": 1},
+            entities=[{"id": 61, "name": "goat", "pos": [3.5, 64.0, 0.5]}],
+        )
+        ex, state = world.session()
+        skill = BoatWithGoat()
+        steps = drive(skill, ex, state)
+        actions = [s for s in steps if s["op"] in ("interact", "equip", "dismount")]
+        first, second, lure, board, dismount = actions
+        self.assertEqual([s["op"] for s in actions],
+                         ["interact", "interact", "equip", "interact", "dismount"])
+        self.assertNotEqual(first["pos"], second["pos"])
+        self.assertEqual(lure["item"], "wheat")
+        self.assertEqual(board["entity_id"], world.next_eid)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_negative_ack_with_placement_evidence_does_not_place_another_boat(self):
+        class NegativeAckWorld(BiomeWorld):
+            def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
+                receipt = super().interact(pos, entity_id, item, stop_on=stop_on)
+                return {"changed": False} if item == "spruce_boat" else receipt
+
+        for spawn_boat in (True, False):
+            with self.subTest(spawn_boat=spawn_boat):
+                world = NegativeAckWorld(
+                    items={"spruce_boat": 2},
+                    entities=[{"id": 61, "name": "goat", "pos": [3.5, 64.0, 0.5]}],
+                )
+                world.spawn_boat = spawn_boat
+                ex, state = world.session()
+                skill = BoatWithGoat()
+                if spawn_boat:
+                    drive(skill, ex, state)
+                    self.assertEqual(skill.verify_done(state), "")
+                else:
+                    with self.assertRaisesRegex(Replan, "未扫描到船实体"):
+                        drive(skill, ex, state)
+                self.assertEqual(world.items["spruce_boat"], 1)
+
     def test_auto_crafts_boat_from_five_planks_and_from_two_logs(self):
         # 1) 5 同色木板直合木船（1.21 无需木铲）
         w_planks = BiomeWorld(
@@ -1429,13 +1505,13 @@ class SpyglassObserveTests(unittest.TestCase):
         reset_all_voxel_caches()
         reset_all_world_memos()
 
-    def test_geode_health_floor_preserves_the_combat_floor_and_damage_guard(self):
+    def test_buried_health_floor_allows_eleven_but_preserves_damage_guard(self):
         ex, state = BiomeWorld(hp=11.9).session()
-        with self.assertRaisesRegex(EnvBlocked, "血量或敌情不安全"):
-            BuriedTravel(ex, state, "trial_chambers", state.st)
+        trial = BuriedTravel(ex, state, "trial_chambers", state.st)
+        self.assertEqual(trial.check(state.st), (0, 64, 0))
         travel = BuriedTravel(ex, state, "amethyst_geode", state.st, min_hp=10.0)
         self.assertEqual(travel.check(state.st), (0, 64, 0))
-        with self.assertRaisesRegex(EnvBlocked, "血量或敌情不安全"):
+        with self.assertRaisesRegex(EnvBlocked, "受伤状态不安全"):
             travel.check({**state.st, "health": 11.0})
 
     def test_prepare_applies_geode_safety_and_anchor_backoff_before_dispatch(self):
@@ -1600,6 +1676,63 @@ class SpyglassObserveTests(unittest.TestCase):
         steps = drive(SpyglassObserve(target="prepare"), ex, state)
         self.assertLess([s["op"] for s in steps].index("move_to"), [s["op"] for s in steps].index("dig"))
         self.assertEqual(state.count("spyglass"), 1)
+
+    def _mine_bottom(self, *, lower_cluster=False):
+        high_cluster, upper_support = (5, -52, 0), (6, -52, 0)
+        blocks = {**_flat_floor(y=-59), high_cluster: "amethyst_cluster", upper_support: "stone"}
+        if lower_cluster:
+            blocks.update({(9, -57, 0): "amethyst_cluster", (9, -58, 2): "crafting_table"})
+        world = BiomeWorld(pos=(0.5, -58, 0.5), blocks=blocks,
+                           items={"copper_ingot": 2, "stone_pickaxe": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", upper_support)
+        return world, ex, state
+
+    def test_prefers_lower_cluster_over_nearer_cluster_with_seven_block_ascent(self):
+        world, ex, state = self._mine_bottom(lower_cluster=True)
+
+        steps = drive(SpyglassObserve(target="prepare"), ex, state)
+
+        self.assertEqual([s["pos"] for s in steps if s["op"] == "dig"], [[9, -57, 0]])
+        self.assertTrue(all(abs(s["pos"][1] + 58) <= 2 for s in steps if s["op"] == "move_to"))
+        self.assertEqual(world.blocks[(5, -52, 0)], "amethyst_cluster")
+        self.assertEqual(state.count("spyglass"), 1)
+
+    def test_only_high_cluster_defers_geode_without_sending_a_move(self):
+        world, ex, state = self._mine_bottom()
+        cache = t3_biomes.voxel_cache_for(state)
+        now = cache._clock()
+        with patch.object(cache, "_clock", return_value=now) as clock:
+            self.assertTrue(SpyglassObserve.preparation_opportunity(state))
+            with self.assertRaises(EnvBlocked) as ctx:
+                drive(SpyglassObserve(target="prepare"), ex, state)
+            self.assertEqual(ctx.exception.wake_on, "cooldown")
+            self.assertEqual(ex.acts, [])
+            self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+            self.assertIn("冷却", SpyglassObserve.blocked(state))
+            with self.assertRaisesRegex(Replan, "冷却"):
+                drive(SpyglassObserve(target="prepare"), ex, state)
+            self.assertEqual(ex.acts, [])
+            clock.return_value += ctx.exception.retry_after_s
+            self.assertTrue(SpyglassObserve.preparation_opportunity(state))
+        self.assertEqual(world.blocks[(5, -52, 0)], "amethyst_cluster")
+
+    def test_local_path_failure_defers_repeat_attempt_at_same_geode(self):
+        cluster = (8, 21, 0)
+        world = BiomeWorld(pos=(0.5, 20, 0.5), blocks={**_flat_floor(y=19), cluster: "amethyst_cluster"},
+                           items={"copper_ingot": 2, "stone_pickaxe": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", cluster)
+
+        with patch.object(world, "move_to", side_effect=ApiError("path_not_found", "No path")) as move:
+            with self.assertRaises(EnvBlocked) as ctx:
+                drive(SpyglassObserve(target="prepare"), ex, state)
+            self.assertEqual(ctx.exception.wake_on, "cooldown")
+            self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+            with self.assertRaisesRegex(Replan, "冷却"):
+                drive(SpyglassObserve(target="prepare"), ex, state)
+            move.assert_called_once()
+        self.assertEqual(world.blocks[cluster], "amethyst_cluster")
 
     def test_fresh_nearby_cluster_alone_opens_preparation_only_in_overworld(self):
         world = BiomeWorld(
