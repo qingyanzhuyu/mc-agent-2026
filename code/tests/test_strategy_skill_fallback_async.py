@@ -125,6 +125,7 @@ class AsyncSkillFallbackTests(unittest.TestCase):
             (GatherFood, "shelter_only"),
             (GatherFood, "hay_only"),
             (NightShelter, "mine_refuge_only"),
+            (NightShelter, "emergency_bury"),
             (HuntMob, "solo_only"),
         ):
             with self.subTest(skill=cls.name, param=param):

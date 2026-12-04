@@ -2621,7 +2621,7 @@ class NightShelter(Skill):
         "max_wait_s": Param(float, "洞内最大等待秒数，0 表示不等待", default=600, min=0, max=900),
         "poll_interval_s": Param(float, "洞内等待轮询间隔秒", default=2.0, min=0.0, max=10.0),
         "mine_refuge_only": Param(bool, "只沿已知的干燥矿井入口避险，不开挖", default=False, internal=True),
-        "emergency_bury": Param(bool, "仅本夜确认死亡且无甲无可用镐时速埋", default=False),
+        "emergency_bury": Param(bool, "仅本夜确认死亡且无甲无可用镐时速埋", default=False, internal=True),
     }
     goal = "safety:night_shelter"
     verified = "live"
