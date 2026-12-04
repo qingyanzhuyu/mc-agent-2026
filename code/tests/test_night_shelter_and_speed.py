@@ -748,14 +748,24 @@ class NightShelterSkillTests(unittest.TestCase):
         )
         ex, state = w.session()
         sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
-        steps = drive(sk, ex, state)
+        entry_cells = []
+
+        def cycle():
+            for step in sk.run(ex, state):
+                if not entry_cells and step["op"] == "shelter_wait":
+                    entry_cells.append(w.batch_total_cells)
+                yield step
+
+        steps = drive(cycle(), ex, state)
         ops = [s["op"] for s in steps]
         self.assertIn("dig", ops)
         self.assertIn("place", ops)
         self.assertIn("shelter_wait", ops)
         self.assertIn("move_to", ops)
-        # 懒加载批查：平地应远少于旧版 100 格
-        self.assertLessEqual(w.batch_total_cells, 45)
+        # Keep the construction preflight budget; the separate dawn check includes
+        # a vertical sky column when the legacy fixture has no section API.
+        self.assertLessEqual(entry_cells[0], 45)
+        self.assertLessEqual(w.batch_total_cells - entry_cells[0], 360)
         # 退出后 sealed_shelter 必然已清理且验证通过
         self.assertIsNone(state.get_sealed_shelter())
         self.assertEqual(sk.verify_done(state), "")
@@ -2168,8 +2178,9 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual([(step["op"], step["pos"]) for step in steps], [
             ("move_to", [2.5, 62.0, 0.5]),
             ("move_to", [3.5, 63.0, 0.5]),
+            ("move_to", [4.5, 64.0, 0.5]),  # Continue off the original exit tread onto open ground.
         ])
-        self.assertEqual(world.st["pos"], [3.5, 63.0, 0.5])
+        self.assertEqual(world.st["pos"], [4.5, 64.0, 0.5])
         self.assertIsNone(state.get_sealed_shelter())
 
     def test_blast_damaged_stair_hands_off_without_walking_onto_unsafe_floor(self) -> None:
