@@ -10,6 +10,7 @@ from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan, Safety, SafetyMonitor
 from mcagent.skills.combat_eval import observe_active_relog_hostiles, should_relog_clear_hostiles
+from mcagent.skills.mining import mine_step
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import GridWorld, drive
 
@@ -66,6 +67,7 @@ class CombatVerticalThreatTests(unittest.TestCase):
             ("spider", -4, {}), ("skeleton", -3, {}),
             ("drowned", -4, {}), ("piglin", -4, {}),
             ("zombie", -4, {"on_ground": False}), ("zombie", -4, {"in_water": True}),
+            ("creeper", -4, {"on_ground": False, "velocity": [0, -1.568, 0]}),
             ("zombie", -4, {"in_lava": True}),
         ):
             with self.subTest(name=name, dy=dy, status=status):
@@ -155,6 +157,45 @@ class CombatVerticalThreatTests(unittest.TestCase):
                     clock.return_value += 0.75
                     monitor.tick(force_status=True)
                 self.assertIn("stop", [op for op, _ in world.calls])
+
+    def test_mining_stair_does_not_preempt_for_a_creeper_beneath_the_landing(self):
+        for grounded, reachable in ((False, False), (True, False), (False, True)):
+            with self.subTest(grounded=grounded, reachable=reachable):
+                def sighting(pos, *, mob_y):
+                    mob_pos = [3.5, mob_y, 0.5]
+                    return {"id": 1, "name": "creeper", "type": "hostile",
+                            "pos": mob_pos, "dist": math.dist(pos, mob_pos)}
+
+                origin, target = [0.5, 40, 0.5], [1.5, 39, 0.5]
+                world = CanopyWorld(sighting(origin, mob_y=33), health=20, pos=origin)
+                world.blocks.update({(0, 39, 0): "stone", (1, 38, 0): "stone"})
+                ex, state = world.session()
+                monitor = SafetyMonitor(world, state, ex)
+                move_to = world.move_to
+
+                def move_over_tread(*args, **kwargs):
+                    # Simulate a scan on the preceding tread less than 0.75 s earlier.
+                    monitor.tick(force_status=True)
+                    world.st["pos"] = [1.5, 39 if grounded else 39.9, 0.5]
+                    world.st["on_ground"] = grounded
+                    world.st["velocity"] = [0, 0 if grounded else -1.568, 0]
+                    mob_y = 39 if reachable else 33
+                    world.set_mobs(sighting(world.st["pos"], mob_y=mob_y))
+                    monitor.tick(force_status=True)
+                    world.st.update(pos=target, on_ground=True, velocity=[0, 0, 0])
+                    world.set_mobs(sighting(target, mob_y=mob_y))
+                    return move_to(*args, **kwargs)
+
+                with (patch.object(world, "move_to", side_effect=move_over_tread),
+                      patch("mcagent.runtime.time.monotonic", return_value=time.monotonic())):
+                    flow = mine_step(ex, state, (1, 39, 0))
+                    if reachable:
+                        with self.assertRaisesRegex(Replan, "抢占|interrupt"):
+                            drive(flow, ex)
+                    else:
+                        self.assertEqual(drive(flow, ex)[-1]["op"], "move_to")
+                        self.assertEqual(state.pos, target)
+                self.assertEqual("stop" in [op for op, _ in world.calls], reachable)
 
 
 class RelogRockCoverTests(unittest.TestCase):

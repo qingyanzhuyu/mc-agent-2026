@@ -1120,7 +1120,15 @@ def _follow_iron_mine_trail(
         if not dry:
             return route_miss(status, route[end])
         if i == 0 and approach_entry:
-            after = yield from approach(0)
+            if cur_cell == route[0]:
+                after = checked_status()
+                if block_cell(after["pos"]) != route[0]:
+                    return route_miss(after, route[0])
+                # The dry entrance was checked above; centering an already occupied tread can
+                # return a no-op receipt and incorrectly cool the entrance for the next descent.
+                card_hit("C-1118", "已站在核验过的铁井口，不再发会误冷却井口的居中请求")
+            else:
+                after = yield from approach(0)
             if after is None:
                 return None
             status = after
