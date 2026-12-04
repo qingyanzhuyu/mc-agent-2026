@@ -96,6 +96,7 @@ _IRON_PICKS = tuple(pick for pick in PICKAXE_ORDER if pick in (*_DIAMOND_PICKS, 
 _FULL_PICK_USES = {"iron_pickaxe": 250, "diamond_pickaxe": 1561, "netherite_pickaxe": 2031}
 _MAX_TERRAIN_CUT_USES = 4
 _PROSPECT_PICK_USES = 16
+_ORE_PICK_RESERVE = 3
 _DEEP_LOCAL_ORE_Y = -40
 _CLEAR_FAIL_CODES = frozenset({
     *NAV_FAIL_CODES, "out_of_reach", "dig_unconfirmed", "protected_region",
@@ -410,7 +411,7 @@ def _terrain_picks(ex, state, names, *, path, cuts=(), water_detour=False, exit_
         post_cut_wear = wear - remaining
         if (post_cut_wear >= reserve + _PROSPECT_PICK_USES
                 and (fast_pick := select_conservation_pick(state, target, picks, fast_pick_reserve=reserve))
-                and not _known_diamond_needs_pick(state, bare(state.st.get("dimension")), post_cut_wear)):
+                and post_cut_wear >= _known_diamond_wear_required(state, bare(state.st.get("dimension")))):
             # A singleton also prevents cheap-pick restocking inside the staircase or branch primitive.
             card_hit("C-1044", f"常规岩层使用余量充足的 {fast_pick}，跳过石镐省镐及补镐")
             return frozenset({fast_pick})
@@ -870,25 +871,30 @@ def _can_work_local_diamonds(state, st, dimension: str, wear: int) -> bool:
     )
 
 
-def _known_diamond_needs_pick(state, dimension: str, wear: int) -> bool:
-    """Hand the stopped approach to the existing iron-pick replacement recipe."""
+def _known_diamond_wear_required(state, dimension: str) -> int:
+    """Combined approach and exit budget recorded for nearby deferred ore."""
     st = state.st
     if dimension != "overworld" or not st.get("pos") or (memo := _world_memo(state)) is None:
-        return False
+        return 0
+    required = 0
     for entry in memo.query(_KNOWN_DIAMOND, dimension=dimension):
         uses = (entry.tag or "").removeprefix(_DIAMOND_WEAR_TAG)
-        if (uses.isascii() and uses.isdecimal() and wear < int(uses)
+        if (uses.isascii() and uses.isdecimal() and (budget := int(uses)) > required
                 and eye_to_block_dist(st, entry.pos) <= _ORE_GUIDANCE_REACH
                 and not memo.is_blocked(entry.pos, dimension=dimension, category="diamond_ore")):
-            return True
-    return False
+            required = budget
+    return required
 
 
 def _mining_wear_ready(state, dimension: str, wear: int) -> bool:
-    if _known_diamond_needs_pick(state, dimension, wear):
+    required = _known_diamond_wear_required(state, dimension)
+    if wear < required and (wear < _ORE_PICK_RESERVE or _exit_pick_stock(state) < required):
         card_hit("C-787", "已保留近场钻矿的预算仍未满足，转入补镐前置")
         return False
-    return wear >= _PROSPECT_PICK_USES or _can_work_local_diamonds(state, state.st, dimension, wear)
+    ready = wear >= _PROSPECT_PICK_USES or _can_work_local_diamonds(state, state.st, dimension, wear)
+    if ready and wear < required:
+        card_hit("C-1212", "已记钻矿的近接及出口预算由石级以上镐共同承担，不先补铁镐")
+    return ready
 
 
 def diamond_mining_supplied(state, missing: int, dimension: str) -> bool:
@@ -2002,14 +2008,21 @@ class MineDiamond(Skill):
 
         def guard_ore_wear(ore, *, origin=None):
             _fresh_inventory(ex, state)
-            usable = _terrain_pick_stock(state)[1] - exit_reserve
-            need = max(3, _ore_wear_needed(origin, ore)) if origin is not None else 3
-            if usable < need:
-                if memo is not None:
-                    memo.record_seen(_KNOWN_DIAMOND, "diamond_ore", ore, dimension="overworld",
-                                     tag=f"{_DIAMOND_WEAR_TAG}{need + exit_reserve}")
-                card_hit("C-787", f"近接钻矿需要 {need} 耐久，扣除出口预留后剩 {usable}，保留矿点")
-                raise MiningToolUnavailable("近接开凿须保留采钻及原出口的镐耐久，请补镐")
+            _, wear = _terrain_pick_stock(state)
+            need = max(_ORE_PICK_RESERVE, _ore_wear_needed(origin, ore)) if origin is not None else _ORE_PICK_RESERVE
+            required = need + exit_reserve
+            if wear >= required:
+                return
+            # Keep iron-tier wear for the ore. Each actual cut still budgets its own tool.
+            total = _exit_pick_stock(state)
+            if wear >= _ORE_PICK_RESERVE and total >= required:
+                card_hit("C-1212", f"普通开凿和出口按总耐久 {total} 预算，保留铁级耐久 {wear} 继续近接")
+                return
+            if memo is not None:
+                memo.record_seen(_KNOWN_DIAMOND, "diamond_ore", ore, dimension="overworld",
+                                 tag=f"{_DIAMOND_WEAR_TAG}{required}")
+            card_hit("C-787", f"近接及出口需要 {required} 耐久，现有总耐久 {total}、铁级 {wear}，保留矿点")
+            raise MiningToolUnavailable("近接开凿须保留采钻及原出口的镐耐久，请补镐")
 
         def guard_night_cut(cell):
             check_worksite(_safe_status(ex, state, "overworld"))

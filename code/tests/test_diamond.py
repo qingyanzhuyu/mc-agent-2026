@@ -2369,6 +2369,33 @@ class DiamondTests(unittest.TestCase):
         state.set_inventory(world.inventory())
         self.assertTrue(MineDiamond(count=1).can_start(state))
 
+    def test_stone_pick_budget_resumes_deferred_diamond_without_new_iron_pick(self):
+        origin, ore = (0, -20, 0), (0, -19, -9)
+        blocks = {(x, y, z): "deepslate" for x in range(-2, 5)
+                  for y in range(-26, -16) for z in range(-15, 3)}
+        blocks[origin] = blocks[(0, -19, 0)] = "air"
+        blocks[ore] = "deepslate_diamond_ore"
+        world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+        world.exposed.append(ore)
+        world.picks[IRON] = 17  # Enough for dispatch, not the saved 20-use approach.
+        ex, state = world.session()
+
+        with self.assertRaises(MiningToolUnavailable):
+            drive(MineDiamond(count=1), ex, state)
+        self.assertFalse(MineDiamond(count=1).can_start(state))
+
+        world.items[STONE] = 1
+        world.picks[STONE] = 63
+        state.set_inventory(world.inventory())
+        self.assertTrue(MineDiamond(count=1).can_start(state))
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual(state.count("diamond"), 1)
+        digs = [(tuple(row["pos"]), row["result"]["tool"]) for row in steps if row["op"] == "dig"]
+        self.assertEqual(digs[0][1], STONE)
+        self.assertEqual(digs[-1], (ore, IRON))
+        self.assertFalse(any(op == "craft" for op, _ in world.calls))
+
     def test_guided_cut_rechecks_reserve_after_first_dig(self):
         for ore in ((0, -19, -6), (0, -25, -2)):
             with self.subTest(ore=ore):
@@ -2384,6 +2411,8 @@ class DiamondTests(unittest.TestCase):
                 self.assertFalse(skill.step(ex, state))
                 self.assertEqual(skill.last["op"], "dig")
                 world.picks[IRON] = 2
+                world.items[STONE] = 1
+                world.picks[STONE] = 63
 
                 with self.assertRaises(MiningToolUnavailable):
                     drive(skill, ex, state)
