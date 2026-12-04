@@ -167,13 +167,17 @@ def _overworld(state):
     return state.world_scope()[0] == "overworld" and not state.is_in_sealed_shelter()
 
 
-def _danger(state, st):
+def _unsafe(state, st):
     hostile = st.get("nearest_hostile") or {}
     dist = hostile.get("dist")
-    return (state.in_safe_mode or state.is_in_sealed_shelter() or state.get_recent_hurt(max_age_s=2.0)
-            or state.get_in_wall() is not None or state.has_contact_fire(st)
-            or any(st.get(k) for k in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
+    return (state.in_safe_mode or state.is_in_sealed_shelter() or steps.exit_environment_unsafe(state, st)
+            or (steps.starving(st) and steps.starvation_exit_unsafe(st))
             or (isinstance(dist, (int, float)) and dist < effective_hostile_flee_dist(state, bare(hostile.get("name")))))
+
+
+def _danger(state, st):
+    hurt = state.get_recent_hurt(max_age_s=steps.HURT_WINDOW_S)
+    return _unsafe(state, st) or (hurt is not None and not (steps.starving(st) and steps.is_starvation_hurt(hurt)))
 
 
 def _clear_surface(mine: _Mine) -> None:
@@ -674,6 +678,7 @@ class _Guard:
     def __init__(self, ex, state, *, breach_rims=None):
         self.ex, self.state = ex, state
         self.scope, self.hp, self.preempt = _scope(state), state.hp, ex._preempt_epoch
+        self.hurt_seq = state.last_hurt_seq
         self.low_y: int | None = None
         self.high_y: int | None = None
         self.cut_tread = False
@@ -683,14 +688,28 @@ class _Guard:
     def sky_open(self, air):
         return _open_cap_sky(self.ex, air)
 
-    def check(self):
-        st = self.state.refresh_status(self.ex.client, max_age_s=0)
-        hurt = self.state.hp < self.hp or self.state.get_recent_hurt(max_age_s=2.0)
-        if (self.scope[0][0] != "overworld" or self.scope != _scope(self.state) or _position(st) is None
-                or self.ex._preempt_epoch != self.preempt or hurt or _danger(self.state, st)):
+    def check(self, *, interrupted_by_hurt=False):
+        state = self.state
+        st = state.refresh_status(self.ex.client, max_age_s=0)
+        hp = float(st.get("health", 20))
+        loss = self.hp - hp
+        hurt_seq = state.last_hurt_seq
+        recent_hurt = state.get_recent_hurt(max_age_s=steps.HURT_WINDOW_S)
+        hurt = loss > 0 or recent_hurt is not None or interrupted_by_hurt
+        unsafe = (self.scope[0][0] != "overworld" or self.scope != _scope(state) or _position(st) is None
+                  or self.ex._preempt_epoch != self.preempt or _unsafe(state, st))
+        # Status can show the 1 HP tick before /events sees it. An explicit hurt
+        # interruption needs both a matching event and a new loss, not an old tick.
+        starvation_tick = (hurt and not unsafe and steps.starving(st) and loss <= steps.STARVATION_TICK_LIMIT
+                           and (not interrupted_by_hurt or (loss > 0 and recent_hurt is not None
+                                                           and hurt_seq != self.hurt_seq))
+                           and (recent_hurt is None or steps.is_starvation_hurt(recent_hurt)))
+        if unsafe or (hurt and not starvation_tick):
             cause = "hurt" if hurt else "death" if st.get("alive") is False else "safety"
             raise Replan("返表遇险，交还安全调度") from ApiError("interrupted", cause, {"cause": cause})
-        self.hp = self.state.hp
+        if starvation_tick and loss > 0:
+            card_hit("C-925", "已核验饥饿小额扣血，更新返表血量基线并继续")
+        self.hp, self.hurt_seq = hp, hurt_seq
         return st
 
     def landing(self):
@@ -746,7 +765,7 @@ class _Guard:
             if _rest_cell(fresh) != cell or not nav_control._sweep(feet_pos(fresh)) <= lane:
                 raise _LandingUnavailable("返表落点不稳：平移前脚格变化")
             card_hit("C-640", "矿道脚下不在承重名单，平移至已核验干燥邻格")
-            return self.ex.move_to(pos=list(point), rng=0, timeout=4, retries=0, stop_on=steps.STOP_ON)
+            return self.ex.move_to(pos=list(point), rng=0, timeout=4, retries=0, stop_on=steps.exit_stop_on(self.state))
 
         yield from self.flow(steps.action(
             "move_to", move, point, state=self.state, reason="mine_exit_landing_recovery"))
@@ -766,9 +785,10 @@ class _Guard:
                         and (dug := bare((record.get("result") or {}).get("dug"))) and dug not in AIR):
                     self.cut_tread = True
                 yield record
-                if cause := (record.get("result") or {}).get("interrupted_by"):
+                cause = (record.get("result") or {}).get("interrupted_by")
+                if cause and cause != "hurt":
                     raise Replan("返表动作被抢占") from ApiError("interrupted", str(cause), {"cause": cause})
-                self.check()
+                self.check(interrupted_by_hurt=cause == "hurt")
 
 
 def pack_mine_table(ex, state, table):
@@ -792,7 +812,8 @@ def pack_mine_table(ex, state, table):
             or not supply._reachable(ex, st, table, blocks)):
         return False
     dug = yield from guard.flow(steps.action("dig", lambda: ex.dig(
-        list(table), collect=True, stop_on=steps.STOP_ON, retries=0), table, state=state, reason="pack_mine_table"))
+        list(table), collect=True, stop_on=steps.exit_stop_on(state), retries=0), table,
+        state=state, reason="pack_mine_table"))
     if not dug or not steps.clear(steps.read(ex, (table,))[table]):
         return False
     memo_for(state).remove_station("crafting_table", table, dimension=state.world_scope()[0])
@@ -826,7 +847,7 @@ class _KnownRoute:
         try:
             kwargs.setdefault("retries", 0)
             return attempt_cell_action(self.guard.state, "move_to", target, lambda: self.guard.ex.move_to(
-                pos=pos, rng=rng, timeout=min(timeout, 10), stop_on=steps.STOP_ON, **kwargs))
+                pos=pos, rng=rng, timeout=min(timeout, 10), stop_on=steps.exit_stop_on(self.guard.state), **kwargs))
         except (ApiError, Replan) as err:
             if failure(err)[0] not in steps.MOVE_ERRORS or mine_return._is_preemption(err):
                 raise
@@ -840,8 +861,8 @@ def _follow_known(guard, mine, cell, *, resuming):
                 adapter, guard.state, max_climb_steps=0))) as flow:
             for record in flow:
                 yield record
-                if cause := (record.get("result") or {}).get("interrupted_by"):
-                    raise Replan("沿原路返表被抢占") from ApiError("interrupted", str(cause), {"cause": cause})
+                if (record.get("result") or {}).get("interrupted_by"):
+                    continue  # Let guard.flow check the receipt; a partial move is not a verified waypoint.
                 current = guard.landing()[1]
                 if record.get("error_code") or current[1] <= cell[1]:
                     break

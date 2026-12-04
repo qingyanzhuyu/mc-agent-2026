@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 Pos = Sequence[float]
 Cell = tuple[int, int, int]
 Protect = Callable[[list[int]], bool] | None
+StopOn = Callable[[], tuple[str, ...]] | None
 Flow = Generator[dict, None, bool]
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _DIAG = math.sqrt(0.5)
@@ -388,7 +389,8 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
           swim: bool = False, sneak: bool = False, protected_fn: Protect = None,
           can_press: Callable[[Pos], bool] | None = None,
           confirm_landing: Callable[[], bool] | None = None,
-          reach: float | None = None, short_fallback: bool = False) -> Generator[dict, None, bool | None]:
+          reach: float | None = None, short_fallback: bool = False,
+          stop_on: StopOn = None) -> Generator[dict, None, bool | None]:
     """None: no safe press. False: attempted, but no verified landing."""
     # Scoped, recorded stairs keep their existing recentering and landing checks.
     min_face = _STAIR_BACKOFF_MIN_FACE if confirm_landing is None else _HALF_WIDTH
@@ -440,7 +442,8 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
                     card_hit("C-440", "首次微退有进展但仍贴阶，复核退路后补退一次")
                 card_hit("C-408", "贴近干地台阶，先沿已核验的退路潜行微退")
                 if not (yield from _pulse(ex, "stair_backoff", back=True, sneak=True,
-                                          yaw=yaw, ms=backoff_ms, stop_on=("hurt", "death"))):
+                                          yaw=yaw, ms=backoff_ms,
+                                          stop_on=stop_on() if stop_on is not None else ("hurt", "death"))):
                     return False
                 st, pos = _observe(ex, state)
                 if (pos is None or state.world_scope() != scope or not st.get("on_ground") or not _dry(st)
@@ -458,7 +461,7 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
             if heading is None or (can_press is not None and not can_press(pos)):
                 return False
     dx, dz = heading
-    stop = {"stop_on": ("death",)} if swim else {}
+    stop = {"stop_on": stop_on()} if stop_on is not None else {"stop_on": ("death",)} if swim else {}
     if shortened:
         card_hit("C-440", "默认登阶扫区受阻，核验较短扫区后用 250ms 登阶")
     if not (yield from _pulse(ex, reason, forward=True, jump=True, yaw=math.atan2(-dx, -dz), sneak=sneak, ms=ms, **stop)):
@@ -504,7 +507,7 @@ def control_unstick(ex: Executor, state: State, dest: Pos | None = None, *, prot
 
 
 def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool = False,
-                    max_steps: int = 4, protected_fn: Protect = None) -> Flow:
+                    max_steps: int = 4, protected_fn: Protect = None, stop_on: StopOn = None) -> Flow:
     if not available(ex):
         return False
     st, pos = _observe(ex, state)
@@ -520,7 +523,8 @@ def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool 
             break
         if not pressed and height == 1:
             return bool((yield from _rise(ex, state, pos, target, reason="step_up", ms=375,
-                                          sneak=sneak or bool(st.get("sneaking")), protected_fn=protected_fn)))
+                                          sneak=sneak or bool(st.get("sneaking")), protected_fn=protected_fn,
+                                          stop_on=stop_on)))
         if height not in (-1, 0) or dist > 3.05 or dist < 0.05:
             break
         if height == -1 and abs(target[0] - current[0]) + abs(target[2] - current[2]) != 1:
@@ -549,7 +553,8 @@ def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool 
             if not _guard(ex, pos, dx, dz, max(dist, 0.65), protected_fn=protected_fn, seen=seen, snapshot=snapshot):
                 break
         before = pos
-        if not (yield from _pulse(ex, "step", forward=True, sneak=slow, yaw=math.atan2(-dx, -dz), ms=ms)):
+        stop = {"stop_on": stop_on()} if stop_on is not None else {}
+        if not (yield from _pulse(ex, "step", forward=True, sneak=slow, yaw=math.atan2(-dx, -dz), ms=ms, **stop)):
             return False
         pressed = True
         st, pos = _observe(ex, state)
@@ -597,7 +602,7 @@ def control_leave_fire(ex: Executor, state: State, st: dict, scope: tuple,
 def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *, steps: int = 1,
                         start_cell: Cell | None = None, can_press: Callable[[Pos], bool] | None = None,
                         confirm_landing: Callable[[], bool] | None = None,
-                        narrow: bool = False) -> Generator[dict, None, bool | None]:
+                        narrow: bool = False, stop_on: StopOn = None) -> Generator[dict, None, bool | None]:
     """True on verified ascent, None on rejected takeoff, False on failed control.
 
     Known stairs may supply a scoped post-release observation and a pre-press gate.
@@ -618,7 +623,7 @@ def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *
         result = yield from _rise(
             ex, state, pos, (ix + dx, y + 1, iz + dz), reason="climb_stair", ms=_SHORT_STAIR_MS if narrow else 375,
             can_press=can_press, confirm_landing=confirm_landing, reach=_SHORT_STAIR_REACH if narrow else None,
-            short_fallback=not narrow,
+            short_fallback=not narrow, stop_on=stop_on,
         )
         if result is not True:
             return result

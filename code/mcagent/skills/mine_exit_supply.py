@@ -171,7 +171,7 @@ def recover_table(guard, table, temporary):
     if not _reachable(ex, st, table, blocks):
         return False
     if not (yield from guard.flow(steps.action("dig", lambda: ex.dig(
-            list(table), collect=True, stop_on=steps.STOP_ON), table, reason="recover_mine_exit_table"))):
+            list(table), collect=True, stop_on=steps.exit_stop_on(state)), table, reason="recover_mine_exit_table"))):
         return False
     table_name = mining_names(ex, (table,), force=True)[table]
     if not table_name or table_name == "crafting_table":
@@ -201,13 +201,15 @@ def craft_pick(guard, cell, job, station, temporary):
             if actual != cell or not (worksite := station._worksite(st, cell, job)):
                 raise Replan("井下放台位已变化")
             if job.site == "recess":
-                yield from guard.flow(prepare_mining_pick(ex, state, allowed=worksite))
+                yield from guard.flow(prepare_mining_pick(
+                    ex, state, allowed=worksite, stop_on=lambda: steps.exit_stop_on(state)))
                 st, actual = guard.landing()
                 if actual != cell or not station._worksite(st, cell, job, harvest=True):
                     raise Replan("井下壁龛开凿条件已变化")
                 card_hit("C-105", "余镐足够时开一格干岩壁龛")
                 if not (yield from guard.flow(steps.action("dig", lambda: ex.dig(
-                        list(job.table), collect=False, stop_on=steps.STOP_ON), job.table, reason="mine_exit_recess"))):
+                        list(job.table), collect=False, stop_on=steps.exit_stop_on(state)), job.table,
+                        reason="mine_exit_recess"))):
                     raise Replan("井下壁龛未确认")
                 st, actual = guard.landing()
                 if actual != cell or not station._worksite(st, cell, job, after_cut=True):
@@ -216,7 +218,8 @@ def craft_pick(guard, cell, job, station, temporary):
                 card_hit("C-105", "窄矿道借用已走过的身后格临时摆台")
             temporary.add(job.table)  # An interrupted receipt can still leave a table.
             if not (yield from guard.flow(steps.action("place", lambda: ex.place(
-                    "crafting_table", pos=list(job.table), stop_on=steps.STOP_ON), job.table, reason="mine_exit_worksite"))):
+                    "crafting_table", pos=list(job.table), stop_on=steps.exit_stop_on(state)), job.table,
+                    reason="mine_exit_worksite"))):
                 raise Replan("井下工作台未确认放置")
         st, actual = guard.landing()
         if actual != cell or not _reachable(ex, st, job.table, steps.read(ex, (job.table,))):

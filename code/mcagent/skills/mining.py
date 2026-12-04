@@ -302,11 +302,13 @@ def _prepare_cut_pick(
 
 
 def prepare_mining_pick(ex: Executor, state: State, *,
-                        allowed: frozenset[str] = STONE_OR_BETTER_PICKS) -> Generator[dict, None, str]:
-    return (yield from _equip_mining_pick(ex, state, state.refresh_inventory(ex.client), allowed))
+                        allowed: frozenset[str] = STONE_OR_BETTER_PICKS,
+                        stop_on: Callable[[], tuple[str, ...]] | None = None) -> Generator[dict, None, str]:
+    return (yield from _equip_mining_pick(ex, state, state.refresh_inventory(ex.client), allowed, stop_on=stop_on))
 
 
-def _equip_mining_pick(ex: Executor, state: State, inv: dict, allowed: frozenset[str]) -> Generator[dict, None, str]:
+def _equip_mining_pick(ex: Executor, state: State, inv: dict, allowed: frozenset[str], *,
+                       stop_on: Callable[[], tuple[str, ...]] | None = None) -> Generator[dict, None, str]:
     # With automatic /dig this guards the harvest tier, not the tool the gateway will use.
     pick = _best_allowed_pick(state, allowed)
     if pick is None:
@@ -314,7 +316,7 @@ def _equip_mining_pick(ex: Executor, state: State, inv: dict, allowed: frozenset
                                     else "挖掘前缺所需等级的镐")
     if bare((inv.get("held", state.st.get("held")) or {}).get("name")) == pick:
         return pick
-    result = ex.equip(pick, "hand")
+    result = ex.equip(pick, "hand", stop_on=stop_on()) if stop_on is not None else ex.equip(pick, "hand")
     yield rec("equip", result, item=pick)
     if result.get("interrupted_by") or result.get("dimension_changed"):
         raise Replan("interrupted: 探矿装备被中断或切换维度")
@@ -1003,10 +1005,11 @@ def _recenter_stance(ex: Executor, state: State, dest: list[float], *, landing: 
     return state.refresh_status(ex.client, max_age_s=0)
 
 
-def recenter_for_dig(ex: Executor, point: list[float]) -> Generator[dict, None, None]:
+def recenter_for_dig(ex: Executor, point: list[float], *,
+                     stop_on: tuple[str, ...] = ("hurt", "death")) -> Generator[dict, None, None]:
     """Bounded same-cell move before retrying an unconfirmed cut (§4.1–4.2)."""
     try:
-        result = ex.move_to(pos=point, rng=0, timeout=3, retries=0, stop_on=("hurt", "death"))
+        result = ex.move_to(pos=point, rng=0, timeout=3, retries=0, stop_on=stop_on)
     except Replan as err:
         yield rec("move_to", pos=point, reason="dig_position_resync", error_code=failure(err)[0])
         raise
