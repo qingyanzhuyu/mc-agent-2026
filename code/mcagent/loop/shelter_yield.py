@@ -27,7 +27,7 @@ class DayShelterYield:
     def __init__(self, clock: Callable[[], float]):
         self._clock = clock
         self._hold: _Hold | None = None
-        self._last_failure: tuple[State, float] | None = None
+        self._last_failure: tuple[State, float, bool] | None = None
         self.attempt: tuple[BuildSpawnShelter, State] | None = None
 
     def active(self, state: State, advancements: Collection[str]) -> bool:
@@ -41,13 +41,15 @@ class DayShelterYield:
 
     def finish_attempt(
         self, skill_name: str, ok: bool, elapsed_s: float, advancements: Collection[str],
-        goals: Collection[GoalSpec], *, skill: Skill | None = None,
+        goals: Collection[GoalSpec], *, skill: Skill | None = None, session_interrupted: bool = False,
     ) -> None:
         attempt, self.attempt = self.attempt, None
         if attempt is None:
             return
         built, state = attempt
         if skill_name != built.name or (skill is not None and skill is not built):
+            return
+        if session_interrupted and built.near_complete_only:
             return
         if ok:
             self._last_failure = None
@@ -56,21 +58,26 @@ class DayShelterYield:
             return
         now = self._clock()
         expensive_failure = elapsed_s > 45.0 and built.started_new_tier1
+        includes_interruption = session_interrupted
         if not expensive_failure:
             last = self._last_failure
             # Leave dispatch time after the shelter site's own 180-second cooldown.
             if last is None or last[0] is not state or (gap := now - last[1]) > 240.0:
-                self._last_failure = state, now
+                self._last_failure = state, now, session_interrupted
                 return
-            if gap > 180.0:
-                card_hit("C-879", "接住超过 180 秒的白天建棚连败，让位 240 秒")
-            else:
-                card_hit("C-838", "180 秒内同一会话两次白天自动建棚失败，让位 240 秒")
+            includes_interruption |= last[2]
+            if not includes_interruption:
+                if gap > 180.0:
+                    card_hit("C-879", "接住超过 180 秒的白天建棚连败，让位 240 秒")
+                else:
+                    card_hit("C-838", "180 秒内同一会话两次白天自动建棚失败，让位 240 秒")
         self._last_failure = None
         self._hold = _Hold(
             state, now + 240.0, frozenset(advancements),
             frozenset(g.id for g in goals if is_goal_achieved(g, state, advancements)),
         )
+        if includes_interruption:
+            card_hit("C-1263", "日间完整建棚会话中断触发 240 秒施工让位窗口")
 
     def confirm_goal(self, goal: GoalSpec, skill_name: str, advancements: Collection[str]) -> None:
         hold = self._hold

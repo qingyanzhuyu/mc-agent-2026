@@ -6262,6 +6262,13 @@ class CampaignPlanner:
         if skill is self._food_prep:
             self._food_prep = None
 
+    def record_session_interruption(self, skill: Skill, *, elapsed_s: float) -> None:
+        # Defer optional construction without charging the interrupted goal or cooling the skill.
+        self.rules._day_shelter.finish_attempt(
+            skill.name, False, elapsed_s, self.rules.completed_advancements, self.rules.active_goals,
+            skill=skill, session_interrupted=True,
+        )
+
     def blocked_targets(self, state: State, target_goals: Any, *, refresh: bool = True) -> dict[str, EnvBlocked]:
         return self.rules.blocked_targets(state, target_goals, refresh=refresh)
 

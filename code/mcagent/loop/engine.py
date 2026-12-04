@@ -2903,6 +2903,8 @@ class MainLoop:
                                 **({"environment_recovery": True} if decision.environment_recovery and not needs_session_recovery else {}),
                             )
                         if session_interrupted:
+                            if not decision.filler and isinstance(self.planner, CampaignPlanner):
+                                self.planner.record_session_interruption(active_skill, elapsed_s=skill_dt)
                             if callable(release := getattr(self.planner, "release_skill_materials", None)):
                                 release()
                         elif not decision.filler and environment is None and hasattr(self.planner, "record_skill_outcome"):
