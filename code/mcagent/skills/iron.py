@@ -4328,7 +4328,10 @@ class SmeltIron(Skill):
                 return excluded.blocks_walk(ex, stance, cell)
 
             at_iron_layer = cur_end[1] <= _IRON_BRANCH_MAX_Y
-            progress = BranchProgress() if cur_end[1] <= SHALLOW_IRON_Y else None
+            # Extend multi-round search only from a settled stance in the upper band.
+            # A transient descent sample may still settle on the previous stair.
+            progress = BranchProgress() if (cur_end[1] <= SHALLOW_IRON_Y
+                                            or (at_iron_layer and _batch_footing(state.st))) else None
             heading_override = (redirect_directions(redirect_route, cur_end, heading, redirect)[0]
                                 if redirect and not completed_steps else None)
             zero_rounds = 0
@@ -4412,6 +4415,8 @@ class SmeltIron(Skill):
                     observe_branch()
                     previous_cuts = progress.cut_cells
                     if round_index:
+                        if cur_end[1] > SHALLOW_IRON_Y:
+                            card_hit("C-1280", "浅铁带首轮鱼骨未见铁，按已核验落点同层续探")
                         card_hit("C-570", "脊柱受阻后改向续挖鱼骨" if progress.turn
                                  else "从已推进的脊柱端点续挖鱼骨")
                 try:
