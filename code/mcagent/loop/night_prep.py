@@ -3,6 +3,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from math import dist, inf
+from time import monotonic
 
 from ..cardhit import card_hit
 from ..runtime import Replan, in_dusk_food_window
@@ -37,6 +38,7 @@ _FOOD_SCOUT_REPEAT_BACKOFF_S = 180.0
 _FOOD_SURVEY_BACKOFF_S = 180.0
 _FOOD_SURVEY_FAILURE_WINDOW_S = 600.0
 _FOOD_SURVEY_FAILURE_LIMIT = 3
+_RELOCATE_NONE_LOG_INTERVAL_S = 15.0
 FOOD_RECHECK_S = 20.0
 FOOD_RECHECK_WAKE = "food_recheck"
 
@@ -70,6 +72,9 @@ class FoodSearchBudget:
     on_relocate_none: Callable[[dict], None] | None = None
     ordinary_food_misses: tuple[tuple[str, int, int], int] | None = None
     preempted_wide_scope: tuple[str, int, int] | None = None
+    _relocate_none_log_after: dict[tuple[str, str, str | None], float] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
 
     def needs_wide_search(self, state) -> bool:
         scope = state.world_scope()
@@ -89,10 +94,19 @@ class FoodSearchBudget:
         self.ordinary_food_misses = scope, 2 if previous and previous[0] == scope else 1
 
     def record_none(self, source: str, why: str, **details) -> None:
-        if self.on_relocate_none is not None:
-            self.on_relocate_none(rec("relocate_none", {"source": source, "why": why, **details}))
-            if source == "factory":
-                card_hit("C-1055", "外迁工厂返回空时记录拦截原因")
+        emit = self.on_relocate_none
+        if emit is None:
+            return
+        # Countdown and diagnostic text are payload, not reasons to bypass the throttle.
+        key = (source, why, details.get("blocker"))
+        now = monotonic()
+        if now < self._relocate_none_log_after.get(key, -inf):
+            card_hit("C-1137", "节流同因重复的 relocate_none 日志")
+            return
+        self._relocate_none_log_after[key] = now + _RELOCATE_NONE_LOG_INTERVAL_S
+        emit(rec("relocate_none", {"source": source, "why": why, **details}))
+        if source == "factory":
+            card_hit("C-1055", "外迁工厂返回空时记录拦截原因")
 
     def record_survey_result(self, now: float, next_sector: int | None) -> None:
         self.survey_retry_sector = next_sector

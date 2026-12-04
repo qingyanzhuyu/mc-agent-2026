@@ -11,7 +11,7 @@ from mcagent.client import ApiError
 from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP
-from mcagent.loop.night_prep import FOOD_RECHECK_WAKE, choose_critical_food, choose_food_scout
+from mcagent.loop.night_prep import FoodSearchBudget, FOOD_RECHECK_WAKE, choose_critical_food, choose_food_scout
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Skill, make, rec
@@ -169,6 +169,46 @@ class DispatchIdleTests(unittest.TestCase):
 
         self._run(planner, max_seconds=140, sleep=sleep)
         self.assertEqual(self._incidents(), [])
+
+
+class RelocateNoneLoggingTests(unittest.TestCase):
+    def test_fifty_calls_in_one_second_emit_once_until_window_expires(self):
+        clock = _Clock()
+        records = []
+        budget = FoodSearchBudget(on_relocate_none=records.append)
+        start = clock.now
+        with patch("mcagent.loop.night_prep.monotonic", clock):
+            for i in range(50):
+                clock.now = start + i / 50
+                budget.record_none("scout_island", "scout_retry", remaining_s=60 - i / 50)
+            self.assertEqual([r["result"]["remaining_s"] for r in records], [60])
+
+            clock.now = start + 14.99
+            budget.record_none("scout_island", "scout_retry", remaining_s=45.01)
+            self.assertEqual(len(records), 1)
+
+            clock.now = start + 15
+            budget.record_none("scout_island", "scout_retry", remaining_s=45)
+            self.assertEqual([r["result"]["remaining_s"] for r in records], [60, 45])
+
+    def test_interleaved_reasons_are_throttled_independently(self):
+        records = []
+        budget = FoodSearchBudget(on_relocate_none=records.append)
+        reasons = [
+            ("scout_island", "scout_retry", None),
+            ("scout_island", "cant_search", None),
+            ("scout_island", "cant_search", "night_window"),
+            ("scout_island", "cant_search", "hostile_clearance"),
+            ("survey_island", "cant_search", "hostile_clearance"),
+        ]
+        with patch("mcagent.loop.night_prep.monotonic", _Clock()):
+            for source, why, blocker in reasons * 2:
+                budget.record_none(source, why, blocker=blocker)
+
+        self.assertEqual(
+            [(r["result"]["source"], r["result"]["why"], r["result"]["blocker"]) for r in records],
+            reasons,
+        )
 
 
 class CriticalFoodDispatchTests(unittest.TestCase):
