@@ -56,8 +56,17 @@ class _Site(NamedTuple):
 
     def same_area(self, other):
         # Landmarks for one structure can span coarse chunk boundaries.
-        radius = 32 if self.kind == "village" else 12
-        return self.kind == other.kind and (self.chunk == other.chunk or math.dist(self.cell, other.cell) <= radius)
+        if self.kind != other.kind:
+            return False
+        if self.chunk == other.chunk:
+            return True
+        distance = math.dist(self.cell, other.cell)
+        if distance <= (32 if self.kind == "village" else 12):
+            return True
+        if self.kind == "village" and distance <= 64:
+            card_hit("C-1097", "相距 32–64 格的村庄地标共享搜刮暂避")
+            return True
+        return False
 
 
 _visits: WeakKeyDictionary = WeakKeyDictionary()
@@ -207,7 +216,8 @@ class _LootTrip:
         return False
 
     def owned(self, cell, name):
-        camp = memo_for(self.state).get_camp() or {}
+        memo = memo_for(self.state)
+        camp = memo.get_camp() or {}
         if name == "chest":
             owned = {tuple(p) for p in (camp.get("chest"), *(camp.get("chests") or {}).values()) if p}
             if cell in owned:
@@ -216,8 +226,14 @@ class _LootTrip:
                 # A double chest can expose the camp half from the other block.
                 block = observe_block(self.ex, cell, force=True)
                 return (block.get("properties") or {}).get("type") != "single"
-        elif name in BED_BLOCKS and (bed := camp.get("bed")):
-            return cell == tuple(bed) or tuple(bed) in _adjacent(cell)[2:]
+        elif name in BED_BLOCKS:
+            if bed := camp.get("bed"):
+                bed_cell = tuple(bed)
+                if cell == bed_cell or bed_cell in _adjacent(cell)[2:]:
+                    return True
+            if memo.is_respawn_bed_cell(cell):
+                card_hit("C-1097", "结构搜刮跳过已绑定的重生床格")
+                return True
         elif name == "blast_furnace" and (furnace := camp.get("furnace")):
             return cell == tuple(furnace)
         return False

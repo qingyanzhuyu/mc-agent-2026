@@ -211,6 +211,19 @@ class StructureLootTest(unittest.TestCase):
         self.assertEqual(len(w.payloads("window_act")), 1)
         self.assertEqual(w.blocks[bed], "red_bed")
 
+    def test_village_digs_unbound_bed_but_never_calls_executor_for_bound_halves(self):
+        w = LootScene()
+        head, foot, unbound = (1, 64, 0), (1, 64, 1), (-2, 64, 0)
+        w.blocks.update({head: "yellow_bed", foot: "yellow_bed", unbound: "white_bed"})
+        ex, state = self.start(w)
+        memo_for(state).set_respawn_bed(head, foot, "yellow_bed")
+
+        drive(LootStructure(), ex, state)
+
+        self.assertEqual(ex.acts.count("dig"), 1)
+        self.assertEqual(w.payloads("dig"), [(unbound, None, False)])
+        self.assertEqual(w.items, {"white_bed": 1})
+
     def test_unreachable_bed_drop_does_not_break_a_second_bed(self):
         w = LootScene()
         w.fail_move_at = 1
@@ -349,6 +362,21 @@ class StructureLootTest(unittest.TestCase):
         w.st["pos"] = [9.5, 64, 0.5]
         state.set_status(w.status())
         self.assertNotIsInstance(rule.select(state, []).skill, LootStructure)
+
+    def test_failed_village_cools_landmarks_50_blocks_apart(self):
+        w = LootScene()
+        w.st["pos"] = [24.5, 64, 0.5]  # Both landmarks are within dispatch range.
+        ex, state = self.start(w)
+        self.assertTrue(memo_for(state).record_landmark("village", (50, 64, 0)))
+        with patch("mcagent.skills.structure_loot.monotonic", return_value=40) as clock:
+            with self.assertRaisesRegex(Replan, "暂避本结构"):
+                drive(LootStructure(), ex, state)
+            for now in (40.1, 339.9):
+                with self.subTest(now=now):
+                    clock.return_value = now
+                    self.assertTrue(LootStructure.blocked(state))
+            clock.return_value = 340
+            self.assertEqual(LootStructure.blocked(state), "")
 
     def test_failed_site_cooled_for_300_seconds_but_other_site_not_blocked(self):
         w = LootScene()
