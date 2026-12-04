@@ -6,6 +6,7 @@ from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision
 from mcagent.runtime import Replan
 from mcagent.skills import surface_return
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.iron import SmeltIron
 from mcagent.skills.mine_shelter import mine_night_site, mine_shelter_retreat
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -50,6 +51,28 @@ class DeferredMinePolicyTests(unittest.TestCase):
                 self.assertIsNotNone(decision.skill, decision.reason)
                 self.assertEqual(decision.skill.name, "mine_stone")
                 self.assertFalse(surface_return.return_pending(state))
+
+    def test_area_banned_night_return_falls_through_to_local_smelting(self):
+        for failed_seal in (True, False):
+            with self.subTest(failed_seal=failed_seal):
+                world = MineWorld(cobble=int(failed_seal))
+                world.items.update(raw_iron=3, coal=1, furnace=1)
+                ex, state = world.underground_session()
+                planner = CampaignPlanner(clock=self.clock)
+                self.assertTrue(surface_return.is_underground(state))
+                self.assertIsNotNone(mine_night_site(state, state.st, shaft_only=True))
+                if failed_seal:
+                    shelter = planner.select(state, []).skill
+                    self.assertEqual(shelter.name, "night_shelter")
+                    with self.assertRaisesRegex(Replan, "保留原矿道"):
+                        drive(shelter, ex, state)
+                self.assertEqual(mine_shelter_retreat(state, state.st), failed_seal)
+                self.assertIsInstance(planner.select(state, []).skill, surface_return.ReturnToSurface)
+
+                self.ban_return(state)
+                choice = planner.select(state, [])
+
+                self.assertIsInstance(choice.skill, SmeltIron, choice.reason)
 
     def test_surface_only_focus_waits_until_return_area_ban_expires(self):
         world = MineWorld(pick="iron_pickaxe")

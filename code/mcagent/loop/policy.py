@@ -3022,14 +3022,15 @@ class RulePlanner:
                                            ignore_environment=True)) is not None:
                     return PlanDecision(seal, "rule", "天黑后就地封住已记录的矿道")
             if retreat or mine_night_site(state, st, shaft_only=True) is not None:
+                reason = "矿道破口无法封住" if retreat else "夜间矿道无法安全就地封口"
                 if self._surface_dispatch_deferred(state):
                     card_hit("C-1049", "夜间撤离暂缓，继续矿道补给和作业候选")
-                elif retreat:
-                    return self._choose_surface_return(state, "矿道破口无法封住")
+                    card_hit("C-1046", f"{reason}，返表已暂缓，交还地下调度")
                 else:
-                    # Breadcrumb-only sites retain their existing night work and furnace pickup options.
-                    card_hit("C-646", "已验证矿井不能就地封口，沿原返表流程撤离")
-                    return self._choose_surface_return(state, "夜间矿道无法安全就地封口")
+                    if not retreat:
+                        # Breadcrumb-only sites retain their existing night work and furnace pickup options.
+                        card_hit("C-646", "已验证矿井不能就地封口，沿原返表流程撤离")
+                    return self._choose_surface_return(state, reason)
         elif mine_exit_recovery_active(state):
             recovery = (self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
                         or self._choose_mine_exit_pick_recovery(state))
