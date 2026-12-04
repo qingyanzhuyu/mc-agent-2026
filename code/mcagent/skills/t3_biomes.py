@@ -23,10 +23,10 @@ from .entity_search import search_entities
 from .field import (DropNotCollected, _grounded, collect_drops, equip_item, mine_block_batch,
                     move_local, place_block, scan_blocks, scan_entities)
 from .interaction import _clear_posture, use_item_on
-from .items import PICKAXE_ORDER, STONE_OR_BETTER_PICKS, SkillTerrain, bare, standing_cells
+from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, SkillTerrain, bare, is_clear_space
 from .landmark_nav import goto_known_landmark_or_biome
 from .mine_return import ensure_crafting_table_ready
-from .observations import refresh_inventory
+from .observations import observe_block, refresh_inventory
 from .reach_check import _protected, move_or_fallback
 from .recipes import RECIPES, craft_item_verified, craft_recipe, crafting_table_unavailable
 from .registry import register
@@ -647,16 +647,65 @@ class BoatWithGoat(_BiomeSkill):
         yield from _craft_item(ex, state, boat_item, need_table=True, err_msg=f"合成木船 {boat_item} 后背包数量未增加")
         if (boat := _pick_boat(state)) is None: raise Replan(f"合成 {boat_item} 后背包仍未找到可用木船")
         return boat
-    def _find_boat_cell(self, ex: Executor, gpos: Sequence[float], ppos: Sequence[float]) -> tuple[int, int, int] | None:
+    def _find_boat_cell(self, ex: Executor, gpos: Sequence[float], ppos: Sequence[float]) -> list[Cell]:
         gx, gy, gz = block_cell(gpos)
         cells = [(gx + dx, gy + dy, gz + dz) for dy in (0, -1, 1) for dx in range(-2, 3) for dz in range(-2, 3)
-                 if not _overlaps((gx + dx, gy + dy, gz + dz), ppos)]
-        terrain = SkillTerrain(ex, standing_cells(cells))
-        cands = [c for c in cells if terrain.is_air(c) and terrain.is_air((c[0], c[1] + 1, c[2]))
-                 and (terrain.is_floor((c[0], c[1] - 1, c[2])) or terrain.name((c[0], c[1] - 1, c[2])) == "water")]
+                 if not _overlaps((gx + dx, gy + dy, gz + dz), ppos)
+                 and not _overlaps((gx + dx, gy + dy, gz + dz), gpos)]
+        # A boat centered in a cell extends into neighboring columns.
+        terrain = SkillTerrain(ex, ((gx + dx, gy + dy, gz + dz) for dy in range(-2, 3)
+                                    for dx in range(-3, 4) for dz in range(-3, 4)))
+        supported = [(x, y, z) for x, y, z in cells if terrain.is_clear((x, y, z))
+                     and terrain.is_clear((x, y + 1, z))
+                     and (terrain.is_floor((x, y - 1, z)) or terrain.name((x, y - 1, z)) == "water")]
+        roomy = [(x, y, z) for x, y, z in supported if all(
+            terrain.is_clear((x + dx, y + dy, z + dz))
+            for dx in (-1, 0, 1) for dz in (-1, 0, 1) if dx or dz for dy in (0, 1)
+        )]
+        if len(roomy) < len(supported):
+            card_hit("C-1105", "排除水平船体净空不足的落船位")
         if terrain.used_section:
             card_hit("C-489", "山羊同船使用分节地形筛选船位")
-        return min(cands, key=lambda c: math.dist(_pt(c), gpos)) if cands else None
+
+        def rank(cell: Cell) -> tuple[bool, float, float]:
+            x, y, z = cell
+            eye_dist = eye_to_block_dist(ppos, (x, y - 1, z))
+            return eye_dist > STATION_EYE_REACH, math.dist(_pt(cell), gpos), eye_dist
+
+        return sorted(roomy, key=rank)
+
+    def _clear_boat_cover(self, ex: Executor, state: State, cell: Cell) -> Generator[dict, None, bool]:
+        block = observe_block(ex, cell, force=True)
+        if bare(block.get("name")) in AIR:
+            return True
+        if not is_clear_space(block) or _protected(state, cell) or _overlaps(cell, state.st):
+            return False
+        st = yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH)
+        block = observe_block(ex, cell, force=True)
+        if bare(block.get("name")) in AIR:
+            return True
+        if (not is_clear_space(block) or _overlaps(cell, st)
+                or not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH)):
+            return False
+        card_hit("C-1105", "放船前清除薄雪或可通行地表覆盖物")
+        yield rec("dig", ex.dig(pos=cell, collect=False), pos=cell, collect=False)
+        return bare(observe_block(ex, cell, force=True).get("name")) in AIR
+
+    @staticmethod
+    def _boat_ray_block(ex: Executor, cell: Cell) -> dict:
+        block = observe_block(ex, cell)
+        # Foot-level cover is not a full voxel. Keep unknowns and thicker snow
+        # opaque; the gateway still confirms the actual placement.
+        if is_clear_space(block) and bare(block.get("name")) not in AIR:
+            return {**block, "name": "air"}
+        return block
+
+    @staticmethod
+    def _boats_at(ex: Executor, state: State, pos: Sequence[float]) -> list[dict]:
+        return [e for e in _ready(scan_entities(ex, state, None, radius=8))["entities"]
+                if ((n := bare(e.get("name"))) in ("boat", "chest_boat", "raft") or n.endswith(("_boat", "_raft")))
+                and math.dist(e["pos"], pos) <= 2.0]
+
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
         boat_item = yield from self._ensure_boat(ex, state)
@@ -664,15 +713,44 @@ class BoatWithGoat(_BiomeSkill):
         st = state.refresh_status(ex.client, max_age_s=0)
         goat = min(goats, key=lambda e: eye_to_point_dist(st, e["pos"]))
         st = yield from _approach_ent(ex, state, goat, reach=5.0)
-        if (bcell := self._find_boat_cell(ex, goat["pos"], st["pos"])) is None: raise _env_blocked("山羊附近缺少放置船的平坦空位", "clear_site:boat", "山羊周边 2 格")
-        floor_cell, boat_pos = (bcell[0], bcell[1] - 1, bcell[2]), _pt(bcell)
-        yield from _approach_block(ex, state, floor_cell, reach=STATION_EYE_REACH)
-        yield from use_item_on(ex, state, floor_cell, boat_item)
-        if state.count("wheat") >= 1: yield from lure_entity(ex, state, ("goat",), "wheat", boat_pos, radius=radius)
-        boats = [e for e in _ready(scan_entities(ex, state, None, radius=min(32, radius)))["entities"]
-                 if (n := bare(e.get("name"))) in ("boat", "chest_boat", "raft") or n.endswith(("_boat", "_raft"))]
-        if not boats: raise Replan("放置船后未扫描到船实体")
-        yield from _approach_ent(ex, state, (boat_ent := min(boats, key=lambda e: math.dist(e["pos"], boat_pos))), reach=ENTITY_EYE_REACH)
+        candidates = self._find_boat_cell(ex, goat["pos"], st["pos"])
+        if not candidates:
+            raise _env_blocked("山羊附近缺少放置船的平坦空位", "clear_site:boat", "山羊周边 2 格")
+        for i, cell in enumerate(candidates):
+            if _overlaps(cell, state.st) or not (yield from self._clear_boat_cover(ex, state, cell)):
+                continue
+            floor_cell, boat_pos = (cell[0], cell[1] - 1, cell[2]), _pt(cell)
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if not can_reach_block(ex, st, floor_cell, reach=STATION_EYE_REACH):
+                if can_reach_block(ex, st, floor_cell, reach=STATION_EYE_REACH, reject_waterlogged=True,
+                                   read_block=partial(self._boat_ray_block, ex)):
+                    card_hit("C-1105", "放船视线不把薄雪和地被当作整格遮挡")
+                else:
+                    st = yield from _approach_block(ex, state, floor_cell, reach=STATION_EYE_REACH)
+            if _overlaps(cell, st):
+                continue
+            before_ids = {e["id"] for e in self._boats_at(ex, state, boat_pos)}
+            before_count = state.count(boat_item)
+            ev = yield from use_item_on(ex, state, floor_cell, boat_item)
+            consumed = state.count(boat_item) < before_count
+            boat_ent = min((e for e in self._boats_at(ex, state, boat_pos) if e["id"] not in before_ids),
+                           key=lambda e: math.dist(e["pos"], boat_pos), default=None)
+            if ev["receipt"].get("changed") is False and not consumed and boat_ent is None:
+                if i + 1 < len(candidates):
+                    card_hit("C-1105", "放船未改变世界且船未消耗，切换其他落船位")
+                continue
+            break
+        else:
+            raise Replan("山羊附近候选落船位均未能放船")
+
+        if state.count("wheat") >= 1:
+            yield from lure_entity(ex, state, ("goat",), "wheat", boat_ent["pos"] if boat_ent else boat_pos, radius=radius)
+        if boat_ent is None:
+            boat_ent = min((e for e in self._boats_at(ex, state, boat_pos) if e["id"] not in before_ids),
+                           key=lambda e: math.dist(e["pos"], boat_pos), default=None)
+        if boat_ent is None:
+            raise Replan("放置船后未扫描到船实体")
+        yield from _approach_ent(ex, state, boat_ent, reach=ENTITY_EYE_REACH)
         riding = True
         try:
             ev = yield from use_item_on(ex, state, boat_ent["id"])
