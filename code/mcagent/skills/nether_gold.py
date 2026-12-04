@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections.abc import Generator
 from itertools import pairwise
@@ -13,7 +14,7 @@ from .base import failure, rec
 from .combat_control import entity_dead
 from .field import (
     DropNotCollected, LocalMoveMiss, _cell, _drop_name, _grounded, _is_safe_support, _observed_block,
-    _stance_cells, _standable_cell, _support_snapshot, collect_drops, equip_item, mine_block_batch,
+    _stance_cells, _standable_cell, _support_snapshot, approach_move_limit, collect_drops, equip_item, mine_block_batch,
     move_local, place_block, scan_blocks, scan_entities,
 )
 from .furnace import inspect_furnace
@@ -175,9 +176,16 @@ def _mine_nuggets(ex, state, needed, check):
                     break
             else:
                 continue
+            move_limit = int(approach_move_limit(_RADIUS))
+
+            def check_start(start):
+                _check_work(check, mining=True)
+                if os.getenv("MCAGENT_CARD_HITS") and _RADIUS < math.dist(start["pos"], dest) <= move_limit:
+                    card_hit("C-939", "共用裕度放行原半径外的下界采金站位")
+
             try:
-                yield from move_local(ex, state, dest, rng=0, max_distance=_RADIUS, retries=0,
-                                      stop_on=("hurt", "death"), check_start=lambda _: _check_work(check, mining=True))
+                yield from move_local(ex, state, dest, rng=0, max_distance=move_limit, retries=0,
+                                      stop_on=("hurt", "death"), check_start=check_start)
             except LocalMoveMiss:
                 continue
             st = _check_work(check, mining=True)

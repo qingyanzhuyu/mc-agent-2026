@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from typing import Optional
 from weakref import WeakKeyDictionary
@@ -11,7 +12,7 @@ from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, failure, rec
 from .field import (
     LocalMoveMiss, _cell, _grounded, _observed_block, _standable_cell,
-    move_local, place_block, scan_blocks, scan_entities,
+    approach_move_limit, move_local, place_block, scan_blocks, scan_entities,
 )
 from .interaction import use_item, use_item_on
 from .items import AIR, PASSABLE_COVER, bare, first_armor_trim_template
@@ -284,18 +285,22 @@ def _find_merchant(ex, state, eid, scope, radius):
 
 
 def _approach_merchant(ex, state, entity, radius, scope):
-    def check(status):
-        _check_merchant_stance(state, status, scope)
-
     status = state.refresh_status(ex.client, max_age_s=0)
-    check(status)
+    _check_merchant_stance(state, status, scope)
     stand = _stand_for(ex, status, entity["pos"], max_distance=radius,
                        clear=lambda pos: _merchant_visible(ex, {**status, "pos": pos}, entity))
     if stand is None:
         raise TradeUnavailable("未确认村民身边安全、可见的交互站位")
     if stand != tuple(status["pos"]):
-        yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=radius,
-                              check_start=check, stop_on=("hurt", "death"))
+        move_limit = int(approach_move_limit(radius))
+
+        def check_start(start):
+            _check_merchant_stance(state, start, scope)
+            if os.getenv("MCAGENT_CARD_HITS") and radius < math.dist(feet_pos(start), stand) <= move_limit:
+                card_hit("C-939", "共用裕度放行原半径外的商人交互站位")
+
+        yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=move_limit,
+                              check_start=check_start, stop_on=("hurt", "death"))
     status, current = _find_merchant(ex, state, entity["id"], scope, 8)
     if not _merchant_visible(ex, status, current):
         raise TradeUnavailable("未确认商人仍在可见的交互距离")
