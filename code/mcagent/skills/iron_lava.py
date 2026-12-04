@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from heapq import heappop, heappush
 from itertools import chain, islice
 from time import monotonic
@@ -27,6 +28,7 @@ from .landmark_nav import (
     walk_to_landmark_anchor,
 )
 from .lava_expedition import can_depart_for_memo_lava, expedition_cooling, has_memo_lava_expedition, visit_memo_lava
+from .lava_ledger import LAVA_BLOCKS
 from .lava_mine_route import lava_work_threat_status, walk_recorded_lava_route
 from .lava_safety import retreat_from_lava
 from .lava_source_scan import scan_bucket_sources
@@ -53,6 +55,7 @@ _MEMO_MAX_VERTICAL_GAP = 12
 _MIN_LAVA_ASCENT_Y = 24
 _LIMIT = 32
 _MAX_ROUTE = 8
+_SURFACE_BANK_RANGE = 64
 _MAX_BANK_DROP = 4
 _PREFERRED_TUNNEL_DROP = 7  # Three digs per descending column leaves room in the 24-dig budget.
 _MAX_SLOPE_STEPS = 12
@@ -83,13 +86,22 @@ def _lava_source(block):
     return is_lava_bucket_source(bare(block.get("name")), block.get("properties"))
 
 
-def observe_lava_source(ex, state, source, *, sky=None):
+def observe_lava_source(ex, state, source, *, sky=None, cool_depleted=False):
     scope = state.world_scope()
     block = _observe(ex, source, force=True)
     if state.world_scope() != scope:
         return False
-    memo_for(state).observe_lava(source, block, dimension=scope[0], fresh=True, sky=sky)
-    return _lava_source(block)
+    memo = memo_for(state)
+    changed = memo.observe_lava(source, block, dimension=scope[0], fresh=True, sky=sky)
+    available = _lava_source(block)
+    if cool_depleted and changed and not available:
+        properties = block.get("properties")
+        # An incomplete lava snapshot is not proof the source is gone.
+        if (bare(block.get("name")) not in LAVA_BLOCKS
+                or isinstance(properties, Mapping) and properties.get("level") is not None):
+            memo.cool_lava_source(source, dimension=scope[0], cooldown_s=_ROUTE_COOLDOWN_S)
+            card_hit("C-1402", "实读确认远岸源格已失效，单格冷却后继续候选")
+    return available
 
 
 def remember_lava_stance(ex, state, status, source, *, route=()):
@@ -396,6 +408,20 @@ def _in_local_range(status, stance):
     return math.dist(status["pos"], _foot_center(stance)) <= _MAX_ROUTE
 
 
+
+def _surface_memo_banks(memo, status, dimension):
+    banks = []
+    for pool in memo.lava_pools(dimension=dimension, origin=status):
+        if (pool.stance is None or pool.sky is False or pool.route_kind not in (None, "surface")
+                or (pool.sky is None and pool.route_kind is None and pool.pos[1] < SURFACE_LAVA_MIN_Y)):
+            continue
+        distance = math.dist(status["pos"], _foot_center(pool.stance))
+        if (_MAX_ROUTE < distance <= _SURFACE_BANK_RANGE
+                and any(not memo.lava_cooling(source, dimension=dimension) for source in pool.sources)):
+            banks.append((distance, pool))
+    banks.sort(key=lambda bank: bank[0])
+    return [pool for _, pool in banks]
+
 def _choose_approach(ex, status, start, sources, *, rescan=False, local_only=False):
     options = []
     local_only = local_only or is_night_shelter_window(status)
@@ -636,6 +662,27 @@ def _lava_anchors(memo, dimension):
     cells = memo.lava_candidates(dimension=dimension)
     anchors = {p: ("lava_source" if p in sources else "memo_lava") for p in cells}
     return anchors, {p for p in cells if p not in covered and (p in known_surface or p[1] >= SURFACE_LAVA_MIN_Y)}
+
+
+def _night_lava_bank_ready(memo, status, anchors, surface_anchors):
+    nearby = (cell for cell in anchors if _in_local_range(status, cell)
+              and (anchors[cell] == "lava_source" or cell in surface_anchors))
+    dim = status.get("dimension") or "overworld"
+    return next(available_landmark_anchors(memo, nearby, dimension=dim), None) is not None
+
+
+def surface_lava_waits_for_dawn(state):
+    """A known lead that needs travel is not a reason for blind nighttime exploration."""
+    st = state.st
+    if (state.inventory_dirty or not state.count("bucket") or not st.get("pos")
+            or not is_night_shelter_window(st) or is_underground(state)):
+        return False
+    memo = memo_for(state)
+    dim = state.world_scope()[0]
+    anchors, surface_anchors = _lava_anchors(memo, dim)
+    leads = (cell for cell in anchors if eye_to_block_dist(st, cell) <= _MEMO_RANGE)
+    return (next(available_landmark_anchors(memo, leads, dimension=dim), None) is not None
+            and not _night_lava_bank_ready(memo, st, anchors, surface_anchors))
 
 
 def _scan_region(state, status):
@@ -1299,7 +1346,7 @@ def build_lava_bank(ex, state, status, source, *, bucket=False):
 
 
 def try_fill_mine_lava(ex, state, status, *, sources=None, reserve_for_water=False,
-                      reach=_BUCKET_EYE_REACH, bucket_attempt=False):
+                      reach=_BUCKET_EYE_REACH, bucket_attempt=False, cool_depleted=False):
     """Fill in place from a visible source; do not require an escape lane."""
     if not state.count("bucket") or state.count("lava_bucket"):
         return
@@ -1323,7 +1370,7 @@ def try_fill_mine_lava(ex, state, status, *, sources=None, reserve_for_water=Fal
         if not valid(fresh):
             return
         distance = eye_to_block_dist(fresh, source)
-        if distance > reach or not _observed_mine_source(ex, source):
+        if distance > reach or not observe_lava_source(ex, state, source, cool_depleted=cool_depleted):
             continue
         if not safe_for_night_work(state, fresh, clear_dist=8.0, min_hp=8.0):
             checked = lava_work_threat_status(ex, state, fresh)
@@ -1414,7 +1461,7 @@ def _fill_repaired_bank(ex, state, status, sources):
     return False
 
 
-def _fill_memo_banks(ex, state, pools, *, local_only=False):
+def _fill_memo_banks(ex, state, pools, *, local_only=False, surface_trip=False):
     memo = memo_for(state)
     dim = state.st["dimension"]
     for pool in islice(pools, 4):
@@ -1424,8 +1471,10 @@ def _fill_memo_banks(ex, state, pools, *, local_only=False):
                          key=lambda p: eye_to_block_dist(_foot_center(pool.stance), p))[:4]
         if not sources or not (yield from visit_lava_bank(ex, state, pool, sources[0], local_only=local_only)):
             continue
+        if surface_trip:
+            card_hit("C-1402", "沿已核验地表岩浆岸位抵达远池，原地复核装桶")
         if (yield from try_fill_mine_lava(ex, state, state.st, sources=sources, reach=DIG_EYE_REACH,
-                                        bucket_attempt=True)):
+                                        bucket_attempt=True, cool_depleted=surface_trip)):
             card_hit("C-1232", "复用台账里的已验证站位装桶，跳过宽扫")
             return True
     return False
@@ -1473,9 +1522,7 @@ class FillLavaBucket(Skill):
         memo = memo_for(state)
         anchors, surface_anchors = _lava_anchors(memo, dimension)
         if night:
-            nearby = (cell for cell in anchors if _in_local_range(status, cell)
-                      and (anchors[cell] == "lava_source" or cell in surface_anchors))
-            if next(available_landmark_anchors(memo, nearby, dimension=dimension), None) is None:
+            if not _night_lava_bank_ready(memo, status, anchors, surface_anchors):
                 card_hit("C-798", "夜间没有近场岩浆线索，派发前跳过远行取浆")
                 return "夜间暂不远行寻访岩浆地标，待天亮后再取岩浆"
         elif (anchors and all(memo.is_blocked(cell, dimension=dimension, category="landmark") for cell in anchors)
@@ -1537,12 +1584,13 @@ class FillLavaBucket(Skill):
         start = block_cell(status["pos"]) if underground else _grounded_cell(ex, status)
         initial_pos = status["pos"]
         pools = memo.lava_pools(dimension=dim, origin=status)
+        local_banks = pools
         if not underground:
             if any(p.stance is not None and p.sources and not _in_local_range(status, p.stance)
                    for p in islice(pools, 4)):
                 card_hit("C-1341", "远距台账岸位延后，先检查近场岩浆")
-            pools = (p for p in pools if p.stance is not None and _in_local_range(status, p.stance))
-        if (yield from _fill_memo_banks(ex, state, pools, local_only=not underground)):
+            local_banks = (p for p in pools if p.stance is not None and _in_local_range(status, p.stance))
+        if (yield from _fill_memo_banks(ex, state, local_banks, local_only=not underground)):
             return
         status = state.st
         underground = lava_underground(state, ex)
@@ -1555,6 +1603,15 @@ class FillLavaBucket(Skill):
             else:
                 card_hit("C-1341", "地表就地复核台账岩浆源并装桶，未触发远行脱离")
             return
+        # Preserve in-place scoops before leaving for a verified bank.
+        if pools and dim == "overworld" and not underground and not is_night_shelter_window(state.st):
+            banks = _surface_memo_banks(memo, state.st, dim)
+            if banks:
+                if (yield from _fill_memo_banks(ex, state, banks, local_only=False, surface_trip=True)):
+                    return
+                status = state.st
+                underground = lava_underground(state, ex)
+                entries = memo.lava_candidates(dimension=dim, origin=status, include_landmarks=underground)
         choice = None
         if not underground:
             status = state.st

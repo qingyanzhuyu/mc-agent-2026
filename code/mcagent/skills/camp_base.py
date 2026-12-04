@@ -13,8 +13,8 @@ from ..runtime import EnvBlocked, Replan
 from . import nav_control
 from .base import REQUIRED, Param, Skill, failure, rec
 from .camp_access import (
-    CONTAINERS as _CONTAINER_BLOCKS, ChestGeometry, _deposit_origin, camp_chests, chest_approach_cells,
-    chest_in_opening_reach, clear_deposit_approach, defer_deposit_approach, deposit_at_surface,
+    CHEST_ACCESS_BACKOFF_S, CONTAINERS as _CONTAINER_BLOCKS, ChestGeometry, _deposit_origin, camp_chests,
+    chest_approach_cells, chest_in_opening_reach, clear_deposit_approach, defer_deposit_approach, deposit_at_surface,
     deposit_local_chests, deposit_short_approach_worthwhile, home_storage_room, local_restart_table, observe_chest_geometry,
     observed_deposit_access, recheck_deposit_stand, restart_deposit_site,
     record_withdraw_backoff, withdraw_on_backoff, withdraw_route_allowed, withdraw_safe, withdraw_targets,
@@ -377,11 +377,11 @@ def _chest_failure(exc: Replan) -> tuple[str, dict]:
     return ("" if "抢占" in str(exc) or extra.get("cause") in ("hurt", "death", "stop") else code), extra
 
 
-def _camp_access_blocked(message: str) -> EnvBlocked:
+def _camp_access_blocked(message: str, *, retry_after_s: float = 0.0) -> EnvBlocked:
     return EnvBlocked(
         message, missing_predicate=CAMP_CHEST_ACCESS,
         searched_volume="营地容器、箱盖及周围两格站位",
-        wake_on="cell_or_inventory_changed",
+        wake_on="cooldown" if retry_after_s else "cell_or_inventory_changed", retry_after_s=retry_after_s,
     )
 
 
@@ -1291,14 +1291,36 @@ class ManageCampChest(Skill):
         camp = memo.get_camp(dimension=dim) or {}
         all_chests = camp_chests(camp)
         if mode == "deposit" and (pressure := _pressure_deposit_candidates(state, status, all_chests)):
-            _, cell = pressure[0]
+            access_error = None
             capacity = _DEPOSIT_CAPACITY.setdefault(state, {}).setdefault(dim, _DepositCapacity())
-            moved = yield from _store_pressure_rows(ex, state, cell, dim, capacity)
-            if not moved:
-                raise Replan("附近已登记的箱子没有空间存入富余物资")
-            card_hit("C-1134", "背包紧张时复用 32 格内已登记的箱子而不另造")
-            self._op_result = {"mode": mode, "chest": list(cell), "deposited": moved}
-            return
+            scope, epoch = state.world_scope(), ex._preempt_epoch
+            for _, cell in pressure:
+                origin = feet_pos(_state_snap(state))
+                if access_error is not None:
+                    card_hit("C-1379", "前一箱不可达，尝试下一存仓候选")
+                try:
+                    moved = yield from _store_pressure_rows(ex, state, cell, dim, capacity)
+                except EnvBlocked as exc:
+                    if (exc.missing_predicate != CAMP_CHEST_ACCESS
+                            or not _same_withdraw_context(ex, state, scope, epoch)):
+                        raise
+                    if not withdraw_on_backoff(state, dim, cell, origin):
+                        record_withdraw_backoff(state, dim, cell, origin=origin)
+                        card_hit("C-1379", "记录缺少开箱站位的容器退避")
+                    access_error = exc
+                    continue
+                if moved:
+                    card_hit("C-1134", "背包紧张时复用 32 格内已登记的箱子而不另造")
+                    self._op_result = {"mode": mode, "chest": list(cell), "deposited": moved}
+                    return
+            if access_error is not None:
+                if inventory_pressure(state) and not field_stash_blocker(state, full=_full_cells(capacity)):
+                    card_hit("C-1379", "已登记箱均未能存入，暂停常规存仓并让下一拍选野外箱")
+                    raise _camp_access_blocked(
+                        "已登记箱无可达可存仓位，改为就地放野外箱", retry_after_s=CHEST_ACCESS_BACKOFF_S,
+                    ) from access_error
+                raise access_error
+            raise Replan("附近已登记的箱子没有空间存入富余物资")
         plan = _deposit_plan(state, mode)
         if not plan:
             raise Replan("当前背包没有需要存入营地箱子的未预留富余物资")

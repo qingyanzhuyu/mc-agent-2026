@@ -483,27 +483,41 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
     return bool(after and st.get("on_ground") and _dry(st) and block_cell(after) == target)
 
 
-def control_unstick(ex: Executor, state: State, dest: Pos | None = None, *, protected_fn: Protect = None) -> Flow:
+def _unstick_heading(ex, pos, dest, dimension, protected_fn, *, walk_only):
+    ux, uz, _ = _unit(pos, dest) if dest is not None else (0, 0, 0)
+    seen: dict[Cell, str] = {}
+    directions = sorted(_DIRECTIONS, key=lambda d: -(d[0] * ux + d[1] * uz)) if dest is not None else _DIRECTIONS
+    heights = range(-2, 2) if walk_only else range(-2, 4)
+    snapshot = _scan_sweeps(ex, pos, ((dx, dz, 2.15) for dx, dz in directions), heights,
+                            reason="批量核验脱困方向的扫掠区", dimension=dimension)
+    return next(((dx, dz) for dx, dz in directions
+                 if _guard(ex, pos, dx, dz, 2.15, jump=not walk_only, unstick=not walk_only,
+                           protected_fn=protected_fn, seen=seen, snapshot=snapshot)), None)
+
+
+def can_walk_unstick(ex: Executor, st: dict, *, protected_fn: Protect = None) -> bool:
+    return available(ex) and _unstick_heading(
+        ex, st["pos"], None, st.get("dimension"), protected_fn, walk_only=True,
+    ) is not None
+
+
+def control_unstick(ex: Executor, state: State, dest: Pos | None = None, *, protected_fn: Protect = None,
+                    walk_only: bool = False) -> Flow:
     if not available(ex):
         return False
     st, pos = _observe(ex, state)
-    if pos is None or not _dry(st):
+    if pos is None or not _dry(st) or (walk_only and not st.get("on_ground")):
         return False
-    ux, uz, _ = _unit(pos, dest) if dest is not None else (0, 0, 0)
-    seen: dict[Cell, str] = {}
-    directions = sorted(_DIRECTIONS, key=lambda d: -(d[0] * ux + d[1] * uz))
-    snapshot = _scan_sweeps(ex, pos, ((dx, dz, 2.15) for dx, dz in directions), range(-2, 4),
-                            reason="脱困尝试的所有短跳方向共用一次地形扫描", dimension=st.get("dimension"))
-    for dx, dz in directions:
-        if not _guard(ex, pos, dx, dz, 2.15, jump=True, unstick=True, protected_fn=protected_fn, seen=seen,
-                      snapshot=snapshot):
-            continue
-        if not (yield from _pulse(ex, "unstick", forward=True, jump=True, yaw=math.atan2(-dx, -dz), ms=350)):
-            return False
-        yield from _release(ex)
-        st, after = _after_jump(ex, state, pos)
-        return bool(after and st.get("on_ground") and _dry(st) and _unit(pos, after)[2] >= 0.30)
-    return False
+    heading = _unstick_heading(ex, pos, dest, st.get("dimension"), protected_fn, walk_only=walk_only)
+    if heading is None:
+        return False
+    dx, dz = heading
+    if not (yield from _pulse(ex, "unstick", forward=True, jump=not walk_only,
+                              yaw=math.atan2(-dx, -dz), ms=350)):
+        return False
+    yield from _release(ex)
+    st, after = _observe(ex, state) if walk_only else _after_jump(ex, state, pos)
+    return bool(after and st.get("on_ground") and _dry(st) and _unit(pos, after)[2] >= 0.30)
 
 
 def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool = False,

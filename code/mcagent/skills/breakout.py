@@ -13,13 +13,14 @@ from .camp_plan import is_protected_cell
 from .items import AIR, best_pickaxe, pick_placeable, standing_cells, total_placeable
 from .night_shelter import (
     BURY_MODE, NightShelter, _box_wall_matches, _bury_cells, _bury_full, _bury_stock, _plan_emergency_barehand_bury,
-    hostile_clear, shelter_at_stance, shelter_hazard, should_open_shelter,
+    _in_spawn_column, hostile_clear, safe_for_night_work, shelter_at_stance, shelter_hazard, should_open_shelter,
 )
 from .observations import fire_landing_blocked
 from .recipes import _craft_needs_empty_slot, _ingredient_items, RECIPES, craft_bag_counts, craft_once
 from .sightline import block_cell, can_reach_block, feet_pos
 from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS, has_terrain_view, section_names, terrain_blocks
 from .voxel_cache import voxel_cache_for
+from .water_low_roof import try_low_roof_exit
 from .world_memo import memo_for
 
 _CELL_BUFFER = 3  # Segmented navigation may offset an intermediate waypoint by a block.
@@ -45,13 +46,22 @@ def _horizontal(a, b):
     return math.hypot(a[0] - b[0], a[2] - b[2])
 
 
+def safety_intent_blocks_breakout(intent) -> bool:
+    """Only an explicitly soft intent is advisory; unknown intents still block."""
+    return bool(intent) and not (isinstance(intent, dict) and intent.get("severity") == "soft")
+
+
 def _check_status(state, st, scope):
     current = state.world_scope()
+    intent = state.safety_intent
     if ((scope is not None and current != scope) or current[0] != "overworld"
             or not st.get("pos") or not st.get("ready") or not st.get("alive")
             or any(st.get(flag) for flag in ("dimension_changing", "in_lava", "on_fire", "in_vehicle", "is_sleeping"))
-            or state.in_safe_mode or state.safety_intent or state.active_escape_intent or state.get_in_wall()):
+            or state.in_safe_mode or safety_intent_blocks_breakout(intent)
+            or state.active_escape_intent or state.get_in_wall()):
         raise Replan("突围期间站位或安全状态已变化")
+    if intent and scope is None:
+        card_hit("C-1404", "仅有 soft 安全意图，突围通过起步安全复核")
     return st
 
 
@@ -316,13 +326,14 @@ class BreakoutTravel(Skill):
 class _BreakoutPit(NightShelter):
     """Use the existing two-block seal/dawn exit but never relocate to build it."""
 
-    def _bury_stand(self, ex, state, cell, dim, scope):
+    def _bury_stand(self, ex, state, cell, dim, scope, *, allow_lower=False):
+        # Breakout crafting reserves exactly two exit blocks, so require the planned depth.
         st = self._cap_status(ex, state, cell, dim)
         _check_status(state, st, scope)
         if (shelter_hazard(state, st) or not hostile_clear(st, 8.0)
                 or state.get_recent_hurt(max_age_s=3.0) or _horizontal(_center(cell), feet_pos(st)) > 0.15):
             raise Replan("突围封坑站位已不安全或不再居中")
-        return st
+        return st, cell
 
     def _box_move(self, ex, state, cell, dim):
         raise Replan("突围封坑不寻路调整站位")
@@ -346,7 +357,8 @@ def _seal_pit(ex, state, st, scope, *, night_work):
     if plan["anchor_cell"] is not None:
         edits = (*edits, plan["anchor_cell"])
     memo = memo_for(state)
-    if any(is_protected_cell(p) or memo.is_blocked(p) for p in edits):
+    spawn = memo.get_spawn(dimension="overworld")
+    if any(is_protected_cell(p) or memo.is_blocked(p) or _in_spawn_column(p, spawn) for p in edits):
         return False
     pit = _BreakoutPit(max_wait_s=0)
     yield from pit._seal_bury(ex, state, cell, "overworld", scope)
@@ -424,6 +436,9 @@ def _water_exit(ex, state, st, scope, protected):
 
     if not nav_control.available(ex):
         return False
+    repaired = yield from try_low_roof_exit(ex, state, st, protected_fn=protected)
+    if repaired is not None:
+        return repaired
     cache = voxel_cache_for(state)
     pos = tuple(st["pos"])
     x, y, z = block_cell(pos)
@@ -577,15 +592,55 @@ def _underground_step(ex, state, st, scope, protected):
     return False
 
 
+def _terrain_protection(memo, spawn):
+    def protected(cell):
+        return ((spawn is not None and _in_spawn_column(tuple(cell), spawn))
+                or is_protected_cell(cell) or memo.is_blocked(cell) or memo.is_near_void_edge(cell, margin=3))
+    return protected
+
+
+def spawn_column_exit_ready(ex, state, st, spawn):
+    return nav_control.can_walk_unstick(ex, st, protected_fn=_terrain_protection(memo_for(state), spawn))
+
+
+def _leave_spawn_column(ex, state, st, scope, spawn, protected):
+    start = block_cell(st["pos"])
+    if (not _in_spawn_column(start, spawn) or not is_night_shelter_window(st) or not _dry_landed(st)
+            or shelter_at_stance(state, st) is not None
+            or not safe_for_night_work(state, st, clear_dist=8, min_hp=0.0)):
+        return None
+    if not (yield from nav_control.control_unstick(ex, state, protected_fn=protected, walk_only=True)):
+        return None
+    st = _fresh(ex, state, scope)
+    landed = block_cell(st["pos"])
+    if (not _dry_landed(st) or landed[1] != start[1] or not 1 <= _horizontal(landed, start) <= 2
+            or protected(landed) or not safe_for_night_work(state, st, clear_dist=8, min_hp=0.0)
+            or not _dry_at(ex, state, landed)):
+        return None
+    card_hit("C-1406", "C-1400：短控确认已离开出生柱，改在干燥落点封坑")
+    center = _center(landed)
+    if _horizontal(center, st["pos"]) > 0.15:
+        # The short pulse need not finish centered enough to drop straight into the shaft.
+        result = ex.move_to(pos=list(center), rng=0.15, timeout=2.0, retries=0, stop_on=_STOP)
+        yield rec("move_to", result, pos=list(center), reason="center_spawn_exit_pit")
+        if result.get("interrupted_by"):
+            return None
+        st = _fresh(ex, state, scope)
+        if block_cell(st["pos"]) != landed:
+            return None
+    return st
+
+
 class BreakoutTerrain(Skill):
     """Leave a stalled stance without retrying pathfinding, or build a strictly local night seal."""
 
     name = "breakout_terrain"
     goal = "recovery:breakout_terrain"
 
-    def __init__(self, *, shelter_only=False):
+    def __init__(self, *, shelter_only=False, leave_spawn_column=False):
         super().__init__()
         self.shelter_only = shelter_only
+        self.leave_spawn_column = leave_spawn_column
         self.unstuck = False
         if shelter_only:
             self.goal = "recovery:breakout_night_shelter"
@@ -597,13 +652,15 @@ class BreakoutTerrain(Skill):
         st = _fresh(ex, state)
         scope, origin = state.world_scope(), tuple(st["pos"])
         memo = memo_for(state)
+        spawn = memo.get_spawn(dimension="overworld") if self.leave_spawn_column else None
         was_wet = bool(st.get("in_water") or st.get("submerged"))
 
-        def protected(cell):
-            return is_protected_cell(cell) or memo.is_blocked(cell) or memo.is_near_void_edge(cell, margin=3)
+        protected = _terrain_protection(memo, spawn)
 
         tactic = None
-        if not self.shelter_only:
+        if self.leave_spawn_column:
+            st = yield from _leave_spawn_column(ex, state, st, scope, spawn, protected)
+        elif not self.shelter_only:
             if was_wet:
                 if (yield from _water_exit(ex, state, st, scope, protected)):
                     tactic = "修岸或短控登上干地"
@@ -625,7 +682,7 @@ class BreakoutTerrain(Skill):
                     tactic = None
                 elif tactic == "地下侧挖或垫脚后短控移离":
                     card_hit("C-1353", tactic)
-        if (tactic is None and is_night_shelter_window(st) and not protected(block_cell(st["pos"]))
+        if (tactic is None and st is not None and is_night_shelter_window(st) and not protected(block_cell(st["pos"]))
                 and (yield from _seal_pit(ex, state, st, scope, night_work=self.shelter_only))):
             tactic = "落位并封好两格竖坑"
         if tactic is None:

@@ -752,11 +752,18 @@ class CampAndStationNearRetryTests(unittest.TestCase):
                 eligible = distance == 14 and drop == 6 and not across_water
                 with (patch.object(camp_base, "move_or_fallback", wraps=move_or_fallback) as approach,
                       patch.object(nav, "move_segmented", side_effect=nav.NoObservedWaypoint("blocked"))):
-                    if eligible:
+                    if drop > 6:
+                        with self.assertRaisesRegex(Replan, "当前站位不宜专程接近营地箱"):
+                            drive(flow, ex)
+                    elif eligible:
                         drive(flow, ex)
                     else:
                         with self.assertRaises(EnvBlocked):
                             drive(flow, ex)
+                if drop > 6:
+                    approach.assert_not_called()
+                    self.assertEqual(ex.acts, [])
+                    continue
                 approach.assert_called_once()
                 self.assertIs(approach.call_args.kwargs.get("allow_direct_after_segments", False), eligible)
                 self.assertEqual(ex.acts, ["move_to", "window/view"] if eligible else [])

@@ -259,6 +259,33 @@ class MemoLavaBankTests(unittest.TestCase):
         self.assertFalse(memo.lava_cooling(source))
         self.assertFalse(ex.acts)
 
+    def test_pumpkin_departure_reanchors_or_preserves_the_lava_lead(self):
+        start, source = (0, 45, 0), (4, 42, 0)
+        bank = (1, 44, 0)
+        for headroom in (3, 2, 0):
+            with self.subTest(headroom=headroom):
+                world = ExpeditionWorld(start, source, bucket=1, iron_pickaxe=1)
+                world.open_stance(start, headroom=21)
+                world.blocks[(0, 44, 0)] = "pumpkin"
+                if headroom:
+                    world.open_stance(bank, headroom=headroom)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_seen("lava_source", "lava", source)
+
+                if headroom == 3:
+                    drive(_fill_expedition(ex, state), ex)
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    moves = (block_cell(args["pos"]) for op, args in world.calls if op == "move_to")
+                    self.assertEqual(next(moves), bank)
+                    self.assertEqual(world.blocks[(0, 44, 0)], "pumpkin")
+                else:
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(_fill_expedition(ex, state), ex)
+                    self.assertEqual(blocked.exception.missing_predicate, "lava_dry_shore")
+                    self.assertEqual(ex.acts, [])
+                self.assertFalse(memo.lava_cooling(source))
+
     def test_cuts_twelve_block_same_level_approach_without_opening_lava_at_feet(self):
         world = BankWorld()
         ex, state = world.start_expedition()

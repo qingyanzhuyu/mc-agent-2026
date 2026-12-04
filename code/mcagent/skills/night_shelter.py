@@ -127,6 +127,7 @@ _ENTRY_FALL_SPEED = -5.0  # §3.1 blocks/s; INC-004 briefly reaches -4.611 befor
 _ENTRY_STEP_MS = 200  # §4.16 one non-sprinting press; reserve one full block for travel and coast.
 BURY_MODE = "emergency_barehand_bury"
 _BURY_RADIUS = 12
+_BURY_RETRY_S = 120.0
 _DAWN_SAFE_HOSTILE_DIST = 12.0
 _DAWN_UNDEAD_TRACK_DIST = 18
 _DAWN_REROUTE_DIST = 16
@@ -506,6 +507,11 @@ def _dawn_hostiles(ex: "Executor", radius: int, types: Sequence[str]) -> Sequenc
         return ()
 
 
+def _dawn_undead_window(st: Mapping[str, Any]) -> bool:
+    tod = st.get("time_of_day")
+    return _is_finite_num(tod) and 23500.0 <= tod % 24000.0 < 23900.0
+
+
 def _dawn_should_wait(ex: "Executor", st: Mapping[str, Any]) -> bool:
     hostile = st.get("nearest_hostile")
     dist = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
@@ -513,9 +519,8 @@ def _dawn_should_wait(ex: "Executor", st: Mapping[str, Any]) -> bool:
         return False
     if dist < _DAWN_SAFE_HOSTILE_DIST:
         return True
-    tod = st.get("time_of_day")
     return (
-        dist < _DAWN_UNDEAD_TRACK_DIST and _is_finite_num(tod) and 23500.0 <= tod % 24000.0 < 23900.0
+        dist < _DAWN_UNDEAD_TRACK_DIST and _dawn_undead_window(st)
         and (bare(hostile.get("name")) in _DAWN_UNDEAD or any(
             (mob_dist := _hostile_dist(mob, st.get("pos"))) is not None and mob_dist < _DAWN_UNDEAD_TRACK_DIST
             for mob in _dawn_hostiles(ex, _DAWN_UNDEAD_TRACK_DIST, _DAWN_UNDEAD)
@@ -1429,8 +1434,8 @@ def _bury_credit(stock, blk):
         stock[item] = stock.get(item, 0) + 1
 
 
-def _bury_materials(stock, *, anchor_stock=None, installed_anchor=None):
-    """Return a removable cap and an anchor, keeping two blocks for dawn."""
+def _bury_materials(stock, *, anchor_stock=None, installed_anchor=None, exit_height=2):
+    """Return a removable cap and an anchor, keeping enough blocks for dawn."""
     total = sum(stock.values())
     needs_anchor = anchor_stock is not None
     reclaim = None
@@ -1441,17 +1446,17 @@ def _bury_materials(stock, *, anchor_stock=None, installed_anchor=None):
             if needs_anchor and (not anchor_stock[anchor] or stock[anchor] <= int(cap == anchor)):
                 continue
             exit_stock = total - 1 - needs_anchor + bool(_bury_drop(cap))
-            if exit_stock >= 2:
+            if exit_stock >= exit_height:
                 return cap, anchor
-            if exit_stock == 1 and anchor and _bury_drop(anchor):
+            if exit_stock == exit_height - 1 and anchor and _bury_drop(anchor):
                 reclaim = cap, anchor
     return reclaim
 
 
-def _bury_cells(cap: Cell):
+def _bury_cells(cap: Cell, *, height=2):
     x, y, z = cap
-    return (*((x, y + dy, z) for dy in range(-3, 3)),
-            *((x + dx, y + dy, z + dz) for dx, dz in _CARDINAL_DIRS for dy in range(-2, 2)))
+    return (*((x, y + dy, z) for dy in range(-height - 1, 3)),
+            *((x + dx, y + dy, z + dz) for dx, dz in _CARDINAL_DIRS for dy in range(-height, 2)))
 
 
 def _bury_mouth_dry(snap, cap: Cell) -> bool:
@@ -1478,22 +1483,72 @@ def _bury_stepouts(ex, cap: Cell, dim: str) -> tuple[Cell, ...]:
     )
 
 
-def _bury_shell(snap, cap: Cell, depth: int) -> bool:
+def _bury_exit_hostiles_isolated(ex, state, st, info) -> bool:
+    """The seal itself is not cover: assess the mouth after dismantling."""
+    nearest = st.get("nearest_hostile")
+    if not isinstance(nearest, Mapping) or state.get_recent_hurt(max_age_s=4.0):
+        return False
+    scope = state.world_scope()
+    x, y, z = info["entrance"]
+    feet = feet_pos(st)
+    mouth = (feet[0], y, feet[2])
+    eye = eye_pos({"pos": mouth})
+    anchor = info["exit_plan"]["anchor_cell"]
+    early = _dawn_undead_window(st)
+    rays = []
+    matched = False
+    try:
+        # The 18-block scan covers both the pit and its mouth, two blocks higher.
+        rows = ex.client.get_entities(radius=_DAWN_UNDEAD_TRACK_DIST, types=["hostile"])
+        mobs = rows.get("entities")
+        if rows.get("ready") is False or not isinstance(mobs, list) or len(mobs) >= 40:
+            return False
+        for mob in mobs:
+            if not isinstance(mob, Mapping) or not (name := bare(mob.get("name"))):
+                return False
+            mx, my, mz = target = point3(mob.get("pos"))
+            matched |= _same_hostile(nearest, mob)
+            if min(math.dist(feet, target), math.dist(mouth, target)) >= _DAWN_SAFE_HOSTILE_DIST:
+                if not (early and name in _DAWN_UNDEAD):
+                    continue
+            if y - my < WORKSITE_HOSTILE_Y_GAP or name in _RELOG_THROUGH_COVER_MOBS:
+                return False
+            for offset in (0.5, 1.5):
+                rays.append(tuple(c for c in voxel_line_cells(eye, (mx, my + offset, mz))[1:-1]
+                                  if c[::2] != (x, z) and c != anchor))
+        if not matched:
+            return False
+        cover = _terrain(ex.client, chain.from_iterable(rays), dimension=scope[0], force=True,
+                         reason="复核速埋出口拆顶后的近敌遮挡")
+    except (ApiError, Replan):
+        return False
+    latest = state.snapshot()
+    current = latest.get("nearest_hostile")
+    return (
+        all(any(_known_box_solid(cover.get(c)) for c in ray) for ray in rays)
+        and state.world_scope() == scope and latest.get("pos") == st.get("pos")
+        and latest.get("ready") and latest.get("alive")
+        and (not current or (isinstance(current, Mapping) and _same_hostile(nearest, current)))
+        and not state.get_recent_hurt(max_age_s=4.0)
+    )
+
+
+def _bury_shell(snap, cap: Cell, depth: int, *, height=2) -> bool:
     x, y, z = cap
-    for d in (1, 2):
+    for d in range(1, height + 1):
         cell = x, y - d, z
         blk = snap.get(cell)
         name = _block_name(blk)
         if d <= depth:
-            if name not in AIR:
+            if name not in AIR or is_protected_cell(cell):
                 return False
         elif (name not in _SOFT_DIG_BLOCKS or not _bury_full(blk)
               or not _can_dig_cell(blk, has_pick=False)[0] or is_protected_cell(cell)):
             return False
     return (
-        _bury_full(snap.get((x, y - 3, z))) and _bury_mouth_dry(snap, cap)
+        _bury_full(snap.get((x, y - height - 1, z))) and _bury_mouth_dry(snap, cap)
         and all(_bury_full(snap.get((x + dx, y + dy, z + dz)))
-                for dx, dz in _CARDINAL_DIRS for dy in (-2, -1))
+                for dx, dz in _CARDINAL_DIRS for dy in range(-height, 0))
         and all(_block_name(snap.get((x, y + dy, z))) in AIR for dy in (0, 1, 2))
     )
 
@@ -2710,6 +2765,25 @@ class _CapStanceBlocked(Replan):
     """The current stance cannot reach a seal cell even with local adjustment."""
 
 
+class BuryFailure(Replan):
+    """The shaft or its exit could not be verified; count under one breakout cause."""
+
+
+class _BuryLandingUnconfirmed(BuryFailure):
+    def __init__(self):
+        super().__init__("封口前未确认落在预定避难格")
+
+
+def _bury_misses(state: "State", cell: Cell):
+    miss = getattr(state, "_night_bury_miss", None)
+    if miss is not None:
+        scope, cap, count, until = miss
+        if (scope == state.world_scope() and time.monotonic() < until
+                and cell[::2] == cap[::2] and 0 <= cap[1] - cell[1] <= 3):
+            return cap, count
+    return cell, 0
+
+
 class NightShelterLandingBlocked(EnvBlocked):
     """No confirmed footing at ordinary entry; a fall has no usable column."""
 
@@ -2833,7 +2907,7 @@ class NightShelter(Skill):
         skill.goal = "safety:local_cover"
         return skill
 
-    def _local_cover_ready(self, state, st):
+    def _local_cover_ready(self, state, st, *, building=False):
         if (st.get("ready") is not True or st.get("alive") is not True or st.get("on_ground") is not True
                 or state.world_scope()[0] != "overworld" or state.in_safe_mode or state.get_in_wall()
                 or state.is_in_sealed_shelter() or shelter_hazard(state, st) or st.get("in_vehicle")
@@ -2843,6 +2917,9 @@ class NightShelter(Skill):
             from .items import total_placeable
 
             return total_placeable(state) >= 2 and not hostile_clear(st, 10)
+        if not building and _dawn_reached(st):
+            card_hit("C-1409", "白天不新挖会立刻拆开的临时速埋坑")
+            return False
         return (not _shelter_precondition_reason(state)
                 and hostile_clear(st, _ROCK_HOSTILE_CLEARANCE))
 
@@ -3314,11 +3391,11 @@ class NightShelter(Skill):
         return True
 
     @staticmethod
-    def _settle(ex: "Executor", state: "State", *, initial=None, samples=None) -> dict:
+    def _settle(ex: "Executor", state: "State", *, initial=None, samples=None, polls=5) -> dict:
         st = initial if initial is not None else state.refresh_status(ex.client, max_age_s=0)
         if samples is not None:
             samples.append(st)
-        for _ in range(5):
+        for _ in range(polls):
             if st.get("on_ground") is not False or st.get("alive") is False:
                 break
             time.sleep(0.08)
@@ -3959,15 +4036,18 @@ class NightShelter(Skill):
             ):
                 self._mining_safe_sample = None
             wake_deadline = deadline
+            bury = info.get("kind") == BURY_MODE
             if dawn:
-                if mine or not _dawn_should_wait(ex, st):
+                if (mine or not _dawn_should_wait(ex, st)
+                        or (bury and _bury_exit_hostiles_isolated(ex, state, st, info))):
                     return "exit"
-                now = time.monotonic()
-                if dawn_deadline is None:
-                    dawn_deadline = now + _DAWN_WAIT_LIMIT_S
-                wake_deadline = min(deadline, dawn_deadline)
-                if now >= wake_deadline:
-                    return "exit"
+                if not bury:
+                    now = time.monotonic()
+                    if dawn_deadline is None:
+                        dawn_deadline = now + _DAWN_WAIT_LIMIT_S
+                    wake_deadline = min(deadline, dawn_deadline)
+                    if now >= wake_deadline:
+                        return "exit"
             hp, food = float(st.get("health", 20.0)), float(st.get("food", 20.0))
             hungry = shelter_hunger_critical(st)
             if (not (hungry or recovering) and self.work_ready is not None and shelter_static_allowed(state, st, info)
@@ -4021,6 +4101,9 @@ class NightShelter(Skill):
                 hungry_until = None
             remaining = wake_deadline - now
             if remaining <= 0:
+                if dawn and bury:
+                    card_hit("C-1396", "速埋近敌仍未证实隔开，等待到期保留顶盖")
+                    return "stay"
                 return "exit" if dawn else "stay"
             if not (dawn or recovering):
                 until_work = min(next_work_check, lease_due) - now
@@ -4167,8 +4250,7 @@ class NightShelter(Skill):
             return
         mode = plan["mode"]
         if mode == BURY_MODE:
-            yield from self._exit_bury(ex, state, info, prepare=prepare)
-            return
+            return (yield from self._exit_bury(ex, state, info, prepare=prepare))
         if mode == "surface_box":
             yield from self._exit_box(ex, state, info, prepare=prepare)
             return
@@ -5345,34 +5427,57 @@ class NightShelter(Skill):
         self._completed_safely = True
         return False
 
-    def _bury_stand(self, ex, state, cell, dim, scope):
-        st = self._cap_status(ex, state, cell, dim)
-        ready = self._local_cover_ready(state, st) if self.local_cover else self._respawn_ready(state, st)
-        if state.world_scope() != scope or not ready or shelter_hazard(state, st):
+    def _bury_stand(self, ex, state, cell, dim, scope, *, allow_lower=False):
+        st = self._settle(ex, state)
+        if (state.world_scope() != scope or state_dim(state) != dim
+                or not st.get("ready") or not st.get("alive") or shelter_hazard(state, st)):
             raise Replan("速埋前资格、站位或水火险情已变化")
         _guard_shelter_excavation(state, st)
         if not hostile_clear(st, _ROCK_HOSTILE_CLEARANCE):
             raise Replan("速埋前出现近敌")
-        return st
+        here = self._ground_cell(ex, st)
+        lower = (cell[0], cell[1] - 1, cell[2])
+        if here != cell and not (allow_lower and here == lower):
+            raise _BuryLandingUnconfirmed()
+        # Dawn prevents dispatch, not completion once the bot is down the shaft.
+        ready = self._local_cover_ready(state, st, building=True) if self.local_cover else self._respawn_ready(state, st)
+        if not ready:
+            raise Replan("速埋前资格、站位或水火险情已变化")
+        return st, here
 
     def _bury_dig(self, ex, state, snap, cell, st, dim):
         if not can_reach_block(ex, st, cell, cache=snap, reject_waterlogged=True):
-            raise Replan("速埋软土不能原地触达")
+            raise BuryFailure("速埋软土不能原地触达")
         name = _block_name(snap[cell])
         yield from self._dig_at(ex, state, cell, target_name=name, collect=bool(_bury_drop(name)), dim=dim)
 
     def _seal_bury(self, ex, state, cap, dim, scope):
+        previous, misses = _bury_misses(state, cap)
+        try:
+            yield from self._build_bury(ex, state, cap, dim, scope)
+        except _BuryLandingUnconfirmed:
+            state._night_bury_miss = scope, previous, misses + 1, time.monotonic() + _BURY_RETRY_S
+            raise
+        except Replan:
+            if misses:
+                state._night_bury_miss = None
+            raise
+        if misses:
+            state._night_bury_miss = None
+        yield from self._finish_inside(ex, state, state.get_sealed_shelter())
+
+    def _build_bury(self, ex, state, cap, dim, scope):
         cells = _bury_cells(cap)
-        st = self._bury_stand(ex, state, cap, dim, scope)
+        st, _ = self._bury_stand(ex, state, cap, dim, scope)
         x, _, z = cap
         px, _, pz = feet_pos(st)
         if max(abs(px - x - 0.5), abs(pz - z - 0.5)) > 0.15:
             yield from self._box_move(ex, state, cap, dim)
-            st = self._bury_stand(ex, state, cap, dim, scope)
+            st, _ = self._bury_stand(ex, state, cap, dim, scope)
         snap = _terrain(ex.client, cells, dimension=dim, force=True, reason="速埋前复核承重及四壁")
         plan = _plan_emergency_barehand_bury(snap, *cap, stock=_bury_stock(state))
         if plan is None:
-            raise Replan("速埋开挖前承重、壁面或材料预检已失效")
+            raise BuryFailure("速埋开挖前承重、壁面或材料预检已失效")
         d1, d2 = plan["dig_cells"]
         support, anchor = plan["support"], plan["anchor_cell"]
         card_hit("C-664", "竖向预检通过，不查水平阶梯，开始两格速埋")
@@ -5380,55 +5485,68 @@ class NightShelter(Skill):
             card_hit("C-1343", "原 C-1315：外迁或重连前预检通过，原地速埋两格")
         yield from self._bury_dig(ex, state, snap, d1, st, dim)
 
-        st = self._bury_stand(ex, state, d1, dim, scope)
+        st, _ = self._bury_stand(ex, state, d1, dim, scope)
         snap = _terrain(ex.client, cells, dimension=dim, force=True, reason="速埋加深前复核承重及封顶点")
         if not _bury_shell(snap, cap, 1):
-            raise Replan("速埋坑承重、四壁或净空已变化，停止加深")
+            raise BuryFailure("速埋坑承重、四壁或净空已变化，停止加深")
         stock = _bury_stock(state)
         projected = stock.copy()
         _bury_credit(projected, snap[d2])
         material = _bury_materials(projected, anchor_stock=stock if anchor else None)
         if material is None:
-            raise Replan("首格实收不足以封顶并垫出两格，停止加深")
+            raise BuryFailure("首格实收不足以封顶并垫出两格，停止加深")
         anchor_item = material[1]
         # The bury plan relies on recovering the specific anchor and cap at dawn.
         if anchor is not None:
             if _block_name(snap.get(anchor)) not in AIR or is_protected_cell(anchor):
-                raise Replan("速埋锚点已不可放")
+                raise BuryFailure("速埋锚点已不可放")
             yield from self._place_cell(ex, state, anchor_item, anchor, stand_cell=d1, dim=dim,
                                         box_items=())
-            st = self._bury_stand(ex, state, d1, dim, scope)
+            st, _ = self._bury_stand(ex, state, d1, dim, scope)
             snap = _terrain(ex.client, cells, dimension=dim, force=True, reason="速埋放锚后复核实块及余料")
             projected = _bury_stock(state)
             _bury_credit(projected, snap[d2])
             if (not _bury_shell(snap, cap, 1) or not _bury_full(snap.get(anchor))
                     or not _box_wall_matches(anchor_item, _block_name(snap[anchor]))
                     or _bury_materials(projected, installed_anchor=anchor_item) is None):
-                raise Replan("放锚后速埋坑地形或剩余材料不足，停止加深")
+                raise BuryFailure("放锚后速埋坑地形或剩余材料不足，停止加深")
         elif not _bury_full(snap.get(support)):
-            raise Replan("天然封顶支撑已失效")
+            raise BuryFailure("天然封顶支撑已失效")
         yield from self._bury_dig(ex, state, snap, d2, st, dim)
 
-        self._bury_stand(ex, state, d2, dim, scope)
+        st, stand = self._bury_stand(ex, state, d2, dim, scope, allow_lower=True)
+        height = cap[1] - stand[1]
+        deeper = stand != d2
+        if deeper:
+            cells = _bury_cells(cap, height=height)
         snap = _terrain(ex.client, cells, dimension=dim, force=True, reason="入坑后复核封顶附着及四壁")
-        if not _bury_shell(snap, cap, 2) or not _bury_full(snap.get(support)):
-            raise Replan("入坑后承重、四壁或封顶附着已变化")
+        if not _bury_shell(snap, cap, height, height=height) or not _bury_full(snap.get(support)):
+            if deeper:
+                raise _BuryLandingUnconfirmed()
+            raise BuryFailure("入坑后承重、四壁或封顶附着已变化")
         if anchor_item and not _box_wall_matches(anchor_item, _block_name(snap[support])):
-            raise Replan("速埋锚块已变化")
-        if (material := _bury_materials(_bury_stock(state), installed_anchor=anchor_item)) is None:
-            raise Replan("速埋实收材料不足以封顶并垫出两格")
+            raise BuryFailure("速埋锚块已变化")
+        material = _bury_materials(_bury_stock(state), installed_anchor=anchor_item, exit_height=height)
+        if material is None:
+            if deeper:
+                raise _BuryLandingUnconfirmed()
+            raise BuryFailure("速埋实收材料不足以封顶并垫出两格")
         cap_item = material[0]
+        if deeper:
+            if not self._can_place_cap(ex, st, cap):
+                raise _BuryLandingUnconfirmed()
+            plan = {**plan, "dig_cells": (d1, d2, stand)}
+            card_hit("C-1409", "实落低一格，核实干燥四壁、实底、顶盖视线和三格退路后按实际脚格封口")
         info = {
-            "kind": BURY_MODE, "dim": dim, "pos": d2, "cap": cap, "entrance": cap,
+            "kind": BURY_MODE, "dim": dim, "pos": stand, "cap": cap, "entrance": cap,
             "exit_plan": {**plan, "cap_item": cap_item, "anchor_item": anchor_item},
-            "exit_cells": (d1, cap), "exit_pick_uses": 0,
+            "exit_cells": (*plan["dig_cells"][:-1], cap), "exit_pick_uses": 0,
         }
-        yield from self._place_cell(ex, state, cap_item, cap, stand_cell=d2, dim=dim,
+        yield from self._place_cell(ex, state, cap_item, cap, stand_cell=stand, dim=dim,
                                     shelter=info, box_items=())
         sealed = state.get_sealed_shelter()
         if sealed is not None:
             card_hit("C-664", "已封顶，保留垫脚材料等天亮")
-        yield from self._finish_inside(ex, state, sealed)
 
     @staticmethod
     @contextmanager
@@ -5446,6 +5564,7 @@ class NightShelter(Skill):
                 pass  # Safety/session recovery owns posture after losing control.
 
     def _bury_pillar_step(self, ex, state, target, clearance, dim, scope):
+        hp, hurt_at, epoch = state.hp, state.last_hurt_at, ex._preempt_epoch
         st = self._cap_status(ex, state, target, dim)
         x, y, z = target
         floor = x, y - 1, z
@@ -5469,14 +5588,27 @@ class NightShelter(Skill):
                     yield rec("place", item=item, pos=list(target), error_code="blocked_by_self")
                     time.sleep(0.15)
                     continue
-                yield rec("place", result, item=item, pos=list(target), phase=BURY_MODE)
+                record = rec("place", result, item=item, pos=list(target), phase=BURY_MODE)
                 if result.get("interrupted_by") or result.get("dimension_changed"):
+                    yield record
                     raise Replan("速埋垫脚被中断") from ApiError("interrupted", extra=result)
                 break
-        self._cap_status(ex, state, (x, y + 1, z), dim)
-        if (state.world_scope() != scope
-                or not _box_wall_matches(item, _block_name(point_block(ex.client, target, force=True)))):
-            raise Replan("未确认速埋垫脚块实际落地")
+        # Release jump before yielding the successful receipt. A second jump can
+        # already be in flight before /posture takes effect on the server.
+        yield record
+        landed = self._settle(ex, state)
+        delayed = landed.get("on_ground") is False and landed.get("alive") is True
+        if delayed:
+            landed = self._settle(ex, state, initial=landed, polls=7)
+        if (state.world_scope() != scope or state.hp < hp or state.last_hurt_at > hurt_at
+                or ex._preempt_epoch != epoch or not landed.get("ready") or shelter_hazard(state, landed)):
+            raise Replan("速埋垫脚后站位、会话或险情已变化")
+        if self._ground_cell(ex, landed) != (x, y + 1, z):
+            raise BuryFailure("速埋垫脚后未确认落在新承重格")
+        if not _box_wall_matches(item, _block_name(point_block(ex.client, target, force=True))):
+            raise BuryFailure("未确认速埋垫脚块实际落地")
+        if delayed:
+            card_hit("C-1409", "释放跳跃后延长落地复核，确认新垫脚格可继续出坑")
         state.refresh_inventory(ex.client)
 
     def _exit_bury(self, ex, state, info, *, prepare):
@@ -5490,7 +5622,8 @@ class NightShelter(Skill):
         x, y, z = cap
         height = y - here[1]
         column = tuple((x, cy, z) for cy in range(here[1], y + 3))
-        snap = _terrain(ex.client, _bury_cells(cap), dimension=dim, force=True, reason="拆顶前复核整列净空和承重")
+        snap = _terrain(ex.client, _bury_cells(cap, height=height), dimension=dim, force=True,
+                        reason="拆顶前复核整列净空和承重")
         if (not _bury_full(snap.get((x, here[1] - 1, z))) or not _bury_mouth_dry(snap, cap)
                 or any(_block_name(snap.get(c)) not in AIR or is_protected_cell(c)
                        for c in column if c != cap)):
@@ -5508,9 +5641,16 @@ class NightShelter(Skill):
             card_hit("C-1115", "速埋拆顶前缺料且无安全侧阶，挂起同坑出路")
             raise _BuryExitBlocked(available, height)
         if prepare and not info.get("opening"):
+            st = state.refresh_status(ex.client, force_network=True)
+            if state.world_scope() != scope or self._ground_cell(ex, st) != here:
+                raise Replan("拆顶前速埋站位已变化")
             if _dawn_should_wait(ex, st):
-                raise Replan("破晓仍有近敌，保留速埋顶盖")
-            yield from self._guard_surface_exit(ex, state, False)
+                if not _bury_exit_hostiles_isolated(ex, state, st, info):
+                    card_hit("C-1396", "速埋拆顶前复核发现近敌仍可威胁出口，保留顶盖")
+                    return False
+                card_hit("C-1396", "确认速埋出口的下层近敌双线隔墙，沿原竖列出坑")
+            else:
+                yield from self._guard_surface_exit(ex, state, False)
         state.set_sealed_shelter({**info, "opening": True, "dawn_exit": prepare})
 
         def remove(cell, item):
@@ -5643,10 +5783,12 @@ class NightShelter(Skill):
             origin = self._ground_cell(ex, st)
             if origin is None:
                 raise Replan("未确认速埋前的干地落脚")
+            if (yield from self._retreat_after_bury_misses(ex, state, st, origin)):
+                return
             stock = _bury_stock(state)
 
             def viable(cell):
-                if not _landing_outside_protection(cell, spawn):
+                if not _landing_outside_protection(cell, spawn) or _bury_misses(state, cell)[1] >= 2:
                     return False
                 snap = _terrain(ex.client, _bury_cells(cell), dimension=dim, reason="速埋站位核验")
                 return _plan_emergency_barehand_bury(snap, *cell, stock=stock) is not None
@@ -5686,6 +5828,15 @@ class NightShelter(Skill):
             wake_on="cell_inventory_or_night_changed",
         )
 
+    def _retreat_after_bury_misses(self, ex, state, st, cell):
+        from .night_refuge import retreat_to_mine
+
+        if _bury_misses(state, cell)[1] < 2 or not (yield from retreat_to_mine(ex, state, st)):
+            return False
+        card_hit("C-1409", "同列两次未确认封口落脚，改沿已复核的干燥矿梯避险")
+        yield from self._finish_mine_refuge(ex, state)
+        return True
+
     def run(self, ex: "Executor", state: "State"):
         from .night_refuge import mine_refuge_route, retreat_to_mine
 
@@ -5709,6 +5860,14 @@ class NightShelter(Skill):
             cap = self._ground_cell(ex, st)
             if cap is None or not _landing_outside_protection(cap, memo_for(state).get_spawn(dimension=dim)):
                 raise Replan("未确认保护区外的干地封口站位")
+            if _bury_misses(state, cap)[1] >= 2:
+                if not (yield from self._retreat_after_bury_misses(ex, state, st, cap)):
+                    raise EnvBlocked(
+                        "两次未确认速埋落脚且无已核验矿梯，暂停同列开挖",
+                        missing_predicate="dry_mine_refuge_route", searched_volume="已知矿梯",
+                        wake_on="cooldown", retry_after_s=_BURY_RETRY_S,
+                    )
+                return
             yield from self._seal_bury(ex, state, cap, dim, scope)
             return
         if self.args["emergency_bury"]:
@@ -6222,7 +6381,9 @@ class NightShelter(Skill):
                             and not info["exit_plan"].get("ice_box")
                             and info["entrance"][1] > DEEP_MINE_WORK_MAX_Y)
             try:
-                yield from self._exit_shelter(ex, state, info, prepare=prepare)
+                if (yield from self._exit_shelter(ex, state, info, prepare=prepare)) is False:
+                    self._completed_safely = True  # A last-moment veto left the bury cap intact.
+                    return
             except ShelterExitBlocked:
                 # No exit confirmed; keep the shelter record for the next verified attempt.
                 raise

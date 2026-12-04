@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError, Client, Config
-from mcagent.loop.policy import RulePlanner
+from mcagent.loop import CampaignPlanner, MainLoop
+from mcagent.loop.policy import PlanDecision, RulePlanner
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills.base import failure
 from mcagent.skills.mine_shelter import MineSealUnavailable, can_seal_mine, mine_shelter_retreat, seal_mine
@@ -15,6 +16,7 @@ from mcagent.skills.night_shelter import (
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 from tests import test_night_shelter_and_speed as shelter_fixtures
+from tests.test_night_respawn_bury import CAP, D1, D2, FLOOR, SIDES, RespawnWorld, edits, shaft
 from tests.test_terrain_view import _Gateway
 
 
@@ -356,6 +358,46 @@ class NightShelterMineRefugeTests(unittest.TestCase):
         ex, state = world.session()
         memo_for(state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
         return world, ex, state, landing, (rear, (rear[0], rear[1] + 1, rear[2]))
+
+    def test_two_bury_landing_misses_switch_to_verified_mine_route(self):
+        mine, _, _, landing, _ = self._mine({"cobblestone": 8})
+        x, y, z = _ORIGIN
+        root = (-4, 64, 0)
+        mine_blocks = {(bx - x, by - y + 64, bz - z): name for (bx, by, bz), name in mine.blocks.items()}
+        route = [(i, 64 - i, 0) for i in range(6)]
+        target = (landing[0] - x, landing[1] - y + 64, landing[2] - z)
+
+        class SlippedWorld(RespawnWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect, stop_on=stop_on)
+                if tuple(pos) == (root[0], D2[1], 0):
+                    self.blocks.pop((root[0], FLOOR[1], 0))
+                    self.st["pos"][1] -= 1
+                return result
+
+        pit_blocks = {(bx + root[0], by, bz): name for (bx, by, bz), name in shaft(support=True).items()}
+        world = SlippedWorld(blocks={**mine_blocks, **pit_blocks}, items={"dirt": 8, "stone_pickaxe": 1})
+        world.st["pos"] = [root[0] + 0.5, root[1], 0.5]
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+
+        for _ in range(2):
+            with self.assertRaisesRegex(Replan, "封口前未确认落在预定避难格"):
+                drive(NightShelter.for_local_cover(), ex, state)
+            self.assertIsNone(state.get_sealed_shelter())
+            world.blocks.update(pit_blocks)
+            world.st["pos"][1] = root[1]
+            state.refresh_status(world, max_age_s=0)
+
+        skill = NightShelter.for_local_cover()
+        steps = drive(skill, ex, state)
+
+        self.assertEqual([tuple(step["pos"]) for step in steps if step.get("phase") == "night_mine_refuge"][-1],
+                         (target[0] + 0.5, float(target[1]), target[2] + 0.5))
+        self.assertEqual([cell for op, cell in edits(world) if op == "dig" and cell[0] == root[0]],
+                         [(root[0], level, 0) for level in (D1[1], D2[1])] * 2)
+        self.assertEqual(tuple(state.pos), (target[0] + 0.5, float(target[1]), target[2] + 0.5))
+        self.assertEqual(skill.verify_done(state), "")
 
     def test_seal_rejection_retreats_to_a_covered_tread(self):
         world, ex, state, landing, (root, _) = self._mine({"cobblestone": 8})
@@ -807,3 +849,105 @@ class NightShelterCapTests(unittest.TestCase):
                     drive(flow, ex)
                     self.assertIsNone(state.safety_intent)
                     self.assertEqual(world.blocks[cap], "dirt" if landed else "coarse_dirt")
+
+
+class NightShelterBuryRecoveryTests(unittest.TestCase):
+    def test_one_deeper_dry_landing_seals_and_reserves_all_exit_steps(self):
+        class DeeperWorld(RespawnWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect, stop_on=stop_on)
+                if tuple(pos) == D2:
+                    del self.blocks[FLOOR]
+                    self.st["pos"][1] -= 1
+                return result
+
+        for wall, stock in (("stone", 4), ("water", 4), ("stone", 0)):
+            with self.subTest(wall=wall, stock=stock):
+                blocks = {**shaft(support=True), (0, 60, 0): "stone"}
+                blocks.update({(x, FLOOR[1], z): "stone" for x, z in SIDES})
+                blocks[1, FLOOR[1], 0] = wall
+                world = DeeperWorld(blocks=blocks, items={"dirt": stock})
+                ex, state = world.session()
+                skill = NightShelter.for_local_cover()
+
+                if wall == "water" or stock == 0:
+                    with self.assertRaisesRegex(Replan, "封口前未确认落在预定避难格"):
+                        drive(skill, ex, state)
+                    self.assertNotIn(("place", CAP), edits(world))
+                    self.assertIsNone(state.get_sealed_shelter())
+                    continue
+                drive(skill, ex, state)
+                self.assertEqual(tuple(state.get_sealed_shelter()["pos"]), FLOOR)
+                self.assertEqual(edits(world), [("dig", D1), ("dig", D2), ("place", CAP)])
+
+                world.set_dawn(24000)
+                drive(NightShelter(), ex, state)
+                self.assertEqual(edits(world)[-4:],
+                                 [("dig", CAP), ("place", FLOOR), ("place", D2), ("place", D1)])
+                self.assertEqual(tuple(state.pos), (0.5, 64.0, 0.5))
+
+    def test_pillar_landing_waits_out_second_jump_after_releasing_control(self):
+        class SlowLandingWorld(RespawnWorld):
+            airborne_reads = 0
+
+            def posture(self, sneak=None, shield=None, *, jump=None):
+                result = super().posture(sneak, shield, jump=jump)
+                if jump is False and edits(self)[-1:] == [("place", D2)]:
+                    self.airborne_reads = 7
+                return result
+
+            def status(self, timeout=10):
+                st = super().status(timeout)
+                if self.airborne_reads:
+                    self.airborne_reads -= 1
+                    st.update(on_ground=False, pos=[0.5, 63.5, 0.5])
+                return st
+
+        world = SlowLandingWorld(blocks=shaft(support=True), items={"dirt": 4})
+        ex, state = world.session()
+        drive(NightShelter.for_local_cover(), ex, state)
+        world.set_dawn(24000)
+        with patch("mcagent.skills.night_shelter.time.sleep"):
+            drive(NightShelter(), ex, state)
+
+        self.assertEqual(edits(world)[-3:], [("dig", CAP), ("place", D2), ("place", D1)])
+        self.assertEqual(tuple(state.pos), (0.5, 64, 0.5))
+
+    def test_daytime_local_cover_does_not_start_a_pit_it_would_immediately_open(self):
+        world = RespawnWorld(blocks=shaft(support=True), items={"dirt": 4})
+        world.set_dawn(6000)
+        ex, state = world.session()
+        self.assertFalse(NightShelter.for_local_cover().can_start(state))
+        self.assertEqual(edits(world), [])
+
+    def test_local_cover_finishes_the_pit_when_dawn_arrives_after_the_first_cut(self):
+        class DawnWorld(RespawnWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect, stop_on=stop_on)
+                if tuple(pos) == D1:
+                    self.set_dawn(24000)
+                return result
+
+        world = DawnWorld(blocks=shaft(support=True), items={"dirt": 4})
+        ex, state = world.session()
+
+        drive(NightShelter.for_local_cover(), ex, state)
+
+        self.assertEqual(edits(world), [("dig", D1), ("dig", D2), ("place", CAP)])
+        self.assertEqual(tuple(state.get_sealed_shelter()["pos"]), D2)
+
+    def test_bury_preflight_failures_reach_the_breaker_even_from_safety_dispatch(self):
+        world = RespawnWorld(blocks={D1: "dirt"}, items={"dirt": 4})
+        ex, state = world.session()
+        loop = MainLoop(world, state, ex, CampaignPlanner(), log=lambda *_: None)
+
+        for i in range(loop.config.breakout.cycle_rounds):
+            skill = NightShelter.for_local_cover()
+            with self.assertRaisesRegex(Replan, "速埋开挖前") as failed:
+                drive(skill, ex, state)
+            decision = PlanDecision(skill, "rule", "原地避险", safety_escape=True)
+            code, _ = failure(failed.exception)
+            loop._breakout_failure(skill, decision, f"objective_{i}", code,
+                                   str(failed.exception), state.pos, error=failed.exception)
+
+        self.assertEqual(loop._breakout.pending_level(), 2)

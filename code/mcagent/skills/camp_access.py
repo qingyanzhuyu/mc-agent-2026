@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 CONTAINERS = ("chest", "trapped_chest", "barrel")
 # Only known solid full blocks prove a lid obstruction; glass and slabs do not.
 _LID_BLOCKERS = frozenset(PLACEABLE_BLOCKS) | {"grass_block", "stone_bricks", "deepslate", "bedrock", "obsidian"}
-_BACKOFF_S = 120.0
+CHEST_ACCESS_BACKOFF_S = 120.0
 _REPEATED_ROUTE_BACKOFF_S = 30.0
 _RECHECK_S = 5.0
 _START_RADIUS_SQ = 12.0 ** 2
@@ -80,12 +80,18 @@ def withdraw_route_allowed(state: State, status: Mapping, dim: str, cell: Cell, 
     distance = eye_to_block_dist(status, cell)
     if distance > max_eye_dist:
         return False
-    # Leave a working miner underground; walking to a box already in eye range is not a return trip.
-    if (distance > INTERACT_EYE_REACH and dim == "overworld" and best_pickaxe(state)
-            and is_in_known_mine(state, origin)):
-        if cell[1] > origin[1] + 6.0:
+    if distance > INTERACT_EYE_REACH and dim == "overworld":
+        if cell[1] > origin[1] + 6.0 and best_pickaxe(state) and is_in_known_mine(state, origin):
             card_hit("C-228", "井下有镐，跳过专程返表取箱")
             return False
+        if cell[1] < origin[1] - 6.0 and not is_in_known_mine(state, origin):
+            from .home_room import active_home
+
+            # The fixed chest uses enter_home, not a straight approach through the mine.
+            room = active_home(state, status)
+            if room is None or cell != room.chest or not room.route:
+                card_hit("C-1379", "从地表跳过无据点路线的深层箱")
+                return False
     return True
 
 
@@ -587,11 +593,11 @@ def record_withdraw_backoff(state: State, dim: str, cell: Cell, *, origin: Point
             # Another failed start region is evidence against retrying the box from a third one.
             record.route_box_until = now + _REPEATED_ROUTE_BACKOFF_S
             card_hit("C-1239", "同箱两次起步区退避重叠，追加短箱级退避")
-        record.routes[origin] = now + _BACKOFF_S
+        record.routes[origin] = now + CHEST_ACCESS_BACKOFF_S
         card_hit("C-228", "取箱接近失败，记录箱位与起步区退避")
     else:
         record.geometry = geometry
-        record.window_until = now + _BACKOFF_S
+        record.window_until = now + CHEST_ACCESS_BACKOFF_S
         card_hit("C-228", "记录箱级退避，等待到期或近场复核")
     record.check_after = now if origin is not None else now + _RECHECK_S
 

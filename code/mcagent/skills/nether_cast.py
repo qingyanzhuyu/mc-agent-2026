@@ -153,14 +153,17 @@ def _put(ex, state, pos, item, owned, check, *, clear_cover=False):
         after = state.snapshot()  # The guard refreshed status before checking the pose.
         landed = _pos(after)
         x, y, z = _cell(landed)
+        drift = dist(pose, landed)
         if (len(owned) == placed_before or _dimension(after) != "overworld"
                 or y != stand[1] or abs(x - stand[0]) + abs(z - stand[2]) != 1
-                or dist(pose, landed) > 1.0 or after.get("health", 20) < stance.get("health", 20)
+                or drift > 1.6 or after.get("health", 20) < stance.get("health", 20)
                 or not _work_standing(ex, after, force=True)
                 or not _work_standing(ex, {**after, "pos": pose}, force=True)
                 or state.world_scope() != scope or ex._preempt_epoch != epoch or state.last_hurt_at > hurt
                 or state.safety_intent or state.get_active_escape()):
             raise
+        if drift > 1.0:
+            card_hit("C-1403", "高处放置后偏到同高相邻干格，偏移超过旧上限，尝试原路回位")
         yield rec("move_to", ex.move_to(pos=list(pose), rng=0, stop_on=_STOP),
                   from_cell=[x, y, z], pos=list(stand), purpose="portal_cast_restore_stance")
         check()

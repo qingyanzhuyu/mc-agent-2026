@@ -34,7 +34,7 @@ from .night_shelter import is_night_shelter_window, mine_side_trip_seals, safe_f
 from .reach_check import _protected
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block
 from .voxel_cache import get_block_snapshot
-from .world_memo import is_lava_bucket_source, memo_for
+from .world_memo import PUMPKIN_BLOCKS, is_lava_bucket_source, memo_for
 
 _CATEGORY = "lava_expedition"
 _COOLDOWN = 600.0
@@ -367,27 +367,34 @@ class _Expedition:
             card_hit("C-1304", f"沿安全阶梯或横巷开凿，从 {here} 走到干燥落点 {step} 去装桶")
         return True
 
-    def _leave_gravity_entry(self, here, source):
-        """A dry beach is a departure point, not an excavation tread."""
+    def _leave_surface_entry(self, here, source):
+        """Dry footing that is safe to stand on may not be a valid mining tread."""
         ex, state = self.ex, self.state
         x, y, z = here
         floor = (x, y - 1, z)
         block = mining_block(ex, floor, force=True)
         name = bare(block.get("name"))
-        if name not in STAIR_GRAVITY_BLOCKS:
+        gravity = name in STAIR_GRAVITY_BLOCKS
+        pumpkin = name in PUMPKIN_BLOCKS
+        if not gravity and not pumpkin:
             return here
 
         def check_start(st):
             self.check(st, here)
             if (not dry_footing(ex, here, frozenset({name}), surface=True, force=True)
-                    or not supported_gravity_floor(lambda cells: mining_blocks(ex, cells, force=True),
-                                                   floor, mining_block(ex, floor, force=True))):
-                raise Replan("岩浆远征离开沙砾岸前未确认承重与净空")
+                    or (gravity and not supported_gravity_floor(
+                        lambda cells: mining_blocks(ex, cells, force=True),
+                        floor, mining_block(ex, floor, force=True)))):
+                raise Replan("岩浆远征离开非矿梯起点前未确认承重与净空")
 
-        for stand in _steps(here, source, 0):
+        # A pumpkin on top of the terrain typically needs a one-block step down.
+        grades = (0, -1) if pumpkin else (0,)
+        for stand in (cell for dy in grades for cell in _steps(here, source, dy)):
+            sx, sy, sz = stand
             if not dry_footing(ex, stand, SOLID_SUPPORT, surface=True, force=True):
                 continue
-            sx, sy, sz = stand
+            if sy < y and bare(mining_block(ex, (sx, y + 1, sz), force=True).get("name")) not in _DRY_AIR:
+                continue
             try:
                 arrived = yield from move_local(
                     ex, state, (sx + 0.5, sy, sz + 0.5), rng=0, max_distance=2, retries=0,
@@ -397,11 +404,16 @@ class _Expedition:
                 break  # Don't chain moves from an unverified landing.
             self.check(arrived, stand)
             if dry_footing(ex, stand, SOLID_SUPPORT, surface=True, force=True):
-                card_hit("C-1333", "岩浆远征从干燥沙砾岸短移到实底后再开挖")
+                if pumpkin:
+                    card_hit("C-1398", "从南瓜顶转到已复核的干燥实地，再开始岩浆远征")
+                else:
+                    card_hit("C-1333", "岩浆远征从干燥沙砾岸短移到实底后再开挖")
                 return stand
             break
-        raise EnvBlocked("岩浆远征附近未确认可开挖的干燥实底，先离开沙砾岸",
-                         missing_predicate="lava_dry_shore", searched_volume="沙砾岸四个同层邻格",
+        if pumpkin:
+            card_hit("C-1398", "南瓜顶无可用起步地，暂停远征而不冷却岩浆源")
+        raise EnvBlocked("岩浆远征附近未确认可开挖的干燥实底，先离开当前落脚点",
+                         missing_predicate="lava_dry_shore", searched_volume="起点四个相邻方向",
                          wake_on="chunk_moved")
 
     def route(self, start, source, saved, *, bypass=None, from_rendezvous=False):
@@ -429,7 +441,7 @@ class _Expedition:
                 if here != start:
                     self.underground = self.underground or here in saved[1:] or _underground(ex, state)
         if not self.underground:
-            here = yield from self._leave_gravity_entry(here, source)
+            here = yield from self._leave_surface_entry(here, source)
         # Aim above the lava. At source height, keep cutting flat until a dry
         # bank is reachable or the upper sill is close enough to climb.
         layer = target_y if here[1] > source[1] + 2 else max(here[1], target_y)

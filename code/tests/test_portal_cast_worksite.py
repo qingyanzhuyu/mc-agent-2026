@@ -65,15 +65,18 @@ class _UnevenCastWorld(_CampWorld):
 class PortalCastWorksiteTests(unittest.TestCase):
     def test_high_placement_restores_the_original_cast_pose_only_from_safe_dry_ground(self):
         target = (2, 68, 0)
-        start = [0.7, 64, 0.5]
-        for drift, status_changes, unsafe_floor in (
-            ([1.5, 64, 0.5], {}, None),
-            ([1.5, 64, 0.5], {"in_water": True}, None),
-            ([1.5, 64, 0.5], {"health": 19}, None),
-            ([1.5, 64, 0.5], {}, (0, 63, 0)),
-            ([2.5, 64, 0.5], {}, None),
+        centered = [0.7, 64, 0.5]
+        neighbor = [1.5, 64, 0.5]
+        for start, drift, status_changes, unsafe_floor, restores in (
+            (centered, neighbor, {}, None, True),
+            ([0.4, 64, 0.5], neighbor, {}, None, True),
+            (centered, neighbor, {"in_water": True}, None, False),
+            (centered, neighbor, {"health": 19}, None, False),
+            (centered, neighbor, {}, (0, 63, 0), False),
+            ([0.2, 64, 0.5], [1.9, 64, 0.5], {}, None, False),
+            ([0.95, 64, 0.5], [2.5, 64, 0.5], {}, None, False),
         ):
-            with self.subTest(drift=drift, status=status_changes, missing_floor=unsafe_floor):
+            with self.subTest(start=start, drift=drift, status=status_changes, missing_floor=unsafe_floor):
                 world = _CampWorld(self, items={"cobblestone": 2}, extra={(2, 68, 1): "stone"})
                 world.st["pos"] = start.copy()
                 ex, state = world.session()
@@ -90,7 +93,7 @@ class PortalCastWorksiteTests(unittest.TestCase):
                 placed = []
                 attempt = _put(ex, state, target, "cobblestone", placed,
                                lambda: _guard(ex, state, (0, 64, 0), 20))
-                if not (status_changes or unsafe_floor) and drift[0] == 1.5:
+                if restores:
                     drive(attempt, ex, state)
                     self.assertEqual(ex.acts, ["place", "move_to"])
                     self.assertEqual(world.st["pos"], start)
