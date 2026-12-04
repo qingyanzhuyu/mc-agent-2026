@@ -9,7 +9,7 @@ from mcagent.loop import brake_ledger
 from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision
 from mcagent.loop.starter_skills import GatherWood, ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, State
-from mcagent.skills import base, diamond_site, mine_exit_steps, mine_return, surface_return
+from mcagent.skills import base, diamond_site, mine_exit_steps, mine_exit_supply, mine_return, surface_return
 from mcagent.skills.surface_return import ReturnToSurface
 from mcagent.skills.survey import SurveyIsland
 from mcagent.skills.testing import CountingExecutor, drive
@@ -1296,16 +1296,53 @@ class SurfaceReturnTest(unittest.TestCase):
                     self.assertEqual(world.cuts, [*first_wall, *second_wall, (2, 61, 0)])
                     self.assertEqual(world.moves, [ENTRY, first, second, exit_pos])
 
-    def test_worn_pick_restock_opens_five_column_bypass_beneath_water(self):
-        route = tuple((x + 0.5, 45, 0.5) for x in range(6)) + ((6.5, 46, 0.5),)
-        walls = [(x, y, 0) for x in range(1, 6) for y in (45, 46)]
+    def test_bypass_requires_one_stone_or_better_pick_with_24_uses(self):
+        for stock, expected in (
+            ([("wooden_pickaxe", 16), ("stone_pickaxe", 17)], False),
+            ([("stone_pickaxe", 23), ("iron_pickaxe", 1)], False),
+            ([("wooden_pickaxe", None)], False),
+            ([("stone_pickaxe", 24)], True),
+            ([("iron_pickaxe", None)], True),
+        ):
+            with self.subTest(stock=stock):
+                self.assertIs(mine_exit_steps.has_bypass_pick_budget(stock), expected)
+
+    def test_bypass_restock_accepts_iron_or_wood_at_a_reachable_table(self):
+        table = (1, 60, 0)
+        for materials, expected in (
+            ({"cobblestone": 3, "iron_ingot": 3, "stick": 2}, "stone_pickaxe"),
+            ({"iron_ingot": 3, "stick": 2, "stone_pickaxe": 1}, "iron_pickaxe"),
+            ({"oak_planks": 3, "stick": 2}, "wooden_pickaxe"),
+            ({"oak_planks": 3, "stick": 2, "wooden_pickaxe": 1}, None),
+            ({"iron_ingot": 2, "stick": 2}, None),
+        ):
+            with self.subTest(materials=materials):
+                world = ExitWorld({**FLOOR, table: "crafting_table"}, materials)
+                world.pick_left = 7
+                ex, state = world.session()
+                station = mine_exit_supply.Supply(
+                    ex, state, state.st, (), set(), set(), entries=(), approaches={}, for_bypass=True,
+                )
+                self.assertEqual(station.item, expected)
+                job = station.at((0, 59, 0), actual=True)
+                if expected:
+                    self.assertEqual(job, mine_exit_supply.PickJob(table, "existing"))
+                else:
+                    self.assertIsNone(job)
+
+    def test_worn_pick_restock_opens_six_column_bypass_beneath_water(self):
+        route = tuple((x + 0.5, 45, 0.5) for x in range(7)) + ((7.5, 46, 0.5),)
+        # Water beside an already-open foot cell rules out stopping after four columns,
+        # without touching any cut in the complete bypass.
+        walls = [(x, y, 0) for x in range(1, 7) for y in (45, 46) if (x, y) != (4, 45)]
         recess = (0, 46, -1)
         blocks = {
-            **{(x, 44, 0): "stone" for x in range(6)},
-            **{(x, 47, 0): "stone" for x in range(1, 6)},
-            **{(x, 48, 0): "water" for x in range(5)},
+            **{(x, 44, 0): "stone" for x in range(7)},
+            **{(x, 47, 0): "stone" for x in range(1, 7)},
+            **{(x, 48, 0): "water" for x in range(6)},
+            (4, 45, 1): "water",
             **dict.fromkeys(walls, "stone"),
-            (0, 47, 0): "water", (6, 45, 0): "stone",
+            (0, 47, 0): "water", (7, 45, 0): "stone",
             **dict.fromkeys((recess, (0, 45, -1), (0, 47, -1),
                              (0, 46, -2), (1, 46, -1), (-1, 46, -1)), "stone"),
         }
@@ -1315,7 +1352,7 @@ class SurfaceReturnTest(unittest.TestCase):
                 inv = super().inventory(timeout)
                 for entry in inv["items"]:
                     if entry["name"] == "wooden_pickaxe":
-                        entry["durability"] = [6, 59]
+                        entry["durability"] = [self.wood_left, 59]
                     elif entry["name"] == "stone_pickaxe" and entry["count"] == 2:
                         entry["count"] = 1
                 if self.items["stone_pickaxe"] == 2:
@@ -1324,20 +1361,14 @@ class SurfaceReturnTest(unittest.TestCase):
                 return inv
 
         materials = {"spruce_log": 3, "stick": 4, "cobblestone": 423, "stone_pickaxe": 1}
-        for stone_left, wood_count, restock in ((7, 1, True), (19, 0, False), (14, 1, False)):
+        for stone_left, wood_left, restock in ((7, 6, True), (19, 0, False), (17, 16, True)):
             with self.subTest(stone_left=stone_left):
-                world = BypassWorld(blocks, {**materials, "wooden_pickaxe": wood_count},
+                world = BypassWorld(blocks, {**materials, "wooden_pickaxe": int(wood_left > 0)},
                                     start=route[0], route=route)
                 world.pick_left = stone_left
+                world.wood_left = wood_left
                 ex, state = world.session()
                 surface_return.remember_underground(state)
-                if stone_left == 14:  # Total wear budget is exactly 20, though no single pick covers the route.
-                    with self.assertRaisesRegex(EnvBlocked, "工位：无需补镐"):
-                        drive(ReturnToSurface(), ex, state)
-                    self.assertFalse(world.placed)
-                    self.assertFalse(world.cuts)
-                    continue
-
                 records = drive(ReturnToSurface(), ex, state)
 
                 self.assertEqual(records[-1]["op"], "surface_confirmed")
@@ -1345,7 +1376,7 @@ class SurfaceReturnTest(unittest.TestCase):
                 crafts = [args["item"] for op, args in world.calls if op == "craft"]
                 self.assertEqual(crafts, ["spruce_planks", "crafting_table", "stone_pickaxe"] if restock else [])
                 self.assertEqual(world.placed, [("crafting_table", recess)] if restock else [])
-                self.assertEqual(world.cuts, ([recess, recess] if restock else []) + walls + [(5, 47, 0)])
+                self.assertEqual(world.cuts, ([recess, recess] if restock else []) + walls + [(6, 47, 0)])
                 if restock:
                     restored = next(i for i, r in enumerate(records) if r["op"] == "mine_pick_restored")
                     first_move = next(i for i, r in enumerate(records) if r["op"] == "move_to")

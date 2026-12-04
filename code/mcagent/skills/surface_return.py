@@ -1199,7 +1199,7 @@ class ReturnToSurface(Skill):
                 repairs += 1
                 try:
                     yield from supply.craft_pick(guard, cell, job, station, mine.temporary)
-                    if for_bypass:
+                    if for_bypass and station.item == "stone_pickaxe":
                         card_hit("C-889", "常规短阶和平绕均不可用时补造石镐，重新搜索平绕")
                     card_hit("C-105", "到达安全工位并确认替换镐入包")
                 except (ApiError, Replan) as err:

@@ -54,11 +54,17 @@ class Supply:
             return
         ore = min((n for n in self.hard if required_picks_for_ore(n)),
                   key=lambda n: len(required_picks_for_ore(n)), default="")
-        self.item, self.costs, self.can_place, _ = mine_return._exit_recipe(state, ore)
-        if for_bypass and self.item != "stone_pickaxe":
+        self.item, self.costs, self.can_place, _ = mine_return._exit_recipe(state, ore, allow_iron=for_bypass)
+        # Wood is only a fallback; don't craft another one just because it can't cover a full bypass.
+        if for_bypass and self.item == "wooden_pickaxe" and any(
+            item == "wooden_pickaxe" and (left is None or left > steps.PICK_RESERVE)
+            for item, left in steps.pick_stock(state)
+        ):
             self.item, self.can_place = None, False
         if self.item and craft_window_backoff_reason(state, self.item):
             self.item = None
+        elif for_bypass and self.item in ("iron_pickaxe", "wooden_pickaxe"):
+            card_hit("C-920", f"石料不足，核验{self.item}补造工位")
 
     def covered(self):
         stock = steps.pick_stock(self.state)

@@ -1267,13 +1267,21 @@ def _can_spend_planks(stock: tuple[int, ...], costs: tuple[int, ...]) -> bool:
     )
 
 
-def _exit_recipe(state: State, ore: str = "") -> tuple[str | None, tuple[int, ...], bool, str]:
+def _exit_recipe(state: State, ore: str = "", *, allow_iron: bool = False) -> tuple[str | None, tuple[int, ...], bool, str]:
     allowed = required_picks_for_ore(ore) if ore else PICKAXE_ORDER
-    if "stone_pickaxe" not in allowed:
+    stone_allowed = "stone_pickaxe" in allowed
+    iron_allowed = allow_iron and "iron_pickaxe" in allowed
+    if not (stone_allowed or iron_allowed):
         return None, (), False, "阶梯所需镐等级高于可就地补造的石镐"
     stone_tag, stone_needed = RECIPES["stone_pickaxe"].ingredients[0]
-    stone = sum(state.count(n) for n in _ingredient_items(stone_tag)) >= stone_needed
-    if not stone and "wooden_pickaxe" not in allowed:
+    iron_item, iron_needed = RECIPES["iron_pickaxe"].ingredients[0]
+    if stone_allowed and sum(state.count(n) for n in _ingredient_items(stone_tag)) >= stone_needed:
+        pick = "stone_pickaxe"
+    elif iron_allowed and state.count(iron_item) >= iron_needed:
+        pick = "iron_pickaxe"
+    elif "wooden_pickaxe" in allowed:
+        pick = "wooden_pickaxe"
+    else:
         return None, (), False, "无足够石料造所需石镐（也缺更高等级的镐）"
     stock = _plank_types(state)
     # If both 2×2 recipes are available, §4.8 leaves the choice to the server.
@@ -1281,11 +1289,11 @@ def _exit_recipe(state: State, ore: str = "") -> tuple[str | None, tuple[int, ..
     stick_planks = sticks < 2 and (
         state.count("bamboo") < 2 * (2 - sticks) or any(n >= 2 for n in stock)
     )
-    costs = ((2,) if stick_planks else ()) + (() if stone else (3,))
+    costs = ((2,) if stick_planks else ()) + ((3,) if pick == "wooden_pickaxe" else ())
     if not _can_spend_planks(stock, costs):
         return None, (), False, "无足够木料造镐"
     can_supply = bool(state.count("crafting_table")) or _can_spend_planks(stock, (4, *costs))
-    return ("stone_pickaxe" if stone else "wooden_pickaxe"), costs, can_supply, ""
+    return pick, costs, can_supply, ""
 
 
 def mine_pick_prep_item(state: State, *, stone_plus: bool = False) -> str | None:

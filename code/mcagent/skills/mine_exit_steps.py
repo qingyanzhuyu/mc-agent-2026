@@ -59,7 +59,7 @@ _MAX_ASCENT_RUN = 4
 LEVEL_BYPASS_HOPS = 8
 RIVER_BYPASS_HOPS = 24
 _RIVER_BYPASS_MIN_Y = 36
-_BYPASS_PICK_BUDGET = 20
+_BYPASS_PICK_BUDGET = 24
 _LEVEL_ESCAPE_HOPS = 4
 _LEVEL_ESCAPE_PICK = 16
 LAST_LINK_ROCK = mine_return._TABLE_RECESS_ROCK | {
@@ -236,8 +236,12 @@ def has_exit_pick(stock, hard):
 
 
 def has_bypass_pick_budget(stock):
-    """Treat unknown wear as unproven shortage, as for a single exit tread."""
-    return sum(left if left is not None else _BYPASS_PICK_BUDGET for _, left in stock) >= _BYPASS_PICK_BUDGET
+    """Budget a longer bypass on one stone-or-better pick, not combined wear."""
+    covered = any(item in STONE_OR_BETTER_PICKS and (left is None or left >= _BYPASS_PICK_BUDGET)
+                  for item, left in stock)
+    if stock and not covered:
+        card_hit("C-920", "无单把石镐及以上满足平绕耐久预算")
+    return covered
 
 
 def capable_picks(stock, hard, *, reserve=PICK_RESERVE):
