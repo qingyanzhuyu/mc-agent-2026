@@ -35,6 +35,22 @@ OXYGEN_FULL = 20  # API §3.1, Minecraft 1.21
 _MAX_STATUS_COALESCE_S = 0.08
 _NIGHT_WATER_REENTRY_S = 120.0
 SHELTER_DAWN_TICK = 23500
+_DUSK_FOOD_START_TICK = 10500
+
+
+def in_dusk_food_window(st: Mapping[str, Any]) -> bool:
+    tick = st.get("time_of_day")
+    return _move_coordinate(tick) and _DUSK_FOOD_START_TICK <= tick % 24000 <= 12400
+
+
+def is_mine_night_window(st: Mapping[str, Any]) -> bool:
+    """Mines can seal from the start of dusk prep, without extending surface shelter hours."""
+    dim = str(st.get("dimension") or "overworld").strip().removeprefix("minecraft:") or "overworld"
+    tick = st.get("time_of_day")
+    return dim == "overworld" and (
+        _DUSK_FOOD_START_TICK <= tick % 24000 < SHELTER_DAWN_TICK
+        if _move_coordinate(tick) else st.get("is_day") is False
+    )
 
 
 def is_night_shelter_window(st: Mapping[str, Any]) -> bool:

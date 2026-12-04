@@ -721,7 +721,7 @@ class Tier1ResumeTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "营地墙顶不完整"):
             drive(entry, ex, state)
         self.assertEqual(ex.acts, [])
-        self.assertIsNone(spawn_shelter._nearby_refuge(state, state.snapshot()))
+        self.assertIsNone(spawn_shelter.nearby_spawn_refuge(state, state.snapshot()))
         self.assertTrue(EnterSpawnShelter.blocked(state))
         self.assertIsInstance(planner._night_surface_guard(state, state.snapshot(), "夜间避险").skill, NightShelter)
 

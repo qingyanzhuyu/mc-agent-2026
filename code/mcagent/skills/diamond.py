@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan, State, has_equipped_armor
+from ..runtime import EnvBlocked, Replan, State, has_equipped_armor, is_mine_night_window
 from .base import Param, Skill, failure, rec
 from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count, full_without_pickup_stack
 from .deep_dark import diamond_opportunity
@@ -1107,7 +1107,7 @@ class MineDiamond(Skill):
     @classmethod
     def blocked(cls, state, *, covered=False) -> str:
         st = state.snapshot()
-        if is_night_shelter_window(st) and (shelter := mine_shelter_at_stance(state, st)) is not None:
+        if is_mine_night_window(st) and (shelter := mine_shelter_at_stance(state, st)) is not None:
             return "" if mine_work_ready(state, st, shelter, _IRON_PICKS) else "封口矿段暂无可安全采钻的支线"
         held = state.count("diamond")
         if _stance_cooling(state):
@@ -1122,7 +1122,7 @@ class MineDiamond(Skill):
         return ""
 
     def can_start(self, state) -> bool:
-        if is_night_shelter_window(state.st) and (shelter := mine_shelter_at_stance(state)) is not None:
+        if is_mine_night_window(state.st) and (shelter := mine_shelter_at_stance(state)) is not None:
             return state.count("diamond") < self.args["count"] and mine_work_ready(state, state.st, shelter, _IRON_PICKS)
         held = state.count("diamond")
         missing = self.args["count"] - held
@@ -1155,7 +1155,7 @@ class MineDiamond(Skill):
     def run(self, ex, state):
         self._mine_scope = None
         self._local_stance_failure = False
-        if is_night_shelter_window(state.st) and (shelter := mine_shelter_at_stance(state)) is not None:
+        if is_mine_night_window(state.st) and (shelter := mine_shelter_at_stance(state)) is not None:
             yield from self._mine_sealed(ex, state, shelter)
             return
         if _stance_cooling(state) and state.count("diamond") < self.args["count"]:

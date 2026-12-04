@@ -33,7 +33,10 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan, SHELTER_DAWN_TICK, _move_position, has_equipped_armor, is_night_shelter_window
+from ..runtime import (
+    EnvBlocked, Replan, SHELTER_DAWN_TICK, _move_position, has_equipped_armor,
+    is_mine_night_window, is_night_shelter_window,
+)
 from . import nav_control
 from .base import Param, Skill, failure, rec
 from .camp_plan import COOKED_FOOD_ORDER, EDIBLE_FOODS, is_protected_cell, record_protected_cell, state_dim, state_snap
@@ -594,7 +597,7 @@ def deep_sealed_mine(state: "State", st: Mapping[str, Any]) -> bool:
     pos = st.get("pos")
     return (
         _move_position(pos) and pos[1] < DEEP_MINE_WORK_MAX_Y
-        and st.get("on_ground") is True and is_night_shelter_window(st) and not _dawn_reached(st)
+        and st.get("on_ground") is True and is_mine_night_window(st)
         and (info := shelter_at_stance(state, st)) is not None and info.get("kind") == "mine"
         and bool(info.get("cap")) and state.is_in_sealed_shelter()
     )
@@ -694,9 +697,14 @@ def _dawn_reached(st: Mapping[str, Any]) -> bool:
 
 def should_open_shelter(state: "State", st: Mapping[str, Any]) -> bool:
     """派发出窖技能；黎明敌怪净空由技能在封口内轮询。"""
-    if shelter_hazard(state, st) or (not state.in_safe_mode and _dawn_reached(st)):
+    if shelter_hazard(state, st):
         return True
-    if (info := shelter_at_stance(state, st)) is not None and info.get("kind") == "mine":
+    info = shelter_at_stance(state, st)
+    mine = info is not None and info.get("kind") == "mine"
+    day = not is_mine_night_window(st) if mine else _dawn_reached(st)
+    if not state.in_safe_mode and day:
+        return True
+    if mine:
         from .mine_shelter import mine_shelter_hazard
 
         return mine_shelter_hazard(state, st, info)
@@ -3259,7 +3267,7 @@ class NightShelter(Skill):
             mine = info.get("kind") == "mine"
             if mine and (info.get("opening") or mine_shelter_hazard(state, st, info)):
                 return "emergency"
-            dawn = not state.in_safe_mode and _dawn_reached(st)
+            dawn = not state.in_safe_mode and (not is_mine_night_window(st) if mine else _dawn_reached(st))
             if self._mining_safe_sample and (
                 dawn or not shelter_static_allowed(state, st, info) or not safe_for_shelter_work(state, st)
                 or state.last_hurt_at > self._mining_safe_sample[1]
@@ -4726,14 +4734,14 @@ class NightShelter(Skill):
         if entry_recheck:
             st = yield from self._settle_entry(ex, state, st, hold)
             entry_guard = (_entry_scope(state, st), st.get("health"), ex._preempt_epoch)
-        if not is_night_shelter_window(st):
-            raise Replan("当前非黄昏/夜间窗口，暂无需挖洞避险")
         from .mine_shelter import can_seal_mine, seal_mine
 
         if can_seal_mine(state, st):
             yield from seal_mine(ex, state, st)
             self._completed_safely = True
             return
+        if not is_night_shelter_window(st):
+            raise Replan("当前非黄昏/夜间窗口，暂无需挖洞避险")
         reason = _shelter_precondition_reason(state)
         if reason:
             raise Replan(reason)
@@ -5059,7 +5067,7 @@ class NightShelter(Skill):
             retreat = shelter_hazard(state, st) or mine_shelter_hazard(state, st, info)
 
         retreat = retreat or bool(info.get("building") or info.get("retreat"))
-        if not (retreat or info.get("opening") or (not state.in_safe_mode and _dawn_reached(st))):
+        if not (retreat or info.get("opening") or (not state.in_safe_mode and not is_mine_night_window(st))):
             if not check_mine_seals(ex, state, info):
                 retreat = True
             else:

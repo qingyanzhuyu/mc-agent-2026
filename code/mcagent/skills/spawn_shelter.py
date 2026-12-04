@@ -1576,11 +1576,12 @@ def _foot_center(cell: Cell) -> Point3:
 
 
 def _camp_safe_to_approach(state: "State", st: Mapping[str, Any]) -> bool:
-    return (_dry_grounded(st) and is_night_shelter_window(st) and state.get_in_wall() is None
+    return (_dry_grounded(st) and state.get_in_wall() is None
             and safe_for_night_work(state, st, clear_dist=_REFUGE_CLEAR_DIST, min_hp=4.0))
 
 
-def _nearby_refuge(state: "State", st: Mapping[str, Any]) -> dict | None:
+def nearby_spawn_refuge(state: "State", st: Mapping[str, Any]) -> dict | None:
+    """Recorded camp within safe approach range; callers enforce their own time window."""
     if not _camp_safe_to_approach(state, st):
         return None
     from .surface_return import is_underground
@@ -1747,13 +1748,15 @@ class EnterSpawnShelter(Skill):
 
     @classmethod
     def blocked(cls, state: "State") -> str:
-        return "" if _nearby_refuge(state, state_snap(state)) else "没有可安全返回的附近主世界 Tier 1+ 避难所"
+        st = state_snap(state)
+        if is_night_shelter_window(st) and nearby_spawn_refuge(state, st) is not None:
+            return ""
+        return "没有可安全返回的附近主世界 Tier 1+ 避难所"
 
     def run(self, ex: "Executor", state: "State"):
         st = state.refresh_status(ex.client, max_age_s=0)
         hurt_at = state.last_hurt_at
-        camp = _nearby_refuge(state, st)
-        if camp is None:
+        if not is_night_shelter_window(st) or (camp := nearby_spawn_refuge(state, st)) is None:
             raise Replan("不再满足夜间回营的安全条件")
         center = block_cell(camp["pos"])
         scope, hp = _shelter_scope(state, st), st.get("health", 20.0)
@@ -1772,7 +1775,7 @@ class EnterSpawnShelter(Skill):
             _check_site_world(state, status, scope)
             if threat := observed_threat(status):
                 raise Replan(threat)
-            if not _camp_safe_to_approach(state, status):
+            if not is_night_shelter_window(status) or not _camp_safe_to_approach(state, status):
                 raise Replan("回营期间站位不安全")
             hp = status.get("health", hp)
             return False  # A safety check does not replace the destination check in move_segmented.
