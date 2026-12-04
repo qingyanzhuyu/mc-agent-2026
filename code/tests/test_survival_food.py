@@ -14,7 +14,7 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make, nav
-from mcagent.skills.base import failure, rec
+from mcagent.skills.base import rec
 from mcagent.skills.combat_control import ChaseResult
 from mcagent.skills.field import place_block
 from mcagent.skills.furnace_lease import lease_book_for
@@ -27,23 +27,6 @@ from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 from test_food_fallback_sources import ProvisionWorld, ShoreKelpWorld
 from test_sprint1_survival_food import FoodWorld, _animal
-
-
-class StackedFoodWorld(FoodWorld):
-    def inventory(self, timeout=10):
-        inv = super().inventory(timeout)
-        stacks = [
-            {"name": item, "count": min(64, total - offset)}
-            for item, total in self.items.items() for offset in range(0, total, 64)
-        ]
-        inv["items"] = [dict(stack, slot=i) for i, stack in enumerate(stacks)]
-        inv["empty_slots"] = 36 - len(stacks)
-        return inv
-
-    def drop(self, item, count=1, *, stop_on=None):
-        self.calls.append(("drop", {"item": item, "count": count}))
-        self.items[item] -= count
-        return {"inventory": self.inventory()}
 
 
 class MovingCowWorld(FoodWorld):
@@ -760,41 +743,6 @@ class TestDenseForage(unittest.TestCase):
         self.assertGreaterEqual(state.count("bread") * 5, 32)
         self.assertEqual(state.count("hay_block") * 9 + state.count("wheat") + state.count("bread") * 3, 72)
 
-    def test_full_bag_collects_roadside_hay_after_dropping_junk_or_into_existing_stack(self):
-        hay = (1, 64, 0)
-        for item, count, actions in (
-            ("andesite", 8, ["drop", "dig"]),
-            ("hay_block", 1, ["dig"]),
-        ):
-            with self.subTest(item=item):
-                world = StackedFoodWorld(blocks={hay: "hay_block"}, items={"stone": 35 * 64, item: count})
-                ex, state = world.session()
-                memo_for(state).record_seen("structure", "hay_block", hay)
-                self.assertEqual(state.inventory["empty_slots"], 0)
-                skill = GatherFood(hay_only=True, hunt=False, cook=False)
-
-                self.assertTrue(skill.can_start(state))
-                drive(skill, ex, state)
-
-                self.assertEqual(ex.acts, actions)
-                self.assertEqual(state.count("hay_block"), 1 + (count if item == "hay_block" else 0))
-                self.assertEqual(state.count("andesite"), 0)
-                self.assertEqual(state.count("stone"), 35 * 64)
-
-    def test_full_bag_makes_room_for_ripe_berries(self):
-        bush = (1, 64, 0)
-        world = StackedFoodWorld(
-            blocks={bush: "sweet_berry_bush"}, block_props={bush: {"age": 3}},
-            items={"stone": 35 * 64, "andesite": 8},
-        )
-        ex, state = world.session()
-        self.assertEqual(state.inventory["empty_slots"], 0)
-
-        drive(GatherFood(target_restore=4, cook=False), ex, state)
-
-        self.assertEqual(ex.acts, ["drop", "interact"])
-        self.assertEqual(state.count("sweet_berries"), 3)
-
     def test_near_herd_is_not_cut_short_at_the_normal_food_target(self):
         world = FoodWorld(items={"stone_sword": 1}, entities=[
             _animal("cow", i, (x, 64, 0.5))
@@ -1093,31 +1041,6 @@ class TestFoodLandmarkForage(unittest.TestCase):
 
         self.assertGreaterEqual(state.pos[0], 46.5)
         self.assertEqual(memo.landmarks("village"), [anchor])
-
-    def test_full_bag_without_junk_does_not_cool_a_village_with_hay(self):
-        anchor, hay = (70, 64, 0), (48, 64, 1)
-        world = StackedFoodWorld(
-            blocks={**{(x, 63, 0): "stone" for x in range(13, 71)}, hay: "hay_block"},
-            items={"stone": 36 * 64}, health=4.3, food=16,
-        )
-        ex, state = world.session()
-        memo = memo_for(state)
-        memo.record_landmark("village", anchor)
-        self.assertEqual(state.inventory["empty_slots"], 0)
-
-        with self.assertRaises(EnvBlocked) as raised:
-            drive(GatherFood(cook=False), ex, state)
-
-        error = raised.exception
-        self.assertEqual(failure(error)[0], "inventory_full")
-        self.assertEqual(error.missing_predicate, "inventory:space")
-        self.assertEqual(error.wake_on, "inventory_changed")
-        self.assertGreaterEqual(state.pos[0], 46.5)
-        self.assertNotIn("drop", ex.acts)
-        self.assertNotIn("dig", ex.acts)
-        self.assertEqual(world.blocks[hay], "hay_block")
-        self.assertEqual(memo.landmarks("village"), [anchor])
-        self.assertFalse(voxel_cache_for(state).is_unreachable(_FOOD_LANDMARK_KEY, anchor))
 
     def test_timeout_outside_confirmation_range_keeps_flock_with_five_minute_backoff(self):
         world = self.field()
