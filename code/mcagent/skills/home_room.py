@@ -261,7 +261,13 @@ def home_approach(ex, state, entry, anchor, check, *, prefix=()):
 
 def enter_home(ex, state, room):
     check = _guard(ex, state)
-    st = check()
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (st.get('on_ground') is not True and bare(st.get('dimension')) == 'overworld'
+            and st.get('ready') is True and st.get('alive') is True and st.get('pos')
+            and not shelter_hazard(state, st)):
+        card_hit('C-1320', '返家前干地滞空，短轮询等待落地')
+        st = settle_local_status(ex, state)
+    st = check(st)
     if room.contains(st['pos']):
         if block_cell(st['pos']) == room.stand:
             return st
