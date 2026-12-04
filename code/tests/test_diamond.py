@@ -1868,12 +1868,12 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(world.blocks[ore], "deepslate_diamond_ore")
 
     def test_midlevel_observed_diamond_opens_a_level_branch_before_descending(self):
-        start, ore = (0.5, -20, 0.5), (0, -19, -12)
+        start, ore = (0.5, -20, 0.5), (0, -19, -9)  # Six treads plus at most two sightline cuts.
         blocks = {(x, y, z): "deepslate" for x in range(-2, 5)
                   for y in range(-26, -16) for z in range(-15, 3)}
         blocks[(0, -20, 0)] = blocks[(0, -19, 0)] = "air"
         blocks[ore] = "deepslate_diamond_ore"
-        blocks[(1, -19, -12)] = "cave_air"
+        blocks[(1, -19, -9)] = "cave_air"
         world = ProspectWorld(start=start, blocks=blocks, exposures={})
         world.exposed.append(ore)
         ex, state = world.session()
@@ -2073,6 +2073,78 @@ class DiamondTests(unittest.TestCase):
 
         self.assertEqual(ex.acts, ["move_to"])
         self.assertEqual(tuple(map(floor, world.st["pos"])), landing)
+
+    def test_guided_diamond_reuses_dry_columns_after_fork_retreat(self):
+        start, tip, fork = (0, -11, -1), (2, -12, 0), (0, -12, 0)
+        treads = [(1, -12, 0), tip]
+        ore = (5, -16, 4)
+        blocks = {(x, y, z): "bedrock" for x in range(-2, 8)
+                  for y in range(-17, -8) for z in range(-3, 6)}
+        blocks.update({(0, -12, -1): "deepslate", start: "air", (0, -10, -1): "air"})
+        for x, y, z in ((1, -12, -1), fork):
+            blocks.update({(x, y + dy, z): "deepslate" for dy in (-1, 0, 1, 2, 3)})
+        for x, y, z in treads:
+            blocks.update({(x, y - 1, z): "deepslate", (x, y + 2, z): "deepslate",
+                           (x, y, z): "air", (x, y + 1, z): "air"})
+        for x, z in ((3, 0), (2, 1), (1, 1)):
+            blocks.update({(x, y, z): "air" for y in (-14, -13, -12)})
+        blocks[ore], blocks[5, -16, 3] = "deepslate_diamond_ore", "air"
+        for floor_lost in (False, True):
+            with self.subTest(floor_lost=floor_lost):
+                world = ProspectWorld(start=(0.5, -11, -0.5), blocks=blocks, exposures={(1, -12, -1): (ore,)},
+                                      openings={fork: ((1, -13, 0),)} if floor_lost else {})
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked):
+                    drive(MineDiamond(count=1), ex, state)
+
+                moves = [tuple(map(floor, args["pos"])) for op, args in world.calls if op == "move_to"]
+                expected = [(1, -12, -1), *treads, treads[0], (1, -12, -1), start, fork]
+                self.assertEqual(moves, expected if floor_lost else expected + treads)
+
+    def test_guided_diamond_caps_steps_towards_one_ore(self):
+        ore = (14, -19, 0)
+        blocks = {(x, y, z): "bedrock" for x in range(-2, 17)
+                  for y in range(-23, -17) for z in range(-2, 3)}
+        for x in range(15):
+            blocks.update({(x, -21, 0): "deepslate", (x, -20, 0): "air", (x, -19, 0): "air",
+                           (x, -18, 0): "deepslate"})
+        blocks[ore] = "deepslate_diamond_ore"
+        world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+        world.exposed.append(ore)
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([tuple(map(floor, args["pos"])) for op, args in world.calls if op == "move_to"],
+                         [(x, -20, 0) for x in range(1, 7)])
+
+    def test_cave_edge_uses_reachable_foothold_when_guided_step_cannot(self):
+        ore = (5, -11, 1)
+        for scenario in ("dry", "no_floor", "interrupted"):
+            with self.subTest(scenario=scenario):
+                # The near stance reaches the ore, but its bedrock roof precludes a corridor cut.
+                # Starting at the far edge of the current cell puts the ore outside early eye reach+1.
+                blocks = {(0, -13, 0): "deepslate", (1, -10, 0): "bedrock", ore: "deepslate_diamond_ore"}
+                if scenario != "no_floor":
+                    blocks[1, -13, 0] = "deepslate"
+                world = ProspectWorld(start=(0.02, -12, 0.5), blocks=blocks, exposures={})
+                world.exposed.append(ore)
+                ex, state = world.session()
+
+                if scenario == "dry":
+                    steps = drive(MineDiamond(count=1), ex, state)
+                    self.assertEqual([(row["op"], tuple(map(floor, row["pos"]))) for row in steps],
+                                     [("move_to", (1, -12, 0)), ("dig", ore)])
+                    self.assertEqual(state.count("diamond"), 1)
+                elif scenario == "interrupted":
+                    world.queue("move_to", ApiError("interrupted", extra={"cause": "hurt"}))
+                    with self.assertRaisesRegex(Replan, "interrupted"):
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertEqual(ex.acts, ["move_to"])
+                else:
+                    with self.assertRaises(EnvBlocked):
+                        drive(MineDiamond(count=1), ex, state)
+                    self.assertNotIn("move_to", ex.acts)
 
     def test_diamond_missed_micro_step_falls_back_to_clearing_from_actual_stance(self):
         ore, blocker = (3, -52, 1), (1, -52, 0)
