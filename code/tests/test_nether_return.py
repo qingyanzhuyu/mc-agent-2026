@@ -189,6 +189,8 @@ class NetherReturnTests(unittest.TestCase):
                 self.assertIsInstance(planner.choose(state).skill, ReturnToOverworld)
                 eligible, _ = collect_objective_candidates(state, focus_goals="follow_ender_eye")
                 self.assertIn("follow_ender_eye", {goal.goal_id for goal in eligible})
+                memo.set_camp((0, 64, 0), dimension="the_nether", shelter_tier=1)
+                state.set_inventory({**state.inventory, "armor": {"feet": {"name": "golden_boots", "count": 1}}})
                 fortress = RulePlanner(target_goal="find_fortress")
                 fortress.completed_advancements.add("minecraft:story/enter_the_nether")
                 self.assertEqual(fortress.choose_for_objective(state).skill.args["structure"], "nether_fortress")

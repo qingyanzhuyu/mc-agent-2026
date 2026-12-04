@@ -34,6 +34,8 @@ NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "gather_coal": "C-1254 仅离线验证；需验收近场干路和煤炭掉落。",
     "gather_raw_copper": "C-1254 仅离线验证；需验收近场干路和粗铜掉落。",
     "gather_glow_ink": "C-1374 仅离线验证；待确认真机干岸触达、站桩击杀及拾取荧光墨囊。",
+    "hunt_blaze": "C-1362 卡位路径重做，仅离线验证；需验收真机挡火、掩体与撤退。",
+    "prepare_nether_armor": "C-1362 仅离线验证；待确认下界补金、合靴和穿戴。",
 }
 
 

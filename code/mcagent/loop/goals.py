@@ -35,10 +35,11 @@ from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armo
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.nether_cast import cast_supplied
 from ..skills.nether_cast_access import lava_anchors
+from ..skills.nether_gold import in_nether, wearing_gold_armor
 from ..skills.nether_mining import _durable_pick, obsidian_water_prep_needed
 from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.nether_site import portal_igniter
-from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
+from ..skills.night_shelter import hostile_clear, is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import (
     BUCKET_KIT_ITEMS, BUCKET_KIT_SIZE, bucket_kit_priority, iron_pick_count, iron_pick_replacement_urgent,
 )
@@ -126,6 +127,19 @@ _SHIELD_INPUT = "shield>=1"
 _SHIELD_SUPPLY = (
     ("shield|iron_ingot>=1", "smelt_iron", (("count", 1),)),
     ("@wood_equiv>=6", "gather_wood", (("count", 2),)),
+    (_SHIELD_INPUT, "craft_iron_gear", (("item", "shield"),)),
+)
+_NETHER_FORTRESS_GOALS = frozenset(("find_fortress", "obtain_blaze_rod"))
+_NETHER_BUNKER_INPUT = "@nether_bunker"
+_NETHER_GOLD_ARMOR_INPUT = "@nether_gold_armor"
+_NETHER_FORTRESS_INPUTS = (_NETHER_BUNKER_INPUT, _NETHER_GOLD_ARMOR_INPUT)
+_NETHER_FORTRESS_SUPPLY = (
+    (_NETHER_BUNKER_INPUT, "build_spawn_shelter", (("mode", "nether_bunker"),)),
+    (_NETHER_GOLD_ARMOR_INPUT, "prepare_nether_armor", ()),
+)
+_NETHER_BLAZE_SHIELD_SUPPLY = (
+    # Use carried iron ore or a ready lease; the Nether has no local iron ore or ordinary logs.
+    ("shield|iron_ingot>=1", "smelt_iron", (("count", 1), ("stock_only", True))),
     (_SHIELD_INPUT, "craft_iron_gear", (("item", "shield"),)),
 )
 
@@ -240,6 +254,8 @@ class GoalSpec:
             if bare(state.st.get("dimension") or "overworld") == "overworld" and obsidian_pick_ready(state):
                 # Held tools can pursue frame stock before acquiring iron for ignition.
                 return tuple(pid for pid in self.prereq_goals if pid != "smelt_iron")
+        if self.id == "find_fortress" and in_nether(state.st):
+            return ()  # The current dimension proves entry even before the advancement arrives.
         if self.id == "enter_the_end" and known_end_entry(memo_for(state)):
             card_hit("C-1078", "已有要塞或末地门地标，规划无需前置定位进度")
             return ()
@@ -251,6 +267,13 @@ class GoalSpec:
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
+        if self.id in _NETHER_FORTRESS_GOALS:
+            if not in_nether(state.st):
+                return replace(self, prereq_items=(), gather_fallbacks=())
+            inputs = _NETHER_FORTRESS_INPUTS
+            if self.id == "obtain_blaze_rod":
+                inputs = (*inputs, _SHIELD_INPUT)
+            return replace(self, prereq_items=inputs)
         if self.prereq_items and (supplies := dynamic_supplies(self.id, state)) is not None:
             return replace(self, gather_fallbacks=supplies)
         if self.id == "use_lodestone" and self.gather_fallbacks and not lodestone_redstone_available(
@@ -345,6 +368,11 @@ class GoalSpec:
             self, skill_args=args, prereq_items=(need,),
             gather_fallbacks=(*_diamond_pick_fallbacks(cost), (need, "mine_diamond", (("count", cost),))),
         )
+
+
+def _nether_bunker_ready(memo: WorldResourceMemo) -> bool:
+    camp = memo.get_camp(dimension="the_nether")
+    return isinstance(camp, Mapping) and int(camp.get("shelter_tier", 0)) >= 1
 
 
 def _portal_cast_prep_iron(state: State) -> int | None:
@@ -1095,6 +1123,7 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="discover_structure",
         skill_args=(("structure", "nether_fortress"),),
         prereq_goals=("enter_the_nether",),
+        gather_fallbacks=_NETHER_FORTRESS_SUPPLY,
         done_advancements=("minecraft:nether/find_fortress",),
         budget_s=360.0,
         max_fails_per_ep=2,
@@ -1252,6 +1281,7 @@ GOALS: tuple[GoalSpec, ...] = (
         score=30,
         skill="hunt_blaze",
         prereq_goals=("find_fortress",),
+        gather_fallbacks=(*_NETHER_FORTRESS_SUPPLY, *_NETHER_BLAZE_SHIELD_SUPPLY),
         done_advancements=("minecraft:nether/obtain_blaze_rod",),
         done_items=("blaze_rod>=1",),
         budget_s=360.0,
@@ -2600,7 +2630,17 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
             return False, 0, need, f"缺少有耐久的采钻镐（钻石目标 {batch}）"
         lhs = resource
 
-    if lhs == "@logs":
+    if lhs == _NETHER_BUNKER_INPUT:
+        cur = int(_nether_bunker_ready(memo_for(state)))
+        label = "已记账的下界碉堡"
+        if not cur:
+            card_hit("C-1362", "要塞与烈焰棒目标等待已建下界碉堡")
+    elif lhs == _NETHER_GOLD_ARMOR_INPUT:
+        cur = int(not state.inventory_dirty and wearing_gold_armor(state))
+        label = "已穿戴的金甲"
+        if not cur:
+            card_hit("C-1362", "要塞与烈焰棒目标等待实际穿戴一件金甲")
+    elif lhs == "@logs":
         cur = total_logs(state)
         label = "原木"
     elif lhs == "@planks":
@@ -2742,6 +2782,12 @@ def goal_opportunity_available(
     goal: GoalSpec, state: State, *, memo: Any = None, completed_advs: Collection[str] = (),
     allow_diamond_prereqs: bool = False,
 ) -> bool:
+    if goal.id in _NETHER_FORTRESS_GOALS and in_nether(state.st):
+        if state.inventory_dirty:
+            return False  # Wait for fresh stock and armor slots before selecting work.
+        if not hostile_clear(state.st, 12.0) and not _nether_bunker_ready(memo_for(state) if memo is None else memo):
+            card_hit("C-1362", "下界缺碉堡且近处有敌怪，暂缓要塞线准备")
+            return False
     if goal.id == "enter_the_end":
         if state.world_scope()[0] == "the_end" or state.count("ender_eye"):
             return True

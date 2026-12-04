@@ -9,10 +9,11 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, failure, rec
 from .combat_control import check_interrupted, entity_dead
-from .encounter import combat_melee, shoot_projectile, verify_shot_lane
+from .encounter import combat_melee
 from .field import _cell, _drop_name, _observed_block, _standable_cell, collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities
 from .items import AIR, bare
 from .landmark_nav import goto_known_landmark_or_biome
+from .nether_blaze import MIN_BLAZE_HP, BlazeEncounter
 from .nether_debris import MIN_DEBRIS_HP, debris_pick, excavate_debris
 from .nether_glowstone import supply_glowstone
 from .nether_gold import (
@@ -96,40 +97,44 @@ def _find_place_cell(ex: Executor, st: dict) -> list[int] | None:
 
 def _hunt_mob_for_drop(
     ex: Executor, state: State, *, mob: str, drop: str, target_count: int, radius: int,
-    max_kills: int, allow_ranged: bool, missing_msg: str, fail_msg: str,
-    landmark: str | Sequence[str] | None = None,
+    max_kills: int, missing_msg: str, fail_msg: str,
+    landmark: str | Sequence[str] | None = None, shield_guard: bool = False, blaze_cover: bool = False,
 ) -> Generator[dict, None, None]:
     _fresh_bag(ex, state)
+    protected = BlazeEncounter(ex, state, shield_guard=shield_guard, radius=radius) if blaze_cover else None
+    min_hp = MIN_BLAZE_HP if protected else 10.0
     navigated = False
     for _ in range(max_kills):
         if state.count(drop) >= target_count:
             return
-        st = _nether_status(ex, state, f"已离开下界，停止猎杀 {mob}", min_hp=10.0)
+        st = _nether_status(ex, state, f"已离开下界，停止猎杀 {mob}", min_hp=min_hp)
         _, targets = _scan_named(ex, state, mob, radius)
         if not targets:
-            yield from _collect_drop_if_seen(ex, state, drop, radius=min(16, radius))
+            if protected:
+                yield from protected.collect(radius=min(16, radius))
+            else:
+                yield from _collect_drop_if_seen(ex, state, drop, radius=min(16, radius))
             if state.count(drop) >= target_count:
                 return
             if landmark and not navigated and (yield from goto_known_landmark_or_biome(ex, state, landmark)):
                 navigated = True
-                st = _nether_status(ex, state, f"已离开下界，停止猎杀 {mob}", min_hp=10.0)
+                st = _nether_status(ex, state, f"已离开下界，停止猎杀 {mob}", min_hp=min_hp)
                 _, targets = _scan_named(ex, state, mob, radius)
             if not targets:
                 raise EnvBlocked(missing_msg, missing_predicate=mob, searched_volume=f"半径 {radius} 格", wake_on="chunk_moved")
         target = min(targets, key=lambda e: math.dist(st["pos"], e["pos"]))
+        if protected:
+            yield from protected.fight(target)
+            if _fresh_bag(ex, state).count(drop) < target_count:
+                yield from protected.collect(radius=8)
+            continue
         retreat = _safe_retreat(ex, st)
-        arrows = any(state.count(a) >= 1 for a in ("arrow", "spectral_arrow", "tipped_arrow"))
-        weapon = ("bow" if (state.count("bow") >= 1 and arrows) else ("crossbow" if (state.count("crossbow") >= 1 and (arrows or state.count("firework_rocket") >= 1)) else None)) if allow_ranged else None
-        aim = (target["pos"][0], target["pos"][1] + 0.5, target["pos"][2])
-        if weapon and retreat is not None and math.dist(st["pos"], target["pos"]) <= 32 and verify_shot_lane(ex, state, aim, retreat_pos=retreat, max_distance=32)["status"] == "clear":
-            yield from shoot_projectile(ex, state, entity=target, weapon=weapon, retreat_pos=retreat)
-        else:
-            if math.dist(st["pos"], target["pos"]) > 4.5:
-                st = yield from _move_to_cell(ex, state, target["pos"], rng=2)
-                retreat = _safe_retreat(ex, st)
-            if (sword := next((s for s in _SWORDS if state.count(s) >= 1), None)) is not None:
-                yield from equip_item(ex, state, sword, "hand")
-            yield from combat_melee(ex, state, target, retreat_pos=retreat, radius=min(16, radius))
+        if math.dist(st["pos"], target["pos"]) > 4.5:
+            st = yield from _move_to_cell(ex, state, target["pos"], rng=2)
+            retreat = _safe_retreat(ex, st)
+        if (sword := next((s for s in _SWORDS if state.count(s) >= 1), None)) is not None:
+            yield from equip_item(ex, state, sword, "hand")
+        yield from combat_melee(ex, state, target, retreat_pos=retreat, radius=min(16, radius))
         if _fresh_bag(ex, state).count(drop) < target_count:
             yield from _collect_drop_if_seen(ex, state, drop, radius=8)
     if state.count(drop) < target_count:
@@ -204,18 +209,48 @@ class MineAncientDebris(Skill):
 
 @register
 class HuntBlaze(Skill):
-    name, goal, verified = "hunt_blaze", "nether:blaze_rod", "live"
-    description = "在下界猎杀烈焰人并收集烈焰棒，远程优先与血量止损"
+    name, goal, verified = "hunt_blaze", "nether:blaze_rod", "offline"
+    description = "举盾和侧掩体卡位猎杀烈焰人，远程优先，低血撤退"
     params = {"count": Param(int, "目标烈焰棒数", default=1, min=1, max=8), "radius": Param(int, "搜索半径", default=32, min=8, max=64)}
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _nether_gate(state, min_hp=10.0)
+        return _nether_gate(state, min_hp=MIN_BLAZE_HP)
     def run(self, ex: Executor, state: State):
         cnt = self.args["count"]
-        yield from _hunt_mob_for_drop(ex, state, mob="blaze", drop="blaze_rod", target_count=cnt, radius=self.args["radius"], max_kills=max(8, cnt * 6), allow_ranged=True, missing_msg="附近未发现烈焰人", fail_msg=f"烈焰棒收集未达到目标数量 {cnt}", landmark="nether_fortress")
+        yield from _hunt_mob_for_drop(
+            ex, state, mob="blaze", drop="blaze_rod", target_count=cnt, radius=self.args["radius"],
+            max_kills=max(8, cnt * 6), missing_msg="附近未发现烈焰人",
+            fail_msg=f"烈焰棒收集未达到目标数量 {cnt}", landmark="nether_fortress",
+            shield_guard=True, blaze_cover=True,
+        )
     def verify_done(self, state: State, before_counts=None) -> str:
         need, have = self.args["count"], state.count("blaze_rod")
         return "" if have >= need else f"烈焰棒数量不足（现有 {have}，目标 {need}）"
+
+
+@register
+class PrepareNetherArmor(Skill):
+    name, goal = "prepare_nether_armor", "nether:gold_armor"
+    description = "在下界穿至少一件金甲，无备用金甲时就地备金靴"
+
+    @classmethod
+    def blocked(cls, state: State) -> str:
+        return _nether_gate(state, min_hp=MIN_BLAZE_HP)
+
+    def run(self, ex: Executor, state: State):
+        _nether_status(ex, state, "仅在下界准备金甲", min_hp=MIN_BLAZE_HP)
+        _fresh_bag(ex, state)
+        if wearing_gold_armor(state):
+            return
+        if not (yield from ensure_gold_armor(ex, state)):
+            card_hit("C-1362", "要塞探索前没有金甲，先就地备金靴")
+            yield from prepare_nether_gold(ex, state)
+        if not wearing_gold_armor(_fresh_bag(ex, state)):
+            raise Replan("未确认穿戴金甲，暂缓要塞探索")
+        card_hit("C-1362", "要塞探索前已确认穿戴金甲")
+
+    def verify_done(self, state: State, before_counts=None) -> str:
+        return "" if wearing_gold_armor(state) else "未确认穿戴金甲"
 
 @register
 class LootBastion(Skill):
@@ -569,6 +604,6 @@ class HuntWitherSkull(Skill):
         return _nether_gate(state, min_hp=10.0)
     def run(self, ex: Executor, state: State):
         k = self.args["max_kills"]
-        yield from _hunt_mob_for_drop(ex, state, mob="wither_skeleton", drop="wither_skeleton_skull", target_count=1, radius=self.args["radius"], max_kills=k, allow_ranged=False, missing_msg="附近未发现凋灵骷髅", fail_msg=f"已击杀 {k} 只凋灵骷髅仍未掉落头颅，止损退出", landmark="nether_fortress")
+        yield from _hunt_mob_for_drop(ex, state, mob="wither_skeleton", drop="wither_skeleton_skull", target_count=1, radius=self.args["radius"], max_kills=k, missing_msg="附近未发现凋灵骷髅", fail_msg=f"已击杀 {k} 只凋灵骷髅仍未掉落头颅，止损退出", landmark="nether_fortress")
     def verify_done(self, state: State, before_counts=None) -> str:
         return "" if state.count("wither_skeleton_skull") >= 1 else "未获取到凋灵骷髅头颅（wither_skeleton_skull）"
