@@ -680,6 +680,88 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(state.count("water_bucket"), 1)
         self.assertEqual(state.count("obsidian"), 0)
 
+    def test_underground_cast_without_water_waits_across_objective_switches(self):
+        for wake in ("water_bucket", "move"):
+            with self.subTest(wake=wake):
+                world = self.mine_cast_world((10, -56, 0))
+                world.items.update(bucket=1, water_bucket=0)
+                ex, state = world.session()
+                planner = RulePlanner(ledger=(GOAL_MAP["form_obsidian"],))
+                tactical = planner.for_objective("form_obsidian")
+                skill, reason = tactical.expand_objective_skill(state)
+                self.assertIsInstance(skill, MineObsidian, reason)
+
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(skill, ex, state)
+                error = caught.exception
+                self.assertEqual((error.missing_predicate, error.wake_on, error.searched_volume),
+                                 ("water_bucket", "cell_or_inventory_changed", "背包与近场 8 格水源"))
+                self.assertEqual(ex.acts, [])
+                tactical.record_environment_block(skill, error, state)
+
+                world.items["cobblestone"] += 1
+                state.set_inventory(world.inventory())
+                planner.refresh_environment_blocks(state)
+                skill, reason = planner.for_objective("form_obsidian").expand_objective_skill(state)
+                self.assertIsNone(skill, reason)
+                self.assertIn("地下浇铸需要水桶", reason)
+
+                if wake == "water_bucket":
+                    world.items.update(bucket=0, water_bucket=1)
+                    state.set_inventory(world.inventory())
+                else:
+                    world.st["pos"] = [8.5, -55, 0.5]
+                    state.set_status(world.status())
+                planner.refresh_environment_blocks(state)
+                skill, reason = planner.for_objective("form_obsidian").expand_objective_skill(state)
+                self.assertIsInstance(skill, MineObsidian, reason)
+
+    def test_underground_cast_fills_bucket_before_casting(self):
+        lava, supply = (3, -56, 0), (1, -55, -1)
+        for block, level in (("water", 0), ("water_cauldron", 3)):
+            with self.subTest(block=block):
+                world = self.mine_cast_world(lava)
+                world.items.update(bucket=1, water_bucket=0)
+                world.blocks[supply] = block
+                world.properties[supply] = {"level": level}
+                world.observed += (supply,)
+
+                def scoop(w, *, pos, item, **kwargs):
+                    self.assertEqual((pos, item), (list(supply), "bucket"))
+                    w.blocks[supply] = "cauldron" if block == "water_cauldron" else "air"
+                    del w.properties[supply]
+                    w.items.update(bucket=0, water_bucket=1)
+                    return {"target": pos, "changed": True}
+
+                world.queue("interact", scoop)
+                self.script_cast(world, lava)
+                world.queue("equip", _equip)
+                world.queue("dig", _dig)
+
+                steps, _, state = self.run_skill(world)
+                self.assertEqual([s["item"] for s in steps if s["op"] == "interact"],
+                                 ["bucket", "water_bucket", "bucket"])
+                self.assertEqual(state.count("obsidian"), 1)
+                self.assertEqual(state.count("water_bucket"), 1)
+                world.assert_exhausted()
+
+    def test_underground_cast_waits_if_scoop_leaves_bucket_empty(self):
+        lava, supply = (3, -56, 0), (1, -55, -1)
+        world = self.mine_cast_world(lava)
+        world.items.update(bucket=1, water_bucket=0)
+        world.blocks[supply] = "water"
+        world.properties[supply] = {"level": 0}
+        world.observed += (supply,)
+        world.queue("interact", {"target": list(supply), "changed": False})
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(MineObsidian(), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "water_bucket")
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(state.count("water_bucket"), 0)
+        world.assert_exhausted()
+
     def test_mine_obsidian_casts_a_remembered_source_after_a_dry_walk(self):
         lava = (10, -56, 0)
         world = self.mine_cast_world(lava, scanned=False)

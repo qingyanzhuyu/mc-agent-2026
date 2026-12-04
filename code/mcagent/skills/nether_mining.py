@@ -238,7 +238,7 @@ def _water_source(block) -> bool:
     return (name == "water" and level == "0") or (name == "water_cauldron" and level == "3")
 
 
-def _fetch_water(ex, state, dimension):
+def _fetch_water(ex, state, dimension, *, allow_no_gain=False):
     if state.count("water_bucket"):
         return True
     if not state.count("bucket"):
@@ -257,6 +257,8 @@ def _fetch_water(ex, state, dimension):
                 continue
             raise
         state.refresh_inventory(ex.client)
+        if allow_no_gain and not state.count("water_bucket"):
+            return False
         if (evidence["receipt"].get("changed") is False
                 or state.count("bucket") != old_empty - 1 or state.count("water_bucket") != old_full + 1):
             raise Replan("舀水后未确认空桶变为水桶")
@@ -547,8 +549,13 @@ def _tunnel_cast_site(ex, status, pos):
 
 def _cast_underground_obsidian(ex, state, goal_qty):
     if not state.count("water_bucket"):
-        card_hit("C-991", "地下浇铸缺水桶，交回规划")
-        raise Replan("地下浇铸需要水桶，先装水")
+        if not (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True)):
+            card_hit("C-991", "地下浇铸缺水桶，交回规划")
+            card_hit("C-1067", "近场未取得水桶，挂起地下浇铸")
+            raise EnvBlocked("地下浇铸需要水桶，先装水",
+                             missing_predicate="water_bucket", searched_volume="背包与近场 8 格水源",
+                             wake_on="cell_or_inventory_changed")
+        card_hit("C-1067", "地下浇铸前就地舀水并确认水桶入包")
 
     found = scan_blocks(ex, state, "lava", radius=LAVA_SCAN_RADIUS, limit=_LAVA_LIMIT,
                         properties={"level": 0}, verify=False)

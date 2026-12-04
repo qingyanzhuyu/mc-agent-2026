@@ -53,6 +53,7 @@ class MineObsidian(Skill):
             return ""
         if not _durable_pick(state):
             return "采黑曜石需要有耐久的钻石镐或下界合金镐"
+        # A water bucket is only required for casting, not looting or mining existing obsidian.
         return ""
 
     @classmethod
