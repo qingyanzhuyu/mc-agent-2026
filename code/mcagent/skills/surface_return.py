@@ -576,7 +576,8 @@ def _pillar_exit(ex, state, st, cell, obstruction, known=()):
 def _cut_pillar_exit(ex, state, cell, limit, stock, known):
     for dest, cut_top in steps.cut_pillar_landings(
             ex, cell, limit, stock, state=state, sky_open=lambda air: _open_cap_sky(ex, air, force=False)):
-        if dest in known:
+        # Only full-height cuts may use a covered waypoint instead of a fresh sky scan.
+        if dest[1] - cell[1] >= steps.CUT_PILLAR_MIN_RISE and dest in known:
             return dest, cut_top
         try:
             if _sky_obstruction(ex, dest) is None:
@@ -1295,8 +1296,6 @@ class ReturnToSurface(Skill):
                         and steps.pillar_threat_clear(st)
                         and (pillar := _cut_pillar_exit(ex, state, cell, limit, stock, mine.known))):
                     dest, cut_top = pillar
-                    if dest[1] - cell[1] < steps.CUT_PILLAR_MIN_RISE:
-                        card_hit("C-769", "已验证浅表砂砾台沿，允许较短破顶垫柱")
                     tried_pillars.add(column)
                     st, cell = yield from steps.execute_pillar(guard, cell, dest, cut_top=cut_top)
                     # Rebuild StepSearch even on a same-cell failure: the roof may have changed.

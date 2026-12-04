@@ -557,9 +557,18 @@ def cut_pillar_landings(ex, origin, limit, stock, *, state=None, sky_open=None):
                         dest = above(side, rise)
                         gravity = (check_caps and _dry_gravity(blocks[above(dest, -1)])
                                    and _surface_gravity_floor(observe, dest, sky_open))
-                        if (rise >= CUT_PILLAR_MIN_RISE or gravity) and footing(
-                                dest, blocks, surface=gravity, gravity_cap=gravity) and not _blocked(state, "move_to", dest):
-                            yield dest, cut_top
+                        if (not footing(dest, blocks, surface=gravity, gravity_cap=gravity)
+                                or _blocked(state, "move_to", dest)):
+                            continue
+                        if rise < CUT_PILLAR_MIN_RISE:
+                            if gravity:
+                                card_hit("C-769", "已验证浅表砂砾台沿，允许较短破顶垫柱")
+                            else:
+                                # Don't treat a covered tread as the rim of a short cut.
+                                if not check_caps or not sky_open(dest):
+                                    continue
+                                card_hit("C-1003", "验证非砂砾落点露天，放行三至五格破顶垫柱")
+                        yield dest, cut_top
                 rim = _cut_rim(observe, p, sky_open) if check_caps and name(block) not in AIR else None
                 if (rim is False or (rim is not None and rim != p[1] + 1)
                         or _pillar_cut_blocked(p, h, block, cap=rim is not None)):
