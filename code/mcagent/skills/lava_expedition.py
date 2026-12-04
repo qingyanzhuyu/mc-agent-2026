@@ -8,6 +8,7 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure
+from .field import LocalMoveMiss, move_local
 from .items import (
     AIR, NAV_FAIL_CODES, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability, total_placeable,
 )
@@ -16,12 +17,16 @@ from .lava_mine_route import (
     cut_lava_bank_step, dry_lava_retreat, lava_cut_plan, seal_tunnel_flow, walk_recorded_lava_route,
 )
 from .lava_tunnel import lava_underground
+from .mine_exit_steps import supported_gravity_floor
 from .mine_return import is_underground_in_mine, record_mine_trail, recorded_mine_waypoints
 from .mine_shaft import (
     horizontal_step, navigate_to_shaft, plug_descent_fluids, saved_shaft_route, shaft_waypoints,
 )
 from .mine_shelter import _picks
-from .mining import CARDINALS, MineStepUnsafe, _mine_column_cells, dry_footing, matches_fluid, mine_step, safe_mine_column
+from .mining import (
+    CARDINALS, STAIR_GRAVITY_BLOCKS, MineStepUnsafe, _mine_column_cells, dry_footing, matches_fluid,
+    mine_step, safe_mine_column,
+)
 from .mining_terrain import mining_block, mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window, mine_side_trip_seals, safe_for_night_work, shelter_at_stance
@@ -329,6 +334,43 @@ class _Expedition:
             card_hit("C-1304", f"沿安全阶梯或横巷开凿，从 {here} 走到干燥落点 {step} 去装桶")
         return True
 
+    def _leave_gravity_entry(self, here, source):
+        """A dry beach is a departure point, not an excavation tread."""
+        ex, state = self.ex, self.state
+        x, y, z = here
+        floor = (x, y - 1, z)
+        block = mining_block(ex, floor, force=True)
+        name = bare(block.get("name"))
+        if name not in STAIR_GRAVITY_BLOCKS:
+            return here
+
+        def check_start(st):
+            self.check(st, here)
+            if (not dry_footing(ex, here, frozenset({name}), surface=True, force=True)
+                    or not supported_gravity_floor(lambda cells: mining_blocks(ex, cells, force=True),
+                                                   floor, mining_block(ex, floor, force=True))):
+                raise Replan("岩浆远征离开沙砾岸前未确认承重与净空")
+
+        for stand in _steps(here, source, 0):
+            if not dry_footing(ex, stand, SOLID_SUPPORT, surface=True, force=True):
+                continue
+            sx, sy, sz = stand
+            try:
+                arrived = yield from move_local(
+                    ex, state, (sx + 0.5, sy, sz + 0.5), rng=0, max_distance=2, retries=0,
+                    stop_on=("hurt", "death"), check_start=check_start, allow_surface_snow=True,
+                )
+            except LocalMoveMiss:
+                break  # Don't chain moves from an unverified landing.
+            self.check(arrived, stand)
+            if dry_footing(ex, stand, SOLID_SUPPORT, surface=True, force=True):
+                card_hit("C-1333", "岩浆远征从干燥沙砾岸短移到实底后再开挖")
+                return stand
+            break
+        raise EnvBlocked("岩浆远征附近未确认可开挖的干燥实底，先离开沙砾岸",
+                         missing_predicate="lava_dry_shore", searched_volume="沙砾岸四个同层邻格",
+                         wake_on="chunk_moved")
+
     def route(self, start, source, saved, *, bypass=None):
         ex, state = self.ex, self.state
         target_y = source[1] + 1
@@ -352,6 +394,8 @@ class _Expedition:
                 here = block_cell(state.st["pos"])
                 if here != start:
                     self.underground = self.underground or here in saved[1:] or _underground(ex, state)
+        if not self.underground:
+            here = yield from self._leave_gravity_entry(here, source)
         # Aim above the lava. At source height, keep cutting flat until a dry
         # bank is reachable or the upper sill is close enough to climb.
         layer = target_y if here[1] > source[1] + 2 else max(here[1], target_y)

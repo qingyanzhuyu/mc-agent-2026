@@ -1230,6 +1230,8 @@ class MainLoop:
         gx, gz = memo.mark_grid_visited(pos, dimension=dim)
         cell = (dim, gx, gy, gz)
         panorama = self._radar_needs_panorama
+        radius = max(1, min(128, int(self.config.radar_scan_radius)))
+        lava_leads_without_access = False
         lanes: tuple[dict[str, tuple[str, ...]] | None, ...] = _roadside_structure_blocks(dim)
         if dim == "overworld" and ((empty_bucket := self.state.count("bucket") > 0)
                                    or self.state.count("water_bucket") > 0):
@@ -1237,9 +1239,12 @@ class MainLoop:
             lanes = (*lanes, _RADAR_WATER_TAGS if empty_bucket else None)
             if (cell not in self._radar_scanned[len(lanes)]
                     and not all(is_goal_achieved(GOAL_MAP[goal], self.state, self._server_advancements)
-                                for goal in ("lava_bucket", "form_obsidian", "enter_the_nether"))
-                    and not memo.query("lava_source", dimension=dim)):
-                lanes = (*lanes, _RADAR_LAVA_TAGS)
+                                for goal in ("lava_bucket", "form_obsidian", "enter_the_nether"))):
+                sources = memo.query("lava_source", dimension=dim)
+                if not any(entry.status == "reachable" and math.dist(pos, block_center(entry.pos)) <= radius
+                           and not memo.lava_cooling(entry.pos, dimension=dim) for entry in sources):
+                    lava_leads_without_access = bool(sources)
+                    lanes = (*lanes, _RADAR_LAVA_TAGS)
         if all(not tags or cell in scanned for tags, scanned in zip(lanes, self._radar_scanned)):
             if (
                 prev is not None
@@ -1259,7 +1264,6 @@ class MainLoop:
         self._radar_needs_panorama = False
         self._radar_dist = 0.0
         self._radar_retry = (cell, now + max(1.0, self.config.roadside_scan_interval_s))
-        radius = max(1, min(128, int(self.config.radar_scan_radius)))
         if moved:
             self._record_current_biome()
         routes = []
@@ -1299,6 +1303,8 @@ class MainLoop:
                         if self.state.count("bucket") <= 0 and self.state.count("water_bucket") <= 0:
                             continue
                         card_hit("C-1296", "持桶且仍缺岩浆线进度与可用源格，后台远扫岩浆")
+                        if lava_leads_without_access:
+                            card_hit("C-1333", "已记岩浆没有近场可用岸位，继续远扫其他岩浆")
                         payload = self._read_roadside_blocks(find_blocks, list(tags), radius, 64)
                     else:
                         if i:

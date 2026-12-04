@@ -136,6 +136,41 @@ class MemoLavaBankTests(unittest.TestCase):
         self.assertFalse(memo.lava_cooling(world.source))
         self.assertFalse(memo.lava_cooling(other))
 
+    def test_sand_shore_moves_to_firm_ground_before_excavating_for_lava(self):
+        start, source = (0, 45, 0), (4, 42, 0)
+        world = ExpeditionWorld(start, source, bucket=1, iron_pickaxe=1)
+        for y in range(45, 66):
+            world.blocks[(0, y, 0)] = "air"
+        world.blocks[(0, 44, 0)] = "sand"
+        world.open_stance((1, 45, 0), headroom=3)
+        ex, state = world.session()
+        memo_for(state).record_seen("lava_source", "lava", source)
+
+        drive(_fill_expedition(ex, state), ex)
+
+        moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves[0], (1, 45, 0))
+        self.assertIn("dig", ex.acts)
+        self.assertEqual(world.blocks[(0, 44, 0)], "sand")
+        self.assertEqual(state.count("lava_bucket"), 1)
+
+    def test_sand_shore_without_firm_neighbor_does_not_cool_the_source(self):
+        start, source = (0, 45, 0), (4, 42, 0)
+        world = ExpeditionWorld(start, source, bucket=1, iron_pickaxe=1)
+        for y in range(45, 66):
+            world.blocks[(0, y, 0)] = "air"
+        world.blocks[(0, 44, 0)] = "sand"
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_seen("lava_source", "lava", source)
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(_fill_expedition(ex, state), ex)
+
+        self.assertEqual(blocked.exception.missing_predicate, "lava_dry_shore")
+        self.assertFalse(memo.lava_cooling(source))
+        self.assertFalse(ex.acts)
+
     def test_cuts_twelve_block_same_level_approach_without_opening_lava_at_feet(self):
         world = BankWorld()
         ex, state = world.start_expedition()
