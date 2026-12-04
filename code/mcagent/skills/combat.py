@@ -470,10 +470,16 @@ class DeflectSkeletonArrow(Skill):
             yield from equip_item(ex, state, "shield", slot="off-hand")
             scene = prepared_scene(ex, state, scene, choose, aimed=True)
             shield_origin = scene.origin
+            epoch = ex._preempt_epoch
+
+            def check_preempted():
+                if ex._preempt_epoch != epoch or (state.safety_intent or {}).get("severity") == "urgent":
+                    raise Replan("举盾被安全层抢占（interrupted_by=stop）")
+
+            check_preempted()
             try:
                 for _ in range(3):
                     attempted = True
-                    epoch = ex._preempt_epoch
                     target_id = scene.target["id"]
                     try:
                         receipt = _shield_pulse(ex, scene.target)
@@ -486,9 +492,7 @@ class DeflectSkeletonArrow(Skill):
                         yield rec("use_item", item="shield", target=target_id, error_code=code, error=extra)
                     else:
                         yield rec("use_item", receipt, item="shield", target=target_id)
-                    if (ex._preempt_epoch != epoch
-                            or (state.safety_intent or {}).get("severity") == "urgent"):
-                        raise Replan("举盾被安全层抢占（interrupted_by=stop）")
+                    check_preempted()
                     if receipt is not None and receipt.get("interrupted_by") == "stop":
                         raise Replan("举盾被 /stop 主动停止（interrupted_by=stop）")
                     after_pulse = check_after_action(ex, state, scene, stay=False, allow_minor_hurt=True)
@@ -497,10 +501,15 @@ class DeflectSkeletonArrow(Skill):
                         card_hit("C-152", "举盾受击中断无部分回执，复核站位后继续确认格挡进度")
                     _fresh_inventory(ex, state)
                     confirmed = bare(DEFLECT) in completed(ex)
+                    check_preempted()
                     yield rec("combat_progress", {DEFLECT: confirmed})
                     if confirmed:
                         successful = True
                         break
+                    check_preempted()
+                    # A push may finish while the advancement read or the yield is in flight.
+                    after_pulse = check_after_action(ex, state, scene, stay=False, allow_minor_hurt=True)
+                    _check_shield_stance(state, after_pulse, shield_origin)
                     moved = _cell(after_pulse["pos"]) != _cell(scene.origin["pos"])
                     hurt = after_pulse["health"] < scene.origin["health"]
                     # Refresh the original target, flank and retreat from the new stance;
@@ -509,6 +518,9 @@ class DeflectSkeletonArrow(Skill):
                     _check_shield_stance(state, state.snapshot(), shield_origin)
                     if state.count("shield") == 0:
                         raise Replan("本次举盾后盾牌已不可用")
+                    check_preempted()
+                    if moved:
+                        card_hit("C-152", "跨格击退仍在原位 2.5 格内，重新确认脚下、侧敌和退路")
                     if moved or hurt:
                         card_hit("C-621", "举盾后复核落脚、侧敌和退路，放行跨格位移或轻伤")
             finally:
