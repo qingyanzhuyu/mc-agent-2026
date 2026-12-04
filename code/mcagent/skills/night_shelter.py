@@ -2662,7 +2662,15 @@ class NightShelterLandingBlocked(EnvBlocked):
         )
 
 
-class _BuryExitBlocked(EnvBlocked):
+class ShelterExitBlocked(EnvBlocked):
+    """No safe exit confirmed; keep the shelter and pending route."""
+
+
+def _spawn_shelter_exit_scope(goal: str, state: "State", info: Mapping[str, Any]) -> str:
+    return f"{goal}:camp_exit:{state.world_scope()}:{block_cell(info['pos'])}"
+
+
+class _BuryExitBlocked(ShelterExitBlocked):
     def __init__(self, stock: int, height: int) -> None:
         super().__init__(
             f"速埋可用垫脚块 {stock}/{height}，未确认安全侧阶出口",
@@ -2729,6 +2737,13 @@ class NightShelter(Skill):
     @property
     def attempted_scope(self) -> str:
         return getattr(self, "_refuge_wait_scope", self.goal)
+
+    @classmethod
+    def failure_scope(cls, goal: str, state: "State") -> str:
+        if goal == cls.goal and (info := shelter_at_stance(state, state_snap(state))) is not None:
+            if info.get("kind") == "spawn_shelter":
+                return _spawn_shelter_exit_scope(goal, state, info)
+        return goal
 
     def can_start(self, state: "State") -> bool:
         if self.args["emergency_bury"]:
@@ -3984,6 +3999,7 @@ class NightShelter(Skill):
         if info.get("kind") == "spawn_shelter":
             from .spawn_shelter import leave_spawn_shelter
 
+            self._refuge_wait_scope = _spawn_shelter_exit_scope(self.goal, state, info)
             yield from leave_spawn_shelter(ex, state, info, prepare=prepare)
             return
         dim, plan = info["dim"], info["exit_plan"]
@@ -5975,8 +5991,8 @@ class NightShelter(Skill):
             prepare = info["dawn_exit"] if info.get("opening") else outcome in ("exit", "food_exit")
             try:
                 yield from self._exit_shelter(ex, state, info, prepare=prepare)
-            except _BuryExitBlocked:
-                # No exit confirmed; keep the shaft record to resume on changed evidence.
+            except ShelterExitBlocked:
+                # No exit confirmed; keep the shelter record for the next verified attempt.
                 raise
             except EnvBlocked:
                 # 出口已打开，解除避难优先派发，交还常规安全/脱困策略。
