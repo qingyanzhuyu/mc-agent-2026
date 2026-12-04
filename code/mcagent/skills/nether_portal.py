@@ -275,7 +275,7 @@ def _cast_entries(ex, start, frame, ring, *, pool):
                     goals[stand] = foot
     reserved = ring.keys() | set(frame.inside)
     for stand, route in dry_bank_routes(ex, start, goals, min_y=min(start[1], y),
-                                        max_y=max(start[1], y + 1), max_steps=6, reserved=reserved):
+                                        max_y=max(start[1], y + 1), max_steps=8, reserved=reserved):
         yield stand, route, Entry(goals[stand], ())
 
 
@@ -299,10 +299,11 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
     pool_frames = {}
     expanded_sources = set()
     if not ruins_only:
+        pool_levels = range(start[1] - 4, start[1] + 2)
         sources = dict.fromkeys(p for p in lava_anchors(state) if _near(state.st, p, radius=_POOL_RADIUS))
         expanded_sources.update(p for p in sources if not _near(state.st, p, radius=8))
         pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
-                                    if start[1] - 3 <= base[1] <= start[1] + 1)
+                                    if base[1] in pool_levels)
         if not pool_frames:
             lava = scan_blocks(ex, state, "lava", radius=_POOL_RADIUS, limit=32, properties={"level": "0"}, verify=False)
             scanned = dict.fromkeys(tuple(row["pos"]) for row in lava["blocks"])
@@ -311,7 +312,7 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
             expanded_sources.update(p for p in scanned if dist(origin, block_center(p)) > 8)
             sources.update(scanned)
             pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
-                                        if start[1] - 3 <= base[1] <= start[1] + 1)
+                                        if base[1] in pool_levels)
     if pool_only:
         ruins = ()
         frames = pool_frames
@@ -368,6 +369,8 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
                 if missing or pool_work:
                     yield from cast_frame_cells(ex, state, frame, home, front, item, missing, access,
                                                 wall=underground, pool_work=pool_work, cover=cover)
+                    if pool_work and (frame.base[1] == start[1] - 4 or len(bank_route) > 6):
+                        card_hit("C-1355", "经扩宽的高差或干岸步数直接浇成岩浆池门底")
                 if any(mining_name(ex, p, force=True) != OBSIDIAN for p in frame.ring):
                     raise Replan("铸门后未确认十格黑曜石框架")
                 reason = "站位不稳"

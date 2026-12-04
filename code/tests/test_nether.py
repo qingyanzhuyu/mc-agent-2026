@@ -2694,7 +2694,117 @@ class PortalTests(unittest.TestCase):
         self.assertIn("32 格内最多 16 处", caught.exception.searched_volume)
 
 
+class ObsidianMoldTests(unittest.TestCase):
+    def test_casts_twice_at_one_mold_without_returning_home(self):
+        from mcagent.skills.nether_obsidian_cast import cast_obsidian_in_mold
+
+        home = (0, 64, 0)
+        for carried in (1, 2):
+            with self.subTest(carried=carried):
+                source = (2, 63, 1)
+                world = NetherWorld(items={_PICK: 1, "lava_bucket": carried,
+                                           "water_bucket": 1, "cobblestone": 20})
+                if carried == 1:
+                    world.blocks[source] = "lava"
+                    world.properties[source] = {"level": 0}
+                    world.observed = (source,)
+                original = world.blocks.copy()
+                poured = []
+                world.move_to = lambda x=None, z=None, **kw: _move(world, x=x, z=z, **kw)
+                world.place = lambda item, pos, **kw: _place(world, item=item, pos=pos, **kw)
+                world.dig = lambda pos, **kw: _dig(world, pos=pos, **kw)
+                world.queue("equip", _equip)
+
+                def bucket(w, *, pos, item, **kw):
+                    cell = tuple(pos)
+                    if item == "lava_bucket":
+                        self.assertEqual(_gateway_pour_target(w, cell), cell)
+                        self.assertNotIn(cell, w.blocks)
+                        poured.append(cell)
+                        w.blocks[cell] = "lava"
+                        w.properties[cell] = {"level": 0}
+                        used, gained = item, "bucket"
+                    elif item == "water_bucket":
+                        cell = _gateway_pour_target(w, cell)
+                        x, y, z = cell
+                        lava = x, y - 2, z
+                        self.assertEqual(lava, poured[-1])
+                        self.assertEqual(w.blocks[lava], "lava")
+                        w.blocks[lava] = "obsidian"
+                        del w.properties[lava]
+                        w.blocks[cell] = "water"
+                        w.properties[cell] = {"level": 0}
+                        used, gained = item, "bucket"
+                    else:
+                        self.assertEqual(item, "bucket")
+                        if cell == source:
+                            self.assertEqual(w.blocks.pop(cell), "lava")
+                            gained = "lava_bucket"
+                        else:
+                            self.assertEqual(w.blocks.pop(cell), "water")
+                            gained = "water_bucket"
+                        del w.properties[cell]
+                        used = item
+                    w.items[used] -= 1
+                    w.items[gained] = w.items.get(gained, 0) + 1
+                    return {"target": list(cell), "changed": True}
+
+                world.queue("interact", *([bucket] * (6 + (carried == 1))))
+                ex, state = world.session()
+                steps = drive(cast_obsidian_in_mold(ex, state, 2), ex)
+                mined = [tuple(r["pos"]) for r in steps if r["op"] == "dig" and r.get("item") == "obsidian"]
+                self.assertEqual(state.count("obsidian"), 2)
+                self.assertEqual(mined, [poured[0]] * 2)
+                self.assertEqual(poured, mined)
+                self.assertNotIn(home, [tuple(r["pos"]) for r in steps if r["op"] == "move_to"])
+                self.assertEqual(state.count("water_bucket"), 1)
+                self.assertEqual(world.items["cobblestone"], 20)
+                if carried == 1:
+                    del original[source]
+                self.assertEqual(world.blocks, original)
+                world.assert_exhausted()
+
+
 class PoolPortalTests(unittest.TestCase):
+    def test_casts_pool_sill_four_blocks_below_high_bank(self):
+        start = (0, 68, -8)
+        frame = Frame((-1, 64, 1), "x")
+        sills = frame.ring[:2]
+        world = NetherWorld(items={"water_bucket": 1}, observed=sills)
+        world.blocks = {(x, 64, z): "stone" for x in range(-2, 4) for z in range(-8, 2)}
+        world.blocks.update({(0, 67, -8): "stone", (0, 66, -7): "stone",
+                             (0, 65, -6): "stone", (0, 65, -1): "stone"})
+        world.blocks.update(dict.fromkeys(sills, "lava"))
+        world.blocks.update(dict.fromkeys(frame.ring[2:], "obsidian"))
+        world.properties.update(dict.fromkeys(sills, {"level": 0}))
+        world.st.update(pos=[0.5, 68, -7.5], is_day=True)
+        world.move_to = lambda x=None, z=None, **kw: _move(world, x=x, z=z, **kw)
+        self._script_sill_water(world, sills)
+        ex, state = world.session()
+
+        steps = drive(_cast_portal_frame_from_lava(ex, state, start, pool_only=True), ex)
+        self.assertEqual([r["pos"] for r in steps[:2]], [[0, 67, -7], [0, 66, -6]])
+        self.assertTrue(all(world.blocks.get(p) == "obsidian" for p in frame.ring))
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertNotIn("place", ex.acts)
+        world.assert_exhausted()
+
+    def test_plans_pool_sill_from_a_seven_step_bank_two_levels_down(self):
+        from mcagent.skills.nether_cast_pool import plan_pool_bottom
+
+        start, sill = (0, 68, -8), (0, 64, 1)
+        bank, water = (0, 66, -1), (0, 65, 0)
+        route = [(0, 67, -7), *((0, 66, z) for z in range(-6, 0))]
+        world = NetherWorld(items={"water_bucket": 1})
+        world.blocks = {(x, y - 1, z): "stone" for x, y, z in (start, *route)}
+        world.blocks.update({(0, 64, -1): "stone", (0, 64, 0): "stone", sill: "lava"})
+        world.properties[sill] = {"level": 0}
+        world.st.update(pos=[0.5, 68, -7.5], is_day=True)
+        ex, state = world.session()
+
+        self.assertEqual(plan_pool_bottom(ex, state, start, (sill,), None),
+                         [(sill, water, bank, bank, None, route)])
+
     def test_casts_ten_block_frame_below_a_high_pool_bank(self):
         self._cast_high_bank_portal(64)
 

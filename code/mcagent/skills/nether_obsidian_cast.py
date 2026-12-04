@@ -39,7 +39,8 @@ def _mold_site(ex, status, home, stock):
 def cast_obsidian_in_mold(ex, state, goal_qty):
     item = "cobblestone"
     stock = state.count(item)
-    if not stock or not state.count("water_bucket") or not _durable_pick(state):
+    if (state.count("obsidian") >= goal_qty or not stock
+            or not state.count("water_bucket") or not _durable_pick(state)):
         return
     if not (state.count("lava_bucket") or state.count("bucket")):
         return
@@ -56,41 +57,52 @@ def cast_obsidian_in_mold(ex, state, goal_qty):
         return
     pos, front, work, peak = site
     stairs, route = work
-    reserved = {pos, _above(pos), *stairs, *route, *_neighbors(pos)}
-    rows = _lava_routes(ex, state, home, goal_qty - state.count("obsidian"), reserved, require_all=False)
+    base = stairs[0]
+    # The stairs and mold are removed between pours; the verified base stays dry.
+    reserved = {pos, _above(pos), *stairs[1:], *_neighbors(pos)}
+    rows = _lava_routes(ex, state, base, goal_qty - state.count("obsidian"), reserved, require_all=False)
+    if not (state.count("lava_bucket") or rows):
+        return
 
     def confirm():
         if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.last_hurt_at > hurt
                 or state.hp < health or state.safety_intent):
             raise Replan("就地浇铸黑曜石期间受伤、切换世界或被抢占")
 
+    def checked(actions):
+        with closing(actions):
+            for record in actions:
+                yield record
+                confirm()
+
+    confirm()
+    yield from checked(_walk(ex, state, route, "overworld"))
+    reused = False
     while state.count("obsidian") < goal_qty and _durable_pick(state) and (state.count("lava_bucket") or rows):
         if not state.count("water_bucket") or state.count(item) < peak:
             return
-        _cast_status(ex, state, home, health)
+        if reused:
+            # Dig collection may have moved us closer to the block. Rejoin the
+            # same base only if needed, rather than returning to the old home.
+            here = _cell(_pos(state.st))
+            if here != base:
+                back = _work_route_to(ex, here, (base,), max_steps=4) if here[1] == base[1] else None
+                if not back:
+                    raise Replan("收取铸造黑曜石后未确认回到模具基址的干路")
+                yield from checked(_walk(ex, state, back, "overworld"))
+        _cast_status(ex, state, base, health)
         confirm()
         card_hit("C-1314", "从核验干地使用圆石模具浇铸独立黑曜石块")
         # The shaped caster verifies drainage before removing containment and stairs.
-        with closing(_cast_cell(ex, state, pos, home, front, item, rows, health, None, work,
-                                resupply=fetch_portal_lava, mold_peak=peak)) as cast:
-            for record in cast:
-                yield record
-                confirm()
-        if state.count("obsidian") >= goal_qty:
-            return
-        # Return to the verified base of the temporary stairs to mine the block.
-        yield from _walk(ex, state, route, "overworld")
-        stand = stairs[0]
-        status = _cast_status(ex, state, stand, health)
+        yield from checked(_cast_cell(ex, state, pos, base, front, item, rows, health, None, (stairs, ()),
+                                      resupply=fetch_portal_lava, mold_peak=peak))
+        status = _cast_status(ex, state, base, health)
         confirm()
         if eye_to_block_dist(status, pos) > DIG_EYE_REACH or not _line_clear(ex, status, pos):
             raise Replan("模具拆除后未确认黑曜石采面可达")
-        if not (yield from _dig_obsidian(ex, state, pos, "overworld", dry=True, reach=DIG_EYE_REACH)):
+        if not (yield from _dig_obsidian(ex, state, pos, "overworld", dry=True, reach=DIG_EYE_REACH,
+                                        check=confirm)):
             return
-        if state.count("obsidian") >= goal_qty:
-            return
-        here = _cell(_pos(state.st))
-        back = _work_route_to(ex, here, (home,), max_steps=12) if here[1] == home[1] else None
-        if back is None:
-            raise Replan("收取铸造黑曜石后未确认回到模具作业点的干路")
-        yield from _walk(ex, state, back, "overworld")
+        if reused:
+            card_hit("C-1355", "在同一干燥模具基址再次浇铸并实收黑曜石，未绕回起点")
+        reused = True
