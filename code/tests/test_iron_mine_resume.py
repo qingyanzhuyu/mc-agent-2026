@@ -524,31 +524,6 @@ class IronMineResumeTests(unittest.TestCase):
                 self.assertEqual(tuple(steps[-1]["pos"]), (1, 97, 5))
                 self.assertTrue(shaft_entry_cooling(state, ENTRY, dimension="overworld"))
 
-    def test_prospect_branches_from_verified_tread_when_old_mine_is_broken(self):
-        side = (4, 91, 1)
-        ore = (4, 91, 2)
-        for recorded_route in ("live", "checkpoint"):
-            with self.subTest(route=recorded_route):
-                world = ResumeWorld()
-                world.blocks.update({(4, y, 1): "stone" for y in range(90, 95)})
-                world.blocks[ore] = "iron_ore"
-                world.exposed_after[ore] = side
-                if recorded_route == "live":
-                    ex, state = world.return_and_restock()
-                else:
-                    ex, state = self.restart_with_shaft(world, route=TRAIL)
-                # Escape removed a tread and plugged the one beyond it.
-                del world.blocks[(5, 90, 0)]
-                seal = (6, 91, 0)
-                world.blocks[seal] = "cobblestone"
-
-                steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
-
-                moves = [tuple(step["pos"]) for step in steps if step["op"] == "move_to"]
-                self.assertEqual(moves, [ENTRY, TRAIL[4], (4.5, 91.0, 1.5)])
-                self.assertEqual(state.count("raw_iron"), 1)
-                self.assertEqual(world.blocks[seal], "cobblestone")
-
     def test_visible_blocked_ore_trail_skips_the_walk_and_stays_cooled_after_30s(self):
         world = ResumeWorld()
         ex, state = world.return_and_restock()

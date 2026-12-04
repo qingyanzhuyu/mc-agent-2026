@@ -3380,7 +3380,6 @@ class SmeltIron(Skill):
                     ex, state, st0, excluded=excluded.points - excluded.walk_failed, flooded_chunks=flooded_chunks,
                     exhausted_shafts=exhausted_shafts, ore_walk_radius=ore_walk_radius,
                     excluded_entry=avoid_entry, shaft=primary_route,
-                    allow_branch=not anchored_lease,
                 )
             except IronMineRouteMiss as err:
                 displaced = err
@@ -3597,9 +3596,6 @@ class SmeltIron(Skill):
             self._trip_high_shaft = high_shaft
         max_steps = _prospect_step_limit(start_y, long_trip, high_shaft=high_shaft)
         visited = {(x, z) for x, _, z in redirect_route or resume_route}
-        if resumed is not None and resumed.blocked_tail:
-            visited.update((x, z) for x, _, z in resumed.blocked_tail)
-            card_hit("C-1135", "旧铁矿阶梯确认受阻，从已核验的干燥阶梯换向，不拆封口")
         completed_steps = 0
         shaft_start_step = 0
         backtracks = 0
