@@ -127,6 +127,10 @@ def apply_window_ops(
             if "done" not in cause.extra or "failed_op" not in cause.extra:
                 raise
             completed = _completed_prefix(cause.extra, pending)
+            if (completed == 0 and len(pending) == 1 and cause.code == "no_output"
+                    and pending[0].get("op") == "take" and pending[0].get("from") == "output"):
+                # Nothing committed; the caller can check whether its batch is now empty.
+                raise
             yield rec("window_act", target=target, error_code=cause.code, error=cause.extra)
             view = yield from window_view(ex, target)
             state.refresh_inventory(ex.client)
