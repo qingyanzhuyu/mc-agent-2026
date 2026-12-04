@@ -9,6 +9,7 @@ from mcagent.skills import REGISTRY, make
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.mine_shelter import can_seal_mine
+from mcagent.skills.ore_ledger import OrePickupFull
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
@@ -157,6 +158,64 @@ class NightMiningTests(unittest.TestCase):
         self.assertGreater(len(info['mine_cells']), 1)
         self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in info['exit_plan']['seal_cells']))
         self.assertTrue(all(p[1] == world.y for p in info['mine_cells']))
+
+    def test_full_sealed_mine_declutters_then_resumes_blocked_ore_work(self):
+        for name, item in (('smelt_iron', 'raw_iron'), ('mine_diamond', 'diamond'),
+                           ('night_mine_branch', 'raw_iron')):
+            with self.subTest(work=name):
+                world, ex, state, rules = self.session(tick=16000, y=2)
+                if name == 'mine_diamond':
+                    del world.items['diamond']
+                self.seal(rules, ex, state)
+                world.st['nearest_hostile'] = {'name': 'zombie', 'dist': 8, 'pos': [0.5, 10, 0.5]}
+                state.set_status(world.status())
+                bag = world.inventory()
+                bag['items'].extend({'name': 'bread', 'count': 64, 'slot': i}
+                                    for i in range(len(bag['items']), 35))
+                junk = {'name': 'rotten_flesh', 'count': 8, 'slot': 35}
+                bag['items'].append(junk)
+                bag['empty_slots'] = 0
+                state.set_inventory(bag)
+
+                smelt = make('smelt_iron', {})
+                branch = make('night_mine_branch', {'item': 'prospect'})
+                diamond = make('mine_diamond', {'count': 4})
+                smelt._mine_scope = smelt.cooldown_key(state)
+                branch._attempted_scope = branch.cooldown_key(state)
+                diamond._mine_scope = diamond.cooldown_key(state)
+                info = state.get_sealed_shelter()
+                blocked = [(diamond, OrePickupFull(item))] if name == 'mine_diamond' else [
+                    (smelt, OrePickupFull(item) if name == 'smelt_iron'
+                     else EnvBlocked('找不到干燥出口', missing_predicate='dry_exit',
+                                     searched_volume='封口矿段', wake_on='chunk_moved')),
+                    (branch, OrePickupFull(item)),
+                ]
+                for skill, error in blocked:
+                    rules.record_environment_block(skill, error, state)
+                    if error.missing_predicate == 'dry_exit':
+                        fallback = rules._choose_shelter_work(state, state.st, info)
+                        self.assertEqual(fallback.skill and fallback.skill.name, 'night_mine_branch', fallback.reason)
+
+                choice = rules._choose_shelter_work(state, state.st, info)
+                self.assertEqual(choice.skill and choice.skill.name, 'drop_junk', choice.reason)
+
+                def drop(item, count, *, stop_on=None):
+                    self.assertEqual((item, count), ('rotten_flesh', 8))
+                    bag['items'].remove(junk)
+                    bag['empty_slots'] = 1
+                    return {'inventory': bag}
+
+                world.queue('look', {})
+                with (patch.object(world, 'inventory', return_value=bag),
+                      patch.object(world, 'drop', side_effect=drop, create=True)):
+                    drive(choice.skill, ex, state)
+                self.assertEqual(state.inventory['empty_slots'], 1)
+                self.assertTrue(state.is_in_sealed_shelter())
+                choice = rules.choose(state)
+                self.assertEqual(choice.skill and choice.skill.name, name, choice.reason)
+                for skill, error in blocked:
+                    still_blocked = rules.environment_block(skill.cooldown_key(state))
+                    self.assertIs(still_blocked, error if error.missing_predicate == 'dry_exit' else None)
 
     def enclosed_dead_end(self):
         world, ex, state, rules = self.session(

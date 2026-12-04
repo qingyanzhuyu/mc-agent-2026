@@ -70,7 +70,7 @@ from ..skills.nether_portal import (
 )
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
-from ..skills.night_mine_branch import NEARBY_BRANCH_ORE
+from ..skills.night_mine_branch import NEARBY_BRANCH_ORE, NightMineBranch
 from ..skills.barren_migration import RelocateBarrenArea
 from ..skills.night_shelter import (
     BURY_MODE, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
@@ -211,6 +211,7 @@ _PICKUP_STACK_ITEMS = {
     "mine_stone": ("cobblestone", "cobbled_deepslate"),
     "gather_wood": ALL_LOG_BLOCKS,
 }
+_ORE_PICKUP_SPACE_PREDICATES = frozenset({"iron_pickup_space", "inventory:space", "inventory_full"})
 _PRE_MINE_WOOD_MAX_BACKOFF_S = 30.0
 _LOW_HP_SHIELD_THRESHOLD = 12.0
 _FIRST_IRON_SURVEY_AFTER = 2
@@ -719,8 +720,8 @@ def _local_environment_observation(error: EnvBlocked, state: State, status: dict
         if state.inventory_dirty:
             return None
         stock = _inv_fingerprint(state.inventory)
-        if error.missing_predicate == "inventory:space":
-            return state.inventory.get("empty_slots"), stock
+        if error.missing_predicate in _ORE_PICKUP_SPACE_PREDICATES:
+            return _camp_plan.empty_slot_count(state), stock
         return stock
     if wake_on in (
         "wheat_seed_search_ready", "shelter_hard_face", "dry_ground", "health_or_clear_area", "shelter_resume_ready",
@@ -4780,6 +4781,19 @@ class RulePlanner:
                 return choice
         return None
 
+    def _choose_mine_inventory_recovery(self, state: State) -> Optional[PlanDecision]:
+        if (not self._environment_blocks or state.inventory_dirty or _camp_plan.empty_slot_count(state) != 0
+                or state.in_safe_mode or state.st.get("on_ground") is not True or not state.is_in_sealed_shelter()):
+            return None
+        for cls in (SmeltIron, NightMineBranch, MineDiamond):
+            block = self.environment_block(cls.failure_scope(cls.goal, state))
+            if block is not None and block.missing_predicate in _ORE_PICKUP_SPACE_PREDICATES:
+                if (junk := self._try_make("drop_junk", {}, state)) is not None:
+                    card_hit("C-1129", f"封口矿道内 {cls.name} 因满包挂起，就地清包")
+                    return PlanDecision(junk, "rule", "封口矿道内清包腾格，恢复采矿")
+                break
+        return None
+
     def _choose_night_mining_skill(
         self, state: State, *, diamond: Optional[tuple[Skill, Optional[str]]] = None,
         covered: bool = False, shelter: Optional[dict] = None,
@@ -4787,6 +4801,8 @@ class RulePlanner:
         """已通过夜间安全检查，优先推进已知矿道的当前钻石阶段。"""
         quota = self._post_diamond_quota(state)
         if covered and shelter is not None and shelter.get("kind") == MINE_SHELTER:
+            if (recovery := self._choose_mine_inventory_recovery(state)) is not None:
+                return recovery
             diamond_goal = self.ledger_map.get("mine_diamond", GOAL_MAP["mine_diamond"])
             needs_gear, shield_iron = self._night_iron_need(state)
             diamond_count = diamond_goal.args_dict["count"] if quota is None else quota
