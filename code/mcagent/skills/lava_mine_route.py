@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import Replan, safety_proximity_hostile
 from . import nav_control
 from .base import failure
 from .field import settle_local_status
-from .items import NAV_FAIL_CODES
+from .items import NAV_FAIL_CODES, bare
 from .landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
 from .lava_tunnel import lava_tunnel_range, lava_underground
 from .mine_return import iron_reentry_stance_safe, recorded_mine_waypoints
@@ -123,6 +123,15 @@ def _join_path(ex, pos, goals, check_context):
     return None
 
 
+def lava_work_threat_status(state: State, status: dict) -> dict:
+    """Resolve a raw Enderman sighting using the safety layer's attack evidence."""
+    raw = status.get("nearest_hostile")
+    if not isinstance(raw, dict) or bare(raw.get("name")) != "enderman":
+        return status
+    threat = safety_proximity_hostile(state, status)
+    return status if threat is raw else {**status, "nearest_hostile": threat}
+
+
 def walk_recorded_lava_route(
     ex: Executor, state: State, source: Sequence[float] | None, *,
     on_waypoint: Callable[[dict], Generator[dict, None, object]] | None = None,
@@ -178,7 +187,10 @@ def walk_recorded_lava_route(
         status = settle_local_status(ex, state) if settle else state.refresh_status(ex.client, max_age_s=0)
         check_context()
         if not iron_reentry_stance_safe(status):
-            raise Replan("复走矿道未确认安全干燥落脚")
+            checked = lava_work_threat_status(state, status)
+            if checked is status or not iron_reentry_stance_safe(checked):
+                raise Replan("复走矿道未确认安全干燥落脚")
+            card_hit("C-1156", "干燥矿道站位仅被未激怒末影人误挡，复核实际威胁后继续")
         if check_status is not None:
             check_status(status)
         return status, block_cell(feet_pos(status))

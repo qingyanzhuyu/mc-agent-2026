@@ -22,7 +22,7 @@ from .landmark_nav import (
     walk_to_landmark_anchor,
 )
 from .lava_expedition import can_depart_for_memo_lava, expedition_cooling, has_memo_lava_expedition, visit_memo_lava
-from .lava_mine_route import walk_recorded_lava_route
+from .lava_mine_route import lava_work_threat_status, walk_recorded_lava_route
 from .lava_tunnel import LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
 from .mine_return import is_underground_in_mine, recorded_mine_waypoints
 from .mine_shelter import mine_seals_intact, mine_shelter_at_stance
@@ -870,7 +870,10 @@ def try_fill_mine_lava(ex, state, status, *, sources=None, reserve_for_water=Fal
         if not _observed_mine_source(ex, source) or not _mine_source_in_reach(ex, fresh, source):
             continue
         if not safe_for_night_work(state, fresh, clear_dist=8.0):
-            return
+            checked = lava_work_threat_status(state, fresh)
+            if checked is fresh or not safe_for_night_work(state, checked, clear_dist=8.0):
+                return
+            card_hit("C-1156", "实见可达岩浆源，排除未激怒末影人误报后放行装桶")
         if state.count("bucket") > 1 and empty_slot_count(state) == 0:
             yield from drop_junk_in_place(ex, state, target_slots=1)
             fresh = state.refresh_status(ex.client, max_age_s=0)

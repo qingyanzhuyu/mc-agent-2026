@@ -62,7 +62,7 @@ from .diamond_push import (
     QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
     diamond_armor_is_optional, diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
-    iron_armor_earned, post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
+    diamond_milestone_reached, iron_armor_earned, post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
     tactical_fishing_opportunity_reason,
 )
 from .goal_environment import goal_env_rank, goal_env_scope
@@ -212,6 +212,9 @@ class GoalSpec:
             return ()
         if self.id == "netherite_armor" and not state.count("netherite_upgrade_smithing_template"):
             return ("prep_netherite_upgrade_set", FULL_DIAMOND_ARMOR)
+        if self.id == "minecraft_trials_edition" and not iron_pick_count(state):
+            if _trial_tunnel_opportunity(state, memo_for(state)):
+                return ()  # C-705: a short underground detour may still use a stone pick.
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
@@ -1015,6 +1018,7 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="discover_structure",
         skill_args=(("structure", "trial_chambers"),),
+        prereq_goals=("iron_tools",),
         done_advancements=("minecraft:adventure/minecraft_trials_edition",),
         budget_s=360.0,
         max_fails_per_ep=2,
@@ -2645,10 +2649,18 @@ def goal_opportunity_available(
         if not (type(armor) in (int, float) and 6 <= armor <= 20
                 and not state.inventory_dirty and iron_pick_count(state)):
             known = memo_for(state) if memo is None else memo
-            if not (goal.id == "minecraft_trials_edition" and _trial_tunnel_opportunity(state, known)):
-                if goal_landmarks_satisfied(goal, known, state=state):
-                    card_hit("C-638", f"暂缓已有地标的 {goal.id}：等待当前护甲值 ≥6 和铁级镐")
-                return False
+            if goal.id == "minecraft_trials_edition":
+                if _trial_tunnel_opportunity(state, known):
+                    return True
+                if (state.world_scope()[0] == "overworld" and not state.inventory_dirty
+                        and diamond_milestone_reached(state, completed_advs)
+                        and goal_landmarks_satisfied(goal, known, state=state)):
+                    # Entry requires no combat; the prerequisite still restores a missing travel pick.
+                    card_hit("C-1159", "钻石阶段的已知试炼密室仅需踏入，缺铁级镐先补镐，不等战斗护甲")
+                    return True
+            if goal_landmarks_satisfied(goal, known, state=state):
+                card_hit("C-638", f"暂缓已有地标的 {goal.id}：等待当前护甲值 ≥6 和铁级镐")
+            return False
     if goal.id == "bullseye":
         if not bullseye_opportunity_ready(state, state.snapshot(), memo if memo is not None else memo_for(state)):
             return False

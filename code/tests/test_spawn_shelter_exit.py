@@ -7,9 +7,9 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
 from mcagent.skills.sightline import block_cell
-from mcagent.skills.spawn_shelter import BuildSpawnShelter
+from mcagent.skills.spawn_shelter import BuildSpawnShelter, shelter_blueprint
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import ShelterWork, memo_for
 
 
 class _ExitWorld(GridWorld):
@@ -199,6 +199,77 @@ class SpawnShelterExitTests(unittest.TestCase):
             drive(BuildSpawnShelter(), ex, state)
         self.assertEqual(world.walks[-1], ((0, 64, 2), (0, 64, 3)))
         self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
+
+    def _build_until_exit(self, world):
+        ex, state = world.session()
+        skill = BuildSpawnShelter()
+        for _ in range(200):
+            if skill.step(ex, state):
+                break
+            if skill.last["op"] == "shelter_exit_verified":
+                return skill, ex, state
+        self.fail("no witnessed exit")
+
+    def test_complete_shell_repairs_supported_edge_and_interior_cover_after_exit(self):
+        # The shallow recess beside the apron exposes the floor's side face.
+        world = _ExitWorld(obstacles={(1, 63, 3): "air", (1, 62, 3): "stone"})
+        skill, ex, state = self._build_until_exit(world)
+
+        floor, cover = (1, 63, 2), (1, 64, 0)
+        world.blocks.update({floor: "snow", (1, 62, 2): "stone", cover: "short_grass"})
+        steps = drive(skill, ex, state)
+
+        repair = next(step for step in steps if step["op"] == "shelter_shell_repair")
+        self.assertEqual(repair["floor"], [{"pos": list(floor), "block": "snow"}])
+        self.assertEqual(repair["airspace"], [{"pos": list(cover), "block": "short_grass"}])
+        self.assertEqual(world.blocks[floor], "cobblestone")
+        self.assertNotIn(cover, world.blocks)
+        self.assertEqual(memo_for(state).get_camp(dimension="overworld")["shelter_tier"], 1)
+        self.assertEqual(block_cell(state.pos), (0, 64, 3))
+
+    def test_complete_shell_does_not_edit_water_or_unbacked_floor(self):
+        floor, below, cover = (1, 63, 2), (1, 62, 2), (1, 64, 0)
+        for material, support in (("water", "stone"), ("air", "air"), ("ice", "water")):
+            with self.subTest(material=material, support=support):
+                world = _ExitWorld()
+                skill, ex, state = self._build_until_exit(world)
+
+                world.blocks.update({floor: material, below: support, cover: "short_grass"})
+                before = len(ex.acts)
+                self.assertFalse(skill.step(ex, state))
+                self.assertEqual(skill.last["op"], "shelter_shell_unverified")
+                self.assertEqual(skill.last["confirmed"], 55)
+                self.assertEqual(skill.last["floor"], [{"pos": list(floor), "block": material}])
+                with self.assertRaisesRegex(Replan, "shell_terrain_not_verified"):
+                    drive(skill, ex, state)
+                self.assertEqual(len(ex.acts), before)
+                memo = memo_for(state)
+                self.assertIsNone(memo.get_camp(dimension="overworld"))
+                work, = memo.shelter_works(dimension="overworld", server=None)
+                self.assertEqual(len(work.confirmed), 55)
+
+    def test_resume_complete_shell_clears_obstructed_doorway_before_crossing(self):
+        center, outer = (0, 64, 0), (0, 64, 3)
+        bp = shelter_blueprint(*center)
+        shell = {*bp["wall_cells"], *bp["roof_cells"]}
+        blocked = bp["door_cells"][1]
+        world = _ExitWorld(obstacles={**dict.fromkeys(shell, "cobblestone"), blocked: "oak_leaves"})
+        world.st["pos"] = [0.5, 64.0, 3.5]
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_shelter_work(
+            ShelterWork(center, (0, 1), shell, outer, foundation_ready=True),
+            dimension="overworld", server=None,
+        )
+
+        steps = drive(BuildSpawnShelter(), ex, state)
+
+        self.assertEqual([(act, tuple(args["pos"])) for act, args in world.calls if act in ("dig", "place")],
+                         [("dig", blocked)])
+        ops = [step["op"] for step in steps]
+        self.assertLess(ops.index("dig"), ops.index("shelter_exit_verified"))
+        self.assertEqual(memo.get_camp(dimension="overworld")["shelter_tier"], 1)
+        self.assertEqual(block_cell(state.pos), outer)
 
     def test_trial_is_recoverable_even_if_skill_is_cut_at_first_place_yield(self):
         world = _ExitWorld()

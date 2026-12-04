@@ -1,6 +1,7 @@
 """Fresh geometry and bounded dry routes for Tier 1 construction."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from functools import partial
 from itertools import product
@@ -9,12 +10,16 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, bare
+from .camp_plan import is_protected_cell
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, bare, is_safe_solid_floor
 from .mining import matches_fluid
 from .nav import overlaps_player_aabb
 from .observations import observe_block
 from .reach import settle_dry_landing
-from .shelter_site import _EXIT_SUPPORT, is_clearable_cover, shelter_door_open, shelter_exit_cell_is_dry
+from .shelter_site import (
+    Cell, MAX_PAD_CELLS, MAX_TOTAL_EDITS, _EXIT_SUPPORT, is_clearable_cover,
+    shelter_door_open, shelter_exit_cell_is_dry,
+)
 from .sightline import STATION_EYE_REACH, block_cell, can_see_block, eye_pos, eye_to_block_dist, feet_pos
 from .voxel_cache import get_cached_blocks
 
@@ -104,6 +109,33 @@ def shell_order(bp):
             *sorted(bp["roof_cells"], key=outside_first))
 
 
+@dataclass
+class ShellInspection:
+    confirmed: set[Cell]
+    gaps: tuple[Cell, ...]
+    obstructed_gaps: tuple[Cell, ...]
+    floor: dict[Cell, dict]
+    airspace: dict[Cell, dict]
+
+    def details(self):
+        return {
+            "confirmed": len(self.confirmed),
+            "gaps": [list(cell) for cell in self.gaps],
+            "obstructed_gaps": [list(cell) for cell in self.obstructed_gaps],
+            **{kind: [{"pos": list(cell), "block": bare(block.get("name")) or "unknown"}
+                      for cell, block in issues.items()]
+               for kind, issues in (("floor", self.floor), ("airspace", self.airspace))},
+        }
+
+
+def _airspace_issue(block):
+    name = bare(block.get("name"))
+    # Dry fixtures (including installed doors) are not clearance targets.
+    return not dry_block(block) or (
+        name not in AIR and (is_clearable_cover(name) or not is_safe_solid_floor(block))
+    )
+
+
 def observe_shell(ex, bp):
     cx, cy, cz = bp["center"]
     shell = shell_order(bp)
@@ -112,10 +144,33 @@ def observe_shell(ex, bp):
     blocks = get_cached_blocks(ex, (*shell, *floor, *airspace, *bp["door_cells"]), force=True)
     confirmed = {cell for cell in shell if confirmed_shell_block(blocks.get(cell, {}))}
     gaps = tuple(cell for cell in shell if cell not in confirmed)
-    safe = (all(floor_is_dry(blocks.get(p, {})) for p in floor)
-            and all(dry_block(blocks.get(p, {})) for p in (*airspace, *bp["door_cells"]))
-            and all(clearable_gap(blocks.get(p, {})) for p in gaps))
-    return confirmed, gaps, safe
+    return ShellInspection(
+        confirmed, gaps, tuple(cell for cell in gaps if not clearable_gap(blocks.get(cell, {}))),
+        {cell: block for cell in floor if not floor_is_dry(block := blocks.get(cell, {}))},
+        {cell: block for cell in (*airspace, *bp["door_cells"]) if _airspace_issue(block := blocks.get(cell, {}))},
+    )
+
+
+def pad_support(cell):
+    x, y, z = cell
+    return x, y - 1, z
+
+
+def repairable_terrain_cell(cell, block):
+    return (clearable_gap(block) and bare(block.get("name")) != "sweet_berry_bush"
+            and not is_protected_cell(cell))
+
+
+def can_repair_shell_terrain(ex, inspection):
+    """Only clear dry cover or fill one-block recesses on observed dry support."""
+    floor, airspace = inspection.floor, inspection.airspace
+    if (len(floor) > MAX_PAD_CELLS or len(floor) + len(airspace) > MAX_TOTAL_EDITS
+            or any(not repairable_terrain_cell(cell, block)
+                   for cells in (floor, airspace) for cell, block in cells.items())):
+        return False
+    supports = tuple(map(pad_support, floor))
+    blocks = get_cached_blocks(ex, supports, force=True) if supports else {}
+    return all(floor_is_dry(blocks.get(cell, {})) for cell in supports)
 
 
 def repair_target(ex, source, cell, *, blocks=None):
