@@ -824,6 +824,7 @@ class MineTrailResume(NamedTuple):
     status: dict
     target: Cell | None
     route: Sequence[Cell]
+    blocked_tail: Sequence[Cell] = ()
 
 
 class IronMineRouteMiss(Replan):
@@ -905,6 +906,7 @@ def resume_iron_mine_trail(
     exhausted_shafts: Collection[tuple[int, int]], ore_walk_radius: float = 0.0,
     shaft: tuple[Cell, Cell] | None = None,
     excluded_entry: Cell | None = None,
+    allow_branch: bool = False,
 ) -> Generator[dict, None, MineTrailResume | None]:
     """Recheck a dry route to known ore or an exact (entry, bottom) pair."""
     from .mine_shaft import shaft_entry_cooling
@@ -971,7 +973,9 @@ def resume_iron_mine_trail(
         if best is None or (ore[1], entry_dist) < best:
             best, trail = (ore[1], entry_dist), candidate
     if trail is not None:
-        return (yield from _follow_iron_mine_trail(ex, state, status, trail, shaft, flooded_chunks, scope, epoch))
+        return (yield from _follow_iron_mine_trail(
+            ex, state, status, trail, shaft, flooded_chunks, scope, epoch, allow_branch=allow_branch,
+        ))
     if shaft is None or matched:  # A persisted route must not bypass the live route's cooldown.
         return None
     if log is not None and log.checkpoint_resume_after.get(shaft, 0.0) > now:
@@ -989,7 +993,8 @@ def resume_iron_mine_trail(
     trail = _MineTrail(waypoints, now, return_end=None)
     try:
         return (yield from _follow_iron_mine_trail(
-            ex, state, status, trail, shaft, flooded_chunks, scope, epoch, recovered_route=route,
+            ex, state, status, trail, shaft, flooded_chunks, scope, epoch,
+            recovered_route=route, allow_branch=allow_branch,
         ))
     finally:
         # Only expose the prefix actually verified and reached, never a guessed or blocked tail.
@@ -1003,6 +1008,7 @@ def _follow_iron_mine_trail(
     ex: Executor, state: State, status: dict, trail: _MineTrail, shaft: tuple[Cell, Cell] | None,
     flooded_chunks: Collection[tuple[int, int]], scope: tuple[str, int, int], epoch: int, *,
     recovered_route: Sequence[Cell] = (),
+    allow_branch: bool = False,
 ) -> Generator[dict, None, MineTrailResume | None]:
     from .mine_shaft import cool_shaft_entry
 
@@ -1053,13 +1059,12 @@ def _follow_iron_mine_trail(
         cool_shaft_entry(state, route[0], dimension=dim)
         card_hit("C-874", "首段铁矿阶梯受阻，在地表冷却井口并取消复走")
 
-    def check_recovered_exit(index: int) -> bool:
-        if recovered_route:
-            for begin, end in _iron_stair_runs(route, 0, index):
-                dry = _dry_reentry_cells(ex, route[begin], route[begin + 1:end + 1])
-                check_context()
-                if not dry:
-                    return False
+    def check_exit(index: int) -> bool:
+        for begin, end in _iron_stair_runs(route, 0, index):
+            dry = _dry_reentry_cells(ex, route[begin], route[begin + 1:end + 1])
+            check_context()
+            if not dry:
+                return False
         return True
 
     def approach(index: int, *, short: bool = False) -> Generator[dict, None, dict | None]:
@@ -1099,7 +1104,7 @@ def _follow_iron_mine_trail(
             status = checked_status()
             if block_cell(status["pos"]) != cur_cell:
                 return route_miss(status, cur_cell)
-            if not check_recovered_exit(i):
+            if recovered_route and not check_exit(i):
                 return route_miss(status, cur_cell)
             if recovered_route:
                 trail.return_end = i
@@ -1107,7 +1112,7 @@ def _follow_iron_mine_trail(
               and math.dist(cur, trail.waypoints[-1]) <= _IRON_BOTTOM_APPROACH_RADIUS):
             if (cur_cell[0] // 16, cur_cell[2] // 16) in flooded_chunks:
                 return None
-            dry = check_recovered_exit(len(route) - 1) and _dry_reentry_cells(ex, bottom, ())
+            dry = (not recovered_route or check_exit(len(route) - 1)) and _dry_reentry_cells(ex, bottom, ())
             check_context()
             if not dry:
                 return route_miss(status, bottom)
@@ -1121,12 +1126,26 @@ def _follow_iron_mine_trail(
                 return None
             approach_entry = True
 
+    unchecked_prefix = i if not recovered_route else 0
     for i, end in _iron_stair_runs(route, i, len(route) - 1):
         steps = route[i + 1:end + 1]
         dry = _reentry_cells_dry(ex, route[i], steps)
         check_context()
         if i == 0 and dry is False:
             return cool_blocked_entry()
+        if dry is False and allow_branch:
+            # A blocked tail is not a failed landing. Hand off only a verified route back.
+            status = checked_status()
+            if (block_cell(status["pos"]) == route[i] and _dry_reentry_cells(ex, route[i], ())
+                    and check_exit(unchecked_prefix)):
+                check_context()
+                trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S
+                trail.return_end = i
+                if not recovered_route:
+                    record_mine_trail(
+                        state, trail.waypoints[:i + 1], scope=scope, dry_descent=True, surface_entry=True,
+                    )
+                return MineTrailResume(status, None, route[:i + 1], route[i + 1:])
         if not dry:
             return route_miss(status, route[end])
         if i == 0 and approach_entry:
