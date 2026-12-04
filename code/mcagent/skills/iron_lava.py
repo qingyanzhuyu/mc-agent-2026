@@ -603,61 +603,69 @@ def _surface_lava_wait(state, status):
     )
 
 
-def _fill_recorded_mine_lava(ex, state, *, excluded=()):
-    status = state.st
-    if bare(status["dimension"]) != "overworld":
+def _fill_underground(ex, state, sources=None):
+    """Use recorded treads before cutting, then share one short-tunnel budget."""
+    if bare(state.st["dimension"]) != "overworld":
         return False
-    memo = memo_for(state)
-    entries = memo.query("lava_source", dimension="overworld", origin=status)
-    for entry in entries:
-        source = entry.pos
-        if entry.block != "lava" or source[1] >= SURFACE_LAVA_MIN_Y or source in excluded:
-            continue
-        if not (yield from walk_recorded_lava_route(ex, state, source)):
-            continue
-        if (yield from try_fill_mine_lava(ex, state, state.st, sources=(source,))):
-            card_hit("C-1077", "沿已记录矿道抵达地下岩浆源并装桶")
-            return True
-        if not _observed_mine_source(ex, source):
-            continue
-        if (yield from _fill_underground(ex, state, state.st, (source,), remembered=False)):
-            card_hit("C-1077", "沿旧矿道接近地下岩浆，走完最后短段并装桶")
-            return True
-    return False
+    tunnel = None
+    tunnel_spent = False
+    found = False
+    tried = set()
 
-
-def _fill_underground(ex, state, status, sources, *, remembered=True):
     def bucket_site(pose, source):
         if _lava_source(_observe(ex, source, force=True)) and _mine_source_in_reach(ex, pose, source):
             return True
         return None
 
-    tunnel = LavaTunnel(ex, state, status)
-    found = False
-    try:
-        tried = set()
-        for source in underground_lava_sources(ex, state, status, sources, allow_cauldron=True):
-            tried.add(source)
-            found = True
+    def fill_from_tunnel(source):
+        nonlocal tunnel, tunnel_spent
+        if tunnel_spent:
+            return False
+        if tunnel is None:
+            tunnel = LavaTunnel(ex, state, state.st)
+        try:
             arrival = yield from tunnel.approach(source, bucket_site, require_retreat=False)
-            if arrival is None:
-                continue
-            pose, _ = arrival
-            if _observed_mine_source(ex, source):
-                if (yield from try_fill_mine_lava(ex, state, pose, sources=(source,))):
-                    card_hit("C-991", "地下短巷道末端就地装到岩浆桶")
-                    return True
-                continue
-            if lava_at_stance_edge(ex, pose) or not empty_slot_count(state) and state.count("bucket") > 1:
-                continue
-            yield from _fill_source(ex, state, source, underground=True)
-            return True
-    except LavaTunnelMiss:
-        pass
-    if not remembered:
-        return False
-    if (yield from _fill_recorded_mine_lava(ex, state, excluded=tried)):
+        except LavaTunnelMiss:
+            tunnel_spent = True
+            return False
+        if arrival is None:
+            return False
+        pose, _ = arrival
+        if _observed_mine_source(ex, source):
+            if (yield from try_fill_mine_lava(ex, state, pose, sources=(source,))):
+                card_hit("C-991", "地下短巷道末端就地装到岩浆桶")
+                return True
+            return False
+        if lava_at_stance_edge(ex, pose) or not empty_slot_count(state) and state.count("bucket") > 1:
+            return False
+        yield from _fill_source(ex, state, source, underground=True)
         return True
+
+    memo = memo_for(state)
+    for entry in memo.query("lava_source", dimension="overworld", origin=state.st):
+        source = entry.pos
+        if entry.block != "lava" or source[1] >= SURFACE_LAVA_MIN_Y:
+            continue
+        if not (yield from walk_recorded_lava_route(ex, state, source)):
+            continue
+        if not _observed_mine_source(ex, source):
+            continue
+        found = True
+        if (yield from try_fill_mine_lava(ex, state, state.st, sources=(source,))):
+            card_hit("C-1077", "沿已记录矿道抵达地下岩浆源并装桶")
+            return True
+        tried.add(source)
+        if not tunnel_spent:
+            card_hit("C-1077", "先沿旧矿道接近已记忆的岩浆，再尝试最后短段")
+            if (yield from fill_from_tunnel(source)):
+                return True
+
+    if sources is None:
+        return False  # Caller is still evaluating surface options.
+    for source in underground_lava_sources(ex, state, state.st, sources, allow_cauldron=True):
+        found = True
+        if source not in tried and (yield from fill_from_tunnel(source)):
+            return True
     _LOCAL_MISS[state] = (_scan_region(state, state.st), monotonic())
     if not found and (pause := _surface_lava_wait(state, state.st)) is not None:
         raise pause
@@ -905,7 +913,7 @@ class FillLavaBucket(Skill):
                                             sources=(p for p in sources if eye_to_block_dist(status, p) <= DIG_EYE_REACH))):
                 return
             if underground or lava_underground(state, ex):
-                yield from _fill_underground(ex, state, status, sources)
+                yield from _fill_underground(ex, state, sources)
                 return
             if (underground_lava_site(ex, state, status)
                     and (yield from _fill_underground_lava(ex, state, status, sources))):
@@ -917,7 +925,7 @@ class FillLavaBucket(Skill):
             anchor = None
             if choice is None:
                 before = status["pos"]
-                if (yield from _fill_recorded_mine_lava(ex, state)):
+                if (yield from _fill_underground(ex, state)):
                     return
                 status = state.st
                 if status["pos"] != before and lava_underground(state, ex):
@@ -934,7 +942,7 @@ class FillLavaBucket(Skill):
                         raise Replan("接近岩浆地标时维度变化，应重新搜索")
                     sources = _resolve_lava_sources(ex, blocks)
                     if lava_underground(state, ex):
-                        yield from _fill_underground(ex, state, status, sources)
+                        yield from _fill_underground(ex, state, sources)
                         return
                     sources = [cell for cell in sources if dimension != "overworld" or cell[1] >= SURFACE_LAVA_MIN_Y]
                     choice = _choose_approach(ex, status, start, sources)

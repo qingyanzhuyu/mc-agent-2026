@@ -34,6 +34,7 @@ MAX_BUDGET_S: float = 1800.0
 _FORBIDDEN_KEYS: frozenset[str] = frozenset({"pos", "x", "y", "z", "entity_id"})
 _DISCOUNT_HORIZON_S = 600.0
 _UNMET_PREREQ_DISCOUNT = 0.85
+_PORTAL_SKILL_COOLDOWN = "portal_skill_cooldown"
 _OPPORTUNITY_WAKE = {
     "safely_harvest_honey": ("site_seen:bee_nest", "bee_nest"),
     "wax_on": ("site_seen:bee_nest", "bee_nest"),
@@ -349,6 +350,11 @@ def _objective_suspension(
     skill, reason = probe.expand_objective_skill(state, record_env_miss=record_env_miss)
     # A survival-only fallback is not a step that advances this objective.
     if skill is None or probe._last_selected_goal_id is None:
+        cooldown = probe._last_expand_cooldown
+        if (goal.id in goals_mod.PORTAL_CHAIN_GOALS and cooldown is not None
+                and cooldown[0] in goals_mod.PORTAL_CHAIN_GOALS
+                and 0 < cooldown[1] <= goals_mod.PORTAL_ARMOR_RETRY_S):
+            return SuspendedGoalInfo(goal.id, goal.title, goal.score, "cooldown", _PORTAL_SKILL_COOLDOWN, reason)
         return cannot_expand(reason)
     return None
 
@@ -585,6 +591,18 @@ def collect_objective_candidates(
             env_retry=any(goal_env_rank(memo, scope, node.id, state) == GoalEnvRank.RETRY_LAST for node in chain),
             side_trip=side_trip, core_step_roi=core_step_roi, step_id=probe._last_selected_goal_id,
         ))
+    if focus_ids is None and state.world_scope()[0] == "overworld" and goals_mod.obsidian_pick_ready(state):
+        cooling = any(info.missing_predicate == _PORTAL_SKILL_COOLDOWN for info in suspended)
+        portal_ready = any(c.step_id in goals_mod.PORTAL_CHAIN_GOALS for c in eligible)
+        if cooling or portal_ready:
+            armor = next((c for c in eligible if c.goal_id == FULL_DIAMOND_ARMOR), None)
+            if armor is not None:
+                eligible.remove(armor)
+                why = "下界链仅短冷却，暂不转挖全套钻甲" if cooling and not portal_ready else "优先推进黑曜石和下界门"
+                suspended.append(SuspendedGoalInfo(
+                    armor.goal_id, armor.title, armor.score, "portal_chain_changed", "portal_before_armor", why,
+                ))
+                card_hit("C-1077", why)
     core_candidates = [
         c for c in eligible if c.goal_id not in QUICK_OPPORTUNITY_GOALS and not c.env_retry
         and not (direct_end_entry and c.goal_id == "enter_the_end")

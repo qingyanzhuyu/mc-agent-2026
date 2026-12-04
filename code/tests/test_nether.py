@@ -1638,6 +1638,7 @@ class PortalTests(unittest.TestCase):
         memo_for(state).set_camp([0, 64, 0], chest=chest, shelter_tier=1)
         observe_camp_deposit_access(ex, state)
         planner = RulePlanner()
+        planner._portal_step_cooling(GOAL_MAP["enter_the_nether"], state)
         supplement, reason, _ = planner._apply_nether_preflight(state, "build_and_enter_portal", {})
         self.assertIsNotNone(supplement, reason)
         self.assertEqual(supplement.name, "manage_camp_chest")
