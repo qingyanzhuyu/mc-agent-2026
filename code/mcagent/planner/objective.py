@@ -312,7 +312,7 @@ def _unavailable_opportunity_suspension(
     goal: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
 ) -> Optional[SuspendedGoalInfo]:
     # These readiness checks run before the normal chain suspension pass.
-    if goal.id in ("lava_bucket", "enchant_item"):
+    if goal.id in ("lava_bucket", "enchant_item", "use_lodestone"):
         return _local_opportunity_suspension(goal, goal, state, status, memo)
     return None
 

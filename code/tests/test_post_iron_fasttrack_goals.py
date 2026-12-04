@@ -4,7 +4,10 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop.bed_dispatch import choose_spawn_bed_priority
-from mcagent.loop.goals import GOAL_MAP, is_goal_achieved, rank_actionable_goals, survival_readiness_multiplier
+from mcagent.loop.goals import (
+    GOAL_MAP, effective_goal_cost, goal_opportunity_available, is_goal_achieved, rank_actionable_goals,
+    survival_readiness_multiplier,
+)
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.planner.objective import Objective, collect_objective_candidates
 from mcagent.skills.base import _COOLDOWN
@@ -234,6 +237,56 @@ class PostIronFastTrackTests(unittest.TestCase):
                 self.assertEqual(step.path_cost, 50.0)
         _, state = self.world({"iron_ingot": 3, "stick": 2}).session()
         self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 1.0)
+
+    def test_funded_lodestone_bypasses_zero_hit_telemetry_and_dispatches(self):
+        goal = GOAL_MAP["use_lodestone"]
+        telemetry = {goal.id: {"episodes": 20, "hits": 0}}
+        base = {"iron_pickaxe": 1, "diamond_pickaxe": 1, "iron_ingot": 6, "redstone": 1,
+                "crafting_table": 1, "furnace": 1, "coal": 2}
+        planner = self.planner(goal.id, completed=(_IRON_TOOLS,)).for_objective(goal.id)
+        for cobble, ready in ((7, False), (11, True)):
+            with self.subTest(cobble=cobble):
+                _, state = self.world(base | {"cobblestone": cobble}).session()
+                self.assertEqual(effective_goal_cost(goal, telemetry, state=state), 35.0 if ready else 960.0)
+                if ready:
+                    candidates, _ = collect_objective_candidates(
+                        state, ledger=planner.ledger, focus_goals=goal.id, telemetry=telemetry,
+                        completed_advs=(_SMELTED, _IRON_TOOLS), min_verified="live",
+                    )
+                    candidate, = candidates
+                    self.assertEqual(candidate.goal_id, goal.id)
+                    self.assertEqual(candidate.est_remaining_cost_s, 35.0)
+                    step, = rank_actionable_goals(state, (goal,), telemetry=telemetry)
+                    self.assertEqual(step.roi, round(15 / 35, 4))
+                    self.assert_next_skill(planner, state, "attune_lodestone")
+                else:
+                    self.assertIsNone(planner.expand_objective_skill(state)[0])
+
+    def test_lodestone_starts_from_a_known_boxed_compass_not_random_chests(self):
+        goal = GOAL_MAP["use_lodestone"]
+        planner = self.planner(goal.id, completed=(_IRON_TOOLS,)).for_objective(goal.id)
+        _, state = self.world({"iron_pickaxe": 1, "lodestone": 1}).session()
+        memo = memo_for(state)
+        chest = (2, 64, 0)
+        memo.record_chest(chest, role="camp", items={"stick": 2})
+        self.assertFalse(goal_opportunity_available(goal, state, memo=memo))
+        memo.record_chest(chest, role="camp", items={"compass": 1})
+        self.assertTrue(goal_opportunity_available(goal, state, memo=memo))
+        skill = self.assert_next_skill(planner, state, "manage_camp_chest")
+        self.assertEqual((skill.args["item"], skill.args["count"]), ("compass", 1))
+        memo.invalidate_chest(chest, reason="missing_block")
+        self.assertIsNone(planner.expand_objective_skill(state)[0])
+
+    def test_lodestone_only_keeps_incomplete_ore_budget_in_a_safe_worksite(self):
+        goal = GOAL_MAP["use_lodestone"]
+        for iron, redstone, hostile, available in (
+            (4, 1, None, False), (5, 0, None, False), (5, 1, None, True), (5, 1, {"dist": 3}, False),
+        ):
+            with self.subTest(iron=iron, redstone=redstone, hostile=hostile):
+                _, state = self.world(
+                    {"iron_pickaxe": 1, "iron_ingot": iron, "redstone": redstone}, nearest_hostile=hostile,
+                ).session()
+                self.assertEqual(goal_opportunity_available(goal, state), available)
 
     def test_betsy_ranks_above_comparable_work_with_target_materials_or_arrow(self):
         betsy = GOAL_MAP["ol_betsy"]

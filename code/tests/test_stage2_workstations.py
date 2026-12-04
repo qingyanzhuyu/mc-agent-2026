@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 import mcagent.skills  # noqa: F401
 from mcagent.client import ApiError
