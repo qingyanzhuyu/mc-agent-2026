@@ -862,6 +862,49 @@ class FoodAndNightIronTests(unittest.TestCase):
                 )
                 self.assertEqual(rules._choose_night_mine_wait(state).idle_wake_on, "day")
 
+    def test_night_mine_wait_releases_blocked_iron_prospecting_only_after_local_work(self):
+        for case, pick, helmet, stock, wake_on, leaves in (
+            ("copper_and_armor", "copper_pickaxe", True, {}, "chunk_moved", True),
+            ("stone_and_shield", "stone_pickaxe", False, {"shield": 1}, "chunk_moved", True),
+            ("unprotected", "copper_pickaxe", False, {"copper_helmet": 1}, "chunk_moved", False),
+            ("iron_input", "copper_pickaxe", True, {"raw_iron_block": 1}, "chunk_moved", False),
+            ("iron_lease", "copper_pickaxe", True, {}, "chunk_moved", False),
+            ("raw_copper", "copper_pickaxe", True, {"raw_copper": 3}, "chunk_moved", False),
+            ("copper_ingots", "copper_pickaxe", True, {"copper_ingot": 8}, "chunk_moved", False),
+            ("other_wake", "copper_pickaxe", True, {}, "inventory_changed", False),
+        ):
+            with self.subTest(case=case):
+                world = GridWorld(pos=(0.5, 16.0, 0.5), items={
+                    pick: 1, "cobblestone": 284, "oak_log": 2, "cooked_mutton": 3, **stock,
+                })
+                world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
+                _, state = world.session()
+                if helmet:
+                    state.set_inventory({**world.inventory(), "armor": {
+                        "head": {"name": "copper_helmet", "count": 1, "slot": 5},
+                    }})
+                memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=16, lowest_pos=(0, 16, 0))
+                rules = RulePlanner(ledger=(GOAL_MAP["smelt_iron"],))
+                self.assertEqual(rules._choose_night_mine_wait(state).idle_wake_on, "day")
+                rules.record_environment_block(
+                    make("smelt_iron", {"count": 3}),
+                    EnvBlocked("当前区块没有暴露铁矿", missing_predicate="exposed_iron",
+                               searched_volume="nearby", wake_on=wake_on),
+                    state,
+                )
+                if case == "iron_lease":
+                    lease_book_for(state).register_lease(
+                        (2, 16, 0), input_item="raw_iron", count=3, consumer="smelt_iron",
+                        ready_at=time.monotonic() + 20,
+                    )
+                wait = rules._choose_night_mine_wait(state)
+                if leaves:
+                    self.assertIsNone(wait)
+                    self.assert_dispatch(rules.choose(state), "return_to_surface")
+                else:
+                    self.assertIsNotNone(wait)
+                    self.assertEqual(wait.idle_wake_on, "day")
+
     def test_night_fallback_does_not_stockpile_iron_after_pick_and_armor(self):
         make("craft_iron_gear", {"item": "shield"}).mark_failed(cooldown_s=60)
         for stock in ({"shield": 1}, {"iron_ingot": 1, "oak_planks": 6}, {"oak_planks": 5}):

@@ -5297,6 +5297,14 @@ class RulePlanner:
                         and not is_goal_achieved(iron, state, self.completed_advancements)):
                     card_hit("C-941", "采钻需换区块且无核心炉务，跳过矿道等天亮")
                     return None
+            if (pick not in IRON_OR_BETTER_PICKS
+                    and (block := self.environment_block(SmeltIron.goal)) is not None
+                    and block.wake_on == "chunk_moved"
+                    and (has_equipped_armor(state) or state.count("shield"))
+                    and not SmeltIron.has_furnace_work(state)
+                    and not (state.count("raw_copper") or state.count("copper_ingot"))):
+                card_hit("C-1142", "石镐或铜镐探铁需换区块且无待处理铁铜料，跳过矿道等天亮")
+                return None
             card_hit("C-242", "安全矿道圆石已足，原地等待而非外迁")
             return PlanDecision(None, "idle", "夜间圆石库存已足，留在矿道等待就地作业", idle_wake_on="day")
         return None
