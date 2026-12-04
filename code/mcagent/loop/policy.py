@@ -79,7 +79,7 @@ from ..skills.night_shelter import (
     should_open_shelter,
     _CAP_BLOCK_ORDER,
 )
-from ..skills.ocean_departure import DepartOceanSpawn
+from ..skills.ocean_departure import DepartOceanSpawn, OceanDepartureBlocked
 from ..skills.pick_budget import (
     IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, bucket_kit_priority, iron_pick_count, iron_pick_replacement_due,
     iron_pick_replacement_urgent, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
@@ -935,6 +935,9 @@ class _EnvironmentBlock:
             # within the same apparent open window without a phase change.
             return replace(failure, observation=phase) if phase is not None and phase != previous else failure
         wake_on = error.wake_on
+        if isinstance(error, OceanDepartureBlocked):
+            self.pending_in_scope = error.covers(state, status)
+            return None if error.expired() else failure
         if isinstance(error, CanopyLogRouteBlocked):
             if error.landed_outside(state, status):
                 if not read_only:
@@ -2604,6 +2607,10 @@ class RulePlanner:
     def _choose_ocean_departure(self, state: State, *, allow_islet_recovery: bool = False) -> Optional[PlanDecision]:
         skill = self._try_make(DepartOceanSpawn.name, {}, state)
         if skill is not None and not DepartOceanSpawn.confirmed_block(state, allow_islet_recovery=allow_islet_recovery):
+            if (blocked := DepartOceanSpawn.repeated_dispatch_block(state)) is not None:
+                block = self._environment_blocks[skill.attempted_scope] = _EnvironmentBlock(self._clock)
+                block.record(_EnvironmentFailure.observe(blocked, state, state.snapshot(), now=self._clock()))
+                return None  # Keep evaluating the existing land work and exploration alternatives.
             return PlanDecision(skill, "rule", "确认海上落脚点或未完成航程，离岛寻岸", environment_recovery=True)
         return None
 
