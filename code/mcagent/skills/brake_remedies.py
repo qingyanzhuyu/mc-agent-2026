@@ -37,6 +37,7 @@ _OWNED = WeakKeyDictionary()
 _LOCAL_ERRORS = {
     "err_assertion", "place_failed", "no_support", "blocked_by_self", "out_of_reach", "protected_region",
     "unreachable_recent", "path_not_found", "stalled", "stalled_early", "target_solid", "no_window", "window_timeout",
+    "dig_unconfirmed",
 }
 
 
@@ -136,7 +137,10 @@ def _one_action(state, op, cell, call, **fields):
     except (ApiError, Replan) as err:
         if not _local_error(err):
             raise
-        yield rec(op, pos=list(cell), error_code=failure(err)[0], **fields)
+        code, _ = failure(err)
+        if code.lower() == "dig_unconfirmed":
+            card_hit("C-1035", "挖掘未获确认，记作单格失败而非中断补救")
+        yield rec(op, pos=list(cell), error_code=code, **fields)
         return None
     yield rec(op, result, pos=list(cell), **fields)
     _receipt_ok(result)
@@ -343,8 +347,10 @@ def _clear_leaf_cover(ex, state, stance, st, cell, read, *, is_canopy):
     card_hit("C-819", "原地清除脚格薄雪或干燥地被，再复核落点或垫块视线")
     cleared = yield from _one_action(state, "dig", cell, lambda: ex.dig(
         list(cell), collect=False, tool="hand", stop_on=_STOP, retries=0), reason="remedy_leaf_cover")
+    if not cleared:
+        return None
     st = stance.fresh()
-    if not cleared or not st or block_cell(st["pos"]) != cell:
+    if not st or block_cell(st["pos"]) != cell:
         return None
     read = _observe(ex)
     if _name(read(cell)) not in _AIR or not _walkable(read, cell, is_canopy=is_canopy):
@@ -427,9 +433,11 @@ def _leaf_perch_paths(state, read, here, *, allow_cell, is_canopy):
 def _pad_or_find_leaf_drop(ex, state, stance, st, here, pad, *, allow_cell, is_canopy):
     # Prefer a shorter drop to placing a block and returning across the canopy.
     read = _observe(ex)
-    pad_plan = ((), False) if _can_place(ex, st, pad, read) else None
+    pad_plan = ((), False) if pad is not None and _can_place(ex, st, pad, read) else None
     for path in _leaf_perch_paths(state, read, here, allow_cell=allow_cell, is_canopy=is_canopy):
         perch = path[-1]
+        if pad is None and _name(read(perch)) not in _AIR:
+            continue  # A failed cover clear needs an uncovered exit, not another blocked stance.
         exit_perch = _standing(read, perch)
         if not exit_perch and not is_protected_cell(_above(perch, -1)):
             floor = _drop_floor(read, perch)
@@ -437,7 +445,7 @@ def _pad_or_find_leaf_drop(ex, state, stance, st, here, pad, *, allow_cell, is_c
                           and _drop_support(_name(read(floor)), is_canopy))
         if exit_perch:
             break
-        if pad_plan is None:
+        if pad is not None and pad_plan is None:
             perched = {**st, "pos": cell_point(perch)}
             if _can_place(ex, perched, pad, read):
                 pad_plan = path, False
@@ -459,7 +467,8 @@ def _pad_or_find_leaf_drop(ex, state, stance, st, here, pad, *, allow_cell, is_c
         if not (yield from _move(ex, state, stance, dest, is_canopy=is_canopy)):
             return False
     if exit_perch:
-        card_hit("C-819", "原列落差过大，换到已确认实底或可短降的邻格")
+        if pad is not None:
+            card_hit("C-819", "原列落差过大，换到已确认实底或可短降的邻格")
         return True  # Replan the descent from this perch, not from the original leaf.
     if not (fresh := stance.fresh()):
         return False
@@ -496,10 +505,17 @@ def leaf_descent(ex, state, *, allow_cell=None, is_canopy=_leaf):
         if _name(read(_above(here, 1))) not in _AIR:
             return False
         if _name(read(here)) not in _AIR:
-            st = yield from _clear_leaf_cover(ex, state, stance, st, here, read, is_canopy=is_canopy)
-            if not st:
-                return False
+            cleared = yield from _clear_leaf_cover(ex, state, stance, st, here, read, is_canopy=is_canopy)
             read = _observe(ex)
+            if not cleared:
+                st = stance.fresh()
+                if (not st or block_cell(st["pos"]) != here or not _walkable(read, here, is_canopy=is_canopy)
+                        or not (yield from _pad_or_find_leaf_drop(
+                            ex, state, stance, st, here, None, allow_cell=allow_cell, is_canopy=is_canopy))):
+                    return False
+                card_hit("C-1035", "脚格地被未清除，改走已核实的无覆盖出口")
+                continue  # Leave the uncleared column intact; replan from the dry exit.
+            st = cleared
         floor = _drop_floor(read, here)
         if floor is not None and not _drop_support(_name(read(floor)), is_canopy):
             return False

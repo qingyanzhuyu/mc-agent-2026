@@ -10,7 +10,8 @@ from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.action_cell_backoff import attempt_cell_action, cell_action_blocked
 from mcagent.skills.base import failure, rec
 from mcagent.skills.brake_remedies import (
-    dig_in_shelter_fallback, leaf_descent, place_own_station, reclaim_own_station, secure_footing,
+    _clear_leaf_cover, _leaf, _observe, _Stance, dig_in_shelter_fallback, leaf_descent,
+    place_own_station, reclaim_own_station, secure_footing,
 )
 from mcagent.skills.diamond_site import _standing
 from mcagent.skills.furnace_lease import lease_book_for
@@ -337,6 +338,38 @@ class FootingAndCanopyRemedyTests(unittest.TestCase):
         self.assertEqual(world.landings, [68])
         self.assertEqual(world.blocks[pad], "cobblestone")
         self.assertTrue(_standing(ex, (0, 68, 0)))
+
+    def test_unconfirmed_snow_clear_returns_none_and_backs_off_the_cell(self):
+        here = (0, 69, 0)
+        world = _CanopyWorld(pos=(0.5, 69.0, 0.5),
+                             blocks={here: "snow", (0, 68, 0): "spruce_leaves"},
+                             properties={here: {"layers": 1}})
+        ex, state = world.session()
+        stance = _Stance(ex, state)
+        with (patch.object(world, "dig", side_effect=ApiError("dig_unconfirmed")) as dig,
+              patch("mcagent.skills.action_cell_backoff.monotonic", return_value=10.0)):
+            for blocked in (False, False, True):
+                self.assertIsNone(_drive_result(_clear_leaf_cover(
+                    ex, state, stance, stance.fresh(), here, _observe(ex), is_canopy=_leaf), ex))
+                self.assertEqual(cell_action_blocked(state, "dig", here), blocked)
+            self.assertIsNone(_drive_result(_clear_leaf_cover(
+                ex, state, stance, stance.fresh(), here, _observe(ex), is_canopy=_leaf), ex))
+            self.assertEqual(dig.call_count, 3)
+        self.assertEqual(world.blocks[here], "snow")
+
+    def test_descend_canopy_takes_dry_step_when_snow_clear_is_unconfirmed(self):
+        here, leaf, exit_cell = (0, 69, 0), (0, 68, 0), (1, 70, 0)
+        world = _CanopyWorld(pos=(0.5, 69.0, 0.5),
+                             blocks={here: "snow", leaf: "spruce_leaves", (-1, 69, 0): "spruce_leaves",
+                                     (1, 69, 0): "stone"},
+                             properties={here: {"layers": 1}})
+        ex, state = world.session()
+        with patch.object(world, "dig", side_effect=ApiError("dig_unconfirmed")):
+            steps = drive(make("descend_canopy", {}), ex, state)
+        self.assertEqual([(step["op"], step.get("error_code")) for step in steps],
+                         [("dig", "dig_unconfirmed"), ("move_to", None)])
+        self.assertEqual(tuple(map(floor, world.st["pos"])), exit_cell)
+        self.assertEqual(world.blocks[leaf], "spruce_leaves")
 
     def test_without_pad_support_walk_to_neighbor_with_short_drop_to_ground(self):
         here, neighbor = (0, 69, 0), (0, 69, 1)
