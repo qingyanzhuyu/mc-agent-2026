@@ -1,5 +1,6 @@
 """Known-village dispatch, observed trade, supplies and daytime respawn binding."""
 from copy import deepcopy
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.t2_workstations import BrewPotion, TradeVillager
 from mcagent.skills.testing import drive
+from mcagent.skills.village_run import VillageRun
 from mcagent.skills.world_memo import memo_for
 from test_village_trade import VillageWorld, offer
 
@@ -82,7 +84,119 @@ class ChecklistWorld(VillageWorld):
         return ex, state, memo
 
 
+class RelayWorld(ChecklistWorld):
+    chest = (193, 64, 0)
+    hay = (194, 64, 2)
+    bell = (195, 64, 1)
+
+    def __init__(self):
+        super().__init__()
+        self.st["pos"] = [145.5, 64, 0.5]
+        self.blocks.pop(VILLAGE)
+        self.blocks.pop(LOOT_CHEST)
+        for x in range(140, 149):
+            self.blocks.pop((x, 64, 3))
+        self.blocks.update({self.chest: "chest", self.hay: "hay_block", self.bell: "bell"})
+        self.chests[self.chest] = self.chests.pop(LOOT_CHEST)
+
+    def start_checklist(self, *, witnessed=True):
+        ex, state, memo = self.start()
+        run = VillageRun(ex, state, tuple(self.st["pos"]))
+        run.witnessed = witnessed
+        return ex, state, memo, run
+
+
 class VillageRunTests(unittest.TestCase):
+    def test_checklist_relays_from_camp_chests_to_memo_chest_48_blocks_away(self):
+        world = RelayWorld()
+        ex, state, memo, run = world.start_checklist()
+        memo.record_station("chest", CAMP_CHEST)
+        memo.record_station("chest", world.chest)
+        drive(run.finish_checklist(), ex)
+
+        self.assertEqual([c["pos"] for op, c in world.calls if op == "chest_view"], [world.chest])
+        self.assertEqual([tuple(c["pos"]) for op, c in world.calls if op == "dig"], [world.hay])
+        self.assertEqual((state.count("obsidian"), state.count("hay_block")), (4, 1))
+        self.assertNotIn("place", ex.acts)
+
+    def test_missing_hay_uses_static_landmark_not_nearer_entity_pin(self):
+        world = RelayWorld()
+        world.blocks[LOOT_CHEST] = "chest"
+        world.chests[LOOT_CHEST] = {"bread": 1}
+        ex, state, memo, run = world.start_checklist()
+        memo.record_landmark("village", (168, 64, 0))
+        memo.record_landmark("village", world.hay, meta={"block": "hay_block"})
+        drive(run.finish_checklist(), ex)
+
+        self.assertEqual([c["pos"] for op, c in world.calls if op == "chest_view"], [LOOT_CHEST, world.chest])
+        self.assertEqual((state.count("bread"), state.count("obsidian"), state.count("hay_block")), (3, 4, 1))
+
+    def test_unwitnessed_visit_uses_bell_pin_but_requires_live_village_evidence(self):
+        for live in (True, False):
+            with self.subTest(live=live):
+                world = RelayWorld()
+                world.blocks.pop(world.hay)
+                if not live:
+                    world.blocks.pop(world.bell)
+                ex, state, memo, run = world.start_checklist(witnessed=False)
+                memo.record_landmark("village", world.bell, meta={"block": "bell"})
+                drive(run.finish_checklist(), ex)
+
+                self.assertIn("move_to", ex.acts)
+                self.assertEqual(state.count("obsidian"), 4 if live else 0)
+
+    def test_camp_and_out_of_range_pins_do_not_start_relay(self):
+        world = RelayWorld()
+        ex, state, memo, run = world.start_checklist()
+        distant_camp_chest = (192, 64, -2)
+        memo.set_camp((192, 64, -4), chest=distant_camp_chest)
+        memo.set_respawn_bed((4, 64, 0), (3, 64, 0), "white_bed")
+        world.blocks.pop(CAMP_CHEST)
+        world.blocks.pop(CAMP_HALF)
+        memo.record_station("chest", distant_camp_chest)
+        memo.record_landmark("village", (210, 64, 0), meta={"block": "lectern"})
+        drive(run.finish_checklist(), ex)
+        self.assertEqual(ex.acts, [])
+
+    def test_relay_shares_deadline_with_rescan(self):
+        world = RelayWorld()
+        ex, state, memo, run = world.start_checklist()
+        memo.record_station("chest", world.chest)
+        memo.set_respawn_bed((4, 64, 0), (3, 64, 0), "white_bed")
+        clock = monotonic()
+        move = world.move_to
+
+        def slow_hop(*args, **kwargs):
+            nonlocal clock
+            result = move(*args, **kwargs)
+            if world.st["pos"][0] > 181:
+                clock += 61
+            return result
+
+        world.move_to = slow_hop
+        with patch("mcagent.skills.village_supplies.monotonic", side_effect=lambda: clock):
+            drive(run.finish_checklist(), ex)
+        self.assertGreater(world.st["pos"][0], 181)
+        self.assertEqual(set(ex.acts), {"move_to"})
+        self.assertEqual((state.count("obsidian"), state.count("hay_block")), (0, 0))
+
+    def test_relay_stops_at_first_hop_when_daylight_ends(self):
+        world = RelayWorld()
+        ex, state, memo, run = world.start_checklist()
+        memo.record_station("chest", world.chest)
+        move = world.move_to
+
+        def night_after_hop(*args, **kwargs):
+            receipt = move(*args, **kwargs)
+            world.night()
+            return receipt
+
+        world.move_to = night_after_hop
+        with self.assertRaises(Replan):
+            drive(run.finish_checklist(), ex)
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertEqual((state.count("obsidian"), state.count("hay_block")), (0, 0))
+
     def test_visit_trades_existing_stock_loots_noncamp_chest_and_binds_day_bed(self):
         world = ChecklistWorld()
         world.st["health"] = 14
