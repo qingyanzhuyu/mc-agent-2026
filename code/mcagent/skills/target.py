@@ -18,6 +18,7 @@ from .field import _cell, _observed_block, _standable_cell, move_local, scan_blo
 from .items import AIR, bare
 from .registry import register
 from .sightline import STATION_EYE_REACH, eye_pos, eye_to_block_dist, feet_pos, ray_clear_to_point
+from .voxel_cache import voxel_cache_for
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .world_memo import memo_for
 
@@ -27,6 +28,7 @@ _TARGET = "target"
 _CRAFTABLE = {_TARGET, "hay_block", "bow", "arrow"}
 _MIN_RANGE = 31  # 判据为 30，留 1 格给触面位置和读数舍入。
 _MAX_RANGE = 38
+_MAX_LANE_HEIGHT_DELTA = 6
 _SCAN_RADIUS = 40
 _LIMIT = 6
 _STRIDE = 5
@@ -73,11 +75,24 @@ def _stored_targets(state, status, memo):
             yield role if camp.get("chests") else None, cell
 
 
+def _reusable_target(state, status, memo):
+    if next(_stored_targets(state, status, memo), None) is not None:
+        return True
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    # 缓存只用于放行；实际射位仍由 _prepare_lane 重新观测。
+    return bool(voxel_cache_for(state).observed_positions(
+        {_TARGET}, origin=origin, radius=_SCAN_RADIUS, dimension=status.get("dimension") or "overworld", after=0,
+    ))
+
+
 def bullseye_target_ready(state, status, memo) -> bool:
     if state.count(_TARGET):
         return True
     return (not _craft_plan(state, {_TARGET: 1}, _CRAFTABLE).missing
-            or next(_stored_targets(state, status, memo), None) is not None)
+            or _reusable_target(state, status, memo))
 
 
 def _withdraw_target(ex, state):
@@ -143,6 +158,7 @@ def _range_ok(feet, aim):
 
 
 def _step_clear(ex, start, end):
+    # _standable_cell 已允许脚边的 PASSABLE_COVER，仍要求实心支撑。
     if (abs(start[0] - end[0]) + abs(start[2] - end[2]) != 1
             or abs(start[1] - end[1]) > 1 or not _standable_cell(ex, end)):
         return False
@@ -181,7 +197,7 @@ def _walk_plan(ex, origin, target):
             prev = cells[-1]
             x, y, z = prev[0] + dx, prev[1], prev[2] + dz
             cell = next(((x, y + dy, z) for dy in (0, 1, -1)
-                         if abs(y + dy - start[1]) <= 2
+                         if abs(y + dy - start[1]) <= _MAX_LANE_HEIGHT_DELTA
                          and (x, y + dy, z) != target and _step_clear(ex, prev, (x, y + dy, z))), None)
             if cell is None:
                 break
@@ -191,6 +207,8 @@ def _walk_plan(ex, origin, target):
             aim = _face_center(feet, target)
             if (_range_ok(stance, aim) and _retreat(ex, feet, target) is not None
                     and ray_clear_to_point(ex, eye_pos(stance), aim)):
+                if any(abs(step[1] - start[1]) > 2 for step in cells):
+                    card_hit("C-979", "确认射界与退路后采用高差超过原两格限制的标靶走廊")
                 return _waypoints(cells)
     return None
 
@@ -312,8 +330,13 @@ class HitBullseye(Skill):
     def blocked(cls, state):
         if _crossbow_has_rockets(state, _weapon(state)):
             return "无法确认弓弩和箭矢的唯一扣减，请移除弩的烟花"
+        if not _craft_plan(state, _requirements(state, target=True), _CRAFTABLE).missing:
+            return ""
         if _craft_plan(state, _requirements(state, target=False), _CRAFTABLE).missing:
             return "缺可用弓弩和箭矢，或缺制作它们的材料"
+        if not _reusable_target(state, state.snapshot(), memo_for(state)):
+            card_hit("C-979", "无靶材且附近无已知标靶，提前拦截靶心技能")
+            return "缺标靶或其合成材料（红石和干草块/小麦），附近也没有已知标靶"
         return ""
 
     @classmethod

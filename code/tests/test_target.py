@@ -11,6 +11,7 @@ from mcagent.skills.recipes import RECIPES
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.target import HitBullseye
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
 
@@ -40,6 +41,13 @@ class TargetWorld(ScriptedWorld):
         super().__init__(blocks=ground, items={"bow": 1, "arrow": 2} if items is None else items)
         self.st["dimension"] = "overworld"
 
+    def session(self):
+        ex, state = super().session()
+        # Model the earlier nearby observation; run still has to recheck the target.
+        seen = _find(*((name, pos) for pos, name in self.blocks.items() if name == "target"))
+        voxel_cache_for(state).ingest_find_blocks(seen, dimension=self.st["dimension"])
+        return ex, state
+
     def stop(self):
         return self._reply("stop", {}, fallback=super().stop)
 
@@ -59,7 +67,7 @@ class BullseyeOpportunityTests(unittest.TestCase):
             {"iron_pickaxe": 1, "target": 1, "string": 3, "stick": 4, "flint": 1, "feather": 1},
         ):
             with self.subTest(stock=stock):
-                _, state = TargetWorld(items=stock).session()
+                _, state = TargetWorld(items=stock, target=None).session()
                 self.assertEqual(self.offered(state), {"bullseye"})
                 steps = rank_actionable_goals(state, (GOAL_MAP["bullseye"], GOAL_MAP["shoot_arrow"]))
                 step = next(step for step in steps if step.root_goal.id == "bullseye")
@@ -77,7 +85,7 @@ class BullseyeOpportunityTests(unittest.TestCase):
             {"iron_pickaxe": 1, "target": 1, "arrow": 1, "string": 3, "stick": 2},
         ):
             with self.subTest(stock=stock):
-                _, state = TargetWorld(items=stock).session()
+                _, state = TargetWorld(items=stock, target=None).session()
                 self.assertEqual(self.offered(state), set())
                 self.assertEqual(rank_actionable_goals(state, (goal,)), [])
                 if "target" not in stock:
@@ -118,6 +126,30 @@ class BullseyeOpportunityTests(unittest.TestCase):
 
 
 class TargetTests(unittest.TestCase):
+    def test_blocks_before_scanning_when_no_target_or_materials_are_known(self):
+        world = TargetWorld(items={"bow": 1, "arrow": 1}, target=None)
+        world.queue("advancements", _progress())
+        ex, state = world.session()
+        self.assertIn("缺标靶", HitBullseye.blocked(state))
+        with self.assertRaisesRegex(Replan, "缺标靶") as caught:
+            drive(HitBullseye(), ex, state)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertNotIn("find_blocks", [method for method, _ in world.calls])
+        self.assertEqual(ex.acts, [])
+        world.assert_exhausted()
+
+    def test_only_nearby_same_dimension_cached_target_can_open_opportunity(self):
+        world = TargetWorld(items={"iron_pickaxe": 1, "bow": 1, "arrow": 1}, target=None)
+        _, state = world.session()
+        cache = voxel_cache_for(state)
+        cache.ingest_find_blocks(_find(("target", _TARGET)), dimension="the_nether")
+        cache.ingest_find_blocks(_find(("target", (48, 64, 0))), dimension="overworld")
+        self.assertIn("缺标靶", HitBullseye.blocked(state))
+
+        cache.ingest_find_blocks(_find(("target", _TARGET)), dimension="overworld")
+        self.assertEqual(HitBullseye.blocked(state), "")
+        self.assertEqual(BullseyeOpportunityTests.offered(state), {"bullseye"})
+
     def test_uses_observed_block_face_center_and_requires_advancement(self):
         world = TargetWorld()
         world.queue("advancements", _progress(), _progress(), _progress(True))
@@ -155,6 +187,28 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(ex.acts[-1], "shoot")
         self.assertEqual(ex.acts.count("shoot"), 1)
         self.assertEqual(world.blocks[(1, 64, 0)], "target")
+        world.assert_exhausted()
+
+    @patch("mcagent.skills.target.time.sleep")
+    def test_places_target_and_shoots_from_five_block_slope_with_grass(self, sleep):
+        world = TargetWorld(items={"target": 1, "bow": 1, "arrow": 1}, target=None)
+        world.blocks = {
+            (x, 63 + max(0, x) // 6, z): "stone"
+            for x in range(-1, 35)
+            for z in range(-2, 3)
+        }
+        world.blocks[(30, 69, 0)] = "short_grass"
+        world.queue("find_blocks", _find())
+        world.queue("advancements", _progress(), _progress(), _progress(True))
+        world.queue("shoot", _fire)
+        ex, state = world.session()
+        steps = drive(HitBullseye(), ex, state)
+
+        self.assertEqual(world.blocks[(-1, 64, 0)], "target")
+        self.assertIn([30.5, 69, 0.5], [call["pos"] for method, call in world.calls if method == "move_to"])
+        self.assertEqual(world.st["pos"], [31.5, 69.0, 0.5])
+        self.assertGreaterEqual(steps[-2]["horizontal"], 31)
+        self.assertTrue(steps[-1]["advancement_confirmed"])
         world.assert_exhausted()
 
     def test_crossbow_without_compatible_ammo_and_missing_weapon_replan(self):
