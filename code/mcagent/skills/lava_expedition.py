@@ -8,7 +8,9 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure
-from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, bare, total_placeable
+from .items import (
+    AIR, NAV_FAIL_CODES, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability, total_placeable,
+)
 from .lava_mine_route import (
     cut_lava_bank_step, dry_lava_retreat, lava_cut_plan, seal_tunnel_flow, walk_recorded_lava_route,
 )
@@ -158,7 +160,7 @@ def _boxed_by_fluid_or_void(ex, here):
 
 
 def _return_prefix(state, here, saved):
-    """A resume must keep wear for the branch already cut, not just this invocation."""
+    """Include previously walked branch treads in the repair allowance on resume."""
     if here in saved:
         return ()
     prefix = ()
@@ -196,18 +198,33 @@ class _Expedition:
         if monotonic() >= self.deadline:
             raise _pause("地下岩浆远征达到本趟预算，保留已走通路供续挖")
 
-    def _retreat_budget(self, uses, cuts):
-        self.state.refresh_inventory(self.ex.client)
-        allowed = _picks(self.state, max(1, uses + cuts))
-        if total_placeable(self.state) < _SEAL_RESERVE or not allowed:
+    def _retreat_budget(self, trail_len, cuts):
+        # A verified tread can be walked again; only reserve wear for repairs and the shelter exit.
+        reserve = self.exit_uses + min(24, max(4, trail_len // 4))
+        inv = self.state.inventory
+        offhand = (inv.get("offhand") or {}).get("slot")
+        allowed = set()
+        total = best = 0
+        for row in inv.get("items") or ():
+            if (not isinstance(row, dict) or (name := bare(row.get("name"))) not in STONE_OR_BETTER_PICKS
+                    or (offhand is not None and row.get("slot") == offhand)):
+                continue
+            if (left := stack_remaining_durability(row) or 0) > 0:
+                allowed.add(name)
+                total += left
+                best = max(best, left)
+        if total < reserve + cuts or total_placeable(self.state) < _SEAL_RESERVE:
             raise _pause("地下岩浆远征保留封口材料和出口镐耐久", delay=30.0)
-        # /dig retains a matching hand; pin the same qualifying pick across this whole cut.
-        return frozenset((next(pick for pick in PICKAXE_ORDER if pick in allowed),))
+        if cuts and best < self.exit_uses + 2 * trail_len + cuts:
+            card_hit("C-1244", "单镐不够旧预留，合计耐久足够本步开凿与有界返程")
+        return frozenset(allowed)
 
     def _work_bank(self, status, here, source, trail):
         ex = self.ex
-        if (_gap(here, source) != 1 or not 0 <= here[1] - source[1] <= 2
-                or not dry_footing(ex, here, SOLID_SUPPORT)
+        gap = _gap(here, source)
+        if not 1 <= gap <= 3 or not 0 <= here[1] - source[1] <= 2:
+            return False
+        if (not dry_footing(ex, here, SOLID_SUPPORT)
                 or not can_reach_block(ex, status, source, reach=3.75, passable=_DRY_AIR, reject_waterlogged=True,
                                        read_block=lambda p: mining_block(ex, p, force=True))):
             return False
@@ -217,14 +234,20 @@ class _Expedition:
             return False
         if name != "lava" or not is_lava_bucket_source(name, block.get("properties")):
             raise _RouteMiss("近场复查未确认记忆源格仍是静止岩浆")
+        allowed_sources = (source,)
         if len(trail) > 1:
-            return dry_lava_retreat(ex, here, trail[-2])
-        return any(dry_lava_retreat(ex, here, p) for dy in (0, 1, -1) for p in _steps(here, source, dy)
-                   if _gap(p, source) > 1)
+            retreat = dry_lava_retreat(ex, here, trail[-2], allowed_sources=allowed_sources)
+        else:
+            retreat = any(dry_lava_retreat(ex, here, p, allowed_sources=allowed_sources)
+                          for dy in (0, 1, -1) for p in _steps(here, source, dy) if _gap(p, source) > 1)
+        if retreat and gap > 1:
+            card_hit("C-1244", "两到三格外已确认眼距、视线和干燥退路，不再凿近")
+        return retreat
 
-    def _try_step(self, here, step, source, *, protected, return_uses, surface):
+    def _try_step(self, here, step, source, *, protected, trail_len, surface):
         ex, state = self.ex, self.state
         y = step[1]
+        allowed_sources = (source,)
         if y < here[1]:
             cuts = [(step[0], y + dy, step[2]) for dy in range(3)]
             if any(protected(p) for p in cuts):
@@ -242,14 +265,15 @@ class _Expedition:
                     return False
             cuts = [p for p in cuts if bare(mining_block(ex, p).get("name")) not in _DRY_AIR]
         else:
-            plan = lava_cut_plan(ex, here, step)
+            plan = lava_cut_plan(ex, here, step, allowed_sources=allowed_sources)
             if plan is None:
                 return False
             cuts, flows = plan
             if any(protected(p) for p in (*cuts, *flows)):
                 return False
             if flows:
-                self._retreat_budget(return_uses, len(cuts))
+                state.refresh_inventory(ex.client)
+                self._retreat_budget(trail_len, len(cuts))
                 if len(flows) > min(self.plugs_left, total_placeable(state) - _SEAL_RESERVE):
                     return False
                 for cell in flows:
@@ -257,21 +281,19 @@ class _Expedition:
                     if not (yield from seal_tunnel_flow(ex, state, here, cell, self.check)):
                         return False
                     self.seals.add(cell)
-                plan = lava_cut_plan(ex, here, step)
+                plan = lava_cut_plan(ex, here, step, allowed_sources=allowed_sources)
                 if plan is None or plan[1] or any(protected(p) for p in plan[0]):
                     return False
                 cuts = plan[0]
-        allowed = self._retreat_budget(return_uses, len(cuts))
-        if return_uses > self.exit_uses and cuts:
-            card_hit("C-1220", f"按新走回程格与本步 {len(cuts)} 次开凿保留镐耐久 {return_uses}")
+        state.refresh_inventory(ex.client)
+        allowed = self._retreat_budget(trail_len, len(cuts))
 
         def before_action(st, cut):
             self.check(st, here)
             if cut is not None and (cut not in cuts or protected(cut)):
                 raise MineStepUnsafe("cut", "开凿目标变化或会破坏回程支撑")
-            if not _picks(state, max(1, return_uses + int(cut is not None)), allowed):
-                raise _pause("地下岩浆远征保留封口材料和出口镐耐久", delay=30.0)
-            if y == here[1] and cut is None and not dry_lava_retreat(ex, step, here):
+            self._retreat_budget(trail_len, int(cut is not None))
+            if y == here[1] and cut is None and not dry_lava_retreat(ex, step, here, allowed_sources=allowed_sources):
                 raise MineStepUnsafe("cut", "横巷移步前未确认可逆的干燥退路")
 
         def before_dig(_):
@@ -279,14 +301,16 @@ class _Expedition:
             return total_placeable(state) >= _SEAL_RESERVE
 
         if y > here[1]:
-            return (yield from cut_lava_bank_step(ex, state, here, step, cuts, allowed, before_action, self.check))
+            return (yield from cut_lava_bank_step(ex, state, here, step, cuts, allowed, before_action, self.check,
+                                                 allowed_sources=allowed_sources))
         if y < here[1]:
             yield from mine_step(ex, state, step, allowed_picks=allowed, before_action=before_action,
                                  before_dig=before_dig, collect_ores=(), plug_caves=False,
                                  strict=True, explicit_pick=True, surface=surface)
         else:
             yield from horizontal_step(ex, state, step, allowed_picks=allowed, before_action=before_action,
-                                       before_dig=before_dig, avoid_caves=False, plug_caves=False)
+                                       before_dig=before_dig, avoid_caves=False, plug_caves=False,
+                                       allowed_fluids=allowed_sources)
             if cuts:
                 card_hit("C-1220", f"挖通并走入朝岩浆 {source} 的一格 1×2 横巷")
         return True
@@ -314,14 +338,13 @@ class _Expedition:
                 here = block_cell(state.st["pos"])
                 if here != start:
                     self.underground = self.underground or here in saved[1:] or _underground(ex, state)
-        # Keep a verified bank within two blocks of the source. At source height,
-        # bore flat first, then climb onto the retained sill before opening the lake.
+        # Aim above the lava. At source height, keep cutting flat until a dry
+        # bank is reachable or the upper sill is close enough to climb.
         layer = target_y if here[1] > source[1] + 2 else max(here[1], target_y)
         trail = [here]
         visited = {here}
         prefix = _return_prefix(state, here, set(saved))
         visited.update(prefix)
-        entry_uses = self.exit_uses + 2 * len(prefix)
         supports = {(here[0], here[1] - 1, here[2])}
         supports.update((x, y - 1, z) for x, y, z in saved)
         if bypass is not None:
@@ -356,7 +379,7 @@ class _Expedition:
                             continue
                         try:
                             if not (yield from self._try_step(
-                                here, step, source, protected=protected, return_uses=entry_uses + 2 * len(trail),
+                                here, step, source, protected=protected, trail_len=len(prefix) + len(trail),
                                 surface=surface and len(trail) <= 3,
                             )):
                                 continue

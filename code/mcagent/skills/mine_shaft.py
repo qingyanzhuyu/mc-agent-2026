@@ -39,6 +39,7 @@ from .nav import NavRouteBlocked, _move_hop, is_hop_cluster_blocked, move_segmen
 from .observations import fire_landing_blocked, observe_block
 from .ore_ledger import (
     IRON_OR_BETTER_PICK_ORDER,
+    _allowed_lava_source,
     _hurt as _ore_sweep_hurt,
     _interrupted as _ore_sweep_interrupted,
     _safe_status as _ore_sweep_safe_status,
@@ -845,8 +846,9 @@ def safe_horizontal_cell(
     require_observed: bool = False,
     snapshot: Mapping[Cell, dict] | None = None,
     max_age_s: float | None = None,
+    allowed_fluids: Collection[Cell] = (),
 ) -> bool:
-    """校验 1x2 水平步进目标格的支撑、顶板、净空、邻格无水无岩浆与可选自然矿洞避让。"""
+    """校验水平步进；仅允许指定的静止岩浆源出现在列外邻格。"""
     column, neighbors = _horizontal_cells((int(cell[0]), int(cell[1]), int(cell[2])))
     floor_c, body0, body1, roof_c = column
     blocks = mining_blocks(ex, [*column, *neighbors], force=force, snapshot=snapshot, max_age_s=max_age_s)
@@ -854,7 +856,9 @@ def safe_horizontal_cell(
     ok = (
         bare((blocks.get(floor_c) or {}).get("name")) in solid
         and all(bare((blocks.get(c) or {}).get("name")) in allow for c in (body0, body1, roof_c))
-        and not any(matches_fluid(blocks.get(c)) for c in neighbors)
+        and not any(matches_fluid(block := blocks.get(c)) and not (
+            c not in column and _allowed_lava_source(ex, c, block, allowed_fluids)
+        ) for c in neighbors)
         and (not require_observed or all((blocks.get(c) or {}).get("name") for c in neighbors))
     )
     if ok and avoid_caves:
@@ -933,6 +937,7 @@ def horizontal_step(
     spare_pick_reserved: Collection[tuple[int, int]] | None = None,
     dig_resync_stances: set[Cell] | None = None,
     collect_ores: bool = True,
+    allowed_fluids: Collection[Cell] = (),
 ) -> Generator[dict, None, list[float]]:
     """Cut one adjacent horizontal cell; guarded cuts cannot seal or collect.
 
@@ -956,7 +961,7 @@ def horizontal_step(
     known_air_set: set[Cell] = {(int(c[0]), int(c[1]), int(c[2])) for c in known_air} | {(cx, cy, cz), (cx, cy + 1, cz)}
     if not safe_horizontal_cell(
         ex, (x, y, z), solid=solid, avoid_caves=avoid_caves, known_air=known_air_set, player_cell=(cx, cy, cz),
-        require_observed=before_action is not None,
+        require_observed=before_action is not None, allowed_fluids=allowed_fluids,
     ):
         raise MineStepUnsafe("cut", "水平掘进目标格存在流体/自然矿洞或缺少支撑/净空")
 
@@ -1053,6 +1058,7 @@ def horizontal_step(
             or not safe_horizontal_cell(
                 ex, (x, y, z), solid=solid, avoid_caves=avoid_caves, known_air=known_air_set, player_cell=(cx, cy, cz),
                 max_age_s=MINING_PROBE_MAX_AGE_S, require_observed=before_action is not None,
+                allowed_fluids=allowed_fluids,
             )
         ):
             raise MineStepUnsafe("cut" if cur_c == (cx, cy, cz) else "stance", "水平掘进站位或承重变化，停止挖掘")
@@ -1122,7 +1128,8 @@ def horizontal_step(
                         raise MineStepUnsafe("budget", "支道余量不足，停止补挖")
                     st = recovery_stance()
                 if safe_horizontal_cell(ex, landing, solid=solid, avoid_caves=avoid_caves,
-                                        known_air=known_air_set, player_cell=origin, force=True):
+                                        known_air=known_air_set, player_cell=origin, force=True,
+                                        allowed_fluids=allowed_fluids):
                     block = observe_block(ex, cell, force=True)
                     observed = _dry_name(block)
                     if observed in _CLEAR_AIR:
@@ -1153,6 +1160,7 @@ def horizontal_step(
     if not safe_horizontal_cell(
         ex, landing, solid=solid, avoid_caves=avoid_caves, known_air=known_air_set,
         player_cell=origin, max_age_s=MINING_PROBE_MAX_AGE_S, require_observed=before_action is not None,
+        allowed_fluids=allowed_fluids,
     ):
         raise MineStepUnsafe("move", "水平掘进移动前净空或支撑变化")
     cleared = section_mining_blocks(ex, cuts, dimension=dim, need_props=False, max_age_s=MINING_PROBE_MAX_AGE_S)

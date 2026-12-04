@@ -1,19 +1,23 @@
 import unittest
 
 from mcagent.runtime import EnvBlocked
-from mcagent.skills.iron_lava import FillLavaBucket
+from mcagent.skills.iron_lava import FillLavaBucket, _fill_expedition
 from mcagent.skills.lava_expedition import visit_memo_lava
-from mcagent.skills.mine_return import recorded_mine_waypoints
-from mcagent.skills.sightline import block_cell
+from mcagent.skills.mine_return import record_mine_trail, recorded_mine_waypoints
+from mcagent.skills.mine_shaft import horizontal_step
+from mcagent.skills.mining import MineStepUnsafe
+from mcagent.skills.sightline import block_cell, eye_to_block_dist
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_iron_lava import ExpeditionWorld
 
 
 class BankWorld(ExpeditionWorld):
-    def __init__(self, y=-20, *, uses=250, cobblestone=16):
-        super().__init__((0, y, 0), (12, -20, 0), bucket=1, iron_pickaxe=1, cobblestone=cobblestone)
+    def __init__(self, y=-20, *, uses=250, cobblestone=16, start_x=0, source_x=12, stone_uses=0):
+        super().__init__((start_x, y, 0), (source_x, -20, 0), bucket=1, iron_pickaxe=1,
+                         cobblestone=cobblestone, stone_pickaxe=int(stone_uses > 0))
         self.uses = uses
+        self.stone_uses = stone_uses
         self.flows = set()
 
     def inventory(self, timeout=10):
@@ -21,6 +25,8 @@ class BankWorld(ExpeditionWorld):
         for stack in inv['items']:
             if stack['name'] == 'iron_pickaxe':
                 stack['durability'] = [self.uses, 250]
+            elif stack['name'] == 'stone_pickaxe':
+                stack['durability'] = [self.stone_uses, 131]
         return inv
 
     def get_block(self, pos):
@@ -30,13 +36,14 @@ class BankWorld(ExpeditionWorld):
         return block
 
     def dig(self, pos, collect=True, *, tool=None, stop_on=None):
-        self.uses -= 1
+        if tool == 'stone_pickaxe':
+            self.stone_uses -= 1
+        else:
+            self.uses -= 1
         return super().dig(pos, collect, tool=tool, stop_on=stop_on)
 
     def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None):
-        x, y, z = block_cell(self.st['pos'])
-        sx, sy, sz = pos
-        assert abs(x - sx) + abs(z - sz) == 1 and y >= sy, (x, y, z, pos)
+        assert eye_to_block_dist(self.st, pos) <= 3.75, (self.st['pos'], pos)
         return super().interact(pos, entity_id, item, stop_on=stop_on)
 
     def start_expedition(self):
@@ -57,6 +64,51 @@ class MemoLavaBankTests(unittest.TestCase):
         self.assertEqual(world.get_block((11, -20, 0))['name'], 'stone')
         paths = [tuple(map(block_cell, p)) for p in recorded_mine_waypoints(state)]
         self.assertTrue(any(p[0] == (0, -20, 0) and p[-1] == block_cell(state.pos) for p in paths))
+
+    def test_same_level_tunnel_opens_next_to_only_the_target_source(self):
+        world = BankWorld(source_x=2)
+        world.blocks[0, -18, 0] = 'bedrock'  # No upward cut; the last tread must be level.
+        ex, state = world.start_expedition()
+        drive(_fill_expedition(ex, state), ex)
+
+        self.assertEqual(state.count('lava_bucket'), 1)
+        self.assertEqual(block_cell(state.pos), (1, -20, 0))
+        self.assertEqual({tuple(q['pos']) for op, q in world.calls if op == 'dig'},
+                         {(1, -20, 0), (1, -19, 0)})
+        self.assertNotIn('place', ex.acts)
+
+    def test_horizontal_step_still_rejects_other_liquids_and_a_source_in_the_tread(self):
+        landing, shell = (1, -20, 0), (2, -20, 0)
+        for name, cell, allowed, flowing in (
+            ('lava', shell, (), False),
+            ('lava', shell, (shell,), True),
+            ('water', shell, (shell,), False),
+            ('lava', landing, (landing,), False),
+            ('lava', (1, -21, 0), ((1, -21, 0),), False),
+        ):
+            with self.subTest(name=name, cell=cell, allowed=allowed, flowing=flowing):
+                world = BankWorld()
+                world.open_stance(landing)
+                world.blocks[cell] = name
+                if flowing:
+                    world.flows.add(cell)
+                ex, state = world.session()
+                with self.assertRaises(MineStepUnsafe):
+                    drive(horizontal_step(ex, state, landing, avoid_caves=False, allowed_fluids=allowed), ex)
+                self.assertEqual(block_cell(state.pos), (0, -20, 0))
+                self.assertEqual(ex.acts, [])
+
+    def test_work_bank_accepts_reachable_source_two_columns_away_without_moving(self):
+        world = BankWorld(y=-19, source_x=2)
+        for x in (-1, 1):
+            world.open_stance((x, -19, 0))
+        ex, state = world.start_expedition()
+        drive(_fill_expedition(ex, state), ex)
+
+        self.assertEqual(state.count('lava_bucket'), 1)
+        self.assertEqual(block_cell(state.pos), (0, -19, 0))
+        self.assertNotIn('dig', ex.acts)
+        self.assertNotIn('move_to', ex.acts)
 
     def test_climbs_from_two_blocks_below_without_undercutting_the_source(self):
         world = BankWorld(y=-22)
@@ -116,18 +168,24 @@ class MemoLavaBankTests(unittest.TestCase):
                     drive(visit_memo_lava(ex, state, lambda _: self.fail('未抵达安全岸边')), ex)
                 self.assertEqual(ex.acts, [])
 
-    def test_durability_covers_new_return_treads_not_a_fixed_large_reserve(self):
-        for uses, succeeds in ((44, True), (43, False)):
-            with self.subTest(uses=uses):
-                world = BankWorld(y=-19, uses=uses, cobblestone=2)
+    def test_resumed_sixty_tread_route_reserves_combined_wear_and_the_next_cuts(self):
+        for iron, stone, succeeds in ((30, 30, True), (9, 8, True), (8, 8, False)):
+            with self.subTest(iron=iron, stone=stone):
+                world = BankWorld(y=-19, start_x=59, source_x=62, uses=iron, stone_uses=stone, cobblestone=2)
+                route = [(x, -19, 0) for x in range(60)]
+                for tread in route[:-1]:
+                    world.open_stance(tread)
+                # Once the next tread is cut, the source is in sight from two columns back.
+                world.open_stance((61, -19, 0))
                 ex, state = world.start_expedition()
+                record_mine_trail(state, route, scope=state.world_scope(), extend=True, dry_descent=True, allow_level=True)
+                task = _fill_expedition(ex, state)
                 if succeeds:
-                    drive(FillLavaBucket(), ex, state, max_steps=200)
+                    drive(task, ex)
                     self.assertEqual(state.count('lava_bucket'), 1)
-                    self.assertEqual(world.uses, 22)
+                    self.assertEqual(block_cell(state.pos), (60, -19, 0))
+                    self.assertEqual(world.uses + world.stone_uses, iron + stone - 2)
                 else:
-                    for _ in range(2):  # Retrying at the tunnel tail cannot forget the return budget.
-                        with self.assertRaisesRegex(EnvBlocked, '封口材料和出口镐耐久'):
-                            drive(visit_memo_lava(ex, state, lambda _: self.fail('未抵达安全岸边')), ex, max_steps=200)
-                    self.assertEqual(world.uses, 23)
-                    self.assertEqual(block_cell(state.pos), (10, -19, 0))
+                    with self.assertRaisesRegex(EnvBlocked, '封口材料和出口镐耐久'):
+                        drive(task, ex)
+                    self.assertEqual(ex.acts, [])

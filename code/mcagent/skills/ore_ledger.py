@@ -34,7 +34,7 @@ from .sightline import (
 from .stronghold import STRONGHOLD_SCAN_BLOCKS, record_stronghold
 from .terrain_scan import OCCLUDED, terrain_blocks
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
-from .world_memo import CATEGORY_BLOCKS, ledger_dimension, memo_for
+from .world_memo import CATEGORY_BLOCKS, is_lava_bucket_source, ledger_dimension, memo_for
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -617,9 +617,19 @@ def _edge_geometry(
     return body, floor, shell
 
 
+def _allowed_lava_source(ex: "Executor", cell: Cell, block: dict, allowed: Collection[Cell]) -> bool:
+    if cell not in allowed or _name(block) != "lava":
+        return False
+    if "level" not in (block.get("properties") or {}):
+        # Section evidence can identify lava without exposing its liquid level.
+        block = mining_block(ex, cell, force=True, snapshot={})
+    return _name(block) == "lava" and is_lava_bucket_source("lava", block.get("properties"))
+
+
 def _check_dry_edge(
     ex: "Executor", geometry: tuple[set[Cell], set[Cell], set[Cell]], evidence: dict[Cell, dict], *,
     force: bool, snapshot: Mapping[Cell, dict] | None, receding: Collection[Cell] = (),
+    allowed_lava_sources: Collection[Cell] = (),
 ) -> set[Cell] | None:
     body, floor, shell = geometry
     if snapshot and any(
@@ -635,14 +645,19 @@ def _check_dry_edge(
                    and not (c in receding and _open(evidence.get(c, {}))) for c in floor)):
         return None
     _fill(ex, evidence, shell, force=force, snapshot=snapshot)
-    return floor if all(_dry(evidence.get(c, {})) for c in volume | shell) else None
+    return floor if (
+        all(_dry(evidence.get(c, {})) for c in volume)
+        and all(_dry(block := evidence.get(c, {})) or _allowed_lava_source(ex, c, block, allowed_lava_sources)
+                for c in shell)
+    ) else None
 
 
 def _dry_edge(
     ex: "Executor", src: Point3, dest: Point3, evidence: dict[Cell, dict], *,
     force: bool = False, single_step: bool = False, recover_drift: bool = False,
+    allowed_lava_sources: Collection[Cell] = (),
 ) -> set[Cell] | None:
-    """Prove a cardinal edge has full footing, clear headroom and dry faces."""
+    """Prove full footing and headroom; only shell faces may contain an allowed source."""
     if (geometry := _edge_geometry(src, dest, single_step=single_step)) is None:
         return None
     snapshot = None
@@ -655,7 +670,8 @@ def _dry_edge(
         if start_floor & dest_floor:
             # Only retreat from an overhanging edge while still supported by the return floor.
             receding = start_floor - dest_floor
-    return _check_dry_edge(ex, geometry, evidence, force=force, snapshot=snapshot, receding=receding)
+    return _check_dry_edge(ex, geometry, evidence, force=force, snapshot=snapshot, receding=receding,
+                           allowed_lava_sources=allowed_lava_sources)
 
 
 def _status_hazard(st: Mapping[str, Any], *, hostile_clearance: float = 8.0) -> bool:

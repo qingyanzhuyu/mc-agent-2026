@@ -21,7 +21,7 @@ from .mine_shaft import _cut_reachable, _dig_and_record, _horizontal_cells, save
 from .mining import CARDINALS, _cut_allowed_picks, _prepare_cut_pick, _require_mining_pick, dry_footing, matches_fluid
 from .mining_terrain import mining_block, mining_blocks
 from .nav import NavRouteBlocked, overlaps_player_aabb
-from .ore_ledger import _dry_edge, _edge_geometry, _interrupted, _neighbors
+from .ore_ledger import _allowed_lava_source, _dry_edge, _edge_geometry, _interrupted, _neighbors
 from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
 from .voxel_cache import get_block_snapshot, track_local_mutation
 from .world_memo import memo_for
@@ -58,11 +58,12 @@ def _center(cell):
     return x + 0.5, float(y), z + 0.5
 
 
-def dry_lava_retreat(ex, here, previous):
-    return _dry_edge(ex, _center(here), _center(previous), {}, force=True, single_step=True) is not None
+def dry_lava_retreat(ex, here, previous, *, allowed_sources=()):
+    return _dry_edge(ex, _center(here), _center(previous), {}, force=True, single_step=True,
+                     allowed_lava_sources=allowed_sources) is not None
 
 
-def lava_cut_plan(ex, here, step):
+def lava_cut_plan(ex, here, step, *, allowed_sources=()):
     """Inspect one flat cut or an uphill bank; None never authorizes an edit."""
     roof = None
     if here[1] == step[1]:
@@ -89,6 +90,9 @@ def lava_cut_plan(ex, here, step):
     for p in sorted(shell):
         block = blocks.get(p) or {}
         if matches_fluid(block):
+            if p != roof and p not in body and p not in floors and _allowed_lava_source(ex, p, block, allowed_sources):
+                card_hit("C-1244", "岩浆开凿只豁免位于通路外壳的目标静止源格")
+                continue
             flows.append(p)
         elif not _dry(block) or (p == roof and bare(block.get("name")) not in SOLID_SUPPORT
                                  and bare(block.get("name")) not in _DRY_AIR):
@@ -138,7 +142,7 @@ def seal_tunnel_flow(ex, state, here, cell, check):
     return True
 
 
-def cut_lava_bank_step(ex, state, here, step, cuts, allowed, before_action, check):
+def cut_lava_bank_step(ex, state, here, step, cuts, allowed, before_action, check, *, allowed_sources=()):
     """Rise onto a retained rock sill, leaving a dry, swept step back down."""
     for cell in cuts:
         before_action(state.refresh_status(ex.client, max_age_s=0), cell)
@@ -147,7 +151,7 @@ def cut_lava_bank_step(ex, state, here, step, cuts, allowed, before_action, chec
         tool, receipt = yield from _prepare_cut_pick(ex, state, name, picks, guarded=True)
         status = state.refresh_status(ex.client, max_age_s=0)
         before_action(status, cell)
-        plan = lava_cut_plan(ex, here, step)
+        plan = lava_cut_plan(ex, here, step, allowed_sources=allowed_sources)
         block = get_block_snapshot(ex.client, cell, force=True)
         if (plan is None or plan[1] or cell not in plan[0] or bare(block.get("name")) != name
                 or block.get("diggable") is False or block.get("harvest_tool_ok") is False
@@ -160,7 +164,7 @@ def cut_lava_bank_step(ex, state, here, step, cuts, allowed, before_action, chec
         check(state.refresh_status(ex.client, max_age_s=0), here)
         if bare(mining_block(ex, cell, force=True).get("name")) not in _DRY_AIR:
             return False
-    if not dry_lava_retreat(ex, step, here):
+    if not dry_lava_retreat(ex, step, here, allowed_sources=allowed_sources):
         return False
     before_action(state.refresh_status(ex.client, max_age_s=0), None)
     result = ex.move_to(pos=list(_center(step)), rng=0, timeout=3.0, retries=0, stop_on=_STOP_ON)
@@ -172,7 +176,7 @@ def cut_lava_bank_step(ex, state, here, step, cuts, allowed, before_action, chec
         check(status, here)
         return False
     check(status, step)
-    if not dry_lava_retreat(ex, step, here):
+    if not dry_lava_retreat(ex, step, here, allowed_sources=allowed_sources):
         raise Replan("地下岩浆登岸后未确认干燥退路")
     card_hit("C-1220", "登上保留岩坎，从岩浆上方接近源格")
     return True
