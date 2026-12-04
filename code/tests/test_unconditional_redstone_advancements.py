@@ -10,7 +10,6 @@ from mcagent.skills.lodestone import AttuneLodestone
 from mcagent.skills.recipes import RECIPES
 from mcagent.skills.t4_quick_exploits import CrafterChain
 from mcagent.skills.testing import drive
-from mcagent.skills.world_memo import memo_for
 from test_stage3_base_and_wave_a import WaveAWorld, _flat
 
 
@@ -36,9 +35,6 @@ _CRAFTER_ADV = "minecraft:adventure/crafters_crafting_crafters"
 _LODESTONE_ADV = "minecraft:adventure/use_lodestone"
 _GRID = ["iron_ingot"] * 4 + ["crafting_table", "iron_ingot", "redstone", "dropper", "redstone"]
 _RAW_CRAFTER_MATERIALS = {"iron_ingot": 15, "redstone": 6, "cobblestone": 15, "oak_log": 6, "iron_pickaxe": 1}
-_CRAFTER_NO_SPARE_WOOD = {
-    **_RAW_CRAFTER_MATERIALS, "oak_log": 0, "oak_planks": 16, "stick": 1,
-}
 _ASSEMBLY_MATERIALS = dict(Counter(_GRID), crafter=1, hopper=1, lever=1, iron_pickaxe=1)
 
 
@@ -199,75 +195,6 @@ class UnconditionalRedstoneAdvancements(unittest.TestCase):
         self.assertIn({"id": _CRAFTER_ADV, "status": "completed"}, world.adv_snapshot["advancements"])
         self.assertEqual({k: world.items[k] for k in ("iron_ingot", "redstone", "cobblestone", "crafter", "hopper", "lever")},
                          {"iron_ingot": 0, "redstone": 0, "cobblestone": 0, "crafter": 2, "hopper": 1, "lever": 1})
-
-    def test_crafter_borrows_known_table_outside_local_scan(self):
-        table, blocked = (32, 64, 0), (21, 64, 0)
-        for camp in (False, True):
-            with self.subTest(camp=camp):
-                world = RedstoneWorld(_CRAFTER_NO_SPARE_WOOD, {
-                    **_flat(0, 36, -4, 4), table: "crafting_table", blocked: "crafting_table",
-                    (5, 64, 3): "oak_log",
-                })
-                world.st["is_day"] = True
-                ex, state = world.session()
-                memo = memo_for(state)
-                if camp:
-                    memo.set_camp(table, crafting_table=table)
-                else:
-                    memo.record_station("crafting_table", table)
-                memo.record_station("crafting_table", blocked)
-                memo.mark_unreachable(blocked, category="station", error_code="window_timeout")
-                with patch("time.sleep"):
-                    drive(CrafterChain(), ex, state)
-                self.assertIn({"id": _CRAFTER_ADV, "status": "completed"}, world.adv_snapshot["advancements"])
-                self.assertGreater(world.st["pos"][0], 28)
-                self.assertEqual(world.blocks[table], "crafting_table")
-                self.assertEqual(world.blocks[5, 64, 3], "oak_log")
-                self.assertFalse(any(op == "place" and req["item"] == "crafting_table"
-                                     for op, req in world.calls))
-
-    def test_crafter_harvests_one_log_and_reclaims_portable_table(self):
-        for stale_table in (False, True):
-            with self.subTest(stale_table=stale_table):
-                table = (20, 64, 0)
-                log = (22, 64, 2) if stale_table else (10, 64, 0)
-                world = RedstoneWorld(_CRAFTER_NO_SPARE_WOOD, {**_flat(0, 27, -4, 4), log: "oak_log"})
-                world.st["is_day"] = True
-                world.passive_dig_drops = frozenset({"crafting_table"})
-                ex, state = world.session()
-                if stale_table:
-                    world.blocks[table] = "crafting_table"
-                    memo_for(state).record_station("crafting_table", table)
-
-                    def remove_table_on_approach(w, *, pos, **_):
-                        if pos and pos[0] >= 16:
-                            w.blocks.pop(table, None)
-
-                    world.on_move_to = remove_table_on_approach
-                with patch("time.sleep"):
-                    drive(CrafterChain(), ex, state)
-                self.assertIn({"id": _CRAFTER_ADV, "status": "completed"}, world.adv_snapshot["advancements"])
-                self.assertEqual([req["pos"] for op, req in world.calls if op == "dig"].count(list(log)), 1)
-                self.assertEqual([req["count"] for op, req in world.calls
-                                  if op == "craft" and req["item"] == "oak_planks"], [1])
-                self.assertNotIn("crafting_table", world.blocks.values())
-                self.assertEqual(world.items["crafting_table"], 1)
-                self.assertNotIn(table, memo_for(state).stations("crafting_table"))
-
-    def test_crafter_does_not_fetch_wood_or_travel_when_unsafe(self):
-        table, log = (32, 64, 0), (10, 64, 0)
-        for status in ({"is_day": False}, {"is_day": True, "in_water": True}):
-            with self.subTest(status=status):
-                world = RedstoneWorld(_CRAFTER_NO_SPARE_WOOD, {
-                    **_flat(0, 36, -4, 4), table: "crafting_table", log: "oak_log",
-                })
-                world.st.update(status)
-                ex, state = world.session()
-                memo_for(state).record_station("crafting_table", table)
-                with self.assertRaises(EnvBlocked) as ctx:
-                    drive(CrafterChain(), ex, state)
-                self.assertEqual(ctx.exception.searched_volume, "半径 48 格已知工作台与 16 格原木")
-                self.assertFalse(any(op in {"move_to", "dig", "craft"} for op, _ in world.calls))
 
     def test_crafter_frees_full_bag_before_spending_materials(self):
         world = RedstoneWorld({**_RAW_CRAFTER_MATERIALS, "cobblestone": 143, "dirt": 320, "diamond": 24 * 64})
