@@ -355,11 +355,21 @@ class WorldMemoCheckpointTests(unittest.TestCase):
                 p = tmp_dir / f"{name}.json"
                 p.write_text(text, encoding="utf-8")
                 with self.subTest(case=name):
-                    self.assertFalse(memo.load_checkpoint(p))
+                    self.assertFalse(memo.load_checkpoint(p, log=lambda _: None))
+
+            for version in (2, True):
+                p = tmp_dir / "schema.json"
+                p.write_text(json.dumps({**base_payload, "schema_version": version}), encoding="utf-8")
+                self.assertFalse(memo.load_checkpoint(p, log=lambda _: None))
+
+            self.assertEqual(memo.landmark_version, 1)
+            self.assertEqual(memo.stations("crafting_table"), [(1, 64, 1)])
+            self.assertEqual(memo.landmarks("village"), [(80, 64, 80)])
+            self.assertTrue(memo.has_active_portal())
+            self.assertEqual(len(memo), 1)
+            self.assertEqual(memo.query("wood")[0].status, "reachable")
 
             corrupt_dicts: dict[str, dict] = {
-                "schema_v2": {**base_payload, "schema_version": 2},
-                "schema_bool": {**base_payload, "schema_version": True},
                 "landmark_ver_neg": {**base_payload, "landmark_version": -1},
                 "landmark_ver_bool": {**base_payload, "landmark_version": True},
                 "bad_station_cell": {**base_payload, "stations": {"overworld": {"crafting_table": [[1, 64]]}}},
@@ -382,19 +392,18 @@ class WorldMemoCheckpointTests(unittest.TestCase):
                     "resources": [{**base_payload["resources"][0], "pos": "10,64,10"}],
                 },
             }
+            expected_by_field = {"landmark_version": 0, "stations": {}, "landmarks": {},
+                                 "portals": {}, "resources": []}
             for name, data in corrupt_dicts.items():
                 p = tmp_dir / f"{name}.json"
                 p.write_text(json.dumps(data), encoding="utf-8")
                 with self.subTest(case=name):
-                    self.assertFalse(memo.load_checkpoint(p))
-
-        # 所有失败加载后原台账完好无损
-        self.assertEqual(memo.landmark_version, 1)
-        self.assertEqual(memo.stations("crafting_table"), [(1, 64, 1)])
-        self.assertEqual(memo.landmarks("village"), [(80, 64, 80)])
-        self.assertTrue(memo.has_active_portal())
-        self.assertEqual(len(memo), 1)
-        self.assertEqual(memo.query("wood")[0].status, "reachable")
+                    restored = WorldResourceMemo()
+                    self.assertTrue(restored.load_checkpoint(p, log=lambda _: None))
+                    restored.save_checkpoint(p)
+                    saved = json.loads(p.read_text(encoding="utf-8"))
+                    for field, empty in expected_by_field.items():
+                        self.assertEqual(saved[field], base_payload[field] if data[field] is base_payload[field] else empty)
 
     def test_clear_resets_all_memo_structures(self):
         memo = WorldResourceMemo(clock=lambda: 10.0)

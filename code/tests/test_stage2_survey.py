@@ -376,7 +376,7 @@ class WorldMemoSurveyTests(unittest.TestCase):
             self.assertEqual(legacy_loaded.done_sectors(), set())
             self.assertEqual(legacy_loaded.landmarks("village"), [(50, 64, 50)])
 
-            # Malformed visited_biomes / survey_sectors_done must fail without corrupting memo
+            # 损坏的群系或扇区分区不应丢掉其他检查点内容。
             base = json.loads(ckpt.read_text(encoding="utf-8"))
             malformed_cases = [
                 {**base, "visited_biomes": ["plains"]},
@@ -393,11 +393,10 @@ class WorldMemoSurveyTests(unittest.TestCase):
                 bad_path = tmp_dir / f"bad_{idx}.json"
                 bad_path.write_text(json.dumps(bad_data), encoding="utf-8")
                 with self.subTest(case=idx):
-                    self.assertFalse(restored.load_checkpoint(bad_path))
-
-            self.assertEqual(restored.biomes(dimension="overworld"), {"forest", "meadow"})
-            self.assertEqual(restored.done_sectors(dimension="overworld"), {0, 2})
-            self.assertEqual(restored.landmarks("amethyst_geode"), [(120, 40, -240)])
+                    self.assertTrue(restored.load_checkpoint(bad_path, log=lambda _: None))
+                    self.assertEqual(restored.biomes(), set() if idx < 4 else {"forest", "meadow"})
+                    self.assertEqual(restored.done_sectors(), {0, 2} if idx < 4 else set())
+                    self.assertEqual(restored.landmarks("amethyst_geode"), [(120, 40, -240)])
 
     def test_summary_for_context_includes_biomes_and_sectors_sanitized(self) -> None:
         empty_ctx = self.memo.summary_for_context(dimension="overworld")
