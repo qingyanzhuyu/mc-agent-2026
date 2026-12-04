@@ -1139,10 +1139,11 @@ class TestFoodLandmarkForage(unittest.TestCase):
         anchor = (70, 64, 0)
         memo.record_landmark("village", anchor)
 
-        self.landmark_miss(ex, state, anchor, 300.0)
-
-        self.assertGreaterEqual(state.pos[0], 46.5)
-        self.assertEqual(memo.landmarks("village"), [anchor])
+        for _ in range(2):
+            world.st["pos"] = [0.5, 64.0, 0.5]
+            self.landmark_miss(ex, state, anchor, 300.0)
+            self.assertGreaterEqual(state.pos[0], 46.5)
+            self.assertEqual(memo.landmarks("village"), [anchor])
 
     def test_full_bag_without_junk_does_not_cool_a_village_with_hay(self):
         anchor, hay = (70, 64, 0), (48, 64, 1)
@@ -1169,7 +1170,7 @@ class TestFoodLandmarkForage(unittest.TestCase):
         self.assertEqual(memo.landmarks("village"), [anchor])
         self.assertFalse(voxel_cache_for(state).is_unreachable(_FOOD_LANDMARK_KEY, anchor))
 
-    def test_timeout_outside_confirmation_range_keeps_flock_with_five_minute_backoff(self):
+    def test_timeout_outside_confirmation_range_keeps_flock_on_first_miss(self):
         world = self.field()
         ex, state = world.session()
         memo = memo_for(state)
@@ -1181,11 +1182,67 @@ class TestFoodLandmarkForage(unittest.TestCase):
             raise ApiError("timeout")
 
         with patch.object(world, "move_to", side_effect=partial_move_then_timeout) as move:
-            self.landmark_miss(ex, state, anchor, 300.0)
+            self.landmark_miss(ex, state, anchor, 180.0)
 
         self.assertTrue(move.called)
         self.assertLess(state.pos[0], 46.5)
         self.assertEqual(memo.landmarks("sheep_flock"), [anchor])
+
+    def test_second_covered_approach_removes_only_the_attempted_animal_anchor(self):
+        world = self.field()
+        ex, state = world.session()
+        memo = memo_for(state)
+        anchor = (70, 64, 0)
+        other = (72, 64, 2)
+        memo.record_landmark("sheep_flock", anchor)
+        memo.record_landmark("sheep", anchor)
+        memo.record_landmark("cow", other)
+        memo.record_landmark("village", anchor)
+        memo.record_landmark("sheep_flock", anchor, dimension="the_nether")
+        for x in range(45, 50):
+            for z in range(-2, 3):
+                world.blocks[(x, 66, z)] = "stone"
+        move_to = world.move_to
+
+        def stop_under_roof(*args, **kwargs):
+            kwargs["pos"] = [47.5, 64.0, 0.5]
+            return move_to(*args, **kwargs)
+
+        with (patch.object(nav, "move_segmented", side_effect=nav.NoObservedWaypoint("分段无路点")),
+              patch.object(world, "move_to", side_effect=stop_under_roof)):
+            self.landmark_miss(ex, state, anchor, 180.0)
+            self.assertEqual(state.pos, [47.5, 64.0, 0.5])
+            self.assertEqual(memo.landmarks("sheep_flock"), [anchor])
+            world.st["pos"] = [0.5, 64.0, 0.5]
+            self.landmark_miss(ex, state, anchor, 600.0)
+
+        self.assertEqual(state.pos, [47.5, 64.0, 0.5])
+        self.assertEqual(memo.landmarks("sheep_flock"), [])
+        self.assertEqual(memo.landmarks("sheep"), [])
+        self.assertEqual(memo.landmarks("cow"), [other])
+        self.assertEqual(memo.landmarks("village"), [anchor])
+        self.assertEqual(memo.landmarks("sheep_flock", dimension="the_nether"), [anchor])
+
+    def test_no_movement_with_nearby_empty_entity_scan_removes_flock_immediately(self):
+        world = self.field()
+        ex, state = world.session()
+        memo = memo_for(state)
+        anchor = (18, 77, 0)
+        memo.record_landmark("sheep_flock", anchor)
+        cache = voxel_cache_for(state)
+        now = 100.0
+
+        with (patch.object(cache, "_clock", new=lambda: now),
+              patch.object(nav, "move_segmented", side_effect=nav.NoObservedWaypoint("分段无路点")),
+              self.assertRaises(FoodSourceBlocked)):
+            drive(make("gather_food", {"cook": False}), ex, state)
+
+        self.assertEqual(memo.landmarks("sheep_flock"), [])
+        with patch.object(cache, "_clock", new=lambda: now):
+            now += 599.5
+            self.assertTrue(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchor))
+            now += 0.5
+            self.assertFalse(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchor))
 
     def test_observed_but_unreachable_sheep_does_not_invalidate_flock(self):
         anchor = (70, 64, 0)
@@ -1219,7 +1276,7 @@ class TestFoodLandmarkForage(unittest.TestCase):
             selected = yield from GatherFood(cook=False)._follow_food_landmark(
                 ex, state, state.snapshot(), time.monotonic() + 20, epoch=ex._preempt_epoch,
             )
-            self.assertEqual(selected, ("overworld", second, "village"))
+            self.assertEqual((selected.dimension, selected.anchor, selected.kind), ("overworld", second, "village"))
 
         with patch.object(nav, "move_segmented", side_effect=no_waypoint):
             drive(follow(), ex)

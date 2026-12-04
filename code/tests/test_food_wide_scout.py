@@ -131,8 +131,10 @@ class WideFoodTests(unittest.TestCase):
         with (patch.object(cache, "_clock", return_value=1000) as clock,
               patch("mcagent.skills.survival_food.move_or_fallback", side_effect=try_route)):
             drive(GatherFood.for_wide_search(), ex, state)
-            clock.return_value += 299
+            clock.return_value += 179
             self.assertTrue(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchor, dimension="overworld"))
+            clock.return_value += 1
+            self.assertFalse(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchor, dimension="overworld"))
 
         self.assertEqual(attempts, [(-31.5, 64, 0.5)])
         self.assertGreater(state.count("mutton"), 0)
