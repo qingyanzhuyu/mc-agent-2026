@@ -1,0 +1,224 @@
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.iron_lava import FillLavaBucket
+from mcagent.skills.lava_tunnel import underground_lava_sources
+from mcagent.skills.nether import MineObsidian
+from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.sightline import block_cell
+from mcagent.skills.surface_return import is_underground
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
+
+
+class Cave(ScriptedWorld):
+    def __init__(self, blocks, source=None, **items):
+        super().__init__(pos=(0.5, -30, 0.5), blocks={**blocks, (0, -28, 0): "stone"}, items=items)
+        self.st.update(dimension="overworld", is_day=True)
+        self.held = None
+        self.source = source
+        if source is not None:
+            self.blocks[source] = "lava"
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if (tuple(pos) == self.source and block["name"] == "lava") or block["name"] == "water":
+            block["properties"] = {"level": "0"}
+        return block
+
+    def find_blocks(self, types=None, **_):
+        if self.source is not None and types and "lava" in types and self.blocks.get(self.source) == "lava":
+            return {"blocks": [{"pos": self.source, **self.get_block(self.source)}]}
+        return {"blocks": []}
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        for item in inv["items"]:
+            if item["name"] == "diamond_pickaxe":
+                item["durability"] = [80, 1561]
+        inv["held"] = next((item for item in inv["items"] if item["name"] == self.held), None)
+        return inv
+
+    def equip(self, item, slot="hand", *, stop_on=None):
+        receipt = super().equip(item, slot, stop_on=stop_on)
+        self.held = item
+        return receipt
+
+    def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+        x, y, z = cell = block_cell(pos)
+        px, py, pz = block_cell(self.st["pos"])
+        assert rng == 0 and abs(x - px) + abs(z - pz) == 1 and abs(y - py) <= 1, (cell, self.st["pos"])
+        assert self.blocks.get((x, y - 1, z)) == "stone", cell
+        for cy in range(y, max(y, py) + 2):
+            assert (x, cy, z) not in self.blocks, (x, cy, z)
+        return super().move_to(pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
+
+    def expect_fill(self):
+        def fill(world, *, pos, item, **_):
+            assert tuple(pos) == world.source and item == "bucket"
+            world.items.update(bucket=0, lava_bucket=1)
+            del world.blocks[world.source]
+            return {"changed": True}
+
+        self.queue("interact", fill)
+        self.queue("advancements", {"ready": True, "advancements": []})
+
+
+def _stair_terrain():
+    blocks = {(x, -31 - min(x, 6), 0): "stone" for x in range(16)}
+    # Mixed open cave and rock: each descent needs a clear third cell for the reverse step.
+    for x in range(1, 7):
+        y = -30 - x
+        blocks.update({(x, y, 0): "stone", (x, y + 1, 0): "stone", (x, y + 2, 0): "stone"})
+    blocks.update({(8, -36, 0): "stone", (8, -35, 0): "stone"})
+    return blocks
+
+
+class UndergroundLavaTests(unittest.TestCase):
+    def test_natural_cave_skips_surface_landmark_without_cooling_it(self):
+        world = Cave({(0, -31, 0): "stone"}, bucket=1)
+        del world.blocks[0, -28, 0]
+        world.blocks[0, -22, 0] = "packed_ice"
+        ex, state = world.session()
+        self.assertFalse(is_underground(state))
+        anchor = (12, 64, 0)
+        memo = memo_for(state)
+        memo.record_landmark("surface_lava", anchor)
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(FillLavaBucket(), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "lava_source")
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(memo.is_blocked(anchor, category="landmark"))
+
+    def test_surface_label_alone_is_not_source_evidence(self):
+        source = (4, -30, 0)
+        world = Cave({(0, -31, 0): "stone"}, source)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("surface_lava", source)
+
+        self.assertEqual(list(underground_lava_sources(ex, state, state.st, ())), [])
+        self.assertEqual(list(underground_lava_sources(ex, state, state.st, (source,))), [source])
+
+        memo.record_seen("lava_source", "lava", source)
+        self.assertEqual(list(underground_lava_sources(ex, state, state.st, ())), [source])
+        self.assertFalse(memo.is_blocked(source, category="landmark"))
+
+    def test_cuts_stairs_to_source_fourteen_across_and_six_below(self):
+        source = (14, -36, 0)
+        world = Cave(_stair_terrain(), source, bucket=1, iron_pickaxe=1)
+        world.expect_fill()
+        ex, state = world.session()
+        records = drive(FillLavaBucket(), ex, state)
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual(block_cell(state.pos), (12, -36, 0))
+        self.assertEqual([q["pos"][1] for op, q in world.calls if op == "move_to"][:6],
+                         [-31, -32, -33, -34, -35, -36])
+        self.assertEqual(world.blocks[(11, -37, 0)], "stone")  # Retreat footing remains intact.
+        cuts = [q for op, q in world.calls if op == "dig"]
+        self.assertGreater(len(cuts), 0)
+        self.assertLessEqual(len(cuts), 24)
+        self.assertTrue(any(r["op"] == "lava_tunnel" for r in records))
+        world.assert_exhausted()
+
+    def test_fluid_ahead_or_above_causes_dry_detour(self):
+        for fluid in ("lava", "water"):
+            for y in (-30, -28):
+                with self.subTest(fluid=fluid, y=y):
+                    source, hazard = (8, -30, 0), (2, y, 0)
+                    terrain = {(x, -31, z): "stone" for x in range(9) for z in range(-3, 4)}
+                    terrain.update({hazard: fluid, (2, -30, 0): "stone"} if y == -28 else {hazard: fluid})
+                    world = Cave(terrain, source, bucket=1, iron_pickaxe=1)
+                    world.expect_fill()
+                    ex, state = world.session()
+                    drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    self.assertTrue(any(q["pos"][2] != 0.5 for op, q in world.calls if op == "move_to"))
+                    self.assertEqual(world.blocks[hazard], fluid)
+                    if y == -28:
+                        self.assertEqual(world.blocks[(2, -30, 0)], "stone")
+                    world.assert_exhausted()
+
+    def test_failed_step_is_regional_miss_not_landmark_cooldown(self):
+        source = (8, -30, 0)
+        world = Cave({(x, -31, 0): "stone" for x in range(9)}, source, bucket=1)
+        world.queue("move_to", ApiError("path_not_found", "fixture"))
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(FillLavaBucket(), ex, state)
+        self.assertEqual(caught.exception.wake_on, "chunk_moved")
+        self.assertFalse(memo_for(state).is_blocked(source, category="landmark"))
+
+    def test_budget_never_digs_a_twenty_fifth_block(self):
+        source = (22, -30, 0)
+        terrain = {(x, -31, 0): "stone" for x in range(23)}
+        terrain.update({(x, y, 0): "stone" for x in range(1, 20) for y in (-30, -29)})
+        world = Cave(terrain, source, bucket=1, iron_pickaxe=1)
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts.count("dig"), 24)
+        self.assertNotIn("interact", ex.acts)
+
+    def test_expired_time_budget_starts_no_further_actions(self):
+        world = Cave(_stair_terrain(), (14, -36, 0), bucket=1, iron_pickaxe=1)
+        clock = [0.0]
+
+        def slow_cut(world, *, pos, collect, stop_on):
+            clock[0] = 61.0
+            return GridWorld.dig(world, pos, collect, stop_on=stop_on)
+
+        world.queue("dig", slow_cut)
+        ex, state = world.session()
+        with patch("mcagent.skills.lava_tunnel.monotonic", side_effect=lambda: clock[0]), self.assertRaises(EnvBlocked):
+            drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["dig"])
+
+    def test_underground_casting_requires_water_before_searching_for_a_cast(self):
+        world = Cave({(0, -31, 0): "stone"}, diamond_pickaxe=1, bucket=1)
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "地下浇铸需要水桶，先装水"):
+            drive(MineObsidian(), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_underground_casting_uses_the_same_stair_approach(self):
+        source, water = (14, -36, 0), (14, -36, -1)
+        world = Cave(_stair_terrain(), source, diamond_pickaxe=1, water_bucket=1)
+        world.blocks[14, -37, -1] = "stone"
+        world.passive_dig_drops = frozenset({"obsidian"})
+
+        def pour(world, *, pos, item, **_):
+            self.assertEqual((tuple(pos), item), (water, "water_bucket"))
+            world.items.update(bucket=1, water_bucket=0)
+            world.blocks[water] = "water"
+            world.blocks[source] = "obsidian"
+            return {"changed": True, "target": list(water)}
+
+        def recover(world, *, pos, item, **_):
+            self.assertEqual((tuple(pos), item), (water, "bucket"))
+            world.items.update(bucket=0, water_bucket=1)
+            del world.blocks[water]
+            return {"changed": True}
+
+        world.queue("interact", pour, recover)
+        ex, state = world.session()
+        records = drive(MineObsidian(), ex, state)
+        self.assertTrue(any(r["op"] == "lava_tunnel" for r in records))
+        self.assertEqual(state.count("obsidian"), 1)
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertNotIn(source, world.blocks)
+        world.assert_exhausted()
+
+    def test_open_low_y_location_keeps_surface_navigation(self):
+        anchor = (24, 64, 0)
+        world = Cave({(0, -31, 0): "stone"}, bucket=1)
+        del world.blocks[(0, -28, 0)]
+        ex, state = world.session()
+        memo_for(state).record_landmark("surface_lava", anchor)
+        with patch("mcagent.skills.iron_lava.walk_to_landmark_anchor", side_effect=Replan("surface route")) as walk:
+            with self.assertRaisesRegex(Replan, "surface route"):
+                drive(FillLavaBucket(), ex, state)
+        self.assertEqual(walk.call_args.kwargs["label"], "surface_lava")
+        self.assertIs(walk.call_args.kwargs["surface"], True)

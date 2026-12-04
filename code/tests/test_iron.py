@@ -4062,7 +4062,7 @@ class FillLavaBucketTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
         self.assertFalse(memo_for(state).is_blocked(source, category="landmark"))
 
-    def test_deep_fill_reuses_only_a_connected_memo_source(self):
+    def test_deep_fill_walks_a_connected_memo_source_and_retreats_from_uncut_wall(self):
         source = (12, -55, 0)
         for wall in (False, True):
             with self.subTest(wall=wall):
@@ -4077,9 +4077,14 @@ class FillLavaBucketTests(unittest.TestCase):
                 ex, state = world.session()
                 memo_for(state).record_seen("lava_source", "lava", source)
                 if wall:
-                    with self.assertRaises(EnvBlocked):
+                    with self.assertRaises(EnvBlocked) as caught:
                         drive(FillLavaBucket(), ex, state)
-                    self.assertEqual(ex.acts, [])
+                    self.assertEqual(caught.exception.missing_predicate, "safe_lava_access")
+                    self.assertNotIn("dig", ex.acts)
+                    self.assertNotIn("interact", ex.acts)
+                    self.assertEqual(block_cell(state.pos), (0, -55, 0))
+                    self.assertEqual(world.blocks[(4, -55, 0)], "stone")
+                    self.assertFalse(memo_for(state).is_blocked(source, category="landmark"))
                 else:
                     drive(FillLavaBucket(), ex, state)
                     self.assertEqual(ex.acts[0], "move_to")
@@ -4304,24 +4309,19 @@ class FillLavaBucketTests(unittest.TestCase):
                 self.assertEqual(ex.acts, [])
                 world.assert_exhausted()
 
-    def test_daytime_returns_from_deep_mine_then_fills_at_surface_memo(self):
+    def test_recorded_deep_mine_does_not_return_to_surface_for_lava(self):
+        from mcagent.skills.surface_return import ReturnToSurface
+
         for route_kind in ("shaft", "trail"):
             with self.subTest(route_kind=route_kind):
                 world = LavaFixture(source=(149, 65, 0))
                 depth = 45 if route_kind == "shaft" else 126
                 bottom = (-depth, 70 - depth, 0)
                 world.st["pos"] = [bottom[0] + 0.5, bottom[1], 0.5]
-                world.blocks.update({(x, 69 + x, 0): "stone" for x in range(-depth, 0)})
-                world.blocks.update({(x, 73 + x, 0): "stone" for x in range(-depth, -3)})
-                world.blocks.update({(x, max(64, 69 - max(0, x - 140)), 0): "stone"
-                                     for x in range(151)})
-                # Before departure the pool is outside both the scan and memo range.
-                # It is within memo range of the recorded mouth, but still outside the surface scan.
-                world.queue("find_blocks", world._find_source, world._find_source)
-                self._expect_fill(world)
+                world.blocks[(bottom[0], bottom[1] - 1, 0)] = "stone"
                 ex, state = world.session()
                 memo = memo_for(state)
-                memo.ingest_find_blocks({"blocks": [{"name": "lava", "pos": world.source}]})
+                memo.record_landmark("surface_lava", world.source)
                 if route_kind == "shaft":
                     memo.set_mine_shaft((0, 70, 0), lowest_pos=bottom, heading=(-1, 0))
                 else:
@@ -4329,11 +4329,11 @@ class FillLavaBucketTests(unittest.TestCase):
                     record_mine_trail(state, trail, scope=state.world_scope(), surface_entry=True)
                 self.assertTrue(is_underground(state))
 
-                steps = drive(FillLavaBucket(), ex, state)
-
-                ops = [step["op"] for step in steps]
-                self.assertLess(ops.index("surface_confirmed"), ops.index("interact"))
-                self.assertEqual(state.count("lava_bucket"), 1)
+                with patch.object(ReturnToSurface, "run", side_effect=AssertionError("unexpected surface return")):
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(FillLavaBucket(), ex, state)
+                self.assertEqual(caught.exception.missing_predicate, "lava_source")
+                self.assertEqual(ex.acts, [])
                 self.assertFalse(memo.is_blocked(world.source, category="landmark"))
                 world.assert_exhausted()
 
@@ -4351,6 +4351,7 @@ class FillLavaBucketTests(unittest.TestCase):
                     {"blocks": [{"name": "lava", "pos": world.source, "properties": {"level": "0"}}]})
 
                 if local:
+                    world.queue("find_blocks", {"blocks": []})
                     self._expect_fill(world)
                     self.assertEqual(FillLavaBucket.blocked(state), "")
                     drive(FillLavaBucket(), ex, state)
@@ -4368,15 +4369,7 @@ class FillLavaBucketTests(unittest.TestCase):
         world = LavaFixture(source=(18, 50, 0), scan=False)
         world.st["pos"] = [0.5, 50, 0.5]
         world.blocks.update({(x, 49, 0): "stone" for x in range(19)})
-        world.queue("find_blocks", {"blocks": []}, world._find_source)
-
-        def stop_short(w, pos, rng, **_):
-            self.assertEqual(pos, [18.5, 50.0, 0.5])
-            self.assertEqual(rng, 4)
-            w.st["pos"] = [16.5, 50, 0.5]
-            return {"pos": w.st["pos"]}
-
-        world.queue("move_to", stop_short)
+        world.queue("find_blocks", {"blocks": []})
         self._expect_fill(world)
         ex, state = world.session()
         remember_underground(state)
@@ -4387,6 +4380,8 @@ class FillLavaBucketTests(unittest.TestCase):
 
         self.assertEqual(state.count("lava_bucket"), 1)
         self.assertEqual(block_cell(state.pos), (16, 50, 0))
+        landings = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(landings, [(x, 50, 0) for x in range(1, 17)])
         world.assert_exhausted()
 
     def test_lava_landmark_finds_dry_valley_bank_below_current_height_band(self):

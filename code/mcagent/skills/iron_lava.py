@@ -15,10 +15,10 @@ from .field import LocalMoveMiss, _support_cells, move_local, scan_blocks
 from .interaction import use_item_on
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, total_placeable
 from .landmark_nav import (
-    SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, available_landmark_anchors, landmark_travel_ready,
-    walk_to_landmark_anchor,
+    SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, available_landmark_anchors, walk_to_landmark_anchor,
 )
-from .mine_return import is_underground_in_mine, recorded_mine_waypoints
+from .lava_tunnel import LavaTunnel, LavaTunnelMiss, lava_underground, underground_lava_sources
+from .mine_return import is_underground_in_mine
 from .mine_shelter import mine_seals_intact, mine_shelter_at_stance
 from .mining import MINE_FLUIDS, SOLID_SUPPORT, _thin_snow, matches_fluid
 from .mining_terrain import mining_block, mining_name, section_mining_blocks
@@ -27,7 +27,7 @@ from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .observations import completed_advancements, observe_block
 from .registry import register
 from .sightline import DIG_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos, voxel_line_cells
-from .surface_return import ReturnToSurface, is_underground
+from .surface_return import is_underground
 from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
 from .world_memo import is_lava_bucket_source, memo_for
 
@@ -469,13 +469,6 @@ def _is_surface_anchor(cell, surface_anchors):
     return cell in surface_anchors or cell[1] >= SURFACE_LAVA_MIN_Y
 
 
-def _mine_exits(state, memo, dimension):
-    if shaft := memo.get_mine_shaft(dimension=dimension):
-        yield _foot_center(shaft["entry"])
-    for trail in recorded_mine_waypoints(state):
-        yield trail[0]
-
-
 def _scan_region(state, status):
     x, y, z = block_cell(status["pos"])
     return (state.world_scope(), x // 16, y // 16, z // 16)
@@ -488,18 +481,14 @@ def _cool_lava_anchor(memo, anchor, dimension):
 
 
 def _rescan_landmark(ex, state, status, start, observed):
-    """Return the visited anchor, or indicate that a surface target needs a recorded exit."""
+    """Visit a landmark only from outside underground lava worksites."""
+    if lava_underground(state, ex):
+        return None
     _LOCAL_MISS[state] = (_scan_region(state, status), monotonic())
     memo = memo_for(state)
     dimension = status["dimension"]
     anchors, surface_anchors = _lava_anchors(memo, dimension)
-    underground = is_underground(state)
-    exits = tuple(_mine_exits(state, memo, dimension)) if underground else ()
-    candidates = (cell for cell in anchors
-                  if eye_to_block_dist(status, cell) <= _MEMO_RANGE
-                  or (_is_surface_anchor(cell, surface_anchors)
-                      and any(eye_to_block_dist(exit_pos, cell) <= _MEMO_RANGE for exit_pos in exits)))
-    skipped_surface_anchor = False
+    candidates = (cell for cell in anchors if eye_to_block_dist(status, cell) <= _MEMO_RANGE)
     last_blocked = None
     for anchor in sorted(available_landmark_anchors(memo, candidates, dimension=dimension),
                          key=lambda cell: (anchors[cell] != "lava_source", eye_to_block_dist(status, cell))):
@@ -507,13 +496,10 @@ def _rescan_landmark(ex, state, status, start, observed):
             continue  # Underground sources only go through the dry mine corridor path.
         surface = _is_surface_anchor(anchor, surface_anchors)
         gap = abs(anchor[1] - start[1])
-        if gap > _MEMO_MAX_VERTICAL_GAP and (underground or not surface):
-            skipped_surface_anchor |= surface
+        if gap > _MEMO_MAX_VERTICAL_GAP and not surface:
             card_hit("C-798", "跳过隔层岩浆锚点，不冷却路线")
             continue
-        if eye_to_block_dist(status, anchor) > _MEMO_RANGE:
-            continue
-        local = _in_local_range(status, anchor) and (not surface or underground or gap <= 6)
+        local = _in_local_range(status, anchor) and (not surface or gap <= 6)
         if not local and is_night_shelter_window(status):
             continue
         if local:
@@ -532,21 +518,21 @@ def _rescan_landmark(ex, state, status, start, observed):
                 yield from _move_to_approach(ex, state, status, anchor, stance)
             else:
                 card_hit("C-706", "远距岩浆地标交给分段导航，到干燥站位后再查源格与高差")
-                if surface and not underground:
+                if surface:
                     yield from walk_to_landmark_anchor(ex, state, status, anchor, label="surface_lava",
                                                        rng=5, surface=True)
                 else:
-                    card_hit("C-798", "洞穴岩浆走同层接近路线，不搜索地表落点")
                     yield from walk_to_landmark_anchor(ex, state, status, anchor, label="lava_source", rng=4)
         except LandmarkRouteBlocked as err:
             # The direct walker reports fresh terrain failures; cooling=True is only
             # raised by the higher-level goto_known_landmark_or_biome entry point.
+            if lava_underground(state, ex):
+                return None
             _cool_lava_anchor(memo, anchor, dimension)
             last_blocked = err
             current = state.st
             if current["pos"] != status["pos"]:
                 start = _grounded_cell(ex, current)
-                underground = is_underground(state)
                 observed = ()
             status = current
             continue
@@ -555,12 +541,14 @@ def _rescan_landmark(ex, state, status, start, observed):
             if not extra.get("target_unloaded") and code != "unreachable_recent" and (
                 isinstance(err, (NavRouteBlocked, LocalMoveMiss)) or code in NAV_FAIL_CODES
             ):
+                if lava_underground(state, ex):
+                    return None
                 _cool_lava_anchor(memo, anchor, dimension)
             raise
-        return anchor, False
+        return anchor
     if last_blocked is not None:
         raise last_blocked
-    return None, skipped_surface_anchor and bool(exits)
+    return None
 
 
 def _blocked(missing):
@@ -571,6 +559,32 @@ def _blocked(missing):
         searched_volume=f"当前视点半径 {_RADIUS} 格内最多 {_LIMIT} 个暴露岩浆候选",
         wake_on="chunk_moved",
     )
+
+
+def _fill_underground(ex, state, status, sources):
+    def bucket_site(pose, source):
+        if _lava_source(_observe(ex, source, force=True)) and _mine_source_in_reach(ex, pose, source):
+            return True
+        return None
+
+    tunnel = LavaTunnel(ex, state, status)
+    found = False
+    try:
+        for source in underground_lava_sources(ex, state, status, sources, allow_cauldron=True):
+            found = True
+            if (yield from tunnel.approach(source, bucket_site)) is None:
+                continue
+            if state.count("bucket") > 1 and empty_slot_count(state) == 0:
+                yield from drop_junk_in_place(ex, state, target_slots=1)
+                if (empty_slot_count(state) == 0
+                        or (yield from tunnel.approach(source, bucket_site)) is None):
+                    break
+            yield from _fill_source(ex, state, source, underground=True)
+            return
+    except LavaTunnelMiss:
+        pass
+    _LOCAL_MISS[state] = (_scan_region(state, state.st), monotonic())
+    raise _blocked("safe_lava_access" if found else "lava_source")
 
 
 def mine_lava_sources(ex, state, status, *, radius=5, limit=12):
@@ -661,7 +675,7 @@ def _fill_underground_lava(ex, state, status, sources):
     return False
 
 
-def _fill_source(ex, state, source, *, opportunistic=False, expanded_approach=False):
+def _fill_source(ex, state, source, *, opportunistic=False, expanded_approach=False, underground=False):
     state.invalidate_inventory()
     state.refresh_inventory(ex.client)
     lava_before, empty_before = state.count("lava_bucket"), state.count("bucket")
@@ -682,6 +696,8 @@ def _fill_source(ex, state, source, *, opportunistic=False, expanded_approach=Fa
         card_hit("C-611", "采矿途中未离开已核验干燥站位，舀到静止岩浆源")
         if source[1] < SURFACE_LAVA_MIN_Y:
             card_hit("C-982", "核验同矿道干路与退路后从地下源格装桶")
+    if underground:
+        card_hit("C-991", "地下装到岩浆桶")
     yield rec("lava_bucket_evidence", inventory_confirmed=True,
               advancement_confirmed="story/lava_bucket" in completed_advancements(ex))
 
@@ -694,7 +710,7 @@ class FillLavaBucket(Skill):
     verified = "live"
 
     @classmethod
-    def blocked(cls, state):
+    def blocked(cls, state, *, underground=None):
         if state.count("lava_bucket"):
             return ""
         if not state.count("bucket"):
@@ -703,12 +719,21 @@ class FillLavaBucket(Skill):
         if not status.get("pos"):
             return ""
         night = is_night_shelter_window(status)
+        dimension = status.get("dimension") or "overworld"
+        if underground is None:
+            # Dispatch has no terrain reader; run confirms whether the low stance has a roof.
+            underground = is_underground(state) or (not night and dimension == "overworld" and status["pos"][1] < 40)
+        if underground:
+            if (night and not any(_in_local_range(status, entry.pos) for entry in
+                                  memo_for(state).query("lava_source", dimension=dimension, origin=status))):
+                card_hit("C-798", "夜间没有近场岩浆线索，派发前跳过远行取浆")
+                return "夜间暂不远行寻访岩浆地标，待天亮后再取岩浆"
+            return ""
         if not night:
             miss = _LOCAL_MISS.get(state)
             if (status.get("ready") is not True or miss is None or miss[0] != _scan_region(state, status)
                     or monotonic() - miss[1] >= _ROUTE_COOLDOWN_S):
                 return ""
-        dimension = status.get("dimension") or "overworld"
         memo = memo_for(state)
         anchors, surface_anchors = _lava_anchors(memo, dimension)
         if night:
@@ -733,18 +758,21 @@ class FillLavaBucket(Skill):
         state.refresh_inventory(ex.client)
         if state.count("lava_bucket"):
             return
-        if reason := self.blocked(state):
-            raise Replan(reason)
-
         status = state.refresh_status(ex.client, max_age_s=0)
         if status.get("ready") is False:
             raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描岩浆源")
+        underground = lava_underground(state, ex)
+        if reason := self.blocked(state, underground=underground):
+            raise Replan(reason)
         start = _grounded_cell(ex, status)
-        choice = _remembered_approach(ex, state, status, start)
+        choice = None if underground else _remembered_approach(ex, state, status, start)
         while choice is None:
             blocks, status, start = _scan_lava(ex, state)
             dimension = status["dimension"]
             sources = _resolve_lava_sources(ex, blocks)
+            if underground or lava_underground(state, ex):
+                yield from _fill_underground(ex, state, status, sources)
+                return
             if (underground_lava_site(ex, state, status)
                     and (yield from _fill_underground_lava(ex, state, status, sources))):
                 return
@@ -754,27 +782,18 @@ class FillLavaBucket(Skill):
             choice = _choose_approach(ex, status, start, sources)
             anchor = None
             if choice is None:
-                anchor, needs_exit = yield from _rescan_landmark(
-                    ex, state, status, start, {tuple(b["pos"]) for b in blocks})
-                if needs_exit and is_underground(state):
-                    status = state.st
-                    if (is_night_shelter_window(status) or state.safety_intent
-                            or not landmark_travel_ready(state, status, night=False)
-                            or ReturnToSurface.blocked(state)):
-                        raise Replan("已知岩浆在地表，等待安全返表后再取浆")
-                    card_hit("C-798", "矿内无可取岩浆，沿已记录矿道返表后继续同次取浆")
-                    yield from ReturnToSurface().run(ex, state)
-                    status = state.refresh_status(ex.client, max_age_s=0)
-                    if status.get("dimension") != dimension or is_underground(state):
-                        raise Replan("未确认返表，暂不前往地表岩浆锚点")
-                    if reason := self.blocked(state):
-                        raise Replan(reason)
+                anchor = yield from _rescan_landmark(ex, state, status, start, {tuple(b["pos"]) for b in blocks})
+                if anchor is None and lava_underground(state, ex):
+                    underground = True
                     continue
                 if anchor is not None:
                     blocks, status, start = _scan_lava(ex, state)
                     if status["dimension"] != dimension:
                         raise Replan("接近岩浆地标时维度变化，应重新搜索")
                     sources = _resolve_lava_sources(ex, blocks)
+                    if lava_underground(state, ex):
+                        yield from _fill_underground(ex, state, status, sources)
+                        return
                     sources = [cell for cell in sources if dimension != "overworld" or cell[1] >= SURFACE_LAVA_MIN_Y]
                     choice = _choose_approach(ex, status, start, sources)
             if choice is None:

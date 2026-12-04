@@ -581,19 +581,24 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(world.get_block(lava)["name"], "air")
         world.assert_exhausted()
 
-    def test_mine_obsidian_skips_a_remembered_source_behind_a_solid_wall(self):
+    def test_mine_obsidian_cuts_two_high_opening_to_remembered_source(self):
         lava = (10, -56, 0)
         world = self.mine_cast_world(lava, scanned=False)
         world.blocks.update({(4, y, z): "stone" for y in (-55, -54) for z in range(-1, 2)})
+        self.script_cast(world, lava)
+        world.queue("dig", _dig, _dig, _dig)
+        world.queue("equip", _equip)
         ex, state = world.session()
         memo_for(state).record_seen("lava_source", "lava", lava)
 
-        with self.assertRaises(EnvBlocked) as caught:
-            drive(MineObsidian(), ex, state)
+        steps = drive(MineObsidian(), ex, state)
 
-        self.assertEqual(caught.exception.missing_predicate, "safe_obsidian_source")
-        self.assertEqual(ex.acts, [])
-        self.assertEqual(world.get_block(lava)["name"], "lava")
+        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "lava_tunnel"],
+                         [(4, -54, 0), (4, -55, 0)])
+        self.assertEqual(world.get_block((4, -56, 0))["name"], "stone")
+        self.assertEqual(state.count("obsidian"), 1)
+        self.assertEqual(state.count("water_bucket"), 1)
+        world.assert_exhausted()
 
     def test_casts_shallow_lava_with_carried_or_fetched_water(self):
         lava, supply = (3, 63, 0), (0, 64, 2)
