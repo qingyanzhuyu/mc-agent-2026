@@ -28,6 +28,8 @@ from ..skills.furnace_lease import lease_book_for
 from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
+from ..skills.nether_cast import cast_supplied
+from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
 from ..skills.recipes import RECIPES
@@ -157,6 +159,11 @@ class GoalSpec:
             return ()  # Existing stone stock can replace a lost pick without first crafting a wooden one.
         if self.id == "enchant_item" and enchant_inputs_ready(state, state.st):
             return ()  # Already holding all inputs; don't expand their acquisition chain.
+        if self.id == "enter_the_nether" and (
+            memo_for(state).has_active_portal(dimension="overworld") or cast_supplied(state)
+        ):
+            card_hit("C-908", "已知活动门或可铸门，跳过黑曜石和钻石镐前置")
+            return ()
         if self.id == "netherite_armor" and not state.count("netherite_upgrade_smithing_template"):
             return ("prep_netherite_upgrade_set", FULL_DIAMOND_ARMOR)
         return self.prereq_goals
@@ -3750,6 +3757,10 @@ def rank_actionable_goals(
                 root_id, state, status, resolved_memo,
             )
             diamond_priority = diamond_goal_priority(root_id, step_id, state) if diamond_ready else 0
+            if (root_id == step_id == "enter_the_nether" and state.count("obsidian") < 10
+                    and cast_supplied(state) and cast_scaffold(state) and nether_preflight_ready(state)):
+                diamond_priority = QUICK_OPPORTUNITY_PRIORITY
+                card_hit("C-908", "铸门与行前物资齐备，优先于再挖钻石")
             if (
                 root_id == step_id and root_id in QUICK_OPPORTUNITY_GOALS
                 and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)

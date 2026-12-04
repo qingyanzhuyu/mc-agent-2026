@@ -6,12 +6,14 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .gravel import craft_igniter, has_ignition_material
 from .interaction import use_item_on
+from .nether_cast import cast_supplied
 from .nether_core import ensure_gold_armor
 from .nether_mining import (
     _durable_pick, _gather_flint, _harvest_obsidian, _recover_work_standing, _take_available, _work_standing,
 )
 from .nether_portal import (
-    Entry, _choose_build_plan, _find_activated_portal, _material_scaffold, build_pattern,
+    Entry, _cast_portal_frame_from_lava, _choose_build_plan, _find_activated_portal, _material_scaffold,
+    build_pattern, cast_scaffold,
     nether_preflight_missing, nether_preflight_ready, traverse_portal, verify_portal_landing,
 )
 from .nether_site import (
@@ -123,9 +125,10 @@ class BuildAndEnterPortal(Skill):
             return ""
         if dim != "overworld":
             return "需先确认主世界站位，才能查可用下界门"
-        if state.count(OBSIDIAN) >= 10 or memo_for(state).has_active_portal(dimension="overworld"):
+        if (state.count(OBSIDIAN) >= 10 or memo_for(state).has_active_portal(dimension="overworld")
+                or cast_supplied(state)):
             return ""
-        return "未发现已点燃的主世界下界门，建门需先备齐 10 块黑曜石"
+        return "未发现已点燃的主世界下界门；需 10 块黑曜石或可用的桶、水、岩浆和打火石"
 
     def can_start(self, state):
         return (_dimension(state.st) == "nether" or not self.args["strict_preflight"]
@@ -136,6 +139,16 @@ class BuildAndEnterPortal(Skill):
         if _dimension(state.st) == "nether":
             return ()
         # Reserve a new frame's materials; actual placement is reconciled against the observed site.
+        if state.count(OBSIDIAN) < 10 and cast_supplied(state):
+            materials = [(item, 1, "borrow") for item in ("water_bucket", "bucket", "flint_and_steel")
+                         if state.count(item)]
+            if lava := min(10, state.count("lava_bucket")):
+                materials.append(("lava_bucket", lava, "consume"))
+            if scaffold := cast_scaffold(state):
+                materials.append((scaffold, 24, "borrow"))
+            if not state.count("flint_and_steel"):
+                materials.extend((item, 1, "consume") for item in ("iron_ingot", "flint"))
+            return tuple(materials)
         count = min(10, state.count(OBSIDIAN))
         materials = [(OBSIDIAN, count, "consume")] if count else []
         if scaffold := _material_scaffold(state, count):
@@ -176,7 +189,14 @@ class BuildAndEnterPortal(Skill):
             yield from build_nether_bunker_flow(ex, state, memo, skill_name=self.name)
 
     def _prepare_portal(self, ex, state, start):
-        if not state.count("flint_and_steel"):
+        cast = state.count(OBSIDIAN) < 10 and cast_supplied(state)
+        if cast and not state.count("flint_and_steel"):
+            yield rec("craft", ex.craft("flint_and_steel", stop_on=("hurt", "death")), item="flint_and_steel")
+            _inventory(ex, state)
+            if not state.count("flint_and_steel"):
+                raise Replan("未确认合成的打火石入包")
+            card_hit("C-908", "用铁锭和燧石为浇铸门框备好点火")
+        elif not state.count("flint_and_steel"):
             if not has_ignition_material(state):
                 yield from _gather_flint(ex, state, "overworld")
             yield from craft_igniter(ex, state)
@@ -186,18 +206,22 @@ class BuildAndEnterPortal(Skill):
                     _ignite_with_lava(ex, state, plan.entry.foot)
                 raise Replan("点火需要打火石，配方需 1 铁锭与 1 燧石")
             start = _cell(_pos(state.st))
-        plan = _choose_build_plan(ex, state, start)
-        yield from _walk(ex, state, plan.entry.route, "overworld")
-        stand = plan.entry.route[-1] if plan.entry.route else start
-        yield from build_pattern(ex, state, plan.frame, stand=stand)
+        if cast:
+            foot, stand = yield from _cast_portal_frame_from_lava(ex, state, start)
+        else:
+            plan = _choose_build_plan(ex, state, start)
+            foot = plan.entry.foot
+            yield from _walk(ex, state, plan.entry.route, "overworld")
+            stand = plan.entry.route[-1] if plan.entry.route else start
+            yield from build_pattern(ex, state, plan.frame, stand=stand)
         status = state.refresh_status(ex.client, max_age_s=0)
-        sill = _ground(plan.entry.foot)
+        sill = _ground(foot)
         if (_dimension(status) != "overworld" or not _standing(ex, status)
                 or _cell(_pos(status)) != stand or _name(ex, sill) != OBSIDIAN
                 or not _near(_pos(status), sill)):
             raise Replan("点火前未确认可安全触达门内底部黑曜石")
         # §4.4 does not specify which face the backend chooses. Confirm the actual portal block.
         yield from use_item_on(ex, state, list(sill), "flint_and_steel")
-        if _name(ex, plan.entry.foot) != PORTAL:
+        if _name(ex, foot) != PORTAL:
             raise Replan("点火回执未产生可观察的 nether_portal，停止进门")
-        return Entry(plan.entry.foot, ())
+        return Entry(foot, ())

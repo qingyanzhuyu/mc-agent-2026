@@ -12,6 +12,8 @@ from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .field import equip_item, place_block, scan_blocks
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
+from .mining_terrain import mining_name
+from .nether_cast import cast_frame_cells, plan_cast_access
 from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
     _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _walk,
@@ -221,6 +223,52 @@ def _choose_build_plan(ex, state, start):
                      missing_predicate="safe_portal_site",
                      searched_volume="16 格，最多 8 个激活门、16 处残框及 8 处邻近新门位",
                      wake_on="chunk_moved")
+
+
+def cast_scaffold(state):
+    hand = next((item for item in PLACEABLE_BLOCKS if item in _HAND_SCAFFOLDS
+                 and state.count(item) >= 24), None)
+    if hand is not None or best_pickaxe(state) is None:
+        return hand
+    return next((item for item in PLACEABLE_BLOCKS if item in SCAFFOLDS and state.count(item) >= 24), None)
+
+
+def _cast_portal_frame_from_lava(ex, state, start):
+    """Choose an observed dry portal plane; finish and remove molds before ignition."""
+    scaffold = cast_scaffold(state)
+    if not scaffold:
+        raise Replan("铸门需要 24 块整块临时模具和阶梯建材")
+    observed = scan_blocks(ex, state, OBSIDIAN, radius=12, limit=12)["blocks"]
+    frames = (*_frame_candidates(tuple(row["pos"]) for row in observed), *_new_frames(start))
+    for frame in frames:
+        if frame.base[1] != start[1]:
+            continue
+        ring = {p: mining_name(ex, p, force=True) for p in frame.ring}
+        missing = [p for p, name in ring.items() if name in AIR]
+        if (any(name not in AIR | {OBSIDIAN} for name in ring.values())
+                or any(mining_name(ex, p, force=True) not in AIR for p in frame.inside)
+                or any(not _stable(ex, _ground(p)) for p in frame.ring[:2])
+                or any(mining_name(ex, _above(p), force=True) not in AIR for p in missing)):
+            continue
+        entries = [entry for u in (1, 2) for entry in _entry_options(ex, start, frame.at(u, 1), frame.axis)
+                   if entry.foot != start and not ring.keys() & {start, *entry.route}]
+        for entry in sorted(entries, key=lambda entry: len(entry.route)):
+            stand = entry.route[-1] if entry.route else start
+            front = (stand[0] - entry.foot[0], stand[2] - entry.foot[2])
+            if abs(front[0]) + abs(front[1]) != 1:
+                continue
+            if missing:
+                access = plan_cast_access(ex, start, front, missing)
+                if access is None:
+                    continue
+                yield from cast_frame_cells(ex, state, frame, start, front, scaffold, missing, access)
+                card_hit("C-908", "浇铸门框施工完成，交回点火和进门")
+            if any(mining_name(ex, p, force=True) != OBSIDIAN for p in frame.ring):
+                raise Replan("铸门后未确认十格黑曜石框架")
+            yield from _walk(ex, state, entry.route, "overworld")
+            return entry.foot, stand
+    raise EnvBlocked("未确认干燥净空且可进入的铸门位置", missing_predicate="safe_portal_site",
+                     searched_volume="最多 16 处残框及 8 处邻近新门位", wake_on="chunk_moved")
 
 
 def build_pattern(ex, state, frame, *, stand):
