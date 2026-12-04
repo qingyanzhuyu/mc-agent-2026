@@ -154,8 +154,8 @@ class MineExitRecoveryTests(unittest.TestCase):
             self.assertIsNone(_run(mine_return._recover_climb_pick(ex, state), ex, state))
         self.assertEqual(world.items["stone_pickaxe"], 1)
 
-    def test_narrow_tunnel_uses_lower_space_or_clears_only_one_soft_block(self):
-        for material, target in (("air", (-1, 58, 0)), ("dirt", (-1, 59, 0)), ("stone", None)):
+    def test_narrow_tunnel_uses_air_or_clears_one_soft_block_without_hand_mining_stone(self):
+        for material in ("air", "dirt", "stone"):
             with self.subTest(material=material):
                 blocks = {(x, y, z): "stone" for x in range(-3, 4) for y in range(56, 63) for z in range(-3, 4)}
                 del blocks[0, 59, 0], blocks[0, 60, 0]
@@ -165,18 +165,36 @@ class MineExitRecoveryTests(unittest.TestCase):
                 world = _ReturnWorld(blocks, {"crafting_table": 1, "stick": 2, "cobblestone": 3})
                 ex, state = world.session()
                 reason = _run(mine_return._recover_climb_pick(ex, state), ex, state)
-                if target is None:
+                if material == "stone":
                     self.assertIn("放台空间不足", reason.reason)
                     self.assertEqual(world.items["crafting_table"], 1)
+                    self.assertNotIn("place", ex.acts)
                 else:
                     self.assertIsNone(reason)
-                    self.assertNotIn(target, world.blocks)
+                    placed, = [tuple(call["pos"]) for op, call in world.calls if op == "place"]
+                    self.assertIn(placed, {(-1, 58, 0), (-1, 59, 0)} if material == "air" else {(-1, 59, 0)})
+                    self.assertNotIn(placed, world.blocks)
                     self.assertEqual(state.count("crafting_table"), 1)
                     self.assertEqual(world.items["stone_pickaxe"], 1)
                 expected_cuts = [("dirt", None)] if material == "dirt" else []
-                if target is not None:
+                if material != "stone":
                     expected_cuts.append(("crafting_table", None))
                 self.assertEqual(world.dug_with, expected_cuts)
+                self.assertEqual(state.pos, [0.5, 59, 0.5])
+
+    def test_local_recovery_converts_a_log_when_mixed_planks_cannot_make_a_table(self):
+        world = _ReturnWorld(
+            _step_blocks("stone"), {"oak_planks": 3, "spruce_planks": 2, "oak_log": 1, "stick": 2, "cobblestone": 3},
+        )
+        ex, state = world.session()
+
+        self.assertIsNone(_run(mine_return._recover_climb_pick(ex, state), ex, state))
+
+        self.assertEqual([call["item"] for op, call in world.calls if op == "craft"],
+                         ["oak_planks", "crafting_table", "stone_pickaxe"])
+        self.assertEqual(state.count("stone_pickaxe"), 1)
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertEqual(state.count("spruce_planks"), 2)
 
     def test_last_durability_is_not_spent_before_local_replacement(self):
         world = _ReturnWorld({**_step_blocks("stone"), (-1, 59, 0): "crafting_table"},
@@ -295,15 +313,16 @@ class CraftGearMineReturnTests(unittest.TestCase):
 
                 self.assertEqual(state.count(target), 1)
                 self.assertEqual(state.pos, [1.5, 60.0, 0.5])
-                self.assertIn("temp_crafting_table", [step.get("reason") for step in steps])
+                self.assertIn("temp_station", [step.get("reason") for step in steps])
                 self.assertEqual(
                     [(dest, rng) for dest, rng, _ in world.moves], [((1.5, 60.0, 0.5), 0.4)],
                 )
-                self.assertEqual(world.dug_with, [("dirt", None)] * 3)
+                self.assertEqual(world.dug_with, [("dirt", None)] * 3 + [("crafting_table", None)])
+                self.assertEqual(state.count("crafting_table"), 1)
                 self.assertEqual([args["item"] for act, args in world.calls if act == "craft"], [target])
 
-    def test_packs_own_mine_table_only_if_four_matching_planks_are_missing(self):
-        for planks, packed in (({"spruce_planks": 1, "oak_planks": 3}, True), ({"oak_planks": 4}, False)):
+    def test_reclaims_own_mine_table_even_if_four_matching_planks_are_available(self):
+        for planks in ({"spruce_planks": 1, "oak_planks": 3}, {"oak_planks": 4}):
             with self.subTest(planks=planks):
                 blocks = {**_step_blocks("stone"), (0, 58, 1): "stone"}
                 world = _ReturnWorld(blocks, {"crafting_table": 1, "stick": 2, "cobblestone": 3, **planks})
@@ -315,8 +334,9 @@ class CraftGearMineReturnTests(unittest.TestCase):
                 table = next(tuple(record["pos"]) for record in records
                              if record["op"] == "place" and record["item"] == "crafting_table")
                 self.assertEqual(state.count("stone_sword"), 1)
-                self.assertEqual(state.count("crafting_table"), int(packed))
-                self.assertEqual(world.blocks.get(table), None if packed else "crafting_table")
+                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertNotIn(table, world.blocks)
+                self.assertEqual({item: state.count(item) for item in planks}, planks)
 
 
 class PickaxePrepTests(unittest.TestCase):
@@ -375,7 +395,7 @@ class PickaxePrepTests(unittest.TestCase):
                 self.assertEqual(state.count("stone_pickaxe"), 0)
                 self.assertEqual(ex.acts, ["craft"])
 
-    def test_return_fallback_stops_on_first_pick_before_cutting_hard_rock(self):
+    def test_prep_stops_after_crafting_the_first_pick_without_starting_the_return(self):
         old_table = (8, 74, 0)
         blocks = {
             **_step_blocks("dirt"), (-1, 58, 0): "air", (1, 59, 2): "stone",
@@ -394,8 +414,9 @@ class PickaxePrepTests(unittest.TestCase):
 
         self.assertEqual(skill.verify_done(state, {}), "")
         self.assertEqual(state.count("stone_pickaxe"), 1)
-        self.assertEqual(state.pos, [1.5, 60.0, 0.5])
-        self.assertEqual(world.dug_with, [("dirt", None)] * 3)
+        self.assertEqual(state.pos, [0.5, 59.0, 0.5])
+        self.assertEqual(world.moves, [])
+        self.assertEqual(world.dug_with, [("crafting_table", None)])
         self.assertEqual([req["item"] for op, req in world.calls if op == "craft"], ["stone_pickaxe"])
 
     def test_walk_to_local_table_rechecks_the_landing_before_crafting(self):
@@ -708,8 +729,11 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         world = _ReturnWorld(_step_blocks("stone"), items, held="wooden_pickaxe", break_pick=True)
         ex, state = world.session()
         self.assertTrue(_run(mine_return.return_to_surface_from_mine(ex, state, max_climb_steps=1), ex, state))
-        self.assertEqual(world.dug_with, [("stone", "wooden_pickaxe"), ("stone", "stone_pickaxe"),
-                                          ("stone", "stone_pickaxe")])
+        self.assertEqual(world.dug_with, [
+            ("stone", "wooden_pickaxe"), ("crafting_table", None),
+            ("stone", "stone_pickaxe"), ("stone", "stone_pickaxe"),
+        ])
+        self.assertEqual(state.count("crafting_table"), 1)
 
     def test_switches_to_dirt_if_the_last_pick_breaks_and_cannot_be_replaced(self):
         blocks = {**_step_blocks("stone"), (-1, 59, 0): "stone", (-1, 60, 0): "dirt", (-1, 61, 0): "dirt"}
@@ -777,8 +801,8 @@ class MineReturnNoHandRockTests(unittest.TestCase):
         self.assertEqual([e.pos for e in memo_for(state).query("iron_ore")], [ore_pos])
 
     def test_no_supported_table_site_blocks_without_cutting_rock_or_reentering_return(self):
-        blocks = _step_blocks("stone")
-        del blocks[-1, 58, 0]
+        blocks = {(x, y, z): "stone" for x in range(-4, 5) for y in range(55, 65) for z in range(-4, 5)}
+        del blocks[0, 59, 0], blocks[0, 60, 0]
         world = _ReturnWorld(blocks, {"oak_log": 2, "cobblestone": 3})
         ex, state = world.session()
         with self.assertRaises(EnvBlocked) as caught:
@@ -927,25 +951,19 @@ class MineReturnConservationTests(unittest.TestCase):
         self.assertEqual(world.requested_tools, ["stone_pickaxe"])
         self.assertEqual(world.blocks[(1, 60, 0)], "stone")
 
-    def test_table_recess_and_niche_conserve_iron(self):
+    def test_persistent_table_niche_conserves_iron(self):
         blocks = {
             (x, y, z): "stone"
             for x, z in ((1, 0), (-1, 0), (0, 1), (0, -1))
             for y in range(58, 62)
         }
         blocks.update({(2, 59, 0): "stone", (1, 59, 1): "stone", (1, 59, -1): "stone"})
-        for recess in (True, False):
-            with self.subTest(recess=recess):
-                world = _ConservationWorld(blocks, "stone_pickaxe", items={"crafting_table": 1})
-                ex, state = world.session()
-                if recess:
-                    flow = mine_return.carve_crafting_table_recess(ex, state, state.st, check_safety=lambda: None)
-                else:
-                    flow = mine_return._place_local_crafting_table(ex, state)
-                self.assertEqual(_run(flow, ex, state), [1, 59, 0])
-                self.assertEqual(world.requested_tools, ["stone_pickaxe"] * (1 if recess else 2))
-                self.assertEqual(world.pick_uses["iron_pickaxe"], 10)
-                self.assertNotIn("equip", ex.acts)
+        world = _ConservationWorld(blocks, "stone_pickaxe", items={"crafting_table": 1})
+        ex, state = world.session()
+        self.assertEqual(_run(mine_return._place_local_crafting_table(ex, state), ex, state), [1, 59, 0])
+        self.assertEqual(world.requested_tools, ["stone_pickaxe"] * 2)
+        self.assertEqual(world.pick_uses["iron_pickaxe"], 10)
+        self.assertNotIn("equip", ex.acts)
 
 
 class MineReturnStanceTests(unittest.TestCase):

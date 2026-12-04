@@ -511,11 +511,13 @@ class _SparePickTunnel(RichGridWorld):
     recess = (0, 24, 1)
 
     def __init__(self, *, remaining, pick="copper_pickaxe", break_on_first_cut=False,
-                 adjacent="stone", other_pick_remaining=None):
+                 adjacent="stone", other_pick_remaining=None, open_retreat=True):
         blocks = {(x, y, z): "stone"
                   for x in range(-2, 3) for y in range(22, 28) for z in range(-2, 3)}
-        for cell in ((0, 24, 0), (0, 25, 0), (-1, 25, 0), (-1, 26, 0), (-1, 27, 0)):
-            del blocks[cell]
+        del blocks[0, 24, 0], blocks[0, 25, 0]
+        if open_retreat:
+            for y in range(25, 28):
+                del blocks[-1, y, 0]
         blocks[self.recess] = adjacent
         items = {pick: 1, "cobblestone": 12, "oak_log": 2}
         if other_pick_remaining is not None:
@@ -542,8 +544,8 @@ class _SparePickTunnel(RichGridWorld):
             self.held = item
         return result
 
-    def dig(self, pos, collect=True, *, stop_on=None):
-        tool = self.held
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        tool = tool or self.held
         result = super().dig(pos, collect, stop_on=stop_on)
         if self.break_on_first_cut and tuple(pos) == (1, 25, 0):
             del self.items[tool]
@@ -565,13 +567,17 @@ class MineStepSparePickTests(unittest.TestCase):
         return steps
 
     def test_low_copper_pick_carves_side_recess_before_first_stair_cut(self):
-        world = _SparePickTunnel(remaining=6)
+        world = _SparePickTunnel(remaining=6, open_retreat=False)
 
         steps = self._descend(world, reserved=((-1, 0), (0, -1)))
 
-        self.assertEqual(steps[0]["reason"], "carve_crafting_table_recess")
-        self.assertEqual(tuple(steps[0]["pos"]), world.recess)
-        self.assertEqual(world.blocks[world.recess], "crafting_table")
+        cut, = [step["pos"] for step in steps if step.get("reason") == "temp_station_site"]
+        placed, = [step["pos"] for step in steps if step["op"] == "place"]
+        reclaimed, = [step["pos"] for step in steps if step.get("reason") == "temp_station_reclaim"]
+        self.assertEqual(cut, placed)
+        self.assertEqual(reclaimed, placed)
+        self.assertNotIn(tuple(placed), world.blocks)
+        self.assertEqual(world.items["crafting_table"], 1)
         self.assertEqual(world.blocks[(0, 24, -1)], "stone")
         self.assertEqual(world.blocks[(0, 23, 0)], "stone")
 
@@ -582,10 +588,10 @@ class MineStepSparePickTests(unittest.TestCase):
         memo_for(state).set_spawn([0, 64, 0])
         dig = world.dig
 
-        def dig_with_late_drop(pos, collect=True, *, stop_on=None):
+        def dig_with_late_drop(pos, collect=True, *, tool=None, stop_on=None):
             if world.blocks.get(tuple(pos)) == "crafting_table":
-                return {**dig(pos, collect=False, stop_on=stop_on), "gained": {}}
-            return dig(pos, collect, stop_on=stop_on)
+                return {**dig(pos, collect=False, tool=tool, stop_on=stop_on), "gained": {}}
+            return dig(pos, collect, tool=tool, stop_on=stop_on)
 
         def settle(_delay):
             world.items["crafting_table"] += 1
@@ -632,15 +638,18 @@ class MineStepSparePickTests(unittest.TestCase):
                                  [pick, "stone_pickaxe", "stone_pickaxe"])
                 self.assertFalse(any(s["op"] == "place" for s in steps))
 
-    def test_broken_pick_clears_soft_side_cell_instead_of_digging_rock_by_hand(self):
+    def test_broken_pick_reuses_air_without_digging_a_recess_by_hand(self):
         world = _SparePickTunnel(remaining=9, break_on_first_cut=True, adjacent="dirt")
 
         steps = self._descend(world, reserved=((-1, 0), (0, -1)))
 
-        digs = [s for s in steps if s["op"] == "dig"]
+        self.assertFalse(any(s.get("reason") == "temp_station_site" for s in steps))
+        digs = [s for s in steps if s["op"] == "dig" and s.get("reason") != "temp_station_reclaim"]
         self.assertEqual([(tuple(s["pos"]), s["result"]["tool"]) for s in digs],
-                         [((1, 25, 0), "copper_pickaxe"), (world.recess, None),
+                         [((1, 25, 0), "copper_pickaxe"),
                           ((1, 24, 0), "stone_pickaxe"), (world.landing, "stone_pickaxe")])
+        self.assertEqual(world.blocks[world.recess], "dirt")
+        self.assertEqual(world.items["crafting_table"], 1)
 
 
 class IronDeadEndShaftTests(unittest.TestCase):

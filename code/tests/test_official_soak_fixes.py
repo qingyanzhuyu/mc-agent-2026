@@ -19,7 +19,6 @@ from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.loop.starter_skills import (
     KNOWN_TABLES,
-    _TABLE_PLACE_FAILURES,
     CraftGear,
     GatherWood,
     MineStone,
@@ -67,7 +66,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
         reset_world_memo()
         skill_base._COOLDOWN.clear()
 
-    def test_empty_craft_retries_and_next_gear_reuses_new_table_from_memo(self):
+    def test_empty_craft_retries_in_place_before_packing_the_table(self):
         world = GridWorld(
             blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
             items={"crafting_table": 1, "stick": 3, "cobblestone": 5},
@@ -81,18 +80,14 @@ class CraftGearReuseTableTests(unittest.TestCase):
             patch("mcagent.loop.starter_skills.time.sleep"),
         ):
             steps = drive(CraftGear(item="stone_pickaxe"), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["place", "craft", "craft"])
+        self.assertEqual([s["op"] for s in steps], ["place", "craft", "craft", "dig"])
         self.assertEqual(state.count("stone_pickaxe"), 1)
         pos = tuple(steps[0]["result"]["pos"])
-        self.assertEqual(world.blocks[pos], "crafting_table")
-        self.assertIn(pos, memo_for(state).stations("crafting_table"))
-
-        # 复用只允许走台账，不走扫描或 KNOWN_TABLES。
-        KNOWN_TABLES.clear()
-        with patch.object(world, "find_blocks", return_value={"blocks": []}):
-            steps = drive(CraftGear(item="stone_sword"), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["craft"])
-        self.assertEqual(state.count("stone_sword"), 1)
+        self.assertEqual([tuple(s["candidate_table"]) for s in steps if s["op"] == "craft"], [pos, pos])
+        self.assertEqual(tuple(steps[-1]["pos"]), pos)
+        self.assertNotIn(pos, world.blocks)
+        self.assertNotIn(pos, memo_for(state).stations("crafting_table"))
+        self.assertEqual(state.count("crafting_table"), 1)
 
     def test_existing_table_window_timeout_skips_it_after_shared_backoff(self):
         backup = (13, 64, 0)
@@ -146,8 +141,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
                     self.assertEqual(tuple(steps[-1]["candidate_table"]), backup)
                     self.assertEqual(state.count("stone_pickaxe"), 1)
 
-    def test_newly_placed_table_is_not_blocked_by_window_timeout_with_material_loss(self):
-        table = (1, 64, 0)
+    def test_window_timeout_with_material_loss_reclaims_the_temporary_table(self):
         world = GridWorld(
             blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
             items={"crafting_table": 1, "stick": 2, "cobblestone": 4},
@@ -164,9 +158,11 @@ class CraftGearReuseTableTests(unittest.TestCase):
             self.assertRaisesRegex(Replan, "window_timeout.*材料减少"),
         ):
             drive(CraftGear(item="stone_pickaxe"), ex, state)
-        self.assertEqual(world.blocks[table], "crafting_table")
+        table, = (tuple(req["pos"]) for op, req in world.calls if op == "place")
+        self.assertEqual(ex.acts, ["place", "craft", "dig"])
+        self.assertNotIn(table, world.blocks)
         self.assertFalse(memo_for(state).is_blocked(table, category="station"))
-        self.assertIn(table, KNOWN_TABLES)
+        self.assertEqual(state.count("crafting_table"), 1)
 
     def test_safety_preemption_with_window_timeout_cause_does_not_block_table(self):
         table = (1, 64, 0)
@@ -229,48 +225,15 @@ class CraftGearReuseTableTests(unittest.TestCase):
                 self.assertEqual(steps[-1]["candidate_table"], list(table))
                 self.assertEqual(state.count("furnace"), 1)
 
-    def test_mine_furnace_clears_exit_cover_without_blocking_the_way_out(self):
-        refused = (17, 69, 0)
-        for previously_refused in (False, True):
-            with self.subTest(previously_refused=previously_refused):
-                if previously_refused:
-                    cover = (19, 69, 0)
-                    blocks = {(19, 68, 0): "podzol", (17, 68, 0): "podzol", cover: "leaf_litter"}
-                else:
-                    # The covered east step is the only dry exit. The raised west
-                    # spot can hold a table but has no headroom to walk through.
-                    cover = (17, 70, 0)
-                    blocks = {(19, 68, 0): "podzol", (19, 69, 0): "leaf_litter",
-                              refused: "stone", cover: "leaf_litter", (17, 71, 0): "oak_leaves"}
-                world, ex, state = self._deep_furnace_exit(blocks)
-                site = (state.world_scope(), world.st.get("server"), (18, 69, 0))
-                cooldown = {state: {(site, refused): math.inf}} if previously_refused else {}
-                move_to = world.move_to
 
-                def pick_up_table(*args, **kwargs):
-                    result = move_to(*args, **kwargs)
-                    if tuple(world.st["pos"]) == (18.5, 69.0, 0.5):
-                        world.items["crafting_table"] = 1
-                        state.invalidate_inventory()
-                    return result
-
-                with (patch.dict(_TABLE_PLACE_FAILURES, cooldown),
-                      patch.object(world, "move_to", side_effect=pick_up_table)):
-                    steps = drive(CraftGear(item="furnace"), ex, state)
-
-                self.assertEqual(steps[0]["reason"], "return_mine_trail")
-                self.assertEqual((steps[1]["reason"], steps[1]["pos"]), ("clear_crafting_table_spot", list(cover)))
-                self.assertEqual([s["pos"] for s in steps if s["op"] == "place"], [list(cover)])
-                self.assertEqual(state.count("furnace"), 1)
-
-    def test_mine_sword_and_furnace_reuse_the_left_pickaxe_table_without_returning(self):
+    def test_mine_sword_and_furnace_reuse_the_portable_table_without_returning(self):
         world, ex, state = self._mine_craft_session(
             {"crafting_table": 1, "stick": 3, "cobblestone": 13, "oak_planks": 4, "stone_axe": 1},
-            blocks={(-1, 58, 0): "stone"},  # Another dry exit remains open after placement.
+            blocks={(-1, 58, 0): "stone"},
         )
         steps = drive(CraftGear(item="stone_pickaxe"), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["place", "craft"])
-        table = tuple(steps[0]["pos"])
+        self.assertEqual([s["op"] for s in steps], ["place", "craft", "dig"])
+        self.assertEqual(state.count("crafting_table"), 1)
         self.assertEqual(state.count("stone_pickaxe"), 1)
         self.assertEqual(state.count("stone_sword"), 0)
         self.assertEqual(state.count("furnace"), 0)
@@ -279,10 +242,10 @@ class CraftGearReuseTableTests(unittest.TestCase):
             with self.subTest(item=item):
                 ex.acts.clear()
                 steps = drive(CraftGear(item=item), ex, state)
-                self.assertEqual(ex.acts, ["craft"])
-                self.assertEqual(steps[0]["item"], item)
+                self.assertEqual(ex.acts, ["place", "craft", "dig"])
+                self.assertEqual(steps[1]["item"], item)
                 self.assertEqual(state.count(item), 1)
-                self.assertEqual(world.blocks[table], "crafting_table")
+                self.assertEqual(state.count("crafting_table"), 1)
 
     def test_mine_sword_uses_visible_table_before_a_higher_memo_station(self):
         near, high = (2, 60, 0), (8, 67, 0)
@@ -390,8 +353,6 @@ class CraftGearReuseTableTests(unittest.TestCase):
                         steps = drive(CraftGear(item="furnace"), ex, state)
                         self.assertEqual(ex.acts, ["move_to", "craft", "place", "craft", "dig"])
                         self.assertEqual(steps[0]["error_code"], "stalled")
-                        self.assertEqual(steps[2]["reason"], "craft_gear_local_table")
-                        # The current baseline packs only the table just placed in the mine.
                         self.assertEqual(steps[4]["pos"], steps[2]["pos"])
                         self.assertEqual(state.count("crafting_table"), 1)
                         self.assertEqual(state.count("furnace"), 1)
@@ -456,7 +417,7 @@ class CraftGearReuseTableTests(unittest.TestCase):
         self.assertEqual(steps[1]["reason"], "return_mine_trail")
         self.assertEqual(state.count("stone_sword"), 1)
 
-    def test_exhausted_empty_crafts_replan_instead_of_reclaiming_expedition_table(self):
+    def test_exhausted_empty_crafts_replan_and_reclaim_the_temporary_table(self):
         world = GridWorld(
             pos=(40.5, 64, 0.5),
             blocks={(40, 63, 0): "grass_block", (41, 63, 0): "grass_block"},
@@ -472,9 +433,11 @@ class CraftGearReuseTableTests(unittest.TestCase):
         ):
             drive(CraftGear(item="stone_pickaxe"), ex, state)
 
-        self.assertEqual(ex.acts, ["place", "craft", "craft", "craft"])
-        self.assertEqual(memo.stations("crafting_table"), [(41, 64, 0)])
-        self.assertEqual(world.blocks[(41, 64, 0)], "crafting_table")
+        self.assertEqual(ex.acts, ["place", "craft", "craft", "craft", "dig"])
+        self.assertEqual(memo.stations("crafting_table"), [])
+        self.assertNotIn("crafting_table", world.blocks.values())
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertEqual(state.count("stone_pickaxe"), 0)
 
     def test_night_starter_does_not_retry_after_taking_damage(self):
         world = GridWorld(

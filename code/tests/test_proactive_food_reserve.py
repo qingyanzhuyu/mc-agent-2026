@@ -5,6 +5,7 @@ import math
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
@@ -21,6 +22,7 @@ from mcagent.skills.survival_food import (
     inventory_food_restore,
 )
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
 
@@ -282,10 +284,10 @@ class TestProactiveFoodReserve(unittest.TestCase):
         state.set_inventory(world.inventory())
         cook = planner.choose_proactive_survival(state).skill
         self.assertFalse(cook.args["hunt"])
-        with self.assertRaises(EnvBlocked) as no_furnace:
+        with (patch.object(world, "place", side_effect=ApiError("no_support")),
+              self.assertRaises(TempStationUnavailable)):
             drive(cook, ex, state)
-        planner.record_environment_block(cook, no_furnace.exception, state)
-        self.assertIsNone(planner.choose_proactive_survival(state))
+        self.assertFalse(planner.choose_proactive_survival(state).skill.args["hunt"])
 
         state.set_status({**state.snapshot(), "pos": [24.5, 64.0, 0.5]})
         planner.refresh_environment_blocks(state)
@@ -406,11 +408,13 @@ class TestProactiveFoodReserve(unittest.TestCase):
     def test_cook_only_no_progress_blocks_redispatch_until_leaving_failure_area_without_hunting(self):
         planner = RulePlanner(min_verified="offline")
         world = _ForageFoodWorld(
-            items={"stone_sword": 1, "cooked_beef": 2, "beef": 4, "coal": 1, "furnace": 1},
+            items={"stone_sword": 1, "cooked_beef": 2, "beef": 4, "coal": 1},
             blocks={(0, 63, 0): "stone"},
             entities=[{"id": 401, "type": "animal", "name": "cow", "pos": [2.5, 64.0, 0.5], "health": 10, "alive": True}],
         )
         ex, state = world.session()
+        # The remote memo allows the rule to dispatch, but is outside this attempt's furnace search.
+        memo_for(state).record_station("furnace", (48, 64, 0), dimension="overworld")
         decision = planner.choose_proactive_survival(state)
         self.assertEqual(decision.skill.name, "gather_food")
         self.assertFalse(decision.skill.args["hunt"])

@@ -1,5 +1,6 @@
 """Exercise nighttime iron routes through terrain, placement and furnace windows."""
 import unittest
+from itertools import product
 from unittest.mock import patch
 
 from mcagent.runtime import EnvBlocked, Replan
@@ -8,6 +9,7 @@ from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.testing import drive
+from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 from tests.test_iron import IronWorld, view
 
@@ -57,23 +59,42 @@ class NightIronExecutionTests(unittest.TestCase):
                 self.assertEqual(ex.acts, [])
                 self.assertFalse(any(op == "find_blocks" for op, _ in world.calls))
 
-    def test_held_furnace_is_placed_on_supported_air_and_loaded_in_place(self):
-        cell = (1, 64, 0)
+    def test_held_furnace_is_used_and_reclaimed_in_place(self):
         world, ex, state, skill = self.session(
-            items={"furnace": 1, "raw_iron": 1, "coal": 1}, views=[view(), view(output=1), view()],
+            items={"furnace": 1, "raw_iron": 3, "coal": 1, "iron_pickaxe": 1},
+            views=[view(), view(output=3), view()],
         )
-        drive(skill, ex, state)
-        self.assertEqual(world.blocks[cell], "furnace")
-        self.assertEqual(state.count("iron_ingot"), 1)
+        steps = drive(skill, ex, state)
+        cell = tuple(next(s["pos"] for s in steps if s["op"] == "place"))
+        self.assertEqual(world.get_block(cell)["name"], "air")
+        self.assertEqual(state.count("furnace"), 1)
+        self.assertEqual(state.count("iron_ingot"), 3)
         self.assertEqual(state.count("raw_iron"), 0)
-        self.assertIn(cell, memo_for(state).stations("furnace"))
+        self.assertNotIn(cell, memo_for(state).stations("furnace"))
         self.assertNotIn("move_to", ex.acts)
         self.assertEqual(ex.acts[0], "place")
         self.assertEqual(
             [(req["target"]["pos"], op) for name, req in world.calls if name == "window_act"
              for op in req["ops"] if op.get("to") == "input"],
-            [(list(cell), {"op": "put", "item": "raw_iron", "count": 1, "to": "input"})],
+            [(list(cell), {"op": "put", "item": "raw_iron", "count": 3, "to": "input"})],
         )
+
+    def test_night_safety_change_after_cleanup_view_prevents_dig(self):
+        world, ex, state, skill = self.session(
+            items={"furnace": 1, "raw_iron": 1, "coal": 1, "iron_pickaxe": 1},
+            views=[view(), view(output=1), view()],
+        )
+        flow = skill.run(ex, state)
+        for step in flow:
+            if step["op"] == "window_view" and state.count("iron_ingot") == 1:
+                break
+        else:
+            self.fail("temporary furnace did not reach cleanup")
+        state.set_safety_intent({"severity": "urgent"})
+        with self.assertRaises(Replan):
+            drive(flow, ex)
+        self.assertNotIn("dig", ex.acts)
+        self.assertEqual(world.get_block(step["target"]["pos"])["name"], "furnace")
 
     def test_displacement_after_placement_does_not_open_or_load_furnace(self):
         world, ex, state, skill = self.session(items={"furnace": 1, "raw_iron": 1, "coal": 1})
@@ -109,24 +130,19 @@ class NightIronExecutionTests(unittest.TestCase):
         self.assertEqual(tuple(state.pos), _MINE_FEET)
         self.assertNotIn("move_to", ex.acts)
 
-    def test_covered_held_furnace_uses_enclosed_recess_without_blocking_return_step(self):
-        cell, head = (1, 28, 0), (1, 29, 0)
-        blocks = {
-            cell: "stone", head: "stone", (1, 27, 0): "stone", (1, 30, 0): "stone",
-            (0, 28, 1): "stone", (0, 31, 1): "stone",
-        }
-        blocks.update(dict.fromkeys(((x, y, z) for x, z in ((2, 0), (1, -1), (1, 1)) for y in (28, 29)),
-                                    "stone"))
-        blocks.update(dict.fromkeys(((x, y, z) for x, z in ((-1, 1), (1, 1), (0, 2)) for y in (29, 30)),
-                                    "stone"))
+    def test_covered_held_furnace_uses_a_single_enclosed_recess_and_reclaims(self):
+        cell = (1, 29, 0)
+        blocks = dict.fromkeys(product(range(-4, 5), range(25, 34), range(-4, 5)), "bedrock")
+        blocks.update({cell: "stone", (0, 28, 0): "air", (0, 29, 0): "air"})
         world, ex, state, skill = self.session(
             items={"raw_iron": 1, "coal": 1, "furnace": 1, "stone_pickaxe": 1}, covered=True,
             blocks=blocks, views=[view(), view(output=1), view()],
         )
         drive(skill, ex, state)
-        self.assertEqual([req["pos"] for op, req in world.calls if op == "dig"], [list(head), list(cell)])
-        self.assertEqual(world.blocks[cell], "furnace")
-        self.assertEqual(world.get_block((0, 29, 1))["name"], "air")
+        self.assertEqual([(req["pos"], req["collect"]) for op, req in world.calls if op == "dig"],
+                         [(list(cell), False), (list(cell), True)])
+        self.assertEqual(world.get_block(cell)["name"], "air")
+        self.assertEqual(state.count("furnace"), 1)
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertNotIn("move_to", ex.acts)
 
@@ -137,9 +153,8 @@ class NightIronExecutionTests(unittest.TestCase):
             items={"raw_iron": 1, "coal": 1, "furnace": 1, "stone_pickaxe": 1}, covered=True,
             blocks=walls,
         )
-        with self.assertRaises(EnvBlocked) as miss:
+        with self.assertRaises(TempStationUnavailable):
             drive(skill, ex, state)
-        self.assertEqual(miss.exception.missing_predicate, "station_ready:furnace")
         self.assertEqual(ex.acts, [])
         self.assertEqual({p: world.blocks[p] for p in walls}, walls)
 

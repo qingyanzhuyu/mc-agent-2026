@@ -19,7 +19,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .items import bare, block_name
-from .sightline import Cell, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .sightline import Cell, TEMP_STATION_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -159,7 +159,7 @@ _OTHER_INVENTORY_CRAFTS = frozenset({
 })
 _TABLE_RADIUS = 16
 _TABLE_LIMIT = 5
-_TABLE_REACH = STATION_EYE_REACH
+_TABLE_REACH = TEMP_STATION_REACH
 _MAX_BATCHES = 64
 CRAFT_EMPTY_RETRIES = 2
 _CRAFT_SLOT_CLEAR_ROUNDS = 2
@@ -717,7 +717,9 @@ def _at_table(ex: Executor, state: State, pos: list[int]) -> bool:
         return False
     if not _is_table_block(ex, pos):
         return False
-    return can_reach_block(ex, state.st, pos, reach=_TABLE_REACH)
+    from .workstations import TEMP_STATION_PASSABLE
+
+    return can_reach_block(ex, state.st, pos, reach=_TABLE_REACH, passable=TEMP_STATION_PASSABLE)
 
 
 def recheck_empty_craft(
@@ -849,21 +851,48 @@ def craft_recipe(
             if current_status.get("ready") is False or current_status.get("alive") is False:
                 raise Replan(f"角色未就绪，暂停合成 {item}")
             shelter_only = shelter_only or shelter_at_stance(state, current_status) is not None
-            if recipe.requires_table and table is None and table_pos is not None and (
-                guard_nonstackable_output or not shelter_only
-            ):
+            if recipe.requires_table and table is None and table_pos is not None:
                 table = list(table_pos)
                 if craft_table_cooling(state, table):
                     card_hit("C-307", "拒绝使用仍在冷却的指定工作台")
                     raise crafting_table_unavailable()
                 table_dimension = current_status.get("dimension")
             if recipe.requires_table and table is None:
-                if shelter_only:
-                    from .shelter_work import shelter_crafting_table
+                from .workstations import TempStationUnavailable, temp_station
 
-                    table = yield from shelter_crafting_table(ex, state)
-                else:
-                    table = yield from _table_position(ex, state)
+                if shelter_only:
+                    from .shelter_work import require_shelter_worksite, shelter_crafting_table
+
+                    current_status, _ = require_shelter_worksite(ex, state)
+                    table = shelter_crafting_table(ex, state, current_status)
+                if table is None:
+                    reserve = max(
+                        (count * math.ceil((goal_qty - current) / variant.output)
+                         for variant in variants for name, count in variant.ingredients if name == "#planks"),
+                        default=0,
+                    )
+
+                    def craft_at(pos):
+                        return (yield from craft_recipe(
+                            ex, state, item, goal_qty=goal_qty, shelter_only=shelter_only, table_pos=pos,
+                            empty_retries=empty_retries, guard_nonstackable_output=guard_nonstackable_output,
+                            allow_slot_clear=allow_slot_clear, check_request=check_request,
+                        ))
+
+                    try:
+                        return (yield from temp_station(
+                            ex, state, current_status, work=craft_at, check=check_request, reserve_planks=reserve,
+                            reuse=not shelter_only,
+                        ))
+                    except TempStationUnavailable as exc:
+                        if shelter_only or exc.nearby_hostile:
+                            raise
+                        try:
+                            table = yield from _table_position(ex, state)
+                        except EnvBlocked:
+                            if exc.missing_supplies:
+                                raise
+                            raise exc from None
                 table_dimension = state.snapshot().get("dimension")
                 state.invalidate_inventory()
                 inventory = state.refresh_inventory(ex.client)

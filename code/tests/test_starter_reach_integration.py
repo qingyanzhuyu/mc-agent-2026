@@ -212,7 +212,7 @@ class CraftGearAndMineStoneIntegrationTests(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
 
-    def test_craft_gear_records_reused_and_placed_table_with_bounded_move(self):
+    def test_craft_gear_records_reused_table_with_bounded_move(self):
         # 复用远处工作台时，寻路必须有预算并可被受伤或死亡打断。
         world = IntegrationWorld(
             blocks={
@@ -234,20 +234,6 @@ class CraftGearAndMineStoneIntegrationTests(unittest.TestCase):
         self.assertGreater(approach["timeout"], 0.0)
         self.assertLessEqual(approach["timeout"], 24.0)
         self.assertIn((8, 64, 0), memo_for(state).stations("crafting_table"))
-
-        # 2) 无斧时新放工作台保留在原地及台账中，供后续合成复用。
-        reset_world_memo()
-        _COOLDOWN.clear()
-        world2 = IntegrationWorld(
-            blocks={(0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
-            items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
-        )
-        ex2, state2 = world2.session()
-        steps2 = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex2, state2)
-        pos = tuple(next(s["result"]["pos"] for s in steps2 if s["op"] == "place"))
-        self.assertEqual(world2.blocks[pos], "crafting_table")
-        self.assertEqual(memo_for(state2).stations("crafting_table"), [pos])
-        self.assertEqual(state2.count("crafting_table"), 0)
 
     def test_mine_stone_uses_voxel_cache_and_clears_soft_los_block(self):
         # (2, 65, 0) 的 dirt 遮挡 (3, 65, 0) 的 stone；且存在多个仅触发一次 get_block 的探槽观察

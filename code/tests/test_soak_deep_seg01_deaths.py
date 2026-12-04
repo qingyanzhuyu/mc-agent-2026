@@ -2757,7 +2757,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         # 复现 seg-27 1177s..1327s 150s 卡死：gather_food 的 _reach_block / _hunt_animals 曾无 timeout 调 ex.move_to
         # 导致每个不可达熔炉/动物挂死 150s，且会跨 40+ 格去翻陈旧地下熔炉；必须透传有界 timeout<=20s 并过滤 >32m 记忆熔炉。
         from mcagent.client import ApiError
-        from mcagent.skills.survival_food import _find_or_place_stations, _reach_block
+        from mcagent.skills.survival_food import _find_station_candidates, _reach_block
         from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
         reset_all_world_memos()
@@ -2786,14 +2786,9 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         memo.record_station("furnace", (-26, 60, 49), dimension="overworld")
 
         # 1) >32m 的陈旧地下熔炉必须被过滤，仅保留 10 格内近炉
-        gen_s = _find_or_place_stations(ex, state, "furnace", ("smoker", "furnace"), "gather_food")
-        stations = []
-        try:
-            while True:
-                next(gen_s)
-        except StopIteration as stop:
-            stations = list(stop.value or [])
-        station_cells = [tuple(p) for _, p in stations]
+        station_cells = _find_station_candidates(
+            ex, state, "furnace", ("smoker", "furnace"), "gather_food", remembered=True,
+        )
         self.assertIn((-26, 60, 49), station_cells)
         self.assertNotIn((-96, 49, 49), station_cells, "distant >32m stale underground furnace must be skipped")
 

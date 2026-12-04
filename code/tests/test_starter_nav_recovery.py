@@ -1455,26 +1455,6 @@ class CraftGearAndMineStoneStalledHandlingTests(unittest.TestCase):
         _COOLDOWN.clear()
         KNOWN_TABLES.clear()
 
-    def test_craft_gear_handles_stalled_on_table_and_places_new_table(self):
-        """CraftGear 前往已有工作台遭遇 stalled 时，遗忘该台并在原地合成放置新工作台完成合成。"""
-        world = NavRecoverySkillWorld(
-            items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
-            blocks={(10, 64, 0): "crafting_table", (0, 63, 0): "grass_block", (1, 63, 0): "grass_block"},
-            move_failures={(10.0, 64.0, 0.0): "stalled"},
-        )
-        ex, state = world.session()
-        KNOWN_TABLES.append((10, 64, 0))
-        # 保留矿道入口，旧工作台寻路失败后才使用该列的备用放台位。
-        memo_for(state).set_camp(state.pos, mine_entry=(1, 64, 0))
-
-        steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["move_to", "craft", "place", "craft"])
-        self.assertEqual(steps[0]["error_code"], "stalled")
-        self.assertEqual(state.count("stone_pickaxe"), 1)
-        self.assertNotIn((10, 64, 0), KNOWN_TABLES)
-        self.assertEqual(world.blocks[tuple(steps[2]["result"]["pos"])], "crafting_table")
-        self.assertTrue(memo_for(state).is_blocked((10, 64, 0), category="station"))
-
     def test_mine_stone_handles_stalled_on_stone_and_mines_alternative(self):
         """MineStone 前往石头遭遇 stalled 时，记录不可达格并切换至备用石头完成挖掘。"""
         world = NavRecoverySkillWorld(
@@ -1639,19 +1619,18 @@ class StarterFieldToolUpgradeTests(unittest.TestCase):
         self.assertEqual(state.count("cobblestone"), before["cobblestone"])
         self.assertEqual(skill.verify_done(state, before), "")
 
-    def test_craft_stone_axe_reclaims_placed_table_using_the_axe(self):
+    def test_craft_stone_axe_reclaims_placed_table(self):
         world = _StarterFieldWorld(items={"crafting_table": 1, "stick": 2, "cobblestone": 3})
         ex, state = world.session()
 
         steps = drive(make("craft_gear", {"item": "stone_axe"}), ex, state)
 
-        self.assertEqual([s["op"] for s in steps], ["place", "craft", "equip", "dig"])
-        placed, crafted, equipped, reclaimed = steps
+        self.assertEqual([s["op"] for s in steps], ["place", "craft", "dig"])
+        placed, crafted, reclaimed = steps
         self.assertEqual(placed["item"], "crafting_table")
         self.assertEqual(crafted["item"], "stone_axe")
-        self.assertEqual(equipped["item"], "stone_axe")
         self.assertEqual(reclaimed["pos"], placed["result"]["pos"])
-        self.assertEqual((reclaimed["result"]["dug"], reclaimed["result"]["tool"]), ("crafting_table", "stone_axe"))
+        self.assertEqual(reclaimed["result"]["dug"], "crafting_table")
         table = tuple(reclaimed["pos"])
         self.assertNotIn(table, world.blocks)
         self.assertNotIn(table, memo_for(state).stations("crafting_table"))
@@ -1711,7 +1690,7 @@ class StarterFieldToolUpgradeTests(unittest.TestCase):
                                      for op, args in world.calls))
                 self.assertEqual((state.count("oak_log"), state.count("crafting_table")), (2, 1))
 
-    def test_gather_wood_falls_back_after_first_timeout_and_keeps_the_placed_table(self):
+    def test_gather_wood_packs_the_table_after_first_timeout_and_continues(self):
         for night in (False, True):
             with self.subTest(night=night):
                 log = (62, 64, 10)
@@ -1732,15 +1711,16 @@ class StarterFieldToolUpgradeTests(unittest.TestCase):
                     steps = drive(skill, ex, state)
 
                 self.assertEqual([c.args[0] for c in request.call_args_list], ["oak_planks", "stick", "stone_axe"])
-                self.assertEqual([s["op"] for s in steps], ["craft", "craft", "place", "craft", "dig"])
-                self.assertEqual(steps[-2]["error_code"], "window_timeout")
+                self.assertEqual([s["op"] for s in steps], ["craft", "craft", "place", "craft", "dig", "dig"])
+                self.assertEqual(steps[3]["error_code"], "window_timeout")
                 self.assertEqual((steps[-1]["result"]["dug"], steps[-1]["result"]["tool"]), ("oak_log", None))
                 table = tuple(steps[2]["result"]["pos"])
-                self.assertEqual(world.blocks[table], "crafting_table")
-                self.assertIn(table, memo_for(state).stations("crafting_table"))
+                self.assertEqual(steps[4]["pos"], list(table))
+                self.assertNotIn(table, world.blocks)
+                self.assertNotIn(table, memo_for(state).stations("crafting_table"))
+                self.assertEqual(state.count("crafting_table"), 1)
                 self.assertEqual((state.count("oak_log"), state.count("stick"), state.count("stone_axe")), (1, 4, 0))
                 self.assertEqual(skill.verify_done(state, {"oak_log": 1}), "")
-                self.assertTrue(memo_for(state).is_blocked(table, category="station"))
                 self.assertEqual(craft_window_backoff_reason(state, "stone_axe"), "")
 
     def test_gather_wood_does_not_swallow_safety_preemption_with_timeout_cause(self):
@@ -1810,7 +1790,7 @@ class StarterFieldToolUpgradeTests(unittest.TestCase):
         def craft_with_hostile(item, count, *, stop_on=None):
             result = craft(item, count, stop_on=stop_on)
             # 模拟合成后安全监视器观察到新的近身目标。
-            world.st["nearest_hostile"] = {"name": "zombie", "dist": 7}
+            world.st["nearest_hostile"] = {"name": "zombie", "dist": 3}
             state.refresh_status(world, max_age_s=0)
             return result
 
