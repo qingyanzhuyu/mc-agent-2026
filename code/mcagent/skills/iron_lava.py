@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from heapq import heappop, heappush
 from itertools import islice
 from time import monotonic
 from weakref import WeakKeyDictionary
@@ -45,6 +46,8 @@ _MIN_LAVA_ASCENT_Y = 24
 _LIMIT = 32
 _MAX_ROUTE = 8
 _MAX_BANK_DROP = 4
+_MAX_SLOPE_STEPS = 12
+_MAX_SLOPE_PROBES = 64
 _ROUTE_COOLDOWN_S = 300.0
 _BUCKET_EYE_REACH = 3.75
 _MINE_LAVA_RADIUS = 24
@@ -424,13 +427,23 @@ def _remembered_approach(ex, state, status, start):
     return None
 
 
-def _move_down_bank(ex, state, start, route):
+def _move_down_bank(ex, state, start, route, *, guard=None):
     here = start
+
+    def check_start(pose):
+        guard(pose)
+        if _grounded_cell(ex, pose) != here:
+            raise Replan("下坡接近有顶岩浆时偏离已核验干路")
+
     for step in route:
         if not _step_clear(ex, here, step, None, force=True):
             raise _blocked("safe_lava_access")
         arrived = yield from move_local(ex, state, _foot_center(step), rng=0, max_distance=_MAX_ROUTE,
-                                        require_move=True, stop_on=("hurt", "death"))
+                                        require_move=True, stop_on=("hurt", "death"),
+                                        check_start=check_start if guard is not None else None,
+                                        retries=0 if guard is not None else None)
+        if guard is not None:
+            guard(arrived)
         if _grounded_cell(ex, arrived) != step:
             raise _blocked("safe_lava_access")
         here = step
@@ -475,10 +488,23 @@ def _scan_region(state, status):
     return (state.world_scope(), x // 16, y // 16, z // 16)
 
 
-def _cool_lava_anchor(memo, anchor, dimension):
+def _cool_lava_anchor(memo, anchor, dimension, *, error_code="route_blocked"):
     memo.mark_unreachable(anchor, dimension=dimension, category="landmark",
-                          error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
-    card_hit("C-933", "岩浆锚点路线确认受阻，冷却 300 秒")
+                          error_code=error_code, cooldown_s=_ROUTE_COOLDOWN_S)
+    if error_code == "route_blocked":
+        card_hit("C-933", "岩浆锚点路线确认受阻，冷却 300 秒")
+
+
+def _cool_lava_pool(state, memo, anchor, dimension, *, error_code):
+    _cool_lava_anchor(memo, anchor, dimension, error_code=error_code)
+    cooled = False
+    for neighbor in _nearby_landmark_anchors(state, ("surface_lava", "lava_source"), anchor, dimension=dimension):
+        if not memo.is_blocked(neighbor, dimension=dimension, category="landmark"):
+            memo.mark_unreachable(neighbor, dimension=dimension, category="landmark",
+                                  error_code=error_code, cooldown_s=_ROUTE_COOLDOWN_S)
+            cooled = True
+    if cooled:
+        card_hit("C-1131", f"岩浆池邻近锚点共享 300 秒接近冷却：{error_code}")
 
 
 def _cross_lava_gap(ex, state, status, anchor):
@@ -595,19 +621,10 @@ def _rescan_landmark(ex, state, status, start, observed):
             # raised by the higher-level goto_known_landmark_or_biome entry point.
             if lava_underground(state, ex):
                 return None
-            _cool_lava_anchor(memo, anchor, dimension)
             if dimension == "overworld" and surface and not local:
-                # The approach failed, not the individual liquid cell. Avoid
-                # repeating it for every other source block in the same pool.
-                cooled = False
-                for neighbor in _nearby_landmark_anchors(
-                        state, ("surface_lava", "lava_source"), anchor, dimension=dimension):
-                    if not memo.is_blocked(neighbor, dimension=dimension, category="landmark"):
-                        memo.mark_unreachable(neighbor, dimension=dimension, category="landmark",
-                                              error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
-                        cooled = True
-                if cooled:
-                    card_hit("C-1131", "同一岩浆池的邻近源格共享受阻路线冷却")
+                _cool_lava_pool(state, memo, anchor, dimension, error_code="route_blocked")
+            else:
+                _cool_lava_anchor(memo, anchor, dimension)
             last_blocked = err
             current = state.st
             if current["pos"] != status["pos"]:
@@ -753,20 +770,73 @@ def _fill_underground(ex, state, sources=None, *, covered_only=False):
     raise _blocked("safe_lava_access" if found else "lava_source")
 
 
-def _fill_covered_lava(ex, state, status, start, sources):
+def _covered_lava_source(ex, source):
+    x, y, z = source
+    roof = _observe(ex, (x, y + _MAX_BANK_DROP, z), force=True)
+    return (bare(roof.get("name")) == OCCLUDED or _dry_support(roof)) and _observed_mine_source(ex, source)
+
+
+def _covered_lava_slope(ex, start, source):
+    """Find one short dry descent into tunnel range; never dig from the summit."""
+    parents = {start: None}
+    pending = [(start[1], 0, start)]
+    for _ in range(_MAX_SLOPE_PROBES):
+        if not pending:
+            break
+        y, depth, here = heappop(pending)
+        if lava_tunnel_range(here, source):
+            route = []
+            while here != start:
+                route.append(here)
+                here = parents[here]
+            return route[::-1]
+        if depth == _MAX_SLOPE_STEPS:
+            continue
+        x, _, z = here
+        candidates = [(x + dx, y + dy, z + dz) for dx, dz in _CARDINALS for dy in (-1, 0)
+                      if (x + dx, y + dy, z + dz) not in parents]
+        if not candidates:
+            continue
+        roofs = ((sx, sy + 2, sz) for sx, sy, sz in candidates)
+        snapshot = _stance_snapshot(ex, candidates, extra=roofs)
+        for step in candidates:
+            if _step_clear(ex, here, step, snapshot):
+                parents[step] = here
+                heappush(pending, (step[1], depth + 1, step))
+    return []
+
+
+def _start_covered_lava_from_slope(ex, state, status, start, anchor):
+    x, y, z = anchor
+    if start[1] <= y or lava_tunnel_range((x, start[1], z), anchor) or not _covered_lava_source(ex, anchor):
+        return False
+    scope, epoch, health = state.world_scope(), ex._preempt_epoch, status.get("health", 20)
+
+    def guard(pose):
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.safety_intent
+                or state.get_active_escape() or pose.get("health", 20) < health or is_night_shelter_window(pose)
+                or not safe_for_night_work(state, pose, clear_dist=8.0, min_hp=12.0)):
+            raise Replan("下坡接近有顶岩浆时安全状态变化，交还避险")
+
+    if not (route := _covered_lava_slope(ex, start, anchor)):
+        return False
+    yield from _move_down_bank(ex, state, start, route, guard=guard)
+    card_hit("C-1131", "到达有顶岩浆下探限额内的干燥低坡")
+    return _covered_lava_source(ex, anchor)
+
+
+def _fill_covered_lava(ex, state, status, start, sources, *, anchor=None):
     """An exposed scan hit can still be under solid rock at a surface-like Y."""
     if (status["dimension"] != "overworld" or is_night_shelter_window(status) or state.safety_intent
             or not any(state.count(tool) for tool in STONE_OR_BETTER_PICKS)
             or not safe_for_night_work(state, status, clear_dist=8.0, min_hp=12.0)):
         return False
-    covered = []
-    for source in sources:
-        x, y, z = source
-        if start[1] - y <= _MAX_BANK_DROP or not lava_tunnel_range(start, source):
-            continue
-        roof = _observe(ex, (x, y + _MAX_BANK_DROP, z), force=True)
-        if (bare(roof.get("name")) == OCCLUDED or _dry_support(roof)) and _observed_mine_source(ex, source):
-            covered.append(source)
+    covered = [source for source in sources if start[1] - source[1] > _MAX_BANK_DROP
+               and lava_tunnel_range(start, source) and _covered_lava_source(ex, source)]
+    if (not covered and anchor is not None
+            and (yield from _start_covered_lava_from_slope(ex, state, status, start, anchor))):
+        status = state.st
+        covered = [anchor]
     if not covered:
         return False
     covered.sort(key=lambda cell: eye_to_block_dist(status, cell))
@@ -1038,6 +1108,7 @@ class FillLavaBucket(Skill):
             start = _grounded_cell(ex, status)
             choice = _choose_approach(ex, status, start, sources)
             anchor = None
+            access_miss = False
             if choice is None:
                 if (yield from _fill_covered_lava(ex, state, status, start, sources)):
                     return
@@ -1069,14 +1140,26 @@ class FillLavaBucket(Skill):
                         return
                     sources = [cell for cell in sources if dimension != "overworld" or cell[1] >= SURFACE_LAVA_MIN_Y]
                     choice = _choose_approach(ex, status, start, sources)
-                    if choice is None and (yield from _fill_covered_lava(ex, state, status, start, sources)):
-                        return
+                    if choice is None:
+                        try:
+                            if (yield from _fill_covered_lava(ex, state, status, start, sources, anchor=anchor)):
+                                return
+                        except LocalMoveMiss:
+                            access_miss = True  # The verified slope became inaccessible.
+                        except EnvBlocked as err:
+                            if err.missing_predicate != "safe_lava_access":
+                                raise
+                            access_miss = True
             if choice is None:
                 if anchor is not None:
-                    _LOCAL_MISS[state] = (_scan_region(state, status), monotonic())
-                    memo_for(state).mark_unreachable(anchor, dimension=dimension, category="landmark",
-                                                     error_code="no_safe_lava_access")
-                raise _blocked("safe_lava_access" if sources else "lava_source")
+                    _LOCAL_MISS[state] = (_scan_region(state, state.st), monotonic())
+                    memo = memo_for(state)
+                    if dimension == "overworld" and anchor[1] >= SURFACE_LAVA_MIN_Y:
+                        _cool_lava_pool(state, memo, anchor, dimension, error_code="no_safe_lava_access")
+                    else:
+                        memo.mark_unreachable(anchor, dimension=dimension, category="landmark",
+                                              error_code="no_safe_lava_access")
+                raise _blocked("safe_lava_access" if access_miss or sources else "lava_source")
         dimension = status["dimension"]
         source, stance, route = choice
         if start[1] - source[1] > 2:

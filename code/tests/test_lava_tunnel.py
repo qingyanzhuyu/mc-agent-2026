@@ -52,7 +52,9 @@ class Cave(ScriptedWorld):
         assert rng == 0 and abs(x - px) + abs(z - pz) == 1 and abs(y - py) <= 1, (cell, self.st["pos"])
         assert self.blocks.get((x, y - 1, z)) == "stone", cell
         for cy in range(y, max(y, py) + 2):
-            assert (x, cy, z) not in self.blocks, (x, cy, z)
+            block = self.blocks.get((x, cy, z), "air")
+            clear = ("air", "leaf_litter", "short_grass") if cy != y + 1 else ("air",)
+            assert block in clear, (x, cy, z, block)
         return super().move_to(pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
 
     def expect_fill(self):
@@ -139,6 +141,68 @@ class UndergroundLavaTests(unittest.TestCase):
         self.assertEqual(block_cell(state.pos), (12, 58, 0))
         self.assertEqual(world.blocks[(14, 62, 0)], "stone")  # No vertical break into the pool.
         world.assert_exhausted()
+
+    def test_covered_lava_tunnel_walks_through_dry_ground_cover(self):
+        source = (14, 77, 0)
+        terrain = {(x, y + 113, z): name for (x, y, z), name in _stair_terrain().items()}
+        terrain.update({(0, 83, 0): "leaf_litter", (9, 77, 0): "short_grass", (14, 81, 0): "stone"})
+        world = Cave(terrain, source, bucket=1, iron_pickaxe=1)
+        world.st["pos"] = [0.5, 83, 0.5]
+        world.expect_fill()
+        ex, state = world.session()
+
+        records = drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertTrue(any(row["op"] == "lava_tunnel" for row in records))
+        self.assertIn((9, 77, 0), [block_cell(q["pos"]) for op, q in world.calls if op == "move_to"])
+        self.assertEqual(world.blocks[9, 77, 0], "short_grass")
+        world.assert_exhausted()
+
+    def test_high_landmark_uses_dry_lower_slope_before_cutting(self):
+        source = (14, 84, 0)
+        terrain = {(x, max(84, 96 - x) - 1, 0): "stone" for x in range(15)}
+        terrain.update({(x, 96 - x, 0): "stone" for x in range(3, 13)})
+        terrain[14, 88, 0] = "stone"
+        world = Cave(terrain, source, bucket=1, iron_pickaxe=1)
+        world.st["pos"] = [0.5, 96, 0.5]
+        world.expect_fill()
+        ex, state = world.session()
+        memo_for(state).record_landmark("surface_lava", source)
+
+        # The surface walker is already at its summit destination; exercise the fallback from there.
+        with patch("mcagent.skills.iron_lava.walk_to_landmark_anchor", return_value=iter(())):
+            drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        work = [(op, block_cell(q["pos"])) for op, q in world.calls if op in ("dig", "move_to")]
+        self.assertEqual(work[:3], [("move_to", (1, 95, 0)), ("move_to", (2, 94, 0)), ("dig", (3, 93, 0))])
+        self.assertEqual(world.blocks[14, 88, 0], "stone")
+        self.assertFalse(memo_for(state).is_blocked(source, category="landmark"))
+        world.assert_exhausted()
+
+    def test_landmark_with_no_safe_descent_cools_pool_not_observations(self):
+        source, neighbor, other = (14, 84, 0), (15, 84, 0), (25, 84, 0)
+        terrain = {(0, 95, 0): "stone", (14, 88, 0): "stone", (1, 94, 0): "water"}
+        world = Cave(terrain, source, bucket=1, iron_pickaxe=1)
+        world.st["pos"] = [0.5, 96, 0.5]
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("surface_lava", source)
+        memo.record_seen("lava_source", "lava", neighbor)
+        memo.record_seen("lava_source", "lava", other)
+
+        with patch("mcagent.skills.iron_lava.walk_to_landmark_anchor", return_value=iter(())):
+            with self.assertRaises(EnvBlocked) as caught:
+                drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(caught.exception.missing_predicate, "safe_lava_access")
+        self.assertEqual(ex.acts, [])  # No blind jump, cut, or fill.
+        for cell in (source, neighbor):
+            self.assertTrue(memo.is_blocked(cell, category="landmark", error_code="no_safe_lava_access"))
+        self.assertFalse(memo.is_blocked(other, category="landmark"))
+        self.assertEqual({entry.pos for entry in memo.query("lava_source")}, {source, neighbor, other})
+
 
     def test_fluid_ahead_or_above_causes_dry_detour(self):
         for fluid in ("lava", "water"):

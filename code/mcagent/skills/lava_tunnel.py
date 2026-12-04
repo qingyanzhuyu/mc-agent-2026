@@ -9,8 +9,8 @@ from ..runtime import Replan
 from .base import failure, rec
 from .block_table import BLOCK_TABLE
 from .field import settle_local_status
-from .items import AIR, NAV_FAIL_CODES, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare
-from .mining import CARDINALS, matches_fluid
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare
+from .mining import CARDINALS, _thin_snow, matches_fluid
 from .mining_terrain import MINING_PROBE_MAX_AGE_S, mining_block, mining_blocks
 from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .sightline import block_cell, can_reach_block
@@ -55,6 +55,15 @@ def _dry(block):
 
 def _solid(block):
     return bare(block.get("name")) in _SUPPORT and _dry(block)
+
+
+def _passable_cover(block, name):
+    return (name in PASSABLE_COVER or (name == "snow" and _thin_snow(block))) and _dry(block)
+
+
+def _clear_sweep(block):
+    name = bare(block.get("name"))
+    return name in _AIR or _passable_cover(block, name)
 
 
 def lava_underground(state, ex):
@@ -106,13 +115,15 @@ def _column(ex, here, step, *, force):
     blocks = mining_blocks(ex, (*body, floor, *shell, *sweep), force=force,
                            max_age_s=MINING_PROBE_MAX_AGE_S)
     if (not _solid(blocks.get(floor, {})) or any(not _dry(blocks.get(p, {})) for p in shell)
-            or any(bare(blocks.get(p, {}).get("name")) not in _AIR for p in sweep)):
+            or any(not _clear_sweep(blocks.get(p, {})) for p in sweep)):
         return None
     cuts = []
     for p in body:
         block = blocks.get(p, {})
         name = bare(block.get("name"))
-        if name in _AIR:
+        # Keep the actual head cell consistent with _standing; lower cover
+        # and cover in the extra clearance of a descending step need no cut.
+        if name in _AIR or (p[1] != y + 1 and _passable_cover(block, name)):
             continue
         if name not in SOLID_SUPPORT or not _dry(block) or block.get("diggable") is False:
             return None
@@ -153,9 +164,13 @@ class LavaTunnel:
             raise LavaTunnelMiss("地下岩浆巷道未到达预定脚格")
         floor, head = _height(here, -1), _height(here, 1)
         blocks = mining_blocks(ex, (floor, here, head), force=True)
-        if not _solid(blocks.get(floor, {})) or any(bare(blocks.get(p, {}).get("name")) not in _AIR
-                                                   for p in (here, head)):
+        feet = blocks.get(here, {})
+        name = bare(feet.get("name"))
+        if (not _solid(blocks.get(floor, {})) or bare(blocks.get(head, {}).get("name")) not in _AIR
+                or (name not in _AIR and not _passable_cover(feet, name))):
             raise LavaTunnelMiss("地下岩浆作业未确认干燥承重和净空")
+        if name not in _AIR:
+            card_hit("C-1131", "浅层岩浆巷道确认实底和头部净空，允许干燥地被脚格")
         return status
 
     def _step(self, here, step, source, *, retreat=False, low_source=False):
