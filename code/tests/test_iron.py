@@ -4390,7 +4390,7 @@ class FillLavaBucketTests(unittest.TestCase):
         for condition in ("", "bridge", "gap", "low_hp", "head_lava", "no_blocks"):
             with self.subTest(condition=condition):
                 world = LavaFixture(source=source, items={"bucket": 1, "cobblestone": int(condition != "no_blocks")})
-                world.st.update(pos=[0.5, -55, 0.5], time_of_day=6000, health=11 if condition == "low_hp" else 20)
+                world.st.update(pos=[0.5, -55, 0.5], time_of_day=6000, health=7 if condition == "low_hp" else 20)
                 world.blocks.update({(x, y, 0): "stone" for x in range(-1, 5) for y in (-57, -56, -53)})
                 if condition == "bridge":
                     world.blocks[(0, -57, 0)] = "lava"
@@ -4406,7 +4406,10 @@ class FillLavaBucketTests(unittest.TestCase):
                 self.assertEqual(ex.acts, ["interact"] if safe else [])
                 self.assertEqual(state.count("lava_bucket"), int(safe))
                 if safe:
-                    self.assertEqual([e.pos for e in memo_for(state).query("lava_source")], [source])
+                    memo = memo_for(state)
+                    pool, = memo.lava_pools(include_unavailable=True)
+                    self.assertEqual((pool.pos, pool.status, pool.successes), (source, "depleted", 1))
+                    self.assertEqual(memo.query("lava_source"), [])
 
     def test_surface_fill_does_not_follow_a_deep_source_from_memo(self):
         world = LavaFixture(source=None)
@@ -4471,8 +4474,10 @@ class FillLavaBucketTests(unittest.TestCase):
         self.assertEqual([step["op"] for step in result], ["interact", "lava_bucket_evidence"])
         self.assertTrue(result[-1]["advancement_confirmed"])
         self.assertEqual(skill.verify_done(state, {}), "")
-        # find_blocks omitted properties; only the single-block read supplied level=0.
-        self.assertEqual([entry.pos for entry in memo_for(state).query("lava_source")], [(2, 64, 0)])
+        # find_blocks omitted properties; a point read confirmed the now-consumed source.
+        pool, = memo_for(state).lava_pools(include_unavailable=True)
+        self.assertEqual((pool.pos, pool.status, pool.successes), ((2, 64, 0), "depleted", 1))
+        self.assertIsNotNone(pool.confirmed_at)
         world.assert_exhausted()
 
     def test_surface_fill_steps_away_from_remaining_flow_before_handoff(self):
@@ -4895,7 +4900,8 @@ class FillLavaBucketTests(unittest.TestCase):
         self.assertEqual(state.count("lava_bucket"), 1)
         self.assertLessEqual(math.dist(state.pos, world.source), 5)
         self.assertNotEqual(block_cell(state.pos), world.source)
-        self.assertIn(world.source, [entry.pos for entry in memo_for(state).query("lava_source")])
+        pool, = memo_for(state).lava_pools(include_unavailable=True)
+        self.assertEqual((pool.pos, pool.status), (world.source, "depleted"))
         world.assert_exhausted()
 
     def test_prefers_remembered_source_over_closer_generic_lava_landmark(self):

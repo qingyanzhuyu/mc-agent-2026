@@ -2450,25 +2450,29 @@ class PoolPortalTests(unittest.TestCase):
 
     def test_collects_lava_via_a_dry_slope_and_returns_to_work_height(self):
         home, tread, bank, source = (0, 64, 0), (1, 63, 0), (2, 62, 0), (5, 62, 0)
+        saved_bank = (3, 62, 0)
         world = NetherWorld(items={"bucket": 1})
-        world.blocks = {(0, 63, 0): "stone", (1, 62, 0): "stone", (2, 61, 0): "stone", source: "lava"}
+        world.blocks = {(0, 63, 0): "stone", (1, 62, 0): "stone", (2, 61, 0): "stone",
+                        (3, 61, 0): "stone", source: "lava"}
         world.properties[source] = {"level": 0}
 
         def scoop(w, *, pos, item, **kwargs):
-            self.assertEqual(w.st["pos"], [2.5, 62, 0.5])
+            self.assertEqual(w.st["pos"], [3.5, 62, 0.5])
             self.assertEqual((pos, item), (list(source), "bucket"))
             del w.blocks[source], w.properties[source]
             w.items.update(bucket=0, lava_bucket=1)
             return {"target": pos, "changed": True}
 
-        world.queue("move_to", *([_move] * 4))
+        world.queue("move_to", *([_move] * 6))
         world.queue("interact", scoop)
         ex, state = world.session()
         self.assertEqual(list(_source_routes(ex, home, [source], state.st, {bank})), [])
-        rows = list(_source_routes(ex, home, [source], state.st, set()))
+        self.assertEqual(list(_source_routes(ex, home, [source], state.st, set())),
+                         [(source, [tread, bank])])
+        rows = list(_source_routes(ex, home, [source], state.st, set(), {source: saved_bank}))
         steps = drive(_collect_lava(ex, state, home, rows, 20), ex)
         self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "move_to"],
-                         [tread, bank, tread, home])
+                         [tread, bank, saved_bank, bank, tread, home])
         self.assertEqual(state.count("lava_bucket"), 1)
         world.assert_exhausted()
 

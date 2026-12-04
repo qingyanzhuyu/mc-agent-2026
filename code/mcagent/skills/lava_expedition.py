@@ -85,9 +85,13 @@ def _leads(state, status, excluded):
             leads.setdefault(pos, tentative)
     if not leads:
         return [], route
-    # Prefer a short new cut from a reached mine depth over raw distance from the surface.
+    # Keep the existing route cost for legacy leads within each verified tier.
+    priority = {p: rank for pool in memo.lava_pools(origin=status)
+                if (rank := {"good": 0, "confirmed": 1}.get(pool.status)) is not None
+                for p in pool.sources}
     starts = [here, *tails, *route]
-    return sorted(leads, key=lambda p: (leads[p], min(dist(t, p) for t in starts), dist(here, p), p)), route
+    return sorted(leads, key=lambda p: (priority.get(p, 2), leads[p], min(dist(t, p) for t in starts),
+                                        dist(here, p), p)), route
 
 
 def _underground(ex, state):
@@ -431,6 +435,9 @@ def _try_route(trip, source, saved, *, bypass=None):
                 or detail.get("interrupted_by") or detail.get("dimension_changed")):
             raise
         trip.check(state.st)
+        # A quarantined tread is a source-specific route miss, not a failed pool worksite.
+        if bypass is None:
+            memo.record_lava_failure(source)
         if _miss(memo, source, str(err)):
             return False
         raise _pause(f"记忆岩浆 {source} 暂不可达，将重试：{err}") from err

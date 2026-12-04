@@ -12,6 +12,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .field import clear_placement_cover, is_placement_space, place_block, scan_blocks
 from .interaction import use_item_on
+from .iron_lava import observe_lava_source, plug_lava_flows, remember_lava_stance
 from .items import AIR, PASSABLE_COVER, bare
 from .nether_cast_access import lava_anchors
 from .mining_terrain import mining_block, mining_blocks, mining_name
@@ -236,7 +237,7 @@ def dry_bank_routes(ex, start, goals, *, min_y, max_y, max_steps, reserved):
                 frontier.append((there, steps + 1))
 
 
-def _source_routes(ex, start, sources, status, reserved):
+def _source_routes(ex, start, sources, status, reserved, banks=None):
     """Select dry round trips, never a pathfinding target inside the pool."""
     for source in sources:
         x, y, z = source
@@ -244,6 +245,10 @@ def _source_routes(ex, start, sources, status, reserved):
                    if 1 <= abs(dx) + abs(dz) <= 3]
         offsets.sort(key=lambda p: abs(p[0] - start[0]) + abs(p[1] - start[2]))
         level = start[1]
+        bank = banks.get(source) if banks else None
+        if bank is not None and bank[1] == level and (offset := bank[::2]) in offsets:
+            offsets.remove(offset)
+            offsets.insert(0, offset)
 
         def can_scoop(stand):
             stance = {**status, "pos": _center(stand)}
@@ -263,6 +268,13 @@ def _source_routes(ex, start, sources, status, reserved):
             yield source, route
             break
         else:
+            if (bank is not None and 0 < abs(bank[1] - level) <= 2
+                    and abs(bank[0] - start[0]) + abs(bank[2] - start[2]) <= _RADIUS and can_scoop(bank)):
+                path = next(dry_bank_routes(ex, start, (bank,), min_y=level - 2, max_y=level + 2,
+                                            max_steps=_RADIUS, reserved=reserved), None)
+                if path is not None:
+                    yield source, path[1]
+                    continue
             levels = tuple(h for h in (y, y + 1) if 0 < abs(h - level) <= 2)
             if not levels:
                 continue
@@ -278,14 +290,31 @@ def _lava_routes(ex, state, start, needed, reserved, *, require_all=True):
     if state.count("lava_bucket") >= needed:
         return []
     status = state.refresh_status(ex.client, max_age_s=0)
+    memo = memo_for(state)
+    pools = memo.lava_pools(dimension="overworld", origin=status)
+    banks = {p: pool.stance for pool in pools if pool.stance is not None for p in pool.sources}
+    leads = (p for p in lava_anchors(state) if p not in reserved and _near(status, p, radius=_RADIUS))
+    seen = set()
+    wanted = needed - state.count("lava_bucket")
+
+    def sources(candidates):
+        for pos in candidates:
+            if (pos in seen or pos in reserved or not _near(status, pos, radius=_RADIUS)
+                    or memo.lava_cooling(pos)):
+                continue
+            seen.add(pos)
+            if observe_lava_source(ex, state, pos):
+                yield pos
+
+    routes = list(islice(_source_routes(ex, start, sources(islice(leads, _LIMIT)), status, reserved, banks), wanted))
+    if len(routes) >= wanted:
+        card_hit("C-1232", "台账已提供铸门所需全部可往返岩浆源，跳过扩大扫描")
+        return routes
     hits = scan_blocks(ex, state, "lava", radius=_RADIUS, limit=_LIMIT,
                        properties={"level": "0"}, verify=False)["blocks"]
-    candidates = dict.fromkeys(chain((tuple(hit["pos"]) for hit in hits),
-                                     lava_anchors(state)))
-    sources = [p for p in islice((p for p in candidates if p not in reserved
-                                 and _near(status, p, radius=_RADIUS)), _LIMIT) if _lava(_fresh(ex, p))]
-    routes = list(islice(_source_routes(ex, start, sources, status, reserved), needed - state.count("lava_bucket")))
-    if require_all and len(routes) + state.count("lava_bucket") < needed:
+    routes.extend(islice(_source_routes(ex, start, sources(tuple(hit["pos"]) for hit in hits),
+                                       status, reserved, banks), wanted - len(routes)))
+    if require_all and len(routes) < wanted:
         raise _blocked("未确认足够可往返装桶的静止岩浆源", "portal_lava_sources")
     return routes
 
@@ -345,19 +374,25 @@ def _reservoir_bucket(ex, state, reservoir, home, health, *, store):
 def _collect_lava(ex, state, home, rows, health, *, required=True):
     while rows:
         source, route = rows.pop(0)
-        if not _lava(_fresh(ex, source)):
-            continue
         stand = route[-1] if route else home
         slope = any(p[1] != home[1] for p in route)
         if slope:
             card_hit("C-1243", "沿干燥台阶换层往返取岩浆")
         yield from _walk(ex, state, route, "overworld", allow_steps=slope)
-        if not _interact_here(_guard(ex, state, stand, health), source):
+        status = _guard(ex, state, stand, health)
+        if not observe_lava_source(ex, state, source):
+            yield from _walk(ex, state, _reverse_route(home, route), "overworld", allow_steps=slope)
+            continue
+        if not (yield from plug_lava_flows(ex, state, status, source)):
+            memo_for(state).record_lava_failure(source)
+            raise Replan("铸门取浆位未能挡住流浆")
+        status = _guard(ex, state, stand, health)
+        if not _interact_here(status, source):
             raise Replan("装岩浆前未确认不会触发自动寻路")
+        remember_lava_stance(ex, state, status, source, route=route)
         yield from _fill(ex, state, source, "lava_bucket", lambda: _guard(ex, state, stand, health), _lava)
-        memo = memo_for(state)
-        memo.mark_depleted(source, category="lava_source")
-        memo.forget_landmarks(("lava_source",), {source})
+        memo_for(state).record_lava_success(source)
+        card_hit("C-1232", "铸门装桶实收入包，登记此处成功")
         yield from _walk(ex, state, _reverse_route(home, route), "overworld", allow_steps=slope)
         return True
     if required:

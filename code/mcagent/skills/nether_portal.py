@@ -283,11 +283,14 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
                      and state.count(p)), key=state.count, default=None) if underground else None
     pool_frames = {}
     if not ruins_only:
-        lava = scan_blocks(ex, state, "lava", radius=8, limit=32, properties={"level": "0"}, verify=False)
-        sources = dict.fromkeys((*[tuple(row["pos"]) for row in lava["blocks"]],
-                                *(p for p in lava_anchors(state) if _near(state.st, p, radius=8))))
+        sources = dict.fromkeys(p for p in lava_anchors(state) if _near(state.st, p, radius=8))
         pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
                                     if start[1] - 3 <= base[1] <= start[1] + 1)
+        if not pool_frames:
+            lava = scan_blocks(ex, state, "lava", radius=8, limit=32, properties={"level": "0"}, verify=False)
+            sources.update(dict.fromkeys(tuple(row["pos"]) for row in lava["blocks"]))
+            pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
+                                        if start[1] - 3 <= base[1] <= start[1] + 1)
     observed = scan_blocks(ex, state, OBSIDIAN, radius=12, limit=12)["blocks"]
     ruins = tuple(_frame_candidates(tuple(row["pos"]) for row in observed))
     frames = ruins if ruins_only else (*ruins, *pool_frames, *_new_frames(start))

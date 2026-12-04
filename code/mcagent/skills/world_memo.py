@@ -32,8 +32,9 @@ from ..runtime import RECENT_MOVE_STALL_S, Replan
 from .animal_husbandry import ANIMAL_RADIUS, FLOCK_TAGS, baby, live_parent
 from .items import bare
 from .items import norm_dim as _norm_dim
+from .lava_ledger import LAVA_BLOCKS, LAVA_CATEGORIES, ROUTE_KINDS, LavaLedger, LavaPool, is_lava_bucket_source
 from .scout_breakout import ScoutBreakout
-from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, point3
+from .sightline import Cell, Point3, block_cell, block_center, eye_pos, eye_to_block_dist, point3
 from .stronghold import PORTAL_SCAN_BLOCKS, discard_legacy_surface_strongholds, record_stronghold
 
 ALL_LOG_BLOCKS: tuple[str, ...] = (
@@ -168,9 +169,9 @@ _PASSIVE_BLOCK_LANDMARKS = {
     **dict.fromkeys(STRUCTURE_FINGERPRINTS["ruined_portal"], "ruined_portal"),
     "cobweb": "mineshaft",
     "rail": "mineshaft",
-    "lava": "surface_lava",
     **SCULK_LANDMARKS,
 }
+_LAVA_LANDMARKS = ("lava_source", "surface_lava", "lava")
 _PASSIVE_RESOURCE_CATEGORIES = {
     "hay_block": "structure",
     **dict.fromkeys(PUMPKIN_BLOCKS, "pumpkin"),
@@ -703,6 +704,14 @@ def _origin_dist(origin: Any, cell: Cell) -> float:
     return math.dist(point3(origin, label="参考坐标"), block_center(cell))
 
 
+def _lava_origin(origin: Any) -> Point3 | None:
+    if origin is None:
+        return None
+    if hasattr(origin, "snapshot"):
+        origin = origin.snapshot()
+    return eye_pos(origin) if isinstance(origin, Mapping) else point3(origin, label="岩浆参考坐标")
+
+
 def classify_block(name: str) -> Optional[str]:
     """将方块名映射到核心资源类别（兼容 `minecraft:` 前缀与全部 `*_bed`）。"""
     b = bare(name).strip().lower()
@@ -949,6 +958,7 @@ class WorldResourceMemo:
         self._clock, self._max_per_bucket, self._default_cooldown_s = clock, int(max_per_bucket), float(unreachable_cooldown_s)
         self._lock = threading.RLock()
         self._entries: dict[tuple[str, str, Cell], ResourceEntry] = {}
+        self._lava = LavaLedger()
         # Keep the segment veto even when capacity eviction drops the observation.
         self._stall_blacklist: dict[tuple[str, str, Cell], str] = {}
         self._stations: dict[tuple[str, str], list[Cell]] = {}
@@ -997,6 +1007,7 @@ class WorldResourceMemo:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._lava = LavaLedger()
             self._stall_blacklist.clear()
             self._stations.clear()
             self._station_meta.clear()
@@ -1159,8 +1170,14 @@ class WorldResourceMemo:
             raise ValueError(f"非法资源类别: {category!r}")
         if status not in VALID_STATUSES:
             raise ValueError(f"非法状态 {status!r}，必须属于 {VALID_STATUSES}")
+        name, cell, dim, distance = bare(block).strip(), block_cell(pos), _norm_dim(dimension), _finite_float(dist)
         with self._lock:
-            return self._upsert_seen(category, bare(block).strip(), block_cell(pos), _norm_dim(dimension), _finite_float(dist), tag, status, True)
+            saved = self._upsert_seen(category, name, cell, dim, distance, tag, status, True)
+            if category in LAVA_CATEGORIES and name in LAVA_BLOCKS and saved.status != "protected":
+                if self._lava.observe(dim, cell, name, None, self._clock(), dist=distance,
+                                      legacy_source=category == "lava_source", legacy_depleted=saved.status == "depleted"):
+                    self.checkpoint_revision += 1
+            return saved
 
     def record_exposed_ore(
         self, category: str, block: str, cell: Cell, *, dimension: str = "overworld",
@@ -1288,9 +1305,12 @@ class WorldResourceMemo:
 
     def forget_seen(self, category: str, pos: Any, *, dimension: str = "overworld") -> None:
         """Remove an observation disproved by a fresh block read."""
+        dim, cell = _norm_dim(dimension), block_cell(pos)
         with self._lock:
-            removed = self._entries.pop((_norm_dim(dimension), category, block_cell(pos)), None)
+            removed = self._entries.pop((dim, category, cell), None)
             if removed is not None and (removed.water_confirmed_at is not None or removed.ore_confirmed_at is not None):
+                self.checkpoint_revision += 1
+            if category in LAVA_CATEGORIES and self._lava.invalidate(dim, cell, self._clock()):
                 self.checkpoint_revision += 1
 
     def _update_status(
@@ -1394,9 +1414,106 @@ class WorldResourceMemo:
                 for e in entries
             )
 
+    def _observe_lava_locked(self, dim: str, cell: Cell, name: str, properties: Any, *,
+                            fresh: bool = False, sky: bool | None = None, dist: float | None = None) -> bool:
+        legacy_anchor = fresh and name not in LAVA_BLOCKS and any(
+            pos == cell for kind in _LAVA_LANDMARKS for pos, _ in self._landmarks.get((dim, kind), ())
+        )
+        changed = self._lava.observe(dim, cell, name, properties, self._clock(), fresh=fresh,
+                                     sky=sky, dist=dist, legacy_anchor=legacy_anchor)
+        if changed:
+            self.checkpoint_revision += 1
+        if fresh and changed and name not in LAVA_BLOCKS:
+            self.forget_landmarks(_LAVA_LANDMARKS, {cell}, dimension=dim)
+        elif sky is False:
+            self.forget_landmarks(("surface_lava",), {cell}, dimension=dim)
+        return changed
+
+    def observe_lava(self, pos: Any, block: Any, *, dimension: str = "overworld",
+                     fresh: bool = False, sky: bool | None = None) -> bool:
+        """Ingest one existing observation; only a fresh read can invalidate or confirm a source."""
+        name = bare(block.get("name") if isinstance(block, Mapping) else block).strip()
+        properties = block.get("properties") if isinstance(block, Mapping) else None
+        dim, cell = _norm_dim(dimension), block_cell(pos)
+        with self._lock:
+            return self._observe_lava_locked(dim, cell, name, properties, fresh=fresh,
+                                             sky=sky if type(sky) is bool else None)
+
+    def record_lava_stance(self, source: Any, stance: Any, *, dimension: str = "overworld",
+                           sky: bool | None = None, route_kind: str | None = None, route: Iterable[Cell] = ()) -> None:
+        """Remember the caller's already verified footing and route; neither authorizes movement."""
+        if route_kind is not None and route_kind not in ROUTE_KINDS:
+            raise ValueError(f"非法岩浆路线: {route_kind!r}")
+        dim, source_cell, stance_cell = _norm_dim(dimension), block_cell(source), block_cell(stance)
+        cells = tuple(block_cell(p) for p in route)
+        with self._lock:
+            if self._lava.stance(dim, source_cell, stance_cell, route_kind, cells,
+                                 sky if type(sky) is bool else None, self._clock()):
+                self.checkpoint_revision += 1
+            if sky is False:
+                self.forget_landmarks(("surface_lava",), {source_cell}, dimension=dim)
+
+    def record_lava_success(self, source: Any, *, dimension: str = "overworld") -> None:
+        dim, cell = _norm_dim(dimension), block_cell(source)
+        with self._lock:
+            self._lava.success(dim, cell, self._clock())
+            self.checkpoint_revision += 1
+
+    def record_lava_failure(self, source: Any, *, dimension: str = "overworld") -> None:
+        dim, cell = _norm_dim(dimension), block_cell(source)
+        with self._lock:
+            if self._lava.failure(dim, cell, self._clock(), self._default_cooldown_s):
+                self.checkpoint_revision += 1
+
+    def lava_cooling(self, pos: Any, *, dimension: str = "overworld") -> bool:
+        """Whether this sighting belongs to a pool in active approach cooldown, not depletion."""
+        dim, cell = _norm_dim(dimension), block_cell(pos)
+        with self._lock:
+            return self._lava.cooling(dim, cell, self._clock())
+
+    def lava_pools(self, *, dimension: str = "overworld", origin: Any = None,
+                   include_unavailable: bool = False) -> list[LavaPool]:
+        dim, reference = _norm_dim(dimension), _lava_origin(origin)
+        with self._lock:
+            return self._lava.snapshots(dim, self._clock(), reference, include_unavailable)
+
+    def _lava_entry_blocked(self, dim: str, cell: Cell, now: float, cd: float, *,
+                            categories: Collection[str] = LAVA_CATEGORIES, include_unreachable: bool = False) -> bool:
+        for cat in (*categories, _FALLBACK_CAT):
+            if (dim, cat, cell) in self._stall_blacklist:
+                return True
+            entry = self._entries.get((dim, cat, cell))
+            if entry is not None and (entry.status in ("protected", "depleted")
+                    or ((cat == _FALLBACK_CAT or not include_unreachable) and self._is_entry_blocked(entry, now, cd))):
+                return True
+        return False
+
+    def lava_candidates(self, *, dimension: str = "overworld", origin: Any = None,
+                        include_landmarks: bool = True) -> list[Cell]:
+        """One lead for each untested pool, all active sources, then compatible landmark hints."""
+        dim, reference = _norm_dim(dimension), _lava_origin(origin)
+        with self._lock:
+            now, cd = self._clock(), self._default_cooldown_s
+            out = [cell for cell, _, _, _ in self._lava.candidates(dim, now, reference)
+                   if not self._lava_entry_blocked(dim, cell, now, cd)]
+            if not include_landmarks:
+                return out
+            legacy = dict.fromkeys(
+                cell for kind in _LAVA_LANDMARKS
+                for cell, _ in self._landmarks.get((dim, kind), ())
+                if not self._lava.tracks(dim, cell) and not self._lava.suppresses_legacy(dim, cell, now)
+                and not self._lava_entry_blocked(dim, cell, now, cd)
+            )
+        if reference is not None:
+            return out + sorted(legacy, key=lambda cell: _origin_dist(reference, cell))
+        out.extend(legacy)
+        return out
+
     def query(self, category: str, *, dimension: str = "overworld", origin: Any = None, include_unreachable: bool = False, unreachable_cooldown_s: Optional[float] = None) -> list[ResourceEntry]:
         """Return candidates, excluding protected, depleted, and segment-blacklisted resources."""
         dim, cd = _norm_dim(dimension), self._cooldown(unreachable_cooldown_s)
+        is_lava = category in LAVA_CATEGORIES
+        reference = _lava_origin(origin) if is_lava else None
         with self._lock:
             now = float(self._clock())
             out = [
@@ -1406,6 +1523,21 @@ class WorldResourceMemo:
                 and not ((fb := self._entries.get((dim, _FALLBACK_CAT, cell))) is not None and category != _FALLBACK_CAT and self._is_entry_blocked(fb, now, cd))
                 and (include_unreachable or not self._is_entry_blocked(e, now, cd))
             ]
+            if is_lava:
+                # Direct callers retain their explicit ResourceEntry metadata. Scans are
+                # projected on demand from pools, never stored as generic rows.
+                out = [e for e in out if not self._lava.suppresses_legacy(dim, e.pos, now)]
+                seen = {e.pos for e in out}
+                for cell, hit, seen_at, has_stance in self._lava.candidates(
+                    dim, now, reference, sources_only=category == "lava_source",
+                ):
+                    if cell in seen or self._lava_entry_blocked(dim, cell, now, cd, categories=(category,),
+                                                               include_unreachable=include_unreachable):
+                        continue
+                    old = self._entries.get((dim, _FALLBACK_CAT, cell))
+                    status = "reachable" if has_stance or (old and old.status == "reachable") else "untested"
+                    out.append(ResourceEntry(category, hit.name, cell, dim, status,
+                                             last_dist=hit.dist, updated_at=seen_at))
         out.sort(key=(lambda e: (_origin_dist(origin, e.pos), -e.updated_at)) if origin is not None else (lambda e: (e.last_dist if e.last_dist is not None else math.inf, -e.updated_at)))
         return out
 
@@ -1840,7 +1972,10 @@ class WorldResourceMemo:
         evidence.update(("biome:" + biome, None) for biome in self.visited_biomes.get(dim, ())
                         if any(_biome_tag_matches(t, biome) for t in tags))
         evidence.update(("block:" + e.block, e.pos) for e in self._entries.values()
-                        if e.dimension == dim and e.block in blocks and e.status not in ("depleted", "protected"))
+                        if e.dimension == dim and e.block in blocks and e.category not in LAVA_CATEGORIES
+                        and e.status not in ("depleted", "protected"))
+        if blocks & LAVA_BLOCKS:
+            evidence.update(("block:" + e.block, e.pos) for e in self.query("lava", dimension=dim) if e.block in blocks)
         evidence.update(("block:" + kind, cell) for (d, kind), cells in self._stations.items()
                         if d == dim and kind in blocks for cell in cells)
         if "nether_portal" in blocks:
@@ -3224,30 +3359,39 @@ class WorldResourceMemo:
             return 0
         payload = response.get("result") if "blocks" not in response and isinstance(response.get("result"), Mapping) else response
         blocks = payload.get("blocks")
-        rows = ([(r.get("name"), r.get("pos"), r.get("dist"), r.get("properties"))
+        rows = ([(r.get("name"), r.get("pos"), r.get("dist"), r.get("properties"), r.get("sky"))
                  for r in blocks if isinstance(r, Mapping)] if isinstance(blocks, list) else
-                [(n, i.get("nearest") if i.get("nearest") is not None else i.get("pos"), i.get("dist"), None)
+                [(n, i.get("nearest") if i.get("nearest") is not None else i.get("pos"), i.get("dist"), None, i.get("sky"))
                  for n, i in blocks.items() if isinstance(i, Mapping)] if isinstance(blocks, Mapping) else None)
         if rows is None:
             return 0
         dim, ingested = _norm_dim(dimension), 0
+        lava_cells: set[Cell] = set()
         with self._lock:
             if category in (None, "water") and (radar_tags is None or "water" in radar_tags):
                 ingested += self.record_water_scan(
-                    ((pos, props, dist) for name, pos, dist, props in rows if bare(name) == "water"),
+                    ((pos, props, dist) for name, pos, dist, props, _ in rows if bare(name) == "water"),
                     dimension=dim,
                 )
             prot_depl_cells = {
                 ec for (ed, _, ec), e in self._entries.items()
                 if ed == dim and e.status in ("protected", "depleted")
             }
-            for raw_name, raw_pos, raw_dist, properties in rows:
+            for raw_name, raw_pos, raw_dist, properties, sky in rows:
                 bname = bare(raw_name).strip()
                 try:
                     cell = block_cell(raw_pos)
                 except Exception:
                     continue
                 if not bname or bname == "water":
+                    continue
+                if bname in LAVA_BLOCKS:
+                    dist_val = _finite_float(raw_dist)
+                    if dist_val is None and origin is not None:
+                        dist_val = _origin_dist(origin, cell)
+                    self._observe_lava_locked(dim, cell, bname, properties,
+                                              dist=dist_val, sky=sky if type(sky) is bool else None)
+                    lava_cells.add(cell)
                     continue
                 if radar_tags is not None and bname not in radar_tags:
                     continue
@@ -3269,10 +3413,6 @@ class WorldResourceMemo:
                 ptag = tags[0] if tags else None
                 targets = ([(category, ptag if category == "structure" else None)] if category is not None
                            else ([(c, ptag)] if (c := classify_block(bname)) is not None else []) + [("structure", t) for t in tags])
-                if is_lava_bucket_source(bname, properties):
-                    targets.append(("lava_source", None))
-                elif bname == "lava" and isinstance(properties, Mapping) and "level" in properties:
-                    self._entries.pop((dim, "lava_source", cell), None)
                 for cat, tag in targets:
                     saved = self._upsert_seen(cat, bname, cell, dim, dist_val, tag, "untested", False)
                     if saved.status not in ("protected", "depleted") and cell not in prot_depl_cells:
@@ -3293,9 +3433,9 @@ class WorldResourceMemo:
                     self._entries.pop((dim, _FALLBACK_CAT, cell), None)
                     ingested += 1
             # Excluding lookalikes also requires landmarks found in this same scan.
-            record_stronghold(self, ((name, pos, props) for name, pos, _, props in rows),
+            record_stronghold(self, ((name, pos, props) for name, pos, _, props, _ in rows),
                               dimension=dim, discoveries=discoveries, radar=radar_tags is not None)
-        return ingested
+        return ingested + len(lava_cells)
 
     def summarize(self, dimension: str = "overworld", origin: Any = None, categories: Optional[Iterable[str]] = None, max_items: int = 6, *, unreachable_cooldown_s: Optional[float] = None) -> str:
         """生成绝对不含任何原始三维坐标的脱敏一行资源摘要（遵守 J17）。"""
@@ -3339,7 +3479,7 @@ class WorldResourceMemo:
             }
             resource_counts: dict[str, int] = {}
             for (edim, ecat, cell), e in self._entries.items():
-                if edim != dim or ecat == _FALLBACK_CAT:
+                if edim != dim or ecat == _FALLBACK_CAT or ecat in LAVA_CATEGORIES:
                     continue
                 fb = self._entries.get((dim, _FALLBACK_CAT, cell))
                 if (self._is_stall_blacklisted(dim, ecat, cell) or self._is_entry_blocked(e, now, cd)
@@ -3350,6 +3490,9 @@ class WorldResourceMemo:
                         landmark_kinds.add(e.tag)
                 else:
                     resource_counts[ecat] = resource_counts.get(ecat, 0) + 1
+            for category in LAVA_CATEGORIES:
+                if count := len(self.query(category, dimension=dim)):
+                    resource_counts[category] = count
             summary: dict[str, Any] = {
                 "dimension": dim,
                 "stations_ready": stations_ready,
@@ -3448,6 +3591,7 @@ class WorldResourceMemo:
                 "landmarks": landmarks_out,
                 "portals": portals_out,
                 "resources": resources_out,
+                "lava_pools": self._lava.checkpoint(self._clock(), time.time()),
                 "visited_biomes": {dim: sorted(bs) for dim, bs in self.visited_biomes.items() if bs},
                 "confirmed_biomes": {dim: sorted(bs) for dim, bs in self._confirmed_biomes.items()},
                 "survey_sectors_done": {dim: sorted(ss) for dim, ss in self.survey_sectors_done.items() if ss},
@@ -3676,6 +3820,26 @@ class WorldResourceMemo:
                 water_access=access, water_confirmed_at=confirmed_at,
                 ore_confirmed_at=ore_confirmed_at, cave_adjacent=cave_adjacent,
             )
+
+        lava_now = self._clock()
+        if "lava_pools" in data:
+            try:
+                new_lava = LavaLedger.from_checkpoint(mapping("lava_pools"), lava_now, time.time())
+            except (KeyError, TypeError, ValueError, OverflowError):
+                skipped["lava_pools 岩浆台账非法"] += 1
+                new_lava = LavaLedger()
+        else:
+            new_lava = LavaLedger()
+            for key, entry in list(new_entries.items()):
+                if entry.category not in LAVA_CATEGORIES or entry.block not in LAVA_BLOCKS:
+                    continue
+                if entry.status != "protected":
+                    new_lava.observe(entry.dimension, entry.pos, entry.block, None, lava_now, dist=entry.last_dist,
+                                     legacy_source=entry.category == "lava_source",
+                                     legacy_depleted=entry.status == "depleted")
+                if (entry.status == "untested" and not
+                        (entry.attempts or entry.tag or entry.error_code or entry.stall_cooldown_s)):
+                    del new_entries[key]
 
         biome_sets: dict[str, dict[str, set[str]]] = {"visited_biomes": {}, "confirmed_biomes": {}}
         for field, biome_map in biome_sets.items():
@@ -3951,6 +4115,7 @@ class WorldResourceMemo:
         leases = rows("furnace_leases")
         with self._lock:
             self._entries = new_entries
+            self._lava = new_lava
             self._stall_blacklist.clear()
             self._stations = new_stations
             self._station_meta = new_station_meta
@@ -4031,13 +4196,6 @@ def memo_for(state: Any) -> WorldResourceMemo:
             return _DEFAULT_MEMO
 
 
-def is_lava_bucket_source(name: str, properties: Any) -> bool:
-    """Only lava level 0 or a full lava cauldron supports empty-bucket interaction."""
-    return name == "lava_cauldron" or (
-        name == "lava" and isinstance(properties, Mapping) and str(properties.get("level")) == "0"
-    )
-
-
 def is_water_bucket_source(name: str, properties: Any) -> bool:
     """§4.4: only a source water block or a full cauldron can fill a bucket."""
     level = str(properties.get("level")) if isinstance(properties, Mapping) else None
@@ -4087,6 +4245,7 @@ def harvest_passive_landmarks(
     if st.get("ready") is False or st.get("alive") is False:
         return
     dim = st.get("dimension") or "overworld"
+    lava_dim = _norm_dim(dim)
     fingerprints = structure_fingerprints_for(dim) if blocks is not None else ()
     memo = None
     water = []
@@ -4100,6 +4259,28 @@ def harvest_passive_landmarks(
             name = bare(row.get("name"))
             if not is_block and name in FLOCK_TAGS:
                 livestock.append(row)
+                continue
+            if is_block and name in LAVA_BLOCKS:
+                if memo is None:
+                    memo = memo_for(state)
+                try:
+                    cell = block_cell(row.get("pos"))
+                except (Replan, ValueError):
+                    continue
+                sky = row.get("sky")
+                with memo._lock:
+                    memo._observe_lava_locked(lava_dim, cell, name, row.get("properties"),
+                                              sky=sky if type(sky) is bool else None,
+                                              dist=_finite_float(row.get("dist")))
+                    # A visible high-Y scan is only a surface routing hint, never
+                    # sky evidence. Explicit cover suppresses even that hint.
+                    if (name == "lava" and lava_dim == "overworld" and
+                            (sky is True or (sky is not False and cell[1] >= 50
+                                            and not memo._lava.known_covered(lava_dim, cell))) and
+                            not memo._lava.suppresses_legacy(lava_dim, cell, memo._clock()) and
+                            memo._record_landmark_locked("surface_lava", cell, lava_dim,
+                                                         {"block": name, "source": "passive_scan"})):
+                        memo.checkpoint_revision += 1
                 continue
             tag = tags.get(name)
             category = _PASSIVE_RESOURCE_CATEGORIES.get(name) if is_block else None
@@ -4116,11 +4297,6 @@ def harvest_passive_landmarks(
             pos = row.get("pos")
             if category == "water":
                 water.append((pos, row.get("properties"), row.get("dist")))
-                continue
-            if tag == "surface_lava" and (
-                not isinstance(pos, (list, tuple)) or len(pos) != 3
-                or (y := _finite_float(pos[1])) is None or y < 50
-            ):
                 continue
             if memo is None:
                 memo = memo_for(state)
@@ -4186,7 +4362,7 @@ def format_memo_summary(state: Any, **kwargs: Any) -> str:
 __all__ = [
     "ALL_LOG_BLOCKS", "BED_BLOCKS", "BIOME_BLOCK_FINGERPRINTS", "CATEGORY_BLOCKS", "ENTITY_LANDMARK_TAGS",
     "BARREN_MIGRATION_RANGE", "SIGN_BLOCKS", "SPIRAL_RING_RADII", "STRUCTURE_FINGERPRINTS", "VALID_STATUSES",
-    "ResourceEntry", "WorldResourceMemo", "classify_block", "entity_landmark_tags",
+    "LavaPool", "ResourceEntry", "WorldResourceMemo", "classify_block", "entity_landmark_tags",
     "structure_fingerprints_for", "structure_tags_for", "harvest_passive_landmarks",
     "memo_for", "nearest_water_source", "reset_all_world_memos", "format_memo_summary",
 ]

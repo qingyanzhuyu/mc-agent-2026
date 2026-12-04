@@ -186,7 +186,7 @@ def _steps_lower_bound(a, b):
     return max(abs(a[0] - b[0]) + abs(a[2] - b[2]), abs(a[1] - b[1]))
 
 
-def _shaft_graph(state, shaft):
+def _shaft_graph(state, shaft, extra_treads=()):
     # Use explicit shaft treads or the walked entrance recovered from the live trails.
     # Never interpolate a straight shaft from its entry and lowest point alone.
     spine = () if shaft is None else (
@@ -195,7 +195,7 @@ def _shaft_graph(state, shaft):
     entry = spine[0] if spine else None
     graph = {entry: {}} if entry is not None else {}
     for trail in (spine, *((shaft or {}).get(key, ()) for key in ("diamond_spine", "diamond_face")),
-                  *recorded_mine_waypoints(state)):
+                  *recorded_mine_waypoints(state), extra_treads):
         for a, b in pairwise(map(block_cell, trail)):
             if abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1 and abs(a[1] - b[1]) <= 1:
                 graph.setdefault(a, {})[b] = None
@@ -281,6 +281,7 @@ def walk_recorded_lava_route(
     approach_y: int | None = None, check_status: Callable[[dict], None] | None = None,
     join_cache: _JoinCache | None = None,
     report_stall: bool = False,
+    extra_treads: Sequence[Cell] = (),
 ) -> Generator[dict, None, bool]:
     """Reach the closest usable recorded tread in the local work envelope.
 
@@ -297,7 +298,7 @@ def walk_recorded_lava_route(
         return False
     shaft = memo_for(state).get_mine_shaft(dimension=scope[0])
     source = block_cell(source) if source is not None else None
-    entry, graph = _shaft_graph(state, shaft)
+    entry, graph = _shaft_graph(state, shaft, extra_treads)
     if len(graph) < 2:
         return False
     current = block_cell(feet_pos(state.st))
