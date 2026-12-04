@@ -567,7 +567,6 @@ class Stage2WorkstationsTests(unittest.TestCase):
             entities=[{"id": 301, "name": "villager", "type": "villager", "pos": [82.5, 64.0, 0.5]}],
             merchant_options=_merchant_opts(),
         )
-        w_tr.st.update(is_day=True, time_of_day=6000)
         ex_tr, st_tr = w_tr.session()
         memo_for(st_tr).record_landmark("village", (80, 64, 0), dimension="overworld")
         before_tr, sk_tr = dict(w_tr.items), TradeVillager(radius=32)

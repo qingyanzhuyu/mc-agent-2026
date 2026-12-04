@@ -23,7 +23,7 @@ from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import AMMO, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
-from ..skills.expedition import OverworldExpedition
+from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
@@ -42,7 +42,6 @@ from ..skills.survival_food import cooked_food_count, inventory_food_restore, wo
 from ..skills.surface_return import is_underground
 from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, fishing_bucket_ready
 from ..skills.t3_biomes import SpyglassObserve
-from ..skills.village_supplies import safe_village_run, village_run_anchor
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
@@ -2576,9 +2575,9 @@ def goal_opportunity_available(
             return False
     if goal.id == "trade":
         st = state.st or {}
-        known = memo_for(state) if memo is None else memo
-        if known.landmarks("village"):
-            return safe_village_run(state, st) and village_run_anchor(state, st, known) is not None
+        village = village_lead(state, st, memo)
+        if village is not None and eye_to_block_dist(st, village) > VILLAGE_HANDOFF:
+            return False  # 渡水或长程绕行由远征负责，不令交易技能直接跨未知地形。
     if (goal.id == "obtain_armor" and goal.skill == "craft_iron_gear"
             and state.count("iron_ingot") < IRON_PICK_INGOTS + _IRON_BOOTS_INGOTS
             and not iron_pick_count(state)):
@@ -3694,9 +3693,10 @@ def rank_actionable_goals(
             else 0
         )
         village_prio = 0
-        if not target_ids and g.id == chain[0].id == "trade":
+        if not target_ids and g.id == chain[0].id == "trade" and _resolve_is_day(state, is_day) is True:
             st = state.st or {}
-            village_prio = int(safe_village_run(state, st) and village_run_anchor(state, st, resolved_memo) is not None)
+            village = village_lead(state, st, resolved_memo)
+            village_prio = int(village is not None and eye_to_block_dist(st, village) <= VILLAGE_HANDOFF)
         prio = (
             not env_retry,
             1 if g.id in target_ids else 0,
