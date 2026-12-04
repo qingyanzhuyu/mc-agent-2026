@@ -78,6 +78,7 @@ from ..skills.scout_recovery import scout_local_exit, scout_trapped
 from ..skills.scout_terrain import sample_outer_land
 from ..skills.shelter_work import (
     MINING_DROPS, mine_in_shelter, require_shelter_worksite, shelter_crafting_table, shelter_mining_allowed,
+    craft_shelter_exit_pick,
 )
 from ..skills.sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, STATION_EYE_REACH, TEMP_STATION_REACH,
@@ -4529,6 +4530,7 @@ class CraftGear(Skill):
     _PICKAXE_PREP_KEY = "craft:any_pickaxe"
     _STONE_PICK_PREP_KEY = "craft:stone_plus_pickaxe"
     opening_kit: bool = False
+    shelter_exit_pick = False
 
     @classmethod
     def for_pickaxe_prep(cls, item: str, *, local: bool, stone_plus: bool = False) -> "CraftGear":
@@ -4708,6 +4710,9 @@ class CraftGear(Skill):
         if reason:
             raise Replan(reason)
         shelter = shelter_at_stance(state, st)
+        if self.shelter_exit_pick:
+            yield from craft_shelter_exit_pick(ex, state, st, shelter, target)
+            return
         craft_pick = target in ("stone_pickaxe", "wooden_pickaxe")
         night_starter = (
             shelter is None and best_pickaxe(state) not in STONE_OR_BETTER_PICKS

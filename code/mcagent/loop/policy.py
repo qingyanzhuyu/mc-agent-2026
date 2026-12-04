@@ -84,6 +84,7 @@ from ..skills.night_shelter import (
     is_night_pickaxe_window, is_night_shelter_window, night_respawn_eligible,
     pending_shelter_entry, safe_for_night_work,
     shelter_at_stance, shelter_entry_falling, shelter_entry_in_column, shelter_hazard, shelter_hunger_critical,
+    shelter_exit_needs_pick, shelter_exit_pick_work_safe,
     should_open_shelter,
     _CAP_BLOCK_ORDER,
 )
@@ -4710,6 +4711,14 @@ class RulePlanner:
                 self, state, st, first_iron=self.first_iron_rush(state), sealed_stance=True,
             )) is not None:
                 return sleep
+        need_exit_pick = (opening or pending_cut) and shelter_exit_needs_pick(state, info)
+        if need_exit_pick and shelter_exit_pick_work_safe(state, st):
+            for item in ("iron_pickaxe", "stone_pickaxe", "wooden_pickaxe"):
+                if (can_afford_gear(state, item, assume_no_table=False)
+                        and (pick := self._try_make(CraftGear.name, {"item": item}, state)) is not None):
+                    pick.shelter_exit_pick = True
+                    card_hit("C-1261", f"硬块出口无镐，先派 {item} 原地补镐")
+                    return PlanDecision(pick, "rule", "避难所硬块出口前就地补镐")
         if opening or pending_cut:
             if (leave := self._try_make(NightShelter.name, {}, state, ignore_cooldown=mine,
                                        ignore_environment=mine)) is not None:
@@ -4717,6 +4726,9 @@ class RulePlanner:
                 return PlanDecision(leave, "rule", reason)
             if shelter_hazard(state, st) and (escape := self._choose_safety_escape(state)) is not None:
                 return escape
+            if need_exit_pick:
+                card_hit("C-1261", "硬块出口仍无可用镐或安全补镐条件，驻留等待")
+                return PlanDecision(None, "idle", "避难所硬块出口缺镐，等待补镐条件", idle_wake_on="inventory_changed")
         elif info.get("kind") == BURY_MODE:
             if (wait := self._try_make("night_shelter", {}, state)) is not None:
                 return PlanDecision(wait, "rule", "速埋坑保留垫脚块，封口等天亮")

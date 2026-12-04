@@ -915,6 +915,23 @@ def should_open_shelter(state: "State", st: Mapping[str, Any]) -> bool:
     return False
 
 
+def shelter_exit_needs_pick(state: "State", info: Mapping[str, Any]) -> bool:
+    if (info.get("kind") in (BURY_MODE, "mine", "surface_box", "spawn_shelter")
+            or info.get("walk_only_exit") or not info.get("exit_plan")):
+        return False
+    # Once opening begins, the entry-time budget may count rock already removed or
+    # on a replaced stair. Only a hard cut actually reached can block that route again.
+    return bool(info.get("exit_pick_blocked", info.get("exit_pick_uses"))) and best_pickaxe(state) is None
+
+
+def shelter_exit_pick_work_safe(state: "State", st: Mapping[str, Any]) -> bool:
+    return (
+        st.get("on_ground") is True and not st.get("in_vehicle") and not state.in_safe_mode
+        and state.hp >= 14.0 and not state.get_in_wall() and not state.get_recent_hurt(max_age_s=4.0)
+        and not shelter_hazard(state, st) and hostile_clear(st, _WORK_CREEPER_RADIUS)
+    )
+
+
 def shelter_static_allowed(state: "State", st: Mapping[str, Any], info: Mapping[str, Any]) -> bool:
     """State-only gate; observations must also confirm the seal and creeper clearance."""
     if info.get("kind") == BURY_MODE:
@@ -2677,8 +2694,18 @@ class ShelterExitBlocked(EnvBlocked):
     """No safe exit confirmed; keep the shelter and pending route."""
 
 
+class _ShelterExitPickBlocked(ShelterExitBlocked):
+    def __init__(self):
+        super().__init__("避难所出口缺少挖掘硬方块的镐", missing_predicate="shelter_exit_pickaxe",
+                         searched_volume="当前避难所的记录出口与背包", wake_on="inventory_changed")
+
+
 def _spawn_shelter_exit_scope(goal: str, state: "State", info: Mapping[str, Any]) -> str:
     return f"{goal}:camp_exit:{state.world_scope()}:{block_cell(info['pos'])}"
+
+
+def _shelter_exit_pick_scope(goal: str, state: "State", info: Mapping[str, Any]) -> str:
+    return f"{goal}:exit_pick:{state.world_scope()}:{block_cell(info['pos'])}"
 
 
 class _BuryExitBlocked(ShelterExitBlocked):
@@ -2754,6 +2781,8 @@ class NightShelter(Skill):
         if goal == cls.goal and (info := shelter_at_stance(state, state_snap(state))) is not None:
             if info.get("kind") == "spawn_shelter":
                 return _spawn_shelter_exit_scope(goal, state, info)
+            if info.get("exit_pick_blocked"):
+                return _shelter_exit_pick_scope(goal, state, info)
         return goal
 
     def can_start(self, state: "State") -> bool:
@@ -2781,9 +2810,12 @@ class NightShelter(Skill):
 
     @staticmethod
     def _normal_blocked(state: "State") -> str:
-        if (info := shelter_at_stance(state, state_snap(state))) is not None:
-            return "" if info.get("exit_plan") else "缺少当前避难所的安全出口"
         st = state_snap(state)
+        if (info := shelter_at_stance(state, st)) is not None:
+            if shelter_exit_needs_pick(state, info) and (info.get("opening") or should_open_shelter(state, st)):
+                card_hit("C-1261", "启动检查拦下无镐的硬块出口")
+                return "避难所出口需先补镐"
+            return "" if info.get("exit_plan") else "缺少当前避难所的安全出口"
         if (hold := pending_shelter_entry(state, st)) is not None and hold.waiting(st):
             return "避难进场落脚未确认，同一台阶短期挂起"
         from .mine_shelter import can_seal_mine
@@ -2808,6 +2840,11 @@ class NightShelter(Skill):
         inv = state.refresh_inventory(ex.client)
         pick = best_pickaxe(state)
         if pick is None:
+            if (info := shelter_at_stance(state, state.st)) is not None and info.get("opening"):
+                state.set_sealed_shelter({**info, "exit_pick_blocked": True})
+                self._refuge_wait_scope = _shelter_exit_pick_scope(self.goal, state, info)
+                card_hit("C-1261", "出坑到达未清硬块但背包无镐，保留出口并挂起")
+                raise _ShelterExitPickBlocked()
             raise Replan("缺少挖掘硬方块的镐")
         held = bare((inv.get("held") or {}).get("name"))
         if held == pick:
@@ -4043,7 +4080,10 @@ class NightShelter(Skill):
         if not opening:
             # Commit the actual route before digging so a new skill can resume it after interruption.
             state.set_sealed_shelter({**info, "exit_cells": route, "mud_treads": mud_treads,
-                                      "opening": True, "dawn_exit": prepare})
+                                      "opening": True, "dawn_exit": prepare, "exit_pick_blocked": False})
+        elif info.get("exit_pick_blocked"):
+            # Recompute from the next actual cut if the replacement pick also breaks.
+            state.set_sealed_shelter({**info, "exit_pick_blocked": False})
         if mode == "alcove":
             c1_0, c1_1 = plan["seal_cells"]
             yield from self._dig_if_solid(ex, state, c1_1, dim=dim)
