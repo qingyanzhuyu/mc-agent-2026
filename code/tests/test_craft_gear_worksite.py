@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import RulePlanner, reset_world_memo
-from mcagent.loop.starter_skills import CraftTableStanceBlocked
+from mcagent.loop.starter_skills import CraftGear, CraftTableStanceBlocked
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
@@ -270,6 +270,29 @@ class CraftGearWorksiteTests(unittest.TestCase):
                 self.assertEqual(world.blocks, original)
                 self.assertEqual(state.count("crafting_table"), 1)
                 self.assertEqual(state.count("furnace"), 1)
+
+    def test_mining_pick_restock_carves_one_recess_and_reclaims_table(self):
+        world, ex, state = self.narrow_shaft(
+            old_table=False, held={"name": "stone_pickaxe", "durability": [8, 131]},
+        )
+        world.blocks[0, 30, 0] = "stone"
+        world.items.update(oak_log=2, stone_axe=1)
+        memo_for(state).set_spawn((7, 90, 0))
+        state.set_inventory(world.inventory())
+        original = world.blocks.copy()
+        recess = (-1, 28, 0)
+
+        steps = drive(CraftGear.for_mining_pick_restock("stone_pickaxe"), ex, state)
+
+        self.assertEqual(
+            [(step["op"], tuple(step["pos"])) for step in steps if step["op"] in ("dig", "place")],
+            [("dig", recess), ("place", recess), ("dig", recess)],
+        )
+        self.assertNotIn("move_to", ex.acts)
+        del original[recess]
+        self.assertEqual(world.blocks, original)
+        self.assertEqual(state.count("stone_pickaxe"), 2)
+        self.assertEqual(state.count("crafting_table"), 1)
 
     def test_unsafe_wall_or_insufficient_pick_never_plugs_the_only_exit(self):
         for backing, pick in (("water", "stone_pickaxe"), ("stone", "wooden_pickaxe")):

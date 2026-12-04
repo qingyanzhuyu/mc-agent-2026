@@ -4646,7 +4646,9 @@ class CraftGear(Skill):
         if self._mining_pick_restock:
             pick = self.args["item"]
             craft = try_craft_spare_iron_pick if pick == "iron_pickaxe" else try_craft_spare_stone_pick
-            if not (yield from craft(ex, state, reserved_columns=(), can_carve=False, replace_worn=True)):
+            if not (yield from craft(
+                ex, state, reserved_columns=(), can_carve=bool(best_pickaxe(state)), replace_worn=True,
+            )):
                 raise Replan(f"当前站位无法安全就地补造 {pick}")
             return
         if self._mine_exit_recovery:
