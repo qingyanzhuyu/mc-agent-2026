@@ -28,6 +28,7 @@ CARDINALS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 DIAMOND_ORES = frozenset(("diamond_ore", "deepslate_diamond_ore"))
 CONTAINERS = frozenset(("chest", "trapped_chest", "barrel"))
 _STABLE = SOLID_SUPPORT | frozenset(PLACEABLE_BLOCKS) | DIAMOND_ORES | MINE_WORKSTATION_FLOORS | {"bedrock", "obsidian"}
+_ORE_SIGHT_PASSABLE = AIR | PASSABLE_COVER
 _FLUID = {"water", "flowing_water", "lava", "flowing_lava", "bubble_column",
           "seagrass", "tall_seagrass", "kelp", "kelp_plant"}
 _FACES = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
@@ -263,14 +264,14 @@ def ensure_stable_diamond_stance(
     )
 
 
-def _in_reach(ex, stand, target: Cell, *, reach: float) -> bool:
-    """Conservative straight sight line within the local interaction budget."""
+def _in_reach(ex, stand, target: Cell, *, reach: float, allow_ground_cover: bool = True) -> bool:
+    """Use a dry center ray for diamond ore; other interactions can require air only."""
     return can_reach_block(
         ex,
         stand,
         target,
         reach=reach,
-        passable=AIR,
+        passable=_ORE_SIGHT_PASSABLE if allow_ground_cover else AIR,
         reject_waterlogged=True,
         face_fallback=False,
     )
