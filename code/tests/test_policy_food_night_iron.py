@@ -792,46 +792,6 @@ class FoodAndNightIronTests(unittest.TestCase):
         memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0))
         return state
 
-    def test_night_mine_chunk_block_releases_wait_to_surface_fallback(self):
-        for stock in ({}, {"raw_iron": 3, "shield": 1}):
-            with self.subTest(stock=stock):
-                state = self.night_iron_state(**stock)
-                rules = RulePlanner(ledger=(GOAL_MAP["smelt_iron"],))
-                rules.completed_advancements.add("minecraft:story/smelt_iron")
-                self.assertEqual(rules._choose_night_mine_wait(state).idle_wake_on, "day")
-                rules.record_environment_block(
-                    make("mine_diamond", {"count": 3}),
-                    EnvBlocked("请换区块找安全暴露矿", missing_predicate="reachable_diamond",
-                               searched_volume="nearby", wake_on="chunk_moved"),
-                    state,
-                )
-                self.assertIsNone(rules._choose_night_mine_wait(state))
-                self.assert_dispatch(rules.choose(state), "return_to_surface")
-
-    def test_night_mine_chunk_block_keeps_core_iron_work_or_weak_gear_wait(self):
-        for case, stock, equipped in (
-            ("raw_input", {"raw_iron": 3}, True),
-            ("furnace_lease", {}, True),
-            ("unarmed", {"iron_sword": 0}, False),
-        ):
-            with self.subTest(case=case):
-                state = self.night_iron_state(equipped=equipped, **stock)
-                rules = RulePlanner(ledger=(GOAL_MAP["smelt_iron"],))
-                if case != "raw_input":
-                    rules.completed_advancements.add("minecraft:story/smelt_iron")
-                if case == "furnace_lease":
-                    lease_book_for(state).register_lease(
-                        (2, 40, 0), input_item="raw_iron", count=3, consumer="smelt_iron",
-                        ready_at=time.monotonic() + 20,
-                    )
-                rules.record_environment_block(
-                    make("mine_diamond", {"count": 3}),
-                    EnvBlocked("请换区块找安全暴露矿", missing_predicate="reachable_diamond",
-                               searched_volume="nearby", wake_on="chunk_moved"),
-                    state,
-                )
-                self.assertEqual(rules._choose_night_mine_wait(state).idle_wake_on, "day")
-
     def test_night_fallback_does_not_stockpile_iron_after_pick_and_armor(self):
         make("craft_iron_gear", {"item": "shield"}).mark_failed(cooldown_s=60)
         for stock in ({"shield": 1}, {"iron_ingot": 1, "oak_planks": 6}, {"oak_planks": 5}):

@@ -4628,21 +4628,10 @@ class RulePlanner:
             return None
         st = state.snapshot()
         if (is_night_pickaxe_window(st) and total_cobble(state) >= NIGHT_FALLBACK_COBBLE_CAP
-                and (pick := best_pickaxe(state)) in STONE_OR_BETTER_PICKS
+                and best_pickaxe(state) in STONE_OR_BETTER_PICKS
                 and (pos := st.get("pos")) and is_in_known_mine(state, pos)
                 and safe_for_night_work(state, st, clear_dist=12.0)):
             # Local cooking, lease pickup and iron gear have already had priority.
-            if (pick in IRON_OR_BETTER_PICKS
-                    and (block := self.environment_block(MineDiamond.goal)) is not None
-                    and block.wake_on == "chunk_moved"
-                    and (has_equipped_armor(state) or state.count("shield"))
-                    and not has_active_iron_lease(state)):
-                # Loose ore is not pending core work once the smelting goal is done.
-                iron = self.ledger_map.get(SmeltIron.name)
-                if not (SmeltIron.has_iron_input(state) and iron in self.active_goals
-                        and not is_goal_achieved(iron, state, self.completed_advancements)):
-                    card_hit("C-941", "采钻需换区块且无核心炉务，跳过矿道等天亮")
-                    return None
             card_hit("C-242", "安全矿道圆石已足，原地等待而非外迁")
             return PlanDecision(None, "idle", "夜间圆石库存已足，留在矿道等待就地作业", idle_wake_on="day")
         return None
