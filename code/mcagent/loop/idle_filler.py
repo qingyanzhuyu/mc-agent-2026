@@ -169,8 +169,9 @@ def choose_idle_work(rules, state, *, night_hold, recovery_hold=False):
         if can_add and needs_pick and (skill := gear("stone_pickaxe")) is not None:
             card_hit("C-795", "无可派技能时地下补低耐久石镐")
             return skill
-        if can_add and best_pickaxe(state):
-            return _internal(rules, state, IdleOre())
+        if (can_add and best_pickaxe(state) and (ore := _internal(rules, state, IdleOre())) is not None
+                and ore.can_start(state)):
+            return ore
         return None
 
     logs = total_logs(state)

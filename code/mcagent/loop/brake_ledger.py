@@ -328,16 +328,21 @@ def start_redirect(state: State, skill: Skill) -> None:
                 ledger.started_redirect = (response, block_cell(pos), diamonds)
 
 
-def area_banned(name: str, state: State, *, now: float | None = None, safety_return: bool = False) -> bool:
+def area_ban_remaining(name: str, state: State, *, now: float | None = None, safety_return: bool = False) -> float:
     ledger = getattr(state, "_brake_ledger", None)
     if ledger is None or _exempt(name, safety_return) or not (bans := ledger.bans.get(name)):
-        return False
+        return 0.0
     status = state.st
     pos = position(status)
+    if pos is None or ledger.scope != _scope(state, status):
+        return 0.0
     now = time.monotonic() if now is None else now
-    return pos is not None and ledger.scope == _scope(state, status) and any(
-        until > now and _same_area(name, center, pos) for (_, _, center), until in bans.items()
-    )
+    return max((until - now for (_, _, center), until in bans.items()
+                if until > now and _same_area(name, center, pos)), default=0.0)
+
+
+def area_banned(name: str, state: State, *, now: float | None = None, safety_return: bool = False) -> bool:
+    return area_ban_remaining(name, state, now=now, safety_return=safety_return) > 0.0
 
 
 def take_response(state: State, *, now: float, pick_only: bool = False) -> Response | None:

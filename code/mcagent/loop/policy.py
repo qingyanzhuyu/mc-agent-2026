@@ -1828,7 +1828,13 @@ class RulePlanner:
 
     def _choose_surface_return(self, state: State, reason: str, *, safety_return: bool = False) -> PlanDecision:
         if self._surface_dispatch_deferred(state, safety_return=safety_return):
-            return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}", env_stalled=True)
+            remaining = brake_ledger.area_ban_remaining(
+                ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return,
+            )
+            card_hit("C-1049", "返表暂缓时等待区域禁用到期或矿道证据变化")
+            return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}", objective_deferred=True,
+                                idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=remaining > 0,
+                                cooldown_remaining_s=remaining or None, brake_safety_return=safety_return)
         self._last_selected_goal_id = self._wood_stock_pending = None
         skill, _, remaining = self._diagnose_skill(ReturnToSurface.name, {}, state, safety_return=safety_return)
         if skill is not None:
@@ -1842,9 +1848,10 @@ class RulePlanner:
         if remaining is not None and remaining > 0:
             card_hit("C-539", "返表按冷却或落点重查期限恢复，不必等矿道变化")
             return PlanDecision(None, "idle", f"地下返表短暂退避：{reason}", objective_deferred=True,
-                                idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=True, cooldown_remaining_s=remaining)
+                                idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=True, cooldown_remaining_s=remaining,
+                                brake_safety_return=safety_return)
         return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}",
-                            objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE)
+                            objective_deferred=True, idle_wake_on=MINE_RETURN_WAKE, brake_safety_return=safety_return)
 
     def _required_surface_return(self, state: State, *, allow_pickaxe_prep: bool = True) -> Optional[PlanDecision]:
         if is_underground(state) and not return_deferred(state):
@@ -2967,16 +2974,20 @@ class RulePlanner:
             if not return_pending(state) and mine_exit_recovery_active(state) and can_make_local_pick(state):
                 if (recovery := self._choose_mine_exit_pick_recovery(state)) is not None:
                     return recovery
-            if mine_shelter_retreat(state, st):
-                return self._choose_surface_return(state, "矿道破口无法封住")
-            if can_seal_mine(state, st):
+            retreat = mine_shelter_retreat(state, st)
+            if not retreat and can_seal_mine(state, st):
                 if (seal := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
                                            ignore_environment=True)) is not None:
                     return PlanDecision(seal, "rule", "天黑后就地封住已记录的矿道")
-            if mine_night_site(state, st, shaft_only=True) is not None:
-                # Breadcrumb-only sites retain their existing night work and furnace pickup options.
-                card_hit("C-646", "已验证矿井不能就地封口，沿原返表流程撤离")
-                return self._choose_surface_return(state, "夜间矿道无法安全就地封口")
+            if retreat or mine_night_site(state, st, shaft_only=True) is not None:
+                if self._surface_dispatch_deferred(state):
+                    card_hit("C-1049", "夜间撤离暂缓，继续矿道补给和作业候选")
+                elif retreat:
+                    return self._choose_surface_return(state, "矿道破口无法封住")
+                else:
+                    # Breadcrumb-only sites retain their existing night work and furnace pickup options.
+                    card_hit("C-646", "已验证矿井不能就地封口，沿原返表流程撤离")
+                    return self._choose_surface_return(state, "夜间矿道无法安全就地封口")
         elif mine_exit_recovery_active(state):
             recovery = (self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
                         or self._choose_mine_exit_pick_recovery(state))
@@ -3713,7 +3724,10 @@ class RulePlanner:
             return None
         gated = self._gate_surface_dispatch(state, choice)
         # A deferred exit must not let a proactive surface proposal mask local objectives.
-        return None if gated is not choice and gated.env_stalled else gated
+        if (gated is not choice and gated.skill is None and gated.idle_wake_on == MINE_RETURN_WAKE
+                and self._surface_dispatch_deferred(state, safety_return=gated.brake_safety_return)):
+            return None
+        return gated
 
     def choose_survival_or_safe_mode(self, state: State) -> Optional[PlanDecision]:
         return (self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)

@@ -1,0 +1,91 @@
+import unittest
+from unittest.mock import patch
+
+from mcagent.loop import CampaignPlanner, brake_ledger
+from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision
+from mcagent.runtime import Replan
+from mcagent.skills import surface_return
+from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.mine_shelter import mine_night_site, mine_shelter_retreat
+from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
+from tests.test_cooldown_state_machine import _FakeClock
+from tests.test_loop_soak import RichGridWorld
+from tests.test_underground_night import MineWorld
+
+
+class DeferredMinePolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = _FakeClock()
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def ban_return(self, state):
+        for _ in range(3):
+            response = brake_ledger.record_failure(
+                state, "return_to_surface", "replan", "stalled", "无安全短阶", None, now=self.clock(),
+            )
+        self.assertEqual(response.action, "area_ban")
+        return response.until
+
+    def test_night_mine_deferrals_admit_local_work(self):
+        for blocked_seal, released_hold in ((True, False), (False, False), (True, True)):
+            with self.subTest(blocked_seal=blocked_seal, released_hold=released_hold):
+                _, state = MineWorld(cobble=0, pick="iron_pickaxe").underground_session()
+                surface_return.remember_underground(state)
+                if blocked_seal:
+                    memo_for(state).mark_unreachable(state.pos, category="mine_shelter", error_code="unsafe_enclosure")
+                self.assertEqual(mine_shelter_retreat(state, state.st), blocked_seal)
+                self.assertIsNotNone(mine_night_site(state, state.st, shaft_only=True))
+                if released_hold:
+                    surface_return._mine(state).hold = surface_return._Hold(
+                        (0, 12, 0), "无原路可上行", no_route_with_pick=True, retry_count=1,
+                    )
+                else:
+                    self.ban_return(state)
+                    surface_return._mine(state).pending = True
+                planner = CampaignPlanner(ledger=(), clock=self.clock)
+
+                decision = planner.select(state, [])
+
+                self.assertIsNotNone(decision.skill, decision.reason)
+                self.assertEqual(decision.skill.name, "mine_stone")
+                self.assertFalse(surface_return.return_pending(state))
+
+    def test_surface_only_focus_waits_until_return_area_ban_expires(self):
+        world = MineWorld(pick="iron_pickaxe")
+        world.st.update(is_day=True, time_of_day=4000)
+        _, state = world.underground_session()
+        until = self.ban_return(state)
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_wood", clock=self.clock)
+
+        wait = planner.select(state, [])
+
+        self.assertIsNone(wait.skill)
+        self.assertFalse(wait.env_stalled)
+        self.assertEqual(wait.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertAlmostEqual(wait.cooldown_remaining_s, until - self.clock())
+        self.clock.advance(wait.cooldown_remaining_s)
+        self.assertEqual(planner.select(state, []).skill.name, "return_to_surface")
+
+    def test_idle_ore_does_not_retry_empty_stance_but_can_work_from_next_stance(self):
+        world = RichGridWorld(pos=(0.5, 12, 0.5), blocks={
+            (0, 11, 0): "stone", (5, 11, 0): "stone", (6, 13, 0): "coal_ore",
+        }, items={"iron_pickaxe": 1})
+        ex, state = world.session()
+        surface_return.remember_underground(state)
+        planner = CampaignPlanner(ledger=(), clock=self.clock)
+        idle = PlanDecision(None, "idle", "等待返表", cooldown_remaining_s=20, idle_wake_on=MINE_RETURN_WAKE)
+        first = planner._choose_idle_filler(state, idle)
+        self.assertEqual(first.skill.name, "idle_ore")
+        with self.assertRaises(Replan):
+            drive(first.skill, ex, state)
+
+        for _ in range(3):
+            self.assertIsNone(planner._choose_idle_filler(state, idle))
+
+        world.st["pos"] = [5.5, 12, 0.5]
+        state.refresh_status(world, max_age_s=0)
+        second = planner._choose_idle_filler(state, idle)
+        self.assertEqual(second.skill.name, "idle_ore")
+        drive(second.skill, ex, state)
+        self.assertEqual(state.count("coal_ore"), 1)

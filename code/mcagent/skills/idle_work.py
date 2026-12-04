@@ -84,10 +84,26 @@ class IdleOre(Skill):
     name = "idle_ore"
     goal = "idle:ore"
 
+    @staticmethod
+    def _site(state):
+        pos = state.st.get("pos")
+        return (state.world_scope(), block_cell(pos)) if pos is not None else None
+
+    def can_start(self, state):
+        site = self._site(state)
+        if site is not None and site == getattr(state, "_idle_ore_miss", None):
+            card_hit("C-1049", "同一脚格露矿补采无进展，不再派发 idle_ore")
+            return False
+        return site is not None
+
     def run(self, ex, state):
+        site = self._site(state)
         if not (yield from mine_reachable_ores_and_record(ex, state, allow_scan=True, scan_radius=5,
                                                         max_mine=3, allow_step=False)):
+            if site is not None and self._site(state) == site:
+                state._idle_ore_miss = site
             raise Replan("当前站位没有可安全采集的露矿")
+        state._idle_ore_miss = None
         card_hit("C-795", "无可派技能时地下顺挖露矿")
 
 

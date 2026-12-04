@@ -1656,8 +1656,9 @@ class SurfaceReturnTest(unittest.TestCase):
         with self.assertRaises(EnvBlocked):
             drive(rules.choose(state).skill, ex, state)
         idle = rules.choose(state)
-        self.assertTrue(idle.env_stalled)
-        self.assertFalse(idle.mine_recovery)
+        self.assertIsNone(idle.skill)
+        self.assertFalse(idle.env_stalled)
+        self.assertEqual(idle.idle_wake_on, MINE_RETURN_WAKE)
 
         local = type("LocalTask", (base.Skill,), {"name": "drop_junk", "goal": "local"})()
         with (patch.object(rules, "choose_proactive_survival", return_value=PlanDecision(GatherWood(), "rule", "wood")),
