@@ -19,7 +19,7 @@ from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, DiamondStanceBlocked, DiamondStanceUnconfirmed,
     _above, _approach, _cell, _center,
     _DescentRejection, _dry_name, _in_reach, _nearby, _observe_excavation, _patch_descent_faces,
-    _safe_excavation, _safe_status, _settled_status, _stance_hazard,
+    _grounded_dry_status, _safe_excavation, _safe_status, _settled_status, _stance_hazard,
     _standing, _standing_with, ensure_stable_diamond_stance,
 )
 from .field import DropNotCollected, _slot_item, equip_item, mine_block_batch, place_block, scan_blocks
@@ -2878,6 +2878,13 @@ _NIGHT_CRAFT_PREDICATE = "night_work_safe"
 _NIGHT_CRAFT_BLOCK = "夜间矿口/矿道外围安全条件不足，待避难封洞或天亮后合成"
 
 
+def _diamond_craft_stance_block(st) -> str:
+    if not _grounded_dry_status(st, None):
+        card_hit("C-911", "未确认干燥落地，暂不派发钻装合成或穿戴")
+        return "钻装作业未确认干燥站位，请先安全落地"
+    return ""
+
+
 def _diamond_craft_night_block(state, st) -> str:
     if (is_night_shelter_window(st) and st.get("pos") and shelter_at_stance(state, st) is None
             and is_in_known_mine(state, st["pos"])
@@ -2911,7 +2918,8 @@ class CraftDiamondGear(Skill):
     def blocked(cls, state) -> str:
         if any(_already_has_gear(item, state) and not diamond_armor_equipped(item, state)
                for item in DIAMOND_ARMOR_ORDER):
-            return _world_block(state.snapshot())
+            st = state.snapshot()
+            return _world_block(st) or _diamond_craft_stance_block(st)
         missing = [item for item in cls.params["item"].choices if not _already_has_gear(item, state)]
         if not missing:
             return ""
@@ -2926,14 +2934,16 @@ class CraftDiamondGear(Skill):
                 card_hit("C-226", "现有钻石不足任一未拥有钻装的最低配方，拒绝合成")
             return f"背包和已知营地箱钻石不足，至少需要 {minimum} 颗"
         if any(diamond_gear_inputs_ready(item, state, stored_diamonds=stored) for item in missing):
-            return _diamond_craft_night_block(state, st)
+            return _diamond_craft_night_block(state, st) or _diamond_craft_stance_block(st)
         return "背包及已知营地箱的钻石或木料不足，尚不能制作缺少的钻石装备"
 
     def can_start(self, state) -> bool:
         item = self.args["item"]
         if _already_has_gear(item, state):
-            return (item == "diamond_pickaxe" or diamond_armor_equipped(item, state)
-                    or not _world_block(state.snapshot()))
+            if item == "diamond_pickaxe" or diamond_armor_equipped(item, state):
+                return True
+            st = state.snapshot()
+            return not (_world_block(st) or _diamond_craft_stance_block(st))
         st = state.snapshot()
         if _world_block(st):
             return False
@@ -2942,7 +2952,7 @@ class CraftDiamondGear(Skill):
             ingredient, available, needed = missing
             card_hit("C-226", f"{item} 配方缺 {ingredient}（{available}/{needed}），拒绝合成")
             return False
-        return not _diamond_craft_night_block(state, st)
+        return not (_diamond_craft_night_block(state, st) or _diamond_craft_stance_block(st))
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -3021,6 +3031,7 @@ class CraftDiamondGear(Skill):
                 raise Replan(f"合成 {item} 缺材料：需要 {count} 个 {ingredient}，请先补足")
         current = _safe_status(ex, state, dim)
         newly_placed_table = False
+        portable_table = in_mine or not state.count("crafting_table")
         active_table_pos = None
         if shelter is None:
             tables = _nearby(ex, state, ("crafting_table",), radius=4, limit=5)
@@ -3060,18 +3071,18 @@ class CraftDiamondGear(Skill):
                     return  # Leave the verified table in place rather than risk the exit reserve.
             yield from reclaim_field_station(
                 ex, state, "crafting_table", active_table_pos, dimension=dim, newly_placed=True,
-                portable_table=in_mine,
+                portable_table=portable_table,
             )
 
 
 def _diamond_table_spot(ex, state, st, *, in_mine, enclosed, check_safety):
     if not state.count("crafting_table"):
-        if not in_mine:
-            return None
         from ..loop.starter_skills import _prepare_recipe_planks, can_afford_gear
 
         if not can_afford_gear(state, "crafting_table"):
             return None
+        if not in_mine:
+            card_hit("C-911", "地表无可达工作台，用随身木料就地合成临时工作台")
         yield from _prepare_recipe_planks(ex, state, 4, "crafting_table", check_safety=check_safety)
         yield from craft_recipe(ex, state, "crafting_table", check_request=check_safety)
     x, y, z = _cell(st["pos"])

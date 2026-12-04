@@ -3806,6 +3806,65 @@ class DiamondTests(unittest.TestCase):
         self.assertFalse(state.inventory["armor"])
         world.assert_exhausted()
 
+    def test_surface_pickaxe_crafts_and_recovers_its_own_table(self):
+        def wood_recipe(product, material, cost, gained):
+            def craft(world, *, item, count, **kwargs):
+                self.assertEqual((item, count), (product, 1))
+                self.assertGreaterEqual(world.items.get(material, 0), cost)
+                world.items[material] -= cost
+                world.items[item] = world.items.get(item, 0) + gained
+                return {"crafted": item, "gained": gained}
+            return craft
+
+        for wood, qty in (("oak_planks", 6), ("oak_log", 2)):
+            with self.subTest(wood=wood):
+                world = DiamondWorld(
+                    items={"diamond": 3, wood: qty},
+                    blocks={(120, 68, 180): "grass_block", (121, 68, 180): "grass_block",
+                            (120, 68, 181): "grass_block"},
+                )
+                world.st.update(pos=[120.5, 69.0, 180.5], is_day=True, in_water=False)
+                if wood == "oak_log":
+                    planks = wood_recipe("oak_planks", "oak_log", 1, 4)
+                    world.queue("craft", planks)
+                world.queue("craft", wood_recipe("stick", "oak_planks", 2, 4))
+                if wood == "oak_log":
+                    world.queue("craft", planks)
+                world.queue("craft", wood_recipe("crafting_table", "oak_planks", 4, 1), _craft)
+                world.queue("place", _place_table)
+                world.queue("dig", _dig("crafting_table"))
+                ex, state = world.session()
+
+                steps = drive(CraftDiamondGear(item="diamond_pickaxe"), ex, state)
+
+                self.assertEqual(state.count("diamond_pickaxe"), 1)
+                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertNotIn("crafting_table", world.blocks.values())
+                self.assertFalse(any(row["op"] == "move_to" for row in steps))
+                world.assert_exhausted()
+
+    def test_diamond_gear_dispatch_waits_for_dry_grounded_status(self):
+        for item, items in (("diamond_pickaxe", {"diamond": 3, "stick": 2}),
+                            ("diamond_boots", {"diamond_boots": 1})):
+            with self.subTest(item=item):
+                world = DiamondWorld(items=items)
+                world.st.update(on_ground=False, in_water=False)
+                _, state = world.session()
+                skill = CraftDiamondGear(item=item)
+
+                self.assertIn("站位", skill.blocked(state))
+                self.assertFalse(skill.can_start(state))
+
+                world.st.update(on_ground=True, in_water=True)
+                state.set_status(world.status())
+                self.assertIn("站位", skill.blocked(state))
+                self.assertFalse(skill.can_start(state))
+
+                world.st["in_water"] = False
+                state.set_status(world.status())
+                self.assertEqual(skill.blocked(state), "")
+                self.assertTrue(skill.can_start(state))
+
     def test_craft_start_checks_only_requested_recipe_or_gear(self):
         for item, items, expected in (
             ("diamond_pickaxe", {"diamond": 2, "stick": 2}, False),

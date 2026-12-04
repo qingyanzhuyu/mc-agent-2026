@@ -64,6 +64,7 @@ from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import REGISTRY, Skill, rec, register
 from mcagent.skills import base as skill_base
+from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import IRON_ORES, SmeltIron
 from mcagent.skills.testing import CountingExecutor
@@ -287,6 +288,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 state = self._empty_state()
                 # A full iron pick covers descent from here; test the loadout, not departure restock.
                 state.set_status({**state.st, "dimension": "overworld", "is_day": day,
+                                  "on_ground": True, "in_water": False,
                                   "time_of_day": 6000 if day else 15000, "pos": [0.5, 8.0, 0.5]})
                 if not day:
                     memo_for(state).set_mine_shaft((-56, 64, 0), lowest_y=8, lowest_pos=(0, 8, 0), heading=(1, 0))
@@ -307,6 +309,13 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 skill = choose(starter)
                 self.assertEqual((skill.name, skill.args["count"]), ("smelt_iron", 12))
                 planner.record_skill_outcome(skill.name, ok=True, completed_advs=("minecraft:story/smelt_iron",))
+                # Keep prospecting unavailable so this case exercises equipment selection.
+                planner.record_environment_block(
+                    MineDiamond(count=4),
+                    EnvBlocked("附近暂无可达钻石", missing_predicate="reachable_diamond",
+                               searched_volume="附近矿道", wake_on="cooldown", retry_after_s=1200),
+                    state,
+                )
 
                 for stock, expected in (
                     ({"iron_ingot": 10}, ("craft_iron_gear", "iron_pickaxe")),
