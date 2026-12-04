@@ -7,20 +7,23 @@ from time import monotonic
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure
-from .items import NAV_FAIL_CODES, SOLID_SUPPORT, bare, total_placeable
-from .lava_mine_route import walk_recorded_lava_route
+from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, SOLID_SUPPORT, bare, total_placeable
+from .lava_mine_route import (
+    cut_lava_bank_step, dry_lava_retreat, lava_cut_plan, seal_tunnel_flow, walk_recorded_lava_route,
+)
 from .lava_tunnel import lava_underground
 from .mine_return import is_underground_in_mine, record_mine_trail, recorded_mine_waypoints
 from .mine_shaft import (
-    horizontal_step, navigate_to_shaft, plug_descent_fluids, safe_horizontal_cell, saved_shaft_route, shaft_waypoints,
+    horizontal_step, navigate_to_shaft, plug_descent_fluids, saved_shaft_route, shaft_waypoints,
 )
 from .mine_shelter import _picks
-from .mining import CARDINALS, MineStepUnsafe, _mine_column_cells, dry_footing, mine_step, safe_mine_column
-from .mining_terrain import mining_block
+from .mining import CARDINALS, MineStepUnsafe, _mine_column_cells, dry_footing, matches_fluid, mine_step, safe_mine_column
+from .mining_terrain import mining_block, mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window, mine_side_trip_seals, safe_for_night_work, shelter_at_stance
 from .reach_check import _protected
 from .sightline import block_cell, can_reach_block
+from .voxel_cache import get_block_snapshot
 from .world_memo import is_lava_bucket_source, memo_for
 
 _CATEGORY = "lava_expedition"
@@ -31,6 +34,8 @@ _DETOUR_STEPS = 8
 _MIN_HP = 14
 _MIN_FOOD = 6
 _SEAL_RESERVE = 2
+_MAX_TUNNEL_PLUGS = 16
+_DRY_AIR = AIR - {"void_air"}
 _ROUTE_FAILURES = frozenset(NAV_FAIL_CODES) | {"protected_region", "dig_unconfirmed", "out_of_reach"}
 
 
@@ -54,7 +59,7 @@ def _memo_sources(memo, here):
 
 
 def has_memo_lava_expedition(state, status):
-    return (bare(status.get("dimension")) == "overworld" and bool(_picks(state, _SEAL_RESERVE + 1))
+    return (bare(status.get("dimension")) == "overworld" and bool(_picks(state, 1))
             and next(_memo_sources(memo_for(state), block_cell(status["pos"])), None) is not None)
 
 
@@ -90,6 +95,8 @@ def can_depart_for_memo_lava(ex, state, st):
 def _ready(state, st, ex):
     return (bare(st.get("dimension")) == "overworld" and st.get("pos") and st.get("ready") is True
             and st.get("on_ground") is True and st.get("food", 0) >= _MIN_FOOD and st.get("health", 0) >= _MIN_HP
+            and st.get("alive") is not False
+            and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
             and not state.safety_intent and safe_for_night_work(state, st, clear_dist=8.0, min_hp=_MIN_HP,
                                                                client=ex.client))
 
@@ -112,6 +119,43 @@ def _miss(memo, source, reason, history):
     return cooled
 
 
+def _steps(here, source, dy):
+    x, y, z = here
+    return sorted(((x + dx, y + dy, z + dz) for dx, dz in CARDINALS),
+                  key=lambda p: (max(0, 3 - _gap(p, source)) if dy < 0 else 0, _gap(p, source)))
+
+
+def _gap(a, b):
+    return abs(a[0] - b[0]) + abs(a[2] - b[2])
+
+
+def _boxed_by_fluid_or_void(ex, here):
+    sides = [((x, y - 1, z), (x, y, z), (x, y + 1, z)) for x, y, z in _steps(here, here, 0)]
+    snap = mining_blocks(ex, (cell for side in sides for cell in side), force=True)
+
+    def hazardous(cell):
+        block = snap.get(cell) or {}
+        return matches_fluid(block) or bare(block.get("name")) == "void_air"
+
+    return all(any(map(hazardous, side)) for side in sides)
+
+
+def _return_prefix(state, here, saved):
+    """A resume must keep wear for the branch already cut, not just this invocation."""
+    if here in saved:
+        return ()
+    prefix = ()
+    for path in recorded_mine_waypoints(state):
+        cells = list(map(block_cell, path))
+        if here not in cells:
+            continue
+        end = cells.index(here)
+        start = next((i for i in range(end - 1, -1, -1) if cells[i] in saved), 0) if saved else 0
+        if end - start > len(prefix):
+            prefix = cells[start:end]
+    return prefix
+
+
 class _Expedition:
     def __init__(self, ex, state, status):
         self.ex, self.state = ex, state
@@ -120,7 +164,8 @@ class _Expedition:
         self.underground = _underground(ex, state)
         self.deadline = monotonic() + _MAX_SECONDS
         self.seals = set(mine_side_trip_seals(state, status))
-        self.exit_uses = max(_SEAL_RESERVE, (shelter_at_stance(state, status) or {}).get("exit_pick_uses", 0))
+        self.exit_uses = (shelter_at_stance(state, status) or {}).get("exit_pick_uses", 0)
+        self.plugs_left = _MAX_TUNNEL_PLUGS
 
     def check(self, st, here=None):
         if (self.state.world_scope() != self.scope or self.ex._preempt_epoch != self.epoch
@@ -134,11 +179,106 @@ class _Expedition:
         if monotonic() >= self.deadline:
             raise _pause("地下岩浆远征达到本趟预算，保留已走通路供续挖")
 
+    def _retreat_budget(self, uses, cuts):
+        self.state.refresh_inventory(self.ex.client)
+        allowed = _picks(self.state, max(1, uses + cuts))
+        if total_placeable(self.state) < _SEAL_RESERVE or not allowed:
+            raise _pause("地下岩浆远征保留封口材料和出口镐耐久", delay=30.0)
+        # /dig retains a matching hand; pin the same qualifying pick across this whole cut.
+        return frozenset((next(pick for pick in PICKAXE_ORDER if pick in allowed),))
+
+    def _work_bank(self, status, here, source, trail):
+        ex = self.ex
+        if (_gap(here, source) != 1 or not 0 <= here[1] - source[1] <= 2
+                or not dry_footing(ex, here, SOLID_SUPPORT)
+                or not can_reach_block(ex, status, source, reach=3.75, passable=_DRY_AIR, reject_waterlogged=True,
+                                       read_block=lambda p: mining_block(ex, p, force=True))):
+            return False
+        block = get_block_snapshot(ex.client, source, force=True)
+        name = bare(block.get("name"))
+        if name in ("", "unknown", "occluded"):
+            return False
+        if name != "lava" or not is_lava_bucket_source(name, block.get("properties")):
+            raise _RouteMiss("近场复查未确认记忆源格仍是静止岩浆")
+        if len(trail) > 1:
+            return dry_lava_retreat(ex, here, trail[-2])
+        return any(dry_lava_retreat(ex, here, p) for dy in (0, 1, -1) for p in _steps(here, source, dy)
+                   if _gap(p, source) > 1)
+
+    def _try_step(self, here, step, source, *, protected, return_uses, surface):
+        ex, state = self.ex, self.state
+        y = step[1]
+        if y < here[1]:
+            cuts = [(step[0], y + dy, step[2]) for dy in range(3)]
+            if any(protected(p) for p in cuts):
+                return False
+            if not safe_mine_column(ex, step, force=True, surface=surface):
+                state.refresh_inventory(ex.client)
+                if total_placeable(state) <= _SEAL_RESERVE:
+                    return False
+                keep = {p for p in _mine_column_cells(step) if protected(p)}
+                yield from plug_descent_fluids(
+                    ex, state, here, step, protected=keep, max_blocks=1, allow_scoop=False,
+                    guard=lambda st, _: self.check(st, here) is None,
+                )
+                if not safe_mine_column(ex, step, force=True, surface=surface):
+                    return False
+            cuts = [p for p in cuts if bare(mining_block(ex, p).get("name")) not in _DRY_AIR]
+        else:
+            plan = lava_cut_plan(ex, here, step)
+            if plan is None:
+                return False
+            cuts, flows = plan
+            if any(protected(p) for p in (*cuts, *flows)):
+                return False
+            if flows:
+                self._retreat_budget(return_uses, len(cuts))
+                if len(flows) > min(self.plugs_left, total_placeable(state) - _SEAL_RESERVE):
+                    return False
+                for cell in flows:
+                    self.plugs_left -= 1  # An unconfirmed placement may still consume a block.
+                    if not (yield from seal_tunnel_flow(ex, state, here, cell, self.check)):
+                        return False
+                    self.seals.add(cell)
+                plan = lava_cut_plan(ex, here, step)
+                if plan is None or plan[1] or any(protected(p) for p in plan[0]):
+                    return False
+                cuts = plan[0]
+        allowed = self._retreat_budget(return_uses, len(cuts))
+        if return_uses > self.exit_uses and cuts:
+            card_hit("C-1220", f"按新走回程格与本步 {len(cuts)} 次开凿保留镐耐久 {return_uses}")
+
+        def before_action(st, cut):
+            self.check(st, here)
+            if cut is not None and (cut not in cuts or protected(cut)):
+                raise MineStepUnsafe("cut", "开凿目标变化或会破坏回程支撑")
+            if not _picks(state, max(1, return_uses + int(cut is not None)), allowed):
+                raise _pause("地下岩浆远征保留封口材料和出口镐耐久", delay=30.0)
+            if y == here[1] and cut is None and not dry_lava_retreat(ex, step, here):
+                raise MineStepUnsafe("cut", "横巷移步前未确认可逆的干燥退路")
+
+        def before_dig(_):
+            yield from ()
+            return total_placeable(state) >= _SEAL_RESERVE
+
+        if y > here[1]:
+            return (yield from cut_lava_bank_step(ex, state, here, step, cuts, allowed, before_action, self.check))
+        if y < here[1]:
+            yield from mine_step(ex, state, step, allowed_picks=allowed, before_action=before_action,
+                                 before_dig=before_dig, collect_ores=(), plug_caves=False,
+                                 strict=True, explicit_pick=True, surface=surface)
+        else:
+            yield from horizontal_step(ex, state, step, allowed_picks=allowed, before_action=before_action,
+                                       before_dig=before_dig, avoid_caves=False, plug_caves=False)
+            if cuts:
+                card_hit("C-1220", f"挖通并走入朝岩浆 {source} 的一格 1×2 横巷")
+        return True
+
     def route(self, start, source, saved):
         ex, state = self.ex, self.state
         target_y = source[1] + 1
         here = start
-        if saved:
+        if saved and abs(here[1] - source[1]) > 2:
             endpoint = min(saved, key=lambda p: (abs(p[1] - target_y), dist(p, source)))
             entry = saved[0]
             if (abs(here[1] - target_y) > abs(endpoint[1] - target_y)
@@ -157,87 +297,48 @@ class _Expedition:
                 here = block_cell(state.st["pos"])
                 if here != start:
                     self.underground = self.underground or here in saved[1:] or _underground(ex, state)
-        if here[1] < source[1]:
-            raise _RouteMiss("当前站位低于源格，未找到可复走的上行矿道")
-        # A saved mine one tread above the planned layer is a usable bank; no need to cut out its end.
-        layer = here[1] if here in saved and here[1] == target_y + 1 else max(source[1], min(target_y, here[1]))
+        # Keep a verified bank within two blocks of the source. At source height,
+        # bore flat first, then climb onto the retained sill before opening the lake.
+        layer = target_y if here[1] > source[1] + 2 else max(here[1], target_y)
         trail = [here]
         visited = {here}
+        prefix = _return_prefix(state, here, set(saved))
+        visited.update(prefix)
+        entry_uses = self.exit_uses + 2 * len(prefix)
         supports = {(here[0], here[1] - 1, here[2])}
         supports.update((x, y - 1, z) for x, y, z in saved)
+        supports.update((x, y - 1, z) for x, y, z in prefix)
         surface = not self.underground
         best_gap, detour_steps = abs(here[0] - source[0]) + abs(here[2] - source[2]), 0
         if here[1] > layer:
             card_hit("C-1140", f"从 {here} 安全新挖下阶到 Y={layer}")
         try:
             while True:
-                x, y, z = here = trail[-1]
+                here = trail[-1]
+                y = here[1]
                 status = state.refresh_status(ex.client, max_age_s=0)
                 self.check(status, here)
-                if y == layer and dist(here, source) <= 3:
-                    block = mining_block(ex, source, force=True)
-                    if bare(block.get("name")) != "lava" or not is_lava_bucket_source("lava", block.get("properties")):
-                        raise _RouteMiss("近场复查未确认记忆源格仍是静止岩浆")
-                    if (can_reach_block(ex, status, source, reach=3.75, reject_waterlogged=True)
-                            and dry_footing(ex, here, SOLID_SUPPORT)):
-                        card_hit("C-1140", f"抵达可工作干燥站位 {here}，重新确认岩浆源 {source}")
-                        return
+                if self._work_bank(status, here, source, trail):
+                    card_hit("C-1140", f"抵达可工作干燥站位 {here}，重新确认岩浆源 {source}")
+                    return
                 descending = y > layer
-                candidates = [(x + dx, y - descending, z + dz) for dx, dz in CARDINALS]
-                # Save the last two columns near the source for the flat working approach.
-                candidates.sort(key=lambda p: (max(0, 3 - hypot(p[0] - source[0], p[2] - source[2])) if descending else 0,
-                                               hypot(p[0] - source[0], p[2] - source[2])))
-                candidates = [p for p in candidates if p not in visited and p[::2] != source[::2]]
-                surface_cut = surface and len(trail) <= 3
-
-                def safe(p):
-                    return (safe_mine_column(ex, p, force=True, surface=surface_cut) if descending
-                            else safe_horizontal_cell(ex, p, require_observed=True, force=True))
+                rising = y < source[1] or (y == source[1] and _gap(here, source) <= 4)
+                grades = (-1, 0) if descending else (1, 0) if rising else (0,)
 
                 def protected(p):
                     return p in supports or p in self.seals or p == source or _protected(state, p)
 
-                def before_action(st, cut):
-                    self.check(st, here)
-                    if cut is not None and (protected(cut) or not _picks(state, self.exit_uses + 1, allowed)):
-                        raise MineStepUnsafe("cut", "开凿会破坏回程支撑或耗尽出口耐久")
-
-                def before_dig(_):
-                    yield from ()
-                    return total_placeable(state) >= _SEAL_RESERVE
-
                 landing = None
-                repairs = []
-                for repair, steps in ((False, candidates), (True, repairs)):
-                    for step in steps:
-                        cells = [(step[0], step[1] + dy, step[2]) for dy in range(3 if descending else 2)]
-                        if any(protected(c) for c in cells):
+                for dy in grades:
+                    for step in _steps(here, source, dy):
+                        if step in visited or step[::2] == source[::2]:
                             continue
-                        if not safe(step):
-                            if not repair:
-                                repairs.append(step)
-                                continue
-                            if total_placeable(state) <= _SEAL_RESERVE:
-                                continue
-                            envelope = _mine_column_cells(step)
-                            keep = {*self.seals, *supports, source, *(c for c in envelope if _protected(state, c))}
-                            yield from plug_descent_fluids(
-                                ex, state, here, step, protected=keep, max_blocks=1, allow_scoop=False,
-                                guard=lambda st, _: self.check(st, here) is None,
-                            )
-                            if not safe(step):
-                                continue
-                        state.refresh_inventory(ex.client)
-                        if total_placeable(state) < _SEAL_RESERVE or not (allowed := _picks(state, self.exit_uses + 1)):
-                            raise _pause("地下岩浆远征保留封口材料和出口镐耐久", delay=30.0)
                         try:
-                            if descending:
-                                yield from mine_step(ex, state, step, allowed_picks=allowed, before_action=before_action,
-                                                     before_dig=before_dig, collect_ores=(), plug_caves=False,
-                                                     strict=True, explicit_pick=True, surface=surface_cut)
-                            else:
-                                yield from horizontal_step(ex, state, step, allowed_picks=allowed, before_action=before_action,
-                                                           before_dig=before_dig, avoid_caves=False, plug_caves=False)
+                            if not (yield from self._try_step(
+                                here, step, source, protected=protected, return_uses=entry_uses + 2 * len(trail),
+                                surface=surface and len(trail) <= 3,
+                            )):
+                                continue
                         except MineStepUnsafe as err:
                             if err.stage != "cut" or block_cell(state.st["pos"]) != here:
                                 raise
@@ -247,34 +348,35 @@ class _Expedition:
                     if landing is not None:
                         break
                 if landing is None:
-                    raise _RouteMiss(f"{here} 周围没有可逆、干燥的开凿落点")
-                if block_cell(state.st["pos"]) != landing:
-                    raise _RouteMiss(f"未确认抵达落点 {landing}")
+                    reason = ("周围没有可逆、干燥的开凿落点" if _boxed_by_fluid_or_void(ex, here)
+                              else "通路未通过承重、流体、净空或回程复核")
+                    raise _RouteMiss(f"{here} {reason}")
+                status = state.refresh_status(ex.client, max_age_s=0)
+                self.check(status, landing)
                 trail.append(landing)
                 visited.add(landing)
                 supports.add((landing[0], landing[1] - 1, landing[2]))
-                if descending:
-                    self.underground = True if not surface_cut else self.underground or _underground(ex, state)
-                    best_gap = abs(landing[0] - source[0]) + abs(landing[2] - source[2])
+                gap = _gap(landing, source)
+                if landing[1] != y:
+                    self.underground = self.underground or not surface or _underground(ex, state)
+                    best_gap, detour_steps = gap, 0
+                elif gap < best_gap:
+                    best_gap, detour_steps = gap, 0
                 else:
-                    gap = abs(landing[0] - source[0]) + abs(landing[2] - source[2])
-                    if gap < best_gap:
-                        best_gap, detour_steps = gap, 0
-                    else:
-                        detour_steps += 1
-                        if detour_steps > _DETOUR_STEPS:
-                            raise _RouteMiss(f"{landing} 附近绕行未能继续接近岩浆")
+                    detour_steps += 1
+                    if detour_steps > _DETOUR_STEPS:
+                        raise _RouteMiss(f"{landing} 附近绕行未能继续接近岩浆")
                 if len(trail) >= 384:
                     raise _RouteMiss("地下岩浆通路达到最大安全长度")
         finally:
             record_mine_trail(state, trail, scope=self.scope, extend=True, dry_descent=True, surface_entry=surface,
-                              saved_route=saved, allow_level=True)
+                              saved_route=saved, allow_level=True, allow_rise=True)
 
 
 def visit_memo_lava(ex, state, work, *, excluded=()):
     """Try the highest-ranked memo source after near-field work; hand off only after a fresh reach check."""
     st = state.refresh_status(ex.client, max_age_s=0)
-    if not _ready(state, st, ex) or not state.count("bucket") or not _picks(state, _SEAL_RESERVE + 1):
+    if not _ready(state, st, ex) or not state.count("bucket") or not _picks(state, 1):
         return False
     leads, saved = _leads(state, st, excluded)
     if not leads:
@@ -304,7 +406,7 @@ def visit_memo_lava(ex, state, work, *, excluded=()):
             if _miss(memo, source, str(err), history):
                 cooled = True
                 continue
-            raise _pause(f"记忆岩浆 {source} 暂不可达，将重试") from err
+            raise _pause(f"记忆岩浆 {source} 暂不可达，将重试：{err}") from err
         memo.forget_seen(_CATEGORY, source)
         if (yield from work(source)):
             return True

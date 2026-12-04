@@ -254,7 +254,7 @@ def record_mine_trail(
     state: State, waypoints: Sequence[Sequence[float]], *, scope: tuple[str, int, int], extend: bool = False,
     dry_descent: bool = False, surface_entry: bool = False, saved_route: Sequence[Cell] = (),
     reusable_only: bool = False, bridge_executor: Executor | None = None, shelter: bool = False,
-    allow_level: bool = False,
+    allow_level: bool = False, allow_rise: bool = False,
 ) -> Sequence[Sequence[float]] | None:
     """Record an exit trail and return its full route only if connected to a dry entrance."""
     log = _trail_log(state)
@@ -265,12 +265,17 @@ def record_mine_trail(
     joined_prefix: Sequence[tuple[float, float, float]] = ()
     cells = tuple(map(block_cell, waypoints)) if extend or dry_descent else ()
     stair_route = all(_stair_edge(a, b) for a, b in zip(cells, cells[1:]))
-    if extend and log is not None and stair_route:
+    # A walked rock bank may be uphill on the way in. Keep it as a live
+    # exit trail, not a monotone iron shaft to promote for dry reentry.
+    rising_route = allow_rise and not stair_route and all(
+        _stair_edge(a, b) or _stair_edge(b, a) for a, b in zip(cells, cells[1:])
+    )
+    if extend and log is not None and (stair_route or rising_route):
         joined_tail = next((
             trail for trail in reversed(log.trails)
             if trail.shelter == shelter and trail.return_end == -1 and block_cell(trail.waypoints[-1]) == cells[0]
         ), None)
-        if joined_tail is None and not dry_descent:
+        if joined_tail is None and (not dry_descent or rising_route):
             # A side branch can start at an intermediate tread on its return trail.
             for trail in reversed(log.trails):
                 if trail.shelter != shelter or trail.return_end != -1:
@@ -279,7 +284,11 @@ def record_mine_trail(
                 if join is not None:
                     joined_prefix = trail.waypoints[:join]
                     break
-    flat_route = (shelter or allow_level) and extend and stair_route
+    if rising_route and joined_tail is None and not joined_prefix and cells[0] in saved_route:
+        prefix = saved_route[:saved_route.index(cells[0])]
+        if set(cells).isdisjoint(prefix):
+            joined_prefix = prefix
+    flat_route = (shelter or allow_level) and extend and (stair_route or rising_route)
     has_join = joined_tail is not None or bool(joined_prefix)
     allow_shallow = (flat_route or has_join) and not reusable_only
     if not (dry_descent or allow_shallow) and waypoints[0][1] - waypoints[-1][1] <= min_drop:
