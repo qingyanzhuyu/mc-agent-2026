@@ -416,13 +416,14 @@ def shelter_seals_intact(ex, state, info):
         from .spawn_shelter import spawn_shelter_seals_intact
 
         return spawn_shelter_seals_intact(ex, info)
-    seals = _seal_cells(info)
+    bed_air, bed_shell = info.get("bed_recess_air", ()), info.get("bed_recess_shell", ())
+    seals = tuple(p for p in _seal_cells(info) if p not in bed_air)
     surface_box = info.get("kind") == "surface_box"
-    blocks = shelter_blocks(ex.client, seals, dimension=info["dim"], force=True,
-                            needs_state=needs_dry_state, solid_only=set(seals) if surface_box else (),
+    blocks = shelter_blocks(ex.client, (*seals, *bed_shell), dimension=info["dim"], force=True,
+                            needs_state=needs_dry_state, solid_only=set(seals).difference(bed_shell) if surface_box else (),
                             reason="work-seals")
     solid = _box_solid if surface_box else _is_solid_stable
-    return all(solid(blocks.get(p)) for p in seals)
+    return all(solid(blocks.get(p)) for p in seals) and all(_known_box_solid(blocks.get(p)) for p in bed_shell)
 
 
 def shelter_surroundings_clear(ex, state, info):
@@ -523,6 +524,10 @@ def _room(info):
         reserved.update((x, y + dy, z) for x, y, z in info["mine_cells"] for dy in (0, 1, 2))
     reserved.update((x, y + dy, z) for x, y, z in info.get("exit_cells", ()) for dy in (-1, 0, 1, 2))
     reserved.update(info.get("work_stations", {}).values())
+    reserved.update(info.get("bed_recess_air", ()))
+    reserved.update(info.get("bed_recess_shell", ()))
+    if (table := info.get("bed_table")) is not None:
+        reserved.add(table)
     return air, reserved
 
 

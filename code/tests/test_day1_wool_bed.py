@@ -10,8 +10,10 @@ from mcagent.loop.goals import day_bed_prep_ready
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import make
+from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.survival_camp import (
     SleepInBed, _bed_placement, _dye_mixed_wool_for_bed, _shear_for_wool, known_bed_for_sleep, needs_wool_for_bed,
+    shelter_sleep_ready,
 )
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
@@ -74,6 +76,42 @@ class WoolWorld(FoodWorld):
 
     def advancements(self, status="completed", include_recipes=False):
         return progress(SLEEP if self.slept else None)
+
+
+class SealedBedWorld(WoolWorld):
+    foot, head = (1, 64, 0), (2, 64, 0)
+    exit = (-1, 64, 0)
+    cap = (0, 66, 0)
+
+    def __init__(self, *, items, distance=8.6, backing="stone"):
+        self.walls = {(x, y, z): "dirt" for x, z in ((-1, 0), (1, 0), (0, -1), (0, 1), (2, 0))
+                      for y in (64, 65)}
+        self.cover = {(x, y, z): "stone" for x, z in ((1, -1), (1, 1), (2, -1), (2, 1), (3, 0))
+                      for y in (64, 65)}
+        self.cover.update({self.cap: "stone", (1, 66, 0): "stone", (2, 66, 0): "stone"})
+        super().__init__(items={"stone_pickaxe": 0, **items},
+                         blocks={**self.walls, **self.cover, (3, 64, 0): backing},
+                         time_of_day=14000, is_day=False,
+                         nearest_hostile={"id": 99, "name": "creeper", "dist": distance})
+
+    def session(self):
+        ex, state = super().session()
+        state.set_sealed_shelter({
+            "kind": "surface_box", "pos": (0, 64, 0), "dim": "overworld",
+            "cap": self.cap, "exit_cells": (self.exit,), "entrance": (0, 64, 0),
+            "exit_plan": {"mode": "surface_box", "placed": self.walls.copy()},
+        })
+        return ex, state
+
+    def place(self, item, pos=None, **kwargs):
+        if item == "white_bed":
+            assert tuple(pos) == self.foot
+            assert self.foot not in self.blocks and self.head not in self.blocks
+        return super().place(item, pos=pos, **kwargs)
+
+    def dig(self, pos, collect=True, **kwargs):
+        assert not collect, "自动拾取可能寻路离开原站位"
+        return super().dig(pos, collect=collect, **kwargs)
 
 
 class ShearDropWorld(WoolWorld):
@@ -541,10 +579,11 @@ class Day1WoolBedTests(unittest.TestCase):
                 memo = memo_for(state)
                 bed = (0, 94, 0)
                 memo.set_camp(bed, bed=bed)
-                rules = RulePlanner(target_goal="sleep_in_bed")
+                rules = RulePlanner(target_goal="sleep_in_bed", read_block=world.get_block)
                 self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name, "sleep_in_bed")
                 if sealed:
-                    state.set_sealed_shelter({"pos": state.pos, "dim": "overworld"})
+                    state.set_sealed_shelter({"pos": state.pos, "dim": "overworld",
+                                              "work_air": ((1, 64, 0), (2, 64, 0))})
                 else:
                     memo.set_mine_shaft(entry=bed, lowest_pos=(0, 64, 0))
                 for first_iron in (False, True):
@@ -552,6 +591,8 @@ class Day1WoolBedTests(unittest.TestCase):
                 choice = rules.choose_for_objective(state)
                 self.assertIsNone(choice.skill, choice.reason)
                 memo.record_station("white_bed", (2, 64, 0))
+                if sealed:
+                    world.blocks.update({(1, 64, 0): "white_bed", (2, 64, 0): "white_bed"})
                 self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name, "sleep_in_bed")
 
     def test_sleep_dispatched_before_move_away_from_bed_cools_for_sixty_seconds(self):
@@ -592,18 +633,126 @@ class Day1WoolBedTests(unittest.TestCase):
         self.assertIsNone(rules.choose(state).skill)
 
     def test_sleep_precedes_night_wait_when_hostile_is_outside_sleep_clearance(self):
-        for sealed, distance in ((False, 8.6), (False, 10), (True, 10)):
-            with self.subTest(sealed=sealed, distance=distance):
+        for distance in (8.6, 10):
+            with self.subTest(distance=distance):
                 world = WoolWorld(items={"white_bed": 1}, time_of_day=14000, is_day=False,
                                   nearest_hostile={"id": 99, "name": "zombie", "dist": distance})
                 ex, state = world.session()
-                if sealed:
-                    state.set_sealed_shelter({"pos": state.pos, "dim": "overworld"})
                 rules = RulePlanner()
                 self.assertEqual(choose_bed_priority(rules, state, state.snapshot(),
                                                      collect_food_first=False).skill.name, "sleep_in_bed")
                 drive(rules.choose(state).skill, ex, state)
                 self.assertTrue(world.slept)
+
+    def test_sealed_wait_rechecks_sleep_before_first_wait(self):
+        for items in ({"white_bed": 1}, {"white_wool": 3, "oak_planks": 3, "oak_log": 1}):
+            with self.subTest(items=items):
+                world = SealedBedWorld(items=items)
+                ex, state = world.session()
+                self.assertTrue(shelter_sleep_ready(state, state.snapshot()))
+                rules = RulePlanner(read_block=world.get_block)
+                shelter = NightShelter()
+                rules.configure_dispatch(shelter, state)
+                self.assertIsNotNone(shelter.work_ready)
+                with patch("mcagent.skills.night_shelter.time.sleep", side_effect=AssertionError("先等后复核")), \
+                        patch.object(shelter, "work_ready", wraps=shelter.work_ready) as work_ready:
+                    self.assertEqual(drive(shelter._wait_inside(ex, state), ex, state), [])
+                work_ready.assert_called_once()
+                self.assertIsInstance(rules.choose(state).skill, SleepInBed)
+
+    def test_mixed_wool_and_exterior_memo_bed_do_not_interrupt_sealed_wait(self):
+        world = SealedBedWorld(items={"white_wool": 1, "black_wool": 2, "oak_planks": 3})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp((26, 64, 0), bed=(26, 64, 0))
+        # The nearby remembered bed is also outside, behind the exit plug.
+        for cell in ((-2, 64, 0), (-3, 64, 0)):
+            memo.record_station("white_bed", cell)
+            world.blocks[cell] = "white_bed"
+        self.assertFalse(shelter_sleep_ready(state, state.snapshot(), read_block=world.get_block))
+        rules = RulePlanner(read_block=world.get_block)
+        shelter = rules.choose(state).skill
+        self.assertIsInstance(shelter, NightShelter)
+        with patch("mcagent.skills.night_shelter.time.sleep"), \
+                patch.object(shelter, "work_ready", wraps=shelter.work_ready) as work_ready:
+            wait = shelter._wait_inside(ex, state)
+            try:
+                self.assertEqual(next(wait)["op"], "shelter_wait")
+                work_ready.assert_not_called()
+            finally:
+                wait.close()
+        world.items["white_dye"] = 2
+        state.set_inventory(world.inventory())
+        self.assertTrue(shelter_sleep_ready(state, state.snapshot()))
+
+    def test_reuses_verified_interior_memo_bed_without_materials_or_moving(self):
+        world = SealedBedWorld(items={})
+        for x, y, z in (world.foot, world.head):
+            world.blocks[x, y, z] = "white_bed"
+            del world.blocks[x, y + 1, z]
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            **state.get_sealed_shelter(),
+            "exit_plan": {"bed_cells": (world.foot, world.head),
+                          "seal_cells": (*world.cover, *(p for p in world.walls if p[0] < 1))},
+        })
+        memo_for(state).record_station("white_bed", world.foot)
+        self.assertTrue(shelter_sleep_ready(state, state.snapshot(), read_block=world.get_block))
+        drive(RulePlanner(read_block=world.get_block).choose(state).skill, ex, state)
+        self.assertTrue(world.slept)
+        self.assertEqual(ex.acts, ["interact"])
+
+    def test_crafts_and_sleeps_within_covered_extension_of_one_cell_box(self):
+        for stock in ({"crafting_table": 1}, {"oak_log": 1}):
+            with self.subTest(stock=stock):
+                world = SealedBedWorld(items={"white_wool": 3, "oak_planks": 3, **stock})
+                ex, state = world.session()
+                sleep = RulePlanner().choose(state).skill
+                self.assertIsInstance(sleep, SleepInBed)
+                drive(sleep, ex, state)
+                self.assertTrue(world.slept)
+                self.assertNotIn("move_to", ex.acts)
+                self.assertEqual([tuple(args["pos"]) for op, args in world.calls
+                                  if op == "place" and args["item"] == "crafting_table"], [world.foot])
+                self.assertEqual({p for p, name in world.blocks.items() if name == "white_bed"}, {world.foot, world.head})
+                self.assertEqual({p: world.blocks.get(p) for p in world.cover}, world.cover)
+                self.assertEqual(world.blocks[world.exit], "dirt")
+                self.assertEqual(state.count("oak_planks"), 0)
+                self.assertNotIn(world.foot, memo_for(state).stations("crafting_table"))
+
+    def test_held_bed_reuses_covered_pair_or_rejects_unsafe_recess(self):
+        for distance, backing in ((8.1, "stone"), (8.6, "air"), (8.6, "water"), (8.0, "stone")):
+            with self.subTest(distance=distance, backing=backing):
+                world = SealedBedWorld(items={"white_bed": 1}, distance=distance, backing=backing)
+                if backing == "stone" and distance > 8:
+                    for x, y, z in (world.foot, world.head):
+                        del world.blocks[x, y, z], world.blocks[x, y + 1, z]
+                    ex, state = world.session()
+                    # For a pit the cap is separate from the side bay.
+                    state.set_sealed_shelter({**state.get_sealed_shelter(), "kind": "alcove",
+                                              "exit_plan": {"seal_cells": (world.cap, world.exit, (-1, 65, 0))}})
+                    drive(make("sleep_in_bed"), ex, state)
+                    self.assertTrue(world.slept)
+                    self.assertEqual(ex.acts, ["place", "interact"])
+                else:
+                    ex, state = world.session()
+                    with self.assertRaises(Replan):
+                        drive(make("sleep_in_bed"), ex, state)
+                    self.assertEqual(ex.acts, [])
+
+    def test_bed_recess_stops_when_backing_is_lost_mid_cut(self):
+        class BreachedWorld(SealedBedWorld):
+            def dig(self, pos, **kwargs):
+                result = super().dig(pos, **kwargs)
+                del self.blocks[3, 64, 0]
+                return result
+
+        world = BreachedWorld(items={"white_bed": 1})
+        ex, state = world.session()
+        with self.assertRaises(Replan):
+            drive(make("sleep_in_bed"), ex, state)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(state.count("white_bed"), 1)
 
     def test_thunderstorm_uses_local_bed_materials_during_daylight(self):
         table = (-2, 64, 1)

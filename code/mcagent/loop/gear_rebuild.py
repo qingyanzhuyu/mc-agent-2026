@@ -1,0 +1,117 @@
+"""Live equipment deficits and preparation views of the existing goal ledger."""
+from dataclasses import replace
+from weakref import WeakSet
+
+from ..runtime import is_night_shelter_window
+from ..skills.camp_access import withdraw_requests
+from ..skills.iron_gear import IRON_ARMOR, next_rebuild_armor
+from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_reserve
+from ..skills.recipes import RECIPES
+from ..skills.world_memo import memo_for
+from .diamond_push import REINFORCE_IRON_ARMOR, diamond_milestone_reached, diamond_pick_available, diamond_pick_earned
+from .pick_restore import IRON_TOOLS_ADVANCEMENT
+from .subgoals import effective_armor_points
+
+GEAR_LABELS = {"iron_tools": "铁级镐", REINFORCE_IRON_ARMOR: "护甲", "prep_diamond_pickaxe": "钻石镐",
+               "prep_spyglass": "望远镜"}
+TRIAL_ENTRY = "minecraft_trials_edition"
+_ARMOR_REBUILDING = WeakSet()
+
+
+def trial_gear_gated(goal):
+    return "trial_chambers" in goal.requires_landmarks and (
+        goal.id == TRIAL_ENTRY or TRIAL_ENTRY in goal.prereq_goals
+    )
+
+
+def campaign_rebuild_goal(state, memo, completed, is_day):
+    if (state.inventory_dirty or state.world_scope()[0] != "overworld" or is_day is not True
+            or is_night_shelter_window(state.st)):
+        return None
+    had_diamond_pick = diamond_pick_earned(completed, memo)
+    had_iron_armor = "minecraft:story/obtain_armor" in completed
+    if not iron_pick_count(state):
+        if state.death_epoch or IRON_TOOLS_ADVANCEMENT in completed or had_iron_armor or had_diamond_pick:
+            return "iron_tools"
+        return None
+    armor = effective_armor_points(state)
+    lost_armor = state.death_epoch or (had_iron_armor and not armor and not any(map(state.count, IRON_ARMOR)))
+    if next_rebuild_armor(state) and ((lost_armor and armor < 6) or state in _ARMOR_REBUILDING):
+        return REINFORCE_IRON_ARMOR
+    if not diamond_pick_available(state) and (had_diamond_pick or (armor >= 6 and (
+        state.count("diamond") == 3
+        or (memo.has_chest_stock(dimension="overworld")
+            and any(available == 3 - state.count("diamond")
+                    for _, _, _, available in withdraw_requests(state, {"diamond": 3})))
+    ))):
+        return "prep_diamond_pickaxe"
+    return None
+
+
+def focus_gear_prerequisite(goal, state, memo, completed):
+    if state.inventory_dirty:
+        return None
+    from .goals import GOAL_MAP, PORTAL_OBSIDIAN_COUNT, _trial_tunnel_opportunity, goal_landmarks_satisfied
+
+    if trial_gear_gated(goal):
+        if goal.id == TRIAL_ENTRY and _trial_tunnel_opportunity(state, memo):
+            return None  # Keep the verified short, covered detour.
+        if not iron_pick_count(state):
+            return "iron_tools"
+        if effective_armor_points(state) < 6 and next_rebuild_armor(state):
+            if (goal.id == TRIAL_ENTRY and state.world_scope()[0] == "overworld"
+                    and diamond_milestone_reached(state, completed)
+                    and goal_landmarks_satisfied(goal, memo, state=state)):
+                return None  # Known noncombat entry (C-1159).
+            return REINFORCE_IRON_ARMOR
+    if goal.id in ("form_obsidian", "enter_the_nether") and not diamond_pick_available(state):
+        if "prep_diamond_pickaxe" in goal.active_prereqs(state):
+            return "prep_diamond_pickaxe"
+        if ("form_obsidian" in goal.active_prereqs(state) and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
+                and "prep_diamond_pickaxe" in GOAL_MAP["form_obsidian"].active_prereqs(state)):
+            return "prep_diamond_pickaxe"
+    if goal.id == "spyglass_at_parrot" and not state.count("spyglass"):
+        return "prep_spyglass"
+    return None
+
+
+def rebuild_armor_spec(goal, state):
+    item = next_rebuild_armor(state)
+    if item is None:
+        return goal
+    cost = RECIPES[item].ingredients[0][1] + iron_pick_reserve(state, "iron_ingot")
+    need = f"{item}>=1" if state.count(item) else f"iron_ingot>={cost}"
+    missing = cost - state.count("iron_ingot")
+    return replace(goal, skill_args=(("item", item), ("reinforce", True)), rebuild_armor=True,
+                   prereq_goals=() if state.count(item) or missing <= 0 else ("prep_furnace",),
+                   prereq_items=(need,), gather_fallbacks=(
+                       (need, "smelt_iron", (("count", max(1, missing)), ("async_lease", False))),
+                   ))
+
+
+def recovery_stock_ready(goal, state):
+    return (memo_for(state).has_chest_stock(dimension=state.world_scope()[0])
+            and next(withdraw_requests(state, recovery_stock_requests(goal, state)), None) is not None)
+
+
+def recovery_stock_requests(goal, state):
+    """Finished gear first, then consumable stock; named withdrawals preserve restart-kit reserves."""
+    if goal.id == "iron_tools":
+        return {"iron_pickaxe": state.count("iron_pickaxe") + 1, "diamond_pickaxe": 1, "iron_ingot": IRON_PICK_INGOTS}
+    if goal.id == REINFORCE_IRON_ARMOR and (item := next_rebuild_armor(state)):
+        return {item: 1, "iron_ingot": RECIPES[item].ingredients[0][1] + iron_pick_reserve(state, "iron_ingot")}
+    if goal.id == "prep_diamond_pickaxe":
+        return {"diamond_pickaxe": state.count("diamond_pickaxe") + 1, "diamond": 3}
+    if goal.id == "prep_spyglass":
+        return {"spyglass": 1, "amethyst_shard": 1, "copper_ingot": 2}
+    return {}
+
+
+def record_rebuild_dispatch(state, gid):
+    if gid == REINFORCE_IRON_ARMOR:
+        _ARMOR_REBUILDING.add(state)
+
+
+def observe_armor_rebuild(state):
+    if state in _ARMOR_REBUILDING and not state.inventory_dirty and next_rebuild_armor(state) is None:
+        _ARMOR_REBUILDING.discard(state)

@@ -1,0 +1,93 @@
+"""Bound speculative terrain reads without weakening lava-route movement checks."""
+from itertools import product
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import Client, Config
+from mcagent.runtime import EnvBlocked, State
+from mcagent.skills import iron_lava, lava_mine_route, nether_mining, ore_ledger
+from mcagent.skills.testing import CountingExecutor, drive
+from mcagent.skills.world_memo import memo_for
+from test_terrain_view import _Clock, _Gateway
+
+
+class LavaMineRouteTests(unittest.TestCase):
+    def session(self, gateway):
+        client = Client(Config("http://example.invalid", "", "", max_rps=100000,
+                               block_cache_ttl_s=15), log=lambda _: None)
+        self.addCleanup(client.session.close)
+        client._call = gateway
+        client.terrain_view.now = _Clock()
+        gateway.motion["on_ground"] = True
+        state = State()
+        state.set_status(client.status())
+        return CountingExecutor(client, state), state
+
+    def disconnected_cave(self):
+        gateway = _Gateway()
+        gateway.position = [6.5, -45, 6.5]
+        for x, z in product(range(2, 13), repeat=2):
+            gateway.blocks[x, -46, z] = gateway.blocks[x, -43, z] = "stone"
+        for y, z in product((-45, -44), range(2, 13)):
+            gateway.blocks[12, y, z] = "stone"
+        # Encased stone behind the cave wall is not a walkable alternative.
+        for y, z in product((-45, -44), range(2, 13)):
+            gateway.blocks[13, y, z] = "stone"
+            gateway.section_names[13, y, z] = "occluded"
+        ex, state = self.session(gateway)
+        memo = memo_for(state)
+        entry, bottom = (16, -44, 6), (15, -45, 6)
+        memo.set_mine_shaft(entry, lowest_pos=bottom, route=(entry, bottom))
+        for x, z in product(range(17, 22), range(4, 8)):
+            pos = (x, -46, z)
+            gateway.blocks[pos] = "lava"
+            memo.record_seen("lava_source", "lava", pos)
+        return gateway, ex, state
+
+    def test_twenty_lava_sources_share_one_nonforced_join_search(self):
+        for caller in ("bucket", "obsidian"):
+            with self.subTest(caller=caller):
+                gateway, ex, state = self.disconnected_cave()
+                with (patch.object(lava_mine_route.nav_control, "available", return_value=True),
+                      patch.object(lava_mine_route, "_join_path", wraps=lava_mine_route._join_path) as join,
+                      patch.object(ore_ledger, "section_mining_blocks",
+                                   wraps=ore_ledger.section_mining_blocks) as sections):
+                    if caller == "bucket":
+                        drive(iron_lava._fill_underground(ex, state), ex)
+                    else:
+                        with (patch.object(nether_mining, "_obsidian_underground", return_value=True),
+                              patch.object(nether_mining, "_mine_nearby_obsidian", return_value=iter(())),
+                              patch.object(nether_mining, "_cast_underground_obsidian", return_value=iter(())),
+                              self.assertRaises(EnvBlocked)):
+                            drive(nether_mining._harvest_obsidian(ex, state, 1, "overworld"), ex)
+                self.assertEqual(ex.acts, [])
+                self.assertTrue(gateway.sections)
+                self.assertLess(gateway.reads.total(), 50)
+                self.assertFalse(any(call.kwargs["force"] for call in sections.call_args_list))
+                self.assertEqual(join.call_count, 1)
+
+    def test_cached_dry_search_does_not_authorize_a_step_after_floor_changes(self):
+        gateway = _Gateway()
+        gateway.position = [6.5, -45, 6.5]
+        entry, end = (7, -45, 6), (8, -45, 6)
+        for x in range(6, 9):
+            gateway.blocks[x, -46, 6] = "stone"
+        ex, state = self.session(gateway)
+        memo_for(state).set_mine_shaft(entry, lowest_pos=end, route=(entry, end))
+        search = lava_mine_route._join_path
+
+        def floor_removed_after_search(*args):
+            path = search(*args)
+            self.assertEqual(path, [entry])
+            gateway.blocks[7, -46, 6] = "lava"
+            return path
+
+        def visit():
+            arrived = yield from lava_mine_route.walk_recorded_lava_route(ex, state, (10, -46, 6))
+            self.assertFalse(arrived)
+
+        with (patch.object(lava_mine_route.nav_control, "available", return_value=True),
+              patch.object(lava_mine_route, "_join_path", side_effect=floor_removed_after_search)):
+            drive(visit(), ex)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(state.pos, gateway.position)

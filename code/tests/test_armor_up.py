@@ -128,6 +128,23 @@ class ArmorUpTests(unittest.TestCase):
             self.assertEqual(world.worn[slot], item)
         self.assertEqual(state.count("iron_ingot"), 0)
 
+    def test_daytime_rebuild_equips_chest_and_legs_before_optional_gear(self):
+        world = ArmorWorld(15, diamonds=3)
+        world.worn.clear()
+        world.items.pop("shield")
+        world.items.pop("bucket")
+        planner, ex, state = self.ready(world)
+
+        for slot, item in (("chest", "iron_chestplate"), ("legs", "iron_leggings")):
+            decision = planner.select(state, [])
+            self.assertEqual(decision.skill.args.get("item"), item, decision.reason)
+            drive(decision.skill, ex, state)
+            self.assertEqual(world.worn[slot], item)
+        self.assertEqual(state.count("iron_ingot"), 0)
+        decision = planner.select(state, [])
+        self.assertEqual((decision.skill.name, decision.skill.args.get("item")),
+                         ("craft_diamond_gear", "diamond_pickaxe"), decision.reason)
+
     def test_ready_furnace_output_is_collected_before_reinforcement(self):
         planner, _, state = self.ready(ArmorWorld(5))
         lease_book_for(state).register_lease(

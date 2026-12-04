@@ -3,7 +3,7 @@ from dataclasses import replace
 
 from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
 from ..skills.world_memo import memo_for
-from .diamond_push import DIAMOND_READINESS_GOALS
+from .diamond_push import DIAMOND_READINESS_GOALS, REINFORCE_IRON_ARMOR
 
 IRON_TOOLS_ADVANCEMENT = "minecraft:story/iron_tools"
 PICK_RESTORE_PRIORITY = 100  # Ahead of the post-iron and diamond phase priorities.
@@ -16,10 +16,15 @@ def iron_pick_restore_needed(state, goals, completed_advs, *, target_ids=(), mem
     if "iron_tools" in target_ids:
         return True
 
-    from .goals import _IRON_BOOTS_INGOTS, check_item_expr, is_goal_achieved
+    from .gear_rebuild import campaign_rebuild_goal
+    from .goals import _IRON_BOOTS_INGOTS, _resolve_is_day, check_item_expr, is_goal_achieved
 
     for goal in goals:
         gid = goal.id
+        if gid == REINFORCE_IRON_ARMOR and not target_ids and campaign_rebuild_goal(
+            state, memo if memo is not None else memo_for(state), completed_advs, _resolve_is_day(state),
+        ) == "iron_tools":
+            return True
         if gid not in _PICK_CONSUMERS or is_goal_achieved(goal, state, completed_advs, memo=memo):
             continue
         if gid == "mine_diamond":

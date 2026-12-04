@@ -189,6 +189,16 @@ def next_iron_armor(state) -> str | None:
             return item
     return None
 
+def next_rebuild_armor(state) -> str | None:
+    if state.inventory_dirty:
+        return None
+    return next((item for item in IRON_ARMOR[:2] if not iron_armor_slot_protected(state, item)), None)
+
+
+def _rebuild_armor_funded(state, item) -> bool:
+    return state.count("iron_ingot") >= _IRON_ARMOR_COST[item] + iron_pick_reserve(state, "iron_ingot")
+
+
 
 def _reinforcement_work_safe(state, st, shelter) -> bool:
     if not st.get("pos") or st.get("on_ground") is not True:
@@ -261,6 +271,13 @@ class CraftIronGear(_ExactGear):
     verified = "live"
     _OWNED_REASON = "已持有成品"
     _MATERIAL_REASON = "没有未持有且材料备齐的铁器"
+    _rebuild = False
+
+    @classmethod
+    def for_rebuild(cls, **args):
+        skill = cls(**args)
+        skill._rebuild = True
+        return skill
 
     @classmethod
     def blocked(cls, state) -> str:
@@ -322,6 +339,10 @@ class CraftIronGear(_ExactGear):
         item = self.args["item"]
         st = state.snapshot()
         shelter = shelter_at_stance(state, st)
+        if self._rebuild:
+            return (item == next_rebuild_armor(state) and _reinforcement_work_safe(state, st, shelter)
+                    and (state.count(item) or (_rebuild_armor_funded(state, item)
+                         and _can_craft(item, state, shelter) and not _iron_gear_backoff(state, item, st, shelter))))
         if self.args["reinforce"]:
             if item != next_iron_armor(state) or not _reinforcement_work_safe(state, st, shelter):
                 return False
@@ -341,11 +362,13 @@ class CraftIronGear(_ExactGear):
         st = state.refresh_status(ex.client, max_age_s=0)
         shelter = shelter_at_stance(state, st)
         indoor = shelter is not None
+        rebuild = self._rebuild
         reinforce = self.args["reinforce"]
         scope, connection, epoch = state.world_scope(), state.connection_epoch, ex._preempt_epoch
         if reinforce:
             state.refresh_inventory(ex.client)
-            if item != next_iron_armor(state) or not _reinforcement_work_safe(state, st, shelter):
+            wanted = next_rebuild_armor(state) if rebuild else next_iron_armor(state)
+            if item != wanted or not _reinforcement_work_safe(state, st, shelter):
                 raise Replan("补甲条件已变化，须确认铁料预算和安全站位")
             if state.count(item):
                 if indoor:
@@ -358,7 +381,7 @@ class CraftIronGear(_ExactGear):
         needs_gear = not _has_gear(item, state)
         if item == "iron_pickaxe" and not needs_gear:
             return
-        if needs_gear and not iron_gear_protection_allowed(state, item):
+        if needs_gear and not rebuild and not iron_gear_protection_allowed(state, item):
             raise Replan("铁料先用于桶和盾牌")
         if indoor and needs_gear and not shelter_static_allowed(state, st, shelter):
             raise Replan("避难所当前不适合继续制作铁器")
@@ -385,7 +408,8 @@ class CraftIronGear(_ExactGear):
 
         def check_reinforcement():
             check_setup(state.snapshot())
-            if not _iron_armor_funded(state, item):
+            funded = _rebuild_armor_funded if rebuild else _iron_armor_funded
+            if not funded(state, item):
                 raise Replan("补甲不再满足当前铁料预算")
 
         try:
@@ -436,6 +460,8 @@ class CraftIronGear(_ExactGear):
             if reinforce:
                 check_setup(state.refresh_status(ex.client, max_age_s=0))
                 yield from equip_item(ex, state, item, armor_equip_slot_for(item))
+                if rebuild:
+                    card_hit("C-1170", f"核心重装已制作并穿戴 {item}")
                 card_hit("C-971", f"按当前铁料预算制作并已穿上 {item}")
         except Replan as exc:
             if RECIPES[item].requires_table:
@@ -848,8 +874,8 @@ class CraftCopperGear(_ExactGear):
             ))
         except TempStationUnavailable as exc:
             if exc.missing_supplies:
-                card_hit("C-1165", f"{item} 执行时无可达工作台且缺造台材料，挂起至换区块")
-                raise crafting_table_unavailable(supplies_can_wake=False) from exc
+                card_hit("C-1175", f"{item} 无可达工作台且缺造台材料，挂起但允许原地补木解封")
+                raise crafting_table_unavailable(supplies_can_wake=True) from exc
             # The loop deliberately skips ordinary cooldowns for temporary worksites.
             self.mark_failed(cooldown_s=15.0)
             card_hit("C-1165", f"{item} 临时工作台站位失败，暂停该配方 15 秒")

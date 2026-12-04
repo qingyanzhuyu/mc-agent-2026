@@ -88,7 +88,7 @@ from ..skills.pick_budget import (
     iron_pick_replacement_urgent, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
 )
 from ..skills.safety_escape import BlockReader, EmergencyEscape, surface_escape_required
-from ..skills.recipes import RECIPES
+from ..skills.recipes import RECIPES, _ingredient_items
 from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_pit_recovery_available, scout_trapped
 from ..skills.shelter_descent import COVERED_MINING_STAIR
 from ..skills.shelter_site import ShelterTerrainBlocked
@@ -149,9 +149,12 @@ from .diamond_push import (
     diamond_push_ready, diamond_stock_quota, diamond_survival_ready, iron_armor_earned, iron_armor_upgrade,
     is_protection_upgrade,
     next_core_gear_upgrade,
+    observe_diamond_pick,
 )
 from .flee_retry import flee_hostile_isolated, flee_stall_active, stalled_flee_ready, take_fast_flee_stall
 from .floating_surface import FloatingSurfaceBudget
+from .gear_rebuild import (GEAR_LABELS, campaign_rebuild_goal, focus_gear_prerequisite, observe_armor_rebuild,
+                           record_rebuild_dispatch, recovery_stock_requests)
 from .gear_table_wait import GearTableBlocked, gear_table_block
 from .goal_environment import goal_env_hold, record_goal_env_failure
 from .goals import (
@@ -163,6 +166,7 @@ from .goals import (
     check_item_expr, compute_hub_goal_ids, day_bed_prep_ready, diagnose_goal_gap, effective_goal_cost,
     end_entry_priority, end_goal_bypasses_iron,
     first_iron_can_sleep, first_iron_needs_food,
+    gear_preparation_view,
     goal_opportunity_available,
     is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied, normalize_goal_ids, rank_actionable_goals,
     obsidian_pick_ready, portal_frame_supplied, resolve_active_goals,
@@ -282,7 +286,11 @@ _ENV_WAKE_ITEMS = {
     "exposed_iron": ("raw_iron", "raw_iron_block", "iron_ingot"),
     "mine_exit_route": (*PICKAXE_ORDER, *PLACEABLE_BLOCKS),
     "safe_night_shelter_site": (*PICKAXE_ORDER, *_CAP_BLOCK_ORDER, *_camp_plan.PLANK_ITEMS),
-    "station_ready:crafting_table": ("chest", "crafting_table", *ALL_LOG_BLOCKS, *_camp_plan.PLANK_ITEMS),
+    "station_ready:crafting_table": (
+        "chest", "crafting_table", *_camp_plan.PLANK_ITEMS,
+        *(item for plank in _camp_plan.PLANK_ITEMS
+          for item in _ingredient_items(RECIPES[plank].ingredients[0][0])),
+    ),
     _OBSIDIAN_CAST_BUCKETS: ("bucket", "water_bucket", "lava_bucket", "iron_ingot", "obsidian"),
 }
 _NIGHT_PICK_WORKSITE_ITEMS = (
@@ -1636,6 +1644,8 @@ class RulePlanner:
         if not probe:
             self._observed_state = state
             self._food_search.observe(state)
+            observe_diamond_pick(state)
+            observe_armor_rebuild(state)
             if self._first_ready_at is None and state.ready:
                 self._first_ready_at = self._clock()
         self._extract_pos(state)
@@ -2494,11 +2504,16 @@ class RulePlanner:
     def blocked_targets(self, state: State, target_goals: Any, *, refresh: bool = True) -> dict[str, EnvBlocked]:
         if refresh:
             self.refresh_environment_blocks(state)
+        focused = () if self._autonomous_target else normalize_goal_ids(self.target_goal)
 
         def blocked_branch(goal: GoalSpec, seen: set[str]) -> Optional[EnvBlocked]:
             if goal.id in seen:
                 return None
             seen.add(goal.id)
+            if (goal.id in focused
+                    and (prep := focus_gear_prerequisite(goal, state, memo_for(state), self.completed_advancements))
+                    and (parent := self.ledger_map.get(prep)) is not None):
+                return blocked_branch(gear_preparation_view(parent, state, self.completed_advancements), seen)
             for key in goal.active_prereqs(state):
                 prereq = self.ledger_map.get(key)
                 if prereq and not is_prereq_satisfied(prereq, state, self.completed_advancements):
@@ -2518,7 +2533,7 @@ class RulePlanner:
 
     def targets_exhausted(self, state: State) -> bool:
         """聚焦目标尚未全部达成、当前无可执行步骤且未因环境条件挂起时判定为本轮止损。"""
-        if not self.target_goal:
+        if not self.target_goal or state.inventory_dirty:
             return False
         target_ids = normalize_goal_ids(self.target_goal)
         if not target_ids or any(gid not in self.ledger_map for gid in target_ids):
@@ -2527,6 +2542,7 @@ class RulePlanner:
         if all(is_goal_achieved(g, state, self.completed_advancements) for g in target_specs):
             return False
         if self._rank(state):
+            # The ranked step can be a live gear prerequisite, not a step of the scored goal itself.
             return False
         if self._hub_suspensions.keys() & CORE_MAINLINE_GOALS and self._rank(state, ignore_mainline_suspensions=True):
             return False
@@ -2695,6 +2711,8 @@ class RulePlanner:
             supply, _, _ = self._diagnose_skill("gather_enchant_book_material", {}, state)
             if supply is not None:
                 return supply, "附魔用书先收集近场已观测的缺料", None
+        if goal.rebuild_armor:
+            return self._diagnose_skill(goal.skill, args, state, rebuild_armor=True)
         return self._diagnose_skill(goal.skill, args, state)
 
     def _choose_ocean_departure(self, state: State, *, allow_islet_recovery: bool = False) -> Optional[PlanDecision]:
@@ -2711,6 +2729,7 @@ class RulePlanner:
                         ignore_environment: bool = False,
                         report_environment_cooldown: bool = True,
                         pickaxe_prep: bool = False, stone_plus: bool = False,
+                        rebuild_armor: bool = False,
                         safety_return: bool = False) -> tuple[Optional[Skill], str, Optional[float]]:
         """检查单个技能，只有失败冷却是唯一阻塞时才返回剩余秒数。"""
         if self._requires_surface_skill(name, state, args) and self._surface_dispatch_deferred(state):
@@ -2726,7 +2745,8 @@ class RulePlanner:
         local_prep = (pickaxe_prep or (stone_plus and issubclass(cls, CraftGear))) and mine_pick_prep_item(
             state, stone_plus=stone_plus,
         ) is not None
-        if not local_prep and (blk := cls.blocked(state)):
+        rebuild_armor = rebuild_armor and issubclass(cls, CraftIronGear)
+        if not (local_prep or rebuild_armor) and (blk := cls.blocked(state)):
             return None, f"技能 {name} 前置受阻（{blk}）", None
         bound, arg_errs = bind_args(cls, args or {})
         if arg_errs:
@@ -2740,8 +2760,12 @@ class RulePlanner:
                 and self._post_diamond_quota(state) is not None and state.count("obsidian") < bound["count"]
                 and not obsidian_work_evidence(state)):
             return None, "先确认现成黑曜石或带水桶赴已知岩浆点", None
-        inst = (cls.for_pickaxe_prep(**bound, local=local_prep, stone_plus=stone_plus)
-                if pickaxe_prep or local_prep else cls(**bound))
+        if pickaxe_prep or local_prep:
+            inst = cls.for_pickaxe_prep(**bound, local=local_prep, stone_plus=stone_plus)
+        elif rebuild_armor:
+            inst = cls.for_rebuild(**bound)
+        else:
+            inst = cls(**bound)
         env_blk = None if ignore_environment else self.environment_block(inst.cooldown_key(state))
         if local_prep and not ignore_environment and is_night_pickaxe_window(state.st):
             env_blk = env_blk or self.environment_block(CraftGear.night_pick_scope)
@@ -2794,6 +2818,23 @@ class RulePlanner:
                 if skill := self._try_make("manage_camp_chest", {"mode": "withdraw", "item": item, "count": count}, state):
                     return skill
         return None
+
+    def _rebuild_stock(self, step: GoalPlanStep, state: State) -> Optional[Skill]:
+        if step.gear_prereq and state.world_scope()[0] == "overworld":
+            gear = self.ledger_map[step.gear_prereq]
+            if stored := self._chest_supply(state, recovery_stock_requests(gear, state)):
+                self._last_selected_goal_id = gear.id
+                return stored
+        return None
+
+    def _gear_reason(self, step: GoalPlanStep, reason: str) -> str:
+        if not step.gear_prereq:
+            return reason
+        if not self._autonomous_target and self.target_goal and step.gear_prereq != step.root_goal.id:
+            prefix = f"定向目标 {step.root_goal.id} 缺{GEAR_LABELS[step.gear_prereq]}，先补{GEAR_LABELS[step.gear_prereq]}"
+        else:
+            prefix = f"重建核心装备：先补{GEAR_LABELS[step.gear_prereq]}"
+        return f"{prefix}：{reason}"
 
     def _chest_prerequisite(self, state: State, requirements: Collection[str]) -> Optional[Skill]:
         if (not requirements or state.inventory_dirty
@@ -3018,7 +3059,8 @@ class RulePlanner:
 
         return None, "", eff_args
 
-    def expand_objective_skill(self, state: State, *, record_env_miss: bool = False) -> tuple[Optional[Skill], str]:
+    def expand_objective_skill(self, state: State, *, record_env_miss: bool = False,
+                               rebuild_goal: Optional[str] = None) -> tuple[Optional[Skill], str]:
         """针对 `target_goal` 展开下一个可启动技能；无法展开时返回 `(None, 明确原因)`。"""
         self._last_selected_goal_id = None
         self._last_expand_cooldown = self._last_expand_mine_retry = None
@@ -3030,8 +3072,10 @@ class RulePlanner:
             )
             if not restoring_pick and is_goal_achieved(goal, state, self.completed_advancements):
                 return None, f"目标 {goal.id} 已达成"
-            if not goal_opportunity_available(goal, state, completed_advs=self.completed_advancements,
-                                              allow_diamond_prereqs=self._allow_diamond_prereqs):
+            if not rebuild_goal and (
+                self._autonomous_target or not focus_gear_prerequisite(goal, state, memo_for(state), self.completed_advancements)
+            ) and not goal_opportunity_available(goal, state, completed_advs=self.completed_advancements,
+                                                 allow_diamond_prereqs=self._allow_diamond_prereqs):
                 return None, f"目标 {goal.id} 尚缺现场机会或物资"
             # Pull these direct supplies before expanding acquisition prerequisites: lapis otherwise sends
             # enchanting back to the diamond chain, and a lost pick otherwise sends us back to mining.
@@ -3045,7 +3089,8 @@ class RulePlanner:
                     self._last_selected_goal_id = goal.id
                     return stored, f"从附近箱子补齐 {goal.id} 的前置物资"
         opportunity_reasons: list[tuple[str, str]] = []
-        ranked = self._rank(state, opportunity_reasons=opportunity_reasons, record_env_miss=record_env_miss)
+        ranked = self._rank(state, opportunity_reasons=opportunity_reasons, record_env_miss=record_env_miss,
+                            rebuild_goal=rebuild_goal)
         if not ranked:
             if opportunity_reasons:
                 return None, "；".join(reason for _, reason in opportunity_reasons[:3])
@@ -3067,10 +3112,14 @@ class RulePlanner:
         iron_rush = self.first_iron_rush(state)
         for step in ranked:
             g = step.step_goal
+            if rebuild_goal and step.root_goal.id != rebuild_goal:
+                continue
+            if stored := self._rebuild_stock(step, state):
+                return stored, self._gear_reason(step, f"从已知箱子取 {stored.args['item']}")
             if iron_rush and (kit := self._opening_kit_step(g.id, state)) is not None:
                 self._last_selected_goal_id = g.id
                 card_hit("C-372", "采铁前一次补齐石器与熔炉")
-                return kit, "一次备齐开局石器与熔炉"
+                return kit, self._gear_reason(step, "一次备齐开局石器与熔炉")
             ready = all(check_item_expr(state, expr) for expr in g.prereq_items)
             needs_return = overworld_return_needed(g, state)
             if ready or needs_return:
@@ -3081,11 +3130,11 @@ class RulePlanner:
                     self._last_selected_goal_id = g.id
                     if inst.name == ReturnToOverworld.name:
                         return inst, f"先经下界门返回主世界，再推进 {g.id}"
-                    return inst, why_not or f"推进目标 {g.id}（{g.title}）"
+                    return inst, self._gear_reason(step, why_not or f"推进目标 {g.id}（{g.title}）")
                 if remaining is None and not needs_return:
                     rec_inst, rec_why = self._recover_blocked_skill_prereq(g.skill, state)
                     if rec_inst is not None:
-                        return rec_inst, rec_why
+                        return rec_inst, self._gear_reason(step, rec_why)
                 reasons.append(f"{g.id}: {why_not}")
                 if remaining is not None and cooling is None:
                     cooling = g.id, remaining
@@ -3093,7 +3142,7 @@ class RulePlanner:
             if not needs_return and (not ready or g.gather_when_blocked):
                 if not ready and (stored := self._chest_prerequisite(state, g.prereq_items)) is not None:
                     self._last_selected_goal_id = g.id
-                    return stored, f"从附近箱子补齐 {g.id} 的前置物资"
+                    return stored, self._gear_reason(step, f"从附近箱子补齐 {g.id} 的前置物资")
                 matched_fb = False
                 for req_expr, fb_skill, fb_args in self._goal_supplies(g, state):
                     matched_fb = True
@@ -3101,11 +3150,11 @@ class RulePlanner:
                     if inst is not None:
                         self._last_selected_goal_id = owner
                         self._last_expand_supply_goal_id = g.id
-                        return inst, why_not
+                        return inst, self._gear_reason(step, why_not)
                     if remaining is None:
                         rec_inst, rec_why = self._recover_blocked_skill_prereq(fb_skill, state)
                         if rec_inst is not None:
-                            return rec_inst, rec_why
+                            return rec_inst, self._gear_reason(step, rec_why)
                     reasons.append(f"{g.id}({req_expr}): {why_not}")
                     if remaining is not None and cooling is None:
                         cooling = owner, remaining
@@ -3819,6 +3868,16 @@ class RulePlanner:
             self, state, st, collect_food_first=lease_hp_ok, first_iron=iron_rush,
         )) is not None:
             return bed_work
+        rebuild = None if iron_rush else campaign_rebuild_goal(state, memo, self.completed_advancements, day)
+        if (rebuild in self.ledger_map and self.ledger_map[rebuild] in self.active_goals
+                and safe_12 and hp >= 12.0 and not state.in_safe_mode and not state.get_recent_hurt(max_age_s=2.0)
+                and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):
+            tactical = self.for_objective(rebuild)
+            skill, reason = tactical.expand_objective_skill(state, rebuild_goal=rebuild)
+            if skill is not None:
+                record_rebuild_dispatch(state, rebuild)
+                self._last_selected_goal_id = tactical._last_selected_goal_id
+                return self._goal_decision(skill, reason, for_goal_id=tactical._last_expand_supply_goal_id)
         diamond = None if prefer_side_work else self._priority_diamond_work(state)
         restore_pick = (
             (pick_goal := self.ledger_map.get("iron_tools")) is not None and pick_goal in self.active_goals
@@ -4299,6 +4358,7 @@ class RulePlanner:
         opportunity_reasons: Optional[list[tuple[str, str]]] = None,
         probe_first_iron: bool = False,
         record_env_miss: bool = False,
+        rebuild_goal: Optional[str] = None,
     ) -> list[GoalPlanStep]:
         self._extract_pos(state)
         active_goals = self.active_goals
@@ -4320,6 +4380,13 @@ class RulePlanner:
         if self._environment_blocks:
             checked = {g.id for g in active_goals}
             checked.update(pid for g in active_goals if g.requires_landmarks for pid in g.prereq_goals)
+            if self.target_goal and not self._autonomous_target:
+                world = memo_for(state)
+                for gid in normalize_goal_ids(self.target_goal):
+                    if (goal := self.ledger_map.get(gid)) is not None and (
+                        prep := focus_gear_prerequisite(goal, state, world, self.completed_advancements)
+                    ) in self.ledger_map:
+                        checked.discard(gid)  # The leaf hold does not block refitting at the current site.
             suspended.update(
                 gid for gid in checked
                 if (goal := self.ledger_map.get(gid)) is not None and self._block_for_goal(goal, state)
@@ -4356,6 +4423,9 @@ class RulePlanner:
             chain_available=chain_available,
             first_iron_only=not probe_first_iron and self.first_iron_rush(state),
             portal_step_cooling=(lambda goal: self._portal_step_cooling(goal, state)) if skill_base._COOLDOWN else None,
+            focused_gear=not self._autonomous_target,
+            armor_rebuild_goal=self.ledger_map.get(REINFORCE_IRON_ARMOR),
+            rebuild_goal=rebuild_goal,
         )
 
     def current_goal_hint(self, state: State) -> str:
@@ -5509,6 +5579,8 @@ class RulePlanner:
         goal_id = for_goal_id or self._last_selected_goal_id
         if goal_id == "iron_tools" and skill.name == "craft_gear" and skill.args.get("item") == "crafting_table":
             card_hit("C-789", "铁镐缺可达工作台，派 craft_gear 就地合台")
+        if reason.startswith(("定向目标 ", "重建核心装备：")):
+            card_hit("C-1170", f"{reason} → {skill.name}")
         return PlanDecision(skill, "rule", reason, goal_work_for=goal_id)
 
     def _choose_goal_or_fallback(
@@ -5556,10 +5628,12 @@ class RulePlanner:
             iron_pick_rejection = ""
             for step in ranked:
                 g = step.step_goal
+                if stored := self._rebuild_stock(step, state):
+                    return self._goal_decision(stored, self._gear_reason(step, f"从已知箱子取 {stored.args['item']}"))
                 if iron_rush and (kit := self._opening_kit_step(g.id, state)) is not None:
                     self._last_selected_goal_id = g.id
                     card_hit("C-372", "采铁前一次补齐石器与熔炉")
-                    return self._goal_decision(kit, "一次备齐开局石器与熔炉")
+                    return self._goal_decision(kit, self._gear_reason(step, "一次备齐开局石器与熔炉"))
                 ready = all(check_item_expr(state, expr) for expr in g.prereq_items)
                 needs_return = overworld_return_needed(g, state)
                 funded_pick = (g.id == "iron_tools" and g.skill == CraftIronGear.name
@@ -5579,7 +5653,9 @@ class RulePlanner:
                             card_hit("C-1078", "规则派发先兑现已知活动门或满眼门框")
                         if iron_cooling and g.id not in FIRST_IRON_GOALS:
                             card_hit("C-372", f"首镐环境冷却，推进支线 {g.id}")
-                        return self._goal_decision(inst, why_not or f"推进目标 {g.id}（{g.title}）")
+                        return self._goal_decision(
+                            inst, self._gear_reason(step, why_not or f"推进目标 {g.id}（{g.title}）"),
+                        )
                     if funded_pick:
                         iron_pick_rejection = why_not
                     if remaining is not None:
@@ -5589,14 +5665,14 @@ class RulePlanner:
                 if not needs_return and (not ready or g.gather_when_blocked):
                     if not ready and (stored := self._chest_prerequisite(state, g.prereq_items)) is not None:
                         self._last_selected_goal_id = g.id
-                        return self._goal_decision(stored, f"从附近箱子补齐 {g.id} 的前置物资")
+                        return self._goal_decision(stored, self._gear_reason(step, f"从附近箱子补齐 {g.id} 的前置物资"))
                     for req_expr, fb_skill, fb_args in self._goal_supplies(g, state):
                         inst, why, remaining, owner = self._diagnose_supply(g, req_expr, fb_skill, fb_args, state)
                         if inst is not None:
                             self._last_selected_goal_id = owner
                             if iron_cooling and owner not in FIRST_IRON_GOALS:
                                 card_hit("C-372", f"首镐环境冷却，为支线 {owner} 补料")
-                            return self._goal_decision(inst, why, for_goal_id=g.id)
+                            return self._goal_decision(inst, self._gear_reason(step, why), for_goal_id=g.id)
                         if funded_pick and why and iron_pick_rejection:
                             iron_pick_rejection += f"；补料受阻：{why}"
                         if remaining is not None:
@@ -5626,6 +5702,8 @@ class RulePlanner:
                 explore_reason = f"目标 {top_goal_id} 未找到可启动技能"
                 if top_goal_id == "iron_tools" and iron_pick_rejection:
                     explore_reason += f"（{iron_pick_rejection}）"
+                if ranked[0].gear_prereq and self.target_goal:
+                    explore_reason = self._gear_reason(ranked[0], explore_reason)
             elif not explore_reason:
                 explore_reason = "首镐主轴无可启动步骤"
             env_target = self._blocked_recovery_target(state)

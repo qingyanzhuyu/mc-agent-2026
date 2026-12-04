@@ -95,6 +95,31 @@ class NightShelterPitTests(unittest.TestCase):
                 self.assertFalse(gateway.reads, "section-covered walls must not trigger /get_block")
 
 
+class NightShelterBoxMaterialTests(unittest.TestCase):
+    def test_pickless_box_saves_one_soft_block_for_dawn_exit(self):
+        x, y, z = _ORIGIN
+        roof, east_wall = (x, y + 2, z), (x + 1, y, z)
+        for soft in ("oak_planks", "dirt"):
+            with self.subTest(soft=soft):
+                blocks = _flat_ground("stone")
+                blocks[roof] = blocks[east_wall] = "stone"
+                world = shelter_fixtures._ShelterGridWorld(
+                    blocks=blocks, pos=(x + 0.5, y, z + 0.5),
+                    items={soft: 1, "cobblestone": 9}, tod_seq=[18000],
+                )
+                ex, state = world.session()
+                drive(NightShelter(max_wait_s=0), ex, state)
+                info = state.get_sealed_shelter()
+                self.assertEqual(info["kind"], "surface_box")
+                (soft_cell,) = [cell for cell, name in info["exit_plan"]["placed"].items() if name == soft]
+                self.assertEqual(soft_cell[::2], info["exit_plan"]["exit"][::2])
+
+                world.set_dawn(23600)
+                steps = drive(NightShelter(poll_interval_s=0), ex, state)
+                digs = [(step["result"]["dug"], step["collect"]) for step in steps if step["op"] == "dig"]
+                self.assertCountEqual(digs, [(soft, False), ("cobblestone", False)])
+
+
 class NightShelterIceBoxTests(unittest.TestCase):
     origin = (16, 63, 24)
 
@@ -526,6 +551,51 @@ class NightShelterDescentTests(unittest.TestCase):
 
 
 class NightShelterCapTests(unittest.TestCase):
+    def test_snowy_box_finishes_low_walls_or_hands_off_unworkable_site(self):
+        x, y, z = base = _ORIGIN
+        low_walls = {(x - 1, y, z), (x, y, z - 1)}
+        floor = (x, y - 1, z)
+        blocks = {
+            **_flat_ground("stone"),
+            floor: "snow_block",
+            base: "snow",
+            (x, y + 2, z): "dirt",  # A previous attempt already placed the roof.
+            (x + 1, y, z): "snow_block",
+            (x + 1, y + 1, z): "dirt",
+            (x - 1, y + 1, z): "snow_block",
+            (x, y + 1, z - 1): "snow_block",
+        }
+        for diggable in (True, False):
+            with self.subTest(diggable=diggable):
+                world = shelter_fixtures._SnowShelterWorld(
+                    blocks=blocks.copy(), pos=(x + 0.5, y, z + 0.4), items={"dirt": 16},
+                    tod_seq=[18000], layers=1, snow_diggable=diggable,
+                )
+                world.st.update(health=12, food=17)
+                ex, state = world.session()
+                planner = RulePlanner()
+                shelter = planner._night_surface_guard(state, state.snapshot(), "夜间低血无粮").skill
+                self.assertIsInstance(shelter, NightShelter)
+                if diggable:
+                    drive(NightShelter(max_wait_s=0), ex, state)
+                    info = state.get_sealed_shelter()
+                    self.assertEqual(info["kind"], "surface_box")
+                    self.assertTrue(low_walls <= info["exit_plan"]["placed"].keys())
+                    digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
+                    self.assertEqual(digs, [base])
+                    self.assertEqual(world.blocks[floor], "snow_block")
+                    self.assertNotIn("move_to", ex.acts)
+                else:
+                    with self.assertRaises(NightShelterSiteBlocked) as blocked:
+                        drive(shelter, ex, state)
+                    self.assertEqual(blocked.exception.floor, "snow_block")
+                    self.assertEqual(world.calls, [])
+                    self.assertIsNone(state.get_sealed_shelter())
+                    planner.record_environment_block(shelter, blocked.exception, state)
+                    planner.refresh_environment_blocks(state)
+                    alternate = planner._night_surface_guard(state, state.snapshot(), "夜间低血无粮")
+                    self.assertEqual((alternate.skill.name, alternate.skill.args["radius"]), ("scout_island", 12))
+
     def test_failed_empty_cap_hands_off_to_safety_for_close_hostile(self):
         stand = (1, 64, 0)
         cap = (0, 65, 0)

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from ..runtime import Executor, State
 
 Cell = tuple[int, int, int]
+_JoinCache = dict[tuple[tuple[str, int, int], Cell, Cell, bool], list[Cell] | None]
 _STOP_ON = ("hurt", "death")
 _MOVE_MISS = frozenset(NAV_FAIL_CODES) | {"timeout", "read_timeout"}
 _JOIN_STEPS = 24
@@ -107,6 +108,8 @@ def _join_path(ex, pos, goals, check_context):
             return _path(parents, here)
         check_context()
         x, y, z = here
+        if here == start:
+            card_hit("C-1144", "接回矿网展开非强刷探路，迈步前再鲜查")
         for dx, dz in CARDINALS:
             for dy in (0, -1, 1):
                 step = x + dx, y + dy, z + dz
@@ -116,7 +119,7 @@ def _join_path(ex, pos, goals, check_context):
                 if bound > _JOIN_STEPS:
                     continue
                 if _dry_edge(ex, pos if here == start else _center(here), _center(step), evidence,
-                             force=True, single_step=True) is not None:
+                             force=False, single_step=True) is not None:
                     parents[step] = here
                     depth[step] = cost + 1
                     heappush(pending, (bound, cost + 1, step))
@@ -136,6 +139,7 @@ def walk_recorded_lava_route(
     ex: Executor, state: State, source: Sequence[float] | None, *,
     on_waypoint: Callable[[dict], Generator[dict, None, object]] | None = None,
     approach_y: int | None = None, check_status: Callable[[dict], None] | None = None,
+    join_cache: _JoinCache | None = None,
 ) -> Generator[dict, None, bool]:
     """Reach the closest usable recorded tread in the local work envelope.
 
@@ -144,6 +148,7 @@ def walk_recorded_lava_route(
     replans. The callback gets a fresh landing, and must leave us on that tread.
     With no source, reverse the shaft to its recorded entrance without digging.
     With approach_y, prefer a tread closer to that depth even outside the short tunnel envelope.
+    Candidate loops may share a join cache for this trip, never across skills.
     """
     scope, epoch = state.world_scope(), ex._preempt_epoch
     if scope[0] != "overworld" or not nav_control.available(ex):
@@ -170,7 +175,8 @@ def walk_recorded_lava_route(
 
         endpoints = work_endpoints(component)
         if not endpoints and current in graph and current not in component:
-            component = _reachable(graph, current)
+            root = current
+            component = _reachable(graph, root)
             endpoints = work_endpoints(component)
     if not endpoints:
         return False
@@ -194,6 +200,17 @@ def walk_recorded_lava_route(
         if check_status is not None:
             check_status(status)
         return status, block_cell(feet_pos(status))
+
+    def plan_join(status, here, *, entry_only):
+        key = scope, here, root, entry_only
+        if join_cache is not None and key in join_cache:
+            card_hit("C-1144", "同一落脚格和矿网复用接回搜索结果，不为下个源重搜")
+            return join_cache[key]
+        goals = (entry,) if entry_only else component
+        path = _join_path(ex, feet_pos(status), goals, check_context)
+        if join_cache is not None:
+            join_cache[key] = path
+        return path
 
     def stop_on():
         check_context()
@@ -247,8 +264,7 @@ def walk_recorded_lava_route(
     if here not in component:
         # Surface starts must approach the actual entrance. Underground we can
         # rejoin the same shaft network at a nearby, verified side tread.
-        goals = (entry,) if entry is not None and here[1] >= entry[1] else component
-        join = _join_path(ex, feet_pos(status), goals, check_context)
+        join = plan_join(status, here, entry_only=entry is not None and here[1] >= entry[1])
         if (join is None and source is not None and entry is not None
                 and _steps_lower_bound(here, entry) > _JOIN_STEPS
                 and not lava_underground(state, ex)
@@ -261,7 +277,7 @@ def walk_recorded_lava_route(
             except (LandmarkRouteBlocked, NavRouteBlocked):
                 return False
             status, here = standing()
-            join = [] if here == entry else _join_path(ex, feet_pos(status), (entry,), check_context)
+            join = [] if here == entry else plan_join(status, here, entry_only=True)
             if join is None:
                 return False
             card_hit("C-1077", "从地表接近主井入口后复走旧矿道")

@@ -1396,6 +1396,41 @@ class PortalTests(unittest.TestCase):
         ex, state = world.session()
         return drive(BuildAndEnterPortal(**kwargs), ex, state), ex, state
 
+    def test_build_recovers_unsettled_start_or_steps_off_partial_footing(self):
+        for airborne in (True, False):
+            with self.subTest(airborne=airborne):
+                missing = _FRAME.at(0, 2)
+                repair = {p: "obsidian" for p in _FRAME.ring if p != missing}
+                world = NetherWorld(items={"obsidian": 1, "flint_and_steel": 1},
+                                    extra=repair, observed=repair)
+                world.queue("place", _place)
+                world.queue("interact", _activate(_FRAME))
+                ex, state = world.session()
+                status = world.status
+                if airborne:
+                    samples = iter((False, False))
+                    world.status = lambda timeout=10: {**status(timeout), "on_ground": next(samples, True)}
+                else:
+                    world.blocks[0, 63, 0] = "stone_slab"
+
+                steps = drive(BuildAndEnterPortal(build_only=True), ex, state)
+                if airborne:
+                    self.assertFalse(any(step["op"] == "move_to" for step in steps))
+                else:
+                    self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("move_to", [1, 64, 0]))
+                self.assertEqual(world.get_block(missing)["name"], "obsidian")
+                entry, = memo_for(state).active_portals(dimension="overworld")
+                self.assertIn(entry, (_FRAME.at(1, 1), _FRAME.at(2, 1)))
+                world.assert_exhausted()
+
+    def test_build_does_not_step_off_partial_footing_after_recent_hurt(self):
+        world = NetherWorld(extra={(0, 63, 0): "stone_slab"})
+        ex, state = world.session()
+        with patch.object(state, "get_recent_hurt", return_value={"source": "fall"}):
+            with self.assertRaisesRegex(Replan, "安全站位"):
+                drive(BuildAndEnterPortal(build_only=True), ex, state)
+        self.assertEqual(ex.acts, [])
+
     def test_casts_contained_portal_and_enters_without_mining_obsidian(self):
         self._cast_and_enter()
 
@@ -2148,12 +2183,12 @@ class PortalTests(unittest.TestCase):
 
 
 class PoolPortalTests(unittest.TestCase):
-    def test_far_underground_pool_is_dispatched_and_navigation_precedes_casting(self):
-        frame = Frame((30, -53, 1), "x")
+    def test_far_underground_pool_casts_after_a_partial_footing_waypoint(self):
+        frame = Frame((40, -53, 1), "x")
         sills = frame.ring[:2]
         left = sills[0]
-        floor_blocks = {(x, -53, z): "deepslate" for x in range(35) for z in (-2, -1, 0, 1)}
-        floor_blocks.update({(x, -52, -1): "deepslate" for x in (31, 32)})
+        floor_blocks = {(x, -53, z): "deepslate" for x in range(45) for z in (-2, -1, 0, 1)}
+        floor_blocks.update({(x, -52, -1): "deepslate" for x in (41, 42)})
         world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1},
                             extra={**floor_blocks, **dict.fromkeys(sills, "lava"),
                                    **dict.fromkeys(frame.ring[2:], "obsidian")},
@@ -2167,11 +2202,20 @@ class PoolPortalTests(unittest.TestCase):
         memo.record_seen("lava_source", "lava", left, dimension="overworld")
         self.assertFalse(BuildAndEnterPortal.blocked(state))
 
+        transit = []
+
         def move(x=None, z=None, *, pos, **kwargs):
-            if world.blocks.get(tuple(map(floor, pos))) == "nether_portal":
+            cell = tuple(map(floor, pos))
+            if world.blocks.get(cell) == "nether_portal":
                 return _arrive()(world, pos=pos)
-            self.assertNotIn(tuple(map(floor, pos)), sills)
-            return _move(world, x=x, z=z, pos=pos, **kwargs)
+            self.assertNotIn(cell, sills)
+            receipt = _move(world, x=x, z=z, pos=pos, **kwargs)
+            if not transit:
+                bx, by, bz = cell
+                self.assertGreater(dist(pos, left), 4)
+                world.blocks[bx, by - 1, bz] = "stone_slab"
+                transit.append(cell)
+            return receipt
 
         world.move_to = move
         self._script_sill_water(world, sills, then=(_activate(frame),))
@@ -2181,10 +2225,42 @@ class PoolPortalTests(unittest.TestCase):
         first_pour = next(i for i, step in enumerate(steps) if step["op"] == "interact")
         banks = [step["pos"] for step in steps[:first_pour]
                  if step.get("landmark") == "lava_source" and step["op"] == "move_to"]
-        self.assertLessEqual(dist(banks[-1], (31.5, -52.5, 1.5)), 4)
+        self.assertEqual(tuple(map(floor, banks[0])), transit[0])
+        self.assertGreaterEqual(len(banks), 2)
+        self.assertLessEqual(dist(banks[-1], (41.5, -52.5, 1.5)), 4)
         self.assertTrue(steps[-1]["advancement_confirmed"])
         self.assertEqual(state.count("water_bucket"), 1)
         world.assert_exhausted()
+
+    def test_pool_travel_rejects_water_damage_and_unsafe_final_bank(self):
+        for failure in ("water", "hurt", "bank"):
+            with self.subTest(failure=failure):
+                anchor = (40, 63, 0)
+                ground = {(x, 63, z): "stone" for x in range(45) for z in (-1, 0, 1)}
+                world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1},
+                                    extra={**ground, anchor: "lava"})
+                world.st["is_day"] = True
+                world.properties[anchor] = {"level": 0}
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_seen("lava_source", "lava", anchor)
+
+                def move(x=None, z=None, *, pos, **kwargs):
+                    receipt = _move(world, x=x, z=z, pos=pos, **kwargs)
+                    if failure == "water":
+                        world.st["in_water"] = True
+                    elif failure == "hurt":
+                        state.last_hurt_at += 1
+                    elif dist(pos, anchor) <= 4:
+                        bx, by, bz = map(floor, pos)
+                        world.blocks[bx, by - 1, bz] = "stone_slab"
+                    return receipt
+
+                world.move_to = move
+                with self.assertRaisesRegex(Replan, "岩浆池.*(避险|实底)"):
+                    drive(BuildAndEnterPortal(build_only=True), ex, state)
+                self.assertEqual(ex.acts, ["move_to"] * (2 if failure == "bank" else 1))
+                self.assertFalse(memo.is_blocked(anchor, category="landmark"))
 
     def test_blocked_underground_route_cools_the_pool_cluster(self):
         from mcagent.skills.nether_cast_access import approach_lava_pool

@@ -1012,12 +1012,14 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
         anchors = {entry.pos for entry in memo.query("lava_source", dimension=dimension)
                    if entry.block == "lava"}
         deep = (p for p in anchors if p[1] < SURFACE_LAVA_MIN_Y)
+        join_cache = {}
         for pos in sorted(deep, key=lambda p: eye_to_block_dist(state.st, p)):
             if (pos in tried or expedition_cooling(memo, pos)
                     or not can_depart_for_memo_lava(ex, state, state.st)):
                 continue
             if not (yield from walk_recorded_lava_route(
-                ex, state, pos, on_waypoint=lambda pose: sweep.collect(ex, state, pose, excluded=(pos,)),
+                ex, state, pos, join_cache=join_cache,
+                on_waypoint=lambda pose: sweep.collect(ex, state, pose, excluded=(pos,)),
             )):
                 continue
             card_hit("C-1077", "近处不够，沿矿道到台账地下岩浆点复核")

@@ -658,16 +658,22 @@ class SoakObserver:
             return
 
         if op == "dig" and (warning := res.get("warning")):
-            if (
-                warning == "no proper tool: block drops nothing"
-                and rec_obj.get("collect") is False
-                and (dug := bare(res.get("dug"))) in ("snow", "snow_block")
-            ):
+            discard_warning = warning == "no proper tool: block drops nothing" and rec_obj.get("collect") is False
+            dug = bare(res.get("dug"))
+            ignored = False
+            if discard_warning and dug in ("snow", "snow_block"):
+                ignored = True
                 if dug == "snow_block":
                     card_hit("C-1094", "清除雪块不拾取，免报无掉落的工具告警")
                 else:
                     card_hit("C-876", "清雪不拾取，免报无掉落的工具告警")
-            else:
+            elif discard_warning and skill.name == "night_shelter" and dug and isinstance(pos := rec_obj.get("pos"), list):
+                shelter = state.get_sealed_shelter()
+                if (shelter and shelter.get("kind") == "surface_box" and shelter.get("opening")
+                        and shelter["exit_plan"]["placed"].get(tuple(pos)) == dug):
+                    ignored = True
+                    card_hit("C-1171", "围盒拆除自放方块不拾取，免报无掉落的工具告警")
+            if not ignored:
                 self._report_incident(
                     code="DIG_TOOL_WARNING",
                     severity="P2",

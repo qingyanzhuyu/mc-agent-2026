@@ -31,6 +31,7 @@ from ..skills.t2_overworld import (
     fishing_bucket_ready, fishing_stance_safe, live_fish, observed_taming_target,
 )
 from ..skills.t3_biomes import KillNearSculkCatalyst, SilkTouchBeeNest
+from ..skills.world_memo import memo_for
 from .subgoals import tool_ready
 
 DIAMOND_DEFERRED_GOALS = frozenset({
@@ -102,6 +103,20 @@ def diamond_milestone_reached(state, completed_advs):
     return ("minecraft:story/mine_diamond" in completed_advs
             or "minecraft:story/mine_diamond" in state.completed_advancements
             or (not state.inventory_dirty and state.count("diamond") > 0))
+
+
+def diamond_pick_available(state):
+    return not state.inventory_dirty and any(name != "iron_pickaxe" for name, _, _ in iron_pick_entries(state))
+
+
+def observe_diamond_pick(state):
+    if diamond_pick_available(state):
+        memo_for(state).record_diamond_pick()
+
+
+def diamond_pick_earned(completed_advs, memo):
+    # Unlike iron_tools, the pick craft itself has no vanilla advancement.
+    return "prep_diamond_pickaxe" in completed_advs or memo.has_diamond_pick_history()
 
 
 def _side_landmark_requirements(goal, state):

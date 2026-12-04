@@ -156,11 +156,16 @@ def effective_include_stages(
 def _remaining_chain(
     goal: "GoalSpec", state: State, ledger_map: Mapping[str, "GoalSpec"],
     completed_advs: Collection[str], memo: WorldResourceMemo,
+    *, gear_prereq: str | None = None,
 ) -> list["GoalSpec"]:
     """依赖优先；合流前置只计一次，已满足的前置连同其上游跳过。"""
     goals_mod, _ = _loop_modules()
     seen: set[str] = set()
     chain: list["GoalSpec"] = []
+
+    if gear_prereq:
+        prep = goals_mod.gear_preparation_view(ledger_map[gear_prereq], state, completed_advs)
+        return [*_remaining_chain(prep, state, ledger_map, completed_advs, memo), goal]
 
     def _walk(node: "GoalSpec", *, is_root: bool = False) -> None:
         if node.id in seen:
@@ -317,6 +322,7 @@ def _objective_suspension(
     probe, state: State, goal: "GoalSpec", chain: Sequence["GoalSpec"], memo: WorldResourceMemo,
     status: dict, hub_suspensions: Mapping[str, Any],
     *, record_env_miss: bool = False,
+    focused: bool = False, gear_prereq: str | None = None,
 ) -> Optional[SuspendedGoalInfo]:
     from ..loop.objective_opportunities import objective_opportunity_reason
 
@@ -331,13 +337,15 @@ def _objective_suspension(
         return SuspendedGoalInfo(
             goal.id, goal.title, goal.score, f"health>={MIN_COMBAT_HEALTH:g}", "生命不足", reason,
         )
+    probe._autonomous_target = not focused
+    probe.target_goal = goal.id
     if (err := probe.blocked_targets(state, goal.id, refresh=False).get(goal.id)) is not None:
         return SuspendedGoalInfo(goal.id, goal.title, goal.score, err.wake_on, err.missing_predicate, str(err))
 
     def cannot_expand(reason: str) -> SuspendedGoalInfo:
         return SuspendedGoalInfo(goal.id, goal.title, goal.score, "", "no_tactical_skill", reason)
 
-    for node in reversed(chain):
+    for node in reversed(chain[:-1] if gear_prereq else chain):
         if info := _local_opportunity_suspension(
             goal, node, state, status, memo, completed_advs=probe.completed_advancements,
             record_env_miss=record_env_miss,
@@ -345,7 +353,6 @@ def _objective_suspension(
             return info
 
     goals_mod, _ = _loop_modules()
-    probe.target_goal = goal.id
     probe.active_goals = goals_mod.resolve_active_goals(probe.ledger, include_stages=probe.include_stages, target_goal=goal.id)
     skill, reason = probe.expand_objective_skill(state, record_env_miss=record_env_miss)
     # A survival-only fallback is not a step that advances this objective.
@@ -470,6 +477,7 @@ def collect_objective_candidates(
         SIDE_TRIP_MAX_S, diamond_armor_is_optional, diamond_goal_priority, diamond_milestone_reached,
         diamond_push_ready, post_iron_core_active, post_iron_core_priority, side_trip_estimate, underground_side_work,
     )
+    from ..loop.gear_rebuild import focus_gear_prerequisite
     from ..loop.goal_environment import goal_env_rank, goal_env_scope
     from ..loop.objective_opportunities import immediate_opportunity_ready
     from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
@@ -517,7 +525,10 @@ def collect_objective_candidates(
             g = iron_pick_restore_spec(g, state)
         if g.id in exclude_goals or goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
             continue
-        if not goals_mod.goal_opportunity_available(
+        gear = focus_gear_prerequisite(g, state, memo, completed_advs) if g.id in focused else None
+        if gear not in ledger_map:
+            gear = None
+        if not gear and not goals_mod.goal_opportunity_available(
             g, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
         ):
             if info := _unscouted_lava_suspension(g, state, status, memo):
@@ -525,7 +536,9 @@ def collect_objective_candidates(
             continue
         if g.id not in focused and goals_mod.goal_defers_to_smelting(g, state, completed_advs):
             continue
-        chain = _remaining_chain(g, state, ledger_map, completed_advs, memo)
+        if g.id == "prep_diamond_pickaxe" and g.id in focused:
+            g = goals_mod.gear_preparation_view(g, state, completed_advs)
+        chain = _remaining_chain(g, state, ledger_map, completed_advs, memo, gear_prereq=gear)
         if armor_is_fallback and any(node.id == FULL_DIAMOND_ARMOR for node in chain):
             continue  # The tactical recovery queue owns optional armor, not a persistent objective.
         estimate = side_trip_estimate(
@@ -537,7 +550,7 @@ def collect_objective_candidates(
             card_hit("C-1082", f"{g.id} 不进入支线菜单：{estimate}")
             suspended.append(SuspendedGoalInfo(g.id, g.title, g.score, "", "side_trip_not_ready", estimate))
             continue
-        if info := _side_target_suspension(g, chain, state, status, memo, completed_advs=completed_advs):
+        if not gear and (info := _side_target_suspension(g, chain, state, status, memo, completed_advs=completed_advs)):
             suspended.append(info)
             continue
         if any(not goals_mod.goal_opportunity_available(
@@ -553,7 +566,8 @@ def collect_objective_candidates(
             for node in chain
         ):
             continue
-        if (info := _objective_suspension(probe, state, g, chain, memo, status, susp_hub_map)) is not None:
+        if (info := _objective_suspension(probe, state, g, chain, memo, status, susp_hub_map,
+                                         focused=bool(focus_goals), gear_prereq=gear)) is not None:
             card_hit("C-291", g.id)
             suspended.append(info)
             continue
@@ -751,6 +765,7 @@ def resolve_objective(
         FULL_DIAMOND_ARMOR, diamond_armor_is_optional, diamond_milestone_reached, diamond_push_ready,
         post_iron_core_active,
     )
+    from ..loop.gear_rebuild import focus_gear_prerequisite
     from ..loop.pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 
     if errs := _choice_shape_errors(obj):
@@ -794,18 +809,24 @@ def resolve_objective(
     memo = memo_for(state)
     status = state.snapshot()
     goal = goal.for_state(state)
-    if not goals_mod.goal_opportunity_available(
+    focused = goal_id in goals_mod.normalize_goal_ids(focus_goals)
+    if focused and goal_id == "prep_diamond_pickaxe":
+        goal = goals_mod.gear_preparation_view(goal, state, completed_advs)
+    gear = focus_gear_prerequisite(goal, state, memo, completed_advs) if focused else None
+    if gear not in ledger_map:
+        gear = None
+    if not gear and not goals_mod.goal_opportunity_available(
         goal, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
     ):
         if info := _unscouted_lava_suspension(goal, state, status, memo):
             return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
         missing = f"触发物资 {list(goal.prereq_items)}" if goal.requires_prereq_items_to_plan else "启动机会或物资"
         return None, [f"目标 {goal_id} 尚缺{missing}，请改选其他目标"]
-    chain = _remaining_chain(goal, state, ledger_map, completed_advs, memo)
+    chain = _remaining_chain(goal, state, ledger_map, completed_advs, memo, gear_prereq=gear)
     if (not focus_goals and diamond_armor_is_optional(state, completed_advs)
             and any(node.id == FULL_DIAMOND_ARMOR for node in chain)):
         return None, [f"目标 {goal_id} 需要零分钻甲，由战术兜底排序派发"]
-    if info := _side_target_suspension(goal, chain, state, status, memo, completed_advs=completed_advs):
+    if not gear and (info := _side_target_suspension(goal, chain, state, status, memo, completed_advs=completed_advs)):
         return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
     if any(not goals_mod.goal_opportunity_available(
         node, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
@@ -817,6 +838,7 @@ def resolve_objective(
     probe._allow_diamond_prereqs = bool(focus_goals)
     if info := _objective_suspension(
         probe, state, goal, chain, memo, status, hub_suspensions or {}, record_env_miss=record_env_miss,
+        focused=bool(focus_goals), gear_prereq=gear,
     ):
         from ..loop.context import scrub_sensitive_text
 
