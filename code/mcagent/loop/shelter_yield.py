@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
+from math import floor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..cardhit import card_hit
 from ..skills.spawn_shelter import BuildSpawnShelter
+from ..skills.night_refuge import mine_refuge_route
+from ..skills.world_memo import memo_for
 from .goals import GoalSpec, is_goal_achieved
 
 if TYPE_CHECKING:
@@ -28,7 +31,32 @@ class DayShelterYield:
         self._clock = clock
         self._hold: _Hold | None = None
         self._last_failure: tuple[State, float, bool] | None = None
-        self.attempt: tuple[BuildSpawnShelter, State] | None = None
+        self.attempt: tuple[BuildSpawnShelter, State, tuple] | None = None
+        self._site_missed_once: set[tuple] = set()
+        self._site_holds: dict[tuple, float] = {}
+
+    @staticmethod
+    def _site(state: State) -> tuple:
+        x, _, z = state.pos
+        return state, state.world_scope(), floor(x / 16), floor(z / 16)
+
+    def begin(self, skill: BuildSpawnShelter, state: State) -> None:
+        self.attempt = skill, state, self._site(state)
+
+    def suspended(self, state: State) -> bool:
+        if state.st.get("pos") is None:
+            return False
+        if (memo_for(state).get_respawn_bed() is not None
+                or mine_refuge_route(state, state.st, radius=64)):
+            card_hit("C-1343", "并入 C-1271：已有绑定床或 64 格内有可用旧矿道，白天不再造棚")
+            return True
+        site = self._site(state)
+        if (until := self._site_holds.get(site)) is not None:
+            if self._clock() < until:
+                card_hit("C-1343", "并入 C-1271：同区建棚连败，300 秒内让位于生产作业")
+                return True
+            del self._site_holds[site]
+        return False
 
     def active(self, state: State, advancements: Collection[str]) -> bool:
         hold = self._hold
@@ -46,11 +74,19 @@ class DayShelterYield:
         attempt, self.attempt = self.attempt, None
         if attempt is None:
             return
-        built, state = attempt
+        built, state, site = attempt
         if skill_name != built.name or (skill is not None and skill is not built):
             return
         if session_interrupted and built.near_complete_only:
             return
+        if ok:
+            self._site_missed_once.discard(site)
+            self._site_holds.pop(site, None)
+        elif site in self._site_missed_once:
+            self._site_missed_once.remove(site)
+            self._site_holds[site] = self._clock() + 300
+        else:
+            self._site_missed_once.add(site)
         if ok:
             self._last_failure = None
             return

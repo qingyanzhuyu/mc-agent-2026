@@ -16,7 +16,7 @@ from mcagent.skills.mine_return import _climb_out_stairs, is_underground_in_mine
 from mcagent.skills.reach_check import log_base_stance
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import can_reach_block, eye_to_block_dist
-from mcagent.skills.surface_return import observe_surface_return, remember_underground
+from mcagent.skills.surface_return import is_underground, observe_surface_return, remember_underground
 from mcagent.skills.t2_overworld import HarvestHoneyAndWax
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
@@ -235,9 +235,12 @@ class WoodStockFallbackTests(unittest.TestCase):
         self.assertIsNone(self.planner.rules.environment_block("acq:wood"))
         self.now += 180
         self.assertNotEqual(self._choose(pos=(16.5, 69, 0.5), cobblestone=2).reason, _WOOD_STOCK)
+        # A parked surface route permits bounded local work without releasing the underground gate.
         waiting = self._choose(pos=(16.5, 78, 0.5))
-        self.assertIsNone(waiting.skill)
-        self.assertTrue(waiting.env_stalled)
+        self.assertEqual(waiting.skill.name, "idle_ore")
+        self.assertTrue(waiting.filler)
+        self.assertTrue(waiting.objective_deferred)
+        self.assertTrue(is_underground(self.state))
         self.world.blocks[16, 77, 0] = "grass_block"
         observe_surface_return(self.ex, self.state)
         self.assertEqual(self._choose().reason, _WOOD_STOCK)

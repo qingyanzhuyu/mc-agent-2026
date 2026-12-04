@@ -117,7 +117,7 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         decision = self._select(planner)
         self.assertEqual(decision.source, "llm", self.calls)
         self.assertIsInstance(decision.skill, SmeltIron)
-        self.assertEqual(decision.skill.args, {"count": 2, "async_lease": False, "collect_only": False})
+        self.assertEqual(decision.skill.args, {"count": 2, "async_lease": False, "collect_only": False, "stock_only": False})
 
     def test_rule_only_switches_are_hidden_and_rejected_by_tactical_choice(self) -> None:
         for cls, param in (
@@ -275,7 +275,9 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self._stocked_night_mine()
         planner = self._planner()
         with patch.object(planner.rules, "choose", return_value=PlanDecision(None, "idle", "无战术技能")):
-            self.assertIsNone(self._select(planner).skill)
+            first = self._select(planner)
+            self.assertTrue(first.filler)
+            self.assertEqual(first.skill.name, "idle_ore")
         self.assertEqual(len(self.prompts), 1)
 
         decision = self._select(planner)

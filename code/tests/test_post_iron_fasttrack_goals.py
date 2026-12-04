@@ -133,18 +133,37 @@ class PostIronFastTrackTests(unittest.TestCase):
         self.assertIn("iron_tools", {row.goal_id for row in candidates})
         self.assertNotIn(_ARMOR.id, {row.goal_id for row in candidates})
 
-    def test_iron_boots_cannot_spend_the_first_pickaxe_budget(self):
-        planner = self.planner("iron_tools", "obtain_armor", completed=(_IRON_TOOLS,)).for_objective(_ARMOR.id)
-        _, state = self.world({"iron_ingot": 6, "stick": 2}).session()
+    def test_first_boots_can_score_before_a_first_pick_if_both_recipes_are_not_funded(self):
+        for ingots in (4, 5, 6):
+            with self.subTest(ingots=ingots):
+                planner = self.planner("iron_tools", "obtain_armor", "deflect_arrow")
+                world = self.world({"iron_ingot": ingots, "stick": 2, "oak_planks": 6, "crafting_table": 1})
+                state = self.craft(planner, world, "iron_boots", {"iron_ingot": 4})
+                self.assertTrue(is_goal_achieved(_ARMOR, state))
+                self.assertEqual(state.count("iron_ingot"), ingots - 4)
+                self.assertEqual(state.count("iron_pickaxe"), 0)
 
-        # A past advancement does not replace a lost pickaxe.
-        ranked = rank_actionable_goals(
-            state, planner.active_goals, completed_advs=planner.completed_advancements, target_goal=_ARMOR.id,
-        )
-        self.assertNotIn(_ARMOR.id, {step.root_goal.id for step in ranked})
-        _, state = self.world({"iron_ingot": 7, "stick": 2}).session()
-        skill = self.assert_next_skill(planner, state, "craft_iron_gear")
-        self.assertEqual(skill.args["item"], "iron_boots")
+        planner = self.planner("iron_tools", "obtain_armor")
+        world = self.world({"iron_ingot": 7, "stick": 2, "crafting_table": 1})
+        restored = self.craft(planner, world, "iron_pickaxe", {"iron_ingot": 3, "stick": 2})
+        self.assertEqual(restored.count("iron_ingot"), 4)
+        self.assertFalse(is_goal_achieved(_ARMOR, restored))
+
+    def test_focused_armor_restores_a_lost_iron_pick_before_spending_that_stock(self):
+        planner = self.planner("iron_tools", "obtain_armor", completed=(_IRON_TOOLS,)).for_objective(_ARMOR.id)
+        for ingots in (6, 7, 8):
+            with self.subTest(ingots=ingots):
+                _, state = self.world({"iron_ingot": ingots, "stick": 2, "crafting_table": 1}).session()
+                state.completed_advancements.add(_IRON_TOOLS)
+                ranked = planner._rank(state)
+                self.assertEqual(ranked[0].step_goal.id, "iron_tools")
+                self.assertEqual(ranked[0].step_goal.score, 0)
+                skill = self.assert_next_skill(planner, state, "craft_iron_gear")
+                self.assertEqual(skill.args["item"], "iron_pickaxe")
+
+        _, restored = self.world({"iron_ingot": 5, "iron_pickaxe": 1, "crafting_table": 1}).session()
+        restored.completed_advancements.add(_IRON_TOOLS)
+        self.assertEqual(self.assert_next_skill(planner, restored, "craft_iron_gear").args["item"], "iron_helmet")
 
     def test_first_pickaxe_then_helmet_without_waiting_for_bucket_kit(self):
         planner = self.planner("iron_tools", "obtain_armor")

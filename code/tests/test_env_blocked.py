@@ -225,8 +225,9 @@ class EnvironmentBlockTests(unittest.TestCase):
             self.assertEqual(result.skills_replan, 0)
             self.assertEqual(planner.rules.ep_goal_fails, {})
             self.assertEqual(rows[-1]["environment_blocked_goals"], {"tools": _no_iron().evidence()})
-            self.assertEqual(rows[-2]["outcome"], "env_blocked")
-            self.assertEqual(rows[-2]["environment"]["searched_volume"], "半径 64")
+            end, = (row for row in rows if row["event"] == "skill_end")
+            self.assertEqual(end["outcome"], "env_blocked")
+            self.assertEqual(end["environment"]["searched_volume"], "半径 64")
             tickets = [json.loads(p.read_text(encoding="utf-8")) for p in Path(run_dir).glob("incidents/*.json")]
             self.assertEqual([ticket["fingerprint"] for ticket in tickets], ["GOAL_MISS:shelter"])
 

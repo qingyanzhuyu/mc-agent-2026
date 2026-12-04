@@ -5,7 +5,7 @@ from unittest.mock import patch
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import rec
-from mcagent.skills.camp_base import ManageCampChest
+from mcagent.skills.camp_base import ManageCampChest, stash_in_diamond_shaft
 from mcagent.skills.camp_plan import INTERACT_EYE_REACH
 from mcagent.skills.camp_field import _field_sites, pressure_chests
 from mcagent.skills.iron_gear import CraftCopperGear
@@ -91,6 +91,25 @@ class PlacementRetryTests(unittest.TestCase):
         self.assertEqual(world.blocks[far], "crafting_table")
         self.assertTrue(world.containers[near])
         self.assertNotIn((0, 64, -1), world.blocks)
+
+    def test_shaft_stash_respects_the_route_and_preserves_the_openable_chest_site(self):
+        near, far = (0, 64, 1), (0, 64, 2)
+        tunnel = {(x, y, z): "bedrock" for x in (-1, 0, 1) for y in range(63, 67)
+                  for z in range(-2, 4) if x or y in (63, 66) or z in (-2, 3)}
+        for protected in ({far}, set()):
+            with self.subTest(protected=protected):
+                world, ex, state = self.field(tunnel)
+                del world.items["chest"]
+                state.set_inventory(world.inventory())
+
+                drive(stash_in_diamond_shaft(ex, state, protected=protected, shaft=(0, 64, 0)), ex)
+
+                if protected:
+                    self.assertEqual(ex.acts, [])
+                else:
+                    self.assertEqual(world.blocks[far], "crafting_table")
+                    self.assertTrue(world.containers[near])
+                    self.assertNotIn("move_to", ex.acts)
 
     def test_field_stash_leaves_the_only_chest_site_unused_when_a_table_is_needed(self):
         side = (1, 64, 1)

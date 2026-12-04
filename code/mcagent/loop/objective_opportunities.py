@@ -17,8 +17,9 @@ from ..skills.combat_scene import (
 )
 from ..skills.enchant import _enchant_crafts, _enchant_input, known_enchanting_table
 from ..skills.enchant_lapis import enchant_lapis_ores
+from ..skills.first_hunt import first_hunt_hint
 from ..skills.iron import SmeltIron
-from ..skills.iron_gear import FIRST_IRON_HELMET_INGOTS, first_iron_helmet_due
+from ..skills.iron_gear import first_pick_and_armor_funded, opening_iron_armor
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import AIR, bare
 from ..skills.lodestone import AttuneLodestone, lodestone_chest_supply, lodestone_inputs_ready
@@ -26,10 +27,10 @@ from ..skills.mine_return import _ceiling_cells, is_in_known_mine
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.observations import CachedTerrain
 from ..skills.ore_ledger import query_harvestable_memo_ores
-from ..skills.pick_budget import iron_pick_count, iron_pick_reserve
+from ..skills.pick_budget import iron_pick_count
 from ..skills.sightline import block_cell, block_center, feet_pos
 from ..skills.surface_return import is_underground
-from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target
+from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target, nearby_village_bed
 from ..skills.survival_farm import (
     BreedAnimal, PlantSeed, breeding_flock_anchor, can_feed_species,
 )
@@ -344,7 +345,7 @@ def immediate_opportunity_ready(
             origin = feet_pos(status)
         except Replan:
             return False
-        return early or bool(_held_bed(state) or _wool_bed(state)) or any(
+        return early or bool(_held_bed(state) or _wool_bed(state) or nearby_village_bed(state)) or any(
             math.dist(origin, block_center(pos)) <= 6
             and not memo.is_blocked(pos, dimension="overworld", category="station")
             for pos in memo.stations("bed", dimension="overworld")
@@ -523,6 +524,9 @@ def local_opportunity_reason(
             return ""
         return "附近的成对动物缺少对应饲料" if has_pair else BREED_PAIR_MISSING
 
+    target = bare(goal.args_dict.get("target", "any"))
+    if first_hunt_hint(state, status, target):
+        return ""
     nearest = status.get("nearest_hostile") or {}
     dist = nearest.get("dist")
     if origin is None or type(dist) not in (int, float) or not 0 <= dist <= 10.5:
@@ -531,7 +535,6 @@ def local_opportunity_reason(
         allowed = _allowed_vanilla_hostiles()
     except Replan as exc:
         return str(exc)
-    target = bare(goal.args_dict.get("target", "any"))
 
     def allowed_name(name: str) -> bool:
         return name in allowed and (name != "creeper" if target == "any" else name == target)
@@ -561,12 +564,17 @@ def opening_score_ready(goal, step, state, status, memo, completed_advs):
     """Prefer a bounded, actionable scoring step over a first diamond trip, never wait for one."""
     gid = goal.id
     if (gid not in OPENING_SCORE_GOALS or step.id != gid or state.inventory_dirty
-            or not iron_pick_count(state) or diamond_milestone_reached(state, completed_advs)):
+            or diamond_milestone_reached(state, completed_advs)):
         return False
     if gid == "obtain_armor":
-        return (goal.skill == "craft_iron_gear" and first_iron_helmet_due(state, completed_advs)
-                and (state.count("iron_ingot") >= FIRST_IRON_HELMET_INGOTS + iron_pick_reserve(state, "iron_ingot")
-                     or opening_iron_nearby(state)))
+        armor = opening_iron_armor(state, completed_advs)
+        return (goal.skill == "craft_iron_gear" and armor is not None
+                and not first_pick_and_armor_funded(state, armor[1])
+                and (state.count("iron_ingot") >= armor[1] or opening_iron_nearby(state)))
+    if gid == "kill_a_mob" and first_hunt_hint(state, status, bare(goal.args_dict.get("target", "any"))):
+        return True
+    if not iron_pick_count(state):
+        return False
     if gid == "plant_seed":
         return (bare(status.get("dimension")) == "overworld" and not is_underground(state)
                 and not is_night_shelter_window(status)

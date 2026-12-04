@@ -35,10 +35,11 @@ from ..skills.combat_eval import (
     RELOG_ESCAPE_RADIUS, RELOG_HOSTILE_RADIUS, HostileRelog, observe_active_relog_hostiles,
     should_relog_clear_hostiles,
 )
+from ..skills.diamond import MineDiamond, protects_diamond_trip
 from ..skills.enchant import enchant_book_material_needs
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
-from ..skills.items import bare, is_safe_solid_floor
+from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, is_safe_solid_floor
 from ..skills.landmark_nav import SURFACE_LAVA_MIN_Y, LandmarkTravelPaused, pending_landmark_route
 from ..skills.iron_lava import survey_lava_stance
 from ..skills.mine_return import _natural_mine_roof, death_mine_route, is_in_known_mine, observe_mine_exit_recovery
@@ -59,6 +60,7 @@ from ..skills.surface_return import (
     confirmed_surface, is_underground, observe_surface_return, reset_pending_return, surface_return_hold,
 )
 from ..skills.survival_food import GatherFood
+from ..skills.tunnel_seal import tunnel_hostile_isolated
 from ..skills.voxel_cache import get_block_snapshot
 from ..skills.world_memo import (
     BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, PUMPKIN_BLOCKS, SIGN_BLOCKS,
@@ -195,6 +197,7 @@ _RADAR_SECONDARY_STRUCTURES = frozenset({
 _RADAR_BIOME_TAGS = _RADAR_SECONDARY_STRUCTURES | frozenset(BIOME_BLOCK_FINGERPRINTS) | {"pale_garden"}
 _RADAR_WATER_TAGS: dict[str, tuple[str, ...]] = {"water": ()}
 _RADAR_LAVA_TAGS: dict[str, tuple[str, ...]] = {"lava": (), "lava_cauldron": ()}
+_RADAR_COAL_TAGS: dict[str, tuple[str, ...]] = {"coal_ore": (), "deepslate_coal_ore": ()}
 
 # 沿途低频增量扫描：高价值机会实体白名单
 _ROADSIDE_OPPORTUNITY_ENTITIES: tuple[str, ...] = (
@@ -285,6 +288,7 @@ class MainLoop:
         self.executor = executor
         self.planner = planner
         if isinstance(planner, CampaignPlanner):
+            planner.enable_background_skill_choice()
             planner.rules.station_client = client
             planner.rules._food_search.on_relocate_none = getattr(observer, "on_relocate_none", None)
         self.config = config or LoopConfig(mode=planner.mode)
@@ -333,6 +337,7 @@ class MainLoop:
         self._tier3_abandoned_by_site: dict[tuple[_WorldScope, Cell, str], set[str]] = {}
         self._tier3_env_idle_since: Optional[float] = None
         self._tier3_last_escape_at: float = -math.inf
+        self._last_idle_reason: tuple[str, float] | None = None
         self._checkpoint_achieved_goals: set[str] = set()
         self._checkpoint_lease_signature: tuple[tuple, ...] = ()
         self._checkpoint_revision = 0
@@ -343,7 +348,7 @@ class MainLoop:
             str(self.state.st.get("dimension") or "overworld") if self.state.st else None
         )
         self._radar_pending: Future | None = None
-        self._radar_scanned: tuple[set[_RadarCell], ...] = (set(), set(), set(), set())
+        self._radar_scanned: tuple[set[_RadarCell], ...] = (set(), set(), set(), set(), set())
         self._radar_scope: tuple[str, int, int] | None = None
         self._radar_pos: tuple[float, float, float] | None = None
         self._radar_dist = 0.0
@@ -359,6 +364,8 @@ class MainLoop:
         self._relog_escape_chunk: Optional[tuple[str, int, int]] = None
         self._relog_escape_failure: Optional[tuple[float, tuple[str, int, int]]] = None
         self._relog_return_idle: tuple[tuple[tuple[str, int, int], int], float] | None = None
+        self._relog_cover: Skill | None = None
+        self._relog_cover_after: dict[tuple[str, int, int], float] = {}
 
     def _recover_stuck_busy_session(self) -> bool:
         """连续多次 /stop 仍未释放服务端 busy 锁时，执行 /disconnect + 重连自愈，防整场僵死。"""
@@ -430,6 +437,8 @@ class MainLoop:
             return False  # Use the observed L5 response before a logout/rejoin workaround.
         if isinstance(active_skill, EmergencyEscape) and active_skill.defending_against_hostile:
             return False  # Do not relog between equipping, striking and taking cover.
+        if isinstance(active_skill, NightShelter) and active_skill.local_cover:
+            return False  # Never reconnect between an excavation and placing its cover.
         if active_skill is None and (stalled_counter_target(self.state, self.client) is not None
                                      or stalled_flee_ready(self.state, self.client)):
             escape_cls = self.planner.registry.get("emergency_escape")
@@ -463,6 +472,9 @@ class MainLoop:
             return False
         if mine_transition_relog_protected(self.state, st):
             card_hit("C-646", "矿道拆封或待复核开凿时留在原矿段，跳过清怪重连")
+            return False
+        if self.state.tunnel_seal is not None and tunnel_hostile_isolated(self.state, st, self.client):
+            card_hit("C-1343", "原 C-1315：双格封道已隔离敌怪，省去清怪重连")
             return False
         pos = self._pos_tuple(st)
         if pos is None:
@@ -512,6 +524,10 @@ class MainLoop:
             if trigger.threat == "phantom" and now < self._relog_phantom_after.get(chunk, -math.inf):
                 card_hit("C-426", "同区块幻翼仍在退避期，跳过清怪重连")
                 return False
+            cover = None
+            if (isinstance(self.planner, CampaignPlanner) and not physical_hazard
+                    and now >= self._relog_cover_after.get(chunk, -math.inf)):
+                cover = self.planner.plan_relog_cover(self.state)
             # Only called between synchronous Executor actions. /stop also releases held controls.
             self.executor.stop(raise_on_error=True)
         except ApiError as e:
@@ -520,6 +536,8 @@ class MainLoop:
             return False  # No confirmed threat/lock release; leave existing safety policy in charge.
 
         if active_skill is not None:
+            if isinstance(active_skill, MineDiamond):
+                active_skill.remember_danger_interruption(self.state)
             active_skill.abort()
             self.planner.release_skill_materials()
             self._save_checkpoint_if_configured(only_if_leases_changed=True)
@@ -531,6 +549,10 @@ class MainLoop:
                         if e.kind == FATAL:
                             raise
                 self.observer.on_skill_end(active_skill, "safety_preempted", self.state)
+        if cover is not None:
+            self._relog_cover_after[chunk] = now + _RELOG_COOLDOWN_S
+            self._relog_cover = cover
+            return True
         if oscillating_flee and not escape_failed and trigger.reason == "escape_failed":
             card_hit("C-764", "区域逃生退避期间复核敌情与落脚后启动清怪重连")
         if return_stalled and not (escape_failed or oscillating_flee) and trigger.reason == "escape_failed":
@@ -1380,6 +1402,10 @@ class MainLoop:
                 else:
                     lava_leads_without_access = bool(sources)
                     lanes = (*lanes, _RADAR_LAVA_TAGS)
+        if (dim == "overworld" and not self.state.inventory_dirty
+                and self.state.count("coal") + self.state.count("charcoal") < 2
+                and best_pickaxe(self.state) in STONE_OR_BETTER_PICKS):
+            lanes = (*lanes, *((None,) * (4 - len(lanes))), _RADAR_COAL_TAGS)
         if all(not tags or cell in scanned for tags, scanned in zip(lanes, self._radar_scanned)):
             if (
                 prev is not None
@@ -1421,6 +1447,7 @@ class MainLoop:
         if changed_layer:
             card_hit("C-332", "切换 Y 层后启动未扫网格的 128 格雷达")
         future = self._radar_pending = Future()
+        coal_radius = min(radius, 48) if is_underground(self.state) else radius
 
         def scan() -> None:
             scans = []
@@ -1443,6 +1470,9 @@ class MainLoop:
                         if buried_lava_ignored:
                             card_hit("C-1334", "深层已记站位不阻断地表岩浆远扫")
                         payload = self._read_roadside_blocks(find_blocks, list(tags), radius, 64)
+                    elif tags is _RADAR_COAL_TAGS:
+                        card_hit("C-1343", "原 C-1316：独立扫描煤矿并记入暴露矿石台账")
+                        payload = self._read_roadside_blocks(find_blocks, list(tags), coal_radius, 48)
                     else:
                         if i:
                             card_hit("C-304", "同一后台雷达续发独立的次级请求")
@@ -1887,6 +1917,7 @@ class MainLoop:
                                           force_network=force_network)
             except ApiError as e:
                 self._end_dispatch_idle("observation_unavailable")
+                self._log_idle_reason(f"observation:{e.code}")
                 if e.code in SESSION_CODES or e.code == "not_ready":
                     self._failure_tier_scope = None
                 if e.code == "not_ready":
@@ -1926,6 +1957,7 @@ class MainLoop:
     ) -> bool:
         """仅在真实死亡恢复后返回 True；非致命恢复失败留给下一拍。"""
         self._end_dispatch_idle("session_recovery")
+        self._log_idle_reason(f"session_recovery:{initial_err.code if initial_err else 'pending'}")
         self._failure_tier_scope = None
         self._fast_fail_streak = None
         self._canopy_recovery.reset()
@@ -2306,6 +2338,17 @@ class MainLoop:
         if (finish := getattr(self.observer, "end_dispatch_idle", None)) is not None:
             finish(self.state, reason)
 
+    def _log_idle_reason(self, reason: str, *, detail: str = "") -> None:
+        now = self._clock()
+        previous = self._last_idle_reason
+        if previous is not None and previous[0] == reason and now - previous[1] < 15:
+            return
+        self._last_idle_reason = reason, now
+        card_hit("C-1343", f"原 C-1315：无技能拍记录空转原因 {reason}")
+        self.log(f"[loop] 空转原因 {reason}: {detail}")
+        if (emit := getattr(self.observer, "on_idle_reason", None)) is not None:
+            emit(reason, detail)
+
     def _observe_dispatch_idle(self, decision: PlanDecision, last_env_scope: Optional[str]) -> None:
         observe = getattr(self.observer, "on_dispatch_idle", None)
         if observe is None:
@@ -2552,6 +2595,9 @@ class MainLoop:
                     chunk, self._relog_escape_chunk = self._relog_escape_chunk, None
                     if chunk == self._relog_chunk():
                         decision = self.planner.plan_relog_escape(self.state)
+                elif self._relog_cover is not None:
+                    cover, self._relog_cover = self._relog_cover, None
+                    decision = PlanDecision(cover, "rule", "清怪重连前先尝试就地封口", safety_escape=True)
                 elif self._maybe_relog_clear_hostiles():
                     force_observation = True
                     continue
@@ -2573,6 +2619,7 @@ class MainLoop:
                 if decision.skill is None:
                     if decision.safety_escape:
                         self._end_dispatch_idle("safety_escape")
+                        self._log_idle_reason("safety_wait", detail=decision.reason)
                         self._idle_spin_count = 0
                         if self.config.idle_sleep_s == 0:
                             stop_reason = f"idle:{decision.reason}"
@@ -2708,6 +2755,10 @@ class MainLoop:
                             decision = self.planner._choose_idle_filler(self.state, decision) or decision
                     if decision.skill is None:
                         self._track_relog_return_idle()
+                        scheduler = getattr(self.planner, "scheduler", None)
+                        reason = ("model_pending" if scheduler and scheduler.has_pending()
+                                  else decision.idle_wake_on or "no_dispatch")
+                        self._log_idle_reason(reason, detail=decision.reason)
                         self._observe_dispatch_idle(decision, last_env_scope)
                         observe_mine_exit_recovery(self.executor, self.state)
                         self._maybe_radar_scan(idle=True)
@@ -2769,6 +2820,7 @@ class MainLoop:
                 filled_gap = decision.filler
 
                 active_skill = decision.skill
+                self._last_idle_reason = None
                 self._relog_return_idle = None
                 filler_site = idle_filler_site(self.state, active_skill) if decision.filler else None
                 if active_skill.shaft_redirect:
@@ -2824,7 +2876,8 @@ class MainLoop:
                 deadline = None
                 if decision.filler:
                     remaining = decision.cooldown_remaining_s
-                    deadline = skill_t0 + (FILLER_BUDGET_S if remaining is None else min(FILLER_BUDGET_S, remaining))
+                    filler_budget = min(FILLER_BUDGET_S, decision.work_budget_s or FILLER_BUDGET_S)
+                    deadline = skill_t0 + (filler_budget if remaining is None else min(filler_budget, remaining))
                 retry_delay = 0.0
                 goal_reached_now = False
                 skill_done = False
@@ -2885,6 +2938,10 @@ class MainLoop:
                         elif (decision.objective is not None and decision.objective.side_trip_core_floor is not None
                               and isinstance(self.planner, CampaignPlanner)):
                             review = self.planner.side_trip_interrupt(self.state, decision)
+                            if (review not in (None, "side_trip_timeout")
+                                    and protects_diamond_trip(self.state, active_skill)):
+                                card_hit("C-1343", f"原 C-1330：深井采钻未收工，推迟战略中断 {review}")
+                                review = None
                         if review is not None:
                             if self.observer is not None and self.observer.tape is not None:
                                 self.observer.tape.end_skill_slice()

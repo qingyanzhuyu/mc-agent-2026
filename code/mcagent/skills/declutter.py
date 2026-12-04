@@ -53,6 +53,7 @@ _AGGRESSIVE_KEEP = {**_KEEP, **dict.fromkeys(_KEEP_FOUR, 0), **_EMERGENCY_MINING
 _POST_IRON_RAW_COPPER_KEEP = 16
 _BRIDGE_STONE = ("cobblestone", "cobbled_deepslate")
 BULK_BUILDING = frozenset((*_BRIDGE_STONE, "dirt"))
+SHAFT_SEAL_CARRY = {"cobblestone": 12, "cobbled_deepslate": 8, "dirt": 16}
 _BRIDGE_OFFCUT = 16
 _EMERGENCY_TOOL_ORDERS = (PICKAXE_ORDER, AXE_ORDER, SWORD_ORDER)
 _LOW_TIER_TOOLS = frozenset(name for order in _EMERGENCY_TOOL_ORDERS for name in order
@@ -184,6 +185,7 @@ def note_emergency_drop(state: State, item: str, count: int) -> None:
 
 def select_junk(
     state: State, reservations: ReservationBook | None = None, *, aggressive: bool = False,
+    shaft_seal: bool = False,
 ) -> list[tuple[str, int]]:
     """Return name-addressed drops within the explicit allowlist and carry quotas."""
     from ..loop.reserve import reserved_item_counts
@@ -246,6 +248,9 @@ def select_junk(
         for item in masonry:
             if item not in quotas and (qty := free.get(item, 0)) > 0:
                 plan.append((item, qty))
+    if shaft_seal:
+        plan = [(item, surplus) for item, qty in plan
+                if (surplus := min(qty, max(0, free[item] - SHAFT_SEAL_CARRY.get(item, 0))))]
     # Prefer clearing whole item names over partial drops which may not free a slot.
     plan.sort(key=lambda row: (row[1] != totals[row[0]], row[1]))
     return plan
@@ -472,7 +477,7 @@ def _leave_pickup_site(ex: Executor, state: State, *, scope: _WorldScope, epoch:
 def drop_junk_in_place(
     ex: Executor, state: State, *, target_slots: int, protected: Collection[str] = (), aggressive: bool = False,
     allow_recent_pickup: bool = False, relocate_on_pickup: bool = False,
-    allow_emergency_bypass: bool = True, stop_on=None,
+    allow_emergency_bypass: bool = True, stop_on=None, shaft_seal: bool = False,
 ):
     """Drop surplus within carry quotas; urgent clears can bypass the lock for other items."""
     scope, epoch = state.world_scope(), ex._preempt_epoch
@@ -483,14 +488,19 @@ def drop_junk_in_place(
     attempted = set()
     avoid_first = set()
     aimed = False
-    while slots is not None and slots < target_slots:
-        if state.world_scope() != scope or ex._preempt_epoch != epoch:
+
+    def check_context():
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch or (shaft_seal and (
+                (state.safety_intent or {}).get("severity") == "urgent" or state.has_contact_fire()
+                or state.get_in_wall() is not None))):
             raise Replan("就地清包被安全状态或世界变更中断")
+
+    while slots is not None and slots < target_slots:
+        check_context()
         if not aimed:
             state.refresh_status(ex.client, max_age_s=0)
-            if state.world_scope() != scope or ex._preempt_epoch != epoch:
-                raise Replan("就地清包被安全状态或世界变更中断")
-        plan = [row for row in select_junk(state, aggressive=aggressive)
+            check_context()
+        plan = [row for row in select_junk(state, aggressive=aggressive, shaft_seal=shaft_seal)
                 if row[0] not in attempted and row[0] not in protected]
         if not plan:
             return
@@ -531,6 +541,7 @@ def drop_junk_in_place(
         before = state.count(item)
         if aggressive:
             note_emergency_drop(state, item, count)
+        check_context()
         receipt = drop_with_pickup_tracking(ex, state, item, count, stop_on=stop_on)
         yield rec("drop", receipt, item=item, count=count)
         if (receipt.get("interrupted_by") or receipt.get("dimension_changed")
@@ -538,6 +549,8 @@ def drop_junk_in_place(
             raise Replan("就地清包被安全状态或世界变更中断")
         state.refresh_inventory(ex.client)
         remaining = state.count(item)
+        if shaft_seal and before - remaining >= count:
+            card_hit("C-1343", f"原 C-1330：井下原地丢弃 {item} ×{count}，保留封口存量")
         if before - remaining < count:
             raise DropUnconfirmed(f"丢弃 {item} 后背包未确认减少 {count} 个")
         if bypass:

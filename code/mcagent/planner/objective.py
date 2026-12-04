@@ -173,7 +173,7 @@ def _remaining_chain(
         seen.add(node.id)
         if not is_root and goals_mod.is_prereq_satisfied(node, state, completed_advs, memo=memo):
             return
-        for pid in node.active_prereqs(state):
+        for pid in node.active_prereqs(state, completed_advs):
             if (parent := ledger_map.get(pid)) is not None:
                 _walk(parent)
         chain.append(node.for_state(state))

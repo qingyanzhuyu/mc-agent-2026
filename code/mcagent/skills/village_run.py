@@ -7,11 +7,13 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .camp_plan import empty_slot_count, full_without_pickup_stack, is_protected_cell, record_protected_cell
+from .combat_control import check_preempted
 from .declutter import drop_junk_in_place
 from .expedition import VILLAGE_APPROACH_RADIUS, VILLAGE_HANDOFF, OverworldExpedition, village_lead, village_lead_distance
 from .field import _grounded, _has_silk_touch, _slot_item, _support_cells, scan_entities
 from .items import bare
-from .landmark_nav import goto_known_landmark_or_biome
+from .landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome, walk_to_landmark_anchor
+from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window
 from .observations import observe_block, refresh_inventory
 from .reach_check import move_or_fallback
@@ -20,14 +22,20 @@ from .sightline import (
 )
 from .surface_return import is_underground
 from .survival import _neighbors
-from .survival_camp import BED_DUSK_TICK, _can_sleep_now, _is_camp_bed, _village_bed_pair, _village_bed_rows, bed_day_tick
+from .survival_camp import (
+    BED_DUSK_TICK, _can_sleep_now, _forget_missing_bed, _held_bed, _is_camp_bed, _recorded_bed_target,
+    _village_bed_pair, _village_bed_rows, _wool_bed, bed_day_tick, bed_planks_available, plan_wool_dyeing,
+)
 from .village_supplies import VILLAGE_RADIUS, VillageSupplies, _known_miss, safe_village_work
+from .voxel_cache import voxel_cache_for
 from .windows import _receipt_inventory_full, is_storage_window, window_section
 from .world_memo import memo_for
 
 VILLAGE_RUN_DISTANCE = 160
 VILLAGE_RUN_HP_FLOOR = 10
 VILLAGE_RUN_BLOCKED = f"赴村需白天、血量高于 {VILLAGE_RUN_HP_FLOOR} 且站在安全干燥地表"
+_BED_SOURCE_ROUTE = "village_bed_source"
+_BED_SOURCE_RETRY_S = 120.0
 _GUIDES = ("bell", "lectern")
 _STATIC_VILLAGE = (*_GUIDES, "hay_block")
 _RELAY_LIMIT = 64
@@ -126,6 +134,132 @@ def approach_village(ex, state, anchor):
     if eye_to_block_dist(check(), anchor) > VILLAGE_RADIUS:
         raise EnvBlocked("未到达已知村庄", missing_predicate="reachable_landmark:village",
                          searched_volume="村庄锚点分段路线", wake_on="chunk_moved")
+
+
+def _safe_village_bed_work(state, status):
+    tick = bed_day_tick(status)
+    return (status.get("ready") is True and status.get("alive") is True
+            and not status.get("held_controls") and (tick is None or tick < BED_DUSK_TICK)
+            and safe_village_run(state, status))
+
+
+def village_bed_source(state, status, *, allow_discovery=True):
+    """Use a recorded bed or a known village lead; never infer a bed position."""
+    if (state.inventory_dirty or _held_bed(state) or empty_slot_count(state) == 0
+            or not _safe_village_bed_work(state, status)):
+        return None
+    memo = memo_for(state)
+    if memo.get_respawn_bed() is not None or _recorded_bed_target(status, memo) is not None:
+        return None
+    if bed_planks_available(state) >= 3 and (_wool_bed(state) or plan_wool_dyeing(state)):
+        return None
+    cache = voxel_cache_for(state)
+
+    def available(cell):
+        return (eye_to_block_dist(status, cell) <= VILLAGE_RUN_DISTANCE
+                and not cache.is_unreachable(_BED_SOURCE_ROUTE, cell, dimension="overworld"))
+
+    for row in _village_bed_rows(memo, origin=feet_pos(status)):
+        if available(row.pos) and not _is_camp_bed(memo, row.pos) and not is_protected_cell(row.pos):
+            return row.pos
+    if not allow_discovery:
+        return None
+    return min((cell for cell in memo.landmarks("village", dimension="overworld")
+                if available(cell) and not memo.is_blocked(cell, category="landmark")),
+               key=lambda cell: eye_to_block_dist(status, cell), default=None)
+
+
+def _collect_registered_bed(visit, check):
+    ex, state, memo = visit.ex, visit.state, visit.memo
+
+    def local_rows():
+        return [row for row in _village_bed_rows(memo, origin=feet_pos(check())) if visit._local(row.pos)]
+
+    rows = local_rows()
+    if not rows:
+        if not any(bare(observe_block(ex, pos, force=True).get("name")) in _STATIC_VILLAGE
+                   for pos in visit._cells(_STATIC_VILLAGE, 8)):
+            scan = scan_entities(ex, state, "villager", radius=visit.radius)
+            if not scan["ready"] or not any(row.get("alive") is not False for row in scan["entities"]):
+                return False
+        check()
+        visit.register_beds()
+        rows = local_rows()
+    for row in rows[:4]:
+        pos, bed = row.pos, row.block
+        if _is_camp_bed(memo, pos) or is_protected_cell(pos):
+            continue
+        block = observe_block(ex, pos, force=True)
+        if _forget_missing_bed(memo, pos, bare(block.get("name"))):
+            continue
+        if not (yield from visit._reach(pos, DIG_EYE_REACH)):
+            continue
+        st = check()
+        if visit.expired() or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, reject_waterlogged=True):
+            return False
+        block = observe_block(ex, pos, force=True)
+        other = _village_bed_pair(ex, pos, bed, block)
+        if (other is None or not visit._local(other)
+                or any(_is_camp_bed(memo, p) or is_protected_cell(p) for p in (pos, other))):
+            continue
+        refresh_inventory(ex, state)
+        if _held_bed(state) or empty_slot_count(state) == 0:
+            return False
+        before = state.count(bed)
+        check()
+        try:
+            receipt = ex.dig(list(pos), collect=True, retries=0, stop_on=_STOP)
+        except Replan as exc:
+            if (code := _known_miss(exc, _SHELF_MISSES)) is None:
+                raise
+            if code == "protected_region":
+                record_protected_cell(pos, memo, "overworld")
+            yield rec("dig", pos=list(pos), error_code=code)
+            return False
+        yield rec("dig", receipt, pos=list(pos))
+        visit._after(receipt)
+        check()
+        for cell in (pos, other):
+            _forget_missing_bed(memo, cell, bare(observe_block(ex, cell, force=True).get("name")))
+        return state.count(bed) > before
+    return False
+
+
+def collect_village_bed(ex, state, status):
+    scope, epoch, memo = state.world_scope(), ex._preempt_epoch, memo_for(state)
+    anchor = village_bed_source(state, status)
+    if anchor is None:
+        raise Replan("现场未确认可安全赴村取床")
+
+    def validate(st):
+        check_preempted(ex, state, epoch)
+        if state.world_scope() != scope or memo.get_respawn_bed() is not None or not _safe_village_bed_work(state, st):
+            raise Replan("村床路线需保持同一世界内的安全白天，且未绑定其他重生床")
+
+    def check():
+        st = state.refresh_status(ex.client, max_age_s=0)
+        validate(st)
+        return st
+
+    st = check()
+    if eye_to_block_dist(st, anchor) > VILLAGE_RADIUS:
+        try:
+            yield from walk_to_landmark_anchor(ex, state, st, anchor, label=_BED_SOURCE_ROUTE,
+                                               surface=True, before_leg=check, check_status=validate,
+                                               cool_on_failure=False)
+        except (LandmarkRouteBlocked, NavRouteBlocked):
+            pass  # Recheck whether the move nevertheless reached a valid stance.
+        st = check()
+    if eye_to_block_dist(st, anchor) <= VILLAGE_RADIUS:
+        visit = VillageRun(ex, state, feet_pos(st))
+        if (yield from visit.within_budget(_collect_registered_bed(visit, check))):
+            card_hit("C-1343", "原 C-1298：白天赴已知村庄，核实实收未绑定村床")
+            return
+    voxel_cache_for(state).mark_unreachable(_BED_SOURCE_ROUTE, anchor, dimension="overworld",
+                                           ttl_s=_BED_SOURCE_RETRY_S)
+    raise EnvBlocked("仍未确认安全可取的村床", missing_predicate="village_bed_source",
+                     searched_volume="已知村庄锚点和周围已复核的床位", wake_on="cooldown",
+                     retry_after_s=_BED_SOURCE_RETRY_S)
 
 
 class VillageRun(VillageSupplies):

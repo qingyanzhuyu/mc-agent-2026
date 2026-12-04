@@ -13,20 +13,24 @@ from .field import _drop_name
 from .food_forage import FOOD_MOVE_FAILURES, collect_visible_drops, forage_move
 from .interaction import use_item_on
 from .items import AIR, PASSABLE_COVER, bare
+from .landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
 from .mine_return import is_in_known_mine
+from .nav import NavRouteBlocked
 from .pick_budget import iron_pick_replacement_urgent
 from .recipes import RECIPES
 from .sightline import ENTITY_EYE_REACH, block_cell, eye_pos, eye_to_point_dist, feet_pos, point3, ray_clear_to_point
 from .survival_camp import _WOOLS, has_existing_bed, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count
 from .wool_surface import (
-    WOOL_CLEARANCE, WOOL_RADIUS, WOOL_SCAN_RADIUS, WOOL_SIGHTING_S, cool_wool_landmark, flock_stance,
-    hostile_near_segment, nearest_wool_landmark, surface_cell, wool_hunt_blocker,
-    wool_landmark_window, wool_opportunity, wool_sheep,
+    WOOL_CLEARANCE, WOOL_DIRECT_LANDMARK_RADIUS, WOOL_RADIUS, WOOL_SCAN_RADIUS, WOOL_SIGHTING_S, cool_wool_landmark,
+    flock_stance, hostile_near_segment, nearest_wool_landmark, surface_cell, wool_hunt_blocker,
+    wool_landmark_min_distance, wool_opportunity, wool_sheep,
 )
 
 _STOP_ON = ("hurt", "death")
 _TOP_UP_RADIUS = 32
 _MAX_FLOCK_CANDIDATES = 4
+_FAR_FLOCK_RANGE = 6
+_FAR_FLOCK_TRAVEL_BUDGET_S = 60.0
 _FLOCK_ARRIVAL_SLACK = 0.5
 _ATTACK_FAILURES = FOOD_MOVE_FAILURES | {"not_found", "no_such_entity", "blocked_by_wall"}
 _SHEAR_UNAVAILABLE = frozenset({"missing_item", "unsupported_api"})
@@ -164,10 +168,44 @@ def collect_wool_drops(ex, state, targets, *, deadline, refresh, move=None):
                                      approach=approach)
 
 
+def _far_flock_leg(ex, state, status, flock, deadline, validate):
+    """Take observed dry stages, then verify arrival before the caller rescans."""
+    def check(st):
+        validate(st)
+        if wool_hunt_blocker(state, st, dedicated=True):
+            raise Replan("远羊群路线不再满足同一世界的安全白天条件")
+
+    def before_leg():
+        if monotonic() >= deadline:
+            raise LandmarkRouteBlocked("wool_landmark", reason="远羊群航段已用完时限")
+        check(state.refresh_status(ex.client, max_age_s=0))
+
+    try:
+        check(status)
+        yield from walk_to_landmark_anchor(
+            ex, state, status, flock, label="wool_landmark", surface=True,
+            before_leg=before_leg, check_status=check, cool_on_failure=False,
+        )
+    except (LandmarkRouteBlocked, NavRouteBlocked):
+        cool_wool_landmark(state, flock, reason="远羊群分段路线未到达")
+        return None
+    fresh = state.refresh_status(ex.client, max_age_s=0)
+    check(fresh)
+    here = feet_pos(fresh)
+    if (dist(here, flock_stance(flock)) > _FAR_FLOCK_RANGE + _FLOCK_ARRIVAL_SLACK
+            or not surface_cell(state, ex.client, here)):
+        cool_wool_landmark(state, flock, reason="远羊群路线未确认干燥落点")
+        return None
+    card_hit("C-1343", "原 C-1298：安全白天分段到达 64 格外记忆羊群，再复扫羊与敌怪")
+    return _FAR_FLOCK_RANGE
+
+
 def _flock_leg(ex, state, st, rows, seen_at, flock, deadline, move, validate):
     """Return whether movement was attempted and the rescan radius if arrival was confirmed."""
     here, target = feet_pos(st), flock_stance(flock)
     distance = dist(here, target)
+    if distance > WOOL_DIRECT_LANDMARK_RADIUS:
+        return True, (yield from _far_flock_leg(ex, state, st, flock, deadline, validate))
     if distance <= 2:
         cool_wool_landmark(state, flock, reason="已在地标旁，未发现可取毛的羊")
         return False, None
@@ -379,6 +417,7 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
     followed_flock = None
     tried_flocks: set[tuple[int, int, int]] = set()
     rescan_range = None
+    far_travel_budgeted = False
 
     while (monotonic() < deadline and (max_kills is None or harvested < max_kills)
            and needs_wool_for_bed(state)):
@@ -393,11 +432,12 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                  if (wool_sheep(e) if top_up is None else _matching_sheep(state, e))
                  and (distance := dist(here, e["pos"])) <= radius]
         if rescan_range is not None:
-            if not sheep and seen_at is not None and not is_in_known_mine(state, here):
+            if not sheep:
                 flock_dist = dist(here, flock_stance(followed_flock))
                 arrived = flock_dist <= rescan_range + _FLOCK_ARRIVAL_SLACK
-                empty = not any(bare(row.get("name")) == "sheep" for row in rows)
-                scan_origin = here if arrived and empty and surface_cell(state, ex.client, here) else None
+                empty = seen_at is not None and not any(bare(row.get("name")) == "sheep" for row in rows)
+                scan_origin = (here if arrived and empty and not is_in_known_mine(state, here)
+                               and surface_cell(state, ex.client, here) else None)
                 if scan_origin is not None and flock_dist > rescan_range:
                     card_hit("C-912", "落脚略超寻路半径，仍采纳干地无羊复扫")
                 cool_wool_landmark(state, followed_flock, reason="接近后复扫未发现可取毛的羊",
@@ -410,12 +450,12 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                    and (shear or not protects_parent(state, e, rows))
                    and not hostile_near_segment(rows, here, e["pos"])]
         if not choices:
-            if (dedicated and followed_flock is None and not sheep and seen_at is not None
-                    and wool_landmark_window(state, st) and not is_in_known_mine(state, here)):
+            if dedicated and followed_flock is None and not sheep and seen_at is not None and not is_in_known_mine(state, here):
+                beyond = wool_landmark_min_distance(state, st)
                 for i in range(_MAX_FLOCK_CANDIDATES - len(tried_flocks)):
                     now = monotonic()
                     if (now >= deadline or now - seen_at >= WOOL_SIGHTING_S
-                            or (flock := nearest_wool_landmark(state, here, tried=tried_flocks)) is None):
+                            or (flock := nearest_wool_landmark(state, here, tried=tried_flocks, beyond=beyond)) is None):
                         break
                     validate(st)
                     if i == 0 and not surface_cell(state, ex.client, here):
@@ -423,6 +463,9 @@ def gather_bed_wool(ex, state, st, deadline, *, dedicated, weapon, settle_hop, a
                     if tried_flocks:
                         card_hit("C-917", "前一处羊群地标未能出发，按高差加权尝试下一处未冷却地标")
                     tried_flocks.add(flock)
+                    if not far_travel_budgeted and dist(here, flock_stance(flock)) > WOOL_DIRECT_LANDMARK_RADIUS:
+                        deadline += _FAR_FLOCK_TRAVEL_BUDGET_S
+                        far_travel_budgeted = True
                     moved, rescan_range = yield from _flock_leg(
                         ex, state, st, rows, seen_at, flock, deadline, move, validate)
                     if moved:

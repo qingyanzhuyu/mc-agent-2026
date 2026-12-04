@@ -52,7 +52,7 @@ def search_entities(
     wake_on: str = "chunk_moved", allow_excavate=False, before_travel=None,
     on_scan_miss=None, at_empty_anchor=None, max_distance: float = math.inf,
     strict_cave_entry: bool = False, on_travel_leg=None, empty_anchor_region=None,
-    anchors=None, wading_ready=None,
+    anchors=None, stance_ready=None,
 ):
     """Search live entities, then a snapshot of default or caller-supplied (kind, cell, stale) anchors."""
     scope = state.world_scope()
@@ -131,7 +131,7 @@ def search_entities(
                 ex, state, kind, rng=_ARRIVAL_RANGE, min_dist=0, only_anchor=cell,
                 allow_excavate=allow_excavate() if callable(allow_excavate) else allow_excavate,
                 respect_region_cooldown=False, strict_cave_entry=strict_cave_entry,
-                check_status=before_travel, wading_ready=wading_ready,
+                check_status=before_travel, stance_ready=stance_ready,
             )
             try:
                 arrived, rows = yield from _rescan_route(

@@ -1522,7 +1522,7 @@ class SurfaceReturnTest(unittest.TestCase):
                     self.assertEqual(world.moves, [])
                     self.assertEqual(world.cuts, [])
 
-    def test_shallow_cut_loop_stays_parked_despite_changes_inside_the_same_band(self):
+    def test_shallow_cut_loop_retries_same_band_after_backoff_and_area_ban(self):
         low, mid, high = (0.5, 56, 0.5), (1.5, 57, 0.5), (2.5, 58, 0.5)
         first = ((0, 57, 1), (0, 58, 1))
         second = ((0, 57, -1), (0, 58, -1))

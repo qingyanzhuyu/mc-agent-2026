@@ -542,6 +542,11 @@ class SoakObserver:
             "event": record["op"], "elapsed_s": self._elapsed_s(), **record["result"],
         })
 
+    def on_idle_reason(self, reason: str, detail: str) -> None:
+        self._append_jsonl(self.timeline_path, {
+            "event": "idle_reason", "elapsed_s": self._elapsed_s(), "reason": reason, "detail": detail,
+        })
+
     def on_relocate_none(self, record: dict) -> None:
         self._append_jsonl(self.timeline_path, {
             "event": record["op"], "elapsed_s": self._elapsed_s(), **record["result"],

@@ -22,6 +22,9 @@ from tests.test_loop_soak import RichGridWorld
 from tests.test_starter_sightline import SightlineSkillWorld
 
 
+_IRON_TOOLS = "minecraft:story/iron_tools"
+
+
 def ledger(goal):
     return (replace(GOAL_MAP[goal], prereq_goals=()),)
 
@@ -364,10 +367,21 @@ class IronReserveTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
 
-    def state(self, iron, *, hp=20, night=False, y=64, **items):
+    def state(self, iron, *, hp=20, night=False, y=64, had_iron_pick=False, pick_uses=None, **items):
+        if pick_uses is not None:
+            items["iron_pickaxe"] = 1
         world = GridWorld(pos=(0.5, y, 0.5), items={"iron_ingot": iron, "cooked_beef": 6, **items})
         world.st.update(health=hp, is_day=not night, dimension="overworld")
-        return world.session()[1]
+        _, state = world.session()
+        if had_iron_pick:
+            state.completed_advancements.add(_IRON_TOOLS)
+        if pick_uses is not None:
+            inv = state.inventory
+            state.set_inventory({**inv, "items": [
+                {**row, "durability": [pick_uses, 250]} if row["name"] == "iron_pickaxe" else row
+                for row in inv["items"]
+            ]})
+        return state
 
     def assert_stick_craft_allowed(self, state, item, allowed):
         book = ReservationBook()
@@ -433,42 +447,39 @@ class IronReserveTests(unittest.TestCase):
         self.assertTrue(book.reserve_plan(state, "other", sticks))
         self.assertFalse(book.can_reserve_plan(state, "craft", sticks, craft_item="stone_pickaxe"))
 
-    def test_missing_sticks_use_daytime_wood_or_shelter_at_night_not_boots(self):
+    def test_missing_sticks_use_surface_wood_or_shelter_but_allow_funded_boots_in_mine(self):
         planner = RulePlanner()
         surface = self.state(4, stone_pickaxe=1)
         wood = planner.choose_proactive_survival(surface).skill
         self.assertEqual((wood.name, wood.args["night_start"]), ("gather_wood", False))
         night_surface = self.state(4, night=True, stone_pickaxe=1)
         self.assertEqual(planner.choose_proactive_survival(night_surface).skill.name, "night_shelter")
-        underground = self.state(4, night=True, y=40, stone_pickaxe=1, furnace=1)
-        memo_for(underground).set_mine_shaft((-24, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0), heading=(1, 0))
-        self.assertEqual(planner.choose_proactive_survival(underground).skill.name, "smelt_iron")
-        with_wood = self.state(4, night=True, y=40, stone_pickaxe=1, oak_log=1)
+        for iron in (4, 7):
+            with self.subTest(iron=iron):
+                underground = self.state(iron, night=True, y=40, stone_pickaxe=1, furnace=1, crafting_table=1)
+                memo_for(underground).set_mine_shaft((-24, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0), heading=(1, 0))
+                boots = planner.choose_proactive_survival(underground).skill
+                self.assertEqual((boots.name, boots.args["item"]), ("craft_iron_gear", "iron_boots"))
+        with_wood = self.state(7, night=True, y=40, stone_pickaxe=1, oak_log=1, crafting_table=1)
         memo_for(with_wood).set_mine_shaft((-24, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0), heading=(1, 0))
         pick = planner.choose_proactive_survival(with_wood).skill
         self.assertEqual((pick.name, pick.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
 
-    def test_armor_preserves_pick_reserve_or_waits_for_two_buckets_and_shield(self):
+    def test_armor_waits_for_a_lost_pick_or_preserves_a_worn_pick_budget(self):
         for item, cost in (("iron_boots", 4), ("iron_helmet", 5), ("iron_leggings", 7),
                            ("iron_chestplate", 8)):
             with self.subTest(item=item):
                 planner = CampaignPlanner(strategy="legacy", mode="focus", focus_skill="craft_iron_gear",
                                           focus_args={"item": item})
                 for uses, buckets, shield, surplus, allowed in (
-                    (None, 0, 0, 0, False), (None, 0, 0, 2, False), (None, 0, 0, 3, True),
+                    (None, 0, 0, 0, False), (None, 0, 0, 2, False), (None, 0, 0, 3, False),
                     (62, 0, 0, 0, False), (62, 0, 0, 2, False), (62, 0, 0, 3, True),
                     (63, 0, 1, 3, False), (63, 1, 1, 3, False),
                     (63, 2, 0, 3, False), (63, 2, 1, 0, True),
                 ):
                     with self.subTest(uses=uses, buckets=buckets, shield=shield, surplus=surplus):
-                        state = self.state(cost + surplus, bucket=buckets, shield=shield,
-                                           **({"iron_pickaxe": 1} if uses is not None else {}))
-                        if uses is not None:
-                            inv = state.inventory
-                            state.set_inventory({**inv, "items": [
-                                {**row, "durability": [uses, 250]} if row["name"] == "iron_pickaxe" else row
-                                for row in inv["items"]
-                            ]})
+                        state = self.state(cost + surplus, bucket=buckets, shield=shield, crafting_table=1,
+                                           had_iron_pick=True, pick_uses=uses)
                         skill = planner.select(state, []).skill
                         first_helmet = item == "iron_helmet" and uses is not None and uses >= 63
                         self.assertEqual(skill.args["item"] if skill else None, item if allowed or first_helmet else None)
@@ -476,17 +487,19 @@ class IronReserveTests(unittest.TestCase):
     def test_shield_spends_only_surplus_even_at_low_health(self):
         for iron, hp, expected in ((1, 20, None), (3, 12, None), (3, 11, None), (4, 20, "shield")):
             with self.subTest(iron=iron, hp=hp):
-                state = self.state(iron, hp=hp, oak_planks=6)
-                decision = RulePlanner().choose_proactive_survival(state)
-                self.assertEqual(decision.skill.args["item"] if decision else None, expected)
-                self.assertIsNone(RulePlanner()._diagnose_skill("craft_iron_gear", {"item": "bucket"}, state)[0])
+                state = self.state(iron, hp=hp, oak_planks=6, crafting_table=1, had_iron_pick=True)
+                planner = RulePlanner()
+                shield, *_ = planner._diagnose_skill("craft_iron_gear", {"item": "shield"}, state)
+                self.assertEqual(shield.args["item"] if shield else None, expected)
+                self.assertIsNone(planner._diagnose_skill("craft_iron_gear", {"item": "bucket"}, state)[0])
 
     def test_sync_skill_llm_falls_back_to_sticks_instead_of_spending_reserved_iron(self):
         planner = CampaignPlanner(strategy="rule", use_llm=True, llm=Mock(stats={}),
                                   ledger=ledger("iron_tools"), target_goal="iron_tools")
         boots = make("craft_iron_gear", {"item": "iron_boots"})
-        with patch("mcagent.planner.skill_choice.choose", return_value=(boots, [], 1)):
-            choice = planner.select(self.state(4, oak_planks=2), [])
+        with patch("mcagent.planner.skill_choice.choose", return_value=(boots, [], 1)) as choose:
+            choice = planner.select(self.state(4, oak_planks=2, had_iron_pick=True), [])
+        choose.assert_called_once()
         self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_gear", "stick"))
 
     def test_async_skill_fallback_rechecks_iron_surplus_at_dispatch(self):
@@ -499,6 +512,7 @@ class IronReserveTests(unittest.TestCase):
         }
         with (patch.object(planner.scheduler, "poll_detailed", return_value=result),
               patch("mcagent.loop.strategy.dispatch_async_skill_fallback")):
-            self.assertIsNone(planner.select(self.state(6), []).skill)
-            choice = planner.select(self.state(7), [])
+            self.assertIsNone(planner.select(self.state(7, had_iron_pick=True), []).skill)
+            self.assertIsNone(planner.select(self.state(6, had_iron_pick=True, pick_uses=62), []).skill)
+            choice = planner.select(self.state(7, had_iron_pick=True, pick_uses=62), [])
         self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_iron_gear", "iron_boots"))

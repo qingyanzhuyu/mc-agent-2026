@@ -20,7 +20,8 @@ from .camp_access import (
     record_withdraw_backoff, withdraw_on_backoff, withdraw_route_allowed, withdraw_safe, withdraw_targets,
 )
 from .camp_field import (
-    FIELD_STASH_MODE, field_plank_goal, field_stash_blocker, field_stash_site_available, field_stash_unavailable,
+    FIELD_STASH_MODE, _FIELD_STASH_RETRY_S, _can_open_craft_slot, field_plank_goal,
+    field_stash_blocker, field_stash_site_available, field_stash_unavailable,
     field_work_blocker, inventory_pressure, open_craft_slot, place_field_fixture, pressure_chests, require_field_work,
 )
 from .camp_plan import (
@@ -41,6 +42,7 @@ from .camp_plan import (
 from .chest_observation import chest_location as _chest_location, record_opened_chest as _record_opened_chest
 from .chest_observation import save_chest_view as _save_chest_view
 from .corpse_recovery import plan_corpse_recovery, recover_corpse
+from .declutter import SHAFT_SEAL_CARRY
 from .field import (
     _grounded, _observed_block, _support_cells, is_placement_space, place_block, scan_blocks,
     settle_local_status,
@@ -295,7 +297,8 @@ def _craft_planks_until(ex: "Executor", state: "State", target_planks: int, *, c
         yield from craft_recipe(ex, state, plank, goal_qty=target, check_request=check_request,
                                 allow_slot_clear=allow_slot_clear)
 
-def _ensure_chest_item(ex: "Executor", state: "State", dim: str, *, local_only: bool = False, field_stash: bool = False):
+def _ensure_chest_item(ex: "Executor", state: "State", dim: str, *, local_only: bool = False,
+                       field_stash: bool = False, local_route=None):
     refresh_inventory(ex, state)
     if state.count("chest") >= 1:
         return
@@ -314,7 +317,7 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str, *, local_only: 
         if state.count("crafting_table") < 1:
             if field_stash:
                 status = require_field_work(ex, state)
-                if not field_stash_site_available(ex, state, status, "crafting_table"):
+                if not field_stash_site_available(ex, state, status, "crafting_table", local_route=local_route):
                     card_hit("C-1358", "造台前无法同时保留可开箱位，跳过合成")
                     raise field_stash_unavailable(state, status, "附近无法同时放置工作台和可原地打开的野外箱") from exc
             yield from _craft_planks_until(ex, state, 12, **craft_options)
@@ -327,7 +330,9 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str, *, local_only: 
                 ) from exc
             yield from craft_recipe(ex, state, "crafting_table", goal_qty=1, **craft_options)
         if field_stash:
-            table_pos = yield from place_field_fixture(ex, state, "crafting_table")
+            table_pos = yield from place_field_fixture(ex, state, "crafting_table", local_route=local_route)
+            if local_route is not None:
+                memo_for(state).record_station("crafting_table", table_pos, dimension=dim)
         else:
             table_pos = yield from _place_with_protection_retry(
                 ex, state, "crafting_table", dim, require_top_air=False, local_only=local_only,
@@ -340,7 +345,7 @@ def _ensure_chest_item(ex: "Executor", state: "State", dim: str, *, local_only: 
     before = state.count("chest")
     if field_stash:
         status = require_field_work(ex, state)
-        if not field_stash_site_available(ex, state, status):
+        if not field_stash_site_available(ex, state, status, local_route=local_route):
             card_hit("C-1358", "造箱前复核无可开箱落点，跳过合成")
             raise field_stash_unavailable(state, status)
     try:
@@ -765,12 +770,20 @@ def _deposit_rows(
 
 
 def _store_pressure_rows(ex: Executor, state: State, cell: Cell, dim: str,
-                         capacity: _DepositCapacity, *, local_only: bool = False):
+                         capacity: _DepositCapacity, *, local_only: bool = False, shaft_stock: bool = False):
     from .home_room import active_home
 
     _, target, view, geometry = yield from _open_specific_chest(ex, state, cell, field_storage=True, local_only=local_only)
     scope, epoch = state.world_scope(), ex._preempt_epoch
     pending, moved = dict(compute_field_deposit_plan(state)), {}
+    if shaft_stock:
+        for item, keep in SHAFT_SEAL_CARRY.items():
+            if item not in pending:
+                continue
+            if surplus := min(pending[item], max(0, state.count(item) - keep)):
+                pending[item] = surplus
+            else:
+                del pending[item]
     room = active_home(state, _state_snap(state))
     home = room if room is not None and room.chest == cell else None
 
@@ -796,6 +809,61 @@ def _store_pressure_rows(ex: Executor, state: State, cell: Cell, dim: str,
     if pending:
         capacity.mark_full(cell)
     return moved
+
+
+_SHAFT_STASH_MISS: WeakKeyDictionary[State, tuple[tuple, Cell, float]] = WeakKeyDictionary()
+
+
+def stash_in_diamond_shaft(ex: Executor, state: State, *, protected: set[Cell], shaft: Cell):
+    """Store surplus at eye reach only; never route to a remote chest or reshape the shaft."""
+    from .home_room import active_home
+
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if field_work_blocker(state, status) or not compute_field_deposit_plan(state):
+        return False
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    dim = scope[0]
+    before = empty_slot_count(state)
+    capacity = _DEPOSIT_CAPACITY.setdefault(state, {}).setdefault(dim, _DepositCapacity())
+    for _, cell in pressure_chests(state, status, full=_full_cells(capacity)):
+        if not chest_in_opening_reach(ex, status, cell):
+            continue
+        try:
+            moved = yield from _store_pressure_rows(ex, state, cell, dim, capacity, local_only=True, shaft_stock=True)
+        except EnvBlocked:
+            if state.world_scope() != scope or ex._preempt_epoch != epoch:
+                raise
+            continue
+        if moved:
+            card_hit("C-1343", "原 C-1330：井下原地使用已核验的近场箱存放富余物资")
+            if (empty_slot_count(state) or 0) > (before or 0):
+                return True
+
+    if (not _has_chest_or_materials(state) or not _can_open_craft_slot(state, home=True)
+            or active_home(state, status) is not None):
+        return False
+    miss = _SHAFT_STASH_MISS.get(state)
+    if miss is not None and miss[:2] == (scope, shaft) and miss[2] > monotonic():
+        return False
+    if memo_for(state).recent_field_chest(feet_pos(status), dimension=dim, radius=4.5):
+        return False
+    if not field_stash_site_available(ex, state, status, local_route=protected):
+        _SHAFT_STASH_MISS[state] = scope, shaft, monotonic() + _FIELD_STASH_RETRY_S
+        return False
+
+    def placed(cell, _block):
+        memo_for(state).record_field_chest(cell, dimension=dim, **_chest_location(ex, state))
+        card_hit("C-1343", "原 C-1330：原地放置并登记井下工作箱，不返地表")
+
+    try:
+        yield from open_craft_slot(ex, state, local_route=protected)
+        yield from _ensure_chest_item(ex, state, dim, local_only=True, field_stash=True, local_route=protected)
+        cell = yield from place_field_fixture(ex, state, "chest", on_confirmed=placed, local_route=protected)
+        yield from _store_pressure_rows(ex, state, cell, dim, capacity, local_only=True, shaft_stock=True)
+    except EnvBlocked:
+        if state.world_scope() != scope or ex._preempt_epoch != epoch:
+            raise
+    return (empty_slot_count(state) or 0) > (before or 0)
 
 
 def _expand_camp_storage(ex: "Executor", state: State, dim: str, chests: set[Cell]):

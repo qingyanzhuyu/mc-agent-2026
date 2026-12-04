@@ -7,6 +7,7 @@ import time
 
 from ..cardhit import card_hit
 from ..skills.combat import hunt_encounter_seen, solo_hunt_seen
+from ..skills.first_hunt import first_hunt_hint, tunnel_hunt_seen
 from ..skills.items import bare
 from ..skills.observations import CachedTerrain
 from ..skills.survival_farm import animal_pair_seen, pair_observation_types, planting_opportunity_seen
@@ -16,7 +17,7 @@ from ..skills.t2_overworld import (
 )
 from ..skills.voxel_cache import voxel_cache_for
 from ..skills.world_memo import memo_for
-from .goals import is_goal_achieved, is_goal_stopped_out
+from .goals import is_goal_achieved, is_goal_stopped_out, normalize_goal_ids
 
 OBSERVATION_WAKES = ("entity_seen", "site_seen")
 
@@ -52,6 +53,31 @@ def choose_open_hunt_priority(rules, state, status, *, night_only=False):
             else:
                 card_hit("C-510", "新鲜实体观测提示落单近战怪，先验证安全迎击再考虑夜间避险")
             return PlanDecision(skill, "rule", "就地复核首次战斗机会，不追击群怪", goal_work_for=gid)
+    return None
+
+
+def guarded_hunt_skill(rules, state, status, *, tunnel=False):
+    gid = "kill_a_mob"
+    goal = rules.ledger_map.get(gid)
+    if (goal is None or goal not in rules.active_goals or gid in rules._abandoned_goals
+            or gid in rules._hub_suspensions or state.inventory_dirty
+            or (rules.target_goal and not rules._autonomous_target and gid not in normalize_goal_ids(rules.target_goal))
+            or not first_hunt_hint(state, status, bare(goal.args_dict.get("target", "any")))
+            or (tunnel and not tunnel_hunt_seen(state, status))
+            or rules._block_for_goal(goal, state)
+            or is_goal_achieved(goal, state, rules.completed_advancements)
+            or is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed)):
+        return None
+    return rules._try_make(goal.skill, {**goal.args_dict, "guarded_only": True}, state)
+
+
+def choose_guarded_hunt(rules, state, status, *, tunnel=False):
+    from .policy import PlanDecision
+
+    if skill := guarded_hunt_skill(rules, state, status, tunnel=tunnel):
+        rules._last_selected_goal_id = "kill_a_mob"
+        card_hit("C-1343", "原 C-1298：派发安全原地首杀现场复核")
+        return PlanDecision(skill, "rule", "复核封口窗口、矿道单敌或白天燃烧僵尸", goal_work_for="kill_a_mob")
     return None
 
 

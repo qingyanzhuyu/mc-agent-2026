@@ -54,14 +54,14 @@ def _seal_refuge_stair(ex, state, st, landing, rear, live_stance):
     card_hit("C-996", "矿梯避险落脚后只封堵上行台阶脚高与头高，保留已登记出口")
 
 
-def mine_refuge_route(state, st):
+def mine_refuge_route(state, st, *, radius=48):
     if state.world_scope()[0] != "overworld" or not iron_reentry_stance_safe(st):
         return ()
     shaft = memo_for(state).get_mine_shaft(dimension="overworld")
     if not shaft or shaft["entry"][1] - shaft["lowest_y"] < 2:
         return ()
     entry = block_cell(shaft["entry"])
-    if (math.dist(st["pos"], (entry[0] + 0.5, entry[1], entry[2] + 0.5)) > 48
+    if (math.dist(st["pos"], (entry[0] + 0.5, entry[1], entry[2] + 0.5)) > radius
             or shaft_entry_cooling(state, entry, dimension="overworld")):
         return ()
     # Checkpoint geometry (including old straight shafts) is a proposal, not live terrain.

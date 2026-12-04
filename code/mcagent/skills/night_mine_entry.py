@@ -9,16 +9,16 @@ from ..runtime import EnvBlocked, Replan, is_mine_night_window
 from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell
 from .field import settle_local_status
-from .items import AIR, STONE_OR_BETTER_PICKS, bare
+from .items import AIR, STONE_OR_BETTER_PICKS, bare, is_open_air_block
 from .mine_return import (
     _blocks_open_ceiling, _ceiling_cells, _dry_reentry_cells, _stair_edge, has_open_mine_ceiling, is_in_known_mine,
     record_mine_trail, recorded_mine_waypoints,
 )
 from .mine_shaft import saved_shaft_route, shaft_entry_cooling
 from .mine_shelter import (
-    BRANCH_PLUG_RESERVE, KIND as MINE_SHELTER, SHELTER_DESCENT_Y,
-    _picks, _seal_plan, can_seal_mine, mine_enclosed_branch, mine_shelter_retreat, mine_work_ready, mine_work_safe,
-    seal_mine,
+    BRANCH_PLUG_RESERVE, KIND as MINE_SHELTER, SHELTER_DESCENT_Y, MineSealUnavailable,
+    _picks, _read as _seal_blocks, _seal_plan, _solid_side, can_seal_mine, check_mine_seals, mine_enclosed_branch,
+    mine_shelter_retreat, mine_work_ready, mine_work_safe, seal_mine,
 )
 from .mining import (
     CARDINALS, SOLID_SUPPORT, MineStepUnsafe, _CLEAR_WITH_COVER, cuttable_ground_cover, dry_footing,
@@ -28,7 +28,8 @@ from .ore_tunnel import SHORT_IRON_ORES
 from .mining_terrain import mining_blocks
 from .nav import move_segmented
 from .night_shelter import (
-    BURY_MODE, _is_solid_stable, safe_for_night_work, shelter_at_stance, shelter_hazard, shelter_static_allowed,
+    BURY_MODE, _is_solid_stable, _night_mine_hostile_blocker, safe_for_night_work, shelter_at_stance, shelter_hazard,
+    shelter_static_allowed,
 )
 from .ore_ledger import required_picks_for_ore
 from .registry import register
@@ -51,6 +52,7 @@ _NO_SAFE_DIRECTION = '地表四向均未确认可安全开凿的下阶与拆封�
 _ENTRY_CHUNK_COOLDOWN_S = 60.0
 _NO_SEAL_KEY = 'night_mine_entry:no_seal'
 _NO_SEAL_COOLDOWN_S = 120.0
+_DIAMOND_ENTRY_MISS = 'night_mine_entry:diamond:no_seal'
 
 
 def _entry_chunk(cell):
@@ -142,6 +144,103 @@ def _seal_prefix(ex, state, st, route):
         if root[1] < entry[1] and _sealable(ex, state, st, root, rear):
             return route[:i + 1]
     return ()
+
+
+def _enclosed_seal_prefix(ex, state, st, route):
+    if not has_open_mine_ceiling(ex, route[0]):
+        return ()
+    for i, (rear, root) in enumerate(pairwise(route[:_MAX_DROP + 1]), start=1):
+        if not _dry_reentry_cells(ex, rear, (root,)):
+            break
+        if root[1] >= route[0][1] or len(route) <= i + 1:
+            continue
+        if mine_shelter_retreat(state, {**st, 'pos': foot_center(root)}):
+            continue
+        try:
+            air, uphill, downhill, sides, _, _ = _seal_plan(ex, state, root, rear)
+        except MineSealUnavailable:
+            continue
+        if _remembered_interior(ex, route[i:], air, uphill, downhill, sides):
+            return route[:i + 1]
+    return ()
+
+
+def _remembered_interior(ex, route, root_air, rear_seals, forward_seals, side_seals):
+    """Prove the old downhill treads are wholly inside the proposed uphill seal."""
+    if len(route) < 2:
+        return None
+    plugs = set(rear_seals + side_seals)
+    air = set(root_air)
+    for upper, lower in pairwise(route):
+        air.update(_up(lower, dy) for dy in range(3 if upper[1] > lower[1] else 2))
+    if air & plugs or not set(forward_seals) <= air:
+        return None
+    floors = {_up(cell, -1) for cell in route}
+    envelope = {(x + dx, y + dy, z + dz) for x, y, z in air for dx, dy, dz in _FACES} - air - plugs
+    blocks = _seal_blocks(ex, air | floors | envelope)
+    if (not all(is_open_air_block(blocks[p]) for p in air)
+            or not all(_solid(blocks[p]) for p in floors)
+            or not all(_solid_side(blocks[p]) for p in envelope)):
+        return None
+    return tuple(sorted(air))
+
+
+def pending_night_diamond(state):
+    """Exact count is actionable only from the newly confirmed seal on the saved shaft."""
+    info = state.get_sealed_shelter()
+    if (info and state.is_in_sealed_shelter() and info.get('kind') == MINE_SHELTER
+            and is_mine_night_window(state.st) and (count := info.get('remembered_diamond_count'))
+            and state.count('diamond') < count):
+        return count
+
+
+def follow_remembered_diamond_shaft(ex, state, info, *, deadline, on_landing):
+    """Walk exact dry treads within the confirmed seal; do not reopen it or use an off-route shortcut."""
+    route = info.get('remembered_diamond_route', ())
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if not route or not st.get('pos') or (here := block_cell(st['pos'])) not in route:
+        return
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    hurt_at, hp = state.last_hurt_at, state.hp
+    if here != route[-1] and not _remembered_interior(
+        ex, route, info['work_air'], info['exit_plan']['seal_cells'], (), (),
+    ):
+        current = state.get_sealed_shelter()
+        if current is not None and current.get('scope') == scope and current.get('pos') == info['pos']:
+            state.set_sealed_shelter({**current, 'opening': True, 'retreat': True})
+            card_hit('C-1343', '原 C-1275：旧井封口后实测矿道隔绝失效，停止下阶并保留撤离')
+        raise Replan('旧井内侧空气或岩壁在封口后发生变化，拒绝继续下井')
+
+    def stance(expected):
+        live = state.refresh_status(ex.client, max_age_s=0)
+        if monotonic() >= deadline:
+            raise Replan('旧井封口后采钻已用完本轮预算')
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.last_hurt_at > hurt_at
+                or state.hp < hp or not live.get('pos') or block_cell(live['pos']) != expected
+                or not check_mine_seals(ex, state, info)):
+            raise Replan('旧井沿阶下探失去已核验封口、落脚或安全状态')
+        if not mine_work_safe(state, live, info, client=ex.client):
+            if _night_mine_hostile_blocker(state, live, ex.client, 12.0):
+                raise EnvBlocked('旧井封口内未确认与近敌隔绝', missing_predicate='diamond_night_hostile_clearance',
+                                 searched_volume='下阶前周边 12 格敌情', wake_on='cooldown', retry_after_s=45)
+            raise Replan('旧井靠封口下阶不再满足血量、食物或时段条件')
+
+    for target in route[route.index(here) + 1:]:
+        stance(here)
+        if not _dry_reentry_cells(ex, here, (target,)):
+            raise Replan('旧井封口内原阶梯不再干燥可返')
+        aim = foot_center(target)
+        result = ex.move_to(pos=list(aim), rng=0, timeout=4.0, retries=0, stop_on=('hurt', 'death'))
+        yield rec('move_to', result, pos=aim, reason='remembered_sealed_diamond_tread')
+        if result.get('interrupted_by') or result.get('dimension_changed'):
+            raise Replan('封口后沿旧井移动发生中断') from ApiError('interrupted', extra=result)
+        stance(target)
+        if not _dry_reentry_cells(ex, here, (target,)):
+            raise Replan('旧井封口内到达后未确认原阶梯及回程净空')
+        on_landing(target)
+        here = target
+        if target == route[-1]:
+            card_hit('C-1343', f'原 C-1275：保留井口封口，沿原已记矿梯走到钻井端点 Y={target[1]}')
 
 
 def _solid(block):
@@ -314,6 +413,58 @@ class NightMineEntry(Skill):
     goal = 'survive:night_mine_entry'
     description = '黄昏沿自家干燥矿梯下井封口，无旧路则开挖短矿梯'
     prepare_home = False
+    _diamond_count = None
+
+    @classmethod
+    def remembered_diamond_entry(cls, state, count):
+        """Planner-only selection: do not substitute an unrelated or newly dug shaft."""
+        if cls.blocked(state) or not (route := saved_shaft_route(memo_for(state).get_mine_shaft())):
+            return None
+        if (route[-1][1] >= route[0][1] or dist(state.st['pos'], foot_center(route[0])) > _ENTRY_RADIUS
+                or shaft_entry_cooling(state, route[0], dimension='overworld')
+                or voxel_cache_for(state).is_unreachable(_DIAMOND_ENTRY_MISS, route[0], dimension='overworld')):
+            return None
+        entry = cls()
+        entry._diamond_count = count
+        return entry
+
+    def _enter_remembered_diamond(self, ex, state, trip, st):
+        route = saved_shaft_route(memo_for(state).get_mine_shaft())
+
+        def unavailable():
+            if route:
+                voxel_cache_for(state).mark_unreachable(
+                    _DIAMOND_ENTRY_MISS, route[0], dimension='overworld',
+                    ttl_s=_NO_SEAL_COOLDOWN_S,
+                )
+            raise EnvBlocked(
+                '旧钻井当前不能保留封口并沿原阶梯下探', missing_predicate='remembered_diamond_seal',
+                searched_volume='已记钻井井口与实测下阶封闭面', wake_on='cooldown',
+                retry_after_s=_NO_SEAL_COOLDOWN_S,
+            )
+
+        if (not route or dist(st['pos'], foot_center(route[0])) > _ENTRY_RADIUS
+                or shaft_entry_cooling(state, route[0], dimension='overworld')):
+            unavailable()
+        prefix = _enclosed_seal_prefix(ex, state, st, route)
+        if not prefix:
+            unavailable()
+        interior = tuple(route[len(prefix) - 1:])
+
+        def sealed_interior(root, air, rear, front, sides):
+            if root != interior[0]:
+                return None
+            return _remembered_interior(ex, interior, air, rear, front, sides)
+
+        yield from trip.follow(prefix)
+        remember_underground(state, refuge_entry_y=prefix[0][1])
+        try:
+            yield from seal_mine(ex, state, trip.stance(prefix[-1]),
+                                 diamond_shaft=(self._diamond_count, interior, sealed_interior))
+        except MineSealUnavailable:
+            unavailable()
+        if pending_night_diamond(state) == self._diamond_count:
+            card_hit('C-1343', '原 C-1275：旧井入口已实测封闭，保留原下阶并恢复采钻')
 
     @staticmethod
     def _block_reason(state, st):
@@ -359,6 +510,9 @@ class NightMineEntry(Skill):
             card_hit('C-1191', '实测站位不安全，同格下井冷却 30 秒')
             raise Replan(_UNSAFE_SURFACE)
         trip = _Descent(ex, state, st)
+        if self._diamond_count is not None:
+            yield from self._enter_remembered_diamond(ex, state, trip, st)
+            return
         for route in _known_routes(state, st):
             if prefix := _seal_prefix(ex, state, st, route):
                 trip.stance(entry)

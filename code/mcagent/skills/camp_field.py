@@ -293,15 +293,15 @@ def _field_sites(ex, state, st, item, origin, route, *, expanded=False, repair=F
         yield fix
 
 
-def _preserves_chest_site(ex, state, status, item, site, origin, route):
+def _preserves_chest_site(ex, state, status, item, site, origin, route, *, stationary=False):
     """Check chest access from the fixture stance with its planned blocks in place."""
     cell, edit = site
     pending = {cell: {"name": item}}
     if edit and edit[0] == "pad":
         pending[edit[2]] = {"name": edit[1]}
     if (next(_field_sites(ex, state, status, "chest", origin, route, pending=pending), None) is not None
-            or (not state.is_in_sealed_shelter() and next(_field_sites(
-                ex, state, status, "chest", origin, route, expanded=True, repair=True, pending=pending,
+            or ((stationary or not state.is_in_sealed_shelter()) and next(_field_sites(
+                ex, state, status, "chest", origin, route, expanded=True, repair=not stationary, pending=pending,
             ), None) is not None)):
         return True
     card_hit("C-1358", f"跳过会占用或遮挡可开箱位的野外设施落点：{item}")
@@ -331,14 +331,25 @@ def _field_fixture_candidate(ex, state, status, item, origin, route):
     return None
 
 
-def field_stash_site_available(ex, state, status, item="chest"):
+def _stationary_field_site(ex, state, status, item, origin, route):
+    for expanded in (False, True):
+        for site in _field_sites(ex, state, status, item, origin, route, expanded=expanded):
+            if item == "chest" or _preserves_chest_site(ex, state, status, item, site, origin, route, stationary=True):
+                return site
+    return None
+
+
+def field_stash_site_available(ex, state, status, item="chest", *, local_route=None):
     """Read-only check; placement searches again after crafting or clearing a slot."""
+    if local_route is not None:
+        route = _shelter_route(state) | local_route
+        return _stationary_field_site(ex, state, status, item, feet_pos(status), route) is not None
     return _field_fixture_candidate(
         ex, state, status, item, feet_pos(status), _shelter_route(state),
     ) is not None
 
 
-def place_field_fixture(ex, state, item, *, on_confirmed=None):
+def place_field_fixture(ex, state, item, *, on_confirmed=None, local_route=None):
     """Prefer an in-place dry spot, then a single terrain edit or a dry approach."""
     status = require_field_work(ex, state)
     from .home_room import active_home
@@ -348,6 +359,8 @@ def place_field_fixture(ex, state, item, *, on_confirmed=None):
     scope, epoch, hp, hurt_at = state.world_scope(), ex._preempt_epoch, state.hp, state.last_hurt_at
     origin = feet_pos(status)
     route = _shelter_route(state)
+    if local_route is not None:
+        route |= local_route
     foot = block_cell(origin)
 
     def check_stance(now):
@@ -388,13 +401,20 @@ def place_field_fixture(ex, state, item, *, on_confirmed=None):
                                            face_fallback=item != "chest",
                                            read_block=lambda p: _observed_block(ex, p, force=True))):
                 raise field_stash_unavailable(state, now)
-            if item != "chest" and not _preserves_chest_site(ex, state, now, item, (cell, None), origin, route):
+            if item != "chest" and not _preserves_chest_site(
+                ex, state, now, item, (cell, None), origin, route, stationary=local_route is not None,
+            ):
                 raise field_stash_unavailable(state, now, "放置野外设施后没有可原地开箱的落点")
 
         yield from place_block(ex, state, item, cell, check_status=check_landing, on_confirmed=on_confirmed)
         return cell
 
     try:
+        if local_route is not None:
+            site = _stationary_field_site(ex, state, status, item, origin, route)
+            if site is None:
+                raise field_stash_unavailable(state, status)
+            return (yield from place(site))
         candidate = _field_fixture_candidate(ex, state, status, item, origin, route)
         if candidate is not None:
             site, expanded, approach = candidate
@@ -451,7 +471,7 @@ def _can_open_craft_slot(state, *, home=False):
             or next(_mergeable_planks(state, reserved), None) is not None)
 
 
-def open_craft_slot(ex, state, *, room=None):
+def open_craft_slot(ex, state, *, room=None, local_route=None):
     from .home_room import ensure_home_fixture
 
     if empty_slot_count(state) != 0 or state.count("chest"):
@@ -464,13 +484,17 @@ def open_craft_slot(ex, state, *, room=None):
         )
         if empty_slot_count(state) != 0:
             return
-    for item in _slot_fixtures(state, reserved, home=room is not None):
+    for item in _slot_fixtures(state, reserved, home=room is not None or local_route is not None):
         if room is None:
-            yield from place_field_fixture(ex, state, item)
+            yield from place_field_fixture(ex, state, item, local_route=local_route)
         else:
             yield from ensure_home_fixture(ex, state, room, item)
         state.refresh_inventory(ex.client)
         if empty_slot_count(state) != 0:
             return
+    if local_route is not None:
+        from .base import CraftSlotUnavailable
+
+        raise CraftSlotUnavailable("井下无可就地腾出的箱子合成槽")
     card_hit("C-1134", "满包且没有可合并耗尽的原木栈或可安全放下的单件垫块/工位")
     raise Replan("野外造箱没有可腾出的合成产物槽")

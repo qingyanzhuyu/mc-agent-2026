@@ -537,10 +537,10 @@ def _planting_stand(ex, status, pos, *, for_food=False):
         return _stand_for(ex, status, block_pos=pos)
 
 
-def _planting_site(ex, state, seed, *, deadline=math.inf, for_food=False):
+def _planting_site(ex, state, seed, *, deadline=math.inf, for_food=False, camp=None):
     base = "soul_sand" if seed == "nether_wart" else "farmland"
     types = (base,) if seed == "nether_wart" else (base, *_TILLABLE)
-    scan = scan_blocks(ex, state, types, radius=_BLOCK_RADIUS, limit=_BLOCK_LIMIT)
+    scan = scan_blocks(ex, state, types, radius=_BLOCK_RADIUS, limit=48 if camp is not None else _BLOCK_LIMIT)
     if scan.get("ready") is False:
         raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描播种地块")
     candidates = scan["blocks"]
@@ -551,6 +551,8 @@ def _planting_site(ex, state, seed, *, deadline=math.inf, for_food=False):
         if monotonic() >= deadline:
             return None
         pos = tuple(row["pos"])
+        if camp is not None and not _camp_wheat_cell(camp, _above(pos)):
+            continue
         if for_food and overlaps_player_aabb(status["pos"], _above(pos)):
             continue  # Don't till the current footing into a shorter farmland block.
         if (stand := _planting_stand(ex, status, pos, for_food=for_food)) is not None:
@@ -569,12 +571,12 @@ def _require_planting_ground(status):
                          searched_volume="当前角色站位", wake_on="dry_ground")
 
 
-def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=None):
+def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=None, camp=None):
     """Select/till a site and verify one seed debit and a new crop."""
     if monotonic() >= deadline:
         return False
     if site is None:
-        site = _planting_site(ex, state, seed, deadline=deadline, for_food=check_stance is not None)
+        site = _planting_site(ex, state, seed, deadline=deadline, for_food=check_stance is not None, camp=camp)
         if site is None:
             return False
     base, pos, stand, status = site
@@ -592,7 +594,7 @@ def _plant_crop(ex, state, seed, *, site=None, deadline=math.inf, check_stance=N
             if monotonic() >= deadline:
                 return False
             hoe = "wooden_hoe"
-            site = _planting_site(ex, state, seed, deadline=deadline, for_food=check_stance is not None)
+            site = _planting_site(ex, state, seed, deadline=deadline, for_food=check_stance is not None, camp=camp)
             if site is None:
                 return False
             base, pos, stand, status = site
@@ -763,7 +765,12 @@ def _replant_harvested_wheat(ex, state, soils, check_stance, *, deadline=math.in
     return planted
 
 
-def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, tuple[bool, bool]]:
+def _camp_wheat_cell(camp, cell):
+    distance = math.hypot(camp[0] - cell[0], camp[2] - cell[2])
+    return 3 <= distance <= 10 and abs(camp[1] - cell[1]) <= 2
+
+
+def farm_food_wheat(ex, state, *, deadline: float, camp=None) -> Generator[dict, None, tuple[bool, bool]]:
     """Harvest local wheat; return (planted_seed, observed_field)."""
     if monotonic() >= deadline:
         return False, False
@@ -781,7 +788,12 @@ def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, tupl
     if not scan["blocks"] and not state.count(_WHEAT):
         return False, False
     status = check_stance(state.snapshot())
-    candidates = dict.fromkeys(tuple(row["pos"]) for row in scan["blocks"] if row["name"] == "wheat")
+    candidates = {}
+    for row in scan["blocks"]:
+        if row["name"] == "wheat":
+            cell = tuple(row["pos"])
+            if camp is None or _camp_wheat_cell(camp, cell):
+                candidates[cell] = None
     harvested, attempts = yield from _harvest_wheat_crops(
         ex, state, candidates, status, check_stance, deadline=deadline,
     )
@@ -798,7 +810,7 @@ def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, tupl
         if not state.count(_WHEAT) or monotonic() >= deadline:
             break
         try:
-            if not (yield from _plant_crop(ex, state, _WHEAT, deadline=deadline, check_stance=check_stance)):
+            if not (yield from _plant_crop(ex, state, _WHEAT, deadline=deadline, check_stance=check_stance, camp=camp)):
                 break
         except EnvBlocked as exc:
             if exc.missing_predicate != "reachable_planting_site:farmland" or exc.wake_on != "site_seen":
@@ -806,6 +818,8 @@ def farm_food_wheat(ex, state, *, deadline: float) -> Generator[dict, None, tupl
             check_stance(state.snapshot())
             break  # Includes an occupied/immature field with no suitable free soil.
         planted = True
+        if camp is not None:
+            card_hit("C-1343", "原 C-1316：确认营地外缘一格新麦芽和种子扣减")
     return planted, bool(candidates)
 
 

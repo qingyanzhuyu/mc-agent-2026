@@ -17,7 +17,7 @@
    - 重生后处于哪一阶段完全由规划层按刷新后的真实背包与环境实时推导，天然兼容 `keepInventory=true` 与 `keepInventory=false`。
    - **战略层（`--strategy {legacy,rule,llm}`，默认 `rule`）**：`policy.py` 仅保留 `RulePlanner`、`PlanDecision` 与薄分派 `CampaignPlanner.select()`，战略编排与异步预取分别拆至 `strategy.py` 与 `strategy_async.py`。`rule` 与 `llm` 统一输出 `Objective(goal_id, budget_s, why, source, started_at)`：`rule` 取台账性价比排序第一名；`llm` 仅在目标达成、环境挂起、预算耗尽、连败达上限、重生、昼夜切换、600s 例行复核、战术层无技能 8 类边界事件上通过 `DecisionScheduler` 异步请求模型，当拍立即由规则 `Objective` 继续推进，`select()` 永不阻塞等待模型；`legacy` 直接调用当前 `RulePlanner.choose(state)`，包含 P7 的物资预留门槛，供靶场基线对照与比赛期间一键回退。
    - **战术层（`RulePlanner(target_goal=...)`）**：将当前 `Objective` 收敛到前置闭包展开下一技能；生存补给（`eat_food`）与 `safe_mode` 始终优先于任何目标。
-   - 既有 `--llm`（技能级同步菜单选择）通过 `--strategy rule --llm` 兼容挂机控制台，`legacy` 直接走规则；`--strategy llm` 下技能级模型选择仅在战术层给不出技能时异步兜底。
+   - `--strategy rule --llm` 保留兼容技能菜单。主循环在后台等模型时先做规则作业，下一个安全技能边界重新校验模型结果；`--strategy llm` 下技能级模型选择仅在战术层给不出技能时异步兜底。
    - 仅保留两种模式：`campaign`（比赛跑法）与 `focus`（单技能定向验收）。
 3. **低噪声预期核对与进度曲线**（`auditor.py`）：
    - 记录主循环给出的后置验收结果（失败记 `postcondition_failed`），不重复验收。动作级仅用已有返回值做零额外 RTT 检查；姿态泄漏仅在**非死亡/非断线**结束时核对。

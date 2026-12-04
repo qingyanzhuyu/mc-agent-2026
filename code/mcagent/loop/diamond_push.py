@@ -14,7 +14,8 @@ from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_armor_equipped, diamond_gear_inputs_ready, diamond_night_site,
 )
 from ..skills.iron_gear import (
-    EARLY_IRON_GEAR, FIRST_IRON_HELMET_INGOTS, _affordable, first_iron_helmet_due, next_early_iron_gear, next_iron_armor,
+    EARLY_IRON_GEAR, FIRST_IRON_BOOTS_INGOTS, _affordable, first_pick_and_armor_funded, iron_pick_lost,
+    next_early_iron_gear, next_iron_armor, opening_iron_armor,
 )
 from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
@@ -352,7 +353,7 @@ def tactical_fishing_opportunity_reason(state, st, memo, *, radius=TACTICAL_FISH
     if not live and not fishing_water_anchor_seen(state, st, memo):
         return "附近没有观察到可捞的鱼"
     if not fishing_stance_safe(state, st):
-        return "捞鱼需要主世界白天的安全干岸站位（生命至少 12）"
+        return "捞鱼需要主世界白天的安全干岸或浅水站位（六格清场，生命至少 8）"
     if not iron_pick_count(state):
         return "捞鱼须先备齐铁级镐"
     if not fishing_bucket_ready(state, st, memo):
@@ -609,7 +610,7 @@ def is_protection_upgrade(upgrade) -> bool:
     return upgrade is not None and (
         upgrade[3] == REINFORCE_IRON_ARMOR
         or (upgrade[0] == "craft_diamond_gear" and upgrade[1]["item"] == "diamond_boots")
-        or (upgrade[3] == "obtain_armor" and upgrade[1]["item"] == "iron_helmet")
+        or (upgrade[3] == "obtain_armor" and upgrade[1]["item"] in ("iron_boots", "iron_helmet"))
     )
 
 
@@ -645,11 +646,21 @@ def next_core_gear_upgrade(state, completed_advs, *, first_armor=True) -> tuple[
                 return "craft_diamond_gear", {"item": piece}, f"补齐并穿戴 {piece}", FULL_DIAMOND_ARMOR
             card_hit("C-943", f"材料已齐也不抢派零分 {piece}，交还目标排序")
 
-    if first_armor and first_iron_helmet_due(state, completed_advs):
-        if state.count("iron_ingot") >= FIRST_IRON_HELMET_INGOTS + iron_pick_reserve(state, "iron_ingot"):
-            return "craft_iron_gear", {"item": "iron_helmet"}, "首镐后用下一批铁锭先换铁头盔", "obtain_armor"
-        if state.count("raw_iron") or state.count("raw_iron_block"):
-            return None  # The held ore can finish the helmet; don't spend the partial ingot stock first.
+    if iron_pick_lost(state, completed_advs):
+        return None
+    if first_armor:
+        if not armor_earned and first_pick_and_armor_funded(state, FIRST_IRON_BOOTS_INGOTS):
+            return None
+        if plan := opening_iron_armor(state, completed_advs):
+            item, cost = plan
+            if state.count("iron_ingot") >= cost:
+                if item == "iron_boots":
+                    card_hit("C-1343", "原 C-1298：在首镐和铁靴不能同时备齐时，用现有铁锭先造铁靴")
+                return "craft_iron_gear", {"item": item}, f"用现有铁锭先制作首件铁甲 {item}", "obtain_armor"
+            from ..skills.iron import carried_iron_input_count
+
+            if carried_iron_input_count(state):
+                return None  # Keep partial ingots until carried ore can finish the recipe.
     surplus = state.count("iron_ingot") - iron_pick_reserve(state, "iron_ingot")
     if surplus <= 0:
         return None

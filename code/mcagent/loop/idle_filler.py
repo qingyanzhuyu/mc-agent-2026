@@ -11,6 +11,7 @@ from ..skills.furnace_lease import best_fuel_for
 from ..skills.idle_work import (
     IdleCook, IdleGear, IdleOre, IdleSeeds, IdleWood, idle_spare_pick_worksite_ready, idle_surface_threat_clear,
 )
+from ..skills.iron import SmeltIron, carried_iron_input_count
 from ..skills.items import bare, best_pickaxe, stack_remaining_durability
 from ..skills.mine_return import mine_exit_recovery_active
 from ..skills.night_shelter import (hostile_clear, is_night_shelter_window, pending_shelter_entry,
@@ -111,7 +112,7 @@ def _internal(rules, state, skill):
     return None
 
 
-def choose_idle_work(rules, state, *, night_hold, recovery_hold=False):
+def choose_idle_work(rules, state, *, night_hold, recovery_hold=False, immediate=False):
     if state.inventory_dirty or not safe_to_fill(state, recovery_hold=recovery_hold):
         return None
     st = state.snapshot()
@@ -178,6 +179,13 @@ def choose_idle_work(rules, state, *, night_hold, recovery_hold=False):
         if can_carve and (ore := _internal(rules, state, IdleOre())) is not None and ore.can_start(state):
             return ore
         return None
+
+    if immediate and can_add and state.count("furnace") and (iron := carried_iron_input_count(state)):
+        count = min(3, iron)
+        if best_fuel_for(state, count, allow_lava_bucket=False) is not None:
+            if (smelt := rules._try_make(SmeltIron.name, {"count": count, "stock_only": True}, state)) is not None:
+                card_hit("C-1343", "原 C-1315：空档仅冶炼已携带的铁料，不另开采矿行程")
+                return smelt
 
     logs = total_logs(state)
     if can_add and logs < 8:

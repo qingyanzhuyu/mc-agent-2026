@@ -487,6 +487,12 @@ def should_relog_clear_hostiles(
 
     trigger = _choose_hostile_relog(ex, state, hostiles, target_goal_id, target_mob, escape_failed,
                                     stalled_flee=stalled_flee)
+    if (trigger is not None and 0 < len(hostiles) <= 2 and state.hp >= 12
+            and all(mob["name"] in _EQUIPPED_COUNTER_MOBS for mob in hostiles)
+            and (state.count("iron_sword") or bare((state.inventory.get("held") or {}).get("name")) == "iron_sword")
+            and has_equipped_armor(state)):
+        card_hit("C-1343", "原 C-1315：铁剑和护甲齐备，1–2 只普通怪留在游戏内处置")
+        return None
     if trigger is not None and not escape_failed and equipped_counterattack(ex.client, state) is not None:
         return None  # The safety dispatcher can handle these hostiles without reconnecting.
     if trigger is not None and not any(
