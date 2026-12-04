@@ -211,9 +211,9 @@ class DeepDarkTests(unittest.TestCase):
         self.assertIn((1, Y - 1, 0), memo_for(state).landmarks("sculk_shrieker"))
         self.assertIn((6, Y, 0), memo_for(state).landmarks("sculk_sensor"))
 
-    def test_twelve_health_does_not_enter(self):
+    def test_below_ten_health_does_not_enter(self):
         for skill in (BiomeQuickAction(action="avoid_vibration"), KillNearSculkCatalyst()):
-            world = MiningWorld(hp=12, blocks={(6, Y, 0): "sculk_sensor", (7, Y, 0): "sculk_catalyst"})
+            world = MiningWorld(hp=9.9, blocks={(6, Y, 0): "sculk_sensor", (7, Y, 0): "sculk_catalyst"})
             ex, state = world.session()
             with self.assertRaises(Replan):
                 drive(skill, ex, state)

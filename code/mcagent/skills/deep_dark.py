@@ -8,6 +8,7 @@ from weakref import WeakSet
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import rec
+from .buried_landmark import DEFAULT_BURIED_MIN_HP
 from .field import place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture
 from .items import AIR, SOLID_SUPPORT, bare, standing_cells
@@ -68,8 +69,8 @@ def _neighbors(cell, dy=0):
 def entry_block(state):
     if state in _ALARMED:
         return "本段深暗之域已因监守者迹象封锁"
-    if state.hp < 14:
-        return "深暗之域需要至少 14 点生命"
+    if state.hp < DEFAULT_BURIED_MIN_HP:
+        return f"深暗之域需要至少 {DEFAULT_BURIED_MIN_HP:g} 点生命"
     if state.in_safe_mode or state.is_in_sealed_shelter() or return_pending(state):
         return "避难或返表期间不进入深暗之域"
     return ""
@@ -142,7 +143,7 @@ class _Trip:
                     if str((block.get("properties") or {}).get("shrieking")).lower() == "true":
                         raise _Alarm("观测到尖啸体正在尖啸")
         st = self.status()
-        if self.state.hp < 14 or self.state.get_recent_hurt():
+        if self.state.hp < DEFAULT_BURIED_MIN_HP or self.state.get_recent_hurt():
             raise _NoRoute("深暗之域失去安全血量或受到伤害")
         return st, hits, mobs["entities"]
 
@@ -419,6 +420,8 @@ def underground_trip(ex, state, mode, *, radius, protected=(), cut_allowed=None,
     state.refresh_status(ex.client, max_age_s=0)
     if reason := entry_block(state):
         raise Replan(reason)
+    if state.hp < 14:
+        card_hit("C-1079", "深暗之域支线按十血门槛从当前站位出发")
     radius = min(radius, 48 if mode == AVOID_GOAL else 24)
     if not scanned:
         _scan_sculk(ex, state, radius)

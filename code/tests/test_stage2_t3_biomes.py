@@ -1429,13 +1429,13 @@ class SpyglassObserveTests(unittest.TestCase):
         reset_all_voxel_caches()
         reset_all_world_memos()
 
-    def test_geode_health_floor_preserves_the_combat_floor_and_damage_guard(self):
+    def test_buried_health_floor_allows_eleven_but_preserves_damage_guard(self):
         ex, state = BiomeWorld(hp=11.9).session()
-        with self.assertRaisesRegex(EnvBlocked, "血量或敌情不安全"):
-            BuriedTravel(ex, state, "trial_chambers", state.st)
+        trial = BuriedTravel(ex, state, "trial_chambers", state.st)
+        self.assertEqual(trial.check(state.st), (0, 64, 0))
         travel = BuriedTravel(ex, state, "amethyst_geode", state.st, min_hp=10.0)
         self.assertEqual(travel.check(state.st), (0, 64, 0))
-        with self.assertRaisesRegex(EnvBlocked, "血量或敌情不安全"):
+        with self.assertRaisesRegex(EnvBlocked, "受伤状态不安全"):
             travel.check({**state.st, "health": 11.0})
 
     def test_prepare_applies_geode_safety_and_anchor_backoff_before_dispatch(self):

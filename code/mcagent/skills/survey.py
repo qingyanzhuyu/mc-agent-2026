@@ -13,7 +13,7 @@ from .buried_landmark import FINGERPRINTS as BURIED_FINGERPRINTS
 from .field import scan_blocks
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, SOLID_SUPPORT, bare, is_clear_space, is_safe_solid_floor
 from .landmark_nav import (
-    LandmarkRouteBlocked, approach_buried_structure, available_landmark_anchors, walk_to_landmark_anchor,
+    LandmarkRouteBlocked, approach_buried_structure, available_landmark_anchors, walk_or_excavate_landmark,
 )
 from .mine_shaft import horizontal_step, safe_horizontal_cell
 from .mining import MINE_FLUIDS, MineStepUnsafe, MiningToolUnavailable, matches_fluid
@@ -1092,8 +1092,8 @@ class DiscoverStructure(Skill):
                 entered = yield from approach_buried_structure(ex, state, st, structure, target_cell, excavate=True)
                 if entered is None and eye_to_block_dist(st, target_cell) > 3.5:
                     approach = block_cell(_pick_approach_dest(ex, state, target_cell, cur_dim))
-                    yield from walk_to_landmark_anchor(ex, state, st, target_cell, label=structure, rng=2,
-                                                       approach=approach)
+                    yield from walk_or_excavate_landmark(ex, state, st, target_cell, label=structure, rng=2,
+                                                         approach=approach, dig_kind=structure)
             except LandmarkRouteBlocked:
                 st = state.st
                 tried_blocked_route = True
