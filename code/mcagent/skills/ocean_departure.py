@@ -36,6 +36,7 @@ _WOOD = (*_LOGS, *BOAT_PLANKS.values(), "warped_planks", "crimson_planks", "wood
          "wooden_axe", "wooden_sword", "wooden_shovel", "wooden_hoe")
 _RECOVERY_SCAN_RADIUS = 24
 _RECOVERY_COLLAR_RADIUS = 5
+_ISLET_RING = tuple((dx, dz) for dx in range(-8, 9) for dz in range(-8, 9) if 4 <= dx * dx + dz * dz <= 64)
 _DRIFT_RADIUS = 18
 _ISLET_MAX_FOOT_Y = 70
 _OPEN = AIR - {"void_air"}
@@ -129,8 +130,7 @@ def _islet(view, pos, *, wet, recovery=False):
     if wet and not _near_wet_foothold(view, x, z, recovery):
         return False
     y = SEA_SURFACE_Y if wet or recovery else min(fy - 1, SEA_SURFACE_Y)
-    outer = [(x + dx, y, z + dz) for dx in range(-8, 9) for dz in range(-8, 9)
-             if 4 <= dx * dx + dz * dz <= 64]
+    outer = [(x + dx, y, z + dz) for dx, dz in _ISLET_RING]
     footing = (x, fy - 1, z)
     names = view.prefetch_names((*outer, *((a, h - 1, c) for a, h, c in outer), footing))
     base = names.get(footing)
@@ -169,6 +169,22 @@ def _islet(view, pos, *, wet, recovery=False):
         card_hit("C-551", "开水环不足，确认无林浮冰起点并放行离岛")
         return True
     return wet or _floor(base)
+
+
+def _water_backed_ice_patch(view, pos):
+    x, fy, z = block_cell(pos)
+    y = fy - 1
+    if not SEA_SURFACE_Y - 1 <= y <= SEA_SURFACE_Y:
+        return False
+    floor, below = (x, y, z), (x, y - 1, z)
+    names = view.prefetch_names((floor, below))
+    if names.get(floor) not in _SEA_ICE or not is_water_block(names.get(below)):
+        return False
+    # The open-water collar cannot recognize a continuous frozen surface.
+    # Require the same coverage at the ice layer; unknown and dry land do not count.
+    names = view.prefetch_names((x + dx, y, z + dz) for dx, dz in _ISLET_RING)
+    frozen_or_wet = sum(name in _SEA_ICE or is_water_block(name) for name in names.values())
+    return frozen_or_wet * 10 >= len(_ISLET_RING) * 9
 
 
 def _islet_resources_clear(client, *, types=_ISLET_RESOURCES, radius=_RECOVERY_SCAN_RADIUS):
@@ -474,6 +490,9 @@ class DepartOceanSpawn(Skill):
                 search.departed = True
                 if not recovery:
                     card_hit("C-515", "已观测浮空石台且角色落水，直接接续离岛")
+        elif recovery and not wet and _water_backed_ice_patch(view, pos) and _islet_resources_clear(view._client):
+            reason = ""
+            card_hit("C-1091", "脚下为覆水海冰、近场无地表资源，允许带木离冰寻岸")
         elif wet and (bank := bypassed_ocean_bank(state)) is not None and (
             math.hypot(pos[0] - bank[0] - 0.5, pos[2] - bank[2] - 0.5) <= 16
             and _islet(view, (bank[0] + 0.5, bank[1], bank[2] + 0.5), wet=True, recovery=recovery)

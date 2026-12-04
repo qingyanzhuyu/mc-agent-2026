@@ -77,7 +77,7 @@ class Ocean(GridWorld):
                     elif 63 <= sand[x, z] and y <= sand[x, z]:
                         idx = 3
                     elif 60 <= y <= self.islet_top and max(abs(dx), abs(dz)) <= self.islet_radius:
-                        idx = surface if y >= 63 else substrate
+                        idx = surface if y >= min(63, self.islet_top) else substrate
                     else:
                         idx = 1 if y <= 62 else 0
                     if data and data[-1][0] == idx:
@@ -299,6 +299,42 @@ class OceanDepartureTests(unittest.TestCase):
         world.st.update(time_of_day=18000)
         _, state = world.session()
         self.assertTrue(DepartOceanSpawn.confirmed_block(state))
+
+    def test_stalled_iron_opening_with_wood_leaves_sea_level_ice_for_wooded_shore(self):
+        world = Ocean({(74, 65, 0): "spruce_log", (2, 13, 2): "oak_log"}, beach=True,
+                      islet_radius=12, islet_material="ice", islet_top=62)
+        world.items.update(spruce_log=1, spruce_planks=2, stone_pickaxe=1, stone_sword=1, furnace=1)
+        ex, state = world.session()
+        planner = RulePlanner(REGISTRY, ledger=(replace(GOAL_MAP["smelt_iron"], prereq_goals=()),),
+                              target_goal="smelt_iron", station_client=world)
+        planner.record_environment_block(REGISTRY["smelt_iron"](), EnvBlocked(
+            "探铁未找到可作业的干燥实底", missing_predicate="dry_ground",
+            searched_volume="当前落点", wake_on="cooldown", retry_after_s=120,
+        ), state)
+        planner.record_environment_block(REGISTRY["scout_island"](), EnvBlocked(
+            "探索反复落在同一凹坑", missing_predicate="safe_scout_route",
+            searched_volume="可见陆地", wake_on="pit_exit_or_inventory_changed",
+        ), state)
+
+        choice = planner.choose(state)
+        self.assertIsInstance(choice.skill, DepartOceanSpawn, choice.reason)
+        drive(choice.skill, ex, state)
+        self.assertGreaterEqual(state.pos[0], 65)
+        self.assertTrue(state.st["on_ground"])
+        self.assertFalse(state.st["in_water"])
+
+    def test_equipped_ice_recovery_rejects_solid_substrate_nearby_shore_and_local_resources(self):
+        for substrate, shore, trees in (
+            ("stone", False, {}),
+            ("water", True, {}),
+            ("water", False, {(2, 65, 2): "spruce_log"}),
+        ):
+            with self.subTest(substrate=substrate, shore=shore, trees=trees):
+                world = Ocean(trees, land=shore, islet_radius=12, islet_top=62,
+                              islet_material="ice", islet_substrate=substrate)
+                world.items["spruce_log"] = 1
+                _, state = world.session()
+                self.assertTrue(DepartOceanSpawn.confirmed_block(state))
 
     def test_woodless_sea_ice_departs_across_ice_and_swims_to_wooded_shore(self):
         for ice, substrate in (("ice", "water"), ("packed_ice", "water"),
