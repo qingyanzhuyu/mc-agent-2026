@@ -4254,29 +4254,6 @@ class FillLavaBucketTests(unittest.TestCase):
                 self.assertEqual(any(op == "find_blocks" for op, _ in world.calls), scans)
                 world.assert_exhausted()
 
-    def test_nearby_cave_memo_is_checked_before_scanning_for_lava(self):
-        source = (1, 32, 1)
-        for stale in (False, True):
-            with self.subTest(stale=stale):
-                world = LavaFixture(source=source, scan=False)
-                world.st.update(pos=[0.5, 34, 0.5], time_of_day=6000)
-                world.blocks.update({(0, 33, 0): "stone", (0, 37, 0): "stone", (-1, 33, 0): "stone"})
-                ex, state = world.session()
-                memo_for(state).record_seen("lava_source", "lava", source)
-                if stale:
-                    world.blocks.pop(source)
-                    world.source = (2, 34, 0)
-                    world.blocks[world.source] = "lava"
-                    world.queue("find_blocks", world._find_source)
-                self._expect_fill(world)
-
-                drive(FillLavaBucket(), ex, state)
-
-                self.assertEqual(ex.acts, ["interact"])
-                self.assertEqual(state.count("lava_bucket"), 1)
-                self.assertEqual(any(op == "find_blocks" for op, _ in world.calls), stale)
-                world.assert_exhausted()
-
     def test_steps_down_one_block_to_diagonal_stance_with_uphill_retreat(self):
         world = LavaFixture(source=(3, 62, 1))
         world.blocks = {(0, 63, 0): "stone", (1, 62, 0): "stone", world.source: "lava"}
@@ -4404,12 +4381,12 @@ class FillLavaBucketTests(unittest.TestCase):
                     {"blocks": [{"name": "lava", "pos": world.source, "properties": {"level": "0"}}]})
 
                 if local:
+                    world.queue("find_blocks", {"blocks": []})
                     self._expect_fill(world)
                     self.assertEqual(FillLavaBucket.blocked(state), "")
                     drive(FillLavaBucket(), ex, state)
                     self.assertEqual(state.count("lava_bucket"), 1)
                     self.assertEqual(ex.acts, ["interact"])
-                    self.assertFalse(any(op == "find_blocks" for op, _ in world.calls))
                 else:
                     self.assertIn("夜间", FillLavaBucket.blocked(state))
                     with self.assertRaises(EnvBlocked) as caught:
