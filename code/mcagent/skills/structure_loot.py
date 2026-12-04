@@ -26,7 +26,9 @@ from .windows import _receipt_inventory_full, is_storage_window, window_section,
 from .world_memo import BED_BLOCKS, memo_for
 
 _SITE_RANGE = {"village": 32, "ruined_portal": 24}
-RUINED_PORTAL_LOOTED = "ruined_portal_looted"
+RUINED_PORTAL_CHEST_LOOTED = "ruined_portal_chest_looted"
+RUINED_PORTAL_LOOTED = "ruined_portal_frame_looted"
+_LEGACY_PORTAL_CHEST_LOOTED = "ruined_portal_looted"  # Older checkpoints only confirmed the chest search.
 _PICK_TIERS = {"gold_block": PICKAXE_ORDER[:3], "crying_obsidian": PICKAXE_ORDER[:2]}
 STOP_ON = ("hurt", "death")
 _LOCAL_MISS = {
@@ -69,24 +71,29 @@ class _Site(NamedTuple):
         return False
 
 
+def _portal_loot_sites(memo, *, include_chests, include_frames=True):
+    kinds = (RUINED_PORTAL_LOOTED,) if include_frames else ()
+    if include_chests:
+        kinds += (RUINED_PORTAL_CHEST_LOOTED, _LEGACY_PORTAL_CHEST_LOOTED)
+    return [_Site("ruined_portal", cell) for kind in kinds for cell in memo.landmarks(kind)]
+
+
 _visits: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def _available_site(state, st):
     memo, origin, now = memo_for(state), sightline.feet_pos(st), monotonic()
     visits = _visits.get(state, {})
-    looted_portals = memo.landmarks(RUINED_PORTAL_LOOTED)
+    looted_portals = _portal_loot_sites(memo, include_chests=True)
     best, nearest = None, math.inf
     for kind, radius in _SITE_RANGE.items():
         for cell in memo.landmarks(kind):
-            if kind == "ruined_portal" and any(
-                _Site(kind, cell).same_area(_Site(kind, prior)) for prior in looted_portals
-            ):
+            site = _Site(kind, cell)
+            if kind == "ruined_portal" and any(site.same_area(prior) for prior in looted_portals):
                 continue
             if abs(cell[1] - origin[1]) > 8:
                 continue
             distance = math.dist(origin, sightline.block_center(cell))
-            site = _Site(kind, cell)
             if distance <= radius and distance < nearest and not any(
                 until > now and site.same_area(prior) for prior, until in visits.items()
             ):

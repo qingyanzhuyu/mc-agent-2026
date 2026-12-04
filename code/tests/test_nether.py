@@ -19,9 +19,10 @@ from mcagent.skills.nether import BuildAndEnterPortal, GatherFlint, MineObsidian
 from mcagent.skills.nether_cast import _cool
 from mcagent.skills.nether_mining import _cast_site, _work_standing, try_cast_mine_obsidian
 from mcagent.skills.nether_portal import Frame, nether_preflight_ready
-from mcagent.skills.ruined_portal import visit_ruined_portal
+from mcagent.skills.ruined_portal import ruined_portal_site, visit_ruined_portal
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.structure_loot import LootStructure, RUINED_PORTAL_CHEST_LOOTED, RUINED_PORTAL_LOOTED
 from mcagent.skills.world_memo import memo_for
 from test_terrain_view import _Gateway
 
@@ -68,6 +69,7 @@ class NetherWorld(ScriptedWorld):
             if slot["name"] in self.silk_touch:
                 slot["enchantments"] = [{"name": "minecraft:silk_touch", "level": 1}]
         inv["held"] = next((it for it in inv["items"] if it["name"] == self.held), None)
+        inv["empty_slots"] = max(0, 36 - len(inv["items"]))
         return inv
 
     def dig(self, pos, collect=True, *, tool=None, stop_on=None):
@@ -463,7 +465,8 @@ class ObsidianTests(unittest.TestCase):
         self.assertTrue(all(dist(a, b) <= 28 for a, b in zip([[0.5, 64, 0.5], *moves], moves)))
         self.assertEqual(taken, loot)
         self.assertEqual({item: state.count(item) for item, _ in loot}, dict(loot))
-        self.assertEqual(memo.landmarks("ruined_portal_looted"), [anchor])
+        self.assertEqual(memo.landmarks(RUINED_PORTAL_CHEST_LOOTED), [anchor])
+        self.assertFalse(memo.landmarks(RUINED_PORTAL_LOOTED))
 
         # Revisit from the same starting point with a larger unmet stock target.
         world.st["pos"] = [0.5, 64, 0.5]
@@ -504,7 +507,7 @@ class ObsidianTests(unittest.TestCase):
         self.assertTrue(all(world.get_block((floor(x), floor(y) - 1, floor(z)))["name"] in {"stone", "snow_block"}
                             for x, y, z in moves))
         self.assertEqual(state.count("obsidian"), 1)
-        self.assertEqual(memo.landmarks("ruined_portal_looted"), [anchor])
+        self.assertEqual(memo.landmarks(RUINED_PORTAL_CHEST_LOOTED), [anchor])
         world.assert_exhausted()
 
     def test_ruined_portal_logs_unobserved_route_and_cools_without_marking_looted(self):
@@ -521,8 +524,62 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(blocked[0]["cell"], list(anchor))
         self.assertIn("NoObservedWaypoint", blocked[0]["cause"])
         self.assertNotIn("window_view", ex.acts)
-        self.assertEqual(memo.landmarks("ruined_portal_looted"), [])
+        self.assertFalse(memo.landmarks(RUINED_PORTAL_CHEST_LOOTED))
+        self.assertFalse(memo.landmarks(RUINED_PORTAL_LOOTED))
         self.assertEqual(drive(visit_ruined_portal(ex, state), ex), [])
+
+    def test_empty_portal_chest_search_leaves_frame_for_later_diamond_pick(self):
+        anchor = (2, 65, 2)
+        frame = [(-1, 64, 2), (0, 64, 2), (1, 64, 2), (2, 64, 2)]
+        world = NetherWorld(observed=(anchor, *frame),
+                            extra={anchor: "crying_obsidian", **dict.fromkeys(frame, "obsidian")})
+        world.st["is_day"] = True
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("ruined_portal", anchor)
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(MineObsidian(count=4), ex, state)
+        self.assertEqual(caught.exception.wake_on, "inventory_changed")
+        self.assertEqual(memo.landmarks(RUINED_PORTAL_CHEST_LOOTED), [anchor])
+        self.assertFalse(memo.landmarks(RUINED_PORTAL_LOOTED))
+        self.assertEqual([args["types"] for op, args in world.calls if op == "find_blocks"], [["chest"]])
+        self.assertEqual(ex.acts, [])
+        self.assertIsNone(ruined_portal_site(state))
+        self.assertFalse(GatherFlint(portal_only=True).can_start(state))
+        self.assertTrue(LootStructure.blocked(state))
+
+        world.items[_PICK] = 1
+        state.set_inventory(world.inventory())
+        self.assertEqual(ruined_portal_site(state, need_frame=True), anchor)
+        world.queue("equip", _equip)
+        steps = drive(MineObsidian(count=4), ex, state)
+        self.assertCountEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], frame)
+        self.assertEqual(state.count("obsidian"), 4)
+        self.assertEqual(sum(args["types"] == ["chest"] for op, args in world.calls if op == "find_blocks"), 1)
+        self.assertEqual(memo.landmarks(RUINED_PORTAL_LOOTED), [anchor])
+        self.assertIsNone(ruined_portal_site(state, need_frame=True))
+        world.assert_exhausted()
+
+    def test_legacy_chest_marker_and_partial_mining_leave_frame_available(self):
+        anchor = (2, 65, 2)
+        frame = [(0, 64, 2), (1, 64, 2)]
+        world = NetherWorld(items={_PICK: 1}, observed=(anchor, *frame),
+                            extra={anchor: "crying_obsidian", **dict.fromkeys(frame, "obsidian")})
+        world.st["is_day"] = True
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("ruined_portal", anchor)
+        memo.record_landmark("ruined_portal_looted", anchor)  # Pre-split checkpoint.
+
+        world.queue("equip", _equip)
+        drive(MineObsidian(), ex, state)
+        self.assertEqual(state.count("obsidian"), 1)
+        self.assertIsNone(ruined_portal_site(state))
+        self.assertEqual(ruined_portal_site(state, need_frame=True), anchor)
+        self.assertFalse(memo.landmarks(RUINED_PORTAL_LOOTED))
+        self.assertNotIn(["chest"], [args["types"] for op, args in world.calls if op == "find_blocks"])
+        world.assert_exhausted()
 
     def test_nearby_ruined_portal_mines_four_frame_obsidian_without_moving(self):
         anchor, box = (2, 65, 2), (1, 64, -1)

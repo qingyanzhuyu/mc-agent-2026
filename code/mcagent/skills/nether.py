@@ -66,9 +66,10 @@ class MineObsidian(Skill):
         dimension = _dimension(state.st)
         if not state.ready or dimension not in {"overworld", "nether"}:
             return "需先确认当前维度和状态，才能找可及容器或安全矿面"
-        if dimension == "overworld" and ruined_portal_site(state) is not None:
+        pick = _durable_pick(state)
+        if dimension == "overworld" and ruined_portal_site(state, need_frame=bool(pick)) is not None:
             return ""
-        if not _durable_pick(state):
+        if not pick:
             return "采黑曜石需要有耐久的钻石镐或下界合金镐"
         # A water bucket is only required for casting, not looting or mining existing obsidian.
         return ""
@@ -102,12 +103,24 @@ class MineObsidian(Skill):
         status = state.refresh_status(ex.client, max_age_s=0)
         dimension = _dimension(status)
         swept_portal = False
-        if dimension == "overworld" and ruined_portal_site(state) is not None:
-            swept_portal = yield from _harvest_ruined_portal(ex, state, count)
+        while dimension == "overworld" and ruined_portal_site(
+            state, status, need_frame=bool(_durable_pick(state)),
+        ) is not None:
+            if not (yield from _harvest_ruined_portal(ex, state, count)):
+                break
+            swept_portal = True
             if state.count(OBSIDIAN) >= count:
                 return
             status = state.refresh_status(ex.client, max_age_s=0)
             dimension = _dimension(status)
+            if _durable_pick(state):
+                break
+        if swept_portal and not _durable_pick(state):
+            card_hit("C-1104", "已查废弃门且缺钻石级镐，跳过普通黑曜石扫描")
+            raise EnvBlocked("废弃门未补足黑曜石，剩余采掘需有耐久的钻石镐或下界合金镐",
+                             missing_predicate="durable_obsidian_pick",
+                             searched_volume="附近可访问的已知废弃门箱",
+                             wake_on="inventory_changed")
         if dimension not in {"overworld", "nether"} or (
             not _work_standing(ex, status)
             and not (dimension == "overworld" and stationary_lava_footing(ex, status))

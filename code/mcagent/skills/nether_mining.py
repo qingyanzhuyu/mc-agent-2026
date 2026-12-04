@@ -33,6 +33,7 @@ from .observations import observe_block
 from .recipes import RECIPES, craft_recipe
 from .ruined_portal import ruined_portal_site, visit_ruined_portal
 from .sightline import DIG_EYE_REACH, block_center, can_see_block, eye_pos, eye_to_block_dist, ray_clear_to_point, voxel_line_cells
+from .structure_loot import RUINED_PORTAL_LOOTED
 from .windows import is_storage_window, take_container_item, window_amount, window_view
 from .world_memo import is_lava_bucket_source, memo_for
 
@@ -67,7 +68,7 @@ def obsidian_water_prep_needed(state):
     st = state.st
     if (_dimension(st) != "overworld" or not st.get("pos")
             or state.count(OBSIDIAN) or state.count("water_bucket")
-            or ruined_portal_site(state) is not None):
+            or ruined_portal_site(state, need_frame=bool(_durable_pick(state))) is not None):
         return False
     memo = memo_for(state)
     if not (state.count("bucket") or state.count("iron_ingot") >= RECIPES["bucket"].ingredients[0][1]
@@ -908,21 +909,39 @@ def _goto_obsidian_landmark(ex, state, kinds, **kwargs):
 
 
 def _harvest_ruined_portal(ex, state, goal_qty):
-    trip = yield from visit_ruined_portal(ex, state)
+    trip = yield from visit_ruined_portal(ex, state, need_frame=bool(_durable_pick(state)))
     if trip is None:
         return False
     if state.count(OBSIDIAN) >= goal_qty or not _durable_pick(state):
         return True
     # Start higher so removing a lower block doesn't destroy the upper block's safe drop floor.
-    for pos in sorted(trip.scan((OBSIDIAN,), 32, radius=16), key=lambda cell: -cell[1]):
+    scan_limit = 32
+    frame = trip.scan((OBSIDIAN,), scan_limit, radius=16)
+    confirmed = len(frame) < scan_limit
+    dug = False
+    for pos in sorted(frame, key=lambda cell: -cell[1]):
         before = state.count(OBSIDIAN)
         if before >= goal_qty or not _durable_pick(state) or (not before and not empty_slot_count(state)):
             break
-        if _ore_environment(ex, pos) != "dry" or not (yield from trip.approach(pos, 3.75)):
+        if _ore_environment(ex, pos) != "dry":
+            continue
+        if not (yield from trip.approach(pos, 3.75)):
+            confirmed = False
             continue
         yield from _dig_obsidian(ex, state, pos, "overworld", dry=True, check=trip.status)
         if state.count(OBSIDIAN) > before:
             card_hit("C-989", "废弃门残框黑曜石实收入包")
+            dug = True
+        else:
+            confirmed = False
+    else:
+        # Digging may expose new frame blocks. Don't retire a site with a dry block still present.
+        if confirmed and (not dug or not any(
+            _ore_environment(ex, pos, force=True) == "dry"
+            for pos in trip.scan((OBSIDIAN,), scan_limit, radius=16)
+        )):
+            memo_for(state).record_landmark(RUINED_PORTAL_LOOTED, trip.site.cell)
+            card_hit("C-1104", "持钻石级镐检查后，废弃门框无剩余安全黑曜石")
     return True
 
 
@@ -1001,7 +1020,7 @@ def _gather_flint(ex, state, dimension, *, portal_only=False):
         return
     swept_portal = False
     if dimension == "overworld":
-        swept_portal = yield from _harvest_ruined_portal(ex, state, 1)
+        swept_portal = (yield from visit_ruined_portal(ex, state)) is not None
         if swept_portal and (state.count("flint") or portal_igniter(state) is not None):
             return
     if portal_only:

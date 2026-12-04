@@ -12,7 +12,7 @@ from .base import failure, rec
 from .field import place_block
 from .items import AIR, bare
 from .landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
-from .structure_loot import RUINED_PORTAL_LOOTED, _LootTrip, _Site, _adjacent, _local_miss, _surface
+from .structure_loot import RUINED_PORTAL_CHEST_LOOTED, _LootTrip, _Site, _adjacent, _local_miss, _portal_loot_sites, _surface
 from .voxel_cache import get_cached_blocks
 from .world_memo import memo_for
 
@@ -25,12 +25,14 @@ _SUPPORT = (nav._HOP_SUPPORT | {"snow_block"}) - {"netherrack", "magma_block"}
 _CAP_BLOCKS = ("cobblestone", "cobbled_deepslate", "stone", "dirt", "andesite", "granite", "diorite", "tuff")
 
 
-def ruined_portal_site(state, st=None):
+def ruined_portal_site(state, st=None, *, need_chest=True, need_frame=False):
+    if not (need_chest or need_frame):
+        return None
     st = state.snapshot() if st is None else st
     if not _surface(state, st):
         return None
     memo = memo_for(state)
-    looted = [_Site(_KIND, cell) for cell in memo.landmarks(RUINED_PORTAL_LOOTED)]
+    looted = _portal_loot_sites(memo, include_chests=not need_frame)
     nearest, distance = None, _RANGE
     for cell in memo.landmarks(_KIND):
         # Radar can register a deep cave portal from above the surface.
@@ -93,17 +95,21 @@ def _cap_chest_lava(trip, chest):
     return trip.reach(trip.status(), chest, sightline.STATION_EYE_REACH)
 
 
-def visit_ruined_portal(ex, state):
-    """Travel to one unsearched site, drain its observed chests, and return the guarded work site."""
+def visit_ruined_portal(ex, state, *, need_chest=True, need_frame=False):
+    """Travel to a site, search its chests if needed, and return the guarded work site."""
     st = state.refresh_status(ex.client, max_age_s=0)
-    cell = ruined_portal_site(state, st)
+    cell = ruined_portal_site(state, st, need_chest=need_chest, need_frame=need_frame)
     if cell is None:
         return None
     site = _Site(_KIND, cell)
     trip = _LootTrip(ex, state, site, st, support=_SUPPORT)
     trip.deadline = monotonic() + 105
     memo = memo_for(state)
-    card_hit("C-989", "去已知废弃门开箱取料")
+    chest_already_searched = need_frame and any(
+        site.same_area(prior) for prior in _portal_loot_sites(memo, include_chests=True, include_frames=False)
+    )
+    if need_chest and not chest_already_searched:
+        card_hit("C-989", "去已知废弃门开箱取料")
     try:
         if sightline.eye_to_block_dist(st, cell) > 4 or not _dry_floor(ex, st):
             yield from walk_to_landmark_anchor(ex, state, st, cell, label=_KIND, surface=True,
@@ -121,6 +127,11 @@ def visit_ruined_portal(ex, state):
     trip.deadline = monotonic() + 120  # Allow time for diamond-tier frame mining as well as the chest.
     if not _dry_floor(ex, trip.status()):
         raise Replan("废弃门附近未确认安全干燥落脚")
+    if chest_already_searched:
+        card_hit("C-1104", "回到搜过箱的废弃门，只检查门框")
+        return trip
+    if not need_chest:
+        return trip
 
     chests = trip.scan(("chest",), 24, radius=16)
     drained = True
@@ -139,7 +150,8 @@ def visit_ruined_portal(ex, state):
             drained = False
             yield rec("loot_chest_skip", pos=list(chest), error_code=failure(exc)[0])
     if drained and len(chests) < 24:
-        memo.record_landmark(RUINED_PORTAL_LOOTED, cell)
+        memo.record_landmark(RUINED_PORTAL_CHEST_LOOTED, cell)
+        card_hit("C-1104", "箱子已搜完或未发现，只标记搜箱完成")
     else:
         memo.mark_unreachable(cell, category="landmark", error_code="ruined_portal_chest_pending", cooldown_s=120)
     return trip
