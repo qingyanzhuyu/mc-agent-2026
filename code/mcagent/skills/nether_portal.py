@@ -18,6 +18,9 @@ from .nether_cast_access import lava_anchors
 from .nether_cast_pool import plan_pool_bottom, pool_bases
 from .nether_cast_wall import clear_wall_inside, wall_backing
 from .nether_mining import _obsidian_underground
+from .nether_portal_site import (
+    cool_site, plan_worksite, prepare_worksite, record_site_failure, site_cooling, worksite_candidates,
+)
 from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
     _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _walk, portal_igniter,
@@ -199,10 +202,11 @@ def _new_frames(start):
             yield Frame((x + offset, y, z - u), "z")
 
 
-def _choose_build_plan(ex, state, start):
+def _choose_build_plan(ex, state, start, *, ruins_only=False):
     found = scan_blocks(ex, state, OBSIDIAN, radius=16, limit=12)
     observed = {tuple(block["pos"]) for block in found["blocks"]}
-    candidates = (_candidate_plan(ex, state, frame, start) for frame in _frame_candidates(observed))
+    candidates = (_candidate_plan(ex, state, frame, start) for frame in _frame_candidates(observed)
+                  if not site_cooling(state, "ruin", frame))
     missing = []
     for plan in candidates:
         if plan is None:
@@ -211,6 +215,8 @@ def _choose_build_plan(ex, state, start):
                 not plan.needs_scaffold or _material_scaffold(state, plan.missing)):
             return plan
         missing.append(plan.missing)
+    if ruins_only:
+        return None
     for frame in _new_frames(start):
         plan = _candidate_plan(ex, state, frame, start)
         if plan is None:
@@ -238,22 +244,28 @@ def cast_scaffold(state):
     return next((item for item in PLACEABLE_BLOCKS if item in SCAFFOLDS and state.count(item) >= 24), None)
 
 
-def _cast_portal_frame_from_lava(ex, state, start):
+def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
     """Prefer a pool sill; in caves, a backed stone face replaces the temporary mold."""
     underground = _obsidian_underground(ex, state)
     scaffold = cast_scaffold(state)
     wall_item = max((p for p in PLACEABLE_BLOCKS if p in SCAFFOLDS and not p.endswith("_planks")
                      and state.count(p)), key=state.count, default=None) if underground else None
-    lava = scan_blocks(ex, state, "lava", radius=8, limit=32, properties={"level": "0"}, verify=False)
-    sources = dict.fromkeys((*[tuple(row["pos"]) for row in lava["blocks"]],
-                            *(p for p in lava_anchors(state) if _near(state.st, p, radius=8))))
-    pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
-                                if base[1] in (start[1], start[1] - 1))
+    pool_frames = {}
+    if not ruins_only:
+        lava = scan_blocks(ex, state, "lava", radius=8, limit=32, properties={"level": "0"}, verify=False)
+        sources = dict.fromkeys((*[tuple(row["pos"]) for row in lava["blocks"]],
+                                *(p for p in lava_anchors(state) if _near(state.st, p, radius=8))))
+        pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
+                                    if base[1] in (start[1], start[1] - 1))
     observed = scan_blocks(ex, state, OBSIDIAN, radius=12, limit=12)["blocks"]
-    frames = (*pool_frames, *_frame_candidates(tuple(row["pos"]) for row in observed), *_new_frames(start))
+    ruins = tuple(_frame_candidates(tuple(row["pos"]) for row in observed))
+    frames = ruins if ruins_only else (*ruins, *pool_frames, *_new_frames(start))
     for frame in dict.fromkeys(frames):
+        kind = "pool" if frame in pool_frames else "ruin" if frame in ruins else "nearby"
+        if site_cooling(state, kind, frame) or (kind == "nearby" and site_cooling(state, "self", frame)):
+            continue
         direct = frame.ring[:2] if frame in pool_frames else ()
-        if frame.base[1] != start[1] and not (direct and frame.base[1] == start[1] - 1):
+        if start[1] not in (frame.base[1], frame.base[1] + 1):
             continue
         ring = {p: mining_name(ex, p, force=True) for p in frame.ring}
         missing = [p for p, name in ring.items() if name != OBSIDIAN and p not in direct]
@@ -282,19 +294,70 @@ def _cast_portal_frame_from_lava(ex, state, start):
             if pool_work is None:
                 continue
             health = state.st.get("health", 20)
-            if missing or pool_work:
-                yield from cast_frame_cells(ex, state, frame, start, front, item, missing, access,
-                                            wall=underground, pool_work=pool_work)
-            if any(mining_name(ex, p, force=True) != OBSIDIAN for p in frame.ring):
-                raise Replan("铸门后未确认十格黑曜石框架")
-            yield from _walk(ex, state, entry.route, "overworld")
-            if underground:
-                yield from clear_wall_inside(ex, state, frame, stand, front, health)
+            snap = state.world_scope(), ex._preempt_epoch, state.last_hurt_at, health
+            try:
+                if missing or pool_work:
+                    yield from cast_frame_cells(ex, state, frame, start, front, item, missing, access,
+                                                wall=underground, pool_work=pool_work)
+                if any(mining_name(ex, p, force=True) != OBSIDIAN for p in frame.ring):
+                    raise Replan("铸门后未确认十格黑曜石框架")
+                yield from _walk(ex, state, entry.route, "overworld")
+                if underground:
+                    yield from clear_wall_inside(ex, state, frame, stand, front, health)
+            except Replan as err:
+                if not isinstance(err, EnvBlocked) or err.missing_predicate != "portal_lava_sources":
+                    record_site_failure(ex, state, snap, kind, frame, err)
+                raise
             if missing or pool_work:
                 card_hit("C-908", "浇铸门框施工完成，交回点火和进门")
+            if kind == "ruin" and ruins_only:
+                card_hit("C-1249", "优先补齐已有残框，不另开门位")
             return entry.foot, stand
+    if ruins_only:
+        return None
     raise EnvBlocked("未确认干燥净空且可进入的铸门位置", missing_predicate="safe_portal_site",
                      searched_volume="池边源格对、最多 16 处残框及 8 处邻近新门位", wake_on="chunk_moved")
+
+
+def build_shaped_portal(ex, state, start, *, cast):
+    """Use a local camp/mine-side or surface site before rerouting to the pool."""
+    if not best_pickaxe(state) or (cast and (
+            not state.count("water_bucket")
+            or not (state.count("lava_bucket") or state.count("bucket")))):
+        return None
+    for frame, front, anchors in worksite_candidates(state, start, cast=cast):
+        site = plan_worksite(ex, state, start, frame, front, anchors, cast=cast)
+        if site is None:
+            continue
+        snap = state.world_scope(), ex._preempt_epoch, state.last_hurt_at, state.hp
+        missing = tuple(p for p in frame.ring if mining_name(ex, p) != OBSIDIAN)
+        apron = site.apron[site.first]
+        if cast:
+            access = plan_cast_access(ex, state, apron, front, missing, cut=site.cut) if missing else None
+            if missing and access is None:
+                cool_site(state, "self", frame, "门面前没有可施工的阶梯和干燥退路")
+                continue
+        try:
+            stand = yield from prepare_worksite(ex, state, site)
+            if cast and missing:
+                yield from cast_frame_cells(ex, state, frame, stand, front, site.mold_item, missing, access, shaped=True)
+            u = min((1, 2), key=lambda col: abs(col - site.first))
+            goal = site.apron[u]
+            route = _approach(ex, stand, goal)
+            if route is None:
+                raise Replan("未确认自建门位的进门站位")
+            yield from _walk(ex, state, route, "overworld")
+            if not cast:
+                yield from build_pattern(ex, state, frame, stand=goal)
+            if (any(mining_name(ex, p, force=True) != OBSIDIAN for p in frame.ring)
+                    or any(mining_name(ex, p, force=True) not in AIR for p in frame.inside)):
+                raise Replan("自建门位未确认完整十格和门内净空")
+        except Replan as err:
+            record_site_failure(ex, state, snap, "self", frame, err)
+            raise
+        card_hit("C-1249", "自建门位的十格门框和净空已确认，交回点火")
+        return frame.at(u, 1), goal
+    return None
 
 
 def build_pattern(ex, state, frame, *, stand):
