@@ -209,7 +209,7 @@ def _cave_entry_blocker(state: State, st: dict, dim: str) -> str:
 def cave_landmark_blocked(
     state: State, st: dict, memo: WorldResourceMemo, kind: str, *,
     kinds: str | Sequence[str] | None = None, max_distance: float = math.inf,
-    max_horizontal: float = math.inf, require_anchor: bool = False,
+    max_horizontal: float = math.inf, require_anchor: bool = False, only_anchor: Cell | None = None,
 ) -> str:
     """Check the anchor used by the live scan's excavation fallback, without RPCs."""
     kinds = kind if kinds is None else kinds
@@ -220,7 +220,8 @@ def cave_landmark_blocked(
         return "缺少当前位置，无法确认洞穴入口"
     if landmark_route_cooling(state, st, kind, memo):
         return f"洞穴地标 {kind} 本区块路线冷却中"
-    anchor = select_landmark_anchor(state, st, kinds, max_distance=max_distance, cave_kind=kind, memo=memo)
+    anchor = select_landmark_anchor(state, st, kinds, max_distance=max_distance, cave_kind=kind,
+                                    only_anchor=only_anchor, memo=memo)
     missing = f"附近没有已记录且未受阻的洞穴地标：{kind}"
     if anchor is None:
         cells = _collect_anchor_cells(memo, kinds, dimension=dim)

@@ -19,6 +19,7 @@ from .camp_plan import is_protected_cell
 from .combat_control import entity_dead, world_stamp
 from .deep_dark import (
     AVOID_GOAL, SENSORS, covered_avoid_ready, deep_dark_target_blocked,
+    deep_dark_approach_anchor,
     entry_block as deep_dark_entry_block, underground_trip,
 )
 from .enchant import _craft_plan
@@ -2408,6 +2409,10 @@ class BiomeQuickAction(_OverworldSkill):
             raise Replan(reason)
         if is_underground(state) or covered_avoid_ready(state):
             yield from underground_trip(ex, state, AVOID_GOAL, radius=48)
+            return
+        if deep_dark_approach_anchor(state, state.st, memo_for(state)) is not None:
+            card_hit("C-1265", "地表已有深暗地标，先交共用跨层通路而非局部感测体搜索")
+            yield from underground_trip(ex, state, AVOID_GOAL, radius=radius, cut_allowed=lambda: False)
             return
         yield from _scan_req_or_landmark(
             ex, state, SENSORS, radius, "未找到幽匿感测体", "visible_block:sculk_sensor",

@@ -8,6 +8,8 @@ from unittest.mock import patch
 from mcagent.runtime import Replan
 from mcagent.loop.policy import PlanDecision, RulePlanner
 from mcagent.skills.deep_dark import AVOID_GOAL, _NoRoute, _Trip
+from mcagent.skills import deep_dark
+from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.t2_overworld import BiomeQuickAction
@@ -108,6 +110,29 @@ class DeepDarkTests(unittest.TestCase):
         self.assertTrue(any(pos[0] > 22 and sneaking for pos, sneaking in world.moves))
         self.assertTrue(all(sneaking for pos, sneaking in world.moves if 14.5 <= pos[0]))
         self.assertEqual(state.pos, [0.5, Y, 0.5])
+
+    def test_cross_layer_approach_rescans_with_local_cutting_disabled(self):
+        anchor = (56, -42, 0)
+        route = tuple((x, 10 - x, 0) for x in range(53))
+        blocks = {(x, y - 1, z): "stone" for x, y, z in route}
+        blocks.update({(x, -43, 0): "stone" for x in range(53, 56)})
+        world = BiomeWorld(pos=(0.5, 10, 0.5), blocks={**blocks, anchor: "sculk_sensor"})
+        ex, state = world.session()
+        remember_underground(state)
+        memo = memo_for(state)
+        memo.record_landmark("deep_dark", anchor, meta={"access_route": route, "access_complete": True})
+
+        with patch.object(deep_dark, "goto_known_landmark_or_biome", wraps=goto_known_landmark_or_biome) as nav:
+            steps = drive(deep_dark.underground_trip(
+                ex, state, AVOID_GOAL, radius=32, cut_allowed=lambda: False,
+            ), ex)
+
+        self.assertEqual(nav.call_args.kwargs["max_distance"], 96)
+        self.assertEqual(nav.call_args.kwargs["only_anchor"], anchor)
+        self.assertIn(anchor, memo.landmarks("sculk_sensor"))
+        self.assertTrue(any(step.get("sneak") is True for step in steps))
+        self.assertEqual(state.pos, [52.5, -42, 0.5])
+        self.assertNotIn("dig", ex.acts)
 
     def test_lower_sensor_cuts_one_step_then_sneaks_through_and_retraces(self):
         # The first cut must stay outside 8 m; an existing second step enters the quiet zone.

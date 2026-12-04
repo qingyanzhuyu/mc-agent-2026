@@ -9,13 +9,15 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import rec
 from .buried_landmark import (
-    CAVE_ENTRY_MIN_HP, DEFAULT_BURIED_MIN_HP, buried_access_retry_remaining, cached_cave_blocks,
+    CAVE_ENTRY_MIN_HP, DEFAULT_BURIED_MIN_HP, blocked_access, buried_access_retry_remaining, cached_cave_blocks,
+    filter_cave_targets,
 )
 from .field import place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture
 from .items import AIR, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, standing_cells
 from .landmark_nav import (
-    cave_landmark_blocked, goto_known_landmark_or_biome, landmark_route_cooling, select_landmark_anchor,
+    _cave_entry_blocker, cave_landmark_blocked, goto_known_landmark_or_biome, landmark_route_cooling,
+    select_landmark_anchor,
 )
 from .mine_return import recorded_workings
 from .mine_shaft import _dig_and_record, horizontal_step, safe_horizontal_cell
@@ -95,6 +97,18 @@ def entry_block(state, *, allow_covered=False):
     return ""
 
 
+def deep_dark_approach_anchor(state, st, memo):
+    """Select a live approach anchor independently of the local sculk height band."""
+    if landmark_route_cooling(state, st, "deep_dark", memo):
+        return None
+    dim = state.world_scope()[0]
+    cooling = {cell for cell in memo.biome_or_landmark_positions("deep_dark", dimension=dim)
+               if buried_access_retry_remaining(state, dim, "deep_dark", cell)}
+    anchor = select_landmark_anchor(state, st, "deep_dark", max_distance=_LANDMARK_APPROACH_RANGE,
+                                    cave_kind="deep_dark", excluded=cooling, memo=memo)
+    return anchor[1] if anchor is not None else None
+
+
 def deep_dark_target_blocked(state, st, memo, mode, radius, *, require_anchor=False):
     avoid = mode == AVOID_GOAL
     if reason := entry_block(state, allow_covered=avoid):
@@ -105,6 +119,8 @@ def deep_dark_target_blocked(state, st, memo, mode, radius, *, require_anchor=Fa
         return ""
     if cached_cave_blocks(state, st, memo, SENSORS if avoid else (CATALYST,), radius):
         return ""
+    if avoid and (anchor := deep_dark_approach_anchor(state, st, memo)) is not None:
+        return cave_landmark_blocked(state, st, memo, "deep_dark", only_anchor=anchor)
     return cave_landmark_blocked(state, st, memo, "deep_dark", max_horizontal=48 if require_anchor else math.inf,
                                  require_anchor=require_anchor)
 
@@ -568,27 +584,29 @@ def underground_trip(ex, state, mode, *, radius, protected=(), cut_allowed=None,
     if state.hp < 14:
         card_hit("C-1079", "深暗之域支线按十血门槛从当前站位出发")
     radius = min(radius, 48 if mode == AVOID_GOAL else 24)
-    if not scanned:
-        _scan_sculk(ex, state, radius)
-    target = _candidate(state, SENSOR if mode == AVOID_GOAL else CATALYST, radius)
-    if (target is None and mode == AVOID_GOAL and cut_allowed is None and not protected
-            and not state.is_in_sealed_shelter() and is_underground(state)):
-        # An isolated deeper anchor is not a local sculk detour. Find or cut its
-        # reversible entry using the same approach as a surface departure.
-        approach_range, only_anchor = radius, None
-        st, memo = state.st, memo_for(state)
-        if not landmark_route_cooling(state, st, "deep_dark", memo):
-            dim = state.world_scope()[0]
-            cooling = {cell for cell in memo.biome_or_landmark_positions("deep_dark", dimension=dim)
-                       if buried_access_retry_remaining(state, dim, "deep_dark", cell)}
-            anchor = select_landmark_anchor(state, st, "deep_dark", max_distance=_LANDMARK_APPROACH_RANGE,
-                                            cave_kind="deep_dark", excluded=cooling, memo=memo)
-            if anchor is not None and eye_to_block_dist(st, anchor[1]) > radius:
-                approach_range, only_anchor = _LANDMARK_APPROACH_RANGE, anchor[1]
-                card_hit("C-1207", "近场无幽匿目标，启用 96 格深暗地标导航")
-        if (yield from goto_known_landmark_or_biome(ex, state, "deep_dark", max_distance=approach_range,
-                                                    only_anchor=only_anchor)):
-            card_hit("C-1184", "井下无近场深暗目标，经共用地下通路抵达后复扫")
+    hits = () if scanned else _scan_sculk(ex, state, radius)
+    surface = mode == AVOID_GOAL and not is_underground(state) and not covered_avoid_ready(state)
+    if surface:
+        # An exposed sensor behind the cave roof is not a local walking target.
+        st = state.st
+        direct = filter_cave_targets(ex, st, "deep_dark", [h for h in hits if h["name"] in SENSORS])
+        target = min((tuple(h["pos"]) for h in direct), key=lambda c: _distance(state.pos, c), default=None)
+    else:
+        target = _candidate(state, SENSOR if mode == AVOID_GOAL else CATALYST, radius)
+    if (target is None and mode == AVOID_GOAL and not protected and not state.is_in_sealed_shelter()
+            and (anchor := deep_dark_approach_anchor(state, state.st, memo_for(state))) is not None):
+        # The shared access route owns approach excavation. The local trip still honors cut_allowed.
+        if surface and (reason := _cave_entry_blocker(state, state.st, state.world_scope()[0])):
+            raise blocked_access("deep_dark", reason, route_failed=False, target=anchor)
+        if eye_to_block_dist(state.st, anchor) > radius:
+            card_hit("C-1207", "近场无幽匿目标，启用 96 格深暗地标导航")
+        if surface or cut_allowed is not None:
+            card_hit("C-1265", "近场无幽匿目标，允许地表或禁支巷开凿时经 96 格内地标切入")
+        if (yield from goto_known_landmark_or_biome(
+            ex, state, "deep_dark", max_distance=_LANDMARK_APPROACH_RANGE, only_anchor=anchor,
+            allow_excavate=True, strict_cave_entry=surface,
+        )):
+            card_hit("C-1184", "近场无深暗目标，经共用地下通路抵达后复扫")
             _scan_sculk(ex, state, radius)
             target = _candidate(state, SENSOR, radius)
     if target is None:
