@@ -10,9 +10,11 @@ from mcagent.client import ApiError
 from mcagent.loop import PlanDecision
 from mcagent.loop.auditor import SoakObserver
 from mcagent.runtime import SafetyMonitor
+from mcagent.skills import surface_return
 from mcagent.skills.base import Skill, _COOLDOWN, rec
 from tests.test_loop_edge_cases import EdgeCaseMockClient
 from tests.test_loop_resilience import LoopHarness
+from tests.test_surface_return import park_return
 
 
 def _not_ready() -> ApiError:
@@ -64,13 +66,47 @@ class TestNotReadyRefresh(unittest.TestCase):
 
 
 class TestSpawnRecovery(unittest.TestCase):
+    def test_recovery_clears_return_only_after_relocation_or_death(self):
+        for dx, dy, death, pending in ((12, 0, False, False), (0, 8, False, False),
+                                       (11, 7, False, True), (0, -8, False, True),
+                                       (0, 0, True, False)):
+            with self.subTest(dx=dx, dy=dy, death=death):
+                client = EdgeCaseMockClient(pos=(0.5, 80, 0.5))
+                h = LoopHarness(client)
+                h.state.set_status(client.status())
+                park_return(self, client, h.ex, h.state)
+                loop = h.loop()
+                client.st["pos"] = [0.5 + dx, 80 + dy, 0.5]
+                client.status_errors.append(ApiError("not_connected", "session disconnected"))
+
+                self.assertIs(loop._recover_session_or_respawn({}, death_signaled=death), death)
+                self.assertIs(surface_return.return_pending(h.state), pending)
+                self.assertIs(surface_return.is_underground(h.state), pending)
+
+    def test_recovery_retry_uses_the_position_before_disconnect(self):
+        client = EdgeCaseMockClient(pos=(0.5, 80, 0.5))
+        h = LoopHarness(client)
+        h.state.set_status(client.status())
+        park_return(self, client, h.ex, h.state)
+        loop = h.loop()
+        client.st["pos"] = [12.5, 80, 0.5]
+        client.status_errors.append(ApiError("not_connected", "session disconnected"))
+        with patch.object(client, "inventory", side_effect=ApiError("network", "inventory unavailable")):
+            self.assertFalse(loop._recover_guarded({}))
+        self.assertTrue(surface_return.return_pending(h.state))
+
+        self.assertFalse(loop._recover_guarded({}))
+        self.assertFalse(surface_return.return_pending(h.state))
+        self.assertFalse(surface_return.is_underground(h.state))
+
     def test_async_loop_reconnects_once_and_resumes_only_after_status_and_inventory(self):
         for false_ready_flag in (False, True):
             with self.subTest(false_ready_flag=false_ready_flag):
-                client = EdgeCaseMockClient(items={"oak_log": 3})
+                client = EdgeCaseMockClient(pos=(0.5, 80, 0.5), items={"oak_log": 3})
                 h = LoopHarness(client, enable_monitor=True, respawn_poll_s=1, respawn_timeout_s=90,
                                 outage_limit_s=120, enable_roadside_scan=False)
                 status = client.status()
+                landing = status if false_ready_flag else {**status, "pos": [12.5, 80, 0.5]}
                 inv = client.inventory()
                 start = h.clock()
                 connects = []
@@ -79,6 +115,7 @@ class TestSpawnRecovery(unittest.TestCase):
 
                 def begin_stall():
                     nonlocal stalled
+                    park_return(self, client, h.ex, h.state)
                     stalled = True
                     h.state.set_status({**status, "pos": [0, 0, 0], "ready": false_ready_flag})
                     h.state.invalidate_inventory()
@@ -86,7 +123,7 @@ class TestSpawnRecovery(unittest.TestCase):
                 def read_status():
                     if stalled and h.clock() < (connects[0][0] + 2 if connects else start + 50):
                         return {**status, "pos": [0, 0, 0], "ready": false_ready_flag}
-                    return status
+                    return landing if stalled else status
 
                 def read_inventory():
                     if stalled and h.clock() < (connects[0][0] + 4 if connects else start + 50):
@@ -99,6 +136,8 @@ class TestSpawnRecovery(unittest.TestCase):
 
                 def select(state, _failures):
                     planning.append((h.clock(), state.ready, state.pos, state.count("oak_log")))
+                    self.assertIs(surface_return.return_pending(state), false_ready_flag)
+                    self.assertIs(surface_return.is_underground(state), false_ready_flag)
                     return PlanDecision(skill=None, source="rule", reason="end test", stop_episode=True)
 
                 with (
@@ -120,7 +159,7 @@ class TestSpawnRecovery(unittest.TestCase):
                 self.assertGreaterEqual(connected_at - start, 20)
                 self.assertLessEqual(connected_at - start, 21)
                 self.assertEqual(timeout, 20)
-                self.assertEqual(planning, [(connected_at + 4, True, status["pos"], 3)])
+                self.assertEqual(planning, [(connected_at + 4, True, landing["pos"], 3)])
 
     def test_persistent_spawn_stall_times_out_without_a_second_connect(self):
         client = EdgeCaseMockClient()
@@ -256,7 +295,7 @@ class TestDispatchRecovery(unittest.TestCase):
             patch.object(SafetyMonitor, "start"),
             patch.object(client, "move_to", side_effect=_not_ready()),
             patch.object(client, "inventory", wraps=client.inventory) as inventory,
-            patch.object(client, "get_block", side_effect=lambda pos, *, use_cache: get_block(pos)) as block,
+            patch.object(client, "get_block", side_effect=lambda pos, *, use_cache=None: get_block(pos)) as block,
             patch.object(h.planner, "select", side_effect=[
                 PlanDecision(skill, "rule", "test"), PlanDecision(None, "rule", "end test", stop_episode=True),
             ]),
@@ -268,7 +307,8 @@ class TestDispatchRecovery(unittest.TestCase):
         self.assertEqual(result.deaths_recovered, 0)
         self.assertTrue(skill.is_cooling())
         self.assertEqual(inventory.call_count, 2)  # startup and a real read despite a clean cache
-        self.assertEqual(block.call_count, 1)  # startup only; no session recovery fence
+        # The startup fence explicitly bypasses the cache; the canopy probe also reads terrain.
+        self.assertEqual(sum(c.kwargs.get("use_cache") is False for c in block.call_args_list), 1)
         self.assertEqual(client.connect_count, 0)
 
     def test_unready_status_arriving_during_selection_prevents_dispatch(self):

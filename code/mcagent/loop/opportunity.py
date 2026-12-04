@@ -5,14 +5,33 @@ from dataclasses import dataclass
 import math
 import time
 
-from ..skills.combat import hunt_encounter_seen
+from ..cardhit import card_hit
+from ..skills.combat import hunt_encounter_seen, solo_hunt_seen
 from ..skills.observations import CachedTerrain
 from ..skills.survival_farm import animal_pair_seen, pair_observation_types, planting_opportunity_seen
 from ..skills.survival_fish import cast_water_seen
 from ..skills.t2_overworld import bucket_fish_seen, fish_observation_types
 from ..skills.voxel_cache import voxel_cache_for
+from .goals import is_goal_achieved, is_goal_stopped_out
 
 OBSERVATION_WAKES = ("entity_seen", "site_seen")
+
+
+def choose_open_hunt_priority(rules, state, status):
+    from .policy import PlanDecision
+
+    goal = rules.ledger_map.get("kill_a_mob")
+    if (goal is None or goal not in rules.active_goals or goal.id in rules._abandoned_goals
+            or state.inventory_dirty or status.get("food", 20) <= 14 or state.get_recent_hurt(max_age_s=3.0)
+            or is_goal_achieved(goal, state, rules.completed_advancements)
+            or is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed)
+            or not solo_hunt_seen(state, status)):
+        return None
+    if (skill := rules._try_make(goal.skill, {**goal.args_dict, "solo_only": True}, state)) is not None:
+        rules._last_selected_goal_id = goal.id
+        card_hit("C-510", "新鲜实体观测提示落单近战怪，先验证安全迎击再考虑夜间避险")
+        return PlanDecision(skill, "rule", "就地复核首次猎怪机会，不追击群怪")
+    return None
 
 
 @dataclass(frozen=True)
@@ -20,10 +39,12 @@ class OpportunityWait:
     missing: str
     radius: int
     after: float
+    first_kill: bool = False
 
     @classmethod
     def for_failure(cls, error, skill):
-        return cls(error.missing_predicate, skill.args.get("radius", 32), time.monotonic())
+        return cls(error.missing_predicate, skill.args.get("radius", 32), time.monotonic(),
+                   first_kill=skill.name == "hunt_mob" and skill.args.get("drop") == "none")
 
     def entity_types(self):
         kind, _, target = self.missing.partition(":")
@@ -64,7 +85,7 @@ class OpportunityWait:
                 continue
             # Never merge sightings from different requests into a pair or a pack.
             if kind == "safe_hostile":
-                return hunt_encounter_seen(terrain, state, status, scan, target)
+                return hunt_encounter_seen(terrain, state, status, scan, target, first_kill=self.first_kill)
             if kind == "reachable_pair":
                 return animal_pair_seen(terrain, state, status, scan.rows, target)
             return bucket_fish_seen(terrain, status, scan.rows, self.radius)

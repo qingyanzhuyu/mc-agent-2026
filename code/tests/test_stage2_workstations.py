@@ -3,17 +3,33 @@ from __future__ import annotations
 
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 import mcagent.skills  # noqa: F401
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills import nether_gold, t2_workstations, village_supplies
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.recipes import craft_recipe
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.t2_workstations import BrewPotion, CureZombieVillager, SmithNetheriteHoe, TradeVillager, TrimArmor
 from mcagent.skills.testing import drive
 from mcagent.skills.trade_smith_brew import brew_batch, smith_once, trade_once
 from mcagent.skills.world_memo import memo_for
+
+from test_nether_gold_barter import GoldWorld
+
+
+def _drift_after_selection(world, select, x):
+    """Model displacing the bot before move_local's fresh status read."""
+    def observe(*args, **kwargs):
+        result = select(*args, **kwargs)
+        if result:
+            world.st["pos"][0] = x
+        return result
+
+    return observe
 
 
 class WorkstationWorld(ScriptedWorld):
@@ -31,6 +47,14 @@ class WorkstationWorld(ScriptedWorld):
         self.brew = {"bottles": [], "ingredient": [], "fuel": []}
         self.brew_fuel = self.brew_polls = self.brew_time = 0
         self.smith_empty_output = self.brew_hang = False
+
+    _CHAIN_RECIPES = {
+        "smithing_table": ({"iron_ingot": 2, "oak_planks": 4}, 1, True),
+        "brewing_stand": ({"blaze_rod": 1, "cobblestone": 3}, 1, True),
+        "blaze_powder": ({"blaze_rod": 1}, 2, False),
+        "glass_bottle": ({"glass": 3}, 3, True),
+        "ender_eye": ({"blaze_powder": 1, "ender_pearl": 1}, 1, False),
+    }
 
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
@@ -80,6 +104,18 @@ class WorkstationWorld(ScriptedWorld):
             self._take_item("apple", count)
             self.items["golden_apple"] = self.items.get("golden_apple", 0) + count
             return {"crafted": item, "gained": count}
+        if item in self._CHAIN_RECIPES:
+            inputs, output, needs_table = self._CHAIN_RECIPES[item]
+            if item == "brewing_stand" and self.items.get("blackstone", 0) >= 3:
+                inputs = {"blaze_rod": 1, "blackstone": 3}
+            if needs_table and "crafting_table" not in self.blocks.values():
+                raise ApiError("need_crafting_table")
+            if any(self.items.get(name, 0) < qty * count for name, qty in inputs.items()):
+                raise ApiError("missing_ingredients")
+            for name, qty in inputs.items():
+                self._take_item(name, qty * count)
+            self.items[item] = self.items.get(item, 0) + output * count
+            return {"crafted": item, "gained": output * count}
         raise ApiError("unknown_recipe", f"unsupported craft {item}")
 
     def use_item(self, item, target=None, ms=None, timeout_ms=None, source=None, *, stop_on=None):
@@ -265,6 +301,48 @@ class Stage2WorkstationsTests(unittest.TestCase):
             drive(TradeVillager(), ex_n, st_n)
         self.assertEqual((caught.exception.missing_predicate, caught.exception.wake_on), ("villager", "chunk_moved"))
 
+    def test_trade_villager_keeps_selected_stance_after_two_blocks_of_extra_distance(self):
+        villager = {"id": 101, "name": "villager", "type": "villager", "pos": [8.5, 64, 0.5]}
+        world = WorkstationWorld(
+            blocks={(7, 63, 0): "stone"}, items={"emerald": 5}, entities=[villager],
+            merchant_options=[_merchant_opts()[2]],
+        )
+        ex, state = world.session()
+        drift = _drift_after_selection(world, t2_workstations._stand_for, -2.5)
+
+        with patch.object(t2_workstations, "_stand_for", side_effect=drift):
+            drive(TradeVillager(radius=8), ex, state)
+
+        self.assertEqual(tuple(state.pos), (7.5, 64, 0.5))
+        self.assertEqual(state.count("bread"), 6)
+
+    def test_village_hay_is_collected_after_stance_moves_outside_scan_radius(self):
+        hay = (11, 64, 0)
+        world = WorkstationWorld(blocks={hay: "hay_block", (10, 63, 0): "stone"})
+        ex, state = world.session()
+        visit = village_supplies.VillageSupplies(ex, state, (8.5, 64, 0.5))
+        drift = _drift_after_selection(world, village_supplies._stand_for, -3.5)
+
+        with patch.object(village_supplies, "_stand_for", side_effect=drift):
+            drive(visit._gather_hay(), ex)
+
+        self.assertEqual(tuple(state.pos), (10.5, 64, 0.5))
+        self.assertEqual(state.count("hay_block"), 1)
+
+    def test_nether_gold_is_mined_when_fresh_stance_distance_exceeds_scan_radius(self):
+        ore = (23, 64, 0)
+        blocks = {(x, 63, 0): "netherrack" for x in range(5, 24)}
+        blocks[ore] = nether_gold.GOLD_ORE
+        world = GoldWorld(blocks=blocks, items={"wooden_pickaxe": 1})
+        ex, state = world.session()
+        drift = _drift_after_selection(world, nether_gold.level_lane_clear, -3.5)
+
+        with patch.object(nether_gold, "level_lane_clear", side_effect=drift):
+            drive(nether_gold._mine_nuggets(ex, state, 1, nether_gold.nether_work_guard(ex, state)), ex)
+
+        self.assertEqual(tuple(state.pos), (22.5, 64, 0.5))
+        self.assertGreaterEqual(state.count("gold_nugget"), 1)
+
     def test_trade_villager_switches_after_movement_miss_but_not_interruption(self):
         first = {"id": 101, "name": "villager", "type": "villager", "pos": [6.5, 64.0, 0.5]}
         second = {"id": 102, "name": "villager", "type": "villager", "pos": [10.5, 64.0, 0.5]}
@@ -378,6 +456,42 @@ class Stage2WorkstationsTests(unittest.TestCase):
             drive(TrimArmor(), ex_s, st_s)
         self.assertEqual(caught.exception.missing_predicate, "station_ready:smithing_table")
 
+    def test_trim_armor_crafts_station_and_uses_remaining_trim_material(self):
+        table = (0, 64, 2)
+        template = "coast_armor_trim_smithing_template"
+        items = {template: 1, "iron_chestplate": 1, "iron_ingot": 2, "oak_planks": 4, "emerald": 1}
+        world = WorkstationWorld(blocks={table: "crafting_table"}, items=items)
+        ex, state = world.session()
+        skill = TrimArmor()
+        with patch("mcagent.skills.t2_workstations.card_hit") as hit:
+            records = drive(skill, ex, state)
+        hits = [call.args[1] for call in hit.call_args_list if call.args[0] == "C-652"]
+        self.assertTrue(any("smithing_table" in detail for detail in hits), hits)
+        trim = next(record for record in records if record["op"] == "trim_armor_evidence")
+        self.assertEqual(trim["material"], "emerald")
+        self.assertEqual(skill.verify_done(state, items), "")
+        self.assertEqual((state.count("iron_ingot"), state.count("oak_planks")), (0, 0))
+        self.assertEqual(state.count("smithing_table"), 1)
+        self.assertFalse(memo_for(state).has_station("smithing_table"))
+        self.assertEqual(world.blocks[table], "crafting_table")
+
+    def test_forgoes_station_craft_if_it_would_spend_the_last_trim_material_or_fuel(self):
+        cases = (
+            (TrimArmor(), "smithing_table", {
+                "coast_armor_trim_smithing_template": 1, "iron_chestplate": 1, "iron_ingot": 2, "oak_planks": 4,
+            }),
+            (BrewPotion(), "brewing_stand", {"blaze_rod": 1, "cobblestone": 3, "potion": 1, "redstone": 1}),
+        )
+        for skill, station, items in cases:
+            with self.subTest(station=station):
+                world = WorkstationWorld(blocks={(0, 64, 2): "crafting_table"}, items=items)
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(skill, ex, state)
+                self.assertEqual(caught.exception.missing_predicate, f"station_ready:{station}")
+                self.assertEqual(world.items, items)
+                self.assertNotIn("craft", ex.acts)
+
     def test_smith_netherite_hoe_happy_path_and_missing_materials(self):
         world = WorkstationWorld(blocks={(0, 64, 2): "crafting_table", (2, 64, 0): "smithing_table"}, items={"netherite_upgrade_smithing_template": 1, "netherite_ingot": 1, "diamond": 2, "stick": 2})
         ex, state = world.session()
@@ -410,6 +524,33 @@ class Stage2WorkstationsTests(unittest.TestCase):
 
         with self.assertRaises(Replan):
             drive(BrewPotion(recipe="mundane"), *WorkstationWorld(blocks={(2, 64, 0): "brewing_stand"}, items={}).session())
+
+    def test_brew_potion_crafts_stand_at_portable_table_then_makes_fuel(self):
+        for stone in ("cobblestone", "blackstone"):
+            with self.subTest(stone=stone):
+                items = {"crafting_table": 1, "blaze_rod": 2, stone: 3, "potion": 1, "redstone": 1}
+                world = WorkstationWorld(items=items, item_meta={"potion": {"potion": "water"}})
+                world.passive_dig_drops = frozenset({"crafting_table"})
+                ex, state = world.session()
+                skill = BrewPotion()
+                skill._sleep_fn = lambda _: None
+                drive(skill, ex, state)
+                self.assertEqual(skill.verify_done(state, items), "")
+                self.assertEqual(world.item_meta["potion"]["potion"], "mundane")
+                self.assertEqual((state.count("blaze_rod"), state.count(stone), state.count("blaze_powder")), (0, 0, 1))
+                self.assertEqual(state.count("crafting_table"), 1)
+                (pos,) = memo_for(state).stations("brewing_stand", dimension="overworld")
+                self.assertEqual(world.blocks[tuple(pos)], "brewing_stand")
+
+    def test_workstation_chain_recipes_craft_one_batch_with_vanilla_yield(self):
+        for item, (inputs, output, needs_table) in WorkstationWorld._CHAIN_RECIPES.items():
+            with self.subTest(item=item):
+                blocks = {(0, 64, 2): "crafting_table"} if needs_table else {}
+                world = WorkstationWorld(blocks=blocks, items=inputs)
+                ex, state = world.session()
+                drive(craft_recipe(ex, state, item), ex)
+                self.assertEqual(state.count(item), output)
+                self.assertTrue(all(state.count(name) == 0 for name in inputs))
 
     def test_cure_zombie_villager_happy_path_env_blocked_and_missing_items(self):
         world = WorkstationWorld(items={"splash_potion": 1, "golden_apple": 1}, item_meta={"splash_potion": {"potion": "weakness"}}, entities=[{"id": 202, "name": "zombie_villager", "type": "zombie_villager", "pos": [2.5, 64.0, 0.5]}])
@@ -444,7 +585,7 @@ class Stage2WorkstationsTests(unittest.TestCase):
         remote_blocks[(81, 64, 0)] = "brewing_stand"
         w_remote = WorkstationWorld(
             blocks=remote_blocks,
-            items={"blaze_powder": 1, "potion": 1, "fermented_spider_eye": 1, "gunpowder": 1},
+            items={"blaze_rod": 1, "potion": 1, "fermented_spider_eye": 1, "gunpowder": 1},
             item_meta={"potion": {"potion": "water"}},
         )
         ex1, st1 = w_remote.session()
@@ -482,6 +623,7 @@ class Stage2WorkstationsTests(unittest.TestCase):
             entities=[{"id": 301, "name": "villager", "type": "villager", "pos": [82.5, 64.0, 0.5]}],
             merchant_options=_merchant_opts(),
         )
+        w_tr.st.update(is_day=True, time_of_day=6000)
         ex_tr, st_tr = w_tr.session()
         memo_for(st_tr).record_landmark("village", (80, 64, 0), dimension="overworld")
         before_tr, sk_tr = dict(w_tr.items), TradeVillager(radius=32)

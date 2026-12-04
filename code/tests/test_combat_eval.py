@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner
-from mcagent.runtime import Safety, SafetyMonitor
-from mcagent.skills.combat_eval import should_relog_clear_hostiles
+from mcagent.runtime import Replan, Safety, SafetyMonitor
+from mcagent.skills.combat_eval import observe_active_relog_hostiles, should_relog_clear_hostiles
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import GridWorld, drive
 
@@ -56,7 +56,8 @@ class CombatVerticalThreatTests(unittest.TestCase):
                 if name == "creeper":
                     escape = EmergencyEscape(intent="flee")
                     self.assertFalse(escape.can_start(state))
-                    drive(escape, ex, state)
+                    with self.assertRaisesRegex(Replan, "水平位移不足"):
+                        drive(escape, ex, state)
                     self.assertFalse(ex.acts)
 
     def test_keep_reachable_climbing_and_ranged_or_unverified(self):
@@ -154,6 +155,105 @@ class CombatVerticalThreatTests(unittest.TestCase):
                     clock.return_value += 0.75
                     monitor.tick(force_status=True)
                 self.assertIn("stop", [op for op, _ in world.calls])
+
+
+class RelogRockCoverTests(unittest.TestCase):
+    def session(self, *mobs, covered=True):
+        world = CanopyWorld(*mobs, pos=[0.5, 61.0, 0.5], health=20)
+        if covered:
+            world.blocks.update({(x, 60, 0): "stone" for x in range(6)})
+        ex, state = world.session()
+        return world, ex, state
+
+    def test_witch_under_mine_floor_does_not_trigger_alone_or_complete_a_pack(self):
+        witch = {**hostile("witch", -13, dist=13.9), "pos": [5.42, 48, 0.5]}
+        for others in ((), (
+            {**hostile("zombie", 0, eid=2, dist=11), "pos": [-10.5, 61, 0.5]},
+            {**hostile("skeleton", 0, eid=3, dist=11), "pos": [11.5, 61, 0.5]},
+        )):
+            with self.subTest(other_hostiles=len(others)):
+                _, ex, state = self.session(witch, *others)
+                self.assertIsNone(should_relog_clear_hostiles(ex, state, None))
+
+    def test_cave_spiders_below_deepslate_do_not_complete_a_pack(self):
+        player_pos = [-5.5, 1.0, -25588.6]
+        positions = ([-6.3, -0.5, -25581], [-16, -5, -25593.8], [-16.5, -5, -25592.8])
+        mobs = [
+            {"id": eid, "name": "cave_spider", "type": "hostile", "pos": pos,
+             "dist": math.dist(player_pos, pos)}
+            for eid, pos in enumerate(positions, 1)
+        ]
+        world = CanopyWorld(*mobs, pos=player_pos, health=19.26)
+        world.blocks.update({
+            (x, 0, z): "deepslate" for x in range(-17, -3) for z in range(-25595, -25579)
+        })
+        # A wall also blocks the near-level spider, which must still be counted.
+        world.blocks.update({(-6, y, -25586): "deepslate" for y in (1, 2)})
+        ex, state = world.session()
+        self.assertEqual([mob["id"] for mob in observe_active_relog_hostiles(ex, state)], [1])
+        self.assertIsNone(should_relog_clear_hostiles(ex, state, None))
+
+    def test_non_phasing_hostiles_four_blocks_below_or_above_are_filtered(self):
+        for name, y, rock_y in (("skeleton", 57, 60), ("zombie", 65, 63)):
+            with self.subTest(name=name):
+                mob = {**hostile(name, 0, dist=4.5), "pos": [2.5, y, 0.5]}
+                world, ex, state = self.session(mob, covered=False)
+                world.blocks.update({(x, rock_y, 0): "deepslate" for x in range(3)})
+                self.assertIsNone(should_relog_clear_hostiles(ex, state, None, escape_failed=True))
+
+    def test_cave_spider_with_a_clear_sightline_still_triggers(self):
+        for y, cover_y in ((61, None), (56, 59), (56, 61)):
+            with self.subTest(y=y, cover_y=cover_y):
+                mob = {**hostile("cave_spider", 0, dist=math.hypot(5, y - 61)), "pos": [5.5, y, 0.5]}
+                world, ex, state = self.session(mob, covered=False)
+                if cover_y is not None:
+                    # The block covers only the lower ray at Y=59 or only the upper at Y=61.
+                    world.blocks[(2, cover_y, 0)] = "deepslate"
+                trigger = should_relog_clear_hostiles(ex, state, None, escape_failed=True)
+                self.assertEqual((trigger.reason, trigger.threat), ("escape_failed", "cave_spider"))
+
+    def test_confirmed_cave_spider_attacker_is_not_filtered_by_rock(self):
+        mob = {**hostile("cave_spider", 0, dist=5.4), "pos": [2.5, 56, 0.5]}
+        world, ex, state = self.session(mob)
+        self.assertIsNone(should_relog_clear_hostiles(ex, state, None, escape_failed=True))
+        state.drain(world)
+        world.hurt.append({"seq": 1, "type": "hurt", "damage": 2, "source": "mob_attack",
+                           "source_entity": {"id": mob["id"], "name": mob["name"]}})
+        state.drain(world)
+        trigger = should_relog_clear_hostiles(ex, state, None, escape_failed=True)
+        self.assertEqual((trigger.reason, trigger.threat), ("escape_failed", "cave_spider"))
+
+    def test_clear_shot_still_triggers_at_same_level_or_across_open_gap(self):
+        for pos in ([3.5, 61, 0.5], [2.5, 56, 0.5]):
+            with self.subTest(pos=pos):
+                witch = {**hostile("witch", 0), "pos": pos}
+                _, ex, state = self.session(witch, covered=False)
+                trigger = should_relog_clear_hostiles(ex, state, None)
+                self.assertEqual((trigger.reason, trigger.threat), ("unwinnable_hostile", "witch"))
+
+    def test_only_confirmed_attacker_overrides_rock_cover(self):
+        witch = {**hostile("witch", 0, dist=5.4), "pos": [2.5, 56, 0.5]}
+        for source in (None, {"id": 2, "name": "witch"}, {"id": 1, "name": "witch"}):
+            with self.subTest(source=source):
+                world, ex, state = self.session(witch)
+                state.drain(world)
+                world.hurt.append({"seq": 1, "type": "hurt", "damage": 2, "source": "magic",
+                                   "source_entity": source, "likely_attacker": witch})
+                state.drain(world)
+                trigger = should_relog_clear_hostiles(ex, state, None, escape_failed=True)
+                if source is not None and source["id"] == witch["id"]:
+                    self.assertEqual((trigger.reason, trigger.threat), ("escape_failed", "witch"))
+                else:
+                    self.assertIsNone(trigger)
+
+    def test_close_creeper_above_and_wall_phasing_vex_are_not_filtered(self):
+        for name in ("creeper", "vex"):
+            with self.subTest(name=name):
+                mob = {**hostile(name, 0, dist=4.2), "pos": [1.5, 65, 0.5]}
+                world, ex, state = self.session(mob)
+                world.blocks.update({(0, 64, 0): "stone", (1, 64, 0): "stone"})
+                trigger = should_relog_clear_hostiles(ex, state, None)
+                self.assertEqual((trigger.reason, trigger.threat), ("unwinnable_hostile", name))
 
 
 class RelogIdleScanTests(unittest.TestCase):

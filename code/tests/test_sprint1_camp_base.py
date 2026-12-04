@@ -171,6 +171,11 @@ class CampGridWorld(GridWorld):
         return res
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None) -> dict:
+        if entity_id is not None:
+            entity = next((drop for drop in self.drops if drop.get("id") == entity_id), None)
+            if entity is None:
+                raise ApiError("no_such_entity", f"掉落物 {entity_id} 已消失")
+            pos = entity["pos"]
         res = super().move_to(x=x, z=z, y=y, entity_id=entity_id, rng=rng, pos=pos, timeout=timeout, stop_on=stop_on)
         self._pickup_nearby_drops()
         return res
@@ -547,25 +552,19 @@ class ControlledCorpseRecoveryPolicyTests(unittest.TestCase):
                 self.assertEqual(reason, "unrecoverable_cause")
 
     def test_distance_and_age_boundaries(self):
-        self.memo.record_death([80, 64, 0], cause="fall", lost_items={"diamond": 1}, now=1000.0)
-        # 精确 80.0 格边界拒绝
-        ok_exact, reason_exact = self.memo.should_attempt_corpse_recovery([0.0, 64.0, 0.0], now=1010.0)
-        self.assertFalse(ok_exact)
-        self.assertEqual(reason_exact, "too_far")
-
-        # 小于 80.0 格允许
-        ok_near, reason_near = self.memo.should_attempt_corpse_recovery([0.1, 64.0, 0.0], now=1010.0)
-        self.assertTrue(ok_near)
-        self.assertEqual(reason_near, "eligible")
-
-        # 精确 240.0 秒未超限，大于 240.0 秒过期拒绝
-        ok_240, reason_240 = self.memo.should_attempt_corpse_recovery([50.0, 64.0, 0.0], now=1240.0)
-        self.assertTrue(ok_240)
-        self.assertEqual(reason_240, "eligible")
-
-        ok_exp, reason_exp = self.memo.should_attempt_corpse_recovery([50.0, 64.0, 0.0], now=1240.01)
-        self.assertFalse(ok_exp)
-        self.assertEqual(reason_exp, "expired")
+        self.memo.record_death([160, 64, 0], cause="fall", lost_items={"diamond": 1}, now=1000.0)
+        self.assertEqual(
+            self.memo.should_attempt_corpse_recovery([-0.1, 64.0, 0.0], now=1010.0), (False, "too_far"),
+        )
+        self.assertEqual(
+            self.memo.should_attempt_corpse_recovery([0.0, 64.0, 0.0], now=1010.0), (True, "eligible"),
+        )
+        self.assertEqual(
+            self.memo.should_attempt_corpse_recovery([50.0, 64.0, 0.0], now=1239.99), (True, "eligible"),
+        )
+        self.assertEqual(
+            self.memo.should_attempt_corpse_recovery([50.0, 64.0, 0.0], now=1240.0), (False, "expired"),
+        )
 
     def test_low_value_rejected_and_high_value_eligible(self):
         self.memo.record_death(
@@ -1878,7 +1877,8 @@ class ManageCampChestSkillTests(unittest.TestCase):
         skill = make("manage_camp_chest", {"mode": "recover_corpse"})
         self.assertTrue(skill.can_start(state))
         steps = drive(skill, ex, state)
-        self.assertTrue(all(s["op"] == "move_to" for s in steps))
+        self.assertEqual(steps[-1]["op"], "corpse_recovery")
+        self.assertCountEqual(steps[-1]["result"]["recovered"], ["iron_pickaxe", "diamond"])
         self.assertEqual(state.count("iron_pickaxe"), 1)
         self.assertEqual(state.count("diamond"), 2)
         self.assertIsNone(memo.get_last_death())

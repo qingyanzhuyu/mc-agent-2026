@@ -21,6 +21,7 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Fatal, Replan
 from . import nav_control
+from .action_cell_backoff import attempt_cell_action, cell_action_blocked
 from .base import failure, rec
 from .furnace_lease import has_active_furnace_lease
 from .items import (
@@ -230,10 +231,14 @@ def _blacklist_hop(state: "State", dim: str, target: Pos, dest: Pos) -> None:
 
 
 def _move_hop(ex: "Executor", state: "State", st: dict, target: Pos, *, dest: Pos,
-              rng: float, timeout: float, reason: str) -> Generator[dict, None, dict]:
+              rng: float, timeout: float, reason: str, track_move_cells: bool = False) -> Generator[dict, None, dict]:
     dim = str(st.get("dimension") or "overworld")
+
+    def move():
+        return ex.move_to(pos=list(target), rng=rng, timeout=timeout, retries=0, avoid_recent_stalls=True)
+
     try:
-        result = ex.move_to(pos=list(target), rng=rng, timeout=timeout, retries=0, avoid_recent_stalls=True)
+        result = attempt_cell_action(state, "move_to", target, move) if track_move_cells else move()
     except Replan as err:
         code, _ = failure(err)
         if code not in _HOP_FAILURES or _is_preemption(err):
@@ -317,6 +322,7 @@ def move_segmented(
     max_hops: int | None = None, deadline: float | None = None, grade: tuple[int, int] = (-6, 6),
     shore_on_wet: bool = True,
     reached: Callable[[dict], bool] | None = None,
+    track_move_cells: bool = False,
 ) -> Generator[dict, None, dict]:
     """Bound each request, pick observed intermediate stances and recheck arrival (§4.1)."""
     if max_hop <= 0 or hop_timeout <= 0:
@@ -350,6 +356,10 @@ def move_segmented(
         distance = math.dist(cur, point)
         final = distance <= limit and grade[0] <= point[1] - cur[1] <= grade[1]
         if final:
+            if track_move_cells and cell_action_blocked(state, "move_to", cell):
+                message = f"分段终点 {cell} 移动格仍在退避"
+                card_hit("C-783", message)
+                raise NavRouteBlocked(message, waypoint=point) from ApiError("unreachable_recent", message)
             if fire_landing_blocked(ex, state, cell, dim):
                 raise UnsafeSegmentedRoute(f"分段目标为近期火格: {cell}")
             if avoid_water:
@@ -364,7 +374,13 @@ def move_segmented(
                     raise UnsafeSegmentedRoute(f"分段目标不是干燥落点: {cell}")
             target = point
         else:
-            target = _stand_waypoint(ex, state, dim, _corridor_waypoints(cur, point, limit, grade))
+            candidates = _corridor_waypoints(cur, point, limit, grade)
+            if track_move_cells:
+                open_cells = [p for p in candidates if not cell_action_blocked(state, "move_to", p)]
+                if len(open_cells) != len(candidates):
+                    card_hit("C-783", "分段接近熔炉时跳过退避中的落点")
+                candidates = open_cells
+            target = _stand_waypoint(ex, state, dim, candidates)
             if target is None:
                 error = NavRouteBlocked if hops else NoObservedWaypoint
                 raise error(f"向 {cell} 无已观察到的安全短跳落点")
@@ -375,7 +391,7 @@ def move_segmented(
                 raise SegmentedRouteLimit("分段观察耗尽时间预算")
         hops += 1
         st = yield from _move_hop(ex, state, st, target, dest=point, rng=rng if final else 0,
-                                  timeout=budget, reason="segmented_move")
+                                  timeout=budget, reason="segmented_move", track_move_cells=track_move_cells)
         if st.get("in_lava"):
             raise Replan("分段移动结束于岩浆，交由避险")
         if avoid_water and _wet(st):

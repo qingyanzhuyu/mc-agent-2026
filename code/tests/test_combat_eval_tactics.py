@@ -15,13 +15,14 @@ import time
 import unittest
 
 from mcagent.skills.combat_eval import (
+    counterattack_hostile,
     decide_combat_or_flee,
     evaluate_combat_power,
     evaluate_evasion_feasibility,
 )
 from mcagent.skills.escape import escape_hazard_step
 from mcagent.skills.safety_escape import EmergencyEscape
-from mcagent.skills.testing import GridWorld
+from mcagent.skills.testing import GridWorld, drive
 
 
 def _drive_result(gen, ex):
@@ -80,9 +81,9 @@ class _CombatTacticsWorld(GridWorld):
             self.st["held"] = {"name": item}
         return res
 
-    def attack(self, entity_id, timeout_ms=5000, *, max_hits=1, interval_ms=600, stop_on=None):
+    def attack(self, entity_id, timeout_ms=5000, *, max_hits=1, interval_ms=600, stop_on=None, chase=True):
         self.calls.append(("attack", {"entity_id": entity_id, "max_hits": max_hits}))
-        self.attack_calls.append({"entity_id": entity_id, "max_hits": max_hits})
+        self.attack_calls.append({"entity_id": entity_id, "max_hits": max_hits, "chase": chase})
         if self.mid_fight_hook is not None:
             self.mid_fight_hook(self, len(self.attack_calls))
         if len(self.attack_calls) >= self.kill_on_hit:
@@ -102,8 +103,8 @@ class _CombatTacticsWorld(GridWorld):
             self.st["nearest_hostile"] = dict(self.st["nearest_hostile"], dist=9.0)
         return {"moved": 5.0}
 
-    def move_to(self, pos, rng=1, **kwargs):
-        res = super().move_to(pos=pos, rng=rng)
+    def move_to(self, *args, **kwargs):
+        res = super().move_to(*args, **kwargs)
         if self.st.get("nearest_hostile"):
             self.st["nearest_hostile"] = None
         return res
@@ -181,6 +182,52 @@ class CombatEvalTacticsTests(unittest.TestCase):
         dec_cn = decide_combat_or_flee(ex_cn, st_cn)
         self.assertEqual(dec_cn.action, "fight")
         self.assertEqual(dec_cn.weapon, "stone_pickaxe")
+
+    def test_counterattack_decision_rejects_water_and_unsafe_drops(self) -> None:
+        cases = (
+            ("swimming drowned", "drowned", (4.5, 61.2, 0.5), {(4, 61, 0): "water"}),
+            ("drowned below sea level", "drowned", (4.5, 62, 0.5), {(4, 61, 0): "stone"}),
+            ("unsupported drowned", "drowned", (2.5, 64, 0.5), {(2, 63, 0): "air"}),
+            ("mob standing in water", "zombie", (4.5, 64, 0.5), {(4, 64, 0): "seagrass"}),
+            ("player stands over water", "zombie", (2.5, 64, 0.5), {(0, 63, 0): "water"}),
+            ("water between dry endpoints", "zombie", (4.5, 64, 0.5), {(2, 63, 0): "flowing_water"}),
+            ("dry drop between endpoints", "zombie", (4.5, 64, 0.5),
+             {(2, 63, 0): "air", (2, 60, 0): "stone"}),
+        )
+        for label, name, pos, blocks in cases:
+            with self.subTest(label=label):
+                world = _CombatTacticsWorld(
+                    held="stone_sword", entities=[_mob(name, pos=pos)], blocks=blocks,
+                )
+                ex, state = world.session()
+                self.assertEqual(decide_combat_or_flee(ex, state).action, "flee")
+                self.assertEqual(ex.acts, [])
+
+    def test_close_gap_rechecks_target_and_route_after_fight_decision(self) -> None:
+        for change in ("target dives", "route floods", "route stays dry", "dry two-block descent"):
+            with self.subTest(change=change):
+                target = _mob("drowned", pos=(4.5, 64, 0.5))
+                descent = change == "dry two-block descent"
+                world = _CombatTacticsWorld(
+                    held="stone_sword", entities=[target], kill_on_hit=1,
+                    pos=(0.5, 66, 0.5) if descent else (0.5, 64, 0.5),
+                    blocks={(0, 65, 0): "stone"} if descent else None,
+                )
+                ex, state = world.session()
+                decision = decide_combat_or_flee(ex, state)
+                self.assertEqual(decision.action, "fight")
+                if change == "target dives":
+                    target["pos"] = [4.5, 61.2, 0.5]
+                    world.blocks[(4, 61, 0)] = "water"
+                elif change == "route floods":
+                    world.blocks[(2, 64, 0)] = "water"
+                drive(counterattack_hostile(ex, state, decision), ex)
+                if change in ("route stays dry", "dry two-block descent"):
+                    self.assertEqual(ex.acts, ["move_to", "attack"])
+                    self.assertIs(world.attack_calls[0]["chase"], False)
+                else:
+                    self.assertEqual(ex.acts, [])
+                    self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
 
     def test_escape_hazard_step_fights_and_kills_lone_zombie_when_armed(self) -> None:
         w = _CombatTacticsWorld(

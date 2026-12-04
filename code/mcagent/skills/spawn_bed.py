@@ -1,0 +1,347 @@
+"""Place, bind and move our persistent Overworld respawn bed (§4.2–4.4)."""
+from __future__ import annotations
+
+import math
+from time import monotonic
+from weakref import WeakKeyDictionary
+
+from ..cardhit import card_hit
+from ..runtime import CONTACT_FIRE_BLOCKS, EnvBlocked, Replan
+from .base import Skill, rec
+from .camp_plan import empty_slot_count, is_protected_cell
+from .field import move_local
+from .items import AIR, SkillTerrain, bare, standing_cells
+from .mine_return import ensure_crafting_table_ready
+from .nav import move_segmented, overlaps_player_aabb
+from .night_shelter import safe_for_night_work
+from .observations import observe_block
+from .recipes import crafting_table_unavailable
+from .registry import register
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .surface_return import is_underground
+from .survival import _SUPPORT, _above, _center, _fresh_inventory, _neighbors, _on_ground, _plank_plan, _stand_for
+from .survival_camp import (
+    _BEDS, _BED_FACING, _BED_SITE_RETRY_S, _bed_craft_blocker, _bed_head, _bed_placement, _can_sleep_now, _craft_bed,
+    _craft_planks_from_log, _forget_missing_bed, _held_bed, _place_bed, _record_bed_memo, _remembered_bed_cells,
+    _village_bed_pair, _village_bed_rows, _wool_bed, bed_planks_available,
+)
+from .voxel_cache import track_local_mutation
+from .world_memo import memo_for
+
+
+_WORK_RADIUS = 16
+_SITE_RADIUS = 6
+_RELOCATE_DISTANCE = 48
+_MOVE_LIMIT = 64
+_STOP = ("hurt", "death")
+_UNSAFE = CONTACT_FIRE_BLOCKS | {"water", "flowing_water", "lava", "flowing_lava", "bubble_column", "powder_snow"}
+_RELOCATING = WeakKeyDictionary()
+
+
+def _safe(state, status):
+    return (bare(status.get("dimension")) == "overworld" and _on_ground(status)
+            and not status.get("is_sleeping") and _can_sleep_now(status) is not None
+            and safe_for_night_work(state, status, clear_dist=12.0) and not _bed_craft_blocker(state, status))
+
+
+def _work_points(memo):
+    camp = memo.get_camp() or {}
+    entry = (memo.get_mine_shaft() or {}).get("entry")
+    return (entry, camp.get("mine_entry"), camp.get("pos"))
+
+
+def _work_point(memo, origin):
+    points = [block_cell(pos) for pos in _work_points(memo) if pos is not None]
+    nearest = min(points, key=lambda cell: math.dist(origin, _center(cell)), default=None)
+    return nearest if nearest is not None and math.dist(origin, _center(nearest)) <= _WORK_RADIUS else None
+
+
+def _resume_move(state):
+    pending = _RELOCATING.get(state)
+    return pending[1] if pending is not None and pending[0] == state.world_scope() else None
+
+
+def _known_sites(memo, work):
+    villages = _village_bed_rows(memo, include_unreachable=True)
+    sites = []
+    for pos in _remembered_bed_cells(memo):
+        if math.dist(work, pos) > _SITE_RADIUS:
+            continue
+        if memo.is_blocked(pos, dimension="overworld", category="station"):
+            card_hit("C-995", "绑床派发忽略已阻塞的台账床位")
+            continue
+        if any(math.dist(pos, row.pos) <= 1 for row in villages):
+            card_hit("C-995", "绑床派发忽略仅供借睡的村庄床位")
+            continue
+        sites.append(pos)
+    return sites
+
+
+def _spawn_site(ex, memo, work, foot, head, *, fresh=False):
+    halves = (foot, head)
+    if any(math.dist(work, cell) > _SITE_RADIUS or is_protected_cell(cell) for cell in halves):
+        return False
+    for entry in _work_points(memo)[:2]:
+        if entry is not None and any((cell[0], cell[2]) == (entry[0], entry[2]) for cell in halves):
+            return False
+    ring = tuple(dict.fromkeys(cell for half in halves for cell in _neighbors(half) if cell not in halves))
+    terrain = SkillTerrain(ex, (*standing_cells((*halves, *ring)), *(_above(cell, 2) for cell in halves)), fresh=fresh)
+    if any(terrain.name(_above(cell, -1)) not in _SUPPORT for cell in (*halves, *ring)):
+        return False
+    for cell in ring:
+        for dy in (0, 1):
+            name = terrain.geometry_name(_above(cell, dy))
+            if not name or name in _UNSAFE:
+                return False
+    return all(terrain.is_air(_above(cell, dy)) for cell in halves for dy in (0, 1, 2))
+
+
+def _read_pair(ex, state, memo, work):
+    scope = state.world_scope()
+    for pos in _known_sites(memo, work):
+        block = observe_block(ex, pos, force=True)
+        bed = bare(block.get("name"))
+        other = _village_bed_pair(ex, pos, bed, block) if bed in _BEDS else None
+        if state.world_scope() != scope:
+            raise Replan("复核台账床位期间世界已变化")
+        if other is not None:
+            foot, head = (other, pos) if (block.get("properties") or {}).get("part") == "head" else (pos, other)
+            return bed, foot, head
+        if not _forget_missing_bed(memo, pos, bed):
+            memo.mark_unreachable(pos, dimension="overworld", category="station",
+                                  error_code="spawn_bed_unavailable", cooldown_s=_BED_SITE_RETRY_S)
+            card_hit("C-995", "床体或可用性未确认，保留台账并短暂避让")
+    return None
+
+
+def _bed_names(ex, foot, head):
+    return tuple(bare(observe_block(ex, cell, force=True).get("name")) for cell in (foot, head))
+
+
+def _owned_pair(ex, foot, head, bed):
+    dx, dz = head[0] - foot[0], head[2] - foot[2]
+    for cell, part in ((foot, "foot"), (head, "head")):
+        block = observe_block(ex, cell, force=True)
+        props = block.get("properties") or {}
+        if (bare(block.get("name")) != bed or props.get("part") != part
+                or _BED_FACING.get(props.get("facing")) != (dx, dz)
+                or props.get("occupied") in (True, "true")):
+            return False
+    return True
+
+
+def _check_receipt(receipt):
+    if receipt.get("dimension_changed") or receipt.get("interrupted_by") or receipt.get("stop_reason") == "interrupted":
+        raise Replan("重生床作业受伤、切维或被抢占")
+
+
+@register
+class BindSpawnBed(Skill):
+    name = "bind_spawn_bed"
+    goal = "goal:bind_spawn_bed"
+    description = "有床或足够床料时在营地或井口安放并设置重生点"
+    cooldown_s = 60.0
+
+    @classmethod
+    def blocked(cls, state):
+        st = state.snapshot()
+        if not _safe(state, st) or state.inventory_dirty or state.is_in_sealed_shelter() or is_underground(state):
+            return "需要安全干地的主世界站位和已确认背包"
+        try:
+            origin = feet_pos(st)
+        except Replan:
+            return "缺少站位"
+        memo = memo_for(state)
+        work = _resume_move(state) or _work_point(memo, origin)
+        if (old := memo.get_respawn_bed()) is not None:
+            if work is None or math.dist(work, old["pos"]) <= _RELOCATE_DISTANCE:
+                return "工作点仍在已绑定床附近"
+            if empty_slot_count(state) == 0:
+                return "没有空间拾取旧床"
+            return ""
+        if _held_bed(state) or (_wool_bed(state) and bed_planks_available(state) >= 3):
+            return ""
+        return "" if _known_sites(memo, work or block_cell(origin)) else "缺床或可就地加工的同色床料"
+
+    def run(self, ex, state):
+        scope = state.world_scope()
+        memo = memo_for(state)
+
+        def check(st):
+            if state.world_scope() != scope or not _safe(state, st):
+                raise Replan("重生床作业需要同一次生命内的主世界安全站位")
+
+        def status():
+            st = state.refresh_status(ex.client, max_age_s=0)
+            check(st)
+            return st
+
+        def walk(st, stand, *, rng=0):
+            check(st)
+            if math.dist(st["pos"], stand) <= _MOVE_LIMIT:
+                after = yield from move_local(ex, state, stand, rng=rng, max_distance=_MOVE_LIMIT, retries=0,
+                                              check_start=check, stop_on=_STOP)
+            else:
+                after = yield from move_segmented(
+                    ex, state, stand, rng=0, max_hops=16, deadline=monotonic() + 18, shore_on_wet=False,
+                )
+            check(after)
+            return after
+
+        def forget_old(foot, head):
+            memo.clear_respawn_bed()
+            memo.remove_station("bed", foot, exact=True)
+            memo.remove_station("bed", head, exact=True)
+            _RELOCATING[state] = scope, work, False
+
+        st = status()
+        _fresh_inventory(ex, state)
+        if reason := self.blocked(state):
+            raise Replan(reason)
+        work = _resume_move(state) or _work_point(memo, feet_pos(st)) or block_cell(st["pos"])
+        old = memo.get_respawn_bed()
+        moved = bool(_resume_move(state) is not None and _RELOCATING[state][2])
+        if math.dist(feet_pos(st), _center(work)) > 3.5:
+            stand = _stand_for(ex, st, target=_center(work), max_distance=math.dist(st["pos"], work) + 3)
+            if stand is None:
+                raise Replan("工作点旁未确认安全落脚点")
+            st = yield from walk(st, stand, rng=0.5)
+
+        def placement(st):
+            return _bed_placement(ex, st, accepts=lambda f, h: _spawn_site(ex, memo, work, f, h))
+
+        pair = None if old is not None else _read_pair(ex, state, memo, work)
+        if old is not None:
+            # Verify the destination and return stance before destroying a working spawn point.
+            placement(st)
+            landing = tuple(st["pos"])
+            bed, foot, head = old["bed"], old["foot"], old["pos"]
+            stand = _stand_for(ex, st, block_pos=foot, max_distance=math.dist(st["pos"], foot) + 3)
+            if stand is None:
+                raise Replan("旧重生床旁未确认安全落脚点")
+            st = yield from walk(st, stand, rng=0.5)
+            names = _bed_names(ex, foot, head)
+            if names == (bed, bed):
+                if not _owned_pair(ex, foot, head, bed):
+                    raise Replan("旧床朝向或占用状态不符，不拆现有床")
+                if not can_reach_block(ex, st, foot, reach=DIG_EYE_REACH):
+                    raise Replan("旧重生床不可安全触达")
+                _fresh_inventory(ex, state)
+                if empty_slot_count(state) == 0:
+                    raise Replan("没有空间拾取旧重生床")
+                before = state.count(bed)
+                with track_local_mutation(ex, state, foot, dimension="overworld"):
+                    receipt = ex.dig(list(foot), collect=True, stop_on=_STOP, retries=0, allow_respawn_bed=True)
+                try:
+                    gone = _bed_names(ex, foot, head)
+                    if all(gone) and bed not in gone:
+                        forget_old(foot, head)
+                    _check_receipt(receipt)
+                    status()
+                    _fresh_inventory(ex, state)
+                    if memo.get_respawn_bed() is not None or state.count(bed) != before + 1:
+                        raise Replan("拆旧床后未确认两格解除绑定且背包增加一张床")
+                    _RELOCATING[state] = scope, work, bed
+                    moved = True
+                finally:
+                    yield rec("dig", receipt, pos=list(foot), reason="relocate_respawn_bed")
+            elif all(names):
+                forget_old(foot, head)
+            else:
+                raise Replan("旧重生床两格未加载，保留原记录")
+            st = yield from walk(st, landing)
+            if not moved:
+                pair = _read_pair(ex, state, memo, work)
+
+        if pair is None:
+            crafted = False
+            bed = _RELOCATING[state][2] if moved else None
+            if not bed:
+                bed = _held_bed(state)
+            if bed is None:
+                if (bed := _wool_bed(state)) is None or bed_planks_available(state) < 3:
+                    card_hit("C-995", "复核无可用床且床料不足，绑床短暂挂起而不尝试自制")
+                    raise EnvBlocked("未找到可用重生床且床料不足，暂缓绑床",
+                                     missing_predicate="spawn_bed_or_materials",
+                                     searched_volume="工作点附近的台账床位与背包",
+                                     wake_on="cooldown", retry_after_s=_BED_SITE_RETRY_S)
+                placement(st)
+                table = yield from ensure_crafting_table_ready(ex, state, reserve_planks=3, local_only=True,
+                                                              check_local_setup=check)
+                if table is None:
+                    raise crafting_table_unavailable()
+                status()
+                if not _plank_plan(state, 3):
+                    yield from _craft_planks_from_log(ex, state)
+                    status()
+                yield from _craft_bed(ex, state, bed, table, shelter_only=False)
+                crafted = state.count(bed) > 0
+            foot, head = placement(status())
+            _fresh_inventory(ex, state)
+            before = state.count(bed)
+
+            def verify_site(st, foot, head):
+                check(st)
+                if (overlaps_player_aabb(st["pos"], head) or _bed_head(st, foot) != head
+                        or not _spawn_site(ex, memo, work, foot, head, fresh=True)):
+                    raise Replan("重生床落点不再具备实底及两格净空")
+
+            def confirmed(_pos, _block):
+                if _bed_names(ex, foot, head) != (bed, bed):
+                    raise Replan("未确认预定床脚和床头同时落地")
+                _record_bed_memo(state, foot, bed)
+                _fresh_inventory(ex, state)
+                if state.count(bed) != before - 1:
+                    raise Replan("放床后未确认消耗一张床")
+                if crafted:
+                    card_hit("C-800", "有床料即合床放在营地或井口")
+
+            yield from _place_bed(ex, state, bed, foot, head, check_site=verify_site, on_confirmed=confirmed)
+        else:
+            bed, foot, head = pair
+
+        st = status()
+        max_distance = 24 if eye_to_block_dist(st, foot) > 4 else 16
+        click, other = foot, head
+        stand = _stand_for(ex, st, reach=STATION_EYE_REACH, block_pos=click, max_distance=max_distance)
+        if stand is None:
+            click, other = head, foot
+            stand = _stand_for(ex, st, reach=STATION_EYE_REACH, block_pos=click, max_distance=max_distance)
+        if stand is None:
+            raise Replan("重生床旁未确认安全交互站位")
+        if stand != tuple(st["pos"]):
+            if math.dist(st["pos"], stand) > 16:
+                card_hit("C-944", "走向 16 至 24 格内已核验的重生床交互站位")
+            yield from move_local(
+                ex, state, stand, rng=0, max_distance=max_distance, retries=0, check_start=check, stop_on=_STOP,
+            )
+            st = status()
+        block = observe_block(ex, click, force=True)
+        if (_village_bed_pair(ex, click, bed, block) != other
+                or not can_reach_block(ex, st, click, reach=STATION_EYE_REACH)):
+            raise Replan("点床前未确认两格床体、承重、净空或视线")
+        if click == head:
+            card_hit("C-944", "床脚无安全站位，改从核验的站位点床头")
+        receipt = ex.interact(pos=list(click), stop_on=_STOP)
+        try:
+            _check_receipt(receipt)
+            after = state.refresh_status(ex.client, max_age_s=0)
+            day_click = (_can_sleep_now(st) is False and receipt.get("slept") is False
+                         and receipt.get("daytime") is True and receipt.get("interacted") is not False)
+            obstructed = receipt.get("obstructed") or any(
+                "obstruct" in str(receipt.get(k, "")).lower() for k in ("reason", "code", "message", "error")
+            )
+            if (state.world_scope() != scope or not after.get("alive") or not after.get("ready")
+                    or obstructed or not (day_click or receipt.get("slept") is True)
+                    or _bed_names(ex, foot, head) != (bed, bed)):
+                raise Replan("点床未确认重生点绑定，检查床位是否受阻")
+            memo.set_respawn_bed(head, foot, bed)
+            if memo.get_camp() is None and (memo.get_mine_shaft() or {}).get("entry") is None:
+                memo.set_camp(work, bed=foot)
+            _RELOCATING.pop(state, None)
+            if day_click:
+                card_hit("C-800", "白天点床绑定重生点")
+            if moved:
+                card_hit("C-800", "工作点搬远后拆床重放重绑")
+        finally:
+            yield rec("interact", receipt, pos=list(click), reason="bind_respawn_bed")

@@ -11,12 +11,18 @@ from unittest.mock import patch
 from mcagent.client import ApiError, Client
 from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import LoopConfig, MainLoop
-from mcagent.loop.policy import CampaignPlanner
+from mcagent.loop.flee_retry import flee_oscillation_active, flee_retry_scope, flee_stall_active, record_flee_result
+from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.runtime import Replan
+from mcagent.skills import surface_return
 from mcagent.skills.base import _COOLDOWN, Param, Skill, rec
 from mcagent.skills.combat_eval import evaluate_evasion_feasibility, should_relog_clear_hostiles
-from mcagent.skills.testing import GridWorld
+from mcagent.skills.escape import _flee_hostile
+from mcagent.skills.safety_escape import EmergencyEscape
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.tunnel_seal import tunnel_hostile_isolated
 from mcagent.skills.world_memo import memo_for
+from tests.test_surface_return import park_return
 
 ORIGIN = (-8.5, 64.0, -8.5)
 
@@ -331,6 +337,7 @@ class StalledFlee(Skill):
     cooldown_s = 1.0
 
     def run(self, ex, state):
+        ex.client.now += 1.0  # Exercise the terrain retry budget, not instantaneous failure.
         yield rec("move_to", ex.move_to(pos=state.pos))
         raise Replan(ex.client.escape_error)
 
@@ -342,6 +349,243 @@ class EscapeScout(Skill):
 
     def run(self, ex, state):
         yield rec("move_to", ex.move_to(pos=[state.pos[0] - 2, *state.pos[1:]]))
+
+
+class CoveredSkeletonWorld(RelogWorld):
+    def __init__(self):
+        super().__init__()
+        self.st["pos"] = [0.5, 25.0, 0.5]
+        self.mobs = [{"id": 7, "type": "hostile", "name": "skeleton", "pos": [9.5, 25.0, 0.5]}]
+        self.blocks.update({(x, 24, z): "stone" for x in range(-20, 11) for z in range(-6, 7)})
+        self.cover = [(3, y, z) for y in (25, 26) for z in range(3)]
+        self.blocks.update(dict.fromkeys(self.cover, "stone"))
+
+    def status(self, timeout=10):
+        st = super().status(timeout=timeout)
+        mobs = [{**m, "dist": math.dist(st["pos"], m["pos"])} for m in self.mobs]
+        st["nearest_hostile"] = min(mobs, key=lambda m: m["dist"], default=None)
+        return st
+
+    def control(self, **keys):
+        self.calls.append(("control", keys))
+        pos = self.st["pos"]
+        pos[2] = 2.0 if pos[2] == 0.5 else 0.5
+        return {"pos": list(pos), "moved": 1.5}
+
+
+class EscapeVerificationTests(unittest.TestCase):
+    def setUp(self):
+        self.world = CoveredSkeletonWorld()
+        self.ex, self.state = self.world.session()
+        self.planner = CampaignPlanner(mode="focus", focus_skill=DigUntilInterrupted.name, registry={
+            DigUntilInterrupted.name: DigUntilInterrupted, EmergencyEscape.name: EmergencyEscape,
+        })
+        self.planner.rules.station_client = self.world
+
+    def test_same_covered_skeleton_gives_way_to_work_instead_of_another_sidestep(self):
+        first = drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+        self.assertTrue(any(step.get("skeleton_cover") for step in first))
+        self.assertAlmostEqual(math.dist(self.state.pos, (0.5, 25.0, 0.5)), 1.5)
+        self.state.set_safety_intent({"kind": "flee", "severity": "soft"})
+        with self.assertRaisesRegex(Replan, "掩体.*退避"):
+            drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+
+        for _ in range(3):
+            decision = self.planner.select(self.state, [])
+            self.assertEqual(decision.skill.name, DigUntilInterrupted.name)
+        self.assertEqual(self.ex.acts, ["control"])
+
+        # Removing the wall while keeping the same stance and enemy must release the hold.
+        for cell in self.world.cover:
+            del self.world.blocks[cell]
+        self.assertEqual(self.planner.select(self.state, []).skill.name, EmergencyEscape.name)
+
+    def test_armored_flee_gives_way_after_one_sidestep_behind_cover_within_eight_blocks(self):
+        self.world.st["armor_points"] = 5
+        self.world.mobs[0]["pos"][0] = 7.3  # 6.8 m before the sidestep, still under 8 m afterward.
+        self.state.set_status(self.world.status())
+        self.state.set_safety_intent({"kind": "flee", "severity": "soft"})
+
+        drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+        with self.assertRaisesRegex(Replan, "掩体.*退避"):
+            drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+
+        self.assertEqual(self.ex.acts, ["control"])
+        self.assertEqual(self.planner.select(self.state, []).skill.name, DigUntilInterrupted.name)
+
+    def test_second_shooter_cancels_hold_even_if_nearest_hostile_has_not_changed(self):
+        drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+        with self.assertRaisesRegex(Replan, "掩体.*退避"):
+            drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+        self.state.set_safety_intent({"kind": "flee", "severity": "soft"})
+        self.world.mobs.append({"id": 8, "type": "hostile", "name": "pillager", "pos": [-9.0, 25.0, 2.0]})
+        self.state.set_status(self.world.status())
+        self.assertEqual(self.planner.select(self.state, []).skill.name, EmergencyEscape.name)
+
+    def test_open_retreat_does_not_count_until_outside_effective_ranged_distance(self):
+        def retreat(ex, state, intent):
+            result = ex.move_to(pos=destination)
+            state.refresh_status(ex.client, max_age_s=0)
+            yield rec("move_to", result)
+            return True
+
+        self.world.blocks.clear()
+        with patch("mcagent.skills.escape.escape_hazard_step", retreat):
+            destination = [0.5, 25.0, 4.5]  # Moves four blocks but only clears 9.85 m.
+            with self.assertRaisesRegex(Replan, "远程敌怪仍在有效逃生距离内"):
+                drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+            destination = [0.5, 25.0, 5.0]  # A 0.5 m step crosses the actual 10 m threshold.
+            drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+
+    def test_critical_melee_retreat_requires_the_expanded_clearance_after_a_sidestep(self):
+        def retreat(ex, state, intent):
+            result = ex.move_to(pos=destination)
+            state.refresh_status(ex.client, max_age_s=0)
+            yield rec("move_to", result)
+            return True
+
+        self.world.st["health"] = 2
+        self.world.mobs = [{"id": 7, "type": "hostile", "name": "zombie", "pos": [9.0, 25.0, 0.5]}]
+        self.state.set_status(self.world.status())
+        with patch("mcagent.skills.escape.escape_hazard_step", retreat):
+            destination = [0.5, 25.0, 2.0]  # Valid movement, but still 8.63 m from the zombie.
+            with self.assertRaisesRegex(Replan, "脱离未完成"):
+                drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+            destination = [-1.0, 25.0, 2.0]  # Now beyond the 9 m clearance.
+            drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+
+
+class FleeRetryTests(unittest.TestCase):
+    far_stall = "脱离未完成：远距撤退未产生 1.5m 水平位移，也未拉开 2m 敌距"
+
+    def test_three_moving_far_or_ranged_failures_activate_regional_backoff(self):
+        for reason in (self.far_stall, "脱离未完成：远程敌怪仍在有效逃生距离内"):
+            with self.subTest(reason=reason):
+                world = RelogWorld()
+                world.set_mobs([mob("skeleton", 7, 8.5)])
+                _, state = world.session()
+                scope = flee_retry_scope(state)
+                other = (ORIGIN[0], ORIGIN[1], ORIGIN[2] + 1)
+                for attempt, (start, end) in enumerate(((ORIGIN, other), (other, ORIGIN), (ORIGIN, other)), 1):
+                    world.st["pos"] = list(end)
+                    state.set_status(world.status())
+                    record_flee_result(state, scope, start, reason)
+                    self.assertEqual(flee_oscillation_active(state), attempt == 3)
+
+                world.set_mobs([mob("skeleton", 7, 3.5)])
+                state.set_status(world.status())
+                self.assertFalse(flee_oscillation_active(state))
+
+    def test_mixed_close_and_no_route_failures_count_at_ranged_distance(self):
+        world = RelogWorld()
+        world.set_mobs([mob("skeleton", 7, 9.6)])
+        _, state = world.session()
+        scope = flee_retry_scope(state)
+        close = "脱离未完成：敌对生物仍处于近战威胁距离，水平位移不足 0.35m"
+        no_route = "脱离未完成：未找到可确认的安全退路"
+        with patch("mcagent.loop.flee_retry.time") as clock:
+            clock.monotonic.side_effect = lambda: world.now
+            for reason in (close, no_route):
+                record_flee_result(state, scope, ORIGIN, reason)
+                self.assertFalse(flee_oscillation_active(state))
+                world.now += 3.0
+            record_flee_result(state, scope, ORIGIN, close)
+            self.assertTrue(flee_oscillation_active(state))
+            world.now += 14.75
+            self.assertTrue(flee_oscillation_active(state))
+            world.now += 0.25
+            self.assertFalse(flee_oscillation_active(state))
+
+    def test_two_same_cell_far_stalls_activate_cell_backoff(self):
+        world = RelogWorld()
+        world.set_mobs([mob("zombie", 7, 8.5)])
+        _, state = world.session()
+        scope = flee_retry_scope(state)
+        record_flee_result(state, scope, ORIGIN, self.far_stall)
+        self.assertFalse(flee_stall_active(state))
+        record_flee_result(state, scope, ORIGIN, self.far_stall)
+        self.assertTrue(flee_stall_active(state))
+        self.assertFalse(flee_oscillation_active(state))
+
+
+class TunnelSealRetryTests(unittest.TestCase):
+    def _seal(self, world, threat):
+        x, y, z = map(math.floor, ORIGIN)
+        open_ground(world)
+        world.items.update(cobblestone=2, stone_pickaxe=1)
+        world.blocks.update({(x - 1, y + dy, z + dz): "stone" for dy in (0, 1) for dz in (-1, 1)})
+        world.blocks[(x, y + 2, z)] = "stone"
+        world.set_mobs([threat])
+        ex, state = world.session()
+        steps = drive(EmergencyEscape(intent="flee"), ex, state)
+        self.assertEqual([s["pos"] for s in steps if s.get("tunnel_seal")],
+                         [[x - 1, y, z], [x - 1, y + 1, z]])
+        return ex, state
+
+    def test_stepped_tunnel_and_distant_walled_mob_do_not_restart_flee(self):
+        for dy, far_mob in ((1, None), (-1, None), (0, "zombie"), (0, "skeleton")):
+            with self.subTest(dy=dy, far_mob=far_mob):
+                world = RelogWorld()
+                if far_mob:
+                    world.st["health"] = 6.0  # Scan includes shooters out to 14 m.
+                creeper = mob("creeper", 7, -7, dy=dy)
+                ex, state = self._seal(world, creeper)
+                if far_mob:
+                    x, y, z = map(math.floor, ORIGIN)
+                    world.blocks.update({(x + 3, y + h, z): "stone" for h in (0, 1)})
+                    world.set_mobs([creeper, mob(far_mob, 8, 13)])
+                state.set_status(world.status())
+                self.assertTrue(tunnel_hostile_isolated(state, state.st, world))
+                steps = drive(EmergencyEscape(intent="flee"), ex, state)
+                self.assertEqual([s["op"] for s in steps], ["hold_tunnel_seal"])
+                self.assertEqual(ex.acts, ["place", "place"])
+
+    def test_second_near_mob_must_be_behind_the_seal_or_other_solid_cover(self):
+        world = RelogWorld()
+        creeper = mob("creeper", 7, -7)
+        _, state = self._seal(world, creeper)
+        world.set_mobs([creeper, mob("zombie", 8, -8, dy=1)])
+        state.set_status(world.status())
+        self.assertTrue(tunnel_hostile_isolated(state, state.st, world))
+
+        world.set_mobs([creeper, mob("zombie", 8, 8)])
+        state.set_status(world.status())
+        self.assertFalse(tunnel_hostile_isolated(state, state.st, world))
+        x, y, z = map(math.floor, ORIGIN)
+        world.blocks.update({(x + 3, y + h, z): "stone" for h in (0, 1)})
+        self.assertTrue(tunnel_hostile_isolated(state, state.st, world))
+
+    def test_failed_retreat_cannot_breach_either_seal_block_before_expiry(self):
+        class BlockedRetreatWorld(RelogWorld):
+            def move_to(self, *args, **kwargs):
+                self.calls.append(("blocked_move", {"pos": kwargs["pos"]}))
+                raise ApiError("path_not_found", "石坑没有已开启的退路")
+
+        for level in (0, 1):
+            with self.subTest(level=level):
+                world = BlockedRetreatWorld()
+                ex, state = self._seal(world, mob("creeper", 7, -7))
+                seal = state.tunnel_seal
+                x, y, z = map(math.floor, ORIGIN)
+                y += level
+                cut = (x - 1, y, z)
+                world.blocks.pop((x - 1, y + 1, z), None)
+                for dx, dz in ((1, 0), (0, 1), (0, -1)):
+                    for h in (0, 1):
+                        world.blocks[(x + dx, y + h, z + dz)] = "bedrock"
+                world.st["pos"][1] = y
+                world.set_mobs([mob("creeper", 8, 7.5)])
+
+                with patch("mcagent.skills.tunnel_seal.monotonic", return_value=seal.sealed_at + 29):
+                    drive(_flee_hostile(ex, state), ex)
+                self.assertEqual(world.blocks.get(cut), "cobblestone")
+                self.assertNotIn("dig", ex.acts)
+                self.assertNotIn("blocked_move", [name for name, _ in world.calls])
+
+                with patch("mcagent.skills.tunnel_seal.monotonic", return_value=seal.sealed_at + 31):
+                    drive(_flee_hostile(ex, state), ex)
+                self.assertNotIn(cut, world.blocks)
+                self.assertIn("blocked_move", [name for name, _ in world.calls])
 
 
 class RelogLoopTests(unittest.TestCase):
@@ -390,7 +634,9 @@ class RelogLoopTests(unittest.TestCase):
         self.dispatch_escape()
         self.world.escape_error = "未找到可确认的安全退路"
         self.world.stop_released = False
-        self.loop.run()
+        self.loop.config.max_seconds = 0.5
+        with patch("time.monotonic", side_effect=lambda: self.world.now):
+            self.loop.run()
         self.assertNotIn("disconnect", [name for name, _ in self.world.calls])
         self.world.stop_released = True
         self.world.now += 15.0
@@ -421,6 +667,24 @@ class RelogLoopTests(unittest.TestCase):
         self.loop.config.idle_sleep_s = 0.0
         return self.loop.run()
 
+    def test_instant_close_flee_failures_reach_third_attempt_before_scout(self):
+        self.dispatch_escape()
+        self.world.st["health"] = 1.0
+        self.world.set_mobs([mob("zombie", 1, 4.7)])
+        self.world.escape_error = "脱离未完成：敌对生物仍处于近战威胁距离，水平位移不足 0.35m"
+        self.planner.registry["scout_island"] = EscapeScout
+        self.loop.config.enable_mob_relog = False
+        self.loop.config.max_steps = 1
+
+        self.loop.config.max_seconds = 1.0
+        with patch("time.monotonic", side_effect=lambda: self.world.now):
+            result = self.loop.run()
+
+        self.assertEqual(result.skills_replan, 3)
+        self.assertEqual(result.stop_reason, "max_steps_reached")
+        self.assertEqual([args["pos"] for name, args in self.world.calls if name == "move_to"],
+                         [[ORIGIN[0] - 2, *ORIGIN[1:]]])
+
     def test_two_zero_progress_failures_switch_to_scout_with_relog_disabled(self):
         self.run_stalled_flee(scout=True, relog=False)
         moves = [args["pos"] for name, args in self.world.calls if name == "move_to"]
@@ -439,16 +703,83 @@ class RelogLoopTests(unittest.TestCase):
         decision = self.planner.select(self.state, [])
         self.assertEqual(decision.skill.name, "emergency_escape")
 
-    def test_no_route_with_real_horizontal_progress_does_not_trigger_backoff(self):
+    def test_three_no_route_failures_with_horizontal_progress_hold_in_region(self):
         move_to = self.world.move_to
-        destinations = iter((ORIGIN[0] + 0.4, ORIGIN[0], ORIGIN[0] + 0.4))
+        destinations = iter((ORIGIN[0] + 0.4, ORIGIN[0]) * 2)
+        self.loop.config.max_steps = 4
 
         def sidestep(*args, pos, **kwargs):
             return move_to(*args, pos=[next(destinations), *pos[1:]], **kwargs)
 
         with patch.object(self.world, "move_to", side_effect=sidestep):
             result = self.run_stalled_flee(relog=False, error="脱离未完成：未找到可确认的安全退路")
-        self.assertEqual(result.stop_reason, "max_steps_reached")
+        self.assertEqual(result.steps, 3)
+        self.assertTrue(result.stop_reason.startswith("idle:"))
+
+    def test_three_moving_flee_failures_hold_on_mine_stairs_then_allow_relog(self):
+        self.world.st["pos"][1] = 38.0
+        self.state.set_status(self.world.status())
+        surface_return.remember_underground(self.state)
+        self.state.set_safety_intent({"kind": "flee", "severity": "soft"})
+        self.planner.registry["emergency_escape"] = StalledFlee
+        self.loop.config.enable_mob_relog = False
+        self.loop.config.failure_cooldown_cap_s = 0.0
+        self.loop.config.idle_sleep_s = 0.0
+        self.loop.config.max_steps = 5
+        self.world.escape_error = "脱离未完成：敌对生物仍处于近战威胁距离"
+        move_to = self.world.move_to
+        low = (ORIGIN[0], 38.0, ORIGIN[2])
+        high = (ORIGIN[0] + 1, 39.0, ORIGIN[2])
+        creeper = {"type": "hostile", "name": "creeper", "id": 7,
+                   "pos": [low[0], low[1], low[2] + 8.2], "dist": 8.2}
+        self.world.set_mobs([creeper])
+
+        def move_on_stairs(*args, pos, **kwargs):
+            dest = high if tuple(pos) == low else low
+            result = move_to(*args, pos=list(dest), **kwargs)
+            self.world.set_mobs([{**creeper, "dist": math.dist(dest, creeper["pos"])}])
+            self.world.now += 3.0
+            return result
+
+        with patch.object(self.world, "move_to", side_effect=move_on_stairs):
+            result = self.loop.run()
+        moves = [tuple(args["pos"]) for name, args in self.world.calls if name == "move_to"]
+        self.assertEqual(moves, [high, low, high])
+        self.assertEqual(result.steps, 3)
+        self.assertTrue(result.stop_reason.startswith("idle:"))
+
+        # No ordinary escape-failure relog was armed while relog was disabled.
+        self.loop.config.enable_mob_relog = True
+        self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        clear, = self.event_rows("relog_mob_clear")
+        self.assertEqual((clear["reason"], clear["threat"], clear["remaining_hostiles"]),
+                         ("escape_failed", "creeper", 0))
+
+    def test_covered_creeper_flee_does_not_repeat_a_timed_out_long_move(self):
+        self.world.st["pos"][1] = 38.0
+        x, y, z = map(math.floor, self.world.st["pos"])
+        self.world.blocks.update({(x + dx, y - 1, z + dz): "stone"
+                                  for dx in range(-5, 6) for dz in range(-5, 6)})
+        self.world.blocks[x, y + 2, z] = "stone"
+        self.world.set_mobs([{**mob("creeper", 7, 8), "pos": [x + 8.5, y, z + 0.5]}])
+        self.state.set_status(self.world.status())
+
+        def time_out(*args, pos, timeout, **kwargs):
+            self.world.calls.append(("move_to", {"pos": pos, "timeout": timeout}))
+            raise ApiError("timeout", "矿道长程寻路超时")
+
+        with patch.object(self.world, "move_to", side_effect=time_out):
+            for _ in range(2):
+                with self.assertRaisesRegex(Replan, "脱离未完成：敌对生物仍处于近战威胁距离"):
+                    drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+            moves = [args for name, args in self.world.calls if name == "move_to"]
+            self.assertEqual([args["timeout"] for args in moves], [2.2])
+
+            # A different world session must be allowed to probe its own route.
+            self.world.st["server"] = "other"
+            with self.assertRaisesRegex(Replan, "脱离未完成"):
+                drive(EmergencyEscape(intent="flee"), self.ex, self.state)
+            self.assertEqual(self.ex.acts.count("move_to"), 2)
 
     def test_ranged_threat_beyond_relog_radius_does_not_trigger_disconnect(self):
         result = self.run_stalled_flee(distance=14.5, scout=True)
@@ -535,12 +866,16 @@ class RelogLoopTests(unittest.TestCase):
         spawn = [17920, 102, 25600]
         memo_for(self.state).set_spawn(spawn)
         self.world.st["pos"] = [17980, 93, 25560]
+        self.state.set_status(self.world.status())
+        park_return(self, self.world, self.ex, self.state)
         self.world.moves_on_ready = spawn
         self.threat()
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
         self.assertEqual(self.state.pos, spawn)
         self.assertTrue(self.loop._relog_teleports_to_spawn)
         self.assertTrue(self.event_rows("relog_mob_clear")[0]["teleported_to_spawn"])
+        self.assertFalse(surface_return.return_pending(self.state))
+        self.assertFalse(surface_return.is_underground(self.state))
 
         self.world.st["pos"] = [17940, 101, 25592]
         self.threat()
@@ -552,11 +887,36 @@ class RelogLoopTests(unittest.TestCase):
         self.world.now = 731.0  # Ready at 131.0, not the 100.0 disconnect.
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
 
+    def test_relog_to_tree_crown_descends_before_resuming_work(self):
+        open_ground(self.world)
+        x, y, z = map(math.floor, ORIGIN)
+        x, y = x + 24, y + 4
+        spawn = [x + 0.5, y, z + 0.5]
+        landing = [x + 1.5, y - 4, z + 0.5]
+        self.world.blocks.update({(x, y - 1, z): "mangrove_roots", (x + 1, y - 5, z): "dirt"})
+        memo_for(self.state).set_spawn(spawn)
+        self.world.moves_on_ready = spawn
+        self.threat()
+
+        def select(state, _failures):
+            self.assertEqual(state.pos, landing)
+            return PlanDecision(None, "idle", "test done", stop_episode=True)
+
+        with patch.object(self.planner, "select", side_effect=select):
+            self.loop.run()
+
+        self.assertTrue(self.event_rows("relog_mob_clear")[0]["teleported_to_spawn"])
+        end, = self.event_rows("skill_end")
+        self.assertEqual((end["skill"], end["outcome"]), ("descend_canopy", "completed"))
+
     def test_large_displacement_that_does_not_end_near_spawn_keeps_normal_cooldown(self):
         memo_for(self.state).set_spawn(ORIGIN)
+        park_return(self, self.world, self.ex, self.state)
         self.world.moves_on_ready = [ORIGIN[0] + 16, *ORIGIN[1:]]
         self.threat()
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())
+        self.assertFalse(surface_return.return_pending(self.state))
+        self.assertFalse(surface_return.is_underground(self.state))
         self.threat()
         self.world.now = 135.0
         self.assertTrue(self.loop._maybe_relog_clear_hostiles())

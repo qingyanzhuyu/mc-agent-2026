@@ -1,0 +1,480 @@
+"""Bounded deep-dark side trips from a known mine; every walked tread is reversible."""
+from __future__ import annotations
+
+import math
+from time import monotonic, sleep
+from weakref import WeakSet
+
+from ..cardhit import card_hit
+from ..runtime import EnvBlocked, Replan
+from .base import rec
+from .field import place_block, scan_blocks, scan_entities
+from .interaction import _clear_posture
+from .items import AIR, SOLID_SUPPORT, bare, standing_cells
+from .mine_return import recorded_workings
+from .mine_shaft import CARDINALS, horizontal_step, safe_horizontal_cell
+from .mining import MineStepUnsafe, dry_footing
+from .mining_terrain import mining_blocks
+from .observations import observe_block
+from .sightline import block_cell, block_center, eye_pos, eye_to_point_dist, feet_pos, ray_clear_to_point
+from .surface_return import is_underground, return_pending
+from .world_memo import SCULK_LANDMARKS, memo_for
+
+SENSOR, CATALYST, SHRIEKER = "sculk_sensor", "sculk_catalyst", "sculk_shrieker"
+AVOID_GOAL, KILL_GOAL = "avoid_vibration", "kill_mob_near_sculk_catalyst"
+GOALS = frozenset((AVOID_GOAL, KILL_GOAL))
+SENSORS = (SENSOR, "calibrated_sculk_sensor")
+_FOLLOWERS = ("zombie", "zombie_villager", "husk", "skeleton", "stray", "bogged", "spider", "cave_spider")
+_ROCK = SOLID_SUPPORT - {"diamond_ore", "deepslate_diamond_ore"}
+_FLOOR = SOLID_SUPPORT | {"sculk", "bedrock"}
+_SEAL = ("cobbled_deepslate", "cobblestone", "dirt", "stone", "deepslate")
+_ALARMED = WeakSet()
+_QUIET = 8
+_CROUCH = 16.5  # Start by 16 blocks, including the half-block vertical center offset.
+_CUT_HOSTILE_BUFFER = 8
+
+
+class _Alarm(Replan):
+    pass
+
+
+class _NoRoute(Replan):
+    pass
+
+
+def _offset(cell, dy):
+    return cell[0], cell[1] + dy, cell[2]
+
+
+def _stand(cell):
+    return cell[0] + 0.5, float(cell[1]), cell[2] + 0.5
+
+
+def _distance(pos, cell):
+    # Sculk radii are game-event ranges, not interaction/eye reach.
+    return math.dist(pos, block_center(cell))
+
+
+def _nearby(origin, cell, radius):
+    return abs(origin[1] - cell[1]) <= 16 and math.hypot(origin[0] - cell[0], origin[2] - cell[2]) <= radius
+
+
+def _neighbors(cell, dy=0):
+    x, y, z = cell
+    return ((x + dx, y + dy, z + dz) for dx, dz in CARDINALS)
+
+
+def entry_block(state):
+    if state in _ALARMED:
+        return "本段深暗之域已因监守者迹象封锁"
+    if state.hp < 14:
+        return "深暗之域需要至少 14 点生命"
+    if state.in_safe_mode or state.is_in_sealed_shelter() or return_pending(state):
+        return "避难或返表期间不进入深暗之域"
+    return ""
+
+
+def _dry_status(st):
+    return (st.get("ready") is True and st.get("alive") is not False and st.get("on_ground") is True
+            and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire")))
+
+
+def _scan_sculk(ex, state, radius):
+    scan = scan_blocks(ex, state, SCULK_LANDMARKS, radius=radius, limit=32, verify=False)
+    if not scan["ready"]:
+        raise Replan("深暗之域方块扫描未就绪")
+    return scan["blocks"]
+
+
+def _melee(state):
+    from .t3_biomes import _pick_melee
+    return _pick_melee(state)
+
+
+class _Trip:
+    def __init__(self, ex, state, *, mode, protected, cut_allowed, deadline):
+        self.ex, self.state, self.mode = ex, state, mode
+        self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
+        self.home = block_cell(state.pos)
+        self.route = [self.home]
+        self.visited = {self.home}
+        self.protected = set(protected)
+        self.cut_allowed = cut_allowed
+        self.entry = None
+        self.pending = None
+        self.mouth = None
+        self.sneaking = False
+        self.seq = state.last_seq
+        self.until = min(monotonic() + 95, deadline)
+        self.sensors, self.shriekers = set(), set()
+        self.mob = None
+        self.followed = False
+        self.missed_follow = 0
+
+    def status(self):
+        st = self.state.refresh_status(self.ex.client, max_age_s=0)
+        if (self.state.world_scope() != self.scope or self.ex._preempt_epoch != self.epoch
+                or not _dry_status(st)):
+            raise Replan("深暗之域路线失去干地或被安全抢占")
+        return st
+
+    def poll(self, radius=18):
+        st = self.status()
+        events = self.ex.client.events(since=self.seq, limit=100)
+        self.seq = events.get("last_seq", self.seq)
+        if (any(bare(e.get("name")) == "darkness" for e in st.get("effects") or ())
+                or any(e.get("type") in ("shriek", "sculk_shriek") or
+                       (e.get("type") == "effect_start" and bare(e.get("name")) == "darkness")
+                       for e in events.get("events") or ())):
+            raise _Alarm("黑暗效果或尖啸")
+        if bare((st.get("nearest_hostile") or {}).get("name")) == "warden":
+            raise _Alarm("发现监守者")
+        mobs = scan_entities(self.ex, self.state, ("warden", *(_FOLLOWERS if self.mode == KILL_GOAL else ())), radius=32)
+        if not mobs["ready"] or events.get("has_more"):
+            raise _NoRoute("深暗之域危险观测未完整")
+        if any(bare(e.get("name")) == "warden" for e in mobs["entities"]):
+            raise _Alarm("发现监守者")
+        hits = _scan_sculk(self.ex, self.state, radius)
+        for h in hits:
+            name, cell = h["name"], tuple(h["pos"])
+            if name in SENSORS:
+                self.sensors.add(cell)
+            elif name == SHRIEKER:
+                self.shriekers.add(cell)
+                if _distance(feet_pos(st), cell) <= 18:
+                    block = observe_block(self.ex, cell, force=True)
+                    if str((block.get("properties") or {}).get("shrieking")).lower() == "true":
+                        raise _Alarm("观测到尖啸体正在尖啸")
+        st = self.status()
+        if self.state.hp < 14 or self.state.get_recent_hurt():
+            raise _NoRoute("深暗之域失去安全血量或受到伤害")
+        return st, hits, mobs["entities"]
+
+    def quiet(self, *points):
+        return any(_distance(p, block) <= _QUIET
+                   for block in self.sensors | self.shriekers for p in points)
+
+    def sneak(self):
+        if not self.sneaking:
+            self.sneaking = True  # finally also cleans up an uncertain posture receipt.
+            result = self.ex.posture(sneak=True)
+            yield rec("posture", result, sneak=True)
+            if result.get("sneaking") is not True:
+                raise Replan("深暗之域未确认进入潜行")
+
+    def walkable(self, start, end):
+        if not _nearby(self.home, end, 48) or not dry_footing(self.ex, end, _FLOOR):
+            return False
+        if start[1] == end[1]:
+            return True
+        # Existing stair only: both directions need the lower column's third block.
+        low = min((start, end), key=lambda c: c[1])
+        return bare(observe_block(self.ex, _offset(low, 2), force=True).get("name")) in AIR
+
+    def walk(self, cell):
+        st = self.status()
+        here = block_cell(st["pos"])
+        if abs(here[0] - cell[0]) + abs(here[2] - cell[2]) > 1 or abs(here[1] - cell[1]) > 1:
+            raise Replan("深暗之域撤离拒绝未走过的跳步")
+        if cell == here:
+            return
+        if not self.walkable(here, cell):
+            raise _NoRoute("深暗之域已核验的干地路线发生变化")
+        if self.sneaking and st.get("sneaking") is not True:
+            raise Replan("深暗之域移动前潜行姿态丢失")
+        dest = list(_stand(cell))
+        receipt = self.ex.move_to(pos=dest, rng=0, timeout=4, retries=0, stop_on=("hurt", "death"))
+        yield rec("move_to", receipt, pos=dest)
+        after = self.status()
+        if (receipt.get("interrupted_by") or block_cell(after["pos"]) != cell
+                or not dry_footing(self.ex, cell, _FLOOR)):
+            raise Replan("深暗之域未确认安全到达相邻脚格")
+
+    def advance(self, st, target, *, lure=False):
+        here = block_cell(st["pos"])
+        directions = (*_neighbors(here), *(_neighbors(here, 1) if target[1] > here[1] else
+                                            _neighbors(here, -1) if target[1] < here[1] else ()))
+        gap = _distance(_stand(here), target)
+        options = sorted((c for c in directions if c not in self.visited and _nearby(self.home, c, 48)),
+                         key=lambda c: _distance(_stand(c), target))
+        for cell in options:
+            if _distance(_stand(cell), target) >= gap:
+                break
+            if lure and math.dist(_stand(cell), self.mob["pos"]) < math.dist(feet_pos(st), self.mob["pos"]):
+                continue
+            if self.needs_sneak(_stand(cell)):
+                yield from self.sneak()
+            self.pending = cell
+            if self.walkable(here, cell):
+                yield from self.walk(cell)
+            elif cell[1] == here[1] and self.cut(st, cell):
+                if self.mouth is None:
+                    self.mouth = cell
+                try:
+                    yield from horizontal_step(self.ex, self.state, cell, solid=_ROCK, avoid_caves=False,
+                                               plug_caves=False, before_action=self.before_cut)
+                except MineStepUnsafe as exc:
+                    if exc.stage != "cut" or block_cell(self.status()["pos"]) != here:
+                        raise
+                    continue
+            else:
+                continue
+            self.route.append(cell)
+            self.pending = None
+            if self.entry is None:
+                self.entry = cell
+            self.visited.add(cell)
+            return
+        raise _NoRoute("没有更靠近深暗之域的干燥同层巷道或可逆台阶")
+
+    def may_cut(self, st, mobs=()):
+        distance = (st.get("nearest_hostile") or {}).get("dist")
+        return ((distance is None or distance >= _CUT_HOSTILE_BUFFER)
+                and (self.mob is None or math.dist(feet_pos(st), self.mob["pos"]) >= _CUT_HOSTILE_BUFFER)
+                and all(math.dist(feet_pos(st), e["pos"]) >= _CUT_HOSTILE_BUFFER for e in mobs))
+
+    def cut(self, st, cell):
+        head = _offset(cell, 1)
+        return (self.may_cut(st)
+                and not {cell, head, _offset(cell, -1)} & self.protected
+                and not self.quiet(_stand(self.route[-1]), _stand(cell), block_center(cell), block_center(head))
+                and (self.cut_allowed is None or self.cut_allowed())
+                and sum(self.state.count(b) for b in _SEAL) >= 2
+                and safe_horizontal_cell(self.ex, cell, solid=_ROCK, force=True, require_observed=True))
+
+    def needs_sneak(self, point):
+        return any(_distance(point, s) <= _CROUCH for s in self.sensors | self.shriekers)
+
+    def before_cut(self, _st, cell):
+        st, _, mobs = self.poll()
+        if monotonic() >= self.until or block_cell(st["pos"]) != self.route[-1]:
+            raise _NoRoute("深暗之域开凿达到时间预算或站位变化")
+        if self.sneaking and st.get("sneaking") is not True:
+            raise Replan("深暗之域开凿前潜行姿态丢失")
+        if cell is None:
+            if not self.sneaking and self.needs_sneak(_stand(self.pending)):
+                raise _NoRoute("新露出的幽匿已进入潜行范围，停止开凿")
+            return
+        if (not self.may_cut(st, mobs) or self.quiet(feet_pos(st), block_center(cell), _stand(self.pending))
+                or (self.cut_allowed is not None and not self.cut_allowed())):
+            raise _NoRoute("贴近幽匿或需要保留原矿道耐久，停止开凿")
+
+    def sensor_steps(self, st, target):
+        here = block_cell(st["pos"])
+        choices = tuple((a, b) for a in _neighbors(here) for b in _neighbors(a)
+                        if b != here and all(_distance(_stand(c), target) <= _QUIET
+                                             and _nearby(self.home, c, 48) for c in (a, b)))
+        if not choices:
+            return ()
+        blocks = mining_blocks(self.ex, standing_cells({c for path in choices for c in path}), force=True)
+        return next((path for path in sorted(choices, key=lambda p: _distance(_stand(p[-1]), target))
+                     if all(dry_footing(self.ex, c, _FLOOR, blocks=blocks) for c in path)), ())
+
+    def find_follower(self, st, entities):
+        for mob in sorted(entities, key=lambda e: math.dist(feet_pos(st), e["pos"])):
+            pos = mob["pos"]
+            if (mob.get("type") == "hostile" and bare(mob.get("name")) in _FOLLOWERS
+                    and abs(pos[1] - st["pos"][1]) < 2 and math.dist(feet_pos(st), pos) <= 10
+                    and ray_clear_to_point(self.ex, eye_pos(st), (pos[0], pos[1] + 0.8, pos[2]))):
+                return mob
+        return None
+
+    def hit_follower(self, st, target, hits):
+        if not self.followed or not any(h["name"] == CATALYST and tuple(h["pos"]) == target for h in hits):
+            return None
+        pos = self.mob["pos"]
+        aim = pos[0], pos[1] + 0.8, pos[2]
+        return (_distance(pos, target) <= _QUIET and eye_to_point_dist(st, aim) <= 3
+                and ray_clear_to_point(self.ex, eye_pos(st), aim))
+
+    def explore(self, target, radius):
+        weapon = _melee(self.state) if self.mode == KILL_GOAL else None
+        if self.mode == KILL_GOAL and weapon is None:
+            raise _NoRoute("顺手催发体击杀需要近战武器")
+        strikes, waits = 0, 0
+        for index in range(65):
+            if monotonic() >= self.until:
+                break
+            st, hits, mobs = self.poll(radius if not index else 18)
+            pos = feet_pos(st)
+            if self.needs_sneak(pos):
+                yield from self.sneak()
+            if self.mode == AVOID_GOAL:
+                seen = [tuple(h["pos"]) for h in hits if h["name"] in SENSORS and _nearby(self.home, h["pos"], radius)]
+                if seen:
+                    target = min(seen, key=lambda c: _distance(pos, c))
+                if seen and _distance(pos, target) <= _QUIET:
+                    steps = self.sensor_steps(st, target)
+                    if not steps:
+                        raise _NoRoute("感测体 8 格内没有两格连续安全潜行地面")
+                    for cell in steps:
+                        self.pending = cell
+                        yield from self.walk(cell)
+                        self.route.append(cell)
+                        self.pending = None
+                        self.poll()
+                    card_hit("C-990", "潜行经过幽匿感测体")
+                    return
+            else:
+                if self.mob is None:
+                    self.mob = self.find_follower(st, mobs)
+                    if self.mob is None:
+                        raise _NoRoute("没有同层直通的跟随敌怪，不去寻找催发体")
+                else:
+                    fresh = next((e for e in mobs if e["id"] == self.mob["id"]), None)
+                    if fresh is None or math.dist(pos, fresh["pos"]) > 12:
+                        raise _NoRoute("失去正在引向催发体的敌怪")
+                    moved = math.dist(self.mob["pos"], fresh["pos"]) >= 0.25
+                    if moved and math.dist(self.mob["pos"], pos) > math.dist(fresh["pos"], pos):
+                        self.followed = True
+                        self.missed_follow = 0
+                    else:
+                        self.missed_follow += 1
+                    self.mob = fresh
+                if self.hit_follower(st, target, hits):
+                    result = self.ex.attack(self.mob["id"], timeout_ms=850, max_hits=1, chase=False,
+                                            weapon=weapon, stop_on=("hurt", "death"))
+                    yield rec("attack", result, entity_id=self.mob["id"])
+                    strikes += 1
+                    if result.get("killed") is True:
+                        card_hit("C-990", "引怪到催发体旁击杀")
+                        self.poll()
+                        return
+                    if strikes < 6 and not result.get("interrupted_by"):
+                        sleep(0.65 if weapon.endswith("_sword") else 1.25)
+                        continue
+                    raise _NoRoute("催发体守点击杀中断或挥击次数用尽")
+                if self.missed_follow >= 2:
+                    sleep(0.25)
+                    if self.missed_follow >= 4:
+                        raise _NoRoute("敌怪没有跟随撤步")
+                    continue
+                if self.followed and _distance(pos, target) <= 6:
+                    if waits >= 3:
+                        raise _NoRoute("敌怪未进入催发体旁的挥击距离")
+                    waits += 1
+                    sleep(0.25)
+                    continue
+            if target is None:
+                raise _NoRoute("附近没有同层深暗之域锚点")
+            yield from self.advance(st, target, lure=self.mode == KILL_GOAL)
+            if index == 0 and is_underground(self.state):
+                card_hit("C-990", "从矿道水平摸向深暗之域")
+        raise _NoRoute("深暗之域巷道达到步数或时间预算")
+
+    def retreat(self, *, watch=False):
+        here = block_cell(self.status()["pos"])
+        if self.pending == here and self.route[-1] != here:
+            self.route.append(here)
+        self.pending = None
+        if here not in self.route:
+            raise Replan("深暗之域撤离时不在已走过的巷道内")
+        # A sensor pass can re-use an outbound tread. Take the latest occurrence.
+        last = len(self.route) - 1 - self.route[::-1].index(here)
+        del self.route[last + 1:]
+        while len(self.route) > 1:
+            yield from self.walk(self.route[-2])
+            self.route.pop()
+            if watch:
+                self.poll()
+
+    def seal(self):
+        # Prefer the cut we made, never overwrite the mine trail or make an in-range vibration.
+        start = self.route[0]
+        for cell in dict.fromkeys(c for c in (self.mouth, self.entry) if c is not None):
+            if cell[1] != start[1] or math.dist(cell, start) != 1:
+                continue
+            cells = cell, _offset(cell, 1)
+            if set(cells) & self.protected or self.quiet(_stand(start), *(block_center(c) for c in cells)):
+                continue
+            blocks = mining_blocks(self.ex, cells, force=True)
+            for c in cells:
+                if bare((blocks.get(c) or {}).get("name")) not in AIR:
+                    continue
+                self.state.refresh_inventory(self.ex.client)
+                item = next((name for name in _SEAL if self.state.count(name)), None)
+                if item is None:
+                    raise Replan("已撤离深暗之域，但没有干燥封口方块")
+                yield from place_block(self.ex, self.state, item, c, check_status=lambda _: self.status())
+            return
+        raise Replan("已撤离深暗之域，但原巷没有安全封口点")
+
+
+def _candidate(state, kind, radius):
+    origin = feet_pos(state.st)
+    memo = memo_for(state)
+    cells = memo.landmarks(kind)
+    if kind == SENSOR:
+        cells += memo.landmarks("deep_dark") + memo.landmarks(CATALYST)
+    return min((c for c in cells if _nearby(origin, c, radius)
+                and (kind != CATALYST or _distance(origin, c) <= radius)),
+               key=lambda c: _distance(origin, c), default=None)
+
+
+def underground_catalyst_ready(state, radius):
+    hostile = state.st.get("nearest_hostile") or {}
+    distance = hostile.get("dist")
+    return (bare(hostile.get("name")) in _FOLLOWERS and isinstance(distance, (int, float))
+            and 0 <= distance <= 10 and _candidate(state, CATALYST, min(radius, 24)) is not None)
+
+
+def underground_trip(ex, state, mode, *, radius, protected=(), cut_allowed=None, scanned=False,
+                     deadline=math.inf):
+    state.refresh_status(ex.client, max_age_s=0)
+    if reason := entry_block(state):
+        raise Replan(reason)
+    radius = min(radius, 48 if mode == AVOID_GOAL else 24)
+    if not scanned:
+        _scan_sculk(ex, state, radius)
+    target = _candidate(state, SENSOR if mode == AVOID_GOAL else CATALYST, radius)
+    if target is None:
+        raise EnvBlocked("附近无已观察的深暗之域目标", missing_predicate="deep_dark_near_mine",
+                         searched_volume=f"水平 {radius} 格、上下 16 格", wake_on="chunk_moved")
+    exit_cells = (_offset(cell, dy) for cell in recorded_workings(state, state.pos) for dy in (-1, 0, 1, 2))
+    trip = _Trip(ex, state, mode=mode, protected=(*protected, *exit_cells), cut_allowed=cut_allowed,
+                 deadline=deadline)
+    memo = memo_for(state)
+    trip.sensors.update(memo.landmarks(SENSOR))
+    trip.shriekers.update(memo.landmarks(SHRIEKER))
+    try:
+        try:
+            yield from trip.explore(target, radius)
+            yield from trip.retreat(watch=True)
+        except Replan as exc:
+            if isinstance(exc, _Alarm):
+                _ALARMED.add(state)
+                card_hit("C-990", "深暗之域见监守者迹象即撤")
+                yield from trip.sneak()
+            yield from trip.retreat()
+            if isinstance(exc, _Alarm):
+                yield from trip.seal()
+                raise Replan(f"深暗之域已撤：{exc}") from exc
+            raise
+    finally:
+        if trip.sneaking:
+            _clear_posture(ex, state, sneak=False)
+
+
+def diamond_opportunity(ex, state, goals, *, protected=(), cut_allowed=None, deadline=math.inf, observe_only=False):
+    if not goals or state in _ALARMED or not is_underground(state):
+        return
+    # Register the blocks even when the mine's normal safety gates preclude a detour.
+    _scan_sculk(ex, state, 48)
+    if observe_only or entry_block(state):
+        return
+    origin = block_cell(state.pos)
+    region = tuple(axis // 16 for axis in origin)
+    memo = memo_for(state)
+    for mode, kind, radius in ((KILL_GOAL, CATALYST, 24), (AVOID_GOAL, SENSOR, 48)):
+        if (mode not in goals or f"minecraft:adventure/{mode}" in state.completed_advancements
+                or memo.is_region_blocked(mode, region) or _candidate(state, kind, radius) is None):
+            continue
+        if mode == KILL_GOAL and (_melee(state) is None or not scan_entities(ex, state, _FOLLOWERS, radius=10)["entities"]):
+            continue
+        memo.record_blocked_region(mode, region, ttl_s=180)
+        try:
+            yield from underground_trip(ex, state, mode, radius=radius, protected=protected,
+                                        cut_allowed=cut_allowed, scanned=True, deadline=deadline)
+        except _NoRoute:
+            continue  # No optional score is worth leaving the diamond prospect.
+        return

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import unittest
+from math import dist
 
 from mcagent.client import ApiError
+from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.enchant import EnchantItem, _option
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 
 
 _STATION = (2, 64, 0)
@@ -121,6 +124,27 @@ def _arrange_exchange(world, *, item=_ITEM, enchanted=True, first_slot_available
         world.queue("advancements", _progress(True))
 
 
+def _arrange_table_crafts(test, world, *products):
+    recipes = {
+        "paper": ({"sugar_cane": 3}, 3),
+        "book": ({"paper": 3, "leather": 1}, 1),
+        "enchanting_table": ({"book": 1, "diamond": 2, "obsidian": 4}, 1),
+    }
+
+    def for_product(product):
+        def craft(w, *, item, count, **_):
+            test.assertEqual((item, count), (product, 1))
+            reagents, output = recipes[product]
+            for material, units in reagents.items():
+                test.assertGreaterEqual(w.items.get(material, 0), units, material)
+                w.items[material] -= units
+            w.items[item] = w.items.get(item, 0) + output
+            return {"crafted": item, "gained": output}
+        return craft
+
+    world.queue("craft", *(for_product(product) for product in products))
+
+
 class EnchantTests(unittest.TestCase):
     def test_single_batch_enchantment_succeeds_on_first_act(self):
         world = EnchantWorld()
@@ -174,6 +198,147 @@ class EnchantTests(unittest.TestCase):
         self.assertEqual(ex.acts[:2], ["craft", "place"])
         self.assertEqual(state.count("enchanted_book"), 1)
         world.assert_exhausted()
+
+    def test_cane_and_leather_supply_table_and_enchant_input(self):
+        for gear in (True, False):
+            with self.subTest(gear=gear):
+                books = 1 if gear else 2
+                pick = "diamond_pickaxe"
+                world = EnchantWorld(items={
+                    "sugar_cane": 3 * books, "leather": books, "diamond": 2, "obsidian": 4,
+                    "lapis_lazuli": 1, **({pick: 1} if gear else {}),
+                }, at_table=False, xp=1)
+                world.blocks[_TABLE] = "crafting_table"
+                world.queue("advancements", _progress())
+                world.queue("find_blocks", _find(), *[_find(("crafting_table", _TABLE))] * (books + 1))
+
+                products = ("paper", "book", "enchanting_table")
+                _arrange_table_crafts(self, world, *products, *(("paper", "book") if not gear else ()))
+                _arrange_exchange(world, item=pick if gear else "book")
+                ex, state = world.session()
+                steps = drive(EnchantItem(), ex, state)
+                evidence = next(step for step in steps if step["op"] == "enchantment_evidence")
+                self.assertTrue(evidence["advancement_confirmed"])
+                self.assertEqual(evidence["item"], pick if gear else "enchanted_book")
+                self.assertEqual(state.count("lapis_lazuli"), 0)
+                self.assertEqual(state.count("book"), 0)
+                if gear:
+                    self.assertEqual(steps[-1]["reason"], "reclaim_station")
+                    self.assertEqual(state.count("enchanting_table"), 1)
+                world.assert_exhausted()
+
+    def test_harvests_cane_from_dry_shore_and_enchants_with_crafted_table(self):
+        cane, table = (20, 64, 0), (19, 64, 2)
+        stalk = [(20, y, 0) for y in range(64, 68)]
+        world = EnchantWorld(items={
+            "leather": 1, "diamond": 2, "obsidian": 4, "lapis_lazuli": 1, "diamond_pickaxe": 1,
+        }, at_table=False, xp=1)
+        world.blocks.update({(x, 63, z): "stone" for x in range(24) for z in range(-1, 4)})
+        world.blocks.update(dict.fromkeys(stalk, "sugar_cane"))
+        world.blocks.update({
+            (20, 63, 0): "dirt", (21, 63, 0): "water", (21, 64, 0): "water", (20, 64, -1): "water",
+            table: "crafting_table",
+        })
+        world.queue("advancements", _progress())
+
+        def find_cane(w, *, types, radius, **_):
+            if "sugar_cane" not in types:
+                return _find()
+            return _find(*[("sugar_cane", pos) for pos in stalk if dist(w.st["pos"], pos) <= radius])
+
+        world.queue("find_blocks", _find(), _find(), find_cane,
+                    _find(("crafting_table", table)), _find(("crafting_table", table)))
+        dry_drop = (19.5, 64.0, 1.5)
+        wet_drop = (20.5, 64.0, -0.5)
+
+        def cut(w, *, pos, collect, **_):
+            self.assertFalse(collect, "automatic collection can chase a drop into water")
+            self.assertEqual(w.blocks.pop(tuple(pos)), "sugar_cane")
+            return {"dug": "sugar_cane", "gained": {}}
+
+        def pickup(w, *, pos, **_):
+            self.assertEqual(tuple(pos), dry_drop)
+            w.st["pos"] = list(pos)
+            w.items["sugar_cane"] = w.items.get("sugar_cane", 0) + 1
+            return {"pos": w.st["pos"]}
+
+        def reach_shore(w, *, pos, **_):
+            x, y, z = map(int, pos)
+            self.assertEqual(w.blocks[x, y - 1, z], "stone")
+            self.assertNotIn(w.blocks.get((x, y, z)), ("water", "sugar_cane"))
+            w.st["pos"] = list(pos)
+            return {"pos": w.st["pos"]}
+
+        def reclaim(w, *, pos, **_):
+            self.assertEqual(w.blocks.pop(tuple(pos)), "enchanting_table")
+            w.items["enchanting_table"] = 1
+            return {"dug": "enchanting_table", "gained": {"enchanting_table": 1}}
+
+        world.queue("move_to", reach_shore, pickup, pickup, pickup)
+        world.queue("dig", cut, cut, cut, reclaim)
+        drops = {"entities": [
+            {"id": i, "type": "item", "item": "sugar_canex1", "pos": pos}
+            for i, pos in enumerate((wet_drop, dry_drop), 1)
+        ]}
+        world.queue("get_entities", drops, drops, drops)
+        _arrange_table_crafts(self, world, "paper", "book", "enchanting_table")
+        _arrange_exchange(world, item="diamond_pickaxe")
+        ex, state = world.session()
+
+        steps = drive(EnchantItem(), ex, state)
+
+        self.assertTrue(next(step for step in steps if step["op"] == "enchantment_evidence")["advancement_confirmed"])
+        self.assertEqual([tuple(call["pos"]) for method, call in world.calls if method == "dig"][:3],
+                         list(reversed(stalk[1:])))
+        self.assertEqual(world.blocks[cane], "sugar_cane")
+        self.assertEqual(state.count("leather"), 0)
+        self.assertEqual(state.count("lapis_lazuli"), 0)
+        world.assert_exhausted()
+
+    def test_village_books_supply_table_and_enchant_input_without_leather(self):
+        village, shelf, table = (60, 64, 0), (62, 64, 0), (60, 64, 2)
+        for anchor, cooling in ((village, False), (village, True), ((100, 64, 0), False)):
+            with self.subTest(anchor=anchor, cooling=cooling):
+                world = EnchantWorld(items={"diamond": 2, "obsidian": 4, "lapis_lazuli": 1}, at_table=False, xp=1)
+                world.blocks.update({(x, 63, z): "stone" for x in range(65) for z in range(-2, 4)})
+                world.blocks.update({shelf: "bookshelf", table: "crafting_table"})
+                world.queue("advancements", _progress())
+                world.queue("find_blocks", _find(), _find())
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("village", anchor)
+                if cooling:
+                    memo.mark_unreachable(anchor, category="landmark", error_code="path_not_found", cooldown_s=120)
+                if cooling or anchor != village:
+                    with self.assertRaises(EnvBlocked):
+                        drive(EnchantItem(), ex, state)
+                    self.assertNotIn("move_to", ex.acts)
+                    self.assertIn(shelf, world.blocks)
+                    world.assert_exhausted()
+                    continue
+
+                world.queue("find_blocks", _find(("bookshelf", shelf)), _find(("crafting_table", table)))
+
+                def cut(w, *, pos, collect, **_):
+                    self.assertEqual(tuple(pos), shelf)
+                    self.assertTrue(collect)
+                    self.assertLess(abs(w.st["pos"][0] - shelf[0]), 4)
+                    w.blocks.pop(shelf)
+                    w.items["book"] = 3
+                    return {"dug": "bookshelf", "gained": {"book": 3}}
+
+                world.queue("dig", cut)
+                _arrange_table_crafts(self, world, "enchanting_table")
+                _arrange_exchange(world, item="book")
+
+                decision = CampaignPlanner(mode="focus", focus_skill="enchant_item").select(state, [])
+                self.assertIsInstance(decision.skill, EnchantItem, decision.reason)
+                steps = drive(decision.skill, ex, state)
+
+                self.assertTrue(next(step for step in steps if step["op"] == "enchantment_evidence")["advancement_confirmed"])
+                self.assertNotIn(shelf, world.blocks)
+                self.assertEqual(state.count("enchanted_book"), 1)
+                world.assert_exhausted()
 
     def test_missing_lapis_or_experience_replans_before_touching_window(self):
         for items, xp, message in [({_ITEM: 1}, 6, "青金石"), ({_ITEM: 1, "lapis_lazuli": 2}, 0, "经验")]:

@@ -1,4 +1,4 @@
-"""Offline tests of the local shortage fixtures and paired evidence reader."""
+"""Offline tests of forage pickup, local shortage fixtures and paired evidence."""
 import importlib
 import json
 from pathlib import Path
@@ -6,6 +6,9 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from mcagent.skills.food_forage import collect_visible_drops, forage_move
+from mcagent.skills.testing import GridWorld, drive
 
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools" / "test-island"
@@ -26,6 +29,31 @@ SNAP = "fixture-sha256-" + "a" * 64
 def bag(**counts):
     return {"items": [{"name": item, "count": count, "slot": i}
                       for i, (item, count) in enumerate(counts.items(), 9)], "armor": {}}
+
+
+class FoodPickupTest(unittest.TestCase):
+    def test_custom_approach_waits_for_pickup_within_remaining_deadline(self):
+        drop = [1.5, 64.0, 0.5]
+        world = GridWorld(blocks={(1, 63, 0): "stone"})
+        ex, state = world.session()
+        entity = {"id": 1, "type": "item", "name": "item", "item": "applex1", "pos": drop}
+
+        def approach(pos):
+            return (yield from forage_move(ex, pos, rng=0, timeout=0.25, reason="food_pickup"))
+
+        def pickup_ready(delay):
+            self.assertEqual(delay, 0.25)
+            self.assertEqual(world.st["pos"], drop)
+            self.assertEqual(state.count("apple"), 0)
+            world.items["apple"] = 1
+
+        with (patch.object(world, "get_entities", return_value={"entities": [entity]}, create=True),
+              patch("mcagent.skills.food_forage.monotonic", return_value=10.0),
+              patch("mcagent.skills.food_forage.sleep", side_effect=pickup_ready)):
+            drive(collect_visible_drops(ex, state, {"apple"}, deadline=10.25,
+                                        radius=2, max_targets=1, approach=approach), ex)
+
+        self.assertEqual(state.count("apple"), 1)
 
 
 class FoodSceneTest(unittest.TestCase):

@@ -20,13 +20,43 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.util import Timeout
 
 from .cardhit import card_hit
+
+
+class RequestDeadlineExceeded(Exception):
+    """No time remains to start another optional operation."""
+
+
+_request_budget: ContextVar = ContextVar("request_budget", default=None)
+
+
+def request_budget_active() -> bool:
+    return _request_budget.get() is not None
+
+
+@contextlib.contextmanager
+def request_deadline(deadline, clock=time.monotonic):
+    def remaining():
+        seconds = deadline - clock()
+        if seconds <= 0:
+            raise RequestDeadlineExceeded("可选作业已到截止时间")
+        return seconds
+
+    remaining()
+    token = _request_budget.set(remaining)
+    try:
+        yield
+    finally:
+        _request_budget.reset(token)
+
 
 DEFAULT_BASE = "https://mc-api.windywindie.top/api/v1"
 MAX_RPS_CAP: float = 100_000.0
@@ -313,7 +343,7 @@ class RequestLimiter:
         self._urgent = 0
         self._normal = 0
 
-    def acquire(self, urgent: bool = False, *, background: bool = False) -> None:
+    def acquire(self, urgent: bool = False, *, background: bool = False, remaining=None) -> None:
         is_urgent = bool(urgent)
         if self._fast_path:
             if is_urgent:
@@ -322,7 +352,7 @@ class RequestLimiter:
                 return
             with self._cond:
                 while self._urgent > 0:
-                    self._cond.wait(0.001)
+                    self._cond.wait(min(0.001, remaining()) if remaining else 0.001)
             return
         is_normal = not is_urgent and not bool(background)
         with self._cond:
@@ -340,7 +370,8 @@ class RequestLimiter:
                     ):
                         self._next = time.monotonic() + self.spacing
                         return
-                    self._cond.wait(max(0.001, delay) if delay > 0 else self.spacing)
+                    wait = max(0.001, delay) if delay > 0 else self.spacing
+                    self._cond.wait(min(wait, remaining()) if remaining else wait)
             finally:
                 if is_urgent:
                     self._urgent -= 1
@@ -488,10 +519,18 @@ class Client:
         if auth and use_token:
             headers["Authorization"] = f"Bearer {use_token}"
         is_urgent = route == "stop"
+        remaining = _request_budget.get()
+        if remaining is not None and (is_urgent or (route == "posture" and not any((body or {}).values()))):
+            # Safety cleanup must be possible even when productive work has expired.
+            remaining = None
         self._limiter.acquire(
             urgent=is_urgent,
             background=self._is_background_thread() and not is_urgent,
+            **({"remaining": remaining} if remaining is not None else {}),
         )
+        if remaining is not None:
+            # A shortened HTTP timeout still takes the Executor's ordinary /stop and dedup path.
+            timeout = Timeout(total=min(timeout, remaining()))
         t_req = time.monotonic()
         try:
             if method == "GET":
@@ -584,6 +623,8 @@ class Client:
             if e.http == 401 or e.code in ("invalid_token", "unauthorized"):
                 relogged = self._refresh_token(failed_token=used_token, reason=e.code)
                 if relogged and self.auto_wait_ready_on_relogin and self._is_game_action_path(path):
+                    if request_budget_active():
+                        raise ApiError("not_ready", "可选作业交还会话恢复")
                     self.wait_ready(timeout=60)
                 payload = self._send(method, path, body, timeout, token=self.token)
             else:
@@ -595,6 +636,8 @@ class Client:
             if code in ("invalid_token", "unauthorized"):
                 relogged = self._refresh_token(failed_token=used_token, reason=code)
                 if relogged and self.auto_wait_ready_on_relogin and self._is_game_action_path(path):
+                    if request_budget_active():
+                        raise ApiError("not_ready", "可选作业交还会话恢复")
                     self.wait_ready(timeout=60)
                 payload = self._send(method, path, body, timeout, token=self.token)
                 if payload.get("ok") is False:
@@ -975,8 +1018,12 @@ class Client:
         support_since: float | None = None,
         use_sections: bool = True,
         max_age_s: float | None = None,
+        cache_only: bool = False,
     ) -> dict[tuple[int, int, int], dict]:
-        """并发只读批量查块；单格错误返回空条目，会话等批次错误原样上抛。"""
+        """并发只读批量查块；单格错误返回空条目，会话等批次错误原样上抛。
+
+        cache_only 只返回仍有效的逐格缓存，不请求区块段或逐格接口。
+        """
         keys: list[tuple[int, int, int]] = []
         seen: set[tuple[int, int, int]] = set()
         for pos in positions:
@@ -989,7 +1036,7 @@ class Client:
 
         out: dict[tuple[int, int, int], dict] = {}
         missing: list[tuple[int, int, int]] = []
-        if use_cache and self.cfg.block_cache_ttl_s > 0:
+        if use_cache and self.cfg.block_cache_ttl_s > 0 and (max_age_s is None or max_age_s > 0):
             with self._block_cache_lock:
                 now = time.monotonic()
                 for key in keys:
@@ -1004,7 +1051,7 @@ class Client:
         else:
             missing = keys
 
-        if not missing:
+        if cache_only or not missing:
             return out
 
         is_bg = self._is_background_thread()
@@ -1020,7 +1067,10 @@ class Client:
                 if not missing:
                     return out
 
+        remaining = _request_budget.get()
+
         def _fetch_one(cell: tuple[int, int, int]) -> tuple[tuple[int, int, int], dict]:
+            token = _request_budget.set(remaining) if remaining is not None else None
             try:
                 if is_bg:
                     with self.background_observation():
@@ -1033,6 +1083,9 @@ class Client:
                     card_hit("C-288", "并发查块上抛批次错误，不返回空方块")
                     raise
                 return cell, {}
+            finally:
+                if token is not None:
+                    _request_budget.reset(token)
 
         req_workers = int(max_workers or 1)
         if self.smoothed_rtt_s > 0.25:

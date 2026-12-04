@@ -22,6 +22,9 @@ from .base import Skill
 class GridWorld:
     """稀疏方块表 + 背包 + 坐标，接口形状与 `client.Client` 一致。"""
 
+    # Explicitly scripted drops that enter the bag without a gateway pickup walk.
+    passive_dig_drops: frozenset[str] = frozenset()
+
     def __init__(self, pos=(0.5, 64.0, 0.5), blocks: Optional[dict] = None, items: Optional[dict] = None):
         self.st: dict = {"ready": True, "alive": True, "health": 20, "food": 20,
                          "pos": [float(v) for v in pos], "on_ground": True, "sneaking": False}
@@ -70,7 +73,7 @@ class GridWorld:
         self.invalidate_block_cache(pos)
         self.calls.append(("dig", {"pos": list(pos)}))
         dug = self.blocks.pop(tuple(pos), "air")
-        if dug != "air" and collect:
+        if dug != "air" and (collect or dug in self.passive_dig_drops):
             self.items[dug] = self.items.get(dug, 0) + 1
         return {"dug": dug}
 

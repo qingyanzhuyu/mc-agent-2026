@@ -59,6 +59,7 @@ EXPECTED_FOOD_RESTORE: dict[str, int] = {
     "potato": 1,
     "beetroot": 1,
     "dried_kelp": 1,
+    "tropical_fish": 1,
     "mushroom_stew": 6,
     "beetroot_soup": 6,
     "rabbit_stew": 10,
@@ -416,25 +417,26 @@ class TestRegistryAndContract(unittest.TestCase):
         skill = make("gather_food")
         self.assertIsInstance(skill, GatherFood)
         self.assertEqual(skill.args, {"target_restore": 32, "target_cooked": 0, "cook": True, "hunt": True,
-                                      "shelter_only": False, "for_wool": False})
+                                      "shelter_only": False, "for_wool": False, "hay_only": False})
 
     def test_gather_food_param_bounds_and_types(self):
         self.assertEqual(make("gather_food", {"target_restore": 4, "cook": False}).args,
                          {"target_restore": 4, "target_cooked": 0, "cook": False, "hunt": True,
-                          "shelter_only": False, "for_wool": False})
+                          "shelter_only": False, "for_wool": False, "hay_only": False})
         self.assertEqual(make("gather_food", {"target_restore": 32, "cook": True, "hunt": False,
                                              "shelter_only": True}).args,
                          {"target_restore": 32, "target_cooked": 0, "cook": True, "hunt": False,
-                          "shelter_only": True, "for_wool": False})
-        self.assertEqual(make("gather_food", {"target_restore": 64}).args["target_restore"], 64)
+                          "shelter_only": True, "for_wool": False, "hay_only": False})
+        self.assertEqual(make("gather_food", {"target_restore": 192}).args["target_restore"], 192)
         for bad in (
             {"target_restore": 3},
-            {"target_restore": 65},
+            {"target_restore": 193},
             {"target_restore": True},
             {"target_cooked": -1},
             {"cook": "yes"},
             {"hunt": "no"},
             {"shelter_only": "yes"},
+            {"hay_only": "yes"},
             {"pos": [1, 64, 0]},
         ):
             with self.subTest(bad=bad):
@@ -444,7 +446,6 @@ class TestRegistryAndContract(unittest.TestCase):
 
 class TestInventoryHelpers(unittest.TestCase):
     def test_food_constants_match_vanilla_spec(self):
-        self.assertEqual(len(FOOD_RESTORE), 32)
         self.assertEqual(FOOD_RESTORE, EXPECTED_FOOD_RESTORE)
         self.assertIsInstance(COOKED_FOODS, frozenset)
         self.assertEqual(COOKED_FOODS, EXPECTED_COOKED_FOODS)

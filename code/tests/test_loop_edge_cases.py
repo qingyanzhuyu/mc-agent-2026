@@ -910,6 +910,83 @@ class TestContinuousStuckDetection(unittest.TestCase):
 
         self.assertEqual(len(self.obs._incidents), 0)
 
+    def _observe_furnace(self, *, info, input_count=1, output_count=0, x=11, window="furnace"):
+        self.obs.on_step(self.skill, rec("window_view", {
+            "window": window,
+            "info": info,
+            "sections": {
+                "input": [{"name": "raw_iron", "count": input_count}] if input_count else [],
+                "output": [{"name": "iron_ingot", "count": output_count}] if output_count else [],
+            },
+        }, target={"pos": [x, 64, 10]}), self.state)
+
+    def test_burning_furnace_polls_do_not_trigger_stuck(self):
+        self.skill = make("smelt_iron", {})
+        self.obs.on_skill_start(self.skill, "rule", "testing", self.state)
+        for _ in range(self.obs.stuck_steps - 1):
+            self.obs.on_step(self.skill, rec("move_to"), self.state)
+        for i in range(15):
+            self._observe_furnace(info={"burning": True, "progress": i / 15})
+        for _ in range(self.obs.stuck_steps - 1):
+            self.obs.on_step(self.skill, rec("move_to"), self.state)
+        self.assertFalse(self.obs._incidents)
+
+    def test_furnace_progress_without_burning_flag_does_not_trigger_stuck(self):
+        self.skill = make("smelt_iron", {})
+        self.obs.on_skill_start(self.skill, "rule", "testing", self.state)
+        for i in range(15):
+            self._observe_furnace(info={"progress": i / 15})
+        for i in range(15):
+            self._observe_furnace(info={"progress": 0.4, "fuel_left": 1 - i / 15},
+                                  x=12, window="blast_furnace")
+        for i in range(15):
+            self._observe_furnace(info={"burning": False, "progress": 0},
+                                  input_count=0, output_count=i, x=13)
+        self.assertFalse(self.obs._incidents)
+
+    def test_stalled_furnace_still_triggers_p1_after_burning(self):
+        self.skill = make("smelt_iron", {})
+        self.obs.on_skill_start(self.skill, "rule", "testing", self.state)
+        self._observe_furnace(info={"burning": True, "progress": 0.9}, output_count=1)
+        for i in range(15):
+            # A cooling bar is not progress; a pre-existing output is not new output.
+            self._observe_furnace(info={"burning": False, "progress": max(0.8 - i / 10, 0),
+                                        "fuel_left": 0}, output_count=1)
+        self.assertIn(("STUCK_NO_PROGRESS", "P1"),
+                      {(inc["code"], inc["severity"]) for inc in self.obs._incidents.values()})
+
+    def test_switching_between_idle_furnaces_is_not_progress(self):
+        self.skill = make("smelt_iron", {})
+        self.obs.on_skill_start(self.skill, "rule", "testing", self.state)
+        for i in range(15):
+            self._observe_furnace(info={"burning": False, "progress": 0},
+                                  output_count=i % 2, x=11 + i % 2)
+        self.assertIn(("STUCK_NO_PROGRESS", "P1"),
+                      {(inc["code"], inc["severity"]) for inc in self.obs._incidents.values()})
+
+    def test_shelter_wait_breaks_stuck_streak_without_masking_later_stall(self):
+        observer = SoakObserver(Path(self.tmp.name) / "shelter")
+        shelter = make("night_shelter", {})
+        observer.on_skill_start(shelter, "rule", "testing", self.state)
+
+        for _ in range(11):
+            observer.on_step(shelter, {"op": "dig"}, self.state)
+        for _ in range(20):
+            observer.on_step(shelter, rec("shelter_wait", {"mode": "dig3_fill1"}), self.state)
+        self.assertEqual(list(observer.incidents_dir.glob("*.json")), [])
+
+        for i in range(11):
+            self.state.patch_action({"pos": [10.0 + i * 0.02, 64.0, 10.0]})
+            observer.on_step(shelter, {"op": "move_to"}, self.state)
+        self.assertEqual(list(observer.incidents_dir.glob("*.json")), [])
+
+        observer.on_step(shelter, {"op": "move_to"}, self.state)
+        (path,) = observer.incidents_dir.glob("*.json")
+        incident = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(incident["code"], "STUCK_NO_PROGRESS")
+        self.assertEqual(incident["severity"], "P1")
+        self.assertEqual(incident["detail"]["skill"], "night_shelter")
+
 
 # ============================================================================
 # 5. 动作级零 RTT 异常捕获（DIG_TOOL_WARNING 与 MOVE_RANGE_SHORTFALL）
@@ -947,6 +1024,35 @@ class TestActionZeroRttChecks(unittest.TestCase):
         self.assertEqual(inc["severity"], "P2")
         self.assertEqual(inc["category"], "strategy")
         self.assertIn("Wrong tool used", inc["detail"]["warning"])
+
+    def test_discarded_snow_without_proper_tool_does_not_warn(self):
+        for snow in ("snow", "minecraft:snow"):
+            with self.subTest(snow=snow):
+                self.obs.on_step(self.skill, {
+                    "op": "dig", "pos": [1, 64, 1], "collect": False,
+                    "result": {"dug": snow, "warning": "no proper tool: block drops nothing"},
+                }, self.state)
+                self.assertFalse(self.obs._incidents)
+
+    def test_other_digs_keep_tool_warning(self):
+        warning = "no proper tool: block drops nothing"
+        cases = (
+            ({"collect": True}, "snow", warning),
+            ({}, "snow", warning),
+            ({"collect": False}, "snow", "different warning"),
+            ({"collect": False}, "snow_block", warning),
+            ({"collect": False}, "cobblestone", warning),
+            ({"collect": False}, "minecraft:diamond_ore", warning),
+        )
+        for count, (options, block, message) in enumerate(cases, 1):
+            with self.subTest(block=block, options=options, message=message):
+                self.obs.on_step(self.skill, {
+                    "op": "dig", "pos": [1, 64, 1], **options,
+                    "result": {"dug": block, "warning": message},
+                }, self.state)
+                (incident,) = self.obs._incidents.values()
+                self.assertEqual(incident["code"], "DIG_TOOL_WARNING")
+                self.assertEqual(incident["count"], count)
 
     def test_dig_without_warning_records_no_incident(self):
         rec_obj = {

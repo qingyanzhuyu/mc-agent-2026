@@ -2,24 +2,42 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 
 from ..cardhit import card_hit
-from ..runtime import Replan
+from ..runtime import Replan, is_night_shelter_window
 from ..skills.archaeology_sniffer import _sherd_count
 from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
 from ..skills.combat_scene import (
     MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
+    _open_retreat, gate_reason, has_open_field_kit,
 )
+from ..skills.enchant import _enchant_crafts, _enchant_input
 from ..skills.iron_lava import FillLavaBucket
-from ..skills.items import bare
-from ..skills.sightline import block_center, feet_pos
-from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed
-from ..skills.survival_farm import BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _WHEAT, _baby
-from ..skills.t2_overworld import CatchAquaticMob, _FISH_SPECIES
-from .diamond_push import (
-    HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, hive_opportunity_reason, side_target_confirmed_reachable,
+from ..skills.items import AIR, bare
+from ..skills.lodestone import AttuneLodestone
+from ..skills.mine_return import _ceiling_cells, is_in_known_mine
+from ..skills.night_shelter import safe_for_night_work
+from ..skills.observations import CachedTerrain
+from ..skills.ore_ledger import query_harvestable_memo_ores
+from ..skills.pick_budget import iron_pick_count
+from ..skills.sightline import block_cell, block_center, feet_pos
+from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target
+from ..skills.survival_farm import (
+    BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _available_feed, _baby, _live_parent, breeding_flock_anchor, can_feed_species,
 )
+from ..skills.t2_overworld import (
+    TACTICAL_FISHING_RADIUS, CatchAquaticMob, SniperDuel, _FISH_SPECIES, _can_craft_campfire, _can_craft_sticks,
+    _count_logs, _count_planks, _has_campfire,
+)
+from ..skills.target import HitBullseye, bullseye_target_ready
+from ..skills.t4_quick_exploits import CrafterChain
+from ..skills.voxel_cache import voxel_cache_for
+from .diamond_push import (
+    HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, NATURAL_OPPORTUNITY_GOALS, READY_SCORE_OPPORTUNITY_GOALS, _surface_blocked,
+    hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
+)
+from .goal_environment import record_goal_env_failure
 
 if TYPE_CHECKING:
     from ..runtime import State
@@ -28,7 +46,8 @@ if TYPE_CHECKING:
 
 
 # Piggyback on the existing overworld roadside read, not on menu construction.
-OBJECTIVE_ENTITY_TYPES = ("hostile", "cat", *_FEEDS, *_FISH_SPECIES)
+OBJECTIVE_ENTITY_TYPES = ("hostile", "spider", "cat", *_FEEDS, *_FISH_SPECIES)
+BREED_PAIR_MISSING = "附近没观察到成对动物"
 
 # 仅登记使用 combat_scene.gate_reason 默认生命下限的叶技能。
 _COMBAT_ACTIONS = {
@@ -40,6 +59,69 @@ _COMBAT_ACTIONS = {
 
 _ARROW_OPPORTUNITY_MOBS = SKELETONS | {"stray", "bogged"}
 _DEFLECT_RADIUS = 12  # DeflectSkeletonArrow.run's encounter range.
+_BOTTLE_SOURCE_MOBS = frozenset({"pillager", "vindicator"})
+_BOTTLE_MOB_RADIUS = 32  # SweepOutpostCaptain's initial entity scan.
+_BOTTLE_MOB_MAX_AGE_S = 20
+_OUTPOST_RADIUS = 48
+_SNIPER_SIGHTING_MAX_AGE_S = 12.0
+_SNIPER_CLEARANCE = 13.0  # SniperDuel stops on any hostile within 12 blocks.
+_SNIPER_MIN_TARGET_DIST = 16.0  # Leave room to establish the firing stance before the skeleton closes in.
+_SNIPER_MAX_HEIGHT_GAP = 8.0
+
+
+def bullseye_opportunity_ready(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+    return (
+        not state.inventory_dirty
+        and bool(iron_pick_count(state))
+        and not HitBullseye.blocked(state)
+        and bullseye_target_ready(state, status, memo)
+    )
+
+
+def sniper_opportunity_ready(
+    goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
+) -> bool:
+    if (state.inventory_dirty or not state.count("bow") or SniperDuel.blocked(state)
+            or state.world_scope()[0] != "overworld"
+            or state.safety_intent or state.active_escape_intent
+            or gate_reason(state, status)
+            or not safe_for_night_work(state, status, clear_dist=_SNIPER_CLEARANCE)):
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    if state.is_in_sealed_shelter() or is_in_known_mine(state, origin, recorded_only=True):
+        return False
+
+    radius = goal.args_dict.get("radius", SniperDuel.params["radius"].default)
+    rows = memo.recent_objective_entities(state.world_scope(), max_age_s=_SNIPER_SIGHTING_MAX_AGE_S)
+    seen = False
+    for row in rows:
+        if not _live_hostile(row):
+            continue
+        dist = math.dist(origin, row["pos"])
+        if dist < _SNIPER_CLEARANCE:
+            return False
+        if (bare(row.get("name")) == "skeleton"
+                and _SNIPER_MIN_TARGET_DIST <= dist <= radius
+                and abs(row["pos"][1] - origin[1]) <= _SNIPER_MAX_HEIGHT_GAP
+                and math.hypot(row["pos"][0] - origin[0], row["pos"][2] - origin[2]) <= SniperDuel._max_range):
+            seen = True
+    if seen:
+        # Entity observations don't prove a projectile lane; SniperDuel verifies that live.
+        card_hit("C-812", "近场近期实见活骷髅且无近敌，放行狙击")
+        return True
+    if not (is_night_shelter_window(status) and has_open_field_kit(state)):
+        return False
+    cache = voxel_cache_for(state)
+    terrain = CachedTerrain(cache, "overworld")
+    if (all(bare(cache.peek_block(cell, dimension=terrain.dimension).get("name")) in AIR
+            for cell in _ceiling_cells(*block_cell(origin)))
+            and _open_retreat(terrain, status, origin) is not None):
+        card_hit("C-812", "夜间已观察到开阔站位和有承重的短退路，放行就地狙击扫描")
+        return True
+    return False
 
 
 def objective_opportunity_reason(goal: GoalSpec, status: Mapping[str, Any]) -> str:
@@ -57,11 +139,15 @@ def _has_hive_opportunity(goal: GoalSpec, state: State, status: Mapping[str, Any
     return not hive_opportunity_reason(goal, state, status, memo)
 
 
-def _has_skeleton_opportunity(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+def nearby_hostile_observed(
+    state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *,
+    names: Collection[str], radius: float,
+) -> bool:
+    """Reuse a near-field hint; the eventual skill acquires its own target."""
     nearest = status.get("nearest_hostile")
-    if isinstance(nearest, Mapping) and bare(nearest.get("name")) in _ARROW_OPPORTUNITY_MOBS:
+    if isinstance(nearest, Mapping) and bare(nearest.get("name")) in names:
         dist = nearest.get("dist")
-        if type(dist) in (float, int) and 0 <= dist <= _DEFLECT_RADIUS:
+        if type(dist) in (float, int) and 0 <= dist <= radius:
             return True
     rows = memo.recent_objective_entities(state.world_scope(), max_age_s=20)
     if not rows:
@@ -70,35 +156,202 @@ def _has_skeleton_opportunity(state: State, status: Mapping[str, Any], memo: Wor
         origin = feet_pos(status)
     except Replan:
         return False
-    return any(_live_hostile(row) and bare(row.get("name")) in _ARROW_OPPORTUNITY_MOBS
-               and math.dist(origin, row["pos"]) <= _DEFLECT_RADIUS for row in rows)
+    return any(_live_hostile(row) and bare(row.get("name")) in names
+               and math.dist(origin, row["pos"]) <= radius for row in rows)
 
 
-def immediate_opportunity_ready(goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+def _observed_breeding_species(rows, origin, requested, radius):
+    """Yield each species with two distinct, live adults close enough to pair."""
+    peers: dict[str, list[dict]] = {}
+    paired = set()
+    for row in rows:
+        name = bare(row.get("name"))
+        if (name in paired or (requested != "auto" and name != requested)
+                or not _live_parent(row, _FEEDS) or _baby(row) or row.get("in_love") is True
+                or math.dist(origin, row["pos"]) > radius):
+            continue
+        group = peers.setdefault(name, [])
+        if any(other["id"] != row["id"] and math.dist(other["pos"], row["pos"]) <= 6 for other in group):
+            paired.add(name)
+            yield name
+        else:
+            group.append(row)
+
+
+def _breeding_opportunity_ready(state, status, memo, animal):
+    scope = state.world_scope()
+    if (scope[0] != "overworld" or status.get("is_day") is not True or status.get("ready") is not True
+            or status.get("on_ground") is not True or type(status.get("health")) not in (int, float)
+            or status.get("is_sleeping") or state.safety_intent or state.inventory_dirty
+            or not safe_for_night_work(state, status, clear_dist=8, min_hp=12)):
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    if _surface_blocked(state, scope[0], origin):
+        return False
+    rows = memo.recent_objective_entities(scope, max_age_s=12)
+    return any(_available_feed(state, species) for species in _observed_breeding_species(rows, origin, animal, 24)) or (
+        breeding_flock_anchor(state, status, animal, memo, max_dist=32) is not None
+    )
+
+
+def _local_table_supply(state, memo, site, *, reserve_logs=0, sticks=0):
+    dim = "overworld"
+    if state.count("crafting_table") or any(
+        math.dist(site, block_center(pos)) <= 16
+        and not memo.is_blocked(pos, dimension=dim, category="station")
+        for pos in memo.stations("crafting_table", dimension=dim)
+    ):
+        return True
+    # Campfire setup asks the field-table builder to leave 12 planks. Budget
+    # those planks separately: the builder may convert logs to reach that stock.
+    table_planks = 4 + 4 * reserve_logs
+    return (
+        _count_planks(state) + 4 * (_count_logs(state) - reserve_logs) >= table_planks
+        and _can_craft_sticks(state, sticks, reserve_logs=reserve_logs, reserve_planks=table_planks)
+    )
+
+
+def _natural_opportunity_ready(goal_id, state, status, memo):
+    from .context import is_daytime
+
+    scope = state.world_scope()
+    dim = scope[0]
+    if (
+        dim != "overworld" or is_daytime(state) is not True or is_night_shelter_window(status)
+        or status.get("ready") is not True or status.get("on_ground") is not True or status.get("is_sleeping")
+        or type(status.get("health")) not in (int, float) or state.safety_intent or state.inventory_dirty
+        or f"minecraft:husbandry/{goal_id}" in state.completed_advancements
+        or not safe_for_night_work(state, status, clear_dist=8, min_hp=12)
+    ):
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    if _surface_blocked(state, dim, origin):
+        return False
+
+    if goal_id == "wax_on":
+        return bool(state.count("honeycomb") and (
+            state.count("copper_block")
+            or (state.count("copper_ingot") >= 9 and _local_table_supply(state, memo, origin))
+        ))
+    if goal_id == "safely_harvest_honey":
+        if not state.count("glass_bottle") or not _can_craft_campfire(state):
+            return False
+        has_fire = _has_campfire(state)
+        return any(
+            abs(pos[1] - origin[1]) <= 8 and math.dist(origin, center := block_center(pos)) <= 32
+            and not memo.is_blocked(pos, dimension=dim)
+            and not memo.is_region_blocked(f"nest_campfire:{dim}", pos)
+            # The skill crafts the campfire at the nest, not before approaching it.
+            and (has_fire or _local_table_supply(state, memo, center, reserve_logs=3, sticks=3))
+            for pos in memo.landmarks("bee_nest", dimension=dim)
+        )
+    if not (state.count("water_bucket") or state.count("bucket")):
+        return False
+    for row in memo.recent_objective_entities(scope, max_age_s=12):
+        hp = row.get("health")
+        if (
+            bare(row.get("name")) == "tadpole" and row.get("alive") is not False
+            # §3.5 entity samples can omit health; reject any reported dead entity.
+            and (hp is None or (type(hp) in (int, float) and hp > 0))
+            and math.dist(origin, row["pos"]) <= 24
+            and not memo.is_blocked(row["pos"], dimension=dim)
+        ):
+            return True
+    return False
+
+
+def enchant_inputs_ready(state: State, status: Mapping[str, Any]) -> bool:
+    """Enough in-bag supplies for both the station and the enchantment."""
+    if state.inventory_dirty or not state.count("lapis_lazuli") or (status.get("xp_level") or 0) < 1:
+        return False
+    if not state.count("enchanting_table") and (
+        state.count("obsidian") < 4 or state.count("diamond") < 2 or not state.count("book")
+    ):
+        return False
+    item = _enchant_input(state)
+    # If a book is the target, it must be available after any table recipe consumes one.
+    return item is not None and not _enchant_crafts(state, item).missing
+
+
+def immediate_opportunity_ready(
+    goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, animal: str = "auto",
+) -> bool:
+    if goal_id == SleepInBed.name:
+        early = dusk_bed_target(state, status, memo=memo) is not None
+        try:
+            _sleep_window(status, travelling=early)
+            origin = feet_pos(status)
+        except Replan:
+            return False
+        return early or bool(_held_bed(state) or _wool_bed(state)) or any(
+            math.dist(origin, block_center(pos)) <= 6
+            and not memo.is_blocked(pos, dimension="overworld", category="station")
+            for pos in memo.stations("bed", dimension="overworld")
+        )
     if goal_id not in IMMEDIATE_OPPORTUNITY_GOALS:
         return False
+    if goal_id == "tactical_fishing":
+        return not tactical_fishing_opportunity_reason(state, status, memo)
+    if goal_id == "breed_an_animal":
+        return _breeding_opportunity_ready(state, status, memo, animal)
+    if goal_id in NATURAL_OPPORTUNITY_GOALS:
+        return _natural_opportunity_ready(goal_id, state, status, memo)
+    if goal_id in READY_SCORE_OPPORTUNITY_GOALS:
+        if (state.inventory_dirty or state.safety_intent or status.get("ready") is not True
+                or status.get("on_ground") is not True or status.get("is_sleeping")
+                or not safe_for_night_work(state, status, clear_dist=8, min_hp=10)):
+            return False
+        if goal_id == "use_lodestone":
+            return AttuneLodestone.materials_ready(state)
+        if goal_id == "crafters_crafting_crafters":
+            return not CrafterChain.blocked(state)
+        return enchant_inputs_ready(state, status)
     if goal_id == "deflect_arrow":
-        return bool(state.count("shield") and _has_skeleton_opportunity(state, status, memo))
+        return bool(state.count("shield") and nearby_hostile_observed(
+            state, status, memo, names=_ARROW_OPPORTUNITY_MOBS, radius=_DEFLECT_RADIUS,
+        ))
     dim = state.world_scope()[0]
     try:
         origin = feet_pos(status)
-        if goal_id == "sleep_in_bed":
-            _sleep_window(status)
     except Replan:
         return False
-    if goal_id == "sleep_in_bed":
-        return bool(_held_bed(state) or _wool_bed(state)) or any(
-            math.dist(origin, block_center(pos)) <= 6 and not memo.is_blocked(pos, dimension=dim)
-            for pos in memo.stations("bed", dimension=dim)
-        )
     return bool(state.count("bucket")) and any(
         math.dist(origin, block_center(e.pos)) <= 16 and not memo.is_blocked(e.pos, dimension=dim)
         for e in memo.query("lava_source", dimension=dim)
     )
 
 
+def has_ominous_bottle_source(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+    if not status.get("ready") or status.get("alive") is False:
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    scope = state.world_scope()
+    dim = scope[0]
+    if any(
+        math.dist(origin, block_center(pos)) <= _OUTPOST_RADIUS
+        and not memo.is_blocked(pos, dimension=dim, category="landmark")
+        for pos in memo.landmarks("pillager_outpost", dimension=dim)
+    ):
+        return True
+    return any(
+        bare(row.get("name")) in _BOTTLE_SOURCE_MOBS and _live_hostile(row)
+        and math.dist(origin, row["pos"]) <= _BOTTLE_MOB_RADIUS
+        for row in memo.recent_objective_entities(scope, max_age_s=_BOTTLE_MOB_MAX_AGE_S)
+    )
+
+
 def local_opportunity_reason(
     goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
+    record_env_miss: bool = False,
 ) -> str:
     if goal.id in HIVE_GOALS and not _has_hive_opportunity(goal, state, status, memo):
         card_hit("C-387", f"{goal.id} 缺少近场可达蜂巢，暂不派发")
@@ -117,10 +370,22 @@ def local_opportunity_reason(
     if goal.id == "deflect_arrow" and goal.skill == DeflectSkeletonArrow.name:
         health = status.get("health")
         if (type(health) in (int, float) and math.isfinite(health) and health >= MIN_COMBAT_HEALTH
-                and state.count("shield") and not _has_skeleton_opportunity(state, status, memo)):
-            card_hit("C-335", "持盾但未观察到骷髅，挂起 deflect_arrow")
+                and not nearby_hostile_observed(
+                    state, status, memo, names=_ARROW_OPPORTUNITY_MOBS, radius=_DEFLECT_RADIUS,
+                )):
+            card_hit("C-335", "未观察到骷髅，挂起 deflect_arrow")
+            if not state.count("shield"):
+                card_hit("C-721", "无盾且未观察到骷髅，挂起 deflect_arrow")
             return "附近未观察到骷髅，暂不切入挡箭"
         return ""
+
+    if goal.id == "prep_ominous_bottle":
+        if state.count("ominous_bottle") or "minecraft:adventure/voluntary_exile" in completed_advs:
+            return ""
+        if has_ominous_bottle_source(state, status, memo):
+            return ""
+        card_hit("C-690", "缺少近场未冷却前哨站及近期掠夺者观测，暂缓不祥之瓶前置")
+        return "48 格内无未冷却的掠夺者前哨站，且近期未观察到附近掠夺者或卫道士"
 
     if goal.id == "craft_decorated_pot_using_only_sherds":
         dim = state.world_scope()[0]
@@ -135,16 +400,33 @@ def local_opportunity_reason(
             return "尚未登记走通的试炼密室入口；待确认入口、发现考古点或备齐四片陶片后再做"
         return ""
 
+    if goal.id == "use_lodestone" and goal.skill == AttuneLodestone.name:
+        if state.count("compass") or state.count("lodestone") or state.count("redstone"):
+            return ""
+        if not query_harvestable_memo_ores(
+            state, ("redstone_ore",), dimension=state.world_scope()[0], origin=status,
+        ):
+            card_hit("C-460", "缺指南针和可采红石，挂起 use_lodestone")
+            return "尚未获取红石或指南针，待深矿采得红石后再绑定磁石"
+        return ""
+    if goal.id == "crafters_crafting_crafters" and goal.skill == CrafterChain.name:
+        if state.ready and (blocked := CrafterChain.blocked(state)):
+            if record_env_miss and not state.inventory_dirty:
+                record_goal_env_failure(goal.id, state, CrafterChain.missing_environment(state, blocked))
+            card_hit("C-460", "缺合成器材料或激活源，挂起 crafters_crafting_crafters")
+            return "缺少红石或合成器前置组件，待深矿备料后再做"
+        return ""
+
     if goal.id == "sleep_in_bed" and goal.skill == SleepInBed.name:
         from .goals import day_bed_prep_ready
 
         if day_bed_prep_ready(state, status, completed_advs):
-            return ""
+            return ""  # Supplies may be offered; the sleep skill still checks the clock.
         if reason := SleepInBed.blocked(state):
             return reason
         if status.get("is_sleeping") is not True:
             try:
-                _sleep_window(status)
+                _sleep_window(status, travelling=dusk_bed_target(state, status, memo=memo) is not None)
             except Replan as exc:
                 return str(exc)
         return ""
@@ -154,10 +436,14 @@ def local_opportunity_reason(
             card_hit("C-524", f"驯服机会不足，跳过目标链：{reason}")
         return reason
 
+    if goal.id == "tactical_fishing" and goal.skill == CatchAquaticMob.name:
+        return tactical_fishing_opportunity_reason(
+            state, status, memo, radius=goal.args_dict.get("radius", TACTICAL_FISHING_RADIUS),
+        )
+
     breed = goal.id == "breed_an_animal" and goal.skill == BreedAnimal.name
-    fish = goal.id == "tactical_fishing" and goal.skill == CatchAquaticMob.name
     hunt = goal.id == "kill_a_mob" and goal.skill == HuntMob.name
-    if not (breed or fish or hunt):
+    if not (breed or hunt):
         return ""
 
     origin = None
@@ -169,28 +455,17 @@ def local_opportunity_reason(
     rows = memo.recent_objective_entities(state.world_scope(), max_age_s=12 if hunt else 50) if origin else ()
     if breed:
         species = goal.args_dict.get("animal", "auto")
-        by_species: dict[str, list[dict]] = {}
-        has_unfed_pair = False
-        for row in rows:
-            name = bare(row.get("name"))
-            if (name not in _FEEDS or (species != "auto" and name != species) or row.get("type") != "animal"
-                    or _baby(row) or row.get("in_love") is True
-                    or type(row.get("health")) not in (int, float) or row["health"] <= 0
-                    or math.dist(origin, row["pos"]) > _ANIMAL_RADIUS):
-                continue
-            peers = by_species.setdefault(name, [])
-            if any(peer["id"] != row["id"] and math.dist(peer["pos"], row["pos"]) <= 6 for peer in peers):
-                foods = _FEEDS[name]
-                if foods[0] == _WHEAT or any(state.count(food) >= 2 for food in foods):
-                    return ""  # Only the seed route can gather its own feed after finding the pair.
-                has_unfed_pair = True
-            peers.append(row)
-        return "附近的成对动物缺少对应饲料" if has_unfed_pair else "附近没观察到成对动物"
-    if fish:
-        radius = goal.args_dict.get("radius", CatchAquaticMob.params["radius"].default)
-        if any(bare(row.get("name")) in _FISH_SPECIES and math.dist(origin, row["pos"]) <= radius for row in rows):
+        has_pair = False
+        for name in _observed_breeding_species(rows, origin, species, _ANIMAL_RADIUS):
+            has_pair = True
+            if can_feed_species(state, status, name):
+                if _FEEDS[name][0] == "wheat" and state.count("wheat") < 2:
+                    card_hit("C-698", "繁殖目标接受干草块或近场成熟小麦作为饲料")
+                return ""
+        if breeding_flock_anchor(state, status, species, memo) is not None:
+            card_hit("C-698", "繁殖目标接受带饲料可前往的羊群地标")
             return ""
-        return "附近没有观察到可捞的鱼"
+        return "附近的成对动物缺少对应饲料" if has_pair else BREED_PAIR_MISSING
 
     nearest = status.get("nearest_hostile") or {}
     dist = nearest.get("dist")
@@ -221,11 +496,12 @@ def local_opportunity_reason(
 
 def chain_opportunity_reason(
     chain: Sequence[GoalSpec], state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, completed_advs=(),
+    record_env_miss: bool = False,
 ) -> tuple[str, str] | None:
-    """返回阻塞节点 id 和诊断；瞬时机会缺失不写入失败台账。"""
+    """返回阻塞节点 id 和诊断；仅实际选取时登记合成器链缺件。"""
     for node in reversed(chain):
         reason = objective_opportunity_reason(node, status) or local_opportunity_reason(
-            node, state, status, memo, completed_advs=completed_advs,
+            node, state, status, memo, completed_advs=completed_advs, record_env_miss=record_env_miss,
         )
         if reason:
             root = chain[-1]

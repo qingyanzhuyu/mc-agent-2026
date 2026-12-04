@@ -7,19 +7,22 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .expedition_water import cross_water
-from .field import _is_safe_support, scan_blocks, scan_entities
+from .field import _is_safe_support, scan_blocks, scan_entities, settle_local_status
 from .items import NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, is_clear_space
 from .mine_return import is_in_known_mine
+from .mining import matches_fluid
 from .night_shelter import hostile_clear
 from .registry import register
 from .sightline import block_cell, eye_to_block_dist, feet_pos
 from .survival_food import FOOD_RESERVE_LOW_WATER, inventory_food_restore
-from .voxel_cache import get_cached_blocks
+from .voxel_cache import get_cached_blocks, voxel_cache_for
 from .world_memo import memo_for
 
 VILLAGE_HANDOFF = 32
+VILLAGE_APPROACH_RADIUS = 96
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _DISTANCE, _LEG, _HOP = 288, 48, 12
+_MIN_SURFACE_Y = 58
 _MOVE_MISSES = (*NAV_FAIL_CODES, "timeout")
 _METALS = ("iron", "diamond", "netherite")
 _PICKS = tuple(f"{metal}_pickaxe" for metal in _METALS)
@@ -44,6 +47,11 @@ def village_lead(state, st, memo=None):
                key=lambda pos: eye_to_block_dist(st, pos), default=None)
 
 
+def village_lead_distance(state, st, memo=None):
+    village = village_lead(state, st, memo)
+    return eye_to_block_dist(st, village) if village is not None else None
+
+
 def _day_and_food(state, st):
     tod = st.get("time_of_day")
     daylight = st.get("is_day") is True if tod is None else (
@@ -62,8 +70,28 @@ def _safe(state, st):
 
 def _dry_stance(state, st):
     return (st.get("on_ground") is True and not st.get("in_water") and not st.get("in_vehicle")
-            and not state.is_in_sealed_shelter() and (pos := feet_pos(st))[1] >= 58
-            and not is_in_known_mine(state, pos))
+            and not state.is_in_sealed_shelter() and (pos := feet_pos(st))[1] >= _MIN_SURFACE_Y
+            and not is_in_known_mine(state, pos, recorded_only=True))
+
+
+def _dry_support(block):
+    return _is_safe_support(bare(block.get("name"))) and not matches_fluid(block)
+
+
+def _below(cell):
+    x, y, z = cell
+    return x, y - 1, z
+
+
+def _known_bad_support(state, st):
+    cell = _below(block_cell(feet_pos(st)))
+    cached = voxel_cache_for(state).peek_block(cell, dimension=st["dimension"])
+    if cached:
+        return not _dry_support(cached)
+    # Live terrain can answer before dispatch. Background snapshots have no terrain view;
+    # an unknown block defers to run's point check rather than proving dry footing.
+    view = state.terrain_view
+    return view is not None and (name := view.name(cell)) is not None and not _is_safe_support(bare(name))
 
 
 def _compass(memo, pos):
@@ -83,42 +111,45 @@ def _compass(memo, pos):
 
 
 def _dry_lane(ex, state, origin, direction, length):
-    """Find the last contiguous dry tread, permitting one-block steps only."""
-    x, y, z = origin
+    """Return the last continuous dry tread and whether the hop ends with a two-block drop."""
+    x, _, z = origin
     dx, dz = direction
     previous = origin
-    for start in range(1, length + 1, 4):
+    start = 1
+    while start <= length:
+        y = previous[1]
         columns = [(x + dx * i, z + dz * i) for i in range(start, min(start + 4, length + 1))]
         blocks = get_cached_blocks(ex, [(cx, y + dy, cz) for cx, cz in columns + [(previous[0], previous[2])]
-                                        for dy in (-2, -1, 0, 1, 2)], state=state)
-
-        def dry(cell):
-            block = blocks.get(cell, {})
-            return {} if (block.get("properties") or {}).get("waterlogged") in (True, "true") else block
+                                        for dy in (-3, -2, -1, 0, 1, 2)], state=state)
 
         def clear(cell):
-            block = dry(cell)
-            return bare(block.get("name")) != "void_air" and is_clear_space(block)
+            block = blocks.get(cell, {})
+            return bare(block.get("name")) != "void_air" and is_clear_space(block) and not matches_fluid(block)
 
-        def support(cell):
-            return _is_safe_support(bare(dry(cell).get("name")))
-        if previous == origin and not support((x, y - 1, z)):
+        if previous == origin and not _dry_support(blocks.get(_below(origin), {})):
             return None
-
         for cx, cz in columns:
-            y = previous[1]
-            for height in (y, y + 1, y - 1):
-                if (height > y and not clear((previous[0], y + 2, previous[2]))) or (
-                    height < y and not clear((cx, y + 1, cz))
-                ):
+            for height in (y, y + 1, y - 1, y - 2):
+                cell = cx, height, cz
+                if height < _MIN_SURFACE_Y or not _dry_support(blocks.get(_below(cell), {})):
                     continue
-                if support((cx, height - 1, cz)) and clear((cx, height, cz)) and clear((cx, height + 1, cz)):
-                    previous = cx, height, cz
-                    break
+                if height > y and not clear((previous[0], y + 2, previous[2])):
+                    continue
+                if not all(clear((cx, cy, cz)) for cy in range(height, max(y, height) + 2)):
+                    continue
+                if is_in_known_mine(state, (cx + .5, height, cz + .5), recorded_only=True):
+                    card_hit("C-258", "地表走廊剔除已知矿道踏步")
+                    continue
+                previous = cell
+                break
             else:
-                return previous if previous != origin else None
-        y = previous[1]
-    return previous if previous != origin else None
+                return (previous, False) if previous != origin else None
+            start += 1
+            if height == y - 2:
+                return previous, True  # Reobserve at the landing before walking farther.
+            if height != y:
+                break  # Recenter the next strip on the new elevation.
+    return (previous, False) if previous != origin else None
 
 
 def _discover(ex, state, pos, memo, known, *, scan):
@@ -145,43 +176,63 @@ def _discover(ex, state, pos, memo, known, *, scan):
 @register
 class OverworldExpedition(Skill):
     name, goal = "overworld_expedition", "explore:overworld:{destination}"
-    description = "沿未访方位远征，安全渡水，发现群系或地标即交权"
+    description = "沿未访方位远征，或安全接近已知村庄"
     params = {"destination": Param(str, "远征意图", default="frontier", choices=("frontier", "village"))}
     cooldown_s = 90.0
 
     @classmethod
-    def blocked(cls, state):
+    def blocked(cls, state, *, destination=None):
         st = state.snapshot()
         if not _safe(state, st) or not st.get("pos") or not _dry_stance(state, st):
             return "远征需站在主世界安全干燥地表"
-        if not any(state.count(pick) for pick in _PICKS) and not (
-            any(state.count(armor) for armor in _ARMOR) and any(state.count(pick) for pick in STONE_OR_BETTER_PICKS)
-        ):
-            return "远征需铁级镐，或已有铁级护甲及石级镐"
-        return "" if _day_and_food(state, st) else "远征需安全白昼及充足的随身口粮"
+        if not any(state.count(pick) for pick in _PICKS):
+            if not any(state.count(armor) for armor in _ARMOR):
+                return "远征需铁级镐或铁级护甲"
+            if destination != "village" and not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS):
+                # The unbound menu check must admit a village-only loadout, not frontier travel.
+                if destination is not None or (village_lead_distance(state, st) or 0) <= VILLAGE_HANDOFF:
+                    return "沿未访方位远征需铁级镐，或铁级护甲及石级镐"
+        if not _day_and_food(state, st):
+            return "远征需安全白昼及充足的随身口粮"
+        if _known_bad_support(state, st):
+            card_hit("C-258", "脚下已观测为树冠或非安全承重，拦截远征派发")
+            return "远征脚下不是安全干地支撑"
+        return ""
 
     def can_start(self, state):
-        if self.blocked(state):
+        destination = self.args["destination"]
+        if self.blocked(state, destination=destination):
             return False
-        if self.args["destination"] == "village":
-            st = state.snapshot()
-            return (village := village_lead(state, st)) is not None and eye_to_block_dist(st, village) > VILLAGE_HANDOFF
+        if destination == "village":
+            return (village_lead_distance(state, state.snapshot()) or 0) > VILLAGE_HANDOFF
         return True
 
     def run(self, ex, state):
         state.refresh_status(ex.client, max_age_s=0)
         state.refresh_inventory(ex.client)
-        if reason := self.blocked(state):
+        destination = self.args["destination"]
+        if reason := self.blocked(state, destination=destination):
             raise Replan(reason)
         scope, st = state.world_scope(), state.snapshot()
         start = pos = feet_pos(st)
+        floor = _below(block_cell(start))
+        if not _dry_support(get_cached_blocks(ex, (floor,), state=state, force=True).get(floor, {})):
+            card_hit("C-258", "现场复核未确认远征起点的干地承重")
+            raise EnvBlocked("远征脚下不是安全干地支撑", missing_predicate="expedition_route",
+                             searched_volume="当前脚下承重格", wake_on="cell_or_inventory_changed")
         memo = memo_for(state)
         seen = memo.biomes() | {bare(st.get("biome")).strip().lower()}
         known = {kind: memo.landmarks(kind) for kind in _STRUCTURES}
         used = {block_cell(pos)}
-        village = village_lead(state, st, memo) if self.args["destination"] == "village" else None
-        if self.args["destination"] == "village" and village is None:
-            raise Replan("村庄远征缺少可用地标")
+        village = village_lead(state, st, memo) if destination == "village" else None
+        short_approach = False
+        if destination == "village":
+            if village is None:
+                raise Replan("村庄远征缺少可用地标")
+            distance = eye_to_block_dist(st, village)
+            if distance <= VILLAGE_HANDOFF:
+                return
+            short_approach = distance <= VILLAGE_APPROACH_RADIUS
 
         def record_biome(st, point):
             memo.mark_grid_visited(point)
@@ -191,6 +242,8 @@ class OverworldExpedition(Skill):
         def survey(st, point, *, scan):
             record_biome(st, point)
             discovered = _discover(ex, state, point, memo, known, scan=scan)
+            if short_approach:
+                return False  # Record other discoveries, but finish the known-village escort first.
             if found_biomes := memo.biomes() - seen:
                 card_hit("C-258", f"远征到访新群系 {', '.join(sorted(found_biomes))} 并交权")
                 return True
@@ -212,6 +265,31 @@ class OverworldExpedition(Skill):
         target = village or (hint.pos if hint else _compass(memo, pos))
         traveled = detour = 0.0
         scan_at = _LEG
+
+        def finish_at_blockage(point, reason, volume):
+            displacement = _horizontal(start, point)
+            if max(traveled, displacement) >= _LEG:
+                card_hit("C-258", "已推进至少一段，遇地形阻断正常交权")
+                return
+            if traveled == 0 and displacement < 4:
+                card_hit("C-850", "远征零推进且离起点不足 4 格，改为定时冷却")
+                raise EnvBlocked(reason, missing_predicate="expedition_route", searched_volume=volume,
+                                 wake_on="cooldown", retry_after_s=max(45.0, self.cooldown_s))
+            raise EnvBlocked(reason, missing_predicate="expedition_route", searched_volume=volume, wake_on="chunk_moved")
+
+        def settle_hop():
+            st = settle_local_status(ex, state)
+            if state.world_scope() != scope or not _safe(state, st):
+                raise Replan("远征移动后安全条件已变")
+            if not _dry_stance(state, st):
+                # No new movement from an unverified stance. A short return to the shaft
+                # mouth can cross a chunk boundary, so a regional wake is too early here.
+                card_hit("C-258", "移动后仍未确认安全干地，交还安全层并暂缓远征")
+                raise EnvBlocked("远征移动后不在安全干地", missing_predicate="expedition_route",
+                                 searched_volume="移动后复核落脚", wake_on="cooldown",
+                                 retry_after_s=self.cooldown_s)
+            return st
+
         for _ in range(48):
             hop_start = block_cell(pos)
             remaining = math.ceil(_DISTANCE - traveled)
@@ -221,17 +299,19 @@ class OverworldExpedition(Skill):
                 forward = dx * direction[0] + dz * direction[1]
                 if forward < -1:
                     continue
-                length = min(remaining, _HOP, max(4, round(forward)))
-                cell = _dry_lane(ex, state, hop_start, direction, length)
+                length = min(remaining, _HOP, max(1, round(forward)))
+                lane = _dry_lane(ex, state, hop_start, direction, length)
                 st = state.refresh_status(ex.client, max_age_s=0)
                 if not safe(st) or not _dry_stance(state, st) or block_cell(feet_pos(st)) != hop_start:
                     if traveled and state.world_scope() == scope and _safe(state, st) and _dry_stance(state, st):
                         return  # Dusk or low food on dry ground; hand control back immediately.
                     raise Replan("远征落脚或安全条件已变")
-                if cell is None:
+                if lane is None:
                     if i == 0 and (yield from cross_water(ex, state, direction, safe=safe)):
+                        st = settle_hop()
                         break
                     continue
+                cell, takes_drop = lane
                 if cell in used:
                     continue
                 dest = (cell[0] + .5, cell[1], cell[2] + .5)
@@ -246,23 +326,25 @@ class OverworldExpedition(Skill):
                     yield rec("move_to", receipt, pos=dest, purpose="expedition_dry_lane")
                     if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
                         raise Replan("远征步行被中断")
-                st = state.refresh_status(ex.client, max_age_s=0)
-                if state.world_scope() != scope or not _safe(state, st) or not _dry_stance(state, st):
-                    raise Replan("远征未能确认干地安全落脚")
-                if block_cell(feet_pos(st)) != hop_start:
+                st = settle_hop()
+                landed = block_cell(feet_pos(st))
+                if landed != hop_start:
+                    if landed == cell:
+                        if takes_drop:
+                            card_hit("C-258", "复核落点支撑与净空后下行两格")
+                        if i > 0 and length < 4:
+                            card_hit("C-258", "主向受阻，短步侧绕坡坎")
                     break
             else:
-                raise EnvBlocked("远征未找到连续干地或两岸可验证的水道", missing_predicate="expedition_route",
-                                 searched_volume="沿远征方位短程路探", wake_on="chunk_moved")
+                return finish_at_blockage(pos, "远征未找到连续干地或两岸可验证的水道", "沿远征方位短程路探")
 
-            st = state.refresh_status(ex.client, max_age_s=0)
-            if state.world_scope() != scope or not _safe(state, st) or not _dry_stance(state, st):
-                raise Replan("远征移动后未确认安全落脚")
             after = feet_pos(st)
             shift, landed = _horizontal(pos, after), block_cell(after)
             if shift < .5 or landed in used:
-                raise Replan("远征未能推进到新的落脚点")
+                return finish_at_blockage(after, "远征未能推进到新的落脚点", "已验证的短程落脚")
             if not traveled:
+                if short_approach:
+                    card_hit("C-978", "短程赴村护送沿核验路线开始推进")
                 card_hit("C-258", "远征沿雷达线索推进" if hint or village else "远征沿未访罗盘方位推进")
             traveled += shift
             used.add(landed)
@@ -284,10 +366,8 @@ class OverworldExpedition(Skill):
             elif _horizontal(after, target) >= _horizontal(pos, target) - .1 * shift:
                 detour += shift
                 if detour >= 24:
-                    raise EnvBlocked("远征绕行未能恢复朝目标推进", missing_predicate="expedition_route",
-                                     searched_volume="连续 24 格绕行", wake_on="chunk_moved")
+                    return finish_at_blockage(after, "远征绕行未能恢复朝目标推进", "连续 24 格绕行")
             else:
                 detour = 0.0
             pos = after
-        if _horizontal(start, pos) < _LEG:
-            raise Replan("远征用完短段移动预算且未有效外扩")
+        return finish_at_blockage(pos, "远征用完短段移动预算且未有效外扩", "最多 48 段步行与渡水")

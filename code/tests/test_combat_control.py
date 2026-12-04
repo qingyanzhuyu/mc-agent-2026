@@ -8,7 +8,9 @@ from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.combat_control import control_chase_and_strike
+from mcagent.skills.combat_scene import _ground_support
 from mcagent.skills.encounter import combat_melee
+from mcagent.skills.food_forage import collect_visible_drops
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 
@@ -20,6 +22,13 @@ class PursuitWorld(ScriptedWorld):
         super().__init__(blocks={(x, 63, z): "grass_block" for x in range(-4, 40) for z in range(-4, 8)}, **kwargs)
         self.st.update(dimension="overworld", is_day=True, velocity=[0, 0, 0])
         self.entities = {TARGET: dict(id=TARGET, name=name, type=kind, pos=[x, y, 0.5], health=8)}
+        self.block_properties = {}
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if props := self.block_properties.get(tuple(pos)):
+            block["properties"] = props
+        return block
 
     def get_entities(self, radius=32, types=None):
         return {"entities": [dict(e, pos=list(e["pos"])) for e in self.entities.values()
@@ -91,6 +100,58 @@ class PursuitTests(unittest.TestCase):
         result, steps = run(control_chase_and_strike(ex, state, TARGET), ex)
         self.assertTrue(result.killed)
         self.assertEqual([s["op"] for s in steps], ["move_to", "control", "control"])
+
+    def test_winter_footing_allows_chase_and_strike(self):
+        for base, layers, offset in (
+            ("snow_block", None, 0), ("packed_ice", None, 0), ("blue_ice", None, 0),
+            ("snow_block", 1, 0.125), ("packed_ice", "2", 0.25),
+        ):
+            with self.subTest(base=base, layers=layers, offset=offset):
+                y = 64 + offset
+                w = PursuitWorld(4.5, y=y, pos=(0.5, y, 0.5))
+                for x in range(5):
+                    w.blocks[x, 63, 0] = base
+                    if layers is not None:
+                        w.blocks[x, 64, 0] = "snow"
+                        w.block_properties[x, 64, 0] = {"layers": layers}
+                ex, state = w.session()
+                self.assertIs(_ground_support(ex, state.st, force=True), True)
+
+                def advance(w, **request):
+                    self.assertTrue(request.get("forward"))
+                    self.assertFalse(request.get("jump"))
+                    return w.place_player(3.5, y=y)
+
+                w.queue("control", advance, self.kill)
+                result, steps = run(control_chase_and_strike(ex, state, TARGET), ex)
+                self.assertTrue(result.killed)
+                self.assertEqual([s["reason"] for s in steps], ["combat_chase", "combat_strike"])
+
+    def test_winter_chase_does_not_walk_through_unverified_or_deep_snow(self):
+        for obstacle, props in (
+            ("snow", {}), ("snow", {"layers": 3}), ("powder_snow", {}),
+            ("snow", {"layers": 1, "waterlogged": True}),
+        ):
+            with self.subTest(obstacle=obstacle, props=props):
+                w = PursuitWorld(4.5)
+                w.blocks[1, 64, 0] = obstacle
+                w.block_properties[1, 64, 0] = props
+                ex, state = w.session()
+                result, _ = run(control_chase_and_strike(ex, state, TARGET), ex)
+                self.assertEqual(result.reason, "blocked")
+                self.assertEqual(ex.acts, [])
+
+    def test_food_can_sidestep_from_thin_snow_when_forward_lane_is_blocked(self):
+        w = PursuitWorld(4.5, pos=(0.5, 64.1, 0.5))
+        w.blocks.update({(0, 64, 0): "snow", (1, 64, 0): "stone", (1, 65, 0): "stone"})
+        w.block_properties[0, 64, 0] = {"layers": "1"}
+        ex, state = w.session()
+        w.queue("move_to", lambda w, pos, **_: w.place_player(*pos))
+        result, steps = run(control_chase_and_strike(
+            ex, state, TARGET, abort_on_hostile=True, allow_sidestep=True, max_steps=1,
+        ), ex)
+        self.assertTrue(result.sidestep_used)
+        self.assertEqual([s["reason"] for s in steps], ["food_hunt_sidestep"])
 
     def test_single_block_step_sprint_jumps(self):
         w = PursuitWorld(5.5, y=65)
@@ -199,6 +260,49 @@ class PursuitTests(unittest.TestCase):
         self.assertEqual(result.reason, "intercepted")
         self.assertEqual(ex.acts, ["control", "control"])
 
+    def test_food_five_swings_do_not_exhaust_same_position_step_window(self):
+        w = PursuitWorld(1.5, name="pig")
+        ex, state = w.session()
+        clock, swings = [100.0], []
+
+        def hit(w, **request):
+            self.assertEqual(request["hit"], 1)
+            swings.append(clock[0])
+            if len(swings) == 5:
+                del w.entities[TARGET]
+            return swing()
+
+        w.queue("control", *([hit] * 5))
+        with patch("mcagent.skills.survival_food.monotonic", lambda: clock[0]), \
+                patch.multiple("mcagent.skills.combat_control.time", monotonic=lambda: clock[0],
+                               sleep=lambda s: clock.__setitem__(0, clock[0] + s)):
+            skill = make("gather_food", {"cook": False})
+            result, steps = run(skill._hunt_single_animal(ex, state, TARGET, 0, 105.0), ex)
+
+        self.assertEqual(result, (True, 0))
+        self.assertEqual(len(swings), 5)
+        self.assertTrue(all(b - a >= 0.625 for a, b in zip(swings, swings[1:])))
+        self.assertLess(len(steps), 12)
+
+    def test_food_hunt_notices_hurt_during_swing_cooldown(self):
+        w = PursuitWorld(1.5, name="pig")
+        ex, state = w.session()
+        clock = [100.0]
+        w.queue("control", swing())
+
+        def hurt_during_wait(duration):
+            clock[0] += duration
+            w.st["health"] = 19
+
+        with patch("mcagent.skills.survival_food.monotonic", lambda: clock[0]), \
+                patch.multiple("mcagent.skills.combat_control.time", monotonic=lambda: clock[0],
+                               sleep=hurt_during_wait):
+            skill = make("gather_food", {"cook": False})
+            with self.assertRaisesRegex(Replan, "追击期间受击"):
+                drive(skill._hunt_single_animal(ex, state, TARGET, 0, 105.0), ex)
+        self.assertLess(clock[0], 100.625)
+        self.assertEqual(ex.acts, ["control"])
+
     def test_food_control_moves_before_striking_prey_at_1_9(self):
         w = PursuitWorld(2.4, name="cow")
         ex, state = w.session()
@@ -248,6 +352,29 @@ class PursuitTests(unittest.TestCase):
                 self.assertEqual(result, (False, 1) if blocked_again else (True, 0))
                 self.assertEqual(ex.acts, ["move_to"] if blocked_again else ["move_to", "control"])
                 w.assert_exhausted()
+
+    def test_food_zero_step_block_after_initial_move_allows_same_snapshot_detour(self):
+        w = PursuitWorld(12.5)
+        w.blocks.update({(7, 64, 0): "stone", (7, 65, 0): "stone",
+                         (6, 63, -1): "air", (6, 63, 1): "air"})
+        ex, state = w.session()
+
+        def approach(w, pos, **_):
+            self.assertEqual(pos, [12.5, 64, 0.5])
+            return w.place_player(6.5)
+
+        def detour(w, pos, **_):
+            self.assertEqual(pos, [12.5, 64, 0.5])
+            return w.place_player(11.5)
+
+        w.queue("move_to", approach, detour)
+        w.queue("control", self.kill)
+        skill = make("gather_food", {"cook": False})
+        result, steps = run(skill._hunt_single_animal(ex, state, TARGET, 0, monotonic() + 5), ex)
+        self.assertEqual(result, (True, 0))
+        self.assertEqual(ex.acts, ["move_to", "move_to", "control"])
+        self.assertIn(("blocked", 0), [(s["reason"], s.get("move_steps")) for s in steps])
+        w.assert_exhausted()
 
     def test_food_block_after_forward_control_does_not_use_snapshot_hop(self):
         w = PursuitWorld(8.5)
@@ -345,6 +472,45 @@ class PursuitTests(unittest.TestCase):
                 self.assertEqual([s["reason"] for s in steps if s["op"] == "food_hunt_control"], ["enter", "dead"])
                 self.assertEqual([s["gained"] for s in steps if s["op"] == "food_hunt_pickup"], [{"mutton": 2}])
                 w.assert_exhausted()
+
+    def test_pickup_one_block_up_beneath_leaves_from_neighboring_dry_ground(self):
+        w = PursuitWorld(1.5, pos=(1.5, 64, -0.6))
+        # The one-block rise is roofed by leaves. Only the diagonal lower square is clear.
+        w.blocks.update({(x, 64, z): "grass_block" for x in (-1, 0, 1) for z in (-1, 0, 1)
+                         if (x, z) != (1, -1)})
+        w.blocks.update({(x, 66, z): "oak_leaves" for x in (-1, 0, 1) for z in (-1, 0, 1)})
+        w.blocks[0, 65, 0] = "leaf_litter"
+        drop = [0.5, 65, 0.4]
+        w.entities = {72: dict(id=72, name="item", type="other", pos=drop, item="porkchopx1")}
+        ex, state = w.session()
+
+        def pick_up(w, pos, rng, **_):
+            self.assertEqual(tuple(map(math.floor, pos)), (1, 64, -1))
+            self.assertLess(rng, 1.0)
+            self.assertLessEqual(max(abs(pos[0] - drop[0]), abs(pos[2] - drop[2])), 1.0)
+            return w.place_player(*pos)
+
+        def pickup_becomes_ready(duration):
+            self.assertTrue(0 < duration <= 0.5)
+            del w.entities[72]
+            w.items["porkchop"] = 1
+
+        w.queue("move_to", pick_up)
+        with patch("mcagent.skills.food_forage.sleep", side_effect=pickup_becomes_ready):
+            drive(collect_visible_drops(ex, state, {"porkchop"}, deadline=monotonic() + 5,
+                                        radius=8, max_targets=1), ex)
+        self.assertEqual(state.count("porkchop"), 1)
+
+    def test_pickup_skips_nearby_drop_without_dry_stance(self):
+        w = PursuitWorld(1.5)
+        w.blocks.update({(x, y, z): "water" for x in (1, 2, 3) for y in (62, 63, 64)
+                         for z in (-1, 0, 1)})
+        w.entities = {72: dict(id=72, name="item", type="other", pos=[2.5, 64, 0.5], item="porkchopx1")}
+        ex, state = w.session()
+
+        drive(collect_visible_drops(ex, state, {"porkchop"}, deadline=monotonic() + 5,
+                                    radius=8, max_targets=1), ex)
+        self.assertEqual(ex.acts, [])
 
     def test_landing_budget_expires_into_original_low_displacement_breaker(self):
         for budget in (0.08, 1.0):

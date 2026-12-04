@@ -95,7 +95,7 @@ class _StationWorld(GridWorld):
         key = (int(pos[0]), int(pos[1]), int(pos[2]))
         old = self.blocks.pop(key, "air")
         self.dug.append(key)
-        if collect and old != "air":
+        if old != "air" and (collect or old in self.passive_dig_drops):
             self.items[old] = self.items.get(old, 0) + 1
         return {"dug": old, "pos": list(key)}
 
@@ -189,6 +189,7 @@ class TieredReclamationTests(unittest.TestCase):
 
     def test_field_crafting_table_reclaimed_with_axe_but_reused_or_camp_kept(self) -> None:
         w = _StationWorld(blocks={(1, 64, 0): "crafting_table"}, items={"stone_axe": 1, "stone_pickaxe": 1})
+        w.passive_dig_drops = frozenset({"crafting_table"})
         w.st["held"] = {"name": "stone_pickaxe"}
         ex, state = w.session()
         memo = memo_for(state)

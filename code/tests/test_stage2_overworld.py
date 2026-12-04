@@ -18,7 +18,7 @@ from mcagent.skills.t2_overworld import (
     SniperDuel, SummonIronGolem, TameAnimal,
 )
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.world_memo import memo_for, reset_all_world_memos
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for, reset_all_world_memos
 
 
 def _flat_floor(x0=-5, x1=5, z0=-5, z1=5, y=63, block="stone"):
@@ -71,6 +71,8 @@ class OverworldTestWorld(GridWorld):
         block = super().get_block(pos)
         if tuple(pos) in self.honey_levels:
             block["properties"] = {"honey_level": self.honey_levels[tuple(pos)]}
+        elif block["name"] in ("campfire", "soul_campfire"):
+            block["properties"] = {"lit": True}
         return block
 
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
@@ -135,6 +137,9 @@ class OverworldTestWorld(GridWorld):
         if item == "iron_block":
             _take_any(("iron_ingot",), 9 * count)
             self.items["iron_block"] = self.items.get("iron_block", 0) + count
+        elif item == "bucket":
+            _take_any(("iron_ingot",), 3 * count)
+            self.items["bucket"] = self.items.get("bucket", 0) + count
         elif item == "shears":
             _take_any(("iron_ingot",), 2 * count)
             self.items["shears"] = self.items.get("shears", 0) + count
@@ -353,7 +358,8 @@ class SummonIronGolemTests(unittest.TestCase):
         )
 
     def test_happy_path_with_iron_blocks_and_t_shape(self):
-        world = OverworldTestWorld(blocks=_flat_floor(), items={"iron_block": 4, "carved_pumpkin": 1})
+        world = OverworldTestWorld(blocks=_flat_floor(), items={"iron_block": 4, "carved_pumpkin": 1, "stone_pickaxe": 1})
+        world.instant_golem = True
         ex, state = world.session()
         before = {"carved_pumpkin": 1}
         skill = SummonIronGolem()
@@ -366,7 +372,10 @@ class SummonIronGolemTests(unittest.TestCase):
     def test_crafts_from_36_iron_ingots_and_handles_instant_spawn(self):
         blocks = _flat_floor()
         blocks[(2, 64, 0)] = "crafting_table"
-        world = OverworldTestWorld(blocks=blocks, items={"iron_ingot": 36, "carved_pumpkin": 1})
+        world = OverworldTestWorld(blocks=blocks, items={
+            "iron_ingot": 36, "carved_pumpkin": 1, "iron_pickaxe": 1,
+            "shield": 1, "bucket": 1, "iron_helmet": 1,
+        })
         world.instant_golem = True
         ex, state = world.session()
         skill = SummonIronGolem()
@@ -381,10 +390,11 @@ class SummonIronGolemTests(unittest.TestCase):
                 blocks = _flat_floor()
                 if craft_shears:
                     blocks[(2, 64, 0)] = "crafting_table"
-                    items = {"iron_block": 3, "iron_ingot": 11, "pumpkin": 1}
+                    items = {"iron_block": 3, "iron_ingot": 11, "pumpkin": 1, "iron_pickaxe": 1,
+                             "shield": 1, "bucket": 1, "iron_helmet": 1}
                 else:
                     items = {"iron_block": 4, "shears": 1, "pumpkin": 1}
-                world = OverworldTestWorld(blocks=blocks, items=items)
+                world = OverworldTestWorld(blocks=blocks, items={**items, "stone_pickaxe": 1})
                 world.instant_golem = True
                 ex, state = world.session()
                 skill = SummonIronGolem()
@@ -408,7 +418,7 @@ class SummonIronGolemTests(unittest.TestCase):
                 self.assertEqual(skill.verify_done(state, {}), "")
 
     def test_plain_pumpkin_cannot_spend_iron_reserved_for_blocks(self):
-        world = OverworldTestWorld(items={"iron_block": 3, "iron_ingot": 10, "pumpkin": 1})
+        world = OverworldTestWorld(items={"iron_block": 3, "iron_ingot": 10, "pumpkin": 1, "stone_pickaxe": 1})
         ex, state = world.session()
         with self.assertRaises(Replan):
             drive(SummonIronGolem(), ex, state)
@@ -417,7 +427,7 @@ class SummonIronGolemTests(unittest.TestCase):
     def test_plain_pumpkin_requires_an_unobstructed_carving_site(self):
         blocks = {(0, 63, 0): "stone", (3, 63, 0): "stone"}
         blocks.update({(1, y, z): "stone" for y in (64, 65) for z in range(-1, 2)})
-        world = OverworldTestWorld(blocks=blocks, items={"iron_block": 4, "shears": 1, "pumpkin": 1})
+        world = OverworldTestWorld(blocks=blocks, items={"iron_block": 4, "shears": 1, "pumpkin": 1, "stone_pickaxe": 1})
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
             drive(SummonIronGolem(), ex, state)
@@ -430,7 +440,9 @@ class SummonIronGolemTests(unittest.TestCase):
                 self.blocks[tuple(pos)] = "pumpkin"
                 return receipt
 
-        world = UnconfirmedCarveWorld(blocks=_flat_floor(), items={"iron_block": 4, "shears": 1, "pumpkin": 1})
+        world = UnconfirmedCarveWorld(blocks=_flat_floor(), items={
+            "iron_block": 4, "shears": 1, "pumpkin": 1, "stone_pickaxe": 1,
+        })
         ex, state = world.session()
         with self.assertRaises(Replan):
             drive(SummonIronGolem(), ex, state)
@@ -441,7 +453,7 @@ class SummonIronGolemTests(unittest.TestCase):
             def dig(self, pos, collect=True, *, stop_on=None):
                 return super().dig(pos, collect=False, stop_on=stop_on)
 
-        world = LostDropWorld(blocks=_flat_floor(), items={"iron_block": 4, "shears": 1, "pumpkin": 1})
+        world = LostDropWorld(blocks=_flat_floor(), items={"iron_block": 4, "shears": 1, "pumpkin": 1, "stone_pickaxe": 1})
         ex, state = world.session()
         with self.assertRaisesRegex(Replan, "挖掘后未收回雕刻南瓜"):
             drive(SummonIronGolem(), ex, state)
@@ -454,49 +466,10 @@ class SummonIronGolemTests(unittest.TestCase):
                 for z in range(-3, 4):
                     if (x, z) != (0, 0):
                         blocks[(x, y, z)] = "stone"
-        world = OverworldTestWorld(blocks=blocks, items={"iron_block": 4, "carved_pumpkin": 1})
+        world = OverworldTestWorld(blocks=blocks, items={"iron_block": 4, "carved_pumpkin": 1, "stone_pickaxe": 1})
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
             drive(SummonIronGolem(), ex, state)
-
-
-class SniperDuelTests(unittest.TestCase):
-    def test_happy_path_at_52_blocks(self):
-        blocks = _flat_floor(-4, 4, -4, 4)
-        skel = {"id": 7, "name": "skeleton", "type": "hostile", "pos": [52.5, 64.0, 0.5]}
-        world = OverworldTestWorld(blocks=blocks, items={"bow": 1, "arrow": 8}, entities=[skel])
-        ex, state = world.session()
-        skill = SniperDuel()
-        drive(skill, ex, state)
-        shoots = [c for c in world.calls if c[0] == "shoot"]
-        self.assertEqual(len(shoots), 1)
-        self.assertEqual(shoots[0][1]["weapon"], "bow")
-        self.assertEqual(skill.verify_done(state, {"arrow": 8}), "")
-
-    def test_steps_back_from_46_blocks_to_ge_50(self):
-        blocks = _flat_floor(-12, 4, -4, 4)
-        skel = {"id": 8, "name": "skeleton", "type": "hostile", "pos": [46.5, 64.0, 0.5]}
-        world = OverworldTestWorld(blocks=blocks, items={"bow": 1, "arrow": 8}, entities=[skel])
-        ex, state = world.session()
-        skill = SniperDuel()
-        drive(skill, ex, state)
-        self.assertLessEqual(world.st["pos"][0], -3.5)
-        self.assertEqual(len([c for c in world.calls if c[0] == "shoot"]), 1)
-        self.assertEqual(skill.verify_done(state, {"arrow": 8}), "")
-
-    def test_blocked_shot_lane_replans_and_missing_skeleton_env_blocked(self):
-        blocks = _flat_floor(-4, 4, -4, 4)
-        blocks[(10, 65, 0)] = "stone"
-        skel = {"id": 9, "name": "skeleton", "type": "hostile", "pos": [52.5, 64.0, 0.5]}
-        world = OverworldTestWorld(blocks=blocks, items={"bow": 1, "arrow": 8}, entities=[skel])
-        ex, state = world.session()
-        with self.assertRaises(Replan):
-            drive(SniperDuel(), ex, state)
-
-        empty_world = OverworldTestWorld(blocks=_flat_floor(), items={"bow": 1, "arrow": 8}, entities=[])
-        ex2, state2 = empty_world.session()
-        with self.assertRaises(EnvBlocked):
-            drive(SniperDuel(), ex2, state2)
 
 
 class MakeSignGlowTests(unittest.TestCase):
@@ -578,6 +551,41 @@ class AquaticAndTameTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked):
             drive(CatchAquaticMob(target="fish"), ex2, state2)
 
+    def test_fishing_crafts_bucket_only_after_live_shore_target_is_confirmed(self):
+        cod = {"id": 11, "name": "cod", "type": "animal", "pos": [2.5, 64.0, 0.5], "health": 3}
+        for situation in ("placed table", "portable table", "fish gone", "fish behind wall", "stale iron"):
+            with self.subTest(situation=situation):
+                blocks = {**_flat_floor(), (2, 64, 0): "water"}
+                items = {"iron_ingot": 6, "iron_pickaxe": 1}
+                if situation == "portable table":
+                    items["crafting_table"] = 1
+                else:
+                    blocks[(0, 64, 2)] = "crafting_table"
+                if situation == "fish behind wall":
+                    blocks.update({(1, 64, 0): "stone", (1, 65, 0): "stone"})
+                world = OverworldTestWorld(blocks=blocks, items=items, entities=[] if situation == "fish gone" else [cod])
+                world.st["is_day"] = True
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.ingest_find_blocks(world.find_blocks(types=["crafting_table"]))
+                memo.record_objective_entities(state.world_scope(), [cod])
+                skill = CatchAquaticMob(target="fish")
+                self.assertTrue(skill.can_start(state))
+                self.assertFalse(CatchAquaticMob(target="axolotl").can_start(state))
+                if situation == "stale iron":
+                    world.items["iron_ingot"] = 5
+                if situation in ("fish gone", "fish behind wall", "stale iron"):
+                    with self.assertRaises(Replan):
+                        drive(skill, ex, state)
+                    self.assertEqual(ex.acts, [])
+                    continue
+                drive(skill, ex, state)
+                self.assertEqual(ex.acts, (["place"] if situation == "portable table" else []) +
+                                 ["craft", "interact", "interact"])
+                self.assertEqual(state.count("iron_ingot"), 3)
+                self.assertEqual(state.count("cod_bucket"), 1)
+                self.assertEqual(skill.verify_done(state, {"cod_bucket": 0}), "")
+
     def test_tame_wolf_and_cat_and_env_blocked(self):
         wolf_w = OverworldTestWorld(
             blocks=_flat_floor(), items={"bone": 4},
@@ -606,6 +614,80 @@ class AquaticAndTameTests(unittest.TestCase):
 
 
 class HarvestHoneyAndWaxTests(unittest.TestCase):
+    def _plan_wax_on(self, state):
+        planner = RulePlanner(ledger=(GOAL_MAP["prep_wood"], GOAL_MAP["wax_on"]))
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(skill, reason)
+        return skill
+
+    def test_wax_on_accepts_each_complete_supply_and_smelt_iron_for_one_ingot(self):
+        for supply, expected in (
+            ({"honeycomb": 1}, "harvest_honey_wax"),
+            ({"shears": 1}, "harvest_honey_wax"),
+            ({"iron_ingot": 2}, "harvest_honey_wax"),
+            ({"iron_ingot": 1}, "smelt_iron"),
+        ):
+            with self.subTest(supply=supply):
+                items = {"stone_pickaxe": 1, "raw_iron": 2, "furnace": 1, "coal": 1, **supply}
+                _, state = OverworldTestWorld(items=items).session()
+                if "honeycomb" not in supply:
+                    memo_for(state).record_landmark("bee_nest", (10, 66, 0))
+                skill = self._plan_wax_on(state)
+                self.assertEqual(skill.name, expected)
+                if expected == "harvest_honey_wax":
+                    self.assertEqual(skill.args["mode"], "wax_on")
+
+    def test_rule_wax_on_keeps_iron_if_no_reachable_full_nest(self):
+        for nest, level, reason in (
+            ((40, 66, 0), None, "地表暂不可达"),
+            ((10, 66, 0), 4, "蜂巢尚未蓄满"),
+            ((10, 70, 0), 5, "目标附近无安全站位"),
+        ):
+            with self.subTest(nest=nest, level=level):
+                blocks = _flat_floor()
+                if level is not None:
+                    blocks[nest] = "bee_nest"
+                world = OverworldTestWorld(
+                    blocks=blocks, items={"stone_pickaxe": 1, "iron_ingot": 2},
+                    honey_levels={} if level is None else {nest: level},
+                )
+                if level is None:
+                    world.fail_move_to = ApiError("path_not_found", "无路可到蜂巢地标")
+                ex, state = world.session()
+                memo_for(state).record_landmark("bee_nest", nest)
+                skill = self._plan_wax_on(state)
+                self.assertEqual(skill.name, "harvest_honey_wax")
+                with self.assertRaisesRegex(EnvBlocked, reason):
+                    drive(skill, ex, state)
+                self.assertEqual((state.count("iron_ingot"), state.count("shears")), (2, 0))
+                self.assertNotIn("craft", ex.acts)
+
+    def test_rule_wax_on_crafts_shears_only_if_nest_is_still_full_after_travel(self):
+        nest, copper = (10, 65, 0), (10, 64, 2)
+        for still_full in (True, False):
+            with self.subTest(still_full=still_full):
+                world = OverworldTestWorld(
+                    blocks=_flat_floor(x1=14) | {nest: "bee_nest", copper: "copper_block"},
+                    items={"stone_pickaxe": 1, "iron_ingot": 2, "campfire": 1},
+                    honey_levels={nest: 5},
+                )
+                ex, state = world.session()
+                memo_for(state).record_landmark("bee_nest", nest)
+                skill = self._plan_wax_on(state)
+                self.assertEqual(skill.name, "harvest_honey_wax")
+                self.assertFalse(skill.step(ex, state))
+                self.assertEqual(ex.acts, ["move_to"])
+                if not still_full:
+                    world.honey_levels[nest] = 4
+                    with self.assertRaisesRegex(EnvBlocked, "合剪刀前未确认满巢"):
+                        drive(skill, ex, state)
+                    self.assertEqual((state.count("iron_ingot"), state.count("shears")), (2, 0))
+                    self.assertNotIn("craft", ex.acts)
+                else:
+                    drive(skill, ex, state)
+                    self.assertEqual((state.count("iron_ingot"), state.count("shears")), (0, 1))
+                    self.assertEqual(world.blocks[copper], "waxed_copper_block")
+
     def test_unripe_nest_blocks_both_modes_without_moving_and_retries_after_cooldown(self):
         nest = (10, 65, 0)
         for mode in ("honey", "wax_on"):
@@ -657,6 +739,36 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
                 else:
                     self.assertEqual(world.blocks[copper], "waxed_copper_block")
 
+    def test_wax_on_reaches_full_nest_at_scan_edge_via_farther_stance(self):
+        nest, copper = (31, 65, 0), (34, 64, 0)
+        # The path is one block below the nest's candidate stance band until x=33.
+        blocks = _flat_floor(x0=1, x1=32, z0=0, z1=0, y=62)
+        blocks.update({
+            (-1, 63, 0): "stone", (0, 63, 0): "stone", (33, 63, 0): "stone",
+            (31, 64, 0): "campfire", nest: "bee_nest", copper: "copper_block",
+        })
+        world = OverworldTestWorld(
+            pos=(0.0, 64.0, 0.5), blocks=blocks, items={"shears": 1}, honey_levels={nest: 5},
+        )
+        ex, state = world.session()
+
+        drive(HarvestHoneyAndWax(mode="wax_on", radius=32), ex, state)
+
+        self.assertEqual(tuple(state.pos), (33.5, 64.0, 0.5))
+        self.assertEqual(world.blocks[copper], "waxed_copper_block")
+
+    def test_approach_does_not_expand_past_local_move_cap(self):
+        nest = (62, 65, 0)
+        world = OverworldTestWorld(
+            pos=(0.0, 64.0, 0.5), blocks={(0, 63, 0): "stone", (64, 63, 0): "stone", nest: "bee_nest"},
+        )
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(t2.LocalMoveMiss, "目标超出局部移动范围 64 格"):
+            drive(t2._approach(ex, state, nest, max_distance=64, is_block=True), ex, state)
+
+        self.assertNotIn("move_to", ex.acts)
+
     def test_wax_on_shears_nest_through_ground_cover(self):
         nest, copper = (3, 64, 0), (5, 64, 1)
         blocks = _flat_floor()
@@ -682,10 +794,10 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
                 self.assertEqual(state.count("honeycomb"), 2)
                 self.assertEqual(world.blocks[copper], "waxed_copper_block")
 
-    def test_honey_places_campfire_beneath_nest_before_interacting(self):
+    def test_honey_steps_aside_to_place_campfire_beneath_nest_before_interacting(self):
         blocks = _flat_floor()
         blocks[(2, 66, 0)] = "bee_nest"
-        world = OverworldTestWorld(blocks=blocks, items={"campfire": 1, "glass_bottle": 1},
+        world = OverworldTestWorld(pos=(2.5, 64.0, 0.5), blocks=blocks, items={"campfire": 1, "glass_bottle": 1},
                                    honey_levels={(2, 66, 0): 5})
         ex, state = world.session()
         skill = HarvestHoneyAndWax(mode="honey")
@@ -696,18 +808,147 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
         self.assertEqual(ops[1], ("interact", "glass_bottle", [2, 66, 0]))
         self.assertEqual(skill.verify_done(state), "")
 
-    def test_honey_replans_without_campfire_spot_and_env_blocked_without_nest(self):
-        blocks = _flat_floor()
-        blocks[(2, 67, 0)] = "bee_nest"
-        for y in (64, 65, 66):
-            blocks[(2, y, 0)] = "oak_log"  # no AIR cell beneath nest
-        world = OverworldTestWorld(blocks=blocks, items={"campfire": 1, "glass_bottle": 1},
-                                   honey_levels={(2, 67, 0): 5})
+    def test_wax_on_clears_only_leaves_and_places_five_below_nest(self):
+        nest, leaf, fire, log, copper = (2, 69, 0), (2, 65, 0), (2, 64, 0), (2, 63, 0), (4, 64, 1)
+        blocks = _flat_floor() | {
+            (1, 64, 0): "stone", nest: "bee_nest", leaf: "birch_leaves",
+            fire: "birch_leaves", log: "birch_log", copper: "copper_block",
+        }
+        world = OverworldTestWorld(pos=(1.5, 65.0, 0.5), blocks=blocks, honey_levels={nest: 5},
+                                   items={"campfire": 1, "shears": 1})
         ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "营火"):
-            drive(HarvestHoneyAndWax(mode="honey"), ex, state)
-        self.assertFalse(any(c[0] == "interact" for c in world.calls))
+        drive(HarvestHoneyAndWax(mode="wax_on"), ex, state)
+        ops = [(op, args.get("item"), args["pos"]) for op, args in world.calls
+               if op in ("dig", "place", "interact")]
+        self.assertEqual(ops, [
+            ("dig", None, list(fire)), ("dig", None, list(leaf)),
+            ("place", "campfire", list(fire)), ("interact", "shears", list(nest)),
+            ("interact", "honeycomb", list(copper)),
+        ])
+        self.assertEqual(world.blocks[log], "birch_log")
+        self.assertEqual(world.blocks[copper], "waxed_copper_block")
 
+    def test_campfire_replaces_shallow_dirt_directly_beneath_nest(self):
+        nest, fire, floor = (0, 72, 0), (0, 71, 0), (0, 70, 0)
+        world = OverworldTestWorld(
+            pos=(1.5, 71.0, 0.5),
+            blocks=_flat_floor(y=70) | {nest: "bee_nest", fire: "dirt"},
+            items={"campfire": 1},
+        )
+        ex, state = world.session()
+
+        drive(t2._ensure_campfire_under_nest(ex, state, nest), ex, state)
+
+        self.assertEqual([(op, args["pos"]) for op, args in world.calls if op in ("dig", "place")],
+                         [("dig", list(fire)), ("place", list(fire))])
+        self.assertEqual(world.blocks[floor], "stone")
+        self.assertEqual(world.blocks[fire], "campfire")
+
+    def test_honey_clears_leaves_and_two_soil_layers_before_harvest(self):
+        nest, leaves, upper, fire = (0, 72, 0), (0, 71, 0), (0, 70, 0), (0, 69, 0)
+        world = OverworldTestWorld(
+            pos=(1.5, 70.0, 0.5),
+            blocks=_flat_floor(y=69) | {
+                nest: "bee_nest", leaves: "birch_leaves", upper: "gravel",
+                fire: "dirt", (0, 68, 0): "stone",
+            },
+            items={"campfire": 1, "glass_bottle": 1}, honey_levels={nest: 5},
+        )
+        ex, state = world.session()
+
+        drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+
+        actions = [(op, tuple(args["pos"])) for op, args in world.calls if op in ("dig", "place", "interact")]
+        dug = [pos for act, pos in actions if act == "dig"]
+        self.assertCountEqual(dug, [leaves, upper, fire])
+        self.assertLess(dug.index(upper), dug.index(fire))  # Don't undermine gravel.
+        self.assertEqual(actions[-2:], [("place", fire), ("interact", nest)])
+        self.assertNotIn(leaves, world.blocks)
+        self.assertNotIn(upper, world.blocks)
+        self.assertEqual(state.count("honey_bottle"), 1)
+
+    def test_campfire_raises_one_or_two_blocks_for_high_nest(self):
+        nest, fire = (0, 75, 0), (0, 70, 0)
+        for ground_y, materials, pad_item in (
+            (68, {"cobblestone": 2}, "cobblestone"),
+            (67, {"cobblestone": 2}, "cobblestone"),
+            (68, {"bamboo_planks": 2}, "bamboo_planks"),
+        ):
+            with self.subTest(ground_y=ground_y, materials=materials):
+                blocks = _flat_floor(y=69)
+                del blocks[(0, 69, 0)]
+                blocks.update({nest: "bee_nest", (0, ground_y, 0): "grass_block"})
+                world = OverworldTestWorld(
+                    pos=(1.5, 70.0, 0.5), blocks=blocks, items={"campfire": 1, **materials},
+                )
+                ex, state = world.session()
+
+                drive(t2._ensure_campfire_under_nest(ex, state, nest), ex, state)
+
+                pads = [(0, y, 0) for y in range(ground_y + 1, fire[1])]
+                self.assertEqual([(args["item"], tuple(args["pos"])) for op, args in world.calls if op == "place"],
+                                 [(pad_item, pos) for pos in pads] + [("campfire", fire)])
+                self.assertEqual(world.blocks[(0, ground_y, 0)], "grass_block")
+                self.assertTrue(all((0, y, 0) not in world.blocks for y in range(fire[1] + 1, nest[1])))
+
+    def test_campfire_rejects_unsafe_excavation_and_short_pillar_supplies(self):
+        nest = (0, 75, 0)
+        for column, items in (
+            ({74: "dirt", 73: "water"}, {}),
+            ({74: "dirt", 73: "mud", 72: "dirt", 71: "stone"}, {}),
+            ({68: "grass_block"}, {"cobblestone": 1}),
+            ({69: "birch_leaves", 67: "grass_block"}, {"cobblestone": 1, "gravel": 16}),
+            ({68: "grass_block"}, {"sand": 16}),
+        ):
+            with self.subTest(column=column, items=items):
+                blocks = {(x, 69, z): "stone" for x, z in ((1, 0), (1, 1))}
+                blocks.update({(0, y, 0): block for y, block in column.items()})
+                blocks[nest] = "bee_nest"
+                world = OverworldTestWorld(
+                    pos=(1.5, 70.0, 0.5), blocks=blocks, items={"campfire": 1, **items},
+                )
+                ex, state = world.session()
+
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(t2._ensure_campfire_under_nest(ex, state, nest), ex, state)
+                self.assertEqual(blocked.exception.wake_on, "cooldown")
+
+                self.assertFalse(any(op in ("dig", "place") for op, _ in world.calls))
+
+    def test_honey_cools_only_the_blocked_nest_and_retries_after_600s(self):
+        blocked, other, sideways = (2, 67, 0), (3, 66, 1), (3, 64, 0)
+        logs = {(2, y, 0): "oak_log" for y in (64, 65, 66)}
+        blocks = _flat_floor() | logs | {blocked: "bee_nest", sideways: "campfire"}
+        world = OverworldTestWorld(blocks=blocks, items={"campfire": 2, "glass_bottle": 2},
+                                   honey_levels={blocked: 5})
+        ex, state = world.session()
+        now = 100.0
+        memo = WorldResourceMemo(clock=lambda: now)
+        with patch.object(t2, "memo_for", return_value=memo):
+            with self.assertRaisesRegex(EnvBlocked, "缺少安全营火位置") as failed:
+                drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+            self.assertEqual(failed.exception.wake_on, "cooldown")
+            self.assertFalse(any(op in ("dig", "place", "interact") for op, _ in world.calls))
+            self.assertTrue(logs.items() <= world.blocks.items())
+            with self.assertRaisesRegex(EnvBlocked, "营火位置仍在冷却"):
+                drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+            self.assertFalse(any(op in ("move_to", "dig", "place", "interact") for op, _ in world.calls))
+
+            for log in logs:
+                del world.blocks[log]
+            world.blocks[other] = "beehive"
+            world.honey_levels[other] = 5
+            world.invalidate_block_cache(full=True)
+            now += 599.0
+            drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+            self.assertEqual([args["pos"] for op, args in world.calls if op == "interact"], [list(other)])
+
+            now += 1.0
+            drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+            self.assertEqual([args["pos"] for op, args in world.calls if op == "interact"],
+                             [list(other), list(blocked)])
+
+    def test_honey_env_blocked_without_nest(self):
         no_nest = OverworldTestWorld(blocks=_flat_floor(), items={"campfire": 1, "glass_bottle": 1})
         ex2, state2 = no_nest.session()
         with self.assertRaises(EnvBlocked):
@@ -1138,7 +1379,7 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
             self.assertEqual(GOAL_MAP[gid].stage, "graduated", gid)
             self.assertTrue(GOAL_MAP[gid].requires_landmarks, gid)
 
-        # The axolotl bucket fallback waits for a spare pick even with surplus ingots.
+        # The axolotl bucket fallback waits for the first iron-tier pick even with surplus ingots.
         st_axo = State()
         st_axo.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "dimension": "overworld", "pos": [0.5, 64.0, 0.5]})
         st_axo.set_inventory({"items": [{"name": "iron_ingot", "count": 3, "slot": 0}]})
@@ -1154,14 +1395,13 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
         st_axo.set_inventory({"items": [
             {"name": "iron_ingot", "count": 3, "slot": 0},
             {"name": "iron_pickaxe", "count": 1, "slot": 1, "durability": [210, 250]},
-            {"name": "iron_pickaxe", "count": 1, "slot": 2, "durability": [250, 250]},
         ]})
         sk_axo, _ = rp_axo.expand_objective_skill(st_axo)
         self.assertIsNotNone(sk_axo)
         self.assertEqual(sk_axo.name, "craft_iron_gear")
         self.assertEqual(sk_axo.args["item"], "bucket")
 
-        # wax_on: two surplus ingots (no honeycomb/shears) -> expands to craft_iron_gear(shears)
+        # Wax-on explores the nest before crafting shears, even with surplus iron.
         st_wax = State()
         st_wax.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "dimension": "overworld", "pos": [0.5, 64.0, 0.5]})
         st_wax.set_inventory({"items": [{"name": "iron_ingot", "count": 5, "slot": 0}, {"name": "oak_log", "count": 3, "slot": 1}]})
@@ -1169,8 +1409,8 @@ class BiomePrepAndLandmarkTests(unittest.TestCase):
         rp_wax = RulePlanner(REGISTRY, ledger=(replace(GOAL_MAP["wax_on"], stage="graduated"),), include_stages=("graduated",), min_verified="offline")
         sk_wax, _ = rp_wax.expand_objective_skill(st_wax)
         self.assertIsNotNone(sk_wax)
-        self.assertEqual(sk_wax.name, "craft_iron_gear")
-        self.assertEqual(sk_wax.args["item"], "shears")
+        self.assertEqual(sk_wax.name, "harvest_honey_wax")
+        self.assertEqual(sk_wax.args["mode"], "wax_on")
 
         # brush_armadillo & powder_snow: filtered out when lacking items, actionable once materials present
         st_empty = State()

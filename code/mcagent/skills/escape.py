@@ -10,20 +10,20 @@ import time
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache as memoize
 from itertools import chain, groupby, islice
 from typing import TYPE_CHECKING, Any, Callable, Generator, Literal, Optional
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..client import ApiError
+from ..client import FATAL, ApiError, Client, _is_falling_block
 from ..runtime import (
-    CONTACT_FIRE_BLOCKS, Replan, effective_hostile_flee_dist, fire_contact_cells, has_equipped_armor,
-    lower_melee_out_of_reach, safety_proximity_hostile,
+    CONTACT_FIRE_BLOCKS, Replan, _dry_grounded, effective_hostile_flee_dist, fire_contact_cells,
+    has_equipped_armor, lower_melee_out_of_reach, safety_proximity_hostile,
 )
 from . import nav, nav_control
-from .base import failure, rec
+from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell
 from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
@@ -33,11 +33,13 @@ from .mining import SOLID_SUPPORT
 from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
 from .sightline import DIG_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, voxel_line_cells
 from .terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_block, terrain_blocks
-from .voxel_cache import has_batch_get_blocks, voxel_cache_for
+from .tunnel_seal import TunnelSeal, protected_tunnel_seal, tunnel_hostile_isolated
+from .voxel_cache import get_block_snapshot, has_batch_get_blocks, voxel_cache_for
 from .world_memo import memo_for
 
 if TYPE_CHECKING:
     from ..runtime import Executor, InWallHurt, State
+    from .safety_escape import BlockReader
 
 Cell = tuple[int, int, int]
 _CoveredSupport = Literal["floor", "deep_water"]
@@ -54,12 +56,28 @@ _SOFT_OVERHANG = frozenset({
     "dirt", "grass_block", "coarse_dirt", "rooted_dirt",
     "sand", "red_sand", "clay", "mud", "gravel", "snow", "snow_block",
 })
+_COVERED_SOIL = frozenset({"dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "mycelium", "clay", "mud"})
+_COVERED_ROCK = frozenset({
+    "stone", "andesite", "diorite", "granite", "deepslate", "cobblestone", "sandstone", "red_sandstone", "tuff",
+})
+_COVERED_ROOF = _COVERED_SOIL | _COVERED_ROCK | {"gravel"}
+_COVERED_LOCAL_RADIUS = 4  # Five columns from the starting column, inclusive.
+_COVERED_SWIM_RADIUS = 10
+_COVERED_MAX_DIVE = 2
+_COVERED_MAX_PROBES = 2
 _UNSTABLE_SHORE = frozenset({"sand", "red_sand", "gravel"})
 _CARDINALS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _SWIM_YAWS: tuple[float, ...] = (0.0, math.pi / 2, math.pi, -math.pi / 2)
 _BLIND_SWIM_LEG_PULSES = 4
+_SHORELESS_RADIUS = 16.0  # Matches the offshore shore radar, not the current foot cell.
+_SHORELESS_WINDOW_S = 30.0
+_SHORELESS_COOLDOWN_S = 60.0
+_SHORELESS_MAX_COOLDOWN_S = 300.0
+_RESURFACE_RADIUS = 2.0
 _BLIND_SWIM_TURN = math.pi * (3 - math.sqrt(5))  # Golden angle: successive legs do not close a square.
 _SWIM_DETOURS = (0.0, math.pi / 4, -math.pi / 4, math.pi / 2, -math.pi / 2)
+_NIGHT_OPEN_WATER_RADIUS = 5
+_NIGHT_SWIM_EXTRA_PULSES = 30
 _SPAWN_NEAR_DIST = 3.5
 _SPAWN_RETREAT_DIST = 2.5
 _SPAWN_MIN_SWIM_ADVANCE = 0.3
@@ -68,6 +86,7 @@ _SHORE_RADAR_TYPES = (
     "grass_block", "dirt", "coarse_dirt", "podzol", "mycelium", "mud",
     "sand", "red_sand", "gravel", "stone", "sandstone", "red_sandstone", "clay",
 )
+_HIGH_SHORE_OFFSETS = (3, 4)  # Bearings, never pathfinder destinations from the waterline.
 _SHORE_OFFSETS: tuple[tuple[int, int], ...] = tuple(
     sorted(
         ((dx, dz) for dx in range(-6, 7) for dz in range(-6, 7) if (dx, dz) != (0, 0)),
@@ -79,6 +98,33 @@ _FLEE_DIRECTIONS = tuple(
 )
 _WATER_DIRECTION_PENALTY = 22.0
 FLEE_MIN_HORIZONTAL_PROGRESS = 0.35
+FLEE_RELOCATE_MIN_HORIZONTAL = 2.0
+_TUNNEL_TIMEOUT_WINDOW_S = 30.0
+_TUNNEL_TIMEOUT_RADIUS = 6.0
+_CreeperRoute = tuple[tuple[str, int, int], int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _TunnelTimeout:
+    route: _CreeperRoute
+    origin: tuple[float, float, float]
+    until: float
+
+
+_tunnel_timeouts: WeakKeyDictionary[State, _TunnelTimeout] = WeakKeyDictionary()
+
+
+@dataclass(frozen=True, slots=True)
+class _MeleeAttempt:
+    world: tuple[tuple[str, int, int], int]
+    entity_id: int
+    pos: tuple[float, float, float]
+    until: float
+
+
+_MELEE_RETRY_S = 3.0
+_pushback_attempts: WeakKeyDictionary[State, _MeleeAttempt] = WeakKeyDictionary()
+_counterattack_attempts: WeakKeyDictionary[State, _MeleeAttempt] = WeakKeyDictionary()
 
 
 @dataclass(slots=True)
@@ -102,9 +148,17 @@ class _OpenWaterSearch:
     scan_origin: tuple[float, float, float] | None = None
     rescan_at: float = 0.0
     shore: Cell | None = None
+    recent_shore: Cell | None = None
     spawn_stalled: bool = False
     spawn_retreat: _SpawnRetreat | None = None
     bypassed_shore: Cell | None = None
+    shoreless_origin: tuple[float, float, float] | None = None
+    shoreless_until: float = 0.0
+    shoreless_delay_s: float = 0.0
+    shoreless_recheck_at: float = 0.0
+    resurface_origin: tuple[float, float, float] | None = None
+    last_resurface_at: float = 0.0
+    resurface_count: int = 0
 
 
 _OPEN_WATER_SEARCHES: WeakKeyDictionary[State, _OpenWaterSearch] = WeakKeyDictionary()
@@ -119,6 +173,37 @@ class _WaterStepBackoff:
 
 
 _WATER_STEP_BACKOFF: WeakKeyDictionary[State, _WaterStepBackoff] = WeakKeyDictionary()
+
+
+@dataclass(slots=True)
+class _CoveredWaterRecovery:
+    scope: tuple[str, int, int]
+    cell: Cell
+    checked_cell: Cell | None = None
+    recheck_at: float = 0.0
+
+
+_COVERED_WATER_RECOVERY: WeakKeyDictionary[State, _CoveredWaterRecovery] = WeakKeyDictionary()
+
+
+def _remember_covered_water(state: State, st: dict, dim: str) -> None:
+    if _water_escape_active(st, dim) and (st.get("in_water") or st.get("submerged")):
+        if (pos := _valid_vec3(st.get("pos"))) is not None:
+            _COVERED_WATER_RECOVERY[state] = _CoveredWaterRecovery(state.world_scope(), block_cell(pos))
+
+
+def covered_water_recovery_pending(state: State) -> bool:
+    recovery = _COVERED_WATER_RECOVERY.get(state)
+    if recovery is None:
+        return False
+    st = state.st
+    pos = _valid_vec3(st.get("pos"))
+    if (pos is not None and recovery.scope == state.world_scope()
+            and (st.get("in_water") or st.get("submerged"))
+            and _in_covered_bounds(block_cell(pos), recovery.cell, _COVERED_LOCAL_RADIUS)):
+        return True
+    _COVERED_WATER_RECOVERY.pop(state, None)
+    return False
 
 
 def _water_step_backoff(state: State, *, create: bool = False) -> _WaterStepBackoff | None:
@@ -181,6 +266,118 @@ def bypassed_ocean_bank(state: "State") -> Cell | None:
     if search is not None and search.scope == state.world_scope():
         return search.bypassed_shore
     return None
+
+
+def _near_shoreless_origin(search: _OpenWaterSearch, pos: tuple[float, float, float]) -> bool:
+    origin = search.shoreless_origin
+    return (origin is not None
+            and abs(pos[1] - origin[1]) <= 1.5
+            and math.hypot(pos[0] - origin[0], pos[2] - origin[2]) < _SHORELESS_RADIUS)
+
+
+def open_water_surface_cooling(
+    state: "State", st: Mapping[str, Any], *, read_block: BlockReader | None = None,
+) -> bool:
+    """A shore miss defers landing, including an observed breathable sea-level swell."""
+    search = _OPEN_WATER_SEARCHES.get(state)
+    if search is None or search.scope != state.world_scope():
+        return False
+    if st.get("in_water") is False and st.get("on_ground") is True:
+        search.shoreless_origin = None
+        search.resurface_origin = None
+        return False
+    if (search.shoreless_delay_s <= 0 or time.monotonic() >= search.shoreless_until
+            or st.get("in_water") is not True or (pos := _valid_vec3(st.get("pos"))) is None):
+        return False
+    if st.get("submerged") is True:
+        from .safety_escape import ocean_swell
+
+        origin = search.shoreless_origin
+        return (origin is not None and math.hypot(pos[0] - origin[0], pos[2] - origin[2]) < _SHORELESS_RADIUS
+                and ocean_swell(st, read_block))
+    return st.get("submerged") is False and _near_shoreless_origin(search, pos)
+
+
+def _breathing_at_surface(ex: "Executor", st: dict) -> bool:
+    from .safety_escape import _read_head_cell, head_in_water
+
+    return (st.get("in_water") is True and st.get("submerged") is False
+            and head_in_water(st, lambda cell: _read_head_cell(ex.client, cell)) is not True)
+
+
+def _same_resurface_site(pos: tuple[float, float, float], origin: tuple[float, float, float]) -> bool:
+    return math.hypot(pos[0] - origin[0], pos[2] - origin[2]) < _RESURFACE_RADIUS
+
+
+def _note_cooling_resurface(
+    search: _OpenWaterSearch, pos: tuple[float, float, float],
+) -> tuple[int, tuple[float, float, float]]:
+    now = time.monotonic()
+    origin = search.resurface_origin
+    if (origin is None or now - search.last_resurface_at >= _SHORELESS_WINDOW_S
+            or not _same_resurface_site(pos, origin)):
+        origin = search.resurface_origin = pos
+        search.resurface_count = 0
+    search.last_resurface_at = now
+    search.resurface_count += 1
+    return search.resurface_count, origin
+
+
+def _note_shoreless_surface(search: _OpenWaterSearch, pos: tuple[float, float, float], *, immediate: bool) -> None:
+    now = time.monotonic()
+    delay = search.shoreless_delay_s
+    # An ordinary first miss expires in 30 s; a failed probe shortly after cooldown
+    # instead lengthens it. This bounds retries even over an entire soak segment.
+    if (not _near_shoreless_origin(search, pos)
+            or now >= search.shoreless_until + (_SHORELESS_WINDOW_S if delay else 0.0)):
+        search.shoreless_origin = pos
+        search.shoreless_delay_s = _SHORELESS_COOLDOWN_S if immediate else 0.0
+        search.shoreless_until = now + (search.shoreless_delay_s or _SHORELESS_WINDOW_S)
+        if immediate:
+            card_hit("C-1033", "夜间上浮后已查无可达岸，直接进入开阔水域退避")
+    elif not delay or now >= search.shoreless_until:
+        delay = min(_SHORELESS_MAX_COOLDOWN_S, max(_SHORELESS_COOLDOWN_S, delay * 2))
+        search.shoreless_origin = pos
+        search.shoreless_until = now + delay
+        search.shoreless_delay_s = delay
+        card_hit("C-730", f"同一开阔水域仍无可达岸且已能呼吸，登岸退避 {delay:g} 秒")
+
+
+def open_water_shore_available(state: "State", read_block: BlockReader | None) -> bool:
+    """During shore backoff, admit a bounded recheck for a new nearby tread or step support."""
+    search = _OPEN_WATER_SEARCHES.get(state)
+    now = time.monotonic()
+    if read_block is None or search is None or now < search.shoreless_recheck_at:
+        return False
+    if (pos := _valid_vec3(state.st.get("pos"))) is None:
+        return False
+    search.shoreless_recheck_at = now + 20.0
+    x, _, z = block_cell(pos)
+    y = SEA_SURFACE_Y - 1
+    columns = [(x + dx, z + dz) for _, dx, dz in _shore_columns(1)]
+    view = state.terrain_view
+    names = view.prefetch_names((a, h, b) for a, b in columns for h in range(y - 1, y + 4)) if view else {}
+
+    @memoize
+    def read(cell):
+        if (block := section_block(names, cell, need_props=_wet_or_snow_props, opaque=False)) is not None:
+            return block
+        try:
+            return read_block(cell)
+        except ApiError as err:
+            if err.kind == FATAL:
+                raise
+            return None
+
+    can_place = total_placeable(state) > 0
+    for a, b in columns:
+        if any(_is_dry_standable(None, None, (a, h, b), "overworld", read=read) for h in (y + 1, y + 2)):
+            return True
+        if (can_place and (a == x or b == z) and _covered_block_name(read((a, y, b))) in _WATER_BLOCKS
+                and _covered_floor(read((a, y - 1, b)))
+                and all(_covered_block_name(read((a, h, b))) in _COVERED_AIR for h in (y + 1, y + 2))):
+            return True
+    return False
 
 
 def _is_preemption(err: BaseException) -> bool:
@@ -257,6 +454,21 @@ def _prefetch_legacy(client: Any, cache: Any, cells: Sequence[Cell], dim: str) -
 
 def _snow_props(name: str) -> bool:
     return name == "snow"
+
+
+
+def is_dry_landing(st: Mapping[str, Any]) -> bool:
+    return (st.get("on_ground") is True and st.get("alive") is not False and st.get("ready") is not False
+            and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle")))
+
+
+def has_landing_support(client: Any, st: Mapping[str, Any], *, cache: Any = None) -> bool:
+    if (pos := _valid_vec3(st.get("pos"))) is None:
+        return False
+    x, y, z = block_cell(pos)
+    under = terrain_block(client, (x, y - 1, z), cache=cache, dimension=str(st.get("dimension") or "overworld"),
+                          reason="坠落风险下当前支撑", need_props=_snow_props, opaque=False)
+    return bare(under.get("name")) not in (OCCLUDED, "unknown") and is_safe_solid_floor(under)
 
 
 def _wet_or_snow_props(name: str) -> bool:
@@ -456,6 +668,9 @@ def _find_soft_overhang(
             if k == 0:
                 lowest_name = name
             if _is_soft_overhang(name) and blk.get("diggable") is not False:
+                if is_protected_cell(cell):
+                    card_hit("C-714", "跳过保护区内的松软水下顶板")
+                    return None
                 count += 1
                 continue
         if not count or name not in _COVERED_AIR:
@@ -611,17 +826,29 @@ def _find_dry_shore(
     max_radius: int = 6,
     max_cols: int = 80,
     avoid_tips: bool = False,
+    min_horizontal: float = 0.0,
+    foot_y: int | None = None,
+    include_high: bool = False,
 ) -> Optional[Cell]:
     pos = st.get("pos")
     if not pos or len(pos) < 3:
         return None
     fx, fy, fz = block_cell(pos)
+    if foot_y is not None:
+        fy = foot_y
     all_cols = _shore_columns(max_radius)
+    if min_horizontal:
+        px, _, pz = pos
+        all_cols = (col for col in all_cols
+                    if math.hypot(fx + col[1] + 0.5 - px, fz + col[2] + 0.5 - pz) >= min_horizontal)
     cols: Iterable[tuple[int, int, int]] = islice(all_cols, max(0, max_cols))
     extra: Sequence[tuple[int, int, int]] = ()
     names: Mapping[Cell, str] = {}
-    if has_terrain_view(ex.client):
-        cols, extra = list(cols), list(all_cols)
+    view_enabled = has_terrain_view(ex.client)
+    if include_high or view_enabled:
+        cols = list(cols)
+    if view_enabled:
+        extra = list(all_cols)
         neighbors = _CARDINALS if avoid_tips else ()
         names = section_names(
             ex.client, ((fx + dx + ax, fy + dy, fz + dz + az) for _, dx, dz in chain(cols, extra)
@@ -649,6 +876,21 @@ def _find_dry_shore(
                 ex, cache, dim, fy, columns, tried_shores, names, section_only=section_only,
             )) is not None:
                 return shore
+    if include_high:
+        # Probe the higher band only after exhausting the original shoreline search.
+        high_names = section_names(
+            ex.client, ((fx + dx, fy + dy, fz + dz) for _, dx, dz in chain(cols, extra)
+                        for dy in range(2, 6)),
+            dimension=dim, reason="找不到低岸时探测陡岸脚格",
+        )
+        for search_cols, section_only in ((cols, False), (extra if high_names else (), True)):
+            for _, ring_cols in groupby(search_cols, key=lambda col: col[0]):
+                cells = [(fx + dx, fy + dy, fz + dz) for _, dx, dz in ring_cols
+                         for dy in _HIGH_SHORE_OFFSETS if (fx + dx, fy + dy, fz + dz) not in tried_shores]
+                shore = next(_standable_shores(ex, cache, dim, cells, high_names, section_only=section_only), None)
+                if shore is not None:
+                    card_hit("C-854", "低岸搜索无结果，找到高 3–4 格的近岸向导")
+                    return shore
     return None
 
 
@@ -683,34 +925,100 @@ def _find_offshore_stance(
         return None
 
     fx, fy, fz = block_cell(pos)
-    candidates = []
+    candidates, high_candidates = [], []
     for row in rows:
         floor = _valid_vec3(row.get("pos")) if isinstance(row, dict) else None
         if floor is None:
             continue
         x, y, z = block_cell(floor)
         feet = (x, y + 1, z)
-        if (x, z) != (fx, fz) and fy - 1 <= feet[1] <= fy + 2 and feet not in tried_shores:
+        if (x, z) == (fx, fz) or feet in tried_shores:
+            continue
+        dy = feet[1] - fy
+        if -1 <= dy <= 2:
             candidates.append(feet)
-    return min(
-        _standable_shores(ex, cache, dim, candidates),
-        key=lambda cell: (cell[0] + 0.5 - pos[0]) ** 2 + (cell[2] + 0.5 - pos[2]) ** 2,
-        default=None,
+        elif dy in _HIGH_SHORE_OFFSETS:
+            high_candidates.append(feet)
+    for cells in (candidates, high_candidates):
+        if not cells:
+            continue
+        shore = min(
+            _standable_shores(ex, cache, dim, cells),
+            key=lambda cell: (cell[0] + 0.5 - pos[0]) ** 2 + (cell[2] + 0.5 - pos[2]) ** 2,
+            default=None,
+        )
+        if shore is not None:
+            if cells is high_candidates:
+                card_hit("C-854", "雷达低岸未通过核验，改用高 3–4 格的干岸向导")
+            return shore
+    return None
+
+
+def _recent_swim_footing(
+    state: "State", pos: tuple[float, float, float], search: _OpenWaterSearch, tried: set[Cell],
+) -> Cell | None:
+    px, py, pz = pos
+    swim_column = math.floor(px), math.floor(pz)
+    fy = math.floor(py)
+    bank = search.bypassed_shore
+    best, best_dist = None, 64.0 ** 2
+    # Keep a useful bearing after the footing history ages out mid-swim.
+    for cell in chain(state.recent_dry_footings(), (search.recent_shore,)):
+        if cell is None or cell in tried:
+            continue
+        x, y, z = cell
+        if not fy - 2 <= y <= fy + 5:
+            continue  # Ignore treads too far above or below the waterline to guide this swim.
+        if bank is not None and y >= bank[1] and (x - bank[0]) ** 2 + (z - bank[2]) ** 2 <= 36:
+            continue
+        dist = (x + 0.5 - px) ** 2 + (z + 0.5 - pz) ** 2
+        if dist < best_dist and (dist >= 1.0 or (y > fy + 2 and (x, z) != swim_column)):
+            best, best_dist = cell, dist
+    if best is not None and not fy - 1 <= best[1] <= fy + 2:
+        card_hit("C-854", "保留旧高度窗口外的近期干地脚格作为回游向导")
+    return best
+
+
+def _observed_open_water(state: "State", feet: Cell) -> bool:
+    view = state.terrain_view
+    if view is None:
+        return False
+    x, y, z = feet
+    r = _NIGHT_OPEN_WATER_RADIUS
+    cells = tuple((x + dx, y, z + dz) for dx in range(-r, r + 1)
+                  for dz in range(-r, r + 1) if dx * dx + dz * dz <= r * r)
+    names = view.prefetch_names(cells)
+    return all(nav_control.is_water_block(names.get(cell)) for cell in cells)
+
+
+def _above_water(state: "State", pos: tuple[float, float, float]) -> bool:
+    view = state.terrain_view
+    if view is None:
+        return False
+    x, y, z = block_cell(pos)
+    feet, below = (x, y, z), (x, y - 1, z)
+    names = view.prefetch_names((feet, below))
+    name = names.get(feet)
+    return nav_control.is_water_block(name) or (
+        name in _COVERED_AIR and nav_control.is_water_block(names.get(below))
     )
 
 
 def _open_water_heading(
     ex: "Executor", state: "State", cache: Any, dim: str, pos: tuple[float, float, float] | None,
     hostile_pos: tuple[float, float, float] | None, tried_shores: set[Cell],
-    *, submerged: bool,
-) -> tuple[float, _OpenWaterSearch, Literal["shore", "spawn", "retreat", "blind"]]:
+    *, submerged: bool, local_bank: Cell | None = None,
+) -> tuple[float, _OpenWaterSearch, Literal["shore", "spawn", "retreat", "blind"], Cell | None]:
     search = _open_water_search(state)
 
     if pos is not None:
+        fy = math.floor(pos[1])
+        if local_bank is not None:
+            search.spawn_retreat = None
         retreat = search.spawn_retreat
         if retreat is not None and not retreat.cleared:
             if math.hypot(pos[0] - retreat.origin[0], pos[2] - retreat.origin[2]) < _SPAWN_RETREAT_DIST:
-                return retreat.yaw, search, "retreat"
+                return retreat.yaw, search, "retreat", None
             retreat.cleared = True
             search.rescan_at = 0.0
             # With no new shore, keep going outward and resume swimming up.
@@ -718,24 +1026,31 @@ def _open_water_heading(
             card_hit("C-467", "实测横移至少 2.5 格，重新探岸或上浮")
 
         origin = search.scan_origin
-        if (origin is None or time.monotonic() >= search.rescan_at
-                or math.hypot(pos[0] - origin[0], pos[2] - origin[2]) >= 4):
+        if local_bank is None and (origin is None or time.monotonic() >= search.rescan_at
+                                   or math.hypot(pos[0] - origin[0], pos[2] - origin[2]) >= 4):
             search.shore = _find_offshore_stance(ex, cache, dim, pos, tried_shores)
             search.scan_origin, search.rescan_at = pos, time.monotonic() + 5
 
-        shore = search.shore if search.shore not in tried_shores else None
+        shore = local_bank or (search.shore if search.shore not in tried_shores else None)
         bypassed = search.bypassed_shore
         if bypassed is not None and shore is not None and _floating_ocean_bank(ex, cache, dim, shore):
             tried_shores.add(shore)
             card_hit("C-566", "离岛后忽略雷达发现的悬空高岸")
             shore = None
-        spawn = memo_for(state).get_spawn(dimension=dim) if shore is None else None
+        if submerged and shore is not None and shore[1] > fy + 2:
+            shore = None  # A high ledge is not an underwater exit from a reef or overhang.
+        if shore is None:
+            search.recent_shore = _recent_swim_footing(state, pos, search, tried_shores)
+        footing = search.recent_shore if shore is None else None
+        if submerged and footing is not None and footing[1] > fy + 2:
+            footing = None
+        spawn = memo_for(state).get_spawn(dimension=dim) if shore is None and footing is None else None
         if bypassed is not None and spawn is not None and (
             spawn[1] >= bypassed[1] and math.hypot(spawn[0] - bypassed[0], spawn[2] - bypassed[2]) <= 6
         ):
             card_hit("C-566", "远离悬空高岸后不再折返同一浮台的出生点")
             spawn = None
-        target = shore if shore is not None else spawn
+        target = shore or footing or spawn
         if target is not None:
             dx, dz = target[0] + 0.5 - pos[0], target[2] + 0.5 - pos[2]
             distance = math.hypot(dx, dz)
@@ -747,19 +1062,22 @@ def _open_water_heading(
                         search.spawn_retreat = retreat = _SpawnRetreat(pos, away_yaw)
                         search.detour_idx = 0
                         card_hit("C-467", "水下贴近出生点或朝出生点游不动，改向外横游")
-                        return retreat.yaw, search, "retreat"
+                        return retreat.yaw, search, "retreat", None
                     # Don't turn back into the obstruction before getting air.
                     if retreat is not None:
                         target = None
                 else:
                     search.spawn_retreat = None
-            if target is not None and distance >= 1.0:
-                card_hit("C-388", "开阔水体朝已核验的雷达干岸游" if shore is not None else "开阔水体朝已知出生点游")
+            if target is not None and (distance >= 1.0 or (spawn is None and target[1] > fy + 2)):
+                if footing is not None:
+                    card_hit("C-733", "无雷达干岸，朝最近的已观测干地脚格短控回游")
+                elif local_bank is None:
+                    card_hit("C-388", "开阔水体朝已核验的雷达干岸游" if shore is not None else "开阔水体朝已知出生点游")
                 if search.detour_idx:
                     card_hit("C-388", "直游未向目标推进，改侧向绕游")
                 return math.atan2(-dx, -dz) + _SWIM_DETOURS[search.detour_idx], search, (
-                    "shore" if shore is not None else "spawn"
-                )
+                    "spawn" if spawn is not None else "shore"
+                ), (target if spawn is None else None)
 
     if search.blind_pulses >= _BLIND_SWIM_LEG_PULSES:
         search.blind_yaw = math.remainder(search.blind_yaw + _BLIND_SWIM_TURN, math.tau)
@@ -773,27 +1091,30 @@ def _open_water_heading(
         dx, dz = pos[0] - hostile_pos[0], pos[2] - hostile_pos[2]
         if 1e-4 < math.hypot(dx, dz) <= 16.0:
             yaw = math.atan2(-dx, -dz) + math.remainder(yaw, math.pi)
-    return yaw, search, "blind"
+    return yaw, search, "blind", None
 
 
 def _find_step_cell(
     ex: "Executor", state: "State", st: dict, cache: Any, dim: str, tried_places: set[Cell],
-    *, bank: Optional[Cell] = None,
+    *, bank: Optional[Cell] = None, at_waterline: bool = False,
 ) -> Optional[Cell]:
     pos = _valid_vec3(st.get("pos"))
     if pos is None:
         return None
     fx, fy, fz = block_cell(pos)
+    if at_waterline:
+        fy = SEA_SURFACE_Y - 1
     directions: Sequence[tuple[int, int]] = _CARDINALS
     if bank is not None:
         sx, sz = bank[0] - fx, bank[2] - fz
         directions = sorted((d for d in _CARDINALS if sx * d[0] + sz * d[1] > 0),
                             key=lambda d: -(sx * d[0] + sz * d[1]))
     backoff = _water_step_backoff(state)
+    heights = (fy,) if at_waterline else (fy, fy + 1)
     read = _terrain_reader(
         ex.client, cache, dim,
         ((fx + dx + ox, sy + dy, fz + dz + oz)
-         for sy in ((fy,) if st.get("submerged") else (fy, fy + 1)) for dx, dz in directions
+         for sy in ((fy,) if st.get("submerged") else heights) for dx, dz in directions
          for ox, dy, oz in ((0, 0, 0), (0, 1, 0), (0, 2, 0), (0, -1, 0),
                             (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))),
         reason="上岸垫脚位、净空及相邻支撑",
@@ -801,7 +1122,7 @@ def _find_step_cell(
     exact = None
     if has_terrain_view(ex.client):
         exact = memoize(lambda cell: _read_block(cache, ex.client, cell, dim, section_attempted=True))
-    for sy in (fy, fy + 1):
+    for sy in heights:
         if sy > fy and st.get("submerged"):
             card_hit("C-368", "潜水时跳过头高垫脚层，保留水平通路")
             break
@@ -813,7 +1134,7 @@ def _find_step_cell(
                 continue
             if any(_covered_block_name(read((x, y, z))) not in _COVERED_AIR for y in (sy + 1, sy + 2)):
                 continue
-            if bank is not None and (
+            if (bank is not None or at_waterline) and (
                 nav.overlaps_player_aabb(pos, cand) or is_protected_cell(cand)
                 or not can_reach_block(ex, st, cand, reach=PLACE_EYE_REACH,
                                        passable=_COVERED_CLEAR, reject_waterlogged=True)
@@ -919,23 +1240,26 @@ def _covered_water_support(
     return "deep_water"
 
 
-def _in_covered_bounds(cell: Cell, origin: Cell) -> bool:
+def _in_covered_bounds(cell: Cell, origin: Cell, radius: int) -> bool:
     x, y, z = cell
     ox, oy, oz = origin
-    return max(abs(x - ox), abs(z - oz)) <= 4 and oy - 3 <= y <= oy + 2
+    return max(abs(x - ox), abs(z - oz)) <= radius and oy - 3 <= y <= oy + 2
 
 
 def _covered_edge(
     read: Callable[[Cell], Optional[dict]], start: Cell, target: Cell, *, headroom: int = 1,
-    exact: Callable[[Cell], Optional[dict]] | None = None,
+    exact: Callable[[Cell], Optional[dict]] | None = None, allow_dive: bool = False,
 ) -> _CoveredSupport | None:
     x, y, z = start
     tx, ty, tz = target
     if _covered_block_name(read(start)) not in _WATER_BLOCKS:
         return None
     start_support = _covered_water_support(read, start, exact)
-    # Only level swimming and ascent can rely on deep water instead of a floor.
-    if start_support is None or (ty < y and start_support == "deep_water"):
+    dive = ty < y and (x, z) == (tx, tz)
+    if dive and (not allow_dive or _covered_block_name(read(target)) not in _WATER_BLOCKS):
+        return None
+    # Only an intentional dive through observed water may descend without a floor.
+    if start_support is None or (ty < y and not dive and start_support == "deep_water"):
         return None
     if any(_covered_block_name(read((x, top, z))) not in _COVERED_CLEAR
            for top in range(y + 1, y + headroom + 1)):
@@ -947,7 +1271,7 @@ def _covered_edge(
         return None
     if _covered_block_name(read(target)) in _WATER_BLOCKS:
         target_support = _covered_water_support(read, target, exact)
-        if target_support is None or (ty < y and target_support == "deep_water"):
+        if target_support is None or (ty < y and not dive and target_support == "deep_water"):
             return None
         return "deep_water" if start_support == "deep_water" else target_support
 
@@ -972,6 +1296,7 @@ def _covered_edge(
 def _find_covered_water_exit(
     ex: "Executor", st: dict, cache: Any, dim: str, *,
     origin: Optional[Cell] = None, excluded: Optional[set[tuple[Cell, Cell]]] = None,
+    extended: bool = False,
 ) -> Optional[Cell]:
     """Return only the first edge of a shortest observed water route."""
     pos = _valid_vec3(st.get("pos"))
@@ -979,14 +1304,15 @@ def _find_covered_water_exit(
         return None
     start = block_cell(pos)
     origin = start if origin is None else origin
-    if not _in_covered_bounds(start, origin):
+    radius = _COVERED_SWIM_RADIUS if extended else _COVERED_LOCAL_RADIUS
+    if not _in_covered_bounds(start, origin, radius):
         return None
     ox, oy, oz = origin
     view_enabled = has_terrain_view(ex.client)
     # A route can inspect a one-column runout, supports three below and air two above.
     read = _terrain_reader(
         ex.client, cache, dim,
-        ((x, y, z) for x in range(ox - 5, ox + 6) for z in range(oz - 5, oz + 6)
+        ((x, y, z) for x in range(ox - radius - 1, ox + radius + 2) for z in range(oz - radius - 1, oz + radius + 2)
          for y in range(oy - 6, oy + 5)),
         reason="有顶水路与第一安全转移格",
     )
@@ -1004,10 +1330,12 @@ def _find_covered_water_exit(
         headroom = math.floor(pos[1] + 1.8) - y if cell == start else 1
         neighbors = [(x + dx, y + dy, z + dz) for dx, dz in _CARDINALS for dy in (0, -1)]
         neighbors.append((x, y + 1, z))
+        if extended and y > oy - _COVERED_MAX_DIVE:
+            neighbors.append((x, y - 1, z))
         for target in neighbors:
-            if target in seen or not _in_covered_bounds(target, origin) or (excluded and (cell, target) in excluded):
+            if target in seen or not _in_covered_bounds(target, origin, radius) or (excluded and (cell, target) in excluded):
                 continue
-            if _covered_edge(read, cell, target, headroom=headroom, exact=exact) is None:
+            if _covered_edge(read, cell, target, headroom=headroom, exact=exact, allow_dive=extended) is None:
                 continue
             first_step = target if cell == start else first
             if _covered_block_name(read(target)) in _COVERED_AIR:
@@ -1020,6 +1348,34 @@ def _find_covered_water_exit(
             seen.add(target)
             queue.append((target, first_step))
     return None
+
+
+def _probe_covered_water(
+    read: Callable[[Cell], Optional[dict]], start: Cell, origin: Cell, headroom: int,
+    excluded: set[tuple[Cell, Cell]], exact: Callable[[Cell], Optional[dict]] | None,
+) -> Optional[Cell]:
+    """Select a level, entirely observed swim with a safe runout or backstop."""
+    x, y, z = start
+    best, best_clearance = None, -1
+    for dx, dz in _CARDINALS:
+        target = (x + dx, y, z + dz)
+        if ((start, target) in excluded or not _in_covered_bounds(target, origin, _COVERED_SWIM_RADIUS)
+                or _covered_block_name(read(target)) not in _WATER_BLOCKS
+                or _covered_edge(read, start, target, headroom=headroom, exact=exact) is None):
+            continue
+        runout = (x + 2 * dx, y, z + 2 * dz)
+        if not all(_covered_floor(read((runout[0], h, runout[2]))) for h in range(y, y + headroom + 1)):
+            if (_covered_block_name(read(runout)) not in _WATER_BLOCKS
+                    or _covered_edge(read, target, runout, headroom=headroom, exact=exact) is None):
+                continue
+        clearance = 0
+        for h in range(y + headroom + 1, y + 5):
+            if _covered_block_name(read((target[0], h, target[2]))) not in _COVERED_CLEAR:
+                break
+            clearance += 1
+        if clearance > best_clearance:
+            best, best_clearance = target, clearance
+    return best
 
 
 def _clear_water_ascent(read: Callable[[Cell], Optional[dict]], feet: Cell) -> bool:
@@ -1047,7 +1403,7 @@ def _recenter_under_overhang(
 
 
 def _escape_covered_water(
-    ex: "Executor", state: "State", st: dict, cache: Any, dim: str, steps_left: int, stone_attempted: bool,
+    ex: "Executor", state: "State", st: dict, cache: Any, dim: str, steps_left: int, roof_attempted: bool,
     *, protected_steps: set[Cell],
 ) -> Generator[dict, None, tuple[dict, int, bool]]:
     view_enabled = has_terrain_view(ex.client)
@@ -1057,9 +1413,10 @@ def _escape_covered_water(
 
     def no_exit() -> Replan:
         _back_off_water_steps(state, st, dim)
+        _remember_covered_water(state, st, dim)
         return Replan(_NO_COVERED_EXIT)
 
-    def emerged() -> bool:
+    def emerged(st: dict) -> bool:
         if st.get("submerged"):
             return False
         if not st.get("in_water"):
@@ -1073,10 +1430,10 @@ def _escape_covered_water(
         return _covered_breathing(read, feet)
 
     pos = _valid_vec3(st.get("pos"))
-    if pos is None or str(st.get("dimension") or "overworld") != dim:
+    if pos is None or not _water_escape_active(st, dim):
         raise no_exit()
-    if emerged():
-        return st, steps_left, stone_attempted
+    if emerged(st):
+        return st, steps_left, roof_attempted
     origin = block_cell(pos)
 
     def recenter() -> Optional[tuple[float, float]]:
@@ -1092,10 +1449,11 @@ def _escape_covered_water(
         return _recenter_under_overhang(read, pos, origin, exact if view_enabled else None)
 
     def ascent(pos_now: Sequence[float]) -> bool:
-        x, y, z = feet = block_cell(pos_now)
-        read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for h in range(y, y + 5)),
-                               reason="回中后垂直上浮净空", fresh=True)
-        return _clear_water_ascent(read, feet)
+        _, y, _ = block_cell(pos_now)
+        cols = nav_control._sweep(pos_now, half_width=_OBSERVED_HALF_WIDTH)
+        read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for x, z in cols for h in range(y, y + 5)),
+                               reason="横游后垂直上浮净空", fresh=True)
+        return all(_clear_water_ascent(read, (x, y, z)) for x, z in cols)
 
     excluded: set[tuple[Cell, Cell]] = set()
     if steps_left and st.get("submerged") and nav_control.available(ex) and (
@@ -1110,8 +1468,8 @@ def _escape_covered_water(
         st = _refresh_status(ex, state)
         if not _water_escape_active(st, dim) or code == "unsupported_api":
             raise no_exit()
-        if emerged():
-            return st, steps_left, stone_attempted
+        if emerged(st):
+            return st, steps_left, roof_attempted
         after = _valid_vec3(st.get("pos"))
         center = (origin[0], origin[2])
         if (ok and steps_left and st.get("submerged") and after is not None
@@ -1123,21 +1481,54 @@ def _escape_covered_water(
             st = _refresh_status(ex, state)
             if not _water_escape_active(st, dim) or code == "unsupported_api":
                 raise no_exit()
-            if emerged():
-                return st, steps_left, stone_attempted
+            if emerged(st):
+                return st, steps_left, roof_attempted
             if (lifted := _valid_vec3(st.get("pos"))) is not None and lifted[1] - after[1] < 0.08:
                 feet = block_cell(after)
                 excluded.add((feet, (feet[0], feet[1] + 1, feet[2])))
 
-    while steps_left > 0 and str(st.get("dimension") or "overworld") == dim:
+    extended = False
+    probes = 0
+    probed_edges: set[tuple[Cell, Cell]] = set()
+    checked_roofs: set[Cell] = set()
+    while steps_left > 0 and st.get("submerged") and _water_escape_active(st, dim):
         pos = _valid_vec3(st.get("pos"))
         if pos is None:
             break
         start = block_cell(pos)
-        target = _find_covered_water_exit(ex, st, cache, dim, origin=origin, excluded=excluded)
-        if target is None:
-            break
+        target = _find_covered_water_exit(ex, st, cache, dim, origin=origin, excluded=excluded, extended=extended)
+        if target is None and not extended:
+            extended = True
+            target = _find_covered_water_exit(ex, st, cache, dim, origin=origin, excluded=excluded, extended=True)
+
+        probing = target is None
+        if probing:
+            if not roof_attempted and start not in checked_roofs:
+                checked_roofs.add(start)
+                st, steps_left, roof_attempted = yield from _try_break_covered_roof(
+                    ex, state, st, cache, dim, steps_left, origin, protected_steps, emerged,
+                )
+                if roof_attempted:
+                    if _water_escape_active(st, dim) and emerged(st):
+                        return st, steps_left, roof_attempted
+                    continue  # Refresh route geometry after any equip, dig or ascent.
+            if probes >= _COVERED_MAX_PROBES or not nav_control.available(ex):
+                break
+            x, y, z = start
+            read = _terrain_reader(
+                ex.client, cache, dim,
+                ((x + d * dx, h, z + d * dz) for dx, dz in _CARDINALS
+                 for d in (0, 1, 2) for h in range(y - 3, y + 5)),
+                reason="无完整水路时复核相邻水格和横游止步区", fresh=True,
+            )
+            target = _probe_covered_water(
+                read, start, origin, math.floor(pos[1] + 1.8) - y, excluded | probed_edges,
+                exact if view_enabled else None,
+            )
+            if target is None:
+                break
         vertical = (start[0], start[2]) == (target[0], target[2])
+        diving = vertical and target[1] < start[1]
         dx, dz = target[0] + 0.5 - pos[0], target[2] + 0.5 - pos[2]
         length = math.hypot(dx, dz)
         # Stay within the verified columns. A vertical pulse cannot clear a side overlap.
@@ -1148,30 +1539,41 @@ def _escape_covered_water(
             continue
         x, y, z = start
         tx, ty, tz = target
-        headroom = math.floor(pos[1] + 1.8) - y
-        read = _terrain_reader(
-            ex.client, cache, dim,
-            ((bx, h, bz) for bx, bz in ((x, z), (tx, tz), (2 * tx - x, 2 * tz - z))
-             for h in range(min(y, ty) - 3, max(y, ty) + max(1, headroom) + 1)),
-            reason="有顶水路第一步临行动复核", fresh=True,
-        )
-        support = _covered_edge(read, start, target, headroom=headroom, exact=exact if view_enabled else None)
-        if support is None:
-            excluded.add((start, target))
-            continue
-        if support == "deep_water":
-            card_hit("C-470", "脚下连续三格为已观测水，执行同高横游或上浮")
+        if not probing:  # The probe already used a fresh snapshot, including its runout.
+            headroom = math.floor(pos[1] + 1.8) - y
+            read = _terrain_reader(
+                ex.client, cache, dim,
+                ((bx, h, bz) for bx, bz in ((x, z), (tx, tz), (2 * tx - x, 2 * tz - z))
+                 for h in range(min(y, ty) - 3, max(y, ty) + max(1, headroom) + 1)),
+                reason="有顶水路第一步临行动复核", fresh=True,
+            )
+            support = _covered_edge(
+                read, start, target, headroom=headroom, exact=exact if view_enabled else None, allow_dive=diving,
+            )
+            if support is None:
+                excluded.add((start, target))
+                continue
+            if support == "deep_water" and not diving:
+                card_hit("C-470", "脚下连续三格为已观测水，执行同高横游或上浮")
+        if probing:
+            probes += 1
+            probed_edges.update(((start, target), (target, start)))
+            card_hit("C-714", "无完整脱险路线，短距试游到已核验水格")
+        elif extended:
+            card_hit("C-714", "沿已核验水路短潜绕过悬挑" if diving else "执行扩大搜索后找到的有顶水路")
         steps_left -= 1
-        if vertical:
+        if diving:
+            ok, code = yield from _control_step(ex, sneak=True, ms=350)
+        elif vertical:
             ok, code = yield from _control_step(ex, jump=True, ms=350)
         else:
             # No jump or assumed dive. For a low transfer, leave the verified
             # ledge in the receiving column and measure where the pulse actually went.
-            ok, code = yield from _control_step(
-                ex, forward=True, yaw=math.atan2(-dx, -dz), ms=min(350, max(100, int(250 * length))),
-            )
+            ms = min(350, max(100, int(250 * length)))
+            ok, code = yield from _control_step(ex, forward=True, yaw=math.atan2(-dx, -dz),
+                                                ms=min(ms, 250) if probing else ms)
         st = _refresh_status(ex, state)
-        if str(st.get("dimension") or "overworld") != dim:
+        if not _water_escape_active(st, dim):
             raise no_exit()
         after = _valid_vec3(st.get("pos"))
         # Check the full cells before projecting progress, including the two levels of a drop.
@@ -1179,130 +1581,268 @@ def _escape_covered_water(
             progress = after[1] - pos[1] if vertical else (
                 ((after[0] - pos[0]) * dx + (after[2] - pos[2]) * dz) / length
             )
+            if diving:
+                progress = -progress
         else:
             progress = 0.0
         directed = ok and progress >= 0.08
         if not directed:
             excluded.add((start, target))
-        if not st.get("submerged") and (not st.get("in_water") or (directed and emerged())):
-            return st, steps_left, stone_attempted
+        if not st.get("submerged") and (not st.get("in_water") or (directed and emerged(st))):
+            return st, steps_left, roof_attempted
+        if probing and directed and after is not None and ascent(after):
+            card_hit("C-714", "试游已移出顶板，交回开阔水面上浮")
+            return st, steps_left, roof_attempted
         if code == "unsupported_api":
             raise no_exit()
 
-    if not steps_left or stone_attempted or not st.get("submerged") or str(st.get("dimension") or "overworld") != dim:
-        raise no_exit()
+    raise no_exit()
+
+
+def _covered_retreat_target(st: Mapping[str, Any], read: Callable[[Cell], Optional[dict]]) -> Cell | None:
+    """An adjacent supported dry landing or a short transfer into breathable water."""
+    pos = _valid_vec3(st.get("pos"))
+    if pos is None or not st.get("in_water"):
+        return None
+    x, y, z = start = block_cell(pos)
+    headroom = math.floor(pos[1] + 1.8) - y
+    candidates = [(x + dx, y + dy, z + dz) for dy in (0, -1) for dx, dz in _CARDINALS]
+    if st.get("submerged"):
+        candidates.append((x, y + 1, z))
+    breathing = None
+    for target in candidates:
+        tx, ty, tz = target
+        vertical = (x, z) == (tx, tz)
+        axes = (0, 2) if vertical else ((2,) if x != tx else (0,))
+        margin = _OBSERVED_HALF_WIDTH if vertical else 0.3
+        if any(not start[i] + margin <= pos[i] <= start[i] + 1 - margin for i in axes):
+            continue
+        if _covered_edge(read, start, target, headroom=headroom) is None:
+            continue
+        if not st.get("submerged") and any(
+            _covered_block_name(read((tx, h, tz))) not in _COVERED_AIR for h in range(ty + 1, y + headroom + 1)
+        ):
+            continue
+        if _covered_block_name(read(target)) in _COVERED_AIR:
+            return target
+        if (breathing is not None or (not st.get("submerged") and ty >= y)
+                or not _covered_breathing(read, target)):
+            continue
+        if not vertical:
+            rx, rz = 2 * tx - x, 2 * tz - z
+            if not all(_covered_floor(read((rx, h, rz))) for h in range(ty, y + headroom + 1)):
+                if _covered_edge(read, target, (rx, ty, rz), headroom=y + headroom - ty) is None:
+                    continue
+        breathing = target
+    return breathing
+
+
+class CoveredWaterRetreat(Skill):
+    """Policy-only short step during a covered-water failure cooldown; never digs or places."""
+
+    name = goal = "covered_water_retreat"
+    cooldown_s = 3.0
+
+    @classmethod
+    def choose(cls, state: State, read_block) -> CoveredWaterRetreat | None:
+        skill = cls()
+        pos = _valid_vec3(state.st.get("pos"))
+        recovery = _COVERED_WATER_RECOVERY.get(state)
+        if read_block is None or pos is None or recovery is None or skill.is_cooling(state):
+            return None
+        feet = block_cell(pos)
+        now = time.monotonic()
+        if recovery.checked_cell == feet and now < recovery.recheck_at:
+            return None
+
+        @memoize
+        def read(cell):
+            try:
+                block = read_block(cell)
+                return None if _covered_block_name(block) in (OCCLUDED, "unknown") else block
+            except ApiError as err:
+                if err.code not in ("not_loaded", "not_ready"):
+                    raise
+                return None
+
+        if _covered_retreat_target(state.st, read) is not None:
+            return skill
+        recovery.checked_cell, recovery.recheck_at = feet, now + 1.0
+        return None
+
+    def run(self, ex, state):
+        st = _refresh_status(ex, state)
+        pos = _valid_vec3(st.get("pos"))
+        dim = str(st.get("dimension") or "overworld")
+        if (pos is None or not _water_escape_active(st, dim) or not nav_control.available(ex)
+                or st.get("in_vehicle") or state.get_in_wall() is not None or state.has_contact_fire(st)):
+            raise Replan("有顶水路短步不可用")
+        cache = voxel_cache_for(state)
+        x, y, z = block_cell(pos)
+        cells = ((x + d * dx, y + h, z + d * dz)
+                 for dx, dz in _CARDINALS for d in (0, 1, 2) for h in range(-4, 4))
+        read = _terrain_reader(ex.client, cache, dim, cells, reason="冷却中有顶水路短步复核",
+                               fresh=True, opaque=False)
+        target = _covered_retreat_target(st, read)
+        if target is None:
+            raise Replan("有顶水路短步已无可核验退路")
+        start = block_cell(pos)
+        vertical = target[::2] == start[::2]
+        dx, dz = target[0] + 0.5 - pos[0], target[2] + 0.5 - pos[2]
+        keys = ({"jump": True, "ms": 350} if vertical else
+                {"forward": True, "yaw": math.atan2(-dx, -dz), "ms": 250})
+        card_hit("C-737", "有顶水路冷却中沿已核验干地或换气方向短步")
+        ok, _ = yield from _control_step(ex, **keys)
+        after_st = _refresh_status(ex, state)
+        after = _valid_vec3(after_st.get("pos"))
+        if (not ok or not _water_escape_active(after_st, dim) or after is None
+                or block_cell(after) not in (start, target)
+                or (not st.get("submerged") and after_st.get("submerged"))):
+            raise Replan("有顶水路短步未确认安全推进")
+        progress = (after[1] - pos[1] if vertical else
+                    ((after[0] - pos[0]) * dx + (after[2] - pos[2]) * dz) / math.hypot(dx, dz))
+        if progress < 0.08:
+            raise Replan("有顶水路短步未确认位移")
+
+
+def _try_break_covered_roof(
+    ex: "Executor", state: "State", st: dict, cache: Any, dim: str, steps_left: int,
+    origin: Cell, protected_steps: set[Cell], emerged: Callable[[dict], bool],
+) -> Generator[dict, None, tuple[dict, int, bool]]:
+    """Cut at most the roof and two layers above it, rechecking the shaft after each cut."""
     pos = _valid_vec3(st.get("pos"))
     if pos is None:
-        raise no_exit()
-    feet = block_cell(pos)
-    if not _in_covered_bounds(feet, origin):
-        raise no_exit()
-    rx, ry, rz = feet
-    reason = "破顶前复核顶板、水柱和上方净空"
-    columns = tuple((rx, h, rz) for h in range(ry, ry + 7))
-    names = section_names(ex.client, columns, reason=reason, dimension=dim, force=True)
-    roof_read = _terrain_reader(ex.client, cache, dim, (), names=names, reason=reason,
-                                fresh=True)
-    target = _solid_overhead(roof_read, feet)
-    if target is None:
-        raise no_exit()
-    if target in protected_steps:
-        card_hit("C-367", "实心顶板脱困跳过本轮刚放置的垫脚格")
-        raise no_exit()
-    tx, ty, tz = target
-    upper = ((tx, ty + 1, tz), (tx, ty + 2, tz))
+        return st, steps_left, False
+    x, y, z = feet = block_cell(pos)
+    if not _in_covered_bounds(feet, origin, _COVERED_SWIM_RADIUS):
+        return st, steps_left, False
+    view_enabled = has_terrain_view(ex.client)
+    reason = "破顶前复核顶板、水柱、脚下支撑和上方净空"
 
-    def checked_stone(read: Callable[[Cell], Optional[dict]] | None = None) -> bool:
-        pos_now = _valid_vec3(st.get("pos"))
-        if pos_now is None:
-            return False
-        fx, fy, fz = block_cell(pos_now)
-        if ((fx, fz) != (tx, tz) or not fy < ty <= fy + 4 or not _in_covered_bounds((fx, fy, fz), origin)
-                or not (tx + 0.3 <= pos_now[0] <= tx + 0.7 and tz + 0.3 <= pos_now[2] <= tz + 0.7)):
-            return False
-        initial = read is not None
-        if read is None:
-            read = _terrain_reader(ex.client, cache, dim, ((tx, y, tz) for y in range(fy, ty + 3)),
-                                   reason="换镐后复核破顶净空", fresh=True)
-        if _covered_block_name(read((fx, fy, fz))) not in _WATER_BLOCKS:
-            return False
-        roof = read(target) if initial or not view_enabled else None
-        if initial and _covered_block_name(roof) not in ("stone", OCCLUDED):
-            return False
-        if view_enabled and (not initial or target in names):
-            roof = _read_dig_block(cache, ex.client, target, dim)
-        if _covered_block_name(roof) != "stone" or roof.get("diggable") is False:
-            return False
-        blocks = {target: roof}
-        for cell in upper:
-            blk = read(cell)
-            if _covered_block_name(blk) not in _COVERED_AIR:
-                return False
-            blocks[cell] = blk
-        for y in range(fy + 1, ty):
-            cell = (tx, y, tz)
-            blk = read(cell)
-            if _covered_block_name(blk) not in _COVERED_CLEAR:
-                return False
-            blocks[cell] = blk
-        return can_reach_block(
-            ex, st, target, passable=_COVERED_CLEAR, reject_waterlogged=True, face_fallback=False, cache=blocks,
-        )
+    def exact_support(cell: Cell) -> Optional[dict]:
+        return _read_block(cache, ex.client, cell, dim, fresh=True, section_attempted=True)
 
-    if not checked_stone(roof_read):
-        raise no_exit()
-    held = bare((st.get("held") or {}).get("name"))
-    if held not in PICKAXE_ORDER:
-        state.refresh_inventory(ex.client)
-        pick = best_pickaxe(state)
-        if pick is None:
-            raise no_exit()
-        steps_left -= 1
-        equipped = yield from _exec_step("equip", lambda: ex.equip(pick, "hand"), item=pick, slot="hand")
-        st = _refresh_status(ex, state)
-        if str(st.get("dimension") or "overworld") != dim:
-            raise no_exit()
-        if emerged():
-            return st, steps_left, True
-        if (not equipped or not steps_left or not st.get("submerged")
-                or bare((st.get("held") or {}).get("name")) not in PICKAXE_ORDER or not checked_stone()):
-            raise no_exit()
-
-    steps_left -= 1
-    dig_pos = list(target)
-    dug = yield from _exec_step(
-        "dig", lambda: ex.dig(dig_pos, collect=False, stop_on=("death",)),
-        on_ok=lambda: cache.invalidate(target, dimension=dim), pos=dig_pos,
-    )
-    st = _refresh_status(ex, state)
-    if not dug or str(st.get("dimension") or "overworld") != dim:
-        raise no_exit()
-    while True:
-        if emerged():
-            return st, steps_left, True
+    read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for h in range(y - 3, y + 8)),
+                           reason=reason, fresh=True)
+    roof = _solid_overhead(read, feet)
+    if roof is None:
+        return st, steps_left, False
+    _, roof_y, _ = roof
+    if _covered_block_name(read(feet)) not in _WATER_BLOCKS:
+        return st, steps_left, False
+    attempted = False
+    cut_through = roof_y - 1
+    equipped = False
+    while steps_left and _water_escape_active(st, dim) and not emerged(st):
         pos = _valid_vec3(st.get("pos"))
-        if not steps_left or pos is None:
+        if pos is None:
             break
         fx, fy, fz = block_cell(pos)
-        if (fx, fz) != (tx, tz) or fy > ty or not (
-            tx + 0.3 <= pos[0] <= tx + 0.7 and tz + 0.3 <= pos[2] <= tz + 0.7
-        ):
+        if ((fx, fz) != (x, z) or not (roof_y - 4 <= fy <= roof_y)
+                or not (x + 0.3 <= pos[0] <= x + 0.7 and z + 0.3 <= pos[2] <= z + 0.7)):
             break
-        read = _terrain_reader(ex.client, cache, dim, ((tx, y, tz) for y in range(fy, ty + 3)),
-                               reason="破顶后上浮空道复核", fresh=True)
-        if not all(_covered_block_name(read((tx, y, tz))) in _COVERED_CLEAR for y in range(fy, ty + 1)):
+        if not all(_covered_block_name(read((x, h, z))) in _COVERED_CLEAR for h in range(fy, roof_y)):
             break
-        if not all(_covered_block_name(read(cell)) in _COVERED_AIR for cell in upper):
-            break
-        steps_left -= 1
-        ok, _ = yield from _control_step(ex, jump=True, ms=400)
+
+        cuts = []
+        for h in range(roof_y, roof_y + 3):
+            cell = (x, h, z)
+            block = read(cell)
+            if view_enabled and _covered_block_name(block) == OCCLUDED:
+                block = _read_dig_block(cache, ex.client, cell, dim)
+            material = _covered_block_name(block)
+            if material in _COVERED_AIR:
+                continue
+            if (h <= cut_through or material not in _COVERED_ROOF or block.get("diggable") is False
+                    or (h != roof_y and _is_falling_block(material))):
+                return st, steps_left, attempted
+            if cell in protected_steps:
+                card_hit("C-367", "实心顶板脱困跳过本轮刚放置的垫脚格")
+                return st, steps_left, attempted
+            if is_protected_cell(cell):
+                card_hit("C-714", "跳过保护区内的实心水下顶板")
+                return st, steps_left, attempted
+            cuts.append((cell, material, block))
+
+        if not cuts:
+            if cut_through < roof_y:
+                break
+            steps_left -= 1
+            ok, _ = yield from _control_step(ex, jump=True, ms=400)
+            st = _refresh_status(ex, state)
+            after = _valid_vec3(st.get("pos"))
+            if not ok or after is None or after[1] - pos[1] < 0.08:
+                break
+        else:
+            target, material, block = cuts[0]
+            if view_enabled and "diggable" not in block:
+                exact = _read_dig_block(cache, ex.client, target, dim)
+                if _covered_block_name(exact) != material or exact.get("diggable") is False:
+                    break
+                block = exact
+            if not st.get("submerged") or target[1] <= fy:
+                break
+            if cuts[-1][0][1] == roof_y + 2:
+                # Do not free a gravity block (or unknown material) into the shaft.
+                above_cell = (x, roof_y + 3, z)
+                above = _covered_block_name(read(above_cell))
+                if view_enabled and above == OCCLUDED:
+                    above = _covered_block_name(_read_dig_block(cache, ex.client, above_cell, dim))
+                if above not in _COVERED_AIR and (above not in _COVERED_ROOF or _is_falling_block(above)):
+                    break
+            layered = len(cuts) > 1 or target != roof
+            needs_pick = layered or material in _COVERED_ROCK
+            if needs_pick and st.get("on_ground") is not True and _covered_water_support(
+                read, (fx, fy, fz), exact_support if view_enabled else None,
+            ) != "floor":
+                card_hit("C-855", "脚下无已确认的实底支撑，跳过岩石或多层顶板")
+                return st, steps_left, attempted
+            if layered and any(kind in _COVERED_ROCK for _, kind, _ in cuts):
+                oxygen = st.get("oxygen")
+                if not (isinstance(oxygen, (int, float)) and 12 <= oxygen < math.inf):
+                    card_hit("C-855", "氧气未达 12，停止开凿多层岩石顶板")
+                    return st, steps_left, attempted
+            held = bare((st.get("held") or {}).get("name"))
+            if len(cuts) > 1 and steps_left <= len(cuts) + int(held not in PICKAXE_ORDER):
+                break
+            ray_blocks = {target: block}
+            if not can_reach_block(ex, st, target, passable=_COVERED_CLEAR, reject_waterlogged=True,
+                                   face_fallback=False, cache=ray_blocks):
+                break
+            if needs_pick and (held not in PICKAXE_ORDER or (
+                material in _COVERED_ROCK and block.get("harvest_tool_ok") is False
+            )):
+                if equipped:
+                    break
+                state.refresh_inventory(ex.client)
+                pick = best_pickaxe(state)
+                if pick is None or pick == held:
+                    break
+                equipped = attempted = True
+                steps_left -= 1
+                if not (yield from _exec_step("equip", lambda: ex.equip(pick, "hand"), item=pick, slot="hand")):
+                    break
+            else:
+                attempted = True
+                steps_left -= 1
+                dig_pos = list(target)
+                # Keep the equipped pick when an intermediate soil cut precedes more rock.
+                tool = "hand" if len(cuts) > 1 and material not in _COVERED_ROCK else None
+                if layered or material == "gravel":
+                    card_hit("C-737", f"破开已核验的有顶水路岩土层: {material}")
+                elif material != "stone":
+                    card_hit("C-714", f"破开有已验证换气净空的天然顶板: {material}")
+                if not (yield from _exec_step(
+                    "dig", lambda: ex.dig(dig_pos, collect=False, tool=tool, stop_on=("death",), retries=0),
+                    on_ok=lambda: cache.invalidate(target, dimension=dim), pos=dig_pos,
+                )):
+                    return _refresh_status(ex, state), steps_left, True
+                cut_through = target[1]
         st = _refresh_status(ex, state)
-        after = _valid_vec3(st.get("pos"))
-        if not ok or after is None or after[1] - pos[1] < 0.08 or (
-            str(st.get("dimension") or "overworld") != dim or (math.floor(after[0]), math.floor(after[2])) != (tx, tz)
-        ):
-            break
-    raise no_exit()
+        # The next stance can be as low as roof_y - 4, with support three cells below.
+        read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for h in range(roof_y - 7, roof_y + 4)),
+                               reason=reason, fresh=True)
+    return st, steps_left, attempted
 
 
 def _water_escape_active(st: dict, dim: str) -> bool:
@@ -1392,9 +1932,77 @@ def _approach_shore(
     return _refresh_status(ex, state), shore
 
 
-def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10) -> Generator[dict, None, bool]:
-    """优先经可攀登干岸脱水；潜水时先上浮或走有顶水路，再考虑垫脚。"""
+def _board_emergency_boat(ex: "Executor", state: "State", st: dict, cache: Any, dim: str) -> Generator[dict, None, bool]:
+    from .expedition_water import _boat_reachable, _boats, _source
+    from .recipes import BOAT_PLANKS
+
+    boat = next((name for name in BOAT_PLANKS if state.count(name)), None)
+    if boat is None or (pos := _valid_vec3(st.get("pos"))) is None or st.get("in_vehicle"):
+        return False
+    x, _, z = block_cell(pos)
+    y = SEA_SURFACE_Y - 1
+    targets = [(x + 2 * dx, y, z + 2 * dz) for dx, dz in _CARDINALS]
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        ((tx + dx, h, tz + dz) for tx, _, tz in targets
+         for dx in (-1, 0, 1) for dz in (-1, 0, 1) for h in (y, y + 1)),
+        reason="水面应急放船的实测水源与净空", fresh=True, need_props=lambda name: name == "water",
+    )
+    for target in targets:
+        tx, _, tz = target
+        if (is_protected_cell(target) or not can_reach_block(
+                ex, st, target, reach=PLACE_EYE_REACH, passable=_COVERED_AIR | {"water"},
+                reject_waterlogged=True)):
+            continue
+        if all(_source(read((tx + dx, y, tz + dz)) or {}) and
+               _covered_block_name(read((tx + dx, y + 1, tz + dz))) in _COVERED_AIR
+               for dx in (-1, 0, 1) for dz in (-1, 0, 1)):
+            break
+    else:
+        return False
+
+    scope = state.world_scope()
+    stop_on = ("hurt", "death")
+    source = "off-hand" if bare((state.inventory.get("offhand") or {}).get("name")) == boat else None
+    card_hit("C-730", "无可达岸，优先在已核验净空的近处水面放船")
+    try:
+        receipt = ex.use_item(boat, target={"pos": list(target)}, source=source, stop_on=stop_on)
+    except Replan as err:
+        if _is_preemption(err):
+            raise
+        yield rec("use_item", item=boat, pos=target, error_code=failure(err)[0])
+        return False
+    yield rec("use_item", receipt, item=boat, pos=target)
+    entity_id = (receipt.get("entity") or {}).get("id")
     st = _refresh_status(ex, state)
+    pos = _valid_vec3(st.get("pos"))
+    if (type(entity_id) is not int or state.world_scope() != scope or not _water_escape_active(st, dim)
+            or st.get("in_water") is not True or st.get("submerged") is not False or pos is None):
+        return False
+    if not any(i == entity_id and math.dist(pos, hull) <= 2.8 and _boat_reachable(ex, st, hull, 3.25)
+               for i, hull in _boats(ex, boat)):
+        return False
+    if not (yield from _exec_step("interact", lambda: ex.interact(entity_id=entity_id, stop_on=stop_on),
+                                  surface_boat=entity_id)):
+        return False
+    st = _refresh_status(ex, state)
+    vehicle = st.get("in_vehicle")
+    return (state.world_scope() == scope and _water_escape_active(st, dim) and st.get("submerged") is False
+            and isinstance(vehicle, Mapping) and vehicle.get("id") == entity_id)
+
+
+def escape_water_to_shore(
+    ex: "Executor", state: "State", *, max_steps: int = 10, stop_at_open_water: bool = False,
+    night_surface: bool = False,
+    shore_only: bool = False, surfaced_from_below: bool = False,
+    cooling_resurface_from: tuple[float, float, float] | None = None,
+) -> Generator[dict, None, bool]:
+    """优先经可攀登干岸脱水；潜水时先上浮或走有顶水路，再考虑垫脚。"""
+    # A repeated cooling resurface may also finish with observed horizontal escape
+    # while still afloat. It uses the same shore/step choices, but a short swim budget.
+    recovery_scope = state.world_scope() if cooling_resurface_from is not None else None
+    st = _refresh_status(ex, state)
+    started_submerged = surfaced_from_below or st.get("submerged") is True
     dim = str(st.get("dimension") or "overworld")
 
     cache = voxel_cache_for(state)
@@ -1403,8 +2011,11 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
     placed_shore: Optional[Cell] = None
     failed_shore: Optional[Cell] = None
     steps_left = max(0, int(max_steps))
-    stone_attempted = bank_dug = False
+    roof_attempted = bank_dug = False
     surface_pulsed = False
+    boat_attempted = False
+    night_open_water = False
+    extra_swim_pulses = _NIGHT_SWIM_EXTRA_PULSES
 
     def active() -> bool:
         return _water_escape_active(st, dim)
@@ -1418,6 +2029,12 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
     def check_landing(*, settling: bool = False) -> Optional[bool]:
         nonlocal st
         st, landed = _water_landing(ex, state, st, dim)
+        if recovery_scope is not None and state.world_scope() != recovery_scope:
+            return False
+        if (landed is False and night_open_water and active() and st.get("on_ground") is False
+                and (pos := _valid_vec3(st.get("pos"))) is not None and _above_water(state, pos)):
+            card_hit("C-733", "夜间续游中短暂弹出水面但仍悬在水上，保留本轮登岸")
+            return None
         if landed and not settling:
             _OPEN_WATER_SEARCHES.pop(state, None)
             clear_pending_water_steps(state)
@@ -1474,14 +2091,27 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
 
     while True:
         landing = check_landing()
-        if landing is not None or not steps_left:
-            return landing is True
+        if landing is not None:
+            return landing
+        if (cooling_resurface_from is not None and (pos := _valid_vec3(st.get("pos"))) is not None
+                and not _same_resurface_site(pos, cooling_resurface_from) and _breathing_at_surface(ex, st)):
+            return True
+        if not steps_left:
+            return False
         steps_left -= 1
         nh_cur = st.get("nearest_hostile") if isinstance(st.get("nearest_hostile"), dict) else None
         nh_name = bare(nh_cur.get("name")).strip().lower() if nh_cur else ""
         nh_dist_raw = nh_cur.get("dist") if nh_cur else None
         nh_dist = float(nh_dist_raw) if isinstance(nh_dist_raw, (int, float)) and not isinstance(nh_dist_raw, bool) else 99.0
         recent_hurt = state.get_recent_hurt(max_age_s=6.0) if hasattr(state, "get_recent_hurt") else None
+        if ((night_surface or stop_at_open_water)
+                and isinstance(recent_hurt, dict) and bare(recent_hurt.get("source")) == "drown"):
+            if st.get("submerged") is False:
+                if night_surface:
+                    card_hit("C-733", "夜间上浮后旧溺水伤害不把登岸短控转成交战脱敌")
+                recent_hurt = None  # Old drowning damage is not an attacker to flee.
+            elif night_surface:
+                card_hit("C-929", "夜间未确认头部出水，保留近期溺水伤情")
         under_hostile_fire = (nh_cur is not None and nh_dist <= 16.0) or isinstance(recent_hurt, dict)
         flee_thresh = effective_hostile_flee_dist(state, nh_name) if nh_cur else 9.0
         # 仅当敌怪真正进入逃跑预警圈（nh_dist < flee_thresh）或 6s 内刚受击时，浮水态才转交 _flee_hostile；
@@ -1528,6 +2158,7 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
             p_cur = _valid_vec3(st.get("pos"))
             cur_cell = block_cell(p_cur) if p_cur is not None else None
             cur_fy = cur_cell[1] if cur_cell is not None else None
+            high_bank = None
             if shore is None:
                 if under_hostile_fire and p_cur is not None:
                     ents = _collect_nearby_hostiles(ex, p_cur[0], p_cur[1], p_cur[2], nh_cur or {}, radius=18)
@@ -1544,7 +2175,11 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                         ))
                     shore = _find_safe_dry_shore_away(ex, st, cache, dim, threats, tried_shores=tried_shores)
                 if shore is None:
-                    shore = _find_dry_shore(ex, st, cache, dim, tried_shores)
+                    shore = _find_dry_shore(
+                        ex, st, cache, dim, tried_shores, max_radius=1 if shore_only else 6,
+                        foot_y=SEA_SURFACE_Y - 1 if shore_only else None,
+                        include_high=not shore_only and not st.get("submerged"),
+                    )
             # Only high banks retain the second attempt that gates long lateral relocation.
             if shore is None and failed_shore is not None and cur_fy is not None and _is_dry_standable(
                 cache, ex.client, failed_shore, dim,
@@ -1554,13 +2189,19 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                 else:
                     card_hit("C-365", "已试过的低岸唇不原地重撞")
                     failed_shore = None
+            if not shore_only and shore is not None and cur_fy is not None and shore[1] > cur_fy + 2:
+                high_bank, shore = shore, None
             shore_climbable = shore is not None and (cur_fy is None or shore[1] <= cur_fy + 1)
-            if not shore_climbable and st.get("submerged"):
+            if not shore_climbable and st.get("submerged") and not shore_only:
                 if under_solid_roof():
                     card_hit("C-368", "水下无可直接登岸点，先走已验证的有顶水路")
-                    st, steps_left, stone_attempted = yield from _escape_covered_water(
-                        ex, state, st, cache, dim, steps_left + 1, stone_attempted, protected_steps=tried_places,
+                    st, steps_left, roof_attempted = yield from _escape_covered_water(
+                        ex, state, st, cache, dim, steps_left + 1, roof_attempted, protected_steps=tried_places,
                     )
+                    if stop_at_open_water and roof_attempted and st.get("submerged") is False:
+                        _remember_covered_water(state, st, dim)
+                        if cooling_resurface_from is None:
+                            return True  # The opened column already provides verified air.
                     continue
                 if not surface_pulsed and not control_unsupported and nav_control.available(ex):
                     card_hit("C-368", "水下无可直接登岸点，先检查垂直上浮再选垫脚")
@@ -1578,10 +2219,20 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
             if not shore_climbable and not using_step:
                 state.refresh_inventory(ex.client)
                 if total_placeable(state) >= 1:
-                    step_cell = _find_step_cell(ex, state, st, cache, dim, tried_places)
-                if step_cell is None and not bank_dug:
+                    if (high_bank is None and shore is None and not (shore_only or st.get("submerged"))
+                            and p_cur is not None and cur_cell is not None):
+                        recent = _recent_swim_footing(state, p_cur, _open_water_search(state), tried_shores)
+                        if recent is not None and recent[1] > cur_cell[1] + 2 and max(
+                            abs(recent[0] - cur_cell[0]), abs(recent[2] - cur_cell[2]),
+                        ) <= 2:
+                            high_bank = recent
+                    step_cell = _find_step_cell(ex, state, st, cache, dim, tried_places,
+                                                bank=high_bank, at_waterline=shore_only)
+                if step_cell is None and not bank_dug and not shore_only:
                     soft_dig = _find_soft_bank_dig_cell(ex, st, cache, dim, tried_digs, tried_places)
             if step_cell is not None:
+                if high_bank is not None:
+                    card_hit("C-854", "沿陡岸方向放置有支撑的一格登岸垫脚")
                 yield from place_shore_step(step_cell)
             elif soft_dig is not None:
                 bank_dug = True
@@ -1594,8 +2245,8 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     on_ok=lambda: cache.invalidate(dig_pos, dimension=dim),
                     pos=dig_pos,
                 )
-            elif (shore is not None and not shore_climbable and st.get("submerged") is False
-                  and cur_cell is not None and cur_fy == SEA_SURFACE_Y - 1 and nav_control.available(ex)
+            elif (shore is not None and not shore_climbable and cur_cell is not None and nav_control.available(ex)
+                  and (shore_only or (st.get("submerged") is False and cur_fy == SEA_SURFACE_Y - 1))
                   and _floating_ocean_bank(ex, cache, dim, shore)
                   and _over_deep_water(ex, cache, dim, cur_cell)):
                 # A dry stance above a water-backed slab is not a landing from
@@ -1645,14 +2296,18 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                 shore_fails = shore_fails + 1 if shore == failed_shore else 1
                 failed_shore = shore
                 if st.get("submerged") and (covered or under_solid_roof()):
-                    st, steps_left, stone_attempted = yield from _escape_covered_water(
-                        ex, state, st, cache, dim, steps_left, stone_attempted, protected_steps=tried_places,
+                    st, steps_left, roof_attempted = yield from _escape_covered_water(
+                        ex, state, st, cache, dim, steps_left, roof_attempted, protected_steps=tried_places,
                     )
+                    if stop_at_open_water and roof_attempted and st.get("submerged") is False:
+                        _remember_covered_water(state, st, dim)
+                        return True
                 elif (shore_climbable and steps_left and not (covered or using_step or under_hostile_fire)
                       and st.get("in_water") and st.get("submerged") is False and not hostile_nearby()):
                     state.refresh_inventory(ex.client)
                     if total_placeable(state) and (
-                        step_cell := _find_step_cell(ex, state, st, cache, dim, tried_places, bank=failed_shore)
+                        step_cell := _find_step_cell(ex, state, st, cache, dim, tried_places, bank=failed_shore,
+                                                     at_waterline=shore_only)
                     ) is not None:
                         steps_left -= 1
                         card_hit("C-365", "登岸失败，在朝岸的水格放一块可攀台阶")
@@ -1670,14 +2325,86 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                         if landing is not None:
                             return landing
                 continue
-            elif control_unsupported:
+            elif control_unsupported or shore_only:
                 break
             else:
                 hostile_pos = _valid_vec3(nh_cur.get("pos")) if nh_cur else None
-                yaw, search, mode = _open_water_heading(
+                yaw, search, mode, swim_shore = _open_water_heading(
                     ex, state, cache, dim, p_cur, hostile_pos, tried_shores, submerged=bool(st.get("submerged")),
+                    local_bank=high_bank,
                 )
-                ok, err_code = yield from _control_step(ex, forward=True, jump=mode != "retreat", yaw=yaw, ms=600)
+                if (stop_at_open_water and mode in ("blind", "spawn") and not st.get("submerged")
+                        and covered_water_recovery_pending(state)):
+                    return False  # Do not swim back into an unobserved pocket after finding air.
+                if (cooling_resurface_from is None and stop_at_open_water
+                        and mode in ("blind", "spawn") and dim == "overworld"
+                        and p_cur is not None and SEA_SURFACE_Y - 2 <= p_cur[1] < SEA_SURFACE_Y + 1
+                        and cur_cell is not None and _over_deep_water(ex, cache, dim, cur_cell)
+                        and _breathing_at_surface(ex, st)):
+                    if open_water_surface_cooling(state, st):
+                        return False
+                    # Neither the local scan nor the offshore radar found a usable stance.
+                    # Do not spend the emergency budget swimming without an observed shore.
+                    scope = state.world_scope()
+                    if not boat_attempted:
+                        boat_attempted = True
+                        if (yield from _board_emergency_boat(ex, state, st, cache, dim)):
+                            return True
+                        st = state.snapshot()
+                    if state.world_scope() != scope or not active():
+                        return False
+                    if (not st.get("in_vehicle") and _breathing_at_surface(ex, st)
+                            and (pos := _valid_vec3(st.get("pos"))) is not None
+                            and math.dist(pos, p_cur) < 2):
+                        _note_shoreless_surface(search, pos, immediate=night_surface and started_submerged)
+                        return False
+                    continue  # A boat action changed the observed stance; rescan before doing anything else.
+                swim_ms = 600
+                if (swim_shore is not None and p_cur is not None and cur_fy is not None
+                        and swim_shore[1] > cur_fy + 2 and not st.get("submerged")):
+                    # The high feet cell is a bearing only. Close the water gap, then
+                    # slide along a checked lane and rescan for a ramp or usable tread.
+                    dx, dz = swim_shore[0] + 0.5 - p_cur[0], swim_shore[2] + 0.5 - p_cur[2]
+                    gap = math.hypot(dx, dz)
+                    can_approach = gap >= 1.5 and nav_control._swim_lane(
+                        ex, p_cur, dx / gap, dz / gap, min(1.5, gap - 0.5),
+                    )
+                    if not can_approach or search.detour_idx:
+                        card_hit("C-854", "陡岸不可直登，尝试沿核验的切向水道寻找低坡")
+                        slid = yield from nav_control.control_shore_slide(ex, state, swim_shore)
+                        st = state.snapshot()
+                        if slid is not None:
+                            search.detour_idx = 0
+                            if slid:
+                                continue
+                            return (yield from finish_shore(p_cur)) is True
+                        if not can_approach:
+                            return (yield from finish_shore(p_cur)) is True
+                        if not active() or not st.get("in_water") or st.get("submerged") or _valid_vec3(st.get("pos")) != p_cur:
+                            continue
+                    yaw = math.atan2(-dx, -dz)
+                    card_hit("C-854", "沿已验证水道短游靠近陡岸")
+                    swim_ms = 350
+                if cooling_resurface_from is not None:
+                    if p_cur is None or st.get("submerged"):
+                        return False
+                    seen: dict[Cell, str] = {}
+                    for turn in _SWIM_DETOURS:
+                        heading = yaw + turn
+                        if nav_control._swim_lane(ex, p_cur, -math.sin(heading), -math.cos(heading), 2.5, seen=seen):
+                            yaw = heading
+                            break
+                    else:
+                        return False
+                started_night_swim = (cooling_resurface_from is None and night_surface
+                                      and not night_open_water and mode != "retreat"
+                                      and cur_cell is not None and _observed_open_water(state, cur_cell))
+                if started_night_swim:
+                    night_open_water = True
+                ok, err_code = yield from _control_step(
+                    ex, forward=True, jump=mode != "retreat", yaw=yaw, ms=swim_ms,
+                    record_extra={"night_open_water": True} if started_night_swim else None,
+                )
                 st = _refresh_status(ex, state)
                 if not ok and err_code == "unsupported_api":
                     control_unsupported = True
@@ -1686,6 +2413,10 @@ def escape_water_to_shore(ex: "Executor", state: "State", *, max_steps: int = 10
                     advance = (-(after[0] - p_cur[0]) * math.sin(yaw) - (after[2] - p_cur[2]) * math.cos(yaw)
                                if after is not None and p_cur is not None else 0.0)
                     stalled = not ok or advance < _SPAWN_MIN_SWIM_ADVANCE
+                    if night_open_water and extra_swim_pulses and not stalled and mode != "retreat":
+                        # Preserve the normal budget for failed pulses and bank/roof work.
+                        extra_swim_pulses -= 1
+                        steps_left += 1
                     search.spawn_stalled = mode == "spawn" and bool(st.get("submerged")) and stalled
                     if mode in ("shore", "spawn"):
                         search.detour_idx = 0 if ok and advance >= 0.4 else (search.detour_idx + 1) % len(_SWIM_DETOURS)
@@ -1742,6 +2473,21 @@ def _leave_contact_fire(ex: "Executor", state: "State", st: dict, scope: tuple,
     return False
 
 
+_PASSIVE_DOUSE_BACKOFF_S = 4.0
+_PASSIVE_DOUSE_RETRY: WeakKeyDictionary[State, tuple[tuple[str, int, int], Cell, float]] = WeakKeyDictionary()
+
+
+def passive_douse_deferred(state: "State", st: dict) -> bool:
+    if st.get("on_fire") is not True or (retry := _PASSIVE_DOUSE_RETRY.get(state)) is None:
+        return False
+    scope, cell, until = retry
+    return (
+        time.monotonic() < until and _dry_grounded(st) and state.world_scope() == scope
+        and (pos := _valid_vec3(st.get("pos"))) is not None and block_cell(pos) == cell
+        and not state.has_contact_fire(st) and not state.count("water_bucket")
+    )
+
+
 def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, None, bool]:
     observed_at = time.monotonic()
     scope = state.world_scope()
@@ -1752,7 +2498,8 @@ def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, Non
         return True
 
     state.refresh_inventory(ex.client)
-    if state.count("water_bucket") >= 1:
+    has_bucket = state.count("water_bucket") >= 1
+    if has_bucket:
         equip_ok = True
         if bare((st.get("held") or {}).get("name")) != "water_bucket":
             equip_ok = yield from _exec_step(
@@ -1765,15 +2512,33 @@ def _douse_or_escape_lava(ex: "Executor", state: "State") -> Generator[dict, Non
                 return True
 
     if st.get("on_fire") and not st.get("in_lava"):
+        if passive_douse_deferred(state, st):
+            return False
+        radius = 8 if has_bucket else 16
+        if not has_bucket:
+            card_hit("C-727", "没有水桶，扩大灭火水源搜索到 16 格")
+        no_water = False
         try:
-            water_pos = _extract_water_pos(ex.client.find_blocks(types=["water"], radius=8, limit=6))
+            found = ex.client.find_blocks(types=["water"], radius=radius, limit=6)
+            water_pos = _extract_water_pos(found)
         except (ApiError, AttributeError):
             water_pos = None
+        else:
+            no_water = isinstance(found, dict) and found.get("blocks") in ([], {})
         if water_pos is not None:
-            yield from _move_to_bounded(ex, water_pos, rng=1, timeout=12.0)
+            card_hit("C-727", "精确移入实测水格灭火，不停在一格外")
+            yield from _move_to_bounded(ex, water_pos, rng=0, timeout=12.0)
             st = _refresh_status(ex, state)
             if not st.get("on_fire") and not st.get("in_lava"):
                 return True
+        elif (no_water and not has_bucket and _dry_grounded(st) and not state.has_contact_fire(st)
+              and st.get("ready") is not False and st.get("alive") is not False
+              and state.world_scope() == scope and (pos := _valid_vec3(st.get("pos"))) is not None):
+            cell = block_cell(pos)
+            if _is_dry_standable(voxel_cache_for(state), ex.client, cell, scope[0], fresh=True):
+                card_hit("C-727", "干地余火无水可灭，留在安全脚格并退避 4 秒")
+                _PASSIVE_DOUSE_RETRY[state] = (scope, cell, time.monotonic() + _PASSIVE_DOUSE_BACKOFF_S)
+                return False
 
     dim = str(st.get("dimension") or "overworld")
     cache = voxel_cache_for(state)
@@ -1989,6 +2754,181 @@ def _adjacent_dry_retreat(
     headings = sorted(_CARDINALS, key=lambda d: -(d[0] * ux + d[1] * uz))
     cells = [(fx + dx, fy, fz + dz) for dx, dz in headings if dx * ux + dz * uz >= -1e-6]
     return next(_standable_shores(ex, cache, dim, cells), None)
+
+
+def _retreat_water_surface(read: Callable[[Cell], Optional[dict]], x: int, y: int, z: int) -> int | None:
+    """Require actual surface water within two blocks of deck height, not a waterlogged block."""
+    for wy in (y - 1, y - 2):
+        name = _covered_block_name(read((x, wy, z)))
+        if name in ("water", "flowing_water"):
+            return wy
+        if name not in _COVERED_AIR:
+            break
+    return None
+
+
+def _platform_swim_lane(
+    ex: "Executor", pos: tuple[float, float, float], deck: Cell, away: tuple[float, float],
+    threat: Sequence[float], cache: Any, dim: str,
+) -> tuple[float, list[float]] | None:
+    px, py, pz = pos
+    fx, fy, fz = deck
+    ux, uz = away
+    yaw = math.atan2(-ux, -uz)
+    lanes = []
+    for turn in (0, math.pi / 6, -math.pi / 6, math.pi / 3, -math.pi / 3):
+        heading = yaw + turn
+        dx, dz = -math.sin(heading), -math.cos(heading)
+        if dx * (px - threat[0]) + dz * (pz - threat[2]) > 0:
+            lanes.append((heading, dx, dz, nav_control._sweep(pos, dx, dz, 5.0)))
+    cols = {col for _, _, _, sweep in lanes for col in sweep}
+    top = math.floor(max(py, fy)) + 2
+    read = _terrain_reader(
+        ex.client, cache, dim, ((x, y, z) for x, z in cols for y in range(fy - 4, top + 1)),
+        reason="孤立水面垫块逃生走廊", need_props=False, opaque=False, prefetch_legacy=True,
+    )
+
+    @memoize
+    def water_column(x: int, z: int) -> tuple[int, int] | None:
+        wy = _retreat_water_surface(read, x, fy, z)
+        if wy is None or any(_covered_block_name(read((x, y, z))) not in _COVERED_AIR
+                             for y in range(wy + 1, top + 1)):
+            return None
+        depth = 1
+        for y in (wy - 1, wy - 2):
+            name = _covered_block_name(read((x, y, z)))
+            if name in ("lava", "flowing_lava", "magma_block", "bubble_column"):
+                return None
+            if name not in ("water", "flowing_water"):
+                break
+            depth += 1
+        return wy, depth
+
+    # The only permitted dry column is the takeoff block under the current footprint.
+    takeoff = {(fx, fz)} & nav_control._sweep(pos)
+    if takeoff and any(_covered_block_name(read((fx, y, fz))) not in _COVERED_AIR
+                       for y in range(max(fy, math.floor(py)), top + 1)):
+        return None
+    best, best_depth = None, 0
+    for heading, dx, dz, sweep in lanes:
+        tx, tz = px + 4.0 * dx, pz + 4.0 * dz
+        water = water_column(math.floor(tx), math.floor(tz))
+        if water is None:
+            continue
+        depth = min(((water_column(x, z) or (0, 0))[1] for x, z in sweep - takeoff), default=0)
+        if depth > best_depth:
+            best, best_depth = (heading, [tx, water[0] + 0.5, tz]), depth
+    return best
+
+
+def _flee_water_platform(
+    ex: "Executor", state: "State", st: dict, cache: Any, dim: str,
+    away: tuple[float, float], threat: Sequence[float] | None,
+) -> Generator[dict, None, bool | None]:
+    """None leaves the caller's original guard/pushback available; never swim blind."""
+    hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+    distance = hostile.get("dist")
+    origin = _valid_vec3(st.get("pos"))
+    if (origin is None or threat is None or not hostile or not is_dry_landing(st)
+            or (_has_shield(state, st) and not (type(distance) in (int, float) and distance <= 5.0))):
+        return None
+    fx, fy, fz = deck = block_cell(origin)
+    footing = (fx, fy - 1, fz)
+    rim = [(fx + dx, fz + dz) for dx, dz in _CARDINALS]
+    read = _terrain_reader(
+        ex.client, cache, dim, chain((footing,), ((x, fy - d, z) for x, z in rim for d in (1, 2))),
+        reason="确认单格干支撑四面环水", need_props=_wet_or_snow_props, opaque=False, prefetch_legacy=True,
+    )
+    floor = read(footing)
+    if not is_safe_solid_floor(floor) or _is_water_cell(floor) or any(
+        _retreat_water_surface(read, x, fy, z) is None for x, z in rim
+    ):
+        return None
+
+    attempted = False
+    scope = state.world_scope()
+    if total_placeable(state):
+        from .encounter import pillar_up
+        from .field import scan_entities
+        from .reach import settle_dry_landing
+
+        mob = hostile
+        if not _valid_vec3(mob.get("pos")):
+            mob = next((row for row in _collect_nearby_hostiles(ex, *origin, hostile)
+                        if row.get("id") == hostile.get("id")), hostile)
+        raised_st = {**st, "pos": (origin[0], origin[1] + 1, origin[2])}
+        # A single block only buys safety if it can reach the existing dry melee-height cutoff.
+        if lower_melee_out_of_reach(state, raised_st, mob) and all(
+            _covered_block_name(read((fx, fy + h, fz))) in _COVERED_AIR for h in range(4)
+        ):
+            attempted = True
+            card_hit("C-830", "单格水台可用一块垫高脱离近战，先尝试干地退路")
+            try:
+                raised = yield from pillar_up(ex, state, height=1)
+            except Replan as err:
+                code, _ = failure(err)
+                if _is_preemption(err) or code not in ("out_of_reach", "missing_item", "protected_region"):
+                    raise
+                yield rec("place", error_code=code, phase="water_platform_pillar")
+                raised = False
+            st = settle_dry_landing(ex, state) if raised else _refresh_status(ex, state)
+            if raised and is_dry_landing(st) and not (st.get("nearest_hostile") or {}).get("pos") and callable(
+                getattr(ex.client, "get_entities", None)
+            ):
+                scan_entities(ex, state, "hostile", radius=14)
+                st = state.snapshot()
+            if (raised and state.world_scope() == scope and is_dry_landing(st)
+                    and has_landing_support(ex.client, st, cache=cache)
+                    and not safety_proximity_hostile(state, st, filter_neutral=False)):
+                return True
+
+    control = nav_control.available(ex)
+    for _ in range(3):
+        pos = _valid_vec3(st.get("pos"))
+        if (pos is None or state.world_scope() != scope or not _water_escape_active(st, dim)
+                or st.get("in_vehicle")):
+            return False
+        wet = bool(st.get("in_water") or st.get("submerged"))
+        if not wet and not is_dry_landing(st):
+            return False
+        lane = _platform_swim_lane(ex, pos, deck, away, threat, cache, dim)
+        if lane is None:
+            return False if attempted else None
+        yaw, target = lane
+        attempted = True
+        if control:
+            card_hit("C-830", "孤立水台无干退路，沿已核验的开阔水面短控撤离")
+            _, code = yield from _control_step(ex, forward=True, sprint=True, jump=wet, yaw=yaw, ms=700)
+            control = code != "unsupported_api"
+            if not control:
+                st = _refresh_status(ex, state)
+                continue  # Revalidate before using the bounded A* fallback.
+        else:
+            card_hit("C-830", "短控不可用，改用有界寻路撤入已核验水面")
+            yield from _move_to_bounded(ex, target, rng=0, timeout=2.2)
+        st = _refresh_status(ex, state)
+        after = _valid_vec3(st.get("pos"))
+        if after is None or state.world_scope() != scope or not _water_escape_active(st, dim):
+            return False
+        current = safety_proximity_hostile(state, st, filter_neutral=False)
+        dist = current.get("dist")
+        moved = math.hypot(after[0] - origin[0], after[2] - origin[2])
+        if ((st.get("in_water") or is_dry_landing(st)) and not st.get("submerged")
+                and moved >= FLEE_MIN_HORIZONTAL_PROGRESS
+                and (not current or (type(dist) in (int, float)
+                     and dist >= effective_hostile_flee_dist(state, bare(current.get("name")))))
+                and not flee_stalled_from_range(origin, distance, st, start_clearance=6.0)):
+            return True  # Escape only; the normal surface intent owns subsequent shore recovery.
+        if (not current or not (st.get("in_water") or st.get("submerged"))
+                or math.hypot(after[0] - pos[0], after[2] - pos[2]) < FLEE_MIN_HORIZONTAL_PROGRESS):
+            return False
+        ux, uz, threat = _resolve_flee_vector(
+            ex, *after, current, cache, dim, state=state, avoid_water=False, in_water=True,
+        )
+        if threat is None:
+            return False
+        away = ux, uz
+    return False
 
 
 def _guard_without_retreat(
@@ -2209,6 +3149,96 @@ def _ranged_los_cells(pos: Sequence[float], threat: Sequence[float]) -> list[Cel
     eye = (pos[0], pos[1] + 1.62, pos[2])
     target = (threat[0], threat[1] + 1.62, threat[2])
     return [cell for cell in voxel_line_cells(eye, target) if cell not in skip]
+
+
+_RANGED_HOLD_WINDOW_S = 15.0
+_RANGED_HOLD_RADIUS = 3.0
+_RANGED_HOLD_CLOSE_DIST = 4.5
+_RANGED_URGENT_DIST = 8.0  # The safety monitor may urgently preempt at or below this distance.
+
+
+@dataclass(frozen=True, slots=True)
+class _RangedHold:
+    origin: tuple[float, float, float]
+    hostile_id: int
+    world: tuple[tuple[str, int, int], int]
+    health: float
+    hurt_at: float
+    hurt_seq: int | None
+    until: float
+    wall: Cell | None = None
+    cooling: bool = False
+
+    def matches(self, state: "State", st: Mapping[str, Any]) -> bool:
+        hostile = st.get("nearest_hostile")
+        return (
+            time.monotonic() < self.until and (state.world_scope(), state.connection_epoch) == self.world
+            and state.last_hurt_at <= self.hurt_at and state.last_hurt_seq == self.hurt_seq
+            and state.hp >= self.health and isinstance(hostile, dict) and hostile.get("id") == self.hostile_id
+            and (pos := _valid_vec3(st.get("pos"))) is not None
+            and math.dist(pos, self.origin) <= _RANGED_HOLD_RADIUS
+        )
+
+
+_ranged_holds: WeakKeyDictionary[State, _RangedHold] = WeakKeyDictionary()
+
+
+def _ranged_hold_hazard(state: "State", st: dict) -> bool:
+    intent = state.safety_intent
+    return (
+        not is_dry_landing(st) or state.get_in_wall() is not None
+        or state.has_contact_fire(st) or bool(state.get_support().get("risk"))
+        or intent == "void_risk" or isinstance(intent, Mapping) and (
+            intent.get("kind") == "void_risk" or intent.get("severity") == "urgent"
+            or intent.get("source") == "hurt_interrupt"
+        )
+    )
+
+
+def _verify_ranged_hold(state: "State", st: dict, client: Any, hold: _RangedHold) -> Cell | None:
+    """Only defer a soft flee with one confirmed shooter and a full block in its current ray."""
+    if not hold.matches(state, st) or _ranged_hold_hazard(state, st):
+        return None
+    hostile = st["nearest_hostile"]
+    name = bare(hostile.get("name")).strip().lower()
+    dist = hostile.get("dist")
+    if name not in _RANGED_HOSTILES or type(dist) not in (int, float) or not math.isfinite(dist):
+        return None
+    flee_dist = effective_hostile_flee_dist(state, name)
+    if (not _RANGED_HOLD_CLOSE_DIST < dist < max(flee_dist, _RANGED_URGENT_DIST)
+            or not callable(get_entities := getattr(client, "get_entities", None))):
+        return None
+    pos = st["pos"]
+    if hold.cooling and block_cell(pos) != block_cell(hold.origin):
+        return None
+    try:
+        kwargs = {"timeout": 2.0} if isinstance(client, Client) else {}
+        nearby = get_entities(radius=max(12.0, flee_dist), types=["hostile"], **kwargs).get("entities")
+        if (not isinstance(nearby, list) or len(nearby) != 1 or not isinstance(mob := nearby[0], dict)
+                or mob.get("id") != hold.hostile_id or (threat := _valid_vec3(mob.get("pos"))) is None
+                or math.dist(pos, threat) <= _RANGED_HOLD_CLOSE_DIST):
+            return None
+        ray = _ranged_los_cells(pos, threat)
+        walls = ray if hold.wall is None else ((hold.wall,) if hold.wall in ray else ())
+        wall = next((cell for cell in walls if bare(get_block_snapshot(
+            client, cell, force=True, dimension=hold.world[0][0],
+        ).get("name")) in SOLID_SUPPORT), None)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return None
+    latest = state.st
+    return wall if latest.get("pos") == pos and hold.matches(state, latest) and not _ranged_hold_hazard(state, latest) else None
+
+
+def ranged_hold_isolated(state: "State", st: dict, client: Any) -> bool:
+    hold = _ranged_holds.get(state)
+    if hold is None or not hold.cooling:
+        return False
+    if _verify_ranged_hold(state, st, client, hold) is not None:
+        return True
+    _ranged_holds.pop(state, None)
+    return False
 
 
 def _sprint_yaw_probe_cells(
@@ -2566,6 +3596,27 @@ def _fast_breach_name(name: str, has_pick: bool) -> bool:
     return False
 
 
+def _avoids_recent_seal(state: "State", *cells: Cell) -> bool:
+    seal = protected_tunnel_seal(state)
+    if seal is not None and any(cell in cells for cell in seal.cells):
+        card_hit("C-849", "撤退候选会经过或拆到近期封道，改搜其他出口")
+        return False
+    return True
+
+
+def _retreat_crosses_recent_seal(state: "State", start: Sequence[float], end: Sequence[float]) -> bool:
+    seal = protected_tunnel_seal(state)
+    if seal is None:
+        return False
+    cells = seal.cells
+    for dy in (0, 1):
+        ray = voxel_line_cells((start[0], start[1] + dy, start[2]), (end[0], end[1] + dy, end[2]))
+        if any(cell in cells for cell in islice(ray, 1, None)):
+            card_hit("C-849", "盲向长撤会穿过近期封道，改用近场退路")
+            return True
+    return False
+
+
 def _find_dry_pocket_breach_cell(
     ex: "Executor",
     st: dict,
@@ -2624,6 +3675,8 @@ def _find_dry_pocket_breach_cell(
         align = dx * ax + dz * az
         if not is_clear_space(h_blk):
             continue
+        if not _avoids_recent_seal(state, foot_cell, head_cell, under_cell):
+            continue
         # 优先 A：挖掉脚部 1 格即成 2 格高平步门洞（如自封的圆石/泥土墙）
         if _is_fast_breachable(foot_dig := dig_evidence(foot_cell, f_blk), has_pick):
             soft_bonus = 2.0 if _is_soft_overhang(bare(foot_dig.get("name"))) else 0.0
@@ -2631,6 +3684,7 @@ def _find_dry_pocket_breach_cell(
         # 次选 B：脚部为 1 格台阶、中间空、头顶 y+2 顶石卡头 -> 挖掉 y+2 即可一步上台阶
         elif (
             _is_solid_wall_block(f_blk)
+            and _avoids_recent_seal(state, ceil_cell)
             and _is_fast_breachable(ceil_dig := dig_evidence(ceil_cell, c_blk), has_pick)
         ):
             soft_bonus = 2.0 if _is_soft_overhang(bare(ceil_dig.get("name"))) else 0.0
@@ -2659,6 +3713,8 @@ def _dig_breach_cell(
                 latest = _read_dig_block(cache, ex.client, breach_cell, dim)
                 if not _is_fast_breachable(latest, True) or bare(latest.get("name")) != bname:
                     return False
+    if not _avoids_recent_seal(state, breach_cell):
+        return False
     breach_pos = list(breach_cell)
     return (yield from _exec_step(
         "dig",
@@ -2728,6 +3784,16 @@ def _find_soft_bank_dig_cell(
     return loose_notch
 
 
+def _tunnel_mouth(
+    pos: tuple[float, float, float], threat: tuple[float, float, float],
+) -> tuple[Cell, Cell, Cell]:
+    x, y, z = block_cell(pos)
+    hx, hz = threat[0] - pos[0], threat[2] - pos[2]
+    dx, dz = ((1 if hx > 0 else -1), 0) if abs(hx) >= abs(hz) else (0, (1 if hz > 0 else -1))
+    x, z = x + dx, z + dz
+    return (x, y, z), (x - dz, y, z + dx), (x + dz, y, z - dx)
+
+
 def _try_seal_underground_tunnel(
     ex: "Executor", state: "State", st: dict, h_pos: Optional[list[float]], cache: Any, dim: str,
 ) -> Generator[dict, None, bool]:
@@ -2735,18 +3801,14 @@ def _try_seal_underground_tunnel(
     hp = _valid_vec3(h_pos)
     if p is None or hp is None:
         return False
-    px, py, pz = p
-    fx, fy, fz = block_cell([px, py, pz])
-
-    hx, hz = hp[0] - px, hp[2] - pz
-    d = math.hypot(hx, hz)
-    dx, dz = ((1 if hx > 0 else -1), 0) if abs(hx) >= abs(hz) else (0, (1 if hz > 0 else -1))
-    foot_cell, head_cell = (fx + dx, fy, fz + dz), (fx + dx, fy + 1, fz + dz)
-    left = (fx + dx - dz, fz + dz + dx)
-    right = (fx + dx + dz, fz + dz - dx)
-    roof = ((fx, fy + 2, fz), (fx, fy + 3, fz)) if py >= 58.0 else ()
-    cross_section = (foot_cell, head_cell, (left[0], fy, left[1]), (left[0], fy + 1, left[1]),
-                     (right[0], fy, right[1]), (right[0], fy + 1, right[1]))
+    fx, fy, fz = block_cell(p)
+    foot_cell, left, right = _tunnel_mouth(p, hp)
+    x, y, z = foot_cell
+    head_cell = (x, y + 1, z)
+    d = math.hypot(hp[0] - p[0], hp[2] - p[2])
+    roof = ((fx, fy + 2, fz), (fx, fy + 3, fz)) if p[1] >= 58.0 else ()
+    cross_section = (foot_cell, head_cell, left, (left[0], fy + 1, left[2]),
+                     right, (right[0], fy + 1, right[2]))
     read = _terrain_reader(ex.client, cache, dim, chain(roof, cross_section if 1.5 <= d <= 10.0 else ()),
                            reason="封道洞顶、横截面与两侧实墙", need_props=_snow_props)
     if roof and not any(_is_solid_wall_block(read(cell)) for cell in roof):
@@ -2767,10 +3829,16 @@ def _try_seal_underground_tunnel(
     if not (foot_blk and head_blk and is_clear_space(foot_blk) and is_clear_space(head_blk)):
         return False
 
-    left_solid = any(_is_solid_wall_block(read((left[0], y, left[1]))) for y in (fy, fy + 1))
-    right_solid = any(_is_solid_wall_block(read((right[0], y, right[1]))) for y in (fy, fy + 1))
+    left_solid = any(_is_solid_wall_block(read((left[0], y, left[2]))) for y in (fy, fy + 1))
+    right_solid = any(_is_solid_wall_block(read((right[0], y, right[2]))) for y in (fy, fy + 1))
     if not (left_solid and right_solid):
         return False
+
+    nearest = st.get("nearest_hostile") or {}
+    hostile_id = nearest.get("id")
+    world = (state.world_scope(), state.connection_epoch)
+    hurt_at, hurt_seq = state.last_hurt_at, state.last_hurt_seq
+    health = st.get("health", 20.0)
 
     placed = 0
     for cell in (foot_cell, head_cell):
@@ -2802,7 +3870,11 @@ def _try_seal_underground_tunnel(
         st_next = _refresh_status(ex, state)
         if st_next.get("pos"):
             st = st_next
-    return placed >= 2
+    if placed < 2:
+        return False
+    if type(hostile_id) is int and type(health) in (int, float):
+        state.tunnel_seal = TunnelSeal(foot_cell, (fx, fy, fz), hostile_id, world, hurt_at, hurt_seq, health)
+    return True
 
 
 def _find_skeleton_cover_cell(
@@ -2967,6 +4039,8 @@ def _try_climb_ranged_pit(
 
     def stand(cell: Cell) -> Generator[dict, None, bool]:
         x, y, z = cell
+        if not _avoids_recent_seal(state, cell, (x, y + 1, z), (x, y - 1, z)):
+            return False
         if not _is_dry_standable(cache, ex.client, cell, dim, fresh=has_terrain_view(ex.client)):
             return False
         target = [x + 0.5, float(y), z + 0.5]
@@ -2994,6 +4068,8 @@ def _try_climb_ranged_pit(
                 rim = (rx, fy + rise, rz)
                 if not _is_dry_standable(cache, ex.client, rim, dim, read=block):
                     continue
+                if not _avoids_recent_seal(state, rim, (rx, fy + rise + 1, rz), (rx, fy + rise - 1, rz)):
+                    continue
                 if distance == 2 and rise == 2:
                     # 有一步台阶但被单格墙/顶卡住：只拆一格，随后踏上已知安全的坑沿。
                     first = (nx, fy + 1, nz)
@@ -3002,6 +4078,7 @@ def _try_climb_ranged_pit(
                         dig = head if clear(first) and not clear(head) else first if clear(head) and not clear(first) else None
                         if (
                             dig is not None
+                            and _avoids_recent_seal(state, first, head, (nx, fy, nz))
                             and _is_fast_breachable(_read_dig_block(cache, ex.client, dig, dim),
                                                     bool(best_pickaxe(state)))
                             and can_reach_block(ex, st, dig)
@@ -3025,7 +4102,8 @@ def _try_climb_ranged_pit(
                     added: set[Cell] = set()
                     plan: list[tuple[Cell, list[list[int]]]] = []
                     for x, y, z in steps:
-                        if not all(clear((x, y + dy, z)) for dy in (0, 1, 2)):
+                        if (not _avoids_recent_seal(state, (x, y, z), (x, y + 1, z), (x, y - 1, z))
+                                or not all(clear((x, y + dy, z)) for dy in (0, 1, 2))):
                             break
                         column = []
                         for by in range(y - 1, fy - 2, -1):
@@ -3286,7 +4364,8 @@ def _pick_melee_exit(
 
 def _flee_close_melee(
     ex: "Executor", state: "State", st: dict, cache: Any, dim: str,
-) -> Generator[dict, None, bool]:
+) -> Generator[dict, None, bool | None]:
+    """Return None on confirmed death, False when another escape route may be tried."""
     if not nav_control.available(ex):
         return False
     stalls = 0
@@ -3336,7 +4415,7 @@ def _flee_close_melee(
         yield rec("control", result, yaw=yaw, ms=ms, reason="melee_recovery" if recover else "melee_flee")
         interrupted = result.get("interrupted_by")
         if interrupted == "death":
-            return False
+            return None
         if interrupted == "stop":
             raise Replan("近战撤离被抢占") from ApiError("interrupted", "stop")
 
@@ -3363,24 +4442,305 @@ def _flee_close_melee(
     return False
 
 
+def _try_melee_water_retreat(
+    ex: "Executor", state: "State", st: dict, threat: Sequence[float],
+    distance: float, cache: Any, dim: str,
+) -> Generator[dict, None, bool]:
+    """Walk off a blocked bank into an observed open lane, not into unknown water."""
+    pos = _valid_vec3(st.get("pos"))
+    scan = getattr(ex.client, "get_entities", None)
+    if (pos is None or st.get("on_ground") is not True or not nav_control.available(ex)
+            or not callable(scan) or st.get("on_fire") or st.get("in_vehicle")):
+        return False
+    px, _, pz = pos
+    fx, fy, fz = block_cell(pos)
+    origin = (fx, fz)
+    # 600ms of walking cannot cover three blocks on normal ground; check the full swept body.
+    sweeps = [(dx, dz, nav_control._sweep(pos, dx, dz, 3.0, half_width=_OBSERVED_HALF_WIDTH) - {origin})
+              for dx, dz in _CARDINALS if dx * (px - threat[0]) + dz * (pz - threat[2]) > 0]
+    read = _terrain_reader(
+        ex.client, cache, dim, ((x, y, z) for _, _, cols in sweeps for x, z in cols for y in range(fy - 1, fy + 2)),
+        reason="近战走投无路时核验临水短撤通道", need_props=_wet_or_snow_props, opaque=False,
+    )
+
+    def open_water_column(x: int, z: int) -> bool:
+        feet, floor = read((x, fy, z)), read((x, fy - 1, z))
+        feet_water = bare((feet or {}).get("name")) in ("water", "flowing_water")
+        floor_water = bare((floor or {}).get("name")) in ("water", "flowing_water")
+        return ((feet_water and (floor_water or is_safe_solid_floor(floor))
+                 or floor_water and _dry_shore_space(feet))
+                and _dry_shore_space(read((x, fy + 1, z))))
+
+    lanes = [(dx, dz) for dx, dz, cols in sweeps if all(open_water_column(x, z) for x, z in cols)]
+    if not lanes:
+        return False
+    try:
+        observed = scan(radius=12, types=["hostile"])
+    except ApiError as error:
+        if error.kind == FATAL:
+            raise
+        return False
+    entities = observed.get("entities") if isinstance(observed, Mapping) else None
+    if not isinstance(entities, list):
+        return False
+    threats = [(float(threat[0]), float(threat[2]))]
+    for entity in entities:
+        if not isinstance(entity, dict):
+            return False
+        name = bare(entity.get("name")).strip().lower()
+        point = _valid_vec3(entity.get("pos"))
+        if point is None or not name or name in _RANGED_HOSTILES or name in ("drowned", "creeper"):
+            return False
+        threats.append((point[0], point[2]))
+    for dx, dz in lanes:
+        if any(dx * (x - px) + dz * (z - pz) > 0 or math.hypot(x - px - dx, z - pz - dz) < 3.5
+               for x, z in threats):
+            continue
+        scope = state.world_scope()
+        yaw = math.atan2(-dx, -dz)
+        card_hit("C-825", "低血近战无干地退路，走入已核验且远离近敌的开阔水道")
+        result = ex.control(forward=True, yaw=yaw, ms=600, stop_on=("death",))
+        yield rec("control", result, yaw=yaw, ms=600, reason="melee_water_retreat")
+        if result.get("interrupted_by") == "stop":
+            raise Replan("临水近战撤离被抢占") from ApiError("interrupted", "stop")
+        if result.get("interrupted_by") == "death":
+            return False
+        after = _refresh_status(ex, state)
+        return (state.world_scope() == scope and after.get("alive") is not False
+                and after.get("in_water") and not after.get("submerged") and not after.get("in_lava")
+                and (not safety_proximity_hostile(state, after, filter_neutral=False)
+                     or short_range_flee_confirmed(pos, distance, after, min_moved=1.5)))
+    return False
+
+
+def _melee_pushback_cover(
+    ex: "Executor", state: "State", pos: tuple[float, float, float],
+    hostile: dict, cache: Any, dim: str,
+) -> bool:
+    x, y, z = block_cell(pos)
+    rim = [(x + dx, y, z + dz) for dx, dz in _CARDINALS]
+    roof = ((x, y + 2, z), (x, y + 3, z))
+    threat = _valid_vec3(hostile.get("pos"))
+    if threat is None:
+        threat = next((_valid_vec3(row["pos"]) for row in
+                       _collect_nearby_hostiles(ex, *pos, hostile, radius=4)
+                       if row.get("id") == hostile["id"]), None)
+    mouth = _tunnel_mouth(pos, threat) if threat and (threat[0], threat[2]) != (pos[0], pos[2]) else None
+    cells = [*roof, *((a, b + dy, c) for a, b, c in rim for dy in (0, 1))]
+    if mouth:
+        foot, left, right = mouth
+        a, b, c = foot
+        head = (a, b + 1, c)
+        shell = ((a, b - 1, c), (a, b + 2, c), left, (left[0], b + 1, left[2]),
+                 right, (right[0], b + 1, right[2]))
+        cells.extend((foot, head, *shell))
+    read = _terrain_reader(ex.client, cache, dim, cells, reason="近战单击前核验四向墙或可封断面")
+
+    def full(cell: Cell) -> bool:
+        return bare((read(cell) or {}).get("name")) in SOLID_SUPPORT
+
+    if all(full(cell) or full((cell[0], y + 1, cell[2])) for cell in rim):
+        return True
+    if (mouth and total_placeable(state) >= 2 and full(roof[0])
+            and all(full(cell) for cell in shell) and _dry_shore_space(read(foot)) and _dry_shore_space(read(head))
+            and not any(is_protected_cell(cell) for cell in (foot, head))):
+        return True
+    if any(_is_solid_wall_block(read(cell)) for cell in roof):
+        card_hit("C-910", "头顶有方块但没有四向实墙或可封矿道，跳过站桩单击")
+    return False
+
+
+def _melee_attempt_cooling(
+    attempts: WeakKeyDictionary[State, _MeleeAttempt], state: "State",
+    entity_id: int, pos: tuple[float, float, float],
+) -> bool:
+    prev = attempts.get(state)
+    return (prev is not None and prev.entity_id == entity_id and time.monotonic() < prev.until
+            and prev.world == (state.world_scope(), state.connection_epoch)
+            and (block_cell(prev.pos) == block_cell(pos) or math.dist(prev.pos, pos) <= 1.0))
+
+
+def _melee_fallback_attack(
+    ex: "Executor", state: "State", entity_id: int, pos: tuple[float, float, float],
+    attempts: WeakKeyDictionary[State, _MeleeAttempt], *, weapon: str | None = None,
+) -> Generator[dict, None, bool]:
+    world = state.world_scope(), state.connection_epoch
+    reason = "melee_counterattack" if weapon else "melee_pushback"
+    try:
+        result = ex.attack(
+            entity_id, timeout_ms=2600 if weapon else 500, max_hits=4 if weapon else 1, chase=False,
+            weapon=weapon, stop_on=("hurt", "death") if weapon else ("death",),
+        )
+    except Replan as err:
+        if _is_preemption(err):
+            raise
+        yield rec("attack", entity_id=entity_id, error_code=failure(err)[0], reason=reason)
+        return False
+    finally:
+        attempts[state] = _MeleeAttempt(world, entity_id, pos, time.monotonic() + _MELEE_RETRY_S)
+    yield rec("attack", result, entity_id=entity_id, reason=reason)
+    if result.get("interrupted_by") == "stop":
+        raise Replan("近战兜底被抢占") from ApiError("interrupted", "stop")
+    return result.get("interrupted_by") != "death"
+
+
+def _try_melee_pushback(
+    ex: "Executor", state: "State", st: dict, hostile: dict, entity_id: int, cache: Any, dim: str,
+) -> Generator[dict, None, bool | None]:
+    """None declines the route; False is an attempted but unconfirmed escape."""
+    pos = _valid_vec3(st.get("pos"))
+    if pos is None:
+        return None
+    if _melee_attempt_cooling(_pushback_attempts, state, entity_id, pos):
+        card_hit("C-910", "同一敌怪及站位的击退未脱险，冷却内不再单击")
+        return None
+    if not _melee_pushback_cover(ex, state, pos, hostile, cache, dim):
+        return None
+
+    card_hit("C-650", "封闭矿道短撤和封道均未成，原地单击后复查封道距离")
+    if not (yield from _melee_fallback_attack(ex, state, entity_id, pos, _pushback_attempts)):
+        return False
+    st = _refresh_status(ex, state)
+    pos = _valid_vec3(st.get("pos"))
+    if (pos is None or st.get("alive") is False or any(st.get(f) for f in ("in_water", "submerged", "in_lava"))
+            or _pushback_attempts[state].world != (state.world_scope(), state.connection_epoch)):
+        return False
+    hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+    if hostile and hostile.get("id") != entity_id:
+        return False
+    if hostile:
+        _, _, h_pos = _resolve_flee_vector(ex, *pos, hostile, cache, dim, state=state)
+        if not (yield from _try_seal_underground_tunnel(ex, state, st, h_pos, cache, dim)):
+            attempt = _pushback_attempts[state]
+            _pushback_attempts[state] = replace(attempt, until=time.monotonic() + _MELEE_RETRY_S)
+            return False
+    _pushback_attempts.pop(state, None)
+    return True
+
+
+def _counterattack_hostile(
+    ex: "Executor", state: "State", st: dict, entity_id: int, cache: Any, dim: str,
+) -> Generator[dict, None, bool]:
+    """When close retreat fails, a winning sword fight may clear the foe without chasing."""
+    from .combat_eval import evaluate_combat_power, observe_nearby_hostiles
+
+    pos, hp = _valid_vec3(st.get("pos")), st.get("health")
+    if (pos is None or type(hp) not in (int, float) or hp < 10.0 or state.in_safe_mode
+            or any(st.get(flag) for flag in ("on_fire", "in_vehicle"))):
+        return False
+    if _melee_attempt_cooling(_counterattack_attempts, state, entity_id, pos):
+        card_hit("C-910", "同一敌怪与站位的剑击未脱险，冷却内不再连派")
+        return False
+    try:
+        hostiles = observe_nearby_hostiles(ex, state, radius=16.0, require_entities=True)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return False
+    if len(hostiles) != 1 or hostiles[0].get("id") != entity_id or hostiles[0]["dist"] >= 3.2:
+        return False
+    power = evaluate_combat_power(state, hostiles)
+    weapon = power.best_weapon
+    if not weapon or not weapon.endswith("_sword") or power.force_flee or power.win_ratio < 1.25:
+        return False
+    card_hit("C-910", "无已核验短撤且单击不可用，战力占优时改用有界剑击，不追击")
+    if not (yield from _melee_fallback_attack(ex, state, entity_id, pos, _counterattack_attempts, weapon=weapon)):
+        return False
+    after = _refresh_status(ex, state)
+    if (after.get("alive") is False or any(after.get(f) for f in ("in_water", "submerged", "in_lava"))
+            or _counterattack_attempts[state].world != (state.world_scope(), state.connection_epoch)):
+        return False
+    remaining = safety_proximity_hostile(state, after, filter_neutral=False)
+    if not remaining:
+        _counterattack_attempts.pop(state, None)
+        return True
+    dist = remaining.get("dist")
+    if remaining.get("id") == entity_id and type(dist) in (int, float) and dist > hostiles[0]["dist"] + 0.35:
+        # Observed knockback can open a previously blocked escape lane; a swing receipt cannot.
+        return (yield from _flee_close_melee(ex, state, after, cache, dim)) is True
+    return False
+
+
+def _midrange_creeper_route(state: "State", st: dict) -> _CreeperRoute | None:
+    if any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle")):
+        return None
+    mob = st.get("nearest_hostile") or {}
+    dist = mob.get("dist")
+    if (bare(mob.get("name")) == "creeper" and type(mob.get("id")) is int
+            and isinstance(dist, (int, float)) and 6.5 <= dist < 8.5):
+        return state.world_scope(), state.connection_epoch, mob["id"]
+    return None
+
+
+def _skip_timed_out_tunnel(
+    state: "State", route: _CreeperRoute | None, origin: tuple[float, float, float],
+) -> bool:
+    previous = _tunnel_timeouts.get(state)
+    if previous is None:
+        return False
+    if (previous.route == route and time.monotonic() < previous.until
+            and math.dist(origin, previous.origin) <= _TUNNEL_TIMEOUT_RADIUS):
+        return True
+    _tunnel_timeouts.pop(state, None)
+    return False
+
+
+def _remember_tunnel_timeout(
+    ex: "Executor", state: "State", cache: Any, dim: str, route: _CreeperRoute, origin: tuple[float, float, float],
+) -> None:
+    # Don't penalize a timeout on open ground; require an observed ceiling at the launch point.
+    x, y, z = block_cell(origin)
+    roof = ((x, y + 2, z), (x, y + 3, z))
+    read = _terrain_reader(ex.client, cache, dim, roof, reason="长撤超时后核对矿道顶板", need_props=_snow_props)
+    if any(_is_solid_wall_block(read(cell)) for cell in roof):
+        _tunnel_timeouts[state] = _TunnelTimeout(route, origin, time.monotonic() + _TUNNEL_TIMEOUT_WINDOW_S)
+
+
 def _flee_hostile(
     ex: "Executor", state: "State", *, protected_steps: Optional[set[Cell]] = None,
+    landing_recovery: bool = False,
 ) -> Generator[dict, None, bool]:
     st = _refresh_status(ex, state)
-    pos = st.get("pos")
-    if not pos or len(pos) < 3:
+    start_pos = _valid_vec3(st.get("pos"))
+    if start_pos is None or st.get("alive") is False:
         return False
-    px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
-    start_pos = (px, py, pz)
+    px, py, pz = start_pos
     dim = str(st.get("dimension") or "overworld")
     cache = voxel_cache_for(state)
 
-    hostile = safety_proximity_hostile(state, st, filter_neutral=False)
-    h_name = bare(hostile.get("name")).strip().lower() if isinstance(hostile, dict) else ""
-    h_dist_raw = hostile.get("dist") if isinstance(hostile, dict) else None
-    h_dist = float(h_dist_raw) if isinstance(h_dist_raw, (int, float)) and not isinstance(h_dist_raw, bool) else 99.0
-    is_creeper = h_name == "creeper"
-    start_clearance = flee_progress_start_dist(state, h_name)
+    close_failed = False
+    while True:
+        hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+        h_name = bare(hostile.get("name")).strip().lower()
+        dist_now = hostile.get("dist")
+        h_dist = float(dist_now) if isinstance(dist_now, (int, float)) and not isinstance(dist_now, bool) else 99.0
+        is_creeper = h_name == "creeper"
+        recent_hurt = state.get_recent_hurt(max_age_s=6.0) if hasattr(state, "get_recent_hurt") else None
+        hurt_source = str((recent_hurt or {}).get("source") or "").strip().lower()
+        hurt_entity = (recent_hurt or {}).get("source_entity")
+        hurt_name = bare(hurt_entity.get("name")).strip().lower() if isinstance(hurt_entity, dict) else ""
+        is_ranged = h_name in _RANGED_HOSTILES or hurt_source in ("arrow", "trident") or hurt_name in _RANGED_HOSTILES
+        if close_failed:
+            break
+        h_dist_raw = dist_now
+        start_clearance = flee_progress_start_dist(state, h_name)
+        hp = st.get("health")
+        hp_risk = getattr(getattr(state, "config", None), "hp_risk", 14.0)
+        if not (h_name and not (is_ranged or is_creeper) and h_dist <= 6.0
+                and isinstance(hp, (int, float)) and hp < hp_risk
+                and not (st.get("in_water") or st.get("submerged") or st.get("in_lava"))):
+            break
+        escaped = yield from _flee_close_melee(ex, state, st, cache, dim)
+        if escaped is not False:
+            return escaped is True
+        st = _refresh_status(ex, state)
+        pos = _valid_vec3(st.get("pos"))
+        if (pos is None or st.get("alive") is False or st.get("in_lava")
+                or str(st.get("dimension") or "overworld") != dim):
+            return False
+        px, py, pz = pos
+        close_failed = True
+        card_hit("C-650", "残血近战短撤未完成，按最新站位和威胁继续走原脱险兜底")
 
     def retreat_progress_ok(current: Mapping[str, Any]) -> bool:
         if flee_stalled_from_range(start_pos, h_dist_raw, current, start_clearance=start_clearance):
@@ -3388,12 +4748,6 @@ def _flee_hostile(
             return False
         return True
 
-    recent_hurt_info = state.get_recent_hurt(max_age_s=6.0) if hasattr(state, "get_recent_hurt") else None
-    hurt_src_now = str(recent_hurt_info.get("source") or "").strip().lower() if isinstance(recent_hurt_info, dict) else ""
-    hurt_ent_now = recent_hurt_info.get("source_entity") if isinstance(recent_hurt_info, dict) and isinstance(recent_hurt_info.get("source_entity"), dict) else {}
-    hurt_ent_name = bare(hurt_ent_now.get("name")).strip().lower() if hurt_ent_now else ""
-    recent_hurt_ranged = hurt_src_now in ("arrow", "trident") or hurt_ent_name in _RANGED_HOSTILES
-    is_ranged = (h_name in _RANGED_HOSTILES) or recent_hurt_ranged
     ranged_stalls = 0
 
     def note_ranged_control(ok: bool, before: tuple[float, float, float], after: Any) -> None:
@@ -3402,22 +4756,35 @@ def _flee_hostile(
             p = _valid_vec3(after) if ok else None
             ranged_stalls = ranged_stalls + 1 if p and math.hypot(p[0] - before[0], p[2] - before[2]) < 0.35 else 0
 
-    hp = st.get("health")
-    hp_risk = getattr(getattr(state, "config", None), "hp_risk", 14.0)
-    if (h_name and not (is_ranged or is_creeper) and h_dist <= 6.0
-            and isinstance(hp, (int, float)) and hp < hp_risk
-            and not (st.get("in_water") or st.get("submerged") or st.get("in_lava"))):
-        return (yield from _flee_close_melee(ex, state, st, cache, dim))
-
     # 无敌对生物时的 void_risk 脱险：禁止执行盲目 12 格 move_to + 悬崖疾跑跳，仅就近踏上已确认实心干地
     if (not (st.get("in_water") or st.get("submerged")) and not hostile
             and not any(not lower_melee_out_of_reach(state, st, ent) for ent in
                         _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=18))):
-        fx, fy, fz = block_cell([px, py, pz])
-        under = terrain_block(ex.client, (fx, fy - 1, fz), cache=cache, dimension=dim,
-                              reason="坠落风险下当前支撑", need_props=_snow_props, opaque=False)
-        if st.get("on_ground") is True and under is not None and is_safe_solid_floor(under):
-            return True
+        if st.get("on_ground") is True and has_landing_support(ex.client, st, cache=cache):
+            if landing_recovery:
+                if not is_dry_landing(st):
+                    return False
+                card_hit("C-723", "坠落抢占后已踩稳干地，不再强制外迁")
+                return True
+            if st.get("in_vehicle") or st.get("in_lava") or st.get("on_fire") or state.is_in_sealed_shelter():
+                return False
+            dest = _find_dry_shore(
+                ex, st, cache, dim, set(), max_radius=3, min_horizontal=FLEE_RELOCATE_MIN_HORIZONTAL + 0.15,
+            )
+            if dest is None:
+                return False
+            scope = state.world_scope()
+            card_hit("C-630", "无敌怪且脚下已安全，尝试短距移到另一处已核实的干地")
+            target = [dest[0] + 0.5, float(dest[1]), dest[2] + 0.5]
+            if not (yield from _move_to_bounded(
+                ex, target, rng=0, timeout=4.0, stop_on=("hurt", "death"), purpose="flee_relocate",
+            )):
+                card_hit("C-900", "无敌怪短距外迁移动失败，交回逃生兜底")
+                return False
+            after = _refresh_status(ex, state)
+            return (state.world_scope() == scope and after.get("alive") is not False
+                    and after.get("on_ground") is True
+                    and not any(after.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle")))
         safe_ground = _find_dry_shore(ex, st, cache, dim, set())
         if safe_ground is not None:
             # 必须使用 rng=0 真正踏上该实心安全格；rng=1 会在角色仍悬空于相邻 4 格坑口上方（距中心 1.0m）时 30ms 误报到达导致坠死
@@ -3557,6 +4924,31 @@ def _flee_hostile(
         sealed = yield from _try_seal_underground_tunnel(ex, state, st, h_pos, cache, dim)
         if sealed:
             return True
+        if close_failed and not (is_ranged or is_creeper or in_water_init):
+            island_escape = yield from _flee_water_platform(ex, state, st, cache, dim, (ux, uz), h_pos)
+            if island_escape is not None:
+                return island_escape
+            # The close route exhausted its guarded exits. Don't retry with blind sprint/A*.
+            if (h_name and h_name != "drowned" and h_dist <= 6.0 and h_pos is not None
+                    and (yield from _try_melee_water_retreat(ex, state, st, h_pos, h_dist, cache, dim))):
+                return True
+            if h_dist < 3.2 and type(entity_id := hostile.get("id")) is int:
+                st = _refresh_status(ex, state)
+                if (st.get("alive") is False or str(st.get("dimension") or "overworld") != dim
+                        or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava"))):
+                    return False
+                hostile = safety_proximity_hostile(state, st, filter_neutral=False)
+                if not hostile:
+                    return True
+                dist = hostile.get("dist")
+                if hostile.get("id") != entity_id or type(dist) not in (int, float) or not (0 <= dist < 3.2):
+                    return False
+                if dist < 2.5:
+                    pushed = yield from _try_melee_pushback(ex, state, st, hostile, entity_id, cache, dim)
+                    if pushed is not None:
+                        return pushed
+                return (yield from _counterattack_hostile(ex, state, st, entity_id, cache, dim))
+            return False
         hp_raw = st.get("health", 20)
         hp_val = float(hp_raw) if isinstance(hp_raw, (int, float)) and not isinstance(hp_raw, bool) else 20.0
         hp_risk = float(getattr(getattr(state, "config", None), "hp_risk", 14.0) or 14.0)
@@ -3564,14 +4956,27 @@ def _flee_hostile(
             already_los_blocked = bool(
                 h_pos is not None and _is_ranged_los_blocked(ex, px, py, pz, h_pos, cache, dim)
             )
-            # 若刚建完挡箭墙或已处于实心掩体后方（射界已切断且 18 格内所有敌怪均 >=4.5 格尚不能瞬间贴脸），
-            # 沿背敌避墙安全轴带跳疾跑退离；若被角落/墙体/隐形边界卡住导致位移 <0.5 格，记录受阻朝向并落入反半球换向逻辑。
-            all_hostiles_far = h_dist >= 4.5 and all(
-                math.hypot(px - float(ep[0]), pz - float(ep[2])) >= 4.5
+            # Existing cover buys one local retreat, not repeated sidesteps against the same shooter.
+            all_hostiles_far = h_dist >= _RANGED_HOLD_CLOSE_DIST and all(
+                math.hypot(px - float(ep[0]), pz - float(ep[2])) >= _RANGED_HOLD_CLOSE_DIST
                 for ent in _collect_nearby_hostiles(ex, px, py, pz, hostile, radius=10)
                 if (ep := _valid_vec3(ent.get("pos"))) is not None
             )
-            if already_los_blocked and all_hostiles_far:
+            hold = _ranged_holds.get(state) if already_los_blocked and all_hostiles_far else None
+            repeated_hold = hold is not None and hold.matches(state, st)
+            if repeated_hold:
+                card_hit("C-774", "同一实心掩体附近仍有同一射手，跳过重复的短冲")
+                if (wall := _verify_ranged_hold(state, st, ex.client, hold)) is not None:
+                    if not hold.cooling:
+                        _ranged_holds[state] = replace(
+                            hold, origin=(px, py, pz), wall=wall, cooling=True,
+                            until=time.monotonic() + _RANGED_HOLD_WINDOW_S,
+                        )
+                        card_hit("C-774", "复核同一射手仍被实墙隔开，短时让出逃生调度")
+                        if h_dist <= _RANGED_URGENT_DIST:
+                            card_hit("C-834", "8 格内同一射手仍被实墙隔开，阻止再次掩体短冲")
+                    raise Replan("实心掩体仍隔开同一远程敌怪，短时退避复查")
+            if already_los_blocked and all_hostiles_far and not repeated_hold:
                 hold_pref_yaw = (
                     _pick_alternate_escape_yaw(
                         ex, px, py, pz, ux, uz, cache, dim,
@@ -3587,9 +4992,14 @@ def _flee_hostile(
                     hostile_dir=(-ux, -uz) if h_pos is not None else None,
                 )
                 if safe_hold_yaw is not None:
+                    entity_id = hostile.get("id")
+                    hold = _RangedHold(
+                        (px, py, pz), entity_id, (state.world_scope(), state.connection_epoch),
+                        state.hp, state.last_hurt_at, state.last_hurt_seq, time.monotonic() + _RANGED_HOLD_WINDOW_S,
+                    ) if h_name in _RANGED_HOSTILES and type(entity_id) is int else None
                     ok_hold, _ = yield from _control_step(
                         ex,
-                        record_extra={"skeleton_cover": True},
+                        record_extra={"skeleton_cover": True, "ranged_hold": True},
                         forward=True,
                         sprint=True,
                         jump=(not zero_stall) or _needs_step_jump(ex, px, py, pz, safe_hold_yaw, cache, dim),
@@ -3600,11 +5010,30 @@ def _flee_hostile(
                     note_ranged_control(ok_hold, (px, py, pz), st_hold.get("pos"))
                     if st_hold.get("alive") is False:
                         return False
-                    hp_after = st_hold.get("pos") or [px, py, pz]
-                    moved_hold_xz = math.hypot(float(hp_after[0]) - px, float(hp_after[2]) - pz)
+                    hp_after = _valid_vec3(st_hold.get("pos")) or (px, py, pz)
+                    moved_hold_xz = math.hypot(hp_after[0] - px, hp_after[2] - pz)
                     if moved_hold_xz >= 0.5:
-                        return True
-                    px, py, pz = float(hp_after[0]), float(hp_after[1]), float(hp_after[2])
+                        after_hostile = safety_proximity_hostile(state, st_hold, filter_neutral=False)
+                        after_dist = after_hostile.get("dist")
+                        after_name = bare(after_hostile.get("name")).strip().lower()
+                        clearance = creeper_flee_clearance(state) if after_name == "creeper" else (
+                            effective_hostile_flee_dist(state, after_name)
+                        )
+                        if not after_hostile or (
+                            type(after_dist) in (int, float) and after_dist >= max(clearance, _RANGED_URGENT_DIST)
+                        ):
+                            _ranged_holds.pop(state, None)
+                            return True
+                        if hold is not None and hold.matches(state, st_hold):
+                            wall = _verify_ranged_hold(state, st_hold, ex.client, hold)
+                            _ranged_holds[state] = replace(hold, wall=wall)
+                            if wall is not None:
+                                if h_dist <= _RANGED_URGENT_DIST:
+                                    card_hit("C-834", "8 格内的掩体短冲后仍有实墙遮挡，登记退避证据")
+                                yield rec("hold_ranged_cover", threat_id=hold.hostile_id)
+                                return True
+                            card_hit("C-774", "短冲未脱离射程且未确认仍有实墙遮挡，继续搜退路")
+                    px, py, pz = hp_after
                     burst_blocked = True
                     tried_yaws.append(safe_hold_yaw)
                     if moved_hold_xz < 0.35:
@@ -3918,7 +5347,7 @@ def _flee_hostile(
         tried_digs_flee: set[Cell] = set()
         failed_shore = placed_shore = None
         water_stalls = swim_attempts = shore_fails = 0
-        bank_dug = stone_attempted = climbed = False
+        bank_dug = roof_attempted = climbed = False
         steps_left = 8
         while True:
             if climbed:
@@ -3948,7 +5377,7 @@ def _flee_hostile(
 
             if st_cur.get("submerged"):
                 roof = _find_soft_overhang(ex, st_cur, cache, dim, tried_digs_flee, protected_steps)
-                if roof is not None:
+                if roof is not None and _avoids_recent_seal(state, roof):
                     tried_digs_flee.add(roof)
                     roof_pos = list(roof)
                     yield from _exec_step(
@@ -3958,8 +5387,10 @@ def _flee_hostile(
                     st_cur = _refresh_status(ex, state)
                     continue
                 if _observed_roof(ex.client, cache, dim, block_cell(current_pos)):
-                    st_cur, steps_left, stone_attempted = yield from _escape_covered_water(
-                        ex, state, st_cur, cache, dim, steps_left + 1, stone_attempted, protected_steps=protected_steps,
+                    seal = protected_tunnel_seal(state)
+                    st_cur, steps_left, roof_attempted = yield from _escape_covered_water(
+                        ex, state, st_cur, cache, dim, steps_left + 1, roof_attempted,
+                        protected_steps=protected_steps if seal is None else protected_steps.union(seal.cells),
                     )
                     continue
 
@@ -4016,7 +5447,7 @@ def _flee_hostile(
                         continue
                     if not bank_dug:
                         notch = _find_soft_bank_dig_cell(ex, st_cur, cache, dim, tried_digs_flee, protected_steps)
-                        if notch is not None:
+                        if notch is not None and _avoids_recent_seal(state, notch):
                             bank_dug = True
                             tried_digs_flee.add(notch)
                             dig_pos = list(notch)
@@ -4264,7 +5695,10 @@ def _flee_hostile(
 
     flee_stride = 18.0 if (is_ranged and not has_shield) else (16.0 if is_creeper else 12.0)
     local_retreat = None
-    if not (st_cur.get("in_water") or st_cur.get("submerged")):
+    before_mt = (px, py, pz)
+    creeper_route = _midrange_creeper_route(state, st_cur) if is_creeper else None
+    skip_long_move = _skip_timed_out_tunnel(state, creeper_route, before_mt)
+    if not skip_long_move and not (st_cur.get("in_water") or st_cur.get("submerged")):
         # 干地逃离若远端落点伸入河道，收缩落点到入水前的干地岸段，防止 move_to 把角色带下水
         stride_probes = (6, 8, 10, 12, int(flee_stride))
         short_probes = (2, 4, 6, 8, 10)
@@ -4284,32 +5718,53 @@ def _flee_hostile(
                     flee_stride = cand_stride
                     break
             else:
-                card_hit("C-370", "远撤与全部缩步均入水，改走相邻干格或原地防守")
+                card_hit("C-370", "远撤与全部缩步均入水，检查相邻干格")
                 local_retreat = _adjacent_dry_retreat(ex, (px, py, pz), ux, uz, cache, dim)
+                if local_retreat is not None:
+                    x, y, z = local_retreat
+                    if not _avoids_recent_seal(state, local_retreat, (x, y + 1, z), (x, y - 1, z)):
+                        local_retreat = None
                 if local_retreat is None:
+                    if h_name and not (is_ranged or is_creeper):
+                        island_escape = yield from _flee_water_platform(
+                            ex, state, st_cur, cache, dim, (ux, uz), h_pos,
+                        )
+                        if island_escape is not None:
+                            return island_escape
                     if has_shield:
                         yield from _guard_without_retreat(ex, state, shield_yaw)
                     return False
     # 脱险寻路超时上限压紧至 2.2s（原 5.0s）：一旦地形/矿洞墙体导致 pathfinder 原地重算卡滞，
     # 最多 2.2s 即中止并转入实时换向疾跑跳，严禁原地站桩 5s 连吃 3~4 箭/刀致死。
-    before_mt = (px, py, pz)
-    if local_retreat is None:
-        move_error = yield from _move_to_error(
-            ex, [round(px + ux * flee_stride, 2), py, round(pz + uz * flee_stride, 2)], rng=2, timeout=2.2,
-        )
+    sealed_route = False
+    if skip_long_move:
+        card_hit("C-764", "同矿道苦力怕仍在中距，跳过已超时的盲向寻路，改用现有防坠短撤")
+        move_error, st_after = "", st_cur
+    elif local_retreat is None:
+        target = [round(px + ux * flee_stride, 2), py, round(pz + uz * flee_stride, 2)]
+        sealed_route = _retreat_crosses_recent_seal(state, before_mt, target)
+        if sealed_route:
+            move_error, st_after = "", st_cur
+        else:
+            move_error = yield from _move_to_error(ex, target, rng=2, timeout=2.2)
     else:
         x, y, z = local_retreat
         move_error = yield from _move_to_error(ex, [x + 0.5, float(y), z + 0.5], rng=0, timeout=2.2)
-    st_after = _refresh_status(ex, state)
+    if not (skip_long_move or sealed_route):
+        st_after = _refresh_status(ex, state)
     if st_after.get("alive") is False:
         return False
+    if move_error == "timeout" and local_retreat is None and creeper_route is not None:
+        if (state.world_scope(), state.connection_epoch) == creeper_route[:2]:
+            _remember_tunnel_timeout(ex, state, cache, dim, creeper_route, before_mt)
     if local_retreat is not None:
         landed = _valid_vec3(st_after.get("pos"))
         if (move_error or landed is None or block_cell(landed) != local_retreat
                 or st_after.get("on_ground") is not True or st_after.get("in_water") or st_after.get("submerged")):
             return False
     # Only a long retreat may fall back to sprinting; that would overrun a small platform.
-    long_retreat_moved = local_retreat is None and not move_error and retreat_progress_ok(st_after)
+    long_retreat_moved = (local_retreat is None and not (skip_long_move or sealed_route)
+                          and not move_error and retreat_progress_ok(st_after))
     if local_retreat is None and not long_retreat_moved:
         st_retry = st_after
         rpos = st_retry.get("pos")
@@ -4327,7 +5782,7 @@ def _flee_hostile(
             )
             away_yaw = math.atan2(-ux, -uz)
         breached_pocket = False
-        if not in_w_retry and math.hypot(px - before_mt[0], pz - before_mt[2]) < 0.35:
+        if not (skip_long_move or in_w_retry) and math.hypot(px - before_mt[0], pz - before_mt[2]) < 0.35:
             breach_mt = _find_dry_pocket_breach_cell(ex, st_retry, state, cache, dim, away_dir=(ux, uz))
             if breach_mt is not None:
                 ok_br_mt = yield from _dig_breach_cell(ex, state, cache, dim, breach_mt)
@@ -4789,22 +6244,65 @@ def _surface_deep_ocean(ex: "Executor", state: "State") -> Generator[dict, None,
     return False
 
 
-def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator[dict, None, bool]:
+def escape_hazard_step(
+    ex: "Executor", state: "State", intent: str, *, landing_recovery: bool = False,
+    night_surface: bool = False,
+) -> Generator[dict, None, bool]:
     """按安全意图分派单轮应急脱困流程（遭遇敌怪时先评估双方战力与躲避可行性，决定反杀或规避）。"""
     if intent == "in_wall":
         return (yield from _escape_in_wall(ex, state))
-    if intent == "surface" and state.st.get("submerged") and (yield from _surface_deep_ocean(ex, state)):
+    if intent == "surface" and state.get_in_wall() is None:
+        from .safety_escape import _read_head_cell, surface_escape_required
+
         st = state.snapshot()
+
+        @memoize
+        def read(cell):
+            return _read_head_cell(ex.client, cell)
+
+        if (open_water_surface_cooling(state, st, read_block=read)
+                and (st.get("submerged") or not surface_escape_required(st, read))):
+            card_hit("C-852", "海面登岸退避只试近岸，不为波浪原地上浮")
+            return (yield from escape_water_to_shore(
+                ex, state, max_steps=3, stop_at_open_water=True, night_surface=night_surface, shore_only=True,
+            ))
+    surfaced_from_below = (
+        intent == "surface" and state.st.get("submerged") is True and (yield from _surface_deep_ocean(ex, state))
+    )
+    if surfaced_from_below:
+        st = state.snapshot()
+        if (state.get_in_wall() is None and open_water_surface_cooling(state, st) and _breathing_at_surface(ex, st)
+                and (pos := _valid_vec3(st.get("pos"))) is not None):
+            search = _open_water_search(state)
+            count, origin = _note_cooling_resurface(search, pos)
+            yield rec("cooling_resurface", count=count)
+            if state.world_scope() != search.scope:
+                return False
+            if count == 1:
+                card_hit("C-730", "物理上浮仍立即执行，恢复呼吸后不重跑冷却中的登岸")
+                return True
+            card_hit("C-913", "同处反复上浮，恢复有界登岸或核验水道短游")
+            return (yield from escape_water_to_shore(
+                ex, state, max_steps=3, stop_at_open_water=True, night_surface=night_surface,
+                cooling_resurface_from=origin,
+            ))
         if st.get("in_water") is False and st.get("on_ground") is False:
             card_hit("C-566", "上浮短暂离水但尚未落地，复查是否回沉")
         if st.get("in_water") or st.get("on_ground") is not True:
             card_hit("C-543", "深水上浮后未确认脱水，接续登岸")
     if intent in ("surface", "escape_water"):
-        return (yield from escape_water_to_shore(ex, state))
+        return (yield from escape_water_to_shore(
+            ex, state, stop_at_open_water=intent == "surface", night_surface=night_surface,
+            surfaced_from_below=surfaced_from_below,
+        ))
     if intent in ("douse", "escape_lava"):
         return (yield from _douse_or_escape_lava(ex, state))
     if intent == "flee":
         st = _refresh_status(ex, state)
+        if tunnel_hostile_isolated(state, st, ex.client):
+            card_hit("C-633", "已复核双格封道仍隔开同一敌怪，跳过战斗与掘壁撤离")
+            yield rec("hold_tunnel_seal")
+            return True
         if safety_proximity_hostile(state, st, filter_neutral=False):
             from .combat_eval import counterattack_hostile, decide_combat_or_flee
 
@@ -4812,5 +6310,5 @@ def escape_hazard_step(ex: "Executor", state: "State", intent: str) -> Generator
             if decision.action == "fight":
                 if (yield from counterattack_hostile(ex, state, decision)):
                     return True
-        return (yield from _flee_hostile(ex, state))
+        return (yield from _flee_hostile(ex, state, landing_recovery=landing_recovery))
     return False

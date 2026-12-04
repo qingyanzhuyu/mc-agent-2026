@@ -40,9 +40,10 @@ def _reachable(ex, st, table, blocks):
 
 
 class Supply:
-    def __init__(self, ex, state, st, hard, reserved, failed, *, entries, approaches):
+    def __init__(self, ex, state, st, hard, reserved, failed, *, entries, approaches, for_bypass=False):
         self.ex, self.state, self.st, self.reserved, self.failed = ex, state, st, reserved, failed
         self.hard = hard
+        self.for_bypass = for_bypass
         self.entries, self.approaches = entries, approaches
         self.tables = None
         self.blocks = {}
@@ -53,12 +54,23 @@ class Supply:
             return
         ore = min((n for n in self.hard if required_picks_for_ore(n)),
                   key=lambda n: len(required_picks_for_ore(n)), default="")
-        self.item, self.costs, self.can_place, _ = mine_return._exit_recipe(state, ore)
+        self.item, self.costs, self.can_place, _ = mine_return._exit_recipe(state, ore, allow_iron=for_bypass)
+        # Wood is only a fallback; don't craft another one just because it can't cover a full bypass.
+        if for_bypass and self.item == "wooden_pickaxe" and any(
+            item == "wooden_pickaxe" and (left is None or left > steps.PICK_RESERVE)
+            for item, left in steps.pick_stock(state)
+        ):
+            self.item, self.can_place = None, False
         if self.item and craft_window_backoff_reason(state, self.item):
             self.item = None
+        elif for_bypass and self.item in ("iron_pickaxe", "wooden_pickaxe"):
+            card_hit("C-920", f"石料不足，核验{self.item}补造工位")
 
     def covered(self):
-        return steps.has_exit_pick(steps.pick_stock(self.state), self.hard)
+        stock = steps.pick_stock(self.state)
+        if self.for_bypass:
+            return steps.has_bypass_pick_budget(stock)
+        return steps.has_exit_pick(stock, self.hard)
 
     def read(self, cells, *, snapshot=None):
         blocks = steps.read(self.ex, cells, snapshot=snapshot)
@@ -165,7 +177,7 @@ def recover_table(guard, table, temporary):
     if not _reachable(ex, st, table, blocks):
         return False
     if not (yield from guard.flow(steps.action("dig", lambda: ex.dig(
-            list(table), collect=True, stop_on=steps.STOP_ON), table, reason="recover_mine_exit_table"))):
+            list(table), collect=True, stop_on=steps.exit_stop_on(state)), table, reason="recover_mine_exit_table"))):
         return False
     table_name = mining_names(ex, (table,), force=True)[table]
     if not table_name or table_name == "crafting_table":
@@ -195,13 +207,15 @@ def craft_pick(guard, cell, job, station, temporary):
             if actual != cell or not (worksite := station._worksite(st, cell, job)):
                 raise Replan("井下放台位已变化")
             if job.site == "recess":
-                yield from guard.flow(prepare_mining_pick(ex, state, allowed=worksite))
+                yield from guard.flow(prepare_mining_pick(
+                    ex, state, allowed=worksite, stop_on=lambda: steps.exit_stop_on(state)))
                 st, actual = guard.landing()
                 if actual != cell or not station._worksite(st, cell, job, harvest=True):
                     raise Replan("井下壁龛开凿条件已变化")
                 card_hit("C-105", "余镐足够时开一格干岩壁龛")
                 if not (yield from guard.flow(steps.action("dig", lambda: ex.dig(
-                        list(job.table), collect=False, stop_on=steps.STOP_ON), job.table, reason="mine_exit_recess"))):
+                        list(job.table), collect=False, stop_on=steps.exit_stop_on(state)), job.table,
+                        reason="mine_exit_recess"))):
                     raise Replan("井下壁龛未确认")
                 st, actual = guard.landing()
                 if actual != cell or not station._worksite(st, cell, job, after_cut=True):
@@ -210,7 +224,8 @@ def craft_pick(guard, cell, job, station, temporary):
                 card_hit("C-105", "窄矿道借用已走过的身后格临时摆台")
             temporary.add(job.table)  # An interrupted receipt can still leave a table.
             if not (yield from guard.flow(steps.action("place", lambda: ex.place(
-                    "crafting_table", pos=list(job.table), stop_on=steps.STOP_ON), job.table, reason="mine_exit_worksite"))):
+                    "crafting_table", pos=list(job.table), stop_on=steps.exit_stop_on(state)), job.table,
+                    reason="mine_exit_worksite"))):
                 raise Replan("井下工作台未确认放置")
         st, actual = guard.landing()
         if actual != cell or not _reachable(ex, st, job.table, steps.read(ex, (job.table,))):

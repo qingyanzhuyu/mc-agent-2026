@@ -3,24 +3,77 @@ from __future__ import annotations
 
 import math, sys
 from collections.abc import Generator, Mapping, Sequence
+from time import monotonic
 
 from ..client import ApiError
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State, has_equipped_armor
 from .allay_approach import ALLAY_RADIUS, allay_approach_blocked, approach_allay_outpost
 from .base import Param, Skill, rec
+from .buried_landmark import (
+    GEODE_MAX_DESCENT, PASSIVE_GEODE_MIN_HP, BuriedTravel,
+    blocked_access, buried_access_retry_remaining, buried_work_ready, filter_buried_hits,
+)
+from .camp_plan import empty_slot_count
+from .declutter import drop_junk_in_place
+from .deep_dark import KILL_GOAL, entry_block as deep_dark_entry_block, underground_catalyst_ready, underground_trip
 from .encounter import _ARROWS, combat_melee, shoot_projectile
-from .field import _grounded, equip_item, place_block, scan_blocks, scan_entities
+from .field import (DropNotCollected, _grounded, collect_drops, equip_item, mine_block_batch,
+                    move_local, place_block, scan_blocks, scan_entities)
 from .interaction import _clear_posture, use_item_on
-from .items import SkillTerrain, bare, standing_cells
+from .items import PICKAXE_ORDER, STONE_OR_BETTER_PICKS, SkillTerrain, bare, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome
+from .mine_return import ensure_crafting_table_ready
 from .observations import refresh_inventory
+from .reach_check import _protected, move_or_fallback
+from .recipes import RECIPES, craft_item_verified, craft_recipe, crafting_table_unavailable
 from .registry import register
-from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
-                        block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist)
+from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, Cell, block_cell,
+                        block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
+from .surface_return import is_underground
 from .t2_overworld import _find_level_retreat
+from .t_common import (
+    _block_approach_cells,
+    approach_entity,
+    approach_interaction_block as _approach_block,
+    cell_overlaps as _overlaps,
+    cell_point as _pt,
+    chunk_env_blocked as _env_blocked,
+    find_place_cell as _find_place_cell,
+    inv_dict_entries as _inv_entries,
+    normalized_skill_dim,
+    raw_skill_dim as _dim,
+    require_scan_ready as _ready,
+    standable_near as _standable_near,
+)
 from .voxel_cache import voxel_cache_for
 from .workstations import find_known_station, reclaim_field_station, record_placed_station
+from .world_memo import WorldResourceMemo, memo_for
+
+
+def _approach_ent(
+    ex: Executor, state: State, ent: Mapping, *, reach: float = ENTITY_EYE_REACH,
+) -> Generator[dict, None, dict]:
+    st = state.refresh_status(ex.client, max_age_s=0)
+    pos = ent["pos"]
+    if eye_to_point_dist(st, pos) <= reach:
+        return st
+    x, y, z = feet_pos(st)
+    if abs(pos[1] - y) <= 4 and math.hypot(pos[0] - x, pos[2] - z) <= 8:
+        return (yield from approach_entity(ex, state, ent, reach=reach, stand_radius=2))
+    stand = _standable_near(ex, pos, (x, y, z), 2)
+    dest = _pt(stand) if stand is not None else pos
+    card_hit("C-940", "远距或高差实体接近改用有界导航，不开凿或垫高")
+    result = yield from move_or_fallback(
+        ex, state, dest, purpose="biome_entity_approach", rng=2, allow_edits=False,
+        max_direct_dy=4, deadline=monotonic() + 8, reached=lambda s: eye_to_point_dist(s, pos) <= reach,
+    )
+    if not result["ok"]:
+        raise result["error"]
+    if eye_to_point_dist(state.st, pos) > reach:
+        raise Replan("有界接近后实体仍超出眼距")
+    return state.st
+
 
 _MELEE = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "netherite_axe", "diamond_axe", "iron_axe", "stone_axe", "mace", "wooden_sword")
 _AQUATIC_PREY = ("drowned", "guardian", "elder_guardian", "squid", "glow_squid", "cod", "salmon", "pufferfish", "tropical_fish", "tadpole")
@@ -28,9 +81,13 @@ _BOAT_WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangro
 _BOATS = tuple(f"{w}_boat" for w in _BOAT_WOODS) + ("bamboo_raft",)
 _ALLAY_PREF = ("cobblestone", "dirt", "oak_planks", "stick", "apple", "cookie")
 _NON_KILLABLE = frozenset({"player", "item", "experience_orb", "boat", "chest_boat", "minecart", "armor_stand", "allay", "villager", "iron_golem", "wolf", "cat", "axolotl"})
+_GEODE = "amethyst_geode"
+_CLUSTER = "amethyst_cluster"
+_CLUSTER_RADIUS = 16
+_CLUSTER_MAX_DY = 6
+_GEODE_PREP_MAX_Y = 62
+_GEODE_PREP_MAX_PATH = 40
 
-def _dim(state: State) -> str: return str((state.st or {}).get("dimension") or "overworld")
-def _pt(c: tuple[int, int, int]) -> tuple[float, float, float]: return (c[0] + 0.5, float(c[1]), c[2] + 0.5)
 def _gate(state: State, ok: bool, msg: str) -> str:
     if not state.ready:
         return "世界尚未就绪（ready=false）"
@@ -39,17 +96,15 @@ def _gate(state: State, ok: bool, msg: str) -> str:
     if isinstance(hp, (int, float)) and not isinstance(hp, bool) and float(hp) <= hp_crit:
         return f"残血危急(hp={hp:g}<={hp_crit:g})，暂停高风险群系/结构探索优先回血"
     return "" if ok else msg
-def _env_blocked(msg: str, pred: str, vol: str, *, wake_on: str = "chunk_moved") -> EnvBlocked:
-    return EnvBlocked(msg, missing_predicate=pred, searched_volume=vol, wake_on=wake_on)
-def _ready(scan: dict) -> dict:
-    if scan.get("ready") is False: raise Replan("世界加载尚未就绪（ready=false）")
-    return scan
 def _req_ents(ex: Executor, state: State, types, radius: int, msg: str, pred: str) -> list[dict]:
     ents = _ready(scan_entities(ex, state, types, radius=radius))["entities"]
     if not ents: raise _env_blocked(msg, pred, f"半径 {radius} 格实体")
     return ents
-def _req_blks(ex: Executor, state: State, types, radius: int, msg: str, pred: str, skill: str = "") -> list[dict]:
+def _req_blks(ex: Executor, state: State, types, radius: int, msg: str, pred: str, skill: str = "",
+              *, buried_kind: str | None = None) -> list[dict]:
     blks = _ready(scan_blocks(ex, state, types, radius=radius, limit=8, skill_name=skill))["blocks"]
+    if buried_kind is not None:
+        blks = filter_buried_hits(state.st, buried_kind, blks)
     if not blks: raise _env_blocked(msg, pred, f"半径 {radius} 格")
     return blks
 def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str) -> Generator[dict, None, list[dict]]:
@@ -57,17 +112,21 @@ def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: s
     except EnvBlocked:
         if not (yield from goto_known_landmark_or_biome(ex, state, landmark)): raise
         return _req_ents(ex, state, types, radius, msg, pred)
-def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str, skill: str = "") -> Generator[dict, None, list[dict]]:
-    try: return _req_blks(ex, state, types, radius, msg, pred, skill=skill)
+def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str,
+                          landmark: str, skill: str = "", *, allow_excavate: bool = False) -> Generator[dict, None, list[dict]]:
+    buried_kind = landmark if allow_excavate else None
+
+    def nearby() -> list[dict]:
+        return _req_blks(ex, state, types, radius, msg, pred, skill=skill, buried_kind=buried_kind)
+
+    try:
+        return nearby()
     except EnvBlocked:
-        if not (yield from goto_known_landmark_or_biome(ex, state, landmark)): raise
-        return _req_blks(ex, state, types, radius, msg, pred, skill=skill)
-def _overlaps(c: tuple[int, int, int], p: Sequence[float]) -> bool:
-    px, py, pz = block_cell(p)
-    return c[0] == px and c[2] == pz and abs(c[1] - py) <= 1
-def _inv_entries(state: State) -> list[dict]:
-    inv = state.inventory or {}
-    return [r for r in (inv.get("items") or ()) if isinstance(r, dict)] + [inv[k] for k in ("held", "offhand") if isinstance(inv.get(k), dict)]
+        if not (yield from goto_known_landmark_or_biome(
+            ex, state, landmark, allow_excavate=allow_excavate,
+        )):
+            raise
+        return nearby()
 def _pick_melee(state: State, *, allow_trident: bool = False) -> str | None:
     return next((w for w in (("trident", *_MELEE) if allow_trident else _MELEE) if state.count(w) >= 1), None) or next(
         (n for r in _inv_entries(state) if (n := bare(r.get("name"))) and state.count(n) >= 1 and (n.endswith(("_sword", "_axe")) or n == "mace" or (allow_trident and n == "trident"))), None)
@@ -91,7 +150,137 @@ def _boat_craft_plan(state: State) -> tuple[str, str] | None:
     return None
 def _can_craft_shears(state: State) -> bool: return state.count("iron_ingot") >= 2
 def _can_craft_wolf_armor(state: State) -> bool: return state.count("armadillo_scute") >= 6
-def _can_craft_spyglass(state: State) -> bool: return state.count("copper_ingot") >= 2 and state.count("amethyst_shard") >= 1
+def _can_craft_spyglass(state: State) -> bool:
+    return all(state.count(item) >= count for item, count in RECIPES["spyglass"].ingredients)
+
+
+def _cluster_candidate(state: State, cell: tuple[int, int, int]) -> bool:
+    feet = block_cell(state.pos)
+    return (not _overlaps(cell, state.pos) and not (cell[::2] == feet[::2] and cell[1] < feet[1])
+            and not _protected(state, cell))
+
+
+def _near_cluster_candidate(state: State, cell: Cell) -> bool:
+    return abs(cell[1] - state.pos[1]) <= _CLUSTER_MAX_DY and _cluster_candidate(state, cell)
+
+
+def _geode_route(state: State, memo: WorldResourceMemo) -> tuple[Cell | None, float | None]:
+    st = state.st
+    x, y, z = block_cell(st["pos"])
+    target, nearest, retry = None, math.inf, None
+    for cell in memo.landmarks(_GEODE, dimension="overworld"):
+        ax, ay, az = cell
+        dy = abs(ay - y)
+        if dy > GEODE_MAX_DESCENT or abs(ax - x) + dy + abs(az - z) > _GEODE_PREP_MAX_PATH:
+            card_hit("C-947", "跳过高差超过 24 格或阶梯路程估计超过 40 格的晶洞锚点")
+            continue
+        remaining = buried_access_retry_remaining(state, "overworld", _GEODE, cell)
+        if remaining > 0:
+            retry = remaining if retry is None else min(retry, remaining)
+            continue
+        if not memo.is_blocked(cell, dimension="overworld", category="landmark"):
+            dist = eye_to_block_dist(st, cell)
+            if dist < nearest:
+                target, nearest = cell, dist
+    return target, retry
+
+
+def _geode_prep_blocked(state: State, memo: WorldResourceMemo | None = None) -> str:
+    st = state.st
+    if (normalized_skill_dim(state) != "overworld" or not (pos := st.get("pos"))
+            or pos[1] >= _GEODE_PREP_MAX_Y or not _geode_pick(state)):
+        return "需要在主世界低于 Y=62 的作业区持无精准采集的石级或更好的镐"
+    if not buried_work_ready(state, st, min_hp=PASSIVE_GEODE_MIN_HP):
+        card_hit("C-947", "晶洞备料前拦截不安全站位、血量或敌情")
+        return "晶洞备料站位、血量或敌情不安全"
+    if any(_near_cluster_candidate(state, cell) for cell in voxel_cache_for(state).observed_positions(
+        {_CLUSTER}, dimension="overworld", origin=pos, radius=_CLUSTER_RADIUS, after=monotonic() - 15.0,
+    )):
+        return ""
+    target, retry = _geode_route(state, memo_for(state) if memo is None else memo)
+    if target is not None:
+        return ""
+    if retry is not None:
+        card_hit("C-947", "派发前拦截仍在入口退避期的晶洞")
+        return "晶洞入口仍在冷却"
+    return "附近没有可短程尝试的晶洞或成熟紫水晶簇"
+
+
+def _scan_spyglass_clusters(ex: Executor, state: State) -> list[Cell]:
+    hits = _ready(scan_blocks(ex, state, _CLUSTER, radius=_CLUSTER_RADIUS, limit=8,
+                              skill_name="spyglass_observe"))["blocks"]
+    return sorted(
+        (cell for hit in hits if _near_cluster_candidate(state, cell := block_cell(hit["pos"]))),
+        key=lambda cell: eye_to_block_dist(state.st, cell),
+    )
+
+
+def _gather_spyglass_shard(ex: Executor, state: State) -> Generator[dict, None, None]:
+    start = state.st
+    cells = _scan_spyglass_clusters(ex, state)
+    st = state.st
+    travel = BuriedTravel(ex, state, _GEODE, start, min_hp=PASSIVE_GEODE_MIN_HP, check_now=False)
+    travel.check(st)
+    near = bool(cells)
+    if not near:
+        anchor, retry = _geode_route(state, memo_for(state))
+        if anchor is None:
+            if retry is not None:
+                raise blocked_access(_GEODE, "晶洞入口仍在冷却", route_failed=False, delay=retry)
+            raise _env_blocked("附近未发现成熟紫水晶簇", f"visible_block:{_CLUSTER}", "附近同层 16 格")
+        yield from goto_known_landmark_or_biome(
+            ex, state, _GEODE, only_anchor=anchor, allow_excavate=True, min_dist=0.0,
+        )
+        cells = _scan_spyglass_clusters(ex, state)
+        st = state.st
+        if not cells:
+            raise _env_blocked("附近未发现成熟紫水晶簇", f"visible_block:{_CLUSTER}", "晶洞入口附近 16 格")
+    travel.require_dry_entry(travel.check(st))
+
+    def reachable(cell) -> bool:
+        return _cluster_candidate(state, cell) and can_reach_block(
+            ex, st, cell, reach=DIG_EYE_REACH, reject_waterlogged=True, face_fallback=True,
+        )
+
+    cell = next((cell for cell in cells if reachable(cell)), None)
+    if cell is not None and near:
+        card_hit("C-947", "原站位可达成熟紫水晶簇，跳过晶洞导航")
+    if cell is None:
+        for cell in cells:
+            stands = _block_approach_cells(ex, cell, reach=DIG_EYE_REACH, section_hit="区块段筛选紫水晶簇接近站位")
+            stand = min((c for c in stands if not (c[::2] == cell[::2] and c[1] > cell[1])),
+                        key=lambda c: math.dist(_pt(c), st["pos"]), default=None)
+            if stand is not None:
+                break
+        else:
+            raise _env_blocked("成熟紫水晶簇旁没有安全落脚格", "standable_approach", "成熟簇附近 3 格")
+        st = yield from move_local(ex, state, _pt(stand), rng=0, max_distance=_CLUSTER_RADIUS + 4,
+                                   retries=0, stop_on=("hurt", "death"), check_start=travel.check)
+        travel.require_dry_entry(travel.check(st))
+        if not reachable(cell):
+            raise Replan("接近后仍不能安全触达紫水晶簇")
+    state.refresh_inventory(ex.client)
+    if empty_slot_count(state) == 0:
+        yield from drop_junk_in_place(ex, state, target_slots=1)
+        st = state.refresh_status(ex.client, max_age_s=0)
+        travel.require_dry_entry(travel.check(st))
+        if empty_slot_count(state) == 0 or not reachable(cell):
+            raise Replan("采紫水晶簇前未确认可达且有空背包格，保留成熟簇")
+        card_hit("C-670", "满包就地腾出碎片空格后继续采成熟簇")
+    pick = _geode_pick(state)
+    if pick is None:
+        raise Replan("开路后没有无精准采集的石级或更好的镐，停止采紫水晶簇")
+    try:
+        yield from mine_block_batch(ex, state, (cell,), block_types=_CLUSTER, drop="amethyst_shard",
+                                    tool=pick, keep_equipped_tool=True)
+    except DropNotCollected:
+        travel.require_dry_entry(travel.check(state.refresh_status(ex.client, max_age_s=0)))
+        refresh_inventory(ex, state)
+        if not state.count("amethyst_shard"):
+            yield from collect_drops(ex, state, "amethyst_shard", max_targets=1)
+    card_hit("C-670", "用镐开采成熟簇并确认紫水晶碎片入包")
+
+
 def _wolf_has_armor(wolf: Mapping) -> bool: return bool(wolf.get("has_armor") or wolf.get("armor") or wolf.get("wolf_armor"))
 def _wolf_armor_full_durability(wolf: Mapping) -> bool:
     if wolf.get("armor_damaged") is False: return True
@@ -125,16 +314,17 @@ def _has_silk_val(obj: object) -> bool:
 def _find_silk_tool(state: State) -> str | None:
     return next((n for r in _inv_entries(state) if (n := bare(r.get("name"))) and n not in ("book", "enchanted_book")
                  and state.count(n) >= 1 and (_has_silk_val(r.get("enchantments")) or _has_silk_val(r.get("components")))), None)
-def _find_place_cell(ex: Executor, st: dict, radius: int = 3) -> tuple[int, int, int] | None:
-    ox, oy, oz = block_cell(st["pos"])
-    cells = [(ox + dx, oy + dy, oz + dz) for dy in (0, -1, 1) for dx in range(-radius, radius + 1)
-             for dz in range(-radius, radius + 1) if not _overlaps((ox + dx, oy + dy, oz + dz), st["pos"])]
-    terrain = SkillTerrain(ex, ((x, y + dy, z) for x, y, z in cells for dy in (0, -1)))
-    cands = [c for c in cells if terrain.is_air(c) and terrain.is_floor((c[0], c[1] - 1, c[2]))
-             and can_reach_block(ex, st, c, reach=DIG_EYE_REACH)]
-    if terrain.used_section:
-        card_hit("C-489", "群系技能放置点使用分节地形筛选")
-    return min(cands, key=lambda c: eye_to_block_dist(st, c)) if cands else None
+
+
+def _geode_pick(state: State) -> str | None:
+    # Equip-by-name cannot distinguish two stacks of the same pickaxe type.
+    silk = {name for row in _inv_entries(state)
+            if (name := bare(row.get("name"))) in STONE_OR_BETTER_PICKS
+            and (_has_silk_val(row.get("enchantments")) or _has_silk_val(row.get("components")))}
+    return next((pick for pick in PICKAXE_ORDER
+                 if pick in STONE_OR_BETTER_PICKS and pick not in silk and state.count(pick)), None)
+
+
 def _craft_item(ex: Executor, state: State, item: str, *, need_table: bool = True, err_msg: str | None = None) -> Generator[dict, None, None]:
     tpos: tuple[int, int, int] | None = None
     newly_placed = False
@@ -142,57 +332,23 @@ def _craft_item(ex: Executor, state: State, item: str, *, need_table: bool = Tru
         st = state.refresh_status(ex.client, max_age_s=0)
         tables = _ready(scan_blocks(ex, state, "crafting_table", radius=16, limit=5))["blocks"]
         if tables:
-            tcell = block_cell(min(tables, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
-            record_placed_station(state, "crafting_table", tcell, dimension=_dim(state))
-            if not can_reach_block(ex, st, tcell, reach=STATION_EYE_REACH):
-                yield from _approach_block(ex, state, tcell, reach=STATION_EYE_REACH)
+            tpos = block_cell(min(tables, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
+            record_placed_station(state, "crafting_table", tpos, dimension=_dim(state))
+            if not can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH):
+                yield from _approach_block(ex, state, tpos, reach=STATION_EYE_REACH)
         elif (known := find_known_station(ex, state, "crafting_table", max_dist=16.0)) is not None:
             if not can_reach_block(ex, st, known, reach=STATION_EYE_REACH):
                 yield from _approach_block(ex, state, known, reach=STATION_EYE_REACH)
+            tpos = known
         elif state.count("crafting_table") >= 1:
             if (pcell := _find_place_cell(ex, st)) is not None:
                 yield from place_block(ex, state, "crafting_table", pcell)
                 tpos = pcell
                 newly_placed = True
-    before = state.count(item)
-    yield rec("craft", ex.craft(item, 1), item=item, count=1)
-    refresh_inventory(ex, state)
-    if state.count(item) <= before:
+    if not (yield from craft_item_verified(ex, state, item, table_pos=tpos)):
         raise Replan(err_msg or f"合成 {item} 后背包数量未增加")
     if tpos is not None and newly_placed:
         yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=newly_placed)
-def _standable_near(ex: Executor, target: Sequence[float], origin: Sequence[float], radius: int = 3, *, blk: tuple[int, int, int] | None = None, reach: float = STATION_EYE_REACH, fallback_reach: float | None = None) -> tuple[int, int, int] | None:
-    tx, ty, tz = blk if blk is not None else block_cell(target)
-    cells = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-radius, radius + 1)
-             for dz in range(-radius, radius + 1) if blk is None or not (dx == 0 and dz == 0 and abs(dy) <= 1)]
-    terrain = SkillTerrain(ex, standing_cells(cells))
-
-    def candidates(max_reach):
-        return [c for c in cells if terrain.is_standable(c)
-                and (blk is None or can_reach_block(ex, _pt(c), blk, reach=max_reach))]
-
-    cands = candidates(reach)
-    if not cands and fallback_reach is not None:
-        cands = candidates(fallback_reach)
-    if cands and terrain.used_section:
-        card_hit("C-489", "群系站位或引诱路点使用分节地形筛选")
-    return min(cands, key=(lambda c: math.dist(_pt(c), origin)) if blk is not None else (lambda c: (math.dist(_pt(c), target), math.dist(_pt(c), origin)))) if cands else None
-def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *, reach: float = STATION_EYE_REACH) -> Generator[dict, None, dict]:
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if can_reach_block(ex, st, target, reach=reach) and not _overlaps(target, st["pos"]): return st
-    cell = _standable_near(ex, target, st["pos"], 3, blk=target, reach=reach, fallback_reach=DIG_EYE_REACH)
-    if cell is None: raise _env_blocked(f"目标方块 {list(target)} 附近无安全可达站位", "standable_approach", "目标附近 3 格")
-    dest = list(_pt(cell)); yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest)
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_block_dist(st, target) > DIG_EYE_REACH: raise Replan(f"接近目标方块 {list(target)} 后仍超出眼距")
-    return st
-def _approach_ent(ex: Executor, state: State, ent: dict, *, reach: float = ENTITY_EYE_REACH) -> Generator[dict, None, dict]:
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_point_dist(st, ent["pos"]) <= reach: return st
-    cell = _standable_near(ex, ent["pos"], st["pos"], 2)
-    dest = list(_pt(cell)) if cell is not None else [float(v) for v in ent["pos"]]
-    yield rec("move_to", ex.move_to(pos=dest, rng=2), pos=dest)
-    return state.refresh_status(ex.client, max_age_s=0)
 def _find_retreat(ex: Executor, st: dict, away_from: Sequence[float]) -> list[float] | None:
     dest = _find_level_retreat(ex, st["pos"], away_from)
     return list(dest) if dest is not None else None
@@ -250,10 +406,25 @@ class KillNearSculkCatalyst(_BiomeSkill):
     params = {"radius": Param(int, "搜索幽匿催发体半径", default=24, min=8, max=64)}
     _done_msg = "未确认在幽匿催发体 8 格内完成击杀"
     @classmethod
-    def blocked(cls, state: State) -> str: return _gate(state, state.hp >= 10 and (_pick_melee(state) is not None or _has_bow(state)), "生命值不足 10 或缺少近战武器/弓箭")
+    def blocked(cls, state: State) -> str:
+        if reason := deep_dark_entry_block(state):
+            return reason
+        return _gate(state, _pick_melee(state) is not None or (not is_underground(state) and _has_bow(state)),
+                     "缺少近战武器，或地表可用的弓箭")
+
+    def can_start(self, state: State) -> bool:
+        return not is_underground(state) or underground_catalyst_ready(state, self.args["radius"])
+
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
-        cats = yield from _req_blks_or_landmark(ex, state, "sculk_catalyst", radius, f"半径 {radius} 格内未发现幽匿催发体", "visible_block:sculk_catalyst", "deep_dark", self.name)
+        if is_underground(state):
+            yield from underground_trip(ex, state, KILL_GOAL, radius=radius)
+            self._done = True
+            return
+        cats = yield from _req_blks_or_landmark(
+            ex, state, "sculk_catalyst", radius, f"半径 {radius} 格内未发现幽匿催发体",
+            "visible_block:sculk_catalyst", "deep_dark", self.name, allow_excavate=True,
+        )
         st = state.refresh_status(ex.client, max_age_s=0)
         ccenter = block_center(min(cats, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
         mobs = [e for e in _ready(scan_entities(ex, state, None, radius=radius))["entities"]
@@ -272,6 +443,11 @@ class KillNearSculkCatalyst(_BiomeSkill):
             yield from shoot_projectile(ex, state, entity=target, weapon="bow", retreat_pos=retreat, max_distance=min(32, radius))
         self._done = True
 
+def _scan_axolotls(ex: Executor, state: State, radius: int) -> list[dict]:
+    hits = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
+    return filter_buried_hits(state.st, "lush_caves", hits)
+
+
 @register
 class AssistAxolotlHunt(_BiomeSkill):
     name, goal, description = "assist_axolotl_hunt", "t3:axolotl_hunt", "协助美西螈击杀水生猎物触发并肩作战"
@@ -279,29 +455,52 @@ class AssistAxolotlHunt(_BiomeSkill):
     params = {"radius": Param(int, "搜索美西螈与猎物半径", default=24, min=8, max=64)}
     _done_msg = "未确认协助美西螈击杀水生猎物"
     @classmethod
-    def blocked(cls, state: State) -> str: return _gate(state, state.hp >= 10 and _pick_melee(state, allow_trident=True) is not None, "生命值不足 10 或缺少近战武器（剑/斧/三叉戟/重锤）")
+    def blocked(cls, state: State) -> str:
+        from .axolotl_hunt import axolotl_hunt_blocked
+        from .world_memo import memo_for
+
+        if reason := _gate(state, _pick_melee(state, allow_trident=True) is not None, "缺少近战武器（剑/斧/三叉戟/重锤）"):
+            return reason
+
+        if reason := axolotl_hunt_blocked(state, state.snapshot(), memo_for(state)):
+            card_hit("C-906", f"技能门槛暂缓协助美西螈：{reason}")
+            return reason
+        return ""
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
-        axos = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
+        axos = _scan_axolotls(ex, state, radius)
         if not axos and state.count("axolotl_bucket") >= 1:
             if waters := _ready(scan_blocks(ex, state, "water", radius=min(radius, 16), limit=6, skill_name=self.name))["blocks"]:
                 wpos = block_cell(min(waters, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
                 yield from _approach_block(ex, state, wpos, reach=STATION_EYE_REACH)
                 yield from use_item_on(ex, state, wpos, "axolotl_bucket")
-                axos = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
-        if not axos and (yield from goto_known_landmark_or_biome(ex, state, "lush_caves")):
+                axos = _scan_axolotls(ex, state, radius)
+        if not axos and (yield from goto_known_landmark_or_biome(ex, state, "lush_caves", allow_excavate=True)):
             st = state.refresh_status(ex.client, max_age_s=0)
-            axos = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
+            axos = _scan_axolotls(ex, state, radius)
             if not axos and state.count("axolotl_bucket") >= 1:
                 if waters := _ready(scan_blocks(ex, state, "water", radius=min(radius, 16), limit=6, skill_name=self.name))["blocks"]:
                     wpos = block_cell(min(waters, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
                     yield from _approach_block(ex, state, wpos, reach=STATION_EYE_REACH)
                     yield from use_item_on(ex, state, wpos, "axolotl_bucket")
-                    axos = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
+                    axos = _scan_axolotls(ex, state, radius)
         if not axos: raise _env_blocked(f"半径 {radius} 格内未发现美西螈", "visible_entity:axolotl", f"半径 {radius} 格实体")
         axo = min(axos, key=lambda e: eye_to_point_dist(st, e["pos"]))
-        preys = [e for e in _ready(scan_entities(ex, state, _AQUATIC_PREY, radius=radius))["entities"] if math.dist(e["pos"], axo["pos"]) <= 16.0]
-        if not preys: raise _env_blocked("美西螈 16 格内未发现水生猎物", "visible_entity:aquatic_prey", "美西螈 16 格内")
+        observed = _ready(scan_entities(ex, state, _AQUATIC_PREY, radius=radius))["entities"]
+        feet_y = feet_pos(state.st)[1]
+        preys = []
+        off_layer = False
+        for entity in observed:
+            if math.dist(entity["pos"], axo["pos"]) > 16.0:
+                continue
+            if abs(entity["pos"][1] - feet_y) > 6:
+                off_layer = True
+                continue
+            preys.append(entity)
+        if off_layer:
+            card_hit("C-940", "跳过与玩家高差超过 6 格的水生猎物")
+        if not preys:
+            raise _env_blocked("美西螈 16 格内未发现同层水生猎物", "visible_entity:aquatic_prey", "美西螈 16 格内且玩家上下 6 格")
         prey = min(preys, key=lambda e: math.dist(e["pos"], axo["pos"]))
         if (weapon := _pick_melee(state, allow_trident=True)) is None: raise Replan("背包缺少近战武器")
         yield from equip_item(ex, state, weapon, "hand")
@@ -557,21 +756,45 @@ class CatchTadpole(_BiomeSkill):
 
 @register
 class SpyglassObserve(_BiomeSkill):
-    name, goal, description = "spyglass_observe", "t3:spyglass_{target}", "备齐或合成望远镜后瞄准并观察恶魂或鹦鹉"
+    name, goal, description = "spyglass_observe", "t3:spyglass_{target}", "采料制望远镜，或用它观察恶魂或鹦鹉"
     verified = "live"
-    params = {"target": Param(str, "观察目标", default="parrot", choices=("ghast", "parrot")), "radius": Param(int, "搜索目标半径", default=48, min=8, max=64)}
+    params = {
+        "target": Param(str, "观察恶魂或鹦鹉；prepare 只备望远镜", default="parrot", choices=("ghast", "parrot", "prepare")),
+        "radius": Param(int, "搜索目标半径", default=48, min=8, max=64),
+    }
     _done_msg = "未确认望远镜观察目标生物"
+
+    @staticmethod
+    def preparation_opportunity(state: State, memo: WorldResourceMemo | None = None) -> bool:
+        if state.count("spyglass") or state.count("amethyst_shard"):
+            return True
+        return not (_gate(state, True, "") or _geode_prep_blocked(state, memo))
+
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _gate(state, state.count("spyglass") >= 1 or _can_craft_spyglass(state),
-                     "背包缺少望远镜（spyglass）及合成材料（2 铜锭 + 1 紫水晶碎片）")
+        if reason := _gate(state, state.count("spyglass") > 0 or state.count("copper_ingot") >= 2,
+                           "背包缺少望远镜；需要 2 铜锭和 1 紫水晶碎片"):
+            return reason
+        if state.count("spyglass") or state.count("amethyst_shard"):
+            return ""
+        # All targets without shards reach the same passive acquisition path.
+        return _geode_prep_blocked(state)
     def _run(self, ex: Executor, state: State):
         st, target, radius = self._begin(ex, state), self.args["target"], self.args["radius"]
         if state.count("spyglass") < 1:
+            if not state.count("amethyst_shard"):
+                yield from _gather_spyglass_shard(ex, state)
             if not _can_craft_spyglass(state):
-                raise Replan("背包缺少望远镜及合成材料（2 铜锭 + 1 紫水晶碎片）")
-            yield from _craft_item(ex, state, "spyglass", need_table=True, err_msg="合成望远镜后背包未确认增加 spyglass")
+                raise Replan("采集后未确认备齐 2 铜锭和 1 紫水晶碎片")
+            table = yield from ensure_crafting_table_ready(ex, state)
+            if table is None:
+                raise crafting_table_unavailable(supplies_can_wake=True)
+            yield from craft_recipe(ex, state, "spyglass", table_pos=table)
+            card_hit("C-670", "制成望远镜并确认入包")
             st = state.refresh_status(ex.client, max_age_s=0)
+        if target == "prepare":
+            self._done = True
+            return
         if target == "parrot":
             ents = yield from _req_ents_or_landmark(ex, state, target, radius, f"半径 {radius} 格内未发现 {target}", f"visible_entity:{target}", "jungle")
             st = state.refresh_status(ex.client, max_age_s=0)

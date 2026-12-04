@@ -23,12 +23,18 @@ from ..skills.night_shelter import is_night_shelter_window
 from ..skills.surface_return import ReturnToSurface
 from ..skills.world_memo import memo_for
 from .context import DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime
-from .diamond_push import DIAMOND_DEFERRED_GOALS, post_iron_core_active, post_iron_core_priority
+from .diamond_push import (
+    DIAMOND_DEFERRED_GOALS, FULL_DIAMOND_ARMOR, diamond_armor_is_optional,
+    post_iron_core_active, post_iron_core_priority,
+)
 from .goals import (
     CORE_MAINLINE_GOALS,
     GoalSpec, _locality_bonus_multiplier, goal_landmarks_satisfied, has_taming_items, is_goal_achieved,
     is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
+from .mine_cooldown import MINE_RETRY_WAKE, in_mine_retry_location
+from .pick_restore import iron_pick_restore_needed
+from .routine_explore import ROUTINE_EXPLORE_WAKE
 from .shelter_yield import record_shelter_yield
 from .strategy_async import (
     SkillFallbackRetry,
@@ -51,9 +57,12 @@ _EXPANSION_STATUS_KEYS = ("ready", "alive", "on_ground", "in_water", "submerged"
 _STARTUP_MILESTONES = frozenset({"mine_stone", "upgrade_tools", "smelt_iron"})
 _UTILITY_SURVIVAL_SKILLS: frozenset[str] = frozenset({
     "eat_food", "scout_island", "survey_island", "gather_food", "manage_camp_chest",
+    "drop_junk",
 })
 _NON_OBJECTIVE_BUDGET_SKILLS = _UTILITY_SURVIVAL_SKILLS | {
     "night_shelter", "emergency_escape", "build_spawn_shelter", "heal_up", "sleep_in_bed",
+    "return_to_overworld",
+    "loot_structure",
 }
 
 
@@ -300,7 +309,7 @@ class StrategyOrchestrator:
         bootstrap = not self.is_iron_complete(state)
         core_active = not focused and post_iron_core_active(state, rules.completed_advancements)
 
-        def rank_key(c: objective.ObjectiveCandidate) -> tuple[bool, bool, int, bool, float]:
+        def rank_key(c: objective.ObjectiveCandidate) -> tuple[bool, bool, bool, int, bool, float]:
             root = rules.ledger_map[c.goal_id]
             step = rules.ledger_map[c.missing_prereqs[0]] if c.missing_prereqs else root
             is_focused = root.id in focused
@@ -321,6 +330,7 @@ class StrategyOrchestrator:
             if bootstrap and step.id == "prep_wood" and root.id in _STARTUP_MILESTONES:
                 mult *= 1.6
             return (
+                not c.env_retry,
                 is_focused,
                 c.sleep_now,
                 c.progression_priority or (post_iron_core_priority(root.id) if core_active else 0),
@@ -484,7 +494,7 @@ class StrategyOrchestrator:
         *,
         died_since_last: bool,
         day_night_flipped: bool,
-        landmark_ready: bool,
+        landmark: Optional[_LandmarkChange],
     ) -> Optional[tuple[str, str, str]]:
         p = self.planner
         if self._deferred_trigger:
@@ -495,13 +505,16 @@ class StrategyOrchestrator:
         if day_night_flipped:
             return "day_night_changed", "switched", "none"
         if self.current_objective is None:
-            if landmark_ready and self._empty_retry_origin is not None:
+            if landmark is not None and self._empty_retry_origin is not None:
                 return "landmark_opportunity", "switched", "none"
             return ("initial", "none", "none") if self._empty_retry_due(state, now) else None
         spec = p.rules.ledger_map.get(self.current_objective.goal_id)
         if spec is None:
             return "no_tactical_skill", "no_skill", "missing_prereq"
-        if is_goal_achieved(spec, state, p.rules.completed_advancements):
+        restoring_pick = spec.id == "iron_tools" and iron_pick_restore_needed(
+            state, p.rules.active_goals, p.rules.completed_advancements, target_ids=normalize_goal_ids(p.target_goal),
+        )
+        if not restoring_pick and is_goal_achieved(spec, state, p.rules.completed_advancements):
             return "goal_achieved", "achieved", "none"
         if spec.id in p.rules.first_iron_exclusions(state):
             card_hit("C-372", f"首镐主轴可推进，切换已持有的支线目标 {spec.id}")
@@ -510,6 +523,13 @@ class StrategyOrchestrator:
             return "goal_abandoned", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
         if p.rules.blocked_targets(state, spec.id, refresh=False):
             return "env_blocked", "env_blocked", "env_blocked"
+        if (spec.id == FULL_DIAMOND_ARMOR and not p.target_goal
+                and not state.is_in_sealed_shelter()
+                and diamond_armor_is_optional(state, p.rules.completed_advancements)
+                and (next_objective := self.rule_objective(state, now=now)) is not None
+                and p.rules.ledger_map[next_objective.goal_id].score > 0):
+            card_hit("C-943", f"中断兜底全套钻甲，转向正分目标 {next_objective.goal_id}")
+            return "scoring_goal_available", "switched", "none"
         self._observe_advancement_progress()
         # 只认可先前未满足的前置现在已满足；单纯切换到旁支或回退不续期。
         step = self._objective_step
@@ -522,7 +542,12 @@ class StrategyOrchestrator:
             self._consecutive_goal_fails.get(spec.id, 0), p.rules.ep_goal_fails.get(spec.id, 0),
         ) >= spec.max_fails_per_ep:
             return "max_fails_reached", "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
-        if landmark_ready:
+        if landmark is not None:
+            if spec.id in CORE_MAINLINE_GOALS and in_mine_retry_location(state):
+                if landmark is not self._deferred_landmark:
+                    self._deferred_landmark = landmark
+                    card_hit("C-318", "深矿道主线优先，将新地标机会保留到出井后")
+                return None
             return "landmark_opportunity", "switched", "none"
         if p.review_interval_s > 0.0 and (now - self._last_objective_decision_at) >= p.review_interval_s:
             return "periodic_review", "switched", "none"
@@ -637,11 +662,15 @@ class StrategyOrchestrator:
             return replace(dec, objective=self.current_objective, objective_source=self.current_objective.source,
                            objective_trigger=fired_trigger)
         if dec.skill is None:
-            if dec.objective_deferred:
-                card_hit("C-193", "避险或返表暂扣战术，保留原目标与预算")
+            mine_wait = dec.idle_wake_on == MINE_RETRY_WAKE
+            if mine_wait or dec.objective_deferred:
+                if mine_wait:
+                    card_hit("C-318", "井下采矿线仅短冷却，保留当前战略目标与预算")
+                else:
+                    card_hit("C-193", "避险或返表暂扣战术，保留原目标与预算")
                 return replace(
                     dec, objective=self.current_objective, objective_source=self.current_objective.source,
-                    objective_trigger=fired_trigger,
+                    objective_trigger=fired_trigger, objective_deferred=True,
                 )
             self._hold_expansion(self.current_objective.goal_id, tactical, state, now)
             return dec
@@ -660,6 +689,7 @@ class StrategyOrchestrator:
             environment_recovery=dec.environment_recovery, objective=self.current_objective,
             objective_source=self.current_objective.source, objective_trigger=fired_trigger,
             safety_escape=dec.safety_escape,
+            goal_work_for=dec.goal_work_for,
         )
 
     def select(self, state: State, recent_failures: list[str]) -> "PlanDecision":
@@ -706,7 +736,8 @@ class StrategyOrchestrator:
                 # 战术兜底仍不复用跨昼夜的结果。
                 invalidate_pending_async(self, "day_night_changed")
 
-        urgent = p.rules.choose_urgent_survival_or_safe_mode(state) or p.rules._required_surface_return(state)
+        urgent = (p.rules.choose_urgent_survival_or_safe_mode(state) or p.rules._required_surface_return(state)
+                  or p.rules._choose_brake_response(state))
         if urgent is not None:
             if state.in_safe_mode:
                 invalidate_pending_async(self, "safe_mode")
@@ -733,7 +764,7 @@ class StrategyOrchestrator:
             state, now,
             died_since_last=died_since_last,
             day_night_flipped=day_night_flipped,
-            landmark_ready=landmark is not None,
+            landmark=landmark,
         )) is not None:
             trigger, old_outcome, f_kind = trig_info
             if landmark is not None:
@@ -777,14 +808,27 @@ class StrategyOrchestrator:
         base_dec = (p.rules.choose(state) if shelter_fallback is None
                     else p.rules.choose(state, shelter_fallback=shelter_fallback))
         p._last_selected_goal_id = p.rules._last_selected_goal_id
-        if (
+        mine_wait = base_dec.idle_wake_on == MINE_RETRY_WAKE
+        if mine_wait and fallback_skill_decision is not None:
+            card_hit("C-318", "已有矿道恢复期限，不采纳异步兜底技能")
+        explore_waiting = base_dec.idle_wake_on == ROUTINE_EXPLORE_WAKE
+        if base_dec.idle_wake_on == "day":
+            # Leave any safe local work to the idle filler.
+            if p.strategy == "llm":
+                card_hit("C-882", "夜间驻留至天亮，跳过异步技能兜底")
+        elif (
             fallback_skill_decision is not None
             and not base_dec.stop_episode
+            and not base_dec.routine_goal_explore_exhausted
             and not base_dec.mine_recovery
+            and not mine_wait
+            and not (explore_waiting and fallback_skill_decision.skill.name in ("scout_island", "survey_island"))
             and (base_dec.skill is None or base_dec.routine_fallback)
         ):
             return p.rules._gate_surface_dispatch(state, fallback_skill_decision)
-        if p.strategy == "llm" and not base_dec.mine_recovery:
+        elif p.strategy == "llm" and not (
+            base_dec.mine_recovery or explore_waiting or mine_wait or base_dec.routine_goal_explore_exhausted
+        ):
             dispatch_async_skill_fallback(self, state, recent_failures, base_dec=base_dec)
 
         return replace(

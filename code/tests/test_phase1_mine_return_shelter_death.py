@@ -270,6 +270,7 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
             blocks=blocks,
             items={"iron_ingot": 3, "stick": 2, "oak_log": 2},
         )
+        world.passive_dig_drops = frozenset({"crafting_table"})
         ex, state = world.session()
         memo_for(state).set_mine_shaft([0, 64, 0], dimension="overworld", lowest_y=34, lowest_pos=[0, 34, 0])
         self.assertTrue(is_underground_in_mine(ex, state))
@@ -277,7 +278,8 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         steps = drive(CraftIronGear(item="iron_pickaxe"), ex, state)
         self.assertEqual(world.items.get("iron_pickaxe", 0), 1)
         self.assertTrue(any(s.get("op") == "place" and s.get("item") == "crafting_table" for s in steps))
-        self.assertTrue(memo_for(state).has_station("crafting_table", dimension="overworld"))
+        self.assertEqual(world.items.get("crafting_table"), 1)
+        self.assertFalse(memo_for(state).has_station("crafting_table", dimension="overworld"))
         # 就地合成放台，无需回地表
         self.assertLess(float(world.st["pos"][1]), 40.0)
 

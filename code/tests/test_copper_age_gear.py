@@ -23,6 +23,8 @@ _TABLE = (-2, 64, 0)
 
 
 class GearWorld(GridWorld):
+    passive_dig_drops = frozenset({"crafting_table"})
+
     def __init__(self, items, *, filler=0, field=False):
         blocks = {(0, 63, 0): "stone", (1, 63, 0): "stone"}
         if not field:

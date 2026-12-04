@@ -36,6 +36,7 @@ class Param:
     choices: tuple = ()
     min: Optional[float] = None
     max: Optional[float] = None
+    internal: bool = False  # 仅供程序调用；模型选择时由技能使用默认值。
 
     @property
     def required(self) -> bool:
@@ -75,18 +76,22 @@ class Param:
         return f"{name}: {kind}" + ("" if self.required else f" = {self.default!r}")
 
 
-def bind_args(cls: "type[Skill]", args: Any) -> tuple[dict, list[str]]:
-    """按 `cls.params` 校验并补默认值。返回 (绑定后的参数, 错误列表)。"""
+def bind_args(cls: "type[Skill]", args: Any, *, for_model: bool = False) -> tuple[dict, list[str]]:
+    """校验参数并补默认值；模型绑定不接受或返回内部参数。"""
     if args is None:
         args = {}
     if not isinstance(args, dict):
         return {}, ["args 必须是 JSON object"]
     errs: list[str] = []
-    unknown = sorted(set(args) - set(cls.params))
+    params = cls.params
+    unknown = sorted(name for name in args if name not in params or (for_model and params[name].internal))
     if unknown:
-        errs.append(f"{cls.name} 不认识这些参数: {unknown}；可用: {sorted(cls.params)}")
+        available = sorted(name for name, param in params.items() if not for_model or not param.internal)
+        errs.append(f"{cls.name} 不认识这些参数: {unknown}；可用: {available}")
     bound: dict = {}
-    for name, p in cls.params.items():
+    for name, p in params.items():
+        if for_model and p.internal:
+            continue
         if name in args:
             errs.extend(p.check(name, args[name]))
             bound[name] = args[name]
@@ -127,6 +132,8 @@ class Skill:
     params: dict[str, Param] = {}
     #: 验证等级；真机跑通后由作者改成 "live"，赛中菜单默认只收 "live"
     verified: str = "offline"
+    #: Internal brake retry (3 or 4), not a model argument.
+    shaft_redirect: int = 0
 
     def __init__(self, **args: Any):
         bound, errs = bind_args(type(self), args)

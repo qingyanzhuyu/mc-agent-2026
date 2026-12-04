@@ -392,6 +392,9 @@ def cross_water(ex: Executor, state: State, direction: Direction, *,
     scope, server = state.world_scope(), initial.get("server")
     if scope[0] != "overworld":
         return False
+    if state.night_water_reentry_locked():
+        card_hit("C-435", "夜间应急返岸冷却期不启动渡水航段")
+        return False
 
     def observe() -> dict:
         st = state.refresh_status(ex.client, max_age_s=0)
@@ -419,6 +422,9 @@ def cross_water(ex: Executor, state: State, direction: Direction, *,
 
     def departure() -> dict:
         st = dry(origin)
+        if state.night_water_reentry_locked():
+            card_hit("C-435", "备船期间触发返岸冷却，留在已确认的干岸")
+            raise _GateClosed
         if any(st.get(k) for k in ("jumping", "sneaking", "held_controls")):
             raise _GateClosed
         return gate(st)

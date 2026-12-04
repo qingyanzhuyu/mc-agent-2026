@@ -34,6 +34,7 @@ _Key = tuple[str, Cell]
 _SIZE = 4096
 _CAPACITY = 96
 _SECTION_TOKENS = 15  # Each token is returned 1s after issue; max 15 in any rolling second.
+_SECTION_WINDOW_S = 1.0
 _STATUS_TTL = 2.0
 _UNKNOWN_NAMES = frozenset({None, 'occluded', 'unknown'})
 _DYNAMIC_NAMES = frozenset(
@@ -155,7 +156,7 @@ class TerrainView:
     def _take_token(self, now: float) -> bool:
         if now < self._backoff_until:
             return False
-        while self._issued and now - self._issued[0] >= 1:
+        while self._issued and now >= self._issued[0] + _SECTION_WINDOW_S:
             self._issued.popleft()
         if len(self._issued) >= _SECTION_TOKENS:
             return False
@@ -163,23 +164,45 @@ class TerrainView:
         return True
 
     def _load(self, key: _Key, indexes: Iterable[int], since: float, *, force: bool,
-              record_recent_reuse: bool = False) -> bool:
-        with self._lock:
-            now = self.now()
-            if key[0] != self._dimension or not self._in_range(key[1], now):
-                return False
-            snap = self._sections.get(key)
-            if not force and snap is not None and all(snap.name(i, now, since) is not None for i in indexes):
-                self._sections.move_to_end(key)
-                if record_recent_reuse:
-                    card_hit('C-547', '只读地形检查复用近期区块段，省去强刷')
-                return True
-            flight = self._pending.get(key)
-            leader = flight is None
-            if leader:
-                if self._client.supports('get_section') is False or not self._take_token(now):
+              record_recent_reuse: bool = False, token_wait_until: float | None = None,
+              on_token_wait: Callable[[], None] | None = None,
+              on_token_timeout: Callable[[], None] | None = None) -> bool:
+        waiting_epoch = None
+        while True:
+            with self._lock:
+                now = self.now()
+                if (key[0] != self._dimension or not self._in_range(key[1], now)
+                        or (waiting_epoch is not None and waiting_epoch != self._scope_epoch)):
                     return False
-                flight = self._pending[key] = _Flight()
+                snap = self._sections.get(key)
+                if not force and snap is not None and all(snap.name(i, now, since) is not None for i in indexes):
+                    self._sections.move_to_end(key)
+                    if record_recent_reuse:
+                        card_hit('C-547', '只读地形检查复用近期区块段，省去强刷')
+                    return True
+                flight = self._pending.get(key)
+                leader = flight is None
+                if not leader:
+                    break
+                if self._client.supports('get_section') is False:
+                    return False
+                if self._take_token(now):
+                    flight = self._pending[key] = _Flight()
+                    break
+                if token_wait_until is None or now < self._backoff_until:
+                    return False
+                ready_at = self._issued[0] + _SECTION_WINDOW_S
+                if ready_at > token_wait_until:
+                    if on_token_timeout is not None:
+                        on_token_timeout()
+                    return False
+                waiting_epoch = self._scope_epoch
+            # Wait only on local token denial, never on a gateway error or under the view lock.
+            if on_token_wait is None:
+                card_hit('C-632', '天空列区块段令牌耗尽，短等最早归还的令牌')
+            else:
+                on_token_wait()
+            time.sleep(ready_at - now)
         if not leader:
             flight.done.wait()
             return flight.published
@@ -336,23 +359,35 @@ class TerrainView:
     def prefetch_names(
         self, cells: Iterable[Cell], *, force: bool = False, dimension: str | None = None,
         opaque: Collection[Cell] | bool = (), max_age_s: float | None = None,
+        token_wait_until: float | None = None,
+        on_token_wait: Callable[[], None] | None = None,
+        on_token_timeout: Callable[[], None] | None = None,
+        cache_only: bool = False,
     ) -> dict[Cell, str]:
         """Read a name snapshot without reconstructing /get_block fields.
 
         Pass selected geometry-only cells or True for all cells. Failed or
         stale section reads never yield an opaque solid marker.
         A bounded age tightens per-cell TTLs; force still requires a new sample.
+        With cache_only, neither fetch nor wait for an in-flight section.
+        token_wait_until uses the view clock and bounds waiting for a local token only.
+        on_token_wait, if supplied, records the actual wait outside the view lock.
+        on_token_timeout only records expiry; it runs under the view lock.
         """
         with self._lock:
             dim, epoch = self._dimension, self._scope_epoch
         if dimension is not None and dim.removeprefix('minecraft:') != dimension.removeprefix('minecraft:'):
             return {}
+        force = force or (max_age_s is not None and max_age_s <= 0)
         now = self.now() if force or max_age_s is not None else float('-inf')
         since = now - max_age_s if not force and max_age_s is not None else now
         out = {}
         for section, group in self._groups(cells).items():
             key = dim, section
-            if not self._load(key, group, since, force=force, record_recent_reuse=max_age_s is not None):
+            if not cache_only and not self._load(
+                key, group, since, force=force, record_recent_reuse=not force and max_age_s is not None,
+                token_wait_until=token_wait_until, on_token_wait=on_token_wait, on_token_timeout=on_token_timeout,
+            ):
                 continue
             with self._lock:
                 if epoch != self._scope_epoch:

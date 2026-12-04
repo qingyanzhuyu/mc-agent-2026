@@ -16,6 +16,7 @@ from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, RulePlanner
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.starter_skills import ScoutIsland, reset_world_memo
+from mcagent.planner import skill_choice
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY
 from mcagent.skills import base as skill_base
@@ -23,21 +24,27 @@ from mcagent.skills import reach
 from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell, move_local
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
-    SmeltIron, _OreExclusions, _UnsafeOreBatch, _cool_iron_route, _exhausted_shafts_for, reset_iron_memo,
+    FIRST_TRIP_BATCH, TRIP_MINING_SECONDS, SmeltIron, _IronRibsEmpty, _OreExclusions, _UnsafeOreBatch, _cave_edges_for,
+    _cool_iron_route, _exhausted_shafts_for, _flooded_chunks_for, _prepare_furnace_spot, _prospect_step_limit,
+    _retry_surface_start, reset_iron_memo,
 )
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
+from mcagent.skills.iron_trip import MIN_EXIT_USES, SURFACE_RETRY_Y
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
-    column_has_water, horizontal_step, navigate_to_shaft, safe_horizontal_cell,
+    branch_mine_level, column_has_water, horizontal_step, navigate_to_shaft, safe_horizontal_cell,
+    plug_or_detour_water,
     shaft_entry_cooling, shaft_entry_recently_blocked,
 )
 from mcagent.skills.mining import SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from mcagent.skills.nav import _blacklist_hop
-from mcagent.skills.ore_ledger import record_ore_observations
+from mcagent.skills.ore_ledger import mine_reachable_ores_and_record, record_ore_observations
 from mcagent.skills.recipes import CraftWindowFault, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
+from mcagent.skills.surface_return import is_underground, remember_underground
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
@@ -63,6 +70,10 @@ class IronWorld(GridWorld):
         self.last_view = view()
         self.no_drop = False
 
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        return {**inv, "empty_slots": 36 - len(inv["items"])}
+
     def find_blocks(self, types=None, radius=16, limit=20):
         self.calls.append(("find_blocks", {"types": types, "radius": radius, "limit": limit}))
         if types is None:
@@ -85,9 +96,13 @@ class IronWorld(GridWorld):
             raise ApiError("missing_item", f"不支持夹具配方 {item}")
         return {"crafted": item, "count": count}
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tool is not None:
+            self._need(tool)
         result = super().dig(pos, collect=collect, stop_on=stop_on)
         self.calls[-1][1]["collect"] = collect
+        if tool is not None:
+            self.calls[-1][1]["tool"] = result["tool"] = tool
         name = result["dug"]
         # 此用例显式安排的掉落；不声称是通用矿石/附魔规则。
         if name in ("iron_ore", "deepslate_iron_ore", "coal_ore", "deepslate_coal_ore"):
@@ -115,6 +130,71 @@ class IronWorld(GridWorld):
         return {}
 
 
+class MineFurnaceWorld(IronWorld):
+    table = (-1, 40, 0)
+
+    def __init__(self, items, *, local_table=False, full=False):
+        blocks = {(x, 39, z): "stone" for x in range(-2, 3) for z in range(-2, 3)}
+        blocks.update(dict.fromkeys(((0, 42, 0), (-1, 41, 0), (-2, 40, 0),
+                                     (-1, 40, -1), (-1, 40, 1)), "stone"))
+        if local_table:
+            blocks[self.table] = "crafting_table"
+        super().__init__(items=items, blocks=blocks, views=[view(), view(output=3), view()])
+        self.st.update(dimension="overworld", pos=[0.5, 40.0, 0.5])
+        self.full = full
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        if self.full:
+            inv["empty_slots"] = int(not self.items.get("leaf_litter"))
+        return inv
+
+    def drop(self, item, count=1, *, stop_on=None):
+        self.calls.append(("drop", {"item": item, "count": count}))
+        self.items[item] -= count
+        return {"dropped": item, "count": count}
+
+    def craft(self, item, count=1, *, stop_on=None):
+        if item not in ("crafting_table", "furnace"):
+            return super().craft(item, count, stop_on=stop_on)
+        self.calls.append(("craft", {"item": item, "count": count}))
+        if item == "furnace" and not self.find_blocks(types=["crafting_table"], radius=4)["blocks"]:
+            raise ApiError("need_crafting_table", "no table at the scripted worksite")
+        material, cost = ("oak_planks", 4) if item == "crafting_table" else ("cobblestone", 8)
+        if self.items.get(material, 0) < cost * count:
+            raise ApiError("missing_ingredients", item)
+        if self.inventory()["empty_slots"] == 0:
+            raise ApiError("inventory_full", item)
+        self.items[material] -= cost * count
+        self.items[item] = self.items.get(item, 0) + count
+        return {"crafted": item, "gained": count}
+
+
+class VeinWorld(IronWorld):
+    def __init__(self, blocks, *, uses=40, slots=2, items=None):
+        super().__init__(blocks=blocks, items=items)
+        self.slots = slots
+        self.st["held"] = {"name": "stone_pickaxe", "durability": [uses, 131]}
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        held = copy.deepcopy(self.st["held"])
+        inv["held"] = held
+        for item in inv["items"]:
+            if item["name"] == held["name"]:
+                item["durability"] = held["durability"]
+        if self.slots is not None:
+            inv["empty_slots"] = self.slots
+        else:
+            inv.pop("empty_slots")
+        return inv
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        self.st["held"]["durability"][0] -= 1
+        return result
+
+
 class ProspectingWorld(IronWorld):
     """显式安排揭开表层后的暴露矿；不模拟矿物生成、重力或寻路。"""
 
@@ -129,7 +209,131 @@ class ProspectingWorld(IronWorld):
         return result
 
 
+class LandingSweepWorld(ProspectingWorld):
+    """Expose side ores after a real stair cut; optionally delay the diamond until pickup."""
+
+    def __init__(self, ores, *, picks, y=42, blocks=None, items=None, views=None, delayed_diamond=None):
+        self.landing = (1, y - 1, 0)
+        self.landing_pos = [1.5, float(y - 1), 0.5]
+        floor = {(0, y - 1, 0): "stone", (1, y - 2, 0): "stone"}
+        super().__init__(blocks=floor | {self.landing: "stone"} | ores | (blocks or {}),
+                         items={**{pick: len(uses) for pick, uses in picks.items()},
+                                "charcoal": 1, **(items or {})},
+                         exposed_after=dict.fromkeys(ores, self.landing), views=views)
+        self.st["pos"][1] = float(y)
+        self.pick_uses = picks
+        self.delayed_diamond = delayed_diamond
+        self.pending_diamond = None
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        rows = [row for row in inv["items"] if row["name"] not in self.pick_uses]
+        for pick, uses in self.pick_uses.items():
+            for life in uses:
+                rows.append({"name": pick, "count": 1, "slot": len(rows), "durability": [life, 250]})
+        inv["items"] = rows
+        return inv
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        receipt = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+        self.calls[-1][1].update(stance=tuple(self.st["pos"]), on_ground=self.st["on_ground"])
+        if tuple(pos) == self.delayed_diamond:
+            self.pending_diamond = (pos[0], self.landing[1], pos[2])
+        elif drop := {"diamond_ore": "diamond", "gold_ore": "raw_gold"}.get(receipt["dug"]):
+            self.items[drop] = self.items.get(drop, 0) + 1
+            receipt["gained"] = {drop: 1}
+        return receipt
+
+    def move_to(self, *args, pos=None, rng=1, **kwargs):
+        receipt = super().move_to(*args, pos=pos, rng=rng, **kwargs)
+        self.calls[-1][1]["range"] = rng
+        if block_cell(receipt["pos"]) == self.pending_diamond:
+            self.items["diamond"] = self.items.get("diamond", 0) + 1
+            self.pending_diamond = None
+        return receipt
+
+
+class SnowProspectingWorld(ProspectingWorld):
+    def __init__(self):
+        # The scripted scan lists exposed surface blocks before hidden rock.
+        blocks = {(x, y, z): ("snow" if y == 68 else "snow_block" if y == 67 else
+                              "dirt" if y == 66 else "stone")
+                  for y in range(68, 49, -1) for x in range(-1, 8) for z in range(-1, 2)}
+        ore = (6, 63, 0)
+        blocks[ore] = "iron_ore"
+        # The snowpack hides the rock/soil from find_blocks, as on the recorded start.
+        hidden = {pos: (0, 68, 0) for pos in blocks if pos[1] < 67}
+        hidden[ore] = (5, 63, 0)
+        super().__init__(blocks=blocks, exposed_after=hidden, views=[view(), view(output=1), view()])
+        self.blocks = blocks
+        self.st["pos"][1] = 68.0
+        self.snow_properties = {"layers": "1"}
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        if block["name"] == "snow":
+            block["properties"] = dict(self.snow_properties)
+        if block["name"] in ("snow", "snow_block"):
+            block["harvest_tool_ok"] = False
+        return block
+
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        next(row for row in inv["items"] if row["name"] == "stone_pickaxe")["durability"] = [131, 131]
+        return inv
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        result = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+        if result["dug"] in ("snow", "snow_block"):
+            result["warning"] = "Tool may not harvest drops"
+        return result
+
+
+class IronBranchWorld(ProspectingWorld):
+    def __init__(self, *, y=16, ore=None, exposed_by=None, flooded_spine=False, blocks=None):
+        if blocks is None:
+            blocks = {(x, by, z): "stone" for x in range(-17, 19) for by in range(y - 1, y + 4)
+                      for z in range(-17, 18) if (x, by, z) not in ((0, y, 0), (0, y + 1, 0))}
+        if ore is not None:
+            blocks[ore] = "iron_ore"
+        if flooded_spine:
+            blocks[(1, y, 0)] = "water"
+        super().__init__(blocks=blocks, exposed_after={ore: exposed_by} if ore is not None else {},
+                         views=[view(), view(output=1), view()])
+        self.st["pos"][1] = float(y)
+        self.pick_uses = 131
+
+    def inventory(self, timeout=10):
+        inventory = super().inventory(timeout)
+        for row in inventory["items"]:
+            if row["name"] == "stone_pickaxe":
+                row["durability"] = [self.pick_uses, 131]
+        return inventory
+
+
+class BlockedIronBranchWorld(IronBranchWorld):
+    def __init__(self, *, y=16, allow_digs=(), **kwargs):
+        super().__init__(y=y, **kwargs)
+        self.allow_digs = allow_digs
+        self.coal = (2, y + 1, 2)
+        self.blocks[self.coal] = "coal_ore"
+        self.blocks.pop((2, y + 2, 2))  # Exposed above, but not reachable from the tunnel.
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tuple(pos) in self.allow_digs:
+            return super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+        self.calls.append(("dig", {"pos": list(pos)}))
+        code = "protected_region" if pos[2] < 0 else "dig_unconfirmed"
+        raise ApiError(code, "test cut remained intact")
+
+    def get_block(self, pos):
+        self.calls.append(("get_block", {"pos": tuple(pos)}))
+        return super().get_block(pos)
+
+
 class ProspectPickWorld(ProspectingWorld):
+    passive_dig_drops = frozenset({"crafting_table"})
+
     def __init__(self, supplies, *, y=40, table=False, break_fault=None):
         side = (0, y, 1)
         blocks = {(1, by, 0): "stone" for by in range(y - 2, y + 2)}
@@ -159,11 +363,11 @@ class ProspectPickWorld(ProspectingWorld):
         self.held = item
         return result
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         cell = tuple(pos)
-        self.dug_with[cell] = self.held
-        result = super().dig(pos, collect=collect, stop_on=stop_on)
-        result["tool"] = self.held
+        self.dug_with[cell] = tool or self.held
+        result = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+        result["tool"] = self.dug_with[cell]
         if cell == self.first_cut:
             self.items["stone_pickaxe"] -= 1
             if not self.items["stone_pickaxe"]:
@@ -196,6 +400,155 @@ class ProspectPickWorld(ProspectingWorld):
 
 
 class MineStairRetreatTests(unittest.TestCase):
+    def test_brake_retries_take_opposite_first_stairs_from_the_same_working(self):
+        for attempt, expected_z in ((3, 4), (4, 2)):
+            with self.subTest(attempt=attempt):
+                start = (3.5, 40, 3.5)
+                blocks = {(x, y, z): "stone" for x in range(9) for y in range(35, 44) for z in range(9)}
+                for x, y in ((1, 42), (2, 41), (3, 40)):
+                    for dy in (0, 1, 2):
+                        blocks.pop((x, y + dy, 3), None)
+                world = ProspectingWorld(blocks=blocks)
+                world.st["pos"] = list(start)
+                ex, state = world.session()
+                record_mine_trail(state, [(1.5, 42, 3.5), (2.5, 41, 3.5), start],
+                                  scope=state.world_scope(), dry_descent=True, surface_entry=True)
+                skill = SmeltIron(count=1)
+                skill.shaft_redirect = attempt
+
+                def first_landing():
+                    flow = skill._prospect(ex, state, _OreExclusions(), in_reach_only=True)
+                    try:
+                        for step in flow:
+                            yield step
+                            if step["op"] == "move_to":
+                                return
+                    finally:
+                        flow.close()
+
+                drive(first_landing(), ex)
+                self.assertEqual(block_cell(state.pos), (3, 39, expected_z))
+
+    def test_ore_pickup_drift_keeps_coal_only_on_known_dry_tread(self):
+        coal = (1, 133, 1)
+        route = [(0.5, 134.0, 3.5), (0.5, 133.0, 2.5), (0.5, 133.0, 1.5), (0.5, 132.0, 0.5)]
+        landing = [0.5, 133.0, 2.3]
+        floor = (0, 132, 2)
+
+        class PickupWorld(IronWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect=collect, stop_on=stop_on)
+                if collect and tuple(pos) == coal:
+                    self.st["pos"] = landing
+                    self.blocks[floor] = live_floor
+                return result
+
+        for recorded, live_floor in (
+            ("trail", "stone"), ("shaft", "stone"), (None, "stone"), ("shaft", "air"), ("shaft", "water"),
+        ):
+            with self.subTest(recorded=recorded, floor=live_floor):
+                world = PickupWorld(items={"stone_pickaxe": 1}, blocks={
+                    (0, 131, 0): "stone", (0, 132, 1): "stone", floor: "stone", coal: "coal_ore",
+                })
+                world.st["pos"] = list(route[-1])
+                ex, state = world.session()
+                if recorded == "trail":
+                    record_mine_trail(state, route, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+                elif recorded == "shaft":
+                    cells = list(map(block_cell, route))
+                    memo_for(state).set_mine_shaft(cells[0], lowest_pos=cells[-1], lowest_y=132, route=cells)
+
+                def sweep():
+                    mined = yield from mine_reachable_ores_and_record(
+                        ex, state, blocks=[{"name": "coal_ore", "pos": coal}],
+                    )
+                    self.assertEqual(mined, 1)
+
+                if recorded and live_floor == "stone":
+                    drive(sweep(), ex)
+                    self.assertNotIn("move_to", ex.acts)
+                else:
+                    with self.assertRaisesRegex(Replan, "顺手采矿后未确认邻近矿道站位安全"):
+                        drive(sweep(), ex)
+                self.assertEqual(state.count("coal"), 1)
+                self.assertEqual(state.pos, landing)
+
+    def test_ore_pickup_can_retreat_three_steps_on_recorded_mine_stairs(self):
+        coal = (1, 52, 0)
+        route = [(x + 0.5, float(52 - x), 0.5) for x in range(-4, 1)]
+
+        class PickupWorld(IronWorld):
+            def dig(self, pos, collect=True, *, stop_on=None):
+                result = super().dig(pos, collect=collect, stop_on=stop_on)
+                if collect and tuple(pos) == coal:
+                    self.st["pos"] = list(route[1])
+                return result
+
+        world = PickupWorld(items={"stone_pickaxe": 1},
+                            blocks={**{(x, 51 - x, 0): "stone" for x in range(-4, 1)}, coal: "coal_ore"})
+        world.st["pos"] = list(route[-1])
+        ex, state = world.session()
+        record_mine_trail(state, route, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+
+        def sweep():
+            mined = yield from mine_reachable_ores_and_record(
+                ex, state, blocks=[{"name": "coal_ore", "pos": coal}],
+            )
+            self.assertEqual(mined, 1)
+
+        drive(sweep(), ex)
+        self.assertEqual(state.count("coal"), 1)
+        self.assertEqual(tuple(state.pos), route[1])
+
+    def test_ore_sweep_retraces_after_dry_dig_approach_but_rejects_unsafe_drift(self):
+        coal = (5, 65, 0)
+        origin = (0.5, 64.0, 0.5)
+
+        class ApproachWorld(IronWorld):
+            def dig(client, pos, collect=True, *, stop_on=None):
+                self.assertEqual(tuple(client.st["pos"]), (1.5, 64.0, 0.5))
+                self.assertFalse(collect)
+                result = super().dig(pos, collect=collect, stop_on=stop_on)
+                client.st["pos"] = list(landing)
+                if unsafe == "no_floor":
+                    x, y, z = block_cell(landing)
+                    client.blocks.pop((x, y - 1, z))
+                elif unsafe == "airborne":
+                    client.st["on_ground"] = False
+                elif unsafe == "disconnected":
+                    del client.blocks[(1, 63, 1)], client.blocks[(2, 63, 0)]
+                return result
+
+        for landing, unsafe in (
+            ((2.5, 64.0, 0.5), None),
+            ((2.5, 64.0, 1.5), None),
+            ((2.5, 64.0, 0.5), "no_floor"),
+            ((2.5, 64.0, 0.5), "airborne"),
+            ((2.5, 64.0, 1.5), "disconnected"),
+            ((4.5, 64.0, 0.5), "off_route"),
+        ):
+            with self.subTest(landing=landing, unsafe=unsafe):
+                world = ApproachWorld(items={"stone_pickaxe": 1}, blocks={coal: "coal_ore"})
+                world.st["pos"] = list(origin)
+                ex, state = world.session()
+
+                def sweep():
+                    mined = yield from mine_reachable_ores_and_record(
+                        ex, state, blocks=[{"name": "coal_ore", "pos": coal}], allow_step=True,
+                        collect_in_place=False,
+                    )
+                    self.assertEqual(mined, 1)
+
+                if unsafe is not None:
+                    with self.assertRaisesRegex(Replan, "顺手采矿期间离开已确认的矿道站位"):
+                        drive(sweep(), ex)
+                    self.assertEqual(tuple(state.pos), landing)
+                else:
+                    steps = drive(sweep(), ex)
+                    self.assertEqual(steps[-1]["reason"], "ore_sweep_return")
+                    self.assertEqual(tuple(state.pos), origin)
+                    self.assertEqual(state.count("coal"), 1)
+
     def test_field_support_contains_mining_support(self):
         self.assertEqual(SOLID_SUPPORT - _KNOWN_SUPPORT, set())
 
@@ -243,6 +596,200 @@ class MineStairRetreatTests(unittest.TestCase):
         self.assertEqual(blocked.exception.missing_predicate, "exposed_iron")
         self.assertEqual(retreat_ranges, [0.4])
         self.assertEqual(block_cell(state.pos), (0, 41, 0))
+
+    def test_prospect_backtracks_to_thin_snow_at_surface_threshold(self):
+        y = SURFACE_RETRY_Y
+        start, lower = (0, y, 0), (0, y - 1, 1)
+        world = IronWorld(blocks={
+            start: "snow", (0, y - 1, 0): "stone", (0, y - 2, 1): "stone", lower: "stone",
+        })
+        world.st["pos"] = [0.5, float(y), 0.5]
+        ex, state = world.session()
+        get_block = world.get_block
+
+        def get_snow_layers(pos):
+            block = get_block(pos)
+            if block["name"] == "snow":
+                block["properties"] = {"layers": "1"}
+            return block
+
+        with patch.object(world, "get_block", get_snow_layers):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
+
+        self.assertEqual(blocked.exception.missing_predicate, "exposed_iron")
+        moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves, [lower, start])
+        self.assertEqual(block_cell(state.pos), start)
+        self.assertEqual(world.blocks[start], "snow")
+
+    def test_long_prospect_rejoins_stair_after_restock_before_mining(self):
+        previous, origin, next_step = (0, 42, 0), (1, 41, 0), (2, 40, 0)
+        for hazard in (None, "missing_support", "wet_cut"):
+            with self.subTest(hazard=hazard):
+                world = LandingSweepWorld(
+                    {}, y=previous[1], blocks={(2, 39, 0): "stone", next_step: "iron_ore"},
+                    picks={"stone_pickaxe": (MIN_EXIT_USES + 2,), "iron_pickaxe": (200,)},
+                )
+                world.exposed_after[next_step] = next_step  # Hidden until the next stair is cut.
+                ex, state = world.session()
+                skill = SmeltIron(count=12)
+                skill._begin_trip(ex, state, state.st, target=1)
+
+                def restock(_ex, _state, *, reserved_columns):
+                    yield from ()
+                    if block_cell(world.st["pos"]) != origin:
+                        return False
+                    world.st["pos"] = [0.5, float(previous[1]), 0.5]
+                    world.pick_uses["stone_pickaxe"] = (120,)
+                    if hazard == "missing_support":
+                        del world.blocks[(1, 40, 0)]
+                    elif hazard == "wet_cut":
+                        world.blocks[(2, 40, 1)] = "water"
+                    return True
+
+                with patch("mcagent.skills.iron.restock_conservation_pick", new=restock):
+                    flow = skill._prospect(ex, state, _OreExclusions(), in_reach_only=True)
+                    if hazard is None:
+                        drive(flow, ex)
+                    else:
+                        with self.assertRaisesRegex(Replan, "探铁补镐后不能从原阶续挖"):
+                            drive(flow, ex)
+
+                actions = [(op, block_cell(args["pos"])) for op, args in world.calls
+                           if op in ("move_to", "dig")]
+                moves = [cell for op, cell in actions if op == "move_to"]
+                expected_moves = [origin] if hazard == "missing_support" else [origin, origin]
+                self.assertEqual(moves, expected_moves)
+                cuts = [args for op, args in world.calls if op == "dig" and tuple(args["pos"]) == next_step]
+                if hazard is None:
+                    self.assertEqual([block_cell(args["stance"]) for args in cuts], [origin])
+                    self.assertEqual(actions[-2:], [("move_to", origin), ("dig", next_step)])
+                    self.assertEqual(state.count("raw_iron"), 1)
+                else:
+                    self.assertFalse(cuts)
+
+    def test_prospect_backs_past_sealed_cave_and_branches_at_y16(self):
+        side = [(7, 22 - z, z) for z in range(1, 7)]
+        blocked_cut, plug = (11, 18, 0), (11, 20, 0)
+        ore = (8, 16, 6)
+        for sealed, bypass, retreat_count in ((True, True, 3), (True, False, 4), (False, False, 2)):
+            with self.subTest(sealed=sealed, bypass=bypass):
+                # A dry dead end at Y=19 now branches in place instead of retreating.
+                start_y = 29 if sealed else 30
+                east = [(x, start_y - x, 0) for x in range(1, 11)]
+                blocks = {(x, y + dy, z): "stone"
+                          for x, y, z in east + (side if bypass else []) for dy in (-1, 0, 1, 2)}
+                blocks[(0, start_y - 1, 0)] = "stone"
+                if sealed:
+                    blocks.update({plug: "cobblestone", (12, 20, 0): "cave_air"})
+                if bypass:
+                    blocks.update({(8, 15, 6): "stone", ore: "iron_ore", (8, 17, 6): "stone"})
+                world = ProspectingWorld(blocks=blocks, exposed_after={ore: (8, 17, 6)})
+                world.st["pos"][1] = float(start_y)
+                ex, state = world.session()
+                # The next two retreat stances have no supported side route, even without a plug of their own.
+                if sealed:
+                    _cave_edges_for(state, state.world_scope())[(east[-1], blocked_cut)] = (plug, math.inf)
+
+                flow = SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False)
+                if bypass:
+                    drive(flow, ex)
+                    self.assertEqual(memo_for(state).get_mine_shaft()["branch_index"], {"16": 1})
+                else:
+                    reason = "遇到已封自然洞口" if sealed else "安全阶梯探矿仍未发现"
+                    with self.assertRaisesRegex(EnvBlocked, reason):
+                        drive(flow, ex)
+                moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves, east + east[-2::-1][:retreat_count] + (side if bypass else []))
+                if sealed:
+                    self.assertEqual(world.blocks[plug], "cobblestone")
+
+    def test_prospect_retires_wet_detour_after_sealed_cave(self):
+        start = (0, 42, 0)
+        stairs = [(1, 41, 0), (2, 40, 0), (3, 39, 0)]
+        detour = (3, 39, 1)
+        blocked_cut, plug = (4, 38, 1), (4, 40, 1)
+        fork, fork_head = (1, 40, 1), (1, 42, 1)
+        water = (3, 37, -1)
+        for bypass in (True, False):
+            with self.subTest(bypass=bypass):
+                blocks = {(x, y + dy, z): "stone" for x, y, z in stairs for dy in (-1, 0, 1, 2)}
+                blocks.update({
+                    (0, 41, 0): "stone", (3, 38, 1): "stone", (3, 40, 1): "stone",
+                    (4, 37, 1): "stone", plug: "cobblestone", water: "water",
+                })
+                if bypass:
+                    blocks.update({(1, 39, 1): "stone", fork: "iron_ore", fork_head: "stone"})
+                else:
+                    blocks[(0, 44, 1)] = "water"  # Wet alternative at the final retreat stance.
+                world = ProspectingWorld(blocks=blocks, exposed_after={fork: fork_head})
+                world.st["pos"] = [0.5, 42.0, 0.5]
+                ex, state = world.session()
+                _cave_edges_for(state, state.world_scope())[(detour, blocked_cut)] = (plug, math.inf)
+                flow = SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False)
+
+                if bypass:
+                    drive(flow, ex)
+                    self.assertEqual(state.count("raw_iron"), 1)
+                    self.assertFalse(_flooded_chunks_for(world, "overworld"))
+                else:
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(flow, ex)
+                    self.assertEqual(blocked.exception.missing_predicate, "dry_iron_shaft")
+                    self.assertEqual(_flooded_chunks_for(world, "overworld"), {(0, 0)})
+
+                moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves, stairs + [detour] + stairs[::-1] + [fork if bypass else start])
+                self.assertEqual(world.blocks[plug], "cobblestone")
+                self.assertEqual(world.blocks[water], "water")
+
+    def test_water_detour_skips_visited_and_sealed_columns(self):
+        for excluded in ("visited", "excluded_cols"):
+            with self.subTest(excluded=excluded):
+                blocks = {(x, y, z): "stone" for x in range(-1, 3) for y in range(27, 34)
+                          for z in range(-2, 3)}
+                blocks.update({(0, 30, 0): "air", (0, 31, 0): "air", (1, 30, 0): "water"})
+                world = GridWorld(blocks=blocks, pos=[0.5, 30.0, 0.5], items={"stone_pickaxe": 1})
+                ex, state = world.session()
+
+                def flow():
+                    recovered, _ = yield from plug_or_detour_water(
+                        ex, state, (0, 30, 0), (1, 0), **{excluded: {(0, 1)}},
+                    )
+                    self.assertTrue(recovered)
+
+                drive(flow(), ex)
+                moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves, [(0, 30, -1)])
+                self.assertEqual(world.blocks[(0, 30, 1)], "stone")
+
+    def test_prospect_prefers_side_cut_over_viable_collinear_cut_after_cave_retreat(self):
+        approach, fork, tip = (1, 25, -1), (1, 24, 0), (2, 23, 0)
+        reverse, side = (0, 23, 0), (1, 23, 1)
+        blocked_cut, plug = (3, 22, 0), (3, 24, 0)
+        blocks = {(x, y + dy, z): "stone"
+                  for x, y, z in (approach, fork, tip, reverse) for dy in (-1, 0, 1, 2)}
+        blocks.update({(0, 25, -1): "stone", plug: "cobblestone", (4, 24, 0): "cave_air"})
+        world = ProspectingWorld(blocks=blocks, exposed_after={side: (1, 24, 1)})
+        world.st["pos"] = [0.5, 26.0, -0.5]
+        ex, state = world.session()
+        _cave_edges_for(state, state.world_scope())[(tip, blocked_cut)] = (plug, math.inf)
+        move = world.move_to
+
+        def move_and_open_new_cut(*args, pos, **kwargs):
+            receipt = move(*args, pos=pos, **kwargs)
+            if block_cell(pos) == tip:
+                # Script a side column becoming available after the first pass through the fork.
+                world.blocks.update({(1, y, 1): "stone" for y in range(22, 26)})
+                world.blocks[side] = "iron_ore"
+            return receipt
+
+        world.move_to = move_and_open_new_cut
+        drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
+        moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves, [approach, fork, tip, fork, side])
+        self.assertEqual(state.count("raw_iron"), 1)
 
 
 class MineObservationTests(unittest.TestCase):
@@ -334,8 +881,10 @@ class SmeltIronTests(unittest.TestCase):
         self.sleep = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_skill(self, world, count=3):
+    def run_skill(self, world, count=3, *, camp_furnace=None):
         ex, state = world.session()
+        if camp_furnace is not None:
+            memo_for(state).record_station("furnace", camp_furnace, scope="camp")
         return drive(SmeltIron(count=count, async_lease=False), ex, state), ex, state
 
     def test_registered_and_normal_mine_place_smelt_take(self):
@@ -356,6 +905,42 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
         self.assertIn("未增加", SmeltIron().verify_done(state, {"iron_ingot": 3}))
         self.assertEqual(self.sleep.call_count, 1)
+
+    def test_tactical_menu_only_exposes_public_iron_args(self):
+        _, state = IronWorld().session()
+        registry = {SmeltIron.name: SmeltIron}
+        self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))
+
+        menu = skill_choice.menu(state, registry)
+        self.assertIn("- smelt_iron(count:", menu)
+        self.assertIn("async_lease:", menu)
+        self.assertNotIn("collect_only", menu)
+
+        public_choice = {"skill": "smelt_iron", "args": {}}
+        self.assertEqual(skill_choice.validate_choice(public_choice, state, registry), (True, []))
+        skill = skill_choice.from_choice(public_choice, state, registry)
+        self.assertFalse(skill.args["collect_only"])
+        bad_choice = {**public_choice, "args": {"count": 3, "async_lease": True, "collect_only": True}}
+        ok, errors = skill_choice.validate_choice(bad_choice, state, registry)
+        self.assertFalse(ok)
+        self.assertIn("不认识这些参数: ['collect_only']", errors[0])
+
+    def test_rules_can_dispatch_collect_only_once_iron_lease_is_ready(self):
+        furnace = (2, 64, 0)
+        world = IronWorld(blocks={furnace: "furnace"}, views=[view(output=2), view()])
+        ex, state = world.session()
+        registry = {SmeltIron.name: SmeltIron}
+        rules = RulePlanner(registry=registry, ledger=())
+        self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))
+        args = {"collect_only": True}
+        self.assertIsNone(rules._try_make("smelt_iron", args, state))
+
+        lease_book_for(state).register_lease(furnace, input_item="raw_iron", count=2, ready_at=0.0)
+        pickup = rules._try_make("smelt_iron", args, state)
+        self.assertIsNotNone(pickup)
+        drive(pickup, ex, state)
+        self.assertEqual(state.count("iron_ingot"), 2)
+        self.assertFalse(any(step in ex.acts for step in ("dig", "place", "craft")))
 
     def test_empty_collection_blocks_prospecting_without_opening_a_furnace(self):
         world = IronWorld(views=[view()])
@@ -380,9 +965,10 @@ class SmeltIronTests(unittest.TestCase):
 
         self.assertEqual(state.count("iron_ingot"), 1)
         self.assertEqual(skill.verify_done(state, {"iron_ingot": 0}), "")
-        self.assertEqual(ex.acts, ["window/view", "window/act"])
+        self.assertEqual(state.count("furnace"), 1)
+        self.assertEqual(ex.acts, ["window/view", "window/act", "window/view", "dig"])
 
-    def test_obtain_armor_prospects_and_smelts_at_seven_hp_without_food(self):
+    def test_obtain_armor_defers_prospecting_at_seven_hp_until_food_is_available(self):
         world = ProspectingWorld(
             items={"stone_pickaxe": 1, "iron_pickaxe": 1, "furnace": 1, "coal": 1},
             blocks={(1, 62, 0): "stone", (2, 63, 0): "iron_ore",
@@ -398,6 +984,12 @@ class SmeltIronTests(unittest.TestCase):
             "minecraft:story/mine_stone", "minecraft:story/upgrade_tools", "minecraft:story/smelt_iron",
         })
         with patch.dict(skill_base._COOLDOWN, clear=True):
+            decision = planner.select(state, [])
+            self.assertEqual(decision.skill.name, "gather_food", decision.reason)
+            world.items["bread"] = 4
+            world.st["food"] = 20
+            state.set_inventory(world.inventory())
+            state.set_status(world.status())
             decision = planner.select(state, [])
             self.assertIsInstance(decision.skill, SmeltIron, decision.reason)
             steps = drive(decision.skill, ex, state)
@@ -416,9 +1008,9 @@ class SmeltIronTests(unittest.TestCase):
 
         world.st["pos"] = [1.5, 63.0, 0.5]
         state.set_status(world.status())
-        self.assertEqual(SmeltIron.blocked(state), "")
+        self.assertIn("暂缓下矿寻铁", SmeltIron.blocked(state))
         memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=63, lowest_pos=(1, 63, 0))
-        self.assertIn("低血量", SmeltIron.blocked(state))
+        self.assertIn("身处地下", SmeltIron.blocked(state))
 
     def test_iron_mining_blocks_nearby_hostile_or_recent_hurt(self):
         world = IronWorld()
@@ -513,10 +1105,12 @@ class SmeltIronTests(unittest.TestCase):
         world = ProspectingWorld(blocks={cover: "dirt", seed: "iron_ore", neighbor: "iron_ore"},
                                  exposed_after={neighbor: cover})
         ex, state = world.session()
-        drive(SmeltIron(count=2)._collect(ex, state), ex)
+        drive(SmeltIron(count=2)._mine(ex, state, list(seed), ("iron_ore",), "raw_iron", max_blocks=2), ex)
         self.assertNotIn("move_to", ex.acts)
         self.assertEqual([(tuple(a["pos"]), a["collect"]) for op, a in world.calls if op == "dig"],
-                         [(cover, True), (seed, False), (neighbor, True)])
+                         [(cover, False), (seed, False), (neighbor, True)])
+        self.assertEqual(state.count("raw_iron"), 2)
+        self.assertEqual(state.count("dirt"), 0)
 
     def test_first_ore_dig_equips_spare_from_fresh_inventory_after_approach(self):
         class ToolSwapWorld(IronWorld):
@@ -594,6 +1188,106 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("raw_iron"), 2)
         summary = next(s for s in steps if s["op"] == "ore_batch_summary")
         self.assertEqual((summary["vein_size"], summary["pickup_calls"], summary["raw_iron_gained"]), (3, 1, 2))
+
+    def test_mine_finishes_visible_connected_iron_past_demand(self):
+        vein = [(2, 65, z) for z in (0, 1, -1, 2)]
+        separate, hidden = (-2, 65, 0), (3, 65, 0)
+        world = VeinWorld(dict.fromkeys((*vein, separate, hidden), "iron_ore"))
+        ex, state = world.session()
+        with patch("mcagent.skills.iron.card_hit") as hit:
+            steps = drive(SmeltIron(count=2)._mine(
+                ex, state, list(vein[0]), ("iron_ore",), "raw_iron",
+                candidates=[list(p) for p in (*vein, separate, hidden)], max_blocks=2,
+            ), ex)
+        cuts = [step for step in steps if step["op"] == "dig"]
+        self.assertEqual([tuple(s["pos"]) for s in cuts], vein)
+        self.assertEqual([s["collect"] for s in cuts], [False, False, False, True])
+        self.assertEqual(ex.acts, ["dig"] * 4)
+        self.assertEqual(state.count("raw_iron"), 4)
+        self.assertEqual([c.args[0] for c in hit.call_args_list].count("C-509"), 1)
+
+    def test_smelt_iron_keeps_surplus_from_its_first_reachable_batch(self):
+        vein = [(2, 65, z) for z in (0, 1, -1, 2)]
+        furnace = (0, 64, -2)
+        world = VeinWorld(dict.fromkeys(vein, "iron_ore") | {furnace: "furnace"})
+        world.views = [view(), view(output=2), view()]
+        with patch("mcagent.skills.iron.card_hit") as hit:
+            steps, ex, state = self.run_skill(world, count=2)
+        self.assertEqual([s["vein_size"] for s in steps if s["op"] == "ore_batch_summary"], [4])
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual((state.count("iron_ingot"), state.count("raw_iron")), (2, 2))
+        self.assertEqual([c.args[0] for c in hit.call_args_list].count("C-509"), 1)
+
+    def test_mine_keeps_requested_cuts_when_surplus_is_unsafe(self):
+        vein = [(2, 65, z) for z in (0, 1, 2, 3)]
+        for fault in ("water", "lava", "durability", "unknown_slots"):
+            with self.subTest(fault=fault):
+                blocks = dict.fromkeys(vein, "iron_ore")
+                if fault in ("water", "lava"):
+                    blocks[(3, 65, 2)] = fault  # Unsafe third cut cannot connect the fourth.
+                world = VeinWorld(blocks, uses=19 if fault == "durability" else 40,
+                                  slots=None if fault == "unknown_slots" else 2)
+                ex, state = world.session()
+                with patch("mcagent.skills.iron.card_hit") as hit:
+                    steps = drive(SmeltIron(count=2)._mine(
+                        ex, state, list(vein[0]), ("iron_ore",), "raw_iron",
+                        candidates=list(map(list, vein)), max_blocks=2,
+                    ), ex)
+                cuts = [s for s in steps if s["op"] == "dig"]
+                self.assertEqual([tuple(s["pos"]) for s in cuts], vein[:2])
+                self.assertEqual([s["collect"] for s in cuts], [False, True])
+                self.assertEqual(ex.acts, ["dig", "dig"])
+                self.assertEqual(state.count("raw_iron"), 2)
+                self.assertNotIn("C-509", [c.args[0] for c in hit.call_args_list])
+
+    def test_mine_caps_one_connected_batch_at_twelve(self):
+        wall = [(2, y, z) for y in (65, 64, 66) for z in (0, 1, -1, 2, -2)]
+        world = VeinWorld(dict.fromkeys(wall, "deepslate_iron_ore"))
+        ex, state = world.session()
+        steps = drive(SmeltIron(count=2)._mine(
+            ex, state, list(wall[0]), ("deepslate_iron_ore",), "raw_iron",
+            candidates=list(map(list, wall)), max_blocks=2,
+        ), ex)
+        self.assertEqual([s["collect"] for s in steps if s["op"] == "dig"], [False] * 11 + [True])
+        self.assertEqual(ex.acts, ["dig"] * 12)
+        self.assertEqual(state.count("raw_iron"), 12)
+        self.assertEqual(sum(cell in world.blocks for cell in wall), 3)
+
+    def test_mine_rechecks_new_fluid_before_first_surplus_cut(self):
+        vein = [(2, 65, z) for z in (0, 1, 2)]
+        world = VeinWorld(dict.fromkeys(vein, "iron_ore"))
+        ex, state = world.session()
+
+        def flow():
+            for step in SmeltIron(count=2)._mine(
+                ex, state, list(vein[0]), ("iron_ore",), "raw_iron",
+                candidates=list(map(list, vein)), max_blocks=2,
+            ):
+                yield step
+                if step["op"] == "dig" and tuple(step["pos"]) == vein[1]:
+                    world.blocks[(3, 65, 2)] = "lava"
+                    world.invalidate_block_cache()
+
+        with patch("mcagent.skills.iron.card_hit") as hit:
+            drive(flow(), ex)
+        self.assertEqual(ex.acts, ["dig", "dig"])
+        self.assertEqual(world.blocks[vein[-1]], "iron_ore")
+        self.assertEqual(state.count("raw_iron"), 2)
+        self.assertNotIn("C-509", [c.args[0] for c in hit.call_args_list])
+
+    def test_local_fuel_takes_surplus_only_from_reachable_coal_cluster(self):
+        for ore in ("coal_ore", "deepslate_coal_ore"):
+            with self.subTest(ore=ore):
+                vein = [(2, 65, z) for z in (0, 1, -1)]
+                separate = (-3, 65, 0)
+                world = VeinWorld(dict.fromkeys((*vein, separate), ore), items={"stone_pickaxe": 1})
+                ex, state = world.session()
+                with patch("mcagent.skills.iron.card_hit") as hit:
+                    drive(SmeltIron(count=9)._mine_local_fuel_coal(ex, state, 9), ex)
+                self.assertEqual({tuple(a["pos"]) for op, a in world.calls if op == "dig"}, set(vein))
+                self.assertEqual(ex.acts, ["dig"] * 3)
+                self.assertEqual(state.count("coal"), 3)
+                self.assertEqual([c.args[0] for c in hit.call_args_list].count("C-509"), 1)
 
     def test_vein_stops_after_first_dig_on_unsafe_change(self):
         for change in ("stance", "preemption", "dimension", "death", "broken_pick", "warning", "blocked_los"):
@@ -826,14 +1520,16 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_expands_exposed_ore_search_before_digging_stairs(self):
-        world = IronWorld(blocks={**dict.fromkeys(((x, 63, 0) for x in range(42)), "stone"),
-                                  (40, 64, 0): "iron_ore", (41, 64, 0): "furnace"},
+        ore, furnace = (34, 64, 0), (31, 64, 1)
+        world = IronWorld(items={"stone_pickaxe": 1, "coal": 1},
+                          blocks={**dict.fromkeys(((x, 63, z) for x in range(36) for z in (0, 1)), "stone"),
+                                  ore: "iron_ore", furnace: "furnace"},
                           views=[view(), view(output=1), view()])
         hops = []
         move = world.move_to
 
         def record_move(*args, pos, rng, timeout, **kwargs):
-            if (40, 64, 0) in world.blocks:
+            if ore in world.blocks:
                 hops.append((tuple(world.st["pos"]), tuple(pos), timeout))
                 if rng >= 1:
                     # Range 2 stops on the near side of the solid ore.
@@ -841,15 +1537,54 @@ class SmeltIronTests(unittest.TestCase):
             return move(*args, pos=pos, rng=rng, timeout=timeout, **kwargs)
 
         world.move_to = record_move
-        _, _, state = self.run_skill(world, count=1)
+        _, _, state = self.run_skill(world, count=1, camp_furnace=furnace)
         self.assertGreater(len(hops), 1)
         for start, end, timeout in hops:
             self.assertLessEqual(math.dist(start, end), 10)
             self.assertLessEqual(timeout, 12)
-        scans = [args["radius"] for op, args in world.calls if op == "find_blocks"]
+        scans = [args["radius"] for op, args in world.calls
+                 if op == "find_blocks" and "iron_ore" in (args["types"] or ())]
         self.assertEqual(scans[:2], [32, 64])
-        self.assertEqual([args["pos"] for op, args in world.calls if op == "dig"], [[40, 64, 0]])
+        self.assertEqual([args["pos"] for op, args in world.calls if op == "dig"], [list(ore)])
         self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_prospecting_can_use_an_unrecorded_nearby_furnace(self):
+        world = IronWorld(items={"stone_pickaxe": 1, "coal": 1},
+                          blocks={(2, 64, 0): "iron_ore", (1, 64, 2): "furnace"},
+                          views=[view(), view(), view(output=1), view()])
+        _, _, state = self.run_skill(world, count=1)
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertFalse(any(op == "place" for op, _ in world.calls))
+
+    def test_prospecting_without_an_iron_furnace_stops_before_the_first_cut(self):
+        for count, station in ((3, None), (12, None), (3, "smoker"), (3, "cooled_furnace")):
+            with self.subTest(count=count, station=station):
+                items = {"stone_pickaxe": 1, "coal": 1}
+                blocks = {(1, 62, 0): "stone", (2, 63, 0): "iron_ore",
+                          (2, 62, 0): "stone", (2, 64, 0): "stone"}
+                furnace = (3, 64, 0)
+                if station == "smoker":
+                    items["smoker"] = 1
+                    blocks[furnace] = "smoker"
+                elif station == "cooled_furnace":
+                    blocks[furnace] = "furnace"
+                world = ProspectingWorld(items=items, blocks=blocks,
+                                         exposed_after={(2, 63, 0): (1, 63, 0)})
+                ex, state = world.session()
+                if station == "smoker":
+                    memo_for(state).record_station("smoker", furnace)
+                elif station == "cooled_furnace":
+                    memo_for(state).record_station("furnace", furnace)
+                    lease_book_for(state).record_unleased_iron_window_timeout(
+                        furnace, block_cell(state.pos), scope=state.world_scope(),
+                    )
+
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(SmeltIron(count=count), ex, state)
+
+                self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
+                self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+                self.assertEqual(ex.acts, [])
 
     def test_empty_scan_prospects_then_smelts_newly_exposed_iron(self):
         # INC-003 的空扫描前缀；以下可安全揭露的矿是合成回归夹具，不是原磁带证据。
@@ -867,6 +1602,400 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
         self.assertTrue(any(step["op"] == "window_act" for step in steps))
 
+    def test_prospects_and_smelts_from_snowpack_without_relocating(self):
+        world = SnowProspectingWorld()
+        steps, _, state = self.run_skill(world, count=1)
+
+        moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves[:5], [(1, 67, 0), (2, 66, 0), (3, 65, 0), (4, 64, 0), (5, 63, 0)])
+        self.assertEqual([step["result"]["dug"] for step in steps if step["op"] == "dig"][:2],
+                         ["snow", "snow_block"])
+        self.assertEqual(world.blocks[(0, 67, 0)], "snow_block")  # Original footing is not cut.
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_snow_cut_defers_pick_equip_only_when_discarding_without_a_guard(self):
+        def reserve_pick(_cell):
+            return iter(())
+
+        for collect, before_dig in ((False, None), (True, None), (False, reserve_pick)):
+            with self.subTest(collect=collect, guarded=before_dig is not None):
+                world = SnowProspectingWorld()
+                ex, state = world.session()
+                landing = (1, 67, 0)
+                steps = drive(mine_step(
+                    ex, state, landing, surface=True, plug_caves=False,
+                    collect_ores={"snow"} if collect else (), before_dig=before_dig,
+                ), ex)
+
+                snow, snow_block = (step for step in steps if step["op"] == "dig")
+                self.assertEqual((snow["result"]["dug"], snow["collect"]), ("snow", collect))
+                self.assertEqual(snow_block["result"]["dug"], "snow_block")
+                expected_prefix = ["equip", "dig"] if collect or before_dig else ["dig", "equip"]
+                self.assertEqual(ex.acts[:2], expected_prefix)
+                self.assertEqual(block_cell(state.pos), landing)
+
+    def test_long_trip_starts_on_snowpack_and_confirms_the_return_entrance(self):
+        world = SnowProspectingWorld()
+        ex, state = world.session()
+        skill = SmeltIron(count=12, async_lease=True)
+        move = world.move_to
+        with patch("mcagent.skills.iron.time.monotonic", return_value=100.0) as clock:
+            def arrive(*args, pos, **kwargs):
+                receipt = move(*args, pos=pos, **kwargs)
+                if block_cell(receipt["pos"]) == (2, 66, 0):
+                    clock.return_value += TRIP_MINING_SECONDS
+                return receipt
+
+            world.move_to = arrive
+            with self.assertRaisesRegex(EnvBlocked, "时间边界"):
+                drive(skill, ex, state)
+        self.assertEqual(block_cell(state.pos), (2, 66, 0))
+
+    def test_snowpack_relocation_can_use_an_exposed_snow_block_floor(self):
+        world = SnowProspectingWorld()
+        ex, state = world.session()
+        dest = (3, 68, 0)
+        steps = drive(_retry_surface_start(ex, state, state.st, lambda cell: cell == dest, set()), ex)
+
+        self.assertEqual(block_cell(state.pos), dest)
+        self.assertEqual([step["op"] for step in steps], ["move_to"])
+
+    def test_snowpack_never_allows_wet_cover_or_gravity_roofs(self):
+        for hazard in ("waterlogged snow", "thick snow", "sand", "gravel"):
+            with self.subTest(hazard=hazard):
+                world = SnowProspectingWorld()
+                if hazard == "waterlogged snow":
+                    world.snow_properties["waterlogged"] = "true"
+                elif hazard == "thick snow":
+                    world.snow_properties["layers"] = "8"
+                else:
+                    for dx, y, dz in list(world.blocks):
+                        if y == 68 and (dx, dz) != (0, 0):
+                            world.blocks[(dx, 70, dz)] = hazard
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked):
+                    drive(SmeltIron(), ex, state)
+                self.assertFalse(any(op == "dig" for op, _ in world.calls))
+
+    def test_underground_mine_step_still_rejects_surface_blocks(self):
+        for block in ("snow_block", "short_grass"):
+            with self.subTest(block=block):
+                world = IronWorld(blocks={(0, 39, 0): "stone", (1, 38, 0): "stone", (1, 40, 0): block})
+                world.st["pos"][1] = 40.0
+                ex, state = world.session()
+                with self.assertRaises(MineStepUnsafe):
+                    drive(mine_step(ex, state, (1, 39, 0)), ex)
+                self.assertFalse(ex.acts)
+
+    def test_long_trip_without_lease_marks_flooded_start_and_waits_for_new_chunk(self):
+        platform = {(x, 63, z): "stone" for x in range(7, 10) for z in range(7, 10)}
+        water = {(x, y, z): "water" for x, _, z in platform for y in range(60, 63)}
+        world = IronWorld(blocks=platform | water | {(40, 63, 8): "stone"})
+        world.st.update(pos=[8.5, 64.0, 8.5], is_day=True)
+        ex, state = world.session()
+        skill = SmeltIron(count=12, async_lease=True)
+        goal = replace(GOAL_MAP["smelt_iron"], prereq_goals=(),
+                       skill_args=(("count", 12), ("async_lease", True)))
+        now = 100.0
+        planner = CampaignPlanner(ledger=(goal,), target_goal=goal.id, clock=lambda: now)
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(skill, ex, state)
+
+        self.assertEqual(blocked.exception.missing_predicate, "dry_iron_shaft")
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertEqual(_flooded_chunks_for(world, "overworld"), {(0, 0)})
+        self.assertEqual(ex.acts, [])
+        planner.record_environment_block(skill, blocked.exception, state)
+
+        now += 31.0
+        self.assertIn(goal.id, planner.blocked_targets(state, [goal.id]))
+        world.st["pos"] = [40.5, 64.0, 8.5]
+        state.set_status(world.status())
+        self.assertNotIn(goal.id, planner.blocked_targets(state, [goal.id]))
+
+    def test_long_trip_stops_after_mining_the_missing_pick_ingots(self):
+        class DurablePickWorld(ProspectingWorld):
+            def inventory(self, timeout=10):
+                inventory = super().inventory(timeout)
+                for row in inventory["items"]:
+                    if row["name"] == "stone_pickaxe":
+                        row["durability"] = [131, 131]
+                return inventory
+
+        cover = (1, 63, 0)
+        vein = {(2, 63, z): "iron_ore" for z in (-1, 0, 1)}
+        coal = (0, 65, -1)
+        shelf = {(x, 62, z): "stone" for x in (1, 2) for z in (-1, 0, 1)}
+        furnace = (2, 64, 0)
+        shelf.update({(1, 63, -1): "air", (1, 63, 1): "air", furnace: "furnace"})
+        for ingots in (2, 1):
+            with self.subTest(ingots=ingots):
+                shortfall = 3 - ingots
+                world = DurablePickWorld(
+                    items={"stone_pickaxe": 1, "furnace": 1, "coal": 1, "iron_ingot": ingots},
+                    blocks=shelf | vein | {coal: "coal_ore"},
+                    exposed_after=dict.fromkeys([*vein, coal], cover), views=[view(), view(output=shortfall), view()],
+                )
+                ex, state = world.session()
+
+                steps = drive(SmeltIron(count=12), ex, state)
+
+                first, *ores, reclaimed = [tuple(step["pos"]) for step in steps if step["op"] == "dig"]
+                self.assertEqual(first, cover)
+                self.assertEqual(len(ores), shortfall)
+                self.assertTrue(all(pos in vein for pos in ores))
+                self.assertEqual(world.blocks[coal], "coal_ore")
+                self.assertEqual(reclaimed, furnace)
+                puts = [(tuple(args["target"]["pos"]), op["count"]) for kind, args in world.calls if kind == "window_act"
+                        for op in args["ops"] if op["op"] == "put" and op["item"] == "raw_iron"]
+                self.assertEqual(puts, [(furnace, shortfall)])
+                self.assertEqual(state.count("iron_ingot"), 3)
+                self.assertFalse(lease_book_for(state).active_leases())
+
+    def test_short_trip_smelts_only_the_missing_or_requested_ingots_without_sweeping(self):
+        vein = {(2, 64, z): "iron_ore" for z in (-1, 0, 1)}
+        for pick, requested, carried, batch in (
+            ("stone_pickaxe", 6, 0, 2),
+            ("copper_pickaxe", 6, 1, 2),
+            ("stone_pickaxe", 1, 0, 1),
+        ):
+            with self.subTest(pick=pick, requested=requested, carried=carried):
+                world = IronWorld(
+                    items={pick: 1, "furnace": 1, "coal": 1, "iron_ingot": 1, "raw_iron": carried},
+                    blocks=vein, views=[view(), view(output=batch), view()],
+                )
+                ex, state = world.session()
+
+                drive(SmeltIron(count=requested), ex, state)
+
+                self.assertEqual(sum(world.blocks.get(pos) == "iron_ore" for pos in vein), len(vein) - batch + carried)
+                self.assertEqual(state.count("iron_ingot"), 1 + batch)
+                self.assertFalse(lease_book_for(state).active_leases())
+
+    def test_long_trip_with_iron_pick_still_smelts_the_requested_batch(self):
+        world = IronWorld(
+            items={"iron_pickaxe": 1, "furnace": 1, "coal": 2, "raw_iron": 12, "iron_ingot": 2},
+            views=[view(), view(output=12), view()],
+        )
+        ex, state = world.session()
+
+        drive(SmeltIron(count=12), ex, state)
+
+        self.assertEqual(state.count("raw_iron"), 0)
+        self.assertEqual(state.count("iron_ingot"), 14)
+
+    def test_start_below_iron_peak_has_no_descent_budget(self):
+        for long_trip in (False, True):
+            self.assertEqual(_prospect_step_limit(12, long_trip, high_shaft=False), 0)
+
+    def test_empty_first_fishbone_continues_on_same_level_and_smelts_second_rib_ore(self):
+        ore = (3, 16, 2)
+        world = IronBranchWorld(ore=ore, exposed_by=(3, 16, 1))
+        steps, _, state = self.run_skill(world, count=1)
+        digs = [tuple(step["pos"]) for step in steps if step["op"] == "dig"]
+        self.assertLess(digs.index((0, 16, 16)), digs.index((3, 16, 0)))
+        self.assertLess(digs.index((3, 16, 0)), digs.index(ore))
+        self.assertTrue(all(y >= 16 for _, y, _ in digs))
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
+    def test_flooded_spine_turns_into_a_verified_rib_and_reaches_new_ore(self):
+        ore = (1, 16, 4)
+        world = IronBranchWorld(ore=ore, exposed_by=(1, 16, 3), flooded_spine=True)
+        ex, state = world.session()
+        steps = drive(SmeltIron(count=1, async_lease=False), ex, state, max_steps=600)
+        landings = [block_cell(step["pos"]) for step in steps if step["op"] == "move_to"]
+        self.assertIn((0, 16, 3), landings)
+        self.assertNotIn((1, 16, 0), landings)
+        self.assertEqual(world.blocks[(1, 16, 0)], "water")
+        self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_blocked_wings_and_spine_scan_and_verify_bonus_only_once(self):
+        world = BlockedIronBranchWorld()
+        ex, state = world.session()
+
+        def guard(_cell):
+            yield from ()
+            return True
+
+        drive(branch_mine_level(
+            ex, state, level_y=16, target_ores=("iron_ore",), before_dig=guard,
+            track_primary_shaft=False,
+        ), ex)
+
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"],
+                         [(0, 17, 1), (0, 17, -1), (1, 17, 0)])
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(sum(op == "find_blocks" for op, _ in world.calls), 1)
+        self.assertEqual(sum(op == "get_block" and args["pos"] == world.coal
+                             for op, args in world.calls), 1)
+
+    def test_partial_cut_can_expose_iron_before_the_player_moves(self):
+        head, ore = (0, 17, 1), (0, 17, 2)
+        world = BlockedIronBranchWorld(ore=ore, exposed_by=head, allow_digs=(head,))
+        ex, state = world.session()
+        hits = []
+
+        def branch():
+            hits.extend((yield from branch_mine_level(
+                ex, state, level_y=16, target_ores=("iron_ore",), collect_bonus=False,
+                track_primary_shaft=False,
+            )))
+
+        drive(branch(), ex)
+
+        self.assertEqual(hits, [list(ore)])
+        self.assertNotIn("move_to", ex.acts)
+
+    def test_failed_zero_step_fishbone_exhausts_shaft_after_one_resync(self):
+        for y, pick_target in ((16, None), (-1, 3)):
+            with self.subTest(y=y):
+                world = BlockedIronBranchWorld(y=y)
+                ex, state = world.session()
+                with self.assertRaises(_IronRibsEmpty) as blocked:
+                    drive(SmeltIron(count=1)._prospect(
+                        ex, state, _OreExclusions(), in_reach_only=True, pick_target=pick_target,
+                    ), ex)
+
+                digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
+                self.assertEqual(digs, [(0, y + 1, 1), (0, y + 1, 1), (0, y + 1, -1), (1, y + 1, 0)])
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                self.assertEqual(blocked.exception.retry_after_s, 0)
+                self.assertIn((0, 0), _exhausted_shafts_for(world, "overworld"))
+
+                with self.assertRaises(EnvBlocked) as revisit:
+                    drive(SmeltIron(count=1)._prospect(
+                        ex, state, _OreExclusions(), in_reach_only=True, pick_target=pick_target,
+                    ), ex)
+                self.assertEqual(revisit.exception.wake_on, "chunk_moved")
+                self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"], digs)
+
+    def test_failed_cut_after_walking_existing_rib_can_still_turn(self):
+        head, ore = (-1, 17, 0), (-2, 17, 0)
+        world = BlockedIronBranchWorld(ore=ore, exposed_by=head, allow_digs=(head,))
+        del world.blocks[(0, 16, 1)], world.blocks[(0, 17, 1)]
+        ex, state = world.session()
+        hits = []
+
+        def prospect():
+            hits.extend((yield from SmeltIron(count=1)._prospect(
+                ex, state, _OreExclusions(), in_reach_only=True,
+            )))
+
+        steps = drive(prospect(), ex)
+
+        self.assertEqual(hits, [list(ore)])
+        self.assertEqual(
+            [(block_cell(step["pos"]), step.get("reason") == "dig_position_resync")
+             for step in steps if step["op"] == "move_to"],
+            [((0, 16, 1), False), ((0, 16, 1), True), ((0, 16, 0), False), ((0, 16, 0), True)],
+        )
+
+    def test_first_zero_round_checks_the_fourth_direction_before_exhaustion(self):
+        ore = (-3, 16, 1)
+        world = IronBranchWorld(ore=ore, exposed_by=(-3, 16, 0), flooded_spine=True)
+        for z in (-1, 1):
+            world.blocks[(0, 16, z)] = "bedrock"
+        steps, _, state = self.run_skill(world, count=1)
+        self.assertIn((-3, 16, 0), [block_cell(s["pos"]) for s in steps if s["op"] == "move_to"])
+        self.assertEqual(state.count("iron_ingot"), 1)
+        self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
+    def test_three_empty_fishbones_exhaust_the_shaft_only_after_new_horizontal_cuts(self):
+        world = IronBranchWorld()
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(SmeltIron(count=1), ex, state, max_steps=600)
+        feet_cuts = {tuple(args["pos"]) for op, args in world.calls if op == "dig" and args["pos"][1] == 16}
+        self.assertGreaterEqual(len(feet_cuts), 24)
+        self.assertIn((6, 16, 1), feet_cuts)
+        self.assertNotIn((9, 16, 1), feet_cuts)
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertIn((0, 0), _exhausted_shafts_for(world, "overworld"))
+
+    def test_long_trip_keeps_shaft_when_only_nine_cells_are_cut_in_three_rounds(self):
+        world = IronBranchWorld()
+        for x in range(10):
+            for z in (-1, 1):
+                world.blocks[(x, 16, z)] = "bedrock"
+        ex, state = world.session()
+        with self.assertRaisesRegex(EnvBlocked, "保留原井") as blocked:
+            drive(SmeltIron(count=12), ex, state)
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertEqual(block_cell(state.pos), (9, 16, 0))
+        self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
+    def test_long_trip_budget_can_stop_at_first_spine_end_without_exhausting_shaft(self):
+        for reason in ("时间边界", "返程耐久"):
+            with self.subTest(reason=reason):
+                world = IronBranchWorld()
+                ex, state = world.session()
+                move = world.move_to
+                with patch("mcagent.skills.iron.time.monotonic", return_value=100.0) as clock:
+                    def arrive(*args, pos, **kwargs):
+                        result = move(*args, pos=pos, **kwargs)
+                        if block_cell(pos) == (3, 16, 0):
+                            if reason == "时间边界":
+                                clock.return_value += TRIP_MINING_SECONDS
+                            else:
+                                world.pick_uses = 17
+                        return result
+
+                    world.move_to = arrive
+                    flow = SmeltIron(count=12)._prospect(ex, state, _OreExclusions(), in_reach_only=True)
+                    with self.assertRaisesRegex(EnvBlocked, reason):
+                        drive(flow, ex)
+                self.assertEqual(block_cell(state.pos), (3, 16, 0))
+                self.assertNotIn([3, 16, 1], [args["pos"] for op, args in world.calls if op == "dig"])
+                self.assertIn(12, {args["radius"] for op, args in world.calls if op == "find_blocks"})
+                self.assertFalse(_exhausted_shafts_for(world, "overworld"))
+
+    def test_long_trip_at_y66_loads_three_ore_before_mining_the_rest(self):
+        class LongTripWorld(IronWorld):
+            def inventory(self, timeout=10):
+                inv = super().inventory(timeout)
+                for row in inv["items"]:
+                    if row["name"] == "stone_pickaxe":
+                        row["durability"] = [131, 131]
+                return inv
+
+        y = 66
+        vein = {(x, y, z) for x in range(1, 5) for z in (1, 2, 3)}
+        world = LongTripWorld(
+            items={"stone_pickaxe": 1, "coal": 3, "furnace": 1},
+            blocks={**dict.fromkeys(((x, y - 1, z) for x in range(-2, 7) for z in range(-2, 4)), "stone"),
+                    **dict.fromkeys(vein, "iron_ore"), (-1, y, 0): "furnace"},
+            views=[view(), view(output=3), view(), view(output=9)],
+        )
+        world.st["pos"] = [0.5, float(y), 0.5]
+        ex, state = world.session()
+        skill = SmeltIron(count=12)
+        skill._begin_trip(ex, state, state.st)
+        self.assertEqual(skill._trip_batch_threshold(state), 3)
+
+        with patch("mcagent.skills.iron.card_hit") as hit:
+            steps = drive(skill, ex, state)
+
+        leases = [(i, step["result"]["count"]) for i, step in enumerate(steps)
+                  if step["op"] == "smelt_lease_started"]
+        cuts = [i for i, step in enumerate(steps) if step["op"] == "dig" and tuple(step["pos"]) in vein]
+        self.assertEqual([count for _, count in leases], [3, 9])
+        self.assertEqual(len(cuts), 12)
+        self.assertLess(cuts[2], leases[0][0])
+        self.assertLess(leases[0][0], cuts[3])
+        self.assertEqual(state.count("iron_ingot"), 12)
+        self.assertEqual(sum(call.args[0] == "C-514" for call in hit.call_args_list), 1)
+
+    def test_long_trip_uses_standard_batch_when_first_pick_is_available(self):
+        for items in ({"stone_pickaxe": 1, "iron_ingot": 3}, {"iron_pickaxe": 1},
+                      {"diamond_pickaxe": 1}, {"netherite_pickaxe": 1}):
+            with self.subTest(items=items):
+                ex, state = GridWorld(items=items).session()
+                skill = SmeltIron(count=12)
+                skill._begin_trip(ex, state, state.st)
+                self.assertEqual(skill._trip_batch_threshold(state), FIRST_TRIP_BATCH)
+
     @staticmethod
     def high_stair_blocks(first, last):
         return {(x, y, 0): "stone" for x in range(first, last + 1) for y in range(108 - x, 110)}
@@ -878,7 +2007,7 @@ class SmeltIronTests(unittest.TestCase):
                 blocks = self.high_stair_blocks(1, x + extra) | {(0, 108, 0): "stone"}
                 blocks.update({(bx, y, z): "stone" for bx in range(x - 1, x + 2)
                                for y in range(bottom - 1, bottom + 3) for z in range(1, 5)})
-                world = IronWorld(blocks=blocks)
+                world = IronBranchWorld(blocks=blocks)
                 world.st["pos"][1] = 109.0
                 ex, state = world.session()
 
@@ -932,6 +2061,10 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(memo_for(state).get_mine_shaft()["lowest_y"], 100)
 
     def test_high_first_iron_batch_smelts_three_from_near_or_freshly_exposed_vein(self):
+        class RoomyWorld(ProspectingWorld):
+            def inventory(self, timeout=10):
+                return {**super().inventory(timeout), "empty_slots": 2}
+
         for descend in (False, True):
             with self.subTest(descend=descend):
                 y = 108 if descend else 109
@@ -942,9 +2075,9 @@ class SmeltIronTests(unittest.TestCase):
                 if descend:
                     ground |= self.high_stair_blocks(1, 2) | {(2, 107, z): "stone" for _, _, z in vein}
                     cover = (1, 109, 0)
-                world = ProspectingWorld(blocks=ground | vein | {remote: "iron_ore"},
-                                         views=[view(), view(output=3), view()],
-                                         exposed_after=dict.fromkeys(vein, cover))
+                world = RoomyWorld(blocks=ground | vein | {remote: "iron_ore"},
+                                   views=[view(), view(output=3), view()],
+                                   exposed_after=dict.fromkeys(vein, cover))
                 world.st["pos"][1] = 109.0
 
                 _, _, state = self.run_skill(world, count=10)
@@ -985,13 +2118,132 @@ class SmeltIronTests(unittest.TestCase):
                     _blacklist_hop(state, "overworld", front, front)
                 drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
                 digs = [tuple(args["pos"]) for op, args in world.calls if op == "dig"]
-                self.assertEqual(digs, [front, side] if cool_after_cut else [side])
+                self.assertEqual(digs, [front, side, ore] if cool_after_cut else [side, ore])
                 self.assertEqual(world.blocks[wet], "stone")
                 moves = [args["pos"] for op, args in world.calls if op == "move_to"]
                 self.assertEqual(moves, [[3.5, 63.0, 1.5]])
                 self.assertEqual(state.pos, [3.5, 63.0, 1.5])
                 self.assertTrue(state.st["on_ground"])
                 self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], list(side))
+
+    def test_prospect_sweeps_after_confirmed_landing_and_returns_from_dry_pickup(self):
+        iron, coal, gold = (1, 42, -1), (2, 43, -1), (2, 42, 0)
+        floor, excluded = (1, 40, 0), (2, 43, 1)
+        for gap in (False, True):
+            with self.subTest(gap=gap):
+                diamond = (1, 42, 2 if gap else 1)
+                world = LandingSweepWorld(
+                    {iron: "iron_ore", coal: "coal_ore", gold: "gold_ore",
+                     diamond: "diamond_ore", floor: "diamond_ore", excluded: "diamond_ore"},
+                    picks={"stone_pickaxe": (120,), "iron_pickaxe": (200, 180)},
+                    blocks={(diamond[0], 40, diamond[2]): "stone"}, delayed_diamond=diamond,
+                )
+                ex, state = world.session()
+                drive(SmeltIron()._prospect(
+                    ex, state, _OreExclusions(points={excluded}), in_reach_only=False,
+                ), ex)
+
+                actions = [(op, args) for op, args in world.calls if op in ("dig", "move_to")]
+                self.assertEqual([(op, a["pos"]) for op, a in actions[:2]],
+                                 [("dig", list(world.landing)), ("move_to", world.landing_pos)])
+                self.assertCountEqual(
+                    [(tuple(a["pos"]), a.get("tool"), a["collect"], a["stance"], a["on_ground"])
+                     for op, a in actions[2:] if op == "dig"],
+                    [(cell, pick, False, tuple(world.landing_pos), True) for cell, pick in
+                     ((diamond, "iron_pickaxe"), (gold, "iron_pickaxe"),
+                      (iron, "stone_pickaxe"), (coal, "stone_pickaxe"))],
+                )
+                cut = next(i for i, (op, a) in enumerate(actions) if op == "dig" and tuple(a["pos"]) == diamond)
+                moves = [(a["pos"], a["range"]) for op, a in actions[2:] if op == "move_to"]
+                if gap:
+                    self.assertEqual(moves, [])
+                else:
+                    self.assertEqual(moves, [([1.5, 41.0, 1.5], 0), (world.landing_pos, 0)])
+                    self.assertEqual([op for op, _ in actions[cut + 1:cut + 4]], ["move_to", "move_to", "dig"])
+                self.assertEqual(state.count("diamond"), int(not gap))
+                self.assertEqual((state.count("raw_gold"), state.count("raw_iron"), state.count("coal")), (1, 1, 1))
+                self.assertEqual(world.blocks[floor], "diamond_ore")
+                self.assertEqual(world.blocks[excluded], "diamond_ore")
+                self.assertEqual(state.pos, world.landing_pos)
+                self.assertEqual(memo_for(state).get_mine_shaft()["lowest_pos"], list(world.landing))
+
+    def test_prospect_sweep_preserves_high_tier_ores_without_the_right_reserve(self):
+        iron, coal, gold, diamond = (1, 42, -1), (2, 43, -1), (2, 42, 0), (1, 42, 1)
+        for cheap, high_uses, collect_diamond in (
+            ("copper_pickaxe", (), False),
+            ("stone_pickaxe", (8, MIN_EXIT_USES - 8), False),
+            ("stone_pickaxe", (200,), True),
+        ):
+            with self.subTest(cheap=cheap, high_uses=high_uses):
+                picks = {cheap: (120,)}
+                if high_uses:
+                    picks["iron_pickaxe"] = high_uses
+                world = LandingSweepWorld(
+                    {iron: "iron_ore", coal: "coal_ore", gold: "gold_ore", diamond: "diamond_ore"},
+                    picks=picks,
+                )
+                ex, state = world.session()
+                drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
+
+                expected = [(iron, cheap, False), (coal, cheap, False)]
+                if collect_diamond:
+                    expected.append((diamond, "iron_pickaxe", False))
+                self.assertCountEqual(
+                    [(tuple(a["pos"]), a.get("tool"), a["collect"]) for op, a in world.calls
+                     if op == "dig" and tuple(a["pos"]) != world.landing],
+                    expected,
+                )
+                self.assertEqual(world.blocks[gold], "gold_ore")
+                self.assertEqual(world.blocks.get(diamond), None if collect_diamond else "diamond_ore")
+                self.assertEqual((state.count("raw_gold"), state.count("diamond")), (0, int(collect_diamond)))
+                self.assertEqual((state.count("raw_iron"), state.count("coal")), (1, 1))
+
+    def test_prospect_skips_opportunistic_sweep_while_restoring_pick(self):
+        iron, coal = (1, 42, -1), (2, 43, -1)
+        world = LandingSweepWorld({iron: "iron_ore", coal: "coal_ore"}, picks={"stone_pickaxe": (120,)})
+        ex, state = world.session()
+        hits = []
+
+        def prospect():
+            hits.extend((yield from SmeltIron()._prospect(
+                ex, state, _OreExclusions(), in_reach_only=False, pick_target=1,
+            )))
+
+        drive(prospect(), ex)
+
+        self.assertEqual([tuple(a["pos"]) for op, a in world.calls if op == "dig"], [world.landing])
+        self.assertEqual(hits, [list(iron)])
+        self.assertEqual(state.pos, world.landing_pos)
+        self.assertEqual((state.count("raw_iron"), state.count("coal")), (0, 0))
+
+    def test_long_trip_stair_sweep_checks_in_at_first_iron_batch(self):
+        vein = {(1, 109, -1), (1, 109, 1)}
+        furnace = (2, 108, 0)
+        world = LandingSweepWorld(
+            dict.fromkeys(vein, "iron_ore"), y=109, blocks={furnace: "furnace", (2, 107, 0): "stone"},
+            picks={"stone_pickaxe": (120,), "iron_pickaxe": (200,)},
+            items={"raw_iron": FIRST_TRIP_BATCH - 1},
+            views=[view(), view(input_count=FIRST_TRIP_BATCH)],
+        )
+        ex, state = world.session()
+        drive(SmeltIron(count=12, async_lease=True)._prospect(
+            ex, state, _OreExclusions(), in_reach_only=False,
+        ), ex)
+
+        cuts = [a for op, a in world.calls if op == "dig"]
+        self.assertEqual(len(cuts), 2)
+        self.assertEqual(tuple(cuts[0]["pos"]), world.landing)
+        self.assertIn(tuple(cuts[1]["pos"]), vein)
+        self.assertEqual((cuts[1].get("tool"), cuts[1]["collect"], cuts[1]["stance"]),
+                         ("stone_pickaxe", False, tuple(world.landing_pos)))
+        self.assertEqual(sum(world.blocks.get(cell) == "iron_ore" for cell in vein), 1)
+        self.assertEqual(state.pos, world.landing_pos)
+        puts = [(tuple(a["target"]["pos"]), op["count"]) for kind, a in world.calls if kind == "window_act"
+                for op in a["ops"] if op["op"] == "put" and op["item"] == "raw_iron"]
+        self.assertEqual(puts, [(furnace, FIRST_TRIP_BATCH)])
+        self.assertEqual(state.count("raw_iron"), 0)
+        self.assertEqual([(lease.pos, lease.count) for lease in lease_book_for(state).active_leases()],
+                         [(furnace, FIRST_TRIP_BATCH)])
 
     def test_promotes_dry_shaft_after_airborne_start_and_first_cooldown_expiry(self):
         dim = "overworld"
@@ -1222,7 +2474,7 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertFalse(any(s["op"] == "craft" for s in steps[first_cut:]))
                 self.assertEqual(state.count("stone_pickaxe"), 1)
 
-    def test_prospecting_has_total_descent_budget_and_keeps_support(self):
+    def test_prospecting_does_not_cut_a_deeper_stair_from_the_iron_layer(self):
         start_y = 16
         blocks = {(x, y, 0): "stone" for x in range(1, 8)
                   for y in range(start_y - 1 - x, start_y)}
@@ -1231,8 +2483,8 @@ class SmeltIronTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "安全阶梯探矿仍未发现"):
             self.run_skill(world)
         moves = [args["pos"] for op, args in world.calls if op == "move_to"]
-        self.assertEqual(len(moves), 6)
-        self.assertLessEqual(sum(op == "dig" for op, _ in world.calls), 18)
+        self.assertEqual(moves, [])
+        self.assertFalse(any(op == "dig" for op, _ in world.calls))
         for x in range(1, 8):
             self.assertEqual(world.blocks[(x, start_y - 1 - x, 0)], "stone")
         self.assertEqual(world.blocks[(7, start_y - 7, 0)], "stone")
@@ -1242,14 +2494,15 @@ class SmeltIronTests(unittest.TestCase):
         start_y = 26
         blocks = {(x, y, 0): "stone" for x in range(1, 12)
                   for y in range(start_y - 1 - x, start_y)}
+        blocks[0, start_y - 1, 0] = "stone"
         world = IronWorld(blocks=blocks)
         world.st["pos"][1] = float(start_y)
         ex, state = world.session()
         with self.assertRaises(EnvBlocked):
             drive(SmeltIron(), ex, state)
         moves = [args["pos"] for op, args in world.calls if op == "move_to"]
-        self.assertEqual([int(pos[1]) for pos in moves], list(range(25, 14, -1)) + [16, 17])
-        self.assertEqual(memo_for(state).get_mine_shaft()["branch_index"], {"17": 1})
+        self.assertEqual([int(pos[1]) for pos in moves], list(range(25, 15, -1)))
+        self.assertEqual(memo_for(state).get_mine_shaft()["branch_index"], {"16": 2})
         self.assertEqual(world.blocks[(10, 15, 0)], "stone")
         self.assertEqual(world.blocks[(11, 14, 0)], "stone")
 
@@ -1459,6 +2712,102 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual(world.blocks[(1, 42, 0)], roof)
                 self.assertEqual(state.count("iron_ingot"), 1)
 
+    def test_furnace_recess_confirms_or_recenters_one_unconfirmed_cut(self):
+        head = [1, 41, 0]
+        for cleared in (False, True):
+            with self.subTest(cleared=cleared):
+                world = self.mine_furnace_world(
+                    {(1, 39, 0): "stone", (1, 40, 0): "stone", tuple(head): "grass_block"},
+                    pos=(0.25, 40.0, 0.5),
+                )
+                dig = world.dig
+                first = True
+
+                def unconfirmed_once(pos, **kwargs):
+                    nonlocal first
+                    if pos == head and first:
+                        first = False
+                        if cleared:
+                            dig(pos, **kwargs)
+                        raise ApiError("dig_unconfirmed")
+                    return dig(pos, **kwargs)
+
+                with patch.object(world, "dig", side_effect=unconfirmed_once):
+                    steps, _, state = self.run_skill(world, count=1)
+
+                actions = [(s["op"], s.get("pos")) for s in steps if s["op"] in ("dig", "move_to", "place")]
+                expected = [("dig", head)]
+                if not cleared:
+                    expected += [("move_to", [0.5, 40.0, 0.5]), ("dig", head)]
+                self.assertEqual(actions[:len(expected) + 2], expected + [
+                    ("dig", [1, 40, 0]), ("place", [1, 40, 0]),
+                ])
+                self.assertEqual(state.count("iron_ingot"), 1)
+
+    def test_furnace_recess_abandons_direction_after_failed_recovery(self):
+        head = [1, 41, 0]
+        for fault in ("retry", "blocked", "replaced"):
+            with self.subTest(fault=fault):
+                world = self.mine_furnace_world(
+                    {(x, y, 0): "stone" for x in (1, -1) for y in (39, 40, 41)},
+                    pos=(0.4 if fault == "blocked" else 0.3, 40.0, 0.5),
+                )
+                ex, state = world.session()
+                keep_clear = set()
+                cell = None
+
+                def prepare():
+                    nonlocal cell
+                    cell, _ = yield from _prepare_furnace_spot(ex, state, state.st, keep_clear, retry=False)
+
+                dig, move_to = world.dig, world.move_to
+
+                def dig_other_wall(pos, **kwargs):
+                    if pos == head:
+                        raise ApiError("dig_unconfirmed")
+                    return dig(pos, **kwargs)
+
+                def recenter(*args, **kwargs):
+                    if fault == "blocked":
+                        raise ApiError("path_not_found")
+                    result = move_to(*args, **kwargs)
+                    if fault == "replaced":
+                        world.blocks[tuple(head)] = "dirt"
+                    return result
+
+                with (patch.object(world, "dig", side_effect=dig_other_wall) as cuts,
+                      patch.object(world, "move_to", side_effect=recenter)):
+                    drive(prepare(), ex)
+
+                expected = [head] * (2 if fault == "retry" else 1) + [[-1, 41, 0], [-1, 40, 0]]
+                self.assertEqual([call.args[0] for call in cuts.call_args_list], expected)
+                self.assertEqual(keep_clear, {(1, 0)})
+                self.assertEqual(cell, (-1, 40, 0))
+                self.assertEqual(world.blocks[tuple(head)], "dirt" if fault == "replaced" else "stone")
+
+    def test_furnace_recess_failed_direction_is_skipped_on_redispatch(self):
+        world = self.mine_furnace_world({(1, y, 0): "stone" for y in (39, 40, 41)})
+        ex, state = world.session()
+        dig = world.dig
+
+        def unconfirmed(pos, **kwargs):
+            if pos == [1, 41, 0]:
+                raise ApiError("dig_unconfirmed")
+            return dig(pos, **kwargs)
+
+        with patch.object(world, "dig", side_effect=unconfirmed) as cuts:
+            with self.assertRaisesRegex(EnvBlocked, "无安全熔炉位置"):
+                drive(SmeltIron(count=1, async_lease=False), ex, state)
+            self.assertEqual([call.args[0] for call in cuts.call_args_list], [[1, 41, 0], [1, 41, 0]])
+            # Same session and stance, new skill instance and a newly available alternate wall.
+            world.blocks.update({(-1, y, 0): "stone" for y in (39, 40, 41)})
+            world.invalidate_block_cache()
+            steps = drive(SmeltIron(count=1, async_lease=False), ex, state)
+
+        self.assertEqual([call.args[0] for call in cuts.call_args_list].count([1, 41, 0]), 2)
+        self.assertEqual(next(s["pos"] for s in steps if s["op"] == "place"), [-1, 40, 0])
+        self.assertEqual(state.count("iron_ingot"), 1)
+
     def test_furnace_recess_rejects_fluid_or_falling_blocks(self):
         for cell, name in (
             ((1, 42, 0), "gravel"), ((1, 42, 0), "water"), ((1, 42, 0), "lava"),
@@ -1474,13 +2823,16 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual(ex.acts, [])
 
     def test_furnace_recess_rechecks_after_a_cut_before_digging_or_placing(self):
-        for fault in ("flood", "lost_support", "hurt", "death", "scope", "unsafe_drift"):
+        for fault in ("flood", "lost_support", "hurt", "death", "scope", "unsafe_drift", "unconfirmed_hurt"):
             with self.subTest(fault=fault):
                 world = self.mine_furnace_world({(1, y, 0): "stone" for y in (39, 40, 41)})
                 ex, state = world.session()
                 dig = world.dig
 
                 def dig_then_fault(pos, **kwargs):
+                    if fault == "unconfirmed_hurt":
+                        world.st["health"] -= 1
+                        raise ApiError("dig_unconfirmed")
                     result = dig(pos, **kwargs)
                     if fault == "flood":
                         world.blocks[(2, 40, 0)] = "water"
@@ -1652,7 +3004,7 @@ class SmeltIronTests(unittest.TestCase):
             views=[view(), view(output=6), view()],
         )
         world.move_to = lambda *args, **kwargs: self.fail(f"unexpected move_to: {kwargs}")
-        _, _, state = self.run_skill(world, count=6)
+        _, _, state = self.run_skill(world, count=6, camp_furnace=furnace)
         self.assertFalse(any(op == "dig" for op, _ in world.calls))
         self.assertEqual(
             [op for _, a in world.calls if a.get("target") == {"pos": list(furnace)}
@@ -1684,7 +3036,7 @@ class SmeltIronTests(unittest.TestCase):
                             (10, 65, 0): "deepslate_coal_ore", (0, 64, -2): "furnace"},
                     views=[view(), view(output=count), view()],
                 )
-                _, _, state = self.run_skill(world, count=count)
+                _, _, state = self.run_skill(world, count=count, camp_furnace=(0, 64, -2))
                 mined = {tuple(a["pos"]) for op, a in world.calls if op == "dig"}
                 needed = math.ceil(count / 8)
                 self.assertEqual(len(mined), needed)
@@ -1706,7 +3058,7 @@ class SmeltIronTests(unittest.TestCase):
             raise ApiError("path_not_found", "no safe pickup route")
 
         world.dig = reject_dig
-        _, ex, state = self.run_skill(world)
+        _, ex, state = self.run_skill(world, camp_furnace=(0, 64, -2))
         self.assertIn("dig", ex.acts)
         self.assertNotIn("move_to", ex.acts)
         self.assertEqual(state.count("iron_ingot"), 1)
@@ -1775,14 +3127,71 @@ class SmeltIronTests(unittest.TestCase):
         self.assertFalse(any(c[0] == "place" for c in world.calls))
 
     def test_smelt_iron_without_furnace_reports_missing_station(self):
-        world = IronWorld(items={"raw_iron": 7, "coal": 8, "cobblestone": 64, "birch_planks": 3, "stick": 3})
-        world.st.update(dimension="overworld", is_day=True, pos=[0.5, 35.0, 0.5])
+        for stock in ({"cobblestone": 16, "oak_planks": 3}, {"cobblestone": 7, "crafting_table": 1}):
+            with self.subTest(stock=stock):
+                world = MineFurnaceWorld({"raw_iron": 7, "coal": 8, **stock})
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(SmeltIron(count=2), ex, state)
+                self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
+                self.assertEqual(world.items["raw_iron"], 7)
+                self.assertFalse(ex.acts)
+
+    def test_crafts_and_places_missing_furnace_in_mine(self):
+        for stock, local, full, expected_crafts in (
+            ({"crafting_table": 1, "leaf_litter": 1}, False, True, ["furnace"]),
+            ({"oak_log": 2}, False, False, ["oak_planks", "crafting_table", "furnace"]),
+            ({}, True, False, ["furnace"]),
+        ):
+            with self.subTest(stock=stock, local_table=local):
+                world = MineFurnaceWorld(
+                    {"raw_iron": 3, "coal": 1, "cobblestone": 16, **stock}, local_table=local, full=full,
+                )
+                ex, state = world.session()
+                steps = drive(SmeltIron()._furnace(ex, state), ex)
+
+                self.assertEqual([s["item"] for s in steps if s["op"] == "craft"], expected_crafts)
+                self.assertEqual([s["item"] for s in steps if s["op"] == "place"],
+                                 ["furnace"] if local else ["crafting_table", "furnace"])
+                self.assertIn("furnace", world.blocks.values())
+                self.assertEqual(state.count("cobblestone"), 8)
+                self.assertNotIn("move_to", ex.acts)
+                if full:
+                    self.assertEqual([s["item"] for s in steps if s["op"] == "drop"], ["leaf_litter"])
+
+    def test_mine_furnace_craft_rechecks_fuel_spent_on_worktable(self):
+        world = MineFurnaceWorld({"raw_iron": 3, "cobblestone": 16, "oak_log": 2})
+        steps, ex, state = self.run_skill(world)
+
+        fuel = [op for verb, args in world.calls if verb == "window_act" for op in args["ops"]
+                if op.get("to") == "fuel"]
+        self.assertEqual(fuel, [{"op": "put", "item": "oak_planks", "count": 2, "to": "fuel"}])
+        self.assertTrue(any(s["op"] == "place" and s["item"] == "furnace" for s in steps))
+        self.assertEqual(state.count("iron_ingot"), 3)
+        self.assertNotIn("move_to", ex.acts)
+
+    def test_mine_furnace_craft_does_not_start_when_worksite_is_unsafe(self):
+        for danger in ({"submerged": True}, {"on_fire": True}, {"nearest_hostile": {"dist": 3.0}}):
+            with self.subTest(danger=danger):
+                world = MineFurnaceWorld({"cobblestone": 16, "crafting_table": 1})
+                world.st.update(danger)
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, "井下补炉未确认安全干地站位"):
+                    drive(SmeltIron()._furnace(ex, state), ex)
+                self.assertFalse(ex.acts)
+
+    def test_mine_furnace_craft_stops_at_safety_preemption_between_actions(self):
+        world = MineFurnaceWorld({"cobblestone": 16, "crafting_table": 1})
         ex, state = world.session()
-        with self.assertRaises(EnvBlocked) as caught:
-            drive(SmeltIron(count=2), ex, state)
-        self.assertEqual(caught.exception.missing_predicate, "station_ready:furnace")
-        self.assertEqual(world.items["raw_iron"], 7)
-        self.assertFalse(ex.acts)
+        flow = SmeltIron()._furnace(ex, state)
+        first = next(flow)
+        self.assertEqual((first["op"], first["item"]), ("place", "crafting_table"))
+
+        state.set_safety_intent({"severity": "urgent"})
+        with self.assertRaisesRegex(Replan, "被安全层抢占"):
+            drive(flow, ex)
+        self.assertEqual(ex.acts, ["place"])
+        self.assertEqual(state.count("cobblestone"), 16)
 
     def side_iron_planner(self, *, items=None, blocks=None, target=None, other_goals=()):
         world = IronWorld(items={"stone_pickaxe": 1, "coal": 1, "cobblestone": 8, **(items or {})},
@@ -1874,11 +3283,43 @@ class SmeltIronTests(unittest.TestCase):
             self.run_skill(world)
         self.assertFalse(any(c[0] == "dig" for c in world.calls))
 
-    def test_mining_no_drop_replans(self):
+    def test_mining_no_drop_and_no_safe_prospecting_blocks_on_exposed_iron(self):
         world = IronWorld(blocks={(2, 64, 0): "iron_ore"})
         world.no_drop = True
-        with self.assertRaisesRegex(Replan, "raw_iron 未确认增加"):
+        with self.assertRaises(EnvBlocked) as blocked:
             self.run_skill(world)
+        self.assertEqual(blocked.exception.missing_predicate, "exposed_iron")
+
+    def test_mining_failed_drop_pickup_continues_to_ore_outside_nearby_scan(self):
+        first, other = (2, 64, 0), (12, 64, 0)
+        drop_pos = [3.5, 64.0, 0.5]
+        floor = {(x, 63, z): "stone" for x in range(10, 15) for z in range(-2, 3)}
+        world = IronWorld(blocks={**floor, first: "iron_ore", other: "iron_ore"})
+        dig, move = world.dig, world.move_to
+
+        def dig_with_missing_first_drop(pos, **kwargs):
+            world.no_drop = tuple(pos) == first
+            return dig(pos, **kwargs)
+
+        def scan_drops(*, radius, types):
+            if first not in world.blocks:
+                return {"entities": [{"id": 1, "name": "item", "item": "raw_iron", "pos": drop_pos}]}
+            return {"entities": []}
+
+        def reject_pickup(*args, pos, **kwargs):
+            if pos == drop_pos:
+                raise ApiError("path_not_found", "no safe pickup route", {"dist_left": 3})
+            return move(*args, pos=pos, **kwargs)
+
+        world.dig = dig_with_missing_first_drop
+        world.get_entities = scan_drops
+        world.move_to = reject_pickup
+        ex, state = world.session()
+        steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
+
+        self.assertTrue(any(s.get("error_code") == "path_not_found" and s.get("pos") == drop_pos for s in steps))
+        self.assertEqual([tuple(s["pos"]) for s in steps if s["op"] == "dig"], [first, other])
+        self.assertEqual(state.count("raw_iron"), 1)
 
     def test_pickup_during_empty_drop_scan_does_not_dig_the_next_ore(self):
         first, second = (1, 65, 0), (2, 65, 0)
@@ -1914,7 +3355,7 @@ class SmeltIronTests(unittest.TestCase):
 
         world.get_entities = scan_drops
         ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "raw_iron 未确认增加"):
+        with self.assertRaises(EnvBlocked):
             drive(SmeltIron(count=2, async_lease=False), ex, state)
         mining = [(op, args.get("pos", args.get("radius"))) for op, args in world.calls
                   if op in ("dig", "get_entities")]
@@ -2083,8 +3524,8 @@ class SmeltIronTests(unittest.TestCase):
         )
         orig_dig = world.dig
 
-        def flood_on_granite(pos, collect=True, *, stop_on=None):
-            res = orig_dig(pos, collect=collect, stop_on=stop_on)
+        def flood_on_granite(pos, **kwargs):
+            res = orig_dig(pos, **kwargs)
             if list(pos) == [2, 64, 0]:
                 world.blocks[(2, 65, 0)] = "water"
             return res
@@ -2313,6 +3754,86 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual([tuple(data["target"]["pos"]) for op, data in world.calls if op == "window_act"],
                                  destinations * 3)
 
+    def test_loading_retries_no_window_then_switches_and_defers_across_runs(self):
+        old, other = (1, 64, 0), (2, 64, 0)
+        for spare in (False, True):
+            with self.subTest(spare=spare):
+                world = IronWorld(
+                    items={"raw_iron": 1, "coal": 1, "furnace": int(spare)},
+                    blocks={old: "furnace"} if spare else {old: "furnace", other: "furnace"},
+                    views=[view(), view(output=1), view()] * 2,
+                )
+                ex, state = world.session()
+                book = lease_book_for(state)
+                read = world.window_view
+
+                def read_other(target, **kwargs):
+                    if tuple(target["pos"]) == old:
+                        raise ApiError("no_window", "furnace did not open a GUI")
+                    return read(target, **kwargs)
+
+                with (
+                    patch.object(book, "_clock", return_value=100.0),
+                    patch.object(world, "window_view", side_effect=read_other) as opens,
+                ):
+                    drive(SmeltIron(count=1, async_lease=False), ex, state)
+                    self.assertEqual(state.count("iron_ingot"), 1)
+                    self.assertEqual(book.unleased_iron_window_retry_mode(
+                        old, block_cell(state.pos), scope=state.world_scope(),
+                    ), "deferred")
+                    placed = [tuple(data["pos"]) for op, data in world.calls if op == "place"]
+                    self.assertEqual(len(placed), int(spare))
+                    working = placed[0] if spare else other
+                    self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list],
+                                     [old, old, working, working, working])
+
+                    world.items.update(raw_iron=1, coal=1)
+                    opens.reset_mock()
+                    drive(SmeltIron(count=1, async_lease=False), ex, state)
+                    self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [working] * 3)
+                self.assertEqual(state.count("iron_ingot"), 2)
+                self.assertEqual(world.blocks[old], "furnace")
+
+    def test_loading_no_window_does_not_reopen_or_switch_after_leaving_stance(self):
+        old, other = (1, 64, 0), (2, 64, 0)
+        world = IronWorld(items={"raw_iron": 1, "coal": 1}, blocks={old: "furnace", other: "furnace"})
+        ex, state = world.session()
+        origin = block_cell(state.pos)
+        skill = SmeltIron(count=1, async_lease=False)
+        with patch.object(world, "window_view", side_effect=ApiError(
+            "no_window", "furnace did not open a GUI",
+        )) as opens:
+            self.assertFalse(skill.step(ex, state))
+            world.st["pos"] = [-0.5, 64.0, 0.5]
+            with self.assertRaisesRegex(Replan, "站位"):
+                drive(skill, ex, state)
+        opens.assert_called_once()
+        self.assertEqual(lease_book_for(state).unleased_iron_window_retry_mode(
+            old, origin, scope=state.world_scope(),
+        ), "normal")
+        self.assertEqual(state.count("raw_iron"), 1)
+
+    def test_loading_window_timeout_after_food_lease_release_switches_furnace(self):
+        old, other = (1, 64, 0), (2, 64, 0)
+        world = IronWorld(items={"raw_iron": 1, "coal": 1}, blocks={old: "furnace", other: "furnace"})
+        ex, state = world.session()
+        book = lease_book_for(state)
+        book.register_lease(old, input_item="beef", expected_output="cooked_beef", count=1)
+        # The food lease's furnace is empty; its post-release view fails to open.
+        with (
+            patch.object(book, "_clock", return_value=100.0),
+            patch.object(world, "window_view", side_effect=[
+                view(), ApiError("window_timeout", "windowOpen"), view(), view(output=1), view(),
+            ]) as opens,
+        ):
+            drive(SmeltIron(count=1, async_lease=False), ex, state)
+            self.assertEqual(book.unleased_iron_window_retry_mode(
+                old, block_cell(state.pos), scope=state.world_scope(),
+            ), "deferred")
+        self.assertIsNone(book.get_lease(old))
+        self.assertEqual([tuple(c.args[0]["pos"]) for c in opens.call_args_list], [old, old, *([other] * 3)])
+        self.assertEqual(state.count("iron_ingot"), 1)
+
     def test_old_furnace_probe_propagates_non_open_errors_and_take_timeout(self):
         old, other = (2, 64, 0), (0, 64, 2)
 
@@ -2343,7 +3864,7 @@ class SmeltIronTests(unittest.TestCase):
                 self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_fake_mining_arrival_skips_route_across_retries_until_dimension_changes(self):
-        ore = [6, 64, 0]
+        ore = [9, 64, 0]  # Beyond the short dry approach; exercise the segmented route blacklist.
         world = IronWorld(blocks={tuple(ore): "iron_ore"})
         world.st["dimension"] = "overworld"
         attempts = []
@@ -2551,15 +4072,22 @@ class CraftIronGearTests(unittest.TestCase):
 
 
 class LavaFixture(ScriptedWorld):
-    def __init__(self, *, items=None, source=(2, 64, 0), level=0, support=True):
-        terrain = {(x, 63, 0): "stone" for x in range(-2 if support else 0, 3)}
+    def __init__(self, *, items=None, source=(2, 64, 0), level=0, support=True, scan=True):
+        terrain = {(x, 63, 0): "stone" for x in (range(-2, 3) if support else (0,))}
         super().__init__(blocks=terrain, items={"bucket": 1} if items is None else items)
         if source:
             self.blocks[source] = "lava"
         self.source = source
         self.level = level
         self.st["dimension"] = "overworld"
-        self.queue("find_blocks", {"blocks": [{"name": "lava", "pos": list(source)}] if source else []})
+        if scan:
+            self.queue("find_blocks", self._find_source)
+
+    @staticmethod
+    def _find_source(world, radius, **_):
+        source = world.source
+        return {"blocks": [{"name": "lava", "pos": list(source)}]
+                if source and math.dist(world.st["pos"], source) <= radius else []}
 
     def get_block(self, pos):
         data = super().get_block(pos)
@@ -2569,6 +4097,70 @@ class LavaFixture(ScriptedWorld):
 
 
 class FillLavaBucketTests(unittest.TestCase):
+    def test_deep_lava_bucket_from_four_blocks_without_moving(self):
+        from mcagent.skills.iron_lava import try_fill_mine_lava
+
+        source = (4, -55, 0)
+        for unsafe in ("", "bridge", "downhill", "low_hp", "unsealed_night", "no_blocks"):
+            with self.subTest(unsafe=unsafe):
+                world = LavaFixture(source=source, items={"bucket": 1, "cobblestone": int(unsafe != "no_blocks")})
+                world.st.update(pos=[0.5, -55, 0.5], time_of_day=15000 if unsafe == "unsealed_night" else 6000,
+                                health=11 if unsafe == "low_hp" else 20)
+                world.blocks.update({(x, y, 0): "stone" for x in range(-1, 5) for y in (-57, -56, -53)})
+                if unsafe == "bridge":
+                    world.blocks[(0, -57, 0)] = "lava"
+                if unsafe == "downhill":
+                    world.blocks.pop((2, -56, 0))
+                if not unsafe:
+                    self._expect_fill(world)
+                ex, state = world.session()
+                drive(try_fill_mine_lava(ex, state, state.st), ex)
+                self.assertEqual(ex.acts, [] if unsafe else ["interact"])
+                self.assertEqual(state.count("lava_bucket"), int(not unsafe))
+                if not unsafe:
+                    self.assertEqual([e.pos for e in memo_for(state).query("lava_source")], [source])
+
+    def test_surface_fill_does_not_follow_a_deep_source_from_memo(self):
+        world = LavaFixture(source=None)
+        ex, state = world.session()
+        source = (12, 48, 0)
+        memo_for(state).record_seen("lava_source", "lava", source)
+        with self.assertRaises(EnvBlocked):
+            drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(memo_for(state).is_blocked(source, category="landmark"))
+
+    def test_deep_fill_walks_a_connected_memo_source_and_retreats_from_uncut_wall(self):
+        source = (12, -55, 0)
+        for wall in (False, True):
+            with self.subTest(wall=wall):
+                world = LavaFixture(source=source, scan=False, items={"bucket": 1, "cobblestone": 8})
+                world.st.update(pos=[0.5, -55, 0.5], time_of_day=6000)
+                world.blocks.update({(x, y, 0): "stone" for x in range(-1, 13) for y in (-57, -56, -53)})
+                world.queue("find_blocks", {"blocks": []})
+                if wall:
+                    world.blocks.update({(4, y, 0): "stone" for y in (-55, -54)})
+                else:
+                    self._expect_fill(world)
+                ex, state = world.session()
+                memo_for(state).record_seen("lava_source", "lava", source)
+                if wall:
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(caught.exception.missing_predicate, "safe_lava_access")
+                    self.assertNotIn("dig", ex.acts)
+                    self.assertNotIn("interact", ex.acts)
+                    self.assertEqual(block_cell(state.pos), (0, -55, 0))
+                    self.assertEqual(world.blocks[(4, -55, 0)], "stone")
+                    self.assertFalse(memo_for(state).is_blocked(source, category="landmark"))
+                else:
+                    drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(ex.acts[0], "move_to")
+                    self.assertEqual(ex.acts[-1], "interact")
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    self.assertLess(state.pos[0], source[0])
+                world.assert_exhausted()
+
     def test_registered_fills_observed_source_and_reads_separate_advancement(self):
         self.assertIs(REGISTRY["fill_lava_bucket"], FillLavaBucket)
         world = LavaFixture()
@@ -2591,6 +4183,24 @@ class FillLavaBucketTests(unittest.TestCase):
         self.assertEqual([step["op"] for step in result], ["interact", "lava_bucket_evidence"])
         self.assertTrue(result[-1]["advancement_confirmed"])
         self.assertEqual(skill.verify_done(state, {}), "")
+        # find_blocks omitted properties; only the single-block read supplied level=0.
+        self.assertEqual([entry.pos for entry in memo_for(state).query("lava_source")], [(2, 64, 0)])
+        world.assert_exhausted()
+
+    def test_scans_past_flowing_outer_ring(self):
+        class RimWorld(LavaFixture):
+            @staticmethod
+            def _find_source(world, limit, **_):
+                blocks = [{"name": "lava", "pos": [x, 62, z], "properties": {"level": "4"}}
+                          for x in range(-2, 2) for z in range(-1, 2)]
+                blocks.append({"name": "lava", "pos": list(world.source), "properties": {"level": "0"}})
+                return {"blocks": blocks[:limit]}
+
+        world = RimWorld(source=(4, 64, 0))
+        self._expect_fill(world)
+        ex, state = world.session()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(state.count("lava_bucket"), 1)
         world.assert_exhausted()
 
     def test_no_bucket_replans_and_owned_product_skips_search(self):
@@ -2618,7 +4228,7 @@ class FillLavaBucketTests(unittest.TestCase):
                 with self.assertRaises(EnvBlocked) as caught:
                     drive(FillLavaBucket(), ex, state)
                 self.assertEqual(caught.exception.missing_predicate, predicate)
-                self.assertIn("半径 16 格内最多 12", caught.exception.searched_volume)
+                self.assertIn("半径 32 格内最多 32", caught.exception.searched_volume)
                 self.assertEqual(caught.exception.wake_on, "chunk_moved")
                 self.assertEqual(ex.acts, [])
                 fixture.assert_exhausted()
@@ -2641,6 +4251,312 @@ class FillLavaBucketTests(unittest.TestCase):
                     self.assertEqual(caught.exception.missing_predicate, "lava_source")
                 self.assertEqual(ex.acts, ["move_to"])
                 world.assert_exhausted()
+
+    def test_fills_source_24_blocks_away_at_a_dry_landing(self):
+        world = LavaFixture(source=(24, 64, 0))
+        world.blocks.update({(x, 63, 0): "stone" for x in range(3, 24)})
+        self._expect_fill(world)
+        ex, state = world.session()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "interact"])
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
+
+    def test_two_below_source_has_diagonal_sightline_from_dry_stance(self):
+        world = LavaFixture(source=(2, 62, 1))
+        self._expect_fill(world)
+        ex, state = world.session()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
+
+    def test_prefers_nearby_confirmed_source_and_falls_back_for_stale_or_other_dimension(self):
+        source = (2, 62, 1)
+        for hint, dimension, scans in (
+            (source, "overworld", False),
+            ((1, 62, 1), "overworld", True),
+            (source, "the_nether", True),
+        ):
+            with self.subTest(hint=hint, dimension=dimension):
+                world = LavaFixture(source=source, scan=scans)
+                self._expect_fill(world)
+                ex, state = world.session()
+                memo_for(state).ingest_find_blocks(
+                    {"blocks": [{"name": "lava", "pos": hint, "properties": {"level": "0"}}]},
+                    dimension=dimension,
+                )
+
+                drive(FillLavaBucket(), ex, state)
+
+                self.assertEqual(ex.acts, ["interact"])
+                self.assertEqual(state.count("lava_bucket"), 1)
+                self.assertEqual(any(op == "find_blocks" for op, _ in world.calls), scans)
+                world.assert_exhausted()
+
+    def test_steps_down_one_block_to_diagonal_stance_with_uphill_retreat(self):
+        world = LavaFixture(source=(3, 62, 1))
+        world.blocks = {(0, 63, 0): "stone", (1, 62, 0): "stone", world.source: "lava"}
+        self._expect_fill(world)
+        ex, state = world.session()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "interact"])
+        self.assertEqual(block_cell(state.pos), (1, 63, 0))
+        world.assert_exhausted()
+
+    def test_four_below_requires_two_dry_steps_before_filling(self):
+        for bank in ("stone", "lava"):
+            with self.subTest(bank=bank):
+                world = LavaFixture(source=(4, 63, 1))
+                world.st["pos"] = [0.5, 67.0, 0.5]
+                world.blocks = {(0, 66, 0): "stone", (1, 65, 0): bank,
+                                (2, 64, 0): "stone", world.source: "lava"}
+                ex, state = world.session()
+                if bank == "lava":
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(caught.exception.missing_predicate, "safe_lava_access")
+                    self.assertEqual(ex.acts, [])
+                else:
+                    self._expect_fill(world)
+                    steps = drive(FillLavaBucket(), ex, state)
+                    self.assertEqual([block_cell(s["pos"]) for s in steps if s["op"] == "move_to"],
+                                     [(1, 66, 0), (2, 65, 0)])
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                world.assert_exhausted()
+
+    def test_lava_landmark_approach_rescans_and_skips_cooled_anchors(self):
+        for cooling in (False, True):
+            with self.subTest(cooling=cooling):
+                world = LavaFixture(source=None)
+                anchor = (40, 64, 0)
+                world.blocks.update({(x, 63, 0): "stone" for x in range(3, 42)})
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("lava", anchor)
+                if cooling:
+                    memo.mark_unreachable(anchor, category="landmark")
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(caught.exception.missing_predicate, "lava_source")
+                    self.assertEqual(ex.acts, [])
+                else:
+                    world.source = (39, 64, 1)  # The old anchor itself no longer contains a source.
+                    world.blocks[world.source] = "lava"
+
+                    def rescan(w, **_):
+                        self.assertGreater(w.st["pos"][0], 36)
+                        return {"blocks": [{"name": "lava", "pos": list(w.source)}]}
+
+                    world.queue("find_blocks", rescan)
+                    self._expect_fill(world)
+                    drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(ex.acts, ["move_to", "move_to", "interact"])
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                world.assert_exhausted()
+
+    def test_underground_does_not_cool_off_level_lava_anchors(self):
+        for anchor, category in (((18, 64, 0), "surface_lava"), ((18, 41, 0), "lava_source")):
+            with self.subTest(category=category):
+                world = LavaFixture(source=None)
+                world.st["pos"] = [0.5, 25, 0.5]
+                world.blocks = {(0, 24, 0): "stone", (0, 27, 0): "stone"}
+                ex, state = world.session()
+                remember_underground(state)
+                memo = memo_for(state)
+                if category == "lava_source":
+                    memo.ingest_find_blocks(
+                        {"blocks": [{"name": "lava", "pos": anchor, "properties": {"level": "0"}}]})
+                else:
+                    memo.record_landmark(category, anchor)
+
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(FillLavaBucket(), ex, state)
+                expected = "surface_lava_exit_ready" if category == "surface_lava" else "lava_source"
+                self.assertEqual(caught.exception.missing_predicate, expected)
+                self.assertFalse(memo.is_blocked(anchor, category="landmark"))
+                self.assertEqual(ex.acts, [])
+                world.assert_exhausted()
+
+    def test_recorded_deep_mine_does_not_return_to_surface_for_lava(self):
+        from mcagent.skills.surface_return import ReturnToSurface
+
+        for route_kind in ("shaft", "trail"):
+            with self.subTest(route_kind=route_kind):
+                world = LavaFixture(source=(149, 65, 0))
+                depth = 45 if route_kind == "shaft" else 126
+                bottom = (-depth, 70 - depth, 0)
+                world.st["pos"] = [bottom[0] + 0.5, bottom[1], 0.5]
+                world.blocks[(bottom[0], bottom[1] - 1, 0)] = "stone"
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("surface_lava", world.source)
+                if route_kind == "shaft":
+                    memo.set_mine_shaft((0, 70, 0), lowest_pos=bottom, heading=(-1, 0))
+                else:
+                    trail = [(x + 0.5, 70 + x, 0.5) for x in range(0, -depth - 1, -1)]
+                    record_mine_trail(state, trail, scope=state.world_scope(), surface_entry=True)
+                self.assertTrue(is_underground(state))
+
+                with patch.object(ReturnToSurface, "run", side_effect=AssertionError("unexpected surface return")):
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(FillLavaBucket(), ex, state)
+                self.assertEqual(caught.exception.missing_predicate, "surface_lava_exit_ready")
+                self.assertEqual(caught.exception.wake_on, "chunk_moved")
+                self.assertEqual(ex.acts, [])
+                self.assertFalse(memo.is_blocked(world.source, category="landmark"))
+                world.assert_exhausted()
+
+    def test_night_rejects_distant_memo_sources_but_allows_nearby_source(self):
+        for local in (False, True):
+            with self.subTest(local=local):
+                world = LavaFixture(source=(2 if local else 18, 50, 0), scan=False)
+                world.st.update(pos=[0.5, 50, 0.5], time_of_day=15000)
+                world.blocks.update({(x, 49, 0): "stone" for x in range(-2, 19)})
+                ex, state = world.session()
+                remember_underground(state)
+                memo = memo_for(state)
+                memo.record_landmark("surface_lava", (40, 65, 0))
+                memo.ingest_find_blocks(
+                    {"blocks": [{"name": "lava", "pos": world.source, "properties": {"level": "0"}}]})
+
+                if local:
+                    world.queue("find_blocks", {"blocks": []})
+                    self._expect_fill(world)
+                    self.assertEqual(FillLavaBucket.blocked(state), "")
+                    drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    self.assertEqual(ex.acts, ["interact"])
+                else:
+                    self.assertIn("夜间", FillLavaBucket.blocked(state))
+                    with self.assertRaises(EnvBlocked) as caught:
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(caught.exception.missing_predicate, "surface_lava_exit_ready")
+                    self.assertEqual(caught.exception.wake_on, "day")
+                    self.assertEqual(ex.acts, [])
+                world.assert_exhausted()
+
+    def test_underground_same_level_source_stops_short_of_lava(self):
+        world = LavaFixture(source=(18, 50, 0), scan=False)
+        world.st["pos"] = [0.5, 50, 0.5]
+        world.blocks.update({(x, 49, 0): "stone" for x in range(19)})
+        world.queue("find_blocks", {"blocks": []})
+        self._expect_fill(world)
+        ex, state = world.session()
+        remember_underground(state)
+        memo_for(state).ingest_find_blocks(
+            {"blocks": [{"name": "lava", "pos": world.source, "properties": {"level": "0"}}]})
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual(block_cell(state.pos), (16, 50, 0))
+        landings = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(landings, [(x, 50, 0) for x in range(1, 17)])
+        world.assert_exhausted()
+
+    def test_lava_landmark_finds_dry_valley_bank_below_current_height_band(self):
+        world = LavaFixture(source=(18, 64, 0))
+        world.st["pos"] = [0.5, 83, 0.5]
+        world.blocks = {(0, 82, 0): "stone", world.source: "lava"}
+        world.blocks.update({(x, 63, 0): "stone" for x in range(14, 22)})
+        world.queue("find_blocks", world._find_source)
+        self._expect_fill(world)
+        ex, state = world.session()
+        memo_for(state).record_landmark("surface_lava", world.source)
+
+        steps = drive(FillLavaBucket(), ex, state)
+
+        landing = block_cell(next(step["pos"] for step in steps if step["op"] == "move_to"))
+        self.assertEqual(landing[1], 64)
+        self.assertNotEqual(landing, world.source)
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
+
+    def test_surface_nav_does_not_use_anchor_height_for_deep_buried_structures(self):
+        target = (18, 64, 0)
+        world = LavaFixture(source=None, scan=False)
+        world.st["pos"] = [0.5, 83, 0.5]
+        world.blocks = {(0, 82, 0): "stone", (18, 63, 0): "stone"}
+        ex, state = world.session()
+
+        with self.assertRaises(LandmarkRouteBlocked):
+            drive(walk_to_landmark_anchor(ex, state, state.st, target, label="trial_chambers", surface=True), ex)
+        self.assertTrue(memo_for(state).is_blocked(target, category="landmark"))
+        self.assertEqual(ex.acts, [])
+
+    def test_blocked_lava_landmark_tries_the_next_anchor(self):
+        first, second = (14, 64, 0), (0, 64, 38)
+        for second_reachable in (True, False):
+            with self.subTest(second_reachable=second_reachable):
+                world = LavaFixture(source=second if second_reachable else None)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("surface_lava", first)
+                memo.record_landmark("surface_lava", second)
+                if second_reachable:
+                    world.blocks.update({(0, 63, z): "stone" for z in range(1, 39)})
+                    world.queue("find_blocks", world._find_source)
+                    self._expect_fill(world)
+                    drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    self.assertFalse(memo.is_blocked(second, category="landmark"))
+                else:
+                    with self.assertRaises(LandmarkRouteBlocked):
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertTrue(memo.is_blocked(second, category="landmark"))
+                self.assertTrue(memo.is_blocked(first, category="landmark"))
+                world.assert_exhausted()
+
+    def test_visits_lava_landmark_beyond_old_range_and_height_limits(self):
+        world = LavaFixture(source=(75, 63, 0), level="0")
+        world.st["pos"] = [0.5, 72.0, 0.5]
+        world.blocks = (
+            {(x, 71 if x < 20 else 68 if x < 45 else 65 if x < 65 else 63, 0): "stone"
+             for x in range(-1, 80)}
+            | {world.source: "lava"}
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("surface_lava", world.source)
+        world.queue("find_blocks", world._find_source)
+        self._expect_fill(world)
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertLessEqual(math.dist(state.pos, world.source), 5)
+        self.assertNotEqual(block_cell(state.pos), world.source)
+        self.assertIn(world.source, [entry.pos for entry in memo_for(state).query("lava_source")])
+        world.assert_exhausted()
+
+    def test_prefers_remembered_source_over_closer_generic_lava_landmark(self):
+        world = LavaFixture(source=(48, 63, 0))
+        world.blocks.update({(x, 63, 0): "stone" for x in range(3, 50) if x != 48})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("surface_lava", (33, 64, 0))
+        memo.ingest_find_blocks(
+            {"blocks": [{"name": "lava", "pos": world.source, "properties": {"level": "0"}}]})
+
+        def rescan(w, **request):
+            self.assertLessEqual(math.dist(w.st["pos"], w.source), 5)
+            return w._find_source(w, **request)
+
+        world.queue("find_blocks", rescan)
+        self._expect_fill(world)
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
+
+    def _expect_fill(self, world):
+        def collect(w, pos, **_):
+            self.assertEqual(tuple(pos), w.source)
+            self.assertEqual(w.blocks.pop(w.source), "lava")
+            w.items.update(bucket=0, lava_bucket=1)
+            return {"changed": True}
+
+        world.queue("interact", collect)
+        world.queue("advancements", {"ready": True, "advancements": []})
 
     def test_receipt_without_new_lava_bucket_fails(self):
         world = LavaFixture()

@@ -14,7 +14,7 @@ from .sightline import block_center, can_see_block, eye_to_point_dist
 
 
 _SUPPORT = frozenset(PLACEABLE_BLOCKS) | {
-    "grass_block", "coarse_dirt", "rooted_dirt", "sand", "gravel", "clay",
+    "grass_block", "coarse_dirt", "rooted_dirt", "sand", "gravel", "clay", "moss_block",
     "bedrock", "deepslate", "stone_bricks", "bricks", "blackstone", "soul_soil",
 }
 _PLANKS = tuple(item for item in RECIPES if item.endswith("_planks"))
@@ -78,9 +78,13 @@ _PASSABLE = AIR | PASSABLE_COVER
 def _standable(ex, pos, *, terrain=None):
     if terrain is None:
         terrain = SkillTerrain(ex, standing_cells((pos,)))
-    return (terrain.name(_above(pos, -1)) in _SUPPORT
+    floor = terrain.name(_above(pos, -1))
+    standable = (floor in _SUPPORT
             and terrain.geometry_name(pos) in _PASSABLE
             and terrain.geometry_name(_above(pos)) in _PASSABLE)
+    if standable and floor == "moss_block":
+        card_hit("C-944", "苔藓块承重且脚位和头位净空，可作生存交互站位")
+    return standable
 
 
 def _can_reach(source, target, reach):
@@ -97,8 +101,9 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
     in_reach = _can_reach(status, aim, reach)
     cell = _cell(block_pos if block_pos is not None else aim)
     sneaking = status.get("sneaking")
-    candidates = [_above(p, dy) for p in _neighbors(cell) for dy in (0, 1)]
-    candidates.sort(key=lambda pos: math.dist(current, _center(pos)))
+    offsets = (0, 1, -1)
+    candidates = [_above(p, dy) for p in _neighbors(cell) for dy in offsets]
+    candidates.sort(key=lambda pos: (offsets.index(pos[1] - cell[1]), math.dist(current, _center(pos))))
     terrain = SkillTerrain(ex, standing_cells((here, *candidates) if in_reach else candidates))
     if (
         in_reach
@@ -121,6 +126,8 @@ def _stand_for(ex, status, target=None, reach=4, clear=None, *, block_pos=None, 
         ):
             if terrain.used_section:
                 card_hit("C-489", "生存交互从区块段筛选备选站位")
+            if pos[1] == cell[1] - 1:
+                card_hit("C-944", "选中低一格且眼距及视线合格的交互站位")
             return spot
     return None
 

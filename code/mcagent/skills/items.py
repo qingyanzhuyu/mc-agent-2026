@@ -23,6 +23,7 @@ SOLID_SUPPORT = frozenset({
     "stone", "cobblestone", "deepslate", "cobbled_deepslate",
     "dirt", "coarse_dirt", "grass_block", "andesite", "diorite", "granite", "tuff",
     "calcite", "dripstone_block", "clay", "smooth_basalt", "amethyst_block",
+    "moss_block",
     "sandstone", "red_sandstone", "terracotta", "mossy_cobblestone", "stone_bricks",
     "coal_ore", "deepslate_coal_ore", "copper_ore", "deepslate_copper_ore",
     "lapis_ore", "deepslate_lapis_ore", "gold_ore", "deepslate_gold_ore",
@@ -30,6 +31,9 @@ SOLID_SUPPORT = frozenset({
     "diamond_ore", "deepslate_diamond_ore", "emerald_ore", "deepslate_emerald_ore",
     "iron_ore", "deepslate_iron_ore", "raw_iron_block", "raw_copper_block",
 })
+
+#: 整格工位可作矿道承重，但不加入开挖名单。
+MINE_WORKSTATION_FLOORS = frozenset({"crafting_table", "furnace", "blast_furnace", "smoker"})
 
 #: 寻路常见失败状态码
 NAV_FAIL_CODES: tuple[str, ...] = ("path_not_found", "unreachable", "move_timeout", "stalled", "unreachable_recent")

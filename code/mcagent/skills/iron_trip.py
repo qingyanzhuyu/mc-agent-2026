@@ -1,20 +1,18 @@
 """Stationary gear and workstations for long iron trips; never consume the return route."""
 from __future__ import annotations
 
-import math
-import time
-
 from ..cardhit import card_hit
-from ..client import ApiError
-from ..runtime import Replan, _move_coordinate, _move_position, _same_hostile
+from ..runtime import Replan, _move_coordinate, _move_position
+from .action_cell_backoff import attempt_cell_action, cell_action_blocked
 from .base import rec
 from .camp_plan import is_protected_cell
 from .field import settle_local_status
 from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare
-from .mine_return import _table_route_columns
-from .mining import CARDINALS, SOLID_SUPPORT, dry_footing, matches_fluid
-from .mining_terrain import has_mining_view, mining_blocks, section_mining_blocks
+from .mine_return import _table_route_columns, has_open_mine_ceiling
+from .mining import CARDINALS, SOLID_SUPPORT, _footing, _safe_footing, dry_footing, matches_fluid
+from .mining_terrain import MINING_PROBE_MAX_AGE_S, has_mining_view, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
+from .observations import WORKSITE_HOSTILE_Y_GAP, worksite_hostile_position
 from .ore_ledger import is_ore_block
 from .recipes import (
     RECIPES, _ingredient_items, _recipe_variants, craft_recipe, craft_table_cooling,
@@ -27,17 +25,19 @@ from .world_memo import memo_for
 
 MIN_EXIT_USES = 17
 SHALLOW_TRIP_DEPTH = 10
+SURFACE_RETRY_Y = 56
 _TABLE = "crafting_table"
 _PICK_USES = {"stone_pickaxe": 131, "iron_pickaxe": 250}
-_GEAR_SLOTS = {"stone_pickaxe": "hand", "iron_pickaxe": "hand", "iron_boots": "feet", "furnace": None}
+_GEAR_SLOTS = {
+    "stone_pickaxe": "hand", "iron_pickaxe": "hand", "iron_boots": "feet", "iron_helmet": "head",
+    "shield": None, "bucket": None, "furnace": None,
+}
 _PLANKS = _ingredient_items("#planks")
 _DRY_AIR = AIR - {"void_air"}
 _FLOORS = SOLID_SUPPORT | frozenset(_PLANKS) | {"bedrock", "obsidian"}
 _STOP_ON = ("hurt", "death")
 _FACES = ((0, -1, 0), (0, 1, 0), *((dx, 0, dz) for dx, dz in CARDINALS))
 _TRIP_HOSTILE_RADIUS = 8
-_TRIP_HOSTILE_Y_GAP = 4
-_TRIP_HOSTILE_SCAN_AGE_S = 0.75
 _UNSAFE_FOOTING = "未确认干燥井下作业站位，暂挂探铁"
 _NEARBY_HOSTILE = "井下作业站位有近敌威胁，暂挂探铁"
 
@@ -55,35 +55,7 @@ def trip_picks(state, *, item=None):
 
 
 def _trip_hostile_position(st, hostile, state, client):
-    pos = hostile.get("pos")
-    if _move_position(pos):
-        return pos
-    if state is None or type(hostile.get("id")) is not int:
-        return None
-    # §3.1 may expose only the closest hostile's ID and range; §3.5 has its coordinates.
-    origin = tuple(st["pos"])
-    now = time.monotonic()
-    scan = max((s for s in state.recent_entity_observations(after=now - _TRIP_HOSTILE_SCAN_AGE_S)
-                if s.origin == origin and s.radius >= hostile["dist"] and (not s.types or "hostile" in s.types)),
-               key=lambda s: s.observed_at, default=None)
-    if scan is not None:
-        for row in scan.rows:
-            if _same_hostile(hostile, row) and abs(math.dist(origin, row["pos"]) - hostile["dist"]) <= 0.5:
-                return row["pos"]
-    observe = getattr(client, "get_entities", None)
-    if not callable(observe):
-        return None
-    scope = state.world_scope()
-    try:
-        result = observe(radius=_TRIP_HOSTILE_RADIUS, types=["hostile"])
-    except ApiError:
-        return None  # Keep the distance guard when the vertical gap cannot be confirmed.
-    if result.get("ready") is False or state.world_scope() != scope:
-        return None
-    rows = result.get("entities") or []
-    state.record_entity_observation(scope, now, origin, _TRIP_HOSTILE_RADIUS, ("hostile",), rows)
-    return next((row["pos"] for row in rows
-                 if isinstance(row, dict) and _same_hostile(hostile, row) and _move_position(row.get("pos"))), None)
+    return worksite_hostile_position(st, hostile, state, client, radius=_TRIP_HOSTILE_RADIUS)
 
 
 def _trip_status_blocker(st, state=None, client=None):
@@ -94,9 +66,9 @@ def _trip_status_blocker(st, state=None, client=None):
     distance = hostile.get("dist") if isinstance(hostile, dict) else None
     if not _move_coordinate(distance) or distance >= _TRIP_HOSTILE_RADIUS:
         return ""
-    if distance >= _TRIP_HOSTILE_Y_GAP:
+    if distance >= WORKSITE_HOSTILE_Y_GAP:
         pos = _trip_hostile_position(st, hostile, state, client)
-        if (_move_position(pos) and abs(pos[1] - st["pos"][1]) >= _TRIP_HOSTILE_Y_GAP
+        if (_move_position(pos) and abs(pos[1] - st["pos"][1]) >= WORKSITE_HOSTILE_Y_GAP
                 and (state is None or not state.get_recent_hurt())):
             card_hit("C-556", "近敌与作业站位高差至少四格且近期未受伤，不因距离中断探铁")
             return ""
@@ -119,9 +91,25 @@ def check_trip_worksite(ex, state, *, status=None):
         if reason := _trip_status_blocker(st, state, ex.client):
             return None, reason
     if (state.world_scope() != scope or (bare(st.get("dimension")) or scope[0]) != scope[0]
-            or st.get("on_ground") is not True
-            or not dry_footing(ex, block_cell(st["pos"]), _FLOORS) or state.world_scope() != scope):
+            or st.get("on_ground") is not True):
         return None, _UNSAFE_FOOTING
+    cell = block_cell(st["pos"])
+    footing = _footing(ex, cell, max_age_s=MINING_PROBE_MAX_AGE_S)
+    normal_footing = _safe_footing(footing, _FLOORS, allow_cover=True)
+    if not normal_footing:
+        if not (scope[0] == "overworld" and cell[1] >= SURFACE_RETRY_Y
+                and ("snow" in footing or footing[0] == "snow_block")
+                and dry_footing(ex, cell, _FLOORS, max_age_s=MINING_PROBE_MAX_AGE_S, surface=True)
+                and has_open_mine_ceiling(ex, cell)):
+            return None, _UNSAFE_FOOTING
+    if state.world_scope() != scope:
+        return None, _UNSAFE_FOOTING
+    if not normal_footing:
+        card_hit("C-741", "长趟探铁在露天雪地确认干燥作业站位")
+    if has_mining_view(ex):
+        card_hit("C-532", "井下作业站位用限龄快照复核干燥落脚")
+    if normal_footing and not _safe_footing(footing, _FLOORS):
+        card_hit("C-656", "探铁确认承重干地，放行脚格或头格的无阻地被")
     if airborne:
         card_hit("C-237", "等到实际干燥落地后继续探铁")
     return st, ""
@@ -131,11 +119,14 @@ def refresh_worksite(ex, state, *, status=None):
     return check_trip_worksite(ex, state, status=status)[0]
 
 
-def _station_kind(ex, st, cell, kinds, *, sections=None):
+def _station_kind(ex, st, cell, kinds, *, sections=None, force=False):
     if eye_to_block_dist(st, cell) > STATION_EYE_REACH:
         return None
     if sections is not None or has_mining_view(ex):
-        block = mining_blocks(ex, (cell,), force=True, snapshot=sections)[cell]
+        block = mining_blocks(ex, (cell,), force=force, max_age_s=MINING_PROBE_MAX_AGE_S,
+                              snapshot=sections)[cell]
+        if not force:
+            card_hit("C-532", "井下工作站用限龄证据复核类型和含水状态")
     else:
         block = client_get_blocks_batch(ex.client, (cell,), use_cache=False)[cell]
     name = bare(block.get("name"))
@@ -157,7 +148,7 @@ def _local_station(ex, state, st, kinds, available):
     ranked = sorted((eye_to_block_dist(st, cell), cell) for cell in cells)
     sections = section_mining_blocks(
         ex, (cell for distance, cell in ranked if distance <= STATION_EYE_REACH),
-        state=state, dimension=dim, force=True,
+        state=state, dimension=dim, max_age_s=MINING_PROBE_MAX_AGE_S,
     ) if use_sections else None
     for _, cell in ranked:
         if available(cell) and (kind := _station_kind(ex, st, cell, kinds, sections=sections)):
@@ -165,7 +156,7 @@ def _local_station(ex, state, st, kinds, available):
     return None
 
 
-def _site_candidates(ex, state, st, *, protected, carve, only=None):
+def _site_candidates(ex, state, st, *, protected, carve, only=None, force=False):
     x, y, z = origin = block_cell(st["pos"])
     columns = _table_route_columns(state)
     columns.update((cx, cz) for cx, _, cz in protected)
@@ -177,15 +168,18 @@ def _site_candidates(ex, state, st, *, protected, carve, only=None):
             continue
         faces = [(bx + a, y + b, bz + c) for a, b, c in _FACES]
         candidates.append((cell, faces))
-    use_sections = has_mining_view(ex)
-    sections = section_mining_blocks(
-        ex, (p for cell, faces in candidates for p in (cell, *faces)), state=state, force=True,
-    ) if use_sections else None
+    # This evidence belongs to one scan. Callers consume it before acting on a candidate.
+    evidence = None
+    if candidates and has_mining_view(ex):
+        cells = dict.fromkeys(p for cell, faces in candidates for p in (cell, *faces))
+        evidence = mining_blocks(ex, cells, state=state, force=force, max_age_s=MINING_PROBE_MAX_AGE_S)
+        if not force:
+            card_hit("C-532", "井下候选台位共用限龄证据复核相邻格和绕行位")
     for cell, faces in candidates:
         bx, _, bz = cell
         cells = (cell, *faces)
-        if use_sections:
-            blocks = mining_blocks(ex, cells, state=state, force=True, snapshot=sections)
+        if evidence is not None:
+            blocks = {p: evidence[p] for p in cells}
         else:
             blocks = client_get_blocks_batch(ex.client, cells, use_cache=False)
         names = {p: bare(b.get("name")) for p, b in blocks.items()}
@@ -201,14 +195,16 @@ def _site_candidates(ex, state, st, *, protected, carve, only=None):
                 continue
         elif not backed:
             bypass = [(bx + a, y, bz + c) for a in (-1, 0, 1) for c in (-1, 0, 1) if a or c]
-            if use_sections:
-                footing = sections | blocks
-                footing.update(section_mining_blocks(
-                    ex, ((px, py + dy, pz) for px, py, pz in bypass for dy in (-1, 0, 1)
-                         if (px, py + dy, pz) not in footing),
-                    state=state, force=True,
-                ))
-                if not all(dry_footing(ex, p, _FLOORS, blocks=footing) for p in bypass):
+            if evidence is not None:
+                missing = dict.fromkeys(
+                    (px, py + dy, pz) for px, py, pz in bypass for dy in (-1, 0, 1)
+                    if (px, py + dy, pz) not in evidence
+                )
+                if missing:
+                    evidence.update(mining_blocks(ex, missing, state=state, force=force,
+                                                  max_age_s=MINING_PROBE_MAX_AGE_S))
+                if not all(dry_footing(ex, p, _FLOORS, blocks=evidence, force=force,
+                                       max_age_s=MINING_PROBE_MAX_AGE_S) for p in bypass):
                     continue
             elif not all(dry_footing(ex, p, _FLOORS) for p in bypass):
                 continue
@@ -242,7 +238,7 @@ def _receipt(result):
         raise Replan("interrupted: 井下工作站动作被中断")
 
 
-def _open_site(ex, state, site, *, scope, stance, protected, reserve, ready, new_uses=0):
+def _open_site(ex, state, site, *, scope, stance, protected, reserve, ready, new_uses=0, track_cell=False):
     cell, carve = site
     st = _check_site(ex, state, scope, stance)
     if not carve:
@@ -260,11 +256,16 @@ def _open_site(ex, state, site, *, scope, stance, protected, reserve, ready, new
     st = _check_site(ex, state, scope, stance)
     if (bare(held.get("name")) != pick or _uses(held) <= 0 or _pick_budget(state, reserve, new_uses) != pick
             or not ready()
-            or (cell, True) not in _site_candidates(ex, state, st, protected=protected, carve=True, only=cell)):
+            or (cell, True) not in _site_candidates(ex, state, st, protected=protected, carve=True,
+                                                    only=cell, force=True)):
         return False
     before = sum(trip_picks(state))
-    with track_local_mutation(ex, state, cell, dimension=scope[0]):
-        result = ex.dig(list(cell), collect=False, stop_on=_STOP_ON, retries=0)
+
+    def dig():
+        with track_local_mutation(ex, state, cell, dimension=scope[0]):
+            return ex.dig(list(cell), collect=False, stop_on=_STOP_ON, retries=0)
+
+    result = attempt_cell_action(state, "dig", cell, dig) if track_cell else dig()
     yield rec("dig", result, pos=list(cell), reason="iron_trip_station_niche")
     _receipt(result)
     st = _check_site(ex, state, scope, stance)
@@ -272,21 +273,27 @@ def _open_site(ex, state, site, *, scope, stance, protected, reserve, ready, new
     uses = sum(trip_picks(state))
     if uses < (MIN_EXIT_USES if new_uses else reserve) or (new_uses and uses + new_uses <= reserve + 1):
         return False
-    opened = (cell, False) in _site_candidates(ex, state, st, protected=protected, carve=False, only=cell)
+    opened = (cell, False) in _site_candidates(ex, state, st, protected=protected, carve=False,
+                                               only=cell, force=True)
     if opened and new_uses and before <= reserve:
         card_hit("C-237", "完整备料时用一刀开台位，补镐净增返程耐久")
     return opened
 
 
-def _place(ex, state, cell, item, *, scope, stance, protected):
+def _place(ex, state, cell, item, *, scope, stance, protected, track_cell=False):
     st = _check_site(ex, state, scope, stance)
     if (cell, False) not in _site_candidates(ex, state, st, protected=protected, carve=False, only=cell):
         return False
-    with track_local_mutation(ex, state, cell, kind="place", dimension=scope[0]):
-        result = ex.place(item, pos=list(cell), stop_on=_STOP_ON)
+
+    def place():
+        with track_local_mutation(ex, state, cell, kind="place", dimension=scope[0]):
+            options = {"retries": 0} if track_cell else {}
+            return ex.place(item, pos=list(cell), stop_on=_STOP_ON, **options)
+
+    result = attempt_cell_action(state, "place", cell, place) if track_cell else place()
     yield rec("place", result, pos=list(cell), item=item, reason="iron_trip_worksite")
     _receipt(result)
-    if _station_kind(ex, _check_site(ex, state, scope, stance), cell, (item,)) is None:
+    if _station_kind(ex, _check_site(ex, state, scope, stance), cell, (item,), force=True) is None:
         return False
     state.refresh_inventory(ex.client)
     record_placed_station(state, item, cell, dimension=scope[0])
@@ -306,17 +313,28 @@ def trip_furnace(ex, state, kinds, *, reserve, protected, available):
     if item is None:
         return None
     carve = _pick_budget(state, reserve) is not None
-    sites = (s for s in _site_candidates(ex, state, st, protected=protected, carve=carve) if available(s[0]))
+
+    def place_available(site):
+        cell, needs_cut = site
+        if not available(cell):
+            return False
+        if cell_action_blocked(state, "place", cell) or (needs_cut and cell_action_blocked(state, "dig", cell)):
+            card_hit("C-783", "长趟熔炉选址跳过挖放仍退避的格")
+            return False
+        return True
+
+    sites = filter(place_available, _site_candidates(ex, state, st, protected=protected, carve=carve))
     site = min(sites, key=lambda s: s[1], default=None)
     if site is None:
         return None
 
     def ready():
-        return state.count(item) > 0 and available(site[0])
+        return state.count(item) > 0 and place_available((site[0], False))
 
     if (yield from _open_site(ex, state, site, scope=scope, stance=stance, protected=protected,
-                              reserve=reserve, ready=ready)) and ready():
-        if (yield from _place(ex, state, site[0], item, scope=scope, stance=stance, protected=protected)):
+                              reserve=reserve, ready=ready, track_cell=True)) and ready():
+        if (yield from _place(ex, state, site[0], item, scope=scope, stance=stance, protected=protected,
+                              track_cell=True)):
             return list(site[0]), item, True
     return None
 

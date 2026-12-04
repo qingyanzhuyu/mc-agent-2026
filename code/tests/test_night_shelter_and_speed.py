@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 import time
 import unittest
+from contextlib import closing
+from itertools import islice
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -12,21 +14,28 @@ from requests import ReadTimeout
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop, _roadside_structure_blocks
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner, _armor_points_of, _night_shelter_reason
+from mcagent.loop.subgoals import effective_armor_points, ominous_ready
 from mcagent.runtime import EnvBlocked, Executor, Replan, RuntimeConfig, Safety, State, _EarlyMoveStall
 from mcagent.skills import REGISTRY, contract_errors
 from mcagent.skills import base as skill_base
+from mcagent.skills.copper_mining import _safe_at_stance
 from mcagent.skills.field import scan_blocks
+from mcagent.skills.iron_gear import copper_work_safe
 from mcagent.skills.night_shelter import (
     SHELTER_DAWN_TICK, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked,
-    can_dig_night_shelter, is_night_shelter_window,
+    _bury_full, _is_solid_excavation_site, _probe_shelter,
+    can_dig_night_shelter, is_night_shelter_window, safe_for_night_work,
 )
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
+from mcagent.skills.spawn_shelter import shelter_blueprint
 from mcagent.skills.strider_track import verify_overworld_lava_track
+from mcagent.skills.survival_camp import _bed_craft_blocker
 from mcagent.skills.t4_strider_and_trident import _scan_track_grid
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 from tests.test_d0_core import FakeResponse, FakeSession
+from tests.test_spawn_shelter_exit import _ExitWorld
 
 
 class _ShelterGridWorld(GridWorld):
@@ -106,7 +115,7 @@ class _ShelterGridWorld(GridWorld):
             out[key] = self.get_block(list(key))
         return out
 
-    def dig(self, pos, collect: bool = True, *, stop_on=None) -> dict:
+    def dig(self, pos, collect: bool = True, *, tool=None, stop_on=None) -> dict:
         cell = (int(pos[0]), int(pos[1]), int(pos[2]))
         old_name = self.blocks.get(cell, "air")
         res = super().dig(pos, collect=collect, stop_on=stop_on)
@@ -122,6 +131,41 @@ class _ShelterGridWorld(GridWorld):
         if cell == (int(px // 1), int(py // 1) - 1, int(pz // 1)):
             self.st["pos"] = [px, py - 1.0, pz]
         return res
+
+
+class _MangroveShelterWorld(_ShelterGridWorld):
+    """Report the 14/16-block mud collision height; roots and stone stand at full height."""
+
+    def __init__(self, *, soil="mud", bottom="stone", surface_y=63, miss_first_drop=False):
+        super().__init__(
+            blocks={(x, y + surface_y - 64, z): soil if y >= 61 else name
+                    for (x, y, z), name in _flat_terrain().items()},
+            pos=(0.5, surface_y - 0.125 if soil == "mud" else surface_y, 0.5),
+            tod_seq=[18000],
+        )
+        self.blocks[0, surface_y - 4, 0] = bottom
+        self.miss_first_drop = miss_first_drop
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        px, py, pz = self.st["pos"]
+        x, y, z = pos
+        below = (x, y - 1, z)
+        underfoot = (x, z) == (math.floor(px), math.floor(pz)) and (
+            py == y + (0.875 if self.blocks.get(tuple(pos)) == "mud" else 1)
+        )
+        result = super().dig(pos, collect=collect and not (
+            self.miss_first_drop and not self.calls
+        ), stop_on=stop_on)
+        if underfoot:
+            self.st["pos"] = [px, y - (0.125 if self.blocks.get(below) == "mud" else 0), pz]
+        return result
+
+    def move_to(self, *args, **kwargs):
+        result = super().move_to(*args, **kwargs)
+        x, y, z = self.st["pos"]
+        if y.is_integer() and self.blocks.get((math.floor(x), int(y) - 1, math.floor(z))) == "mud":
+            self.st["pos"][1] -= 0.125
+        return {**result, "pos": self.st["pos"].copy()}
 
 
 class _FirstShelterDropWorld(_ShelterGridWorld):
@@ -257,10 +301,10 @@ class _StalledStairShelterWorld(_ShelterGridWorld):
         return super().place(item, pos, stop_on=stop_on)
 
 
-def _flat_terrain(*, y3_block: str = "dirt") -> dict[tuple[int, int, int], str]:
+def _flat_terrain(*, y3_block: str = "dirt", radius: int = 5) -> dict[tuple[int, int, int], str]:
     blocks: dict[tuple[int, int, int], str] = {}
-    for x in range(-5, 6):
-        for z in range(-5, 6):
+    for x in range(-radius, radius + 1):
+        for z in range(-radius, radius + 1):
             blocks[(x, 63, z)] = "grass_block"
             blocks[(x, 62, z)] = "dirt"
             blocks[(x, 61, z)] = y3_block
@@ -277,6 +321,9 @@ def _coastal_tip_terrain(shelter_y: int) -> dict[tuple[int, int, int], str]:
         (-1, 62, 0): "water", (0, 62, -1): "water", (0, 62, 1): "seagrass",
         (1, 62, 0): "bedrock", (2, 62, 0): "bedrock", (3, min(63, shelter_y - 1), 0): "bedrock",
     })
+    # The first dry site at x=4 still has a buried wall on the shoreward side.
+    for depth in (2, 3):
+        blocks.setdefault((3, shelter_y - depth, 0), "dirt")
     return blocks
 
 
@@ -342,6 +389,116 @@ def _make_state(
     return st
 
 
+class EffectiveArmorTests(unittest.TestCase):
+    def setUp(self):
+        self.state = _make_state(items={
+            "iron_pickaxe": 1, "iron_sword": 1, "ominous_bottle": 1, "copper_chestplate": 1,
+        })
+        self.state.set_status({**self.state.snapshot(), "on_ground": True})
+        self.copper = {
+            "head": {"name": "minecraft:copper_helmet"},
+            "chest": {"name": "copper_chestplate"},
+            "torso": {"name": "copper_chestplate"},
+        }
+
+    def wear(self, armor):
+        self.state.set_inventory({**self.state.inventory, "armor": armor})
+
+    def test_uses_higher_total_and_ignores_stale_or_duplicate_equipment(self):
+        self.wear(self.copper)
+        self.assertEqual(effective_armor_points(self.state), 6.0)
+        self.wear({**self.copper, "chest": None})
+        self.assertEqual(effective_armor_points(self.state), 6.0)
+        self.assertEqual(effective_armor_points(self.state, {"armor_points": 5}), 6.0)
+        self.assertEqual(effective_armor_points(self.state, {"armor": 9}), 9.0)
+        self.state.invalidate_inventory()
+        self.assertEqual(effective_armor_points(self.state), 0.0)
+        self.assertEqual(effective_armor_points(self.state, {"armor_points": 9}), 9.0)
+
+    def test_worn_copper_allows_outdoor_bed_crafting_but_not_near_enemies(self):
+        status = self.state.snapshot()
+        self.assertIn("夜间露天无甲", _bed_craft_blocker(self.state, status))
+        self.wear(self.copper)
+        self.assertEqual(_bed_craft_blocker(self.state, status), "")
+        nearby = {**status, "nearest_hostile": {"name": "zombie", "dist": 18}}
+        self.assertIn("24 格内有敌怪", _bed_craft_blocker(self.state, nearby))
+        self.assertIn("角色状态不适合", _bed_craft_blocker(self.state, {**status, "in_water": True}))
+        self.state.invalidate_inventory()
+        self.assertIn("夜间露天无甲", _bed_craft_blocker(self.state, status))
+
+    def test_copper_bonus_stops_at_six_points_with_an_iron_pick(self):
+        status = self.state.snapshot()
+        self.wear({"chest": self.copper["chest"], "feet": {"name": "copper_boots"}})
+        self.assertTrue(_safe_at_stance(self.state, status))
+        self.wear(self.copper)
+        self.assertFalse(_safe_at_stance(self.state, status))
+
+    def test_raid_uses_either_source_of_eight_points_or_two_distinct_pieces(self):
+        self.wear(self.copper)
+        self.assertTrue(ominous_ready(self.state, "raid"))
+        self.wear({"chest": self.copper["chest"], "torso": self.copper["torso"]})
+        self.assertFalse(ominous_ready(self.state, "raid"))
+        self.wear({"chest": {"name": "diamond_chestplate"}})
+        self.assertTrue(ominous_ready(self.state, "raid"))
+        self.wear({"chest": self.copper["chest"]})
+        self.state.set_status({**self.state.snapshot(), "armor_points": 8})
+        self.assertTrue(ominous_ready(self.state, "raid"))
+
+
+class UndergroundWorkClearanceTests(unittest.TestCase):
+    def test_only_observed_other_layer_is_clear_in_known_mine(self):
+        for dy, hurt, allowed in ((7, False, True), (-7, False, True),
+                                  (0, False, False), (None, False, False), (7, True, False)):
+            with self.subTest(dy=dy, hurt=hurt):
+                mob = {"id": 42, "name": "zombie", "dist": 7.0}
+                if dy is not None:
+                    mob["pos"] = [7.5 if dy == 0 else 0.5, -40 + dy, 0.5]
+                state = _make_state(pos=(0.5, -40, 0.5), is_day=False, nearest_hostile=mob)
+                state.set_status({**state.st, "on_ground": True})
+                memo_for(state).set_mine_shaft((0, 65, 0), lowest_y=-40, lowest_pos=(0, -40, 0))
+                if hurt:
+                    state.last_hurt_at = time.monotonic() - 3.5
+                    state.last_hurt_info = {"source": "mob_attack"}
+                self.assertEqual(safe_for_night_work(state, state.st, clear_dist=12.0), allowed)
+                self.assertEqual(copper_work_safe(state, state.st), allowed)
+
+    def test_depth_without_cover_does_not_waive_hostile_clearance(self):
+        mob = {"id": 42, "name": "zombie", "dist": 7.0, "pos": [0.5, -33, 0.5]}
+        state = _make_state(pos=(0.5, -40, 0.5), is_day=False, nearest_hostile=mob)
+        state.set_status({**state.st, "on_ground": True})
+        self.assertFalse(safe_for_night_work(state, state.st, clear_dist=12.0))
+        self.assertFalse(copper_work_safe(state, state.st))
+
+    def test_unrecorded_low_stair_needs_observed_roof(self):
+        for roof in ("air", "deepslate"):
+            with self.subTest(roof=roof):
+                world = _ShelterGridWorld(blocks={(0, -41, 0): "deepslate", (0, -37, 0): roof},
+                                          pos=(0.5, -40, 0.5))
+                world.st["nearest_hostile"] = {
+                    "id": 42, "name": "zombie", "dist": 7.0, "pos": [0.5, -33, 0.5],
+                }
+                ex, state = world.session()
+                self.assertEqual(safe_for_night_work(state, state.st, clear_dist=12.0, client=ex.client),
+                                 roof == "deepslate")
+                self.assertFalse(copper_work_safe(state, state.st, client=ex.client))
+
+    def test_recent_scan_must_match_nearest_id_name_and_range(self):
+        for row, allowed in (
+            ({"id": 42, "name": "zombie", "pos": [0.5, -33, 0.5]}, True),
+            ({"id": 43, "name": "zombie", "pos": [0.5, -33, 0.5]}, False),
+            ({"id": 42, "name": "skeleton", "pos": [0.5, -33, 0.5]}, False),
+            ({"id": 42, "name": "zombie", "pos": [0.5, -34, 0.5]}, False),
+        ):
+            with self.subTest(row=row):
+                state = _make_state(pos=(0.5, -40, 0.5), is_day=False,
+                                    nearest_hostile={"id": 42, "name": "zombie", "dist": 7.0})
+                state.set_status({**state.st, "on_ground": True})
+                memo_for(state).set_mine_shaft((0, 65, 0), lowest_y=-40, lowest_pos=(0, -40, 0))
+                state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 12, ("hostile",), [row])
+                self.assertEqual(safe_for_night_work(state, state.st, clear_dist=12.0), allowed)
+                self.assertEqual(copper_work_safe(state, state.st), allowed)
+
+
 class NightShelterSkillTests(unittest.TestCase):
     def setUp(self) -> None:
         from mcagent.loop.starter_skills import PROTECTED_ZONES
@@ -353,6 +510,58 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIn("night_shelter", REGISTRY)
         self.assertEqual(REGISTRY["night_shelter"].verified, "live")
         self.assertEqual(contract_errors(NightShelter), [])
+
+    def _mine_refuge_world(self, *, spider_y=63, cap="cobblestone"):
+        world = _ShelterGridWorld(
+            blocks={(0, 58, 0): "stone", (0, 61, 0): cap},
+            pos=(0.5, 59.0, 0.5), tod_seq=[18000, 18000, 23600],
+        )
+        dx = math.sqrt(7.0 ** 2 - (spider_y - 59) ** 2)
+        world.st["nearest_hostile"] = {"id": 1, "name": "spider", "dist": 7.0}
+        world.hostiles = [{**world.st["nearest_hostile"], "pos": [0.5 + dx, spider_y, 0.5]}]
+        return world
+
+    def test_mine_refuge_waits_for_dawn_under_spider_even_at_low_health(self):
+        world = self._mine_refuge_world()
+        world.st["health"] = 12
+        ex, state = world.session()
+        skill = NightShelter(poll_interval_s=1)
+
+        with patch("mcagent.skills.night_shelter.time.sleep"):
+            steps = drive(skill._finish_mine_refuge(ex, state), ex, state)
+
+        self.assertEqual([(step["op"], step["result"]["mode"]) for step in steps],
+                         [("shelter_wait", "mine_refuge")])
+        self.assertEqual(state.st["time_of_day"], 23600)
+        self.assertEqual(state.pos, [0.5, 59.0, 0.5])
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(state.safety_intent)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_mine_refuge_replans_when_hostiles_are_not_proven_isolated(self):
+        for threat in ("same_level", "recent_hurt", "open_roof", "missing_spider", "second_hostile", "flooded"):
+            with self.subTest(threat=threat):
+                world = self._mine_refuge_world(
+                    spider_y=59 if threat == "same_level" else 63,
+                    cap="air" if threat == "open_roof" else "cobblestone",
+                )
+                if threat in ("missing_spider", "second_hostile"):
+                    other_y = 63 if threat == "missing_spider" else 59
+                    dx = math.sqrt(7.5 ** 2 - (other_y - 59) ** 2)
+                    other = {"id": 2, "name": "zombie", "pos": [0.5 + dx, other_y, 0.5], "dist": 7.5}
+                    world.hostiles = [other] if threat == "missing_spider" else [*world.hostiles, other]
+                if threat == "flooded":
+                    world.st["in_water"] = True
+                ex, state = world.session()
+                if threat == "recent_hurt":
+                    state.last_hurt_at = time.monotonic()
+                    state.last_hurt_info = {"source": "mob_attack"}
+
+                with patch("mcagent.skills.night_shelter.time.sleep") as sleep, self.assertRaises(Replan):
+                    drive(NightShelter()._finish_mine_refuge(ex, state), ex, state)
+
+                sleep.assert_not_called()
+                self.assertEqual(ex.acts, [])
 
     def test_settle_entry_accepts_grounded_sand_and_gravel(self) -> None:
         for floor in ("sand", "red_sand", "gravel"):
@@ -456,6 +665,18 @@ class NightShelterSkillTests(unittest.TestCase):
                 ex, state = world.session()
                 original = world.dig
                 attempts = []
+                recentered = False
+                move = world.move_to
+
+                def move_and_resync(*args, **kwargs):
+                    nonlocal recentered
+                    if attempts == [first]:
+                        self.assertEqual(kwargs["pos"], [0.5, 64.0, 0.5])
+                        self.assertEqual(kwargs["rng"], 0)
+                        self.assertEqual(kwargs["timeout"], 2.5)
+                        self.assertEqual(kwargs["stop_on"], ("hurt", "death"))
+                        recentered = True
+                    return move(*args, **kwargs)
 
                 def unconfirmed_once(pos, collect=True, *, stop_on=None):
                     self.assertEqual(stop_on, ("hurt", "death"))
@@ -464,17 +685,45 @@ class NightShelterSkillTests(unittest.TestCase):
                         if broke_late:
                             original(pos, collect, stop_on=stop_on)
                         raise ApiError("dig_unconfirmed")
+                    if tuple(pos) == first and len(attempts) == 2:
+                        self.assertTrue(recentered, "未回到安全脚格中心就补挖")
                     return original(pos, collect, stop_on=stop_on)
 
                 shelter = NightShelter(max_wait_s=10, poll_interval_s=0)
-                with patch.object(world, "dig", side_effect=unconfirmed_once):
+                with (patch.object(world, "dig", side_effect=unconfirmed_once),
+                      patch.object(world, "move_to", side_effect=move_and_resync)):
                     steps = drive(shelter, ex, state)
 
                 self.assertEqual(attempts[:attempts.index((0, 62, 0))], [first] * (1 if broke_late else 2))
+                self.assertEqual(recentered, not broke_late)
                 self.assertIn((0, 61, 0), attempts)
                 self.assertTrue(any(op == "place" and tuple(args["pos"]) == first for op, args in world.calls))
                 self.assertIn("shelter_wait", [step["op"] for step in steps])
                 self.assertEqual(shelter.verify_done(state), "")
+
+    def test_unconfirmed_pit_cut_retries_at_most_once_and_not_after_hurt(self) -> None:
+        for hurt_on_move in (False, True):
+            with self.subTest(hurt_on_move=hurt_on_move):
+                world = _ShelterGridWorld(blocks=_flat_terrain(), items={"dirt": 4}, tod_seq=[18000])
+                ex, state = world.session()
+                move = world.move_to
+
+                def recenter(*args, **kwargs):
+                    result = move(*args, **kwargs)
+                    if hurt_on_move:
+                        world.st["health"] -= 1
+                    return result
+
+                with (patch.object(world, "dig", side_effect=ApiError("dig_unconfirmed")),
+                      patch.object(world, "move_to", side_effect=recenter),
+                      self.assertRaises(Replan) as raised):
+                    drive(NightShelter(), ex, state)
+
+                self.assertEqual(ex.acts, ["dig", "move_to"] + ([] if hurt_on_move else ["dig"]))
+                if not hurt_on_move:
+                    self.assertEqual(skill_base.failure(raised.exception)[0], "dig_unconfirmed")
+                self.assertEqual(world.blocks[(0, 63, 0)], "grass_block")
+                self.assertIsNone(state.get_sealed_shelter())
 
     def test_dig3_fill1_full_cycle_and_lazy_batch_budget(self) -> None:
         # 挖三填一完整闭环：预检 -> 下挖 3 格 -> 封顶 y-1 -> 洞内等待 -> 天亮拆顶并沿阶梯安全出坑
@@ -482,7 +731,7 @@ class NightShelterSkillTests(unittest.TestCase):
             blocks=_flat_terrain(y3_block="dirt"),
             pos=(0.5, 64.0, 0.5),
             items={"dirt": 4},
-            tod_seq=[18000, 18000, 18000, 18050, 18100, 18200, 23600, 23650],
+            tod_seq=[18000] * 9 + [23600, 23650],
         )
         ex, state = w.session()
         sk = NightShelter(max_wait_s=10, poll_interval_s=0.0)
@@ -499,6 +748,104 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertEqual(sk.verify_done(state), "")
         self.assertGreaterEqual(w.st["pos"][1], 63.0)
 
+    def test_snow_excavation_requires_a_guaranteed_or_carried_cap(self) -> None:
+        target = (3, 64, 0)
+        for lower, items, accepted in (
+            (("dirt", "dirt", "stone"), {}, True),
+            (("snow_block", "snow_block", "snow_block"), {"oak_planks": 1}, True),
+            (("stone", "stone", "stone"), {"stone_pickaxe": 1}, True),
+            (("snow_block", "snow_block", "snow_block"), {}, False),
+        ):
+            with self.subTest(lower=lower, items=items):
+                blocks = _flat_terrain()
+                blocks.update({(3, y, 0): name for y, name in zip(range(63, 59, -1), ("snow_block", *lower))})
+                world = _ShelterGridWorld(blocks=blocks, items=items, tod_seq=[18000])
+                ex, state = world.session()
+                has_pick = "stone_pickaxe" in items
+                plan, snap, _ = _probe_shelter(
+                    ex, state, target, dim="overworld", has_pick=has_pick,
+                    inv_caps=items.get("oak_planks", 0), allow_vertical=True, spawn=None,
+                    failed_entries=(), fresh_landing=True,
+                )
+                self.assertTrue(_is_solid_excavation_site(snap, target, has_pick=has_pick))
+                if accepted:
+                    self.assertEqual(plan["mode"], "dig3_fill1")
+                    self.assertEqual(plan["dig_cells"], ((3, 63, 0), (3, 62, 0), (3, 61, 0)))
+                else:
+                    self.assertIsNone(plan)
+
+                drive(NightShelter()._relocate_to_solid_ground(
+                    ex, state, state.st, (0, 64, 0), dim="overworld", spawn=None,
+                    observe_landings=lambda: (target,), canopy_miss=False,
+                ), ex, state)
+                self.assertEqual(state.pos, [3.5 if accepted else 0.5, 64.0, 0.5])
+
+    def test_emergency_bury_does_not_treat_snow_as_full(self) -> None:
+        self.assertFalse(_bury_full({"name": "snow_block"}))
+
+    def test_unsealable_snow_column_still_searches_nearby_for_shelter(self) -> None:
+        blocks = dict.fromkeys(_flat_terrain(), "snow_block")
+        blocks[(3, 62, 0)] = blocks[(3, 61, 0)] = "dirt"
+        world = _ShelterGridWorld(blocks=blocks, tod_seq=[18000])
+        ex, state = world.session()
+
+        with closing(NightShelter().run(ex, state)) as shelter:
+            first, = drive(islice(shelter, 1), ex, state)
+
+        self.assertEqual((first["op"], first["phase"]), ("move_to", "shelter_solid_relocate"))
+        self.assertEqual(world.st["pos"], [3.5, 64.0, 0.5])
+
+    def test_mangrove_site_preflights_barehand_shaft_but_not_flooded_wall(self) -> None:
+        for soil in ("mud", "muddy_mangrove_roots"):
+            with self.subTest(soil=soil):
+                world = _MangroveShelterWorld(soil=soil)
+                ex, state = world.session()
+                kwargs = dict(dim="overworld", has_pick=False, inv_caps=0, allow_vertical=True, spawn=None,
+                              failed_entries=(), fresh_landing=True)
+
+                plan, _, coastal = _probe_shelter(ex, state, (0, 63, 0), **kwargs)
+                self.assertIsNotNone(plan)
+                self.assertEqual(plan["mode"], "dig3_fill1")
+                self.assertFalse(coastal)
+
+                world.blocks[1, 62, 0] = "water"
+                plan, _, coastal = _probe_shelter(ex, state, (0, 63, 0), **kwargs)
+                self.assertIsNone(plan)
+                self.assertTrue(coastal)
+
+    def test_barehand_mangrove_shaft_seals_and_exits(self) -> None:
+        for soil, bottom, surface_y, miss_first_drop in (
+            ("mud", "stone", 63, False),
+            ("mud", "mud", 65, True),
+            ("muddy_mangrove_roots", "stone", 63, False),
+        ):
+            with self.subTest(soil=soil, bottom=bottom, miss_first_drop=miss_first_drop):
+                world = _MangroveShelterWorld(
+                    soil=soil, bottom=bottom, surface_y=surface_y, miss_first_drop=miss_first_drop,
+                )
+                ex, state = world.session()
+                shelter = NightShelter(poll_interval_s=0)
+
+                def through_dawn():
+                    for step in shelter.run(ex, state):
+                        if step["op"] == "shelter_wait":
+                            self.assertEqual(world.st["pos"][1], 61.875 if bottom == "mud" else surface_y - 3)
+                            self.assertEqual(state.get_sealed_shelter()["kind"], "dig3_fill1")
+                            self.assertEqual(world.blocks[0, surface_y - 1, 0], soil)
+                            world.set_dawn(23600)
+                        yield step
+
+                with patch("mcagent.skills.night_shelter.time.sleep"):
+                    steps = drive(through_dawn(), ex, state)
+
+                self.assertEqual(world.calls[:4], [
+                    ("dig", {"pos": [0, surface_y - d, 0]}) for d in (1, 2, 3)
+                ] + [("place", {"item": soil, "pos": [0, surface_y - 1, 0]})])
+                self.assertIn("shelter_wait", [step["op"] for step in steps])
+                self.assertEqual(world.blocks[0, surface_y - 4, 0], bottom)
+                self.assertIsNone(state.get_sealed_shelter())
+                self.assertGreaterEqual(world.st["pos"][1], surface_y - 0.125)
+
     def test_low_coastal_water_blocks_vertical_shelter_but_dry_site_does_not(self) -> None:
         for water_y in (None, 62, 61):
             with self.subTest(water_y=water_y):
@@ -509,7 +856,7 @@ class NightShelterSkillTests(unittest.TestCase):
                     blocks[1, water_y, 0] = "water"
                 world = _ShelterGridWorld(
                     blocks=blocks, pos=(0.5, 62, 0.5), items={"dirt": 4},
-                    tod_seq=[18000] * 6 + [23600],
+                    tod_seq=[18000] * 9 + [23600],
                 )
                 ex, state = world.session()
                 shelter = NightShelter(max_wait_s=10, poll_interval_s=0)
@@ -560,6 +907,94 @@ class NightShelterSkillTests(unittest.TestCase):
             drive(NightShelter(poll_interval_s=0.0), ex, state)
         self.assertEqual(world.st["pos"], [4.5, 65.0, 0.5])
         self.assertNotIn("dig", ex.acts)
+        self.assertIsNone(state.get_sealed_shelter())
+
+    @staticmethod
+    def _solid_relocation_world(floor, below, distance):
+        blocks = {
+            (x, y, z): floor if x < distance and y == 63 else name
+            for (x, y, z), name in _flat_terrain(radius=distance + 3).items()
+            if x >= -1 and abs(z) <= 2
+        }
+        for depth, name in enumerate(below, 2):
+            blocks[(0, 64 - depth, 0)] = name
+        blocks[(distance, 63, 0)] = "dirt"
+        return _ShelterGridWorld(blocks=blocks, items={"dirt": 4}, tod_seq=[18000])
+
+    def test_non_excavatable_floor_relocates_to_nearest_solid_ground_and_seals(self) -> None:
+        for floor, below, distance in (
+            ("ice", ("water", "water", "water"), 12),
+            ("birch_leaves", ("water", "air", "air"), 8),
+            ("furnace", ("dirt", "dirt", "dirt"), 1),
+        ):
+            with self.subTest(floor=floor):
+                world = self._solid_relocation_world(floor, below, distance)
+                ex, state = world.session()
+
+                shelter = NightShelter(max_wait_s=5)
+                steps = self._drive_to_night_work(shelter, ex, state)
+
+                self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("move_to", [distance + 0.5, 64.0, 0.5]))
+                first_dig = [distance, 63, 0]
+                self.assertEqual(next(s["pos"] for s in steps if s["op"] == "dig"), first_dig)
+                cap = state.get_sealed_shelter()["cap"]
+                self.assertEqual(cap[::2], [distance, 0])
+                self.assertIn(("place", {"item": "dirt", "pos": cap}), world.calls)
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertEqual(shelter.verify_done(state), "")
+                self.assertEqual(world.blocks[(0, 63, 0)], floor)
+
+    def test_low_health_steps_off_furnace_to_observed_adjacent_column(self) -> None:
+        for drop in (0, 1):
+            with self.subTest(drop=drop):
+                terrain = {(x, y - drop, z): name for (x, y, z), name in _flat_terrain().items()}
+                terrain[(0, 63, 0)] = "furnace"
+                for depth in range(1, 5):
+                    terrain[(1, 64 - drop - depth, 0)] = "dirt"
+                world = _ShelterGridWorld(blocks=terrain, pos=(0.55, 64.0, 0.5),
+                                          items={"dirt": 4}, tod_seq=[18000])
+                world.st["health"] = 2.8
+                ex, state = world.session()
+                shelter = NightShelter(max_wait_s=5)
+                with patch.object(world, "find_blocks", return_value={"blocks": []}):
+                    steps = self._drive_to_night_work(shelter, ex, state)
+
+                cap = [1, 63 - drop, 0]
+                self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("move_to", [1.5, 64.0 - drop, 0.5]))
+                self.assertEqual(next(s["pos"] for s in steps if s["op"] == "dig"), cap)
+                self.assertEqual(state.get_sealed_shelter()["cap"], cap)
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertEqual(shelter.verify_done(state), "")
+                self.assertEqual(world.blocks[(0, 63, 0)], "furnace")
+
+    def test_solid_relocation_skips_nearer_ground_by_a_hostile(self) -> None:
+        world = self._solid_relocation_world("furnace", ("dirt", "dirt", "dirt"), 2)
+        world.blocks.update({
+            (x, y, z): "furnace" if x > -3 and y == 63 else name
+            for (x, y, z), name in _flat_terrain(radius=6).items() if x < 0 and abs(z) <= 2
+        })
+        world.set_dawn(18000, ("zombie", 9.0))
+        ex, state = world.session()
+
+        steps = self._drive_to_night_work(NightShelter(max_wait_s=5), ex, state)
+
+        self.assertEqual((steps[0]["op"], steps[0]["pos"]), ("move_to", [-2.5, 64.0, 0.5]))
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_solid_relocation_leaves_a_destination_that_floods_undug(self) -> None:
+        world = self._solid_relocation_world("furnace", ("dirt", "dirt", "dirt"), 1)
+        ex, state = world.session()
+        move = world.move_to
+
+        def flood_on_arrival(*args, **kwargs):
+            result = move(*args, **kwargs)
+            world.blocks[(1, 62, 0)] = "water"
+            return result
+
+        with patch.object(world, "move_to", side_effect=flood_on_arrival), self.assertRaises(Replan):
+            drive(NightShelter(), ex, state)
+        self.assertEqual(world.st["pos"], [1.5, 64.0, 0.5])
+        self.assertEqual(ex.acts, ["move_to"])
         self.assertIsNone(state.get_sealed_shelter())
 
     def test_first_dig_picks_up_cap_at_rim_and_returns_before_deepening(self):
@@ -887,7 +1322,7 @@ class NightShelterSkillTests(unittest.TestCase):
             for y in (61, 62, 63):
                 blocks[(x, y, 0)] = "dirt"
         blocks[(6, 65, 0)] = "stone"
-        w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 16})
+        w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 9})
         w.set_dawn(18000, ("zombie", -9))
         w._tod_seq = [18000] * 20 + [23600]
         ex, state = w.session()
@@ -911,7 +1346,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 blocks = {(a, 63, z): "stone" for a in range(-2, 4) for z in range(-2, 3)}
                 natural = {(x, 66, 0), (x + 1, 64, 0), (x + 1, 65, 0), (x, 64, -1), (x, 65, -1)}
                 blocks.update(dict.fromkeys(natural, "stone"))
-                w = _ShelterGridWorld(blocks=blocks, items={"oak_planks": 4, "cobblestone": 16},
+                w = _ShelterGridWorld(blocks=blocks, items={"oak_planks": 4, "cobblestone": 5},
                                       tod_seq=[18000] * 20 + [23600])
                 ex, state = w.session()
                 skill = NightShelter(poll_interval_s=0.0)
@@ -926,9 +1361,9 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertIsNone(state.get_sealed_shelter())
                 self.assertEqual(skill.verify_done(state), "")
 
-    def test_pickless_rock_cannot_box_with_only_cobblestone(self):
+    def test_pickless_rock_cannot_box_below_hard_block_stock_floor(self):
         blocks = {(x, y, z): "stone" for x in range(-2, 3) for y in range(60, 64) for z in range(-2, 3)}
-        w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 16})
+        w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 9})
         ex, state = w.session()
         with self.assertRaises(NightShelterSiteBlocked):
             drive(NightShelter(poll_interval_s=0.0), ex, state)
@@ -1001,7 +1436,7 @@ class NightShelterSkillTests(unittest.TestCase):
     def test_injured_shelter_occupant_does_not_work_or_open_early(self) -> None:
         w = _ShelterGridWorld(
             blocks=_flat_terrain(), items={"dirt": 4, "stone_pickaxe": 1},
-            tod_seq=[18000, 18000, 18000, 18000, 18000, 18000, 23600],
+            tod_seq=[18000] * 9 + [23600],
         )
         w.st["health"] = 13.0
         ex, state = w.session()
@@ -1725,7 +2160,11 @@ class NightShelterSkillTests(unittest.TestCase):
         steps = drive(NightShelter(poll_interval_s=0), ex, state)
         first_dig = next(step["pos"] for step in steps if step["op"] == "dig")
         self.assertNotEqual(first_dig, [0, 63, 0])
-        self.assertIn(first_dig, [step["pos"] for step in steps if step["op"] == "place"])
+        # The neighboring site shares the void at deep-pit foot height, so seal the shallower pit.
+        x, _, z = first_dig
+        cuts = [step["pos"] for step in steps if step["op"] == "dig"]
+        self.assertEqual(cuts[:2], [[x, 63, z], [x, 62, z]])
+        self.assertIn([x, 64, z], [step["pos"] for step in steps if step["op"] == "place"])
         self.assertEqual(w.blocks[(0, 63, 0)], "grass_block")
 
     def test_surface_move_timeout_blocks_the_failed_route(self) -> None:
@@ -1776,11 +2215,12 @@ class NightShelterSkillTests(unittest.TestCase):
 
     def _paired_canopy_world(self, *, hollow=()):
         blocks = _flat_terrain()
-        blocks[(0, 69, 0)] = "oak_leaves"
+        blocks[(0, 67, 0)] = "oak_leaves"
+        blocks[(0, 63, 0)] = "water"  # Keep leaf descent from masking a landing-probe failure.
         for x, z in hollow:
             self._hollow_column(blocks, x, z)
         return _ShelterGridWorld(
-            blocks=blocks, pos=(0.5, 70, 0.5), items={"dirt": 64, "stone_pickaxe": 1}, tod_seq=[18000],
+            blocks=blocks, pos=(0.5, 68, 0.5), items={"dirt": 64, "stone_pickaxe": 1}, tod_seq=[18000],
         )
 
     def test_canopy_skips_hollow_grass_for_confirmed_shelter(self) -> None:
@@ -1904,6 +2344,7 @@ class NightShelterSkillTests(unittest.TestCase):
 
         blocks = _flat_terrain()
         blocks[(0, 64, 0)] = "oak_leaves"
+        blocks[(0, 63, 0)] = "water"  # No vertical leaf descent; exercise the short-step landing check.
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             self._hollow_column(blocks, dx, dz)
         w = ControlShelterWorld(blocks=blocks, pos=(0.5, 65, 0.5), tod_seq=[18000])
@@ -1945,14 +2386,21 @@ class NightShelterSkillTests(unittest.TestCase):
         # Both remote route targets must have a shelter plan before the path budget is exercised.
         for x, y, z, dx, dz in ((3, 68, 0, 0, 1), (0, 67, -3, 0, -1)):
             blocks.update({(x, y - depth, z): "dirt" for depth in (2, 3, 4)})
+            blocks.update({(x + sx, y - depth, z + sz): "dirt"
+                           for sx, sz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for depth in (2, 3)})
             blocks.update({(x + n * dx, y - 4 + n, z + n * dz): "dirt" for n in (1, 2, 3)})
             blocks[(x + dx, y - 1, z + dz)] = "dirt"  # side face for the seal
+        # Preserve the solid east wall at the western short-drop landing.
+        blocks[(-2, 61, 0)] = blocks[(-2, 62, 0)] = "dirt"
         return blocks
 
     def test_canopy_first_route_stalls_then_rechecks_and_seals_on_alternate(self) -> None:
         for code, stance in (("stalled", [0.5, 70, 0.5]), ("path_not_found", [1.5, 66, 0.5])):
             with self.subTest(code=code):
                 blocks = self._canopy_terrain()
+                # The alternate remains within a single safe drop from either refreshed stance.
+                blocks = {(x, y + 2 if x <= -3 else y, z): name for (x, y, z), name in blocks.items()}
+                blocks[(-2, 63, 0)] = blocks[(-2, 64, 0)] = "dirt"
                 if code == "stalled":
                     del blocks[(0, 66, -3)]  # east remains a tempting second choice
                 w = _ShelterGridWorld(blocks=blocks, pos=(0.5, 70, 0.5), tod_seq=[18000] * 15 + [23600])
@@ -1968,7 +2416,7 @@ class NightShelterSkillTests(unittest.TestCase):
                         raise ApiError(code)
                     return original_move(*args, pos=pos, stop_on=stop_on, **kwargs)
 
-                targets = [(3, 68, 0), (4, 66, 0), (-3, 64, 0)]
+                targets = [(3, 68, 0), (4, 66, 0), (-3, 66, 0)]
                 if code != "stalled":
                     targets.append((0, 67, -3))
                 with patch.object(w, "find_blocks", return_value=self._landing_scan(*targets)), \
@@ -1976,12 +2424,12 @@ class NightShelterSkillTests(unittest.TestCase):
                     steps = drive(NightShelter(poll_interval_s=0), ex, state)
 
                 relocations = [s for s in steps if s.get("phase") == "shelter_relocate"]
-                self.assertEqual([s["pos"] for s in relocations], [[3.5, 68.0, 0.5], [-2.5, 64.0, 0.5]])
+                self.assertEqual([s["pos"] for s in relocations], [[3.5, 68.0, 0.5], [-2.5, 66.0, 0.5]])
                 self.assertEqual(relocations[0]["error_code"], code)
                 landing = next(i for i, s in enumerate(steps) if s["op"] == "shelter_landing")
-                self.assertEqual((steps[landing]["pos"], steps[landing]["plan"]), ([-3, 64, 0], "dig3_fill1"))
+                self.assertEqual((steps[landing]["pos"], steps[landing]["plan"]), ([-3, 66, 0], "dig3_fill1"))
                 first_dig = next(s for s in steps[landing + 1:] if s["op"] == "dig")
-                self.assertEqual(first_dig["pos"], [-3, 63, 0])
+                self.assertEqual(first_dig["pos"], [-3, 65, 0])
                 self.assertIn(first_dig["pos"], [s["pos"] for s in steps if s["op"] == "place"])
                 self.assertEqual(w.blocks[(0, 69, 0)], "oak_leaves")
 
@@ -2048,6 +2496,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 if not clear:
                     blocks[(-3, 66, 0)] = "oak_leaves"  # above the tread, in the swept corridor
                     blocks[(-2, 64, 0)] = "birch_leaves"  # actual support after the failed move
+                    blocks[(-2, 63, 0)] = "water"  # No alternate descent from that support.
                 w = ControlShelterWorld(blocks=blocks, pos=(0.5, 70, 0.5), tod_seq=[18000] * 15 + [23600])
                 ex, state = w.session()
                 original_move = w.move_to
@@ -2084,7 +2533,7 @@ class NightShelterSkillTests(unittest.TestCase):
 
     def test_low_hp_canopy_route_failure_dispatches_short_scout_or_local_recovery(self) -> None:
         w = self._paired_canopy_world()
-        w.blocks[(0, 69, 0)] = "spruce_leaves"
+        w.blocks[(0, 67, 0)] = "spruce_leaves"
         w.st.update(health=4.3, food=17, nearest_hostile=None)
         ex, state = w.session()
         registry = {name: REGISTRY[name] for name in ("night_shelter", "scout_island")}
@@ -2129,7 +2578,7 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertTrue(recovery.environment_recovery, recovery.reason)
                 self.assertEqual((recovery.skill.name, recovery.skill.args["radius"]), ("scout_island", 12))
 
-    def test_canopy_relocation_retries_after_cooldown_then_wakes_shelter_on_new_cell(self) -> None:
+    def test_canopy_relocation_retries_after_cooldown_then_wakes_shelter_at_eight_blocks(self) -> None:
         # ep-000062: two leaf layers over air, and a neighboring leaf wall with no roof.
         terrain = {(0, 63, 0): "oak_leaves", (0, 62, 0): "oak_leaves"}
         for c in ((0, 63, 1), (0, 64, 1), (0, 63, 2), (0, 64, 2), (0, 65, 2)):
@@ -2146,11 +2595,12 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertIsInstance(shelter, NightShelter)
                 with self.assertRaises(EnvBlocked) as failed:
                     drive(shelter, ex, state)
-                self.assertEqual(ex.acts, [])
-                self.assertIn("oak_leaves,oak_leaves,air,air", str(failed.exception))
+                self.assertEqual(ex.acts, ["dig"])
+                self.assertEqual(state.pos, [0.5, 63.0, 0.5])
+                self.assertEqual(failed.exception.floor, "oak_leaves")
                 planner.record_environment_block(shelter, failed.exception, state)
 
-                state.set_status({**state.snapshot(), "pos": [0.55, 64.0, 0.55]})
+                state.set_status({**state.snapshot(), "pos": [0.55, 63.0, 0.55]})
                 scout = planner.select(state, []).skill
                 self.assertEqual(getattr(scout, "name", None), "scout_island")
                 with patch.dict(skill_base._COOLDOWN), patch("mcagent.skills.base.time.time", return_value=1000.0) as now:
@@ -2158,10 +2608,12 @@ class NightShelterSkillTests(unittest.TestCase):
                     self.assertIsNone(planner.rules.choose_proactive_survival(state))
                     now.return_value += scout.cooldown_s
                     self.assertEqual(getattr(planner.select(state, []).skill, "name", None), "scout_island")
-                state.set_status({**state.snapshot(), "pos": [1.5, 64.0, 0.5]})
+                state.set_status({**state.snapshot(), "pos": [1.5, 63.0, 0.5]})
+                self.assertEqual(getattr(planner.select(state, []).skill, "name", None), "scout_island")
+                state.set_status({**state.snapshot(), "pos": [8.5, 63.0, 0.5]})
                 self.assertIsInstance(planner.select(state, []).skill, NightShelter)
 
-    def test_same_canopy_respawn_relocates_with_shelter_blocked_and_cooling(self) -> None:
+    def test_same_canopy_night_respawn_prefers_refuge_over_predeath_scout(self) -> None:
         for known_spawn in (False, True):
             with self.subTest(known_spawn=known_spawn):
                 world = _ShelterGridWorld(
@@ -2183,7 +2635,13 @@ class NightShelterSkillTests(unittest.TestCase):
                 state.set_status({**state.snapshot(), "last_death": {"t": 1}})
                 with patch.dict(skill_base._COOLDOWN), patch("mcagent.skills.base.time.time", return_value=1000.0):
                     shelter.mark_failed()
-                    self.assertEqual(getattr(planner.choose(state).skill, "name", None), "scout_island")
+                    refuge = planner.choose(state).skill
+                    self.assertIsInstance(refuge, NightShelter)
+                    self.assertTrue(refuge.args["emergency_bury"])
+                    with self.assertRaises(EnvBlocked) as no_refuge:
+                        drive(refuge, ex, state)
+                    planner.record_environment_block(refuge, no_refuge.exception, state)
+                    self.assertIsNone(planner.choose(state).skill)
 
     def test_failed_night_preflight_and_blocked_scout_use_bounded_local_exit(self) -> None:
         blocks = {(0, 64 - depth, 0): name for depth, name in
@@ -2222,7 +2680,138 @@ class NightShelterSkillTests(unittest.TestCase):
         drive(decision.skill, ex, state)
         self.assertEqual(state.pos, [1.5, 64.0, 0.5])
         self.assertIsNone(planner.rules.environment_block(scout.goal))
+        self.assertIs(planner.rules.environment_block(shelter.goal), blocked.exception)
+        state.set_status({**state.snapshot(), "pos": [8.5, 64.0, 0.5]})
         self.assertIsInstance(planner.select(state, []).skill, NightShelter)
+
+    def _camp_refuge(self, *, door=False):
+        world = _ExitWorld()
+        bp = shelter_blueprint(0, 64, 0, direction=(-1, 0))
+        world.blocks.update(dict.fromkeys((*bp["wall_cells"], *bp["roof_cells"]), "cobblestone"))
+        world.blocks.update({bp[kind]: kind for kind in ("crafting_table", "furnace")})
+        world.blocks.update({(x, 63, 0): "grass_block" for x in range(-14, -3)})
+        world.blocks.update({(-15, y, 0): "sand" for y in range(60, 64)})
+        world.items = {"dirt": 2, "raw_iron": 1, "coal": 1, "cobblestone": 3, "stick": 2}
+        if door:
+            world.door = bp["door_cells"][0]
+            world.blocks.update(dict.fromkeys(bp["door_cells"], "oak_door"))
+        world.st.update(pos=[-14.5, 64.0, 0.5], is_day=False, time_of_day=18000)
+        ex, state = world.session()
+        memo_for(state).set_camp(bp["center"], shelter_tier=1, furnace=bp["furnace"],
+                                 crafting_table=bp["crafting_table"])
+        planner = RulePlanner()
+        planner.record_environment_block(
+            NightShelter(), NightShelterSiteBlocked("沙地预检失败", floor="sand", searched_volume="脚下四格"), state,
+        )
+        return world, ex, state, planner, bp
+
+    def test_blocked_sand_retrieves_camp_and_reuses_indoor_work_at_night(self) -> None:
+        for door in (True, False):
+            with self.subTest(door=door):
+                world, ex, state, planner, bp = self._camp_refuge(door=door)
+                enter = planner._night_surface_guard(state, state.snapshot(), "沙地无安全封洞").skill
+                self.assertEqual(enter.name, "enter_spawn_shelter")
+                drive(enter, ex, state)
+                self.assertEqual(enter.verify_done(state), "")
+                self.assertEqual(state.pos[1:], [64.0, 0.5])
+                self.assertEqual(math.floor(state.pos[0]), -1)
+                self.assertTrue(state.is_in_sealed_shelter())
+                if door:
+                    self.assertEqual(world.switches, [((-3, 64, 0), True), ((-1, 64, 0), False)])
+                else:
+                    self.assertEqual([world.blocks[c] for c in bp["door_cells"]], ["dirt", "dirt"])
+
+                self.assertEqual(planner.choose(state).skill.name, "craft_gear")
+                del world.items["stick"]
+                state.set_inventory(world.inventory())
+                self.assertEqual(planner.choose(state).skill.name, "smelt_shelter_iron")
+
+                world.st.update(is_day=True, time_of_day=0)
+                world.get_entities = Mock(return_value={"entities": []})
+                state.refresh_status(world, max_age_s=0)
+                leave = planner.choose(state).skill
+                self.assertIsInstance(leave, NightShelter)
+                drive(leave, ex, state)
+                self.assertEqual(math.floor(state.pos[0]), -3)
+                self.assertIsNone(state.get_sealed_shelter())
+                if door:
+                    self.assertFalse(world.open)
+                else:
+                    self.assertTrue(all(c not in world.blocks for c in bp["door_cells"]))
+
+    def test_reenter_camp_through_temporary_plug_and_reseal(self) -> None:
+        for material in ("dirt", "oak_planks"):
+            with self.subTest(material=material):
+                world, ex, state, _, bp = self._camp_refuge()
+                lower, upper = bp["door_cells"]
+                outer = (lower[0] - 1, lower[1], lower[2])
+                inner = (lower[0] + 1, lower[1], lower[2])
+                world.blocks.update(dict.fromkeys(bp["door_cells"], material))
+
+                def dig_at_outer(pos, collect=True, *, stop_on=None):
+                    self.assertEqual(tuple(map(math.floor, world.st["pos"])), outer)
+                    self.assertEqual(stop_on, ("hurt", "death"))
+                    return GridWorld.dig(world, pos, collect, stop_on=stop_on)
+
+                enter = REGISTRY["enter_spawn_shelter"]()
+                with patch.object(world, "dig", side_effect=dig_at_outer):
+                    drive(enter, ex, state)
+                self.assertEqual([tuple(call["pos"]) for op, call in world.calls if op == "dig"], [upper, lower])
+                self.assertEqual(world.walks[-2:], [(outer, lower), (lower, inner)])
+                self.assertEqual(tuple(map(math.floor, state.pos)), inner)
+                self.assertEqual([world.blocks[cell] for cell in bp["door_cells"]], ["dirt", "dirt"])
+                self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_camp_entry_rejects_non_plug_and_protected_thresholds(self) -> None:
+        from mcagent.loop.starter_skills import PROTECTED_ZONES
+
+        for lower_name, protected in (("cobblestone", False), ("water", False), ("dirt", True)):
+            with self.subTest(lower=lower_name, protected=protected):
+                world, ex, state, _, bp = self._camp_refuge()
+                lower, upper = bp["door_cells"]
+                world.blocks.update({lower: lower_name, upper: "dirt"})
+                if protected:
+                    PROTECTED_ZONES.append((lower[0], lower[2]))
+                    self.addCleanup(PROTECTED_ZONES.clear)
+
+                with self.assertRaises(Replan):
+                    drive(REGISTRY["enter_spawn_shelter"](), ex, state)
+                self.assertEqual(ex.acts, [])
+                self.assertIsNone(state.get_sealed_shelter())
+
+    def test_camp_entry_stops_if_dig_does_not_clear_upper_plug(self) -> None:
+        world, ex, state, _, bp = self._camp_refuge()
+        lower, upper = bp["door_cells"]
+        world.blocks.update(dict.fromkeys(bp["door_cells"], "dirt"))
+
+        with patch.object(world, "dig", return_value={"dug": "dirt"}) as dig:
+            with self.assertRaisesRegex(Replan, "未确认营地临时封口拆除"):
+                drive(REGISTRY["enter_spawn_shelter"](), ex, state)
+        dig.assert_called_once_with(list(upper), collect=False, stop_on=("hurt", "death"))
+        self.assertNotIn(lower, [target for _, target in world.walks])
+        self.assertIsNone(state.get_sealed_shelter())
+
+    def test_camp_route_failure_cools_and_does_not_claim_an_unsealed_room(self) -> None:
+        world, ex, state, planner, bp = self._camp_refuge()
+        del world.blocks[bp["roof_cells"][0]]
+        enter = planner._night_surface_guard(state, state.snapshot(), "沙地无安全封洞").skill
+        self.assertEqual(enter.name, "enter_spawn_shelter")
+        with self.assertRaises(Replan):
+            drive(enter, ex, state)
+        self.assertIsNone(state.get_sealed_shelter())
+        self.assertEqual(ex.acts, [])
+        enter.mark_failed()
+        self.assertEqual(planner._night_surface_guard(state, state.snapshot(), "沙地无安全封洞").skill.name,
+                         "scout_island")
+
+    def test_night_guard_does_not_dispatch_camp_across_dimensions_or_at_unsafe_stances(self) -> None:
+        for changes in ({"pos": [-48.0, 64.0, 0.5]}, {"dimension": "the_nether"}, {"on_ground": False},
+                        {"in_water": True}, {"nearest_hostile": {"name": "zombie", "dist": 10}}):
+            with self.subTest(changes=changes):
+                _, _, state, planner, _ = self._camp_refuge(door=True)
+                state.set_status({**state.snapshot(), **changes})
+                choice = planner._night_surface_guard(state, state.snapshot(), "沙地无安全封洞")
+                self.assertNotEqual(getattr(choice and choice.skill, "name", None), "enter_spawn_shelter")
 
     def test_air_and_stone_floors_allow_repeat_short_relocation(self) -> None:
         for floor in ("cave_air", "stone"):
@@ -2246,14 +2835,14 @@ class NightShelterSkillTests(unittest.TestCase):
     def test_pickless_grass_shelter_failure_uses_one_medium_scout_after_short_budget(self) -> None:
         world = _ShelterGridWorld(
             blocks={(x, y, 0): "grass_block" if y == 63 else "stone"
-                    for x in (0, 1) for y in range(60, 64)},
+                    for x in (0, 8) for y in range(60, 64)},
             items={"dirt": 1}, tod_seq=[18000],
         )
         ex, state = world.session()
         planner = RulePlanner(ledger=(), registry={name: REGISTRY[name] for name in ("night_shelter", "scout_island")})
 
-        # The first short scout only reaches the adjacent grass block in the same chunk.
-        for x in (0, 1):
+        # The scout finds another grass stance eight blocks away in the same chunk.
+        for x in (0, 8):
             world.st["pos"] = [x + 0.5, 64.0, 0.5]
             state.set_status(world.status())
             shelter = planner.choose(state).skill
@@ -2316,14 +2905,14 @@ class NightShelterSkillTests(unittest.TestCase):
     def test_thin_stone_over_water_gets_one_wider_night_relocation(self) -> None:
         world = _ShelterGridWorld(
             blocks={(x, y, 0): "stone" if y == 63 else "water"
-                    for x in (0, 1) for y in range(60, 64)},
+                    for x in (0, 8) for y in range(60, 64)},
             items={"stone_pickaxe": 1}, tod_seq=[18000],
         )
         ex, state = world.session()
         planner = RulePlanner(ledger=(), registry={name: REGISTRY[name] for name in ("night_shelter", "scout_island")})
 
-        # The first scout only moves 1.2 blocks within the same chunk.
-        for x, radius in ((0.5, 12), (1.7, 24)):
+        # Eight blocks wakes the shelter, but does not reset the chunk's scout budget.
+        for x, radius in ((0.5, 12), (8.5, 24)):
             world.st["pos"] = [x, 64.0, 0.5]
             state.set_status(world.status())
             shelter = planner.choose(state).skill
@@ -2348,8 +2937,30 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertIsNone(hold.blocked_goal_id)
 
     def test_engine_releases_rejected_night_target_without_repeating_tier3(self) -> None:
-        world = _ShelterGridWorld(blocks={(0, 63, 0): "stone"}, tod_seq=[18000])
+        for site, expected_day_wait in (
+            ("exposed", False), ("sealed", True), ("adjacent_to_seal", False),
+            ("dry_mine", True), ("open_mine_record", False), ("wet_mine", False), ("threatened_mine", False),
+        ):
+            with self.subTest(site=site):
+                self._check_rejected_night_target(site, expected_day_wait)
+
+    def _check_rejected_night_target(self, site, expected_day_wait) -> None:
+        y = 54 if site.endswith("mine") or site == "open_mine_record" else 64
+        blocks = {(0, y - 1, 0): "stone"}
+        if site in ("dry_mine", "wet_mine", "threatened_mine"):
+            blocks[0, y + 2, 0] = "stone"
+        world = _ShelterGridWorld(pos=(0.5, y, 0.5), blocks=blocks, tod_seq=[18000])
+        if site == "wet_mine":
+            world.st["in_water"] = True
+        if site == "threatened_mine":
+            world.st["nearest_hostile"] = {"name": "zombie", "dist": 4.0}
         ex, state = world.session()
+        if y == 54:
+            memo_for(state).set_mine_shaft((10, 64, 0), heading=(-1, 0), lowest_pos=(0, y, 0))
+        elif site in ("sealed", "adjacent_to_seal"):
+            state.set_sealed_shelter({
+                "pos": [0 if site == "sealed" else 1, y, 0], "dim": "overworld",
+            })
         planner = CampaignPlanner(ledger=(), registry={})
         observer = Mock(server_advancements=(), target_goals=())
         logs = []
@@ -2377,17 +2988,21 @@ class NightShelterSkillTests(unittest.TestCase):
             patch.object(world, "wait_ready", world.status, create=True),
             patch.object(planner, "select", side_effect=select),
             patch.object(planner, "abandon_goal", wraps=planner.abandon_goal) as abandon,
+            patch.object(planner, "make_relocate_skill", wraps=planner.make_relocate_skill) as relocate,
             patch("mcagent.loop.engine.time.monotonic", side_effect=clock),
         ):
             result = loop.run()
 
         self.assertEqual(result.stop_reason, "goal_stopped_out")
         abandon.assert_called_once_with(NightShelter.goal, state=state)
+        relocate.assert_not_called()
         self.assertFalse(any("goal_abandoned" in msg for msg in logs), logs)
         self.assertEqual(loop.failure_tier_state, "normal")
         waits = [call.kwargs for call in observer.on_dispatch_idle.call_args_list]
-        self.assertEqual([wait["wake_on"] for wait in waits[1:]], ["day"] * 5)
-        self.assertTrue(all(wait["deadline_tod"] == SHELTER_DAWN_TICK for wait in waits[1:]), waits)
+        self.assertEqual(len(waits), 6)
+        for wait in waits[1:]:
+            self.assertEqual(wait["wake_on"] == "day", expected_day_wait, waits)
+            self.assertEqual(wait["deadline_tod"], SHELTER_DAWN_TICK if expected_day_wait else None, waits)
 
     def test_canopy_shelter_preflight_reopens_after_daybreak(self) -> None:
         world = _ShelterGridWorld(blocks={(0, 63, 0): "oak_leaves"}, tod_seq=[18000])
@@ -2567,9 +3182,9 @@ class RelaxedNightPolicyTests(unittest.TestCase):
     def test_underground_explore_fallback_skips_survey_island(self) -> None:
         planner = RulePlanner(min_verified="live")
         st_ug = _make_state(items={"stone_pickaxe": 1}, is_day=True, time_of_day=6000, pos=(100.5, 52.0, -50.5))
-        sk, _, _ = planner._choose_explore_fallback(
+        sk = planner._choose_explore_fallback(
             st_ug, scout_radius=36, survey_reason="survey", scout_reason="scout",
-        )
+        ).skill
         self.assertIsNotNone(sk)
         assert sk is not None
         self.assertEqual(sk.name, "scout_island")

@@ -120,8 +120,8 @@ class _ResidualVelocityWorld(_ReachIronWorld):
         self._ore_exposed = False
         self.stopped = 0
 
-    def dig(self, pos, collect=True, *, stop_on=None):
-        res = super().dig(pos, collect=collect, stop_on=stop_on)
+    def dig(self, pos, **kwargs):
+        res = super().dig(pos, **kwargs)
         if tuple(pos) == (1, 63, 0):
             self._ore_exposed = True
         return res

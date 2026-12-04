@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -297,7 +298,9 @@ class SoakObserverProfileTests(unittest.TestCase):
         reset_world_memo()
 
     def test_episode_profile_accumulates_stats_caps_and_top_k_without_polluting_skill_stats(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch("mcagent.loop.auditor.time", wraps=time) as clock:
+            # Only _run_skill_cycle advances episode time; filesystem work must not affect totals.
+            clock.monotonic.return_value = 100.0
             recorder = TapeRecorder()
             obs = SoakObserver(tmp, tape=recorder, target_goal="smelt_iron")
             state = _make_ready_state()

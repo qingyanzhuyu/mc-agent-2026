@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
 import math
@@ -14,10 +15,16 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell, state_dim, state_snap
 from .field import place_block, scan_blocks, settle_local_status
-from .items import AIR, PASSABLE_COVER, bare
-from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented, overlaps_player_aabb
+from .items import AIR, PASSABLE_COVER, bare, is_safe_solid_floor
+from .mining import matches_fluid
+from .nav import (
+    NavRouteBlocked, NoObservedWaypoint, SegmentedRouteLimit, escape_water_to_dry_shore,
+    is_hop_cluster_blocked, move_segmented, overlaps_player_aabb,
+)
 from .nav_control import available as control_available
+from .night_shelter import _CAP_BLOCK_ORDER, _box_solid, hostile_clear, is_night_shelter_window, safe_for_night_work
 from .observations import observe_block, refresh_inventory
+from .reach_check import DIRECT_SEGMENT_RETRY_RANGE
 from .registry import register
 from .shelter_repair import (
     APPROACH_RADIUS, BLAST_BLOCKS as _BLAST_BLOCKS, MAX_FAILED_STANDS, MOVE_FAILURES, STOP_ON,
@@ -29,6 +36,8 @@ from .shelter_site import (
     Cell,
     DoorDirection,
     ShelterTerrainBlocked,
+    _DOOR_DIRECTIONS,
+    _NO_SITE,
     confirm_shelter_stance,
     evaluate_shelter_site,
     is_clearable_cover,
@@ -42,7 +51,7 @@ from .shelter_site import (
     shelter_passage,
     shelter_stance_cells,
 )
-from .shelter_terrain import needs_dry_state, point_block_or_empty, section_blocks
+from .shelter_terrain import needs_dry_state, point_block_or_empty, section_blocks, shelter_blocks
 from .sightline import (
     DIG_EYE_REACH, STATION_EYE_REACH, Point3, block_cell, can_see_block, eye_to_block_dist, feet_pos, sight_envelope,
 )
@@ -735,7 +744,7 @@ def _switch_shelter_door(
 def _cross_open_door(ex: "Executor", state: "State", passage: tuple[Cell, Cell, Cell], door: str, *, check):
     start, threshold, end = passage
     pos = _exit_position(ex, state, check)
-    if block_cell(pos) != start:
+    if block_cell(pos) not in (start, threshold):
         raise ShelterWorkBlocked(f"避难所门 {threshold} 缺少起始站位 {start}")
     cells = tuple(at for cell in passage for at in shelter_stance_cells(cell))
     target = [end[0] + 0.5, end[1], end[2] + 0.5]
@@ -743,6 +752,7 @@ def _cross_open_door(ex: "Executor", state: "State", passage: tuple[Cell, Cell, 
     # An open door still has a full-height collision shape. Use bounded, sneaking
     # control across the inspected straight passage rather than targeting it with A*.
     for _ in range(8):
+        check(state.snapshot())
         read = shelter_block_reader(ex, cells, force=True, reason="shelter_door_passage")
         if not _safe_passage(read, passage, door, opened=True):
             raise ShelterWorkBlocked(f"避难所门 {threshold} 通道状态变化")
@@ -930,10 +940,10 @@ class BuildSpawnShelter(Skill):
         if st.get("alive") is False:
             return "角色未存活，无法建造避难所"
         dim = bare(st.get("dimension") or "overworld").strip() or "overworld"
-        if dim not in ("overworld", "the_nether"):
+        if dim not in ("overworld", "the_nether", "nether"):
             return f"维度 {dim} 不支持避难所建造"
         stock = _blast_block_count(state)
-        if dim == "the_nether" and stock < _MIN_BUNKER_COBBLE:
+        if dim in ("the_nether", "nether") and stock < _MIN_BUNKER_COBBLE:
             return f"防爆建材不足（需至少 {_MIN_BUNKER_COBBLE} 块）"
         if dim == "overworld":
             pos = st.get("pos")
@@ -965,7 +975,7 @@ class BuildSpawnShelter(Skill):
             return False
         mode, dim = self.args["mode"], state_dim(state)
         if mode == "nether_bunker":
-            return dim == "the_nether"
+            return dim in ("the_nether", "nether")
         return mode == "tier1_shelter" and dim == "overworld"
 
     def run(self, ex: "Executor", state: "State"):
@@ -975,7 +985,7 @@ class BuildSpawnShelter(Skill):
             raise Replan("世界未就绪或角色未存活，停止建造避难所")
         dim, memo = state_dim(state), memo_for(state)
         if self.args["mode"] == "nether_bunker":
-            if dim != "the_nether":
+            if dim not in ("the_nether", "nether"):
                 raise Replan("nether_bunker 模式仅在下界执行")
             self._build_result = yield from build_nether_bunker_flow(ex, state, memo, skill_name=self.name)
             return
@@ -1038,6 +1048,7 @@ class BuildSpawnShelter(Skill):
                 self.started_new_tier1 = True
                 site = select_shelter_site(ex, state, dim, excluded=excluded | blocked)
             except EnvBlocked as exc:
+                flat_site_miss = exc.missing_predicate == "shelter_flat_site" and str(exc) == _NO_SITE
                 if isinstance(exc, ShelterTerrainBlocked):
                     check(state.snapshot())
                     state._shelter_terrain_pause = _SiteSearchPause(scope, exc.origin, monotonic() + exc.retry_after_s)
@@ -1046,7 +1057,25 @@ class BuildSpawnShelter(Skill):
                     check(state.refresh_status(ex.client, max_age_s=0))
                     _pause_site_search(state, scope, departure, failed_sites)
                     card_hit("C-264", "地基扫描耗尽，同接近区域暂挂")
-                    raise Replan(str(exc)) from exc
+                    raise Replan(_SITE_SEARCH_FAILED if flat_site_miss and (excluded or blocked) else str(exc)) from exc
+                if flat_site_miss:
+                    if excluded:
+                        # A filtered scan can miss because we rejected usable sites, not because the terrain is unsuitable.
+                        raise EnvBlocked(
+                            _SITE_SEARCH_FAILED, missing_predicate="shelter_site_access",
+                            searched_volume=exc.searched_volume, wake_on=exc.wake_on, retry_after_s=exc.retry_after_s,
+                        ) from exc
+                    current = state.snapshot()
+                    if is_night_shelter_window(current):
+                        from .brake_remedies import dig_in_shelter_fallback
+
+                        check(current)
+                        if (yield from dig_in_shelter_fallback(ex, state, max_wait_s=0)):
+                            _pause_site_search(state, scope, departure, failed_sites)
+                            card_hit("C-891", "临时避险后不等待天亮，挂起同区域选址并交回调度")
+                            # Record the safety outcome without marking the permanent build as complete.
+                            yield rec("shelter_dig_in_fallback", {"completed_safely": True})
+                            raise Replan(_SITE_SEARCH_FAILED) from exc
                 raise
             center = site["center"]
             try:
@@ -1070,7 +1099,7 @@ class BuildSpawnShelter(Skill):
         if pause is not None or failed_sites:
             raise Replan(_SITE_SEARCH_FAILED)
         raise EnvBlocked(
-            _SITE_SEARCH_FAILED, missing_predicate="shelter_flat_site",
+            _SITE_SEARCH_FAILED, missing_predicate="shelter_site_access",
             searched_volume="出生点外缘环带", wake_on="chunk_moved",
         )
 
@@ -1426,6 +1455,9 @@ class BuildSpawnShelter(Skill):
             list(work.center), dimension=dim, chests=placed_chests or None,
             shelter_tier=tier, mine_entry=list(bp["mine_entry"]), **placed_stations,
         )
+        retry_at = _refuge_cooldowns(state, scope[0]).pop(work.center, None)
+        if retry_at is not None and monotonic() < retry_at:
+            card_hit("C-869", "营地全壳及出口验收通过，解除原址冷却")
         memo.clear_shelter_work(work.center, dimension=dim, server=scope[1])
         if resumed:
             card_hit("C-245", "原址全壳与实走出口均验收，升为正式营地")
@@ -1443,3 +1475,372 @@ class BuildSpawnShelter(Skill):
         if not isinstance(camp, Mapping) or int(camp.get("shelter_tier", 0)) < 1:
             return "世界记忆未确认避难所等级升级至 Tier 1+"
         return ""
+
+
+_REFUGE_KIND = "spawn_shelter"
+_REFUGE_RADIUS = 48.0
+_REFUGE_RETRY_S = 300.0
+_REFUGE_WOUNDED_RADIUS = 16.0
+_REFUGE_WOUNDED_HP = 10.0
+_REFUGE_CLEAR_DIST = 12.0
+_REFUGE_THREAT_RETRY_S = 120.0
+_REFUGE_HURT = "回营期间受伤"
+
+
+class _RefugeCheckFailed(Replan):
+    """Observed shell, entrance, or sealing material failed preflight."""
+
+
+def _refuge_cooldowns(state: "State", world_scope: tuple[str, int, int]) -> dict[Cell, float]:
+    entry = getattr(state, "_spawn_refuge_cooldowns", None)
+    if entry is None or entry[0] != world_scope:
+        entry = state._spawn_refuge_cooldowns = (world_scope, {})
+    return entry[1]
+
+
+def _record_refuge_threat(state: "State", scope: tuple[str, int, int], center: Cell, reason: str) -> None:
+    now = monotonic()
+    backoff = {key: until for key, until in getattr(state, "_refuge_threat_backoff", {}).items()
+               if key[0] == scope and until > now}
+    backoff[scope, center] = now + _REFUGE_THREAT_RETRY_S
+    state._refuge_threat_backoff = backoff
+    card_hit("C-946", f"{reason}，营地威胁冷却 120 秒")
+
+
+def _foot_center(cell: Cell) -> Point3:
+    x, y, z = cell
+    return x + 0.5, y, z + 0.5
+
+
+def _camp_safe_to_approach(state: "State", st: Mapping[str, Any]) -> bool:
+    return (_dry_grounded(st) and is_night_shelter_window(st) and state.get_in_wall() is None
+            and safe_for_night_work(state, st, clear_dist=_REFUGE_CLEAR_DIST, min_hp=4.0))
+
+
+def _nearby_refuge(state: "State", st: Mapping[str, Any]) -> dict | None:
+    if not _camp_safe_to_approach(state, st):
+        return None
+    from .surface_return import is_underground
+
+    if state.is_in_sealed_shelter() or is_underground(state):
+        return None
+    camp = recorded_spawn_shelter(state)
+    if camp is None:
+        return None
+    try:
+        center = block_cell(camp["pos"])
+        distance = math.dist(feet_pos(st), _foot_center(center))
+    except Replan:
+        return None
+    if distance > _REFUGE_RADIUS:
+        return None
+    if distance > _REFUGE_WOUNDED_RADIUS and st.get("health", 20.0) < _REFUGE_WOUNDED_HP:
+        card_hit("C-946", "夜间低血跳过 16 格外的营地")
+        return None
+    scope = state.world_scope()
+    cooldowns = _refuge_cooldowns(state, scope)
+    if (retry_at := cooldowns.get(center)) is not None:
+        if monotonic() < retry_at:
+            return None
+        del cooldowns[center]
+    backoff = getattr(state, "_refuge_threat_backoff", None)
+    if backoff and backoff.get((scope, center), 0.0) > monotonic():
+        return None
+    return camp
+
+
+def spawn_shelter_shell_cells(center: Cell) -> tuple[Cell, ...]:
+    bp = shelter_blueprint(*center)
+    return (*bp["wall_cells"], *bp["roof_cells"], *bp["door_cells"])
+
+
+def recorded_spawn_shelter(state: "State") -> dict | None:
+    dim = state_dim(state)
+    if dim == "overworld" and (camp := memo_for(state).get_camp(dimension=dim)) and camp["shelter_tier"] >= 1:
+        return camp
+    return None
+
+
+def _refuge_plug_material(name: str) -> bool:
+    return name == "dirt" or name.endswith("_planks")
+
+
+def _refuge_plug_at(block: Mapping[str, Any], cell: Cell) -> str:
+    name = bare(block.get("name"))
+    if (_refuge_plug_material(name) and not matches_fluid(block)
+            and block.get("diggable") is not False and not is_protected_cell(cell)):
+        return name
+    return ""
+
+
+def _refuge_shell(ex: "Executor", center: Cell):
+    # The memo does not store door orientation. Read the four possible thresholds
+    # and require the rest of the original wall and roof to still be intact.
+    cells = spawn_shelter_shell_cells(center)
+    blocks = shelter_blocks(ex.client, cells, force=True, needs_state=needs_dry_state,
+                            solid_only=cells, reason="camp_refuge_shell")
+    if not all(blocks.values()):
+        raise Replan("营地墙顶尚未完整观测")
+    for direction in _DOOR_DIRECTIONS:
+        passage = shelter_passage(center, direction)
+        x, y, z = passage[1]
+        threshold = (passage[1], (x, y + 1, z))
+        shell = tuple(p for p in cells if p not in threshold)
+        if not all(_box_solid(blocks.get(p)) for p in shell):
+            continue
+        name = bare(blocks[threshold[0]].get("name"))
+        if name in _DOORS and shelter_door_open(blocks.__getitem__, passage[1], name) is not None:
+            if control_available(ex):
+                return passage, threshold, shell, name, ()
+        elif all(bare(blocks[p].get("name")) in AIR for p in threshold):
+            return passage, threshold, shell, "", ()
+        elif all(plug := tuple(_refuge_plug_at(blocks[p], p) for p in threshold)):
+            return passage, threshold, shell, "", plug
+    raise _RefugeCheckFailed("营地墙顶不完整或没有可安全关闭的入口")
+
+
+def _refuge_entry(ex: "Executor", state: "State", center: Cell):
+    passage, threshold, shell, door, existing_plug = _refuge_shell(ex, center)
+    inner, entry, outer = passage
+    plug = ""
+    if not door:
+        refresh_inventory(ex, state)
+        plug = next((item for item in _CAP_BLOCK_ORDER
+                     if _refuge_plug_material(item) and state.count(item) >= 2), "")
+        if not plug or any(is_protected_cell(p) for p in threshold):
+            raise _RefugeCheckFailed("无门营地缺少可徒手拆除的临时封口")
+    x, y, z = entry
+    support_cell = (x, y - 1, z)
+    cells = (*shelter_stance_cells(inner), support_cell, *shelter_stance_cells(outer))
+    read = shelter_block_reader(ex, cells, force=True, reason="camp_refuge_passage")
+    blocks = {cell: read(cell) for cell in cells}
+    if not all(blocks.values()):
+        raise Replan("营地入口尚未完整观测")
+    support = blocks[support_cell]
+    if (not is_safe_solid_floor(support) or matches_fluid(support)
+            or not all(shelter_exit_cell_is_dry(blocks.__getitem__, p) for p in (inner, outer))):
+        raise _RefugeCheckFailed("营地入口没有确认的干燥通道")
+    return passage, threshold, shell, door, existing_plug, plug
+
+
+def spawn_shelter_seals_intact(ex: "Executor", info: Mapping[str, Any], *, force: bool = False) -> bool:
+    plan = info["exit_plan"]
+    cells, threshold = plan["seal_cells"], plan["threshold"]
+    blocks = shelter_blocks(ex.client, cells, force=force, needs_state=needs_dry_state,
+                            solid_only=cells, reason="camp_refuge_seals")
+    if not all(_box_solid(blocks.get(p)) for p in cells):
+        return False
+    if door := plan["door"]:
+        return shelter_door_open(partial(observe_block, ex, force=True), threshold[0], door) is False
+    blocks = shelter_blocks(ex.client, threshold, force=True, needs_state=needs_dry_state,
+                            reason="camp_refuge_plug")
+    return all(bare(blocks[p].get("name")) == plan["plug"] and _box_solid(blocks[p]) for p in threshold)
+
+
+def leave_spawn_shelter(ex: "Executor", state: "State", info: Mapping[str, Any], *, prepare: bool):
+    plan = info["exit_plan"]
+    inner, threshold, outer = passage = plan["passage"]
+    scope = _shelter_scope(state, state.snapshot())
+
+    def check(st):
+        _check_site_world(state, st, scope)
+
+    here = block_cell(_exit_position(ex, state, check))
+    if here == outer:
+        return
+    if here not in (inner, threshold) or not _exit_cell_is_dry(ex, outer, reason="camp_refuge_exit"):
+        raise Replan("营地出口没有确认的安全落点")
+    if not info.get("opening"):
+        state.set_sealed_shelter({**info, "opening": True, "dawn_exit": prepare})
+    if door := plan["door"]:
+        if here == inner:
+            yield from _switch_shelter_door(ex, state, threshold, inner, door, opened=True, check=check)
+        yield from _cross_open_door(ex, state, passage, door, check=check)
+        yield from _switch_shelter_door(ex, state, threshold, outer, door, opened=False, check=check)
+        return
+    read = partial(observe_block, ex, force=True)
+    for cell in reversed(plan["threshold"]):
+        name = bare(read(cell).get("name"))
+        if name in AIR:
+            continue
+        if (name != plan["plug"] or is_protected_cell(cell)
+                or not _shelter_reachable(ex, state.snapshot(), cell, reach=DIG_EYE_REACH, reject_waterlogged=True)):
+            raise Replan("营地临时封口已变化，不能安全拆除")
+        receipt = ex.dig(list(cell), collect=False, stop_on=("hurt", "death"))
+        yield rec("dig", receipt, pos=list(cell), reason="camp_shelter_unplug")
+        if receipt.get("interrupted_by") or bare(read(cell).get("name")) not in AIR:
+            raise Replan("未确认营地临时封口拆除")
+        _exit_position(ex, state, check)
+    yield from _walk_exit_cell(ex, state, threshold, check=check)
+    yield from _walk_exit_cell(ex, state, outer, check=check)
+
+
+@register
+class EnterSpawnShelter(Skill):
+    name = "enter_spawn_shelter"
+    description = "夜间回到附近已建成的营地避难所并从室内封门"
+    goal = "safety:enter_spawn_shelter"
+    cooldown_s = 45.0
+
+    @classmethod
+    def blocked(cls, state: "State") -> str:
+        return "" if _nearby_refuge(state, state_snap(state)) else "没有可安全返回的附近主世界 Tier 1+ 避难所"
+
+    def run(self, ex: "Executor", state: "State"):
+        st = state.refresh_status(ex.client, max_age_s=0)
+        hurt_at = state.last_hurt_at
+        camp = _nearby_refuge(state, st)
+        if camp is None:
+            raise Replan("不再满足夜间回营的安全条件")
+        center = block_cell(camp["pos"])
+        scope, hp = _shelter_scope(state, st), st.get("health", 20.0)
+        threat = ""
+
+        def observed_threat(status) -> str:
+            health = status.get("health", hp)
+            if state.last_hurt_at > hurt_at or (isinstance(health, (int, float)) and health < hp):
+                return _REFUGE_HURT
+            if not hostile_clear(status, _REFUGE_CLEAR_DIST):
+                return "回营期间发现 12 格内敌怪"
+            return ""
+
+        def check(status) -> bool:
+            nonlocal threat, hp
+            _check_site_world(state, status, scope)
+            if threat := observed_threat(status):
+                raise Replan(threat)
+            if not _camp_safe_to_approach(state, status):
+                raise Replan("回营期间站位不安全")
+            hp = status.get("health", hp)
+            return False  # A safety check does not replace the destination check in move_segmented.
+
+        try:
+            with closing(self._enter(ex, state, camp, center, check, scope)) as entry_steps:
+                for step in entry_steps:
+                    receipt = step["result"]
+                    if isinstance(receipt, dict) and receipt.get("interrupted_by") == "hurt":
+                        threat = _REFUGE_HURT
+                        yield step
+                        raise Replan(threat) from ApiError("interrupted", "hurt", {**receipt, "cause": "hurt"})
+                    yield step
+        except (Replan, ApiError, GeneratorExit) as exc:
+            # Safety can close the generator at a yield before the next route check.
+            if not threat:
+                _, detail = failure(exc)
+                if detail.get("cause") == "hurt" or detail.get("interrupted_by") == "hurt":
+                    threat = _REFUGE_HURT
+                else:
+                    status = state.snapshot()
+                    if _shelter_scope(state, status) == scope:
+                        threat = observed_threat(status)
+            if threat:
+                _record_refuge_threat(state, scope[0], center, threat)
+            raise
+
+    def _enter(self, ex: "Executor", state: "State", camp: dict, center: Cell, check, scope):
+        try:
+            passage, threshold, shell, door, existing_plug, plug = _refuge_entry(ex, state, center)
+        except _RefugeCheckFailed as exc:
+            # Observations may overlap Safety's polling. Do not blame the camp if danger arrived.
+            check(state.refresh_status(ex.client, max_age_s=0))
+            _refuge_cooldowns(state, scope[0])[center] = monotonic() + _REFUGE_RETRY_S
+            card_hit("C-869", f"营地入口预检失败，原址冷却 300 秒：{exc}")
+            raise
+        inner, entry, outer = passage
+        st = state.refresh_status(ex.client, max_age_s=0)
+        check(st)
+        here = block_cell(st["pos"])
+        cx, cy, cz = center
+        inside = here[1] == cy and max(abs(here[0] - cx), abs(here[2] - cz)) <= 1
+        if not inside and here != entry:
+            # Segment toward a known safe landing, without detouring into water recovery.
+            target = _foot_center(outer)
+            try:
+                yield from move_segmented(ex, state, target, max_hops=7, deadline=monotonic() + 22,
+                                          rng=0, shore_on_wet=False, reached=check)
+            except (NoObservedWaypoint, SegmentedRouteLimit):
+                st = state.refresh_status(ex.client, max_age_s=0)
+                check(st)
+                current = feet_pos(st)
+                if (abs(target[1] - current[1]) > 6 or math.dist(current, target) > DIRECT_SEGMENT_RETRY_RANGE
+                        or is_hop_cluster_blocked(state, outer, dimension="overworld")
+                        or not _exit_cell_is_dry(ex, outer, reason="camp_refuge_direct_retry")):
+                    raise
+                from ..loop.wood_migration import Waterline
+
+                waterline = Waterline(ex, state, "overworld", radius=math.ceil(DIRECT_SEGMENT_RETRY_RANGE) + 1)
+                if waterline.toward(current, target) is not None:
+                    raise
+                card_hit("C-905", "营地门外分段受阻，尝试一次干地近距有界直达")
+                result = ex.move_to(pos=target, rng=0, timeout=8.0, retries=0, stop_on=STOP_ON,
+                                    avoid_recent_stalls=True)
+                yield rec("move_to", result, pos=target, reason="camp_refuge_direct_retry")
+                check_receipt(result)
+                st = state.refresh_status(ex.client, max_age_s=0)
+                check(st)
+                if math.dist(feet_pos(st), target) > 0.18:
+                    raise Replan("未确认有界直达已到营地门外")
+            else:
+                check(state.snapshot())
+        if existing_plug and not inside:
+            for cell, material in zip(reversed(threshold), reversed(existing_plug)):
+                st = _require_dry_settled(ex, state, check)
+                before = observe_block(ex, cell, force=True)
+                if (block_cell(st["pos"]) != outer or _refuge_plug_at(before, cell) != material
+                        or not _shelter_reachable(ex, st, cell, reach=DIG_EYE_REACH, reject_waterlogged=True)):
+                    raise Replan("未从营地门外确认可安全拆除临时封口")
+                card_hit("C-744", "从营地门外拆除上次留下的临时封口")
+                receipt = ex.dig(list(cell), collect=False, stop_on=("hurt", "death"))
+                yield rec("dig", receipt, pos=list(cell), reason="camp_shelter_unplug")
+                check_receipt(receipt)
+                after = observe_block(ex, cell, force=True)
+                if bare(after.get("name")) not in AIR or matches_fluid(after):
+                    raise Replan("未确认营地临时封口拆除")
+        if door and not inside:
+            if here != entry:
+                yield from _switch_shelter_door(ex, state, entry, outer, door, opened=True, check=check)
+            yield from _cross_open_door(ex, state, passage[::-1], door, check=check)
+        else:
+            if not inside:
+                yield from _walk_exit_cell(ex, state, entry, check=check)
+                check(state.snapshot())
+            yield from _walk_exit_cell(ex, state, inner, check=check)
+        check(state.snapshot())
+        info = {
+            "kind": _REFUGE_KIND, "dim": "overworld", "pos": _foot_center(inner), "center": center,
+            "cap": (inner[0], inner[1] + 2, inner[2]), "exit_cells": (entry, outer),
+            "exit_plan": {"passage": passage, "threshold": threshold, "seal_cells": shell, "door": door, "plug": plug},
+            "work_stations": {},
+        }
+        # Retain the way out if Safety interrupts while the door or plug is closing.
+        state.set_sealed_shelter({**info, "opening": True, "dawn_exit": False})
+        if door:
+            yield from _switch_shelter_door(ex, state, entry, inner, door, opened=False, check=check)
+        else:
+            for cell in reversed(threshold):
+                st = state.refresh_status(ex.client, max_age_s=0)
+                check(st)
+                block = observe_block(ex, cell, force=True)
+                if (block_cell(st["pos"]) != inner or bare(block.get("name")) not in AIR or matches_fluid(block)
+                        or not _placement_reachable(ex, st, cell)):
+                    raise Replan("未从室内确认可封闭营地门洞")
+                yield from place_block(ex, state, plug, cell)
+            card_hit("C-472", "无门营地从室内用可徒手拆除的方块封口")
+        st = state.refresh_status(ex.client, max_age_s=0)
+        check(st)
+        if block_cell(st["pos"]) != inner or not spawn_shelter_seals_intact(ex, info, force=True):
+            raise Replan("未确认角色在完整封闭的营地内")
+        info["entered_at"] = monotonic()
+        for kind in ("crafting_table", "furnace"):
+            if (pos := camp.get(kind)) is not None:
+                cell = block_cell(pos)
+                if (cell[1] == cy and max(abs(cell[0] - cx), abs(cell[2] - cz)) <= 1
+                        and bare(observe_block(ex, cell, force=True).get("name")) == kind
+                        and _shelter_reachable(ex, st, cell, reach=STATION_EYE_REACH)):
+                    info["work_stations"][kind] = cell
+        state.set_sealed_shelter(info)
+        card_hit("C-472", "已确认营地室内落脚及完整封口，转入夜间室内作业")
+
+    def verify_done(self, state: "State", before_counts=None) -> str:
+        info = state.get_sealed_shelter()
+        return "" if info and info.get("kind") == _REFUGE_KIND and state.is_in_sealed_shelter() else "未确认回营封口"

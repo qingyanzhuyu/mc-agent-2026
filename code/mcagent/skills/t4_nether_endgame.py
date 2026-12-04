@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math, time
 from collections.abc import Generator, Mapping, Sequence
+from functools import partial
 from typing import Any
 
 from ..cardhit import card_hit
@@ -12,14 +13,27 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, failure, rec
 from .field import scan_blocks, scan_entities
 from .interaction import _clear_posture
-from .items import AIR, SkillTerrain, bare, standing_cells
+from .items import AIR, SkillTerrain, bare
 from .observations import refresh_inventory
 from .registry import register
 from .sightline import DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, eye_to_point_dist, feet_pos
 from .site_terrain import find_beacon_site, obstruction_name
+from .t_common import (
+    approach_entity as _approach_ent,
+    cell_overlaps as _overlaps,
+    cell_point as _pt,
+    equip_hand_if_needed as _equip_hand,
+    find_block_approach_cell,
+    is_preemption as _is_preemption,
+    normalized_skill_dim as _dim,
+    place_station_cell,
+    require_scan_ready as _ready,
+)
 from .trade_smith_brew import smith_once, trade_once
 from .voxel_cache import voxel_cache_for
 from .workstations import find_known_station, reclaim_field_station, record_placed_station
+
+_place_cell = partial(place_station_cell, dimension_of=_dim)
 
 ARMOR_SLOTS = ("helmet", "chestplate", "leggings", "boots")
 VALID_PYRAMID_BLOCKS = ("iron_block", "gold_block", "emerald_block", "diamond_block", "netherite_block")
@@ -33,14 +47,7 @@ _END_DIMS, _NETHER_DIMS, _WITHER_3RD_CODES = frozenset({"the_end", "end"}), froz
 _UNBREAKABLE = frozenset({"bedrock", "end_portal_frame", "barrier", "command_block", "lava", "flowing_lava"})
 _GRID_3X3, _SUP_OFFSETS = tuple((dx, dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)), tuple((dx, dz) for dz in (-2, -1) for dx in (-1, 0, 1))
 
-def _dim(src: Any) -> str: return bare((src if isinstance(src, Mapping) else (getattr(src, "st", None) or {})).get("dimension")).strip().lower() or "overworld"
-def _pt(c: tuple[int, int, int]) -> list[float]: return [c[0] + 0.5, float(c[1]), c[2] + 0.5]
-def _overlaps(c: tuple[int, int, int], p: Sequence[float]) -> bool: px, py, pz = block_cell(p); return c[0] == px and c[2] == pz and abs(c[1] - py) <= 1
-def _is_preemption(exc: BaseException) -> bool: return failure(exc)[0] in ("replan", "interrupted") or "抢占" in str(exc)
 def _pick(state: State, names: Sequence[str]) -> str | None: return next((n for n in names if state.count(n) >= 1), None)
-def _ready(scan: dict) -> dict:
-    if scan.get("ready") is False: raise Replan("世界加载尚未就绪（ready=false）")
-    return scan
 def _gate_inv(state: State, empty_msg: str) -> str:
     if not state.ready: return "世界尚未就绪（ready=false）"
     inv = state.inventory or {}; armor = inv.get("armor") if isinstance(inv.get("armor"), Mapping) else {}
@@ -48,20 +55,12 @@ def _gate_inv(state: State, empty_msg: str) -> str:
 def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *, reach: float = STATION_EYE_REACH) -> Generator[dict, None, dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
     if can_reach_block(ex, st, target, reach=reach) and not _overlaps(target, st["pos"]): return st
-    tx, ty, tz = target; cells = [(tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, -2, 2) for dx in range(-3, 4) for dz in range(-3, 4) if not (dx == 0 and dz == 0 and abs(dy) <= 1)]
-    terrain = SkillTerrain(ex, standing_cells(cells))
-    cands = [c for c in cells if terrain.is_standable(c) and can_reach_block(ex, _pt(c), target, reach=reach)]
-    if cands and terrain.used_section: card_hit("C-489", "下界终局目标周围站位批查")
-    dest = _pt(min(cands, key=lambda c: math.dist(_pt(c), feet_pos(st)))) if cands else _pt(target)
+    best = find_block_approach_cell(ex, target, st, reach=reach, section_hit="下界终局目标周围站位批查")
+    # The Nether path historically hands the target itself to move_to as a fallback.
+    dest = list(_pt(best if best is not None else target))
     yield rec("move_to", ex.move_to(pos=dest, rng=1), pos=dest); st = state.refresh_status(ex.client, max_age_s=0)
     if eye_to_block_dist(st, target) > max(reach, DIG_EYE_REACH): raise Replan(f"接近目标方块 {list(target)} 后仍超出眼距")
     return st
-def _approach_ent(ex: Executor, state: State, ent: Mapping[str, Any], *, reach: float = ENTITY_EYE_REACH) -> Generator[dict, None, dict]:
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_point_dist(st, ent["pos"]) <= reach: return st
-    yield rec("move_to", ex.move_to(pos=(dest := [float(v) for v in ent["pos"]]), rng=2), pos=dest); return state.refresh_status(ex.client, max_age_s=0)
-def _place_cell(ex: Executor, state: State, item: str, cell: tuple[int, int, int]) -> Generator[dict, None, None]:
-    r = ex.place(item, list(cell)); dim = _dim(state); voxel_cache_for(state).invalidate(cell, dimension=dim); record_placed_station(state, item, cell, dimension=dim); yield rec("place", r, item=item, pos=list(cell))
 def _reach_dig(ex: Executor, state: State, cell: tuple[int, int, int]) -> Generator[dict, None, None]:
     yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH); r = ex.dig(list(cell), collect=True); voxel_cache_for(state).invalidate(cell, dimension=_dim(state)); yield rec("dig", r, pos=list(cell))
 def _ensure_block(ex: Executor, state: State, cell: tuple[int, int, int], item: str, *, allow: Sequence[str] = (), terrain: SkillTerrain | None = None) -> Generator[dict, None, None]:
@@ -73,9 +72,6 @@ def _ensure_block(ex: Executor, state: State, cell: tuple[int, int, int], item: 
     yield from _approach_block(ex, state, cell, reach=DIG_EYE_REACH); yield from _place_cell(ex, state, item, cell)
 def _craft_inc(ex: Executor, state: State, item: str, count: int = 1) -> Generator[dict, None, bool]:
     before = state.count(item); yield rec("craft", ex.craft(item, count), item=item, count=count); refresh_inventory(ex, state); return state.count(item) > before
-def _equip_hand(ex: Executor, state: State, item: str) -> Generator[dict, None, None]:
-    held = (state.inventory or {}).get("held") or (state.st or {}).get("held") or {}
-    if bare(held.get("name")) != bare(item): yield rec("equip", ex.equip(bare(item), "hand"), item=bare(item), slot="hand")
 def _ensure_station(ex: Executor, state: State, types: Any, item: str, skill: str, st: Mapping[str, Any]) -> Generator[dict, None, tuple[tuple[int, int, int], bool] | None]:
     if found := _ready(scan_blocks(ex, state, types, radius=16, limit=4, skill_name=skill))["blocks"]:
         pos = block_cell(min(found, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"]); record_placed_station(state, item, pos, dimension=_dim(state)); return pos, False

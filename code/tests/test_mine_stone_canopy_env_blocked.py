@@ -23,16 +23,20 @@ class MineStoneCanopyTests(unittest.TestCase):
         return world
 
     def _block_stone(self, planner, ex, state):
+        # Record a valid dusk attempt; in the shelter window open ground may no longer start a new stair.
+        night = state.snapshot()
+        state.set_status({**night, "time_of_day": 12599})
         mining = planner.choose(state).skill
         self.assertIsInstance(mining, MineStone)
         self.assertEqual(mining.args["count"], 12)
         with self.assertRaisesRegex(EnvBlocked, "附近未找到可安全挖掘") as caught:
             drive(mining, ex, state)
         planner.record_environment_block(mining, caught.exception, state)
+        state.set_status(night)
 
     def test_canopy_retains_chunk_block_and_scouts_even_after_shelter_fallback(self):
         world = self._night_world(80, {
-            (0, 79, 0): "oak_leaves", (0, 78, 0): "oak_leaves", (0, 77, 0): "oak_leaves",
+            (0, 79, 0): "oak_leaves", (0, 78, 0): "water", (0, 77, 0): "oak_leaves",
             (1, 76, 0): "grass_block",
         }, has_pick=False)
         ex, state = world.session()
@@ -58,23 +62,30 @@ class MineStoneCanopyTests(unittest.TestCase):
         self.assertIsInstance(planner.choose(state).skill, NightShelter)
         world.st["on_ground"] = True
         state.set_status(world.status())
+        retry = planner.choose(state).skill
+        self.assertIsInstance(retry, NightShelter)
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(retry, ex, state)
+        planner.record_environment_block(retry, caught.exception, state)
         recovery = planner.choose(state)
         scout = recovery.skill
         self.assertTrue(recovery.environment_recovery)
         self.assertIsInstance(scout, ScoutIsland)
         self.assertEqual(scout.args["radius"], 12)
-        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+        self.assertFalse(planner.choose(state).environment_recovery)
 
         drive(scout, ex, state)
         self.assertEqual(state.pos, [1.5, 77.0, 0.5])
-        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+        self.assertIsInstance(planner.choose(state).skill, ScoutIsland)
         world.st["pos"] = [16.5, 77.0, 0.5]
         state.set_status(world.status())
         self.assertIsInstance(planner.choose(state).skill, NightShelter)
-        # The current planner requires 24 horizontal blocks, not merely a chunk boundary.
+        self.assertIsNotNone(planner.environment_block(MineStone.goal))
+        # Stone recovery needs 24 horizontal blocks, not merely a chunk boundary.
         world.st["pos"] = [32.5, 77.0, 0.5]
         state.set_status(world.status())
-        self.assertIsInstance(planner.choose(state).skill, MineStone)
+        self.assertIsInstance(planner.choose(state).skill, NightShelter)
+        self.assertIsNone(planner.environment_block(MineStone.goal))
 
     def test_high_leaf_stance_scouts_even_with_ground_beneath(self):
         world = self._night_world(115, {

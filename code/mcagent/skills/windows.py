@@ -280,7 +280,7 @@ def _take(
         return receipt, gained, True
     if (scope is not None and not inv_full and _committed_furnace_output(receipt, item, count)
             and _output_take_scope(ex, state) == scope):
-        for delay in (0.15, 0.25):
+        for attempt, delay in enumerate((0.15, 0.25, 0.5, 0.8), start=1):
             sleep(delay)
             if _output_take_scope(ex, state) != scope:
                 break
@@ -293,6 +293,8 @@ def _take(
                 # Fence a late positive against a transition not yet seen by the observer.
                 state.refresh_status(ex.client, max_age_s=0)
                 if _output_take_scope(ex, state) == scope:
+                    if attempt > 2:
+                        card_hit("C-1051", "熔炉取物在延长的补读窗口内确认入包")
                     card_hit("C-238", "熔炉取物后补读背包确认迟到产物，未重发取物")
                     return receipt, gained, False
                 break

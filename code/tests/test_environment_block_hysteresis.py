@@ -104,7 +104,7 @@ class EnvironmentBlockHysteresisTests(unittest.TestCase):
         self.move(15.5)
         self.assert_block(error)
 
-    def test_only_relevant_inventory_gain_bypasses_hysteresis(self):
+    def test_only_relevant_inventory_change_bypasses_hysteresis(self):
         self.inventory(raw_iron=1, dirt=2)
         error = self.block("cell_or_inventory_changed")
         self.move(18.5)
@@ -112,11 +112,9 @@ class EnvironmentBlockHysteresisTests(unittest.TestCase):
         self.inventory(raw_iron=1, dirt=3)
         self.assert_block(error)
         self.inventory(dirt=3)
-        self.assert_block(error)
-        self.inventory(raw_iron=2, dirt=3)
         self.state.invalidate_inventory()
         self.assert_block(error)
-        self.inventory(raw_iron=2, dirt=3)
+        self.inventory(dirt=3)
         self.assert_block(None)
         self.move(15.5)
         self.assert_block(None)

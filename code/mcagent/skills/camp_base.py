@@ -33,20 +33,21 @@ from .camp_plan import (
     record_protected_cell as _record_protected_cell, state_dim as _state_dim, state_snap as _state_snap,
     sync_camp_memo as _sync_camp_memo,
 )
+from .corpse_recovery import plan_corpse_recovery, recover_corpse
 from .field import (
-    _drop_name, _grounded, _observed_block, _support_cells, collect_drops, is_placement_space,
-    place_block, scan_blocks, scan_entities, settle_local_status,
+    _grounded, _observed_block, _support_cells, is_placement_space, place_block, scan_blocks,
+    settle_local_status,
 )
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, bare, is_safe_solid_floor
 from .mine_return import is_in_known_mine, is_underground_in_mine
 from .nav import overlaps_player_aabb
 from .observations import refresh_inventory
-from .reach_check import move_or_fallback
+from .reach_check import allow_near_dry_segment_retry, move_or_fallback
 from .recipes import _table_position, craft_bag_counts, craft_once, craft_recipe
 from .registry import register
 from .sightline import Cell, Point3, block_cell, can_reach_block, eye_to_block_dist, feet_pos, point3
 from .windows import is_storage_window, put_window_item, take_container_item, window_amount, window_view
-from .world_memo import ALL_LOG_BLOCKS, _CAMP_OVERFLOW_PREFIX, memo_for
+from .world_memo import ALL_LOG_BLOCKS, _CAMP_OVERFLOW_PREFIX, is_tree_support, memo_for
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -101,20 +102,8 @@ class _DepositCapacity:
 _DEPOSIT_CAPACITY: WeakKeyDictionary[State, dict[str, _DepositCapacity]] = WeakKeyDictionary()
 
 
-def _bounded_move_to(ex: "Executor", pos: Sequence[float], *, rng: int = 2, timeout: float = 30.0) -> dict:
-    dest = list(pos)
-    try:
-        return ex.move_to(pos=dest, rng=rng, timeout=timeout, retries=0)
-    except TypeError:
-        return ex.move_to(pos=dest, rng=rng)
-
-
 def _no_camp_place_spot() -> EnvBlocked:
     return EnvBlocked("周围未找到可安全放置营地设施的实心支撑空位", missing_predicate="camp_place_spot", searched_volume="角色周围 1 格实心支撑平面", wake_on="chunk_moved")
-
-
-def _is_tree_support(name: str) -> bool:
-    return name in ALL_LOG_BLOCKS or name.endswith("_leaves")
 
 
 def _require_camp_chest_stance(ex: "Executor", state: "State", status: dict) -> dict:
@@ -130,7 +119,7 @@ def _require_camp_chest_stance(ex: "Executor", state: "State", status: dict) -> 
         solid = False
         for x, y, z in cells:
             floor = _observed_block(ex, (x, y - depth, z))
-            if _is_tree_support(bare(floor.get("name"))):
+            if is_tree_support(bare(floor.get("name"))):
                 break
             solid |= is_safe_solid_floor(floor)
         else:
@@ -171,7 +160,7 @@ def _find_place_spot(
                 if overlaps_player_aabb(player, cand):
                     card_hit("C-208", "营地选点跳过与玩家碰撞箱相交的合规候选")
                     continue
-                if for_chest and _is_tree_support(bare(floor.get("name"))):
+                if for_chest and is_tree_support(bare(floor.get("name"))):
                     card_hit("C-395", "跳过由自然原木或树叶承托的箱位")
                     continue
                 return cand
@@ -228,13 +217,19 @@ def _place_with_protection_retry(
                     raise
                 ring_origin = spot
                 break
+        status = state.refresh_status(ex.client, max_age_s=0)
         if ring_origin is None:
-            ring_origin = block_cell(state.refresh_status(ex.client, max_age_s=0).get("pos"))
+            ring_origin = block_cell(status.get("pos"))
         px, py, pz = ring_origin
         dx, dz = _RING_SHIFTS[ring_idx]
         dest = [px + dx + 0.5, float(py), pz + dz + 0.5]
         # A route miss may still leave a new stance. Reobserve it before trying the next ring.
-        moved = yield from move_or_fallback(ex, state, dest, purpose=ManageCampChest.name, rng=2, timeout=30.0)
+        moved = yield from move_or_fallback(
+            ex, state, dest, purpose=ManageCampChest.name, rng=2, timeout=30.0,
+            allow_direct_after_segments=allow_near_dry_segment_retry(ex, state, status, dest),
+            near_direct_only=True,
+            on_near_retry=lambda: card_hit("C-960", "搜索营地设施落点时分段受阻，尝试近距干地直达"),
+        )
         if (moved.get("interrupted_by") or moved.get("dimension_changed")
                 or state.world_scope() != scope or ex._preempt_epoch != epoch):
             raise Replan("搜索营地设施落点的移动被中断")
@@ -381,6 +376,9 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
             moved = yield from move_or_fallback(
                 ex, state, dest, purpose=ManageCampChest.name, rng=0.4,
                 timeout=12.0, allow_edits=False,
+                allow_direct_after_segments=allow_near_dry_segment_retry(ex, state, status, dest),
+                near_direct_only=True,
+                on_near_retry=lambda: card_hit("C-960", "接近营地箱开窗站位时分段受阻，尝试近距干地直达"),
             )
             err = moved.get("error")
             if (moved.get("ok") is False and err is not None
@@ -733,11 +731,7 @@ class ManageCampChest(Skill):
         has_camp_chest = (isinstance(camp, Mapping) and bool(camp.get("chest") or camp.get("chests"))) or memo.has_station("chest", dimension=dim)
         if has_camp_chest or _has_chest_or_materials(state):
             return ""
-        try:
-            pos = point3(st.get("pos"), label="当前坐标")
-        except Replan:
-            pos = None
-        if pos is not None and memo.should_attempt_corpse_recovery(pos, dimension=dim)[0]:
+        if plan_corpse_recovery(state, st) is not None:
             return ""
         return "当前既无营地箱与造箱木材，也无可执行的受控捡尸记录"
 
@@ -788,7 +782,7 @@ class ManageCampChest(Skill):
                 return False
             full = capacity.restart_full if capacity else None
             return not full or full[0] != site.cell or full[1] <= monotonic()
-        if mode != "withdraw" and self.blocked(state):
+        if mode not in ("withdraw", "recover_corpse") and self.blocked(state):
             return False
         return self._can_start_mode(state, mode)
 
@@ -823,11 +817,7 @@ class ManageCampChest(Skill):
             access = observed_deposit_access(state, st)
             allow_short = mode == "deposit" and deposit_short_approach_worthwhile(plan)
             return any(cell in access and (access[cell] is None or allow_short) for cell in local.values())
-        try:
-            pos = point3(_state_snap(state).get("pos"), label="当前坐标")
-        except Replan:
-            return False
-        return bool(memo.should_attempt_corpse_recovery(pos, dimension=dim)[0])
+        return mode == "recover_corpse" and plan_corpse_recovery(state, _state_snap(state)) is not None
 
     def mark_failed(self, *, cooldown_s: Optional[float] = None) -> None:
         if not getattr(self, "_waiting_for_storage", False):
@@ -856,29 +846,7 @@ class ManageCampChest(Skill):
         self._op_result = {"mode": "setup", "chest": list(chest_pos), "chests": chests}
 
     def _run_recover_corpse(self, ex: "Executor", state: "State", status: Mapping[str, Any], dim: str, memo: Any):
-        ok, reason = memo.should_attempt_corpse_recovery(status.get("pos"), dimension=dim)
-        if not ok:
-            raise Replan(reason or "当前不满足受控捡尸条件")
-        last_death = memo.get_last_death(dimension=dim) if hasattr(memo, "get_last_death") else status.get("last_death")
-        if not isinstance(last_death, Mapping) or not last_death.get("pos"):
-            memo.clear_last_death(dimension=dim)
-            raise Replan("缺少有效死亡点坐标，无法捡尸")
-        death_pos = point3(last_death["pos"], label="死亡点坐标")
-        yield rec("move_to", _bounded_move_to(ex, death_pos, rng=2, timeout=30.0), pos=list(death_pos))
-        after = state.refresh_status(ex.client, max_age_s=0)
-        if after.get("ready") is False or after.get("alive") is False:
-            raise Replan("前往死亡点途中角色死亡或世界未就绪")
-        refresh_inventory(ex, state)
-        if (scan := scan_entities(ex, state, "item", radius=16, limit=40)).get("ready") is True:
-            lost = {bare(x) for x in (last_death.get("lost_items") or last_death.get("items") or ()) if bare(x)}
-            seen = list(dict.fromkeys(n for ent in scan.get("entities") or () if (n := _drop_name(ent))))
-            for drop_item in [n for n in seen if n in lost] + [n for n in seen if n not in lost]:
-                try:
-                    yield from collect_drops(ex, state, drop_item, count=1, radius=12, max_targets=3)
-                except (EnvBlocked, Replan):
-                    continue
-        memo.clear_last_death(dimension=dim)
-        self._op_result = {"mode": "recover_corpse", "death_pos": list(death_pos)}
+        self._op_result = yield from recover_corpse(ex, state, status, dim, memo)
 
     def _run_restart_deposit(self, ex: Executor, state: State, memo: Any):
         site = restart_deposit_site(state)

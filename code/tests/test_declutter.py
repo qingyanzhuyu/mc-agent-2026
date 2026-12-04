@@ -1,18 +1,27 @@
 """Offline regression for local bag relief and per-container deposit fuses."""
 from copy import deepcopy
+import time
+from math import pi
 import unittest
 from unittest.mock import patch
 
-from mcagent.client import ApiError
-from mcagent.loop.policy import RulePlanner
+from mcagent.client import ApiError, Client, Config
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
+from mcagent.loop.starter_skills import _ensure_wood_space
 from mcagent.runtime import Replan
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.camp_base import ManageCampChest
-from mcagent.skills.declutter import DropJunk, select_junk
-from mcagent.skills.testing import drive
+from mcagent.skills.declutter import DropJunk, drop_junk_in_place, select_junk
+from mcagent.skills.furnace import _free_slot_for_furnace
+from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.iron import SmeltIron
+from mcagent.skills.ore_ledger import ensure_ore_pickup_space
+from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
+from mcagent.skills.windows import _output_take_scope
 from test_sprint1_camp_base import CampGridWorld, ControlCampGridWorld
+from test_terrain_view import _Gateway
 
 
 class BagWorld(CampGridWorld):
@@ -25,6 +34,11 @@ class BagWorld(CampGridWorld):
 
     def inventory(self):
         return {"items": deepcopy(self.stacks), "empty_slots": 36 - len(self.stacks)}
+
+    def look(self, yaw=None, pitch=None, *, pos=None, entity_id=None):
+        self.calls.append(("look", {"yaw": yaw, "pitch": pitch}))
+        self.st.update(yaw=yaw, pitch=pitch)
+        return {"yaw": yaw, "pitch": pitch}
 
     def drop(self, item, count, *, stop_on=None):
         self.calls.append(("drop", {"item": item, "count": count}))
@@ -41,12 +55,20 @@ class BagWorld(CampGridWorld):
 
 
 class DeclutterTests(unittest.TestCase):
+    def test_normal_quotas_limit_mining_byproducts_in_a_full_bag(self):
+        _, state = BagWorld([
+            *(("raw_copper", 64),) * 5, *(("cobblestone", 64),) * 4,
+            ("dirt", 64), ("gravel", 64), ("flint", 64), *(("stone", 64),) * 24,
+        ]).session()
+        self.assertEqual(dict(select_junk(state)), {"raw_copper": 256, "gravel": 32, "flint": 48})
+
     def test_shared_retention_and_reservations_add_up_and_mixed_names_are_protected(self):
         _, state = BagWorld([
             *(("cobblestone", 64),) * 3, *(("cobbled_deepslate", 64),) * 2,
             ("dirt", 64), ("dirt", 7), ("sand", 64), ("sand", 1),
             ("rotten_flesh", 16), ("oak_sapling", 6), ("birch_sapling", 6),
             ("dandelion", 6), ("poppy", 7), ("tuff", 8),
+            ("raw_copper", 32),
             ("oak_leaves", 3, {"custom_name": "souvenir"}), ("oak_leaves", 8),
             ("andesite", 2, {"enchantments": [{"name": "mending", "level": 1}]}),
             ("some_mod_leaves", 64), ("suspicious_sand", 64),
@@ -60,6 +82,40 @@ class DeclutterTests(unittest.TestCase):
         self.assertEqual(sum(junk.pop(name, 0) for name in ("cobblestone", "cobbled_deepslate")), 56)
         self.assertEqual(junk, {"dirt": 7, "sand": 1, "rotten_flesh": 8, "birch_sapling": 2,
                                 "dandelion": 2, "poppy": 3})
+        self.assertEqual(dict(select_junk(state, book, aggressive=True)), {
+            "cobblestone": 120, "cobbled_deepslate": 128, "dirt": 55, "sand": 49,
+            "raw_copper": 16, "rotten_flesh": 16, "oak_sapling": 4, "birch_sapling": 6,
+            "dandelion": 6, "poppy": 7,
+        })
+
+    def test_full_bag_drops_post_iron_copper_to_sixteen(self):
+        world = BagWorld([
+            ("iron_pickaxe", 1), *(("raw_copper", 64),) * 5,
+            *(("cobblestone", 64),) * 4, ("dirt", 64), *(("stone", 64),) * 25,
+        ], pos=(0.5, -1, 0.5))
+        ex, state = world.session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+
+        drive(drop_junk_in_place(ex, state, target_slots=2), ex)
+
+        self.assertEqual(state.count("raw_copper"), 16)
+        self.assertEqual(state.inventory["empty_slots"], 4)
+        self.assertEqual(state.count("cobblestone"), 256)
+        self.assertEqual(state.count("dirt"), 64)
+
+    def test_raw_copper_carry_quotas_keep_reservations_in_addition(self):
+        for gear, carry in (("stone_pickaxe", 64), ("iron_boots", 16)):
+            with self.subTest(gear=gear):
+                ex, state = BagWorld([
+                    (gear, 1), ("raw_copper", 64), ("raw_copper", 64), *(("stone", 64),) * 33,
+                ]).session()
+                book = ReservationBook()
+                self.assertTrue(book.reserve(state, "copper_batch", "raw_copper", 20))
+                bind_reservation_book(state, book)
+
+                drive(drop_junk_in_place(ex, state, target_slots=2), ex)
+
+                self.assertEqual(state.count("raw_copper"), carry + 20)
 
     def test_drop_stops_when_four_slots_are_confirmed(self):
         world = BagWorld([("oak_leaves", 1), ("andesite", 1), ("diorite", 1),
@@ -70,15 +126,218 @@ class DeclutterTests(unittest.TestCase):
         self.assertEqual(state.inventory["empty_slots"], 4)
         self.assertEqual(state.count("stone"), 31 * 64)
 
+    def test_turns_away_from_wall_before_first_drop(self):
+        world = BagWorld(
+            [("diorite", 1), ("granite", 1), *(("stone", 64),) * 34],
+            blocks={(0, 65, -1): "stone"},
+        )
+        world.st.update(yaw=0.0, pitch=-0.3)
+        ex, state = world.session()
+
+        drive(DropJunk(), ex, state)
+
+        self.assertEqual(world.calls, [
+            ("look", {"yaw": pi, "pitch": 0.0}),
+            ("drop", {"item": "diorite", "count": 1}),
+            ("drop", {"item": "granite", "count": 1}),
+        ])
+
+    def test_uses_section_snapshot_to_throw_along_a_side_corridor(self):
+        world = BagWorld([("diorite", 1), *(("stone", 64),) * 35], pos=(5.5, 64, 5.5))
+        world.st["yaw"] = 0.0
+        terrain = _Gateway()
+        terrain.blocks.update({(5, 65, 4): "stone", (5, 65, 6): "stone", (4, 65, 5): "stone"})
+
+        def request(path, body=None, method="POST", timeout=30):
+            if path == "look":
+                return world.look(**body)
+            if path == "drop":
+                return world.drop(**body)
+            if path == "inventory":
+                return world.inventory()
+            if path == "status":
+                return world.status()
+            return terrain(path, body, method, timeout)
+
+        client = Client(Config("http://example.invalid", "", ""), log=lambda _: None)
+        self.addCleanup(client.session.close)
+        client._call = request
+        _, state = world.session()
+        drive(DropJunk(), CountingExecutor(client, state), state)
+
+        self.assertEqual(world.calls, [
+            ("look", {"yaw": -pi / 2, "pitch": 0.0}),
+            ("drop", {"item": "diorite", "count": 1}),
+        ])
+
+    def test_does_not_turn_into_a_one_cell_recess(self):
+        world = BagWorld(
+            [("diorite", 1), *(("stone", 64),) * 35],
+            blocks={(0, 65, -1): "stone", (0, 64, 2): "stone",
+                    (-1, 64, 0): "stone", (1, 64, 0): "stone"},
+        )
+        world.st["yaw"] = 0.0
+        ex, state = world.session()
+
+        drive(DropJunk(), ex, state)
+
+        self.assertEqual(world.calls, [("drop", {"item": "diorite", "count": 1})])
+
     def test_drop_exhausts_only_allowlisted_surplus_when_four_slots_are_impossible(self):
         world = BagWorld([("tuff", 3), ("rotten_flesh", 12), ("raw_iron", 9),
                           ("gravel", 64), ("bread", 16), *(("stone", 64),) * 31])
         ex, state = world.session()
         drive(DropJunk(), ex, state)
         self.assertEqual([args for op, args in world.calls if op == "drop"],
-                         [{"item": "tuff", "count": 3}, {"item": "rotten_flesh", "count": 4}])
+                         [{"item": "tuff", "count": 3}, {"item": "rotten_flesh", "count": 4},
+                          {"item": "gravel", "count": 32}])
         self.assertEqual(state.inventory["empty_slots"], 1)
+        self.assertEqual(state.count("gravel"), 32)
         self.assertFalse(DropJunk().can_start(state))
+
+
+class AggressiveDeclutterTests(unittest.TestCase):
+    def test_sand_gravel_and_flint_use_lower_emergency_quotas(self):
+        # Positive quotas retain one stack per item; splitting sand allows a slot to clear.
+        world = BagWorld([("sand", 32), ("sand", 32), ("gravel", 32), ("flint", 16),
+                          *(("stone", 64),) * 32])
+        ex, state = world.session()
+
+        drive(drop_junk_in_place(ex, state, target_slots=2, aggressive=True), ex)
+
+        self.assertEqual(state.inventory["empty_slots"], 1)
+        self.assertEqual([state.count(name) for name in ("sand", "gravel", "flint")], [16, 8, 4])
+
+    def test_furnace_clears_only_stock_that_can_free_a_slot(self):
+        world = BagWorld([("cobblestone", 64), ("cobblestone", 64), ("gravel", 32),
+                          ("sand", 32), ("sand", 32), *(("stone", 64),) * 31])
+        ex, state = world.session()
+
+        drive(_free_slot_for_furnace(ex, state, "iron_ingot", _output_take_scope(ex, state), ("sand",)), ex)
+
+        self.assertEqual(state.inventory["empty_slots"], 1)
+        self.assertEqual(state.count("cobblestone"), 64)
+        self.assertEqual(state.count("sand"), 64)
+        self.assertEqual(state.count("gravel"), 32)
+
+    def test_ore_and_wood_clear_a_slot_after_ordinary_drops_leave_the_bag_full(self):
+        for item in ("raw_iron", "oak_log"):
+            with self.subTest(item=item):
+                world = BagWorld([("gravel", 64), ("cobblestone", 64), ("cobblestone", 64),
+                                  *(("stone", 64),) * 33], blocks={(0, 63, 0): "stone"})
+                ex, state = world.session()
+                flow = (
+                    ensure_ore_pickup_space(ex, state, item, state.st,
+                                            epoch=ex._preempt_epoch, scope=state.world_scope())
+                    if item == "raw_iron" else _ensure_wood_space(ex, state, item, phase="开砍前")
+                )
+
+                steps = drive(flow, ex)
+
+                self.assertEqual((steps[0]["op"], steps[0]["item"], steps[0]["count"]), ("drop", "gravel", 32))
+                self.assertEqual(state.inventory["empty_slots"], 1)
+                self.assertEqual(state.count("cobblestone"), 64)
+
+    def test_ore_does_not_continue_to_emergency_drops_after_losing_dry_footing(self):
+        world = BagWorld([("gravel", 64), ("cobblestone", 64), ("cobblestone", 64),
+                          *(("stone", 64),) * 33], blocks={(0, 63, 0): "stone"})
+        ex, state = world.session()
+        drop = world.drop
+
+        def flood_after_drop(*args, **kwargs):
+            receipt = drop(*args, **kwargs)
+            world.st.update(in_water=True)
+            return receipt
+
+        world.drop = flood_after_drop
+        with self.assertRaisesRegex(Replan, "未确认原干地站位"):
+            drive(ensure_ore_pickup_space(ex, state, "raw_iron", state.st,
+                                          epoch=ex._preempt_epoch, scope=state.world_scope()), ex)
+
+        self.assertEqual(state.count("cobblestone"), 128)
+
+
+class PickupDispatchTests(unittest.TestCase):
+    @staticmethod
+    def iron_world(*stock, night=False):
+        stacks = [
+            ("stone_pickaxe", 1), ("stone_axe", 1), ("stone_sword", 1), ("furnace", 1),
+            ("crafting_table", 1), ("oak_log", 8), ("coal", 2), ("cooked_beef", 6),
+            *(("cobblestone", 64),) * 17, ("cobbled_deepslate", 64), ("dirt", 64), ("dirt", 18),
+            *stock, *(("stone", 64),) * (8 - len(stock)),
+        ]
+        world = BagWorld(stacks, blocks={(0, 63, 0): "stone", (1, 64, 0): "iron_ore"})
+        world.st.update(is_day=not night, time_of_day=16000 if night else 6000)
+        return world
+
+    def test_full_bag_clears_before_iron_prospecting_then_resumes(self):
+        for night in (False, True):
+            with self.subTest(night=night):
+                ex, state = self.iron_world(night=night).session()
+                if night:
+                    memo_for(state).set_mine_shaft((-2, 66, 0), lowest_y=64, lowest_pos=(0, 64, 0), heading=(1, 0))
+                planner = RulePlanner(target_goal=None if night else "smelt_iron", gate_first_iron=night)
+                decision = planner.choose(state)
+                self.assertEqual(decision.skill.name, "drop_junk", decision.reason)
+                drive(decision.skill, ex, state)
+                self.assertGreaterEqual(state.inventory["empty_slots"], 1)
+                decision = planner.choose(state)
+                self.assertEqual(decision.skill.name, "smelt_iron", decision.reason)
+                self.assertFalse(decision.skill.args["collect_only"])
+
+    def test_full_bag_does_not_delay_ready_iron_lease_or_owned_smelting_input(self):
+        for stock in (("raw_iron", 3), ("raw_iron_block", 1), ("iron_ingot", 1)):
+            with self.subTest(stock=stock):
+                _, state = self.iron_world(stock).session()
+                collect_only = stock[0] == "iron_ingot"
+                if collect_only:
+                    lease_book_for(state).register_lease(
+                        (2, 64, 0), input_item="raw_iron", count=3, consumer="smelt_iron",
+                        ready_at=time.monotonic() - 1,
+                    )
+                decision = RulePlanner(target_goal="smelt_iron").choose(state)
+                self.assertEqual(decision.skill.name, "smelt_iron", decision.reason)
+                self.assertEqual(decision.skill.args["collect_only"], collect_only)
+
+    def test_full_bag_diamond_and_wood_dispatch_require_a_partial_matching_stack(self):
+        for name, drop, gear in (
+            ("mine_diamond", "diamond", [("iron_pickaxe", 1, {"durability": [250, 250]})]),
+            ("gather_wood", "birch_log", [("stone_axe", 1)]),
+        ):
+            for count in ((0, 1) if name == "mine_diamond" else (0, 1, 64)):
+                with self.subTest(name=name, count=count):
+                    stock = [(drop, count)] if count else []
+                    world = BagWorld([
+                        *gear, *stock, ("tuff", 1), *(("stone", 64),) * (35 - len(gear) - len(stock)),
+                    ])
+                    world.st.update(is_day=True, time_of_day=6000)
+                    _, state = world.session()
+                    decision = CampaignPlanner(mode="focus", focus_skill=name).select(state, [])
+                    self.assertEqual(decision.skill.name, name if count == 1 else "drop_junk", decision.reason)
+
+    def test_night_starter_can_gather_wood_after_clearing(self):
+        world = BagWorld([("cooked_beef", 6), ("tuff", 1), *(("stone", 64),) * 34])
+        world.st.update(is_day=False, time_of_day=16000)
+        ex, state = world.session()
+        planner = RulePlanner(gate_first_iron=True)
+        decision = planner.choose(state)
+        self.assertEqual(decision.skill.name, "drop_junk", decision.reason)
+        drive(decision.skill, ex, state)
+        decision = planner.choose(state)
+        self.assertEqual(decision.skill.name, "gather_wood", decision.reason)
+        self.assertTrue(decision.skill.args["night_start"])
+
+    def test_iron_execution_rechecks_space_before_digging(self):
+        world = self.iron_world()
+        spare = world.stacks.pop()
+        ex, state = world.session()
+        decision = RulePlanner(target_goal="smelt_iron").choose(state)
+        self.assertIsInstance(decision.skill, SmeltIron)
+        world.stacks.append(spare)  # Pickup after planning, before the skill refreshes inventory.
+        with self.assertRaisesRegex(Replan, "背包已满"):
+            drive(decision.skill, ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.get_block((1, 64, 0))["name"], "iron_ore")
 
 
 class PickupBackoffTests(unittest.TestCase):
@@ -117,25 +376,37 @@ class PickupBackoffTests(unittest.TestCase):
         drive(decision.skill, self.ex, self.state)
         self.assertEqual(self.ex.acts, ["drop", "drop"])
 
-    def test_mixed_junk_drops_only_new_types_and_restarts_backoff(self):
-        self.refill()
-        self.assertTrue(DropJunk.blocked(self.state))
-        self.now += 50
-        drive(DropJunk(), self.ex, self.state)
-        self.now += 2
-        self.refill()
+    def test_pickup_locks_site_even_with_new_junk_and_survives_changing_item(self):
+        self.refill("diorite", "granite")
         self.assertTrue(DropJunk.blocked(self.state))
 
-        self.now += 2
-        self.refill("diorite", "granite")
+        self.refill("granite")  # The original pickup is gone, but the site is still locked.
+        self.now += 24
+        self.assertTrue(DropJunk.blocked(self.state))
+        drive(drop_junk_in_place(self.ex, self.state, target_slots=4, aggressive=True), self.ex)
+        self.assertEqual(self.ex.acts, ["drop"])
+
+        self.now += 1
         self.assertFalse(DropJunk.blocked(self.state))
         drive(DropJunk(), self.ex, self.state)
         self.assertEqual([args["item"] for op, args in self.world.calls if op == "drop"],
-                         ["diorite", "diorite", "granite"])
-        self.refill("diorite", "granite")
+                         ["diorite", "granite"])
+
+        self.now += 2
+        self.refill("granite")
+        self.assertTrue(DropJunk.blocked(self.state))
         self.now += 49
         self.assertTrue(DropJunk.blocked(self.state))
         self.now += 1
+        self.assertFalse(DropJunk.blocked(self.state))
+
+    def test_new_drop_does_not_refresh_an_old_items_pickup_window(self):
+        self.now += 38
+        self.refill("granite")
+        drive(DropJunk(), self.ex, self.state)
+
+        self.now += 5  # 45 s since diorite was dropped, but only 5 s since granite.
+        self.refill()
         self.assertFalse(DropJunk.blocked(self.state))
 
     def test_pending_skill_rechecks_live_bag(self):
@@ -147,9 +418,22 @@ class PickupBackoffTests(unittest.TestCase):
         self.assertEqual(self.ex.acts, ["drop"])
         self.assertTrue(DropJunk.blocked(self.state))
 
+    def test_pickup_during_turn_stops_the_next_drop(self):
+        self.refill("granite")
+        self.world.st["yaw"] = 0.0
+        self.world.blocks[(0, 65, -1)] = "stone"
+        flow = drop_junk_in_place(self.ex, self.state, target_slots=4)
+        self.assertEqual(next(flow)["op"], "look")
+
+        self.world.stacks[1]["name"] = "diorite"  # Live pickup, not yet reflected in State.
+        drive(flow, self.ex)
+
+        self.assertEqual(self.ex.acts, ["drop"])
+        self.assertTrue(DropJunk.blocked(self.state))
+
     def test_same_cell_pickups_back_off_exponentially_without_sliding(self):
-        self.now += 24  # First same-cell observation at t+26, after the old timeout.
-        for attempt, delay in enumerate((50, 100, 200, 300, 300), start=1):
+        self.now += 24  # The first observed pickup need not arrive on the first planner check.
+        for attempt, delay in enumerate((25, 50, 100, 200, 300, 300), start=1):
             with self.subTest(delay=delay, attempt=attempt):
                 self.refill()
                 start = self.now
@@ -173,7 +457,7 @@ class PickupBackoffTests(unittest.TestCase):
         self.now += 2
         self.refill()
         self.assertTrue(DropJunk.blocked(self.state))
-        self.now += 50
+        self.now += 25
         self.assertFalse(DropJunk.blocked(self.state))
 
     def test_same_junk_after_despawn_window_without_prior_pickup_can_be_dropped(self):

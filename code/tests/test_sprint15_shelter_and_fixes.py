@@ -668,28 +668,20 @@ class Sprint15CoreFixesAndShelterTests(unittest.TestCase):
         self.assertEqual(nworld.blocks[(2, 64, 0)], "obsidian")
         self.assertTrue(memo_for(nstate).has_landmark("nether_portal_depot", dimension="the_nether"))
 
-    def test_respawn_three_step_no_naked_corpse_recovery(self) -> None:
+    def test_respawn_uses_backup_when_corpse_is_unsafe(self) -> None:
         planner = RulePlanner(min_verified="offline")
-        # 裸装无营地箱：绝不允许裸奔捡尸
-        st_naked = _make_state(items={}, pos=(0.5, 64.0, 0.5), hp=20.0)
-        memo_for(st_naked).record_death([20, 64, 0], cause="zombie", lost_items={"iron_pickaxe": 1})
-        dec_naked = planner.choose_survival_or_safe_mode(st_naked)
-        self.assertTrue(dec_naked is None or dec_naked.skill.name != "manage_camp_chest" or dec_naked.skill.args["mode"] != "recover_corpse")
+        state = _make_state(items={}, pos=(0.5, 64.0, 0.5), hp=20.0)
+        memo = memo_for(state)
+        memo.set_camp([0, 64, 0], chest=[1, 64, 0], stored_items={"iron_sword": 1, "cooked_beef": 8})
+        memo.record_death([20, 64, 0], cause="lava", lost_items={"iron_pickaxe": 1})
+        decision = planner.choose_survival_or_safe_mode(state)
+        self.assertEqual(decision.skill.name, "manage_camp_chest")
+        self.assertEqual(decision.skill.args["mode"], "withdraw")
 
-        # 裸装且营地有热备箱：Step 1 先开箱重装（withdraw），绝不跳过开箱直接捡尸
-        memo_for(st_naked).set_camp([0, 64, 0], chest=[1, 64, 0], stored_items={"iron_sword": 1, "cooked_beef": 8})
-        dec_step1 = planner.choose_survival_or_safe_mode(st_naked)
-        self.assertIsNotNone(dec_step1)
-        self.assertEqual(dec_step1.skill.name, "manage_camp_chest")
-        self.assertEqual(dec_step1.skill.args["mode"], "withdraw")
-
-        # 已武装（持剑 + 熟食）：Step 2 允许受控捡尸
-        st_armed = _make_state(items={"iron_sword": 1, "cooked_beef": 4}, pos=(0.5, 64.0, 0.5), hp=20.0)
-        memo_for(st_armed).record_death([20, 64, 0], cause="zombie", lost_items={"iron_pickaxe": 1})
-        dec_step2 = planner.choose_survival_or_safe_mode(st_armed)
-        self.assertIsNotNone(dec_step2)
-        self.assertEqual(dec_step2.skill.name, "manage_camp_chest")
-        self.assertEqual(dec_step2.skill.args["mode"], "recover_corpse")
+        memo.record_death([20, 64, 0], cause="zombie", lost_items={"iron_pickaxe": 1})
+        decision = planner.choose_survival_or_safe_mode(state)
+        self.assertEqual(decision.skill.name, "manage_camp_chest")
+        self.assertEqual(decision.skill.args["mode"], "recover_corpse")
 
     def test_world_memo_spawn_pos_checkpoint_and_nether_end_stop_loss(self) -> None:
         st = _make_state(pos=(12.3, 65.0, -7.8))

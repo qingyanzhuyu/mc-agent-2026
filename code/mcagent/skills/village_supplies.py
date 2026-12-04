@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import math
+import os
 from collections import deque
 from time import monotonic
 
 from ..cardhit import card_hit
-from ..client import ApiError
+from ..client import ApiError, RequestDeadlineExceeded, request_deadline
 from ..runtime import Replan
 from .base import failure, rec
 from .camp_plan import is_protected_cell, record_protected_cell
-from .field import LocalMoveMiss, _grounded, _standable_cell, _support_cells, move_local, scan_blocks
+from .field import (
+    LocalMoveMiss, _grounded, _standable_cell, _support_cells, approach_move_limit, move_local, scan_blocks,
+)
 from .items import AIR, PASSABLE_COVER, bare
 from .nav import _UNSAFE_ROOF_BLOCKS, overlaps_player_aabb
 from .night_shelter import safe_for_night_work
@@ -26,7 +29,6 @@ VILLAGE_RADIUS = 12
 _HAY_LIMIT = 6
 _PASSABLE = AIR | PASSABLE_COVER
 _HAZARDOUS_FLUIDS = {"water", "flowing_water", "lava", "flowing_lava", "bubble_column"}
-_VILLAGE_MARKERS = ("bell", "hay_block")
 _LOGS = {plank: _ingredient_items(RECIPES[plank].ingredients[0][0]) for plank in _PLANKS}
 _CRAFT_MISSES = {"missing_ingredients", "need_crafting_table", "no_recipe", "unknown_recipe", "no_window", "inventory_full"}
 
@@ -34,30 +36,6 @@ _CRAFT_MISSES = {"missing_ingredients", "need_crafting_table", "no_recipe", "unk
 def safe_village_work(state, status):
     return (bare(status.get("dimension")) == "overworld" and _on_ground(status)
             and safe_for_night_work(state, status, clear_dist=12))
-
-
-def nearby_village_landmark(state, status, *, radius=VILLAGE_RADIUS):
-    if bare(status.get("dimension")) != "overworld" or not status.get("pos"):
-        return None
-    cells = memo_for(state).landmarks("village")
-    return min((cell for cell in cells if eye_to_block_dist(status, cell) <= radius),
-               key=lambda pos: eye_to_block_dist(status, pos), default=None)
-
-
-def witnessed_village_landmark(ex, state, status):
-    """A cached lead alone doesn't authorize taking supplies or marking beds."""
-    anchor = nearby_village_landmark(state, status)
-    if anchor is None:
-        return None
-    scope = state.world_scope()
-    scan = scan_blocks(ex, state, _VILLAGE_MARKERS, radius=VILLAGE_RADIUS, limit=8, verify=False)
-    if not scan["ready"] or state.world_scope() != scope:
-        raise Replan("核实村庄地标期间世界已变化或尚未就绪")
-    for row in scan["blocks"]:
-        if (math.dist(block_center(anchor), block_center(row["pos"])) <= VILLAGE_RADIUS
-                and bare(observe_block(ex, row["pos"], force=True).get("name")) == row["name"]):
-            return block_center(row["pos"])
-    return None
 
 
 def _known_miss(exc, codes):
@@ -71,27 +49,31 @@ def _known_miss(exc, codes):
 
 
 class VillageSupplies:
+    work_safe = staticmethod(safe_village_work)
+    radius = max_step = VILLAGE_RADIUS
+    item_budget = 45
+
     def __init__(self, ex, state, origin):
         self.ex, self.state, self.origin = ex, state, origin
         self.scope = state.world_scope()
         self.memo = memo_for(state)
-        self.deadline = monotonic() + 45
+        self._reset_budget()
         self._hay = None
         self._hay_attempts = 0
 
     def register_beds(self):
-        register_village_beds(self.ex, self.state, VILLAGE_RADIUS, local=self._local)
+        register_village_beds(self.ex, self.state, self.radius, local=self._local)
 
     def _local(self, pos):
-        return math.dist(self.origin, block_center(pos)) <= VILLAGE_RADIUS
+        return math.dist(self.origin, block_center(pos)) <= self.radius
 
     def contains(self, status):
-        return math.dist(self.origin, feet_pos(status)) <= VILLAGE_RADIUS + DIG_EYE_REACH
+        return math.dist(self.origin, feet_pos(status)) <= self.radius + DIG_EYE_REACH
 
     def _check(self, status):
-        if self.state.world_scope() != self.scope or not safe_village_work(self.state, status):
+        if self.state.world_scope() != self.scope or not self.work_safe(self.state, status):
             raise Replan("村庄补给前未确认安全落脚或世界已变化")
-        if math.dist(self.origin, feet_pos(status)) > VILLAGE_RADIUS + DIG_EYE_REACH:
+        if not self.contains(status):
             raise Replan("已离开本次村庄补给范围")
         return status
 
@@ -104,25 +86,59 @@ class VillageSupplies:
         self._status()
         return refresh_inventory(self.ex, self.state)
 
-    def _cells(self, item, limit):
-        scan = scan_blocks(self.ex, self.state, item, radius=VILLAGE_RADIUS, limit=limit, verify=False)
+    def _cells(self, types, limit):
+        types = (types,) if isinstance(types, str) else types
+        scan = scan_blocks(self.ex, self.state, types, radius=self.radius, limit=limit, verify=False)
         if not scan["ready"]:
             raise Replan("村庄区块未就绪，暂停补给")
         status = self._check(self.state.snapshot())
-        cells = {tuple(row["pos"]) for row in scan["blocks"] if row["name"] == item and self._local(row["pos"])}
+        cells = {tuple(row["pos"]) for row in scan["blocks"] if row["name"] in types and self._local(row["pos"])}
         return sorted(cells, key=lambda pos: (eye_to_block_dist(status, pos), pos))
 
+    def _reset_budget(self):
+        self.deadline = monotonic() + self.item_budget
+
+    def expired(self):
+        return monotonic() >= self.deadline
+
+    def within_budget(self, flow):
+        """Apply the request budget without holding it over an action yield."""
+        try:
+            while True:
+                try:
+                    with request_deadline(self.deadline, monotonic):
+                        step = next(flow)
+                except StopIteration as done:
+                    return done.value
+                except RequestDeadlineExceeded:
+                    return None
+                yield step
+                if self.expired():
+                    receipt = step["result"] or step.get("error") or {}
+                    if (receipt.get("interrupted_by") or receipt.get("dimension_changed")
+                            or receipt.get("cause") in ("hurt", "death", "stop")):
+                        raise Replan("村庄补给动作被中断")
+        finally:
+            flow.close()
+
     def _reach(self, pos, reach, *, clear=None):
-        if monotonic() >= self.deadline:
+        if self.expired():
             return False
         ex, state, status = self.ex, self.state, self._status()
-        stand = _stand_for(ex, status, block_pos=pos, reach=reach, clear=clear, max_distance=VILLAGE_RADIUS)
-        if stand is None or math.dist(self.origin, stand) > VILLAGE_RADIUS + DIG_EYE_REACH:
+        stand = _stand_for(ex, status, block_pos=pos, reach=reach, clear=clear, max_distance=self.max_step)
+        if stand is None or math.dist(self.origin, stand) > self.radius + DIG_EYE_REACH or self.expired():
             return False
         if stand != tuple(status["pos"]):
+            move_limit = int(approach_move_limit(self.max_step, reach=DIG_EYE_REACH))
+
+            def check_start(start):
+                self._check(start)
+                if os.getenv("MCAGENT_CARD_HITS") and self.max_step < math.dist(feet_pos(start), stand) <= move_limit:
+                    card_hit("C-939", "共用裕度放行原半径外的村庄补给站位")
+
             try:
-                yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=VILLAGE_RADIUS,
-                                      check_start=self._check, stop_on=("hurt", "death"))
+                yield from move_local(ex, state, stand, rng=0.5, retries=0, max_distance=move_limit,
+                                      check_start=check_start, stop_on=("hurt", "death"))
             except LocalMoveMiss as exc:
                 _, info = failure(exc)
                 if info.get("interrupted_by") or info.get("dimension_changed") or info.get("cause") in ("hurt", "death", "stop"):
@@ -130,7 +146,7 @@ class VillageSupplies:
                 self._status()
                 return False
         status = self._status()
-        return (_grounded(ex, status) and (clear is None or clear(status["pos"]))
+        return (not self.expired() and _grounded(ex, status) and (clear is None or clear(status["pos"]))
                 and can_reach_block(ex, status, pos, reach=reach, passable=_PASSABLE, reject_waterlogged=True))
 
     def _hay_candidates(self):

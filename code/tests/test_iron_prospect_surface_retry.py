@@ -31,6 +31,16 @@ class _ProspectWorld(GridWorld):
                            for cell in visible if self.blocks.get(cell) in (types or ())
                            and math.dist(self.st["pos"], cell) <= radius][:limit]}
 
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tool is not None:
+            self._need(tool)
+            assert not collect and tuple(pos) == self.exposed_ore
+        receipt = super().dig(pos, collect=collect, stop_on=stop_on)
+        if tool is not None:
+            self.items["raw_iron"] = 1
+            receipt.update(tool=tool, gained={"raw_iron": 1})
+        return receipt
+
     def move_to(self, *args, pos=None, rng=1, **kwargs):
         target = tuple(pos)
         self.move_requests.append((target, rng))
@@ -118,7 +128,9 @@ class IronProspectSurfaceRetryTests(unittest.TestCase):
 
         world.st["pos"] = [16.5, 64, 0.5]
         ores, _ = self.prospect(ex, state)
-        self.assertEqual(ores, [list(world.exposed_ore)])
+        self.assertEqual(ores, [])
+        self.assertEqual(state.count("raw_iron"), 1)
+        self.assertNotIn(world.exposed_ore, world.blocks)
         self.assertEqual(world.move_requests[1:], [((17.5, 63, 0.5), 1), ((18.5, 62, 0.5), 1)])
         self.assertEqual(memo.get_mine_shaft()["entry"], [6, 64, 0])
 
@@ -136,7 +148,9 @@ class IronProspectSurfaceRetryTests(unittest.TestCase):
 
                 ores, records = self.prospect(ex, state)
 
-                self.assertEqual(ores, [[5, 98, z]])
+                self.assertEqual(ores, [])
+                self.assertEqual(state.count("raw_iron"), 1)
+                self.assertNotIn(world.exposed_ore, world.blocks)
                 self.assertEqual([(r["pos"], r["completed_steps"]) for r in records
                                   if r["op"] == "iron_prospect_restart"], [([0, 102, z], 2)])
                 self.assertEqual([rng for dest, rng in world.move_requests if dest == target],
@@ -220,20 +234,14 @@ class IronProspectSurfaceRetryTests(unittest.TestCase):
         self.assertEqual(world.move_requests[6][0], (7.5, 26., 0.5))
         self.assertNotIn((0, 0), _exhausted_shafts_for(world, "overworld"))
 
-    def test_complete_six_step_shaft_at_iron_level_is_exhausted(self):
-        world = _dry_shaft(0, 18, 6)
-        ex, state = world.session()
+    def test_starting_in_the_iron_band_does_not_exhaust_a_chunk_by_descending(self):
+        for length in (4, 6):
+            with self.subTest(length=length):
+                world = _dry_shaft(0, 18, length)
+                ex, state = world.session()
 
-        with self.assertRaisesRegex(EnvBlocked, "Y=18 到 12，走完 6/6 级"):
-            self.prospect(ex, state)
+                with self.assertRaisesRegex(EnvBlocked, "Y=18 到 18，走完 0/"):
+                    self.prospect(ex, state)
 
-        self.assertEqual(_exhausted_shafts_for(world, "overworld"), {(0, 0)})
-
-    def test_incomplete_shaft_at_iron_level_is_not_exhausted(self):
-        world = _dry_shaft(0, 18, 4)
-        ex, state = world.session()
-
-        with self.assertRaisesRegex(EnvBlocked, "Y=18 到 16，走完 4/6 级"):
-            self.prospect(ex, state)
-
-        self.assertNotIn((0, 0), _exhausted_shafts_for(world, "overworld"))
+                self.assertEqual(world.move_requests, [])
+                self.assertNotIn((0, 0), _exhausted_shafts_for(world, "overworld"))

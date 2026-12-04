@@ -8,11 +8,12 @@ from mcagent.client import ApiError
 from mcagent.loop import starter_skills
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.loop.reserve import ReservationBook, bind_reservation_book, check_craft_pick_reserve
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base, make
 from mcagent.skills.base import rec
 from mcagent.skills.furnace_lease import lease_book_for
-from mcagent.skills.mine_return import observe_pre_mine_surface
+from mcagent.skills.mine_return import mine_exit_recovery_active, observe_pre_mine_surface, remember_mine_exit_block
 from mcagent.skills.reach import settle_dry_landing
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
@@ -351,8 +352,10 @@ class PreMineWoodTests(unittest.TestCase):
             ({}, "smelt_iron"),
         ):
             with self.subTest(status=status, target=target):
-                ex, state = self.state(**status)
+                ex, state = self.state(items={"furnace": 1} if status.get("is_day") is False else None, **status)
                 planner = self.planner(ex, target_goal=target)
+                if status.get("is_day") is False:
+                    memo_for(state).set_mine_shaft((-6, 64, 0), lowest_y=58, lowest_pos=(0, 58, 0), heading=(1, 0))
                 self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
 
 
@@ -365,27 +368,93 @@ class IronReserveTests(unittest.TestCase):
         world.st.update(health=hp, is_day=not night, dimension="overworld")
         return world.session()[1]
 
-    def test_missing_sticks_send_safe_surface_to_wood_not_boots(self):
+    def assert_stick_craft_allowed(self, state, item, allowed):
+        book = ReservationBook()
+        bind_reservation_book(state, book)
+        self.assertIs(book.can_reserve_plan(
+            state, "craft", (("stick", 2, "consume"),), craft_item=item,
+        ), allowed)
+        if allowed:
+            check_craft_pick_reserve(state, item, 1, None)
+        else:
+            with self.assertRaisesRegex(Replan, f"合成 {item} 不能动用首把铁镐预留的 stick"):
+                check_craft_pick_reserve(state, item, 1, None)
+
+    def test_cheap_pick_can_spend_sticks_when_wood_replaces_them(self):
+        for item, wood, allowed in (
+            ("stone_pickaxe", {"oak_planks": 4}, True),
+            ("stone_pickaxe", {"oak_log": 1}, True),
+            ("stone_pickaxe", {"oak_planks": 1, "birch_planks": 1}, False),
+            ("copper_pickaxe", {"warped_stem": 1}, True),
+            ("wooden_pickaxe", {"oak_planks": 5}, True),
+            ("wooden_pickaxe", {"oak_planks": 4}, False),
+        ):
+            with self.subTest(item=item, wood=wood):
+                state = self.state(3, stick=2, cobblestone=3, copper_ingot=3, **wood)
+                self.assertFalse(mine_exit_recovery_active(state))
+                self.assert_stick_craft_allowed(state, item, allowed)
+
+    def test_surface_recipes_cannot_spend_the_first_pick_sticks_without_surplus(self):
+        for item, wood in (("stone_pickaxe", {}), ("wooden_pickaxe", {"oak_planks": 3}), ("stone_axe", {})):
+            for sticks in (2, 4):
+                with self.subTest(item=item, sticks=sticks):
+                    state = self.state(3, stick=sticks, cobblestone=3, **wood)
+                    self.assert_stick_craft_allowed(state, item, sticks == 4)
+
+    def test_first_iron_tier_pick_releases_sticks_even_for_non_pick_recipes(self):
+        for pick, uses, maximum, item in (
+            ("iron_pickaxe", 100, 250, "stone_pickaxe"),
+            ("diamond_pickaxe", 100, 1561, "copper_pickaxe"),
+            ("iron_pickaxe", 99, 250, "stone_pickaxe"),
+            ("iron_pickaxe", 99, 250, "stone_axe"),
+        ):
+            with self.subTest(pick=pick, uses=uses, item=item):
+                state = self.state(3, stick=2, cobblestone=3, copper_ingot=3, **{pick: 1})
+                inv = state.inventory
+                state.set_inventory({**inv, "items": [
+                    {**row, "durability": [uses, maximum]} if row["name"] == pick else row
+                    for row in inv["items"]
+                ]})
+                self.assert_stick_craft_allowed(state, item, True)
+
+    def test_mine_exit_recovery_can_spend_last_sticks_on_a_pick(self):
+        for item in ("stone_pickaxe", "copper_pickaxe"):
+            with self.subTest(item=item):
+                state = self.state(3, y=40, stick=2, cobblestone=3, copper_ingot=3)
+                remember_mine_exit_block(state)
+                self.assertTrue(mine_exit_recovery_active(state))
+                self.assert_stick_craft_allowed(state, item, True)
+
+    def test_sticks_reserved_by_another_consumer_cannot_refill_pick_floor(self):
+        state = self.state(3, stick=4, cobblestone=3)
+        book = ReservationBook()
+        sticks = (("stick", 2, "consume"),)
+        self.assertTrue(book.reserve_plan(state, "other", sticks))
+        self.assertFalse(book.can_reserve_plan(state, "craft", sticks, craft_item="stone_pickaxe"))
+
+    def test_missing_sticks_use_daytime_wood_or_shelter_at_night_not_boots(self):
         planner = RulePlanner()
-        for night in (False, True):
-            with self.subTest(night=night):
-                state = self.state(4, night=night, stone_pickaxe=1)
-                wood = planner.choose_proactive_survival(state).skill
-                self.assertEqual((wood.name, wood.args["night_start"]), ("gather_wood", night))
-        underground = self.state(4, night=True, y=40, stone_pickaxe=1)
+        surface = self.state(4, stone_pickaxe=1)
+        wood = planner.choose_proactive_survival(surface).skill
+        self.assertEqual((wood.name, wood.args["night_start"]), ("gather_wood", False))
+        night_surface = self.state(4, night=True, stone_pickaxe=1)
+        self.assertEqual(planner.choose_proactive_survival(night_surface).skill.name, "night_shelter")
+        underground = self.state(4, night=True, y=40, stone_pickaxe=1, furnace=1)
+        memo_for(underground).set_mine_shaft((-24, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0), heading=(1, 0))
         self.assertEqual(planner.choose_proactive_survival(underground).skill.name, "smelt_iron")
         with_wood = self.state(4, night=True, y=40, stone_pickaxe=1, oak_log=1)
+        memo_for(with_wood).set_mine_shaft((-24, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0), heading=(1, 0))
         pick = planner.choose_proactive_survival(with_wood).skill
         self.assertEqual((pick.name, pick.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
 
-    def test_armor_needs_surplus_only_without_a_healthy_pick(self):
+    def test_armor_needs_surplus_only_without_a_pick(self):
         for item, cost in (("iron_boots", 4), ("iron_helmet", 5), ("iron_leggings", 7),
                            ("iron_chestplate", 8)):
             with self.subTest(item=item):
                 planner = CampaignPlanner(strategy="legacy", mode="focus", focus_skill="craft_iron_gear",
                                           focus_args={"item": item})
                 for ingots in (cost, cost + 2, cost + 3):
-                    for uses in (None, 99, 100):
+                    for uses in (None, 30, 99, 100):
                         with self.subTest(ingots=ingots, uses=uses):
                             state = self.state(ingots, **({"iron_pickaxe": 1} if uses is not None else {}))
                             if uses is not None:
@@ -396,7 +465,7 @@ class IronReserveTests(unittest.TestCase):
                                 ]})
                             skill = planner.select(state, []).skill
                             self.assertEqual(skill.args["item"] if skill else None,
-                                             item if uses == 100 or ingots == cost + 3 else None)
+                                             item if uses is not None or ingots == cost + 3 else None)
 
     def test_shield_spends_only_surplus_even_at_low_health(self):
         for iron, hp, expected in ((1, 20, None), (3, 12, None), (3, 11, None), (4, 20, "shield")):
@@ -420,7 +489,7 @@ class IronReserveTests(unittest.TestCase):
                                   registry={boots.name: type(boots)})
         result = {
             "status": "ready", "meta": {"kind": "skill_fallback", "recovery_context": None},
-            "value": {"choice": {"skill": boots.name, "args": boots.args}, "rejected_cooldowns": []},
+            "value": {"choice": {"skill": boots.name, "args": {"item": "iron_boots"}}, "rejected_cooldowns": []},
         }
         with (patch.object(planner.scheduler, "poll_detailed", return_value=result),
               patch("mcagent.loop.strategy.dispatch_async_skill_fallback")):

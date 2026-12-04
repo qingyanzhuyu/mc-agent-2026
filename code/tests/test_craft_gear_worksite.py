@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import RulePlanner, reset_world_memo
+from mcagent.loop.starter_skills import CraftTableStanceBlocked
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
@@ -183,6 +184,75 @@ class CraftGearWorksiteTests(unittest.TestCase):
             memo_for(state).record_station("crafting_table", table)
         return world, ex, state
 
+    def deep_furnace_worksite(self, stock, *, head_wall="stone", sealed_head=False):
+        old_table = (5, 69, 0)
+        blocks = {
+            (0, 32, 0): "stone", (1, 33, 0): "stone",  # Exit stair.
+            **{(0, y, z): "stone" for y in (33, 34) for z in (-1, 1)},
+            (-1, 33, 0): "deepslate", (-1, 34, 0): head_wall,
+            old_table: "crafting_table",
+        }
+        if sealed_head:
+            blocks.update({(-2, 34, 0): "deepslate_coal_ore", (-1, 35, 0): "deepslate",
+                           (-1, 34, -1): "iron_ore", (-1, 34, 1): "stone"})
+        world = RichGridWorld(pos=(0.5, 33, 0.5), blocks=blocks, items={"cobblestone": 8, **stock})
+        ex, state = world.session()
+        record_mine_trail(state, [(4.5, 69, 0.5), (1.5, 34, 0.5), state.pos], scope=state.world_scope())
+        memo_for(state).record_station("crafting_table", old_table)
+        return world, ex, state
+
+    def test_underground_furnace_with_local_materials_never_returns_to_high_old_table(self):
+        for stock, table_count in (
+            ({"crafting_table": 1, "stone_pickaxe": 1}, 1),
+            ({"oak_log": 1}, 0),
+            ({"oak_log": 1, "stone_pickaxe": 1}, 1),
+        ):
+            with self.subTest(stock=stock):
+                world, ex, state = self.deep_furnace_worksite(stock)
+                original = world.blocks.copy()
+                with (patch("mcagent.loop.starter_skills.return_to_surface_from_mine") as retreat,
+                      self.assertRaises(EnvBlocked) as blocked):
+                    drive(make("craft_gear", {"item": "furnace"}), ex, state)
+                retreat.assert_not_called()
+                self.assertEqual(blocked.exception.wake_on, "cell_inventory_or_night_changed")
+                self.assertEqual(state.pos, [0.5, 33, 0.5])
+                self.assertEqual(state.count("crafting_table"), table_count)
+                self.assertEqual(world.blocks, original)
+                self.assertNotIn("move_to", ex.acts)
+
+    def test_underground_furnace_carves_and_places_at_eye_level_if_foot_site_is_unbacked(self):
+        for wall in ("stone", "deepslate", "deepslate_gold_ore"):
+            with self.subTest(wall=wall):
+                stock = {"crafting_table": 1, "stone_pickaxe": 1}
+                if wall == "deepslate_gold_ore":
+                    stock["iron_pickaxe"] = 1
+                world, ex, state = self.deep_furnace_worksite(stock, head_wall=wall, sealed_head=True)
+                inventory = world.inventory
+                with patch.object(world, "inventory", side_effect=lambda **kw: {
+                    **inventory(**kw), "held": {"name": "stone_pickaxe"},
+                }):
+                    steps = drive(make("craft_gear", {"item": "furnace"}), ex, state)
+                local_ops = [step for step in steps if step.get("reason") in (
+                    "carve_crafting_table_recess", "craft_gear_local_table",
+                )]
+                self.assertEqual([(step["op"], step["pos"]) for step in local_ops],
+                                 [("dig", [-1, 34, 0]), ("place", [-1, 34, 0])])
+                if wall == "deepslate_gold_ore":
+                    self.assertEqual((steps[0]["op"], steps[0]["item"]), ("equip", "iron_pickaxe"))
+                self.assertEqual(state.count("furnace"), 1)
+                self.assertEqual(world.blocks[-1, 33, 0], "deepslate")
+                self.assertEqual(world.blocks[1, 33, 0], "stone")
+                self.assertNotIn("move_to", ex.acts)
+
+    def test_eye_level_ore_is_not_carved_with_an_inadequate_pick(self):
+        world, ex, state = self.deep_furnace_worksite(
+            {"crafting_table": 1, "stone_pickaxe": 1}, head_wall="deepslate_gold_ore", sealed_head=True,
+        )
+        with self.assertRaises(EnvBlocked):
+            drive(make("craft_gear", {"item": "furnace"}), ex, state)
+        self.assertEqual(world.blocks[-1, 34, 0], "deepslate_gold_ore")
+        self.assertEqual(ex.acts, [])
+
     def test_underground_furnace_carves_one_recess_without_returning_or_blocking_stair(self):
         for trail, pick, held in (
             (True, "stone_pickaxe", {"name": "crafting_table"}),
@@ -298,16 +368,115 @@ class CraftGearWorksiteTests(unittest.TestCase):
             with self.subTest(stock=stock, hazard=hazard):
                 world, ex, state = self.furnace_worksite({"stick": 1, **stock})
                 world.st.update(on_ground=False, **hazard)
+                blocked = (self.assertRaises(EnvBlocked) if stock
+                           else self.assertRaisesRegex(Replan, "mine return"))
                 with (self.landing_clock(lambda _: None) as elapsed,
                       patch("mcagent.loop.starter_skills.return_to_surface_from_mine",
-                            side_effect=Replan("mine return chosen")),
-                      self.assertRaisesRegex(Replan, "mine return")):
+                            side_effect=Replan("mine return chosen")) as retreat,
+                      blocked):
                     drive(make("craft_gear", {"item": "stone_sword"}), ex, state)
+                self.assertEqual(retreat.call_count, 0 if stock else 1)
                 self.assertEqual(ex.acts, [])
                 if should_wait:
                     self.assertAlmostEqual(elapsed(), 0.6, delta=0.11)
                 else:
                     self.assertEqual(elapsed(), 0)
+
+    def test_floating_by_a_shore_table_without_dry_footing_suspends_before_preparing(self):
+        for wet in ("in_water", "submerged"):
+            with self.subTest(wet=wet):
+                world = RichGridWorld(
+                    pos=(0.5, 62.4, 0.5),
+                    blocks={(0, 62, 0): "water", (2, 63, 0): "crafting_table", (4, 63, 0): "crafting_table"},
+                    items={"oak_log": 2},
+                )
+                world.st.update({wet: True, "on_ground": False})
+                ex, state = world.session()
+                events = []
+                ex.on_reach_fallback = events.append
+                with self.assertRaises(CraftTableStanceBlocked) as blocked:
+                    drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+                self.assertEqual(blocked.exception.wake_on, "cell_inventory_or_night_changed")
+                self.assertEqual([event["target"] for event in events if event["stage"] == "shore"], [[2, 63, 0]])
+                self.assertFalse(memo_for(state).is_blocked((2, 63, 0), category="station"))
+                self.assertNotIn("craft", ex.acts)
+
+    def test_floating_near_a_table_uses_an_observed_dry_landing_first(self):
+        table = (2, 63, 0)
+        landing = (1.5, 63.0, 0.5)
+        world = RichGridWorld(
+            pos=(0.5, 62.4, 0.5),
+            blocks={(0, 62, 0): "water", (1, 62, 0): "dirt", table: "crafting_table"},
+            items={"cobblestone": 8},
+        )
+        world.st.update(in_water=True, on_ground=False)
+        ex, state = world.session()
+        move_to = world.move_to
+
+        def land(*args, pos, **kwargs):
+            result = move_to(*args, pos=pos, **kwargs)
+            if tuple(pos) == landing:
+                world.st.update(in_water=False, submerged=False, on_ground=True)
+            return result
+
+        with patch.object(world, "move_to", side_effect=land):
+            steps = drive(make("craft_gear", {"item": "furnace"}), ex, state)
+        self.assertEqual([step["op"] for step in steps], ["move_to", "craft"])
+        self.assertEqual(steps[0]["reason"], "dry_shore")
+        self.assertEqual(tuple(state.pos), landing)
+        self.assertEqual(state.count("furnace"), 1)
+
+    def test_wetting_during_preparation_suspends_before_using_the_table(self):
+        world = RichGridWorld(
+            blocks={(0, 63, 0): "dirt", (2, 64, 0): "crafting_table"}, items={"oak_planks": 5},
+        )
+        ex, state = world.session()
+        craft = world.craft
+
+        def craft_then_wet(item, *args, **kwargs):
+            result = craft(item, *args, **kwargs)
+            world.st.update(in_water=True, on_ground=False)
+            return result
+
+        with (self.landing_clock(lambda _: None),
+              patch.object(world, "craft", side_effect=craft_then_wet),
+              self.assertRaises(CraftTableStanceBlocked) as blocked):
+            drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+        self.assertEqual(blocked.exception.retry_at, 160.0)
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual(state.count("wooden_pickaxe"), 0)
+
+    def test_scanned_canopy_tables_stop_after_two_watchdog_stalls_without_local_materials(self):
+        tables = [(x, 65, 0) for x in (7, 8, 9, 10, 11)]
+        world = RichGridWorld(
+            blocks={(0, 63, 0): "dirt", **dict.fromkeys(tables, "crafting_table")},
+            items={"oak_planks": 3, "stick": 2},
+        )
+        ex, state = world.session()
+
+        def stop_move(*args, **kwargs):
+            ex._in_flight_move.stopped = True
+            raise ApiError("interrupted", "Action move_to interrupted by stop", {"cause": "stop"})
+
+        with (patch.object(world, "move_to", side_effect=stop_move) as approaches,
+              self.assertRaises(CraftTableStanceBlocked)):
+            drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+        self.assertEqual([tuple(call.kwargs["pos"]) for call in approaches.call_args_list], tables[:2])
+        self.assertEqual(ex.acts, ["move_to", "move_to"])
+
+    def test_scanned_steep_tables_also_exhaust_the_approach_budget_without_local_materials(self):
+        tables = [(x, 73, 0) for x in (3, 4, 5, 6, 7)]
+        world = RichGridWorld(
+            blocks={(0, 63, 0): "dirt", **dict.fromkeys(tables, "crafting_table")},
+            items={"oak_planks": 3, "stick": 2},
+        )
+        ex, state = world.session()
+        events = []
+        ex.on_reach_fallback = events.append
+        with self.assertRaises(CraftTableStanceBlocked):
+            drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)
+        self.assertEqual([tuple(event["target"]) for event in events if event["stage"] == "unreachable"], tables[:2])
+        self.assertEqual(ex.acts, [])
 
     def test_hazard_on_landing_cancels_local_work(self):
         world, ex, state = self.furnace_worksite({"crafting_table": 1, "stick": 1})
@@ -444,21 +613,28 @@ class CraftGearWorksiteTests(unittest.TestCase):
 
     def test_old_table_search_ends_on_steep_target_or_second_consecutive_failure(self):
         cases = (
-            (54, ("stalled",)),
-            (64, ("stalled", "path_not_found")),
-            (64, ("timeout", "stalled")),
+            (False, 54, ("stalled",)),
+            (False, 64, ("stalled", "path_not_found")),
+            (False, 64, ("timeout", "stalled")),
+            (True, 74, ("stalled",)),
+            (True, 64, ("timeout", "stalled")),
         )
-        for second_y, codes in cases:
-            with self.subTest(second_y=second_y, codes=codes):
-                old_tables = [(20, 64, 0), (24, second_y, 0), (28, 64, 0)]
+        for scanned, second_y, codes in cases:
+            with self.subTest(scanned=scanned, second_y=second_y, codes=codes):
+                if scanned:
+                    first_x, second_x, third_x = 13, (10 if second_y == 74 else 14), 15
+                else:
+                    first_x, second_x, third_x = 20, 24, 28
+                old_tables = [(first_x, 64, 0), (second_x, second_y, 0), (third_x, 64, 0)]
                 # No placement at the original stance. A failed approach can
                 # still leave the bot on a dry landing with a usable side cell.
                 blocks = {(x, 63, 0): "dirt" for x in (0, 4, 5)}
                 blocks.update(dict.fromkeys(old_tables, "crafting_table"))
                 world = RichGridWorld(blocks=blocks, items={"birch_log": 3})
                 ex, state = world.session()
-                for pos in old_tables:
-                    memo_for(state).record_station("crafting_table", pos)
+                if not scanned:
+                    for pos in old_tables:
+                        memo_for(state).record_station("crafting_table", pos)
                 failures = iter(codes)
 
                 def fail_move(*args, **kwargs):
@@ -476,13 +652,16 @@ class CraftGearWorksiteTests(unittest.TestCase):
                 )
                 self.assertEqual(tuple(move.call_args_list[0].kwargs["pos"]), (5.5, 64, 0.5))
                 self.assertLessEqual(move.call_args_list[0].kwargs["timeout"], 8.0)
+                if len(codes) == 1:
+                    # A steep table bypasses even the reach fallback; it is not a failed station.
+                    self.assertFalse(memo_for(state).is_blocked(old_tables[1], category="station"))
                 self.assertEqual(world.blocks[5, 64, 0], "crafting_table")
                 self.assertEqual(state.count("wooden_pickaxe"), 1)
 
-    def test_old_table_search_continues_when_local_table_is_unaffordable(self):
-        old_tables = [(20, 64, 0), (24, 64, 0), (28, 64, 0)]
+    def test_old_table_search_can_use_second_table_when_local_table_is_unaffordable(self):
+        old_tables = [(20, 64, 0), (24, 64, 0)]
         blocks = dict.fromkeys(old_tables, "crafting_table")
-        blocks.update(dict.fromkeys(((0, 63, 0), (27, 63, 0)), "dirt"))
+        blocks.update(dict.fromkeys(((0, 63, 0), (23, 63, 0)), "dirt"))
         world = RichGridWorld(blocks=blocks, items={"birch_planks": 3, "stick": 2})
         ex, state = world.session()
         for pos in old_tables:
@@ -490,9 +669,9 @@ class CraftGearWorksiteTests(unittest.TestCase):
         move_to = world.move_to
 
         def try_table(*args, pos, **kwargs):
-            if tuple(pos) in old_tables[:2]:
+            if tuple(pos) == old_tables[0]:
                 raise ApiError("stalled", "old table unreachable")
-            return move_to(*args, pos=(27.5, 64, 0.5), **kwargs)
+            return move_to(*args, pos=(23.5, 64, 0.5), **kwargs)
 
         with patch.object(world, "move_to", side_effect=try_table) as move:
             drive(make("craft_gear", {"item": "wooden_pickaxe"}), ex, state)

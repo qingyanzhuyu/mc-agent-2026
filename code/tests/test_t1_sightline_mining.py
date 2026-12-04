@@ -62,7 +62,7 @@ class SmeltIronSightlineTests(unittest.TestCase):
         in_reach = skill._ore_candidates(ex, state, in_reach_only=True)
         self.assertEqual(in_reach, [[0, 64, 2]])
 
-        # 仅剩遮挡矿点时，先持镐清除挡视线的一格，再采目标矿。
+        # 封住干路绕行后，必须挖开两格净空，落地靠近才采矿。
         world2 = IronWorld(
             blocks={
                 (1, 64, 0): "stone",
@@ -71,11 +71,12 @@ class SmeltIronSightlineTests(unittest.TestCase):
             },
             views=[_furnace_view(), _furnace_view(output=1), _furnace_view()],
         )
+        world2.blocks = {pos: name for pos, name in world2.blocks.items() if pos[2] == 0}
         ex2, state2 = world2.session()
         steps2 = drive(SmeltIron(count=1), ex2, state2)
         mine_digs = [s["pos"] for s in steps2 if s["op"] == "dig" and s.get("reason") != "reclaim_station"]
-        self.assertEqual(mine_digs, [[1, 65, 0], [2, 64, 0]])
-        self.assertFalse(any(s["op"] == "move_to" for s in steps2))
+        self.assertEqual(mine_digs, [[1, 65, 0], [1, 64, 0], [2, 64, 0]])
+        self.assertTrue(any(s.get("op") == "move_to" and s.get("pos") == [1.5, 64.0, 0.5] for s in steps2))
         self.assertEqual(steps2[-1].get("reason"), "reclaim_station")
         self.assertEqual(state2.count("iron_ingot"), 1)
 

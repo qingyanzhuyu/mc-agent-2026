@@ -20,7 +20,7 @@ from ..cardhit import card_hit
 from ..runtime import State
 from ..skills.combat_scene import MIN_COMBAT_HEALTH
 from ..skills.items import STONE_OR_BETTER_PICKS, best_pickaxe
-from ..skills.world_memo import memo_for
+from ..skills.world_memo import GoalEnvRank, memo_for
 from .llm import LLMClient, LLMError
 
 if TYPE_CHECKING:
@@ -57,7 +57,7 @@ OBJECTIVE_SYSTEM_PROMPT = """你是 Minecraft 8 小时生存赛的战略目标�
 - why：一句话简短理由（30 字以内），禁止包含任何坐标或实体编号
 - route_branch：可选，路线偏好标签（如 "iron_chain"、"surface_quick"、"diamond_nether"），可省略
 - 前置自动展开：选定目标后，底层战术规则器会自动按依赖链补齐未完成的前置目标与原料，无需手排步骤；不要只选 0 分前置或当前正在自动推进的中间前置目标（异步返回时极易刚好完成而作废），优先直接选高分主目标
-- 食物与主线节奏：有效食物底仓达到 32 点（约 4~5 块熟肉，足够支撑 2 个游戏日）即视为口粮充足；当状态显示食物已够 2 天且无低血/饥饿危险时，不要把时间浪费在觅食或重复狩猎上，直接选择高分主线目标推进进度
+- 食物与主线节奏：有效食物底仓低于 14 点才考虑专程补粮；底仓够用时继续推进主线，但已经到达安全、富集的食源旁可以顺手多收，不必卡在 32 点
 - 决策原则：综合剩余比赛时间、昼夜、当前背包物资、目标分值与预计剩余成本权衡性价比；避开近期连续失败或刚超时的目标"""
 
 
@@ -117,6 +117,7 @@ class ObjectiveCandidate:
     unscouted_resource: bool = False
     progression_priority: int = 0
     sleep_now: bool = False
+    env_retry: bool = False
 
 
 @dataclass(frozen=True)
@@ -176,12 +177,15 @@ def _discounted_chain_roi(
 ) -> tuple[float, float]:
     goals_mod, _ = _loop_modules()
     elapsed_s = discounted_score = 0.0
+    string_weight = 1.0
     for step in chain:
         elapsed_s += goals_mod.effective_goal_cost(step, telemetry, state=state)
+        string_weight = min(string_weight, goals_mod.string_goal_weight(step.id, state, memo))
         # 阵亡后补做已记分工具仍耗时，但不会再次得分。
         if step.score and not goals_mod.is_goal_achieved(step, state, completed_advs, memo=memo):
             discounted_score += step.score * math.exp(-elapsed_s / _DISCOUNT_HORIZON_S)
-    return elapsed_s, discounted_score / elapsed_s * _UNMET_PREREQ_DISCOUNT ** (len(chain) - 1)
+    roi = discounted_score / elapsed_s * _UNMET_PREREQ_DISCOUNT ** (len(chain) - 1)
+    return elapsed_s / string_weight, roi * string_weight
 
 
 def _make_probe_planner(
@@ -226,11 +230,13 @@ def _format_hub_suspension_info(goal: "GoalSpec", susp: Any) -> SuspendedGoalInf
 
 def _local_opportunity_suspension(
     goal: "GoalSpec", node: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *,
-    completed_advs=(),
+    completed_advs=(), record_env_miss: bool = False,
 ) -> Optional[SuspendedGoalInfo]:
     from ..loop.objective_opportunities import local_opportunity_reason
 
-    if not (reason := local_opportunity_reason(node, state, status, memo, completed_advs=completed_advs)):
+    if not (reason := local_opportunity_reason(
+        node, state, status, memo, completed_advs=completed_advs, record_env_miss=record_env_miss,
+    )):
         return None
     if node is not goal:
         reason = f"前置「{node.title}」：{reason}"
@@ -238,11 +244,11 @@ def _local_opportunity_suspension(
     return SuspendedGoalInfo(goal.id, goal.title, goal.score, wake_on, predicate, reason)
 
 
-def _side_target_suspension(goal, chain, state, status, memo) -> Optional[SuspendedGoalInfo]:
+def _side_target_suspension(goal, chain, state, status, memo, *, completed_advs) -> Optional[SuspendedGoalInfo]:
     from ..loop.diamond_push import side_target_confirmed_reachable
 
     for node in reversed(chain):
-        if reason := side_target_confirmed_reachable(node, state, status, memo):
+        if reason := side_target_confirmed_reachable(node, state, status, memo, completed_advs=completed_advs):
             card_hit("C-387", f"战略菜单暂缓无近场目标证据的 {node.id}")
             if node.id != goal.id:
                 reason = f"前置「{node.title}」：{reason}"
@@ -252,15 +258,29 @@ def _side_target_suspension(goal, chain, state, status, memo) -> Optional[Suspen
 
 
 def _defer_until_core_stage(candidate, state, status, memo, priority, core_priority, diamond_active) -> tuple[str, str] | None:
+    from ..loop.diamond_push import (
+        NATURAL_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS,
+    )
     from ..loop.objective_opportunities import immediate_opportunity_ready
 
     if candidate.sleep_now or priority == core_priority:
+        return None
+    if candidate.progression_priority == QUICK_OPPORTUNITY_PRIORITY:
+        if candidate.goal_id == "breed_an_animal":
+            card_hit("C-824", "铁后核心线可推进时，战略菜单仍保留已就绪的近场繁殖")
+        elif candidate.goal_id == "tactical_fishing":
+            card_hit("C-780", "钻石或铁后主线可推进时，仍保留已就绪的近岸捞鱼")
+        elif candidate.goal_id in NATURAL_OPPORTUNITY_GOALS:
+            card_hit("C-937", f"铁后核心可推进，战略菜单仍保留近场已就绪的 {candidate.goal_id}")
+        elif candidate.goal_id in READY_SCORE_OPPORTUNITY_GOALS:
+            card_hit("C-907", f"铁后核心线可推进时，战略保留齐料且安全的 {candidate.goal_id}")
         return None
     if diamond_active:
         return "diamond_stage_blocked_or_done", "有可推进的钻石阶段，暂缓其他目标"
     if priority:
         return "earlier_core_blocked_or_done", "更早的铁后核心线阶段仍可推进"
-    if candidate.prereqs_met and immediate_opportunity_ready(candidate.goal_id, state, status, memo):
+    if (candidate.goal_id not in QUICK_OPPORTUNITY_GOALS and candidate.prereqs_met
+            and immediate_opportunity_ready(candidate.goal_id, state, status, memo)):
         return None
     return "core_blocked_or_nether_done", "铁后核心线仍可推进，暂缓支线"
 
@@ -268,7 +288,7 @@ def _defer_until_core_stage(candidate, state, status, memo, priority, core_prior
 def _unscouted_lava_suspension(
     goal: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
 ) -> Optional[SuspendedGoalInfo]:
-    # C-330 still controls dispatch (confirmed source and bucket/spare pick).
+    # C-330 still requires a confirmed source and either an empty bucket or the first pick.
     # Its early rejection would otherwise hide the no-observation wake hint.
     if goal.id == "lava_bucket":
         return _local_opportunity_suspension(goal, goal, state, status, memo)
@@ -278,6 +298,7 @@ def _unscouted_lava_suspension(
 def _objective_suspension(
     probe, state: State, goal: "GoalSpec", chain: Sequence["GoalSpec"], memo: WorldResourceMemo,
     status: dict, hub_suspensions: Mapping[str, Any],
+    *, record_env_miss: bool = False,
 ) -> Optional[SuspendedGoalInfo]:
     from ..loop.objective_opportunities import objective_opportunity_reason
 
@@ -301,13 +322,14 @@ def _objective_suspension(
     for node in reversed(chain):
         if info := _local_opportunity_suspension(
             goal, node, state, status, memo, completed_advs=probe.completed_advancements,
+            record_env_miss=record_env_miss,
         ):
             return info
 
     goals_mod, _ = _loop_modules()
     probe.target_goal = goal.id
     probe.active_goals = goals_mod.resolve_active_goals(probe.ledger, include_stages=probe.include_stages, target_goal=goal.id)
-    skill, reason = probe.expand_objective_skill(state)
+    skill, reason = probe.expand_objective_skill(state, record_env_miss=record_env_miss)
     # A survival-only fallback is not a step that advances this objective.
     if skill is None or probe._last_selected_goal_id is None:
         return cannot_expand(reason)
@@ -333,7 +355,7 @@ def campaign_tier_exclusions(
     state: State, ledger_map: Mapping[str, "GoalSpec"], completed_advs: Collection[str],
 ) -> dict[str, str]:
     """返回本拍战役不可选的战略根及原因；定向测试与战术展开不调用。"""
-    from ..loop.goals import IRON_OR_BETTER_PICKS, goal_landmarks_satisfied
+    from ..loop.goals import IRON_OR_BETTER_PICKS, goal_landmarks_satisfied, goal_opportunity_available
     from ..skills.t2_overworld import MakeSignGlow
 
     pick = best_pickaxe(state)
@@ -373,8 +395,14 @@ def campaign_tier_exclusions(
             if goal.id == "make_sign_glow" and not state.inventory_dirty and not MakeSignGlow.blocked(state):
                 card_hit("C-546", "铁镐前放行持荧光墨囊且已知近场告示牌的直接机会")
                 continue
+            if goal.id == "summon_iron_golem" and goal_opportunity_available(
+                goal, state, completed_advs=completed_advs,
+            ):
+                continue
             blocked[goal.id] = "铁器阶段未解锁（暂缓 T2–T4 支线）"
             card_hit("C-546", f"铁镐前按 tier 屏蔽 {goal.tier} 支线")
+            if goal.id == "use_lodestone":
+                card_hit("C-657", "铁镐前按 T2 排除磁石目标，不以其缺口驱动探图")
             if (not before_stone
                     and goal.id in ("minecraft_trials_edition", "craft_decorated_pot_using_only_sherds", "heart_transplanter")
                     and goal_landmarks_satisfied(goal, memo_for(state), state=state)):
@@ -397,8 +425,13 @@ def collect_objective_candidates(
 ) -> tuple[list[ObjectiveCandidate], list[SuspendedGoalInfo]]:
     """收集可展开的目标，按当前可行动的核心阶段挂起支线。"""
     from ..loop.context import is_daytime
-    from ..loop.diamond_push import diamond_goal_priority, diamond_push_ready, post_iron_core_active, post_iron_core_priority
+    from ..loop.diamond_push import (
+        FULL_DIAMOND_ARMOR, QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, diamond_armor_is_optional,
+        diamond_goal_priority, diamond_push_ready, post_iron_core_active, post_iron_core_priority,
+    )
+    from ..loop.goal_environment import goal_env_rank, goal_env_scope
     from ..loop.objective_opportunities import immediate_opportunity_ready
+    from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
 
     goals_mod, _ = _loop_modules()
     all_goals: tuple["GoalSpec", ...] = tuple(goals_mod.GOALS if ledger is None else ledger)
@@ -415,6 +448,7 @@ def collect_objective_candidates(
         allowed_stage_set = set(eff_stages)
         active_pool = tuple(g for g in all_goals if g.stage in allowed_stage_set and g.id not in tier_exclusions)
     memo = memo_for(state)
+    scope = goal_env_scope(state)
     susp_hub_map = hub_suspensions or {}
     abandoned_set = set(abandoned_goals or ())
     focused = set(goals_mod.normalize_goal_ids(focus_goals))
@@ -430,21 +464,27 @@ def collect_objective_candidates(
 
     eligible: list[ObjectiveCandidate] = []
     suspended: list[SuspendedGoalInfo] = []
+    restore_pick = iron_pick_restore_needed(state, active_pool, completed_advs, target_ids=focused, memo=memo)
     for g in active_pool:
+        restoring = restore_pick and g.id == "iron_tools"
+        if restoring:
+            g = iron_pick_restore_spec(g, state)
         if g.id in exclude_goals or goals_mod.is_goal_achieved(g, state, completed_advs, memo=memo):
             continue
-        if not goals_mod.goal_opportunity_available(g, state, memo=memo, allow_diamond_prereqs=bool(focus_goals)):
+        if not goals_mod.goal_opportunity_available(
+            g, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
+        ):
             if info := _unscouted_lava_suspension(g, state, status, memo):
                 suspended.append(info)
             continue
         if g.id not in focused and goals_mod.goal_defers_to_smelting(g, state, completed_advs):
             continue
         chain = _remaining_chain(g, state, ledger_map, completed_advs, memo)
-        if info := _side_target_suspension(g, chain, state, status, memo):
+        if info := _side_target_suspension(g, chain, state, status, memo, completed_advs=completed_advs):
             suspended.append(info)
             continue
         if any(not goals_mod.goal_opportunity_available(
-            node, state, memo=memo, allow_diamond_prereqs=bool(focus_goals),
+            node, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
         ) for node in chain[:-1]):
             continue
         if focus_ids is None and _chain_required_landmarks(chain, state, memo):
@@ -465,21 +505,33 @@ def collect_objective_candidates(
         missing = tuple(node.id for node in chain[:-1])
         prereqs_met = not missing and all(goals_mod.check_item_expr(state, expr) for expr in chain[-1].prereq_items)
         sleep_now = g.id == "sleep_in_bed" and prereqs_met and immediate_opportunity_ready(g.id, state, status, memo)
+        progression_priority = (PICK_RESTORE_PRIORITY if restoring else
+                                diamond_goal_priority(g.id, chain[0].id, state) if diamond_ready else 0)
+        if g.id in QUICK_OPPORTUNITY_GOALS and prereqs_met and immediate_opportunity_ready(
+            g.id, state, status, memo, animal=g.args_dict.get("animal", "auto"),
+        ):
+            progression_priority = QUICK_OPPORTUNITY_PRIORITY
         eligible.append(ObjectiveCandidate(
             g.id, g.title, g.score, round(rem_cost, 1), prereqs_met, missing,
             clamp_budget(g.budget_s), marginal_roi=roi, sleep_now=sleep_now,
-            progression_priority=diamond_goal_priority(g.id, chain[0].id) if diamond_ready else 0,
+            progression_priority=progression_priority,
+            env_retry=any(goal_env_rank(memo, scope, node.id, state) == GoalEnvRank.RETRY_LAST for node in chain),
         ))
-    diamond_active = any(c.progression_priority for c in eligible)
+    core_candidates = [c for c in eligible if c.goal_id not in QUICK_OPPORTUNITY_GOALS and not c.env_retry]
+    diamond_active = diamond_ready and any(c.progression_priority for c in core_candidates)
     core_active = focus_ids is None and post_iron_core_active(state, completed_advs)
-    if diamond_active or core_active:
+    if diamond_active or core_active or restore_pick:
         def priority(candidate):
             return candidate.progression_priority or (post_iron_core_priority(candidate.goal_id) if core_active else 0)
 
-        core_priority = max(map(priority, eligible), default=0)
+        core_priority = max((priority(c) for c in core_candidates
+                             if c.progression_priority != PICK_RESTORE_PRIORITY), default=0)
         if core_priority:
             allowed = []
             for c in eligible:
+                if c.progression_priority == PICK_RESTORE_PRIORITY:
+                    allowed.append(c)
+                    continue
                 if hold := _defer_until_core_stage(c, state, status, memo, priority(c), core_priority, diamond_active):
                     if diamond_active and (c.goal_id == "obtain_armor" or not post_iron_core_priority(c.goal_id)):
                         card_hit("C-475", f"钻石阶段可推进，战略菜单暂缓 {c.goal_id}")
@@ -491,7 +543,23 @@ def collect_objective_candidates(
                     ))
                 else:
                     allowed.append(c)
-            eligible = sorted(allowed, key=lambda c: (c.sleep_now, priority(c)), reverse=True)
+            eligible = allowed
+        if core_priority or restore_pick:
+            eligible.sort(key=lambda c: (c.sleep_now, priority(c)), reverse=True)
+    if focus_ids is None and diamond_armor_is_optional(state, completed_advs) and any(
+        c.score > 0 for c in eligible
+    ):
+        for idx, candidate in enumerate(eligible):
+            if candidate.goal_id == FULL_DIAMOND_ARMOR:
+                eligible.pop(idx)
+                suspended.append(SuspendedGoalInfo(
+                    candidate.goal_id, candidate.title, candidate.score, "",
+                    "scoring_goal_available", "仍有可推进的正分目标，暂缓全套钻甲",
+                ))
+                card_hit("C-943", "仍有可展开的正分目标，战略菜单不选全套钻甲")
+                break
+    if any(c.env_retry for c in eligible):
+        eligible.sort(key=lambda c: c.env_retry)
     # Keep recorded wake conditions ahead of transient checks in compact prompts.
     suspended.sort(key=lambda item: not item.wake_on)
     return eligible, suspended
@@ -507,9 +575,10 @@ def format_objective_candidate_line(item: ObjectiveCandidate) -> str:
         prereq_tag = f"前置=缺({short}{more})"
     else:
         prereq_tag = "前置=缺原料"
+    retry_tag = " | 环境退避后末位复查" if item.env_retry else ""
     return (
         f"- {item.goal_id}: {item.title} | {item.score}分 | 预计剩余{item.est_remaining_cost_s:.0f}s "
-        f"| 默认预算{item.default_budget_s:.0f}s | {prereq_tag}"
+        f"| 默认预算{item.default_budget_s:.0f}s | {prereq_tag}{retry_tag}"
     )
 
 
@@ -558,10 +627,14 @@ def resolve_objective(
     exclude_goals: Collection[str] = (),
     source: str = "llm", now: Optional[float] = None,
     check_night_risk: bool = False,
+    record_env_miss: bool = False,
 ) -> tuple[Optional[Objective], list[str]]:
     """校验候选字典并构造 `Objective`；不合法返回 `(None, 错误原文列表)`。"""
     from ..loop.context import is_daytime
-    from ..loop.diamond_push import diamond_push_ready, post_iron_core_active
+    from ..loop.diamond_push import (
+        FULL_DIAMOND_ARMOR, diamond_armor_is_optional, diamond_push_ready, post_iron_core_active,
+    )
+    from ..loop.pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 
     if errs := _choice_shape_errors(obj):
         return None, errs
@@ -590,6 +663,11 @@ def resolve_objective(
             return None, [f"目标 {goal_id} 不在本轮聚焦目标 {focus_goals!r} 的依赖闭包内"]
     if goal.stage not in set(eff_stages) and not focus_goals:
         return None, [f"目标 {goal_id} 的 stage={goal.stage!r} 不在当前允许阶段 {list(eff_stages)} 内（min_verified={min_verified}）"]
+    if goal_id == "iron_tools" and iron_pick_restore_needed(
+        state, focus_closure if focus_goals else (g for g in all_goals if g.stage in eff_stages),
+        completed_advs, target_ids=goals_mod.normalize_goal_ids(focus_goals),
+    ):
+        goal = iron_pick_restore_spec(goal, state)
     if goals_mod.is_goal_achieved(goal, state, completed_advs):
         return None, [f"目标 {goal_id}（{goal.title}）在本局已达成，请换未达成的目标"]
     if not focus_goals:
@@ -599,23 +677,27 @@ def resolve_objective(
     memo = memo_for(state)
     status = state.snapshot()
     goal = goal.for_state(state)
-    if not goals_mod.goal_opportunity_available(goal, state, memo=memo, allow_diamond_prereqs=bool(focus_goals)):
+    if not goals_mod.goal_opportunity_available(
+        goal, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
+    ):
         if info := _unscouted_lava_suspension(goal, state, status, memo):
             return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
         missing = f"触发物资 {list(goal.prereq_items)}" if goal.requires_prereq_items_to_plan else "启动机会或物资"
         return None, [f"目标 {goal_id} 尚缺{missing}，请改选其他目标"]
     chain = _remaining_chain(goal, state, ledger_map, completed_advs, memo)
-    if info := _side_target_suspension(goal, chain, state, status, memo):
+    if info := _side_target_suspension(goal, chain, state, status, memo, completed_advs=completed_advs):
         return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
     if any(not goals_mod.goal_opportunity_available(
-        node, state, memo=memo, allow_diamond_prereqs=bool(focus_goals),
+        node, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
     ) for node in chain[:-1]):
         return None, [f"目标 {goal_id} 的未完成前置尚缺启动机会或物资，请改选其他目标"]
     if not focus_goals and (unmet := _chain_required_landmarks(chain, state, memo)):
         return None, [f"目标 {goal_id} 依赖尚未探明的地标 {list(unmet)}，请先通过岛体检或探索发现后再选"]
     probe = _make_probe_planner(state, **common_kw)
     probe._allow_diamond_prereqs = bool(focus_goals)
-    if info := _objective_suspension(probe, state, goal, chain, memo, status, hub_suspensions or {}):
+    if info := _objective_suspension(
+        probe, state, goal, chain, memo, status, hub_suspensions or {}, record_env_miss=record_env_miss,
+    ):
         from ..loop.context import scrub_sensitive_text
 
         reason = scrub_sensitive_text(info.message)
@@ -630,7 +712,10 @@ def resolve_objective(
         state, status, probe._last_selected_goal_id or goal_id, goal_id,
     ):
         return None, [f"目标 {goal_id} 当前夜间行动风险过高"]
-    if not focus_goals and (post_iron_core_active(state, completed_advs) or diamond_push_ready(state, is_daytime(state))):
+    if not focus_goals and (
+        post_iron_core_active(state, completed_advs) or diamond_push_ready(state, is_daytime(state))
+        or (goal_id == FULL_DIAMOND_ARMOR and diamond_armor_is_optional(state, completed_advs))
+    ):
         # Revalidate the live menu: observations and the best core stage may change
         # while an asynchronous model decision is in flight.
         eligible, suspended = collect_objective_candidates(

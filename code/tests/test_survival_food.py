@@ -1,7 +1,10 @@
 """Regressions for bounded hunting, emergency forage and first iron."""
 from __future__ import annotations
 
+import time
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from requests import ReadTimeout
@@ -10,10 +13,18 @@ from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills import make
+from mcagent.skills import make, nav
+from mcagent.skills.base import rec
+from mcagent.skills.combat_control import ChaseResult
+from mcagent.skills.field import place_block
+from mcagent.skills.furnace_lease import lease_book_for
+from mcagent.skills.survival_food import (
+    _FOOD_LANDMARK_KEY, FoodSourceBlocked, FoodSourceWait, GatherFood, cooked_food_restore, effective_food_restore,
+)
 from mcagent.skills.testing import drive
-from mcagent.skills.survival_food import GatherFood
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
+from test_food_fallback_sources import ProvisionWorld, ShoreKelpWorld
 from test_sprint1_survival_food import FoodWorld, _animal
 
 
@@ -39,6 +50,310 @@ class MovingCowWorld(FoodWorld):
         return super().move_to(x=x, z=z, y=y, entity_id=entity_id, rng=rng, pos=pos, timeout=timeout, stop_on=stop_on)
 
 
+class TestFurnacePlacement(unittest.TestCase):
+    def test_unconfirmed_cover_dig_recovers_before_placing_furnace(self):
+        pos = (1, 64, 0)
+        for cleared in (False, True):
+            with self.subTest(cleared=cleared):
+                world = FoodWorld(pos=(0.25, 64, 0.5), blocks={pos: "leaf_litter"}, items={"furnace": 1})
+                ex, state = world.session()
+                dig = world.dig
+                first = True
+
+                def dig_with_first_miss(target, collect=True, *, stop_on=None):
+                    nonlocal first
+                    if first:
+                        first = False
+                        if cleared:
+                            dig(target, collect, stop_on=stop_on)
+                        raise ApiError("dig_unconfirmed", extra={"ping_ms": 2076})
+                    return dig(target, collect, stop_on=stop_on)
+
+                with patch.object(world, "dig", side_effect=dig_with_first_miss):
+                    drive(place_block(ex, state, "furnace", pos), ex)
+
+                self.assertEqual(world.blocks[pos], "furnace")
+                self.assertNotIn("leaf_litter", world.items)
+                self.assertEqual(ex.acts, ["dig", "place"] if cleared else ["dig", "move_to", "dig", "place"])
+
+    def test_unconfirmed_cover_dig_does_not_retry_after_target_replacement(self):
+        pos = (1, 64, 0)
+        world = FoodWorld(blocks={pos: "leaf_litter"}, items={"furnace": 1})
+        ex, state = world.session()
+
+        def replace_cover_during_dig(*args, **kwargs):
+            world.blocks[pos] = "crafting_table"
+            raise ApiError("dig_unconfirmed")
+
+        with patch.object(world, "dig", side_effect=replace_cover_during_dig), self.assertRaises(Replan):
+            drive(place_block(ex, state, "furnace", pos), ex)
+
+        self.assertEqual(world.blocks[pos], "crafting_table")
+        self.assertEqual(ex.acts, ["dig"])
+
+    def test_blocked_furnace_allows_hunt_but_defers_same_site_cook_only(self):
+        world = FoodWorld(
+            items={"coal": 1, "furnace": 1, "stone_sword": 1, "white_wool": 3},
+            entities=[_animal("chicken", 1, (2.5, 64, 0.5))],
+        )
+        ex, state = world.session()
+        now = 100.0
+        hunt = CampaignPlanner(mode="focus", focus_skill="gather_food",
+                               focus_args={"target_restore": 16, "cook": True, "hunt": True}, clock=lambda: now)
+        cook = CampaignPlanner(mode="focus", focus_skill="gather_food",
+                               focus_args={"target_restore": 16, "cook": True, "hunt": False}, clock=lambda: now)
+        skill = hunt.select(state, []).skill
+        self.assertIsInstance(skill, GatherFood)
+
+        with patch.object(voxel_cache_for(state), "_clock", new=lambda: now):
+            with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
+                with self.assertRaises(FoodSourceBlocked) as blocked:
+                    drive(skill, ex, state)
+            self.assertEqual(state.count("chicken"), 1)
+            self.assertEqual(state.count("cooked_chicken"), 0)
+            hunt.record_environment_block(skill, blocked.exception, state)
+            self.assertIsNone(hunt.select(state, []).skill)
+            self.assertIsNone(cook.select(state, []).skill)
+
+            world.blocks[(2, 64, 0)] = "furnace"
+            now += 15.0
+            retry = cook.select(state, []).skill
+            self.assertIsInstance(retry, GatherFood)
+            with patch("time.sleep"):
+                drive(retry, ex, state)
+            self.assertEqual(state.count("cooked_chicken"), 1)
+
+    def test_blocked_furnace_still_allows_daytime_hunt_with_enough_raw_stock(self):
+        world = FoodWorld(
+            items={"mutton": 3, "coal": 1, "furnace": 1, "stone_sword": 1, "white_wool": 3},
+            entities=[_animal("cow", 1, (2.5, 64, 0.5))],
+        )
+        ex, state = world.session()
+        skill = GatherFood(target_restore=16, cook=True, hunt=True)
+        self.assertTrue(skill.can_start(state))
+
+        with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
+            with self.assertRaises(FoodSourceBlocked):
+                drive(skill, ex, state)
+
+        self.assertEqual(state.count("beef"), 2)
+
+    def test_direct_food_gain_still_completes_when_hunted_meat_cannot_be_cooked(self):
+        world = FoodWorld(
+            items={"coal": 1, "stone_sword": 1, "white_wool": 3},
+            blocks={(-2, 64, 0): "sweet_berry_bush"},
+            block_props={(-2, 64, 0): {"age": 3}},
+            entities=[_animal("chicken", 1, (2.5, 64, 0.5))],
+        )
+        ex, state = world.session()
+        skill = GatherFood(target_restore=16, cook=True, hunt=True)
+
+        drive(skill, ex, state)
+
+        self.assertEqual(state.count("chicken"), 1)
+        self.assertEqual(state.count("sweet_berries"), 3)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_mixed_gather_cooks_its_new_hunt_before_completing(self):
+        world = FoodWorld(
+            items={"coal": 1, "stone_sword": 1, "white_wool": 3},
+            blocks={(-2, 64, 0): "furnace"},
+            entities=[_animal("chicken", 1, (2.5, 64, 0.5))],
+        )
+        ex, state = world.session()
+
+        with patch("time.sleep"):
+            drive(GatherFood(target_restore=16, cook=True, hunt=True), ex, state)
+
+        self.assertEqual(state.count("chicken"), 0)
+        self.assertEqual(state.count("cooked_chicken"), 1)
+
+
+class CookingFurnaceWorld(FoodWorld):
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        return {**inv, "empty_slots": 36 - len(inv["items"])}
+
+
+class TestCookingOutput(unittest.TestCase):
+    def test_takes_unleased_furnace_output_even_though_input_and_fuel_are_empty(self):
+        pos = (2, 64, 0)
+        world = FoodWorld(blocks={pos: "furnace"}, items={"mutton": 1, "coal": 1})
+        world.furnace["output"] = [{"name": "cooked_beef", "count": 1}]
+        ex, state = world.session()
+        skill = GatherFood(target_cooked=1, cook=True, hunt=False)
+        self.assertTrue(skill.can_start(state))
+        self.assertIsNone(lease_book_for(state).get_lease(pos))
+
+        drive(skill, ex, state)
+
+        actions = [req for op, req in world.calls if op == "window_act"]
+        self.assertEqual(actions, [{
+            "target": {"pos": list(pos)},
+            "ops": [{"op": "take", "from": "output", "item": "cooked_beef", "count": 1}],
+        }])
+        self.assertEqual(state.count("cooked_beef"), 1)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_collects_other_cooked_food_before_loading_only_if_still_needed(self):
+        for target, expected_input in ((16, []), (32, [{"name": "mutton", "count": 1}])):
+            with self.subTest(target=target):
+                world = FoodWorld(items={"mutton": 1, "oak_planks": 1},
+                                  blocks={(2, 64, 0): "furnace"}, delayed_furnace=True)
+                world.furnace["output"] = [{"name": "minecraft:cooked_porkchop", "count": 3}]
+                ex, state = world.session()
+
+                with patch("mcagent.skills.survival_food.card_hit") as hit, patch("time.sleep"):
+                    drive(GatherFood(hunt=False, target_restore=target), ex, state)
+
+                self.assertEqual(state.count("cooked_porkchop"), 3)
+                self.assertEqual(world.furnace["output"], [])
+                self.assertEqual(world.furnace["input"], expected_input)
+                self.assertEqual(state.count("mutton"), 0 if expected_input else 1)
+                first_ops = next(req["ops"] for op, req in world.calls if op == "window_act")
+                self.assertEqual(first_ops, [{"op": "take", "from": "output", "item": "cooked_porkchop", "count": 3}])
+                self.assertIn("C-779", [call.args[0] for call in hit.call_args_list])
+
+    def test_reclaims_cold_registered_furnace_after_taking_last_food(self):
+        pos, neighbor = (2, 64, 0), (2, 64, 1)
+        for pickup in ("unleased", "ready_lease", "other_food"):
+            with self.subTest(pickup=pickup):
+                world = CookingFurnaceWorld(
+                    blocks={pos: "furnace", neighbor: "smoker"}, items={"mutton": 1, "coal": 1, "stone_pickaxe": 1},
+                )
+                cooked = "cooked_beef" if pickup == "other_food" else "cooked_mutton"
+                world.furnace["output"] = [{"name": cooked, "count": 1}]
+                ex, state = world.session()
+                memo, book = memo_for(state), lease_book_for(state)
+                memo.record_station("furnace", pos, scope="field")
+                memo.record_station("smoker", neighbor, scope="field")
+                neighbor_lease = book.register_lease(
+                    neighbor, station_kind="smoker", input_item="beef", count=1, consumer="gather_food",
+                    ready_at=float("inf"),
+                )
+                memo.record_station("furnace", pos, dimension="the_nether", scope="field")
+                if pickup == "ready_lease":
+                    book.register_lease(pos, input_item="mutton", count=1, consumer="gather_food", ready_at=0)
+
+                steps = drive(GatherFood(target_cooked=1, cook=True, hunt=False), ex, state)
+
+                self.assertEqual([step["pos"] for step in steps if step["op"] == "dig"], [list(pos)])
+                self.assertNotIn("equip", ex.acts)
+                self.assertNotIn(pos, world.blocks)
+                self.assertEqual(state.count(cooked), 1)
+                self.assertEqual(state.count("furnace"), 1)
+                self.assertIsNone(book.get_lease(pos))
+                self.assertEqual(memo.stations("furnace"), [neighbor])
+                self.assertIs(book.get_lease(neighbor), neighbor_lease)
+                self.assertEqual(memo.stations("furnace", dimension="the_nether"), [pos])
+
+    def test_preserves_camp_burning_or_newly_leased_food_furnace(self):
+        pos = (2, 64, 0)
+        for guard in ("camp", "burning", "active_lease"):
+            with self.subTest(guard=guard):
+                world = CookingFurnaceWorld(
+                    blocks={pos: "furnace"}, items={"mutton": 1, "coal": 1, "stone_pickaxe": 1},
+                )
+                world.furnace["output"] = [{"name": "cooked_mutton", "count": 1}]
+                ex, state = world.session()
+                memo, book = memo_for(state), lease_book_for(state)
+                memo.record_station("furnace", pos, scope="camp" if guard == "camp" else "field")
+                open_window = world.window_view
+                replacement = None
+
+                def window_view(target, **kwargs):
+                    nonlocal replacement
+                    view = open_window(target, **kwargs)
+                    if guard == "burning":
+                        view["info"]["burning"] = True
+                    if guard == "active_lease" and not view["sections"]["output"] and replacement is None:
+                        replacement = book.register_lease(pos, input_item="raw_iron", count=1)
+                    return view
+
+                with patch.object(world, "window_view", side_effect=window_view):
+                    drive(GatherFood(target_cooked=1, cook=True, hunt=False), ex, state)
+
+                self.assertEqual(state.count("cooked_mutton"), 1)
+                self.assertNotIn("dig", ex.acts)
+                self.assertEqual(world.blocks[pos], "furnace")
+                self.assertEqual(memo.stations("furnace"), [pos])
+                if guard == "active_lease":
+                    self.assertIsNotNone(replacement)
+                    self.assertIs(book.get_lease(pos), replacement)
+
+    def test_leaves_nonfood_output_untouched(self):
+        world = FoodWorld(items={"mutton": 1, "oak_planks": 1}, blocks={(2, 64, 0): "furnace"})
+        world.furnace["output"] = [{"name": "iron_ingot", "count": 3}]
+        ex, state = world.session()
+
+        with self.assertRaises(EnvBlocked):
+            drive(GatherFood(hunt=False, target_restore=16), ex, state)
+
+        self.assertEqual(world.furnace["output"], [{"name": "iron_ingot", "count": 3}])
+        self.assertFalse(any(op == "window_act" for op, _ in world.calls))
+
+    def test_skips_loading_when_cooked_output_will_not_fit(self):
+        world = FoodWorld(items={"mutton": 1, "oak_planks": 1}, blocks={(2, 64, 0): "furnace"})
+        world.furnace["output"] = [{"name": "cooked_porkchop", "count": 3}]
+        ex, state = world.session()
+
+        with patch.object(world, "window_act", side_effect=ApiError("inventory_full")) as act:
+            with self.assertRaises(EnvBlocked):
+                drive(GatherFood(hunt=False, target_restore=16), ex, state)
+
+        act.assert_called_once_with(
+            {"pos": [2, 64, 0]}, [{"op": "take", "from": "output", "item": "cooked_porkchop", "count": 3}],
+            stop_on=None,
+        )
+        self.assertEqual(world.furnace["output"], [{"name": "cooked_porkchop", "count": 3}])
+        self.assertEqual(world.furnace["input"], [])
+
+    def test_takes_smoker_output_without_touching_occupied_input(self):
+        class SmokerWorld(FoodWorld):
+            def window_view(self, target, *, stop_on=None):
+                view = super().window_view(target, stop_on=stop_on)
+                view["window"] = "smoker"
+                return view
+
+        pos = (2, 64, 0)
+        world = SmokerWorld(blocks={pos: "smoker"}, items={"mutton": 1, "coal": 1})
+        world.furnace["input"] = [{"name": "chicken", "count": 1}]
+        world.furnace["output"] = [{"name": "cooked_beef", "count": 1}]
+        ex, state = world.session()
+        skill = GatherFood(target_cooked=2, cook=True, hunt=False)
+        self.assertTrue(skill.can_start(state))
+
+        drive(skill, ex, state)
+
+        actions = [req for op, req in world.calls if op == "window_act"]
+        self.assertEqual(actions, [{
+            "target": {"pos": list(pos)},
+            "ops": [{"op": "take", "from": "output", "item": "cooked_beef", "count": 1}],
+        }])
+        self.assertEqual(world.furnace, {
+            "input": [{"name": "chicken", "count": 1}], "fuel": [], "output": [],
+        })
+        self.assertEqual(state.count("cooked_beef"), 1)
+        self.assertEqual(skill.verify_done(state), "")  # A verified pickup counts even below target.
+
+    def test_window_receipt_alone_does_not_count_as_pickup(self):
+        world = FoodWorld(blocks={(2, 64, 0): "furnace"}, items={"mutton": 1, "coal": 1})
+        world.furnace["output"] = [{"name": "cooked_beef", "count": 1}]
+        ex, state = world.session()
+        skill = GatherFood(target_cooked=2, cook=True, hunt=False)
+        receipt = {
+            "done": [{"op": "take", "from": "output", "took": {"cooked_beef": 1}}],
+            "window": {"window": "furnace", "sections": {"input": [], "fuel": [], "output": []}},
+        }
+
+        with patch.object(world, "window_act", return_value=receipt), patch("mcagent.skills.windows.sleep"):
+            with self.assertRaisesRegex(Replan, "背包未确认收到"):
+                drive(skill, ex, state)
+
+        self.assertEqual(state.count("cooked_beef"), 0)
+        self.assertNotEqual(skill.verify_done(state), "")
+
+
 class TestStaticHunting(unittest.TestCase):
     def test_refreshes_moving_prey_and_uses_two_short_coordinate_moves(self):
         world = MovingCowWorld([10.5, 64, 0.5])
@@ -57,6 +372,23 @@ class TestStaticHunting(unittest.TestCase):
         self.assertEqual([pos for pos, *_ in world.hops], [[5.5, 64, 0.5], [10.5, 64, 0.5]])
         self.assertEqual(state.pos, [28.5, 64, 0.5])
         self.assertNotIn("attack", ex.acts)
+
+    def test_exhausted_coordinate_chase_cools_the_same_prey_for_sixty_seconds(self):
+        for flee, moves in (([[8.5, 64, 0.5]], 1), ([[10.5, 64, 0.5], [15.5, 64, 0.5]], 2)):
+            with self.subTest(flee=flee):
+                world = MovingCowWorld()
+                ex, state = world.session()
+                with patch("mcagent.skills.survival_food.monotonic") as clock:
+                    for now, expected in ((100.0, moves), (159.99, 0), (160.0, moves)):
+                        clock.return_value = now
+                        world.st["pos"] = [0.5, 64, 0.5]
+                        world.entities[0]["pos"] = [5.5, 64, 0.5]
+                        world.flee_positions = iter(flee)
+                        world.hops.clear()
+                        with self.assertRaises(EnvBlocked):
+                            drive(GatherFood(target_restore=4, cook=False), ex, state)
+                        self.assertEqual(len(world.hops), expected)
+                self.assertNotIn("attack", ex.acts)
 
     def test_read_timeout_stops_once_and_skips_to_other_prey(self):
         world = MovingCowWorld(timeout=True)
@@ -94,6 +426,308 @@ class TestStaticHunting(unittest.TestCase):
             drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
 
         self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [1, 2])
+
+
+class TestControlHunting(unittest.TestCase):
+    def test_timed_out_coordinate_hop_only_retries_if_it_closed_the_gap(self):
+        for landed_x, caught in ((26.5, True), (3.0, False)):
+            with self.subTest(landed_x=landed_x):
+                prey = _animal("cow", 1, (40.5, 64, 0.5))
+                world = FoodWorld(
+                    items={"stone_sword": 1}, entities=[prey],
+                    blocks={(x, 63, 0): "grass_block" for x in range(26, 42)},
+                )
+                ex, state = world.session()
+                move = world.move_to
+                hops = []
+                now = time.monotonic()
+
+                def move_to(*args, pos=None, timeout=None, **kwargs):
+                    nonlocal now
+                    if pos == prey["pos"] and any(e["id"] == prey["id"] for e in world.entities):
+                        hops.append(timeout)
+                        if len(hops) == 1 or not caught:
+                            now += timeout
+                            world.st["pos"] = [landed_x, 64, 0.5]
+                            raise ApiError("timeout", "coordinate chase timed out")
+                        pos = [39.5, 64, 0.5]
+                    return move(*args, pos=pos, timeout=timeout, **kwargs)
+
+                def strike(**request):
+                    self.assertEqual(request["hit"], 1)
+                    self.assertEqual(world.st["pos"], [39.5, 64, 0.5])
+                    world.attack(1, chase=False)
+                    return {"hits": [{"entity": {"id": 1}}]}
+
+                with (patch("mcagent.skills.survival_food.monotonic", new=lambda: now),
+                      patch.object(world, "move_to", new=move_to),
+                      patch.object(world, "control", create=True, side_effect=strike) as control):
+                    if caught:
+                        drive(GatherFood(target_restore=4, cook=False), ex, state)
+                        self.assertEqual(hops, [10.0, 6.0])
+                        self.assertEqual(control.call_count, 1)
+                        self.assertEqual(state.count("beef"), 2)
+                    else:
+                        with self.assertRaises(EnvBlocked):
+                            drive(GatherFood(target_restore=4, cook=False), ex, state)
+                        self.assertEqual(hops, [10.0])
+                        cooldown_end = now + 60
+                        for now, expected in ((cooldown_end - 0.01, 1), (cooldown_end, 2)):
+                            world.st["pos"] = [0.5, 64, 0.5]
+                            with self.assertRaises(EnvBlocked):
+                                drive(GatherFood(target_restore=4, cook=False), ex, state)
+                            self.assertEqual(len(hops), expected)
+                        control.assert_not_called()
+
+    def test_unstable_first_prey_is_skipped_after_landing_and_second_is_collected(self):
+        world = FoodWorld(health=9, food=12, entities=[
+            _animal("cow", 1, (1.0, 64, 0.5)), _animal("pig", 2, (1.5, 64, 0.5)),
+        ])
+        ex, state = world.session()
+        pursued = []
+
+        def chase(ex, state, eid, **_):
+            pursued.append(eid)
+            if eid == 1:
+                world.st.update(on_ground=False, in_water=True, submerged=False)
+                state.set_status(world.status())
+                return ChaseResult(reason="unsafe_stance")
+            self.assertTrue(state.snapshot()["on_ground"])
+            self.assertFalse(state.snapshot()["in_water"])
+            receipt = ex.attack(eid, chase=False)
+            yield rec("attack", receipt, entity_id=eid)
+            return ChaseResult(reason="dead", hits=receipt["hits"])
+
+        def land(_):
+            world.st.update(on_ground=True, in_water=False)
+
+        with (patch("mcagent.skills.survival_food.control_available", return_value=True),
+              patch("mcagent.skills.survival_food.control_chase_and_strike", new=chase),
+              patch("mcagent.skills.survival_food.time.sleep", side_effect=land)):
+            drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+
+        self.assertEqual(pursued, [1, 2])
+        self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [2])
+        self.assertEqual(state.count("porkchop"), 2)
+
+    def test_abandoned_prey_is_not_pursued_again_until_cooldown_expires(self):
+        class BlockedHopWorld(FoodWorld):
+            def move_to(self, *args, **kwargs):
+                raise ApiError("path_not_found", "blocked fallback hop")
+
+        for reason, move_steps in (("unsafe_stance", 0), ("blocked", 0), ("blocked", 1),
+                                   ("sidestep_failed", 0), ("out_of_range", 1)):
+            with self.subTest(reason=reason, move_steps=move_steps):
+                world = BlockedHopWorld(entities=[_animal("cow", 1)])
+                ex, state = world.session()
+                pursued = []
+
+                def chase(ex, state, eid, **_):
+                    pursued.append(eid)
+                    yield rec("stub_chase")
+                    target = world.entities[0]
+                    if reason == "out_of_range":
+                        target = {**target, "pos": [12.5, 64, 0.5]}
+                    return ChaseResult(reason=reason, target=target, move_steps=move_steps)
+
+                args = {"target_restore": 4, "cook": False}
+                with (patch("mcagent.skills.survival_food.control_available", return_value=True),
+                      patch("mcagent.skills.survival_food.control_chase_and_strike", new=chase),
+                      patch("mcagent.skills.survival_food.monotonic") as clock):
+                    for now, expected in ((100.0, [1]), (159.99, [1]), (160.0, [1, 1])):
+                        clock.return_value = now
+                        with self.assertRaisesRegex(EnvBlocked, "附近未找到可获取"):
+                            drive(make("gather_food", args), ex, state)
+                        self.assertEqual(pursued, expected)
+                self.assertEqual(ex.acts.count("move_to"), 2 if reason == "blocked" and move_steps == 0 else 0)
+
+    def test_real_danger_during_control_chase_still_aborts_hunting(self):
+        for danger in ("hostile_near", "in_lava", "on_fire", "submerged"):
+            with self.subTest(danger=danger):
+                world = FoodWorld(entities=[
+                    _animal("cow", 1, (1.0, 64, 0.5)), _animal("pig", 2, (1.5, 64, 0.5)),
+                ])
+                ex, state = world.session()
+                pursued = []
+
+                def chase(ex, state, eid, **_):
+                    pursued.append(eid)
+                    if danger != "hostile_near":
+                        world.st[danger] = True
+                        state.set_status(world.status())
+                    yield rec("stub_chase")
+                    return ChaseResult(reason="hostile_near" if danger == "hostile_near" else "unsafe_stance")
+
+                with (patch("mcagent.skills.survival_food.control_available", return_value=True),
+                      patch("mcagent.skills.survival_food.control_chase_and_strike", new=chase),
+                      self.assertRaisesRegex(Replan, "终止狩猎：hostile_near|站位不安全")):
+                    drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+
+                self.assertEqual(pursued, [1])
+                self.assertNotIn("attack", ex.acts)
+
+
+class TestOpportunisticRabbitHunting(unittest.TestCase):
+    def test_far_rabbits_are_ignored_and_near_rabbits_yield_to_better_food(self):
+        for x, source in ((20.5, None), (20.5, "cow"), (20.5, "berry"), (1.5, "cow"), (1.5, "berry")):
+            with self.subTest(x=x, source=source):
+                rabbit = _animal("rabbit", 1, (x, 64, 0.5))
+                entities = [rabbit]
+                if source == "cow":
+                    entities.append(_animal("cow", 2, (5.5, 64, 0.5)))
+                bush = (0, 64, 2)
+                world = FoodWorld(
+                    entities=entities, blocks={bush: "sweet_berry_bush"} if source == "berry" else {},
+                    block_props={bush: {"age": 3}} if source == "berry" else {},
+                    items={"fishing_rod": 1} if source == "berry" else {},
+                )
+                ex, state = world.session()
+                skill = GatherFood(target_restore=16, cook=False)
+                if source is None:
+                    with self.assertRaises(EnvBlocked):
+                        drive(skill, ex, state)
+                    self.assertNotIn("move_to", ex.acts)
+                else:
+                    drive(skill, ex, state)
+                    self.assertEqual(state.count("beef" if source == "cow" else "sweet_berries"),
+                                     2 if source == "cow" else 3)
+                self.assertNotIn(rabbit["pos"], [req["pos"] for op, req in world.calls if op == "move_to"])
+                self.assertNotIn(1, [req["entity_id"] for op, req in world.calls if op == "attack"])
+
+    def test_near_rabbit_gets_one_approach_then_cools_if_it_escapes(self):
+        world = MovingCowWorld()
+        world.entities[0]["name"] = "rabbit"
+        ex, state = world.session()
+        with patch("mcagent.skills.survival_food.monotonic") as clock:
+            started = time.monotonic()
+            for elapsed, escapes, expected in ((0.0, True, 1), (59.99, False, 0), (60.0, False, 1)):
+                clock.return_value = started + elapsed
+                world.st["pos"] = [0.5, 64, 0.5]
+                world.entities[0]["pos"] = [8.5, 64, 0.5]  # Exact local radius.
+                world.flee_positions = iter(([13.5, 64, 0.5],) if escapes else ())
+                world.hops.clear()
+                skill = GatherFood(target_restore=4, cook=False)
+                if elapsed < 60.0:
+                    with self.assertRaises(EnvBlocked):
+                        drive(skill, ex, state)
+                    self.assertNotIn("attack", ex.acts)
+                else:
+                    drive(skill, ex, state)
+                    self.assertEqual(state.count("rabbit"), 1)
+                self.assertEqual(len(world.hops), expected)
+
+    def test_near_rabbits_share_one_short_pursuit_budget(self):
+        world = MovingCowWorld([9.5, 64, 0.5])
+        world.entities[0]["name"] = "rabbit"
+        world.entities.append(_animal("rabbit", 2, (7.5, 64, 0.5)))
+        ex, state = world.session()
+        move_to = world.move_to
+
+        with patch("mcagent.skills.survival_food.monotonic", return_value=100.0) as clock:
+            def slow_move(*args, **kwargs):
+                result = move_to(*args, **kwargs)
+                clock.return_value = 102.5
+                return result
+
+            with (patch.object(world, "move_to", side_effect=slow_move), self.assertRaises(EnvBlocked)):
+                drive(GatherFood(target_restore=4, cook=False), ex, state)
+        self.assertEqual([req["pos"] for op, req in world.calls if op == "move_to"], [[5.5, 64, 0.5]])
+        self.assertNotIn("attack", ex.acts)
+
+    def test_no_walk_to_a_remembered_rabbit(self):
+        world = FoodWorld(food=17)
+        ex, state = world.session()
+        memo_for(state).record_landmark("rabbit", (60, 64, 0))
+        with self.assertRaises(EnvBlocked):
+            drive(GatherFood(target_restore=4, cook=False), ex, state)
+        self.assertNotIn("move_to", ex.acts)
+
+    def test_wait_wakes_when_a_far_rabbit_comes_within_eight_blocks(self):
+        rabbit = _animal("rabbit", 1, (20.5, 64, 0.5))
+        world = FoodWorld(entities=[rabbit])
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(GatherFood(target_restore=4, cook=False), ex, state)
+        wait = FoodSourceWait.observe(blocked.exception, state, now=0.0, startup=False)
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [rabbit])
+        self.assertFalse(wait.wake_reason(state, state.snapshot(), now=10.0, read_only=True))
+        rabbit["pos"] = [8.5, 64, 0.5]
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [rabbit])
+        self.assertTrue(wait.wake_reason(state, state.snapshot(), now=10.0, read_only=True))
+
+
+class TestFoodSourceWait(unittest.TestCase):
+    def test_wait_filters_new_distant_prey_until_moved_or_aged(self):
+        chicken = _animal("chicken", 1, (35.5, 64, 0.5))
+        for distance, moved, elapsed, retry_local, wakes in (
+            (35, 0, 5, False, False),
+            (24.01, 0, 10, False, False),
+            (24, 0, 4.99, False, False),
+            (24, 0, 5, False, True),
+            (35, 15.99, 10, True, False),
+            (35, 16, 10, True, True),  # Still far after moving; the local-food timer is not due.
+            (35, 0, 89.99, False, False),
+            (35, 0, 90, False, True),
+        ):
+            with self.subTest(distance=distance, moved=moved, elapsed=elapsed):
+                world = FoodWorld()
+                _, state = world.session()
+                error = FoodSourceBlocked("无近场食源", seen_prey=set(), empty_scan=False, retry_local=retry_local)
+                wait = FoodSourceWait.observe(error, state, now=0.0, startup=False)
+                world.st["pos"][0] += moved
+                state.set_status(world.status())
+                chicken["pos"][0] = state.pos[0] + distance
+                state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos,
+                                                48, ("animal",), [chicken])
+                self.assertEqual(bool(wait.wake_reason(state, state.snapshot(), now=elapsed, read_only=True)), wakes)
+
+    def test_wait_without_a_failure_position_does_not_count_movement_from_zero(self):
+        world = FoodWorld(pos=(32.5, 64, 0.5))
+        _, state = world.session()
+        status = state.snapshot()
+        del state.st["pos"]
+        error = FoodSourceBlocked("无近场食源", seen_prey=set(), empty_scan=False)
+        wait = FoodSourceWait.observe(error, state, now=0.0, startup=False)
+        state.set_status(status)
+        chicken = _animal("chicken", 1, (67.5, 64, 0.5))
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [chicken])
+        self.assertFalse(wait.wake_reason(state, status, now=10.0, read_only=True))
+
+
+class TestDenseForage(unittest.TestCase):
+    def test_eight_hay_blocks_are_collected_before_processing_bread(self):
+        pile = {(2, y, z): "hay_block" for y in (64, 65) for z in range(-1, 3)}
+        world = FoodWorld(blocks={**pile, (-2, 64, 0): "crafting_table"})
+        ex, state = world.session()
+
+        drive(make("gather_food", {"cook": False}), ex, state)
+
+        self.assertEqual({tuple(req["pos"]) for op, req in world.calls if op == "dig"}, pile.keys())
+        self.assertGreaterEqual(state.count("bread") * 5, 32)
+        self.assertEqual(state.count("hay_block") * 9 + state.count("wheat") + state.count("bread") * 3, 72)
+
+    def test_near_herd_is_not_cut_short_at_the_normal_food_target(self):
+        world = FoodWorld(items={"stone_sword": 1}, entities=[
+            _animal("cow", i, (x, 64, 0.5))
+            for i, x in enumerate((1.5, 2.5, 3.5, 4.5, 5.5, 14.5), 1)
+        ])
+        ex, state = world.session()
+
+        drive(make("gather_food", {"cook": False}), ex, state)
+
+        self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [1, 2, 3, 4, 5])
+        self.assertEqual(state.count("beef"), 10)
+
+    def test_mature_berries_keep_going_past_32_but_stop_at_96(self):
+        bushes = {(x, 64, 0) for x in (1, 2, 3)}
+        world = FoodWorld(items={"sweet_berries": 45}, blocks=dict.fromkeys(bushes, "sweet_berry_bush"),
+                          block_props=dict.fromkeys(bushes, {"age": 3}))
+        ex, state = world.session()
+
+        drive(make("gather_food", {"target_restore": 192, "cook": False}), ex, state)
+
+        self.assertEqual(state.count("sweet_berries"), 48)
+        self.assertEqual(len([req for op, req in world.calls if op == "interact"]), 1)
 
 
 class TestHuntSafety(unittest.TestCase):
@@ -152,7 +786,110 @@ class TestHuntSafety(unittest.TestCase):
         self.assertEqual(planner.select(state, []).skill.name, "gather_food")
 
 
+class TestNightCooking(unittest.TestCase):
+    def test_furnace_collision_after_dusk_suspends_hunt_at_same_stance(self):
+        world = FoodWorld(items={"mutton": 3, "coal": 1, "furnace": 1, "stone_sword": 1},
+                          entities=[_animal("cow", 1, (2.5, 64, 0.5))])
+        ex, state = world.session()
+        now = 100.0
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_food", clock=lambda: now,
+                                  focus_args={"target_restore": 16, "cook": True, "hunt": True})
+        self.assertGreaterEqual(effective_food_restore(state), 16)
+        self.assertLess(cooked_food_restore(state), 16)
+        skill = planner.select(state, []).skill
+        self.assertIsInstance(skill, GatherFood)
+
+        # The dispatch was legal in daylight; the night window opens before execution.
+        world.st["time_of_day"] = 13000
+        with patch.object(world, "place", side_effect=ApiError("blocked_by_self")) as place:
+            with self.assertRaisesRegex(EnvBlocked, "blocked_by_self") as blocked:
+                drive(skill, ex, state)
+            self.assertTrue(any(call.args[0] == "furnace" for call in place.call_args_list))
+
+        self.assertEqual(blocked.exception.missing_predicate, "station_ready:furnace")
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertEqual(blocked.exception.retry_after_s, skill.cooldown_s)
+        self.assertNotIn("window_act", ex.acts)
+        self.assertNotIn("attack", ex.acts)
+        self.assertNotEqual(skill.verify_done(state), "")
+        planner.record_environment_block(skill, blocked.exception, state)
+        for offset in (0.005, 0.010, 0.015, 0.020, 0.025, 0.030):
+            now = 100.0 + offset
+            self.assertIsNone(planner.select(state, []).skill)
+
+        # Even if daylight permits hunting again, the same-site failure is still recorded.
+        world.st["time_of_day"] = 1000
+        state.set_status(world.status())
+        self.assertIsNone(planner.select(state, []).skill)
+        now = 100.0 + skill.cooldown_s
+        self.assertIsInstance(planner.select(state, []).skill, GatherFood)
+
+    def test_night_dispatch_rejects_mixed_mode_but_leaves_cook_only_available(self):
+        _, state = FoodWorld(items={"beef": 1, "coal": 1, "furnace": 1}, time_of_day=13000).session()
+        hunt = CampaignPlanner(mode="focus", focus_skill="gather_food", focus_args={"hunt": True})
+        cook = CampaignPlanner(mode="focus", focus_skill="gather_food", focus_args={"hunt": False})
+
+        self.assertIsNone(hunt.select(state, []).skill)
+        self.assertIsInstance(cook.select(state, []).skill, GatherFood)
+
+    def test_night_hunt_with_no_lease_output_is_not_completed_by_effective_stock(self):
+        pos = (2, 64, 0)
+        world = FoodWorld(blocks={pos: "furnace"}, time_of_day=13000)
+        world.furnace["input"] = [{"name": "beef", "count": 2}]
+        ex, state = world.session()
+        lease_book_for(state).register_lease(pos, input_item="beef", count=2, ready_at=0, consumer="gather_food")
+
+        with self.assertRaisesRegex(EnvBlocked, "尚无可取成品") as blocked:
+            drive(GatherFood(target_restore=16, cook=True, hunt=True), ex, state)
+
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+
+    def test_night_hunt_preserves_window_backoff(self):
+        world = FoodWorld(items={"beef": 1, "coal": 1}, blocks={(2, 64, 0): "furnace"}, time_of_day=13000)
+        ex, state = world.session()
+
+        with patch.object(world, "window_view", side_effect=ApiError("no_window")), patch("time.sleep"):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(GatherFood(target_restore=16, cook=True, hunt=True), ex, state)
+
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertEqual(blocked.exception.retry_after_s, 15.0)
+
+
 class TestEmergencyForage(unittest.TestCase):
+    def test_sowing_without_food_defers_immediate_redispatch(self):
+        world = ProvisionWorld(blocks={(1, 63, 0): "farmland"},
+                               items={"cooked_chicken": 2, "wheat_seeds": 2}, food=17)
+        ex, state = world.session()
+        planner = CampaignPlanner(mode="focus", focus_skill="gather_food",
+                                  focus_args={"target_restore": 16}, clock=lambda: 100.0)
+        skill = planner.select(state, []).skill
+        self.assertIsInstance(skill, GatherFood)
+
+        with self.assertRaises(FoodSourceBlocked) as blocked:
+            drive(skill, ex, state)
+
+        self.assertEqual(world.blocks[(1, 64, 0)], "wheat")
+        self.assertEqual(state.count("wheat_seeds"), 1)
+        self.assertEqual(effective_food_restore(state), 12)
+        planner.record_environment_block(skill, blocked.exception, state)
+        self.assertIsNone(planner.select(state, []).skill)
+
+    def test_sowing_without_food_continues_to_a_safe_surface_stride(self):
+        world = ProvisionWorld(
+            blocks={(1, 63, 0): "farmland", **{(x, 63, 0): "grass_block" for x in range(13, 21)}},
+            items={"cooked_chicken": 2, "wheat_seeds": 2}, food=17,
+        )
+        ex, state = world.session()
+
+        with self.assertRaises(FoodSourceBlocked):
+            drive(GatherFood(target_restore=16), ex, state)
+
+        self.assertEqual(world.blocks[(1, 64, 0)], "wheat")
+        self.assertEqual(state.count("wheat_seeds"), 1)
+        self.assertEqual(effective_food_restore(state), 12)
+        self.assertGreaterEqual(state.pos[0] - 0.5, 16)
+
     def test_picks_up_fallen_apples_without_leaving_barren_patch(self):
         world = FoodWorld(entities=[{"id": 1, "name": "item", "type": "item", "item": "applex2", "pos": [3.5, 64, 0.5]}])
         ex, state = world.session()
@@ -160,12 +897,13 @@ class TestEmergencyForage(unittest.TestCase):
         self.assertEqual(state.count("apple"), 2)
 
     def test_harvests_and_dries_shore_kelp(self):
-        world = FoodWorld(
-            blocks={(1, 63, 0): "water", (2, 63, 0): "kelp", (-2, 64, 0): "furnace"},
+        world = ShoreKelpWorld(
+            blocks={(1, 63, 0): "kelp", (-2, 64, 0): "furnace"},
             items={"coal": 1},
         )
         ex, state = world.session()
-        with patch("mcagent.skills.survival_food.time.sleep", return_value=None):
+        with (patch("mcagent.skills.survival_food.time.sleep", return_value=None),
+              patch("mcagent.skills.food_forage.sleep", side_effect=world.settle_pickup)):
             drive(make("gather_food", {"target_restore": 4}), ex, state)
         self.assertEqual(state.count("dried_kelp"), 1)
         self.assertEqual(state.count("kelp"), 0)
@@ -202,21 +940,54 @@ class TestFoodLandmarkForage(unittest.TestCase):
         self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [1])
         self.assertEqual(state.count("cooked_mutton"), 2)
 
-    def test_stale_flock_cools_both_aliases_and_is_not_retried(self):
+    def landmark_miss(self, ex, state, anchor, retry_s):
+        cache = voxel_cache_for(state)
+        now = 100.0
+        with patch.object(cache, "_clock", new=lambda: now):
+            with self.assertRaisesRegex(FoodSourceBlocked, "方向复扫仍未获食") as raised:
+                drive(make("gather_food", {"cook": False}), ex, state)
+            now += retry_s - 0.5
+            self.assertTrue(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchor))
+            now += 0.5
+            self.assertFalse(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchor))
+        return raised.exception
+
+    def test_empty_flock_is_removed_and_not_revisited_after_checkpoint_reload(self):
         world = self.field()
         ex, state = world.session()
         memo = memo_for(state)
-        memo.record_landmark("sheep_flock", (70, 64, 0))
-        memo.record_landmark("sheep", (70, 64, 0))
+        anchor = (70, 64, 0)
+        outside = (121, 64, 0)
+        memo.record_landmark("sheep_flock", anchor)
+        memo.record_landmark("sheep", anchor)
+        memo.record_landmark("cow", (86, 64, 0))  # At the removal radius.
+        memo.record_landmark("sheep", outside)
+        memo.record_landmark("sheep", anchor, dimension="the_nether")
+        memo.record_landmark("ruined_portal", (86, 64, 0))
+        version, revision = memo.landmark_version, memo.checkpoint_revision
 
-        with self.assertRaises(EnvBlocked) as raised:
-            drive(make("gather_food", {"cook": False}), ex, state)
+        blocked = self.landmark_miss(ex, state, anchor, 600.0)
 
-        self.assertEqual(raised.exception.wake_on, "food_source_moved")
+        self.assertEqual(blocked.wake_on, "food_source_moved")
         self.assertGreater(state.pos[0], 0.5)
         self.assertLessEqual(state.pos[0] - 0.5, 48)
         self.assertGreaterEqual(sum(op == "get_entities" and req["radius"] == 48
                                     for op, req in world.calls), 2)
+        self.assertEqual(memo.landmark_version, version + 1)
+        self.assertEqual(memo.checkpoint_revision, revision + 1)
+        self.assertEqual(memo.landmarks("sheep_flock"), [])
+        self.assertEqual(memo.landmarks("sheep"), [outside])
+        self.assertEqual(memo.landmarks("cow"), [])
+        self.assertEqual(memo.landmarks("sheep", dimension="the_nether"), [anchor])
+        self.assertEqual(memo.landmarks("ruined_portal"), [(86, 64, 0)])
+        with TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "memo.json"
+            memo.save_checkpoint(checkpoint)
+            ex, state = world.session()
+            memo = memo_for(state)
+            self.assertTrue(memo.load_checkpoint(checkpoint))
+        self.assertEqual(memo.landmarks("sheep_flock"), [])
+        self.assertEqual(memo.landmarks("sheep"), [outside])
         from_x = state.pos[0]
         world.calls.clear()
         memo.record_landmark("village", (-4, 64, 0))
@@ -226,8 +997,104 @@ class TestFoodLandmarkForage(unittest.TestCase):
         drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
 
         first_move = next(req["pos"] for op, req in world.calls if op == "move_to")
-        self.assertLess(first_move[0], from_x)  # The cooled flock was closer than the village.
+        self.assertLess(first_move[0], from_x)  # A resurrected flock would be nearer than this village.
         self.assertEqual(state.count("sweet_berries"), 3)
+
+    def test_empty_village_is_retained_with_longer_backoff(self):
+        world = self.field()
+        ex, state = world.session()
+        memo = memo_for(state)
+        anchor = (70, 64, 0)
+        memo.record_landmark("village", anchor)
+
+        self.landmark_miss(ex, state, anchor, 300.0)
+
+        self.assertGreaterEqual(state.pos[0], 46.5)
+        self.assertEqual(memo.landmarks("village"), [anchor])
+
+    def test_timeout_outside_confirmation_range_keeps_flock_with_short_backoff(self):
+        world = self.field()
+        ex, state = world.session()
+        memo = memo_for(state)
+        anchor = (70, 64, 0)
+        memo.record_landmark("sheep_flock", anchor)
+
+        def partial_move_then_timeout(*args, **kwargs):
+            world.st["pos"] = [8.5, 64.0, 0.5]
+            raise ApiError("timeout")
+
+        with patch.object(world, "move_to", side_effect=partial_move_then_timeout) as move:
+            self.landmark_miss(ex, state, anchor, 60.0)
+
+        self.assertTrue(move.called)
+        self.assertLess(state.pos[0], 46.5)
+        self.assertEqual(memo.landmarks("sheep_flock"), [anchor])
+
+    def test_observed_but_unreachable_sheep_does_not_invalidate_flock(self):
+        anchor = (70, 64, 0)
+        world = self.field(items={"stone_sword": 1}, entities=[_animal("sheep", 1, (70.5, 78, 0.5))])
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("sheep_flock", anchor)
+
+        self.landmark_miss(ex, state, anchor, 60.0)
+
+        self.assertGreaterEqual(state.pos[0], 46.5)
+        self.assertEqual(memo.landmarks("sheep_flock"), [anchor])
+
+    def test_unmoved_landmark_cools_before_trying_the_next_dry_short_leg(self):
+        first, second = (-13, 71, 0), (14, 70, 0)
+        world = FoodWorld(blocks={(14, 69, 0): "stone"}, food=16)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("sheep_flock", first)
+        memo.record_landmark("village", second)
+        cache = voxel_cache_for(state)
+        attempted = []
+
+        def no_waypoint(ex, state, target, **kwargs):
+            attempted.append(target)
+            if target[0] > 0:
+                self.assertTrue(cache.is_unreachable(_FOOD_LANDMARK_KEY, first))
+            raise nav.NoObservedWaypoint("分段无路点")
+
+        def follow():
+            selected = yield from GatherFood(cook=False)._follow_food_landmark(
+                ex, state, state.snapshot(), time.monotonic() + 20, epoch=ex._preempt_epoch,
+            )
+            self.assertEqual(selected, ("overworld", second, "village"))
+
+        with patch.object(nav, "move_segmented", side_effect=no_waypoint):
+            drive(follow(), ex)
+
+        self.assertEqual(attempted, [(-12.5, 71, 0.5), (14.5, 70, 0.5)])
+        self.assertEqual([req["pos"] for op, req in world.calls if op == "move_to"], [[14.5, 70, 0.5]])
+        self.assertEqual(state.pos, [14.5, 70, 0.5])
+        self.assertFalse(cache.is_unreachable(_FOOD_LANDMARK_KEY, second))
+
+    def test_zero_progress_landmarks_fall_back_to_surface_stride(self):
+        anchors = [(x, 77, 0) for x in (18, 30, 42, 54)]
+        world = FoodWorld(blocks={(28, 63, 0): "grass_block"}, food=16)
+        ex, state = world.session()
+        memo = memo_for(state)
+        for pos in anchors:
+            memo.record_landmark("village", pos)
+        memo.record_landmark("sheep_flock", anchors[0])
+
+        def no_waypoint(*args, **kwargs):
+            raise nav.NoObservedWaypoint("分段无路点")
+
+        with patch.object(nav, "move_segmented", side_effect=no_waypoint):
+            with self.assertRaises(FoodSourceBlocked) as raised:
+                drive(make("gather_food", {"cook": False}), ex, state)
+
+        self.assertNotIn("方向复扫仍未获食", str(raised.exception))
+        self.assertEqual([req["pos"] for op, req in world.calls if op == "move_to"], [[28.5, 64.0, 0.5]])
+        self.assertEqual(state.pos, [28.5, 64.0, 0.5])
+        cache = voxel_cache_for(state)
+        for anchor in anchors[:3]:
+            self.assertTrue(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchor))
+        self.assertFalse(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchors[3]))
 
 
 class TestCachedFoodRoutes(unittest.TestCase):
@@ -295,21 +1162,25 @@ class TestCachedFoodRoutes(unittest.TestCase):
 
 
 class TestFirstIronFoodGate(unittest.TestCase):
-    def test_first_iron_beats_empty_reserve_before_and_after_food_scan_fails(self):
+    def test_first_iron_resumes_after_food_attempts_are_exhausted(self):
         items = {"stone_pickaxe": 1, "stone_sword": 1, "furnace": 1, "coal": 2}
         for food, health in ((20, 20), (16, 18), (15, 16)):
             with self.subTest(food=food, health=health):
-                _, state = FoodWorld(items=items, food=food, health=health).session()
+                ex, state = FoodWorld(items=items, food=food, health=health).session()
                 planner = CampaignPlanner(ledger=(GOAL_MAP["smelt_iron"],), strategy="legacy")
                 planner.record_environment_block(
                     make("gather_wood"),
                     EnvBlocked("无木料来源", missing_predicate="wood_source", searched_volume="nearby", wake_on="chunk_moved"),
                     state,
                 )
-                self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")
-                planner.record_environment_block(
-                    make("gather_food"),
-                    EnvBlocked("无食物源", missing_predicate="food_source", searched_volume="nearby", wake_on="chunk_moved"),
-                    state,
-                )
+                provision = planner.select(state, []).skill
+                self.assertEqual(provision.name, "gather_food")
+                with self.assertRaises(EnvBlocked) as no_food:
+                    drive(provision, ex, state)
+                planner.record_environment_block(provision, no_food.exception, state)
+                if food < 18:
+                    scout = planner.select(state, []).skill
+                    self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
+                    survey = planner.select(state, []).skill
+                    self.assertEqual((survey.name, survey.minimum_distance), ("survey_island", 32))
                 self.assertEqual(planner.select(state, []).skill.name, "smelt_iron")

@@ -6,17 +6,18 @@ from collections.abc import Mapping
 from typing import Iterator, Optional, Sequence
 
 from ..cardhit import card_hit
-from ..runtime import EnvBlocked, Replan
+from ..runtime import Replan
 from . import nav
 from .base import Param, Skill, failure, rec
 from .field import scan_blocks, scan_entities
-from .interaction import _clear_posture, use_item_on
+from .interaction import use_item_on
 from .items import AIR, SkillTerrain, bare, is_safe_solid_floor, standing_cells, total_placeable
 from .nether_portal import Entry
 from .nether_site import _center, _hazard, _neighbors
 from .observations import observe_block, refresh_inventory
 from .registry import register
 from .sightline import STATION_EYE_REACH, block_cell, block_center, can_reach_block, can_see_block, eye_to_block_dist, feet_pos
+from .t_common import chunk_env_blocked as _env_blocked, portal_skill_dim as _dim, reset_posture
 from .world_memo import STRUCTURE_FINGERPRINTS, memo_for
 
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -25,10 +26,6 @@ _RESCUE_ITEMS = ("potion", "chorus_fruit", "ender_pearl", "water_bucket", "hay_b
 _END_SOLID = ("end_stone", "purpur_block", "purpur_pillar", "end_stone_bricks", "obsidian", "cobblestone")
 _PORTAL_POLLS, _GATEWAY_POLLS, _LEVITATE_POLLS, _POLL_SLEEP_S = 12, 6, 24, 0.05
 
-def _env_blocked(msg: str, pred: str, vol: str) -> EnvBlocked: return EnvBlocked(msg, missing_predicate=pred, searched_volume=vol, wake_on="chunk_moved")
-def _dim(src) -> str:
-    n = bare((src.get("dimension") if isinstance(src, dict) else (getattr(src, "st", None) or {}).get("dimension"))).strip().lower()
-    return "the_end" if n in ("the_end", "end") else ("the_nether" if n in ("the_nether", "nether") else (n or "overworld"))
 def _floor_cell(terrain: SkillTerrain, cell) -> bool:
     evidence = terrain.geometry(cell)
     name = bare(evidence.get("name")) if isinstance(evidence, Mapping) else evidence
@@ -116,9 +113,7 @@ def _require_end(state, min_hp: float = 8.0) -> str:
     if _dim(state) != "the_end": return "需先进入末地"
     return f"生命值低于 {min_hp:g}，暂不执行末地高风险动作" if state.hp < min_hp else ""
 def _cleanup_posture(ex, state) -> None:
-    if (st := state.st or {}).get("sneaking") or st.get("blocking"):
-        try: _clear_posture(ex, state, sneak=False, shield=False)
-        except Exception: pass
+    reset_posture(ex, state, update_status=False)
 
 def bridge_segment(ex, state, blocks: Sequence, *, item: Optional[str] = None, max_blocks: int = 16) -> Iterator[dict]:
     """L2 原语：带虚空承重保护与材料止损的安全潜行搭桥（不进注册表）。"""

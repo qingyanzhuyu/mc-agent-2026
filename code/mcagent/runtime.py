@@ -24,14 +24,29 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 import requests
 
 from .cardhit import card_hit
-from .client import ApiError, FATAL, REPLAN, RETRY, Client
+from .client import ApiError, FATAL, REPLAN, RETRY, Client, request_budget_active
 
 if TYPE_CHECKING:
     from .skills.terrain_view import TerrainView
+    from .skills.tunnel_seal import TunnelSeal
 
 
 OXYGEN_FULL = 20  # API §3.1, Minecraft 1.21
 _MAX_STATUS_COALESCE_S = 0.08
+_NIGHT_WATER_REENTRY_S = 120.0
+SHELTER_DAWN_TICK = 23500
+
+
+def is_night_shelter_window(st: Mapping[str, Any]) -> bool:
+    """Overworld shelter window; an observed tick distinguishes dusk from daylight."""
+    if not isinstance(st, Mapping):
+        return False
+    dim = str(st.get("dimension") or "overworld").strip().removeprefix("minecraft:") or "overworld"
+    if dim != "overworld":
+        return False
+    tod = st.get("time_of_day")
+    return (12600 <= tod % 24000 <= SHELTER_DAWN_TICK
+            if _move_coordinate(tod) else st.get("is_day") is False)
 
 
 class Replan(Exception):
@@ -43,7 +58,7 @@ EnvironmentWake = Literal[
     "survey_spiral_ready", "cell_inventory_or_night_changed", "wheat_seed_search_ready", "shelter_hard_face",
     "shelter_resume_ready",
     "entity_seen", "site_seen", "food_lease_ready", "food_source_moved", "cooldown", "dry_ground", "health_or_clear_area",
-    "night_shelter_landing",
+    "night_shelter_landing", "bed_dusk",
 ]
 
 
@@ -60,7 +75,7 @@ class EnvBlocked(Replan):
                            "cell_inventory_or_night_changed", "wheat_seed_search_ready", "shelter_hard_face",
                            "shelter_resume_ready",
                            "entity_seen", "site_seen", "food_lease_ready", "food_source_moved", "cooldown", "dry_ground",
-                           "health_or_clear_area", "night_shelter_landing"):
+                           "health_or_clear_area", "night_shelter_landing", "bed_dusk"):
             raise ValueError(f"未知环境唤醒条件: {wake_on}")
         if (wake_on == "cooldown" and not (math.isfinite(retry_after_s) and retry_after_s > 0)
                 or wake_on != "cooldown" and retry_after_s != 0):
@@ -215,6 +230,7 @@ class State:
         self._coalescible_status: tuple[Client, int, float] | None = None
         self.safety_intent: Optional[dict] = None
         self.active_escape_intent: Optional[str] = None
+        self._night_water_escape: tuple[tuple[str, int, int], float | None] | None = None
         self.risk_context = {"near_water": False, "near_void": False, "void_guard": False}
         self.support: dict = {}
         self._support_site: tuple | None = None
@@ -225,12 +241,15 @@ class State:
         self.terrain_view: TerrainView | None = None
         self.last_seq: int = 0
         self.events: deque = deque(maxlen=400)
+        self._sleep_event_scope: tuple[tuple[str, int, int], int] | None = None
         self.deaths: deque = deque(maxlen=20)  # 本机 monotonic 秒时间戳，免疫客户端/服务端时钟差
         self.death_epoch = 0  # 单调计数，不随近期死亡队列滚动。
+        self.night_deaths_streak = 0
         self.connection_epoch = 0  # Observed disconnects and backend/character changes, not respawns.
         self._dimension_epoch = 0
         self._world_dimension = ""
         self.inventory: dict = {}
+        self.completed_advancements: set[str] = set()
         self.safe_mode_until: float = 0.0
         self._status_booted: bool = False
         self._events_booted: bool = False
@@ -239,6 +258,7 @@ class State:
         self._unlinked_alive_death_mono: Optional[float] = None
         self._totem_guard: Optional[dict[str, Any]] = None
         self.sealed_shelter: Optional[dict[str, Any]] = None
+        self.tunnel_seal: TunnelSeal | None = None
         self.last_hurt_at: float = 0.0
         self.last_hurt_seq: int | None = None
         self.last_hurt_info: dict[str, Any] = {}
@@ -284,6 +304,8 @@ class State:
         mono_ts: Optional[float] = None,
         server_t_ms: Optional[int] = None,
         seq: Optional[int] = None,
+        *,
+        live: bool = True,
     ) -> bool:
         """去重记录一次真实死亡（融合 status.alive 翻转、status.last_death.t 与 events.death）。"""
         if seq is not None and seq in self._seen_death_seqs:
@@ -313,6 +335,8 @@ class State:
 
         self.deaths.append(ts)
         self.death_epoch += 1
+        if live and is_night_shelter_window(self.st):
+            self.night_deaths_streak += 1
         self.bump_action_epoch()
         self._entity_evidence_since = now_mono
         self.sealed_shelter = None
@@ -416,17 +440,31 @@ class State:
             self.bump_action_epoch()
             self._wake_safety()
         if was_booted and (st.get("server"), st.get("username")) != (self.st.get("server"), self.st.get("username")):
+            self.night_deaths_streak = 0
             self.connection_epoch += 1
+            self._night_water_escape = None
             self.bump_action_epoch()
             self._entity_evidence_since = time.monotonic()
             self._reset_in_wall()
         self._observe_dimension(st.get("dimension"))
+        if self.night_deaths_streak:
+            previous, tick = self.st.get("time_of_day"), st.get("time_of_day")
+            skipped_daylight = _move_coordinate(previous) and _move_coordinate(tick) and (
+                tick % 24000 < previous % 24000 or tick - previous >= 24000
+            )
+            if skipped_daylight or (
+                (_move_coordinate(tick) or st.get("is_day") is True or self._world_dimension not in ("", "overworld"))
+                and not is_night_shelter_window(st)
+            ):
+                self.night_deaths_streak = 0
         prev_pos, pos = self.st.get("pos"), st.get("pos")
         if (pos != prev_pos and _move_position(pos) and _move_position(prev_pos)
                 and math.dist(pos, prev_pos) > 0.05):
             self.bump_action_epoch()
         if was_booted and (st.get("ready"), st.get("alive")) != (self.st.get("ready"), self.st.get("alive")):
             self.bump_action_epoch()
+        if self.st.get("is_sleeping") is True and st.get("is_sleeping") is False:
+            self._sleep_event_scope = None
         self.st = copy.deepcopy(st)
         self._update_support_site()
         self.status_at = time.monotonic()
@@ -456,9 +494,19 @@ class State:
                 # 若死亡刚在重启前不久发生（按墙钟 0~300s 内），按相对秒数折算进窗口以衔接崩溃恢复
                 age_s = time.time() - (ld_t_ms / 1000.0)
                 if -5.0 <= age_s <= 300.0:
-                    self._record_death(mono_ts=now_mono - max(0.0, age_s), server_t_ms=ld_t_ms)
+                    self._record_death(mono_ts=now_mono - max(0.0, age_s), server_t_ms=ld_t_ms, live=False)
                 else:
                     self._seen_death_t_ms.add(ld_t_ms)
+        if self._night_water_escape is not None:
+            scope, landed_at = self._night_water_escape
+            if scope != self.world_scope():
+                self._night_water_escape = None
+            elif (landed_at is None and alive_now and st.get("ready") is True and st.get("on_ground") is True
+                  and not any(st.get(flag) for flag in (
+                      "in_water", "submerged", "in_lava", "in_vehicle", "dimension_changing",
+                  ))):
+                self._night_water_escape = (scope, now_mono)
+                card_hit("C-435", "夜间落水后确认干地落稳，开始 120 秒禁止主动重入")
         if (
             (site := self._support_site) is not None and self._in_wall is None
             and st.get("ready") and st.get("on_ground") is True
@@ -470,6 +518,18 @@ class State:
                 self._dry_footings[-1] = (cell, now_mono)
             else:
                 self._dry_footings.append((cell, now_mono))
+
+    @_locked
+    def note_night_water_escape(self) -> None:
+        st = self.st
+        if st.get("alive", True) and not st.get("dimension_changing") and (st.get("in_water") or st.get("submerged")):
+            self._night_water_escape = (self.world_scope(), None)
+
+    @_locked
+    def night_water_reentry_locked(self) -> bool:
+        escape = self._night_water_escape
+        return bool(escape is not None and escape[0] == self.world_scope() and escape[1] is not None
+                    and time.monotonic() - escape[1] < _NIGHT_WATER_REENTRY_S)
 
     @_locked
     def set_inventory(self, inv: dict) -> None:
@@ -651,9 +711,9 @@ class State:
 
     @_locked
     def recent_dry_footings(self) -> tuple[tuple[int, int, int], ...]:
-        if self._in_wall is None:
-            return ()
-        cutoff = self._in_wall.observed_at - _FOOTING_HISTORY_S
+        """Latest dry treads, relative to suffocation onset or to the current time."""
+        before = self._in_wall.observed_at if self._in_wall is not None else time.monotonic()
+        cutoff = before - _FOOTING_HISTORY_S
         return tuple(cell for cell, at in reversed(self._dry_footings) if at >= cutoff)
 
     @_locked
@@ -767,6 +827,10 @@ class State:
         self._fire_exits_tried.add(cell)
         return True
 
+    @_locked
+    def has_live_sleep_event(self) -> bool:
+        return self._sleep_event_scope == (self.world_scope(), self.connection_epoch)
+
     def drain(self, client: Client, limit: int = 200) -> list[dict]:
         """首次启动先追平历史积压（防数小时前旧 death 误计为实时死亡），运行期每拍读一页防挤占急停额度。"""
         with self._event_fetch:
@@ -825,6 +889,11 @@ class State:
                 seq = ev.get("seq") if isinstance(ev.get("seq"), int) else None
                 raw_t = ev.get("t")
                 ev_t_ms = int(raw_t) if isinstance(raw_t, (int, float)) else None
+                if etype in ("wake", "spawn"):
+                    self._sleep_event_scope = None
+                elif (etype == "sleep" and seq is not None and seq > previous_seq
+                      and observed_scope == (self.world_scope(), self.connection_epoch)):
+                    self._sleep_event_scope = observed_scope
                 if etype == "pickup":
                     self.invalidate_inventory()
                 if etype == "death":
@@ -839,13 +908,13 @@ class State:
                     elif ev_t_ms is not None and ref_t_ms is not None:
                         age_s = max(0.0, (ref_t_ms - ev_t_ms) / 1000.0)
                         if age_s <= 300.0:
-                            self._record_death(mono_ts=now_mono - age_s, server_t_ms=ev_t_ms, seq=seq)
+                            self._record_death(mono_ts=now_mono - age_s, server_t_ms=ev_t_ms, seq=seq, live=False)
                         else:
                             if seq is not None:
                                 self._seen_death_seqs.add(seq)
                             self._seen_death_t_ms.add(ev_t_ms)
                     else:
-                        self._record_death(mono_ts=now_mono, server_t_ms=ev_t_ms, seq=seq)
+                        self._record_death(mono_ts=now_mono, server_t_ms=ev_t_ms, seq=seq, live=False)
                 elif etype == "spawn":
                     self.bump_action_epoch()
                     self.last_hurt_at = 0.0
@@ -859,6 +928,7 @@ class State:
                     self.safety_intent = None
                 elif etype in ("kicked", "disconnected"):
                     self.connection_epoch += 1
+                    self._night_water_escape = None
                     self.bump_action_epoch()
                     self._entity_evidence_since = now_mono
                     self._reset_in_wall()
@@ -990,6 +1060,15 @@ class State:
         cur_dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower()
         if s_dim and cur_dim and s_dim != cur_dim:
             return False
+        if info.get("kind") == "mine":
+            cur_pos = st.get("pos")
+            return (
+                not any(info.get(flag) for flag in ("building", "pending_cut", "retreat"))
+                and info.get("scope") == self.world_scope()
+                and _move_position(cur_pos)
+                and tuple(map(math.floor, cur_pos)) in info.get("mine_cells", ())
+                and not (0.0 < self.last_hurt_at and time.monotonic() - self.last_hurt_at <= 4.0)
+            )
         s_pos = info.get("pos")
         cur_pos = st.get("pos")
         if (
@@ -997,6 +1076,10 @@ class State:
             and isinstance(cur_pos, (list, tuple)) and len(cur_pos) >= 3
         ):
             try:
+                if info.get("departed_for_mine") and any(
+                    math.floor(float(a)) != math.floor(float(b)) for a, b in zip(s_pos[:3], cur_pos[:3])
+                ):
+                    return False
                 if math.dist(
                     (float(s_pos[0]), float(s_pos[1]), float(s_pos[2])),
                     (float(cur_pos[0]), float(cur_pos[1]), float(cur_pos[2])),
@@ -2066,7 +2149,7 @@ class Executor:
         busy_interval_s: float = 0.1,
     ) -> tuple[str, Optional[dict]]:
         """网络超时/断流后核实服务端状态：先等 busy 结束，再比对背包确认副作用是否已发生。"""
-        still_busy = False
+        still_busy = request_budget_active()  # If the timeout consumed the budget, stop without waiting for another poll.
         for _ in range(busy_polls):
             try:
                 st = self.client.status()
@@ -2223,6 +2306,7 @@ class Executor:
         verify_done: Optional[Callable[[dict[str, int], dict[str, int]], bool]] = None,
         priority: str = "normal",
         _block_pos=None,
+        _allow_respawn_bed: bool = False,
     ) -> dict:
         tid = threading.get_ident()
         with self._cond:
@@ -2247,8 +2331,13 @@ class Executor:
         attempt = 0
         self.state._begin_status_mutation()
         try:
+            bed_memo = None
             if name in ("dig", "place"):
                 block_target = tuple(map(math.floor, _block_pos)) if _move_position(_block_pos) else ()
+                if block_target and not (name == "dig" and _allow_respawn_bed):
+                    from .skills.world_memo import memo_for
+
+                    bed_memo = memo_for(self.state)
                 self._invalidate_support_cache(block_target, editing=True)
             if name in _ACTIVE_RISK_ACTIONS and (name != "move_to" or eff_priority == "emergency"):
                 self.state._wake_safety()
@@ -2259,6 +2348,11 @@ class Executor:
                 if eff_priority != "emergency" and not self.state.permits_in_wall_action():
                     card_hit("C-202", "锁存窒息时拒绝下一条普通动作")
                     raise Replan("动作被方块窒息安全意图抢占")
+                if bed_memo is not None:
+                    dim = self.state.st.get("dimension") or self.state.world_scope()[0]
+                    if bed_memo.is_respawn_bed_cell(block_target, dimension=dim):
+                        card_hit("C-800", f"{name} 拒绝改动已绑定重生床格")
+                        raise Replan(f"{name} 不得改动已绑定重生床格 {block_target}")
                 attempt += 1
                 attempt_started = time.monotonic()
                 try:
@@ -2347,7 +2441,7 @@ class Executor:
                     retryable = e.kind == RETRY and not (
                         e.code in ("timeout", "window_timeout") and attempt_elapsed >= _NO_RETRY_TIMEOUT_ELAPSED_S
                     ) and not (e.code == "window_timeout" and name in NON_IDEMPOTENT_ACTIONS)
-                    if retryable and attempt <= retries:
+                    if retryable and attempt <= retries and not request_budget_active():
                         try:
                             wait_s = self._recover_session_if_needed(e, backoff, attempt)
                         except ApiError as rec_err:
@@ -2461,15 +2555,21 @@ class Executor:
                 )):
                     del self._recent_move_stalls[key]
 
-    def dig(self, pos, collect: bool = True, *, stop_on=None, retries: int = 2) -> dict:
-        return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on),
+    def dig(
+        self, pos, collect: bool = True, *, tool: str | None = None, stop_on=None, retries: int = 2,
+        allow_respawn_bed: bool = False,
+    ) -> dict:
+        options = {} if tool is None else {"tool": tool}
+        return self.act("dig", lambda: self.client.dig(pos, collect=collect, stop_on=stop_on, **options),
+                        retries=retries, _block_pos=pos, _allow_respawn_bed=allow_respawn_bed)
+
+    def place(self, item, pos=None, *, stop_on=None, retries: int = 2) -> dict:
+        return self.act("place", lambda: self.client.place(item, pos, stop_on=stop_on),
                         retries=retries, _block_pos=pos)
 
-    def place(self, item, pos=None, *, stop_on=None) -> dict:
-        return self.act("place", lambda: self.client.place(item, pos, stop_on=stop_on), _block_pos=pos)
-
-    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None) -> dict:
-        return self.act("interact", lambda: self.client.interact(pos, entity_id, item, stop_on=stop_on))
+    def interact(self, pos=None, entity_id=None, item=None, *, stop_on=None, retries: int = 2) -> dict:
+        return self.act("interact", lambda: self.client.interact(pos, entity_id, item, stop_on=stop_on),
+                        retries=retries)
 
     def use_item(self, item, target=None, ms=None, timeout_ms=None, source=None, *, stop_on=None) -> dict:
         return self.act(
@@ -2490,13 +2590,15 @@ class Executor:
         )
 
     def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None,
-               chase=None, feedback=None, stop_on=None) -> dict:
+               chase=None, feedback=None, weapon=None, stop_on=None) -> dict:
         # 限次攻击 / 原地守点挥刀（chase=False）断流重发会多打，故不重试
         extra: dict = {}
         if chase is not None:
             extra["chase"] = chase
         if feedback is not None:
             extra["feedback"] = feedback
+        if weapon is not None:
+            extra["weapon"] = weapon
         return self.act(
             "attack",
             lambda: self.client.attack(
@@ -2534,8 +2636,9 @@ class Executor:
     def window_view(self, target, *, stop_on=None, retries: int = 2) -> dict:
         return self.act("window/view", lambda: self.client.window_view(target, stop_on=stop_on), retries=retries)
 
-    def window_act(self, target, ops, *, stop_on=None) -> dict:
-        return self.act("window/act", lambda: self.client.window_act(target, ops, stop_on=stop_on))
+    def window_act(self, target, ops, *, stop_on=None, retries: int = 2) -> dict:
+        return self.act("window/act", lambda: self.client.window_act(target, ops, stop_on=stop_on),
+                        retries=retries)
 
     def equip(self, item, slot="hand", *, stop_on=None) -> dict:
         return self.act("equip", lambda: self.client.equip(item, slot, stop_on=stop_on))
@@ -2622,6 +2725,13 @@ _VOID_LAVA = frozenset({"lava", "flowing_lava"})
 _VOID_NON_SOLID = _VOID_LAVA | {"air", "cave_air", "void_air"}
 
 
+def _sleeping_overworld(st: dict) -> bool:
+    return (st.get("is_sleeping") is True
+            and str(st.get("dimension") or "").removeprefix("minecraft:") == "overworld"
+            and st.get("ready") is True and st.get("alive") is not False
+            and _move_position(st.get("pos")))
+
+
 class SafetyMonitor:
     """唯一定时 status/events 读取者；持续危险一次抢占，软危险只发布意图。"""
 
@@ -2648,6 +2758,7 @@ class SafetyMonitor:
         self.session_error: Optional[str] = None
         self._last_err_msg: str = ""
         self._lower_melee_scan_at = -math.inf
+        self._bed_wake_at = -math.inf
         self._err_repeat: int = 0
         self._last_frame: tuple | None = None
         self._quiet_frames = 0
@@ -2672,6 +2783,7 @@ class SafetyMonitor:
             or _num_field(st, "health", 20.0) <= cfg.hp_risk
             or low_food
             or st.get("nearest_hostile")  # /status reports hostiles within 24 blocks (§3.1).
+            or _sleeping_overworld(st)
             or st.get("in_water")
             or st.get("submerged")
             or st.get("in_lava")
@@ -2975,6 +3087,46 @@ class SafetyMonitor:
         if isinstance(rows, list):
             s.record_entity_observation(scope, now, st["pos"], _MELEE_OBSERVATION_RADIUS, ("hostile",), rows)
 
+    def _wake_threatened_sleeper(self) -> Optional[dict]:
+        s = self.state
+        st = s.st
+        if not _sleeping_overworld(st):
+            self._bed_wake_at = -math.inf
+            return None
+        if time.monotonic() - self._bed_wake_at < 1.0:
+            return None
+        from .skills.sleep_safety import find_occupied_bed, observe_bed_threat, wake_and_retreat
+
+        sleeping_pos = tuple(st["pos"])
+        scope = s.world_scope(), s.connection_epoch
+        try:
+            threat = observe_bed_threat(self.client, st)
+            bed = find_occupied_bed(self.client, sleeping_pos) if threat else None
+        except ApiError as exc:
+            if exc.kind == FATAL:
+                raise
+            return None  # Don't suppress the ordinary status-based safety path.
+        if bed is None:
+            return None
+        name, dist, pos = threat
+        reason = f"卧床期间 {name} 逼近至 {dist:g} 格"
+
+        def after_stop(ex):
+            try:
+                for _ in wake_and_retreat(ex, s, sleeping_pos, scope, bed, pos):
+                    pass  # Executor records each emergency action.
+            finally:
+                end = s.st
+                if ((s.world_scope(), s.connection_epoch) == scope
+                        and end.get("ready") is True and end.get("alive") is not False):
+                    if end.get("is_sleeping") is False:
+                        self._bed_wake_at = time.monotonic()
+                    elif end.get("is_sleeping") is True:
+                        card_hit("C-1024", "尚未确认下床，下一安全轮询可继续唤醒")
+
+        self.executor.emergency(reason, after_stop)
+        return {"kind": "flee", "severity": "urgent", "why": reason, "hostile": name, "dist": dist}
+
     def tick(self, *, force_status: Optional[bool] = None) -> Optional[dict]:
         wake = self.state._take_safety_wake()
         force = (self.continuous or wake) if force_status is None else force_status
@@ -2990,7 +3142,7 @@ class SafetyMonitor:
                 at = self.state.status_at
                 pos = st.get("pos") if st.get("ready") and st.get("busy") == "move_to" else None
         # 先处理致命状态，再查支撑与事件，避免慢请求延误已观察到的岩浆/缺氧抢占。
-        hazard = self._dispatch(reconcile=False)
+        hazard = self._dispatch(reconcile=False, inspect_sleep=True)
         self._check_support()
         hazard = self._dispatch(reconcile=True) or hazard
         self._update_pacing(wake)
@@ -3011,8 +3163,14 @@ class SafetyMonitor:
             self.state.refresh_inventory(self.client)
         return hazard
 
-    def _dispatch(self, reconcile: bool = True) -> Optional[dict]:
+    def _dispatch(self, reconcile: bool = True, *, inspect_sleep: bool = False) -> Optional[dict]:
         hazards = self.safety.hazards(self.state)
+        if inspect_sleep and not any(
+            h["kind"] in ("escape_lava", "surface", "in_wall", "void_risk", "douse") and h["severity"] == "urgent"
+            for h in hazards
+        ):
+            if (wake_hazard := self._wake_threatened_sleeper()) is not None:
+                return wake_hazard
         for hazard in hazards:
             if (
                 hazard["kind"] == "heal"

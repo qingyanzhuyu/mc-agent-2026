@@ -25,6 +25,7 @@ from mcagent.skills.base import rec
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.scout_recovery import SCOUT_EXIT_LIMIT
 from mcagent.skills.survey import SurveyIsland
+from mcagent.skills.world_memo import memo_for
 
 
 class _FakeClock:
@@ -221,7 +222,7 @@ class CooldownStateMachineTests(unittest.TestCase):
                 self.assertEqual(observed_delays, expected_seq)
                 self.assertEqual(clock.sleeps, [0.5] if duration < 1.0 else [])
 
-    def test_physical_escape_interrupts_keep_only_ordinary_cooldown(self) -> None:
+    def test_fast_physical_escape_interrupts_bypass_retry_delay(self) -> None:
         for hazard, intent, error_code, expect_backoff in (
             ({"submerged": True, "oxygen": -1}, "surface", "interrupted", False),
             ({"submerged": True}, "surface", "interrupted", False),
@@ -246,10 +247,39 @@ class CooldownStateMachineTests(unittest.TestCase):
                         state.set_status({**state.st, **hazard, "health": hp})
                         escape = EmergencyEscape(intent=intent)
                         delay = loop._finish_skill_attempt(escape, "replan", error_code, 0.8)
-                        self.assertTrue(escape.is_cooling(state))
-                        clock.advance(escape.cooldown_s)
+                        self.assertFalse(escape.is_cooling(state))
                     self.assertEqual(delay, 0.5 if expect_backoff else 0.0)
-                    self.assertEqual(escape.is_cooling(state), expect_backoff)
+                    self.assertFalse(escape.is_cooling(state))
+
+    def test_instant_flee_failures_leave_escape_available_and_offer_one_scout(self) -> None:
+        clock = _FakeClock()
+        client = _StubClient()
+        state = _make_state()
+        state.set_status({
+            **state.st, "health": 1.0,
+            "nearest_hostile": {"id": 7, "name": "zombie", "dist": 4.7, "pos": [-4.7, 64.0, 0.0]},
+        })
+        state.set_safety_intent({"kind": "flee"})
+        planner = CampaignPlanner(strategy="legacy",
+                                  registry={"emergency_escape": EmergencyEscape, "scout_island": ScoutIsland})
+        loop = MainLoop(client, state, _StubExecutor(client), planner, clock=clock, log=lambda *_: None)
+        reason = "脱离未完成：敌对生物仍处于近战威胁距离，水平位移不足 0.35m"
+        with _patch_clock(clock):
+            for attempt in range(4):
+                escape = EmergencyEscape(intent="flee")
+                try:
+                    raise Replan(reason)
+                except Replan as error:
+                    delay = loop._finish_skill_attempt(escape, "replan", "replan", 0.0, error_msg=str(error))
+                self.assertFalse(escape.is_cooling(state))
+                self.assertEqual(delay, 0.5 if attempt >= 2 else 0.0)
+                if attempt < 3:
+                    expected = "scout_island" if attempt == 2 else "emergency_escape"
+                    self.assertEqual(planner.rules._choose_safety_escape(state).skill.name, expected)
+                    self.assertEqual(planner.rules._choose_safety_escape(state).skill.name, "emergency_escape")
+            # An unavailable scout must not keep the emergency skill out of dispatch.
+            del planner.registry["scout_island"]
+            self.assertEqual(planner.rules._choose_safety_escape(state).skill.name, "emergency_escape")
 
     # ------------------------------------------------------------------
     # 2. 同位冷却空转 3 层状态机：local_retry -> relocate -> goal_abandoned -> goal_b
@@ -525,15 +555,10 @@ class CooldownStateMachineTests(unittest.TestCase):
 
                 if explorers == (ScoutIsland, SurveyIsland):
                     with _patch_clock(clock):
-                        for wait in (
-                            {"is_day": False, "time_of_day": 14000},
-                            {"is_sleeping": True},
-                        ):
-                            with self.subTest(wait=wait):
-                                state.set_status({**client.status(), **wait})
-                                decision = planner.rules.choose(state)
-                                self.assertIsNone(decision.skill)
-                                self.assertFalse(decision.env_stalled)
+                        state.set_status({**client.status(), "is_day": False, "time_of_day": 14000})
+                        decision = planner.rules.choose(state)
+                        self.assertIsNone(decision.skill)
+                        self.assertFalse(decision.env_stalled)
 
                         state.set_status(client.status())
                         state.set_sealed_shelter({"pos": state.pos, "cap": [0, 66, 0], "dim": "overworld"})
@@ -541,6 +566,8 @@ class CooldownStateMachineTests(unittest.TestCase):
                         self.assertIsNone(decision.skill)
                         self.assertFalse(decision.env_stalled)
                         state.set_sealed_shelter(None)
+                    # A daytime stale sleep flag must not suppress environment stall recovery.
+                    state.set_status({**client.status(), "is_sleeping": True})
 
                 planner.rules._idle_unstick_since = cell, started - 50
 
@@ -564,6 +591,116 @@ class CooldownStateMachineTests(unittest.TestCase):
                     self.assertNotIn(gid, planner.rules._abandoned_goals)
                     self.assertLess(suspension.suspended_at - started, 2)
                     self.assertEqual(state.count("emerald"), 1)
+
+    def test_ranked_goal_cross_chunk_scout_limit_switches_to_side_goal(self) -> None:
+        scouts = []
+        stalls = []
+
+        class _CrossChunkScout(ScoutIsland):
+            def run(self, ex, st):
+                scouts.append(self.args["radius"])
+                ex.client.pos[0] += 36
+                st.set_status(ex.client.status())
+                memo_for(st).record_landmark("unrelated_ruin", ex.client.pos)
+                yield rec("move_to")
+
+        class _Unavailable(Skill):
+            name = "unavailable_goal"
+            goal = "act:unavailable_goal"
+
+            def can_start(self, state):
+                return False
+
+        class _SideWork(Skill):
+            name = "side_work"
+            goal = "act:side_work"
+
+            def run(self, ex, st):
+                ex.client.items["emerald"] = 1
+                st.invalidate_inventory()
+                yield rec("collect")
+
+        class _WatchPlanner(_TwoGoalSwitchPlanner):
+            def select(self, state, recent_failures):
+                decision = super().select(state, recent_failures)
+                if decision.env_stalled:
+                    stalls.append((decision.blocked_goal_id, decision.skill))
+                return decision
+
+        blocked = GoalSpec(id="deflect_arrow", title="反弹箭矢", tier="T1", score=5,
+                           skill=_Unavailable.name, done_items=("arrow>=1",), stage="graduated")
+        side = GoalSpec(id="side_work", title="支线", tier="T1", score=5,
+                        skill=_SideWork.name, done_items=("emerald>=1",), stage="graduated")
+        clock = _FakeClock()
+        client = _StubClient()
+        client.items["stone_pickaxe"] = 1
+        state = _make_state()
+        state.set_inventory(client.inventory())
+        planner = _WatchPlanner(
+            goal_a=blocked, goal_b=side, strategy="legacy", clock=clock,
+            registry={cls.name: cls for cls in (_CrossChunkScout, _Unavailable, _SideWork)},
+        )
+        cfg = LoopConfig(idle_sleep_s=1, max_seconds=20, max_steps=12, target_goal=side.id,
+                         stop_on_goal=True, enable_monitor=False, enable_roadside_scan=False)
+        loop = MainLoop(client, state, _StubExecutor(client), planner, config=cfg,
+                        log=lambda *_: None, sleep=clock.sleep, clock=clock)
+        with _patch_clock(clock):
+            result = loop.run()
+
+        self.assertEqual(scouts, [36] * 6)
+        self.assertTrue(stalls)
+        self.assertTrue(all(stall == (blocked.id, None) for stall in stalls))
+        self.assertEqual(loop.failure_escalations, ["goal_abandoned"])
+        self.assertEqual(result.stop_reason, "goal_reached")
+
+    def test_ranked_goal_scout_budget_only_reopens_for_own_attempt_or_completion(self) -> None:
+        class _Supply(Skill):
+            name = "goal_supply"
+            goal = "acq:lapis"
+
+            def can_start(self, state):
+                return state.count("redstone") > 0
+
+        goal = GoalSpec(
+            id="needs_lapis", title="目标", tier="T1", score=5, skill="not_registered",
+            prereq_items=("lapis_lazuli>=1",), done_items=("emerald>=1",), stage="graduated",
+            gather_fallbacks=(("lapis_lazuli>=1", _Supply.name, ()),),
+        )
+        for event in ("proposed", "started", "achieved"):
+            with self.subTest(event=event):
+                clock = _FakeClock()
+                client = _StubClient()
+                state = _make_state()
+                planner = RulePlanner(
+                    registry={cls.name: cls for cls in (ScoutIsland, _Supply)}, ledger=(goal,), clock=clock,
+                )
+
+                def choose_at_chunk(x):
+                    client.pos[0] = x
+                    state.set_status(client.status())
+                    state.set_inventory(client.inventory())
+                    return planner.choose(state)
+
+                for i in range(6):
+                    memo_for(state).record_landmark("unrelated_ruin", (36 * i, 64, 0))
+                    self.assertIsInstance(choose_at_chunk(36 * i).skill, ScoutIsland)
+                self.assertTrue(choose_at_chunk(216).env_stalled)
+
+                if event == "achieved":
+                    client.items["emerald"] = 1
+                    self.assertIsNone(choose_at_chunk(216).blocked_goal_id)
+                else:
+                    client.items["redstone"] = 1
+                    supply = choose_at_chunk(216)
+                    self.assertIsInstance(supply.skill, _Supply, supply.reason)
+                    if event == "started":
+                        planner.record_goal_skill_start(supply)
+                client.items.clear()
+                after = choose_at_chunk(252)
+                if event == "proposed":
+                    self.assertTrue(after.env_stalled)
+                else:
+                    self.assertIsInstance(after.skill, ScoutIsland, after.reason)
 
     def test_environment_stall_preserves_shelter_wait_and_ready_local_unstick(self) -> None:
         clock = _FakeClock()
@@ -707,6 +844,7 @@ class CooldownStateMachineTests(unittest.TestCase):
             cooldown_s = 1.0
 
             def run(self, _ex, _st):
+                clock.advance(1.0)
                 yield rec("escape")
 
             def verify_done(self, st, before_counts):
@@ -738,7 +876,7 @@ class CooldownStateMachineTests(unittest.TestCase):
         self.assertEqual(scouts, ["flee"])
         self.assertIsNone(state.safety_intent)
 
-    def test_tier2_relocate_falls_back_to_emergency_escape_when_no_scout(self) -> None:
+    def test_tier2_skips_flee_without_scout_or_threat_and_switches_goals(self) -> None:
         clock = _FakeClock()
         client = _StubClient(pos=(0.0, 64.0, 0.0))
         state = _make_state(pos=(0.0, 64.0, 0.0))
@@ -764,8 +902,7 @@ class CooldownStateMachineTests(unittest.TestCase):
 
             def run(self, _ex, _state):
                 counts["escape"] += 1
-                yield rec("escape", {"n": counts["escape"]})
-                # 无实质脱困进展，应保留 Tier 2 状态并在冷却空转后进入 Tier 3。
+                yield rec("escape")
 
         class _WinB(Skill):
             name = "win_b"
@@ -803,7 +940,7 @@ class CooldownStateMachineTests(unittest.TestCase):
 
         self.assertEqual(res.stop_reason, "goal_reached")
         self.assertEqual(loop.failure_escalations, ["local_retry", "relocate", "goal_abandoned"])
-        self.assertEqual(counts["escape"], 1)
+        self.assertEqual(counts["escape"], 0)
         self.assertEqual(counts["win_b"], 1)
         self.assertLess(clock.total_slept, 10.0)
 

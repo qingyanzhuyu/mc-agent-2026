@@ -12,7 +12,6 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from . import nav
 from .base import Skill, failure, rec
 from .field import scan_blocks, scan_entities
-from .interaction import _clear_posture
 from .items import NAV_FAIL_CODES, SkillTerrain, bare, is_safe_solid_floor, standing_cells, total_placeable
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import refresh_inventory
@@ -20,6 +19,13 @@ from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, block_center,
     can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos,
+)
+from .t_common import (
+    equip_hand_if_needed as _equip_hand,
+    inv_names as _inv_names,
+    is_preemption as _is_preemption,
+    portal_skill_dim as _dim,
+    reset_posture as _reset_posture,
 )
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
@@ -63,11 +69,6 @@ _BIOME_LANDMARKS: dict[str, str] = {
     "temperate": "|".join(sorted(_TEMPERATE_BIOMES)),
 }
 
-def _dim(src: Any) -> str:
-    raw = src.get("dimension") if isinstance(src, Mapping) else (getattr(src, "st", None) or {}).get("dimension")
-    n = bare(raw).strip().lower()
-    return "the_end" if n in ("the_end", "end") else ("the_nether" if n in ("the_nether", "nether") else (n or "overworld"))
-
 def _biome_temp(dim: str, biome: str) -> str:
     d, b = bare(dim).strip().lower(), bare(biome).strip().lower()
     return "cold" if (d in ("the_end", "end") or b in _COLD_BIOMES) else ("warm" if (d in ("the_nether", "nether") or b in _WARM_BIOMES) else "temperate")
@@ -79,16 +80,6 @@ def _is_empty_bag(state: State) -> bool:
     extras = (*(armor.values() if isinstance(armor, dict) else ()), inv.get("held"), inv.get("offhand"))
     return not any(isinstance(eq, dict) and eq.get("name") and int(eq.get("count", 1)) > 0 for eq in extras)
 
-def _is_preemption(exc: BaseException) -> bool: return failure(exc)[0] in ("replan", "interrupted") or "抢占" in str(exc)
-
-def _inv_names(state: State) -> list[str]:
-    inv, out, seen = state.inventory or {}, [], set()
-    for row in (*(inv.get("items") or ()), inv.get("held"), inv.get("offhand")):
-        if isinstance(row, Mapping) and (n := bare(row.get("name"))) and n not in seen:
-            seen.add(n)
-            out.append(n)
-    return out
-
 def _pick_weapon(state: State) -> tuple[str, str] | None:
     melee = next((w for w in _MELEE_WEAPONS if state.count(w) >= 1), None) or next(
         (n for n in _inv_names(state) if state.count(n) >= 1 and (n.endswith(("_sword", "_axe")) or n == "mace")), None
@@ -98,16 +89,6 @@ def _pick_weapon(state: State) -> tuple[str, str] | None:
     if state.count("arrow") < 1:
         return None
     return next(((r, "ranged") for r in ("crossbow", "bow") if state.count(r) >= 1), None)
-
-def _reset_posture(ex: Executor, state: State, *, force: bool = False) -> None:
-    st = state.st or {}
-    if force or st.get("sneaking") or st.get("blocking"):
-        try:
-            _clear_posture(ex, state, sneak=False, shield=False)
-            if isinstance(state.st, dict):
-                state.st.update(sneaking=False, blocking=False)
-        except Exception:
-            pass
 
 def _scan_ready(ex: Executor, state: State, types: Any, radius: int, *, entity: bool = False, limit: int = 16, skill: str = "") -> list[dict]:
     scan = scan_entities(ex, state, types, radius=radius) if entity else scan_blocks(ex, state, types, radius=radius, limit=limit, skill_name=skill)
@@ -255,11 +236,6 @@ def _is_small_magma_cube(ent: Mapping[str, Any]) -> bool:
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             return float(raw) <= 2.0
     return True
-
-def _equip_hand(ex: Executor, state: State, item: str) -> Generator[dict, None, None]:
-    held = (state.inventory or {}).get("held") or (state.st or {}).get("held") or {}
-    if bare(held.get("name")) != bare(item):
-        yield rec("equip", ex.equip(bare(item), "hand"), item=bare(item), slot="hand")
 
 def _is_adv_done(adv_snap: Any, adv_id: str) -> bool:
     if not isinstance(adv_snap, Mapping):

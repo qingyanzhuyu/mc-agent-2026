@@ -4,13 +4,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from mcagent.loop.starter_skills import ScoutIsland, _scout_anchor_cluster, reset_world_memo
-from mcagent.runtime import EnvBlocked
-from mcagent.skills.survey import _pick_sector_waypoint
+from mcagent.loop.starter_skills import ScoutIsland, VISITED_ANCHORS, _scout_anchor_cluster, reset_world_memo
+from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills import make
+from mcagent.skills.scout_breakout import ScoutBreakout
+from mcagent.skills.survey import SurveyIsland, _pick_sector_waypoint, survey_sector
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from tests.test_stage2_survey import _SurveyGridWorld
+from tests.test_world_memo_skills import MemoSkillWorld
 
 
 class _BatchSurveyWorld(_SurveyGridWorld):
@@ -108,6 +111,57 @@ class SurveyAndScoutBiomeTests(unittest.TestCase):
         drive(ScoutIsland(), ex, state)
         self.assertEqual(world.move_calls, [[8.5, 99, 0.5]])
 
+    def test_scout_retries_land_anchor_if_range_stops_on_canopy(self):
+        class RangeStopWorld(_SurveyGridWorld):
+            def move_to(self, x=None, z=None, *, pos=None, rng=1, **kwargs):
+                if pos == [10.5, 78, 0.5] and rng >= 1:
+                    pos = [9.5, 78, 0.5]
+                return super().move_to(x, z, pos=pos, rng=rng, **kwargs)
+
+        world = RangeStopWorld(pos=(0.5, 78, 0.5), biome="dark_forest", blocks={
+            (0, 77, 0): "grass_block", (10, 77, 0): "grass_block",
+            (9, 77, 0): "dark_oak_leaves", (6, 77, 0): "grass_block",
+        })
+        ex, state = world.session()
+        drive(ScoutIsland(radius=16), ex, state)
+        self.assertEqual(world.move_calls, [[9.5, 78, 0.5], [6.5, 78, 0.5]])
+
+    def test_scout_short_descent_prefers_grass_over_lower_canopy_step(self):
+        world = _SurveyGridWorld(pos=(0.5, 78, 0.5), biome="dark_forest", blocks={
+            (0, 77, 0): "dark_oak_leaves", (0, 74, 1): "dark_oak_leaves",
+            (1, 76, 0): "grass_block",
+        })
+        ex, state = world.session()
+        drive(ScoutIsland(radius=16), ex, state)
+        self.assertEqual(world.move_calls, [[1.5, 77, 0.5]])
+
+    def test_survey_prefers_even_expanded_height_grass_over_tree_support(self):
+        for tree in ("dark_oak_leaves", "dark_oak_log"):
+            for grass_x, grass_y in ((8, 76), (16, 72), (None, None)):
+                with self.subTest(tree=tree, grass_x=grass_x, grass_y=grass_y):
+                    blocks = {(0, 76, 0): "grass_block", (16, 77, 0): tree}
+                    if grass_x is not None:
+                        blocks[grass_x, grass_y, 0] = "grass_block"
+                    world = _BatchSurveyWorld(
+                        pos=(0.5, 77, 0.5), blocks=blocks, biome="dark_forest",
+                    )
+                    ex, state = world.session()
+                    drive(SurveyIsland(sectors=1, radius=16), ex, state)
+                    expected = [grass_x + 0.5, grass_y + 1, 0.5] if grass_x is not None else [16.5, 78, 0.5]
+                    self.assertEqual(world.move_calls, [expected])
+
+    def test_survey_radar_canopy_does_not_outrank_sector_ground(self):
+        for has_grass in (True, False):
+            with self.subTest(has_grass=has_grass):
+                blocks = {(0, 76, 0): "grass_block", (0, 77, 16): "dark_oak_leaves"}
+                if has_grass:
+                    blocks[16, 76, 0] = "grass_block"
+                world = _SurveyGridWorld(pos=(0.5, 77, 0.5), blocks=blocks, biome="dark_forest")
+                ex, state = world.session()
+                memo_for(state).record_landmark("village", (0, 78, 32), meta={"radar": True})
+                drive(SurveyIsland(sectors=1, radius=16), ex, state)
+                self.assertEqual(world.move_calls, [[16.5, 77, 0.5] if has_grass else [0.5, 78, 16.5]])
+
     def test_survey_finds_canyon_landing_and_removes_stale_edge(self):
         world = _BatchSurveyWorld(pos=(0.5, 102, 0.5), blocks={
             (0, 101, 0): "terracotta", (8, 84, 0): "red_sand",
@@ -171,3 +225,130 @@ class SurveyAndScoutBiomeTests(unittest.TestCase):
         self.assertEqual(old.void_edges(dimension="the_nether"), [(12, 0)])
         old.prune_void_edges_near((34, 0))
         self.assertEqual(old.void_edges(), [])
+
+
+class ScoutBreakoutTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def _block_wood(self, ex, state):
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "exposed_log")
+
+    def test_survey_does_not_follow_spawn_or_radar_back_during_breakout(self):
+        origin = (0.5, 77, -48.5)
+        radar_floor = (0, 76, -33)
+        sector_floor = (5, 76, -34)
+        for heading, forward, prefer_radar, landing in (
+            (270, (0, 76, -65), True, (0, 76, -65)),
+            (270, (8, 76, -63), True, (8, 76, -63)),
+            (270, None, True, None),
+            (270, None, False, None),
+            (0, (16, 76, -49), True, (16, 76, -49)),
+            (None, None, True, radar_floor),
+            (None, None, False, sector_floor),
+        ):
+            with self.subTest(heading=heading, forward=forward, prefer_radar=prefer_radar):
+                blocks = dict.fromkeys(((0, 76, -49), radar_floor, sector_floor), "grass_block")
+                if forward is not None:
+                    blocks[forward] = "grass_block"
+                world = _SurveyGridWorld(pos=origin, blocks=blocks)
+                ex, state = world.session()
+                memo = memo_for(state)
+                spawn = memo.set_spawn((0.5, 77, 0.5))
+                memo.record_landmark("village", (0, 78, -16), meta={"radar": True})
+                memo.set_scout_breakout(ScoutBreakout(heading), dimension="overworld")
+
+                drive(survey_sector(ex, state, radius=16, ring_radius=16, anchor=spawn,
+                                    prefer_radar=prefer_radar), ex, state)
+
+                expected = [] if landing is None else [[landing[0] + 0.5, 77, landing[2] + 0.5]]
+                self.assertEqual(world.move_calls, expected)
+
+    def test_keeps_heading_past_150_blocks_and_releases_on_first_log(self):
+        world = MemoSkillWorld(blocks={
+            **{(x, 63, 0): "red_sand" for x in range(0, 195)},
+            **{(x, 64, 0): "terracotta" for x in range(-26, 0)},
+            **{(44, 63, z): "grass_block" for z in range(1, 27)},
+            (190, 64, 0): "oak_log",
+        })
+        ex, state = world.session()
+        memo_for(state).set_spawn(state.pos)
+        self._block_wood(ex, state)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            for hop in range(20):
+                before = state.pos[0]
+                # History favors the side branch and would penalize the locked corridor.
+                VISITED_ANCHORS.extend((before + d, 0.5) for d in range(1, 22))
+                drive(make("scout_island"), ex, state)
+                memo = memo_for(state)
+                if memo.query("wood"):
+                    self.assertGreaterEqual(before - 0.5, 150)
+                    self.assertIsNone(memo.get_scout_breakout(dimension="overworld"))
+                    break
+                self.assertGreater(state.pos[0], before)
+                self.assertEqual(state.pos[2], 0.5)
+                self.assertEqual(memo.get_scout_breakout(dimension="overworld").heading, 0)
+                if hop == 3:
+                    memo.save_checkpoint(path)
+                    reset_world_memo()
+                    ex, state = world.session()
+                    memo = memo_for(state)
+                    self.assertTrue(memo.load_checkpoint(path))
+                    self.assertEqual(memo.get_scout_breakout(dimension="overworld").heading, 0)
+            else:
+                self.fail("scouting never found the oak log")
+        drive(make("gather_wood", {"count": 1}), ex, state)
+        self.assertEqual(state.count("oak_log"), 1)
+
+    def test_third_blocked_hop_rotates_after_checkpoint_restore(self):
+        world = MemoSkillWorld(
+            blocks={(x, 63, z): "grass_block" for x, z in [(0, 0), (11, 0), (8, 0), (4, 8)]},
+            move_failures={(x + 0.5, 64, 0.5): "path_not_found" for x in (11, 8, 6)},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_spawn(state.pos)
+        self._block_wood(ex, state)
+        with self.assertRaises(Replan):
+            drive(make("scout_island"), ex, state)
+        self.assertEqual(
+            [d["pos"] for op, d in world.calls if op == "move_to"],
+            [[11.5, 64, 0.5], [8.5, 64, 0.5]],
+        )
+        breakout = memo.get_scout_breakout(dimension="overworld")
+        self.assertEqual((breakout.heading, breakout.blocked_hops), (0, 2))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            memo.save_checkpoint(path)
+            ex, state = world.session()
+            memo = memo_for(state)
+            self.assertTrue(memo.load_checkpoint(path))
+        # Previously tried stands are now flooded; only one forward stand remains.
+        world.blocks.update({(11, 63, 0): "water", (8, 63, 0): "water", (6, 63, 0): "grass_block"})
+        world.calls.clear()
+        with self.assertRaises(Replan):
+            drive(make("scout_island"), ex, state)
+        self.assertEqual([d["pos"] for op, d in world.calls if op == "move_to"], [[6.5, 64, 0.5]])
+        self.assertEqual(memo.get_scout_breakout(dimension="overworld").heading, 60)
+        drive(make("scout_island"), ex, state)
+        self.assertEqual(state.pos, [4.5, 64, 8.5])
+        self.assertEqual(memo.get_scout_breakout(dimension="overworld").blocked_hops, 0)
+
+    def test_village_radar_releases_lock_without_a_log_observation(self):
+        world = MemoSkillWorld(blocks={(x, 63, 0): "grass_block" for x in range(33)})
+        ex, state = world.session()
+        self._block_wood(ex, state)
+        drive(make("scout_island"), ex, state)
+        memo = memo_for(state)
+        self.assertIsNotNone(memo.get_scout_breakout(dimension="overworld"))
+        memo.ingest_find_blocks(
+            {"blocks": [{"name": "hay_block", "pos": [95, 63, 0]}]},
+            radar_tags={"hay_block": ("village",)},
+        )
+        drive(make("scout_island"), ex, state)
+        self.assertFalse(memo.query("wood"))
+        self.assertIsNone(memo.get_scout_breakout(dimension="overworld"))

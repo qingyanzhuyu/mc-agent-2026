@@ -51,13 +51,13 @@ class MaterialVariantTests(unittest.TestCase):
                 self.assertEqual(world.blocks[(1, 63, 0)], item)
                 self.assertFalse(world.st["sneaking"])
 
-    def test_copper_pickaxe_unlocks_iron_mining_without_giving_pickaxe_score(self):
+    def test_copper_pickaxe_satisfies_upgrade_tools_but_not_iron_tools(self):
         world = GridWorld(items={"copper_pickaxe": 1, "furnace": 1})
         _, state = world.session()
         self.assertTrue(check_item_expr(state, "@stone_plus_pickaxe>=1"))
         self.assertFalse(check_item_expr(state, "@iron_plus_pickaxe>=1"))
         self.assertTrue(is_prereq_satisfied(GOAL_MAP["upgrade_tools"], state))
-        self.assertFalse(is_goal_achieved(GOAL_MAP["upgrade_tools"], state))
+        self.assertTrue(is_goal_achieved(GOAL_MAP["upgrade_tools"], state))
         self.assertFalse(is_goal_achieved(GOAL_MAP["iron_tools"], state))
 
         active = resolve_active_goals(GOALS, target_goal="smelt_iron")

@@ -1,16 +1,25 @@
 """Offline regressions for first-iron food gating and night gear priorities."""
+import time
 import unittest
 from unittest.mock import patch
 
-from mcagent.loop.goals import GOALS, GOAL_STAGES
+from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.goals import FIRST_IRON_GOALS, GOALS, GOAL_MAP, GOAL_STAGES
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
+from mcagent.planner.objective import Objective
 from mcagent.planner.skill_choice import validate_choice
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import REGISTRY, base, make
+from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.survival_farm import PlantSeed
+from mcagent.skills.survival_food import GatherFood
+from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
+from test_day1_wool_bed import WoolWorld
+from test_sprint1_survival_food import FoodWorld
 
 
 class FoodAndNightIronTests(unittest.TestCase):
@@ -33,10 +42,126 @@ class FoodAndNightIronTests(unittest.TestCase):
         for key, value in args.items():
             self.assertEqual(decision.skill.args[key], value, decision.reason)
 
+    @staticmethod
+    def update_durable_iron_pick_inventory(world, state):
+        inv = world.inventory()
+        next(item for item in inv["items"] if item["name"] == "iron_pickaxe")["durability"] = [250, 250]
+        state.set_inventory(inv)
+
+    def test_sleep_wait_expires_without_rearming_until_status_clears(self):
+        world = FoodWorld(blocks={(1, 64, 0): "white_bed"}, items={"bread": 1},
+                          is_day=False, time_of_day=14000, is_sleeping=True, food=8)
+        _, state = world.session()
+        rules = RulePlanner(clock=lambda: self.now, station_client=world)
+        self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+        self.now = 19.9
+        self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+        self.now = 20
+        self.assert_dispatch(rules.choose(state), "eat_food")
+        self.now = 150
+        self.assert_dispatch(rules.choose(state), "eat_food")
+        state.set_status({**world.status(), "is_sleeping": False})
+        self.assert_dispatch(rules.choose(state), "eat_food")
+        state.set_status(world.status())
+        self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+
+    def test_sleep_wait_rejects_true_flag_without_nearby_bed_or_after_dawn(self):
+        for tick, beds in (
+            (14000, {}),
+            (14000, {(5, 64, 0): "white_bed"}),
+            (1000, {(1, 64, 0): "white_bed"}),
+        ):
+            with self.subTest(tick=tick, beds=beds):
+                world = FoodWorld(blocks=beds, items={"bread": 1, "white_bed": 1}, food=8,
+                                  is_day=tick == 1000, time_of_day=tick, is_sleeping=True)
+                _, state = world.session()
+                self.assert_dispatch(RulePlanner(station_client=world).choose(state), "eat_food")
+
+    def test_sleep_wait_rejects_cumulative_two_block_displacement_even_near_bed(self):
+        world = FoodWorld(blocks={(1, 64, 0): "white_bed"}, items={"bread": 1},
+                          is_day=False, time_of_day=14000, is_sleeping=True, food=8)
+        _, state = world.session()
+        rules = RulePlanner(clock=lambda: self.now, station_client=world)
+        self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+        for x in (1.0, 2.0):
+            world.st["pos"][0] = x
+            state.set_status(world.status())
+            self.assertEqual(rules.choose(state).reason, "已入睡，等服务端唤醒")
+        for x in (2.5, 0.5):
+            world.st["pos"][0] = x
+            state.set_status(world.status())
+            self.assert_dispatch(rules.choose(state), "eat_food")
+
+    def test_live_sleep_event_prevents_shelter_dispatch_until_wake(self):
+        world = FoodWorld(is_day=False, time_of_day=16000, is_sleeping=False, health=13)
+        _, state = world.session()
+        rules = RulePlanner(registry={"night_shelter": REGISTRY["night_shelter"]}, station_client=world,
+                            clock=lambda: self.now)
+        self.assert_dispatch(rules.choose(state), "night_shelter")
+        state.drain(world)
+        world.st["is_sleeping"] = True  # No nearby bed: the reported position may have drifted.
+        state.set_status(world.status())
+        with patch.object(world, "events", return_value={"events": [{"type": "sleep", "seq": 1}], "last_seq": 1}):
+            state.drain(world)
+        for self.now in (0, 20, 150):
+            decision = rules.choose(state)
+            self.assertIsNone(decision.skill, decision.reason)
+            self.assertEqual(decision.reason, "已入睡，等服务端唤醒")
+
+        # The newer wake event invalidates the sleep evidence even if status still lags.
+        with patch.object(world, "events", return_value={"events": [{"type": "wake", "seq": 2}], "last_seq": 2}):
+            state.drain(world)
+        self.assert_dispatch(rules.choose(state), "night_shelter")
+
+    def test_prior_session_sleep_event_does_not_suspend_new_session(self):
+        world = FoodWorld(is_day=False, time_of_day=16000, is_sleeping=True, health=13)
+        _, state = world.session()
+        rules = RulePlanner(registry={"night_shelter": REGISTRY["night_shelter"]}, station_client=world,
+                            clock=lambda: self.now)
+        state.drain(world)
+        for seq, kind, expected in ((1, "sleep", None), (2, "disconnected", "night_shelter")):
+            with patch.object(world, "events", return_value={"events": [{"type": kind, "seq": seq}], "last_seq": seq}):
+                state.drain(world)
+            selected = rules.choose(state).skill
+            self.assertEqual(selected.name if selected else None, expected)
+
+    def test_loop_uses_bed_receipt_to_distinguish_confirmation_from_stale_flag(self):
+        class ReceiptWorld(WoolWorld):
+            def wait_ready(self, timeout):
+                return self.status()
+
+            def interact(self, pos=None, entity_id=None, item=None, **kwargs):
+                self.st["is_sleeping"] = True
+                if slept:
+                    self.slept = True
+                return {"slept": slept}
+
+            def find_blocks(self, types=None, radius=16, limit=20, **kwargs):
+                if slept and self.slept and types and "white_bed" in types:
+                    # A fresh success receipt is sufficient even without a confirming scan.
+                    return {"blocks": []}
+                return super().find_blocks(types=types, radius=radius, limit=limit, **kwargs)
+
+        for slept in (False, True):
+            with self.subTest(slept=slept), patch.dict(base._COOLDOWN, clear=True):
+                world = ReceiptWorld(blocks={(2, 64, 0): "white_bed", (3, 64, 0): "white_bed"},
+                                     is_day=False, time_of_day=14000)
+                ex, state = world.session()
+                memo_for(state).record_station("white_bed", (2, 64, 0), dimension="overworld")
+                goal = "sleep_in_bed"
+                planner = CampaignPlanner(strategy="rule", target_goal=goal, clock=lambda: self.now)
+                config = LoopConfig(target_goal=goal, idle_sleep_s=0, max_seconds=5,
+                                    enable_monitor=False, enable_mob_relog=False)
+                result = MainLoop(world, state, ex, planner, config=config, log=lambda *_: None,
+                                  sleep=lambda _: None, clock=lambda: self.now).run()
+                self.assertEqual(ex.acts.count("interact"), 1)
+                self.assertEqual(result.skills_replan, int(not slept))
+                self.assertEqual(result.stop_reason == "idle:已入睡，等服务端唤醒", slept, result.stop_reason)
+
     def test_proactive_side_work_resumes_as_soon_as_the_first_pick_is_held(self):
         for name, stock, status in (
             ("gather_food", {"stone_sword": 1, "beef": 2, "coal": 1, "furnace": 1},
-             {"food": 12, "health": 14}),
+             {"food": 18, "health": 14}),
             ("build_spawn_shelter", {"cobblestone": 48, "shield": 1}, {}),
             ("survey_island", {"stone_sword": 1, "shield": 1, "cooked_beef": 10}, {}),
             ("gather_wood", {"white_wool": 3}, {}),
@@ -58,7 +183,7 @@ class FoodAndNightIronTests(unittest.TestCase):
     def test_first_pick_keeps_urgent_survival_and_ready_sleep(self):
         for items, status, expected in (
             ({"white_bed": 1}, {"is_day": False, "time_of_day": 12600}, "sleep_in_bed"),
-            ({"white_wool": 3, "oak_log": 2}, {"is_day": False, "time_of_day": 12600}, "sleep_in_bed"),
+            ({"white_wool": 3, "oak_log": 2}, {"is_day": False, "time_of_day": 12600, "armor_points": 3}, "sleep_in_bed"),
             ({"bread": 1}, {"is_day": True, "food": 8}, "eat_food"),
             ({}, {"is_day": False, "time_of_day": 16000,
                   "nearest_hostile": {"name": "zombie", "dist": 10}}, "night_shelter"),
@@ -79,13 +204,13 @@ class FoodAndNightIronTests(unittest.TestCase):
                 world = self.ready_stone_world(shield=1, **stock)
                 world.st.update(is_day=False, time_of_day=12600)
                 _, state = world.session()
-                self.assert_dispatch(RulePlanner(gate_first_iron=True).choose(state), "smelt_iron")
+                self.assert_dispatch(RulePlanner(gate_first_iron=True).choose(state), "night_shelter")
 
-    def test_first_pick_food_and_health_cutoffs_are_inclusive(self):
+    def test_food_recovery_threshold_takes_priority_over_first_pick(self):
         for food, hp, name in (
-            (12, 14, None),
-            (11, 14, "gather_food"),
-            (12, 13, "gather_food"),
+            (18, 14, None),
+            (17, 14, "eat_food"),
+            (18, 13, "gather_food"),
         ):
             with self.subTest(food=food, hp=hp):
                 world = self.ready_stone_world(beef=2, coal=1)
@@ -97,8 +222,40 @@ class FoodAndNightIronTests(unittest.TestCase):
                 else:
                     self.assert_dispatch(decision, name)
 
+    def test_at_low_water_reserve_does_not_leave_the_main_line_to_forage(self):
+        planner = RulePlanner(min_verified="offline")
+        world = FoodWorld(items={"cooked_beef": 2, "stone_sword": 1}, food=18, health=13)
+        _, state = world.session()
+
+        decision = planner.choose_proactive_survival(state)
+        self.assertTrue(decision is None or decision.skill.name != "gather_food")
+
+        world.items.update(cooked_beef=1, cooked_mutton=1, potato=1)  # 15, one point below a day's reserve.
+        state.set_inventory(world.inventory())
+        self.assertEqual(planner.choose_proactive_survival(state).skill.name, "gather_food")
+
+    def test_known_hay_allows_harvest_without_an_active_food_trip(self):
+        class HayWorld(FoodWorld):
+            def inventory(self, timeout=10):
+                return {**super().inventory(timeout), "empty_slots": 32}
+
+        for threat in (None, {"name": "zombie", "dist": 10}):
+            with self.subTest(threat=threat):
+                world = HayWorld(items={"bread": 8}, blocks={(2, 64, 0): "hay_block"},
+                                 nearest_hostile=threat)
+                ex, state = world.session()
+                memo_for(state).ingest_find_blocks(world.find_blocks(types=["hay_block"]))
+                decision = RulePlanner(min_verified="offline").choose_proactive_survival(state)
+                if threat is not None:
+                    self.assertTrue(decision is None or decision.skill.name != "gather_food")
+                    continue
+                drive(decision.skill, ex, state)
+                self.assertEqual(state.count("hay_block"), 1)
+                self.assertNotIn("attack", ex.acts)
+                self.assertNotIn("move_to", ex.acts)
+
     def test_iron_chunk_block_gets_wide_scout_then_survey_with_same_chunk_backoff(self):
-        world = self.ready_stone_world()
+        world = self.ready_stone_world(cooked_beef=2)
         world.st["pos"] = [-9.5, 64, -9.5]
         _, state = world.session()
         planner = CampaignPlanner(clock=lambda: self.now)
@@ -203,7 +360,7 @@ class FoodAndNightIronTests(unittest.TestCase):
                 self.assert_dispatch(planner.select(state, []), "smelt_iron")
 
     def test_iron_cooldown_keeps_side_work_deferred_when_kit_supply_is_runnable(self):
-        world = self.ready_stone_world(beef=2, coal=1)
+        world = self.ready_stone_world(coal=1, cooked_beef=2)
         _, state = world.session()
         planner = CampaignPlanner(clock=lambda: self.now)
         planner.rules.completed_advancements.add("minecraft:story/mine_stone")
@@ -220,6 +377,8 @@ class FoodAndNightIronTests(unittest.TestCase):
         # but it is non-urgent and must not preempt the stone for the replacement.
         del world.items["stone_sword"]
         del world.items["cobblestone"]
+        del world.items["cooked_beef"]
+        world.items["beef"] = 2
         state.set_inventory(world.inventory())
         self.assertTrue(planner.rules.first_iron_rush(state))
         self.assert_dispatch(planner.select(state, []), "mine_stone", count=2)
@@ -270,6 +429,9 @@ class FoodAndNightIronTests(unittest.TestCase):
                     world.items["cobblestone"] -= remaining_kit.pop(item)
                     world.items["stick"] -= {"stone_axe": 2, "stone_sword": 1}.get(item, 0)
                     state.set_inventory(world.inventory())
+                self.assert_dispatch(planner.select(state, []), "gather_food", cook=True, hunt=True)
+                world.items["bread"] = 4
+                state.set_inventory(world.inventory())
                 self.assert_dispatch(planner.select(state, []), "gather_wood", count=7)
                 world.items["oak_log"] = 10
                 state.set_inventory(world.inventory())
@@ -283,11 +445,11 @@ class FoodAndNightIronTests(unittest.TestCase):
         world.st.update(is_day=True, food=food, health=hp)
         _, state = world.session()
         if food_blocked:
-            self.planner.record_environment_block(
-                make("gather_food", {"target_restore": 16, "cook": True}),
-                EnvBlocked("无动物", missing_predicate="food_source", searched_volume="nearby", wake_on="chunk_moved"),
-                state,
-            )
+            for gather in (make("gather_food", {}), GatherFood.for_wide_search()):
+                self.planner.record_environment_block(
+                    gather, EnvBlocked("无动物", missing_predicate="food_source", searched_volume="nearby",
+                                       wake_on="chunk_moved"), state,
+                )
         choice = PlanDecision(make(skill, {"count": 4}), "rule", "test")
         return world, state, choice
 
@@ -297,16 +459,16 @@ class FoodAndNightIronTests(unittest.TestCase):
             self.now = now
             self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
 
-    def test_first_iron_fast_path_remains_until_both_advancement_and_pickaxe(self):
+    def test_first_iron_fast_path_remains_after_food_search_is_exhausted(self):
         for smelted, items in ((False, {"iron_pickaxe": 1}), (True, {})):
             with self.subTest(smelted=smelted):
                 if smelted:
                     self.planner.rules.completed_advancements.add("minecraft:story/smelt_iron")
-                _, state, choice = self.food_gate(food=14, hp=16, items=items, food_blocked=False)
+                _, state, choice = self.food_gate(food=18, hp=16, items=items, food_blocked=True)
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
 
     def test_well_fed_but_hurt_gets_at_most_one_short_scout_per_ten_minutes(self):
-        _, state, choice = self.food_gate(food=14, hp=13)
+        _, state, choice = self.food_gate(food=18, hp=13)
         scout = self.planner._apply_pre_mine_food_gate(state, choice).skill
         self.assertEqual((scout.name, scout.args["radius"]), ("scout_island", 12))
         for now in (0, 300, 599):
@@ -318,7 +480,7 @@ class FoodAndNightIronTests(unittest.TestCase):
     def test_nearby_food_options_avoid_blind_scout_on_first_iron(self):
         for items in ({"bread": 1}, {"wheat": 3}, {"fishing_rod": 1}):
             with self.subTest(items=items):
-                _, state, choice = self.food_gate(food=14, hp=13, items=items)
+                _, state, choice = self.food_gate(food=18, hp=13, items=items)
                 if "fishing_rod" in items:
                     memo_for(state).record_seen("water", "water", (4, 64, 0))
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
@@ -337,32 +499,156 @@ class FoodAndNightIronTests(unittest.TestCase):
                 if smelted:
                     completed.add("minecraft:story/smelt_iron")
                 items = {"iron_pickaxe": 1} if smelted else {}
-                if food < 14:
-                    items["bread"] = 1  # Five restore is not enough for the iron provision gate.
                 _, state, choice = self.food_gate(food=food, hp=hp, skill=skill, items=items, food_blocked=False)
                 decision = self.planner._apply_pre_mine_food_gate(state, choice)
                 self.assertEqual(decision.skill.name, "gather_food")
 
-    def test_diamond_food_gate_accepts_full_stats_or_food_with_good_health(self):
-        for food, hp, items in ((20, 20, {}), (17, 14, {"bread": 1})):
+    def test_diamond_food_gate_fails_open_when_healthy_and_no_food_source_remains(self):
+        for food, hp, items in ((20, 20, {}), (18, 14, {"bread": 1})):
             with self.subTest(food=food, hp=hp):
                 _, state, choice = self.food_gate(
-                    food=food, hp=hp, items=items, skill="mine_diamond", food_blocked=False,
+                    food=food, hp=hp, items=items, skill="mine_diamond", food_blocked=True,
                 )
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
 
-    def test_low_food_and_deep_mining_fail_open_after_one_blocked_food_scout(self):
+    def test_low_food_and_deep_mining_fail_open_after_food_relocation_attempts(self):
         for food, skill in ((13, "smelt_iron"), (19, "mine_diamond")):
             with self.subTest(food=food, skill=skill):
                 self.now += 600
                 world, state, choice = self.food_gate(food=food, skill=skill, items={
                     "iron_pickaxe": 1, "cooked_beef": 1,
                 })
-                self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
+                if food < 18:
+                    self.assertEqual(self.planner._apply_pre_mine_food_gate(state, choice).skill.name, "eat_food")
+                else:
+                    self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
                 del world.items["cooked_beef"]
                 state.set_inventory(world.inventory())
-                self.assertEqual(self.planner._apply_pre_mine_food_gate(state, choice).skill.name, "scout_island")
+                self.assert_dispatch(self.planner._apply_pre_mine_food_gate(state, choice), "scout_island", radius=12)
+                if food < 18:
+                    survey = self.planner._apply_pre_mine_food_gate(state, choice).skill
+                    self.assertEqual((survey.name, survey.minimum_distance), ("survey_island", 32))
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
+
+    def test_c615_dusk_food_window_is_inclusive_even_before_the_first_pick(self):
+        for tick, expected in ((10499, False), (10500, True), (12400, True), (12401, False)):
+            with self.subTest(tick=tick):
+                world = self.ready_stone_world(stone_pickaxe=0, beef=2, coal=1)
+                world.st["time_of_day"] = tick
+                _, state = world.session()
+                decision = CampaignPlanner(strategy="legacy").select(state, [])
+                if expected:
+                    self.assert_dispatch(decision, "gather_food", cook=True, hunt=False, target_restore=16)
+                else:
+                    self.assertTrue(decision.skill is None or decision.skill.name != "gather_food", decision.reason)
+
+    def test_c615_actual_first_iron_prioritizes_cooking_and_does_not_charge_the_objective(self):
+        world = self.ready_stone_world()
+        world.st["time_of_day"] = 6000
+        _, state = world.session()
+        planner = CampaignPlanner(strategy="rule", clock=lambda: self.now)
+        old = Objective("smelt_iron", 120, started_at=self.now)
+        planner.set_objective(old, now=self.now)
+        self.assert_dispatch(planner.select(state, []), "gather_food", cook=True, hunt=True)
+
+        # Neither a full raw-food stack nor pending furnace output is ready-to-eat stock.
+        world.items.update(beef=6, coal=1)
+        state.set_inventory(world.inventory())
+        lease_book_for(state).register_lease(
+            (4, 64, 0), input_item="beef", count=4, consumer="gather_food",
+            ready_at=time.monotonic() + 80,
+        )
+        prep = planner.select(state, [])
+        self.assert_dispatch(prep, "gather_food", cook=True, hunt=False, target_restore=16)
+        self.assertIs(prep.objective, old)
+        self.assertIsNone(planner.rules._last_selected_goal_id)
+        planner.record_skill_outcome(prep.skill.name, ok=False, elapsed_s=30)
+        self.assertIs(planner.current_objective, old)
+        self.assertEqual(planner.rules.ep_goal_fails.get("smelt_iron", 0), 0)
+        self.assertEqual(planner.rules.ep_goal_elapsed.get("smelt_iron", 0), 0)
+        self.assertEqual(planner._strategy._consecutive_goal_fails.get("smelt_iron", 0), 0)
+        self.assertEqual(planner._strategy.current_objective_elapsed(self.now), 0)
+
+    def test_c615_actual_diamond_prep_at_twelve_hp_with_raw_fish(self):
+        world = self.ready_stone_world(iron_pickaxe=1, cod=9, coal=1)
+        world.st.update(health=12, time_of_day=6000)
+        _, state = world.session()
+        self.update_durable_iron_pick_inventory(world, state)
+        planner = CampaignPlanner(strategy="legacy", target_goal="mine_diamond")
+        self.assert_dispatch(planner.select(state, []), "gather_food", cook=True, hunt=False, target_restore=16)
+        world.items.update(cod=0, cooked_beef=2)
+        self.update_durable_iron_pick_inventory(world, state)
+        world.st["food"] = 17
+        state.set_status(world.status())
+        self.assert_dispatch(planner.select(state, []), "eat_food")
+        world.st["food"] = 20
+        state.set_status(world.status())
+        self.assert_dispatch(planner.select(state, []), "mine_diamond")
+
+    def test_first_iron_probes_for_food_and_retries_when_a_nearby_source_appears(self):
+        world = FoodWorld(items=self.ready_stone_world().items, time_of_day=6000, entities=[
+            {"id": 2, "type": "item", "name": "item", "item": "dirtx1", "pos": [1.5, 64.0, 0.5]},
+        ])
+        ex, state = world.session()
+        provision = self.planner.select(state, [])
+        self.assert_dispatch(provision, "gather_food", cook=True, hunt=True)
+        with self.assertRaises(EnvBlocked) as spent:
+            drive(provision.skill, ex, state)
+        self.planner.record_environment_block(provision.skill, spent.exception, state)
+        self.now = 5.0
+        cow = {"id": 1, "name": "cow", "type": "animal", "pos": [80.5, 64.0, 0.5]}
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 96, ("animal",), [cow])
+        self.assert_dispatch(self.planner.select(state, []), "smelt_iron")
+        cow["pos"] = [8.5, 64.0, 0.5]
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [cow])
+        self.assert_dispatch(self.planner.select(state, []), "gather_food", cook=True, hunt=True)
+        world.items["cooked_beef"] = 2
+        state.set_inventory(world.inventory())
+        self.assert_dispatch(self.planner.select(state, []), "smelt_iron")
+
+    def test_c615_preserves_non_mining_furnace_dispatch_and_cooking_backoff(self):
+        for stock, collect_only in (({"raw_iron": 3}, False), ({}, True), ({}, False)):
+            with self.subTest(stock=stock, collect_only=collect_only):
+                world = self.ready_stone_world(beef=2, coal=1, **stock)
+                world.st["time_of_day"] = 6000
+                _, state = world.session()
+                with patch.dict(base._COOLDOWN, clear=True):
+                    if collect_only:
+                        lease_book_for(state).register_lease(
+                            (2, 64, 0), input_item="raw_iron", count=3, consumer="smelt_iron",
+                            ready_at=time.monotonic() - 1,
+                        )
+                    elif not stock:
+                        make("gather_food", {"hunt": False}).mark_failed(cooldown_s=60)
+                    planner = CampaignPlanner(strategy="legacy")
+                    self.assert_dispatch(planner.select(state, []), "smelt_iron", collect_only=collect_only)
+
+    def test_c615_never_overrides_night_mining_or_physical_escape_with_hunting(self):
+        world = self.ready_stone_world(iron_pickaxe=1)
+        world.st.update(is_day=False, time_of_day=16000, pos=[0.5, 60.0, 0.5])
+        _, state = world.session()
+        self.update_durable_iron_pick_inventory(world, state)
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=60, lowest_pos=(0, 60, 0))
+        cow = {"id": 1, "name": "cow", "type": "animal", "pos": [8.5, 64.0, 0.5]}
+        state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [cow])
+        planner = CampaignPlanner(strategy="legacy", target_goal="mine_diamond")
+        self.assert_dispatch(planner.select(state, []), "mine_diamond")
+        world.items.update(beef=2, coal=1)
+        world.st.update(is_day=True, time_of_day=11000, in_lava=True)
+        state.set_inventory(world.inventory())
+        state.set_status(world.status())
+        self.assert_dispatch(planner.select(state, []), "emergency_escape")
+
+    def test_c615_dusk_food_does_not_replace_close_hostile_escape(self):
+        world = self.ready_stone_world(beef=2, cooked_beef=1, coal=1)
+        world.st.update(
+            time_of_day=11000, health=12, food=14,
+            nearest_hostile={"name": "zombie", "dist": 3.5},
+        )
+        _, state = world.session()
+        decision = self.planner.select(state, [])
+        self.assertTrue(decision.safety_escape, decision.reason)
+        self.assert_dispatch(decision, "emergency_escape")
 
     def test_hunt_dispatch_requires_dry_ground(self):
         world, state, mining = self.food_gate(food=11, food_blocked=False)
@@ -383,11 +669,21 @@ class FoodAndNightIronTests(unittest.TestCase):
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, mining), mining)
                 self.assertFalse(hunt.can_start(state))
 
-    def test_model_can_select_cooking_but_not_hunting_while_wet(self):
-        _, state, _ = self.food_gate(
+    def test_model_can_select_only_known_reachable_cooking_while_wet(self):
+        world, state, _ = self.food_gate(
             food=13, items={"beef": 1, "coal": 1, "furnace": 1, "iron_pickaxe": 1}, food_blocked=False,
         )
         state.set_status({**state.snapshot(), "in_water": True, "on_ground": False})
+        self.assertIsNone(self.planner.rules.choose_proactive_survival(state))
+        ok, errors = validate_choice({"skill": "gather_food", "args": {"hunt": False}}, state)
+        self.assertFalse(ok, errors)
+
+        furnace = (1, 65, 0)
+        world.blocks[furnace] = "furnace"
+        memo_for(state).record_station("furnace", furnace, dimension="overworld")
+        cache = voxel_cache_for(state)
+        cache.get_block(world, furnace, dimension="overworld")
+        cache.get_block(world, (0, 65, 0), dimension="overworld")
         selected = self.planner.rules.choose_proactive_survival(state).skill
         self.assertEqual(selected.name, "gather_food")
         self.assertIs(selected.args["hunt"], False)
@@ -424,14 +720,25 @@ class FoodAndNightIronTests(unittest.TestCase):
         state.set_status(world.status())
         self.assertIsInstance(planner.select(state, []).skill, PlantSeed)
 
-    def test_night_crafts_first_pick_then_equips_shield_boots_and_chestplate_before_mining(self):
+    def test_night_crafts_first_pick_then_ordered_iron_loadout_before_mining(self):
         class GearWorld(ScriptedWorld):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.worn = {}
+
+            def equip(self, item, slot="hand", **kwargs):
+                result = super().equip(item, slot, **kwargs)
+                if slot in ("head", "torso"):
+                    self.items[item] -= 1
+                    self.worn["chest" if slot == "torso" else slot] = {"name": item, "count": 1}
+                return result
+
             def inventory(self, timeout=10):
                 inv = super().inventory(timeout)
                 for row in inv["items"]:
                     if row["name"] == "iron_pickaxe":
                         row["durability"] = [250, 250]
-                return inv
+                return {**inv, "armor": self.worn.copy()}
 
         world = GearWorld(pos=(0.5, 40.0, 0.5), blocks={(1, 40, 0): "crafting_table"}, items={
             "stone_pickaxe": 1, "stone_sword": 1, "oak_log": 2, "iron_ingot": 3,
@@ -439,8 +746,9 @@ class FoodAndNightIronTests(unittest.TestCase):
         })
         world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
         ex, state = world.session()
+        remember_underground(state)
         table = {"blocks": [{"name": "crafting_table", "pos": [1, 40, 0]}]}
-        world.queue("find_blocks", *[table] * 4)
+        world.queue("find_blocks", *[table] * 5)
 
         def craft(item, consumes, output=1):
             def apply(fixture, **request):
@@ -456,11 +764,12 @@ class FoodAndNightIronTests(unittest.TestCase):
         world.queue("craft", planks, craft("stick", {"oak_planks": 2}, 4),
                     craft("iron_pickaxe", {"iron_ingot": 3, "stick": 2}),
                     planks, craft("shield", {"iron_ingot": 1, "oak_planks": 6}),
-                    craft("iron_boots", {"iron_ingot": 4}),
+                    craft("bucket", {"iron_ingot": 3}),
+                    craft("iron_helmet", {"iron_ingot": 5}),
                     craft("iron_chestplate", {"iron_ingot": 8}))
-        for index, item in enumerate(("iron_pickaxe", "shield", "iron_boots", "iron_chestplate")):
+        for index, item in enumerate(("iron_pickaxe", "shield", "bucket", "iron_helmet", "iron_chestplate")):
             if index == 1:
-                world.items["iron_ingot"] += 14  # next furnace output
+                world.items["iron_ingot"] += 22  # next furnace output
                 state.set_inventory(world.inventory())
             decision = self.planner.select(state, [])
             self.assertIsNotNone(decision.skill, decision.reason)
@@ -470,11 +779,162 @@ class FoodAndNightIronTests(unittest.TestCase):
             self.assertEqual(state.count(item), 1)
         world.assert_exhausted()
         equips = [(args["item"], args["slot"]) for op, args in world.calls if op == "equip"]
-        self.assertEqual(equips, [("shield", "off-hand"), ("iron_boots", "feet"), ("iron_chestplate", "torso")])
+        self.assertEqual(equips, [("shield", "off-hand"), ("iron_helmet", "head"), ("iron_chestplate", "torso")])
         memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0))
+        restock = self.planner.select(state, []).skill
+        self.assertEqual((restock.name, restock.args["item"]), ("craft_gear", "iron_pickaxe"))
+        self.assertEqual(state.count("iron_ingot"), 5)
+        world.items.update(iron_pickaxe=2, iron_ingot=2)
+        state.set_inventory(world.inventory())
         self.assertEqual(self.planner.select(state, []).skill.name, "mine_diamond")
-        self.assertEqual(state.count("iron_ingot"), 1)
-        self.assertEqual(state.count("bucket"), 0)
+        self.assertEqual(state.count("bucket"), 1)
+
+    def night_iron_state(self, *, equipped=True, **stock):
+        world = GridWorld(pos=(0.5, 40.0, 0.5), items={
+            "iron_pickaxe": 1, "iron_sword": 1, "furnace": 1, "coal": 4,
+            "crafting_table": 1, "cobblestone": 64, **stock,
+        })
+        world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
+        _, state = world.session()
+        if equipped:
+            state.set_inventory({**world.inventory(), "armor": {
+                "feet": {"name": "copper_boots", "count": 1, "slot": 8},
+            }})
+        memo_for(state).set_mine_shaft((0, 64, 0), lowest_y=40, lowest_pos=(0, 40, 0))
+        return state
+
+    def test_night_mine_chunk_block_releases_wait_to_surface_fallback(self):
+        for stock in ({}, {"raw_iron": 3, "shield": 1}):
+            with self.subTest(stock=stock):
+                state = self.night_iron_state(**stock)
+                rules = RulePlanner(ledger=(GOAL_MAP["smelt_iron"],))
+                rules.completed_advancements.add("minecraft:story/smelt_iron")
+                self.assertEqual(rules._choose_night_mine_wait(state).idle_wake_on, "day")
+                rules.record_environment_block(
+                    make("mine_diamond", {"count": 3}),
+                    EnvBlocked("请换区块找安全暴露矿", missing_predicate="reachable_diamond",
+                               searched_volume="nearby", wake_on="chunk_moved"),
+                    state,
+                )
+                self.assertIsNone(rules._choose_night_mine_wait(state))
+                self.assert_dispatch(rules.choose(state), "return_to_surface")
+
+    def test_night_mine_chunk_block_keeps_core_iron_work_or_weak_gear_wait(self):
+        for case, stock, equipped in (
+            ("raw_input", {"raw_iron": 3}, True),
+            ("furnace_lease", {}, True),
+            ("unarmed", {"iron_sword": 0}, False),
+        ):
+            with self.subTest(case=case):
+                state = self.night_iron_state(equipped=equipped, **stock)
+                rules = RulePlanner(ledger=(GOAL_MAP["smelt_iron"],))
+                if case != "raw_input":
+                    rules.completed_advancements.add("minecraft:story/smelt_iron")
+                if case == "furnace_lease":
+                    lease_book_for(state).register_lease(
+                        (2, 40, 0), input_item="raw_iron", count=3, consumer="smelt_iron",
+                        ready_at=time.monotonic() + 20,
+                    )
+                rules.record_environment_block(
+                    make("mine_diamond", {"count": 3}),
+                    EnvBlocked("请换区块找安全暴露矿", missing_predicate="reachable_diamond",
+                               searched_volume="nearby", wake_on="chunk_moved"),
+                    state,
+                )
+                self.assertEqual(rules._choose_night_mine_wait(state).idle_wake_on, "day")
+
+    def test_night_fallback_does_not_stockpile_iron_after_pick_and_armor(self):
+        make("craft_iron_gear", {"item": "shield"}).mark_failed(cooldown_s=60)
+        for stock in ({"shield": 1}, {"iron_ingot": 1, "oak_planks": 6}, {"oak_planks": 5}):
+            with self.subTest(stock=stock):
+                state = self.night_iron_state(**stock)
+                self.assertIsNone(self.planner.rules._choose_night_mining_skill(state))
+
+    def test_night_fallback_still_supplies_missing_pick_armor_or_one_iron_for_shield(self):
+        for equipped, stock, count in (
+            (True, {"iron_pickaxe": 0, "stone_pickaxe": 1, "shield": 1}, 12),
+            (False, {"iron_boots": 1, "shield": 1}, 12),
+            (True, {"oak_log": 1, "oak_planks": 2}, 1),
+        ):
+            with self.subTest(equipped=equipped, stock=stock):
+                state = self.night_iron_state(equipped=equipped, **stock)
+                self.assert_dispatch(self.planner.rules._choose_night_mining_skill(state), "smelt_iron", count=count)
+
+    def test_night_lava_bucket_goal_smelts_only_the_bucket_shortfall(self):
+        rules = RulePlanner(target_goal="lava_bucket")
+        rules.completed_advancements.add("minecraft:story/smelt_iron")
+        for ingots in (0, 2, 3):
+            with self.subTest(ingots=ingots):
+                state = self.night_iron_state(shield=1, iron_ingot=ingots)
+                memo_for(state).record_seen("lava_source", "lava", (3, 40, 0))
+                choice = rules.choose_for_objective(state)
+                if ingots < 3:
+                    self.assert_dispatch(choice, "smelt_iron", count=3 - ingots)
+                    self.assertEqual(choice.goal_work_for, "lava_bucket")
+                else:
+                    self.assert_dispatch(choice, "craft_iron_gear", item="bucket")
+
+    def night_surface_goal_state(self, **status):
+        world = GridWorld(pos=(0.5, 70.0, 0.5), items={
+            "iron_pickaxe": 1, "iron_sword": 1, "shield": 1, "cobblestone": 64, "oak_log": 4, "wheat": 2,
+        })
+        world.st.update(dimension="overworld", is_day=False, time_of_day=16000, armor_points=15,
+                        offhand={"name": "shield", "count": 1, "slot": 45})
+        world.st.update(status)
+        _, state = world.session()
+        state.set_inventory({**world.inventory(), "armor": {
+            "head": {"name": "iron_helmet", "count": 1, "slot": 5},
+            "torso": {"name": "iron_chestplate", "count": 1, "slot": 6},
+            "legs": {"name": "iron_leggings", "count": 1, "slot": 7},
+            "feet": {"name": "iron_boots", "count": 1, "slot": 8},
+        }})
+        memo = memo_for(state)
+        memo.set_mine_shaft((-5, 75, 0), lowest_y=70, lowest_pos=(0, 70, 0))
+        memo.set_camp((-5, 75, 0), shelter_tier=1)
+        memo.record_objective_entities(state.world_scope(), [
+            {"id": i, "name": "cow", "type": "animal", "pos": [i, 75, 1], "health": 10} for i in (1, 2)
+        ])
+        return state
+
+    def test_surface_dispatch_waits_only_in_a_safe_night_mine(self):
+        rules = RulePlanner()
+        breed = make("breed_animal", {})
+        choice = PlanDecision(breed, "rule", "breed_an_animal")
+        wait = rules._gate_surface_dispatch(self.night_surface_goal_state(), choice)
+        self.assertIsNone(wait.skill, wait.reason)
+        self.assertEqual((wait.source, wait.idle_wake_on, wait.objective_deferred), ("idle", "day", True))
+        for status in ({"is_day": True, "time_of_day": 1000}, {"nearest_hostile": {"name": "zombie", "dist": 11.0}}):
+            with self.subTest(status=status):
+                self.assert_dispatch(rules._gate_surface_dispatch(self.night_surface_goal_state(**status), choice),
+                                     "return_to_surface")
+        critical = rules._gate_surface_dispatch(
+            self.night_surface_goal_state(health=10, food=10),
+            PlanDecision(make("scout_island", {"radius": 32}), "rule", "surface scout"),
+        )
+        self.assert_dispatch(critical, "return_to_surface")
+        self.assertTrue(critical.brake_safety_return)
+
+    def test_strategic_surface_goal_waits_without_spending_budget_but_focus_returns(self):
+        goal = "breed_an_animal"
+        ledger = (GOAL_MAP["prep_wood"], GOAL_MAP[goal])
+        state = self.night_surface_goal_state()
+        for options in ({}, {"target_goal": goal}, {"mode": "focus", "focus_skill": "breed_animal"}):
+            with self.subTest(options=options):
+                planner = CampaignPlanner(ledger=ledger, clock=lambda: self.now, **options)
+                objective = Objective(goal, 20, started_at=self.now)
+                planner.set_objective(objective, now=self.now)
+                if options:
+                    self.assert_dispatch(planner.select(state, []), "return_to_surface")
+                    continue
+                for _ in range(4):
+                    self.now += 7
+                    wait = planner.select(state, [])
+                    self.assertIsNone(wait.skill, wait.reason)
+                    self.assertEqual((wait.source, wait.idle_wake_on, wait.objective_deferred), ("idle", "day", True))
+                    self.assertIn("breed_animal", wait.reason)
+                    self.assertIs(wait.objective, objective)
+                self.assertIs(planner.current_objective, objective)
+                self.assertEqual(planner._strategy.current_objective_elapsed(self.now), 0)
 
     def test_night_stone_fallback_uses_remaining_stock_after_ore_cooldown(self):
         for pick in ("stone_pickaxe", "iron_pickaxe"):
@@ -484,6 +944,7 @@ class FoodAndNightIronTests(unittest.TestCase):
                 world = GridWorld(items={pick: 1, "furnace": 1, "coal": 4, "cobblestone": 57})
                 world.st.update(dimension="overworld", is_day=False, time_of_day=16000)
                 _, state = world.session()
+                memo_for(state).set_mine_shaft((-2, 66, 0), lowest_y=64, lowest_pos=(0, 64, 0), heading=(1, 0))
                 for deepslate, want in ((23, None), (7, None), (6, 1), (0, 7)):
                     with self.subTest(deepslate=deepslate):
                         world.items["cobbled_deepslate"] = deepslate
@@ -498,11 +959,73 @@ class FoodAndNightIronTests(unittest.TestCase):
                 selected = self.planner.rules._choose_night_mining_skill(state)
                 self.assertEqual((selected.skill.name, selected.skill.args["count"]), ("mine_stone", 12))
 
+    def test_first_iron_cooldown_excludes_lodestone_and_bounds_cross_chunk_exploration(self):
+        ledger = tuple(g for g in GOALS if g.id in FIRST_IRON_GOALS or g.id == "use_lodestone")
+        names = ("smelt_iron", "craft_iron_gear", "attune_lodestone", "survey_island", "scout_island")
+        planner = CampaignPlanner(ledger=ledger, registry={name: REGISTRY[name] for name in names},
+                                  clock=lambda: self.now)
+        world = self.ready_stone_world(cobblestone=64, oak_log=20)
+        _, state = world.session()
+        iron = planner.select(state, [])
+        self.assert_dispatch(iron, "smelt_iron")
+        planner.record_environment_block(
+            iron.skill,
+            EnvBlocked("矿路暂不可用", missing_predicate="reachable_iron_route",
+                       searched_volume="nearby", wake_on="cooldown", retry_after_s=30),
+            state,
+        )
+
+        def exhaust_without_discoveries(start_x):
+            for offset, name in enumerate(("survey_island", "scout_island") * 2):
+                world.st["pos"][0] = start_x + 32 * offset
+                state.set_status(world.status())
+                decision = planner.select(state, [])
+                self.assert_dispatch(decision, name)
+                self.assertTrue(decision.routine_fallback)
+                self.assertNotIn("use_lodestone", decision.reason)
+                planner.record_skill_outcome(decision.skill.name, ok=True)
+            world.st["pos"][0] += 32
+            state.set_status(world.status())
+            waiting = planner.select(state, [])
+            self.assertIsNone(waiting.skill, waiting.reason)
+            self.assertGreater(waiting.cooldown_remaining_s, 0)
+            self.assertFalse(waiting.env_stalled)
+            self.assertFalse(waiting.cooldown_blocked)  # No failure escalation for deliberate backoff.
+            return waiting
+
+        waiting = exhaust_without_discoveries(0.5)
+        self.now = 1
+        next_wait = planner.select(state, [])
+        self.assertIsNone(next_wait.skill, next_wait.reason)
+        self.assertEqual(next_wait.cooldown_remaining_s, waiting.cooldown_remaining_s - 1)
+
+        memo_for(state).record_landmark("village", (129, 64, 8))
+        exhaust_without_discoveries(128.5)  # Discovery reopens the budget without waiting for the timer.
+
+        self.now = 30
+        self.assert_dispatch(planner.select(state, []), "smelt_iron")
+
+    def test_dry_routine_exploration_retries_only_once_per_backoff(self):
+        planner = RulePlanner(ledger=(), registry={name: REGISTRY[name] for name in ("survey_island", "scout_island")},
+                              clock=lambda: self.now)
+        _, state = self.ready_stone_world(cobblestone=64).session()
+        for name in ("survey_island", "scout_island") * 2:
+            self.assert_dispatch(planner.choose(state), name)
+            planner.record_skill_outcome(name, ok=True)
+
+        waiting = planner.choose(state)
+        self.assertIsNone(waiting.skill)
+        self.assertGreater(waiting.cooldown_remaining_s, 0)
+        self.now += waiting.cooldown_remaining_s
+        self.assert_dispatch(planner.choose(state), "survey_island")
+        self.assertIsNone(planner.choose(state).skill)  # A dry retry does not reopen a four-dispatch burst.
+
     def test_no_startable_ranked_goal_caps_routine_scout_in_same_chunk(self):
         goal = next(g for g in GOALS if g.id == "use_lodestone")
         registry = {name: REGISTRY[name] for name in (goal.skill, "craft_iron_gear", "scout_island")}
         planner = RulePlanner(registry, ledger=(goal,), clock=lambda: self.now)
-        world = GridWorld(items={"stone_pickaxe": 1, "crafting_table": 1})
+        # Pass the lodestone opportunity gate, but leave compass crafting short of iron.
+        world = GridWorld(items={"iron_pickaxe": 1, "crafting_table": 1, "redstone": 1})
         world.st.update(is_day=True, time_of_day=1000)
         _, state = world.session()
 
@@ -542,17 +1065,50 @@ class FoodAndNightIronTests(unittest.TestCase):
                 ("legs", "iron_leggings"), ("feet", "golden_boots"),
             )
         }})
+        exposed_skill, _, _ = self.planner.rules._apply_nether_preflight(state, "build_and_enter_portal", {})
+        self.assertIsNone(exposed_skill)
+        memo_for(state).set_mine_shaft((-2, 66, 0), lowest_y=64, lowest_pos=(0, 64, 0), heading=(1, 0))
         skill, reason, _ = self.planner.rules._apply_nether_preflight(state, "build_and_enter_portal", {})
         self.assertEqual(skill.name, "mine_stone", reason)
         self.assertEqual(skill.args["count"], 1)
 
-    def test_dusk_only_crafts_at_safe_surface_distance(self):
+    def test_blocked_obsidian_releases_fishing_before_unfunded_diamond_armor(self):
+        ids = {"prep_wood", "smelt_iron", "iron_tools", "mine_diamond", "shiny_gear",
+               "prep_diamond_pickaxe", "form_obsidian", "enter_the_nether",
+               "full_diamond_armor", "fishy_business"}
+        planner = CampaignPlanner(strategy="rule", ledger=tuple(g for g in GOALS if g.id in ids),
+                                  clock=lambda: self.now)
+        planner.rules.completed_advancements.update(
+            f"minecraft:story/{goal}" for goal in ("smelt_iron", "iron_tools", "mine_diamond", "shiny_gear")
+        )
+        world = self.ready_stone_world(diamond_pickaxe=1, fishing_rod=1, water_bucket=1, cooked_beef=4)
+        _, state = world.session()
+        inv = world.inventory()
+        next(item for item in inv["items"] if item["name"] == "diamond_pickaxe")["durability"] = [250, 1561]
+        state.set_inventory({**inv, "armor": {"feet": {"name": "diamond_boots"}}})
+
+        self.assertEqual(planner.rule_objective(state).goal_id, "form_obsidian")
+        planner.record_environment_block(
+            make("mine_obsidian", {"count": 1}),
+            EnvBlocked("安全来源耗尽，黑曜石实持 0/1", missing_predicate="safe_obsidian_source",
+                       searched_volume="nearby", wake_on="chunk_moved"),
+            state,
+        )
+        self.assertEqual(planner.rule_objective(state).goal_id, "fishy_business")
+
+        planner.rules.completed_advancements.add("minecraft:husbandry/fishy_business")
+        self.assertEqual(planner.rule_objective(state).goal_id, "full_diamond_armor")
+
+    def test_shelter_window_defers_surface_iron_pick_even_at_safe_distance(self):
         world = GridWorld(items={"stone_pickaxe": 1, "iron_ingot": 3, "stick": 2})
         world.st.update(is_day=True, time_of_day=12600, nearest_hostile={"name": "zombie", "dist": 11.5})
         _, state = world.session()
         decision = self.planner.select(state, [])
         self.assertEqual(decision.skill.name, "night_shelter")
         world.st["nearest_hostile"]["dist"] = 12.0
+        state.set_status(world.status())
+        self.assert_dispatch(self.planner.select(state, []), "night_shelter")
+        world.st["time_of_day"] = 12599
         state.set_status(world.status())
         selected = self.planner.select(state, []).skill
         self.assertEqual(selected.name, "craft_iron_gear")

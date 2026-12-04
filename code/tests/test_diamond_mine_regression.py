@@ -1,0 +1,250 @@
+import unittest
+from unittest.mock import patch
+
+from mcagent.client import ApiError
+from mcagent.skills.diamond import _terrain_picks
+from mcagent.skills.iron import SmeltIron, _OreExclusions
+from mcagent.skills.mine_shaft import horizontal_step
+from mcagent.skills.mining import MiningToolUnavailable, mine_step
+from mcagent.skills.testing import GridWorld, drive
+
+IRON = "iron_pickaxe"
+STONE = "stone_pickaxe"
+COPPER = "copper_pickaxe"
+LIMITS = {IRON: 250, STONE: 131, COPPER: 190}
+
+
+class MiningWorld(GridWorld):
+    """Named /dig retains a matching hand, or switches to another slot by name."""
+
+    def __init__(self, blocks, *, tools, held=0, ignores_tool=False, pos=(0.5, 64, 0.5), items=None):
+        super().__init__(pos=pos, blocks={(0, int(pos[1]) - 1, 0): "stone", **blocks}, items=items)
+        self.st["dimension"] = "overworld"
+        self.tools = list(tools)
+        self.held = held
+        self.ignores_tool = ignores_tool
+        self.digs = []
+
+    def inventory(self, timeout=10):
+        entries = [{"name": name, "count": 1, "slot": slot, "durability_used": LIMITS[name] - left}
+                   for slot, (name, left) in enumerate(self.tools) if left > 0]
+        materials = [{**row, "slot": row["slot"] + len(self.tools)} for row in super().inventory()["items"]]
+        return {"items": entries + materials,
+                "held": next((row.copy() for row in entries if row["slot"] == self.held), None)}
+
+    def _slot(self, item):
+        if self.held is not None:
+            name, left = self.tools[self.held]
+            if name == item and left > 0:
+                return self.held
+        return max((i for i, (name, left) in enumerate(self.tools) if name == item and left > 0),
+                   key=lambda i: self.tools[i][1])
+
+    def equip(self, item, slot="hand", *, stop_on=None):
+        self.held = self._slot(item)
+        self.calls.append(("equip", {"item": item, "slot": slot}))
+        return {"held": self.inventory()["held"]}
+
+    def find_blocks(self, types=None, radius=16, limit=20):
+        return {"blocks": [{"name": name, "pos": list(pos)} for pos, name in self.blocks.items()
+                           if name in types][:limit]}
+
+    def craft(self, item, count=1, *, stop_on=None):
+        assert item == STONE and count == 1 and "crafting_table" in self.blocks.values()
+        for material, n in (("cobblestone", 3), ("stick", 2)):
+            assert self.items[material] >= n
+            self.items[material] -= n
+        self.tools.append((STONE, LIMITS[STONE]))
+        self.calls.append(("craft", {"item": item}))
+        return {"crafted": item}
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        used = IRON if tool is None or self.ignores_tool else tool
+        slot = self._slot(used)
+        name, left = self.tools[slot]
+        self.tools[slot] = name, left - 1
+        self.held = slot if left > 1 else None
+        self.digs.append((tuple(pos), tool, slot, collect, stop_on))
+        return {**super().dig(pos, collect, stop_on=stop_on), "tool": used}
+
+
+def allow_cut(_):
+    yield from ()
+    return True
+
+
+def cut(world, *, staircase, guarded=False, **kwargs):
+    ex, state = world.session()
+    guard = {"before_dig": allow_cut} if guarded else {}
+    y = int(state.pos[1])
+    if staircase:
+        flow = mine_step(ex, state, (1, y - 1, 0), plug_caves=False, **guard, **kwargs)
+    else:
+        flow = horizontal_step(ex, state, (1, y, 0), avoid_caves=False, plug_caves=False, **guard, **kwargs)
+    drive(flow, ex)
+
+
+class ConservationDigTests(unittest.TestCase):
+    def test_executor_passes_named_tool_and_preserves_dig_options(self):
+        pos = (1, 64, 0)
+        world = MiningWorld({pos: "stone"}, tools=[(IRON, 15), (STONE, 100)])
+        ex, _ = world.session()
+        result = ex.dig(pos, collect=False, tool=STONE, stop_on=("hurt",), retries=0)
+        self.assertEqual(world.digs, [(pos, STONE, 1, False, ("hurt",))])
+        self.assertEqual(result["tool"], STONE)
+
+    def test_stair_and_branch_reserve_iron_for_high_tier_ores(self):
+        for staircase in (True, False):
+            for guarded in (True, False):
+                for name in ("stone", "deepslate", "iron_ore", "diamond_ore", "gold_ore", "redstone_ore"):
+                    with self.subTest(staircase=staircase, guarded=guarded, block=name):
+                        y = 63 if staircase else 64
+                        pos = (1, y, 0)
+                        world = MiningWorld({pos: name, (1, y - 1, 0): "deepslate"},
+                                            tools=[(IRON, 15), (STONE, 100)])
+                        expected = STONE if name in ("stone", "deepslate", "iron_ore") else None
+                        cut(world, staircase=staircase, guarded=guarded)
+                        self.assertEqual([(p, tool, slot) for p, tool, slot, *_ in world.digs],
+                                         [(pos, expected, int(expected is not None))])
+                        self.assertEqual(world.tools[0], (IRON, 15 if expected else 14))
+
+    def test_matching_worn_hand_breaks_then_preserves_guarded_exit_spare(self):
+        for guarded in (True, False):
+            with self.subTest(guarded=guarded):
+                world = MiningWorld({(1, y, 0): "deepslate" for y in range(62, 66)},
+                                    tools=[(IRON, 196), (STONE, 1), (STONE, 17)], held=1)
+                cut(world, staircase=True, guarded=guarded)
+                self.assertEqual([(tool, slot) for _, tool, slot, *_ in world.digs],
+                                 [(STONE, 1), (None, 0), (None, 0)] if guarded else
+                                 [(STONE, 1), (STONE, 2), (STONE, 2)])
+
+    def test_copper_priority_and_fallback_without_eligible_low_pick(self):
+        pos = (1, 64, 0)
+        for stock, expected in (([], None), ([(STONE, 100), (COPPER, 2)], COPPER)):
+            with self.subTest(stock=stock):
+                world = MiningWorld({pos: "stone", (1, 63, 0): "stone"}, tools=[(IRON, 15), *stock])
+                cut(world, staircase=False)
+                self.assertEqual([tool for _, tool, *_ in world.digs], [expected])
+
+    def test_wrong_tool_receipt_stops_before_moving(self):
+        for staircase in (True, False):
+            with self.subTest(staircase=staircase):
+                y = 63 if staircase else 64
+                world = MiningWorld({(1, y, 0): "stone", (1, y - 1, 0): "stone"},
+                                    tools=[(IRON, 15), (STONE, 100)], ignores_tool=True)
+                with self.assertRaises(MiningToolUnavailable):
+                    cut(world, staircase=staircase)
+                self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
+
+    def test_stair_confirmation_retry_keeps_the_named_pick(self):
+        class DelayedWorld(MiningWorld):
+            def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+                if not self.digs:
+                    self.digs.append((tuple(pos), tool, None, collect, stop_on))
+                    raise ApiError("dig_unconfirmed", "block remained")
+                return super().dig(pos, collect, tool=tool, stop_on=stop_on)
+
+        world = DelayedWorld({(1, 63, 0): "stone", (1, 62, 0): "stone"}, tools=[(IRON, 15), (STONE, 100)])
+        with patch("mcagent.skills.mining.time.sleep"):
+            cut(world, staircase=True, guarded=True)
+        self.assertEqual([request[1] for request in world.digs], [STONE, STONE])
+        self.assertEqual(world.tools, [(IRON, 15), (STONE, 99)])
+
+    def test_diamond_budget_and_stairs_keep_three_remaining_uses_without_materials(self):
+        blocks = {(1, y, 0): "deepslate" for y in range(62, 66)}
+        world = MiningWorld(blocks, tools=[(IRON, 36), (STONE, 3)], held=1)
+        ex, state = world.session()
+        flow = _terrain_picks(ex, state, ("deepslate",) * 3, path=((0, 64, 0),))
+        with self.assertRaises(StopIteration) as plan:
+            next(flow)
+        drive(mine_step(ex, state, (1, 63, 0), plug_caves=False, allowed_picks=plan.exception.value), ex)
+        self.assertEqual([tool for _, tool, *_ in world.digs], [STONE] * 3)
+        self.assertEqual(world.tools, [(IRON, 36), (STONE, 0)])
+
+    def test_restock_cheap_pick_at_underground_stance_before_iron_wear(self):
+        for stage in ("budget", "stair", "branch"):
+            for remaining in (0, 1):
+                with self.subTest(stage=stage, remaining=remaining):
+                    y = -8
+                    blocks = {(1, y + dy, 0): "deepslate" for dy in (-2, -1, 0, 1)}
+                    blocks.update({(0, y + 2, 0): "deepslate", (0, y, -1): "crafting_table"})
+                    world = MiningWorld(blocks, tools=[(IRON, 36), (STONE, remaining)], held=int(remaining > 0),
+                                        pos=(0.5, y, 0.5), items={"cobblestone": 295, "stick": 3})
+                    if stage == "budget":
+                        ex, state = world.session()
+
+                        def descend():
+                            picks = yield from _terrain_picks(
+                                ex, state, ("deepslate",) * 3, path=((0, y, 0),), cuts=((1, y, 0),),
+                            )
+                            yield from mine_step(ex, state, (1, y - 1, 0), plug_caves=False, allowed_picks=picks)
+
+                        drive(descend(), ex)
+                    else:
+                        cut(world, staircase=stage == "stair", spare_pick_reserved={(0, 0)})
+                    ops = [op for op, _ in world.calls]
+                    self.assertLess(ops.index("craft"), ops.index("dig"))
+                    self.assertEqual(ops.count("craft"), 1)
+                    self.assertEqual(world.tools[0], (IRON, 36))
+                    self.assertEqual([tool for _, tool, *_ in world.digs], [STONE] * (2 if stage == "branch" else 3))
+                    self.assertEqual(world.tools[2][1], 131 - len(world.digs) + remaining)
+
+    def test_carried_table_recess_can_use_last_stone_wear_then_craft_with_one_recipe(self):
+        y = -8
+        origin, landing = (0, y, 0), (1, y - 1, 0)
+        blocks = {(x, by, z): "deepslate" for x in range(-2, 4) for by in range(y - 2, y + 4)
+                  for z in range(-2, 3) if (x, by, z) not in (origin, (0, y + 1, 0))}
+        world = MiningWorld(blocks, tools=[(IRON, 36), (STONE, 1)], held=1, pos=(0.5, y, 0.5),
+                            items={"cobblestone": 295, "stick": 3, "crafting_table": 1})
+        ex, state = world.session()
+
+        def descend():
+            picks = yield from _terrain_picks(
+                ex, state, ("deepslate",) * 3, path=(origin, (-1, y + 1, 0)), cuts=(landing,),
+            )
+            yield from mine_step(ex, state, landing, plug_caves=False, allowed_picks=picks)
+
+        drive(descend(), ex)
+        self.assertEqual(world.tools, [(IRON, 36), (STONE, 0), (STONE, 128)])
+        self.assertEqual(world.items["stick"], 1)
+        self.assertEqual([tool for _, tool, *_ in world.digs], [STONE] * 4)
+        self.assertEqual(world.blocks[0, y - 1, 0], "deepslate")
+        self.assertEqual(world.blocks[-1, y, 0], "deepslate")
+
+    def test_guarded_iron_fishbone_restocks_even_when_iron_alone_meets_wear_budget(self):
+        y, cut_cell, ore = -8, (0, -8, 1), (0, -8, 2)
+        blocks = {(x, by, z): "deepslate" for x in range(-2, 3) for by in range(y - 1, y + 3)
+                  for z in range(-2, 4) if (x, by, z) not in ((0, y, 0), (0, y + 1, 0))}
+        blocks[ore] = "iron_ore"
+        blocks[-1, y, 0] = "crafting_table"
+
+        class CoveredOreWorld(MiningWorld):
+            def find_blocks(self, types=None, radius=16, limit=20):
+                result = super().find_blocks(types, radius, limit)
+                if cut_cell in self.blocks:
+                    result["blocks"] = [b for b in result["blocks"] if tuple(b["pos"]) != ore]
+                return result
+
+        world = CoveredOreWorld(blocks, tools=[(IRON, 36), (STONE, 3)], held=1, pos=(0.5, y, 0.5),
+                                items={"cobblestone": 295, "stick": 3, "furnace": 1, "coal": 1})
+        ex, state = world.session()
+        drive(SmeltIron(count=12)._prospect(ex, state, _OreExclusions(), in_reach_only=True), ex)
+        self.assertNotIn(cut_cell, world.blocks)
+        self.assertEqual(state.pos, [0.5, float(y), 1.5])
+        self.assertEqual(world.tools[0], (IRON, 36))
+        self.assertEqual([tool for _, tool, *_ in world.digs], [STONE, STONE])
+        self.assertLess(ex.acts.index("craft"), ex.acts.index("dig"))
+
+    def test_night_budget_keeps_exit_reserve_and_does_not_restock(self):
+        world = MiningWorld({(1, 64, 0): "grass_block", (1, 63, 0): "dirt", (1, 62, 0): "stone"},
+                            tools=[(IRON, 15), (STONE, 1), (STONE, 100)], held=1)
+        ex, state = world.session()
+        flow = _terrain_picks(ex, state, ("air", "grass_block", "dirt"), path=(), exit_reserve=14)
+        with self.assertRaises(StopIteration) as plan:
+            next(flow)
+        cut(world, staircase=True, guarded=True, allowed_picks=plan.exception.value)
+        self.assertEqual(world.digs, [((1, 64, 0), STONE, 1, False, ("hurt", "death")),
+                                      ((1, 63, 0), STONE, 2, False, ("hurt", "death"))])
+        self.assertEqual(world.tools[0], (IRON, 15))
+        with self.assertRaisesRegex(MiningToolUnavailable, "出口"):
+            next(_terrain_picks(ex, state, ("grass_block", "gold_ore"), path=(), exit_reserve=14))

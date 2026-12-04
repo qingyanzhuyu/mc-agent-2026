@@ -1,6 +1,7 @@
 """Same-world sheep observations and dry daylight stances for bed wool."""
+from collections.abc import Collection
 from dataclasses import dataclass
-from math import dist, isfinite
+from math import dist, inf, isfinite
 from time import monotonic
 
 from ..cardhit import card_hit
@@ -21,7 +22,7 @@ WOOL_SCAN_RADIUS = WOOL_RADIUS + WOOL_CLEARANCE
 WOOL_SIGHTING_S = 10.0
 _FLOCK_RADIUS = 64
 _FLOCK_RETRY_S = 50.0
-_FLOCK_EMPTY_RETRY_S = 180.0
+_FLOCK_EMPTY_RETRY_S = 600.0
 _FLOCK_KINDS = ("sheep", "sheep_flock")
 _FLOCK_KEY = "wool_landmark"
 
@@ -52,6 +53,17 @@ def wool_sheep(ent):
 def recent_sheep_scan(state, *, max_age_s=WOOL_SIGHTING_S):
     return max((s for s in state.recent_entity_observations(after=monotonic() - max_age_s)
                 if not s.types or s.types & {"sheep", "animal"}), key=lambda s: s.observed_at, default=None)
+
+
+def nearby_shearable_sheep(state, st, *, radius):
+    scan = recent_sheep_scan(state)
+    if scan is None:
+        return False
+    try:
+        here = feet_pos(st)
+    except Replan:
+        return False
+    return any(wool_sheep(row) and dist(here, row["pos"]) <= radius for row in scan.rows)
 
 
 def wool_hunt_blocker(state, st, *, dedicated, require_ground=True):
@@ -92,22 +104,24 @@ def flock_stance(cell: Cell) -> Point3:
     return x + 0.5, y, z + 0.5
 
 
-def nearest_wool_landmark(state, here: Point3) -> Cell | None:
+def nearest_wool_landmark(state, here: Point3, *, tried: Collection[Cell] = ()) -> Cell | None:
+    """Pick the closest first, then penalize elevation changes when looking for a backup."""
     memo, cache = memo_for(state), voxel_cache_for(state)
-    best, limit = None, _FLOCK_RADIUS
+    best, best_cost = None, inf
     for kind in _FLOCK_KINDS:
         for cell in memo.landmarks(kind, dimension="overworld"):
             distance = dist(here, flock_stance(cell))
-            if (distance > limit or (best is not None and distance == limit)
+            cost = distance + abs(here[1] - cell[1]) if tried else distance
+            if (distance > _FLOCK_RADIUS or cost >= best_cost or cell in tried
                     or memo.is_blocked(cell, dimension="overworld")
                     or cache.is_unreachable(_FLOCK_KEY, cell, dimension="overworld")):
                 continue
-            best, limit = cell, distance
+            best, best_cost = cell, cost
     return best
 
 
 def cool_wool_landmark(state, cell: Cell, *, reason: str, scan_origin: Point3 | None = None) -> None:
-    """Broaden the cooldown only when given the origin of a confirmed empty surface scan."""
+    """Forget stale flock anchors only after a confirmed empty surface scan."""
     cache = voxel_cache_for(state)
     if scan_origin is None:
         cache.mark_unreachable(_FLOCK_KEY, cell, dimension="overworld", ttl_s=_FLOCK_RETRY_S)
@@ -119,16 +133,18 @@ def cool_wool_landmark(state, cell: Cell, *, reason: str, scan_origin: Point3 | 
                          if dist(scan_origin, flock_stance(p)) <= WOOL_SCAN_RADIUS)
         for p in cells:
             cache.mark_unreachable(_FLOCK_KEY, p, dimension="overworld", ttl_s=_FLOCK_EMPTY_RETRY_S)
+        memo.forget_landmarks(_FLOCK_KINDS, cells, dimension="overworld")
+        card_hit("C-912", f"清理复扫范围内的旧羊群地标并冷却 {_FLOCK_EMPTY_RETRY_S:g} 秒")
         card_hit("C-567", f"复扫无羊，暂缓扫描范围内 {len(cells)} 个羊群地标 {_FLOCK_EMPTY_RETRY_S:g} 秒")
     card_hit("C-430", f"暂缓羊群地标：{reason}")
 
 
-def wool_opportunity(state, st, *, radius=WOOL_RADIUS, dedicated=True, allow_landmark=False):
+def wool_opportunity(state, st, *, radius=WOOL_RADIUS, dedicated=True, allow_landmark=False, matches=wool_sheep):
     if wool_hunt_blocker(state, st, dedicated=dedicated):
         return None
     here = feet_pos(st)
     scan = recent_sheep_scan(state)
-    sheep = [e["pos"] for e in scan.rows if wool_sheep(e)] if scan else ()
+    sheep = [e["pos"] for e in scan.rows if matches(e)] if scan else ()
     if not is_in_known_mine(state, here):
         if any(dist(here, pos) <= radius for pos in sheep):
             return WoolOpportunity()

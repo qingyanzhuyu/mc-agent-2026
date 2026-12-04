@@ -1,10 +1,12 @@
-"""Count block observations before choosing where to flee."""
+"""Offline escape route selection and movement failure tests."""
 
 import math
 import unittest
+from unittest.mock import patch
 
-from mcagent.skills.escape import _find_dry_shore, _find_safe_dry_shore_away, _resolve_flee_vector
-from mcagent.skills.testing import GridWorld
+from mcagent.client import ApiError
+from mcagent.skills.escape import _find_dry_shore, _find_safe_dry_shore_away, _flee_hostile, _resolve_flee_vector
+from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 
 
@@ -53,6 +55,25 @@ class EscapeProbeTests(unittest.TestCase):
         rings = [max(abs(x), abs(z)) for x, _, z in w.reads]
         self.assertEqual(rings, sorted(rings))
         self.assertEqual(max(rings), 2)
+
+    def test_flee_relocation_returns_false_when_dry_shore_is_unreachable(self):
+        w = CountingWorld(
+            {(0, 64, 0): "air", (0, 65, 0): "air", (3, 64, 0): "air", (3, 65, 0): "air"},
+            default="stone",
+        )
+        ex, state = w.session()
+
+        def flee():
+            self.assertIs((yield from _flee_hostile(ex, state)), False)
+
+        with patch.object(w, "move_to", side_effect=ApiError("path_not_found", "wall blocks route")) as move:
+            steps = drive(flee(), ex)
+
+        move.assert_called_once()
+        self.assertEqual(
+            [(step["pos"], step["error_code"]) for step in steps],
+            [([3.5, 64.0, 0.5], "path_not_found")],
+        )
 
     def test_single_hostile_checks_main_direction_without_unused_deep_cells(self):
         w = CountingWorld({(x, 63, 0): "stone" for x in (1, 2, 3)}, default="air")

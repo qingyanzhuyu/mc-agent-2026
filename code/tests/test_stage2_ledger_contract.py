@@ -5,8 +5,11 @@ import unittest
 from pathlib import Path
 
 from mcagent.loop.draft_scores import ADVANCEMENT_SCORES_V2
-from mcagent.loop.goals import GOAL_MAP, GOALS, resolve_active_goals, validate_ledger
+from mcagent.loop.goals import GOAL_MAP, GOALS, rank_actionable_goals, resolve_active_goals, validate_ledger
+from mcagent.loop.policy import RulePlanner
+from mcagent.runtime import State
 from mcagent.skills import REGISTRY, bind_args
+from mcagent.skills.world_memo import memo_for
 
 BATCH_1_IDS: tuple[str, ...] = (
     "follow_ender_eye",
@@ -73,7 +76,8 @@ BATCH_2F_IDS: tuple[str, ...] = (
     "spyglass_at_parrot",
 )
 STAGE2_EXPECTED_IDS: tuple[str, ...] = (
-    BATCH_1_IDS
+    ("use_lodestone",)
+    + BATCH_1_IDS
     + BATCH_2A_IDS
     + BATCH_2B_IDS
     + BATCH_2C_IDS
@@ -95,10 +99,10 @@ class Stage2LedgerContractTests(unittest.TestCase):
         stage12 = [g for g in GOALS if g.tier in STAGE12_TIERS]
         t0_t1 = [g for g in stage12 if g.tier in {"T0_PREP", "T1"}]
         t0_t1_scored = [g for g in t0_t1 if g.score > 0]
-        stage2 = [g for g in stage12 if g.tier in {"T2", "T3"}]
-        self.assertEqual((len(t0_t1_scored), sum(g.score for g in t0_t1_scored)), (21, 290))
-        self.assertEqual(len(stage2), 53)
-        self.assertEqual(sum(g.score for g in stage2), 1510)
+        stage2 = [g for g in stage12 if g.tier in {"T2", "T3"} and g.score > 0]
+        self.assertEqual((len(t0_t1_scored), sum(g.score for g in t0_t1_scored)), (20, 275))
+        self.assertEqual(len(stage2), 54)
+        self.assertEqual(sum(g.score for g in stage2), 1525)
         self.assertEqual(sum(g.score for g in stage12), 1800)
         self.assertEqual(tuple(g.id for g in stage2), STAGE2_EXPECTED_IDS)
 
@@ -119,7 +123,6 @@ class Stage2LedgerContractTests(unittest.TestCase):
 
     def test_stage2_goals_preserve_draft_and_wip1_discipline(self):
         stage2 = [g for g in GOALS if g.tier in {"T2", "T3"}]
-        self.assertEqual(len(stage2), 53)
         for goal in stage2:
             with self.subTest(goal=goal.id):
                 self.assertEqual(goal.stage, "graduated")
@@ -147,6 +150,43 @@ class Stage2LedgerContractTests(unittest.TestCase):
 
         adv_ids = [g.done_advancements[0] for g in scored]
         self.assertEqual(len(set(adv_ids)), len(adv_ids))
+
+    def test_ghast_prepares_before_nether_when_geode_is_near_the_mine(self):
+        prep, nether, ghast = (GOAL_MAP[gid] for gid in ("prep_spyglass", "enter_the_nether", "spyglass_at_ghast"))
+        state = State()
+        state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1}]})
+        memo_for(state).record_landmark("amethyst_geode", (64, -4, 0))
+
+        def next_step(x, y):
+            state.set_status({"ready": True, "alive": True, "pos": [x + 0.5, y, 0.5],
+                              "dimension": "overworld", "on_ground": True, "health": 20})
+            plans = rank_actionable_goals(state, (prep, nether, ghast), target_goal=ghast.id)
+            return [plan.step_goal.id for plan in plans if plan.root_goal.id == ghast.id]
+
+        self.assertEqual(next_step(0, 64), [])
+        self.assertEqual(next_step(43, 16), [])
+        self.assertEqual(next_step(44, 16), [prep.id])
+        state.set_inventory({"items": [{"name": "spyglass", "count": 1}]})
+        self.assertEqual(next_step(0, 64), [nether.id])
+        self.assertEqual(ghast.for_state(state).gather_fallbacks, ())
+
+    def test_spyglass_prep_reuses_directed_copper_supply_then_advances_to_crafting(self):
+        state = State()
+        state.set_status({"ready": True, "alive": True, "pos": [0.5, 19, 0.5], "dimension": "overworld",
+                          "on_ground": True, "health": 20, "food": 20, "time_of_day": 6000})
+        stock = [{"name": name, "count": count}
+                 for name, count in (("iron_pickaxe", 1), ("raw_copper", 2), ("coal", 1), ("furnace", 2))]
+        state.set_inventory({"items": stock})
+        memo_for(state).record_landmark("amethyst_geode", (8, 10, 0))
+        planner = RulePlanner(target_goal="prep_spyglass")
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(skill, reason)
+        self.assertEqual((skill.name, skill.args["target_ingots"]), ("smelt_copper", 2))
+
+        state.set_inventory({"items": [*stock, {"name": "copper_ingot", "count": 2}]})
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(skill, reason)
+        self.assertEqual((skill.name, skill.args["target"]), ("spyglass_observe", "prepare"))
 
     def test_stage2_dag_validation_and_transitive_prereq_closure(self):
         self.assertEqual(validate_ledger(GOALS), [])

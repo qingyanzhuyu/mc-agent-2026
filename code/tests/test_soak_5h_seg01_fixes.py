@@ -85,11 +85,9 @@ class _TransientStanceProspectWorld(_ReachIronWorld):
 
 
 class _ToolSwapOnMoveWorld(_ReachIronWorld):
-    """复现 seg-01 t=1664.7s (INC-005)：先清视线装备石镐后，move_to 自动切换手持为 wooden_hoe。"""
+    """复现 seg-01 t=1664.7s (INC-005)：接近矿点时 move_to 自动切换手持为 wooden_hoe。"""
 
     def __init__(self) -> None:
-        # 3 格挡块超过 max_clear=2，先触发 clear_line_of_sight(equipped_pick=True)，
-        # 随后仍需 move_to 靠近，move_to 把手持改回 wooden_hoe；挖铁矿前必须重新装备石镐。
         blocks = {
             (1, 65, 0): "dirt",
             (2, 65, 0): "dirt",
@@ -103,12 +101,11 @@ class _ToolSwapOnMoveWorld(_ReachIronWorld):
             views=[_furnace_view(), _furnace_view(output=1), _furnace_view()],
             track_held=True,
         )
-        self.st["held"] = {"name": "wooden_hoe"}
+        self.st["held"] = {"name": "stone_pickaxe"}
         self.dug_ore_with: list[str] = []
 
     def move_to(self, *args, **kwargs):
         res = super().move_to(*args, **kwargs)
-        self.st["pos"] = [3.5, 64.0, 0.5]
         # 模拟 Mineflayer pathfinder 途中自动切换到 wooden_hoe
         self.st["held"] = {"name": "wooden_hoe"}
         return res
@@ -197,6 +194,7 @@ class Soak5hSeg01FixesTests(unittest.TestCase):
         """mine_step 站位失配应抛出 MineStepUnsafe(stage='stance')（仍兼容 Replan）。"""
         world = GridWorld(
             pos=(-53.5, 20.0, 18.3),
+            blocks={(-54, 19, 18): "stone"},
             items={"stone_pickaxe": 1},
         )
         ex, state = world.session()
@@ -219,6 +217,7 @@ class Soak5hSeg01FixesTests(unittest.TestCase):
         world = _ToolSwapOnMoveWorld()
         ex, state = world.session()
         drive(SmeltIron(count=1), ex, state)
+        self.assertTrue(any(op == "move_to" for op, _ in world.calls))
         self.assertEqual(world.dug_ore_with, ["stone_pickaxe"])
         self.assertGreaterEqual(state.count("iron_ingot"), 1)
 

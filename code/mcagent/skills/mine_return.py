@@ -11,6 +11,7 @@ import math
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import chain
 from statistics import median
 from time import monotonic, sleep
 from typing import Any, NamedTuple, Optional
@@ -19,8 +20,9 @@ from weakref import WeakKeyDictionary
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Executor, Replan, Safety, State
+from .action_cell_backoff import attempt_cell_action, cell_action_blocked
 from .base import failure, rec
-from .camp_plan import is_protected_cell
+from .camp_plan import empty_slot_count, is_protected_cell
 from .field import settle_local_status
 from .items import (
     AIR,
@@ -34,6 +36,7 @@ from .items import (
     is_clear_space,
     is_safe_solid_floor,
     pick_placeable,
+    stack_remaining_durability,
     total_placeable,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick
@@ -47,7 +50,10 @@ from .nav import (
 from .nav_control import available as control_available, control_climb_stair, stair_recenter_target
 from .night_shelter import is_night_pickaxe_window, safe_for_night_work, shelter_at_stance
 from .observations import refresh_inventory as _fresh_inventory
-from .ore_ledger import pickaxe_for_ore, record_ore_observations, required_picks_for_ore
+from .ore_ledger import (
+    IRON_OR_BETTER_PICK_ORDER, OVERWORLD_ALL_ORES, can_walk_dry_ore_route, pickaxe_for_ore, record_ore_observations,
+    required_picks_for_ore,
+)
 from .recipes import (
     RECIPES, CraftWindowFault, _ingredient_items, check_craft_window_backoff, craft_recipe, craft_table_cooling,
     craft_window_backoff_reason,
@@ -66,8 +72,15 @@ _SOFT_HAND_DIG: frozenset[str] = frozenset({
 })
 _VALID_TABLE_SUPPORTS = SOLID_SUPPORT | _SOFT_HAND_DIG | frozenset((*_PLANK_INPUTS, *PLACEABLE_BLOCKS, *ALL_LOG_BLOCKS))
 _TABLE_OPEN_CELLS = AIR | PASSABLE_COVER
-# Restrict the existing worksite recess to common rock; it is not a mining route.
+# Restrict the recess to common rock and ores; it is not a mining route.
 _TABLE_RECESS_ROCK = frozenset({"stone", "andesite", "diorite", "granite", "tuff"})
+_TABLE_RECESS_ORES = frozenset(name for name in OVERWORLD_ALL_ORES if name.endswith("_ore"))
+_TABLE_RECESS_DIGGABLE = _TABLE_RECESS_ROCK | _TABLE_RECESS_ORES | {"deepslate"}
+_EXIT_CONSERVATION_BLOCKS = _TABLE_RECESS_ROCK | {
+    "cobblestone", "deepslate", "cobbled_deepslate", "calcite", "dripstone_block", "smooth_basalt",
+    "sandstone", "red_sandstone", "terracotta", "mossy_cobblestone", "stone_bricks",
+    "coal_ore", "deepslate_coal_ore", "copper_ore", "deepslate_copper_ore", "raw_copper_block",
+}
 _TABLE_RECESS_BACKING = SOLID_SUPPORT | {"bedrock"}
 _UNSAFE_CLIMB: frozenset[str] = frozenset({
     "bedrock", "obsidian", "crying_obsidian", "crafting_table", "chest", "furnace",
@@ -85,8 +98,10 @@ _NATURAL_MINE_CEILING = (_SOFT_HAND_DIG | SOLID_SUPPORT | {"bedrock"}) - {
 _MAX_CLIMB_ABOVE_TARGET = 16
 _SURFACE_ANCHOR_RADIUS = 96.0  # 水平距离，井深不影响地表锚点是否在附近。
 _CEILING_SIDES = ((2, 0), (-2, 0), (0, 2), (0, -2))
+_CEILING_POINT_BATCH = 4
 _TRAIL_MOVE_TIMEOUT_S = 10.0
 _TRAIL_ENTRY_COOLDOWN_S = 30.0
+_TRAIL_VOID_REENTRY_COOLDOWN_S = 60.0
 _IRON_REENTRY_RADIUS = 48.0
 _IRON_EXACT_ENTRY_RADIUS = 64.0
 _IRON_BOTTOM_APPROACH_RADIUS = 8.0
@@ -132,6 +147,7 @@ class _TrailLog:
     scope: tuple[str, int, int]  # dimension, death_epoch, dimension_epoch
     trails: list[_MineTrail] = field(default_factory=list)
     cooldowns: dict[Cell, float] = field(default_factory=dict)
+    checkpoint_resume_after: dict[tuple[Cell, Cell], float] = field(default_factory=dict)
 
 
 MINE_TRAILS: WeakKeyDictionary[State, _TrailLog] = WeakKeyDictionary()
@@ -235,6 +251,7 @@ def record_mine_trail(
     state: State, waypoints: Sequence[Sequence[float]], *, scope: tuple[str, int, int], extend: bool = False,
     dry_descent: bool = False, surface_entry: bool = False, saved_route: Sequence[Cell] = (),
     reusable_only: bool = False, bridge_executor: Executor | None = None, shelter: bool = False,
+    allow_level: bool = False,
 ) -> Sequence[Sequence[float]] | None:
     """Record an exit trail and return its full route only if connected to a dry entrance."""
     log = _trail_log(state)
@@ -259,9 +276,9 @@ def record_mine_trail(
                 if join is not None:
                     joined_prefix = trail.waypoints[:join]
                     break
-    flat_shelter_route = shelter and extend and stair_route
+    flat_route = (shelter or allow_level) and extend and stair_route
     has_join = joined_tail is not None or bool(joined_prefix)
-    allow_shallow = (flat_shelter_route or has_join) and not reusable_only
+    allow_shallow = (flat_route or has_join) and not reusable_only
     if not (dry_descent or allow_shallow) and waypoints[0][1] - waypoints[-1][1] <= min_drop:
         return None
     route = [tuple(wp) for wp in waypoints]
@@ -380,6 +397,62 @@ def recorded_mine_waypoints(state: State, *, shelter: bool = False) -> Iterator[
                 yield trail.waypoints
 
 
+def death_mine_route(state: State, pos: Sequence[float], dim: str) -> tuple[Cell, ...]:
+    """Snapshot a walked entrance-to-death route before the old life is retired."""
+    log = MINE_TRAILS.get(state)
+    current_dim, death_epoch, dimension_epoch = state.world_scope()
+    if (log is None or log.scope[0] != dim or death_epoch - log.scope[1] not in (0, 1)
+            or dimension_epoch - log.scope[2] != int(current_dim != dim)):
+        return ()
+    here = block_cell(pos)
+    shaft = memo_for(state).get_mine_shaft(dimension=dim)
+    entry = block_cell(shaft["entry"]) if shaft else None
+    for trail in reversed(log.trails):
+        if trail.shelter or trail.return_end != -1:
+            continue
+        cells = tuple(map(block_cell, trail.waypoints))
+        if not trail.dry_reentry and cells[0] != entry:
+            continue
+        if here in cells[1:]:
+            route = cells[:cells.index(here) + 1]
+            if len(set(route)) == len(route) and all(_stair_edge(a, b) for a, b in zip(route, route[1:])):
+                return route
+    return ()
+
+
+def recorded_workings(state: State, pos: Sequence[float]) -> Sequence[Cell]:
+    """Return the recorded shaft containing this tread, not a nearby or deeper guess."""
+    here = block_cell(pos)
+    for trail in recorded_mine_waypoints(state):
+        if here[1] < trail[0][1] and any(block_cell(wp) == here for wp in trail[1:]):
+            return tuple(map(block_cell, trail))
+    if shaft := memo_for(state).get_mine_shaft(dimension=state.world_scope()[0]):
+        route = checkpoint_iron_route(shaft)
+        if here in route[1:]:
+            return route
+        if here == block_cell(shaft["lowest_pos"]) and here[1] < shaft["entry"][1]:
+            return (block_cell(shaft["entry"]), here)
+    return ()
+
+
+def redirect_directions(
+    route: Sequence[Cell], here: Cell, heading: tuple[int, int], attempt: int,
+) -> tuple[tuple[int, int], ...]:
+    """Try the two orthogonal directions first, starting on the other side at retry four."""
+    try:
+        i = route.index(here)
+    except ValueError:
+        i = 0
+    if i:
+        x, _, z = route[i - 1]
+        incoming = (here[0] - x, here[2] - z)
+        if incoming in CARDINALS:
+            heading = incoming
+    dx, dz = heading if heading in CARDINALS else CARDINALS[0]
+    side = (-dz, dx) if attempt == 3 else (dz, -dx)
+    return side, (-side[0], -side[1]), (-dx, -dz), (dx, dz)
+
+
 def _retire_return_trail(state: State, trail: _MineTrail, *, reason: str) -> None:
     # An uphill shortcut can stall even though the individual steps remain dry downhill.
     if trail.dry_reentry:
@@ -483,45 +556,69 @@ def _ceiling_cells(cx: int, cy: int, cz: int) -> list[Cell]:
     return [(cx, cy + dy, cz) for dy in range(2, 21)]
 
 
-def _ceiling_names(
-    ex: Executor, pos: Sequence[float | int], *, opaque_roof: bool = False,
-) -> Generator[str, None, None]:
-    """观察正上方 2..20 格；接口 §3.4 不直接返回开放天空标记。"""
-    cells = _ceiling_cells(*block_cell(pos))
-    if has_mining_view(ex) or has_batch_get_blocks(ex.client):
-        names = mining_names(ex, cells, opaque=cells if opaque_roof else ())
-        yield from (names[c] for c in cells)
-    else:
-        yield from (_probe_name(ex, c) for c in cells)
+def _section_ceiling_names(ex: Executor, cells: Iterable[Cell], *, opaque_roof: bool = False) -> dict[Cell, str]:
+    st = getattr(getattr(ex, "state", None), "st", None)
+    dim = (st.get("dimension") or "overworld") if isinstance(st, Mapping) else None
+    return ex.client.terrain_view.prefetch_names(cells, dimension=dim, opaque=opaque_roof)
 
 
-def _has_solid_mine_ceiling(ex: Executor, pos: Sequence[float | int]) -> bool:
-    # Masked solids count here only; natural roof and open sky still require exact names.
-    return any(n and not is_clear_space(n) and not n.endswith(("_leaves", "_log"))
-               for n in _ceiling_names(ex, pos, opaque_roof=True))
-
-
-def _natural_ceiling(names: Iterable[str]) -> bool | None:
-    """A missing block observation is not evidence of an open column."""
+def _match_ceiling_names(names: Iterable[str], matches: Callable[[str], bool]) -> bool | None:
     complete = True
     for name in names:
-        if name in _NATURAL_MINE_CEILING:
+        if not name or name in ("occluded", "unknown"):
+            complete = False
+        elif matches(name):
             return True
-        if not name:
+    return False if complete else None
+
+
+def _ceiling_has(
+    ex: Executor, cells: Sequence[Cell], matches: Callable[[str], bool], *,
+    visible: Mapping[Cell, str] | None = None, opaque_roof: bool = False,
+) -> bool | None:
+    """Find a witness; absence is conclusive only for a fully identified column."""
+    if visible is None and has_mining_view(ex):
+        visible = _section_ceiling_names(ex, cells, opaque_roof=opaque_roof)
+    if visible is not None:
+        if any(matches(visible[c]) for c in cells if c in visible):
+            if any(c not in visible for c in cells):
+                card_hit("C-749", "区块段已足以判断顶板，跳过该列缺失格的逐格读取")
+            return True
+        missing = [c for c in cells if c not in visible]
+    elif has_batch_get_blocks(ex.client):
+        missing = cells
+    else:
+        return _match_ceiling_names((_probe_name(ex, c) for c in cells), matches)
+
+    complete = True
+    for lo in range(0, len(missing), _CEILING_POINT_BATCH):
+        hi = lo + _CEILING_POINT_BATCH
+        names = mining_names(ex, missing[lo:hi], snapshot={})
+        result = _match_ceiling_names(names.values(), matches)
+        if result is True:
+            if hi < len(missing):
+                card_hit("C-749", "顶板逐格复核已得到结论，跳过更高层")
+            return True
+        if result is None:
             complete = False
     return False if complete else None
 
 
+def _blocks_open_ceiling(name: str) -> bool:
+    return not is_clear_space(name) and not name.endswith(("_leaves", "_log"))
+
+
+def _has_solid_mine_ceiling(ex: Executor, pos: Sequence[float | int]) -> bool:
+    # Masked solids count here only; natural roof and open sky still require exact names.
+    return _ceiling_has(ex, _ceiling_cells(*block_cell(pos)), _blocks_open_ceiling, opaque_roof=True) is True
+
 def _has_broad_natural_ceiling(ex: Executor, cell: Cell) -> bool | None:
     cx, cy, cz = cell
-    if has_mining_view(ex) or has_batch_get_blocks(ex.client):
-        columns = [_ceiling_cells(cx + dx, cy, cz + dz) for dx, dz in _CEILING_SIDES]
-        names = mining_names(ex, [c for column in columns for c in column])
-        results = (_natural_ceiling(names[c] for c in column) for column in columns)
-    else:
-        results = (_natural_ceiling(_ceiling_names(ex, (cx + dx, cy, cz + dz))) for dx, dz in _CEILING_SIDES)
+    columns = [_ceiling_cells(cx + dx, cy, cz + dz) for dx, dz in _CEILING_SIDES]
+    visible = _section_ceiling_names(ex, chain.from_iterable(columns)) if has_mining_view(ex) else None
     complete = True
-    for result in results:
+    for column in columns:
+        result = _ceiling_has(ex, column, _NATURAL_MINE_CEILING.__contains__, visible=visible)
         if result is False:
             return False
         if result is None:
@@ -530,11 +627,21 @@ def _has_broad_natural_ceiling(ex: Executor, cell: Cell) -> bool | None:
 
 
 def _natural_mine_roof(ex: Executor, pos: Sequence[float]) -> bool | None:
-    center = _natural_ceiling(_ceiling_names(ex, pos))
+    cell = block_cell(pos)
+    center = _ceiling_has(ex, _ceiling_cells(*cell), _NATURAL_MINE_CEILING.__contains__)
     if center is not True or pos[1] <= 56.0:
         return center
     # 高处的单列岩土可能是悬檐；四侧也要有天然顶板的正证据。
-    return _has_broad_natural_ceiling(ex, block_cell(pos))
+    return _has_broad_natural_ceiling(ex, cell)
+
+
+def observed_missing_mine_roof(state: State, pos: Sequence[float]) -> bool:
+    """Veto a known open overhead column at dispatch without falling back to point reads."""
+    if (view := state.terrain_view) is None:
+        return False
+    cells = _ceiling_cells(*block_cell(pos))
+    names = view.prefetch_names(cells, dimension="overworld")
+    return _match_ceiling_names((names.get(c, "") for c in cells), _NATURAL_MINE_CEILING.__contains__) is False
 
 
 def record_scout_mine_return(
@@ -580,7 +687,7 @@ def observe_pre_mine_surface(ex: Executor, state: State) -> bool | None:
 
 def has_open_mine_ceiling(ex: Executor, pos: Sequence[float]) -> bool:
     """Require known clear skyward blocks; unloaded columns are not exit evidence."""
-    return all(is_clear_space(n) or n.endswith(("_leaves", "_log")) for n in _ceiling_names(ex, pos))
+    return _ceiling_has(ex, _ceiling_cells(*block_cell(pos)), _blocks_open_ceiling) is False
 
 
 def _surface_reached(
@@ -590,7 +697,7 @@ def _surface_reached(
     if min_target_y is not None:
         return pos[1] >= min_target_y and not _has_solid_mine_ceiling(ex, pos)
     if reference_y is not None and pos[1] >= reference_y:
-        return all(n and n not in _NATURAL_MINE_CEILING for n in _ceiling_names(ex, pos))
+        return _ceiling_has(ex, _ceiling_cells(*block_cell(pos)), _NATURAL_MINE_CEILING.__contains__) is False
     if pos[1] < 60.0:
         # 井口寻路可落在相邻的低一级露天台阶，不必再翻山去营地。
         if shaft_entry is None:
@@ -638,8 +745,12 @@ def is_underground_in_mine(ex: Executor, state: State) -> bool:
     return _natural_mine_roof(ex, pos) is True
 
 
-def is_in_known_mine(state: State, pos: Sequence[float]) -> bool:
-    """仅凭主世界矿道/深度记录确认地下，不发观察请求。"""
+def is_in_known_mine(
+    state: State, pos: Sequence[float], *, recorded_only: bool = False, require_record: bool = False,
+) -> bool:
+    """试算落点不裁剪返程记录；require_record 要求主世界站位实际属于已知矿道。"""
+    if require_record and state.world_scope()[0] != "overworld":
+        return False
     cx, cy, cz = block_cell(pos)
     memo = memo_for(state)
 
@@ -649,17 +760,30 @@ def is_in_known_mine(state: State, pos: Sequence[float]) -> bool:
         sx, sy, sz = shaft["entry"]
         hx, hz = shaft["heading"]
         depth = sy - cy
-        if shaft["lowest_y"] <= cy < sy and (
-            (cx, cz) == (sx + depth * hx, sz + depth * hz) or [cx, cy, cz] == shaft["lowest_pos"]
-        ):
-            return True
-    _local_mine_trails(state, pos)  # Retire out-of-range return trails without discarding dry reentry routes.
+        if require_record:
+            here = (cx, cy, cz)
+            if shaft["lowest_y"] <= cy < sy and (
+                here == block_cell(shaft["lowest_pos"]) or any(block_cell(pt) == here for pt in shaft.get("route", ()))
+            ):
+                return True
+        else:
+            route = shaft.get("route")
+            if route and cy < sy and [cx, cy, cz] in route:
+                if not recorded_only and (cx, cz) != (sx + depth * hx, sz + depth * hz) and [cx, cy, cz] != shaft["lowest_pos"]:
+                    card_hit("C-646", "通过走过的矿梯转折识别原判定未覆盖的自家矿道")
+                return True
+            if (not recorded_only or not route) and shaft["lowest_y"] <= cy < sy and (
+                (cx, cz) == (sx + depth * hx, sz + depth * hz) or [cx, cy, cz] == shaft["lowest_pos"]
+            ):
+                return True
+    if not (recorded_only or require_record):
+        _local_mine_trails(state, pos)  # Retire out-of-range return trails without discarding dry reentry routes.
     if any((shelter or pos[1] < trail[0][1]) and any(block_cell(pt) == (cx, cy, cz) for pt in trail[1:])
            for shelter in (False, True) for trail in recorded_mine_waypoints(state, shelter=shelter)):
         return True
 
     py = float(pos[1])
-    if py <= 56.0:
+    if not (recorded_only or require_record) and py <= 56.0:
         ref_y = _reference_surface_y(state, "overworld", _return_trail(state, pos))
         if ref_y is not None and py <= ref_y - 8.0:
             return True
@@ -694,7 +818,7 @@ class MineTrailResume(NamedTuple):
 
 
 class IronMineRouteMiss(Replan):
-    """An exact shaft failed after moving; do not start digging from that landing."""
+    """An exact shaft failed after moving; the caller must check where it landed."""
 
 
 def checkpoint_iron_route(shaft: Mapping[str, Any]) -> list[Cell]:
@@ -736,32 +860,46 @@ def iron_reentry_stance_safe(st: dict) -> bool:
             and (not hostile or (isinstance(dist, (int, float)) and math.isfinite(dist) and dist > 8)))
 
 
-def _dry_reentry_cells(ex: Executor, entry: Cell, steps: Sequence[Cell]) -> bool:
+def _reentry_cells_dry(ex: Executor, entry: Cell, steps: Sequence[Cell]) -> bool | None:
+    """Distinguish an observed obstruction from missing block observations."""
     clearance = (0, 1, 2) if steps and steps[0][1] < entry[1] else (0, 1)
     columns = [(entry, (0, 1)), *((cell, clearance) for cell in steps)]
     cells = [(x, y + dy, z) for (x, y, z), offsets in columns for dy in (-1, *offsets)]
     blocks = mining_blocks(ex, cells, force=True)
-    if any(not _dry_block(blocks.get(c, {})) for c in cells):
-        return False
+    complete = True
     for (x, y, z), offsets in columns:
-        if bare(blocks[(x, y - 1, z)].get("name")) not in SOLID_SUPPORT:
-            return False
-        for dy in offsets:
-            body = blocks[(x, y + dy, z)]
-            if ((x, y, z) == entry and bare(body.get("name")) != "void_air" and is_clear_space(body)):
+        for dy in (-1, *offsets):
+            block = blocks.get((x, y + dy, z), {})
+            name = bare(block.get("name"))
+            if name in ("", "occluded"):
+                complete = False
                 continue
-            if bare(body.get("name")) not in _IRON_REENTRY_AIR:
+            if matches_fluid(block):
                 return False
-    return True
+            if dy == -1:
+                if name not in SOLID_SUPPORT:
+                    return False
+            elif name not in _IRON_REENTRY_AIR and not (
+                (x, y, z) == entry and name != "void_air" and is_clear_space(block)
+            ):
+                return False
+    return True if complete else None
+
+
+def _dry_reentry_cells(ex: Executor, entry: Cell, steps: Sequence[Cell]) -> bool:
+    return _reentry_cells_dry(ex, entry, steps) is True
 
 
 def resume_iron_mine_trail(
     ex: Executor, state: State, status: dict, *,
     excluded: Collection[Cell], flooded_chunks: Collection[tuple[int, int]],
+    exhausted_shafts: Collection[tuple[int, int]], ore_walk_radius: float = 0.0,
     shaft: tuple[Cell, Cell] | None = None,
     excluded_entry: Cell | None = None,
 ) -> Generator[dict, None, MineTrailResume | None]:
     """Recheck a dry route to known ore or an exact (entry, bottom) pair."""
+    from .mine_shaft import shaft_entry_cooling
+
     log = _trail_log(state)
     if not iron_reentry_stance_safe(status) or state.is_in_sealed_shelter():
         return None
@@ -770,6 +908,8 @@ def resume_iron_mine_trail(
     cur: Point3 = tuple(status["pos"])
     scope, epoch = state.world_scope(), ex._preempt_epoch
     dim = scope[0]
+    if shaft is not None and shaft_entry_cooling(state, shaft[0], dimension=dim):
+        return None  # Also covers routes rebuilt from a checkpoint without a live trail.
     memo = memo_for(state)
     now = monotonic()
     best = None
@@ -792,24 +932,48 @@ def resume_iron_mine_trail(
                 or is_hop_cluster_blocked(state, entry, dimension=dim)
                 or any((x // 16, z // 16) in flooded_chunks for x, _, z in map(block_cell, candidate.waypoints))):
             continue
-        if shaft is not None:
+        ore = None
+        if shaft is None:
+            ore = memo.nearest_iron_for_mine_tail(tail, dimension=dim, radius=_IRON_TAIL_RADIUS,
+                                                 excluded=excluded, reopen_from=cur, min_gain=_IRON_TAIL_GAIN)
+            candidate.ore_target = ore[0] if ore else None
+            if ore is None:
+                continue
+        tail_cell = block_cell(tail)
+        x, _, z = tail_cell
+        if (x // 16, z // 16) in exhausted_shafts:
+            if ore is not None and (
+                shaft_entry_cooling(state, entry, dimension=dim)
+                or voxel_cache_for(state).is_unreachable("smelt_iron", ore[0], dimension=dim, stance_cell=tail_cell)
+            ):
+                card_hit("C-784", "跳过井底干路实走失败后仍在冷却的旧井或矿点")
+                continue
+            if ore is None or not can_walk_dry_ore_route(
+                ex, tail, ore[0], reach=DIG_EYE_REACH, max_radius=ore_walk_radius,
+            ):
+                card_hit("C-500", "候选旧井井底区块已耗尽，且无可直接采到的铁矿，跳过下井")
+                continue
+        elif shaft is None and shaft_entry_cooling(state, entry, dimension=dim):
+            card_hit("C-874", "露铁轨迹跳过仍在冷却的井口")
+            continue
+        if ore is None:
             trail = candidate
             break
-        ore = memo.nearest_iron_for_mine_tail(tail, dimension=dim, radius=_IRON_TAIL_RADIUS,
-                                             excluded=excluded, reopen_from=cur, min_gain=_IRON_TAIL_GAIN)
-        candidate.ore_target = ore[0] if ore else None
-        if ore is not None and (best is None or (ore[1], entry_dist) < best):
+        if best is None or (ore[1], entry_dist) < best:
             best, trail = (ore[1], entry_dist), candidate
     if trail is not None:
         return (yield from _follow_iron_mine_trail(ex, state, status, trail, shaft, flooded_chunks, scope, epoch))
     if shaft is None or matched:  # A persisted route must not bypass the live route's cooldown.
         return None
+    if log is not None and log.checkpoint_resume_after.get(shaft, 0.0) > now:
+        return None
     primary = memo.get_mine_shaft(dimension=dim)
     if primary is None or (block_cell(primary["entry"]), block_cell(primary["lowest_pos"])) != shaft:
         return None
-    entry, _ = shaft
+    entry, bottom = shaft
     route = checkpoint_iron_route(primary)
     if (not route or entry == excluded_entry or is_hop_cluster_blocked(state, entry, dimension=dim)
+            or (bottom[0] // 16, bottom[2] // 16) in exhausted_shafts
             or any((x // 16, z // 16) in flooded_chunks for x, _, z in route)):
         return None
     waypoints = [(x + 0.5, float(y), z + 0.5) for x, y, z in route]
@@ -831,6 +995,8 @@ def _follow_iron_mine_trail(
     flooded_chunks: Collection[tuple[int, int]], scope: tuple[str, int, int], epoch: int, *,
     recovered_route: Sequence[Cell] = (),
 ) -> Generator[dict, None, MineTrailResume | None]:
+    from .mine_shaft import cool_shaft_entry
+
     cur: Point3 = tuple(status["pos"])
     cur_cell = block_cell(cur)
     dim = scope[0]
@@ -857,18 +1023,26 @@ def _follow_iron_mine_trail(
             after = settle_local_status(ex, state)
         check_context()
         if not iron_reentry_stance_safe(after):
+            trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S
+            if shaft is not None:
+                cool_shaft_entry(state, route[0], dimension=dim)
+            card_hit("C-847", "旧铁矿阶梯落脚不安全，冷却轨迹并暂避已知井口")
             raise Replan("沿旧铁矿阶梯下井未确认安全落脚")
         return after
 
     def route_miss(after: dict, pos: Cell) -> None:
         trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S
-        # Only fall through to normal shaft selection from the original cell.
+        # Report displacement so the caller can keep underground failures from reopening a shaft.
         if block_cell(after["pos"]) == cur_cell:
             return None
         error = IronMineRouteMiss if shaft is not None else Replan
         raise error(f"旧铁矿阶梯到 {pos} 受阻，停止下降并重新规划")
 
     route = recovered_route or list(map(block_cell, trail.waypoints))
+
+    def cool_blocked_entry() -> None:
+        cool_shaft_entry(state, route[0], dimension=dim)
+        card_hit("C-874", "首段铁矿阶梯受阻，在地表冷却井口并取消复走")
 
     def check_recovered_exit(index: int) -> bool:
         if recovered_route:
@@ -930,8 +1104,10 @@ def _follow_iron_mine_trail(
 
     for i, end in _iron_stair_runs(route, i, len(route) - 1):
         steps = route[i + 1:end + 1]
-        dry = _dry_reentry_cells(ex, route[i], steps)
+        dry = _reentry_cells_dry(ex, route[i], steps)
         check_context()
+        if i == 0 and dry is False:
+            return cool_blocked_entry()
         if not dry:
             return route_miss(status, route[end])
         if i == 0 and approach_entry:
@@ -942,15 +1118,30 @@ def _follow_iron_mine_trail(
             dry = _dry_reentry_cells(ex, route[0], steps)
             check_context()
             if not dry:
-                return route_miss(status, route[0])
+                return cool_blocked_entry()
         trail.return_end = i
         wp = trail.waypoints[end]
         try:
             receipt = ex.move_to(pos=list(wp), rng=0.4, timeout=_TRAIL_MOVE_TIMEOUT_S, retries=0,
                                  stop_on=["hurt", "death"])
         except Replan as err:
+            if _is_preemption(err):
+                if "void_risk" in str(err):
+                    now = monotonic()
+                    trail.resume_after = now + _TRAIL_VOID_REENTRY_COOLDOWN_S
+                    if recovered_route and shaft is not None and state.world_scope() == scope:
+                        # The reconstructed trail is temporary; keep its cooldown without trusting its waypoints.
+                        log = _trail_log(state)
+                        if log is None:
+                            log = MINE_TRAILS[state] = _TrailLog(scope)
+                        log.checkpoint_resume_after = {
+                            key: until for key, until in log.checkpoint_resume_after.items() if until > now
+                        }
+                        log.checkpoint_resume_after[shaft] = trail.resume_after
+                    card_hit("C-752", "旧铁矿阶梯下行触发 void_risk，暂停复走 60 秒")
+                raise
             code, _ = failure(err)
-            if _is_preemption(err) or code not in _ROUTE_ERRS:
+            if code not in _ROUTE_ERRS:
                 raise
             check_context()
             trail.resume_after = monotonic() + _TRAIL_ENTRY_COOLDOWN_S
@@ -1019,6 +1210,29 @@ def _make_local_planks(ex: Executor, state: State, needed: int) -> Generator[dic
             shortfall -= batches * output
 
 
+def _exit_conservation_pick(block: str, inv: Mapping[str, Any]) -> str | None:
+    """Use a cheap pick for known stone-tier blocks only when there is a better pick to save."""
+    if block not in _EXIT_CONSERVATION_BLOCKS:
+        return None
+    spare = None
+    has_better = False
+    for stack in chain(inv.get("items") or (), (inv.get("held"),)):
+        if not isinstance(stack, Mapping):
+            continue
+        name = bare(stack.get("name"))
+        if name in IRON_OR_BETTER_PICK_ORDER:
+            has_better = True
+        elif name in ("copper_pickaxe", "stone_pickaxe") and (stack_remaining_durability(stack) or 0) > 0:
+            if spare is None or name == "copper_pickaxe":
+                spare = name
+    return spare if has_better else None
+
+
+def _require_exit_dig_tool(result: dict, tool: str | None) -> None:
+    if tool is not None and (actual := bare(result.get("tool"))) != tool:
+        raise Replan(f"返表挖掘回执工具不符：预期 {tool}，实际 {actual or '未报告'}")
+
+
 def _single_pick_left(state: State) -> int | None:
     pick = best_pickaxe(state)
     if pick is None or sum(state.count(name) for name in PICKAXE_ORDER) != 1:
@@ -1053,13 +1267,21 @@ def _can_spend_planks(stock: tuple[int, ...], costs: tuple[int, ...]) -> bool:
     )
 
 
-def _exit_recipe(state: State, ore: str = "") -> tuple[str | None, tuple[int, ...], bool, str]:
+def _exit_recipe(state: State, ore: str = "", *, allow_iron: bool = False) -> tuple[str | None, tuple[int, ...], bool, str]:
     allowed = required_picks_for_ore(ore) if ore else PICKAXE_ORDER
-    if "stone_pickaxe" not in allowed:
+    stone_allowed = "stone_pickaxe" in allowed
+    iron_allowed = allow_iron and "iron_pickaxe" in allowed
+    if not (stone_allowed or iron_allowed):
         return None, (), False, "阶梯所需镐等级高于可就地补造的石镐"
     stone_tag, stone_needed = RECIPES["stone_pickaxe"].ingredients[0]
-    stone = sum(state.count(n) for n in _ingredient_items(stone_tag)) >= stone_needed
-    if not stone and "wooden_pickaxe" not in allowed:
+    iron_item, iron_needed = RECIPES["iron_pickaxe"].ingredients[0]
+    if stone_allowed and sum(state.count(n) for n in _ingredient_items(stone_tag)) >= stone_needed:
+        pick = "stone_pickaxe"
+    elif iron_allowed and state.count(iron_item) >= iron_needed:
+        pick = "iron_pickaxe"
+    elif "wooden_pickaxe" in allowed:
+        pick = "wooden_pickaxe"
+    else:
         return None, (), False, "无足够石料造所需石镐（也缺更高等级的镐）"
     stock = _plank_types(state)
     # If both 2×2 recipes are available, §4.8 leaves the choice to the server.
@@ -1067,25 +1289,27 @@ def _exit_recipe(state: State, ore: str = "") -> tuple[str | None, tuple[int, ..
     stick_planks = sticks < 2 and (
         state.count("bamboo") < 2 * (2 - sticks) or any(n >= 2 for n in stock)
     )
-    costs = ((2,) if stick_planks else ()) + (() if stone else (3,))
+    costs = ((2,) if stick_planks else ()) + ((3,) if pick == "wooden_pickaxe" else ())
     if not _can_spend_planks(stock, costs):
         return None, (), False, "无足够木料造镐"
     can_supply = bool(state.count("crafting_table")) or _can_spend_planks(stock, (4, *costs))
-    return ("stone_pickaxe" if stone else "wooden_pickaxe"), costs, can_supply, ""
+    return pick, costs, can_supply, ""
 
 
-def mine_pick_prep_item(state: State) -> str | None:
-    """Recipe inputs for a missing pick in a known mine; verify the worksite at runtime."""
+def mine_pick_prep_item(state: State, *, stone_plus: bool = False) -> str | None:
+    """Recipe inputs for restoring the requested mining capability in a known mine."""
     st = state.st
+    pick = best_pickaxe(state)
+    has_pick = pick in STONE_OR_BETTER_PICKS if stone_plus else pick is not None
     if (state.world_scope()[0] != "overworld" or state.inventory_dirty or not st.get("pos")
-            or best_pickaxe(state) is not None or not _safe_pick_stance(st)
+            or has_pick or not _safe_pick_stance(st)
             or shelter_at_stance(state, st) is not None or not is_in_known_mine(state, st["pos"])
             or mine_exit_pick_recovery_cooling(state) or mine_exit_pick_backoff_remaining(state) > 0):
         return None
-    return _exit_recipe(state)[0]
+    return _exit_recipe(state, ore="iron_ore" if stone_plus else "")[0]
 
 
-def recover_mine_prep_pick(ex: Executor, state: State) -> Generator[dict, None, bool]:
+def recover_mine_prep_pick(ex: Executor, state: State, *, stone_plus: bool = False) -> Generator[dict, None, bool]:
     """Reuse exit recovery's local worksite without starting a surface return."""
     start = state.st
     scope, hp, hurt_at = state.world_scope(), state.hp, state.last_hurt_at
@@ -1099,11 +1323,18 @@ def recover_mine_prep_pick(ex: Executor, state: State) -> Generator[dict, None, 
             raise Replan("井下补镐时站位或安全状态变化")
 
     check(start)
-    with closing(_recover_climb_pick(ex, state, allow_walk=not is_night_pickaxe_window(start))) as recovery:
+    with closing(_recover_climb_pick(
+        ex, state, ore="iron_ore" if stone_plus else "", allow_walk=not is_night_pickaxe_window(start), craft_spare=True,
+    )) as recovery:
         for step in recovery:
             yield step
-            check(state.refresh_status(ex.client, max_age_s=0))
-    return best_pickaxe(state) is not None
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if step.get("op") == "move_to" and st.get("on_ground") is False and _dry_stance(st):
+                card_hit("C-781", "井下步行寻台后短等落稳再复核站位")
+                st = settle_local_status(ex, state)
+            check(st)
+    pick = best_pickaxe(state)
+    return pick in STONE_OR_BETTER_PICKS if stone_plus else pick is not None
 
 
 def _make_matching_planks(
@@ -1120,7 +1351,7 @@ def _make_matching_planks(
 
 def _recover_climb_pick(
     ex: Executor, state: State, *, ore: str = "", replace_worn: bool = False, budget: _ExitWalkBudget | None = None,
-    allow_walk: bool = True,
+    allow_walk: bool = True, craft_spare: bool = False,
 ) -> Generator[dict, None, _PickFailure | None]:
     """就地补能开路的镐；不递归返表，不借造台消耗最后的镐。"""
     state.refresh_inventory(ex.client)
@@ -1148,6 +1379,16 @@ def _recover_climb_pick(
         if pick == "wooden_pickaxe":
             yield from _make_matching_planks(ex, state, 3)
         yield from craft_recipe(ex, state, pick, goal_qty=before + 1, table_pos=table, empty_retries=1)
+        if (craft_spare and pick == "stone_pickaxe" and state.count(pick) < 2
+                and (empty_slot_count(state) or 0) > 0 and state.count("cobblestone") >= 3):
+            if state.count("stick") < 2 and any(state.count(plank) >= 2 for plank in _PLANK_INPUTS):
+                yield from craft_recipe(ex, state, "stick", goal_qty=2, empty_retries=0, allow_slot_clear=False)
+            if state.count("stick") >= 2 and (empty_slot_count(state) or 0) > 0:
+                spare = yield from craft_recipe(
+                    ex, state, pick, goal_qty=2, table_pos=table, guard_nonstackable_output=True,
+                )
+                if spare["gained"]:
+                    card_hit("C-497", "井下同一工作台补造的备用石镐已入包")
     except Replan as err:
         code, _ = failure(err)
         transient = (isinstance(err, CraftWindowFault) or code in ("replan", "window_timeout", "no_window")
@@ -1572,8 +1813,9 @@ def _climb_out_stairs(
     max_steps: int = 64,
     trail: Sequence[Sequence[float]] = (),
     stop_after_pick: Callable[[], bool] | None = None,
+    stop_at_stance: Callable[[dict], bool] | None = None,
 ) -> Generator[dict, None, bool | None]:
-    """在既有矿道不通时开凿有界 1×2 阶梯；None 表示补镐后按调用方目标早停。"""
+    """在既有矿道不通时开凿有界 1×2 阶梯；None 表示按调用方目标早停。"""
     vc = voxel_cache_for(state)
     scope = state.world_scope()
     cells = [block_cell(wp) for wp in trail]
@@ -1622,6 +1864,8 @@ def _climb_out_stairs(
             return False
         if at_surface(cur):
             return True
+        if stop_at_stance is not None and stop_at_stance(st):
+            return None
         if cur[1] >= max_y:
             return False
         state.refresh_inventory(ex.client)
@@ -1715,6 +1959,7 @@ def _climb_out_stairs(
         for cell in cuts:
             ready = recovered = equip_attempted = False
             equipped_pick = None
+            tool = None
             while True:
                 st, cut_pos, _ = _cur_status(ex, state)
                 if state.world_scope() != scope or not _dry_stance(st):
@@ -1786,6 +2031,9 @@ def _climb_out_stairs(
                     if remaining <= 0:
                         interrupted_by_pick_loss = (checked[stance, ore], ore)
                         break
+                if tool := _exit_conservation_pick(bn, inv):
+                    ready = True
+                    break  # §4.2: the explicit /dig tool selects and equips the spare.
                 held = bare((inv.get("held", st.get("held")) or {}).get("name"))
                 if held == pick or ("held" not in inv and equipped_pick == pick):
                     ready = True
@@ -1824,7 +2072,11 @@ def _climb_out_stairs(
             ):
                 break  # 同格已不可达，保留该边的失败标记。
             try:
-                res = ex.dig(list(cell), collect=False)
+                if tool:
+                    card_hit("C-711", "返表开阶指定石/铜镐，保留高阶镐耐久")
+                    res = ex.dig(list(cell), collect=False, tool=tool)
+                else:
+                    res = ex.dig(list(cell), collect=False)
             except Replan as err:
                 if _is_preemption(err) or failure(err)[0] not in _STEP_DIG_ERRORS:
                     raise
@@ -1834,6 +2086,7 @@ def _climb_out_stairs(
             yield rec("dig", res, pos=list(cell), reason="mine_return_climb")
             if cause := res.get("interrupted_by"):
                 raise Replan(f"矿井返表开阶被中断：{cause}")
+            _require_exit_dig_tool(res, tool)
         else:
             if need_place or cuts:
                 st, step_pos, _ = _cur_status(ex, state)
@@ -1882,6 +2135,8 @@ def _climb_out_stairs(
         return False
     if at_surface(cur_end):
         return True
+    if stop_at_stance is not None and stop_at_stance(st):
+        return None
     if interrupted_by_pick_loss is not None:
         raise blocked(*interrupted_by_pick_loss)
     return False
@@ -2073,11 +2328,16 @@ def _try_move_wp(
     ex: Executor, state: State, wp: Sequence[float], *, reason: str, rng: float = 2, timeout: float = 30.0,
     trail: _MineTrail | None = None,
     recover_stall: Callable[[int], Generator[dict, None, bool]] | None = None,
+    track_cell: bool = False,
 ) -> Generator[dict, None, tuple[bool, list[float]]]:
     epoch = ex._preempt_epoch if recover_stall is not None else 0
     try:
         if trail is None:
-            moved = _bounded_move_to(ex, wp, rng=rng, timeout=timeout)
+            if track_cell:
+                moved = attempt_cell_action(
+                    state, "move_to", wp, lambda: _bounded_move_to(ex, wp, rng=rng, timeout=timeout))
+            else:
+                moved = _bounded_move_to(ex, wp, rng=rng, timeout=timeout)
         else:
             moved = ex.move_to(pos=list(wp), rng=rng, timeout=_TRAIL_MOVE_TIMEOUT_S, retries=0)
     except Replan as err:
@@ -2106,10 +2366,53 @@ def _try_move_wp(
     return True, _cur_status(ex, state)[1]
 
 
+def backtrack_mine_treads(
+    ex: Executor, state: State, stop_at_stance: Callable[[dict], bool],
+) -> Generator[dict, None, bool]:
+    """Inspect up to three adjacent recorded treads without digging or taking a shortcut."""
+    st = state.snapshot()
+    trail = _return_trail(state, st["pos"])
+    if trail is None or trail.shelter or (end := trail.return_end) is None:
+        return False
+    here = block_cell(st["pos"])
+    wps = trail.waypoints
+    if end == -1:
+        end = len(wps) - 1
+    idx = next((i for i in range(end, 0, -1) if block_cell(wps[i]) == here), 0)
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    health, hurt_at = state.hp, state.last_hurt_at
+    for _ in range(min(idx, 3)):
+        target = block_cell(wps[idx - 1])
+        if not (_stair_edge(target, here) and iron_reentry_stance_safe(st)
+                and _dry_reentry_cells(ex, here, (target,))):
+            return False
+        if target[1] > here[1]:
+            headroom = mining_block(ex, (here[0], here[1] + 2, here[2]), force=True)
+            if not (_dry_block(headroom) and bare(headroom.get("name")) in _IRON_REENTRY_AIR):
+                return False
+        _check_trail_preemption(ex, epoch)
+        ok, pos = yield from _try_move_wp(
+            ex, state, (target[0] + 0.5, float(target[1]), target[2] + 0.5),
+            reason="craft_gear_mine_backtrack", rng=0, timeout=2.0,
+        )
+        st = state.snapshot()
+        _check_trail_preemption(ex, epoch)
+        if (state.world_scope() != scope or not iron_reentry_stance_safe(st)
+                or state.hp < health or state.last_hurt_at > hurt_at):
+            raise Replan("矿道短退期间会话或安全站位变化")
+        if not ok or block_cell(pos) != target:
+            return False
+        if stop_at_stance(st):
+            return True
+        here, idx = target, idx - 1
+    return False
+
+
 def _return_via_anchors(
     ex: Executor, state: State, cur: list[float], dim: str, at_surface: Callable[[Sequence[float]], bool],
     *, retry_entry: Cell | None = None, failed_hops: Collection[Cell] = (), trail_failed: bool = False,
-) -> Generator[dict, None, bool]:
+    stop_at_stance: Callable[[dict], bool] | None = None,
+) -> Generator[dict, None, bool | None]:
     memo = memo_for(state)
     vc = voxel_cache_for(state)
     scope = state.world_scope()
@@ -2154,6 +2457,8 @@ def _return_via_anchors(
                 return False
             if at_surface(cur):
                 return True
+            if stop_at_stance is not None and stop_at_stance(state.st):
+                return None
             if ok and (block_cell(cur) != prev_cell or block_cell(wp) == prev_cell):
                 continue
             if idx < len(wps) - 1 and acell not in failed_hops and math.dist(cur, anchor) <= 64.0:
@@ -2162,6 +2467,8 @@ def _return_via_anchors(
                     return False
                 if at_surface(cur):
                     return True
+                if stop_at_stance is not None and stop_at_stance(state.st):
+                    return None
             break
         # 只冷却未到达的锚点；到达较低锚点但未满足返表高度不等于寻路失败。
         if math.dist(cur, anchor) > 3.0:
@@ -2172,8 +2479,9 @@ def _return_via_anchors(
 def return_to_surface_from_mine(
     ex: Executor, state: State, *, target_y: Optional[float] = None, max_climb_steps: int = 64,
     stop_after_pick: Callable[[], bool] | None = None,
+    stop_at_stance: Callable[[dict], bool] | None = None,
 ) -> Generator[dict, None, bool]:
-    """回溯矿道，再尝试锚点和开阶；若补镐满足早停条件，返回 False 且不清除矿道。"""
+    """回溯矿道，再尝试锚点和开阶；提前到达调用方工位时返回 False 且保留矿道。"""
     st, cur, dim = _cur_status(ex, state)
     scope = state.world_scope()
     trail = _return_trail(state, cur)
@@ -2202,6 +2510,11 @@ def return_to_surface_from_mine(
         if (return_end := trail.return_end) is not None and return_end != -1:
             wps = wps[:return_end + 1]
         last_idx = idx = segment_tail = len(wps) - 1
+        if stop_at_stance is not None and not trail.shelter:
+            # When already on the recorded route, resume from this tread, not its old tail.
+            idx = segment_tail = next(
+                (i - 1 for i in range(last_idx, -1, -1) if block_cell(wps[i]) == block_cell(cur)), idx,
+            )
         if trail.shelter:
             # Resume at the actual recorded tread, not at a farther tail on this fork.
             idx = next(i for i, wp in enumerate(wps) if block_cell(cur) == block_cell(wp)) - 1
@@ -2222,7 +2535,9 @@ def return_to_surface_from_mine(
                 trail_failed = True
                 break
             distance = math.dist(cur, wp)
-            if not trail.shelter and idx > 0 and distance <= (_TRAIL_TAIL_SKIP_RADIUS if idx == last_idx else 8.0):
+            adjacent_tread = stop_at_stance is not None and _stair_edge(block_cell(wp), block_cell(cur))
+            if (not adjacent_tread and not trail.shelter and idx > 0
+                    and distance <= (_TRAIL_TAIL_SKIP_RADIUS if idx == last_idx else 8.0)):
                 # 只有跳过后下一跳仍在就地范围内，才能省掉近邻航点。
                 if _local_waypoint(cur, wps[idx - 1]):
                     idx -= 1
@@ -2237,13 +2552,15 @@ def return_to_surface_from_mine(
             )
             prev_cell = block_cell(cur)
             ok, cur = yield from _try_move_wp(
-                ex, state, wp, reason="return_mine_trail", trail=trail, rng=0 if trail.shelter else 2,
+                ex, state, wp, reason="return_mine_trail", trail=trail, rng=0 if trail.shelter or adjacent_tread else 2,
                 recover_stall=recover_stall if may_recover else None,
             )
             if state.world_scope() != scope or state.st.get("alive") is False:
                 _trail_log(state)
                 return False
             if not _dry_stance(state.st):
+                return False
+            if stop_at_stance is not None and stop_at_stance(state.st):
                 return False
             if not ok or (trail.shelter and block_cell(cur) != block_cell(wp)) or (
                 block_cell(cur) == prev_cell and block_cell(wp) != prev_cell
@@ -2269,12 +2586,13 @@ def return_to_surface_from_mine(
             return True
     if state.is_in_sealed_shelter():
         return False
-    if (yield from _return_via_anchors(
+    anchored = yield from _return_via_anchors(
         ex, state, cur, dim, _at_surface,
         retry_entry=block_cell(trail.waypoints[0]) if trail_failed else None, failed_hops=failed_hops,
-        trail_failed=trail_failed,
-    )):
-        return True
+        trail_failed=trail_failed, stop_at_stance=stop_at_stance,
+    )
+    if anchored is not False:
+        return anchored is True
     if state.world_scope() != scope or not _dry_stance(state.st) or state.is_in_sealed_shelter():
         return False
 
@@ -2289,6 +2607,7 @@ def return_to_surface_from_mine(
             max_steps=max_climb_steps,
             trail=wps if trail is not None else (),
             stop_after_pick=stop_after_pick,
+            stop_at_stance=stop_at_stance,
         )
         if climbed is None:
             return False  # 目标满足但未返表，不按返表成功清理轨迹。
@@ -2315,11 +2634,19 @@ def _table_route_columns(state: State) -> set[tuple[int, int]]:
     return columns
 
 
+def _table_cell_blocked(state: State, op: str, pos: Sequence[float]) -> bool:
+    if not cell_action_blocked(state, op, pos):
+        return False
+    card_hit("C-783", f"找工作台跳过退避中的 {op} 格 {block_cell(pos)}")
+    return True
+
+
 def _find_adjacent_table_spot(
     ex: Executor, state: State, st: dict, *,
     clear_cover: bool = True, preserve_route: bool = False, expected_pos: Sequence[int] | None = None,
     excluded: Collection[Cell] = (), preserve_exit: bool = False,
     mine_local: bool = False, force: bool = False,
+    stance_floor: Cell | None = None,
 ) -> Optional[tuple[list[int], str]]:
     cur = st.get("pos") or state.pos
     x, y, z = block_cell(cur)
@@ -2340,6 +2667,7 @@ def _find_adjacent_table_spot(
                 if (spot in AIR and _dry_block(blocks[floor])
                         and bare(blocks[floor].get("name")) in _VALID_TABLE_SUPPORTS
                         and not overlaps_player_aabb(cur, cell) and not is_protected_cell(cell)
+                        and not _table_cell_blocked(state, "place", cell)
                         and can_reach_block(ex, st, cell, reach=STATION_EYE_REACH,
                                             reject_waterlogged=True, cache=blocks)):
                     return list(cell), spot
@@ -2365,7 +2693,7 @@ def _find_adjacent_table_spot(
     if section_view or preserve_route or has_batch_get_blocks(ex.client):
         probe = [cell for cx, cy, cz in candidates for cell in ((cx, cy, cz), (cx, cy - 1, cz))]
         if preserve_route:
-            footing = (x, math.floor(cur[1] - 0.01), z)
+            footing = stance_floor if stance_floor is not None else (x, math.floor(cur[1] - 0.01), z)
             probe.extend((footing, (x, y, z), (x, y + 1, z)))
             # A ray to a foot-level spot can pass through the cell just above it.
             probe.extend((cx, cy + 1, cz) for cx, cy, cz in candidates)
@@ -2424,6 +2752,8 @@ def _find_adjacent_table_spot(
         spot = bare(observed(cell).get("name"))
         if spot not in AIR and (not clear_cover or cover is not None or spot not in PASSABLE_COVER):
             continue
+        if _table_cell_blocked(state, "place", cell) or (spot not in AIR and _table_cell_blocked(state, "dig", cell)):
+            continue
         cx, cy, cz = cell
         leaf_support = False
         below = (cx, cy - 1, cz)
@@ -2462,6 +2792,16 @@ def _find_adjacent_table_spot(
     return cover
 
 
+def open_crafting_table_spot(
+    ex: Executor, state: State, st: dict, *, excluded: Collection[Cell], preserve_exit: bool,
+) -> list[int] | None:
+    """Read-only probe using the same route-preserving geometry as actual placement."""
+    found = _find_adjacent_table_spot(
+        ex, state, st, clear_cover=False, preserve_route=True, excluded=excluded, preserve_exit=preserve_exit,
+    )
+    return found[0] if found else None
+
+
 def prepare_crafting_table_spot(
     ex: Executor, state: State, st: dict, *, clear_cover: bool = True,
     preserve_route: bool = False, expected_pos: Sequence[int] | None = None,
@@ -2476,7 +2816,7 @@ def prepare_crafting_table_spot(
         return None
     pos, spot = found
     if spot in PASSABLE_COVER:
-        dug = ex.dig(pos, collect=False)
+        dug = attempt_cell_action(state, "dig", pos, lambda: ex.dig(pos, collect=False, retries=0))
         dim = bare(st.get("dimension")).strip().lower() or "overworld"
         voxel_cache_for(state).invalidate(pos, dimension=dim)
         yield rec("dig", dug, pos=pos, reason="clear_crafting_table_spot")
@@ -2488,9 +2828,10 @@ def prepare_crafting_table_spot(
 
 def carve_crafting_table_recess(
     ex: Executor, state: State, st: dict, *, check_safety: Callable[[], None],
-    preserve_route: bool = False, excluded: Collection[Cell] = (), allow_deepslate: bool = False,
+    preserve_route: bool = False, excluded: Collection[Cell] = (),
+    choose_tool: Callable[[str, dict], str | None] | None = None,
 ) -> Generator[dict, None, Optional[list[int]]]:
-    """Open one backed side cell, leaving the standing floor and staircase intact."""
+    """Open one backed side cell at feet or eye level without cutting into the staircase."""
     origin = st.get("pos") or state.pos
     stance = block_cell(origin)
     x, y, z = stance
@@ -2519,7 +2860,7 @@ def carve_crafting_table_recess(
     def carve_stance(blocks: dict, cell: Cell, sides: tuple[Cell, ...]) -> dict | None:
         block = blocks.get(cell, {})
         rock = bare(block.get("name"))
-        if ((rock not in _TABLE_RECESS_ROCK and not (allow_deepslate and rock == "deepslate"))
+        if (rock not in _TABLE_RECESS_DIGGABLE
                 or block.get("diggable") is False
                 or not backing_is_solid(blocks, sides)):
             return None
@@ -2530,13 +2871,14 @@ def carve_crafting_table_recess(
         return now
 
     def candidates():
-        for dx, dz in CARDINALS:
-            cell = (x + dx, y, z + dz)
+        for dx, dy, dz in _TABLE_NEAR:
+            bx, by, bz = cell = (x + dx, y + dy, z + dz)
             if (cell in excluded or (cell[0], cell[2]) in reserved or overlaps_player_aabb(origin, cell)
-                    or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim)):
+                    or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim)
+                    or _table_cell_blocked(state, "place", cell) or _table_cell_blocked(state, "dig", cell)):
                 continue
             # All faces except the player's dry cell must stay closed and provide a solid floor.
-            sides = tuple((cell[0] + ox, y + oy, cell[2] + oz)
+            sides = tuple((bx + ox, by + oy, bz + oz)
                           for ox, oy, oz in _BLOCK_FACES if (ox, oy, oz) != (-dx, 0, -dz))
             probe = (cell, *sides, footing) if preserve_route else (cell, *sides)
             yield cell, sides, probe
@@ -2553,9 +2895,27 @@ def carve_crafting_table_recess(
         now = carve_stance(blocks, cell, sides)
         if now is None:
             continue
+        rock = bare(blocks[cell].get("name"))
         inv = state.refresh_inventory(ex.client)
-        if (_held_tool_name(inv.get("held", now.get("held"))) not in PICKAXE_ORDER
-                and (pick := best_pickaxe(state))):
+        if choose_tool is not None:
+            tool = choose_tool(rock, inv)
+            if tool is None:
+                continue
+        else:
+            tool = _exit_conservation_pick(rock, inv)
+        pick = None
+        if tool is None:
+            held = _held_tool_name(inv.get("held", now.get("held")))
+            if rock in _TABLE_RECESS_ORES:
+                if held not in required_picks_for_ore(rock):
+                    pick = pickaxe_for_ore(state, rock)
+                    if pick is None:
+                        continue
+            elif held not in PICKAXE_ORDER:
+                pick = best_pickaxe(state)
+                if pick is None and rock == "deepslate":
+                    continue
+        if pick is not None:
             card_hit("C-350", "工作台硬岩凹位开挖前显式切镐")
             equipped = ex.equip(pick, slot="hand")
             yield rec("equip", equipped, item=pick)
@@ -2564,15 +2924,23 @@ def carve_crafting_table_recess(
             if _held_tool_name(equipped.get("held", equipped.get("equipped"))) != pick:
                 raise Replan(f"工作台凹位开挖前未确认手持 {pick}")
             blocks = mining_blocks(ex, probe, state=state, dimension=dim, force=True)
-            if carve_stance(blocks, cell, sides) is None:
+            if bare(blocks[cell].get("name")) != rock or carve_stance(blocks, cell, sides) is None:
                 return None
+        if rock in _TABLE_RECESS_ORES:
+            card_hit("C-699", "凹位开挖选中适配当前镐级的矿石")
+        if cell[1] > y:
+            card_hit("C-699", "脚层无安全凹位，改开凿封闭的眼层侧壁")
         pos = list(cell)
-        dug = ex.dig(pos, collect=False, stop_on=("hurt", "death"))
+        if tool and choose_tool is None:
+            card_hit("C-711", "工作台一格硬岩凹位指定石/铜镐")
+        dug = attempt_cell_action(state, "dig", cell, lambda: ex.dig(
+            pos, collect=False, stop_on=("hurt", "death"), tool=tool, retries=0))
         yield rec("dig", dug, pos=pos, reason="carve_crafting_table_recess")
         if cause := dug.get("interrupted_by"):
             raise Replan(f"工作台凹位开挖中断：{cause}")
         if dug.get("dimension_changed"):
             raise Replan("工作台凹位开挖期间切换了维度")
+        _require_exit_dig_tool(dug, tool)
         now = checked_stance()
         blocks = mining_blocks(ex, probe, state=state, dimension=dim, force=True)
         if (bare(blocks.get(cell, {}).get("name")) in AIR and backing_is_solid(blocks, sides)
@@ -2599,7 +2967,8 @@ def _soft_table_cell(ex: Executor, state: State, st: dict) -> Cell | None:
         block = blocks[cell]
         if (bare(block.get("name")) not in _SOFT_HAND_DIG or block.get("diggable") is False
                 or overlaps_player_aabb(cur, cell) or is_protected_cell(cell)
-                or memo.is_blocked(cell, dimension=dim)):
+                or memo.is_blocked(cell, dimension=dim)
+                or _table_cell_blocked(state, "place", cell) or _table_cell_blocked(state, "dig", cell)):
             continue
         if (all(_dry_block(blocks[p]) for p in (cell, *_climb_faces(cell)))
                 and bare(blocks[bx, by - 1, bz].get("name")) in _VALID_TABLE_SUPPORTS
@@ -2616,7 +2985,8 @@ def _clear_soft_table_spot(ex: Executor, state: State, st: dict) -> Generator[di
     pos = list(cell)
     card_hit("C-165", "井下无镐时仅清一格已核验软块腾出放台位")
     try:
-        dug = ex.dig(pos, collect=False, stop_on=("hurt", "death"))
+        dug = attempt_cell_action(state, "dig", cell, lambda: ex.dig(
+            pos, collect=False, stop_on=("hurt", "death"), retries=0))
     except Replan as err:
         code, _ = failure(err)
         if _is_preemption(err) or code not in _STEP_DIG_ERRORS:
@@ -2677,19 +3047,29 @@ def _place_local_crafting_table(
         x, y, z = block_cell(cur)
         for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             cand = [x + dx, y, z + dz]
-            if overlaps_player_aabb(cur, cand):
+            if overlaps_player_aabb(cur, cand) or _table_cell_blocked(state, "place", cand):
                 continue
             column = ((cand[0], y - 1, cand[2]), (cand[0], y + 2, cand[2]),
                       (cand[0], y, cand[2]), (cand[0], y + 1, cand[2]))
             snapshot = section_mining_blocks(ex, column, state=state, dimension=dim, need_props=False)
             sup, roof, b0, b1 = (_probe_name(ex, c, snapshot=snapshot) for c in column)
+            if any(kind not in AIR and _table_cell_blocked(state, "dig", cell)
+                   for kind, cell in ((b0, column[2]), (b1, column[3]))):
+                continue
             if sup in SOLID_SUPPORT and roof in SOLID_SUPPORT and b0 in (AIR | SOLID_SUPPORT) and b1 in (AIR | SOLID_SUPPORT):
                 for cell in ([cand[0], y + 1, cand[2]], cand):
-                    if _probe_name(ex, cell) not in AIR:
-                        yield from prepare_mining_pick(ex, state)
-                        dug = ex.dig(cell, collect=True)
+                    name = _probe_name(ex, cell)
+                    if name not in AIR:
+                        tool = _exit_conservation_pick(name, state.refresh_inventory(ex.client))
+                        if tool is None:
+                            yield from prepare_mining_pick(ex, state)
+                        else:
+                            card_hit("C-711", "临时工作台双格凹位指定石/铜镐")
+                        dug = attempt_cell_action(
+                            state, "dig", cell, lambda: ex.dig(cell, collect=True, tool=tool, retries=0))
                         vc.invalidate(cell, dimension=dim)
                         yield rec("dig", dug, pos=cell, reason="carve_table_niche")
+                        _require_exit_dig_tool(dug, tool)
                 _, cur, _ = _cur_status(ex, state)
                 if overlaps_player_aabb(cur, cand):
                     continue
@@ -2703,11 +3083,14 @@ def _place_local_crafting_table(
         st, _, _ = _cur_status(ex, state)
         check_local_setup(st)
     try:
-        placed = ex.place("crafting_table", pos=pos)
+        placed = attempt_cell_action(state, "place", pos, lambda: ex.place("crafting_table", pos=pos, retries=0))
     except Replan as err:
         if _is_preemption(err):
             raise
-        yield rec("place", item="crafting_table", pos=pos, error_code=failure(err)[0])
+        code, _ = failure(err)
+        if code == "unreachable_recent":
+            return None
+        yield rec("place", item="crafting_table", pos=pos, error_code=code)
         return None
     if (on_placed is not None and not placed.get("interrupted_by") and not placed.get("dimension_changed")
             and bare(placed.get("placed")) == "crafting_table" and placed.get("pos") == pos):
@@ -2764,6 +3147,8 @@ def _approach_crafting_tables(
             verify_or_prune_station(ex, state, "crafting_table", pos, dimension=dim)
             continue
 
+        if _table_cell_blocked(state, "move_to", table):
+            continue
         origin = tuple(st.get("pos") or state.pos)
         now = monotonic()
         if any(t == table and until > now and math.dist(origin, stance) <= _TABLE_ROUTE_STANCE_RADIUS
@@ -2773,7 +3158,7 @@ def _approach_crafting_tables(
                 and table not in memo.stations("crafting_table", dimension=dim)):
             continue
         try:
-            moved = _bounded_move_to(ex, pos, rng=2, timeout=30.0)
+            moved = attempt_cell_action(state, "move_to", table, lambda: _bounded_move_to(ex, pos, rng=2, timeout=30.0))
         except Replan as err:
             code = failure(err)[0]
             if _is_preemption(err) or code not in _ROUTE_ERRS:
@@ -2832,7 +3217,7 @@ def _local_crafting_table(
     if allow_walk and walk_s >= 1 and (budget is None or budget.remaining == 2):
         target = next((p for p in tables if not vc.is_unreachable(
             "mine_return_table", p, stance_cell=stance, dimension=dim,
-        )), None)
+        ) and not _table_cell_blocked(state, "move_to", p)), None)
         if target is not None:
             if check_local_setup is not None:
                 st, cur, _ = _cur_status(ex, state)
@@ -2841,7 +3226,9 @@ def _local_crafting_table(
             if budget is not None:
                 budget.remaining -= 1
             card_hit("C-165", "井下步行接近眼距外的已观测工作台")
-            yield from _try_move_wp(ex, state, target, rng=2, timeout=walk_s, reason="mine_return_local_table")
+            yield from _try_move_wp(
+                ex, state, target, rng=2, timeout=walk_s, reason="mine_return_local_table", track_cell=True,
+            )
             st = state.st
             if state.world_scope() != scope or not _dry_stance(st):
                 return None, "寻台后站位不安全"
@@ -2928,7 +3315,7 @@ def ensure_crafting_table_ready(
             yield from _make_local_planks(ex, state, table_planks)
             yield from craft_recipe(ex, state, "crafting_table", goal_qty=1)
         if state.count("crafting_table") >= 1:
-            placed_pos = yield from _place_local_crafting_table(ex, state)
+            placed_pos = yield from _place_local_crafting_table(ex, state, on_placed=on_placed)
             if placed_pos is not None:
                 st, _, _ = _cur_status(ex, state)
                 _require_table_route_scope(state, st, routes)

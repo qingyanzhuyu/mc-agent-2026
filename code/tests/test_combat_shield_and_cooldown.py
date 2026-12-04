@@ -8,16 +8,16 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import RulePlanner, reset_world_memo
-from mcagent.runtime import RuntimeConfig, State
+from mcagent.runtime import Replan, RuntimeConfig, State
 from mcagent.skills.base import _COOLDOWN
-from mcagent.skills.combat import HuntMob
+from mcagent.skills.combat import DeflectSkeletonArrow, HuntMob
 from mcagent.skills.combat_eval import (
     counterattack_hostile,
     decide_combat_or_flee,
     recent_hurt_attacker_id,
     shield_guard_yaw,
 )
-from mcagent.skills.combat_scene import KILL_MOB, crowd_melee_hostiles
+from mcagent.skills.combat_scene import DEFLECT, KILL_MOB, crowd_melee_hostiles
 from mcagent.skills.encounter import pillar_up, weapon_cooldown_s
 from mcagent.skills.escape import _strafe_control_keys, escape_hazard_step
 from mcagent.skills.iron_gear import CraftIronGear
@@ -25,6 +25,7 @@ from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
+from test_combat import CombatWorld, mob, progress_records
 
 
 def _drive_result(gen, ex):
@@ -110,7 +111,7 @@ class _ShieldCombatWorld(GridWorld):
         self.calls.append(("look", {"yaw": yaw, "pitch": pitch, "pos": pos, "entity_id": entity_id}))
         return {"yaw": 0.0, "pitch": 0.0}
 
-    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, stop_on=None):
+    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, stop_on=None, chase=True):
         req = {
             "entity_id": entity_id,
             "max_hits": max_hits,
@@ -155,6 +156,81 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
         reset_world_memo()
         reset_all_voxel_caches()
         _COOLDOWN.clear()
+
+    def test_deflect_keeps_shielding_after_safe_cross_cell_knockback(self):
+        for distance, partial in ((1, True), (2, False), (2.5, False)):
+            with self.subTest(distance=distance, partial=partial):
+                world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
+
+                def knocked_back(w, **_):
+                    w.st.update(pos=[0.5 - distance, 64.0, 0.5], health=18, blocking=True)
+                    if not partial:
+                        raise ApiError("interrupted", "shield pulse stopped by hurt", {"cause": "hurt"})
+                    return {"used": "shield", "blocked_ms": 1100, "interrupted_by": "hurt"}
+
+                world.queue("use_item", knocked_back)
+                world.shield_pulse(progress=(DEFLECT,))
+                ex, state = world.session()
+                steps = drive(DeflectSkeletonArrow(), ex, state)
+                self.assertEqual(ex.acts, ["use_item", "use_item"])
+                self.assertEqual(progress_records(steps), [{DEFLECT: False}, {DEFLECT: True}])
+                self.assertFalse(world.st["blocking"])
+                world.assert_exhausted()
+
+    def test_deflect_withdraws_on_cumulative_knockback_low_health_fall_or_flank(self):
+        for change, reason in (
+            ("drift", "2.5"), ("health", "生命"), ("fall", "站位"),
+            ("flank", "近战怪贴脸"), ("water", "干燥"),
+        ):
+            with self.subTest(change=change):
+                world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
+
+                def unsafe_pulse(w, **_):
+                    w.st["blocking"] = True
+                    if change == "drift":
+                        w.st["pos"] = [-2.1, 64.0, 0.5]
+                    elif change == "health":
+                        w.st["health"] = 13
+                        raise ApiError("interrupted", "shield pulse stopped by hurt", {"cause": "hurt"})
+                    elif change == "fall":
+                        w.blocks[(-1, 62, 0)] = "stone"
+                        w.st["pos"] = [-0.5, 63.0, 0.5]
+                    elif change == "flank":
+                        w.entities.append(mob("zombie", identifier=92, pos=(-2.5, 64.0, 0.5)))
+                    else:
+                        w.st["in_water"] = True
+                    return {"used": "shield", "blocked_ms": 1100}
+
+                if change == "drift":
+                    def first_push(w, **_):
+                        w.st["pos"] = [-1.0, 64.0, 0.5]
+                        return {"used": "shield", "blocked_ms": 1100}
+
+                    world.queue("use_item", first_push)
+                world.queue("use_item", unsafe_pulse)
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, reason):
+                    drive(DeflectSkeletonArrow(), ex, state)
+                self.assertEqual(ex.acts.count("use_item"), 2 if change == "drift" else 1)
+                self.assertFalse(world.st["blocking"])
+                world.assert_exhausted()
+
+    def test_deflect_leaves_preempted_hurt_to_safety(self):
+        world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
+        ex, state = world.session()
+
+        def preempted(w, **_):
+            w.st.update(blocking=True, pos=[-1.0, 64.0, 0.5], health=18)
+            ex._preempt_epoch += 1
+            raise ApiError("interrupted", "shield pulse stopped by hurt", {"cause": "hurt"})
+
+        world.queue("use_item", preempted)
+        with self.assertRaisesRegex(Replan, "抢占"):
+            drive(DeflectSkeletonArrow(), ex, state)
+        self.assertEqual(ex.acts, ["use_item"])
+        self.assertFalse(world.st["blocking"])
+        world.assert_exhausted()
+
 
     def test_missing_health_field_works_in_hunt_mob_and_crowd_detection(self):
         # 真实服务端 /get_entities 不带 health 字段，HuntMob 与群怪检测必须正常识别
@@ -231,6 +307,71 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
         self.assertEqual([p["shield"] for p in w.posture_reqs], [True, False])
         self.assertFalse(w.st.get("blocking"))
         self.assertEqual(cooldown_waits, [weapon_cooldown_s("stone_sword")])
+
+    def test_counterattack_with_shield_retreats_at_damage_limit(self):
+        cases = (
+            ("single round unarmored", 0, (15.2, 12.5), [1]),
+            ("cumulative unarmored", 0, (17.0, 14.0, 12.5), [1, 1]),
+            ("single round armored", 6, (15.5, 12.5), [2]),
+        )
+        for name, armor, hp_after_attacks, expected_limits in cases:
+            with self.subTest(name=name):
+                w = _ShieldCombatWorld(
+                    items={"stone_sword": 1, "shield": 1}, held="stone_sword", offhand="shield",
+                    entities=[_real_server_mob("zombie", pos=(3.3, 64.0, 0.5))], kill_on_attack=6,
+                )
+                w.st["armor_points"] = armor
+                ex, state = w.session()
+                dec = decide_combat_or_flee(ex, state)
+                attack = w.attack
+                healths = iter(hp_after_attacks)
+                result = []
+
+                def take_damage(*args, **kwargs):
+                    res = attack(*args, **kwargs)
+                    w.st["health"] = next(healths, w.st["health"])
+                    return res
+
+                def fight():
+                    result.append((yield from counterattack_hostile(ex, state, dec)))
+
+                with patch.object(w, "attack", side_effect=take_damage), \
+                     patch("mcagent.skills.combat_eval.wait_attack_cooldown") as wait:
+                    drive(fight(), ex)
+
+                self.assertEqual(result, [False])
+                self.assertEqual([req["max_hits"] for req in w.attack_reqs], expected_limits)
+                self.assertEqual(wait.call_count, len(expected_limits) - 1)
+                self.assertFalse(w.st.get("blocking"))
+
+    def test_counterattack_with_shield_keeps_confirmed_finishing_swing(self):
+        zombie = dict(_real_server_mob("zombie", pos=(3.3, 64.0, 0.5)), health=7.0)
+        w = _ShieldCombatWorld(
+            items={"stone_sword": 1, "shield": 1}, held="stone_sword", offhand="shield",
+            entities=[zombie], kill_on_attack=2,
+        )
+        w.st["armor_points"] = 0
+        ex, state = w.session()
+        dec = decide_combat_or_flee(ex, state)
+        attack = w.attack
+        result = []
+
+        def wound_both(*args, **kwargs):
+            res = attack(*args, **kwargs)
+            if not res["killed"]:
+                w.st["health"] = 15.0
+                zombie["health"] = 2.0
+            return res
+
+        def fight():
+            result.append((yield from counterattack_hostile(ex, state, dec)))
+
+        with patch.object(w, "attack", side_effect=wound_both), \
+             patch("mcagent.skills.combat_eval.wait_attack_cooldown"):
+            drive(fight(), ex)
+
+        self.assertEqual(result, [True])
+        self.assertEqual([req["max_hits"] for req in w.attack_reqs], [1, 1])
 
     def test_counterattack_abort_always_lowers_shield(self):
         zombie = _real_server_mob("zombie", eid=89, pos=(2.0, 64.0, 0.5), dist=1.5)

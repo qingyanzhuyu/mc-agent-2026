@@ -1,19 +1,23 @@
 import math
 import time
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError, Client
+from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.strategy_async import clone_state_for_worker
 from mcagent.planner.skill_choice import resolve_choice
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import ocean_departure
 from mcagent.skills import REGISTRY
+from mcagent.skills.base import failure
 from mcagent.skills.ocean_departure import DepartOceanSpawn
 from mcagent.skills.terrain_view import TerrainView
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 
 class Ocean(GridWorld):
@@ -21,8 +25,9 @@ class Ocean(GridWorld):
 
     _block_cache_key = staticmethod(Client._block_cache_key)
 
-    def __init__(self, trees=(), *, land=False, beach=False, islet_radius=1, sand_height=None):
-        super().__init__()
+    def __init__(self, trees=(), *, land=False, beach=False, islet_radius=1, sand_height=None,
+                 islet_material="stone", islet_substrate="water", origin=(0, 0), islet_top=63):
+        super().__init__(pos=(origin[0] + 0.5, islet_top + 1, origin[1] + 0.5))
         self.st.update(dimension="overworld", time_of_day=3000, in_water=False, submerged=False, oxygen=20)
         self.trees = dict(trees)
         self.sections = []
@@ -30,6 +35,10 @@ class Ocean(GridWorld):
         self.land = land
         self.sand_height = sand_height or (lambda x, z: 63 if beach and x >= 65 else 0)
         self.islet_radius = islet_radius
+        self.origin = origin
+        self.islet_top = islet_top
+        self.islet_material = islet_material
+        self.islet_substrate = islet_substrate
         self.stall = False
         self.tick = 1.0
         self.view = TerrainView(self, clock=lambda: self.tick)
@@ -55,17 +64,20 @@ class Ocean(GridWorld):
         self.sections.append(section)
         ox, oy, oz = (v * 16 for v in section)
         palette = ["air", "water", "stone", "sand"]
+        palette.extend(name for name in (self.islet_material, self.islet_substrate) if name not in palette)
+        surface, substrate = palette.index(self.islet_material), palette.index(self.islet_substrate)
         data = []
         sand = {(x, z): self.sand_height(x, z) for z in range(oz, oz + 16) for x in range(ox, ox + 16)}
         for y in range(oy, oy + 16):
             for z in range(oz, oz + 16):
                 for x in range(ox, ox + 16):
-                    if self.land and x >= 1 and y <= 63:
+                    dx, dz = x - self.origin[0], z - self.origin[1]
+                    if self.land and dx >= 1 and y <= 63:
                         idx = 2
                     elif 63 <= sand[x, z] and y <= sand[x, z]:
                         idx = 3
-                    elif y == 63 and max(abs(x), abs(z)) <= self.islet_radius:
-                        idx = 2
+                    elif 60 <= y <= self.islet_top and max(abs(dx), abs(dz)) <= self.islet_radius:
+                        idx = surface if y >= 63 else substrate
                     else:
                         idx = 1 if y <= 62 else 0
                     if data and data[-1][0] == idx:
@@ -107,6 +119,42 @@ class Ocean(GridWorld):
         return self._arrive(x - 2 * math.sin(yaw), z - 2 * math.cos(yaw))
 
 
+class HitOcean(Ocean):
+    def __init__(self, *, hp=14, hit_again=False):
+        super().__init__({(74, 65, 0): "oak_log"}, beach=True, islet_radius=-1)
+        self.st.update(pos=[0.5, 62.8, 0.5], in_water=True, on_ground=False)
+        self.hit_hp = hp
+        self.hit_again = hit_again
+        self.action_starts = []
+
+    def session(self):
+        ex, state = super().session()
+        ocean_departure._search(state).departed = True
+        return ex, state
+
+    def get_entities(self, radius=32, types=None):
+        mob = {"name": "skeleton", "pos": [14.0, 62.8, 0.5]}
+        # It only appears after the first action, east of the post-hit position.
+        return {"entities": [mob] if len(self.calls) == 1 and (types is None or mob["name"] in types) else []}
+
+    def move_to(self, x, z, **args):
+        self.action_starts.append(tuple(self.st["pos"]))
+        if not self.calls:
+            self.calls.append(("move_to", {"x": x, "z": z, **args}))
+            self._arrive(10.5, 0.5)
+            self.st["health"] = self.hit_hp
+            raise ApiError("interrupted", "hit in water", {"cause": "hurt", "health": self.hit_hp})
+        return super().move_to(x, z, **args)
+
+    def control(self, **keys):
+        self.action_starts.append(tuple(self.st["pos"]))
+        result = super().control(**keys)
+        if len(self.calls) == 2 and self.hit_again:
+            self.st["health"] = 10
+            result.update(interrupted_by="hurt", health=10)
+        return result
+
+
 class OceanDepartureTests(unittest.TestCase):
     def choose(self, world, *, exhausted=False, blocked=False):
         ex, state = world.session()
@@ -128,6 +176,200 @@ class OceanDepartureTests(unittest.TestCase):
     def test_wooded_shore_uses_normal_wood_route(self):
         choice, _, _, _ = self.choose(Ocean({(3, 64, 0): "oak_log"}.items(), land=True))
         self.assertEqual(choice.skill.name, "gather_wood")
+
+    def test_carrying_wood_after_reconnect_departs_before_daytime_scout_stall(self):
+        for reason in ("pit_exit_or_inventory_changed", "cell_or_inventory_changed", "dry_ground"):
+            with self.subTest(wake_on=reason):
+                x, z = 17927, -25593
+                world = Ocean({(x + 74, 65, z): "oak_log"}, origin=(x, z), islet_top=64,
+                              sand_height=lambda a, _: 63 if a >= x + 65 else 0)
+                world.items.update(birch_log=4, stone_pickaxe=1, stone_sword=1, furnace=1, cobblestone=3)
+                wet = reason == "dry_ground"
+                if wet:
+                    world.st.update(pos=[x + 2.5, 62.8, z + 0.5], in_water=True, on_ground=False)
+                ex, state = world.session()
+                planner = RulePlanner(REGISTRY, target_goal="smelt_iron", station_client=world)
+                planner.record_environment_block(REGISTRY["smelt_iron"](), EnvBlocked(
+                    "采铁站位被挂起", missing_predicate="dry_stance" if wet else "exposed_iron",
+                    searched_volume="当前站位", wake_on=reason if wet else "chunk_moved",
+                ), state)
+                if not wet:
+                    planner.record_environment_block(REGISTRY["scout_island"](), EnvBlocked(
+                        "近场未找到安全新陆地", missing_predicate="safe_scout_route",
+                        searched_volume="可见陆地及近场落脚点", wake_on=reason,
+                    ), state)
+                    self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+                choice = planner.choose(state)
+                self.assertIsInstance(choice.skill, DepartOceanSpawn)
+                self.assertTrue(choice.environment_recovery)
+                self.assertFalse(choice.env_stalled)
+                self.addCleanup(choice.skill.abort)
+                choice.skill.step(ex, state)
+                choice.skill.step(ex, state)
+                self.assertTrue(state.st["in_water"])
+                self.assertGreater(state.pos[0], x + 2.5)
+                choice.skill.abort()
+                self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+
+    def test_swimmer_drifted_from_raised_islet_can_depart_and_land(self):
+        for wood in (0, 4):
+            with self.subTest(wood=wood):
+                world = Ocean({(74, 65, 0): "oak_log", (-44, 53, 16): "jungle_log", (13, 48, -6): "coal_ore"},
+                              beach=True, islet_top=64)
+                world.items["birch_log"] = wood
+                world.st.update(pos=[7.8, 62.8, -15.8], in_water=True, on_ground=False)
+                ex, state = world.session()
+                drive(DepartOceanSpawn(), ex, state)
+                self.assertFalse(state.st["in_water"])
+                self.assertGreaterEqual(state.pos[0], 65)
+
+    def test_drift_recovery_prioritizes_observed_spawn_without_ignoring_distance(self):
+        for dx, dz in ((18, 0), (-18, 0), (0, 18), (0, -18), (19, 0)):
+            with self.subTest(dx=dx, dz=dz):
+                world = Ocean(islet_radius=0, islet_top=64)
+                world.items["birch_log"] = 4
+                world.st.update(pos=[dx + 0.5, 62.8, dz + 0.5], in_water=True, on_ground=False)
+                _, state = world.session()
+                memo_for(state).set_spawn((0.5, 65.0, 0.5))
+                self.assertEqual(DepartOceanSpawn.confirmed_block(state) == "", dx != 19)
+
+    def test_drift_recovery_requires_isolated_platform_and_no_nearby_logs(self):
+        for world in (
+            Ocean(islet_radius=-1),
+            Ocean(islet_radius=-1, sand_height=lambda x, z: 64 if z >= 0 else 0),
+            Ocean({(55, 64, 0): "birch_log"}, islet_top=64),
+        ):
+            with self.subTest(land=world.islet_radius, logs=world.trees):
+                world.st.update(pos=[7.8, 62.8, -15.8], in_water=True, on_ground=False)
+                _, state = world.session()
+                self.assertNotEqual(DepartOceanSpawn.confirmed_block(state), "")
+
+    def test_carrying_wood_does_not_depart_from_a_continuous_coast(self):
+        for world in (
+            Ocean({(10, 64, 1): "birch_log"}, land=True),
+            Ocean(sand_height=lambda x, z: 63 if (z == 0 and x >= 0) or x >= 8 else 0),
+        ):
+            with self.subTest(trees=world.trees):
+                world.items.update(birch_log=4, stone_pickaxe=1, stone_sword=1, furnace=1, cobblestone=3)
+                _, state = world.session()
+                planner = RulePlanner(REGISTRY, target_goal="smelt_iron", station_client=world)
+                planner.record_environment_block(REGISTRY["smelt_iron"](), EnvBlocked(
+                    "未找到裸铁", missing_predicate="exposed_iron",
+                    searched_volume="当前区块", wake_on="chunk_moved",
+                ), state)
+                planner.record_environment_block(REGISTRY["scout_island"](), EnvBlocked(
+                    "探索反复落在同一凹坑", missing_predicate="safe_scout_route",
+                    searched_volume="可见陆地及近场落脚点", wake_on="pit_exit_or_inventory_changed",
+                ), state)
+                self.assertTrue(DepartOceanSpawn.confirmed_block(state))
+                self.assertNotIsInstance(planner.choose(state).skill, DepartOceanSpawn)
+                ocean_departure._search(state).departed = True
+                self.assertTrue(DepartOceanSpawn.confirmed_block(state))
+
+    def test_carrying_wood_does_not_depart_from_a_resource_bearing_islet(self):
+        for resource in ("birch_log", "iron_ore"):
+            with self.subTest(resource=resource):
+                world = Ocean({(1, 64, 0): resource})
+                world.items["birch_log"] = 4
+                _, state = world.session()
+                self.assertTrue(DepartOceanSpawn.confirmed_block(state))
+
+    def test_getting_wood_mid_swim_does_not_abort_the_existing_search(self):
+        world = Ocean()
+        choice, ex, state, planner = self.choose(world)
+        with patch.object(ocean_departure, "time", SimpleNamespace(
+            monotonic=lambda: 360.0 if world.calls else 0.0,
+        )):
+            with self.assertRaisesRegex(Replan, "360 秒"):
+                drive(choice.skill, ex, state)
+        world.items["birch_log"] = 4
+        state.set_inventory(world.inventory())
+        world.st.update(time_of_day=18000)
+        state.set_status(world.status())
+        follow = planner.choose(state)
+        self.assertIsInstance(follow.skill, DepartOceanSpawn)
+        self.addCleanup(follow.skill.abort)
+        z = state.pos[2]
+        follow.skill.step(ex, state)
+        self.assertLess(state.pos[2], z)
+
+    def test_carrying_wood_does_not_start_a_fresh_departure_at_night(self):
+        world = Ocean()
+        world.items["birch_log"] = 4
+        world.st.update(time_of_day=18000)
+        _, state = world.session()
+        self.assertTrue(DepartOceanSpawn.confirmed_block(state))
+
+    def test_woodless_sea_ice_departs_across_ice_and_swims_to_wooded_shore(self):
+        for ice, substrate in (("ice", "water"), ("packed_ice", "water"),
+                               ("blue_ice", "water"), ("packed_ice", "packed_ice")):
+            with self.subTest(ice=ice, substrate=substrate):
+                world = Ocean({(74, 65, 0): "oak_log"}, beach=True, islet_radius=12,
+                              islet_material=ice, islet_substrate=substrate)
+                choice, ex, state, _ = self.choose(world)
+                self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+                self.assertEqual(choice.skill.name, DepartOceanSpawn.name)
+                choice.skill.step(ex, state)
+                self.assertEqual(world.calls[0][0], "move_to")
+                self.assertGreater(state.pos[0], 13)
+                self.assertAlmostEqual(state.pos[2], 0.5)
+                self.assertTrue(world.st["in_water"])
+                drive(choice.skill, ex, state)
+                self.assertTrue(state.st["on_ground"])
+                self.assertGreaterEqual(state.pos[0], 65)
+
+    def test_at_night_failed_local_wood_probe_hands_off_to_departure_without_waiting(self):
+        world = Ocean(islet_radius=12, islet_material="ice")
+        world.st.update(time_of_day=18000)
+        choice, ex, state, planner = self.choose(world)
+        self.assertEqual(choice.skill.name, "gather_wood")
+        with self.assertRaisesRegex(Replan, "短程补木未找到"):
+            drive(choice.skill, ex, state)
+        self.assertFalse(world.calls)
+        departure = planner.choose(state).skill
+        self.assertEqual(departure.name, DepartOceanSpawn.name)
+        self.addCleanup(departure.abort)
+        departure.step(ex, state)
+        self.assertLess(state.pos[2], -12)
+        self.assertTrue(world.st["in_water"])
+
+    def test_night_emergency_landing_blocks_ocean_reentry(self):
+        world = Ocean(islet_radius=12, islet_material="ice")
+        world.st.update(time_of_day=18000)
+        _, state = world.session()
+        self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+        state.set_status({**world.st, "in_water": True, "on_ground": False})
+        state.note_night_water_escape()
+        state.set_status(world.st)
+
+        self.assertIn("返岸冷却", DepartOceanSpawn.confirmed_block(state))
+
+    def test_ice_without_water_below_does_not_prove_an_islet_on_solid_land(self):
+        for substrate, shore in (("stone", False), ("packed_ice", True)):
+            with self.subTest(substrate=substrate, shore=shore):
+                _, state = Ocean(land=shore, islet_radius=12, islet_material="packed_ice",
+                                 islet_substrate=substrate).session()
+                self.assertTrue(DepartOceanSpawn.confirmed_block(state))
+
+    def test_ice_probe_rechecks_for_logs_out_to_64_only_after_cache_expires(self):
+        for log_x in (31, 63):
+            with self.subTest(log_x=log_x):
+                world = Ocean(islet_radius=12, islet_material="ice")
+                _, state = world.session()
+                with patch.object(ocean_departure, "time", SimpleNamespace(monotonic=lambda: world.tick)):
+                    self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+                    world.trees[(log_x, 64, 0)] = "oak_log"
+                    world.tick += 1
+                    self.assertEqual(DepartOceanSpawn.confirmed_block(state), "")
+                    world.tick += 1
+                    world.status()
+                    self.assertTrue(DepartOceanSpawn.confirmed_block(state))
+
+    def test_ice_probe_requires_a_successful_log_scan(self):
+        world = Ocean(islet_radius=12, islet_material="ice")
+        _, state = world.session()
+        with patch.object(world, "find_blocks", side_effect=ApiError("timeout", "scan unavailable")):
+            self.assertTrue(DepartOceanSpawn.confirmed_block(state))
 
     def test_nearest_far_log_beats_underwater_sand_and_hands_off_on_dry_land(self):
         world = Ocean({(74, 65, 0): "oak_log", (3, 59, 0): "sand"}.items(), beach=True)
@@ -299,6 +541,92 @@ class OceanDepartureTests(unittest.TestCase):
         self.assertLess(state.pos[2], 0.5)
         choice.skill.abort()
 
+    def test_close_drowned_blocks_toward_but_not_away_or_across(self):
+        pos = (0.5, 62.8, 0.5)
+        threats = [(4.0, 61, 0.5)]
+        for (dx, dz), allowed in (((1, 0), False), ((-1, 0), True), ((0, -1), True), ((0, 1), True)):
+            with self.subTest(direction=(dx, dz)):
+                self.assertEqual(ocean_departure._avoid_drowned(dx, dz, pos, threats, 24), allowed)
+
+    def test_blind_departure_can_swim_across_a_close_drowned(self):
+        world = Ocean(islet_radius=-1)
+        world.st.update(pos=[0.5, 62.8, 0.5], in_water=True, on_ground=False)
+        world.drowned = [(0.5, 61, -3.0)]
+        ex, state = world.session()
+        ocean_departure._search(state).departed = True
+        with patch.object(ocean_departure, "time", SimpleNamespace(
+            monotonic=lambda: 360.0 if world.calls else 0.0,
+        )):
+            with self.assertRaisesRegex(Replan, "360 秒"):
+                drive(DepartOceanSpawn(), ex, state)
+        self.assertGreater(abs(state.pos[0] - 0.5), 20)
+        self.assertAlmostEqual(state.pos[2], 0.5)
+
+    def test_first_ocean_hit_sprints_away_and_delays_pathfinding(self):
+        world = HitOcean()
+        ex, state = world.session()
+        drive(DepartOceanSpawn(), ex, state)
+
+        name, keys = world.calls[1]
+        self.assertEqual(name, "control")
+        self.assertTrue(keys["forward"] and keys["jump"] and keys["sprint"])
+        self.assertEqual(keys["ms"], 1200)
+        self.assertIn("hurt", keys["stop_on"])
+        x0, _, z0 = world.action_starts[1]
+        x1, _, z1 = world.action_starts[2]
+        self.assertLess(x1, x0)  # Away from the fresh skeleton, not toward the log cue.
+        self.assertGreater(abs(z1 - z0), 1.0)  # Prefer a lateral escape to a 180° retreat.
+
+        path_retry = next(i for i, (op, _) in enumerate(world.calls) if i >= 2 and op == "move_to")
+        traveled = sum(math.dist(a[::2], b[::2]) for a, b in
+                       zip(world.action_starts[1:path_retry], world.action_starts[2:path_retry + 1]))
+        self.assertGreaterEqual(traveled + 1e-9, 16)
+        self.assertLess(traveled, 18.001)
+        self.assertTrue(state.st["on_ground"])
+        self.assertGreaterEqual(state.pos[0], 65)
+
+    def test_low_health_or_second_ocean_hit_hands_off_the_hurt(self):
+        for hp, hit_again, expected_ops in ((5, False, ["move_to"]), (14, True, ["move_to", "control"])):
+            with self.subTest(hp=hp, hit_again=hit_again):
+                world = HitOcean(hp=hp, hit_again=hit_again)
+                ex, state = world.session()
+                with self.assertRaises(Replan) as failure_info:
+                    drive(DepartOceanSpawn(), ex, state)
+                self.assertEqual([name for name, _ in world.calls], expected_ops)
+                code, extra = failure(failure_info.exception)
+                self.assertEqual(code, "interrupted")
+                self.assertEqual(extra.get("cause", extra.get("interrupted_by")), "hurt")
+
+    def test_ocean_hit_does_not_sprint_through_a_blocked_water_lane(self):
+        world = HitOcean()
+        world.sand_height = lambda x, z: 63 if x == 9 or not -1 <= z <= 1 else 0
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "没有已观测的开阔水面退路"):
+            drive(DepartOceanSpawn(), ex, state)
+        self.assertEqual([name for name, _ in world.calls], ["move_to"])
+
+    def test_ocean_hit_does_not_sprint_after_safety_takes_over(self):
+        for takeover in ("epoch", "safe_mode", "critical_hp"):
+            with self.subTest(takeover=takeover):
+                world = HitOcean()
+                ex, state = world.session()
+                query = world.get_entities
+
+                def observe(**args):
+                    if world.calls:
+                        if takeover == "epoch":
+                            ex._preempt_epoch += 1
+                        elif takeover == "safe_mode":
+                            state.safe_mode_until = time.monotonic() + 60
+                        else:
+                            world.st["health"] = 6
+                            state.set_status(world.status())
+                    return query(**args)
+
+                with patch.object(world, "get_entities", side_effect=observe), self.assertRaises(Replan):
+                    drive(DepartOceanSpawn(), ex, state)
+                self.assertEqual([name for name, _ in world.calls], ["move_to"])
+
     def test_low_oxygen_gets_vertical_control_before_more_swimming(self):
         world = Ocean()
         choice, ex, state, _ = self.choose(world)
@@ -374,7 +702,8 @@ class OceanDepartureTests(unittest.TestCase):
         with patch.object(world, "control", side_effect=control), patch.object(
             world, "get_block", side_effect=lambda pos, **_: {"name": world.view.name(tuple(pos))},
         ):
-            drive(choice.skill, ex, state)
+            with self.assertRaisesRegex(Replan, "登岸未完成"):
+                drive(choice.skill, ex, state)
         self.assertFalse(state.st["submerged"])
         self.assertTrue(state.st["in_water"])
         self.assertTrue(any(name == "move_to" or (keys.get("forward") and keys.get("jump"))
@@ -389,3 +718,23 @@ class OceanDepartureTests(unittest.TestCase):
         planner = CampaignPlanner(strategy="rule")
         planner.rules.station_client = world
         self.assertEqual(planner.select(state, []).skill.name, DepartOceanSpawn.name)
+
+    def test_campaign_pre_mine_provision_gates_depart_before_scouting_or_wood(self):
+        for hp, ordinary in ((13, "scout_island"), (20, "gather_wood")):
+            for islet in (True, False):
+                with self.subTest(hp=hp, islet=islet):
+                    world = Ocean({(13, 48, -6): "coal_ore"}, islet_top=64, land=not islet)
+                    world.items.update(birch_log=4, stone_pickaxe=1, stone_axe=1, stone_sword=1)
+                    world.st.update(health=hp, food=18)
+                    _, state = world.session()
+                    planner = CampaignPlanner(
+                        strategy="rule", ledger=(replace(GOAL_MAP["smelt_iron"], prereq_goals=()),),
+                        mine_surface_observer=lambda _: True,
+                    )
+                    planner.rules.station_client = world
+                    planner.record_environment_block(REGISTRY["gather_food"](), EnvBlocked(
+                        "无动物", missing_predicate="food_source", searched_volume="nearby", wake_on="chunk_moved",
+                    ), state)
+                    choice = planner.select(state, [])
+                    self.assertIsNotNone(choice.skill, choice.reason)
+                    self.assertEqual(choice.skill.name, DepartOceanSpawn.name if islet else ordinary, choice.reason)

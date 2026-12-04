@@ -39,7 +39,7 @@ class PickBudgetTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
 
-    def test_residual_pick_uses_across_inventory_and_offhand_trigger_restock(self):
+    def test_residual_pick_uses_across_inventory_and_offhand_do_not_reserve_materials(self):
         state = State()
         first = {"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [54, 250]}
         for second_uses, expected in ((15, "low"), (45, "low"), (46, "ok")):
@@ -49,14 +49,14 @@ class PickBudgetTests(unittest.TestCase):
                     first, second, {"name": "iron_ingot", "count": 3}, {"name": "stick", "count": 2},
                 ], "held": first, "offhand": second})
                 self.assertEqual(iron_pick_status(state), expected)
-                self.assertEqual(reserved_item_counts(state, ReservationBook()),
-                                 {"iron_ingot": 3, "stick": 2} if expected == "low" else {})
+                self.assertEqual(reserved_item_counts(state, ReservationBook()), {})
 
+    def test_restock_when_every_remaining_pick_is_worn(self):
         class WornPickWorld(PickWorld):
             def inventory(self, *args, **kwargs):
                 inv = super().inventory(*args, **kwargs)
                 row = next(row for row in inv["items"] if row["name"] == "iron_pickaxe")
-                row.update(count=1, durability=[54, 250])
+                row.update(count=1, durability=[29, 250])
                 slot = max(row["slot"] for row in inv["items"]) + 1
                 inv["items"].append({**row, "slot": slot, "durability": [15, 250]})
                 if self.items["iron_pickaxe"] == 3:
@@ -80,8 +80,8 @@ class PickBudgetTests(unittest.TestCase):
         world.st.update(dimension="overworld", is_day=True)
         return world
 
-    def test_single_iron_pick_protects_recipe_until_second_pick_arrives(self):
-        world = self.world(iron_pickaxe=1, iron_ingot=5, stick=4)
+    def test_first_pick_releases_recipe_reservations(self):
+        world = self.world(iron_ingot=5, stick=4)
         _, state = world.session()
         book = ReservationBook()
         self.assertEqual(reserved_item_counts(state, book), {"iron_ingot": 3, "stick": 2})
@@ -89,25 +89,24 @@ class PickBudgetTests(unittest.TestCase):
         self.assertEqual(book.available(state, "stick"), 2)
         self.assertFalse(book.reserve(state, "bucket", "iron_ingot", 3))
 
-        world.items["diamond_pickaxe"] = 1
-        state.set_inventory(world.inventory())
+        world.items["iron_pickaxe"] = 1
+        inv = world.inventory()
+        next(row for row in inv["items"] if row["name"] == "iron_pickaxe")["durability"] = [99, 250]
+        state.set_inventory(inv)
         self.assertEqual(reserved_item_counts(state, book), {})
+        self.assertEqual(book.available(state, "stick"), 4)
         self.assertTrue(book.reserve(state, "bucket", "iron_ingot", 3))
 
-    def test_ready_spare_and_replacement_use_existing_craft_order(self):
-        for first_pick_held in (0, 1):
-            with self.subTest(first_pick_held=first_pick_held):
-                world = self.world(iron_pickaxe=first_pick_held, iron_ingot=3, stick=2,
-                                   stone_pickaxe=1, crafting_table=1)
-                ex, state = world.session()
-                planner = CampaignPlanner(strategy="legacy")
-                planner.record_skill_outcome("craft_iron_gear", ok=True,
-                                             completed_advs={"minecraft:story/iron_tools"})
-                skill = planner.select(state, []).skill
-                self.assertEqual((skill.name, skill.args["item"]), ("craft_gear", "iron_pickaxe"))
-                drive(skill, ex, state)
-                self.assertEqual(state.count("iron_pickaxe"), 1 + first_pick_held)
-                self.assertEqual(state.count("iron_ingot"), 0)
+    def test_replaces_a_lost_first_pick(self):
+        world = self.world(iron_ingot=3, stick=2, stone_pickaxe=1, crafting_table=1)
+        ex, state = world.session()
+        planner = CampaignPlanner(strategy="legacy")
+        planner.record_skill_outcome("craft_iron_gear", ok=True, completed_advs={"minecraft:story/iron_tools"})
+        skill = planner.select(state, []).skill
+        self.assertEqual((skill.name, skill.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
+        drive(skill, ex, state)
+        self.assertEqual(state.count("iron_pickaxe"), 1)
+        self.assertEqual(state.count("iron_ingot"), 0)
 
     def test_deep_descent_budget_counts_all_slots_without_counting_held_twice(self):
         _, state = self.world().session()
@@ -129,13 +128,16 @@ class PickBudgetTests(unittest.TestCase):
         self.assertTrue(deep_descent_pick_deficit(state, 43))
 
     def test_deep_descent_prefers_second_pick_only_when_preparable(self):
-        for materials in ({"iron_ingot": 7, "stick": 2}, {"iron_ingot": 7, "oak_planks": 2},
-                          {"iron_ingot": 2, "stick": 2}, {"iron_ingot": 7}):
+        for materials in ({"iron_ingot": 3, "stick": 2}, {"iron_ingot": 3, "oak_planks": 2},
+                          {"iron_ingot": 2, "stick": 2}, {"iron_ingot": 3}):
             with self.subTest(materials=materials):
-                world = self.world(iron_pickaxe=1, crafting_table=1, **materials)
+                world = self.world(iron_pickaxe=1, crafting_table=1, shield=1, bucket=1, **materials)
                 world.st["pos"] = [0.5, 43.0, 0.5]
                 _, state = world.session()
-                next(row for row in state.inventory["items"] if row["name"] == "iron_pickaxe")["durability"] = [177, 250]
+                inv = world.inventory()
+                next(row for row in inv["items"] if row["name"] == "iron_pickaxe")["durability"] = [177, 250]
+                inv["armor"] = {"head": {"name": "iron_helmet"}, "feet": {"name": "iron_boots"}}
+                state.set_inventory(inv)
                 prep = materials["iron_ingot"] >= 3 and bool(materials.keys() & {"stick", "oak_planks"})
                 self.assertIs(diamond_push_ready(state, True), not prep)
                 if prep:
@@ -161,12 +163,12 @@ class PickBudgetTests(unittest.TestCase):
         self.assertIsNotNone(planner._try_make("mine_stone", {"count": 8}, state))
 
     def test_internal_recipe_cannot_spend_reserved_iron_behind_planner(self):
-        world = self.world(iron_pickaxe=1, iron_ingot=3, stick=2)
+        world = self.world(iron_ingot=3, stick=2)
         ex, state = world.session()
         planner = CampaignPlanner(strategy="legacy", mode="focus", focus_skill="craft_iron_gear",
                                   focus_args={"item": "bucket"})
         self.assertIsNone(planner.select(state, []).skill)
-        with self.assertRaisesRegex(Replan, "不能动用备用铁镐预留"):
+        with self.assertRaisesRegex(Replan, "不能动用首把铁镐预留"):
             ex.craft("shears")
         self.assertEqual(world.items["iron_ingot"], 3)
         self.assertNotIn("craft", ex.acts)

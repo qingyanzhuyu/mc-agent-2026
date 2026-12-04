@@ -26,6 +26,38 @@ if TYPE_CHECKING:
     from ..runtime import State
     from .llm import LLMClient
 
+# 仅限模型兜底中的计分技能；不按台账推导，避免误拦可重复补给。
+_SKILL_DONE_ADVANCEMENTS: dict[str, tuple[str, ...]] = {
+    "allay_deliver_item": ("minecraft:husbandry/allay_deliver_item_to_player",),
+    "arbalistic_trench_shot": ("minecraft:adventure/arbalistic",),
+    "assist_axolotl_hunt": ("minecraft:husbandry/kill_axolotl_target",),
+    "boat_with_goat": ("minecraft:husbandry/ride_a_boat_with_a_goat",),
+    "catch_tadpole": ("minecraft:husbandry/tadpole_in_a_bucket", "minecraft:husbandry/froglights"),
+    "crafter_chain": ("minecraft:adventure/crafters_crafting_crafters",),
+    "cure_zombie_villager": ("minecraft:story/cure_zombie_villager",),
+    "enter_end_gateway": ("minecraft:end/enter_end_gateway",),
+    "find_end_city": ("minecraft:end/find_end_city", "minecraft:end/elytra"),
+    "hit_bullseye": ("minecraft:adventure/bullseye",),
+    "kill_near_sculk_catalyst": ("minecraft:adventure/kill_mob_near_sculk_catalyst",),
+    "levitate_fifty": ("minecraft:end/levitate",),
+    "make_sign_glow": ("minecraft:husbandry/make_a_sign_glow",),
+    "manage_wolf_armor": ("minecraft:husbandry/remove_wolf_armor", "minecraft:husbandry/repair_wolf_armor"),
+    "read_chiseled_bookshelf": ("minecraft:adventure/read_power_of_chiseled_bookshelf",),
+    "scrape_lit_copper_bulb": ("minecraft:adventure/lighten_up",),
+    "silk_touch_bee_nest": ("minecraft:husbandry/silk_touch_nest",),
+    "smith_netherite_hoe": ("minecraft:husbandry/obtain_netherite_hoe",),
+    "sniper_duel": ("minecraft:adventure/sniper_duel",),
+    "spyglass_observe": ("minecraft:adventure/spyglass_at_parrot", "minecraft:adventure/spyglass_at_ghast"),
+    "summon_iron_golem": ("minecraft:adventure/summon_iron_golem",),
+    "tame_animal": ("minecraft:husbandry/tame_an_animal",),
+    "trade_world_height": ("minecraft:adventure/trade_at_world_height",),
+    "transplant_creaking_heart": ("minecraft:adventure/heart_transplanter",),
+    "trim_armor": ("minecraft:adventure/trim_with_any_armor_pattern",),
+    "unlock_trial_vault": ("minecraft:adventure/under_lock_and_key",),
+    "wind_charge_bounce": ("minecraft:adventure/who_needs_rockets",),
+}
+
+
 # 经 local-target 真模型（Qwen3.6-Flash）20 步压测抽测调优（见 docs/06）
 SKILL_SYSTEM_PROMPT = """你是 Minecraft 生存 Agent 的目标选择器。每次只输出一个单行 JSON 对象，不要输出任何其他文字、不要用 Markdown 代码块。
 
@@ -38,7 +70,7 @@ SKILL_SYSTEM_PROMPT = """你是 Minecraft 生存 Agent 的目标选择器。每�
 - why：一句话简短原因（20 字以内）
 - 你不需要也不能提供坐标或实体编号，找目标是技能自己的事
 - 生存优先：血量低、饥饿、天黑、附近有敌对生物时先选处理危险的技能
-- 食物节制原则：有效食物回复量达到 32 点（约 4~5 块熟肉）即够支撑 2 个游戏日；当状态显示食物已够 2 天（>=32，含生肉熟化与熔炉在烤租约）时，禁止再选择 gather_food，立即转去推进采集/挖矿/合成等主线技能；仅当有效食物偏低（<14）或饥饿/低血时才补粮，且 target_restore 不超过 32，避免过度杀动物
+- 食物节制原则：有效食物底仓（含生肉熟化与在烤租约）低于 14 点才考虑专程补粮，平时推进主线。近场已观测到干草时可用 gather_food(hay_only=true) 顺收；常规补粮目标是 32 点，但安全近场的干草、成熟浆果和畜群可以多收
 - hunt_mob 只用于菜单所列敌怪及战斗掉落，不用于猪羊牛（pig/sheep/cow）或肉类掉落。需要采食时，仅当 gather_food 可选且有安全食物来源才选它（args: {"hunt": true}）；无来源或不可选时换其他技能
 - 避开刚失败的目标：参考「最近失败」，不要原样重复刚失败的同一技能与参数；若某目标因缺原料、无裸露方块或路径不通失败，优先换前置采集/探索技能或换参数
 - 科技推进顺序：空手先采木 -> 合成木镐 -> 已有木镐后选 mine_stone 挖圆石（勿重复合成已拥有的同级工具）-> 圆石够后再升级石镐/石剑/熔炉；选合成类技能前先核对背包原料是否够配方"""
@@ -53,7 +85,19 @@ def _usable(registry: dict, min_verified: str) -> dict[str, type[Skill]]:
     return {n: c for n, c in sorted(registry.items()) if meets_verification(c, min_verified)}
 
 
+def _adv_done_reason(cls: type[Skill], state: "State") -> str:
+    required = _SKILL_DONE_ADVANCEMENTS.get(cls.name)
+    if required:
+        completed = state.completed_advancements
+        if all(adv in completed for adv in required):
+            return "对应成就已达成"
+    return ""
+
+
 def _menu_entry(cls: type[Skill], state: "State", now: float) -> tuple[str, dict[str, Param]]:
+    if reason := _adv_done_reason(cls, state):
+        card_hit("C-928", "从可启动技能菜单剔除已达成的一次性成就")
+        return reason, cls.params
     reason, params = cls.menu_entry(state)
     goal = cls.goal
     if reason or not goal or not _COOLDOWN:
@@ -113,6 +157,7 @@ def cooling_menu_goals(state: "State", registry: dict[str, type[Skill]], min_ver
         key for cls in registry.values()
         if meets_verification(cls, min_verified) and not cls.blocked(state)
         and _COOLDOWN.get(key := cls.failure_scope(cls.goal, state), 0.0) > now
+        and not _adv_done_reason(cls, state)
     )
 
 
@@ -125,8 +170,13 @@ def menu(state: "State", registry: Optional[dict] = None, min_verified: str = "l
         if reason:
             held.append(f"- {name}：{reason}")
         else:
-            sig = ", ".join(p.describe(n) for n, p in params.items())
-            ready.append(f"- {name}({sig}) — {cls.description}")
+            signature = []
+            for param_name, param in params.items():
+                if param.internal:
+                    card_hit("C-820", f"战术菜单隐藏 {name}.{param_name} 内部参数")
+                else:
+                    signature.append(param.describe(param_name))
+            ready.append(f"- {name}({', '.join(signature)}) — {cls.description}")
     lines = ["可启动技能（只能从这里选）：", *(ready or ["- （无）"])]
     if held:
         lines += ["暂不可启动（原因）：", *held]
@@ -146,11 +196,14 @@ def resolve_choice(obj: Any, state: Optional["State"], registry: Optional[dict],
     cls = usable.get(name) if isinstance(name, str) else None
     if cls is None:
         return None, errs + [f"skill 必须是以下之一: {', '.join(usable) or '（无）'}；收到 {name!r}"], None
-    bound, arg_errs = bind_args(cls, obj.get("args"))
+    bound, arg_errs = bind_args(cls, obj.get("args"), for_model=True)
     errs.extend(arg_errs)
     if errs:
         return None, errs, None
     if state is not None:
+        if reason := _adv_done_reason(cls, state):
+            card_hit("C-928", "拒绝模型选择已达成的一次性成就技能")
+            return None, [f"{name} 现在不可启动：{reason}"], None
         reason = cls.blocked(state)
         if reason:
             return None, [f"{name} 现在不可启动：{reason}"], None

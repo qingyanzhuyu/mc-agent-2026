@@ -7,16 +7,17 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Collection, Generator, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from . import nav
 from .base import failure, rec
 from .items import AIR, AXE_ORDER, NAV_FAIL_CODES, PASSABLE_COVER, PICKAXE_ORDER, bare
-from .mining import MiningToolUnavailable
+from .mining import BeforeMiningDig, MiningToolUnavailable
 from .sightline import (
     DIG_EYE_REACH, block_cell, block_center, can_reach_block, can_see_block,
     eye_pos, eye_to_block_dist, feet_pos, voxel_line_cells,
@@ -173,8 +174,9 @@ def clear_line_of_sight(
     ex: "Executor", state: "State", target_pos: Pos,
     *, max_clear: int = 2, reach: float = DIG_EYE_REACH, protected_fn: Optional[Callable[[list[int]], bool]] = None,
     soft_only: bool = False, check_stance: Callable[[dict], dict | None] | None = None,
+    before_dig: BeforeMiningDig | None = None, collect: bool = False,
 ) -> Generator[dict, None, bool]:
-    """Clear safe blockers along the target ray; soft-only callers leave all hard blockers intact."""
+    """Clear safe blockers without collecting unless requested; before_dig always disables pickup."""
     target = block_cell(target_pos)
     st = state.refresh_status(ex.client, max_age_s=0)
     if can_see_block(ex, st, target, face_fallback=True):
@@ -235,12 +237,14 @@ def clear_line_of_sight(
                 return False
         if needs_pick and blk.get("harvest_tool_ok") is False:
             return False
+        if before_dig is not None and (yield from before_dig(cell)) is False:
+            return False
         if check_stance is not None:
             fresh = state.refresh_status(ex.client, max_age_s=0)
-            checked = check_stance(fresh)
-            if checked is not None and checked is not fresh and not _can_clear_block(
+            checked = check_stance(fresh) or fresh
+            if (before_dig is not None or checked is not fresh) and not _can_clear_block(
                 ex, checked, cache, cell, blk, name, reach=reach, dimension=dim,
-                protected_fn=protected_fn, soft_only=soft_only,
+                protected_fn=protected_fn, soft_only=soft_only, names={},
             ):
                 return False
 
@@ -254,9 +258,17 @@ def clear_line_of_sight(
                 raise Replan("清理视线补挖前方块不再安全可挖") from ApiError("out_of_reach")
             return fresh
 
+        def guard_retry() -> Iterator[dict]:
+            if (yield from before_dig(cell)) is False:
+                raise Replan("清理视线补挖前开凿条件不再满足") from ApiError("out_of_reach")
+
         try:
+            if before_dig is None and not collect:
+                card_hit("C-916", "清理视线遮挡时不主动拾取掉落")
             for step in nav.dig_with_recovery(
                 ex, state, list(cell), target_name=name, allow_step=False, check_stance=check_clear_stance,
+                collect=collect and before_dig is None, stop_on=("hurt", "death") if before_dig is not None else None,
+                before_retry=guard_retry if before_dig is not None else None,
             ):
                 yield {**step, "reason": "clear_los"}
         except Replan as exc:

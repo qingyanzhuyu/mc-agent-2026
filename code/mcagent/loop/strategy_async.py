@@ -129,6 +129,7 @@ def _unblocked_registry(planner: "CampaignPlanner", state: State) -> dict[str, t
         name: cls for name, cls in planner.registry.items()
         if (not copper_managed_by_rules or name not in (SmeltCopper.name, CraftCopperGear.name))
         and planner.rules.environment_block(cls.failure_scope(cls.goal, state)) is None
+        and not planner.rules.brake_blocks(name, state)
     }
 
 
@@ -205,6 +206,9 @@ def clone_state_for_worker(state: State) -> State:
     snap.safe_mode_until = state.safe_mode_until
     snap.status_at = state.status_at
     snap.deaths = state.deaths.copy()
+    snap.completed_advancements = state.completed_advancements.copy()
+    snap._world_dimension, snap.death_epoch, snap._dimension_epoch = state.world_scope()
+    snap._entity_observations.extend(reversed(state.recent_entity_observations(after=-math.inf)))
     # TerrainView belongs to the live session; terrain-dependent confirmation stays on the main thread.
     snap._snapshot_has_terrain_view = state.terrain_view is not None
     return snap
@@ -349,8 +353,10 @@ def dispatch_async_skill_fallback(
             errors = [f"LLMError: {exc}"]
             used = max(1, used)
         dt_ms = round(max(0.0, orch.clock() - t0) * 1000.0, 1)
+        # The main thread revalidates this as model input, not as a bound Skill.
+        args = {n: v for n, v in chosen.args.items() if not chosen.params[n].internal} if chosen else None
         return {
-            "choice": {"skill": chosen.name, "args": dict(chosen.args), "why": "战术兜底"} if chosen else None,
+            "choice": {"skill": chosen.name, "args": args, "why": "战术兜底"} if chosen else None,
             "errors": list(errors),
             "rejected_cooldowns": rejected_cooldowns,
             "attempts": used,
@@ -444,6 +450,7 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
                 abandoned_goals=p.rules._abandoned_goals,
                 source="llm", now=now,
                 check_night_risk=bool(revalidated_for),
+                record_env_miss=True,
             )
         if validated is None:
             orch.emit_objective_telemetry(
@@ -594,6 +601,9 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
             chosen = None
     if chosen is not None and planner.rules.environment_block(chosen.cooldown_key(state)):
         errors.append(f"{chosen.goal} 环境条件尚未变化")
+        chosen = None
+    if chosen is not None and planner.rules.brake_blocks(chosen.name, state):
+        errors.append(f"{chosen.name} 在当前区域因同因连撞暂不可用")
         chosen = None
     if chosen is not None and not planner.rules._materials_ready(chosen, state):
         errors.append("技能所需物资不足、已被预留或库存待刷新")

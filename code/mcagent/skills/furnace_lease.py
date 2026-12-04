@@ -15,25 +15,27 @@ from mcagent.cardhit import card_hit
 
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
+from .action_cell_backoff import attempt_cell_action
 from .base import failure, rec
-from .furnace import load_furnace
+from .furnace import _take_with_space, load_furnace
 from .items import bare
 from .items import norm_dim as _norm_dim
 from .recipes import craft_recipe
 from .sightline import Cell, Point3, block_cell
-from .windows import _positive_count, _take, window_amount, window_section, window_view
+from .windows import _positive_count, _put, _take, window_amount, window_section, window_view
 from .world_memo import _parse_cell, memo_for
 
 SMELTING_STATIONS: tuple[str, ...] = ("furnace", "blast_furnace", "smoker")
 STATION_SECONDS_PER_ITEM: dict[str, float] = {"furnace": 10.0, "blast_furnace": 5.0, "smoker": 5.0}
 IRON_LEASE_PICKUP_LEAD_S = 2.0
 IRON_LEASE_RADIUS = 48.0
+IRON_LEASE_RETRY_RADIUS = 24.0
 _CHECKPOINT_MAX_AGE_S = 2 * 60 * 60
-_IRON_LEASE_PICKUP_RETRY_S = 15.0
-_IRON_LEASE_MAX_PICKUP_FAILURES = 3
+_IRON_LEASE_MAX_PICKUP_FAILURES = 2
 _IRON_WINDOW_RETRY_S = 60.0
 _IRON_WINDOW_REPEAT_RETRY_S = 120.0
 _IRON_APPROACH_RETRY_S = 120.0
+_IRON_APPROACH_ANY_ORIGIN_RETRY_S = 60.0
 _IRON_APPROACH_ORIGIN_RADIUS = 6.0
 _WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 LOG_TO_PLANK_FUEL: dict[str, str] = {
@@ -126,6 +128,19 @@ def best_fuel_for(
     return best_choice
 
 
+def queued_fuel_capacity(view: dict) -> tuple[str, int] | None:
+    """Return a witnessed stack and its reusable capacity (zero for incompatible fuel)."""
+    slots = window_section(view, "fuel")
+    if len(slots) != 1:
+        return None
+    item, count = bare(slots[0].get("name")), slots[0].get("count")
+    if not item or type(count) is not int or count < 1:
+        return None
+    # This path does not need a bucket-return lease; use normal replacement for buckets.
+    burn = EXTENDED_FUEL_BURNS.get(item, 0) if item != "lava_bucket" else 0
+    return item, math.floor(count * burn)
+
+
 def ensure_plank_fuel(
     ex: Executor,
     state: State,
@@ -211,7 +226,7 @@ class FurnaceLeaseBook:
         self._leases: dict[tuple[str, tuple[int, int, int]], FurnaceLease] = {}
         self._iron_window_backoffs: dict[tuple[str, Cell], _IronWindowBackoff] = {}
         # Route failures outlive lease release; starting in another area does not erase them.
-        self._iron_approach_failures: dict[tuple[str, tuple[int, int, int], tuple[int, int, int]], float] = {}
+        self._iron_approach_failures: dict[tuple[str, Cell, Cell | None], float] = {}
 
     def register_lease(
         self, pos: Sequence[int | float], *, dimension: str = "overworld",
@@ -368,50 +383,54 @@ class FurnaceLeaseBook:
             return self._leases.pop(key, None)
 
     def iron_approach_deferred(
-        self, pos: Sequence[int | float], *, dimension: str, origin: tuple[int, int, int],
+        self, pos: Sequence[int | float], *, dimension: str, origin: Cell | None = None,
     ) -> bool:
         dim, cell = _norm_dim(dimension), _norm_pos(pos)
         with self._lock:
             now = self._clock()
             return any(
                 dim == ldim and cell == target and now < until
-                and math.dist(origin, start) < _IRON_APPROACH_ORIGIN_RADIUS
+                and (start is None or origin is None or math.dist(origin, start) < _IRON_APPROACH_ORIGIN_RADIUS)
                 for (ldim, target, start), until in self._iron_approach_failures.items()
             )
 
     def record_iron_approach_failure(
-        self, pos: Sequence[int | float], *, dimension: str, origin: tuple[int, int, int],
+        self, pos: Sequence[int | float], *, dimension: str, origin: Cell | None,
+        retry_s: float = _IRON_APPROACH_RETRY_S,
     ) -> None:
         with self._lock:
             now = self._clock()
             failures = self._iron_approach_failures
             for key in [key for key, until in failures.items() if until <= now]:
                 del failures[key]
-            failures[(_norm_dim(dimension), _norm_pos(pos), origin)] = now + _IRON_APPROACH_RETRY_S
+            key = (_norm_dim(dimension), _norm_pos(pos), origin)
+            failures[key] = max(failures.get(key, now), now + retry_s)
 
-    def record_iron_pickup_failure(self, lease: FurnaceLease, *, origin: tuple[int, int, int]) -> None:
-        """Defer pickup, then release after repeated failures without forgetting the failed approach."""
+    def record_iron_pickup_failure(self, lease: FurnaceLease, *, origin: Cell | None) -> None:
+        """Defer pickup from the failed origin, or from anywhere if origin is None."""
         key = (lease.dimension, lease.pos)
         with self._lock:
             if self._leases.get(key) is not lease:
                 return
             lease.pickup_failures += 1
-            if lease.pickup_failures >= _IRON_LEASE_MAX_PICKUP_FAILURES:
-                self.record_iron_approach_failure(lease.pos, dimension=lease.dimension, origin=origin)
-                del self._leases[key]
+            if origin is None:
+                retry_s = _IRON_APPROACH_ANY_ORIGIN_RETRY_S
+                card_hit("C-901", "铁炉接近超时或跨层失败，按炉位跨站位退避 60 秒")
             else:
-                lease.ready_at = max(
-                    lease.ready_at, self._clock() + IRON_LEASE_PICKUP_LEAD_S + _IRON_LEASE_PICKUP_RETRY_S,
-                )
+                retry_s = _IRON_APPROACH_RETRY_S * 2 ** (lease.pickup_failures - 1)
+            self.record_iron_approach_failure(lease.pos, dimension=lease.dimension, origin=origin, retry_s=retry_s)
+            if lease.pickup_failures >= _IRON_LEASE_MAX_PICKUP_FAILURES:
+                self.complete_lease(lease.pos, dimension=lease.dimension)
+                card_hit("C-759", "两次接近失败后释放铁炉租约，保留路线退避")
 
     def iron_window_deferred(self, lease: FurnaceLease) -> bool:
         with self._lock:
             return lease._window_retry_at is not None and self._clock() < lease._window_retry_at
 
     def iron_pickup_deferred(self, lease: FurnaceLease) -> bool:
-        """Distinguish route retry delay from a batch still smelting."""
+        """Whether a failed pickup has a live route backoff, regardless of origin."""
         with self._lock:
-            return lease.pickup_failures > 0 and lease.ready_at > self._clock() + IRON_LEASE_PICKUP_LEAD_S
+            return lease.pickup_failures > 0 and self.iron_approach_deferred(lease.pos, dimension=lease.dimension)
 
     def record_iron_window_timeout(self, lease: FurnaceLease) -> float:
         """Back off from the failure receipt; zero means the lease is no longer active."""
@@ -562,17 +581,21 @@ def reset_all_furnace_leases() -> None:
 
 def load_and_lease(
     ex: Executor, state: State, pos: Sequence[int | float], *, input_item: str,
-    count: int, fuel_item: str, fuel_count: int = 1, station_kind: str = "furnace",
+    count: int, fuel_item: str | None, fuel_count: int = 1, station_kind: str = "furnace",
     expected_output: str | None = None, consumer: str = "", reservation_book: Any = None,
     view: dict | None = None, replace_fuel: bool = False,
     check_safety: Callable[[], None] | None = None,
     burn_fuel: str | None = None,
 ) -> Generator[dict, None, FurnaceLease]:
-    """Load a batch and register it without waiting for output."""
+    """Prefer enough queued fuel on an empty batch; use carried fuel as a fallback.
+
+    Explicit replace_fuel forces the carried-fuel path. None fuel_item requires
+    enough queued fuel and never withdraws or deposits fuel.
+    """
     kind = bare(station_kind).strip()
     smelt_seconds_per_item(kind)
     raw, fuel = bare(input_item).strip(), bare(fuel_item).strip()
-    if not raw or not fuel:
+    if not raw or (fuel_item is not None and not fuel):
         raise Replan("熔炉装料需要有效的输入物品与燃料物品")
     exp_out, cell = smelt_output_for(raw, expected_output), _norm_pos(pos)
     target = {"pos": list(cell)}
@@ -586,10 +609,27 @@ def load_and_lease(
         view = yield from window_view(ex, target)
     if bare(view.get("window")).strip() not in (kind, "furnace"):
         raise Replan(f"目标窗口 {view.get('window')!r} 与预期工作站 {kind} 不符")
-    yield from load_furnace(
-        ex, state, target, raw_item=raw, raw_count=count, fuel_item=fuel, fuel_count=fuel_count,
-        view=view, replace_fuel=replace_fuel, output_item=exp_out, check_safety=check_safety,
-    )
+    _positive_count(count)
+    auto_fuel = (fuel_item is None or not replace_fuel) and bool(window_section(view, "fuel"))
+    if auto_fuel and (window_section(view, "input") or window_section(view, "output")):
+        raise Replan(f"熔炉 {cell} 仍有原料或成品，先处理已有炉批")
+    queued = queued_fuel_capacity(view) if auto_fuel else None
+    if queued is not None and queued[1] >= count:
+        if check_safety is not None:
+            check_safety()
+        yield from _put(ex, state, target, {"op": "put", "item": raw, "count": count, "to": "input"})
+        fuel, fuel_count, burn_fuel = "", 0, queued[0]
+        card_hit("C-747", f"续烧 {count} 个 {raw}，租约记录槽内燃料 {burn_fuel}")
+        card_hit("C-746", f"复用炉内 {burn_fuel}，仅投入 {count} 个 {raw}")
+    elif fuel_item is None:
+        raise Replan(f"熔炉 {cell} 未确认有足够槽内燃料，停止装料")
+    else:
+        yield from load_furnace(
+            ex, state, target, raw_item=raw, raw_count=count, fuel_item=fuel, fuel_count=fuel_count,
+            view=view, replace_fuel=replace_fuel or auto_fuel, output_item=exp_out, check_safety=check_safety,
+        )
+        if auto_fuel:
+            card_hit("C-747", f"槽内燃料不足或不兼容，已换成 {fuel} 并投入 {count} 个 {raw}")
     try:
         rec_fn = getattr(memo_for(state), "record_station", None)
         if callable(rec_fn):
@@ -624,21 +664,46 @@ def window_open_timeout(exc: Replan) -> ApiError | None:
 
 
 def view_iron_lease(
-    ex: Executor, target: dict, book: FurnaceLeaseBook, lease: FurnaceLease,
+    ex: Executor, target: dict, book: FurnaceLeaseBook, lease: FurnaceLease, *, state: State | None = None,
 ) -> Generator[dict, None, dict]:
-    """Open an already checked iron station once; only a GUI open failure defers it."""
+    """Open a checked station, retrying a transient no_window once before deferring."""
     if book.iron_window_deferred(lease):
         raise IronWindowDeferred(f"熔炉 {lease.pos} 开窗暂缓")
-    try:
-        view = ex.window_view(target, retries=0)
-    except Replan as exc:
-        cause = window_open_timeout(exc)
-        if cause is not None and (delay := book.record_iron_window_timeout(lease)):
-            card_hit("C-188", "活跃铁锭租约开窗超时，按炉位与维度退避")
-            yield rec("iron_lease_window_deferred", pos=list(lease.pos), dimension=lease.dimension,
-                      backoff_s=delay, error_code=cause.code)
-            raise IronWindowDeferred(str(exc)) from cause
-        raise
+    state = ex.state if state is None else state
+    origin, hp = state.st.get("pos"), state.hp
+    scope, epoch, hurt_at = state.world_scope(), ex._preempt_epoch, state.last_hurt_at
+
+    def context_changed() -> bool:
+        intent = state.safety_intent or {}
+        return (state.world_scope() != scope or ex._preempt_epoch != epoch
+                or state.last_hurt_at != hurt_at or state.hp < hp or state.in_safe_mode
+                or (intent.get("severity") == "urgent" and time.monotonic() < intent.get("expires_at", math.inf)))
+
+    for attempt in range(2):
+        try:
+            view = attempt_cell_action(state, "window_view", lease.pos, lambda: ex.window_view(target, retries=0))
+        except Replan as exc:
+            cause = window_open_timeout(exc)
+            if cause is None or context_changed():
+                raise
+            if attempt == 0 and cause.code == "no_window":
+                yield rec("window_view", target=target, error_code=cause.code, error_msg=str(exc))
+                time.sleep(0.3)
+                if context_changed():
+                    raise
+                current = state.refresh_status(ex.client, max_age_s=0)
+                if (not origin or current.get("pos") != origin or current.get("alive") is False
+                        or current.get("ready") is False or context_changed()):
+                    raise Replan("铁炉复开前站位或安全状态已变化") from None
+                card_hit("C-1053", "铁炉租约遇 no_window，原地复核安全后重开一次")
+                continue
+            if delay := book.record_iron_window_timeout(lease):
+                card_hit("C-188", "活跃铁锭租约开窗超时，按炉位与维度退避")
+                yield rec("iron_lease_window_deferred", pos=list(lease.pos), dimension=lease.dimension,
+                          backoff_s=delay, error_code=cause.code)
+                raise IronWindowDeferred(str(exc)) from cause
+            raise
+        break
     observed = isinstance(view.get("sections"), dict)
     station_window = bare(view.get("window")).strip() in SMELTING_STATIONS
     if observed and station_window:
@@ -663,7 +728,7 @@ def collect_leased(
             if check_safety is not None:
                 check_safety()
             if lease.expected_output == "iron_ingot":
-                view = yield from view_iron_lease(ex, target, book, lease)
+                view = yield from view_iron_lease(ex, target, book, lease, state=state)
             else:
                 view = yield from window_view(ex, target)
         if bare(view.get("window")).strip() not in SMELTING_STATIONS:
@@ -672,9 +737,10 @@ def collect_leased(
         available = window_amount(view, "output", out_item)
         collected = 0
         if available > 0:
-            if check_safety is not None:
-                check_safety()
-            _, collected, _ = yield from _take(ex, state, target, "output", out_item, available)
+            _, collected, _ = yield from _take_with_space(
+                ex, state, target, view, "output", out_item, available, check_safety=check_safety,
+                on_recovered=lambda: card_hit("C-735", f"满包清槽后取回熔炉租约产物 {out_item}"),
+            )
         remaining = max(0, lease.count - collected)
         batch_done = remaining == 0 or not window_section(view, "input")
         wait_for_bucket = lease.returns_empty_bucket

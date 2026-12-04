@@ -19,6 +19,7 @@ from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
 from mcagent.loop.starter_skills import (
     KNOWN_TABLES,
+    _TABLE_PLACE_FAILURES,
     CraftGear,
     GatherWood,
     MineStone,
@@ -193,6 +194,75 @@ class CraftGearReuseTableTests(unittest.TestCase):
         record_mine_trail(state, [(7.5, 67.0, 0.5), origin], scope=state.world_scope())
         return world, ex, state
 
+    def _deep_furnace_exit(self, blocks, **items):
+        bottom, mouth = (0.5, 33.0, 0.5), (18.5, 69.0, 0.5)
+        world = GridWorld(
+            pos=bottom,
+            blocks={(0, 32, 0): "stone", (0, 35, 0): "stone", (1, 42, 0): "crafting_table",
+                    (18, 68, 0): "podzol", **blocks},
+            items={"cobblestone": 8, **items},
+        )
+        ex, state = world.session()
+        record_mine_trail(state, [mouth, bottom], scope=state.world_scope())
+        return world, ex, state
+
+    def test_mine_furnace_rescans_from_exit_and_reuses_new_surface_table(self):
+        for x in (19, 26):
+            with self.subTest(x=x):
+                table = (x, 69, 0)
+                world, ex, state = self._deep_furnace_exit({
+                    table: "crafting_table", (x - 1, 68, 0): "podzol",
+                })
+                move_to = world.move_to
+
+                def approach(*args, pos, **kwargs):
+                    # The pathfinder stops beside the solid table, not inside it.
+                    if tuple(pos) == table:
+                        pos = [x - 0.5, 69.0, 0.5]
+                    return move_to(*args, pos=pos, **kwargs)
+
+                with patch.object(world, "move_to", side_effect=approach):
+                    steps = drive(CraftGear(item="furnace"), ex, state)
+
+                self.assertEqual(ex.acts, ["move_to", "craft"] if x == 19 else ["move_to", "move_to", "craft"])
+                self.assertEqual(steps[0]["reason"], "return_mine_trail")
+                self.assertEqual(steps[-1]["candidate_table"], list(table))
+                self.assertEqual(state.count("furnace"), 1)
+
+    def test_mine_furnace_clears_exit_cover_without_blocking_the_way_out(self):
+        refused = (17, 69, 0)
+        for previously_refused in (False, True):
+            with self.subTest(previously_refused=previously_refused):
+                if previously_refused:
+                    cover = (19, 69, 0)
+                    blocks = {(19, 68, 0): "podzol", (17, 68, 0): "podzol", cover: "leaf_litter"}
+                else:
+                    # The covered east step is the only dry exit. The raised west
+                    # spot can hold a table but has no headroom to walk through.
+                    cover = (17, 70, 0)
+                    blocks = {(19, 68, 0): "podzol", (19, 69, 0): "leaf_litter",
+                              refused: "stone", cover: "leaf_litter", (17, 71, 0): "oak_leaves"}
+                world, ex, state = self._deep_furnace_exit(blocks)
+                site = (state.world_scope(), world.st.get("server"), (18, 69, 0))
+                cooldown = {state: {(site, refused): math.inf}} if previously_refused else {}
+                move_to = world.move_to
+
+                def pick_up_table(*args, **kwargs):
+                    result = move_to(*args, **kwargs)
+                    if tuple(world.st["pos"]) == (18.5, 69.0, 0.5):
+                        world.items["crafting_table"] = 1
+                        state.invalidate_inventory()
+                    return result
+
+                with (patch.dict(_TABLE_PLACE_FAILURES, cooldown),
+                      patch.object(world, "move_to", side_effect=pick_up_table)):
+                    steps = drive(CraftGear(item="furnace"), ex, state)
+
+                self.assertEqual(steps[0]["reason"], "return_mine_trail")
+                self.assertEqual((steps[1]["reason"], steps[1]["pos"]), ("clear_crafting_table_spot", list(cover)))
+                self.assertEqual([s["pos"] for s in steps if s["op"] == "place"], [list(cover)])
+                self.assertEqual(state.count("furnace"), 1)
+
     def test_mine_sword_and_furnace_reuse_the_left_pickaxe_table_without_returning(self):
         world, ex, state = self._mine_craft_session(
             {"crafting_table": 1, "stick": 3, "cobblestone": 13, "oak_planks": 4, "stone_axe": 1},
@@ -213,6 +283,120 @@ class CraftGearReuseTableTests(unittest.TestCase):
                 self.assertEqual(steps[0]["item"], item)
                 self.assertEqual(state.count(item), 1)
                 self.assertEqual(world.blocks[table], "crafting_table")
+
+    def test_mine_sword_uses_visible_table_before_a_higher_memo_station(self):
+        near, high = (2, 60, 0), (8, 67, 0)
+        world, ex, state = self._mine_craft_session(
+            {"stone_pickaxe": 1, "stick": 1, "cobblestone": 2}, blocks={near: "crafting_table"},
+        )
+        world.st["pos"] = [0.6, 59.0, 0.5]  # Eye-to-table-center distance: about 1.9 blocks.
+        memo_for(state).record_station("crafting_table", high)
+        with patch.object(world, "find_blocks", return_value={"blocks": [
+            {"name": "crafting_table", "pos": list(near)},
+        ]}):
+            steps = drive(CraftGear(item="stone_sword"), ex, state)
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual(steps[0]["candidate_table"], list(near))
+        self.assertEqual(state.count("stone_sword"), 1)
+
+    def test_mine_furnace_waits_for_dry_landing_after_approaching_a_lower_table(self):
+        near = (-3, 57, 1)
+        for hurt_on_landing in (False, True):
+            with self.subTest(hurt_on_landing=hurt_on_landing):
+                world, ex, state = self._mine_craft_session(
+                    {"stone_pickaxe": 1, "cobblestone": 8},
+                    blocks={near: "crafting_table", (-1, 57, 0): "stone"},
+                )
+                move_to, status = world.move_to, world.status
+                airborne_frames = 0
+
+                def approach(*args, pos, **kwargs):
+                    nonlocal airborne_frames
+                    self.assertEqual(pos, list(near))
+                    airborne_frames = 2
+                    world.st.update(on_ground=False, velocity=[0, -3.105, 0])
+                    return move_to(*args, pos=[-0.5, 58.8, 0.5], **kwargs)
+
+                def status_after_move(*args, **kwargs):
+                    nonlocal airborne_frames
+                    if airborne_frames:
+                        airborne_frames -= 1
+                    elif world.st["on_ground"] is False:
+                        world.st.update(pos=[-0.5, 58.0, 0.5], on_ground=True, velocity=[0, 0, 0])
+                        if hurt_on_landing:
+                            world.st["health"] -= 1
+                    return status(*args, **kwargs)
+
+                with (
+                    patch.object(world, "move_to", side_effect=approach),
+                    patch.object(world, "status", side_effect=status_after_move),
+                ):
+                    if hurt_on_landing:
+                        with self.assertRaisesRegex(Replan, "接近工作台期间会话或安全状态变化"):
+                            drive(CraftGear(item="furnace"), ex, state)
+                        self.assertEqual(ex.acts, ["move_to"])
+                        self.assertEqual(state.count("furnace"), 0)
+                    else:
+                        steps = drive(CraftGear(item="furnace"), ex, state)
+                        self.assertEqual(ex.acts, ["move_to", "craft"])
+                        self.assertEqual(steps[-1]["candidate_table"], list(near))
+                        self.assertEqual(state.count("furnace"), 1)
+
+    def test_mine_sword_approaches_real_near_table_before_placing_a_spare(self):
+        near = (2, 59, 0)
+        world, ex, state = self._mine_craft_session(
+            {"stone_pickaxe": 1, "stick": 1, "cobblestone": 2, "crafting_table": 1},
+            blocks={near: "crafting_table", (1, 59, 0): "stone", (1, 60, 0): "stone",
+                    (2, 58, 1): "stone", (-1, 58, 0): "stone", (0, 58, 1): "stone"},
+        )
+        move_to = world.move_to
+
+        def approach(*args, pos, **kwargs):
+            self.assertEqual(pos, list(near))
+            return move_to(*args, pos=[2.5, 59.0, 1.5], **kwargs)
+
+        with patch.object(world, "move_to", side_effect=approach):
+            steps = drive(CraftGear(item="stone_sword"), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "craft"])
+        self.assertEqual(steps[-1]["candidate_table"], list(near))
+        self.assertEqual(state.count("stone_sword"), 1)
+        self.assertEqual(state.count("crafting_table"), 1)
+
+    def test_mine_furnace_falls_back_to_local_table_only_after_watchdog_stop(self):
+        near = (6, 59, 0)
+        for mode in ("watchdog_error", "watchdog_partial", "external_stop"):
+            with self.subTest(mode=mode):
+                world, ex, state = self._mine_craft_session(
+                    {"stone_pickaxe": 1, "oak_planks": 4, "cobblestone": 8},
+                    blocks={near: "crafting_table", (-1, 58, 0): "stone"},
+                )
+
+                def approach(*args, **kwargs):
+                    # Feed both interruption receipts through Executor's watchdog normalization.
+                    if mode != "external_stop":
+                        ex._in_flight_move.stopped = True
+                    if mode == "watchdog_partial":
+                        return {"interrupted_by": "stop", "pos": list(world.st["pos"])}
+                    raise ApiError("interrupted", "Action move_to interrupted by stop",
+                                   {"cause": "stop", "pos": list(world.st["pos"]), "dist_left": 6.2, "ms": 4766})
+
+                with patch.object(world, "move_to", side_effect=approach) as move:
+                    if mode == "external_stop":
+                        with self.assertRaisesRegex(Replan, "interrupted"):
+                            drive(CraftGear(item="furnace"), ex, state)
+                        self.assertEqual(ex.acts, ["move_to"])
+                        self.assertEqual(state.count("furnace"), 0)
+                    else:
+                        steps = drive(CraftGear(item="furnace"), ex, state)
+                        self.assertEqual(ex.acts, ["move_to", "craft", "place", "craft", "dig"])
+                        self.assertEqual(steps[0]["error_code"], "stalled")
+                        self.assertEqual(steps[2]["reason"], "craft_gear_local_table")
+                        # The current baseline packs only the table just placed in the mine.
+                        self.assertEqual(steps[4]["pos"], steps[2]["pos"])
+                        self.assertEqual(state.count("crafting_table"), 1)
+                        self.assertEqual(state.count("furnace"), 1)
+                move.assert_called_once()
+                self.assertEqual(move.call_args.kwargs["pos"], list(near))
 
     def test_mine_sword_falls_back_if_the_near_table_disappears_or_is_occluded(self):
         near = (2, 59, 0)
@@ -243,9 +427,12 @@ class CraftGearReuseTableTests(unittest.TestCase):
                     patch.object(world, "move_to", side_effect=approach),
                 ):
                     steps = drive(CraftGear(item="stone_sword"), ex, state)
-                self.assertEqual(steps[0]["reason"], "return_mine_trail")
-                if not occluded:
+                if occluded:
+                    self.assertEqual(ex.acts, ["move_to", "move_to", "craft"])
+                    self.assertEqual(steps[0]["pos"], list(near))
+                else:
                     self.assertEqual(ex.acts, ["move_to", "craft"])
+                self.assertEqual(steps[-2]["reason"], "return_mine_trail")
                 self.assertEqual(state.count("stone_sword"), 1)
 
     def test_mine_sword_falls_back_if_near_table_disappears_while_making_sticks(self):
@@ -594,7 +781,7 @@ class StrategyTokenBlackHoleAndSpinTests(unittest.TestCase):
         if sched is not None and sched._worker is not None:
             sched._worker.join(timeout=2.0)
 
-    def test_strategy_llm_does_not_call_skill_fallback_when_rules_has_skill(self):
+    def test_strategy_llm_does_not_bypass_rule_exploration_or_its_backoff(self):
         # 复现官方 291 万 Token 黑洞：current_objective=None 时，rules.choose() 已经有 scout_island，
         # 不得在后台仍派发旧战术 skill_fallback LLM 调用！
         state = State()
@@ -617,12 +804,17 @@ class StrategyTokenBlackHoleAndSpinTests(unittest.TestCase):
             clock=self._clock,
         )
         with patch.object(skill_choice, "choose", wraps=skill_choice.choose) as spy_choose:
-            for _ in range(5):
+            for _ in range(4):
                 dec = planner.select(state, [])
                 self._wait_worker(planner)
                 self.assertIsNotNone(dec.skill)
                 self.assertEqual(dec.skill.name, "scout_island")
                 self.assertEqual(dec.source, "rule")
+                planner.record_skill_outcome(dec.skill.name, ok=True)
+            waiting = planner.select(state, [])
+            self._wait_worker(planner)
+            self.assertIsNone(waiting.skill, waiting.reason)
+            self.assertGreater(waiting.cooldown_remaining_s, 0)
             spy_choose.assert_not_called()
             self.assertEqual(calls["n"], 0)
 

@@ -10,7 +10,8 @@ from mcagent.cardhit import card_hit
 from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare, is_clear_space
+from .mining import dry_footing, recenter_for_dig
 from .nav import overlaps_player_aabb
 from .observations import fire_landing_blocked, observation_state
 from .observations import observe_block as _observed_block
@@ -24,10 +25,11 @@ from .world_memo import harvest_passive_landmarks
 
 _UNSAFE_SUPPORT = AIR | {"water", "lava", "bubble_column", "fire", "soul_fire",
                          "powder_snow", "magma_block", "cactus", "campfire", "soul_campfire"}
-_FIELD_SUPPORT = frozenset(PLACEABLE_BLOCKS) | {
+_WINTER_SUPPORT = frozenset({"snow_block", "packed_ice", "blue_ice"})
+_FIELD_SUPPORT = frozenset(PLACEABLE_BLOCKS) | _WINTER_SUPPORT | {
     "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "mycelium", "bedrock", "obsidian",
     "sand", "red_sand", "gravel", "clay", "mud", "stone_bricks", "deepslate", "end_stone", "blackstone", "basalt", "soul_soil",
-    "bricks", "glass", "nether_bricks", "crimson_planks", "warped_planks",
+    "bricks", "glass", "nether_bricks", "crimson_planks", "warped_planks", "moss_block",
 }
 _KNOWN_SUPPORT = _FIELD_SUPPORT | SOLID_SUPPORT
 # 矿石后缀原本已放行，不算本次新增的站位。
@@ -201,13 +203,17 @@ def _support_snapshot(ex, cells, *, dimension=None, force=False):
                          reason="场地移动复核先扫支撑和净空的区块段")
 
 
+def _support_block(ex, cell, names, *, dimension=None, force=False, opaque=False, need_props=False):
+    if has_terrain_view(getattr(ex, "client", None)):
+        return terrain_block(ex.client, cell, names=names, dimension=dimension, force=force, opaque=opaque,
+                             need_props=need_props, reason="场地移动复核先扫支撑和净空的区块段")
+    return _observed_block(ex, cell, force=force)
+
+
 def _support_name(ex, cell, names, *, dimension=None, force=False, opaque=False):
     if (name := names.get(cell)) and (opaque or name != OCCLUDED):
         return name
-    if has_terrain_view(getattr(ex, "client", None)):
-        return bare(terrain_block(ex.client, cell, names=names, dimension=dimension, force=force, opaque=opaque,
-                                  reason="场地移动复核先扫支撑和净空的区块段").get("name"))
-    return bare(_observed_block(ex, cell, force=force).get("name"))
+    return bare(_support_block(ex, cell, names, dimension=dimension, force=force, opaque=opaque).get("name"))
 
 
 def _safe_support(ex, pos, *, force=False):
@@ -225,7 +231,7 @@ def _stance_cells(cell):
     return (x, y - 1, z), cell, (x, y + 1, z)
 
 
-def _standable_cell(ex, pos, *, names=None):
+def _standable_cell(ex, pos, *, names=None, allow_surface_snow=False):
     """当前可见整格站位；局部移动和撤离的前置证据。"""
     x, y, z = _cell(pos)
     if (state := observation_state(ex)) is not None and fire_landing_blocked(ex, state, (x, y, z), _state_dim(state)):
@@ -235,10 +241,12 @@ def _standable_cell(ex, pos, *, names=None):
     if names is None:
         names = _support_snapshot(ex, cells, dimension=dim)
     floor = _support_name(ex, cells[0], names, dimension=dim)
-    if not _is_safe_support(floor) or not all(
-        _support_name(ex, cell, names, dimension=dim, opaque=True) in _PASSABLE for cell in cells[1:]
-    ):
+    if not _is_safe_support(floor):
         return False
+    if not all(_support_name(ex, cell, names, dimension=dim, opaque=True) in _PASSABLE for cell in cells[1:]):
+        if not allow_surface_snow or not dry_footing(ex, (x, y, z), SOLID_SUPPORT, surface=True):
+            return False
+        card_hit("C-741", "探铁移位前复核干燥薄雪，不把它当作净空阻挡")
     if floor in _NEW_MINE_SUPPORT:
         card_hit("C-442", "局部站位通过新增地下岩石承重与净空检查")
     return True
@@ -256,10 +264,33 @@ def _ground_support(ex, status, *, force=False, names=None) -> bool | None:
     if names is None:
         names = _support_snapshot(ex, cells, dimension=dim, force=force)
     for cell in cells:
-        name = _support_name(ex, cell, names, dimension=dim, force=force)
+        name = names.get(cell)
+        if not name or name in ("snow", OCCLUDED):
+            block = _support_block(ex, cell, names, dimension=dim, force=force, need_props=True)
+            name = bare(block.get("name"))
+            if name == "snow":
+                # is_clear_space 默认缺失层数为 1；承重复核必须有实际层数。
+                if "layers" not in (block.get("properties") or {}):
+                    unknown = True
+                    continue
+                if not is_clear_space(block):
+                    continue
         if _is_safe_support(name):
+            if name in _WINTER_SUPPORT:
+                card_hit("C-687", "整块雪或坚冰通过当前落脚承重复核")
             return True
-        unknown |= not name
+        if name in ("ice", "snow"):
+            x, y, z = cell
+            below = _support_name(ex, (x, y - 1, z), names, dimension=dim, force=force)
+            if _is_safe_support(below):
+                if name == "ice":
+                    card_hit("C-687", "普通冰正下方有实心承重")
+                else:
+                    card_hit("C-687", "薄雪正下方有实心承重")
+                return True
+            unknown |= not below
+        else:
+            unknown |= not name
     return None if unknown else False
 
 
@@ -298,8 +329,14 @@ def settle_local_status(ex, state):
     return settle_dry_landing(ex, state, delays=(0.05,) * 6, sleep_fn=time.sleep)
 
 
+def approach_move_limit(radius: float, *, reach: float = 0.0, slack: float = 4.0,
+                        cap: float = 64.0) -> float:
+    """Allow for a nearby stance and position drift without widening the scan."""
+    return float(min(cap, max(radius, math.ceil(radius + max(0.0, reach) + slack))))
+
+
 def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, retries=None, entity_id=None,
-               stop_on=None, check_start=None, avoid_recent_stalls=False):
+               stop_on=None, check_start=None, avoid_recent_stalls=False, allow_surface_snow=False):
     """§3.1、§3.4、§4.1：验证站位；指定已观测掉落物时走到实体的拾取距离。"""
     if type(rng) not in (int, float) or not 0 <= rng <= 4:
         raise Replan("局部移动到达范围必须在 0–4 格之间")
@@ -319,7 +356,7 @@ def move_local(ex, state, pos, *, rng=1, max_distance=16, require_move=False, re
             ex, (*_stance_cells(_cell(pos)), *_support_cells(before.get("pos"))),
             dimension=before.get("dimension"),
         )
-    if not _standable_cell(ex, pos, names=names):
+    if not _standable_cell(ex, pos, names=names, allow_surface_snow=allow_surface_snow):
         raise LocalMoveMiss(f"位置 {pos} 的承重和两格净空尚未确认")
     if entity_id is not None and not _grounded(ex, before, names=names):
         raise Replan("尝试拾取前未确认安全落脚")
@@ -393,10 +430,63 @@ def clear_placement_cover(ex, state, pos, stance):
         return
     if not is_placement_space(before):
         raise Replan(f"放置前 {pos} 空位未确认")
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    hp, hurt_at = state.hp, state.last_hurt_at
+    dim = _state_dim(state)
+
+    def dig_cover():
+        try:
+            return ex.dig(target, collect=False)
+        finally:
+            voxel_cache_for(state).invalidate(pos, dimension=dim)
+
     try:
-        receipt = ex.dig(target, collect=False)
-    finally:
-        voxel_cache_for(state).invalidate(pos, dimension=_state_dim(state))
+        receipt = dig_cover()
+    except Replan as exc:
+        code, detail = failure(exc)
+        if (code != "dig_unconfirmed" or "抢占" in str(exc) or detail.get("interrupted_by")
+                or detail.get("dimension_changed") or detail.get("cause") in ("hurt", "death", "server_changed")):
+            raise
+        yield rec("dig", pos=target, error_code=code)
+        origin = _cell(stance.get("pos"))
+
+        def checked_stance():
+            current = state.refresh_status(ex.client, max_age_s=0)
+            if ex._preempt_epoch != epoch:
+                raise Replan("清理覆盖物恢复被安全层抢占")
+            if state.world_scope() != scope or current.get("server") != stance.get("server"):
+                raise Replan("清理覆盖物恢复期间世界已变化") from ApiError("interrupted")
+            if (not current.get("ready") or not current.get("pos") or _cell(current["pos"]) != origin
+                    or current.get("sneaking") or state.hp < hp or state.last_hurt_at > hurt_at
+                    or not _grounded(ex, current, force=True)):
+                raise exc
+            return current
+
+        checked_stance()
+        block = _fresh_block(ex, target)
+        original = bare(before.get("name"))
+        if bare(block.get("name")) in AIR:
+            card_hit("C-680", "清覆土未确认后鲜读已是空气，不补挖")
+            return
+        if bare(block.get("name")) != original or not is_placement_space(block):
+            raise
+        if not dry_footing(ex, origin, _KNOWN_SUPPORT, allow_cover=True):
+            raise
+        x, y, z = origin
+        home = [x + 0.5, float(y), z + 0.5]
+        card_hit("C-680", "清覆土未确认且原覆盖物仍在，安全回中后复核补挖")
+        yield from recenter_for_dig(ex, home)
+        current = checked_stance()
+        block = _fresh_block(ex, target)
+        if bare(block.get("name")) in AIR:
+            card_hit("C-680", "回中后鲜读覆盖物已消失，不补挖")
+            return
+        if (bare(block.get("name")) != original or not is_placement_space(block)
+                or math.dist(current["pos"], home) > 0.15
+                or not can_reach_block(ex, current, pos, reach=API_DIG_EYE_REACH,
+                                       passable=_PASSABLE, reject_waterlogged=True)):
+            raise
+        receipt = dig_cover()
     yield rec("dig", receipt, pos=target)
     cell = _cell(pos)
     names = section_names(ex.client, (cell,), dimension=_state_dim(state), force=True,
@@ -542,8 +632,9 @@ class DropNotCollected(Replan):
     """挖掘及目标格变化均已确认，唯一未确认的是掉落入包。"""
 
 
-def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=None, max_blocks=16, skill_name: str = ""):
-    """§3.2、§3.4、§4.2：眼睛 5 格内逐格复核，兼容斜下方自动贴近与 dig_unconfirmed，返回实收新增数量。"""
+def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=None, max_blocks=16,
+                     skill_name: str = "", keep_equipped_tool=False):
+    """§3.2、§3.4、§4.2：逐格复核眼距和实收；keep_equipped_tool 禁止自动换掉主手工具。"""
     _bounded(count, 1, 64, "本批采集数量")
     _bounded(max_blocks, 1, 64, "本批采集格数")
     names = {bare(name) for name in ([block_types] if isinstance(block_types, str) else block_types)}
@@ -581,7 +672,10 @@ def mine_block_batch(ex, state, positions, *, block_types, drop, count=1, tool=N
         scope = state.world_scope()
         hp, last_hurt = state.hp, state.last_hurt_at
         try:
-            receipt = ex.dig(list(pos), collect=True, stop_on=("hurt", "death"))
+            if keep_equipped_tool:
+                receipt = ex.dig(list(pos), collect=True, tool="hand", stop_on=("hurt", "death"))
+            else:
+                receipt = ex.dig(list(pos), collect=True, stop_on=("hurt", "death"))
         except Replan as exc:
             # §4.2 / §8 1.3.10 ①：斜下方挖掘可能先走近，失败后也须刷新站位与背包。
             state.refresh_status(ex.client, max_age_s=0)
@@ -640,12 +734,37 @@ def _drop_name(entity):
     return bare(name if sep and count.isascii() and count.isdigit() and int(count) > 0 else item)
 
 
+_DROP_MAX_FALL = 3
+
+
+def _drop_landing(ex, pos, *, names, dimension):
+    """Find the first dry stance below the drop, without projecting through a barrier."""
+    x, y, z = _cell(pos)
+    if names is None:
+        names = {}
+    for height in range(y, y - _DROP_MAX_FALL - 1, -1):
+        cell = (x, height, z)
+        name = _support_name(ex, cell, names, dimension=dimension, opaque=True)
+        if name not in _PASSABLE:
+            break
+        if name in PASSABLE_COVER:
+            block = _observed_block(ex, cell)
+            if (bare(block.get("name")) not in _PASSABLE
+                    or (block.get("properties") or {}).get("waterlogged") in (True, "true")):
+                break
+        if height < y and _standable_cell(ex, cell, names=names):
+            return (x + 0.5, height, z + 0.5)
+    return None
+
+
 def _drop_stance_cells(entities, attempted, item):
     for entity in entities:
         if not isinstance(entity, dict) or entity.get("id") in attempted or _drop_name(entity) != item:
             continue
         try:
-            yield from _stance_cells(_cell(entity["pos"]))
+            x, y, z = _cell(entity["pos"])
+            for height in range(y - _DROP_MAX_FALL - 1, y + 2):
+                yield x, height, z
         except (KeyError, Replan):
             # Let the actual candidate walk retain its normal validation order.
             continue
@@ -655,8 +774,8 @@ class DropPickupUnconfirmed(Replan):
     """尝试靠近现场掉落物后，背包未确认收齐。"""
 
 
-def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed=None):
-    """§3.2、§3.5、§4.1：局部拾取。传入本批实体快照时不重扫，返回实际拾取量（可为 0）。"""
+def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed=None, walk_to_drop=None):
+    """§3.2、§3.5、§4.1：局部拾取，返回实收量；walk_to_drop 自行验证并执行整条干路。"""
     _bounded(count, 1, 64, "本批拾取数量")
     _bounded(radius, 1, 16, "掉落物搜索半径")
     _bounded(max_targets, 1, 8, "掉落物移动预算")
@@ -675,26 +794,53 @@ def collect_drops(ex, state, item, count=1, *, radius=8, max_targets=4, observed
         else:
             candidates = observed
         names = None
-        if isinstance(candidates, (list, tuple)):
-            names = _support_snapshot(ex, _drop_stance_cells(candidates, attempted, item), dimension=_state_dim(state))
-        target = next((entity for entity in candidates
-                       if entity["id"] not in attempted and _drop_name(entity) == item
-                       and _standable_cell(ex, entity["pos"], names=names)), None)
-        if target is None:
+        dim = _state_dim(state)
+        if walk_to_drop is None and isinstance(candidates, (list, tuple)):
+            names = _support_snapshot(ex, _drop_stance_cells(candidates, attempted, item), dimension=dim)
+        for target in candidates:
+            if target["id"] in attempted or _drop_name(target) != item:
+                continue
+            pos = target["pos"]
+            if walk_to_drop is not None:
+                break
+            landing = None
+            if not _standable_cell(ex, pos, names=names):
+                landing = _drop_landing(ex, pos, names=names, dimension=dim)
+                if landing is None:
+                    continue
+            break
+        else:
             break
         attempted.add(target["id"])
-        if observed is None:
+        if walk_to_drop is not None:
+            yield from walk_to_drop(pos)
+        elif landing is not None:
+            def check_start(status):
+                if not _grounded(ex, status):
+                    raise Replan("尝试拾取前未确认安全落脚")
+
+            # Move to the checked ground, not to the still-airborne entity.
+            card_hit("C-538", "半空掉落物改走下方已确认的干燥落脚格")
+            try:
+                yield from move_local(ex, state, landing, rng=0.5, max_distance=radius,
+                                      require_move=True, retries=0, stop_on=("hurt", "death"),
+                                      check_start=check_start)
+            except LocalMoveMiss:
+                pass  # A failed move can still pick the item up en route.
+            else:
+                time.sleep(0.2)
+        elif observed is None:
             try:
                 # §4.1: range < 1 微调到目标；普通 GoalNear 可能停在拾取范围外。
-                yield from move_local(ex, state, target["pos"], rng=0.5, max_distance=radius, require_move=True)
+                yield from move_local(ex, state, pos, rng=0.5, max_distance=radius, require_move=True)
             except Replan as exc:
                 code, extra = failure(exc)
                 if code not in ("path_not_found", "unreachable") or "抢占" in str(exc):
                     raise
-                yield rec("move_to", pos=target["pos"], error_code=code, error=extra)
+                yield rec("move_to", pos=pos, error_code=code, error=extra)
         else:
             try:
-                yield from move_local(ex, state, target["pos"], max_distance=radius,
+                yield from move_local(ex, state, pos, max_distance=radius,
                                       entity_id=target["id"], retries=0)
             except LocalMoveMiss:
                 pass  # 即使寻路失败或实体消失，也可能在途中已经拾取。

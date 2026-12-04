@@ -27,6 +27,7 @@ from typing import Any, Mapping, Optional
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, State, _inv_fingerprint
+from ..skills.furnace_lease import SMELTING_STATIONS
 from ..skills.items import AIR, bare
 from .draft_scores import ADVANCEMENT_SCORES_V2
 from .goals import GOALS, GoalSpec, diagnose_goal_gap, is_goal_achieved, normalize_goal_ids
@@ -518,6 +519,16 @@ class SoakObserver:
             "event": "reach_fallback", "elapsed_s": self._elapsed_s(), **record,
         })
 
+    def on_brake_response(self, record: dict) -> None:
+        self._append_jsonl(self.timeline_path, {
+            "event": "brake_response", "elapsed_s": self._elapsed_s(), **record["result"],
+        })
+
+    def on_idle_filler(self, record: dict) -> None:
+        self._append_jsonl(self.timeline_path, {
+            "event": record["op"], "elapsed_s": self._elapsed_s(), **record["result"],
+        })
+
     def on_step(self, skill, record: Optional[dict], state: State, client=None) -> None:
         if self._skill_ctx is not None:
             self._skill_ctx["steps"] += 1
@@ -542,6 +553,18 @@ class SoakObserver:
         self._check_step_cheap(skill, rec_copy, state, client=client)
 
         # 2) 连续无进展卡死检测
+        # 主动等待打断连续作业窗口，恢复行动后重新累计。
+        if step_row["op"] == "shelter_wait":
+            self._stuck_window.clear()
+            card_hit("C-641", "避难所原地等待中断无进展计数")
+            if skill.name == "night_shelter":
+                card_hit("C-655", "夜间避险等待步跳过无进展检测并重置窗口")
+            return
+        if step_row["op"] == "window_view" and self._is_active_furnace_poll(step_row):
+            self._stuck_window.clear()
+            card_hit("C-641", "炉窗报告燃烧或同炉进展，中断无进展计数")
+            return
+
         fp = _inv_fingerprint(state.inventory) or {}
         self._stuck_window.append((list(state.pos), fp))
         if len(self._stuck_window) >= self.stuck_steps:
@@ -560,23 +583,80 @@ class SoakObserver:
                     outcome="stuck",
                 )
 
+    def _is_active_furnace_poll(self, step: dict) -> bool:
+        record = step["record"]
+        view = record.get("result")
+        if not isinstance(view, dict):
+            return False
+        kind = bare(view.get("window"))
+        if kind not in SMELTING_STATIONS:
+            return False
+        info = view.get("info")
+        if isinstance(info, dict) and info.get("burning") is True:
+            return True
+
+        # §4.9: same position, adjacent polls within the same skill run.
+        target = record.get("target")
+        if not isinstance(target, dict) or not target.get("pos") or len(self._recent_steps) < 2:
+            return False
+        if self._skill_ctx is not None and self._skill_ctx["steps"] == 1:
+            return False
+        previous = self._recent_steps[-2]
+        if previous["op"] != "window_view" or previous["skill"] != step["skill"]:
+            return False
+        prev_record = previous["record"]
+        prev_view = prev_record.get("result")
+        if (prev_record.get("target") != target or not isinstance(prev_view, dict)
+                or bare(prev_view.get("window")) != kind):
+            return False
+        sections = view.get("sections")
+        prev_sections = prev_view.get("sections")
+        if not isinstance(sections, dict) or not isinstance(prev_sections, dict):
+            return False
+
+        prev_info = prev_view.get("info")
+        if sections.get("input") and isinstance(info, dict) and isinstance(prev_info, dict):
+            progress, prev_progress = info.get("progress"), prev_info.get("progress")
+            if (type(progress) in (int, float) and type(prev_progress) in (int, float)
+                    and progress > prev_progress):
+                return True
+            fuel, prev_fuel = info.get("fuel_left"), prev_info.get("fuel_left")
+            if type(fuel) in (int, float) and type(prev_fuel) in (int, float) and 0 < fuel < prev_fuel:
+                return True
+
+        output, prev_output = sections.get("output"), prev_sections.get("output")
+        if not isinstance(output, list) or not isinstance(prev_output, list):
+            return False
+        if (output and not isinstance(output[0], dict)) or (prev_output and not isinstance(prev_output[0], dict)):
+            return False
+        count = output[0].get("count") if output else 0
+        prev_count = prev_output[0].get("count") if prev_output else 0
+        return type(count) is int and type(prev_count) is int and count != prev_count
+
     def _check_step_cheap(self, skill, rec_obj: dict, state: State, client=None) -> None:
         op = rec_obj.get("op")
         res = rec_obj.get("result")
         if not isinstance(res, dict):
             return
 
-        if op == "dig" and res.get("warning"):
-            self._report_incident(
-                code="DIG_TOOL_WARNING",
-                severity="P2",
-                category="strategy",
-                title=f"挖掘带服务端工具告警: {res.get('warning')}",
-                detail={"pos": rec_obj.get("pos"), "dug": res.get("dug"), "warning": res.get("warning")},
-                state=state,
-                outcome="running",
-            )
-            return
+        if op == "dig" and (warning := res.get("warning")):
+            if (
+                warning == "no proper tool: block drops nothing"
+                and rec_obj.get("collect") is False
+                and bare(res.get("dug")) == "snow"
+            ):
+                card_hit("C-876", "清雪不拾取，免报无掉落的工具告警")
+            else:
+                self._report_incident(
+                    code="DIG_TOOL_WARNING",
+                    severity="P2",
+                    category="strategy",
+                    title=f"挖掘带服务端工具告警: {warning}",
+                    detail={"pos": rec_obj.get("pos"), "dug": res.get("dug"), "warning": warning},
+                    state=state,
+                    outcome="running",
+                )
+                return
 
         if op == "move_to" and isinstance(rec_obj.get("pos"), list) and isinstance(res.get("pos"), list):
             tx, _, tz = rec_obj["pos"][0], rec_obj["pos"][1], rec_obj["pos"][2]

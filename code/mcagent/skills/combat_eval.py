@@ -10,11 +10,15 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from ..cardhit import card_hit
 from ..client import ApiError, Client
-from ..runtime import Replan, _EDIBLE_FOODS, lower_melee_out_of_reach, needs_lower_melee_observation
+from ..runtime import Replan, _EDIBLE_FOODS, _same_hostile, lower_melee_out_of_reach, needs_lower_melee_observation
 from .base import rec
+from .block_table import BLOCK_TABLE
 from .camp_plan import EDIBLE_FOODS, GEAR_SUFFIX, HIGH_VALUE_ITEMS
 from .encounter import wait_attack_cooldown, weapon_cooldown_s
-from .items import AIR, SkillTerrain, bare, standing_cells
+from .items import AIR, SOLID_SUPPORT, SkillTerrain, bare, is_clear_space, is_safe_solid_floor, standing_cells
+from .mining import WATER_BLOCKS, matches_fluid
+from .sightline import Cell, block_cell, eye_pos, feet_pos, point3, voxel_line_cells
+from .terrain_scan import OCCLUDED, READ_ONLY_TERRAIN_MAX_AGE_S, WATERLOGGABLE_OR_SNOW_PROPS, terrain_blocks
 from .voxel_cache import voxel_cache_for
 
 if TYPE_CHECKING:
@@ -35,6 +39,17 @@ NEVER_MELEE_MOBS: frozenset[str] = frozenset({
 })
 RANGED_MOBS: frozenset[str] = frozenset({"skeleton", "stray", "bogged", "pillager", "parched"})
 FAST_PURSUIT_MOBS: frozenset[str] = frozenset({"spider", "cave_spider", *RANGED_MOBS})
+_STALLED_MELEE = frozenset({
+    "zombie", "husk", "drowned", "zombie_villager", "spider", "cave_spider", "slime", "magma_cube",
+    "silverfish", "endermite",
+})
+_STALLED_FLEE_RANGE = 3.0
+STALLED_FLEE_STRIKE_RANGE = 3.2
+STALLED_FLEE_TRACK_RANGE = 5.5
+_STALLED_WEAPONS = tuple(sorted(
+    (*PRIMARY_WEAPONS, ("copper_sword", 4.8), ("copper_axe", 4.7), ("golden_axe", 4.2)),
+    key=lambda weapon: weapon[1], reverse=True,
+))
 _MOB_BASE_THREAT: dict[str, tuple[float, float]] = {
     "zombie": (20.0, 3.2), "husk": (20.0, 3.4), "drowned": (20.0, 3.4), "zombie_villager": (20.0, 3.2),
     "spider": (16.0, 3.0), "cave_spider": (12.0, 4.2), "slime": (16.0, 3.0),
@@ -49,6 +64,8 @@ _HAZARD_BLOCKS: frozenset[str] = frozenset({
     "lava", "flowing_lava", "fire", "soul_fire", "magma_block",
     "water", "flowing_water", "sweet_berry_bush", "cactus",
 })
+_COUNTERATTACK_WATER = WATER_BLOCKS | {"seagrass", "tall_seagrass", "kelp", "kelp_plant"}
+_COUNTERATTACK_REACH = 3.2
 
 RELOG_HOSTILE_RADIUS = 14
 RELOG_ESCAPE_RADIUS = 10.0
@@ -66,6 +83,8 @@ _RELOG_STOCK_ITEMS = EDIBLE_FOODS | _EDIBLE_FOODS | HIGH_VALUE_ITEMS | {
 _RELOG_NEUTRAL_MOBS = frozenset({"enderman", "zombified_piglin"})
 _RELOG_ORDINARY_MOBS = frozenset({"zombie", "skeleton", "drowned"})
 _RAID_MOBS = frozenset({"pillager", "vindicator", "ravager", "evoker", "vex", "witch"})
+_RELOG_THROUGH_COVER_MOBS = frozenset({"vex", "warden", "wither", "ender_dragon"})
+_RELOG_ROCK_COVER = SOLID_SUPPORT | {OCCLUDED}
 _RELOG_GOAL_TARGETS = {
     "kill_a_mob": frozenset({"zombie", "husk", "drowned", "spider", "slime", "silverfish", "endermite"}),
     "deflect_arrow": RANGED_MOBS,
@@ -171,6 +190,17 @@ def _best_owned(state: "State", st: Mapping[str, Any], table: Sequence[tuple[str
         if (hasattr(state, "count") and state.count(item) >= 1) or held_name == item:
             return item, dps
     return None, 0.0
+
+
+def best_melee_weapon(state: "State", st: Mapping[str, Any]) -> str | None:
+    return _best_owned(state, st, _STALLED_WEAPONS)[0]
+
+
+def stalled_flee_kind(target: Mapping[str, Any], *, radius: float = _STALLED_FLEE_RANGE) -> str:
+    if type(target.get("id")) is not int or not 0.0 <= _num(target.get("dist"), math.inf) <= radius:
+        return ""
+    name = bare(target.get("name")).strip().lower()
+    return "creeper" if name == "creeper" else "melee" if name in _STALLED_MELEE else ""
 
 
 def evaluate_combat_power(state: "State", hostiles: Sequence[Mapping[str, Any]]) -> CombatPowerAssessment:
@@ -320,20 +350,51 @@ def _relog_is_day(state: "State") -> Optional[bool]:
     return None
 
 
-def observe_active_relog_hostiles(ex: "Executor", state: "State") -> list[dict[str, Any]]:
+def _relog_hostile_blocked(ex: "Executor", st: Mapping, mob: Mapping, *, reopened_mine: bool = False) -> bool:
+    name = mob["name"]
+    if name in _RELOG_THROUGH_COVER_MOBS:
+        return False
+    if name == "creeper" and mob["dist"] <= 4.5:
+        return False
+    try:
+        x, y, z = point3(mob.get("pos"))
+        dy = y - feet_pos(st)[1]
+        if abs(dy) < 4.0 and not (reopened_mine and dy <= -3.0):
+            return False
+        eye = eye_pos(st)
+    except Replan:
+        return False
+    # Only known whole-block cover counts. A missing block read is not cover.
+    rays = [voxel_line_cells(eye, (x, y + offset, z))[1:-1] for offset in (0.5, 1.5)]
+    terrain = SkillTerrain(ex, chain.from_iterable(rays))
+    blocked = all(any(terrain.geometry_name(cell) in _RELOG_ROCK_COVER for cell in ray) for ray in rays)
+    if blocked and abs(dy) < 4.0:
+        card_hit("C-646", "矿道拆封完成，双视线隔岩的下层敌怪不触发重连")
+    return blocked
+
+
+def observe_active_relog_hostiles(
+    ex: "Executor", state: "State", *, reopened_mine: bool = False,
+) -> list[dict[str, Any]]:
     """清场前后都要求实体查询成功；nearest_hostile 和 likely_attacker 均不能证明中立怪已激怒。"""
     hostiles = observe_nearby_hostiles(ex, state, radius=RELOG_HOSTILE_RADIUS, require_entities=True)
-    for mob in hostiles:
-        mob["name"] = bare(mob.get("name")).strip().lower()
+    st = state.st
     is_day = _relog_is_day(state)
-    hurt = state.get_recent_hurt(max_age_s=30.0) or {}
-    attacker = hurt.get("source_entity") or {}
-    attacker_id, attacker_name = attacker.get("id"), bare(attacker.get("name"))
-    return [
-        mob for mob in hostiles
-        if (mob["name"] not in _RELOG_NEUTRAL_MOBS and (mob["name"] != "spider" or is_day is False))
-        or (attacker_id is not None and mob.get("id") == attacker_id and mob["name"] == attacker_name)
-    ]
+    attacker = state.confirmed_hurt_entity(max_age_s=30.0)
+    active = []
+    for mob in hostiles:
+        name = mob["name"] = bare(mob.get("name")).strip().lower()
+        if not (attacker and _same_hostile(mob, attacker)):
+            if name in _RELOG_NEUTRAL_MOBS or (name == "spider" and is_day is not False):
+                continue
+            if _relog_hostile_blocked(ex, st, mob, reopened_mine=reopened_mine):
+                if name in NEVER_MELEE_MOBS:
+                    card_hit("C-717", "异层高危怪被整块地形遮挡，不计入重连威胁")
+                else:
+                    card_hit("C-868", "异层敌怪的双视线均被整块地形遮挡，不计入重连威胁")
+                continue
+        active.append(mob)
+    return active
 
 
 def _has_relog_stock(ex: "Executor", state: "State") -> bool:
@@ -353,9 +414,11 @@ def should_relog_clear_hostiles(
     escape_failed: bool = False, stalled_flee: bool = False,
 ) -> Optional[HostileRelog]:
     """Only spend a reconnect to protect useful stock or avoid a close creeper."""
-    if state.is_in_sealed_shelter():
+    from .mine_shelter import mine_transition_relog_protected, on_reopened_mine_tread
+
+    if state.is_in_sealed_shelter() or mine_transition_relog_protected(state, state.st):
         return None
-    hostiles = observe_active_relog_hostiles(ex, state)
+    hostiles = observe_active_relog_hostiles(ex, state, reopened_mine=on_reopened_mine_tread(state, state.st))
     if any(mob["name"] == "phantom" for mob in hostiles):
         # 盘旋中的幻翼不参与任何重连门槛，包括合围和逃生失败。
         hurt = state.get_recent_hurt() or {}
@@ -585,9 +648,106 @@ def _refresh_st(ex: "Executor", state: "State") -> dict[str, Any]:
     return state.refresh_status(ex.client, max_age_s=0) if hasattr(state, "refresh_status") else _state_snapshot(state)
 
 
-def decide_combat_or_flee(ex: "Executor", state: "State", *, radius: float = 10.0) -> TacticalDecision:
+def _dry_fight_floor(block: dict) -> bool:
+    info = BLOCK_TABLE.get(bare(block.get("name")))
+    return (info is not None and info.collision == "block" and not info.fluid and not info.danger
+            and is_safe_solid_floor(block) and not matches_fluid(block, _COUNTERATTACK_WATER))
+
+
+def _dry_close_gap(columns: Sequence[Cell], start_y: int, target_y: int, top_y: int,
+                   blocks: dict[Cell, dict]) -> bool:
+    """Check a direct corridor, not an assumed detour by the gateway pathfinder."""
+    def clear(cell: Cell) -> bool:
+        block = blocks.get(cell, {})
+        return is_clear_space(block) and not matches_fluid(block, _COUNTERATTACK_WATER)
+
+    y = start_y
+    for x, _, z in columns:
+        if not clear((x, y + 1, z)):
+            return False
+        if not clear((x, y, z)):
+            if (y >= top_y or not _dry_fight_floor(blocks.get((x, y, z), {}))
+                    or not clear((x, y + 2, z))):
+                return False
+            y += 1
+            continue
+        # Scan down through clear space only; a pool or a >2-block drop is not a tread.
+        for next_y in range(y, max(y - 2, start_y - 2) - 1, -1):
+            floor = (x, next_y - 1, z)
+            if _dry_fight_floor(blocks.get(floor, {})):
+                y = next_y
+                break
+            if not clear(floor):
+                return False
+        else:
+            return False
+    return y == target_y
+
+
+def _counterattack_terrain_blocked(
+    ex: "Executor", state: "State", st: dict, target: Mapping[str, Any], *, fresh: bool = False,
+) -> str:
+    """Return the reason to refuse a melee counterattack, or empty if terrain permits it."""
+    try:
+        start, end = feet_pos(st), point3(target.get("pos"), label="敌怪脚底坐标")
+    except Replan:
+        return "反击缺少可靠的双方站位"
+    sx, sy, sz = block_cell(start)
+    tx, ty, tz = block_cell(end)
+    start_cell, target_cell = (sx, sy, sz), (tx, ty, tz)
+    endpoints = tuple(standing_cells((start_cell, target_cell)))
+    approach = _num(target.get("dist"), 3.0) > _COUNTERATTACK_REACH
+    deep_drop = start[1] - end[1] > 2.0
+    columns = voxel_line_cells(start, (end[0], start[1], end[2]))[1:] if approach and not deep_drop else ()
+    top_y = max(sy, ty) + 1
+    corridor = ((x, y, z) for x, _, z in columns for y in range(sy - 3, top_y + 2))
+    client = getattr(ex, "client", None)
+    if not callable(getattr(client, "get_block", None)):
+        return "反击缺少可靠的地形观测"
+    blocks = terrain_blocks(
+        client, chain(endpoints, corridor), cache=voxel_cache_for(state),
+        dimension=str(st.get("dimension") or "overworld"),
+        reason="反击前核验双方站位与近战接近路线", need_props=WATERLOGGABLE_OR_SNOW_PROPS,
+        force=fresh, max_age_s=0 if fresh else READ_ONLY_TERRAIN_MAX_AGE_S, opaque=False,
+    )
+    if any(matches_fluid(blocks.get(cell), _COUNTERATTACK_WATER) for cell in endpoints):
+        return "反击站位有水，留在干地规避"
+    target_floor = blocks.get((tx, ty - 1, tz), {})
+    if (bare(target.get("name")) == "drowned"
+            and (end[1] < 63.0 or not _dry_fight_floor(target_floor))):
+        return "溺尸低于海平面或未站在干燥实底上"
+    if any(bare(blocks.get(cell, {}).get("name")) in ("", OCCLUDED, "unknown") for cell in endpoints):
+        return "反击缺少可靠的地形观测"
+    if approach and (deep_drop or not _dry_fight_floor(blocks.get((sx, sy - 1, sz), {}))
+                     or not _dry_close_gap(columns, sy, ty, top_y, blocks)):
+        return "近战接近路线未证实干燥可站，或存在超过两格的落差"
+    return ""
+
+
+def decide_combat_or_flee(
+    ex: "Executor", state: "State", *, radius: float = 10.0, stalled: bool = False,
+    locked_target_id: int | None = None,
+) -> TacticalDecision:
     """综合双方战力与躲避可行性，决定当下反杀 (`fight`) 或躲避 (`flee`)。"""
     st = _state_snapshot(state)
+    if stalled:
+        radius = _STALLED_FLEE_RANGE if locked_target_id is None else STALLED_FLEE_TRACK_RANGE
+        seen = observe_nearby_hostiles(ex, state, radius=radius, require_entities=True)
+        close = [mob for mob in seen if mob["dist"] <= _STALLED_FLEE_RANGE]
+        target = next((mob for mob in close if stalled_flee_kind(mob) == "creeper"), None)
+        if target is None:
+            target = next((mob for mob in seen if mob.get("id") == locked_target_id
+                           and stalled_flee_kind(mob, radius=radius) == "melee"), None)
+        if target is None:
+            target = next((mob for mob in close if stalled_flee_kind(mob) == "melee"), None)
+        power = evaluate_combat_power(state, close)
+        evasion = EvasionAssessment(False, 0.0, 0, False, "连续两次撤离未产生有效位移")
+        # Measured failed retreats override the usual HP and win-ratio floors, not hard vetoes.
+        if (target is not None and stalled_flee_kind(target, radius=radius) == "melee"
+                and not state.in_safe_mode and not power.force_flee
+                and (weapon := best_melee_weapon(state, st)) is not None):
+            return TacticalDecision("fight", weapon, target, power, evasion, evasion.reason)
+        return TacticalDecision("flee", None, target, power, evasion, evasion.reason)
     all_hostiles = observe_nearby_hostiles(ex, state, radius=max(radius, 16.0))
     hostiles, outer_ranged = _split_hostile_rings(all_hostiles, melee_radius=radius)
     outer_creepers = [
@@ -618,13 +778,17 @@ def decide_combat_or_flee(ex: "Executor", state: "State", *, radius: float = 10.
                                 f"16 格内存在苦力怕({_num(c0.get('dist'), 16.0):.1f}m) 且无盾，禁止近战恋战防偷袭引爆")
 
     proactive_hp_floor = 12.0 if (power.has_shield or _armor_multiplier(st) > 1.0) else 14.0
-    if (power.best_weapon is not None and hp >= proactive_hp_floor and power.win_ratio >= 1.25
-            and (power.enemy_count == 1 or (power.enemy_count == 2 and power.has_shield))):
-        return TacticalDecision("fight", power.best_weapon, target, power, evasion,
-                                f"战力占优主动反杀：{power.best_weapon} ({power.reason})")
-
+    proactive = (power.best_weapon is not None and hp >= proactive_hp_floor and power.win_ratio >= 1.25
+                 and (power.enemy_count == 1 or (power.enemy_count == 2 and power.has_shield)))
     defense_weapon = power.best_weapon or power.fallback_weapon
-    if not evasion.can_evade and defense_weapon is not None and power.win_ratio >= 0.75:
+    defensive = not evasion.can_evade and defense_weapon is not None and power.win_ratio >= 0.75
+    if proactive or defensive:
+        if blocked := _counterattack_terrain_blocked(ex, state, st, target):
+            card_hit("C-1039", f"战术评估拒绝反杀：{blocked}")
+            return TacticalDecision("flee", None, target, power, evasion, blocked)
+        if proactive:
+            return TacticalDecision("fight", power.best_weapon, target, power, evasion,
+                                    f"战力占优主动反杀：{power.best_weapon} ({power.reason})")
         return TacticalDecision("fight", defense_weapon, target, power, evasion,
                                 f"退路受阻被迫反击（{evasion.reason}；{power.reason}）")
 
@@ -634,7 +798,7 @@ def decide_combat_or_flee(ex: "Executor", state: "State", *, radius: float = 10.
 def counterattack_hostile(
     ex: "Executor", state: "State", decision: TacticalDecision, *, max_rounds: int = 5,
 ) -> Generator[dict, None, bool]:
-    """有界反击：持盾则在冷却期格挡，无盾则按实测失血与战果止损。"""
+    """有界反击：持盾则在冷却期格挡；按实测失血与战果止损。"""
     if decision.action != "fight" or not decision.weapon or not decision.target or not hasattr(ex, "attack"):
         return False
     target_id = decision.target.get("id")
@@ -642,6 +806,7 @@ def counterattack_hostile(
         return False
 
     st = _refresh_st(ex, state)
+    start_hp = _num(st.get("health"), math.nan)
     held_name = bare((st.get("held") or {}).get("name")) if isinstance(st.get("held"), Mapping) else ""
     if held_name != decision.weapon and hasattr(ex, "equip"):
         try:
@@ -664,7 +829,8 @@ def counterattack_hostile(
     target_name = bare(decision.target.get("name")).strip().lower()
     target_is_ranged = target_name in RANGED_MOBS
     target_is_fast_melee = target_name in ("spider", "cave_spider")
-    cooldown_s = weapon_cooldown_s(decision.weapon)
+    weapon = bare(decision.weapon)
+    cooldown_s = weapon_cooldown_s(weapon)
     shield_raised, last_hit_at = False, 0.0
     older_hp = last_hp = last_target_hp = math.nan
     last_swings = 0.0
@@ -672,8 +838,8 @@ def counterattack_hostile(
     try:
         for round_idx in range(max_rounds):
             can_finish = False
-            # 无盾时先查已发生的失血，未触发撤离再等冷却并复查。
-            checks = (False, True) if round_idx and not shield_raised else (True,)
+            # 先查已发生的失血，未触发撤离再等冷却并复查。
+            checks = (False, True) if round_idx else (True,)
             for ready_to_swing in checks:
                 if ready_to_swing and round_idx:
                     wait_attack_cooldown(last_hit_at, max(cooldown_s, 0.85) if (shield_raised and target_is_ranged) else cooldown_s)
@@ -682,12 +848,16 @@ def counterattack_hostile(
                     has_shield = _offhand_name(state, st) == "shield"
                 hp_now = _num(st.get("health"), math.nan)
                 hard_hp_floor = 6.0 if (round_idx >= 1 and target_is_fast_melee) else 10.0
-                if st.get("alive") is False or hp_now < hard_hp_floor or st.get("in_lava") or st.get("submerged"):
+                if st.get("alive") is False or hp_now < hard_hp_floor or any(
+                    st.get(flag) for flag in ("in_lava", "submerged", "in_water")
+                ):
                     return False
-                # 十进制 HP 阈值可能因浮点减法略低于 3 / 4。
-                heavy_loss = not has_shield and last_hp - hp_now >= 3.0 - 1e-9
+                round_loss = last_hp - hp_now
+                # 十进制 HP 阈值可能因浮点减法略低于门槛。
+                damage_limit = round_loss >= 4.5 - 1e-9 or start_hp - hp_now >= 6.0 - 1e-9
+                heavy_loss = not has_shield and round_loss >= 3.0 - 1e-9
                 two_round_loss = not has_shield and older_hp - hp_now >= 4.0 - 1e-9
-                if not (ready_to_swing or heavy_loss or two_round_loss):
+                if not (ready_to_swing or damage_limit or heavy_loss or two_round_loss):
                     continue
 
                 all_hostiles = observe_nearby_hostiles(ex, state, radius=16.0)
@@ -705,7 +875,7 @@ def counterattack_hostile(
                 if cur_target is None:
                     return _num(hostiles[0].get("dist"), 99.0) >= 6.0
                 target_hp = _num(cur_target.get("health"), math.nan)
-                if not has_shield:
+                if not has_shield or damage_limit:
                     damage = last_target_hp - target_hp
                     progress = target_hp > 0 and damage > 0
                     # §4.6 的 hits 是挥击次数；用同一目标实测掉血估算每次挥击伤害。
@@ -713,10 +883,18 @@ def counterattack_hostile(
                                   and len(hostiles) == 1 and _num(cur_target.get("dist"), 99.0) <= 3.2)
                     if (heavy_loss and not progress) or (two_round_loss and not can_finish):
                         return False
+                    if damage_limit and not can_finish:
+                        card_hit("C-757", "反杀达到单轮或累计失血上限且未到补刀窗口，转撤离")
+                        return False
 
             dist = _num(cur_target.get("dist"), 3.0)
-            if dist > 3.2:
-                if dist > 7.0 or not isinstance(cur_target.get("pos"), (list, tuple)) or not hasattr(ex, "move_to"):
+            if dist > 7.0:
+                return False
+            if blocked := _counterattack_terrain_blocked(ex, state, st, cur_target, fresh=True):
+                card_hit("C-1039", f"执行反击前复核拒绝追击：{blocked}")
+                return False
+            if dist > _COUNTERATTACK_REACH:
+                if not hasattr(ex, "move_to"):
                     return False
                 if has_shield and target_is_ranged and not shield_raised:
                     _look_for_shield(ex, st.get("pos"), all_hostiles, cur_target,
@@ -724,7 +902,7 @@ def counterattack_hostile(
                     shield_raised = _set_shield_posture(ex, state, True)
                 elif shield_raised and not target_is_ranged:
                     shield_raised = _set_shield_posture(ex, state, False)
-                tpos = [float(cur_target["pos"][0]), float(cur_target["pos"][1]), float(cur_target["pos"][2])]
+                tpos = list(cur_target["pos"])  # 已由地形复核确认坐标有效
                 try:
                     try:
                         mv = ex.move_to(pos=tpos, rng=2, timeout=4.0, retries=0, stop_on=("death",))
@@ -733,17 +911,23 @@ def counterattack_hostile(
                     yield rec("move_to", mv, tactical="close_gap")
                 except (ApiError, Replan):
                     return False
+                st = _refresh_st(ex, state)
+                if st.get("alive") is False or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava")):
+                    return False
 
             if shield_raised:
                 shield_raised = _set_shield_posture(ex, state, False)
 
-            single_swing = has_shield and (target_is_ranged or bare(decision.weapon).endswith("_axe"))
+            single_swing = has_shield and (target_is_ranged or weapon.endswith("_axe"))
+            if (has_shield and not single_swing and not can_finish and weapon.endswith("_sword")
+                    and _num(st.get("armor_points"), 0.0) <= 0):
+                single_swing = True
+                card_hit("C-757", "无甲持盾以剑反击近战怪，单击后即可重新举盾")
             hit_limit = 1 if can_finish or single_swing else 2
             try:
-                try:
-                    res = ex.attack(entity_id=target_id, max_hits=hit_limit, stop_on=("death",))
-                except TypeError:
-                    res = ex.attack(entity_id=target_id, max_hits=hit_limit)
+                # §4.6 默认追怪并追捡掉落，会绕过上面的接近路线核验。
+                res = ex.attack(entity_id=target_id, timeout_ms=1500, max_hits=hit_limit,
+                                chase=False, stop_on=("death",))
             except (ApiError, Replan) as exc:
                 msg = str(exc).lower()
                 return "not_found" in msg or "gone" in msg or "invalid" in msg

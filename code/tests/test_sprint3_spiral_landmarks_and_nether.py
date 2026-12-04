@@ -163,7 +163,7 @@ class Sprint3LandmarkPriorGatingTests(unittest.TestCase):
             items={"iron_pickaxe": 1, "iron_sword": 1, "iron_chestplate": 1, "shield": 1, "cooked_beef": 16, "furnace": 1}
         )
         _, state = w.session()
-        state.st["on_ground"] = True
+        state.set_status({**state.st, "on_ground": True, "armor_points": 6, "is_day": True})
         completed = {"minecraft:story/mine_stone", "minecraft:story/upgrade_tools", "minecraft:story/smelt_iron", "minecraft:story/iron_tools"}
 
         # 未记录地标的目标不进 rank 或 LLM 可选区，战略菜单保留挂起原因。
@@ -201,7 +201,11 @@ class Sprint3LandmarkPriorGatingTests(unittest.TestCase):
         self.assertTrue(goal_landmarks_satisfied(GOAL_MAP["trade"], memo))
         ranked_after = rank_actionable_goals(state, GOALS, completed_advs=completed)
         self.assertIn("trade", {s.step_goal.id for s in ranked_after})
-        self.assertIn("trade_at_world_height", {s.root_goal.id for s in ranked_after})
+        # Global ranking dedupes the shared trade step; the focused height chain still uses it.
+        height = GOAL_MAP["trade_at_world_height"]
+        self.assertTrue(goal_landmarks_satisfied(height, memo))
+        focused = rank_actionable_goals(state, GOALS, completed_advs=completed, target_goal=height.id)
+        self.assertIn((height.id, "trade"), {(s.root_goal.id, s.step_goal.id) for s in focused})
 
         # 决策上下文严格 <= 2000 字且不含坐标
         ctx = build_decision_context(

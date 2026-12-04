@@ -292,7 +292,7 @@ class MineStepAndDryStartTests(unittest.TestCase):
                 self.assertEqual(ex.acts, ["dig"] * 3 + ["move_to"])
                 self.assertLess(world.elapsed, 0.66)
 
-    def test_preemption_before_landing_does_not_commit_even_with_grounded_status(self):
+    def test_preemption_interrupts_without_waiting_for_unobserved_landing(self):
         def preempt_and_land(world):
             ex.emergency("test preemption")
             world.land()
@@ -300,7 +300,7 @@ class MineStepAndDryStartTests(unittest.TestCase):
         world = LandingReplayWorld((0.32, preempt_and_land))
         ex, state = world.session()
         landings = []
-        with self.assertRaisesRegex(Replan, r"未确认到达落脚点.*wait_reason=preempted"):
+        with self.assertRaisesRegex(Replan, r"^interrupted:"):
             self.replay_landing(world, landings, ex=ex, state=state)
         self.assertFalse(landings)
         self.assertEqual(ex.acts, ["dig"] * 3 + ["move_to"])

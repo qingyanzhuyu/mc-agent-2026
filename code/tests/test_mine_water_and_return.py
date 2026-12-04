@@ -51,8 +51,10 @@ class MineWaterAndReturnTests(unittest.TestCase):
         ):
             for batched in (False, True):
                 with self.subTest(cell=cell, name=name, batched=batched):
-                    world = GridWorld(blocks={(1, y, 0): "stone" for y in range(62, 67)},
-                                      items={"stone_pickaxe": 1})
+                    world = GridWorld(
+                        blocks={(0, 63, 0): "stone", **{(1, y, 0): "stone" for y in range(62, 67)}},
+                        items={"stone_pickaxe": 1},
+                    )
                     get_block = world.get_block
                     world.get_block = lambda pos: ({"name": name, "properties": props}
                                                    if tuple(pos) == cell else get_block(pos))
@@ -65,8 +67,10 @@ class MineWaterAndReturnTests(unittest.TestCase):
                     self.assertNotIn("dig", ex.acts)
 
     def test_prospect_on_y105_plateau_cuts_without_a_lower_site(self):
-        world = _PlateauWorld(pos=(0.5, 105, 0.5), items={"stone_pickaxe": 1},
-                              blocks={(1, y, 0): "stone" for y in range(103, 106)})
+        world = _PlateauWorld(
+            pos=(0.5, 105, 0.5), items={"stone_pickaxe": 1},
+            blocks={(0, 104, 0): "stone", **{(1, y, 0): "stone" for y in range(103, 106)}},
+        )
         ex, state = world.session()
         with closing(SmeltIron(count=1)._prospect(ex, state, _OreExclusions(), in_reach_only=False)) as prospect:
             def first_cut():
@@ -136,17 +140,22 @@ class _CaveProspectWorld(GridWorld):
     def get_blocks_batch(self, positions, **kwargs):
         return {tuple(pos): self.get_block(pos) for pos in positions}
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tool is not None:
+            self._need(tool)
         result = super().dig(pos, collect=collect, stop_on=stop_on)
-        if collect and result["dug"] == "iron_ore":
-            self.items["iron_ore"] -= 1
+        if result["dug"] == "iron_ore" and (collect or tool is not None):
+            if collect:
+                self.items["iron_ore"] -= 1
             self.items["raw_iron"] = self.items.get("raw_iron", 0) + 1
+            if tool is not None:
+                result.update(tool=tool, gained={"raw_iron": 1})
         return result
 
     def find_blocks(self, types=None, radius=16, limit=20):
         return {"blocks": [{"name": self.blocks[ore], "pos": list(ore)}
                            for ore, cover in self.exposed_after.items()
-                           if cover not in self.blocks and self.blocks[ore] in (types or ())]}
+                           if cover not in self.blocks and self.blocks.get(ore) in (types or ())]}
 
 
 class IronCaveBreachTests(unittest.TestCase):
@@ -187,7 +196,8 @@ class IronCaveBreachTests(unittest.TestCase):
         world.blocks[(-1, 62, 0)] = "stone"
         world.invalidate_block_cache((-1, 62, 0))
         steps = self.prospect(ex, state)
-        self.assertEqual(self.action_cells(world, "dig"), [(1, 64, 0), west])
+        self.assertEqual(self.action_cells(world, "dig"), [(1, 64, 0), west, ore])
+        self.assertEqual(state.count("raw_iron"), 1)
         self.assertEqual(self.action_cells(world, "place"), [(1, 64, 0)])
         self.assertEqual(self.action_cells(world, "move_to"), [(-0.5, 63.0, 0.5)])
         self.assertFalse(any(step.get("reason") == "plug_cave_breach" for step in steps))

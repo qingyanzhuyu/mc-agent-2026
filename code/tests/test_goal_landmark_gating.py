@@ -1,16 +1,19 @@
 """Regression coverage for landmark objective gating, ordering, and navigation cooldowns."""
-from math import dist
+from math import dist, floor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from requests import ReadTimeout
+
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, GoalSpec, goal_landmarks_satisfied, rank_actionable_goals
+from mcagent.loop.objective_opportunities import local_opportunity_reason
 from mcagent.loop.policy import RulePlanner
-from mcagent.planner.objective import collect_objective_candidates
+from mcagent.planner.objective import collect_objective_candidates, resolve_objective
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import make
 from mcagent.skills import landmark_nav
@@ -115,6 +118,33 @@ class GoalLandmarkGatingTests(unittest.TestCase):
         menu, _ = collect_objective_candidates(self.state, **kwargs)
         self.assertIn(remove.id, {g.goal_id for g in menu})
 
+    def test_trial_goals_wait_for_a_live_iron_pick_and_equipped_armor(self):
+        discover, rockets = (GOAL_MAP[gid] for gid in ("minecraft_trials_edition", "who_needs_rockets"))
+        self.memo.record_landmark("trial_chambers", (10, 63, 0), meta={"visited": True})
+        ledger = (discover, rockets)
+        for pick, armor, completed, eligible in (
+            ("stone_pickaxe", 0, (), set()),
+            ("iron_pickaxe", 2, (), set()),
+            ("iron_pickaxe", 6, (), {discover.id, rockets.id}),
+            ("iron_pickaxe", 6, discover.done_advancements, {rockets.id}),
+            ("stone_pickaxe", 6, (*discover.done_advancements, "minecraft:story/iron_tools"), set()),
+            ("iron_pickaxe", 0, (*discover.done_advancements, "minecraft:story/obtain_armor"), set()),
+        ):
+            with self.subTest(pick=pick, armor=armor, completed=completed):
+                self.state.set_status({**self.state.st, "is_day": True, "time_of_day": 5000,
+                                       "armor_points": armor})
+                self.state.set_inventory(GridWorld(items={pick: 1, "stone_axe": 1}).inventory())
+                for goal in ledger:
+                    planner = RulePlanner(ledger=ledger, target_goal=goal.id)
+                    planner.completed_advancements.update(completed)
+                    skill, _ = planner.expand_objective_skill(self.state)
+                    expected = None
+                    if goal.id in eligible:
+                        expected = rockets.skill if discover.done_advancements[0] in completed else discover.skill
+                    self.assertEqual(getattr(skill, "name", None), expected)
+                menu, _ = collect_objective_candidates(self.state, ledger=ledger, completed_advs=completed)
+                self.assertEqual({row.goal_id for row in menu}, eligible)
+
     def test_dwell_counts_observation_intervals_not_time_away_or_duplicate_sample(self):
         pos = [2, 64, 0]
         for t in (0, 1, 2):
@@ -170,6 +200,96 @@ class GoalLandmarkGatingTests(unittest.TestCase):
         self.assert_wolf_armor_landmarks(True)
 
 
+class OminousBottleOpportunityTests(unittest.TestCase):
+    def setUp(self):
+        self.prep = GOAL_MAP["prep_ominous_bottle"]
+        self.revault = GOAL_MAP["revaulting"]
+        self.ledger = tuple(GOAL_MAP[key] for key in ("smelt_iron", "minecraft_trials_edition")) + (
+            self.prep, self.revault,
+        )
+        self.completed = {"minecraft:story/smelt_iron", "minecraft:adventure/minecraft_trials_edition"}
+        self.state = State()
+        self.state.set_status({"ready": True, "alive": True, "health": 20, "food": 20, "armor_points": 6,
+                               "dimension": "overworld", "pos": [0.5, 64, 0.5]})
+        self.state.set_inventory({"items": [
+            {"name": "iron_pickaxe", "count": 1, "slot": 0},
+            {"name": "iron_sword", "count": 1, "slot": 1},
+        ]})
+        self.memo = memo_for(self.state)
+        self.memo.record_landmark("trial_chambers", (8, 40, 0))
+
+    def assert_planner_availability(self, available):
+        menu, suspended = collect_objective_candidates(self.state, ledger=self.ledger, completed_advs=self.completed)
+        self.assertEqual({g.goal_id for g in menu}, {self.prep.id, self.revault.id} if available else set())
+        if not available:
+            self.assertEqual({g.goal_id for g in suspended}, {self.prep.id, self.revault.id})
+        for goal in (self.prep, self.revault):
+            with self.subTest(goal=goal.id):
+                objective, errors = resolve_objective(
+                    {"goal_id": goal.id}, self.state, ledger=self.ledger, completed_advs=self.completed,
+                    record_env_miss=True,
+                )
+                self.assertEqual(objective is not None, available, errors)
+                planner = RulePlanner(ledger=self.ledger, target_goal=goal.id)
+                planner.completed_advancements.update(self.completed)
+                skill, reason = planner.expand_objective_skill(self.state, record_env_miss=True)
+                self.assertEqual(skill.name if skill else None, "sweep_outpost_captain" if available else None, reason)
+                self.assertEqual(planner.blocked_targets(self.state, goal.id), {})
+                if not available:
+                    self.assertEqual(rank_actionable_goals(
+                        self.state, self.ledger, target_goal=goal.id, completed_advs=self.completed,
+                    ), [])
+
+    def test_trial_chambers_alone_dont_schedule_bottle_prep_or_revaulting(self):
+        self.assertFalse(goal_landmarks_satisfied(self.prep, self.memo, state=self.state))
+        self.assertEqual(rank_actionable_goals(self.state, self.ledger, completed_advs=self.completed), [])
+        self.assert_planner_availability(False)
+
+    def test_outpost_must_be_local_and_out_of_route_cooldown(self):
+        self.memo.record_landmark("pillager_outpost", (49, 64, 0))
+        self.assert_planner_availability(False)
+        near = (40, 64, 0)
+        self.memo.record_landmark("pillager_outpost", near)
+        self.assert_planner_availability(True)
+        self.memo.mark_unreachable(near, category="landmark", error_code="route_blocked")
+        self.assert_planner_availability(False)
+
+    def test_recent_live_illager_can_replace_outpost_but_stale_sighting_cannot(self):
+        now = 100.0
+        with patch.object(self.memo, "_clock", side_effect=lambda: now):
+            for kind in ("minecraft:pillager", "vindicator"):
+                with self.subTest(kind=kind):
+                    self.memo.record_objective_entities(self.state.world_scope(), [
+                        {"id": 1, "name": kind, "type": "hostile", "health": 20, "pos": [32.5, 64, 0.5]},
+                    ])
+                    self.assert_planner_availability(True)
+            now += 20
+            self.assert_planner_availability(True)
+            now += 0.1
+            self.assert_planner_availability(False)
+
+    def test_dead_distant_or_previous_world_scope_illager_is_not_a_source(self):
+        pillager = {"id": 1, "name": "pillager", "type": "hostile", "health": 20, "pos": [20, 64, 0]}
+        for evidence in ({**pillager, "health": 0}, {**pillager, "pos": [33.5, 64, 0.5]}):
+            self.memo.record_objective_entities(self.state.world_scope(), [evidence])
+            self.assert_planner_availability(False)
+        self.memo.record_objective_entities(self.state.world_scope(), [pillager])
+        self.state.set_status({**self.state.st, "dimension": "the_nether"})
+        self.state.set_status({**self.state.st, "dimension": "overworld"})
+        self.assert_planner_availability(False)
+
+    def test_bottle_or_exile_advancement_bypasses_local_source_check(self):
+        def reason(completed_advs):
+            return local_opportunity_reason(
+                self.prep, self.state, self.state.st, self.memo, completed_advs=completed_advs,
+            )
+
+        self.assertTrue(reason(self.completed))
+        self.assertEqual(reason(self.completed | {"minecraft:adventure/voluntary_exile"}), "")
+        self.state.set_inventory({"items": [{"name": "ominous_bottle", "count": 1, "slot": 0}]})
+        self.assertEqual(reason(self.completed), "")
+
+
 class NearbyLandmarkPriorityTests(unittest.TestCase):
     def _rank(self, goal_id, landmark, *, distance=30, y=64, dimension="overworld",
               gear=("iron_pickaxe", "shield"), status=None, completed=True, suspended=(), competing_ratio=1.25):
@@ -197,7 +317,8 @@ class NearbyLandmarkPriorityTests(unittest.TestCase):
         for goal, landmark in (("wax_on", "bee_nest"), ("tadpole_in_a_bucket", "swamp"),
                                ("kill_axolotl_target", "lush_caves"), ("under_lock_and_key", "trial_chambers")):
             with self.subTest(goal=goal):
-                self.assertEqual(self._rank(goal, landmark), [goal, "regular"])
+                status = {"armor_points": 6} if landmark == "trial_chambers" else None
+                self.assertEqual(self._rank(goal, landmark, status=status), [goal, "regular"])
 
     def test_missing_safety_requirements_do_not_boost_even_a_close_landmark(self):
         goal = "wax_on"
@@ -217,12 +338,15 @@ class NearbyLandmarkPriorityTests(unittest.TestCase):
 
     def test_priority_decreases_with_distance_and_requires_protection_at_trials(self):
         goal = "under_lock_and_key"
-        self.assertEqual(self._rank(goal, "trial_chambers", distance=5, competing_ratio=1.54), [goal, "regular"])
-        self.assertEqual(self._rank(goal, "trial_chambers", distance=47, competing_ratio=1.54), ["regular", goal])
-        self.assertEqual(self._rank(goal, "trial_chambers", distance=47), [goal, "regular"])
-        self.assertEqual(self._rank(goal, "trial_chambers", distance=128), ["regular"])
-        self.assertEqual(self._rank(goal, "trial_chambers", gear=("iron_pickaxe", "stone_sword")), ["regular", goal])
-        self.assertEqual(self._rank(goal, "trial_chambers", status={"health": 13}), ["regular", goal])
+        armored = {"armor_points": 6}
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=5, competing_ratio=1.54, status=armored),
+                         [goal, "regular"])
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=47, competing_ratio=1.54, status=armored),
+                         ["regular", goal])
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=47, status=armored), [goal, "regular"])
+        self.assertEqual(self._rank(goal, "trial_chambers", distance=128, status=armored), ["regular"])
+        self.assertEqual(self._rank(goal, "trial_chambers", status={"armor_points": 2}), ["regular"])
+        self.assertEqual(self._rank(goal, "trial_chambers", status={**armored, "health": 13}), ["regular", goal])
 
     def test_unmet_or_suspended_prerequisite_is_not_a_nearby_opportunity(self):
         goal = "kill_axolotl_target"
@@ -368,6 +492,42 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         self.assertEqual(error.missing_predicate, "reachable_landmark:trial_chambers")
         self.assertEqual(error.wake_on, "chunk_moved")
 
+    def test_buried_access_retries_back_off_for_the_same_anchor_only(self):
+        world, ex, state, memo = self._session()
+        other = (-12790, -3, 25705)
+        for target in (self.cell, other):
+            entry = self._record_access(world, memo, target)
+            world.blocks[tuple(map(floor, entry))] = "water"
+        now = 1000.0
+        planner = RulePlanner(clock=lambda: now)
+
+        def attempt(target=self.cell):
+            with self.assertRaises(EnvBlocked) as caught:
+                drive(landmark_nav.approach_buried_structure(
+                    ex, state, state.st, "trial_chambers", target, excavate=True,
+                ), ex)
+            error = caught.exception
+            self.assertEqual(error.missing_predicate, "buried_access:trial_chambers")
+            self.assertEqual(error.wake_on, "cooldown")
+            return error
+
+        with patch("time.monotonic", side_effect=lambda: now):
+            skill = DiscoverStructure(structure="trial_chambers")
+            for delay in (90, 300, 600, 600):
+                error = attempt()
+                self.assertEqual(error.retry_after_s, delay)
+                planner.record_environment_block(skill, error, state)
+                now += delay - 1
+                planner.refresh_environment_blocks(state)
+                self.assertIs(planner.environment_block(skill.attempted_scope), error)
+                self.assertEqual(attempt().retry_after_s, 1)  # Another caller cannot extend the wait.
+                if delay == 90:
+                    self.assertEqual(attempt(other).retry_after_s, 90)
+                now += 1
+                planner.refresh_environment_blocks(state)
+                self.assertIsNone(planner.environment_block(skill.attempted_scope))
+        self.assertEqual(ex.acts, [])
+
     def test_no_dry_waypoint_cools_the_anchor_and_skips_it_on_retry(self):
         _, ex, state, memo = self._session(pos=(-12857.5, 75.0, 25705.5))
         with patch.object(landmark_nav.nav, "_stand_waypoint", return_value=None) as waypoint:
@@ -430,7 +590,9 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         world.st["dimension"] = "overworld"
         ex, state = world.session()
         memo = memo_for(state)
-        memo.record_landmark("deep_dark", (1, 40, 0))
+        # Test ordinary navigation with tags that do not use a dedicated buried route.
+        label, other_label = "village", "pillager_outpost"
+        memo.record_landmark(label, (1, 40, 0))
         now = 1000.0
 
         def approach(label):
@@ -439,38 +601,38 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         with (patch.object(memo, "_clock", side_effect=lambda: now),
               patch.object(world, "move_to", side_effect=ApiError("path_not_found")) as move):
             with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
-                approach("deep_dark")
+                approach(label)
             move.assert_called_once()
 
             # Another anchor for the same label cannot provoke a move from the same chunk.
-            memo.record_landmark("deep_dark", (1, 12, 0))
+            memo.record_landmark(label, (1, 12, 0))
             world.st["pos"] = [-2.5, 64, 0.5]
             now += 119.99
             with self.assertRaisesRegex(EnvBlocked, "冷却"):
-                approach("deep_dark")
+                approach(label)
             move.assert_called_once()
 
             now = 1120.0
             with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
-                approach("deep_dark")
+                approach(label)
             self.assertEqual(move.call_count, 2)
 
             # Neither a different label nor a new origin chunk inherits the regional block.
-            memo.record_landmark("lush_caves", (1, 15, 0))
+            memo.record_landmark(other_label, (1, 15, 0))
             with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
-                approach("lush_caves")
+                approach(other_label)
             world.st["pos"] = [0.5, 64, 0.5]
             with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
-                approach("deep_dark")
+                approach(label)
             self.assertEqual(move.call_count, 4)
 
             # Returning to the same position after a dimension change makes a new scope.
             for dim in ("the_nether", "overworld"):
                 world.st["dimension"] = dim
                 state.set_status(world.status())
-            memo.record_landmark("deep_dark", (1, -10, 0))
+            memo.record_landmark(label, (1, -10, 0))
             with self.assertRaisesRegex(EnvBlocked, "地下或地形阻隔"):
-                approach("deep_dark")
+                approach(label)
             self.assertEqual(move.call_count, 5)
 
     def test_deep_final_stall_after_a_surface_hop(self):
@@ -490,10 +652,50 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         self.assertTrue(memo.is_blocked(self.cell, category="landmark"))
         self.assertEqual([call.kwargs["pos"][1] for call in action.call_args_list], [75.0, -3.0])
 
-    def test_shallow_stall_and_unloaded_target_are_not_landmark_route_evidence(self):
+    def test_deep_final_timeout_after_a_surface_hop_cools_the_anchor(self):
+        cell = (10, -37, 10)
+        for error in (ReadTimeout("read timed out"), ApiError("read_timeout")):
+            with self.subTest(error=error):
+                world = GridWorld(pos=(-25.5, 101, 0.5))
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("deep_dark", cell)
+                advance = world.move_to
+
+                def move(*args, **kwargs):
+                    if kwargs["pos"][1] == cell[1]:
+                        raise error
+                    return advance(*args, **kwargs)
+
+                with (patch.object(landmark_nav.nav, "_stand_waypoint", return_value=(0.5, 101, 0.5)),
+                      patch.object(world, "move_to", side_effect=move) as action):
+                    with self.assertRaises(landmark_nav.LandmarkRouteBlocked) as caught:
+                        drive(walk_to_landmark_anchor(ex, state, state.st, cell, label="deep_dark"), ex)
+                    self.assertEqual(caught.exception.wake_on, "chunk_moved")
+                    self.assertTrue(memo.is_blocked(cell, category="landmark", error_code="route_blocked"))
+                    with self.assertRaisesRegex(EnvBlocked, "冷却"):
+                        drive(landmark_nav.goto_known_landmark_or_biome(ex, state, "deep_dark"), ex)
+                self.assertEqual([call.kwargs["pos"] for call in action.call_args_list],
+                                 [[0.5, 101, 0.5], [10.5, -37, 10.5]])
+                self.assertEqual(action.call_args.kwargs["timeout"], 12.0)
+
+    def test_deep_final_timeout_does_not_cool_after_damage(self):
+        world, ex, state, memo = self._session()
+
+        def move(*args, **kwargs):
+            world.st["health"] = 19
+            raise ApiError("timeout")
+
+        with patch.object(world, "move_to", side_effect=move):
+            with self.assertRaisesRegex(Replan, "遇险或受伤") as caught:
+                drive(walk_to_landmark_anchor(ex, state, state.st, self.cell, label="trial_chambers"), ex)
+        self.assertNotIsInstance(caught.exception, EnvBlocked)
+        self.assertFalse(memo.is_blocked(self.cell, category="landmark"))
+
+    def test_unloaded_target_is_not_landmark_route_evidence(self):
         for height, error in (
-            (8, ApiError("stalled", "stalled_early")),
-            (75, ApiError("path_not_found", extra={"target_unloaded": True})),
+            (8, ApiError("path_not_found", extra={"target_unloaded": True})),
+            (75, ApiError("timeout", extra={"target_unloaded": True})),
         ):
             with self.subTest(height=height, error=error.code):
                 world, ex, state, memo = self._session(pos=(-12810.5, height, 25705.5))

@@ -19,30 +19,50 @@ from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
+from ..skills.combat import _HUNT_DISTANCE
+from ..skills.combat_materials import AMMO, craftable_arrow_ready, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_mining_supplied
-from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
+from ..skills.expedition import OverworldExpedition
 from ..skills.furnace_lease import lease_book_for
+from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
+from ..skills.nether_cast import cast_supplied
+from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
 from ..skills.recipes import RECIPES
-from ..skills.sightline import block_center, eye_to_block_dist, feet_pos
+from ..skills.sightline import block_cell, block_center, feet_pos
+from ..skills.string_gather import string_source_observed
+from ..skills.strider_supply import strider_rod_supplied, strider_saddle_supplied
 from ..skills.survival_camp import (
-    _can_sleep_now, bed_planks_available, has_existing_bed, known_bed_for_sleep, needs_wool_for_bed,
-    plan_wool_dyeing, same_color_wool_count,
+    _can_sleep_now, bed_planks_available, can_shear_for_bed, dusk_bed_target, has_existing_bed,
+    known_bed_for_sleep, needs_wool_for_bed, plan_wool_dyeing, same_color_wool_count,
 )
 from ..skills.survival_food import cooked_food_count, inventory_food_restore, wool_weapon
+from ..skills.surface_return import is_underground
+from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, fishing_bucket_ready
+from ..skills.t3_biomes import SpyglassObserve
+from ..skills.target import bullseye_target_ready
+from ..skills.village_run import village_escort_ready, village_plan_ready, village_run_anchor
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
-from ..skills.world_memo import memo_for
+from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
 from .diamond_push import (
-    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, diamond_cost, diamond_goal_needs_pick,
-    diamond_goal_priority, diamond_push_ready, diamond_survival_ready, has_spare_pick, next_diamond_armor,
-    post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
+    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, NATURAL_OPPORTUNITY_GOALS,
+    QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
+    diamond_armor_is_optional, diamond_cost, diamond_goal_needs_pick,
+    diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
+    iron_armor_earned, post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
+    tactical_fishing_opportunity_reason,
 )
-from .objective_opportunities import immediate_opportunity_ready
+from .goal_environment import goal_env_rank, goal_env_scope
+from .objective_opportunities import (
+    bullseye_opportunity_ready, enchant_inputs_ready, has_ominous_bottle_source, immediate_opportunity_ready,
+    nearby_hostile_observed, sniper_opportunity_ready,
+)
+from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .starter_skills import (
     can_afford_gear,
     gear_prerequisite_ready,
@@ -59,6 +79,8 @@ GOAL_TIERS: tuple[str, ...] = ("T0_PREP", "T1", "T2", "T3", "T4_PREP", "T4")
 PICKAXE_PREP_GOAL = "prep_wooden_pickaxe"
 _IRON_BOOTS_INGOTS = dict(RECIPES["iron_boots"].ingredients)["iron_ingot"]
 _IRON_BOOTS_INPUT = f"iron_ingot>={_IRON_BOOTS_INGOTS}"
+_STONE_PICK_INPUT = "cobblestone|cobbled_deepslate>=3"
+_WAX_ON_READY = "@wax_on_ready"
 
 # These dependencies may back off or relocate but must not be retired for the episode.
 CORE_MAINLINE_GOALS = frozenset({
@@ -84,7 +106,7 @@ FIRST_IRON_TERMINAL_GOALS = ("smelt_iron", "iron_tools")
 def first_iron_can_sleep(state: State) -> bool:
     return (
         bare(state.st.get("dimension")) == "overworld"
-        and _can_sleep_now(state.st) is True
+        and (_can_sleep_now(state.st) is True or dusk_bed_target(state, state.st) is not None)
         and (has_existing_bed(state) or (same_color_wool_count(state) >= 3 and bed_planks_available(state) >= 3))
     )
 
@@ -129,11 +151,35 @@ class GoalSpec:
         return dict(self.skill_args)
 
     def active_prereqs(self, state: State) -> tuple[str, ...]:
-        if self.id == PICKAXE_PREP_GOAL and mine_pick_prep_item(state) is not None:
+        if self.id in (PICKAXE_PREP_GOAL, "upgrade_tools") and mine_pick_prep_item(
+            state, stone_plus=self.id == "upgrade_tools",
+        ) is not None:
             return ()
+        if (self.id == "upgrade_tools" and check_item_expr(state, _STONE_PICK_INPUT)
+                and mine_pick_prep_item(state) is None):
+            return ()  # Existing stone stock can replace a lost pick without first crafting a wooden one.
+        if self.id == "enchant_item" and enchant_inputs_ready(state, state.st):
+            return ()  # Already holding all inputs; don't expand their acquisition chain.
+        if self.id == "enter_the_nether" and (
+            memo_for(state).has_active_portal(dimension="overworld") or cast_supplied(state)
+        ):
+            card_hit("C-908", "已知活动门或可铸门，跳过黑曜石和钻石镐前置")
+            return ()
+        if self.id == "netherite_armor" and not state.count("netherite_upgrade_smithing_template"):
+            return ("prep_netherite_upgrade_set", FULL_DIAMOND_ARMOR)
         return self.prereq_goals
 
     def for_state(self, state: State) -> GoalSpec:
+        if self.id == REINFORCE_IRON_ARMOR and (piece := next_iron_armor(state)) is not None:
+            return replace(self, skill_args=(("item", piece), ("reinforce", True)))
+        if self.id == "spyglass_at_ghast" and state.count("spyglass"):
+            return replace(self, gather_fallbacks=())  # Observation failures do not call for more copper.
+        if self.id == "enchant_item" and self.gather_fallbacks:
+            if state.count("enchanting_table"):
+                return replace(self, prereq_items=("lapis_lazuli>=1",), gather_fallbacks=())
+            if not state.count("lapis_lazuli"):
+                # Diamond prospecting supplies lapis; don't send a lapis-less enchanter after table inputs.
+                return replace(self, gather_fallbacks=())
         if self.id != FULL_DIAMOND_ARMOR or (item := next_diamond_armor(state)) is None:
             return self
         args = (("item", item),)
@@ -218,15 +264,22 @@ _ARCHAEOLOGY_SNIFFER_EDITABLE: tuple[str, ...] = (
     "code/mcagent/skills/archaeology_sniffer.py",
     "code/tests/test_archaeology_sniffer.py",
 )
-_FISHING_STOCK = ("string>=2", "hunt_mob", (("target", "spider"), ("drop", "string"), ("count", 2)))
+_FISHING_STOCK = ("fishing_rod|string>=2", "gather_string", (("count", 2),))
+_BOW_STOCK = ("bow|string>=3", "gather_string", (("count", 3),))
+_CROSSBOW_STOCK = ("crossbow|string>=2", "gather_string", (("count", 2),))
+_STRING_GOAL_STOCK = {
+    "fishy_business": _FISHING_STOCK[0], "shoot_arrow": _BOW_STOCK[0],
+    "ol_betsy": _CROSSBOW_STOCK[0], "whos_the_pillager_now": _CROSSBOW_STOCK[0],
+}
 _ARROW_STOCK = ("arrow|spectral_arrow|tipped_arrow>=1", "hunt_mob",
                 (("target", "skeleton"), ("drop", "arrow"), ("count", 1)))
 
 
-def _stick_fallbacks(count: int):
+def _stick_fallbacks(count: int, *, ranged_weapon_ok: bool = False):
+    prefix = "@ranged_weapon_or:" if ranged_weapon_ok else ""
     return (
-        (f"@stick_stock:{count}>=1", "gather_wood", (("count", 2),)),
-        (f"stick>={count}", "craft_gear", (("item", "stick"),)),
+        (f"{prefix}@stick_stock:{count}>=1", "gather_wood", (("count", 2),)),
+        (f"{prefix}stick>={count}", "craft_gear", (("item", "stick"),)),
     )
 
 
@@ -253,7 +306,7 @@ def _day_bed_wool_opportunity(state: State, status: Mapping[str, Any]):
 def day_bed_prep_ready(state: State, status: Mapping[str, Any], completed_advs: Collection[str]) -> bool:
     if state.inventory_dirty or wool_hunt_blocker(state, status, dedicated=True) or has_existing_bed(state):
         return False
-    if needs_wool_for_bed(state, accept_shears=False):
+    if needs_wool_for_bed(state):
         if (opportunity := _day_bed_wool_opportunity(state, status)) is not None:
             if opportunity.flock is not None:
                 card_hit("C-430", "白天备床按 64 格内已知羊群放行")
@@ -325,14 +378,13 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="craft_gear",
         skill_args=(("item", "stone_pickaxe"),),
         prereq_goals=("prep_wooden_pickaxe", "mine_stone"),
-        prereq_items=("@gear_ready:stone_pickaxe>=1",),
+        prereq_items=("@stone_pick_prep_ready>=1",),
         done_advancements=("minecraft:story/upgrade_tools",),
-        done_items=("stone_pickaxe|iron_pickaxe|diamond_pickaxe|netherite_pickaxe>=1",),
+        done_items=("@stone_plus_pickaxe>=1",),  # card_hit: 无（静态台账判据）
         must_hold_for_children=True,
-        held_items=("@stone_plus_pickaxe>=1",),
         gather_fallbacks=(
-            ("cobblestone|cobbled_deepslate>=3", "mine_stone", (("count", 8),)),
-            ("@gear_ready:stone_pickaxe>=1", "gather_wood", (("count", 2),)),
+            (_STONE_PICK_INPUT, "mine_stone", (("count", 8),)),
+            ("@stone_pick_prep_ready>=1", "gather_wood", (("count", 2),)),
         ),
         budget_s=150.0,
         est_cost_s=20.0,
@@ -443,6 +495,19 @@ GOALS: tuple[GoalSpec, ...] = (
         editable_files=("code/mcagent/skills/iron_gear.py", "code/tests/test_iron.py"),
     ),
     GoalSpec(
+        id=REINFORCE_IRON_ARMOR,
+        title="补甲保命（铁胸甲、铁头盔、铁护腿）",
+        tier="T0_PREP",
+        score=0,
+        skill="craft_iron_gear",
+        skill_args=(("item", "iron_chestplate"), ("reinforce", True)),
+        prereq_goals=("obtain_armor",),
+        done_predicates=(REINFORCE_IRON_ARMOR,),
+        est_cost_s=15.0,
+        stage="graduated",
+        editable_files=("code/mcagent/skills/iron_gear.py", "code/tests/test_armor_up.py"),
+    ),
+    GoalSpec(
         id="lava_bucket",
         title="热腾腾的（装满一桶岩浆）",
         tier="T1",
@@ -467,7 +532,7 @@ GOALS: tuple[GoalSpec, ...] = (
     # ---- 批次 2：顺手生存项（床、种地、繁殖） ----
     GoalSpec(
         id="sleep_in_bed",
-        title="甜蜜的梦（躺床设重生点并防幻翼）",
+        title="甜蜜的梦（实际入睡；白天绑定重生点不计分）",
         tier="T1",
         score=5,
         skill="sleep_in_bed",
@@ -483,7 +548,8 @@ GOALS: tuple[GoalSpec, ...] = (
         est_cost_s=12.0,
         est_cost_without_items_s=45.0,
         stage="graduated",
-        editable_files=("code/mcagent/skills/survival_camp.py", "code/mcagent/skills/survival_food.py",
+        editable_files=("code/mcagent/skills/survival_camp.py", "code/mcagent/skills/spawn_bed.py",
+                        "code/mcagent/skills/survival_food.py",
                         "code/tests/test_day1_wool_bed.py"),
     ),
     GoalSpec(
@@ -561,13 +627,14 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=5,
         skill="shoot_mob",
-        prereq_goals=("kill_a_mob",),
+        prereq_goals=("prep_wood",),
+        prereq_items=(_BOW_STOCK[0],),
         done_advancements=("minecraft:adventure/shoot_arrow",),
         gather_when_blocked=True,
         gather_fallbacks=(
-            _ARROW_STOCK,
-            ("string>=5", "hunt_mob", (("target", "spider"), ("drop", "string"), ("count", 5))),
-            *_stick_fallbacks(3),
+            _BOW_STOCK,
+            (f"{'|'.join(AMMO)}>=1", _ARROW_STOCK[1], _ARROW_STOCK[2]),
+            *_stick_fallbacks(3, ranged_weapon_ok=True),
         ),
         budget_s=150.0,
         max_fails_per_ep=3,
@@ -582,18 +649,20 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=15,
         skill="fire_crossbow",
-        prereq_goals=("smelt_iron", "kill_a_mob"),
+        prereq_goals=("smelt_iron",),  # 对挡板发射不要求先击杀。
+        prereq_items=(_CROSSBOW_STOCK[0],),
         done_advancements=("minecraft:adventure/ol_betsy",),
         gather_when_blocked=True,
         gather_fallbacks=(
-            ("arrow|spectral_arrow|tipped_arrow|firework_rocket>=1", _ARROW_STOCK[1], _ARROW_STOCK[2]),
-            ("string>=4", "hunt_mob", (("target", "spider"), ("drop", "string"), ("count", 4))),
-            *_stick_fallbacks(4),
+            _CROSSBOW_STOCK,
+            (f"{'|'.join(AMMO)}>=1", _ARROW_STOCK[1], _ARROW_STOCK[2]),
+            ("@crossbow_or:iron_ingot>=2", "smelt_iron", (("count", 2),)),
+            ("@crossbow_wood>=1", "gather_wood", (("count", 2),)),
         ),
         budget_s=150.0,
         max_fails_per_ep=3,
         stop_loss=True,
-        est_cost_s=50.0,
+        est_cost_s=150.0,
         stage="graduated",
         editable_files=_COMBAT_EDITABLE,
     ),
@@ -603,7 +672,8 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=15,
         skill="catch_fish",
-        prereq_goals=("kill_a_mob",),
+        prereq_goals=("prep_wood",),
+        prereq_items=(_FISHING_STOCK[0],),
         done_advancements=("minecraft:husbandry/fishy_business",),
         gather_when_blocked=True,
         gather_fallbacks=(
@@ -736,10 +806,10 @@ GOALS: tuple[GoalSpec, ...] = (
         done_advancements=("minecraft:story/enter_the_nether",),
         gather_when_blocked=True,
         gather_fallbacks=(
-            ("obsidian>=10", "mine_obsidian", (("count", 10),)),
             ("flint|flint_and_steel>=1", "gather_flint", ()),
             ("iron_ingot|flint_and_steel>=1", "smelt_iron", (("count", 1),)),
             ("flint_and_steel>=1", "craft_iron_gear", (("item", "flint_and_steel"),)),
+            ("obsidian>=10", "mine_obsidian", (("count", 10),)),
         ),
         budget_s=240.0,
         est_cost_s=95.0,
@@ -755,7 +825,12 @@ GOALS: tuple[GoalSpec, ...] = (
         score=30,
         skill="enchant_item",
         prereq_goals=("prep_wood", "mine_diamond", "form_obsidian"),
-        prereq_items=("lapis_lazuli>=1",),
+        prereq_items=("lapis_lazuli>=1", "obsidian>=4", "diamond>=2"),
+        gather_when_blocked=True,
+        gather_fallbacks=(
+            ("obsidian>=4", "mine_obsidian", (("count", 4),)),
+            ("diamond>=2", "mine_diamond", (("count", 4),)),
+        ),
         done_advancements=("minecraft:story/enchant_item",),
         budget_s=360.0,
         max_fails_per_ep=2,
@@ -767,17 +842,15 @@ GOALS: tuple[GoalSpec, ...] = (
     GoalSpec(
         id="use_lodestone",
         title="天涯共此石（指南针绑定磁石）",
-        tier="T1",
+        tier="T2",
         score=15,
         skill="attune_lodestone",
-        prereq_goals=("prep_wood",),
-        prereq_items=("compass>=1",),
+        prereq_goals=("iron_tools",),
         done_advancements=("minecraft:adventure/use_lodestone",),
-        gather_fallbacks=(("compass>=1", "craft_iron_gear", (("item", "compass"),)),),
         budget_s=320.0,
         max_fails_per_ep=2,
         stop_loss=True,
-        est_cost_s=140.0,
+        est_cost_s=240.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/lodestone.py", "code/tests/test_lodestone.py"),
     ),
@@ -787,14 +860,12 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=15,
         skill="hit_bullseye",
-        prereq_goals=("shoot_arrow",),
         done_advancements=("minecraft:adventure/bullseye",),
-        gather_when_blocked=True,
-        gather_fallbacks=(_ARROW_STOCK,),
         budget_s=300.0,
         max_fails_per_ep=2,
         stop_loss=True,
-        est_cost_s=135.0,
+        est_cost_s=75.0,
+        est_cost_without_items_s=220.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/target.py", "code/tests/test_target.py"),
     ),
@@ -896,6 +967,8 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=15,
         skill="trade_villager",
+        prereq_items=("@trade_village_nearby",),
+        gather_fallbacks=(("@trade_village_nearby", OverworldExpedition.name, (("destination", "village"),)),),
         done_advancements=("minecraft:adventure/trade",),
         budget_s=300.0,
         max_fails_per_ep=3,
@@ -1083,9 +1156,6 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=30,
         skill="summon_iron_golem",
-        prereq_goals=("smelt_iron",),
-        prereq_items=("carved_pumpkin|pumpkin>=1",),
-        requires_prereq_items_to_plan=True,
         done_advancements=("minecraft:adventure/summon_iron_golem",),
         budget_s=300.0,
         max_fails_per_ep=3,
@@ -1100,7 +1170,6 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=30,
         skill="sniper_duel",
-        prereq_goals=("shoot_arrow",),
         done_advancements=("minecraft:adventure/sniper_duel",),
         budget_s=300.0,
         max_fails_per_ep=2,
@@ -1152,14 +1221,10 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=15,
         skill="catch_aquatic_mob",
-        skill_args=(("target", "fish"),),
+        skill_args=(("target", "fish"), ("radius", TACTICAL_FISHING_RADIUS)),
         prereq_goals=("smelt_iron",),
-        prereq_items=("bucket|water_bucket>=1",),
+        prereq_items=("@fishing_bucket_ready",),
         done_advancements=("minecraft:husbandry/tactical_fishing",),
-        gather_fallbacks=(
-            ("bucket|water_bucket|iron_ingot>=3", "smelt_iron", (("count", 3),)),
-            ("bucket|water_bucket>=1", "craft_iron_gear", (("item", "bucket"),)),
-        ),
         budget_s=240.0,
         max_fails_per_ep=3,
         stop_loss=True,
@@ -1208,12 +1273,9 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="harvest_honey_wax",
         skill_args=(("mode", "wax_on"),),
         prereq_goals=("prep_wood",),
-        prereq_items=("honeycomb|shears>=1",),
+        prereq_items=(_WAX_ON_READY,),
         done_advancements=("minecraft:husbandry/wax_on",),
-        gather_fallbacks=(
-            ("honeycomb|shears|iron_ingot>=2", "smelt_iron", (("count", 2),)),
-            ("honeycomb|shears>=1", "craft_iron_gear", (("item", "shears"),)),
-        ),
+        gather_fallbacks=((_WAX_ON_READY, "smelt_iron", (("count", 2),)),),
         budget_s=240.0,
         max_fails_per_ep=3,
         stop_loss=True,
@@ -1329,11 +1391,11 @@ GOALS: tuple[GoalSpec, ...] = (
         skill="biome_quick_action",
         skill_args=(("action", "crossbow_pillager"),),
         prereq_goals=("ol_betsy",),
-        prereq_items=("crossbow|string>=1", "crossbow|iron_ingot>=1", "arrow|spectral_arrow|tipped_arrow>=2"),
+        prereq_items=(_CROSSBOW_STOCK[0], "crossbow|iron_ingot>=1", "arrow|spectral_arrow|tipped_arrow>=2"),
         done_advancements=("minecraft:adventure/whos_the_pillager_now",),
         gather_fallbacks=(
             ("arrow|spectral_arrow|tipped_arrow>=2", "hunt_mob", (("target", "skeleton"), ("drop", "arrow"), ("count", 2))),
-            ("crossbow|string>=1", "hunt_mob", (("target", "spider"), ("drop", "string"), ("count", 2))),
+            _CROSSBOW_STOCK,
             ("crossbow|iron_ingot>=1", "smelt_iron", (("count", 2),)),
         ),
         budget_s=240.0,
@@ -1465,7 +1527,7 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=15,
         skill="read_chiseled_bookshelf",
-        prereq_goals=("prep_wood", "enter_the_nether"),
+        prereq_goals=("enter_the_nether",),
         done_advancements=("minecraft:adventure/read_power_of_chiseled_bookshelf",),
         budget_s=240.0,
         max_fails_per_ep=3,
@@ -1632,14 +1694,34 @@ GOALS: tuple[GoalSpec, ...] = (
         requires_landmarks=("swamp|mangrove_swamp",),
     ),
     GoalSpec(
+        id="prep_spyglass",
+        title="准备望远镜（用铜锭与紫水晶碎片合成）",
+        tier="T3",
+        score=0,
+        skill="spyglass_observe",
+        skill_args=(("target", "prepare"),),
+        done_items=("spyglass>=1",),
+        must_hold_for_children=True,
+        gather_when_blocked=True,
+        gather_fallbacks=(("copper_ingot>=2", "smelt_copper", (("target_ingots", 2),)),),
+        budget_s=300.0,
+        max_fails_per_ep=2,
+        stop_loss=True,
+        est_cost_s=120.0,
+        stage="graduated",
+        editable_files=_T3_BIOMES_EDITABLE,
+    ),
+    GoalSpec(
         id="spyglass_at_ghast",
         title="那是气球吗？（用望远镜观察恶魂）",
         tier="T3",
         score=15,
         skill="spyglass_observe",
         skill_args=(("target", "ghast"),),
-        prereq_goals=("enter_the_nether",),
+        prereq_goals=("prep_spyglass", "enter_the_nether"),
         done_advancements=("minecraft:adventure/spyglass_at_ghast",),
+        gather_when_blocked=True,
+        gather_fallbacks=(("copper_ingot>=2", "smelt_copper", (("target_ingots", 2),)),),
         budget_s=300.0,
         max_fails_per_ep=3,
         stop_loss=True,
@@ -1654,8 +1736,7 @@ GOALS: tuple[GoalSpec, ...] = (
         score=15,
         skill="spyglass_observe",
         skill_args=(("target", "parrot"),),
-        prereq_goals=("prep_wood",),
-        prereq_items=("spyglass|amethyst_shard>=1",),
+        prereq_goals=("prep_wood", "prep_spyglass"),
         done_advancements=("minecraft:adventure/spyglass_at_parrot",),
         budget_s=300.0,
         max_fails_per_ep=3,
@@ -1682,7 +1763,7 @@ GOALS: tuple[GoalSpec, ...] = (
         est_cost_s=160.0,
         stage="graduated",
         editable_files=_T4_QUICK_EDITABLE,
-        requires_landmarks=("pillager_outpost|trial_chambers",),
+        requires_landmarks=("pillager_outpost",),
     ),
     GoalSpec(
         id="prep_two_cakes",
@@ -1708,12 +1789,12 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T4",
         score=15,
         skill="crafter_chain",
-        prereq_goals=("smelt_iron",),
+        prereq_goals=("iron_tools",),
         done_advancements=("minecraft:adventure/crafters_crafting_crafters",),
         budget_s=240.0,
         max_fails_per_ep=2,
         stop_loss=True,
-        est_cost_s=120.0,
+        est_cost_s=300.0,
         stage="graduated",
         editable_files=_T4_QUICK_EDITABLE,
     ),
@@ -2297,17 +2378,34 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         lhs = raw
         need = 1
 
+    if lhs.startswith("@ranged_weapon_or:"):
+        if state.count("bow") or state.count("crossbow"):
+            return True, need, need, f"已有弓或弩 ({need}/{need})"
+        lhs = lhs.removeprefix("@ranged_weapon_or:")
+
+    if lhs == "@trade_village_nearby":
+        # Only C-978's supplied short escort must run before the village visit.
+        cur = int(not village_escort_ready(state, state.st))
+        return cur >= need, cur, need, f"村庄交易近场 ({cur}/{need})"
     if lhs == "@bed_wool_source":
-        needs_wool = needs_wool_for_bed(state)
-        if (not needs_wool and state.count("shears") and needs_wool_for_bed(state, accept_shears=False)
-                and _day_bed_wool_opportunity(state, state.snapshot()) is not None):
-            # Shears are a night-time fallback, not already collected wool for a daytime hunt.
-            needs_wool = True
-        cur = int(not needs_wool)
+        cur = int(not needs_wool_for_bed(state) or can_shear_for_bed(state, state.snapshot()))
         return cur >= need, cur, need, f"床或羊毛来源 ({cur}/{need})"
     if lhs == "@bed_wood":
         cur = need if has_existing_bed(state) else bed_planks_available(state)
         return cur >= need, cur, need, f"造床木板当量 ({cur}/{need})"
+    if lhs == "@crossbow_wood":
+        cur = int(crossbow_wood_ready(state))
+        return cur >= need, cur, need, f"弩及其备料用木材 ({cur}/{need})"
+    if lhs.startswith("@crossbow_or:") or lhs == "crossbow|string":
+        # A finished crossbow meets the whole threshold; ordinary | sums quantities.
+        lhs = "string" if lhs == "crossbow|string" else lhs.removeprefix("@crossbow_or:")
+        carried = bool(state.count("crossbow"))
+        cur = need if carried else state.count(lhs)
+        if lhs == "string" and (carried or need <= cur < 4):
+            card_hit("C-604", "已持弩或已有两根线，不补四根线")
+        elif lhs == "iron_ingot" and cur < need:
+            card_hit("C-604", "缺弩且铁锭不足，启用两锭补铁候选")
+        return cur >= need, cur, need, f"弩或 {lhs} ({cur}/{need})"
 
     if lhs.startswith("@diamond_pick_ready:"):
         batch, _, resource = lhs.removeprefix("@diamond_pick_ready:").partition(":")
@@ -2337,7 +2435,7 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
         cur = 1 if best_pickaxe(state) in STONE_OR_BETTER_PICKS else 0
         label = "石镐及以上"
     elif lhs == "@iron_plus_pickaxe":
-        cur = 1 if best_pickaxe(state) in IRON_OR_BETTER_PICKS else 0
+        cur = int(iron_pick_count(state) > 0)
         label = "铁镐及以上"
     elif lhs == "@diamond_plus_pickaxe":
         cur = 1 if best_pickaxe(state) in DIAMOND_OR_BETTER_PICKS else 0
@@ -2371,10 +2469,20 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
                     )
         cur = 1 if ready else 0
         label = "背包或附近可用熔炉"
+    elif lhs == _WAX_ON_READY:
+        cur = int(HarvestHoneyAndWax.wax_on_supplied(state))
+        label = "蜜脾、剪刀或 2 铁锭"
+    elif lhs == "@fishing_bucket_ready":
+        cur = int(fishing_bucket_ready(state, state.st, memo_for(state)))
+        label = "水桶、空桶或富余铁锭与近场工作台"
     elif lhs == "@pickaxe_prep_ready":
         cur = int(mine_pick_prep_item(state) is not None
                   or _gear_ready_for_goal(state, "wooden_pickaxe"))
         label = "可补任意镐的材料"
+    elif lhs == "@stone_pick_prep_ready":
+        cur = int(mine_pick_prep_item(state, stone_plus=True) is not None
+                  or _gear_ready_for_goal(state, "stone_pickaxe"))
+        label = "可补石镐的材料"
     elif lhs.startswith("@gear_ready:"):
         gear_item = lhs.split(":", 1)[1].strip()
         cur = int(_gear_ready_for_goal(state, gear_item))
@@ -2398,6 +2506,12 @@ def eval_item_expr(state: State, expr: str) -> tuple[bool, int, int, str]:
             if n.startswith("music_disc_")
         )
         label = "任意音乐唱片"
+    elif lhs == "fishing_rod|string":
+        cur = need if state.count("fishing_rod") else state.count("string")
+        label = lhs
+    elif lhs == "bow|string":
+        cur = need if state.count("bow") or state.count("crossbow") else state.count("string")
+        label = lhs
     else:
         names = [x.strip() for x in lhs.split("|") if x.strip()]
         cur = sum(state.count(n) for n in names)
@@ -2410,16 +2524,87 @@ def check_item_expr(state: State, expr: str) -> bool:
     return eval_item_expr(state, expr)[0]
 
 
+def string_goal_weight(goal_id: str, state: State, memo: Any, *, is_day: Optional[bool] = None) -> float:
+    stock = _STRING_GOAL_STOCK.get(goal_id)
+    if not stock or bare(state.st.get("dimension") or "overworld") != "overworld" or check_item_expr(state, stock):
+        return 1.0
+    day = _resolve_is_day(state, is_day)
+    if string_source_observed(state, memo, is_day=day):
+        return 1.0
+    # A blind web scan is still possible, but only confirmed daylight allows hunting as well.
+    weight = 0.15 if day is True else 0.05
+    card_hit("C-612", f"{goal_id} 缺线且未见可用来源，排序乘 {weight}")
+    return weight
+
+
 def goal_opportunity_available(
-    goal: GoalSpec, state: State, *, memo: Any = None, allow_diamond_prereqs: bool = False,
+    goal: GoalSpec, state: State, *, memo: Any = None, completed_advs: Collection[str] = (),
+    allow_diamond_prereqs: bool = False,
 ) -> bool:
+    if "trial_chambers" in goal.requires_landmarks and (
+        goal.id == "minecraft_trials_edition" or "minecraft_trials_edition" in goal.prereq_goals
+    ):
+        # Live gear, not an advancement or a reason for this side chain to start smelting.
+        armor = state.st.get("armor_points")
+        if not (type(armor) in (int, float) and 6 <= armor <= 20
+                and not state.inventory_dirty and iron_pick_count(state)):
+            known = memo_for(state) if memo is None else memo
+            if not (goal.id == "minecraft_trials_edition" and _trial_tunnel_opportunity(state, known)):
+                if goal_landmarks_satisfied(goal, known, state=state):
+                    card_hit("C-638", f"暂缓已有地标的 {goal.id}：等待当前护甲值 ≥6 和铁级镐")
+                return False
+    if goal.id == "bullseye":
+        if not bullseye_opportunity_ready(state, state.snapshot(), memo if memo is not None else memo_for(state)):
+            return False
+        if "minecraft:adventure/shoot_arrow" not in completed_advs:
+            card_hit("C-812", "铁阶与标靶射击物资齐备，未完成 shoot_arrow 也放行靶心")
+        return True
+    if goal.id == "sniper_duel":
+        return sniper_opportunity_ready(goal, state, state.snapshot(), memo if memo is not None else memo_for(state))
+    if goal.id == "summon_iron_golem":
+        if not golem_opportunity_ready(state, completed_advs, memo=memo):
+            return False  # This opportunity never expands into a mining/smelting prerequisite.
+        card_hit("C-644", "钻石阶段已达且铁傀儡材料齐备，开放铁后优先目标")
+        return True
     if goal.id == "adventuring_time":
-        return not OverworldExpedition.blocked(state)
+        return not OverworldExpedition.blocked(state, destination="frontier")
+    if goal.id == "prep_spyglass":
+        return SpyglassObserve.preparation_opportunity(state, memo)
+    if (goal.id in ("ol_betsy", "shoot_arrow", "fishy_business")
+            and bare(state.st.get("dimension") or "overworld") == "overworld"
+            and not check_item_expr(state, _STRING_GOAL_STOCK[goal.id])):
+        resolved_day = _resolve_is_day(state)
+        memo = memo_for(state) if memo is None else memo
+        if not string_source_observed(state, memo, is_day=resolved_day):
+            if goal.id != "ol_betsy":
+                if resolved_day is True and not is_underground(state):
+                    card_hit("C-872", f"{goal.id} 白天地表缺线且未见线源，暂缓目标")
+                else:
+                    card_hit("C-818", f"{goal.id} 缺线，且地下或未确认白昼时没有可用线源，暂缓目标")
+            elif resolved_day is True:
+                card_hit("C-604", "白天缺弩和两根线，未见可采线索，暂不选扣下悬刀")
+                card_hit("C-612", "白天缺弩且无同层蜘蛛或矿井线索，暂缓扣下悬刀")
+            else:
+                card_hit("C-760", "未确认白昼且缺弩缺线，无可采矿井线索，暂缓扣下悬刀")
+            return False
+    if goal.id == "ol_betsy" and not any(state.count(item) for item in AMMO):
+        # Match the existing skeleton hunt fallback; other hostiles don't unlock it.
+        if not nearby_hostile_observed(
+            state, state.st, memo_for(state) if memo is None else memo, names=("skeleton",), radius=_HUNT_DISTANCE,
+        ):
+            if not craftable_arrow_ready(state):
+                card_hit("C-760", "弩无可用弹药且近场未见可猎取箭的骷髅，暂缓扣下悬刀")
+                return False
+            card_hit("C-949", "无箭无近场骷髅，原地合箭放行扣下悬刀")
     if goal.id == "trade":
         st = state.st or {}
-        village = village_lead(state, st, memo)
-        if village is not None and eye_to_block_dist(st, village) > VILLAGE_HANDOFF:
-            return False  # 渡水或长程绕行由远征负责，不令交易技能直接跨未知地形。
+        known = memo_for(state) if memo is None else memo
+        if bare(st.get("dimension")) == "overworld" and known.landmarks("village"):
+            village = village_run_anchor(state, st, known)
+            if village is None or not village_plan_ready(state, st, village):
+                return False
+            if village_escort_ready(state, st, known):
+                card_hit("C-978", "安全白昼开放短程赴村的交易目标")
     if (goal.id == "obtain_armor" and goal.skill == "craft_iron_gear"
             and state.count("iron_ingot") < IRON_PICK_INGOTS + _IRON_BOOTS_INGOTS
             and not iron_pick_count(state)):
@@ -2431,11 +2616,11 @@ def goal_opportunity_available(
         if not m.query("lava_source", dimension=dim):
             card_hit("C-330", "未见岩浆源，不给岩浆桶分配目标成本")
             return False
-    if goal.id in ("lava_bucket", "tactical_fishing"):
-        bucket_ready = state.count("bucket") or (goal.id == "tactical_fishing" and state.count("water_bucket"))
-        if not bucket_ready and not has_spare_pick(state):
-            card_hit("C-330", "无备用铁级镐，延后需要新桶的目标")
+        if not state.count("bucket") and not iron_pick_count(state):
+            card_hit("C-330", "未持有首把铁级镐，延后需要新桶的目标")
             return False
+    if goal.id == REINFORCE_IRON_ARMOR:
+        return iron_armor_earned(state, completed_advs) and next_iron_armor(state) is not None
     if not allow_diamond_prereqs and diamond_goal_needs_pick(goal.id, state):
         return False
     return not goal.requires_prereq_items_to_plan or (
@@ -2467,6 +2652,10 @@ def _eval_done_predicate(state: State, expr: str, memo: Any = None) -> bool:
 
     if lhs == FULL_DIAMOND_ARMOR:
         return not state.inventory_dirty and next_diamond_armor(state) is None
+    if lhs == REINFORCE_IRON_ARMOR:
+        return not state.inventory_dirty and all(
+            iron_armor_slot_protected(state, piece) for piece in IRON_ARMOR_REINFORCEMENT
+        )
 
     if lhs.startswith("enchantment_ready:"):
         parts = lhs.split(":", 2)
@@ -2582,6 +2771,13 @@ def unmet_required_landmarks(goal: GoalSpec, memo: Any, *, state: State | None =
         req, memo, state=state, biome_evidence_entities=goal.biome_evidence_entities,
         requires_biome_visit=goal.requires_biome_visit,
     ))
+    if unmet and goal.id == "prep_ominous_bottle" and state is not None:
+        # A recently observed patrol is a valid source even without a structure anchor.
+        if has_ominous_bottle_source(state, state.snapshot(), memo):
+            card_hit("C-690", "近期近场掠夺者或卫道士观测替代前哨站地标")
+            return ()
+        if memo.has_landmark("trial_chambers", dimension=state.world_scope()[0]):
+            card_hit("C-690", "仅有试炼密室地标，不满足不祥之瓶的来源前置")
     if unmet and goal.id == "brush_armadillo" and any(_landmark_req_satisfied(req, memo) for req in unmet):
         card_hit("C-341", "仅有群系到访或地标线索，拦下刷犰狳目标")
     return unmet
@@ -2603,6 +2799,25 @@ def goal_defers_to_smelting(
 
 _RISKY_LANDMARKS = frozenset({"trial_chambers", "trial_vault_ominous", "pillager_outpost", "deep_dark", "ancient_city"})
 _NEARBY_LANDMARK_RADIUS = 128.0
+
+
+def _trial_tunnel_opportunity(state: State, memo: Any) -> bool:
+    st = state.st
+    pos = st.get("pos")
+    if (not pos or pos[1] > 24 or state.world_scope()[0] != "overworld" or state.hp < 14
+            or state.safety_intent or st.get("on_ground") is False
+            or best_pickaxe(state) not in STONE_OR_BETTER_PICKS
+            or not safe_for_night_work(state, st, clear_dist=8, min_hp=14)):
+        return False
+    from ..skills.surface_return import confirmed_surface
+
+    # Ranking uses cached evidence only; excavation must independently confirm a roof and dry footing.
+    x, y, z = block_cell(pos)
+    return confirmed_surface(state) != (x, y, z) and any(
+        (cell[0] - x) ** 2 + (cell[2] - z) ** 2 <= 96 ** 2
+        and not memo.is_blocked(cell, dimension="overworld", category="landmark")
+        for cell in memo.landmarks("trial_chambers", dimension="overworld")
+    )
 
 
 def _locality_bonus_multiplier(
@@ -2797,6 +3012,9 @@ def effective_goal_cost(
     state: Optional[State] = None,
 ) -> float:
     """估算实测或静态成本；原料齐备时最多计 15 秒制作，不重算备料成本。"""
+    if goal.id == "ol_betsy" and state is not None and crossbow_shot_ready(state):
+        card_hit("C-604", "扣下悬刀已有武器材料和弹药，剩余成本按 25 秒估算")
+        return 25.0
     # 持种时只计播种；历史遥测混入了找种子的用时。
     if (goal.id == "plant_seed" and state is not None and not state.inventory_dirty
             and any(state.count(seed) for seed in _EARLY_PLANT_SEEDS)):
@@ -2808,9 +3026,14 @@ def effective_goal_cost(
             return 28.0
     funded = state is not None and _craft_materials_ready(goal, state)
     estimate = goal.est_cost_s
-    if not funded and goal.est_cost_without_items_s is not None:
+    if goal.id == "bullseye":
+        if state is None or state.inventory_dirty or not bullseye_target_ready(state, state.snapshot(), memo_for(state)):
+            # A previous shot doesn't estimate the time to source missing materials.
+            return goal.est_cost_without_items_s or estimate
+    elif not funded and goal.est_cost_without_items_s is not None:
         estimate = goal.est_cost_without_items_s
     cost = max(1.0, estimate)
+    using_estimate = True
     row = telemetry.get(goal.id) if telemetry else None
     if isinstance(row, Mapping):
         episodes = int(row.get("episodes", 0) or 0)
@@ -2820,8 +3043,15 @@ def effective_goal_cost(
             if hits > 0 and p50_s > 0.0:
                 hit_rate = float(row.get("hit_rate", 0.0) or 0.0)
                 cost = max(1.0, p50_s / max(0.15, hit_rate))
+                using_estimate = False
             elif episodes >= 3 and hits == 0:
                 cost *= 4.0
+    if goal.id == "ol_betsy" and (using_estimate or cost < estimate):
+        # Fast historical shots don't estimate the time to restock.
+        cost = max(cost, estimate)
+        card_hit("C-760", "弩射尚未备妥，采用至少 150 秒的备料成本")
+    if goal.id == "bullseye" and using_estimate:
+        card_hit("C-812", "标靶可直接使用或合成，使用已备料成本")
     return min(cost, 15.0) if funded else cost
 
 
@@ -2901,7 +3131,9 @@ def _collect_unmet_chain(
             return True
         if node.id in suspended_goals or is_goal_stopped_out(node, ep_goal_fails, ep_goal_elapsed):
             return False
-        if not goal_opportunity_available(node, state, memo=memo, allow_diamond_prereqs=allow_diamond_prereqs):
+        if not goal_opportunity_available(
+            node, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=allow_diamond_prereqs,
+        ):
             return False
         if node_available is not None and not node_available(node):
             return False
@@ -2917,6 +3149,10 @@ def _collect_unmet_chain(
         return None
     if len(chain) > 1:
         card_hit("C-535", "共用遍历构建含未满足前置的目标链")
+    elif (stock := _STRING_GOAL_STOCK.get(root.id)) and root.id != "whos_the_pillager_now" and (
+        check_item_expr(state, stock) and not is_goal_achieved(GOAL_MAP["kill_a_mob"], state, completed_advs, memo=memo)
+    ):
+        card_hit("C-612", f"{root.id} 丝线或成品达标，不再等待怪物猎人")
     return chain
 
 
@@ -3033,7 +3269,6 @@ _EARLY_RISKY_ROOT_GOALS: frozenset[str] = frozenset({
     "revaulting",
 })
 _EARLY_IRON_SCORE_GOALS = frozenset({"iron_tools", "obtain_armor", "lava_bucket"})
-_DAY_HUNT_ROOT_GOALS = frozenset({"kill_a_mob", "fishy_business", "shoot_arrow"})
 _EARLY_PLANT_SEEDS = ("wheat_seeds", "pumpkin_seeds", "melon_seeds", "beetroot_seeds")
 _NAKED_POST_IRON_RISKY_ROOTS: frozenset[str] = frozenset({
     "mine_diamond",
@@ -3052,6 +3287,7 @@ _NIGHT_UNDERGROUND_GOALS: frozenset[str] = frozenset({
     "prep_furnace",
     "iron_tools",
     "obtain_armor",
+    REINFORCE_IRON_ARMOR,
     "shiny_gear",
     "prep_diamond_pickaxe",
     FULL_DIAMOND_ARMOR,
@@ -3088,12 +3324,15 @@ def _deflect_is_ready(root_id: str, state: State, hp: float, shield: bool, iron_
 
 def _night_activity_weight(
     step_id: str, root_id: str, *, armor: bool, shield: bool, hp: float, deflect_ready: bool,
+    armor_fallback: bool = False,
 ) -> float:
     if step_id in _NIGHT_SURFACE_GOALS:
         return 0.5 if armor or shield else _HIGH_NIGHT_RISK_WEIGHT
     if step_id in _NIGHT_COMBAT_GOALS or root_id in _NIGHT_COMBAT_GOALS:
         # Ready deflection has its own ranking; its skill still checks combat safety.
         return 1.0 if deflect_ready or (armor and shield and hp >= 16.0) else _HIGH_NIGHT_RISK_WEIGHT
+    if armor_fallback and root_id == FULL_DIAMOND_ARMOR:
+        return 1.0
     return 1.6 if step_id in _NIGHT_UNDERGROUND_GOALS else 1.0
 
 
@@ -3168,15 +3407,24 @@ def survival_readiness_multiplier(
     has_shield = state.count("shield") >= 1
     has_iron_armor = _has_iron_protection(state)
 
+    lookup = active_goals_by_id if active_goals_by_id is not None else GOAL_MAP
+    smelt_iron_spec = lookup.get("smelt_iron") or GOAL_MAP["smelt_iron"]
+    betsy_ready = (step_goal.id == root_goal.id == "ol_betsy"
+                   and is_goal_achieved(smelt_iron_spec, state, completed_advs, memo=resolved_memo)
+                   and crossbow_shot_ready(state))
+
     mult = 1.0
 
-    # (a) Early Readiness Gate
-    if not (has_sword and has_food_reserve) and root_goal.id in _EARLY_RISKY_ROOT_GOALS:
+    # (a) Nearby trial entry needs no combat equipment; other risky goals keep the readiness gate.
+    if (step_goal.id == root_goal.id == "minecraft_trials_edition"
+            and not any(adv in completed_advs for adv in root_goal.done_advancements)
+            and _trial_tunnel_opportunity(state, resolved_memo)):
+        card_hit("C-705", "低处持镐且 96 格内有试炼密室，提权只需踏入的探索目标")
+        mult *= 1.6
+    elif not betsy_ready and not (has_sword and has_food_reserve) and root_goal.id in _EARLY_RISKY_ROOT_GOALS:
         mult *= 0.35
 
     # (b) Post-Iron Survival Foundation Gate
-    lookup = active_goals_by_id if active_goals_by_id is not None else GOAL_MAP
-    smelt_iron_spec = lookup.get("smelt_iron") or GOAL_MAP.get("smelt_iron")
     iron_ingots = state.count("iron_ingot")
     if (
         root_goal.id in _EARLY_IRON_SCORE_GOALS
@@ -3250,21 +3498,53 @@ def survival_readiness_multiplier(
             mult *= 6.0 if bed_ready else _night_activity_weight(
                 step_goal.id, root_goal.id, armor=has_iron_armor, shield=has_shield, hp=hp,
                 deflect_ready=deflect_ready,
+                armor_fallback=(root_goal.id == FULL_DIAMOND_ARMOR and diamond_armor_is_optional(state, completed_advs)),
             )
         else:
             if sleep_goal:
                 mult *= 0.1
-            # 共享前置也要降权，否则其他根目标仍会在白天派发同一个 hunt_mob。
-            if (
-                (step_goal.id == "kill_a_mob" or root_goal.id in _DAY_HUNT_ROOT_GOALS)
-                and not st.get("nearest_hostile")
-                and state.count("string") < 2
-            ):
+            if step_goal.id == "kill_a_mob" and not st.get("nearest_hostile") and state.count("string") < 2:
                 mult *= 0.15
+
+    # 工序或根目标缺线都要降权；下游目标不能跳过前置工序的采线成本。
+    string_weight = string_goal_weight(step_goal.id, state, resolved_memo, is_day=resolved_day)
+    if step_goal.id != root_goal.id:
+        string_weight = min(string_weight, string_goal_weight(root_goal.id, state, resolved_memo, is_day=resolved_day))
+    mult *= string_weight
 
     # 提权只给能直接执行的驯服步骤，不给其前置目标。
     if step_goal.id == root_goal.id == "tame_an_animal" and has_taming_items(state):
         mult *= 3.5
+    if betsy_ready:
+        card_hit("C-604", "铁后已有可射弹药与弩或其材料，扣下悬刀排序乘 3.5")
+        mult *= 3.5
+    if (step_goal.id == root_goal.id == "charge_respawn_anchor"
+            and dim in ("nether", "the_nether") and state.count("crying_obsidian") >= 6):
+        card_hit("C-618", "下界已有六块哭泣黑曜石，直接充能目标提权")
+        mult *= 2.5
+
+    if (
+        root_goal.id == "enchant_item"
+        and state.count("lapis_lazuli") >= 1
+        and (st.get("xp_level") or 0) >= 1
+        and ("minecraft:story/form_obsidian" in completed_advs
+             or state.count("obsidian") >= 4 or state.count("enchanting_table") >= 1)
+    ):
+        card_hit("C-623", "青金石、经验与黑曜石进度满足条件，附魔目标排序乘 2.5")
+        mult *= 2.5
+
+    if dim == "overworld" and step_goal.id == root_goal.id:
+        if root_goal.id == "use_lodestone" and REGISTRY["attune_lodestone"].materials_ready(state):
+            card_hit("C-622", "磁石与指南针齐料，磁石目标提权 2.5 倍")
+            mult *= 2.5
+        elif root_goal.id == "crafters_crafting_crafters" and not REGISTRY["crafter_chain"].blocked(state):
+            card_hit("C-622", "合成器链齐料，目标提权 3 倍")
+            mult *= 3.0
+
+    if (step_goal.id == root_goal.id == "ride_strider" and dim in ("nether", "the_nether")
+            and strider_saddle_supplied(state) and strider_rod_supplied(state)):
+        card_hit("C-651", "下界炽足兽备料达标，目标排序乘 2.5")
+        mult *= 2.5
 
     return mult
 
@@ -3291,10 +3571,24 @@ def rank_actionable_goals(
     by_id = {g.id: g for g in active_goals}
     order_idx = {g.id: idx for idx, g in enumerate(active_goals)}
     target_ids = set(normalize_goal_ids(target_goal))
+    restore = None
+    if "iron_tools" in by_id and iron_pick_restore_needed(
+        state, active_goals, completed_advs, target_ids=target_ids, memo=resolved_memo,
+    ):
+        restore = iron_pick_restore_spec(by_id["iron_tools"], state)
     core_active = not target_ids and post_iron_core_active(state, completed_advs)
     diamond_ready = not target_ids and diamond_push_ready(state, _resolve_is_day(state, is_day))
     status = state.snapshot() if core_active or diamond_ready else None
-    node_available = None
+    backoff_memo = resolved_memo if isinstance(resolved_memo, WorldResourceMemo) else memo_for(state)
+    scope = goal_env_scope(state)
+    env_ranks = {}
+
+    def allow_node(node: GoalSpec) -> bool:
+        if node.id not in env_ranks:
+            env_ranks[node.id] = goal_env_rank(backoff_memo, scope, node.id, state)
+        return env_ranks[node.id] != GoalEnvRank.BLOCKED
+
+    node_available = allow_node
     if first_iron_only:
         sleep_ready = first_iron_can_sleep(state)
         deferred_for_rush = False
@@ -3302,7 +3596,7 @@ def rank_actionable_goals(
         def allow_first_iron_node(node: GoalSpec) -> bool:
             nonlocal deferred_for_rush
             if node.id in FIRST_IRON_GOALS or (node.id == "sleep_in_bed" and sleep_ready):
-                return True
+                return allow_node(node)
             if not deferred_for_rush:
                 card_hit("C-372", "规则排序推迟非首镐目标")
                 deferred_for_rush = True
@@ -3314,7 +3608,8 @@ def rank_actionable_goals(
     actionable_chains: list[tuple[GoalSpec, list[GoalSpec]]] = []
     node_dependents: dict[str, set[str]] = {}
     node_downstream_score: dict[str, int] = {}
-    for g in active_goals:
+    for spec in active_goals:
+        g = restore if restore is not None and spec.id == restore.id else spec
         if is_goal_achieved(g, state, completed_advs, memo=resolved_memo):
             continue
         if g.id not in target_ids and goal_defers_to_smelting(g, state, completed_advs):
@@ -3353,8 +3648,25 @@ def rank_actionable_goals(
         # 先剔除不可推进的链，再给共享前置计收益；排序后同一步只保留一条链。
         if chain_available is not None and not chain_available(chain):
             continue
-        if core_active and any(side_target_confirmed_reachable(node, state, status, resolved_memo) for node in chain):
-            card_hit("C-387", f"战术排序暂缓缺少近场目标证据的 {g.id}")
+        if chain_available is None and any(
+            node.id == "tactical_fishing" and tactical_fishing_opportunity_reason(
+                state, status if status is not None else state.snapshot(), resolved_memo,
+                radius=node.args_dict.get("radius", TACTICAL_FISHING_RADIUS),
+            )
+            for node in chain
+        ):
+            continue
+        if any(
+            (core_active or node.id == "prep_ominous_bottle")
+            and side_target_confirmed_reachable(
+                node, state, status if status is not None else state.snapshot(), resolved_memo,
+                completed_advs=completed_advs,
+            )
+            and not (node.id == g.id == "minecraft_trials_edition" and _trial_tunnel_opportunity(state, resolved_memo))
+            for node in chain
+        ):
+            if core_active:
+                card_hit("C-387", f"战术排序暂缓缺少近场目标证据的 {g.id}")
             continue
         actionable_chains.append((g, chain))
         if g.score > 0:
@@ -3365,15 +3677,9 @@ def rank_actionable_goals(
                     node_downstream_score[x.id] = node_downstream_score.get(x.id, 0) + g.score
 
     # 第 2 遍：保留原始 path_score / path_cost / roi，同时按共享子图分摊成本计算 marginal_roi 排序
-    # A new fishing bucket costs three ingots; leave three for the first iron pickaxe.
-    defer_fishing_bucket = (
-        3 <= state.count("iron_ingot") < 6
-        and "minecraft:story/iron_tools" not in completed_advs
-        and not state.count("iron_pickaxe")
-        and not (state.count("bucket") or state.count("water_bucket"))
-    )
     raw_candidates: list[tuple[tuple[bool, int, int, int, float, float, int], GoalPlanStep]] = []
     for g, chain in actionable_chains:
+        env_retry = any(env_ranks[node.id] == GoalEnvRank.RETRY_LAST for node in chain)
         p_score = sum(x.score for x in chain if not is_goal_achieved(x, state, completed_advs, memo=resolved_memo))
         p_cost = amortized_cost = 0.0
         for x in chain:
@@ -3421,11 +3727,9 @@ def rank_actionable_goals(
         )
         village_prio = 0
         if not target_ids and g.id == chain[0].id == "trade" and _resolve_is_day(state, is_day) is True:
-            st = state.st or {}
-            village = village_lead(state, st, resolved_memo)
-            village_prio = int(village is not None and eye_to_block_dist(st, village) <= VILLAGE_HANDOFF)
+            village_prio = int(village_run_anchor(state, state.st, resolved_memo) is not None)
         prio = (
-            not (defer_fishing_bucket and chain[0].id == "tactical_fishing"),
+            not env_retry,
             1 if g.id in target_ids else 0,
             max(2 * sleep_prio, village_prio),
             1 if p_score > 0 else 0,
@@ -3447,6 +3751,15 @@ def rank_actionable_goals(
             card_hit("C-337", "未进末地也可直接推进青蛙变体")
         raw_candidates.append((prio, step))
 
+    armor_fallback = (
+        not target_ids and diamond_armor_is_optional(state, completed_advs)
+        and any(step.root_goal.score > 0 and step.step_goal.id != FULL_DIAMOND_ARMOR
+                for _, step in raw_candidates)
+    )
+
+    def defer_armor(step: GoalPlanStep) -> bool:
+        return armor_fallback and step.root_goal.id == FULL_DIAMOND_ARMOR
+
     if core_active or diamond_ready:
         def core_rank(item):
             prio, step = item
@@ -3454,20 +3767,43 @@ def rank_actionable_goals(
             sleep_now = root_id == step_id == "sleep_in_bed" and immediate_opportunity_ready(
                 root_id, state, status, resolved_memo,
             )
-            diamond_priority = diamond_goal_priority(root_id, step_id) if diamond_ready else 0
-            return sleep_now, diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio
+            diamond_priority = diamond_goal_priority(root_id, step_id, state) if diamond_ready else 0
+            if (root_id == step_id == "enter_the_nether" and state.count("obsidian") < 10
+                    and cast_supplied(state) and cast_scaffold(state) and nether_preflight_ready(state)):
+                diamond_priority = QUICK_OPPORTUNITY_PRIORITY
+                card_hit("C-908", "铸门与行前物资齐备，优先于再挖钻石")
+            if (
+                root_id == step_id and root_id in QUICK_OPPORTUNITY_GOALS
+                and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
+                and immediate_opportunity_ready(
+                    root_id, state, status, resolved_memo, animal=step.root_goal.args_dict.get("animal", "auto"),
+                )
+            ):
+                diamond_priority = QUICK_OPPORTUNITY_PRIORITY
+                if root_id == "breed_an_animal":
+                    card_hit("C-824", "白天地表近场繁殖已就绪，战术排序提前兑现")
+                elif root_id in NATURAL_OPPORTUNITY_GOALS:
+                    card_hit("C-937", f"{root_id} 白天地表近场已就绪，战术排序提前兑现")
+                elif root_id in READY_SCORE_OPPORTUNITY_GOALS:
+                    card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
+            return (step.root_goal is restore, not defer_armor(step), prio[0], sleep_now,
+                    diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 
         raw_candidates.sort(key=core_rank, reverse=True)
         if raw_candidates:
             first = raw_candidates[0][1]
-            if diamond_ready and diamond_goal_priority(first.root_goal.id, first.step_goal.id):
+            if first.root_goal.id == first.step_goal.id == "tactical_fishing":
+                card_hit("C-780", "近岸捞鱼已就绪，战术排序优先兑现后再推进铁后主线")
+            elif diamond_ready and diamond_goal_priority(first.root_goal.id, first.step_goal.id, state):
                 if any(step.root_goal.id == "obtain_armor" for _, step in raw_candidates):
                     card_hit("C-475", f"战术排序将 {first.root_goal.id} 排在铁甲前")
             elif core_active and post_iron_core_priority(first.root_goal.id):
                 if any(not post_iron_core_priority(step.root_goal.id) for _, step in raw_candidates):
                     card_hit("C-387", "战术排序将铁后核心步骤排在支线之前")
     else:
-        raw_candidates.sort(key=lambda item: item[0], reverse=True)
+        raw_candidates.sort(
+            key=lambda item: (item[1].root_goal is restore, not defer_armor(item[1]), item[0]), reverse=True,
+        )
 
     deduped: list[GoalPlanStep] = []
     seen_step_ids: set[str] = set()
@@ -3476,6 +3812,8 @@ def rank_actionable_goals(
             continue
         seen_step_ids.add(step.step_goal.id)
         deduped.append(step)
+    if deduped and deduped[0].root_goal is restore:
+        card_hit("C-688", f"已得铁镐进度但无可用镐，优先展开补镐步骤 {deduped[0].step_goal.id}")
     return deduped
 
 

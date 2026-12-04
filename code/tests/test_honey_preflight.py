@@ -6,6 +6,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from mcagent.runtime import EnvBlocked
+from mcagent.skills import t2_overworld
+from mcagent.skills.recipes import RECIPES, has_craft_materials
+from mcagent.skills.t2_overworld import HarvestHoneyAndWax
+from mcagent.skills.testing import drive
+from test_stage2_overworld import OverworldTestWorld, _flat_floor
+
 TOOLS = Path(__file__).resolve().parents[2] / "tools" / "test-island"
 sys.path.insert(0, str(TOOLS))
 try:
@@ -186,3 +193,84 @@ class EvidenceTest(unittest.TestCase):
                 json.dumps({"goal_id": "safely_harvest_honey", "detail": detail}), encoding="utf-8")
             self.assertEqual(preflight.goal_misses(root, ("safely_harvest_honey",)),
                              {"safely_harvest_honey": detail})
+
+
+class HoneySkillTests(unittest.TestCase):
+    def test_honey_recipes_match_vanilla_batch_and_ingredients(self):
+        logs = {"oak_log": 1, "birch_wood": 1, "stripped_warped_stem": 1}
+        for item, stock, output in (
+            ("campfire", {**logs, "stick": 3, "coal": 1}, 1),
+            ("campfire", {**logs, "stick": 3, "charcoal": 1}, 1),
+            ("glass_bottle", {"glass": 3}, 3),
+            ("copper_block", {"copper_ingot": 9}, 1),
+        ):
+            with self.subTest(item=item, stock=stock):
+                self.assertTrue(has_craft_materials(item, stock))
+                self.assertTrue(RECIPES[item].requires_table)
+                self.assertEqual(RECIPES[item].output, output)
+                for ingredient, count in stock.items():
+                    self.assertFalse(has_craft_materials(item, stock | {ingredient: count - 1}))
+
+    def test_fresh_honey_level_resolves_partial_scan_hit(self):
+        nest = (2, 66, 0)
+        world = OverworldTestWorld(blocks={nest: "bee_nest"}, honey_levels={nest: "5"})
+        ex, state = world.session()
+        scan = {"blocks": [{"name": "bee_nest", "pos": list(nest)}]}
+        with patch.object(t2_overworld, "scan_blocks", return_value=scan):
+            with self.assertRaises(StopIteration) as result:
+                next(HarvestHoneyAndWax()._find_full_nest(ex, state, 32))
+        self.assertEqual(result.exception.value, nest)
+
+    def test_honey_level_refresh_is_bounded_to_three_nearest_nests(self):
+        nests = [(x, 66, 0) for x in range(2, 6)]
+        world = OverworldTestWorld(blocks=dict.fromkeys(nests, "beehive"),
+                                   honey_levels=dict(zip(nests, (0, 1, 4, 5))))
+        ex, state = world.session()
+        scan = {"blocks": [{"name": "beehive", "pos": list(pos)} for pos in reversed(nests)]}
+        with (patch.object(t2_overworld, "scan_blocks", return_value=scan),
+              patch.object(world, "get_block", wraps=world.get_block) as read_block):
+            with self.assertRaisesRegex(EnvBlocked, "蜜量未知"):
+                next(HarvestHoneyAndWax()._find_full_nest(ex, state, 32))
+        self.assertEqual([tuple(call.args[0]) for call in read_block.call_args_list], nests[:3])
+
+    def test_wax_on_crafts_shears_and_copper_and_scrapes_if_carrying_an_axe(self):
+        nest, fire = (2, 66, 0), (2, 64, 0)
+        for has_axe in (False, True):
+            with self.subTest(has_axe=has_axe):
+                blocks = _flat_floor() | {nest: "bee_nest", (-2, 64, 0): "crafting_table"}
+                items = {"iron_ingot": 2, "copper_ingot": 9, "oak_log": 3, "stick": 3, "coal": 1}
+                if has_axe:
+                    items["iron_axe"] = 1
+                world = OverworldTestWorld(blocks=blocks, items=items, honey_levels={nest: 5},
+                                           scan_honey_levels={})
+                ex, state = world.session()
+                skill = HarvestHoneyAndWax(mode="wax_on")
+                self.assertTrue(skill.can_start(state))
+                drive(skill, ex, state)
+
+                ops = [(op, args["item"], args.get("pos")) for op, args in world.calls
+                       if op in ("craft", "place", "interact")]
+                copper = next(pos for op, item, pos in ops if (op, item) == ("place", "copper_block"))
+                expected = [
+                    ("craft", "shears", None), ("craft", "campfire", None),
+                    ("place", "campfire", list(fire)), ("interact", "shears", list(nest)),
+                    ("craft", "copper_block", None), ("place", "copper_block", copper),
+                    ("interact", "honeycomb", copper),
+                ]
+                if has_axe:
+                    expected.append(("interact", "iron_axe", copper))
+                self.assertEqual(ops, expected)
+                self.assertEqual(world.blocks[tuple(copper)], "copper_block" if has_axe else "waxed_copper_block")
+                self.assertEqual(state.count("honeycomb"), 2)
+
+    def test_honey_crafts_three_bottles_and_places_campfire_before_harvest(self):
+        nest, fire = (2, 66, 0), (2, 64, 0)
+        blocks = _flat_floor() | {nest: "beehive", (-2, 64, 0): "crafting_table"}
+        items = {"glass": 3, "oak_log": 3, "stick": 3, "charcoal": 1}
+        world = OverworldTestWorld(blocks=blocks, items=items, honey_levels={nest: "5"})
+        ex, state = world.session()
+        drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+        self.assertEqual((state.count("glass_bottle"), state.count("honey_bottle")), (2, 1))
+        self.assertEqual([(op, args["item"], args["pos"]) for op, args in world.calls
+                          if op in ("place", "interact")],
+                         [("place", "campfire", list(fire)), ("interact", "glass_bottle", list(nest))])

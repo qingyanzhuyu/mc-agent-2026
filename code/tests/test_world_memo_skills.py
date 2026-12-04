@@ -84,7 +84,7 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         self.assertEqual(steps[1]["pos"], [35, 64, 0])
         self.assertEqual(state.count("spruce_log"), 1)
 
-        radii = [c["radius"] for c in world.find_calls if c["types"]]
+        radii = [c["radius"] for c in world.find_calls if "spruce_log" in (c["types"] or ())]
         self.assertEqual(radii, [32, 64])
         # 原木被砍下并核验消失后不得在台账留下残影
         self.assertTrue(memo_for(state).is_blocked((35, 64, 0), category="wood"))
@@ -191,7 +191,7 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         self.assertEqual(ex.acts, [])
         self.assertEqual(caught.exception.wake_on, "chunk_moved")
 
-    def test_gather_wood_raises_env_blocked_when_radius_64_and_memo_empty(self):
+    def test_gather_wood_uses_128_for_bearings_before_blocking_missing_local_wood(self):
         world = MemoSkillWorld(blocks={(10, 63, 0): "grass_block"})
         ex, state = world.session()
 
@@ -204,7 +204,7 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         self.assertEqual(err.missing_predicate, "exposed_log")
         self.assertEqual(err.wake_on, "chunk_moved")
         self.assertIn("64", err.searched_volume)
-        self.assertEqual([c["radius"] for c in world.find_calls if c["types"]], [32, 64])
+        self.assertEqual([c["radius"] for c in world.find_calls if "oak_log" in (c["types"] or ())], [32, 64, 128])
         self.assertEqual(ex.acts, [])
 
     def test_scout_island_breaks_10_to_13_block_triangle_ping_pong(self):

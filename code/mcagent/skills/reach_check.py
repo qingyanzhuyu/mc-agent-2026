@@ -10,15 +10,17 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Replan
 from . import nav, nav_control
+from .action_cell_backoff import attempt_cell_action
 from .base import failure, rec
+from .batch_dig import FAST_DIG_REACH
 from .camp_plan import is_protected_cell
 from .escape import escape_water_to_shore
 from .furnace_lease import has_active_furnace_lease
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
 from .mining import CARDINALS, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from .observations import fire_landing_blocked, observe_block
-from .sightline import block_cell, can_reach_block, eye_to_block_dist
-from .terrain_scan import OCCLUDED, section_block, section_names, terrain_block, terrain_blocks
+from .sightline import block_cell, can_reach_block, eye_to_block_dist, sight_envelope
+from .terrain_scan import OCCLUDED, WATERLOGGABLE_OR_SNOW_PROPS, section_block, section_names, terrain_block, terrain_blocks
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -31,6 +33,31 @@ _STOP = ("hurt", "death")
 _STEP_RANGE = 3.05
 _CLIMB_APPROACH_RANGE = 6.5
 _CLIMB_RANGE = 7.5
+DIRECT_SEGMENT_RETRY_RANGE = 16.0
+_MANGROVE_ROOTS = frozenset({"mangrove_roots", "muddy_mangrove_roots"})
+_WOOD_STANCE_SUPPORT = nav._HOP_SUPPORT | _MANGROVE_ROOTS
+_WOOD_STANCE_OFFSETS = tuple((dx, dz) for dx in range(-2, 3) for dz in range(-2, 3) if dx or dz)
+
+
+def within_dry_segment_retry(st, dest):
+    """Cheap grounded, dry starting pose and three-dimensional range check."""
+    origin = st.get("pos")
+    return (st.get("on_ground") is True and not nav._wet(st) and origin is not None
+            and abs(dest[1] - origin[1]) <= 6 and math.dist(origin, dest) <= DIRECT_SEGMENT_RETRY_RANGE)
+
+
+def _dry_retry_corridor(ex, state, st, dest):
+    if not hasattr(ex.client, "find_blocks"):
+        return False
+    from ..loop.wood_migration import Waterline
+
+    dim = str(st.get("dimension") or "overworld")
+    return Waterline(ex, state, dim, radius=math.ceil(DIRECT_SEGMENT_RETRY_RANGE) + 1).toward(st["pos"], dest) is None
+
+
+def allow_near_dry_segment_retry(ex, state, st, dest):
+    """Opt in only from dry ground and without observed open water between the endpoints."""
+    return within_dry_segment_retry(st, dest) and _dry_retry_corridor(ex, state, st, dest)
 
 
 def reach_hint(state, target, *, target_block=None, known_stairs=None) -> Literal["ok", "too_high", "too_low", "wet"]:
@@ -72,14 +99,67 @@ def _read_receipts(state, ex, cells):
 
 
 def log_base_stance(ex, state, log, *, protected):
-    """Find dry footing beside the lowest reachable part of an observed trunk column."""
-    x, y, z = block_cell(log)
+    """Find safe footing with a cuttable view of the observed trunk or its lower base."""
+    x, y, z = target = block_cell(log)
     dim = str(state.st.get("dimension") or "overworld")
     cur = state.pos
-    candidates = [(x + dx, y + dy, z + dz) for dy in (0, -1, -2, 1, -3)
-                  for dx, dz in CARDINALS if not protected((x + dx, y + dy, z + dz))]
-    candidates.sort(key=lambda c: (abs(y - c[1]) > 2, abs(c[1] - cur[1]) > 2, math.dist(cur, _center(c))))
-    return nav._stand_waypoint(ex, state, dim, candidates, reason="批量核验木材目标旁的站位和承重")
+    reason = "批量核验木材目标旁的站位和承重"
+    cache = voxel_cache_for(state)
+    column = [(x, y - drop, z) for drop in range(7)]
+    blocks = terrain_blocks(ex.client, column, dimension=dim, cache=cache, reason="批量核验目标下方的树干列")
+    name = bare(blocks[target].get("name"))
+    if not name:
+        return None
+    if not nav.is_resource_wood(name):
+        # move_or_fallback also uses this for generic solid targets.
+        candidates = [(x + dx, y + dy, z + dz) for dy in (0, -1, -2, 1, -3)
+                      for dx, dz in CARDINALS if not protected((x + dx, y + dy, z + dz))]
+        candidates.sort(key=lambda c: (abs(y - c[1]) > 2, abs(c[1] - cur[1]) > 2, math.dist(cur, _center(c))))
+        return nav._stand_waypoint(ex, state, dim, candidates, reason=reason)
+
+    base = target
+    for cell in column[1:]:
+        if not bare(blocks[cell].get("name")).endswith("_log") or protected(cell):
+            break
+        base = cell
+    base_y = base[1]
+    targets = (target, base) if base != target else (target,)
+    # Below the first two layers, keep probing two more for mud or dry root tops
+    # under a mangrove arch. The cut target remains the log, never a root.
+    reachable = {}
+    for dy in (0, -1, -2, -3, -4, 1):
+        for dx, dz in _WOOD_STANCE_OFFSETS:
+            cell = (x + dx, base_y + dy, z + dz)
+            stance = _center(cell)
+            cuts = tuple(cut for cut in targets if eye_to_block_dist(stance, cut) <= FAST_DIG_REACH)
+            if cuts and not protected(cell):
+                reachable[cell] = cuts
+    candidates = sorted(reachable, key=lambda c: (
+        max(abs(x - c[0]), abs(z - c[2])) == 2, abs(base_y - c[1]) > 2, math.dist(cur, _center(c)),
+    ))
+    names = nav._stance_sections(ex, dim, candidates, reason=reason)
+    while candidates:
+        stance = nav._stand_waypoint(ex, state, dim, candidates, support=_WOOD_STANCE_SUPPORT,
+                                     names=names, reason=reason)
+        if stance is None:
+            return None
+        cell = block_cell(stance)
+        for cut in reachable[cell]:
+            missing = [p for p in sight_envelope(stance, cut) if p not in blocks]
+            blocks.update(terrain_blocks(ex.client, missing, dimension=dim, cache=cache,
+                                         reason="批量核验站位到原木的视线"))
+            if can_reach_block(ex, stance, cut, reach=FAST_DIG_REACH, passable=_OPEN, cache=blocks):
+                if cut != target or not -3 <= cell[1] - y <= 1:
+                    card_hit("C-533", "下探原木基部或更低站位后确认可砍")
+                if abs(x - cell[0]) + abs(z - cell[2]) > 1:
+                    card_hit("C-533", "扩展至斜向或第二圈后确认可砍站位")
+                floor = terrain_block(ex.client, (cell[0], cell[1] - 1, cell[2]), dimension=dim, cache=cache,
+                                      names=names, reason=reason, opaque=False)
+                if bare(floor.get("name")) in _MANGROVE_ROOTS:
+                    card_hit("C-533", "确认干燥红树林根顶可站且能砍到原木")
+                return stance
+        candidates = candidates[candidates.index(cell) + 1:]
+    return None
 
 
 def known_stair_route(state, target):
@@ -738,11 +818,18 @@ def _descending(ex, state, dest, arrived, check, allow_edits, deadline):
 
 def move_or_fallback(
     ex, state, target, *, purpose, rng=1, timeout=None, allow_edits=True, reached=None, move_fields=None,
-    allow_direct_after_segments=False, prefer_segmented_ascent=False,
+    allow_direct_after_segments=False, prefer_segmented_ascent=False, shore_on_wet=True, track_move_cells=False,
+    deadline: float | None = None, max_direct_dy: float | None = None,
+    on_near_retry=None, near_direct_only=False,
 ):
-    """One bounded approach. Callers own candidate switching, resource identity and hang-up."""
+    """One bounded approach; an explicit deadline is shared by all recovery stages.
+
+    near_direct_only limits the opt-in and checks for open water before the retry.
+    on_near_retry reports an attempted bounded direct move, not eligibility for one.
+    """
     cell = block_cell(target)
     move_fields = move_fields or {}
+    segmented_options = {"track_move_cells": True} if track_move_cells else {}
     dest = tuple(v + 0.5 if i != 1 and v == cell[i] else v for i, v in enumerate(target))
     scope, hp, hurt, epoch = state.world_scope(), state.hp, state.last_hurt_at, ex._preempt_epoch
 
@@ -756,6 +843,9 @@ def move_or_fallback(
 
     def arrived(st):
         return _fits(st["pos"], dest, rng) and (reached is None or reached(st))
+
+    def direct_grade_ok(st):
+        return max_direct_dy is None or abs(dest[1] - st["pos"][1]) <= max_direct_dy
 
     def fallback_result(st, goal):
         if goal != dest and not _fits(st["pos"], goal, 0.4):
@@ -788,7 +878,7 @@ def move_or_fallback(
         start = monotonic()
         card_hit("C-381", "涉水起点交给已有限步登岸，不发长距寻路")
         landed = hasattr(ex.client, "find_blocks") and (yield from nav.escape_water_to_dry_shore(ex, state))
-        if allow_edits and not landed:
+        if allow_edits and not landed and (deadline is None or monotonic() < deadline):
             landed = yield from escape_water_to_shore(ex, state, max_steps=3)
         st = check()
         ok = landed and nav_control.on_dry_ground(ex, st)
@@ -805,11 +895,15 @@ def move_or_fallback(
         return err
 
     start = monotonic()
+    if deadline is not None and start >= deadline:
+        return failed(unreachable("接近目标耗尽时间预算"))
     st = check()
     wet_start = nav._wet(st)
     shore_attempted = False
     err = None
-    if wet_start and not (yield from shore()):
+    if wet_start and (not shore_on_wet or not (yield from shore())):
+        if not shore_on_wet:
+            card_hit("C-435", "涉水起点交给调用方处理，不启动自动登岸")
         err = unreachable("未登上干岸")
     st = check()
     if err is not None:
@@ -832,23 +926,33 @@ def move_or_fallback(
     distance = math.dist(st["pos"], dest)
     budget = min(24.0, timeout if timeout is not None else max(6.0, 4.0 + distance / 1.8))
     began = monotonic()
+    path_deadline = began + budget if deadline is None else min(deadline, began + budget)
+    if path_deadline <= began:
+        return failed(unreachable("接近目标耗尽时间预算"))
     result = {}
     long_move = distance > 12
     dy = dest[1] - st["pos"][1]
     steep_segment = not long_move and ((hint == "too_low" and dy < -6) or (hint == "too_high" and dy > 6))
+    if near_direct_only and allow_direct_after_segments:
+        allow_direct_after_segments = within_dry_segment_retry(st, dest)
     step_rise = cell[1] - block_cell(st["pos"])[1]
-    local_high = (not steep_segment and hint == "too_high" and step_rise <= 6
-                  and nav_control.available(ex))
+    manual_ascent = (not steep_segment and hint == "too_high" and step_rise <= 6
+                     and nav_control.available(ex))
+    local_high = not long_move and manual_ascent
     segment_needed = long_move or steep_segment or (hint != "ok" and distance > 6 and abs(dy) <= 6)
     short_ascent = (prefer_segmented_ascent and hint == "too_high" and step_rise <= 6
                     and not long_move and st.get("on_ground") is True)
-    segmented = short_ascent or (segment_needed and not local_high)
+    direct_grade = direct_grade_ok(st)
+    segmented = short_ascent or (segment_needed and not local_high) or not direct_grade
     if local_high and not segmented and segment_needed:
         card_hit("C-405", "目标高差可局部爬升，跳过对高处终点的分段寻路")
+    elif long_move and manual_ascent:
+        card_hit("C-692", "远距高差目标不走局部爬升，改用远距分段寻路")
     try_pathfinder = segmented or hint == "ok" or known
+    bounded_retry = False
     if try_pathfinder:
         try:
-            remaining = budget
+            remaining = budget if deadline is None else path_deadline - began
             if segmented:
                 if short_ascent:
                     max_hops = 4
@@ -864,31 +968,60 @@ def move_or_fallback(
                         ex, state, dest, rng=rng, max_hops=max_hops, hop_timeout=min(8.0, budget),
                         # A full-length hop samples past the first usable treads of a steep stair.
                         max_hop=4.0 if short_ascent else 10.0,
-                        deadline=began + budget,
+                        deadline=path_deadline,
                         grade=(-6, 6) if known and not steep_segment else (-3, 2),
-                        shore_on_wet=False, reached=reached,
+                        shore_on_wet=False, reached=reached, **segmented_options,
                     )
                     result = {"pos": segment_status["pos"]}
                 except nav.NavRouteBlocked as exc:
                     _reported_failure(exc, _ROUTE_ERRORS)
                     legacy_direct = (not steep_segment and isinstance(exc, nav.NoObservedWaypoint)
                                      and (hint == "ok" or known))
-                    # Preserve local terrain recovery and callers' candidate limits when the route is unproven.
-                    long_retry = long_move and (known or allow_direct_after_segments
-                                                or isinstance(exc, nav.SegmentedRouteLimit))
-                    if (not (legacy_direct or long_retry) or wet_start or isinstance(exc, nav.UnsafeSegmentedRoute)
-                            or failure(exc)[0] == "unreachable_recent"):
+                    near_retry = (not legacy_direct and allow_direct_after_segments
+                                  and distance <= DIRECT_SEGMENT_RETRY_RANGE
+                                  and isinstance(exc, (nav.NoObservedWaypoint, nav.SegmentedRouteLimit)))
+                    # Keep the established long lease and known-stair recovery outside the new near retry.
+                    long_retry = long_move and (known or isinstance(exc, nav.SegmentedRouteLimit)
+                                                or (allow_direct_after_segments and distance > DIRECT_SEGMENT_RETRY_RANGE))
+                    if (not direct_grade or not (legacy_direct or near_retry or long_retry) or wet_start
+                            or isinstance(exc, nav.UnsafeSegmentedRoute) or failure(exc)[0] == "unreachable_recent"):
                         raise
                     retry_st = check()
-                    remaining = began + budget - monotonic()
-                    if remaining <= 0 or nav._wet(retry_st):
+                    if nav._wet(retry_st) or not direct_grade_ok(retry_st):
                         raise
-                    if not legacy_direct:
+                    if near_retry:
+                        if (steep_segment or not within_dry_segment_retry(retry_st, dest)
+                                or nav.is_hop_cluster_blocked(state, cell, dimension=dim)
+                                or (near_direct_only and not _dry_retry_corridor(ex, state, retry_st, dest))):
+                            raise
+                        blocks = terrain_blocks(
+                            ex.client, nav._hop_stance(cell), cache=voxel_cache_for(state), dimension=dim,
+                            reason="近距直达重试核验目标脚格、头格和承重无流体",
+                            need_props=WATERLOGGABLE_OR_SNOW_PROPS, opaque=rng >= 1,
+                        )
+                        if (any(nav._wet_block(block) or bare(block.get("name")) in
+                                ("", "void_air", "lava", "flowing_lava") for block in blocks.values())
+                                or (rng < 1 and not nav._dry_stance(blocks, cell))):
+                            raise
+                    remaining = path_deadline - monotonic()
+                    if remaining <= 0:
+                        raise
+                    if long_retry and (steep_segment or abs(dest[1] - retry_st["pos"][1]) > 6):
+                        card_hit("C-927", "远距分段受阻且高差超限，保留分段失败，不直达")
+                        raise
+                    if remaining > 10.0:
+                        remaining = 10.0
+                        card_hit("C-927", "分段受阻后的网关直达超时缩至十秒")
+                    bounded_retry = near_retry
+                    if not legacy_direct and not bounded_retry:
                         card_hit("C-409", "干地分段受阻且尚有时间，改走一次网关直达")
                     segmented = False
             if not segmented:
-                result = ex.move_to(pos=list(target), rng=rng, timeout=remaining, retries=0,
-                                    stop_on=_STOP, avoid_recent_stalls=True)
+                def move():
+                    return ex.move_to(pos=list(target), rng=rng, timeout=remaining, retries=0,
+                                      stop_on=_STOP, avoid_recent_stalls=True)
+
+                result = attempt_cell_action(state, "move_to", cell, move) if track_move_cells else move()
                 yield rec("move_to", result, pos=list(target), **move_fields)
                 _checked(result)
         except Replan as exc:
@@ -896,8 +1029,17 @@ def move_or_fallback(
             code, _ = failure(exc)
             if code == "unreachable_recent":
                 card_hit("C-404", "已冷却寻路未发请求，继续检查近场恢复")
+            if bounded_retry and code != "unreachable_recent":
+                card_hit("C-807", "干地近距分段受阻，已尝试一次有界网关直达")
+                if on_near_retry is not None:
+                    on_near_retry()
             if not isinstance(exc, nav.NavRouteBlocked):
                 yield rec("move_to", pos=list(target), error_code=code, error_msg=str(exc), **move_fields)
+        else:
+            if bounded_retry:
+                card_hit("C-807", "干地近距分段受阻，已尝试一次有界网关直达")
+                if on_near_retry is not None:
+                    on_near_retry()
         st = settled(check())
         ok = (err is None and st.get("on_ground") is not False and not nav._wet(st)
               and (_fits(st["pos"], dest, rng) or (reached is not None and reached(st))))
@@ -949,6 +1091,10 @@ def move_or_fallback(
             if stage == "descend" and not (dy <= -2 and horizontal <= 7 and (not long_move or dy >= -6)):
                 continue
             began = monotonic()
+            if deadline is not None and began >= deadline:
+                break
+            stage_deadline = min(deadline, began + budget) if deadline is not None else began + budget
+            stairs_deadline = min(deadline, began + 20.0) if deadline is not None else began + 20.0
             try:
                 if stage == "climb_approach":
                     card_hit("C-405", "高差目标超出手动爬升范围，先向已观察的干燥路点分段近接")
@@ -965,26 +1111,27 @@ def move_or_fallback(
                     try:
                         yield from nav.move_segmented(
                             ex, state, goal, rng=0, max_hop=6, max_hops=3, hop_timeout=min(6, budget),
-                            deadline=began + budget, grade=(-3, 2), shore_on_wet=False, reached=in_climb_range,
+                            deadline=stage_deadline, grade=(-3, 2), shore_on_wet=False, reached=in_climb_range,
+                            **segmented_options,
                         )
                     except nav.NoObservedWaypoint:
-                        if not (yield from _short_climb_approach(ex, state, goal, check, began + budget)):
+                        if not (yield from _short_climb_approach(ex, state, goal, check, stage_deadline)):
                             raise
                 elif stage == "step":
                     yield from _step_approach(ex, state, goal, check, allow_edits, arrived=arrived,
-                                              deadline=began + budget)
+                                              deadline=stage_deadline)
                 elif stage == "ascend":
                     if dy == 1 and nav_control.available(ex):
                         card_hit("C-405", "短控未到达，允许手动上一个台阶")
                     if horizontal > _CLIMB_APPROACH_RANGE:
                         card_hit("C-423", "水平距超过旧门槛，进入放宽后的手动登阶")
-                    yield from _ascending(ex, state, goal, arrived, check, allow_edits, began + 20.0, st=st)
+                    yield from _ascending(ex, state, goal, arrived, check, allow_edits, stairs_deadline, st=st)
                 else:
                     if dy >= -3:
                         card_hit("C-405", "两到三格浅高差进入逐格下坡兜底")
                     elif dy < -6:
                         card_hit("C-410", "近场深落差进入最多六步的逐格下坡兜底")
-                    yield from _descending(ex, state, goal, arrived, check, allow_edits, began + 20.0)
+                    yield from _descending(ex, state, goal, arrived, check, allow_edits, stairs_deadline)
                 reason = "position_not_reached"
             except Replan as exc:
                 stage_error = _reported_failure(exc, _EDIT_ERRORS)
@@ -1004,15 +1151,18 @@ def move_or_fallback(
                 if stage == "step":
                     card_hit("C-381", "寻路失败后短控到达已确认落点")
                 return fallback_result(st, goal)
-    if not shore_attempted and nav._wet(state.st):
-        if (yield from shore()) and _fits(state.pos, dest, rng):
+    if not shore_attempted and nav._wet(state.st) and (deadline is None or monotonic() < deadline):
+        if not shore_on_wet:
+            card_hit("C-435", "近接误入水后交给调用方处理，不启动自动登岸")
+        elif (yield from shore()) and _fits(state.pos, dest, rng):
             return {"ok": True, "pos": state.pos}
     if err is None:
         err = unreachable("未确认到达安全落脚点")
-    elif isinstance(err, nav.SegmentedRouteLimit):
-        # Preserve the specific limit for lease pickup, without changing the public failure code.
-        err.__cause__ = ApiError("unreachable", str(err))
     elif isinstance(err, nav.NavRouteBlocked) and failure(err)[0] not in _ROUTE_ERRORS:
-        err = unreachable(str(err))
+        if isinstance(err, (nav.SegmentedRouteLimit, nav.NoObservedWaypoint)):
+            # Preserve the route subtype for callers while retaining the public failure code.
+            err.__cause__ = ApiError("unreachable", str(err))
+        else:
+            err = unreachable(str(err))
     event("unreachable", False, start, str(err))
     return failed(err)

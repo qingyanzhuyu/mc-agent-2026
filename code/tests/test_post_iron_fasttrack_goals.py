@@ -2,9 +2,10 @@
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.bed_dispatch import choose_spawn_bed_priority
 from mcagent.loop.goals import GOAL_MAP, is_goal_achieved, rank_actionable_goals, survival_readiness_multiplier
-from mcagent.loop.policy import RulePlanner
-from mcagent.planner.objective import collect_objective_candidates
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.planner.objective import Objective, collect_objective_candidates
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
@@ -14,6 +15,13 @@ _SMELTED = "minecraft:story/smelt_iron"
 _IRON_TOOLS = "minecraft:story/iron_tools"
 _SPARE_PICKS = {"iron_pickaxe": 1, "diamond_pickaxe": 1}
 _ARMOR = GOAL_MAP["obtain_armor"]
+_DIAMOND_PREP = "prep_diamond_pickaxe"
+_NATURAL_SUPPLIES = {
+    "wax_on": {"honeycomb": 1, "copper_block": 1},
+    "safely_harvest_honey": {"glass_bottle": 1, "campfire": 1},
+    "tadpole_in_a_bucket": {"bucket": 1},
+}
+_NATURAL_COMPLETED = (_SMELTED, _IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear")
 
 
 class PostIronFastTrackTests(unittest.TestCase):
@@ -38,6 +46,7 @@ class PostIronFastTrackTests(unittest.TestCase):
             def session(self):
                 ex, state = super().session()
                 if fish_nearby:
+                    memo_for(state).record_station("crafting_table", (1, 64, 0))
                     memo_for(state).record_objective_entities(state.world_scope(), [
                         dict(id=1, name="cod", type="other", pos=[2, 64, 0], health=3),
                     ])
@@ -119,39 +128,72 @@ class PostIronFastTrackTests(unittest.TestCase):
                 _, state = self.world({item: 1}).session()
                 self.assertEqual(is_goal_achieved(_ARMOR, state), achieved)
 
-    def test_funded_pickaxe_crafts_before_shield_and_leaves_spare_pick_reserve(self):
+    def test_funded_pickaxe_crafts_before_shield(self):
         planner = self.planner("iron_tools", "deflect_arrow")
         ingredients = {"iron_ingot": 1, "oak_planks": 6}
-        world = self.world({**ingredients, "iron_ingot": 7, "raw_iron": 3, "coal": 1, "stick": 2})
+        world = self.world(
+            {**ingredients, "iron_ingot": 7, "raw_iron": 3, "coal": 1, "stick": 2},
+            nearest_hostile={"name": "skeleton", "dist": 5},
+        )
         state = self.craft(planner, world, "iron_pickaxe", {"iron_ingot": 3, "stick": 2})
         self.assertEqual(state.count("iron_ingot"), 4)
         state = self.craft(planner, world, "shield", ingredients)
         self.assertEqual(state.count("iron_ingot"), 3)
-        state.set_status({**state.snapshot(), "nearest_hostile": {"name": "skeleton", "dist": 5}})
         self.assert_next_skill(planner, state, "deflect_skeleton_arrow")
 
-    def test_resmelts_for_missing_gear_with_a_furnace_after_iron_advancement(self):
-        for goal, stock, count in (("deflect_arrow", 0, 1), ("tactical_fishing", 2, 3)):
-            with self.subTest(goal=goal):
-                planner = self.planner(goal)
-                picks = _SPARE_PICKS if goal == "tactical_fishing" else {}
-                _, state = self.world(
-                    {**picks, "iron_ingot": stock, "raw_iron": 3, "oak_planks": 6, "furnace": 1},
-                    fish_nearby=goal == "tactical_fishing",
-                ).session()
-                skill = self.assert_next_skill(planner, state, "smelt_iron")
-                self.assertEqual(skill.args["count"], count)
+    def test_resmelts_for_missing_shield_after_iron_advancement(self):
+        planner = self.planner("deflect_arrow")
+        _, state = self.world(
+            {"raw_iron": 3, "oak_planks": 6, "furnace": 1}, nearest_hostile={"name": "skeleton", "dist": 5},
+        ).session()
+        skill = self.assert_next_skill(planner, state, "smelt_iron")
+        self.assertEqual(skill.args["count"], 1)
 
-    def test_three_ingots_craft_bucket_then_empty_bucket_enables_fishing(self):
+    def test_fishing_uses_surplus_without_dispatching_iron_or_bucket_prep(self):
         planner = self.planner("tactical_fishing", completed=(_IRON_TOOLS,))
-        ingredients = {"iron_ingot": 3}
-        world = self.world({**ingredients, **_SPARE_PICKS}, fish_nearby=True)
-        state = self.craft(planner, world, "bucket", ingredients)
-        self.assertEqual(state.count("iron_ingot"), 0)
-        skill = self.assert_next_skill(planner, state, "catch_aquatic_mob")
-        self.assertEqual(skill.args["target"], "fish")
+        for ingots in (2, 3):
+            with self.subTest(ingots=ingots):
+                _, state = self.world(
+                    {**_SPARE_PICKS, "iron_ingot": ingots, "raw_iron": 3, "furnace": 1}, fish_nearby=True,
+                ).session()
+                if ingots == 2:
+                    self.assertIsNone(planner.expand_objective_skill(state)[0])
+                else:
+                    skill = self.assert_next_skill(planner, state, "catch_aquatic_mob")
+                    self.assertEqual(skill.args["target"], "fish")
 
-    def test_bucket_waits_for_a_spare_pick_even_with_surplus_ingots(self):
+    def test_spawn_bed_yields_only_to_a_ready_selected_fishing_goal(self):
+        gid = "tactical_fishing"
+        rules = self.planner(gid, completed=(_IRON_TOOLS,)).for_objective(gid)
+        rules.min_verified = "offline"  # Include the routine bed skill.
+        items = {**_SPARE_PICKS, "bucket": 1, "white_bed": 1}
+        _, state = self.world(items, fish_nearby=True).session()
+        self.assertIsNone(choose_spawn_bed_priority(rules, state))
+
+        memo_for(state).record_objective_entities(state.world_scope(), [
+            dict(id=1, name="cod", type="other", pos=[21, 64, 0], health=3),
+        ])
+        self.assertEqual(choose_spawn_bed_priority(rules, state).skill.name, "bind_spawn_bed")
+
+        _, state = self.world(items, fish_nearby=True).session()
+        rules.completed_advancements.update(GOAL_MAP[gid].done_advancements)
+        self.assertEqual(choose_spawn_bed_priority(rules, state).skill.name, "bind_spawn_bed")
+
+    def test_campaign_executes_selected_fish_before_routine_bed_binding(self):
+        gid = "tactical_fishing"
+        planner = CampaignPlanner(ledger=(GOAL_MAP["smelt_iron"], GOAL_MAP[gid]))
+        planner.rules.completed_advancements.update((_SMELTED, _IRON_TOOLS))
+        planner.set_objective(Objective(gid, 120))
+        _, state = self.world({
+            **_SPARE_PICKS, "bucket": 1, "white_bed": 1, "cooked_beef": 6,
+        }, fish_nearby=True).session()
+
+        decision = planner.select(state, [])
+
+        self.assertIsNotNone(decision.skill, decision.reason)
+        self.assertEqual((decision.skill.name, decision.skill.args["target"]), ("catch_aquatic_mob", "fish"))
+
+    def test_fishing_preserves_iron_for_first_pick_and_spare(self):
         planner = self.planner("iron_tools", "tactical_fishing")
         _, state = self.world({"iron_ingot": 3, "stick": 2}).session()
         ranked = rank_actionable_goals(
@@ -162,12 +204,11 @@ class PostIronFastTrackTests(unittest.TestCase):
         self.assertEqual(skill.args["item"], "iron_pickaxe")
 
         planner = self.planner("tactical_fishing")
-        for items in ({}, {"iron_pickaxe": 1}):
-            _, surplus = self.world({"iron_ingot": 6, **items}, fish_nearby=True).session()
+        for stock in ({"iron_ingot": 6}, {"iron_pickaxe": 1, "iron_ingot": 5}):
+            _, surplus = self.world(stock, fish_nearby=True).session()
             self.assertIsNone(planner.expand_objective_skill(surplus)[0])
-        _, surplus = self.world({"iron_ingot": 3, **_SPARE_PICKS}, fish_nearby=True).session()
-        skill = self.assert_next_skill(planner, surplus, "craft_iron_gear")
-        self.assertEqual(skill.args["item"], "bucket")
+        _, surplus = self.world({"iron_ingot": 6, "iron_pickaxe": 1}, fish_nearby=True).session()
+        self.assert_next_skill(planner, surplus, "catch_aquatic_mob")
 
     def test_either_bucket_enables_fishing_after_the_funded_pickaxe(self):
         goal = GOAL_MAP["tactical_fishing"]
@@ -177,14 +218,129 @@ class PostIronFastTrackTests(unittest.TestCase):
                 _, state = self.world({"iron_ingot": 3, "stick": 2, item: 1}, fish_nearby=True).session()
                 craft = self.assert_next_skill(planner, state, "craft_iron_gear")
                 self.assertEqual(craft.args["item"], "iron_pickaxe")
-                for tools in ({}, {"iron_pickaxe": 1}):
-                    _, state = self.world({item: 1, **tools}, fish_nearby=True).session()
-                    self.assert_next_skill(planner, state, "catch_aquatic_mob")
-                    self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 2.5)
-                    step, = rank_actionable_goals(state, (goal,))
-                    self.assertEqual(step.path_cost, 50.0)
+                _, state = self.world({item: 1, "iron_pickaxe": 1}, fish_nearby=True).session()
+                self.assert_next_skill(planner, state, "catch_aquatic_mob")
+                self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 2.5)
+                step, = rank_actionable_goals(state, (goal,))
+                self.assertEqual(step.path_cost, 50.0)
         _, state = self.world({"iron_ingot": 3, "stick": 2}).session()
         self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 1.0)
+
+    def natural_world(self, goal, *, supplies=None, nest=(20, 64, 0), tadpole_pos=(16.5, 64, 0.5),
+                      tadpole_health=None, **status):
+        _, state = self.world({
+            "iron_pickaxe": 1, "diamond": 3, "stick": 2, "shield": 1, "cooked_beef": 6,
+            **(_NATURAL_SUPPLIES[goal] if supplies is None else supplies),
+        }, **status).session()
+        memo = memo_for(state)
+        if goal == "safely_harvest_honey" and nest is not None:
+            memo.record_landmark("bee_nest", nest)
+        if goal == "tadpole_in_a_bucket" and tadpole_pos is not None:
+            memo.record_objective_entities(state.world_scope(), [
+                dict(name="tadpole", id=1, pos=tadpole_pos, health=tadpole_health),
+            ])
+        return state, memo
+
+    def natural_ledger(self, goal):
+        return tuple(GOAL_MAP[gid] for gid in
+                     ("prep_wood", "smelt_iron", "iron_tools", "mine_diamond", "shiny_gear", _DIAMOND_PREP, goal))
+
+    def assert_natural_rank(self, goal, state, *, first=None, completed=_NATURAL_COMPLETED):
+        ranked = rank_actionable_goals(state, self.natural_ledger(goal), completed_advs=completed)
+        self.assertEqual(ranked[0].root_goal.id, first or goal)
+        self.assertEqual(ranked[0].step_goal.id, first or goal)
+        return ranked
+
+    def test_ready_natural_opportunities_outrank_diamond_prep(self):
+        for goal in _NATURAL_SUPPLIES:
+            with self.subTest(goal=goal):
+                state, memo = self.natural_world(goal)
+                memo.record_station("crafting_table", (1, 64, 0))
+                self.assert_natural_rank(goal, state)
+                candidates, _ = collect_objective_candidates(
+                    state, ledger=self.natural_ledger(goal), completed_advs=_NATURAL_COMPLETED, min_verified="live",
+                )
+                self.assertEqual(candidates[0].goal_id, goal)
+                self.assertIn(_DIAMOND_PREP, {c.goal_id for c in candidates})
+                ranked = self.assert_natural_rank(
+                    goal, state, first=_DIAMOND_PREP, completed=(*_NATURAL_COMPLETED, f"minecraft:husbandry/{goal}"),
+                )
+                self.assertNotIn(goal, {step.root_goal.id for step in ranked})
+
+    def test_natural_opportunities_require_safe_daylight_surface(self):
+        for goal in _NATURAL_SUPPLIES:
+            for status in (
+                {"is_day": False}, {"is_day": True, "time_of_day": 12600},
+                {"health": 11.9}, {"nearest_hostile": {"name": "zombie", "dist": 7}},
+                {"in_water": True}, {"dimension": "the_nether"},
+            ):
+                with self.subTest(goal=goal, status=status):
+                    state, _ = self.natural_world(goal, **status)
+                    self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+            with self.subTest(goal=goal, site="mine"):
+                state, memo = self.natural_world(goal)
+                memo.set_mine_shaft((-4, 68, 0), lowest_y=64, lowest_pos=(0, 64, 0))
+                self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+            with self.subTest(goal=goal, site="sealed"):
+                state, _ = self.natural_world(goal)
+                state.set_sealed_shelter({"pos": [0, 64, 0], "dim": "overworld"})
+                self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+
+    def test_natural_opportunities_do_not_preempt_for_missing_materials(self):
+        for goal, supplies in (
+            ("wax_on", {"honeycomb": 1, "raw_copper": 9}),
+            ("wax_on", {"copper_block": 1, "shears": 1}),
+            ("wax_on", {"honeycomb": 1, "copper_ingot": 9}),
+            ("safely_harvest_honey", {"glass": 3, "campfire": 1}),
+            ("safely_harvest_honey", {"glass_bottle": 1, "coal": 1, "oak_log": 3, "stick": 3}),
+            ("safely_harvest_honey", {"glass_bottle": 1, "coal": 1, "oak_log": 4, "stick": 3}),
+            ("tadpole_in_a_bucket", {"iron_ingot": 3}),
+        ):
+            with self.subTest(goal=goal, supplies=supplies):
+                state, _ = self.natural_world(goal, supplies=supplies)
+                self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+        for goal, supplies in (
+            ("wax_on", {"honeycomb": 1, "copper_ingot": 9, "oak_planks": 4}),
+            ("safely_harvest_honey", {"glass_bottle": 1, "charcoal": 1, "oak_log": 3, "stick": 3, "crafting_table": 1}),
+            ("safely_harvest_honey", {"glass_bottle": 1, "charcoal": 1, "oak_log": 3, "stick": 3, "oak_planks": 16}),
+            ("tadpole_in_a_bucket", {"water_bucket": 1}),
+        ):
+            with self.subTest(goal=goal, supplies=supplies):
+                state, _ = self.natural_world(goal, supplies=supplies)
+                self.assert_natural_rank(goal, state)
+
+    def test_honey_requires_nearby_nest_outside_both_cooldowns(self):
+        goal = "safely_harvest_honey"
+        for nest in (None, (33, 64, 0), (20, 73, 0)):
+            with self.subTest(nest=nest):
+                state, _ = self.natural_world(goal, nest=nest)
+                self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+        state, memo = self.natural_world(goal)
+        with patch.object(memo, "_clock", return_value=100.0) as clock:
+            nest = (20, 64, 0)
+            memo.mark_unreachable(nest, category="landmark", cooldown_s=10)
+            memo.record_blocked_region("nest_campfire:overworld", nest, ttl_s=20)
+            self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+            clock.return_value += 11
+            self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+            clock.return_value += 10
+            self.assert_natural_rank(goal, state)
+
+    def test_tadpole_requires_recent_live_entity_not_a_swamp_or_old_sighting(self):
+        goal = "tadpole_in_a_bucket"
+        for pos, health in ((None, None), ((16.5, 64, 0.5), 0), ((20.5, 78, 0.5), 6)):
+            with self.subTest(pos=pos, health=health):
+                state, memo = self.natural_world(goal, tadpole_pos=pos, tadpole_health=health)
+                memo.record_landmark("swamp", (6, 64, 0))
+                self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+        state, memo = self.natural_world(goal)
+        with patch.object(memo, "_clock", return_value=100.0) as clock:
+            memo.record_objective_entities(state.world_scope(), [
+                dict(name="tadpole", id=2, pos=(16.5, 64, 0.5), health=6),
+            ])
+            self.assert_natural_rank(goal, state)
+            clock.return_value += 30
+            self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
 
     def test_affordable_shield_readiness_without_iron_pickaxe(self):
         goal = GOAL_MAP["deflect_arrow"]

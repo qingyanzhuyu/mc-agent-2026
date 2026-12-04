@@ -1,20 +1,31 @@
 """给现场磁石绑定普通指南针，分别复核绑定与进度。"""
 from __future__ import annotations
 
+import math
+import time
 from collections import Counter
+from dataclasses import dataclass
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, failure, rec
 from .enchant import _approach_block, _craft_plan, _inventory_rows, _nearby_blocks, _place_checked, _placement_sites, _site_state
 from .encounter import _completed, _verify_advancement
 from .field import equip_item
+from .furnace import collect_furnace, inspect_furnace, load_furnace
+from .furnace_lease import (
+    EXTENDED_FUEL_BURNS, LOG_TO_PLANK_FUEL, best_fuel_for, has_active_furnace_lease, smelt_seconds_per_item,
+)
 from .interaction import use_item_on
 from .items import bare
+from .mine_return import ensure_crafting_table_ready
+from .recipes import RECIPES, _ingredient_items, craft_recipe, crafting_table_unavailable
 from .registry import register
 from .windows import (
     apply_window_ops, is_storage_window, take_container_item, window_amount, window_section, window_view,
 )
 from .world_memo import memo_for
+from .workstations import reclaim_field_station
 
 
 _ADVANCEMENT = "minecraft:adventure/use_lodestone"
@@ -26,6 +37,8 @@ _CHISELED = "chiseled_stone_bricks"
 _CHISELED_NEEDED = 8
 _STONECUTTER_INPUTS = ("stone_bricks", "stone")
 _CRAFTABLE = {_COMPASS, _STONE, _CHISELED, "stone_brick_slab", "stone_bricks"}
+_FURNACE_COBBLE = 8
+_FUEL_PLANKS = tuple(dict.fromkeys(LOG_TO_PLANK_FUEL.values()))
 
 
 def _remaining_iron_for_lodestone(state) -> int:
@@ -88,7 +101,7 @@ def _stonecutter_ops(mat: str, qty: int, option: int, input_sec: str, output_sec
     ]
 
 
-def cut_chiseled_bricks_at_stonecutter(ex, state, needed: int = _CHISELED_NEEDED):
+def cut_chiseled_bricks_at_stonecutter(ex, state, needed: int = _CHISELED_NEEDED, *, candidates=None):
     """使用附近或背包中的切石机，将石砖/石头 1:1 切成雕纹石砖以节省石材。"""
     deficit = max(0, needed - state.count(_CHISELED))
     if deficit <= 0:
@@ -96,7 +109,9 @@ def cut_chiseled_bricks_at_stonecutter(ex, state, needed: int = _CHISELED_NEEDED
     if state.count("stone") + state.count("stone_bricks") < deficit:
         return False
 
-    candidates = _nearby_blocks(ex, state, (_STONECUTTER,))
+    if candidates is None:
+        candidates = _nearby_blocks(ex, state, (_STONECUTTER,))
+    newly_placed = False
     if candidates:
         sc_pos = yield from _approach_block(ex, state, candidates[0])
     elif state.count(_STONECUTTER) >= 1:
@@ -104,6 +119,7 @@ def cut_chiseled_bricks_at_stonecutter(ex, state, needed: int = _CHISELED_NEEDED
         if not sites:
             return False
         sc_pos = yield from _place_checked(ex, state, _STONECUTTER, sites[0])
+        newly_placed = True
     else:
         return False
 
@@ -171,7 +187,123 @@ def cut_chiseled_bricks_at_stonecutter(ex, state, needed: int = _CHISELED_NEEDED
         if isinstance(receipt, dict) and isinstance(receipt.get("window"), dict):
             view = receipt["window"]
 
+    yield from reclaim_field_station(ex, state, _STONECUTTER, sc_pos, newly_placed=newly_placed)
     return state.count(_CHISELED) >= needed
+
+
+@dataclass(frozen=True)
+class _StoneFuel:
+    item: str
+    count: int
+    materials: tuple[tuple[str, int], ...]
+
+
+def _stone_fuel(state, count, *, min_logs=2):
+    if owned := best_fuel_for(state, count, allow_lava_bucket=False, allow_logs=False):
+        return _StoneFuel(*owned, (owned,))
+
+    best = None
+    if sum(state.count(log) for log in LOG_TO_PLANK_FUEL) >= min_logs:
+        for plank in _FUEL_PLANKS:
+            needed = math.ceil(count / EXTENDED_FUEL_BURNS[plank])
+            present = state.count(plank)
+            recipe = RECIPES[plank]
+            batches = math.ceil((needed - present) / recipe.output)
+            if best is not None and batches >= best[0]:
+                continue
+            inputs = [(plank, present)] if present else []
+            remaining = batches
+            for log in _ingredient_items(recipe.ingredients[0][0]):
+                if take := min(remaining, state.count(log)):
+                    inputs.append((log, take))
+                    remaining -= take
+                if not remaining:
+                    best = (batches, _StoneFuel(plank, needed, tuple(inputs)))
+                    break
+    if best is not None:
+        return best[1]
+    if owned := best_fuel_for(state, count, allow_lava_bucket=False):
+        return _StoneFuel(*owned, (owned,))
+    return None
+
+
+def _can_make_furnace(state, count):
+    return state.count("cobblestone") >= count + _FURNACE_COBBLE
+
+
+def _stone_supply(state, fallback, *, nearby_cutter=False):
+    """Return (cobblestone to fire, fuel, cutter route, craft cutter), or no feasible route."""
+    if not fallback.missing:
+        return None
+    if _remaining_iron_for_lodestone(state) < 1 or state.count(_STONE):
+        return None
+    deficit = max(0, _CHISELED_NEEDED - state.count(_CHISELED))
+    if not deficit:
+        return None
+    cut_short = max(0, deficit - state.count("stone") - state.count("stone_bricks"))
+    have_cutter = nearby_cutter or state.count(_STONECUTTER) > 0
+    plain_short = dict(fallback.missing).get("stone")
+    options = []
+    if have_cutter:
+        options.append((cut_short, True, False))
+    if plain_short is not None and len(fallback.missing) == 1:
+        options.append((plain_short, False, False))
+    if not have_cutter and _remaining_iron_for_lodestone(state) >= 2:
+        options.append((max(0, 3 - state.count("stone"),
+                            3 + deficit - state.count("stone") - state.count("stone_bricks")), True, True))
+    for count, cut, make_cutter in options:
+        if count == 0:
+            return count, None, cut, make_cutter
+        if state.count("cobblestone") >= count and (fuel := _stone_fuel(state, count)):
+            return count, fuel, cut, make_cutter
+    return None
+
+
+def _fire_stone(ex, state, count, fuel, *, table_pos):
+    for candidate in _nearby_blocks(ex, state, ("furnace",)):
+        if has_active_furnace_lease(state, candidate[0]):
+            continue
+        pos = yield from _approach_block(ex, state, candidate)
+        target = {"pos": pos}
+        view = yield from inspect_furnace(ex, target)
+        sections = view["sections"]
+        if all(sections.get(slot) == [] for slot in ("input", "fuel", "output")):
+            newly_placed = False
+            break
+    else:
+        sites = _placement_sites(ex, state)
+        if not sites or (not state.count("furnace") and not _can_make_furnace(state, count)):
+            raise EnvBlocked("8 格内无空闲普通熔炉，且无可就地放置的随身熔炉",
+                             missing_predicate="station_ready:furnace", searched_volume="半径 8 格",
+                             wake_on="chunk_moved")
+        if not state.count("furnace"):
+            yield from craft_recipe(ex, state, "furnace", table_pos=table_pos)
+            card_hit("C-909", "未找到空炉，预留烧石圆石后就地合成临时熔炉")
+            if not (sites := _placement_sites(ex, state)):
+                raise Replan("已合成熔炉，需重新找到承重并有退路的放置格")
+        pos = yield from _place_checked(ex, state, "furnace", sites[0])
+        newly_placed = True
+        target = {"pos": pos}
+        view = yield from inspect_furnace(ex, target)
+
+    card_hit("C-622", "使用普通熔炉将圆石烧成磁石所需石头")
+    yield from load_furnace(ex, state, target, raw_item="cobblestone", raw_count=count,
+                           fuel_item=fuel.item, fuel_count=fuel.count, view=view, output_item="stone")
+    expected_s = int(count * smelt_seconds_per_item("furnace"))
+    for elapsed in range(expected_s + 21):
+        if elapsed >= expected_s and (elapsed - expected_s) % 2 == 0:
+            _site_state(ex, state)
+            view = yield from inspect_furnace(ex, target)
+            if window_amount(view, "output", "stone") >= count:
+                taken = yield from collect_furnace(ex, state, target, item="stone", count=count,
+                                                   view=view, require_empty=True)
+                emptied = not (window_section(taken["view"], "input") or window_section(taken["view"], "fuel"))
+                yield from reclaim_field_station(ex, state, "furnace", pos,
+                                                 newly_placed=newly_placed, furnace_emptied=emptied)
+                return
+        yield rec("wait_lodestone_stone", pos=pos)
+        time.sleep(1)
+    raise Replan(f"熔炉未在观测窗口内烧成 {count} 块石头")
 
 
 def _matching_binding(row, pos=None, dimension=None):
@@ -252,6 +384,11 @@ def _attune(ex, state, pos):
     yield rec("lodestone_advancement_evidence", None, advancement_confirmed=confirmed)
 
 
+def _lodestone_site_blocked(message: str) -> EnvBlocked:
+    return EnvBlocked(message, missing_predicate="station_ready:lodestone",
+                      searched_volume="当前位置四邻放置格及退路", wake_on="chunk_moved")
+
+
 @register
 class AttuneLodestone(Skill):
     name = "attune_lodestone"
@@ -268,20 +405,34 @@ class AttuneLodestone(Skill):
         return ""
 
     @classmethod
+    def materials_ready(cls, state):
+        plan = _craft_plan(state, {_COMPASS: 1, _STONE: 1}, _CRAFTABLE)
+        return not cls.blocked(state) and (not plan.missing or _stone_supply(state, plan) is not None)
+
+    @classmethod
     def material_plan(cls, args, state) -> tuple[tuple[str, int, str], ...]:
         if _bound_count(state.inventory) or cls.blocked(state):
             return ()
         fallback = _craft_plan(state, {_COMPASS: 1, _STONE: 1}, _CRAFTABLE)
         if not fallback.missing:
             return fallback.consumed
-        if state.count(_STONECUTTER) >= 1 and _can_use_stonecutter_materials(state):
+        supply = _stone_supply(state, fallback)
+        if supply is not None:
+            count, fuel, cut, make_cutter = supply
+            cobble_cost = count
+            if count and not state.count("furnace") and _can_make_furnace(state, count):
+                # Budget for a portable furnace if the local search doesn't find an empty one.
+                cobble_cost += _FURNACE_COBBLE
+            if not cut:
+                return (*fallback.consumed, ("cobblestone", cobble_cost, "consume"),
+                        *((item, qty, "consume") for item, qty in fuel.materials))
             compass_consumed = _craft_plan(state, {_COMPASS: 1}, _CRAFTABLE).consumed
             counts: Counter[str] = Counter()
             modes: dict[str, str] = {}
-            for item, count, mode in compass_consumed:
-                counts[item] += count
+            for item, qty, mode in compass_consumed:
+                counts[item] += qty
                 modes[item] = mode
-            counts["iron_ingot"] += 1
+            counts["iron_ingot"] += 1 + make_cutter
             modes["iron_ingot"] = "consume"
             existing_chiseled = state.count(_CHISELED)
             if existing_chiseled > 0:
@@ -294,8 +445,18 @@ class AttuneLodestone(Skill):
                     counts[mat] += take
                     modes[mat] = "consume"
                     deficit -= take
+            if make_cutter:
+                counts["stone"] += min(3, state.count("stone") - counts["stone"])
+                modes["stone"] = "consume"
+            if count:
+                counts["cobblestone"] += cobble_cost
+                modes["cobblestone"] = "consume"
+                for item, qty in fuel.materials:
+                    counts[item] += qty
+                    modes[item] = "consume"
             plan = [(item, count, modes[item]) for item, count in counts.items() if count > 0]
-            plan.append((_STONECUTTER, 1, "borrow"))
+            if not make_cutter:
+                plan.append((_STONECUTTER, 1, "borrow"))
             return tuple(plan)
         return _craft_plan(state, {_COMPASS: 1}, _CRAFTABLE).consumed
 
@@ -315,6 +476,32 @@ class AttuneLodestone(Skill):
         requirements = {_COMPASS: 1}
         if pos is None:
             requirements[_STONE] = 1
+        if pos is None and (fallback := _craft_plan(state, requirements, _CRAFTABLE)).missing:
+            candidates = ()
+            if not state.count(_STONECUTTER) and _remaining_iron_for_lodestone(state) >= 1 and state.count("cobblestone"):
+                candidates = _nearby_blocks(ex, state, (_STONECUTTER,))
+            if (supply := _stone_supply(state, fallback, nearby_cutter=bool(candidates))) is not None:
+                count, _, cut, make_cutter = supply
+                if not _placement_sites(ex, state):
+                    card_hit("C-1043", "制备磁石前无安全放置格，挂起至换区块")
+                    raise _lodestone_site_blocked("制备磁石前需找到承重并有退路的放置格")
+                table_pos = yield from ensure_crafting_table_ready(ex, state, local_only=True)
+                if table_pos is None:
+                    raise crafting_table_unavailable()
+                if count:
+                    # The workbench may have spent planks or converted a log since the preflight.
+                    fuel = _stone_fuel(state, count, min_logs=1)
+                    if fuel is None:
+                        raise Replan(f"备好工作台后，背包燃料不足以烧制 {count} 块石头")
+                    if state.count(fuel.item) < fuel.count:
+                        yield from craft_recipe(ex, state, fuel.item, goal_qty=fuel.count)
+                        card_hit("C-909", "将原木拆成足量木板供临时烧石")
+                    yield from _fire_stone(ex, state, count, fuel, table_pos=table_pos)
+                if make_cutter:
+                    card_hit("C-622", "石材不足以手合雕纹石砖，制作切石机走 1:1 路线")
+                    yield from craft_recipe(ex, state, _STONECUTTER)
+                if cut:
+                    yield from cut_chiseled_bricks_at_stonecutter(ex, state, candidates=candidates)
         prepare = _craft_plan(state, requirements, _CRAFTABLE)
         if pos is None and (prepare.missing or not _placement_sites(ex, state)):
             missing = "、".join(f"{name} ×{count}" for name, count in prepare.missing)
@@ -331,6 +518,7 @@ class AttuneLodestone(Skill):
         if pos is None:
             sites = _placement_sites(ex, state)
             if not sites:
-                raise Replan("已有磁石，需找到承重并有退路的放置格")
+                card_hit("C-1043", "制备后复查无安全放置格，挂起至换区块")
+                raise _lodestone_site_blocked("已有磁石，需找到承重并有退路的放置格")
             pos = yield from _place_checked(ex, state, _STONE, sites[0])
         yield from _attune(ex, state, pos)

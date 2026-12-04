@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.lodestone import AttuneLodestone
-from mcagent.skills.recipes import RECIPES
+from mcagent.skills.recipes import RECIPES, _ingredient_items
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 
@@ -59,12 +59,122 @@ def _bind(world, *, pos, item, **kwargs):
 def _craft(world, *, item, count, **kwargs):
     recipe = RECIPES[item]
     for ingredient, need in recipe.ingredients:
+        if ingredient.startswith("#"):
+            ingredient = next(name for name in _ingredient_items(ingredient)
+                              if world.items.get(name, 0) >= need * count)
         world.items[ingredient] -= need * count
     world.items[item] = world.items.get(item, 0) + recipe.output * count
     return {"crafted": item, "gained": recipe.output * count}
 
 
+class LodestoneFurnaceWorld(LodestoneWorld):
+    def find_blocks(self, types, **kwargs):
+        return _find(*((name, pos) for pos, name in self.blocks.items() if name in types))
+
+    def craft(self, item, count=1, *, stop_on=None):
+        if RECIPES[item].requires_table:
+            assert "crafting_table" in self.blocks.values()
+        return _craft(self, item=item, count=count)
+
+
 class LodestoneTests(unittest.TestCase):
+    @patch("mcagent.skills.lodestone.time.sleep")
+    def test_smelt_lodestone_stone_with_local_furnace_and_fuel(self, _sleep):
+        for items, fuel, reuse in (
+            ({"crafting_table": 1, "coal": 2}, ("coal", 2), False),
+            ({"crafting_table": 1, "oak_log": 2}, ("oak_planks", 8), False),
+            ({"oak_log": 3}, ("oak_planks", 8), False),
+            ({"coal": 2}, ("coal", 2), True),
+        ):
+            with self.subTest(items=items, reuse=reuse):
+                world = LodestoneFurnaceWorld(items={
+                    "iron_ingot": 5, "redstone": 1, "stone_pickaxe": 1,
+                    "cobblestone": 12 if reuse else 20, **items,
+                }, placed=False)
+                if reuse:
+                    world.blocks[_STONE] = "furnace"
+                    world.blocks[_CHEST] = "crafting_table"
+
+                def furnace_view(world, *, target, **_):
+                    self.assertEqual(world.blocks.get(tuple(target["pos"])), "furnace")
+                    return {"window": "furnace", "sections": {
+                        "input": [], "fuel": [],
+                        "output": [{"name": "stone", "count": 12}] if smelted else [],
+                    }}
+
+                def put(world, *, target, ops, **_):
+                    nonlocal smelted
+                    furnace_view(world, target=target)
+                    op, = ops
+                    item, count = op["item"], op["count"]
+                    expected = (*fuel, "fuel") if loaded else ("cobblestone", 12, "input")
+                    self.assertEqual((item, count, op["to"]), expected)
+                    self.assertGreaterEqual(world.items[item], count)
+                    world.items[item] -= count
+                    smelted = bool(loaded)
+                    loaded.append(item)
+                    return {"done": [op]}
+
+                def take(world, *, target, ops, **_):
+                    nonlocal smelted
+                    self.assertEqual(furnace_view(world, target=target)["sections"]["output"],
+                                     [{"name": "stone", "count": 12}])
+                    self.assertEqual(ops, [{"op": "take", "from": "output", "item": "stone", "count": 12}])
+                    world.items["stone"] = 12
+                    smelted = False
+                    return {"done": [{"op": "take", "from": "output", "took": {"stone": 12}}]}
+
+                loaded, smelted = [], False
+                world.queue("advancements", _progress(), _progress(True))
+                world.queue("window_view", furnace_view, furnace_view, furnace_view)
+                world.queue("window_act", put, put, take)
+                world.queue("equip", *([_equip] if reuse else [_equip, _equip]))
+                world.queue("interact", _bind)
+                ex, state = world.session()
+
+                self.assertTrue(AttuneLodestone.materials_ready(state))
+                plan = AttuneLodestone.material_plan({}, state)
+                self.assertIn(("cobblestone", 12 if reuse else 20, "consume"), plan)
+                if "oak_log" in items:
+                    self.assertIn(("oak_log", 2, "consume"), plan)
+                steps = drive(AttuneLodestone(), ex, state)
+
+                self.assertTrue(steps[-1]["advancement_confirmed"])
+                self.assertEqual(world.blocks[world.binding], "lodestone")
+                self.assertEqual(state.count("furnace"), 0 if reuse else 1)
+                self.assertEqual([pos for pos, name in world.blocks.items() if name == "furnace"],
+                                 [_STONE] if reuse else [])
+                world.assert_exhausted()
+
+    @patch("mcagent.skills.lodestone._placement_sites", return_value=[])
+    def test_smelt_stone_without_placement_site_waits_for_chunk_move(self, _sites):
+        world = LodestoneFurnaceWorld(items={
+            "compass": 1, "iron_ingot": 1, "cobblestone": 20, "coal": 2, "crafting_table": 1,
+        }, placed=False)
+        world.queue("advancements", _progress())
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(EnvBlocked, "制备磁石前") as caught:
+            drive(AttuneLodestone(), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "station_ready:lodestone")
+        self.assertEqual(caught.exception.wake_on, "chunk_moved")
+        self.assertEqual(ex.acts, [])
+
+    @patch("mcagent.skills.lodestone._placement_sites", side_effect=[[_PLACEMENT], []])
+    def test_placement_site_lost_after_crafting_waits_for_chunk_move(self, _sites):
+        world = LodestoneFurnaceWorld(items={"lodestone": 1, "iron_ingot": 4, "redstone": 1}, placed=False)
+        world.blocks[_CHEST] = "crafting_table"
+        world.queue("advancements", _progress())
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(EnvBlocked, "已有磁石") as caught:
+            drive(AttuneLodestone(), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "station_ready:lodestone")
+        self.assertEqual(caught.exception.wake_on, "chunk_moved")
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual(state.count("compass"), 1)
+        self.assertEqual(state.count("lodestone"), 1)
+
     def test_existing_world_stone_checks_held_and_binds_then_confirms_progress(self):
         world = LodestoneWorld()
         world.queue("advancements", _progress(), _progress(True))

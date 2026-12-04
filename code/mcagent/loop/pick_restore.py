@@ -1,0 +1,56 @@
+"""Inventory recovery for a previously earned iron-pick milestone."""
+from dataclasses import replace
+
+from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
+from ..skills.world_memo import memo_for
+from .diamond_push import DIAMOND_READINESS_GOALS
+
+IRON_TOOLS_ADVANCEMENT = "minecraft:story/iron_tools"
+PICK_RESTORE_PRIORITY = 100  # Ahead of the post-iron and diamond phase priorities.
+_PICK_CONSUMERS = DIAMOND_READINESS_GOALS | {"obtain_armor", "lava_bucket", "deflect_arrow"}
+
+
+def iron_pick_restore_needed(state, goals, completed_advs, *, target_ids=(), memo=None):
+    if IRON_TOOLS_ADVANCEMENT not in completed_advs or state.inventory_dirty or iron_pick_count(state):
+        return False
+    if "iron_tools" in target_ids:
+        return True
+
+    from .goals import _IRON_BOOTS_INGOTS, check_item_expr, is_goal_achieved
+
+    for goal in goals:
+        gid = goal.id
+        if gid not in _PICK_CONSUMERS or is_goal_achieved(goal, state, completed_advs, memo=memo):
+            continue
+        if gid == "mine_diamond":
+            return True  # The in-inventory diamond proxy was already checked above.
+        if gid in DIAMOND_READINESS_GOALS:
+            if any(skill == "mine_diamond" and not check_item_expr(state, requirement)
+                   for requirement, skill, _ in goal.for_state(state).gather_fallbacks):
+                return True
+        elif gid == "obtain_armor" and state.count("iron_ingot") < IRON_PICK_INGOTS + _IRON_BOOTS_INGOTS:
+            return True
+        elif gid == "deflect_arrow" and not state.count("shield") and state.count("iron_ingot") <= IRON_PICK_INGOTS:
+            return True
+        elif gid == "lava_bucket" and not state.count("bucket"):
+            world = memo if memo is not None else memo_for(state)
+            if world.query("lava_source", dimension=state.world_scope()[0]):
+                return True
+    return False
+
+
+def iron_pick_restore_spec(goal, state):
+    """A planning view of iron_tools: restore the held item, don't award the score twice."""
+    missing = IRON_PICK_INGOTS - state.count("iron_ingot")
+    prereqs = ()
+    if missing > 0:
+        raw_ready = state.count("raw_iron") >= missing or state.count("raw_iron_block") > 0
+        prereqs = ("prep_furnace",) if raw_ready else ("upgrade_tools", "prep_furnace")
+    return replace(
+        goal, score=0, done_advancements=(), done_items=goal.held_items,
+        prereq_goals=prereqs,
+        gather_fallbacks=tuple(
+            (need, skill, (("count", missing), ("async_lease", False))) if skill == "smelt_iron" else (need, skill, args)
+            for need, skill, args in goal.gather_fallbacks if skill != "smelt_iron" or missing > 0
+        ),
+    )

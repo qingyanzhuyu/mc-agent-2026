@@ -4,14 +4,20 @@ from __future__ import annotations
 import math
 import unittest
 from copy import deepcopy
+from itertools import takewhile
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.goals import GOAL_MAP, check_item_expr
+from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
 from mcagent.runtime import EnvBlocked, Replan, State, _EarlyMoveStall
+from mcagent.skills import landmark_nav, t3_biomes, t4_quick_exploits
+from mcagent.skills.buried_landmark import BuriedRouteBlocked, BuriedTravel, filter_buried_hits, is_buried
+from mcagent.skills.field import scan_blocks
 from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
+from mcagent.skills.recipes import RECIPES
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.t2_overworld import BiomeQuickAction, CatchAquaticMob
 from mcagent.skills.t3_biomes import (
     AllayDeliverItem,
     AssistAxolotlHunt,
@@ -168,11 +174,17 @@ class BiomeWorld(ScriptedWorld):
             self.on_move(self, res["pos"])
         return res
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         self.calls.append(("dig", {"pos": list(pos)}))
         dug = self.blocks.pop(tuple(int(v) for v in pos), "air")
         if dug == "bee_nest" and collect and self.dig_grants_nest:
             self.items["bee_nest"] = self.items.get("bee_nest", 0) + 1
+        elif dug == "amethyst_cluster":
+            pick = (self.held or {}).get("name") if tool == "hand" else tool
+            if tool in (None, "auto"):
+                pick = "diamond_pickaxe" if self.items.get("diamond_pickaxe") else "stone_pickaxe"
+            if collect and pick == "stone_pickaxe":
+                self.items["amethyst_shard"] = self.items.get("amethyst_shard", 0) + 4
         elif dug not in ("air", "bee_nest") and collect:
             self.items[dug] = self.items.get(dug, 0) + 1
         return {"dug": dug}
@@ -204,6 +216,8 @@ class BiomeWorld(ScriptedWorld):
         }
         if item not in recipes:
             raise ApiError("missing_recipe", f"未知测试配方 {item}")
+        if item == "spyglass" and not self.find_blocks(types=["crafting_table"], radius=5, limit=1)["blocks"]:
+            raise ApiError("need_crafting_table", "望远镜需要工作台")
         ings, out_qty = recipes[item]
         for ing, need in ings:
             if self.items.get(ing, 0) < need * count:
@@ -378,6 +392,227 @@ class LandmarkNavigationTests(unittest.TestCase):
         self.assertEqual(state.pos, start)
 
 
+class BuriedBiomeNavigationTests(unittest.TestCase):
+    def _descend_until(self, world, target, stop_y, *, kind="deep_dark"):
+        ex, state = world.session()
+        route = [tuple(map(math.floor, state.pos))]
+        excavation = BuriedTravel(ex, state, kind, state.st).excavate(route, target)
+        try:
+            drive(takewhile(lambda _: world.st["pos"][1] > stop_y, excavation), ex)
+        finally:
+            excavation.close()
+        self.assertEqual(world.st["pos"][1], stop_y)
+
+    def test_thin_snow_on_all_four_treads_allows_a_supported_first_step(self):
+        class SnowWorld(BiomeWorld):
+            def get_block(self, pos):
+                block = super().get_block(pos)
+                return {**block, "properties": {"layers": 1}} if block["name"] == "snow" else block
+
+        blocks = _flat_floor(y=62)
+        snow = {(1, 64, 0), (-1, 64, 0), (0, 64, 1), (0, 64, -1)}
+        blocks.update(dict.fromkeys(snow, "snow"))
+        world = SnowWorld(blocks=blocks, items={"stone_pickaxe": 1})
+        self._descend_until(world, (0, 48, 0), 63)
+        landing = tuple(map(math.floor, world.st["pos"]))
+        self.assertIn((landing[0], 64, landing[2]), snow - world.blocks.keys())
+        self.assertEqual(world.blocks[landing[0], 62, landing[2]], "stone")
+
+    def test_fingerprint_scan_starts_only_within_fourteen_levels_of_target(self):
+        target = (0, -30, 0)
+        for start_y, stop_y, scan_levels in ((120, 110, []), (-15, -17, [-16])):
+            with self.subTest(start_y=start_y):
+                class ScanWorld(BiomeWorld):
+                    def find_blocks(self, *args, **kwargs):
+                        if kwargs.get("radius") == 10:
+                            scan_levels_seen.append(self.st["pos"][1])
+                        return super().find_blocks(*args, **kwargs)
+
+                scan_levels_seen = []
+                blocks = {(x, y, z): "stone"
+                          for x in range(-3, 4) for y in range(stop_y - 1, start_y) for z in range(-3, 4)}
+                world = ScanWorld(pos=(0.5, start_y, 0.5), blocks=blocks,
+                                  items={"stone_pickaxe": 1, "cobblestone": 8})
+                self._descend_until(world, target, stop_y)
+                self.assertEqual(scan_levels_seen, scan_levels)
+
+    def test_cave_breach_is_plugged_then_descent_switches_to_a_safe_column(self):
+        for kind, count, expect_plug in (("deep_dark", 4, True), ("deep_dark", 3, False),
+                                         ("trial_chambers", 4, False)):
+            with self.subTest(kind=kind, count=count):
+                blocks = _flat_floor(y=62)
+                blocks[2, 63, 0] = "cave_air"
+                world = BiomeWorld(blocks=blocks, items={"stone_pickaxe": 1, "cobblestone": count})
+                self._descend_until(world, (0, 48, 0), 63, kind=kind)
+                self.assertEqual(world.blocks.get((1, 63, 0)), "cobblestone" if expect_plug else None)
+                self.assertEqual(tuple(map(math.floor, world.st["pos"])),
+                                 (0, 63, 1) if expect_plug else (1, 63, 0))
+
+    def test_avoid_vibration_reports_buried_cooldown_when_all_anchors_are_cooling(self):
+        world = BiomeWorld(items={"stone_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        for cell in ((0, -30, 0), (10, -30, 0)):
+            memo.record_landmark("deep_dark", cell)
+            memo.mark_unreachable(cell, category="landmark", error_code="buried_route_blocked", cooldown_s=180)
+        with self.assertRaisesRegex(BuriedRouteBlocked, "冷却") as failure:
+            drive(BiomeQuickAction(action="avoid_vibration"), ex, state)
+        self.assertEqual(failure.exception.wake_on, "cooldown")
+        self.assertEqual(failure.exception.missing_predicate, "buried_access:deep_dark")
+        self.assertEqual(ex.acts, [])
+
+    def test_underground_landmarks_use_twelve_block_depth_threshold(self):
+        st = {"pos": [0.5, 64, 0.5]}
+        for kind in ("lush_caves", "deep_dark", "amethyst_geode"):
+            with self.subTest(kind=kind):
+                self.assertTrue(is_buried(kind, st, (0, 52, 0)))
+                self.assertFalse(is_buried(kind, st, (0, 53, 0)))
+
+    def test_cave_scan_keeps_only_hits_less_than_twelve_blocks_above_or_below(self):
+        st = {"pos": [0.5, 6, 0.5]}
+        hits = [{"pos": [0, y, 0]} for y in (-6, -5, 17, 18, 30)]
+        for kind in ("lush_caves", "deep_dark", "amethyst_geode"):
+            with self.subTest(kind=kind):
+                self.assertEqual(filter_buried_hits(st, kind, hits), hits[1:3])
+        self.assertEqual(filter_buried_hits(st, "trial_chambers", hits), hits[1:])
+
+    def test_underground_cave_anchor_above_without_local_connection_cools_without_moving(self):
+        for kind, start_y, target_y in (("lush_caves", 6, 30), ("deep_dark", -20, -8)):
+            with self.subTest(kind=kind):
+                world = BiomeWorld(pos=(0.5, start_y, 0.5), blocks={(0, start_y + 2, 0): "stone"})
+                ex, state = world.session()
+                memo_for(state).record_landmark(kind, (9, target_y, 0))
+                with self.assertRaisesRegex(EnvBlocked, "同层") as caught:
+                    drive(goto_known_landmark_or_biome(ex, state, kind, allow_excavate=True), ex)
+                self.assertEqual(caught.exception.wake_on, "cooldown")
+                self.assertEqual(caught.exception.missing_predicate, f"buried_access:{kind}")
+                self.assertEqual(ex.acts, [])
+
+    def test_underground_same_layer_anchor_uses_a_dry_neighbor(self):
+        world = BiomeWorld(
+            pos=(0.5, 6, 0.5),
+            blocks={**_flat_floor(x0=0, x1=10, z0=0, z1=0, y=5),
+                    (0, 8, 0): "stone", (10, 6, 0): "sculk_catalyst"},
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("deep_dark", (10, 6, 0))
+        moved = _run_gen(goto_known_landmark_or_biome(ex, state, "deep_dark"), ex)
+        self.assertTrue(moved)
+        self.assertEqual(state.pos, [9.5, 6, 0.5])
+
+    def test_underground_cave_joins_recorded_shaft_at_current_level(self):
+        route = [(x, 10 - x, 0) for x in range(5)]
+        world = BiomeWorld(
+            pos=(2.5, 8, 1.5),
+            blocks={**{(x, y - 1, z): "stone" for x, y, z in route},
+                    (2, 7, 1): "stone", (2, 10, 1): "stone"},
+            items={"stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+        memo.record_landmark("lush_caves", (11, 6, 0))
+        gen = goto_known_landmark_or_biome(ex, state, "lush_caves", allow_excavate=True)
+        try:
+            drive(takewhile(lambda _: state.pos[1] > 6, gen), ex)
+        finally:
+            gen.close()
+        self.assertEqual([tuple(map(math.floor, move["pos"])) for op, move in world.calls if op == "move_to"],
+                         route[2:])
+
+    def test_skills_reach_the_dry_excavation_entry_instead_of_walking_to_depth(self):
+        cases = (
+            (CatchAquaticMob(target="axolotl", radius=64), "lush_caves", "lush_caves", 20, None),
+            (CatchAquaticMob(target="axolotl"), "axolotl", "lush_caves", 20, None),
+            (AssistAxolotlHunt(radius=64), "lush_caves", "lush_caves", 20, None),
+            (KillNearSculkCatalyst(), "deep_dark", "deep_dark", -40, None),
+            (BiomeQuickAction(action="avoid_vibration"), "deep_dark", "deep_dark", -40, None),
+            (KillNearSculkCatalyst(), "deep_dark", "deep_dark", 48, "sculk_catalyst"),
+            (BiomeQuickAction(action="avoid_vibration"), "deep_dark", "deep_dark", 48, "sculk_sensor"),
+        )
+        for skill, tag, kind, depth, block in cases:
+            with self.subTest(skill=skill.name, tag=tag, depth=depth):
+                target = (6, depth, 0)
+                # At radius 64 a deep entity is observable even before stepping underground.
+                entities = [{"id": 1, "name": "axolotl", "type": "animal", "pos": [6.5, depth, 0.5]}] if tag == "lush_caves" else []
+                world = BiomeWorld(
+                    items={"stone_pickaxe": 1, "iron_sword": 1, "water_bucket": 1},
+                    blocks={target: block} if block else None,
+                    entities=entities,
+                )
+                ex, state = world.session()
+                memo_for(state).record_landmark(tag, target)
+                with (
+                    patch.object(landmark_nav, "approach_buried_structure", wraps=landmark_nav.approach_buried_structure) as approach,
+                    patch.object(BuriedTravel, "excavate", autospec=True, side_effect=Replan("stop at dry entry")) as dig,
+                    self.assertRaisesRegex(Replan, "stop at dry entry"),
+                ):
+                    drive(skill, ex, state)
+                approach.assert_called_once()
+                self.assertEqual(approach.call_args.args[-2:], (kind, target))
+                self.assertIs(approach.call_args.kwargs["excavate"], True)
+                self.assertEqual(dig.call_args.args[1:], ([(6, 64, 0)], target))
+                self.assertEqual(ex.acts, ["move_to"])
+
+    def test_lush_caves_reuses_a_connected_mine_bottom_at_y20(self):
+        route = [(x, 32 - x, 0) for x in range(13)]
+        target = (16, 20, 0)
+        world = BiomeWorld(
+            pos=(0.5, 32, 0.5), blocks={(x, y - 1, z): "stone" for x, y, z in route},
+            items={"stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+        memo.record_landmark("lush_caves", target)
+        with (
+            patch.object(BuriedTravel, "excavate", autospec=True, side_effect=Replan("stop at mine bottom")) as dig,
+            self.assertRaisesRegex(Replan, "stop at mine bottom"),
+        ):
+            drive(goto_known_landmark_or_biome(ex, state, "lush_caves", allow_excavate=True), ex)
+        self.assertEqual(dig.call_args.args[1:], (route, target))
+        self.assertIs(dig.call_args.kwargs["underground"], True)
+        self.assertEqual([tuple(map(math.floor, m["pos"])) for op, m in world.calls if op == "move_to"], route[1:])
+
+    def test_geode_fingerprint_completes_a_supported_route_through_the_roof(self):
+        target = (6, 50, 0)
+        blocks = {(x, y, z): "stone"
+                  for x in range(-2, 14) for y in range(49, 64) for z in range(-8, 9)}
+        for x in range(4, 9):
+            for z in range(-2, 3):
+                blocks[(x, 49, z)] = "calcite"
+                blocks[(x, 52, z)] = "smooth_basalt"
+                blocks[(x, 50, z)] = blocks[(x, 51, z)] = "cave_air"
+        blocks[target] = "amethyst_cluster"
+        world = BiomeWorld(blocks=blocks, items={"stone_pickaxe": 1, "cobblestone": 8}, hp=11.9, time_of_day=14000)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("amethyst_geode", target)
+
+        drive(goto_known_landmark_or_biome(ex, state, "amethyst_geode", allow_excavate=True), ex)
+
+        (anchor, route, complete), = memo.landmark_accesses("amethyst_geode")
+        self.assertTrue(complete)
+        self.assertEqual(anchor, target)
+        self.assertIn("dig", ex.acts)
+        self.assertLessEqual(route[-1][1], 52)
+        self.assertEqual(world.blocks[target], "amethyst_cluster")
+
+    def test_new_entries_require_both_opt_in_and_stone_or_better_pick(self):
+        for picks, allow_excavate, expected in (
+            ({"wooden_pickaxe": 1}, True, "石镐"),
+            ({"stone_pickaxe": 1}, False, "尚未登记"),
+        ):
+            with self.subTest(picks=picks, allow_excavate=allow_excavate):
+                ex, state = BiomeWorld(items=picks).session()
+                memo_for(state).record_landmark("amethyst_geode", (6, 20, 0))
+                with self.assertRaisesRegex(EnvBlocked, expected):
+                    drive(goto_known_landmark_or_biome(
+                        ex, state, "amethyst_geode", allow_excavate=allow_excavate,
+                    ), ex)
+                self.assertEqual(ex.acts, [])
+
+
 class BiomeContractTests(unittest.TestCase):
     def setUp(self):
         reset_all_voxel_caches()
@@ -395,6 +630,67 @@ class BiomeContractTests(unittest.TestCase):
                 self.assertTrue(cls.blocked(empty_ready))
                 self.assertTrue(cls().verify_done(empty_ready))
         self.assertNotIn("lure_entity", REGISTRY)
+
+    def test_biome_and_quick_block_approaches_keep_dig_reach_and_blocked_evidence(self):
+        target = (8, 64, 3)
+        for module in (t3_biomes, t4_quick_exploits):
+            with self.subTest(module=module.__name__):
+                world = GridWorld(blocks={target: "crafting_table"})
+                ex, state = world.session()
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(module._approach_block(ex, state, target), ex)
+                self.assertEqual(caught.exception.evidence(), {
+                    "message": "目标方块 [8, 64, 3] 附近无安全可达站位",
+                    "missing_predicate": "standable_approach",
+                    "searched_volume": "目标附近 3 格",
+                    "wake_on": "chunk_moved",
+                })
+                self.assertEqual(ex.acts, [])
+
+                world.blocks[(5, 63, 0)] = "stone"
+                ex, state = world.session()
+                steps = drive(module._approach_block(ex, state, target), ex)
+                self.assertEqual([s["pos"] for s in steps if s["op"] == "move_to"], [[5.5, 64.0, 0.5]])
+
+                world.st["pos"] = [0.5, 64.0, 0.5]
+                real_move = world.move_to
+
+                def stop_one_cell_short(*args, pos, **kwargs):
+                    return real_move(*args, pos=[4.5, 64.0, 0.5], **kwargs)
+
+                with patch.object(world, "move_to", side_effect=stop_one_cell_short):
+                    with self.assertRaisesRegex(Replan, "接近目标方块 .* 后仍超出眼距"):
+                        drive(module._approach_block(ex, state, target), ex)
+
+    def test_biome_and_quick_entity_approaches_keep_supported_stand_and_coordinate_fallback(self):
+        entity = {"pos": [8.5, 66.0, 0.5]}
+        for module in (t3_biomes, t4_quick_exploits):
+            for blocks, expected in (
+                ({(7, 63, 0): "stone"}, [7.5, 64.0, 0.5]),
+                ({}, entity["pos"]),
+            ):
+                with self.subTest(module=module.__name__, blocks=blocks):
+                    ex, state = GridWorld(blocks=blocks).session()
+                    steps = drive(module._approach_ent(ex, state, entity), ex)
+                    self.assertEqual([(s["op"], s["pos"]) for s in steps], [("move_to", expected)])
+
+    def test_biome_entity_approach_uses_observed_hops_for_a_distant_target(self):
+        world = BiomeWorld(blocks=_flat_floor(x0=0, x1=20, z0=-2, z1=2))
+        ex, state = world.session()
+        entity = {"pos": [18.5, 64, 0.5]}
+        steps = drive(t3_biomes._approach_ent(ex, state, entity), ex)
+        points = [s["pos"] for s in steps if s["op"] == "move_to"]
+        self.assertGreater(len(points), 1)
+        self.assertLessEqual(math.dist((0.5, 64, 0.5), points[0]), 10)
+        self.assertLessEqual(t3_biomes.eye_to_point_dist(state.st, entity["pos"]), t3_biomes.ENTITY_EYE_REACH)
+
+    def test_biome_entity_approach_does_not_direct_move_through_overhead_rock(self):
+        blocks = {(0, 5, 0): "stone", (0, 8, 0): "stone", (0, 29, 0): "stone"}
+        world = BiomeWorld(pos=(0.5, 6, 0.5), blocks=blocks)
+        ex, state = world.session()
+        with self.assertRaises(Replan):
+            drive(t3_biomes._approach_ent(ex, state, {"pos": [0.5, 30, 0.5]}), ex)
+        self.assertEqual(ex.acts, [])
 
     def test_abort_cleans_up_active_posture(self):
         world = BiomeWorld(
@@ -517,6 +813,7 @@ class AssistAxolotlHuntTests(unittest.TestCase):
         )
         world.control_supported = True
         ex, state = world.session()
+        memo_for(state).record_seen("water", "water", (2, 63, 0))
         skill = AssistAxolotlHunt()
         drive(skill, ex, state)
         self.assertEqual(skill.verify_done(state), "")
@@ -524,31 +821,73 @@ class AssistAxolotlHuntTests(unittest.TestCase):
         self.assertIn("attack", ex.acts)
         self.assertNotIn("control", ex.acts)
 
-    def test_assist_hunt_in_water_uses_direct_attack(self):
+    def test_assist_hunt_enters_water_after_start_and_uses_direct_attack(self):
         world = BiomeWorld(
-            in_water=True,
             items={"trident": 1},
             entities=[
                 {"id": 32, "name": "axolotl", "type": "animal", "pos": [2.5, 64.0, 0.5]},
-                {"id": 33, "name": "squid", "type": "animal", "pos": [3.0, 64.0, 0.5]},
+                {"id": 33, "name": "squid", "type": "animal", "pos": [6.5, 64.0, 0.5]},
             ],
         )
         ex, state = world.session()
+        memo_for(state).record_objective_entities(state.world_scope(), world.entities)
+        world.on_move = lambda w, _: w.st.update(in_water=True, on_ground=False)
         skill = AssistAxolotlHunt()
         drive(skill, ex, state)
         self.assertEqual(skill.verify_done(state), "")
+        self.assertTrue(world.st["in_water"])
         self.assertIn("attack", ex.acts)
 
-    def test_missing_axolotl_or_prey_raises_env_blocked(self):
+    def test_missing_axolotl_blocks_start_but_missing_prey_raises_env_blocked(self):
         w1 = BiomeWorld(items={"iron_sword": 1}, entities=[{"id": 1, "name": "cod", "type": "animal", "pos": [2.5, 64.0, 0.5]}])
         ex1, st1 = w1.session()
-        with self.assertRaises(EnvBlocked):
+        with self.assertRaisesRegex(Replan, "未见可达美西螈"):
             drive(AssistAxolotlHunt(), ex1, st1)
+        self.assertEqual(ex1.acts, [])
 
         w2 = BiomeWorld(items={"iron_sword": 1}, entities=[{"id": 2, "name": "axolotl", "type": "animal", "pos": [2.5, 64.0, 0.5]}])
         ex2, st2 = w2.session()
-        with self.assertRaises(EnvBlocked):
+        memo_for(st2).record_objective_entities(st2.world_scope(), w2.entities)
+        with self.assertRaises(EnvBlocked) as failure:
             drive(AssistAxolotlHunt(), ex2, st2)
+        self.assertEqual(failure.exception.missing_predicate, "visible_entity:aquatic_prey")
+
+    def test_axolotl_hunt_and_capture_do_not_chase_an_upper_cave(self):
+        for skill in (AssistAxolotlHunt(), CatchAquaticMob(target="axolotl")):
+            with self.subTest(skill=skill.name):
+                world = BiomeWorld(
+                    pos=(0.5, 6, 0.5),
+                    blocks={(0, 8, 0): "stone"},
+                    items={"iron_sword": 1, "water_bucket": 1},
+                    entities=[
+                        {"id": 1, "name": "axolotl", "type": "animal", "pos": [0.5, 30, 0.5]},
+                        {"id": 2, "name": "cod", "type": "animal", "pos": [0.5, 28, 0.5]},
+                    ],
+                )
+                ex, state = world.session()
+                memo_for(state).record_landmark("lush_caves", (0, 30, 0))
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(skill, ex, state)
+                self.assertEqual(caught.exception.wake_on, "cooldown")
+                self.assertEqual(caught.exception.missing_predicate, "buried_access:lush_caves")
+                self.assertEqual(ex.acts, [])
+
+    def test_assist_hunt_skips_closer_prey_above_and_below_the_player_layer(self):
+        for outside_y in (-1, 13):
+            with self.subTest(outside_y=outside_y):
+                world = BiomeWorld(
+                    pos=(0.5, 6, 0.5), blocks={(0, 5, 0): "stone"}, items={"trident": 1},
+                    entities=[
+                        {"id": 1, "name": "axolotl", "type": "animal", "pos": [2.5, outside_y, 0.5]},
+                        {"id": 2, "name": "squid", "type": "animal", "pos": [2.5, outside_y, 0.5]},
+                        {"id": 3, "name": "salmon", "type": "animal", "pos": [2.5, 6, 0.5]},
+                    ],
+                )
+                ex, state = world.session()
+                memo_for(state).record_objective_entities(state.world_scope(), world.entities)
+                drive(AssistAxolotlHunt(), ex, state)
+                self.assertEqual([args["entity_id"] for op, args in world.calls if op == "attack"], [3])
+                self.assertNotIn("move_to", ex.acts)
 
 
 class ManageWolfArmorTests(unittest.TestCase):
@@ -1090,6 +1429,106 @@ class SpyglassObserveTests(unittest.TestCase):
         reset_all_voxel_caches()
         reset_all_world_memos()
 
+    def test_geode_health_floor_preserves_the_combat_floor_and_damage_guard(self):
+        ex, state = BiomeWorld(hp=11.9).session()
+        with self.assertRaisesRegex(EnvBlocked, "血量或敌情不安全"):
+            BuriedTravel(ex, state, "trial_chambers", state.st)
+        travel = BuriedTravel(ex, state, "amethyst_geode", state.st, min_hp=10.0)
+        self.assertEqual(travel.check(state.st), (0, 64, 0))
+        with self.assertRaisesRegex(EnvBlocked, "血量或敌情不安全"):
+            travel.check({**state.st, "health": 11.0})
+
+    def test_prepare_applies_geode_safety_and_anchor_backoff_before_dispatch(self):
+        anchor = (6, 35, 0)
+        world = BiomeWorld(pos=(0.5, 52, 0.5), items={"copper_ingot": 2, "stone_pickaxe": 1}, hp=8)
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", anchor)
+        for health, hostile_dist in ((8.0, 18.2), (9.9, 18.2), (11.9, 7.9)):
+            with self.subTest(health=health, hostile_dist=hostile_dist):
+                state.set_status({**world.status(), "health": health,
+                                  "nearest_hostile": {"name": "creeper", "dist": hostile_dist}})
+                self.assertTrue(SpyglassObserve.blocked(state))
+                self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+        state.set_status({**world.status(), "health": 11.9, "nearest_hostile": {"name": "creeper", "dist": 18.2}})
+        self.assertEqual(SpyglassObserve.blocked(state), "")
+        self.assertTrue(SpyglassObserve.preparation_opportunity(state))
+
+        with patch("mcagent.skills.buried_landmark.time") as clock:
+            clock.monotonic.return_value = 1000
+            travel = BuriedTravel(ex, state, "amethyst_geode", state.st, target=anchor, min_hp=10.0)
+            self.assertEqual(travel.blocked("入口受阻").retry_after_s, 90)
+            self.assertIn("冷却", SpyglassObserve.blocked(state))
+            self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+            clock.monotonic.return_value = 1090
+            self.assertEqual(SpyglassObserve.blocked(state), "")
+            self.assertEqual(travel.blocked("入口再度受阻").retry_after_s, 600)
+            clock.monotonic.return_value = 1689
+            self.assertIn("冷却", SpyglassObserve.blocked(state))
+            state.set_inventory({"items": [{"name": "copper_ingot", "count": 2},
+                                           {"name": "amethyst_shard", "count": 1}]})
+            self.assertEqual(SpyglassObserve.blocked(state), "")
+            state.set_inventory(world.inventory())
+            clock.monotonic.return_value = 1690
+            self.assertEqual(SpyglassObserve.blocked(state), "")
+
+    def test_prepare_rejects_excess_depth_and_combined_route_before_any_action(self):
+        for anchor in ((20, -1, 0), (0, 24, 0), (17, 25, 0)):
+            with self.subTest(anchor=anchor):
+                world = BiomeWorld(pos=(0.5, 49, 0.5), items={"copper_ingot": 2, "stone_pickaxe": 1}, hp=14.3)
+                ex, state = world.session()
+                memo_for(state).record_landmark("amethyst_geode", anchor)
+
+                self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+                self.assertTrue(SpyglassObserve.blocked(state))
+                with self.assertRaises(Replan):
+                    drive(SpyglassObserve(target="prepare"), ex, state)
+                self.assertEqual(ex.acts, [])
+
+    def test_prepare_at_y52_harvests_near_cluster_without_following_deep_anchor(self):
+        cluster = (1, 53, 0)
+        world = BiomeWorld(
+            pos=(0.5, 52, 0.5), hp=11.9,
+            blocks={**_flat_floor(y=51), cluster: "amethyst_cluster", (0, 52, 2): "crafting_table"},
+            items={"copper_ingot": 2, "stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", (6, -1, 0))
+        scan_blocks(ex, state, "amethyst_cluster", radius=4)
+
+        self.assertTrue(SpyglassObserve.preparation_opportunity(state))
+        steps = drive(SpyglassObserve(target="prepare"), ex, state)
+        self.assertEqual([s["pos"] for s in steps if s["op"] == "dig"], [list(cluster)])
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(state.count("spyglass"), 1)
+
+    def test_prepare_caps_excavation_time_and_cools_only_the_eligible_anchor(self):
+        anchor, too_deep = (17, 29, 0), (0, 26, 0)
+        blocks = {(x, y, z): "stone" for x in range(-2, 3) for y in range(49, 52) for z in range(-2, 3)}
+        world = BiomeWorld(pos=(0.5, 52, 0.5), blocks=blocks, items={"copper_ingot": 2, "stone_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("amethyst_geode", too_deep)
+        memo.record_landmark("amethyst_geode", anchor)
+        self.assertTrue(SpyglassObserve.preparation_opportunity(state))
+        with patch("mcagent.skills.buried_landmark.time") as clock:
+            clock.monotonic.side_effect = lambda: 1046 if "dig" in ex.acts else 1000
+            with self.assertRaises(EnvBlocked) as ctx:
+                drive(SpyglassObserve(target="prepare"), ex, state)
+            self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+        self.assertEqual(ex.acts, ["equip", "dig"])
+        self.assertEqual(ctx.exception.missing_predicate, "buried_access:amethyst_geode")
+        self.assertIn(str(anchor), ctx.exception.searched_volume)
+        self.assertEqual(ctx.exception.retry_after_s, 600)
+
+    def test_deep_geode_excavation_cannot_start_with_stone_pick(self):
+        target = (0, 20, 0)
+        world = BiomeWorld(pos=(0.5, 52, 0.5), blocks=_flat_floor(y=51), items={"stone_pickaxe": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", target)
+        with self.assertRaisesRegex(EnvBlocked, "铁级镐"):
+            drive(goto_known_landmark_or_biome(ex, state, "amethyst_geode", allow_excavate=True), ex)
+        self.assertEqual(ex.acts, [])
+
     def test_observe_parrot_and_ghast(self):
         for target in ("parrot", "ghast"):
             with self.subTest(target=target):
@@ -1119,16 +1558,91 @@ class SpyglassObserveTests(unittest.TestCase):
         self.assertEqual(state.count("spyglass"), 1)
         self.assertEqual(skill.verify_done(state), "")
 
-        # 核查 goals.py 中 spyglass_at_parrot 的防徒劳解锁门控
-        spec = GOAL_MAP["spyglass_at_parrot"]
-        self.assertEqual(spec.requires_landmarks, ("jungle",))
-        self.assertTrue(spec.prereq_items)
-        empty = State()
-        empty.set_inventory({"items": []})
-        self.assertFalse(all(check_item_expr(empty, expr) for expr in spec.prereq_items))
-        has_shard = State()
-        has_shard.set_inventory({"items": [{"name": "amethyst_shard", "count": 1}]})
-        self.assertTrue(all(check_item_expr(has_shard, expr) for expr in spec.prereq_items))
+    def test_mines_one_mature_cluster_then_crafts_and_observes_parrot(self):
+        recipe = RECIPES["spyglass"]
+        self.assertTrue(recipe.requires_table)
+        self.assertEqual(dict(recipe.ingredients), {"copper_ingot": 2, "amethyst_shard": 1})
+        cluster, budding = (1, 21, 0), (2, 21, 0)
+        world = BiomeWorld(
+            pos=(0.5, 20.0, 0.5),
+            blocks={**_flat_floor(y=19), cluster: "amethyst_cluster", budding: "budding_amethyst",
+                    (0, 20, 2): "crafting_table"},
+            items={"copper_ingot": 2, "stone_pickaxe": 1, "diamond_pickaxe": 1},
+            item_meta={"diamond_pickaxe": {"enchantments": [{"name": "silk_touch", "level": 1}]}},
+            entities=[{"id": 94, "name": "parrot", "type": "animal", "pos": [6.5, 22.5, -3.5]}],
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", budding)
+        self.assertEqual(SpyglassObserve.blocked(state), "")
+
+        observe = SpyglassObserve(target="parrot")
+        steps = drive(observe, ex, state)
+
+        self.assertEqual([s["op"] for s in steps], ["equip", "dig", "craft", "look", "use_item"])
+        self.assertNotIn(cluster, world.blocks)
+        self.assertEqual(world.blocks[budding], "budding_amethyst")
+        self.assertEqual(state.count("copper_ingot"), 0)
+        self.assertEqual(state.count("amethyst_shard"), 3)
+        self.assertEqual(state.count("spyglass"), 1)
+        self.assertEqual(steps[-2]["entity_id"], 94)
+        self.assertEqual(steps[-1]["target"], {"entity_id": 94})
+        self.assertEqual(observe.verify_done(state), "")
+
+    def test_approaches_out_of_reach_cluster_before_digging(self):
+        cluster = (8, 21, 0)
+        world = BiomeWorld(
+            pos=(0.5, 20, 0.5),
+            blocks={**_flat_floor(y=19), cluster: "amethyst_cluster", (7, 20, 2): "crafting_table"},
+            items={"copper_ingot": 2, "stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", cluster)
+        steps = drive(SpyglassObserve(target="prepare"), ex, state)
+        self.assertLess([s["op"] for s in steps].index("move_to"), [s["op"] for s in steps].index("dig"))
+        self.assertEqual(state.count("spyglass"), 1)
+
+    def test_fresh_nearby_cluster_alone_opens_preparation_only_in_overworld(self):
+        world = BiomeWorld(
+            pos=(0.5, 20, 0.5), blocks={(1, 21, 0): "amethyst_cluster"},
+            items={"copper_ingot": 2, "stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        self.assertTrue(SpyglassObserve.blocked(state))
+        scan_blocks(ex, state, "amethyst_cluster", radius=4)
+        self.assertEqual(SpyglassObserve.blocked(state), "")
+        world.st["dimension"] = "the_nether"
+        state.set_status(world.status())
+        scan_blocks(ex, state, "amethyst_cluster", radius=4)
+        self.assertTrue(SpyglassObserve.blocked(state))
+
+    def test_full_bag_without_junk_leaves_the_mature_cluster_intact(self):
+        cluster = (1, 21, 0)
+        world = BiomeWorld(pos=(0.5, 20, 0.5), blocks={**_flat_floor(y=19), cluster: "amethyst_cluster"},
+                           items={"copper_ingot": 2, "stone_pickaxe": 1})
+        inventory = world.inventory
+        with patch.object(world, "inventory", side_effect=lambda **kw: {**inventory(**kw), "empty_slots": 0}):
+            ex, state = world.session()
+            memo_for(state).record_landmark("amethyst_geode", cluster)
+            with self.assertRaisesRegex(Replan, "保留成熟簇"):
+                drive(SpyglassObserve(target="prepare"), ex, state)
+        self.assertEqual(world.blocks[cluster], "amethyst_cluster")
+
+    def test_parrot_goal_still_needs_jungle_after_spyglass_prep(self):
+        world = BiomeWorld(pos=(0.5, 20.0, 0.5), items={"amethyst_shard": 1, "copper_ingot": 2})
+        _, state = world.session()
+        memo = memo_for(state)
+        parrot = GOAL_MAP["spyglass_at_parrot"]
+        ledger = (GOAL_MAP["prep_spyglass"], parrot)
+
+        def parrot_steps():
+            return [plan.step_goal.id for plan in rank_actionable_goals(state, ledger)
+                    if plan.root_goal.id == parrot.id]
+
+        self.assertEqual(parrot_steps(), [])
+        memo.record_biome("jungle", pos=state.pos)
+        self.assertEqual(parrot_steps(), ["prep_spyglass"])
+        state.set_inventory({"items": [{"name": "spyglass", "count": 1}]})
+        self.assertEqual(parrot_steps(), [parrot.id])
 
     def test_missing_or_occluded_target_raises_env_blocked(self):
         w_none = BiomeWorld(items={"spyglass": 1}, entities=[])

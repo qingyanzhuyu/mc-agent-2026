@@ -42,9 +42,11 @@ class _NightStarterWorld(GridWorld):
         super().__init__(**kwargs)
         self.st.update({"dimension": "overworld", "is_day": False, "time_of_day": 18000})
         self.scans = []
+        self.water_scans = []
 
     def find_blocks(self, *, types, radius, limit):
-        self.scans.append((radius, limit))
+        scans = self.water_scans if types == ["water"] else self.scans
+        scans.append((radius, limit))
         # Deliberately report all matching blocks to exercise the client's own bounds.
         return {"blocks": [{"name": name, "pos": list(pos)} for pos, name in self.blocks.items() if name in types]}
 
@@ -410,6 +412,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
         steps = drive(skill, ex, state)
 
         self.assertEqual(w.scans, [(8, 8)])
+        self.assertEqual(w.water_scans, [(8, 500)])
         self.assertEqual(ex.acts, ["dig", "dig"])
         self.assertEqual({tuple(step["pos"]) for step in steps}, near)
         self.assertEqual(set(w.blocks), excluded)
@@ -481,7 +484,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                 self.assertEqual(planner.choose(state).skill.name, "scout_island")
 
                 # The first scout used the chunk's allowance and found another water-floor stance.
-                w.st["pos"] = [2.5, 63.1, 3.9]
+                w.st["pos"] = [8.5, 63.1, 0.9]
                 state.set_status(w.status())
                 starter = planner.choose(state).skill
                 self.assertEqual(starter.name, "mine_stone")
@@ -504,7 +507,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                     self.assertEqual(wait.idle_wake_on, "day")
 
                 if wake == "move":
-                    w.st["pos"] = [3.5, 63.1, 3.9]
+                    w.st["pos"] = [0.5, 63.1, 0.9]
                 else:
                     w.st.update(is_day=True, time_of_day=1000)
                 state.set_status(w.status())
@@ -518,7 +521,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
 
         for floor, at_spawn in (("sand", True), ("sand", False), ("red_sand", False), ("gravel", False)):
             with self.subTest(floor=floor, at_spawn=at_spawn):
-                w = _NightStarterWorld(pos=(1.5, 64, 1.5), blocks={(8, 63, 1): floor})
+                w = _NightStarterWorld(pos=(0.5, 64, 1.5), blocks={(8, 63, 1): floor})
                 _, state = w.session()
                 planner = RulePlanner(ledger=(), registry={cls.name: cls for cls in (NightShelter, ScoutIsland)})
                 memo_for(state).set_spawn((8 if at_spawn else 1, 64, 1), dimension="overworld")
@@ -555,7 +558,7 @@ class TestSoakDeepSeg01Deaths(unittest.TestCase):
                 ), state)
                 self.assertIsNone(planner.choose(state).skill)
 
-                w.st["pos"] = [13.5, 64, 1.5]
+                w.st["pos"] = [16.5, 64, 1.5]
                 state.set_status(w.status())
                 self.assertEqual(planner.choose(state).skill.name, "night_shelter")
 

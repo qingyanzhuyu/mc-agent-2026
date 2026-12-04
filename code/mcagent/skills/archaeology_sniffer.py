@@ -13,10 +13,20 @@ from .interaction import _clear_posture, use_item_on
 from .items import AIR, SkillTerrain, bare
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import completed_advancements, refresh_inventory
+from .recipes import craft_item_verified
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist)
 from .site_terrain import find_archaeology_approach_cell, find_sniffer_place_site
+from .t_common import (
+    approach_entity as _approach_entity,
+    cell_overlaps as _overlaps,
+    cell_point as _pt,
+    chunk_env_blocked as _env_blocked,
+    inv_dict_entries as _inv_entries,
+    require_scan_ready as _ready,
+    skill_dim as _dim,
+)
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
@@ -33,17 +43,7 @@ def _gate(state: State, ok: bool, msg: str) -> str:
     if not state.ready: return "世界尚未就绪（ready=false）"
     if state.st.get("alive") is False: return "角色已死亡，暂无法执行当前技能"
     return "" if ok else msg
-def _dim(state: State) -> str: return bare((state.st or {}).get("dimension") or "overworld") or "overworld"
-def _pt(c: tuple[int, int, int]) -> tuple[float, float, float]: return (c[0] + 0.5, float(c[1]), c[2] + 0.5)
 def _obs_name(ex: Executor, pos: Sequence[int]) -> str: return SkillTerrain(ex, (pos,)).name(pos)
-def _env_blocked(msg: str, pred: str, vol: str, *, wake_on: str = "chunk_moved") -> EnvBlocked:
-    return EnvBlocked(msg, missing_predicate=pred, searched_volume=vol, wake_on=wake_on)
-def _ready(scan: dict) -> dict:
-    if scan.get("ready") is False: raise Replan("世界加载尚未就绪（ready=false）")
-    return scan
-def _inv_entries(state: State) -> list[dict]:
-    inv = state.inventory or {}
-    return [r for r in (inv.get("items") or ()) if isinstance(r, dict)] + [inv[k] for k in ("held", "offhand") if isinstance(inv.get(k), dict)]
 def _sherd_count(state: State) -> int:
     return sum(state.count(n) for n in {bare(r.get("name")) for r in _inv_entries(state) if bare(r.get("name")).endswith("_pottery_sherd")})
 def _can_craft_brush(state: State) -> bool:
@@ -53,9 +53,6 @@ def _pick_hoe(state: State) -> str | None:
         (n for r in _inv_entries(state) if (n := bare(r.get("name"))).endswith("_hoe") and state.count(n) >= 1), None)
 def _pick_sniffer_seed(state: State) -> str | None: return next((s for s in _SNIFFER_CROPS if state.count(s) >= 1), None)
 def _is_baby(ent: dict) -> bool: return ent.get("baby") is True or ent.get("is_baby") is True
-def _overlaps(c: tuple[int, int, int], pos: Sequence[float]) -> bool:
-    px, py, pz = block_cell(pos)
-    return c[0] == px and c[2] == pz and abs(c[1] - py) <= 1
 def _has_adv(ex: Executor, adv_id: str) -> bool:
     return hasattr(ex.client, "advancements") and bare(adv_id) in completed_advancements(ex)
 def _read_oxygen(st: dict) -> float | None:
@@ -78,12 +75,6 @@ def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *,
     if not can_reach_block(ex, st, target, reach=DIG_EYE_REACH, passable=passable):
         raise Replan(f"接近目标方块 {list(target)} 后仍超出眼距或视线被遮挡")
     return st
-
-def _approach_entity(ex: Executor, state: State, ent: dict, *, reach: float = ENTITY_EYE_REACH) -> Generator[dict, None, dict]:
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if eye_to_point_dist(st, ent["pos"]) <= reach: return st
-    dest = [float(v) for v in ent["pos"]]; yield rec("move_to", ex.move_to(pos=dest, rng=2), pos=dest)
-    return state.refresh_status(ex.client, max_age_s=0)
 
 def _ensure_oxygen(ex: Executor, state: State) -> Generator[dict, None, dict]:
     st = state.refresh_status(ex.client, max_age_s=0)
@@ -135,8 +126,7 @@ def _ensure_brush(ex: Executor, state: State, skill_name: str) -> Generator[dict
     else:
         raise _env_blocked("合成刷子缺少可达工作台", "station_ready:crafting_table", "半径 16 格")
     yield from _approach_block(ex, state, tcell, reach=STATION_EYE_REACH)
-    yield rec("craft", ex.craft("brush", 1), item="brush", count=1)
-    refresh_inventory(ex, state)
+    yield from craft_item_verified(ex, state, "brush", table_pos=tcell)
     if state.count("brush") < 1: raise Replan("工作台合成刷子后背包未确认新增 brush")
 
 def brush_for_loot(ex: Executor, state: State, skill_name: str, *, target: str, radius: int = 24,

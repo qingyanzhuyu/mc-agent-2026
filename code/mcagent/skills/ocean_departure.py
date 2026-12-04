@@ -1,4 +1,4 @@
-"""Woodless ocean starts: depart a verified islet and find a wooded shore."""
+"""Depart a verified ocean islet and find a wooded shore."""
 from __future__ import annotations
 
 import math
@@ -7,17 +7,19 @@ from dataclasses import dataclass, field
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
+from ..client import FATAL, ApiError
 from ..runtime import Replan
 from .base import Skill, failure, rec
 from .block_table import BLOCK_TABLE
 from .escape import bypassed_ocean_bank
 from .items import AIR, bare, is_clear_space, is_safe_solid_floor, standing_cells
 from .nav_control import _sweep, is_water_block
+from .night_shelter import is_night_shelter_window
 from .ocean_surface import SEA_SURFACE_Y, deep_ocean_surface_keys
 from .recipes import BOAT_PLANKS
 from .registry import register
 from .sightline import block_cell, eye_to_block_dist, point3
-from .world_memo import ALL_LOG_BLOCKS
+from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 _DIAG = math.sqrt(0.5)
 _DIRECTIONS = ((0, -1), (_DIAG, -_DIAG), (1, 0), (_DIAG, _DIAG),
@@ -26,15 +28,25 @@ _LABELS = ("北", "东北", "东", "东南", "南", "西南", "西", "西北")
 _QUARTER_TURNS = (0, 2, 4, 6)
 _LOGS = tuple(name for name in BLOCK_TABLE if name.endswith("_log"))
 _TREES = (*_LOGS, *(name for name in BLOCK_TABLE if name.endswith("_leaves")))
+_ISLET_RESOURCES = (*_TREES, *(name for name in BLOCK_TABLE if name.endswith("_ore")))
 _SOIL = ("grass_block", "dirt", "podzol")
 _SAND = ("sand",)
 _SAND_CUE_MIN, _SANDBAR_EXIT_REACH = 24, 12
 _WOOD = (*_LOGS, *BOAT_PLANKS.values(), "warped_planks", "crimson_planks", "wooden_pickaxe",
          "wooden_axe", "wooden_sword", "wooden_shovel", "wooden_hoe")
+_RECOVERY_SCAN_RADIUS = 24
+_RECOVERY_COLLAR_RADIUS = 5
+_DRIFT_RADIUS = 18
+_ISLET_MAX_FOOT_Y = 70
 _OPEN = AIR - {"void_air"}
+_SEA_ICE = ("ice", "packed_ice", "blue_ice")
+_ICE_RING = _OPEN | {*_SEA_ICE, "snow"}
 _MAX_S, _MAX_DISTANCE, _LEG_MIN = 360, 600, 160
 _MISS_CODES = {"path_not_found", "stalled", "timeout", "unreachable", "unreachable_recent"}
 _STOP = ("hurt", "death")
+_SEA_HOSTILES = ("drowned", "skeleton", "zombie", "phantom")
+_THREAT_CLEARANCE = 5.0
+_DODGE_MS, _DODGE_PATH_DELAY = 1200, 16
 
 
 @dataclass
@@ -98,30 +110,81 @@ def _standable(names, cell):
             and is_clear_space(names.get((x, y + 1, z))))
 
 
-def _islet(view, pos, *, wet):
+def _near_wet_foothold(view, x, z, recovery):
+    if recovery:
+        # A reconnect can leave us in the water beside a raised rock ledge.
+        nearby = [(x + dx, h, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
+                  for h in range(SEA_SURFACE_Y + 1, _ISLET_MAX_FOOT_Y + 1)]
+        names = view.prefetch_names(standing_cells(nearby))
+        return any(_standable(names, cell) for cell in nearby)
+    nearby = [(x + dx, SEA_SURFACE_Y + dy, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
+              for dy in (-1, 0, 1)]
+    names = view.prefetch_names(nearby)
+    return any(h == SEA_SURFACE_Y and _floor(name) and is_water_block(names.get((a, h - 1, b)))
+               and names.get((a, h + 1, b)) in _OPEN for (a, h, b), name in names.items())
+
+
+def _islet(view, pos, *, wet, recovery=False):
     x, fy, z = block_cell(pos)
-    y = SEA_SURFACE_Y if wet else min(fy - 1, SEA_SURFACE_Y)
+    if wet and not _near_wet_foothold(view, x, z, recovery):
+        return False
+    y = SEA_SURFACE_Y if wet or recovery else min(fy - 1, SEA_SURFACE_Y)
     outer = [(x + dx, y, z + dz) for dx in range(-8, 9) for dz in range(-8, 9)
              if 4 <= dx * dx + dz * dz <= 64]
     footing = (x, fy - 1, z)
     names = view.prefetch_names((*outer, *((a, h - 1, c) for a, h, c in outer), footing))
+    base = names.get(footing)
     water = [(a, c) for a, h, c in outer if is_water_block(names.get((a, h, c))) or
              names.get((a, h, c)) in _OPEN and is_water_block(names.get((a, h - 1, c)))]
-    open_columns = sum(names.get(cell) in _OPEN or is_water_block(names.get(cell)) for cell in outer)
-    # Three wet directions also occur at a continuous coastline.
-    if open_columns <= len(outer) / 2 or not all(
-        any((a - x) * dx + (c - z) * dz >= 3 for a, c in water) for dx, dz in _DIRECTIONS[::2]
-    ):
+    if recovery:
+        # Water in several directions alone does not rule out a narrow spit.
+        if len(water) * 10 < len(outer) * 9:
+            return False
+        collar = [(a, y + 1, c) for a, _, c in outer if max(abs(a - x), abs(c - z)) == _RECOVERY_COLLAR_RADIUS]
+        if not {(a, c) for a, _, c in collar}.issubset(water):
+            return False
+        above = view.prefetch_names(collar)
+        if not all(above.get(cell) in _OPEN for cell in collar):
+            return False
+    elif (sum(names.get(cell) in _OPEN or is_water_block(names.get(cell)) for cell in outer) <= len(outer) / 2
+          or not all(any((a - x) * dx + (c - z) * dz >= 3 for a, c in water)
+                     for dx, dz in _DIRECTIONS[::2])):
+        # Three wet directions also occur at a continuous coastline.
+        if wet or base not in _SEA_ICE or not _floor(base):
+            return False
+        below = view.prefetch_names((x, fy - dy, z) for dy in (2, 3, 4)).values()
+        # An ice-only ring can identify thick sea ice, but not ice over observed solid land.
+        if not any(map(is_water_block, below)) and (
+            any(name not in _ICE_RING for name in below)
+            or not all((name := names.get(cell)) in _ICE_RING or is_water_block(name) for cell in outer)
+        ):
+            return False
+        try:
+            if _rows(view._client, _LOGS, 64):
+                return False
+        except ApiError as err:
+            if err.kind == FATAL:
+                raise
+            return False
+        card_hit("C-551", "开水环不足，确认无林浮冰起点并放行离岛")
+        return True
+    return wet or _floor(base)
+
+
+def _islet_resources_clear(client, *, types=_ISLET_RESOURCES, radius=_RECOVERY_SCAN_RADIUS):
+    try:
+        result = client.find_blocks(types=types, radius=radius, limit=250)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
         return False
-    if not wet:
-        return _floor(names.get(footing))
-    # Recover an accidental fall (or a reconnect already in water) only beside
-    # a verified floating foothold, not in an arbitrary river or near a bank.
-    nearby = [(x + dx, y + dy, z + dz) for dx in range(-3, 4) for dz in range(-3, 4)
-              for dy in (-1, 0, 1)]
-    names = view.prefetch_names(nearby)
-    return any(h == y and _floor(name) and is_water_block(names.get((a, h - 1, b)))
-               and names.get((a, h + 1, b)) in _OPEN for (a, h, b), name in names.items())
+    rows = result["blocks"]
+    # Exposed seabed ore or submerged logs do not make the dry islet resourceful.
+    if result["total"] > len(rows) or any((p := _position(row)) is None or p[1] >= SEA_SURFACE_Y for row in rows):
+        return False
+    if rows:
+        card_hit("C-732", "仅发现水线下的资源，不再阻止孤台离岛")
+    return True
 
 
 def _open_water(view, cols):
@@ -129,6 +192,34 @@ def _open_water(view, cols):
     return all(is_water_block(names.get((x, SEA_SURFACE_Y - 1, z)))
                and (names.get((x, SEA_SURFACE_Y, z)) in _OPEN
                     or is_water_block(names.get((x, SEA_SURFACE_Y, z)))) for x, z in cols)
+
+
+def _drifted_islet(view, pos, spawn):
+    x, _, z = block_cell(pos)
+    if not _open_water(view, ((x + dx * _RECOVERY_COLLAR_RADIUS, z + dz * _RECOVERY_COLLAR_RADIUS)
+                              for dx, dz in _DIRECTIONS[::2])):
+        return False
+    # Prioritize the observed spawn chunk; it is a search hint, not terrain proof.
+    chunks = {(spawn[0] >> 4, spawn[2] >> 4): []} if spawn else {}
+    for dx in range(-_DRIFT_RADIUS, _DRIFT_RADIUS + 1):
+        for dz in range(-_DRIFT_RADIUS, _DRIFT_RADIUS + 1):
+            if dx * dx + dz * dz <= _DRIFT_RADIUS ** 2:
+                a, b = x + dx, z + dz
+                chunks.setdefault((a >> 4, b >> 4), []).append((a, b))
+    # Check the waterline across chunks before spending the remaining section budget above it.
+    for floor_y in (SEA_SURFACE_Y, SEA_SURFACE_Y + 1):
+        for cols in chunks.values():
+            if floor_y == SEA_SURFACE_Y:
+                surface = view.prefetch_names((a, floor_y, b) for a, b in cols)
+                cols = [(a, b) for (a, _, b), name in surface.items() if _floor(name)]
+                if not cols:
+                    continue
+            names = view.prefetch_names((a, h, b) for a, b in cols
+                                        for h in range(floor_y, _ISLET_MAX_FOOT_Y + 2))
+            if any(_standable(names, cell) and _islet(view, cell, wet=False, recovery=True)
+                   for cell in names if floor_y < cell[1] <= _ISLET_MAX_FOOT_Y):
+                return True
+    return False
 
 
 def _sandbar_exits(view, pos):
@@ -250,28 +341,65 @@ def _clear_up(view, pos):
     return all(names.get(cell) in _OPEN or is_water_block(names.get(cell)) for cell in cells)
 
 
-def _avoid_drowned(dx, dz, pos, threats, dist):
+def _threats(client):
+    threats = []
+    for row in client.get_entities(radius=12, types=_SEA_HOSTILES)["entities"]:
+        name = bare(row.get("name"))
+        if name in _SEA_HOSTILES and (pos := _position(row)) is not None:
+            threats.append(pos)
+            if name != "drowned":
+                card_hit("C-573", "将沿岸骷髅、僵尸或幻翼纳入航线避让")
+    return threats
+
+
+def _avoid_drowned(dx, dz, pos, threats, reach):
     for x, _, z in threats:
         x, z = x - pos[0], z - pos[2]
-        fwd = x * dx + z * dz
-        if fwd <= 0:  # Already swimming away from this mob.
+        dot = x * dx + z * dz
+        if dot <= 0:  # The closest point is here; distance increases once we swim.
             continue
-        t = min(dist, fwd)
-        if math.hypot(x - dx * t, z - dz * t) < 5:
+        t = min(reach, dot)
+        if math.hypot(x - dx * t, z - dz * t) < _THREAT_CLEARANCE:
             return False
     return True
 
 
 def _route(view, pos, dx, dz, reach, threats, *, offsets=(0, 1, -1, 2, -2), water_end=False):
     for offset in offsets:
-        angle = offset * math.pi / 4
-        cos, sin = math.cos(angle), math.sin(angle)
-        a, b = dx * cos - dz * sin, dx * sin + dz * cos
+        # Exact quarter turns keep an orthogonal route from rounding toward a close mob.
+        sin, north = _DIRECTIONS[offset % 8]
+        a, b = -dx * north - dz * sin, dx * sin - dz * north
         if water_end and not _open_water(view, _sweep((pos[0] + reach * a, pos[1], pos[2] + reach * b))):
             continue
         if _avoid_drowned(a, b, pos, threats, reach) and _lane(view, pos, a, b, reach):
+            if any(math.hypot(x - pos[0], z - pos[2]) < _THREAT_CLEARANCE for x, _, z in threats):
+                card_hit("C-573", "放行背离或横穿近身敌怪的已核验航线")
             if offset and threats and not _avoid_drowned(dx, dz, pos, threats, reach):
                 card_hit("C-505", "避开溺尸，换到已观测的侧向航线")
+            return a, b
+    return None
+
+
+def _dodge_route(view, pos, dx, dz, reach, threats):
+    nearest = min(threats, key=lambda p: math.hypot(p[0] - pos[0], p[2] - pos[2]), default=pos)
+    tx, tz = nearest[0] - pos[0], nearest[2] - pos[2]
+
+    def rank(route):
+        a, b = route
+        alignment = a * dx + b * dz
+        return alignment < -_DIAG - 1e-9, a * tx + b * tz, -alignment
+
+    water = range(min(math.floor(pos[1]), SEA_SURFACE_Y - 1), SEA_SURFACE_Y)
+    surface = range(SEA_SURFACE_Y, SEA_SURFACE_Y + 3)
+    heights = range(water.start, surface.stop)
+    for a, b in sorted(_DIRECTIONS, key=rank):
+        if a * tx + b * tz > 0 or not _avoid_drowned(a, b, pos, threats, reach):
+            continue
+        cols = _sweep(pos, a, b, reach)
+        names = view.prefetch_names((x, y, z) for x, z in cols for y in heights)
+        if all(all(is_water_block(names.get((x, y, z))) for y in water)
+               and all((name := names.get((x, y, z))) in _OPEN or is_water_block(name) for y in surface)
+               for x, z in cols):
             return a, b
     return None
 
@@ -279,7 +407,7 @@ def _route(view, pos, dx, dz, reach, threats, *, offsets=(0, 1, -1, 2, -2), wate
 @register
 class DepartOceanSpawn(Skill):
     name = "depart_ocean_spawn"
-    description = "无木头的海上落脚点，远游寻找有原木的岸"
+    description = "离开海上孤立落脚点，远游寻找有原木的岸"
     goal = "explore:wooded_shore"
     cooldown_s = 0.0  # Next dispatch continues the search rather than reusing the same route.
 
@@ -293,19 +421,22 @@ class DepartOceanSpawn(Skill):
         if (state.world_scope()[0] != "overworld" or state.inventory_dirty or state.in_safe_mode
                 or st.get("ready") is not True or st.get("alive") is False
                 or any(st.get(k) for k in ("in_lava", "on_fire", "in_vehicle", "is_sleeping"))
-                or any(state.count(item) for item in _WOOD) or (pos := _position(st)) is None):
-            return "不是可出发的无木主世界站位"
+                or (pos := _position(st)) is None):
+            return "不是可出发的主世界站位"
         search = _search(state) if state.terrain_view is not None else None
         if search is not None and len(search.used) == len(_DIRECTIONS):
             return "本次海上搜索已走完八个方位"
         if _wet(st):
             return "" if (search is not None and search.departed) or SEA_SURFACE_Y - 15 <= pos[1] < 64 else "不在海面附近"
-        if st.get("on_ground") is not True or not 60 <= pos[1] <= 70:
+        if st.get("on_ground") is not True or not 60 <= pos[1] <= _ISLET_MAX_FOOT_Y:
             return "未确认海面干地起点"
+        if state.night_water_reentry_locked():
+            card_hit("C-435", "夜间应急返岸后暂缓主动远游离岛")
+            return "夜间应急返岸冷却中，暂缓再次下水"
         return ""
 
     @classmethod
-    def confirmed_block(cls, state):
+    def confirmed_block(cls, state, *, allow_islet_recovery=True):
         if reason := cls.blocked(state):
             return reason
         view = state.terrain_view
@@ -314,29 +445,51 @@ class DepartOceanSpawn(Skill):
             return reason
         search = _search(state)
         wet = _wet(state.st)
+        has_wood = any(state.count(item) for item in _WOOD)
         if search.departed and wet:
+            if has_wood:
+                card_hit("C-689", "已在海上航行，带木也继续离岛")
             return ""
+        recovery = has_wood
+        if recovery:
+            if not allow_islet_recovery or is_night_shelter_window(state.st):
+                return "带木离岛仅用于白天孤岛脱困"
+            reason = "未确认海面无资源孤岛"
         pos = point3(state.pos)
-        site = block_cell(pos), bool(wet), search.departed
+        site = block_cell(pos), bool(wet), search.departed, recovery
         now = time.monotonic()
         if search.probe is not None and search.probe[0] == site and now - search.probe[1] < 2:
             return search.probe[2]
-        exits = _sandbar_exits(view, pos) if search.departed and not wet else ()
+        exits = _sandbar_exits(view, pos) if search.departed and not wet and not recovery else ()
         if exits:
             reason = ""
             card_hit("C-521", "已远游且 64 格无原木，确认两向出海后放行沙洲再出发")
-        elif _islet(view, pos, wet=wet):
+        elif _islet(view, pos, wet=wet, recovery=recovery) and (
+            not recovery or _islet_resources_clear(view._client)
+        ):
+            if recovery:
+                card_hit("C-689", "确认水环包围的无资源孤岛，允许带木离岛")
             reason = ""
             if wet:
                 search.departed = True
-                card_hit("C-515", "已观测浮空石台且角色落水，直接接续离岛")
+                if not recovery:
+                    card_hit("C-515", "已观测浮空石台且角色落水，直接接续离岛")
         elif wet and (bank := bypassed_ocean_bank(state)) is not None and (
             math.hypot(pos[0] - bank[0] - 0.5, pos[2] - bank[2] - 0.5) <= 16
-            and _islet(view, (bank[0] + 0.5, bank[1], bank[2] + 0.5), wet=True)
+            and _islet(view, (bank[0] + 0.5, bank[1], bank[2] + 0.5), wet=True, recovery=recovery)
+            and (not recovery or _islet_resources_clear(view._client))
         ):
             search.departed = True
             reason = ""
             card_hit("C-566", "应急换岸后已离开浮台近场，沿已验证浮台续接离岛")
+            if recovery:
+                card_hit("C-689", "带木且应急换岸后仍在孤岛外水域，接续离岛")
+        elif (wet and _drifted_islet(view, pos, memo_for(state).get_spawn())
+              and _islet_resources_clear(view._client, types=_LOGS, radius=64)
+              and (not recovery or _islet_resources_clear(view._client))):
+            search.departed = True
+            reason = ""
+            card_hit("C-732", "落水漂离近场后，重新确认无林孤台并接续离岛")
         search.probe = site, now, reason, exits
         return reason
 
@@ -349,6 +502,7 @@ class DepartOceanSpawn(Skill):
         reason, cue_kind = "被中断", "续游"
         lead, rescan_at, retry_path_at = None, 24.0, 0.0
         was_dry, exits = False, ()
+        pending_hurt = None
         try:
             st = state.refresh_status(ex.client, max_age_s=0)
             start = pos = point3(st.get("pos"))
@@ -369,6 +523,9 @@ class DepartOceanSpawn(Skill):
                     card_hit("C-505", "站稳宽岸且 32 格内有原木，交回补木")
                     reason = "有原木的干岸已确认，交回补木"
                     return
+                if dry and state.night_water_reentry_locked():
+                    card_hit("C-435", "离岛航程靠岸后遵守夜间返岸冷却，不再起航")
+                    raise Replan("夜间应急返岸冷却中，暂缓再次下水")
                 if dry and not was_dry and search.departed:
                     exits = search.probe[3] if not traveled else _sandbar_exits(view, pos)
                     if exits:
@@ -396,7 +553,7 @@ class DepartOceanSpawn(Skill):
                 heading = search.heading
                 if direction == "未定":
                     direction = _LABELS[heading]
-                    card_hit("C-505", "无木海上起点或未完成航程，派发离岛远游")
+                    card_hit("C-505", "确认海上起点或未完成航程，派发离岛远游")
                     ex.log(f"[离岛远游] 派发 起点={start} 方向={direction} 距离=0 停因=未停 ({cue_kind})")
                 left = _MAX_DISTANCE - traveled
                 if time.monotonic() - started >= _MAX_S - 0.05 or left <= 0.5:
@@ -405,7 +562,18 @@ class DepartOceanSpawn(Skill):
                         card_hit("C-505", "航段预算已用完，记录走过的方向")
                     raise Replan("离岛远游达到 360 秒或 600 格预算")
                 surfacing = bool(st.get("submerged"))
-                if surfacing:
+                # A pending hurt receipt permits exactly one evasive pulse; another hit hands it back.
+                if pending_hurt is not None:
+                    ms = min(_DODGE_MS, int((left - 0.15) * 150))
+                    route = (_dodge_route(view, pos, dx, dz, ms / 150 + 0.15, _threats(ex.client))
+                             if ms >= 50 else None)
+                    if route is None:
+                        raise Replan("受击后没有已观测的开阔水面退路") from pending_hurt
+                    a, b = route
+                    op, args = "control", dict(forward=True, jump=True, sprint=True, yaw=math.atan2(-a, -b),
+                                               pitch=0, ms=ms, stop_on=_STOP)
+                elif surfacing:
+                    dx, dz = _DIRECTIONS[heading]
                     keys = deep_ocean_surface_keys(view, pos)
                     if keys is None:
                         if not _clear_up(view, pos):
@@ -428,8 +596,7 @@ class DepartOceanSpawn(Skill):
                         if (d := math.hypot(a, b)) > 2:
                             dx, dz = a / d, b / d
                             reach = min(reach, d)
-                    threats = [p for row in ex.client.get_entities(radius=12, types=("drowned",))["entities"]
-                               if bare(row.get("name")) == "drowned" and (p := _position(row)) is not None]
+                    threats = _threats(ex.client)
                     route = _route(view, pos, dx, dz, reach, threats) if traveled >= retry_path_at else None
                     if route is not None:
                         a, b = route
@@ -462,21 +629,38 @@ class DepartOceanSpawn(Skill):
                     continue
                 if ex._preempt_epoch != epoch:
                     raise Replan("离岛动作被安全层抢占")
+                if pending_hurt is not None:
+                    if state.in_safe_mode or state.hp <= 6 or not _wet(state.st):
+                        raise Replan("离岛受击后不再满足续游条件") from pending_hurt
+                    card_hit("C-573", "海中首击后沿已核验的开阔水面短控疾游，暂缓寻路")
                 if op == "move_to":
                     args["timeout"] = min(6.0, seconds_left)
                 else:
                     args["ms"] = min(args["ms"], int(seconds_left * 1000))
-                result = None
+                action_error = hurt = None
                 try:
                     result = ex.move_to(**args) if op == "move_to" else ex.control(**args)
                 except Replan as err:
-                    code, _ = failure(err)
-                    if op != "move_to" or code not in _MISS_CODES or ex._preempt_epoch != epoch:
+                    code, extra = failure(err)
+                    if code == "interrupted" and extra.get("cause") == "hurt" and not extra.get("dimension_changed"):
+                        action_error, hurt = err, extra
+                    if ex._preempt_epoch != epoch or (hurt is None and (op != "move_to" or code not in _MISS_CODES)):
                         raise
+                    result = None
                     yield rec(op, error_code=code, **args)
                 else:
+                    if result.get("interrupted_by") == "hurt" and not result.get("dimension_changed"):
+                        hurt = result
                     yield rec(op, result, **args)
                 st = state.refresh_status(ex.client, max_age_s=0)
+                if hurt is not None:
+                    cause = action_error or ApiError("interrupted", "航行受击中断", hurt)
+                    if (pending_hurt is not None or ex._preempt_epoch != epoch or state.in_safe_mode
+                            or not _wet(st) or st.get("health", 20) <= 6 or hurt.get("health", 20) <= 6
+                            or st.get("ready") is not True or st.get("alive") is False or st.get("in_lava")
+                            or _search(state) is not search):
+                        raise Replan("离岛受击，交回安全层") from cause
+                    pending_hurt = cause
                 after = point3(st.get("pos"))
                 if _search(state) is not search:
                     raise Replan("航行被安全层或会话中断")
@@ -488,6 +672,12 @@ class DepartOceanSpawn(Skill):
                 hx, hz = _DIRECTIONS[heading]
                 search.progress += mx * hx + mz * hz
                 search.departed |= bool(_wet(st)) or traveled >= 8
+                if hurt is not None:
+                    retry_path_at = max(retry_path_at, traveled + _DODGE_PATH_DELAY)
+                    if progress:
+                        no_progress = 0
+                    continue
+                pending_hurt = None
                 if result and (result.get("interrupted_by") or result.get("dimension_changed")):
                     raise Replan("航行被安全层或会话中断")
                 if op == "move_to" and (result is None or not progress):

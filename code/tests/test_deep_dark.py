@@ -1,0 +1,220 @@
+"""C-990: route, vibration and pursuit contracts in an offline mining world."""
+from __future__ import annotations
+
+import math
+import unittest
+from unittest.mock import patch
+
+from mcagent.runtime import Replan
+from mcagent.loop.policy import PlanDecision, RulePlanner
+from mcagent.skills.diamond import MineDiamond
+from mcagent.skills.surface_return import remember_underground
+from mcagent.skills.t2_overworld import BiomeQuickAction
+from mcagent.skills.t3_biomes import KillNearSculkCatalyst
+from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
+from test_stage2_t3_biomes import BiomeWorld
+from test_diamond import DiamondWorld, IRON, ORE, START, _dig, _equip
+
+
+Y = -50
+
+
+class MiningWorld(BiomeWorld):
+    def __init__(self, *, blocks=None, entities=(), hp=20):
+        floor = {(x, Y - 1, z): "stone" for x in range(-2, 46) for z in range(-2, 3)}
+        floor.update(blocks or {})
+        super().__init__(pos=(0.5, Y, 0.5), blocks=floor, entities=entities, hp=hp,
+                         items={"stone_pickaxe": 1, "cobblestone": 8, "iron_sword": 1})
+        self.moves = []
+        self.edits = []
+        self.event_log = []
+        self.attack_positions = []
+        self.follow = False
+
+    def session(self):
+        ex, state = super().session()
+        remember_underground(state)
+        return ex, state
+
+    def status(self, timeout=10):
+        st = super().status(timeout)
+        mobs = [e for e in self.entities if e["type"] == "hostile" and math.dist(st["pos"], e["pos"]) <= 24]
+        if mobs:
+            nearest = min(mobs, key=lambda e: math.dist(st["pos"], e["pos"]))
+            st["nearest_hostile"] = {"id": nearest["id"], "name": nearest["name"],
+                                     "dist": math.dist(st["pos"], nearest["pos"])}
+        return st
+
+    def move_to(self, *args, **kwargs):
+        before = list(self.st["pos"])
+        result = super().move_to(*args, **kwargs)
+        self.moves.append((list(result["pos"]), self.st["sneaking"]))
+        if self.follow and result["pos"][0] > before[0]:
+            mob = self.entities[0]["pos"]
+            # Script a following target; no simulated combat/pathfinder physics.
+            mob[0] = min(result["pos"][0] - 2.5, mob[0] + 1.5)
+        return result
+
+    def dig(self, pos, *args, **kwargs):
+        self.edits.append(("dig", tuple(pos), list(self.st["pos"]), self.st["sneaking"]))
+        return super().dig(pos, *args, **kwargs)
+
+    def place(self, item, pos=None, **kwargs):
+        self.edits.append(("place", tuple(pos), list(self.st["pos"]), self.st["sneaking"]))
+        return super().place(item, pos, **kwargs)
+
+    def events(self, since=0, limit=100):
+        return {"events": [e for e in self.event_log if e["seq"] > since],
+                "last_seq": len(self.event_log)}
+
+    def attack(self, entity_id, *args, chase=None, weapon=None, **kwargs):
+        self.attack_positions.append((list(self.entities[0]["pos"]), chase))
+        return super().attack(entity_id, *args, **kwargs)
+
+
+class DeepDarkTests(unittest.TestCase):
+    def test_planner_passes_side_opportunity_and_mining_resumes_at_original_face(self):
+        sx, sy, _ = START
+        sensor = (6, int(sy), 0)
+        floor = {(x, int(sy) - 1, 0): "stone" for x in range(3)}
+        world = DiamondWorld(items={"diamond": 3, IRON: 1}, picks={IRON: 60},
+                             blocks={**floor, ORE: "diamond_ore", sensor: "sculk_sensor"},
+                             exposed=(ORE, sensor))
+        world.queue("get_entities", *({"entities": []} for _ in range(5)))
+        world.queue("equip", _equip)
+        world.queue("dig", _dig("diamond"))
+        ex, state = world.session()
+        remember_underground(state)
+        chosen = RulePlanner()._gate_surface_dispatch(state, PlanDecision(MineDiamond(count=4), "rule", "diamond"))
+        drive(chosen.skill, ex, state)
+        self.assertEqual(state.count("diamond"), 4)
+        self.assertEqual(state.pos, list(START))
+        self.assertIn(sensor, memo_for(state).landmarks("sculk_sensor"))
+        moves = [data["pos"][0] for name, data in world.calls if name == "move_to"]
+        self.assertEqual(moves, [sx + 1, sx + 2, sx + 1, sx])
+
+    def test_registered_anchor_thirty_blocks_away_cuts_a_same_level_branch(self):
+        world = MiningWorld(blocks={(1, Y, 0): "stone", (1, Y + 1, 0): "stone",
+                                    (30, Y, 0): "sculk_sensor"})
+        ex, state = world.session()
+        memo_for(state).record_landmark("deep_dark", (30, Y, 0))
+        with patch("mcagent.skills.t2_overworld._scan_req_or_landmark") as surface:
+            drive(BiomeQuickAction(action="avoid_vibration"), ex, state)
+        surface.assert_not_called()
+        self.assertEqual({edit[1] for edit in world.edits}, {(1, Y, 0), (1, Y + 1, 0)})
+        self.assertTrue(all(pos[1] == Y for pos, _ in world.moves))
+        self.assertTrue(any(pos[0] > 22 and sneaking for pos, sneaking in world.moves))
+        self.assertTrue(all(sneaking for pos, sneaking in world.moves if 14.5 <= pos[0]))
+        self.assertEqual(state.pos, [0.5, Y, 0.5])
+
+    def test_sensor_six_blocks_away_walks_two_dry_cells_then_retraces(self):
+        world = MiningWorld(blocks={(6, Y, 0): "sculk_sensor"})
+        ex, state = world.session()
+        drive(BiomeQuickAction(action="avoid_vibration"), ex, state)
+        points = [pos for pos, _ in world.moves]
+        self.assertEqual(len(points), 4)
+        self.assertNotEqual(points[0], points[1])
+        self.assertEqual(points[0], points[2])
+        self.assertEqual(points[-1], [0.5, Y, 0.5])
+        self.assertTrue(all(sneaking for _, sneaking in world.moves))
+        self.assertEqual(world.edits, [])
+        self.assertFalse(world.st["sneaking"])
+
+    def test_following_zombie_killed_only_inside_catalyst_radius(self):
+        world = MiningWorld(blocks={(20, Y, 0): "sculk_catalyst"}, entities=(
+            {"id": 1, "name": "zombie", "type": "hostile", "pos": [-2.5, Y, 0.5]},
+        ))
+        world.follow = True
+        ex, state = world.session()
+        memo_for(state).record_landmark("sculk_catalyst", (20, Y, 0))
+        drive(KillNearSculkCatalyst(), ex, state)
+        self.assertEqual(len(world.attack_positions), 1)
+        point, chase = world.attack_positions[0]
+        self.assertLessEqual(math.dist(point, (20.5, Y + 0.5, 0.5)), 8)
+        self.assertIs(chase, False)
+        self.assertEqual(world.edits, [])
+        self.assertEqual(state.pos, [0.5, Y, 0.5])
+
+    def test_follower_outside_cut_buffer_allows_guarded_horizontal_access(self):
+        world = MiningWorld(blocks={(1, Y, 0): "stone", (1, Y + 1, 0): "stone",
+                                    (20, Y, 0): "sculk_catalyst"}, entities=(
+            {"id": 1, "name": "zombie", "type": "hostile", "pos": [-8.5, Y, 0.5]},
+        ))
+        world.follow = True
+        ex, state = world.session()
+        memo_for(state).record_landmark("sculk_catalyst", (20, Y, 0))
+        drive(KillNearSculkCatalyst(), ex, state)
+        self.assertEqual({edit[1] for edit in world.edits}, {(1, Y, 0), (1, Y + 1, 0)})
+        self.assertEqual(len(world.attack_positions), 1)
+
+    def test_no_follower_does_not_dispatch_catalyst_trip(self):
+        from mcagent.skills.deep_dark import diamond_opportunity
+
+        for entities in ((), ({"id": 1, "name": "zombie", "type": "hostile", "pos": [-2.5, Y, 0.5]},)):
+            with self.subTest(entities=entities):
+                world = MiningWorld(blocks={(20, Y, 0): "sculk_catalyst"}, entities=entities)
+                ex, state = world.session()
+                drive(diamond_opportunity(ex, state, {"kill_mob_near_sculk_catalyst"}), ex)
+                self.assertEqual(world.attack_positions, [])
+                self.assertEqual(world.edits, [])
+                if not entities:
+                    self.assertEqual(world.moves, [])
+                    self.assertFalse(KillNearSculkCatalyst().can_start(state))
+
+    def test_warden_darkness_or_shriek_retreats_and_seals_then_latches(self):
+        for signal in ("warden", "darkness", "shriek", "shrieking"):
+            with self.subTest(signal=signal):
+                world = MiningWorld(blocks={(1, Y, 0): "stone", (1, Y + 1, 0): "stone",
+                                            (18, Y, 0): "sculk_sensor"})
+
+                def alarm(w, pos):
+                    if pos[0] != 3.5:
+                        return
+                    if signal == "warden":
+                        w.entities[:] = [{"id": 2, "name": "warden", "type": "hostile", "pos": [30.5, Y, 0.5]}]
+                    elif signal == "darkness":
+                        w.st["effects"] = [{"name": "darkness", "duration_s": 12}]
+                    elif signal == "shriek":
+                        w.event_log[:] = [{"type": "shriek", "seq": 1}]
+                    else:
+                        w.blocks[(16, Y, 0)] = "sculk_shrieker"
+
+                world.on_move = alarm
+                if signal == "shrieking":
+                    get_block = world.get_block
+                    world.get_block = lambda pos: ({"name": "sculk_shrieker", "properties": {"shrieking": True}}
+                                                   if tuple(pos) == (16, Y, 0) and tuple(pos) in world.blocks
+                                                   else get_block(pos))
+                ex, state = world.session()
+                with self.assertRaisesRegex(Replan, "撤"):
+                    drive(BiomeQuickAction(action="avoid_vibration"), ex, state)
+                self.assertEqual([pos[0] for pos, _ in world.moves[-3:]], [2.5, 1.5, 0.5])
+                self.assertTrue(all(sneaking for _, sneaking in world.moves[-3:]))
+                self.assertEqual(world.blocks[(1, Y, 0)], "cobblestone")
+                self.assertEqual(world.blocks[(1, Y + 1, 0)], "cobblestone")
+                before = ex.acts.copy()
+                world.entities.clear()
+                world.st["effects"] = []
+                with self.assertRaises(Replan):
+                    drive(BiomeQuickAction(action="avoid_vibration"), ex, state)
+                self.assertEqual(ex.acts, before)
+                self.assertFalse(world.st["sneaking"])
+
+    def test_shrieker_blocks_edits_and_cannot_be_used_as_support(self):
+        world = MiningWorld(blocks={(1, Y - 1, 0): "sculk_shrieker", (1, Y, 0): "stone",
+                                    (1, Y + 1, 0): "stone", (6, Y, 0): "sculk_sensor"})
+        ex, state = world.session()
+        drive(BiomeQuickAction(action="avoid_vibration"), ex, state)
+        self.assertEqual(world.edits, [])
+        self.assertNotIn((1, Y, 0), [tuple(map(math.floor, pos)) for pos, _ in world.moves])
+        self.assertIn((1, Y - 1, 0), memo_for(state).landmarks("sculk_shrieker"))
+        self.assertIn((6, Y, 0), memo_for(state).landmarks("sculk_sensor"))
+
+    def test_twelve_health_does_not_enter(self):
+        for skill in (BiomeQuickAction(action="avoid_vibration"), KillNearSculkCatalyst()):
+            world = MiningWorld(hp=12, blocks={(6, Y, 0): "sculk_sensor", (7, Y, 0): "sculk_catalyst"})
+            ex, state = world.session()
+            with self.assertRaises(Replan):
+                drive(skill, ex, state)
+            self.assertEqual(ex.acts, [])

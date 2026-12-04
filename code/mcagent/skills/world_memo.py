@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from enum import IntEnum
 from functools import cache
 import json
 import math
@@ -27,12 +28,20 @@ import weakref
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, Replan
 from .items import bare
+from .scout_breakout import ScoutBreakout
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, point3
 
 ALL_LOG_BLOCKS: tuple[str, ...] = (
     "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
     "dark_oak_log", "cherry_log", "mangrove_log", "pale_oak_log",
 )
+
+
+def is_tree_support(name: str) -> bool:
+    """Classify a bare block name for surface landing and camp placement."""
+    return name.endswith("_leaves") or name in ALL_LOG_BLOCKS
+
+
 BED_BLOCKS: tuple[str, ...] = tuple(
     f"{c}_bed" for c in ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
                          "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black")
@@ -42,11 +51,13 @@ SIGN_BLOCKS: tuple[str, ...] = tuple(
     for wood in (*(log.removesuffix("_log") for log in ALL_LOG_BLOCKS), "bamboo", "crimson", "warped")
     for kind in ("sign", "wall_sign", "hanging_sign", "wall_hanging_sign")
 )
+PUMPKIN_BLOCKS = ("pumpkin", "carved_pumpkin")
 CATEGORY_BLOCKS: dict[str, tuple[str, ...]] = {
     "wood": ALL_LOG_BLOCKS,
     "water": ("water",),
     "lava": ("lava", "lava_cauldron"),
     "sign": SIGN_BLOCKS,
+    "pumpkin": PUMPKIN_BLOCKS,
     "iron_ore": ("iron_ore", "deepslate_iron_ore", "raw_iron_block"),
     "coal_ore": ("coal_ore", "deepslate_coal_ore"),
     "copper_ore": ("copper_ore", "deepslate_copper_ore", "raw_copper_block"),
@@ -138,6 +149,13 @@ ENTITY_LANDMARK_TAGS: dict[str, tuple[str, ...]] = {
     "frog": ("swamp",),
     "sheep": ("sheep_flock",),
 }
+SCULK_LANDMARKS = {
+    "sculk_sensor": "sculk_sensor",
+    "calibrated_sculk_sensor": "sculk_sensor",
+    "sculk_catalyst": "sculk_catalyst",
+    "sculk_shrieker": "sculk_shrieker",
+}
+_EXACT_SCULK_LANDMARKS = frozenset(SCULK_LANDMARKS.values())
 _PASSIVE_BLOCK_LANDMARKS = {
     "bee_nest": "bee_nest",
     "beehive": "bee_nest",
@@ -145,6 +163,7 @@ _PASSIVE_BLOCK_LANDMARKS = {
     "cobweb": "mineshaft",
     "rail": "mineshaft",
     "lava": "surface_lava",
+    **SCULK_LANDMARKS,
 }
 _PASSIVE_ENTITY_LANDMARKS = {"armadillo": ENTITY_LANDMARK_TAGS["armadillo"][0], "bee": "bee_sighting"}
 _PASSIVE_BIOMES = frozenset({
@@ -183,7 +202,9 @@ _EDIBLE_RECOVERY_FOODS: frozenset[str] = frozenset({
     "cod", "salmon",
 })
 _UNRECOVERABLE_DEATH_CAUSE_KEYWORDS: tuple[str, ...] = (
-    "lava", "void", "out_of_world", "fell_out_of_world", "in_fire", "on_fire", "magma",
+    "lava", "void", "out_of_world", "out of the world", "in_fire", "on_fire", "magma",
+    "burned to death", "burnt to death", "in flames", "into a fire", "into fire", "on fire",
+    "burned to a crisp", "burnt to a crisp",
 )
 _CORPSE_VALUABLE_ITEMS: frozenset[str] = frozenset({
     "obsidian", "shield", "flint_and_steel", "lava_bucket", "water_bucket",
@@ -205,6 +226,16 @@ def _parse_cell(value: Any) -> Optional[Cell]:
     if not all(isinstance(v, int) and not isinstance(v, bool) for v in value):
         return None
     return (int(value[0]), int(value[1]), int(value[2]))
+
+
+def _respawn_bed_record(pos: Any, foot: Any, bed: Any, dim: str, bound_at: Any) -> dict[str, Any] | None:
+    head_cell, foot_cell = _parse_cell(pos), _parse_cell(foot)
+    name, timestamp = bare(bed), _finite_float(bound_at)
+    if (head_cell is None or foot_cell is None or name not in BED_BLOCKS
+            or timestamp is None or timestamp < 0 or head_cell[1] != foot_cell[1]
+            or abs(head_cell[0] - foot_cell[0]) + abs(head_cell[2] - foot_cell[2]) != 1):
+        return None
+    return {"pos": head_cell, "foot": foot_cell, "bed": name, "dimension": dim, "bound_at": timestamp}
 
 
 def _parse_pair2(value: Any) -> Optional[tuple[int, int]]:
@@ -344,12 +375,17 @@ def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _copy_death(death: Mapping[str, Any]) -> dict[str, Any]:
-    return {
+    copied = {
         "pos": list(death["pos"]),
         "cause": str(death["cause"]),
         "lost_items": dict(death.get("lost_items", {})),
         "recorded_at": float(death["recorded_at"]),
     }
+    if route := death.get("mine_route"):
+        copied["mine_route"] = [list(cell) for cell in route]
+    if "recovery_retry_at" in death:
+        copied["recovery_retry_at"] = death["recovery_retry_at"]
+    return copied
 
 
 _CARDINAL_HEADINGS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -380,6 +416,15 @@ def _parse_shaft_route(value: Sequence[Any], entry: Cell) -> tuple[Cell, ...] | 
     return tuple(cells) if len(cells) > 1 and cells[0] == entry else None
 
 
+def _parse_diamond_spine(value: Sequence[Any], bottom: Cell) -> tuple[Cell, ...] | None:
+    route = _parse_shaft_route(value, bottom)
+    if (route is None or len(set(route)) != len(route)
+            or any(y != by or abs(x - bx) + abs(z - bz) != 1
+                   for (x, y, z), (bx, by, bz) in zip(route, route[1:]))):
+        return None
+    return route
+
+
 def _copy_shaft(shaft: Mapping[str, Any]) -> dict[str, Any]:
     raw_bi = shaft.get("branch_index")
     branch_index = {str(k): int(v) for k, v in raw_bi.items()} if isinstance(raw_bi, Mapping) else {}
@@ -392,6 +437,10 @@ def _copy_shaft(shaft: Mapping[str, Any]) -> dict[str, Any]:
     }
     if route := shaft.get("route"):
         out["route"] = [list(cell) for cell in route]
+    if spine := shaft.get("diamond_spine"):
+        out["diamond_spine"] = [list(cell) for cell in spine]
+    if face := shaft.get("diamond_face"):
+        out["diamond_face"] = [list(cell) for cell in face]
     return out
 
 
@@ -505,6 +554,57 @@ class ResourceEntry:
     stall_cooldown_s: float = 0.0
 
 
+GoalEnvScope = tuple[str, str, str]  # server, username, dimension; checkpoint scopes the episode
+_GoalEnvEvidence = frozenset[tuple[str, Cell | None]]
+
+
+class GoalEnvRank(IntEnum):
+    NORMAL = 0
+    RETRY_LAST = 1
+    BLOCKED = 2
+
+
+@dataclass(frozen=True, slots=True)
+class _GoalEnvMiss:
+    failures: int
+    retry_at: float
+    kinds: tuple[str, ...]
+    evidence: _GoalEnvEvidence
+    parts: bool
+
+    @classmethod
+    def from_checkpoint(cls, row: Mapping[str, Any]) -> _GoalEnvMiss:
+        failures, retry_at, kinds, parts = (row[k] for k in ("failures", "retry_at", "kinds", "parts"))
+        if (type(failures) is not int or not 1 <= failures <= 3 or _finite_float(retry_at) is None
+                or not isinstance(kinds, list) or not kinds or not all(isinstance(k, str) and k for k in kinds)
+                or type(parts) is not bool or not isinstance(row["evidence"], list)):
+            raise ValueError("invalid goal environment record")
+        evidence = set()
+        for key, raw_cell in row["evidence"]:
+            cell = _parse_cell(raw_cell)
+            if not isinstance(key, str) or (cell is None and raw_cell is not None):
+                raise ValueError("invalid goal environment evidence")
+            evidence.add((key, cell))
+        return cls(failures, retry_at, tuple(kinds), frozenset(evidence), parts)
+
+
+@cache
+def _goal_env_names(kinds: tuple[str, ...]) -> tuple[frozenset[str], frozenset[str]]:
+    tags = set(kinds)
+    blocks = set(kinds)
+    for kind in kinds:
+        tags.update(entity_landmark_tags(kind))
+        for tag, fingerprints in STRUCTURE_FINGERPRINTS.items():
+            if kind == tag or kind in fingerprints:
+                tags.add(tag)
+            if kind == tag:
+                blocks.update(fingerprints)
+    if "resin_clump" in kinds:
+        tags.add("pale_garden")
+        blocks.add("creaking_heart")
+    return frozenset(tags), frozenset(blocks)
+
+
 class WorldResourceMemo:
     """单会话世界资源台账：按 `(dimension, category, pos)` 存储并执行状态粘性与容量裁剪。"""
 
@@ -522,6 +622,7 @@ class WorldResourceMemo:
         self._portals: dict[str, list[Cell]] = {}
         self._blocked_regions: dict[tuple[str, tuple[int, ...]], float] = {}
         self._scout_stalls: deque[tuple[float, str, Point3, int]] = deque(maxlen=32)
+        self._scout_breakout: dict[str, ScoutBreakout] = {}
         self.visited_biomes: dict[str, set[str]] = {}
         self._confirmed_biomes: dict[str, set[str]] = {}
         self._biome_progress: dict[tuple[str, str], tuple[float, tuple[int, int]]] = {}
@@ -530,8 +631,10 @@ class WorldResourceMemo:
         self._camps: dict[str, dict[str, Any]] = {}
         self._shelter_work: dict[tuple[str, str | None, Cell], ShelterWork] = {}
         self._mine_shafts: dict[str, dict[str, Any]] = {}
+        self._mine_shelter_exit: tuple[tuple[str, int, int], Cell, tuple[Cell, ...]] | None = None
         self._last_deaths: dict[str, dict[str, Any]] = {}
         self._spawn_pos: dict[str, Cell] = {}
+        self._respawn_beds: dict[str, dict[str, Any]] = {}
         self._visited_grid: dict[str, set[tuple[int, int]]] = {}
         self._spiral_cursor: dict[str, dict[str, int]] = {}
         self._spiral_rings_completed: dict[str, int] = {}
@@ -540,6 +643,8 @@ class WorldResourceMemo:
         self._survey_spiral_failed_cursors: dict[str, tuple[int, int]] = {}
         self._void_edges: dict[str, dict[tuple[int, int], bool]] = {}  # XZ -> verified by the current survey rules
         self._objective_entities: tuple[tuple[str, int, int], float, tuple[dict, ...]] | None = None
+        self._goal_env_misses: dict[tuple[GoalEnvScope, str], _GoalEnvMiss] = {}
+        self.checkpoint_revision = 0  # Bed bindings and goal holds need saves between goal completions.
         self.landmark_version: int = 0
 
     def __len__(self) -> int:
@@ -556,6 +661,7 @@ class WorldResourceMemo:
             self._portals.clear()
             self._blocked_regions.clear()
             self._scout_stalls.clear()
+            self._scout_breakout.clear()
             self.visited_biomes.clear()
             self._confirmed_biomes.clear()
             self._biome_progress.clear()
@@ -564,8 +670,10 @@ class WorldResourceMemo:
             self._camps.clear()
             self._shelter_work.clear()
             self._mine_shafts.clear()
+            self._mine_shelter_exit = None
             self._last_deaths.clear()
             self._spawn_pos.clear()
+            self._respawn_beds.clear()
             self._visited_grid.clear()
             self._spiral_cursor.clear()
             self._spiral_rings_completed.clear()
@@ -573,6 +681,8 @@ class WorldResourceMemo:
             self._survey_spiral_failed_cursors.clear()
             self._void_edges.clear()
             self._objective_entities = None
+            self._goal_env_misses.clear()
+            self.checkpoint_revision += 1
             self.landmark_version = 0
 
     def set_spawn(self, pos: Any, *, dimension: str = "overworld", overwrite: bool = False) -> list[int]:
@@ -595,6 +705,37 @@ class WorldResourceMemo:
     def spawn_pos(self) -> Optional[list[int]]:
         """主世界已锚定的出生点坐标副本。"""
         return self.get_spawn(dimension="overworld")
+
+    def set_respawn_bed(self, pos: Cell, foot: Cell, bed: str, *, dimension: str = "overworld") -> None:
+        """Record a confirmed bed binding separately from the original spawn anchor."""
+        dim = _norm_dim(dimension)
+        record = _respawn_bed_record(pos, foot, bed, dim, time.time())
+        if record is None:
+            raise ValueError("重生床须为有效颜色的两个同高相邻方块")
+        with self._lock:
+            self._respawn_beds[dim] = record
+            self.checkpoint_revision += 1
+
+    def get_respawn_bed(self, *, dimension: str = "overworld") -> dict[str, Any] | None:
+        """Return a copy of the last confirmed binding; callers revalidate its live geometry."""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            record = self._respawn_beds.get(dim)
+            return record.copy() if record is not None else None
+
+    def clear_respawn_bed(self, *, dimension: str = "overworld") -> None:
+        with self._lock:
+            if self._respawn_beds.pop(_norm_dim(dimension), None) is not None:
+                self.checkpoint_revision += 1
+
+    def is_respawn_bed_cell(self, pos: Any, *, dimension: str = "overworld") -> bool:
+        """Protect only the remembered head and foot in that dimension."""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            if (record := self._respawn_beds.get(dim)) is None:
+                return False
+            cell = block_cell(pos)
+            return cell == record["pos"] or cell == record["foot"]
 
     def _cooldown(self, override: Optional[float]) -> float:
         return self._default_cooldown_s if override is None else float(override)
@@ -677,6 +818,7 @@ class WorldResourceMemo:
     def _update_status(
         self, pos: Any, status: str, *, dimension: str, category: Optional[str], block: Optional[str] = None,
         error_code: Optional[str] = None, count_attempt: bool = True, reason: Optional[str] = None,
+        cooldown_s: Optional[float] = None,
     ) -> ResourceEntry:
         dim, cell, bname = _norm_dim(dimension), block_cell(pos), bare(block).strip() if block else ""
         recent = status == "unreachable" and "unreachable_recent" in (reason, error_code)
@@ -708,7 +850,7 @@ class WorldResourceMemo:
                 prot = (prev is not None and prev.status == "protected") or (fb is not None and fb.status == "protected")
                 eff = "protected" if (status == "unreachable" and prot) else status
                 err = "" if eff == "reachable" else (str(error_code) if error_code is not None else (prev.error_code if prev else ""))
-                stall_streak, stall_cooldown_s = 0, 0.0
+                stall_streak, stall_cooldown_s = 0, cooldown_s or 0.0
                 if eff == "unreachable" and reason in ("stalled", "stalled_early"):
                     previous = prev or fb
                     stall_streak = min((previous.stall_streak if previous else 0) + 1, len(_STALL_COOLDOWNS_S))
@@ -730,12 +872,13 @@ class WorldResourceMemo:
 
     def mark_unreachable(
         self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, error_code: str = "",
-        block: Optional[str] = None, reason: Optional[str] = None,
+        block: Optional[str] = None, reason: Optional[str] = None, cooldown_s: Optional[float] = None,
     ) -> ResourceEntry:
-        """Pass an explicit move reason to count stalls; cached rejections are not attempts."""
+        """Mark unreachable with an optional non-stall cooldown; explicit stall reasons keep their own schedule."""
         return self._update_status(
             pos, "unreachable", dimension=dimension, category=category, block=block,
             error_code=error_code or reason or "", reason=reason,
+            cooldown_s=cooldown_s,
         )
 
     def mark_protected(self, pos: Any, *, dimension: str = "overworld", category: Optional[str] = None, block: Optional[str] = None) -> ResourceEntry:
@@ -875,8 +1018,10 @@ class WorldResourceMemo:
         if not k:
             raise ValueError(f"非法地标类型: {kind!r}")
         items = self._landmarks.setdefault((dim, k), [])
+        # Each block has its own vibration exclusion radius, unlike coarse biome anchors.
+        merge_radius = 0 if k in _EXACT_SCULK_LANDMARKS else 8
         for existing_cell, existing_meta in items:
-            if math.dist(cell, existing_cell) <= 8.0:
+            if math.dist(cell, existing_cell) <= merge_radius:
                 if isinstance(meta, Mapping):
                     existing_meta.update(meta)
                 return False
@@ -897,9 +1042,12 @@ class WorldResourceMemo:
         with self._lock:
             self._record_station_locked(k, cell, dim, scope=scope)
 
-    def remove_station(self, kind: Optional[str], pos: Any, *, dimension: str = "overworld") -> bool:
-        """从工作站台账销账（主动回收或现场核验已消失/被毁时调用）。"""
+    def remove_station(
+        self, kind: Optional[str], pos: Any, *, dimension: str = "overworld", exact: bool = False,
+    ) -> bool:
+        """注销工作站；exact 仅注销已确认移除的方块，不清理附近去重记录。"""
         dim, cell = _norm_dim(dimension), block_cell(pos)
+        radius = 0.0 if exact else 1.5
         k = bare(kind).strip().lower() if kind is not None else None
         if kind is not None and not k:
             return False
@@ -913,7 +1061,7 @@ class WorldResourceMemo:
                 cells = self._stations.get((d, sk)) or []
                 kept: list[Cell] = []
                 for existing in cells:
-                    if math.dist(cell, existing) <= 1.5:
+                    if math.dist(cell, existing) <= radius:
                         removed = True
                         self._station_meta.pop((d, sk, existing), None)
                     else:
@@ -936,7 +1084,7 @@ class WorldResourceMemo:
                         isinstance(fpos, (list, tuple))
                         and len(fpos) >= 3
                         and (k is None or self._station_kind_matches(k, family) or self._station_kind_matches(family, k))
-                        and math.dist(cell, (float(fpos[0]), float(fpos[1]), float(fpos[2]))) <= 1.5
+                        and math.dist(cell, (float(fpos[0]), float(fpos[1]), float(fpos[2]))) <= radius
                     ):
                         camp[field_k] = None
         return removed
@@ -990,14 +1138,108 @@ class WorldResourceMemo:
                         out.append(tuple(cell))
             return out
 
+    def _goal_env_evidence(self, dim: str, kinds: tuple[str, ...]) -> _GoalEnvEvidence:
+        tags, blocks = _goal_env_names(kinds)
+        evidence = {
+            ("landmark:" + kind, cell)
+            for (d, kind), rows in self._landmarks.items()
+            if d == dim and (kind in tags or any(_biome_tag_matches(t, kind) for t in tags))
+            for cell, _ in rows
+        }
+        evidence.update(("biome:" + biome, None) for biome in self.visited_biomes.get(dim, ())
+                        if any(_biome_tag_matches(t, biome) for t in tags))
+        evidence.update(("block:" + e.block, e.pos) for e in self._entries.values()
+                        if e.dimension == dim and e.block in blocks and e.status not in ("depleted", "protected"))
+        evidence.update(("block:" + kind, cell) for (d, kind), cells in self._stations.items()
+                        if d == dim and kind in blocks for cell in cells)
+        if "nether_portal" in blocks:
+            evidence.update(("block:nether_portal", cell) for cell in self._portals.get(dim, ()))
+        return frozenset(evidence)
+
+    def goal_env_rank(self, scope: GoalEnvScope, goal_id: str, *, supplied: Callable[[], bool]) -> GoalEnvRank:
+        key = scope, goal_id
+        with self._lock:
+            miss = self._goal_env_misses.get(key)
+            if miss is None:
+                return GoalEnvRank.NORMAL
+            if (miss.parts and supplied()) or self._goal_env_evidence(scope[2], miss.kinds) - miss.evidence:
+                del self._goal_env_misses[key]
+                self.checkpoint_revision += 1
+                return GoalEnvRank.NORMAL
+            if miss.failures < 2:
+                return GoalEnvRank.NORMAL
+            if miss.failures == 2 and time.time() >= miss.retry_at:
+                return GoalEnvRank.RETRY_LAST
+            return GoalEnvRank.BLOCKED
+
+    def record_goal_env_miss(
+        self, scope: GoalEnvScope, goal_id: str, kinds: tuple[str, ...] = (), *, parts: bool = False,
+    ) -> bool:
+        """Return whether the goal owns the hold. Empty kinds only consume the final retry."""
+        key = scope, goal_id
+        with self._lock:
+            now = time.time()
+            previous = self._goal_env_misses.get(key)
+            if previous and (previous.failures == 3 or previous.failures == 2 and now < previous.retry_at):
+                return bool(kinds)
+            if not kinds and (previous is None or previous.failures != 2):
+                return False
+            failures = 1 if previous is None else previous.failures + 1
+            if kinds:
+                self._goal_env_misses[key] = _GoalEnvMiss(
+                    failures, now + 1800.0 if failures == 2 else 0.0, kinds,
+                    self._goal_env_evidence(scope[2], kinds), parts,
+                )
+            elif previous is not None:
+                self._goal_env_misses[key] = replace(previous, failures=failures, retry_at=0.0)
+            self.checkpoint_revision += 1
+            if failures >= 2:
+                card_hit("C-643", f"{goal_id} 缺环境：{'冷却 30 分钟后末位重试' if failures == 2 else '本局停选直到发现新证据'}")
+                return True
+            return False
+
     def record_landmark(self, kind: str, pos: Any, *, dimension: str = "overworld", meta: Optional[dict] = None) -> bool:
-        """记录结构/地标位置，同维度同类型 8.0 格内去重；新增时递增 `landmark_version`。"""
+        """记录地标，通常按同类 8 格去重；幽匿按精确方块格登记。"""
         k = bare(kind).strip().lower()
         if not k:
             raise ValueError(f"非法地标类型: {kind!r}")
         dim, cell = _norm_dim(dimension), block_cell(pos)
         with self._lock:
             return self._record_landmark_locked(k, cell, dim, meta)
+
+    def forget_landmarks(self, kinds: Collection[str], cells: set[Cell], *, dimension: str = "overworld") -> None:
+        """Remove exact landmark cells invalidated by a fresh observation."""
+        self._remove_landmarks(kinds, cells.__contains__, dimension=dimension)
+
+    def remove_landmarks(
+        self, kinds: Collection[str], pos: Any, *, dimension: str = "overworld", radius: float = 16.0,
+    ) -> None:
+        """Remove landmarks of the given kinds within an inclusive radius of a cell."""
+        center = block_cell(pos)
+        self._remove_landmarks(kinds, lambda cell: math.dist(center, cell) <= radius, dimension=dimension)
+
+    def _remove_landmarks(
+        self, kinds: Collection[str], matches: Callable[[Cell], bool], *, dimension: str,
+    ) -> None:
+        dim = _norm_dim(dimension)
+        with self._lock:
+            changed = False
+            for kind in kinds:
+                key = dim, bare(kind).strip().lower()
+                items = self._landmarks.get(key)
+                if not items:
+                    continue
+                kept = [(cell, meta) for cell, meta in items if not matches(cell)]
+                if len(kept) == len(items):
+                    continue
+                if kept:
+                    self._landmarks[key] = kept
+                else:
+                    del self._landmarks[key]
+                changed = True
+            if changed:
+                self.landmark_version += 1
+                self.checkpoint_revision += 1
 
     def has_landmark(self, kind: Optional[str] = None, *, dimension: str = "overworld") -> bool:
         """判断指定维度是否已记录（指定类型的）地标。"""
@@ -1045,7 +1287,9 @@ class WorldResourceMemo:
                     routes.append((cell, route, meta.get("access_complete") is True))
         return routes
 
-    def query_unvisited_radar_direction(self, origin: Any, *, dimension: str = "overworld") -> Optional[RadarDirection]:
+    def query_unvisited_radar_direction(
+        self, origin: Any, *, dimension: str = "overworld", kinds: Collection[str] = _RADAR_EXPLORATION_TAGS,
+    ) -> Optional[RadarDirection]:
         """Nearest unvisited radar hint in this dimension, never a confirmed biome or route."""
         ox, oz = _extract_xz(origin)
         dim = _norm_dim(dimension)
@@ -1056,7 +1300,7 @@ class WorldResourceMemo:
             visited = self._visited_grid.get(dim, ())
             biomes = self.visited_biomes.get(dim, ())
             for (d, kind), anchors in self._landmarks.items():
-                if d != dim or kind not in _RADAR_EXPLORATION_TAGS:
+                if d != dim or kind not in kinds:
                     continue
                 if any(_biome_tag_matches(kind, biome) for biome in biomes):
                     continue
@@ -1092,6 +1336,11 @@ class WorldResourceMemo:
         dim = _norm_dim(dimension)
         with self._lock:
             return bool(self._portals.get(dim))
+
+    def active_portals(self, *, dimension: str = "overworld") -> tuple[Cell, ...]:
+        """Return the recorded coordinates for the requested dimension only."""
+        with self._lock:
+            return tuple(self._portals.get(_norm_dim(dimension), ()))
 
     def _observe_biome_locked(self, dim: str, biome: str, cell: Cell, now: float) -> bool:
         """Promote a biome once, from short same-biome sample intervals or two observed chunks."""
@@ -1308,6 +1557,22 @@ class WorldResourceMemo:
         with self._lock:
             return cell in self._visited_grid.get(dim, ())
 
+    def arm_scout_breakout(self, *, dimension: str) -> None:
+        with self._lock:
+            self._scout_breakout.setdefault(_norm_dim(dimension), ScoutBreakout())
+
+    def get_scout_breakout(self, *, dimension: str) -> ScoutBreakout | None:
+        with self._lock:
+            return self._scout_breakout.get(_norm_dim(dimension))
+
+    def set_scout_breakout(self, breakout: ScoutBreakout | None, *, dimension: str) -> None:
+        dim = _norm_dim(dimension)
+        with self._lock:
+            if breakout is None:
+                self._scout_breakout.pop(dim, None)
+            else:
+                self._scout_breakout[dim] = breakout
+
     @staticmethod
     def _offset_spiral_cursor(ring: int, sector: int, sectors_per_ring: int, steps: int) -> tuple[int, int, int]:
         completed, sector = divmod(min(sector, sectors_per_ring - 1) + steps, sectors_per_ring)
@@ -1515,6 +1780,25 @@ class WorldResourceMemo:
         with self._lock:
             self._shelter_work.pop((_norm_dim(dimension), server, center), None)
 
+    def record_mine_shelter_exit(
+        self, scope: tuple[str, int, int], center: Cell, plugs: tuple[Cell, ...], *, reopened: bool = False,
+    ) -> None:
+        """Keep the current shelter's removable uphill plugs scoped to this life and dimension."""
+        with self._lock:
+            if plugs or reopened:
+                self._mine_shelter_exit = scope, center, plugs
+            elif (saved := self._mine_shelter_exit) is not None and saved[:2] == (scope, center):
+                self._mine_shelter_exit = None
+
+    def mine_shelter_exit(self, scope: tuple[str, int, int], center: Cell) -> tuple[Cell, ...]:
+        with self._lock:
+            saved = self._mine_shelter_exit
+            return saved[2] if saved is not None and saved[:2] == (scope, center) else ()
+
+    def mine_shelter_reopened(self, scope: tuple[str, int, int], center: Cell) -> bool:
+        with self._lock:
+            return self._mine_shelter_exit == (scope, center, ())
+
     def set_camp(
         self,
         pos: Any,
@@ -1711,6 +1995,29 @@ class WorldResourceMemo:
         """主世界主矿井档案的防御性副本，未记录时返回 `None`。"""
         return self.get_mine_shaft(dimension="overworld")
 
+    def remember_diamond_spine(
+        self, entry: Cell, route: Sequence[Cell], *, face: Sequence[Cell] = (), dimension: str = "overworld",
+    ) -> bool:
+        """Save confirmed level treads without moving the shaft's bottom anchor."""
+        with self._lock:
+            shaft = self._mine_shafts.get(_norm_dim(dimension))
+            if shaft is None or tuple(shaft["entry"]) != entry:
+                return False
+            bottom = tuple(shaft["lowest_pos"])
+            spine = _parse_diamond_spine(route, bottom) if len(route) > 1 else None
+            if spine is None and tuple(route) != (bottom,):
+                return False
+            if face:
+                tail = _parse_diamond_spine(face, route[-1])
+                if tail is None or set(route[:-1]).intersection(tail):
+                    return False
+                shaft["diamond_face"] = tail
+            else:
+                shaft.pop("diamond_face", None)
+            if spine:
+                shaft["diamond_spine"] = spine
+            return True
+
     def set_mine_shaft(
         self,
         entry: Any,
@@ -1799,6 +2106,7 @@ class WorldResourceMemo:
                 saved = existing.get("route")
                 if not saved or cells[-1][1] < saved[-1][1]:
                     existing["route"] = cells
+            old_bottom = tuple(existing["lowest_pos"])
             if new_low_y is not None and new_low_y < int(existing["lowest_y"]):
                 existing["lowest_y"] = new_low_y
                 if lp is not None:
@@ -1808,6 +2116,9 @@ class WorldResourceMemo:
                 existing["lowest_y"] = int(lp[1])
             elif lp is not None and lp[1] < int(existing["lowest_pos"][1]):
                 existing["lowest_pos"] = list(lp)
+            if lp is not None and old_bottom != tuple(existing["lowest_pos"]):
+                existing.pop("diamond_spine", None)
+                existing.pop("diamond_face", None)
             if parsed_heading is not None:
                 existing["heading"] = parsed_heading
             if parsed_branch_level is not None and parsed_branch_idx is not None:
@@ -1842,6 +2153,7 @@ class WorldResourceMemo:
         lost_items: Optional[Mapping[str, int]] = None,
         dimension: str = "overworld",
         now: Optional[float] = None,
+        mine_route: Sequence[Cell] = (),
     ) -> dict[str, Any]:
         """记录指定维度的最近一次死亡位置、死因、掉落物品与时间戳，返回防御性副本。"""
         dim = _norm_dim(dimension)
@@ -1859,6 +2171,8 @@ class WorldResourceMemo:
                 "lost_items": items,
                 "recorded_at": recorded_at,
             }
+            if mine_route:
+                death["mine_route"] = tuple(mine_route)
             self._last_deaths[dim] = death
             return _copy_death(death)
 
@@ -1875,16 +2189,26 @@ class WorldResourceMemo:
         with self._lock:
             self._last_deaths.pop(dim, None)
 
+    def defer_corpse_recovery(self, *, dimension: str, recorded_at: float, cooldown_s: float) -> bool:
+        """只延后本次尝试对应的死亡记录；新死亡不继承旧退避。"""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            death = self._last_deaths.get(dim)
+            if death is None or death["recorded_at"] != recorded_at:
+                return False
+            death["recovery_retry_at"] = max(death.get("recovery_retry_at", recorded_at), self._clock() + cooldown_s)
+            return True
+
     def should_attempt_corpse_recovery(
         self,
         cur_pos: Any,
         *,
         dimension: str = "overworld",
         now: Optional[float] = None,
-        max_dist: float = 80.0,
+        max_dist: float = 160.0,
         max_age_s: float = 240.0,
     ) -> tuple[bool, str]:
-        """判断是否应当尝试可控捡尸：校验记录存在、非岩浆/虚空/火焰死因、时效、距离与铁级以上高价值掉落。"""
+        """判断是否应当尝试可控捡尸：校验记录、死因、时效、退避、距离与高价值掉落。"""
         dim = _norm_dim(dimension)
         with self._lock:
             death = self._last_deaths.get(dim)
@@ -1897,11 +2221,13 @@ class WorldResourceMemo:
             cur_time = _finite_float(raw_time)
             if cur_time is None:
                 raise ValueError(f"非法时间戳: {raw_time!r}")
-            if (cur_time - float(death["recorded_at"])) > float(max_age_s):
+            if not 0 <= cur_time - float(death["recorded_at"]) < float(max_age_s):
                 return (False, "expired")
+            if cur_time < death.get("recovery_retry_at", death["recorded_at"]):
+                return (False, "recovery_deferred")
             cur_pt = point3(cur_pos)
             death_pt = tuple(float(v) for v in death["pos"])
-            if math.dist(cur_pt, death_pt) >= float(max_dist):
+            if math.dist(cur_pt, death_pt) > float(max_dist):
                 return (False, "too_far")
             has_valuables = any(
                 count > 0 and _is_valuable_lost_item(name)
@@ -2139,7 +2465,12 @@ class WorldResourceMemo:
                 "primary_mine_shafts": {dim: _copy_shaft(s) for dim, s in self._mine_shafts.items()},
                 "last_deaths": {dim: _copy_death(death) for dim, death in self._last_deaths.items()},
                 "spawn_positions": {dim: list(cell) for dim, cell in self._spawn_pos.items()},
+                "respawn_beds": self._respawn_beds.copy(),
                 "visited_grid": {dim: [list(c) for c in sorted(cells)] for dim, cells in self._visited_grid.items() if cells},
+                "scout_breakout": {
+                    dim: {"heading": route.heading, "blocked_hops": route.blocked_hops}
+                    for dim, route in self._scout_breakout.items()
+                },
                 "spiral_cursor": {
                     dim: {"ring": int(cur["ring"]), "sector": int(cur["sector"])}
                     for dim, cur in self._spiral_cursor.items()
@@ -2149,6 +2480,12 @@ class WorldResourceMemo:
                     list(pt) for pt, verified in self._void_edges.get("overworld", {}).items() if verified
                 ],
             }
+            if self._goal_env_misses:
+                payload["goal_env_misses"] = [
+                    {"scope": scope, "goal": goal, "failures": miss.failures, "retry_at": miss.retry_at,
+                     "kinds": miss.kinds, "evidence": tuple(miss.evidence), "parts": miss.parts}
+                    for (scope, goal), miss in self._goal_env_misses.items()
+                ]
         if furnace_leases is not None:
             payload["furnace_leases"] = furnace_leases
         serialized = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -2444,6 +2781,21 @@ class WorldResourceMemo:
                         return False
                     new_spawn_pos[_norm_dim(raw_dim)] = scell
 
+            new_respawn_beds: dict[str, dict[str, Any]] = {}
+            beds_raw = data.get("respawn_beds", {})
+            if not isinstance(beds_raw, Mapping):
+                return False
+            for raw_dim, row in beds_raw.items():
+                if not isinstance(raw_dim, str) or not isinstance(row, Mapping):
+                    return False
+                dim = _norm_dim(raw_dim)
+                if dim in new_respawn_beds or bare(row.get("dimension")).strip() != dim:
+                    return False
+                record = _respawn_bed_record(row.get("pos"), row.get("foot"), row.get("bed"), dim, row.get("bound_at"))
+                if record is None:
+                    return False
+                new_respawn_beds[dim] = record
+
             new_last_deaths: dict[str, dict[str, Any]] = {}
             if "last_deaths" in data:
                 deaths_raw = data["last_deaths"]
@@ -2471,6 +2823,14 @@ class WorldResourceMemo:
                         "lost_items": lost_items,
                         "recorded_at": recorded_at,
                     }
+                    if "mine_route" in death_raw:
+                        raw_route = death_raw["mine_route"]
+                        if not isinstance(raw_route, list) or not raw_route:
+                            return False
+                        route = _parse_shaft_route(raw_route, _parse_cell(raw_route[0]))
+                        if route is None or route[-1] != pos_cell:
+                            return False
+                        new_last_deaths[dim]["mine_route"] = route
 
             new_mine_shafts: dict[str, dict[str, Any]] = {}
             if "primary_mine_shafts" in data:
@@ -2522,6 +2882,20 @@ class WorldResourceMemo:
                             return False
                         # Legacy lowest_pos may be deeper than the verified staircase.
                         new_mine_shafts[dim]["route"] = route
+                    if "diamond_spine" in shaft_raw:
+                        raw_spine = shaft_raw["diamond_spine"]
+                        if (not isinstance(raw_spine, list)
+                                or (spine := _parse_diamond_spine(raw_spine, lowest_pos_cell)) is None):
+                            return False
+                        new_mine_shafts[dim]["diamond_spine"] = spine
+                    if "diamond_face" in shaft_raw:
+                        stored_spine = new_mine_shafts[dim].get("diamond_spine", (lowest_pos_cell,))
+                        raw_face = shaft_raw["diamond_face"]
+                        if (not isinstance(raw_face, list)
+                                or (face := _parse_diamond_spine(raw_face, stored_spine[-1])) is None
+                                or set(stored_spine[:-1]).intersection(face)):
+                            return False
+                        new_mine_shafts[dim]["diamond_face"] = face
 
             new_station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
             if "station_meta" in data:
@@ -2573,6 +2947,20 @@ class WorldResourceMemo:
                     if parsed_grid:
                         new_visited_grid.setdefault(dim, set()).update(parsed_grid)
 
+            new_scout_breakout: dict[str, ScoutBreakout] = {}
+            breakout_raw = data.get("scout_breakout", {})
+            if not isinstance(breakout_raw, Mapping):
+                return False
+            for raw_dim, route in breakout_raw.items():
+                if not isinstance(route, Mapping):
+                    return False
+                heading, blocked = route["heading"], route["blocked_hops"]
+                if ((heading is not None and (type(heading) is not int or not 0 <= heading < 360))
+                        or type(blocked) is not int or not 0 <= blocked < 3
+                        or (heading is None and blocked)):
+                    return False
+                new_scout_breakout[_norm_dim(raw_dim)] = ScoutBreakout(heading, blocked)
+
             new_spiral_cursor: dict[str, dict[str, int]] = {}
             new_rings_completed: dict[str, int] = {}
             if "spiral_cursor" in data:
@@ -2619,6 +3007,17 @@ class WorldResourceMemo:
                             pt: dim != "overworld" or pt in verified_overworld for pt in parsed_pts[:64]
                         }
 
+            new_goal_env_misses = {}
+            goal_env_rows = data.get("goal_env_misses", [])
+            if not isinstance(goal_env_rows, list):
+                return False
+            for row in goal_env_rows:
+                scope, goal = row["scope"], row["goal"]
+                if (not isinstance(scope, list) or len(scope) != 3 or not all(isinstance(p, str) for p in scope)
+                        or not isinstance(goal, str) or not goal):
+                    return False
+                new_goal_env_misses[(tuple(scope), goal)] = _GoalEnvMiss.from_checkpoint(row)
+
             with self._lock:
                 self._entries = new_entries
                 self._stall_blacklist.clear()
@@ -2634,12 +3033,17 @@ class WorldResourceMemo:
                 self._camps = new_camps
                 self._shelter_work.clear()
                 self._mine_shafts = new_mine_shafts
+                self._mine_shelter_exit = None
                 self._last_deaths = new_last_deaths
                 self._spawn_pos = new_spawn_pos
+                self._respawn_beds = new_respawn_beds
                 self._visited_grid = new_visited_grid
+                self._scout_breakout = new_scout_breakout
                 self._spiral_cursor = new_spiral_cursor
                 self._spiral_rings_completed = new_rings_completed
                 self._void_edges = new_void_edges
+                self._goal_env_misses = new_goal_env_misses
+                self.checkpoint_revision += 1
                 self.landmark_version = lv
             if furnace_leases_out is not None:
                 leases = data.get("furnace_leases")
@@ -2705,6 +3109,8 @@ def harvest_passive_landmarks(
             name = bare(row.get("name"))
             if (tag := tags.get(name)) is None:
                 continue
+            if tag in _EXACT_SCULK_LANDMARKS and _norm_dim(dim) != "overworld":
+                continue
             if source == "block" and tag in STRUCTURE_FINGERPRINTS and tag not in fingerprints:
                 continue
             pos = row.get("pos")
@@ -2716,7 +3122,10 @@ def harvest_passive_landmarks(
             if memo is None:
                 memo = memo_for(state)
             try:
-                memo.record_landmark(tag, pos, dimension=dim, meta={source: name, "source": "passive_scan"})
+                meta = {source: name, "source": "passive_scan"}
+                memo.record_landmark(tag, pos, dimension=dim, meta=meta)
+                if tag in _EXACT_SCULK_LANDMARKS:
+                    memo.record_landmark("deep_dark", pos, dimension=dim, meta=meta)
             except Replan:
                 continue  # Invalid coordinates must not interrupt the scan caller.
 

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked
+from mcagent.skills.buried_landmark import BuriedRouteBlocked, BuriedTravel
 from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.observations import completed_advancements
@@ -36,7 +37,8 @@ class TrialWorld(GridWorld):
             blocks[(x, 9, z)] = blocks[(x, 12, z)] = "tuff_bricks"
         blocks[self.bulb] = "waxed_oxidized_copper_bulb"
         if fluid:
-            for x in range(7, 23):
+            # Span the full roof-bypass radius, including the western edge.
+            for x in range(6, 23):
                 for z in range(-8, 9):
                     blocks[x, 68, z] = fluid
         super().__init__(pos=self.start, blocks=blocks, items={pick: 1})
@@ -60,8 +62,12 @@ class TrialWorld(GridWorld):
     def move_to(self, *args, pos=None, **kwargs):
         current, dest = block_cell(self.st["pos"]), block_cell(pos)
         x, y, z = dest
-        assert self.blocks.get((x, y - 1, z)) in {"stone", "grass_block", "tuff_bricks"}
-        assert not self.blocks.get(dest) and not self.blocks.get((x, y + 1, z))
+        support, cover = {"stone", "grass_block", "tuff_bricks"}, {None}
+        if y == self.start[1]:
+            support.update(("sand", "gravel", "oak_planks"))
+            cover.add("short_grass")
+        assert self.blocks.get((x, y - 1, z)) in support
+        assert self.blocks.get(dest) in cover and not self.blocks.get((x, y + 1, z))
         if current[1] != dest[1]:
             assert abs(current[1] - dest[1]) == 1
             assert abs(current[0] - dest[0]) + abs(current[2] - dest[2]) == 1
@@ -144,6 +150,63 @@ class BuriedStructureTests(unittest.TestCase):
                 drive(goto_known_landmark_or_biome(ex, state, "trial_chambers"), ex)
             self.assertEqual(world.moves, [entry])
 
+    def test_surface_approach_skips_ground_unsuitable_for_excavation(self):
+        world = TrialWorld()
+        world.blocks.update({
+            (14, 69, 0): "sand", (13, 69, 0): "gravel",
+            (14, 69, -1): "oak_planks", (14, 69, 1): "stone",
+        })
+        ex, state = self.session(world)
+
+        drive(DiscoverStructure(structure="trial_chambers"), ex, state, max_steps=400)
+
+        self.assertEqual(world.moves[0], (14, 70, 1))
+        self.assertIn(world.moves[-1], world.room)
+        self.assertIn(world.advancement, completed_advancements(ex))
+
+    def test_rechecks_and_switches_to_a_dry_covered_neighbor_on_arrival(self):
+        world = TrialWorld()
+        # The covered stance leads to an existing first step; no cut through the cover is needed.
+        del world.blocks[(15, 69, -1)]
+        ex, state = self.session(world)
+        move = world.move_to
+
+        def change_entry(*args, **kwargs):
+            result = move(*args, **kwargs)
+            if len(world.moves) == 1:
+                world.blocks[(14, 71, 0)] = "stone"
+                world.blocks[(13, 69, 0)] = "water"
+                world.blocks[(14, 70, -1)] = "short_grass"
+            return result
+
+        with patch.object(world, "move_to", side_effect=change_entry):
+            drive(DiscoverStructure(structure="trial_chambers"), ex, state, max_steps=400)
+
+        self.assertEqual(world.moves[:3], [(14, 70, 0), (14, 70, -1), (15, 69, -1)])
+        self.assertIn(world.moves[-1], world.room)
+        self.assertIn(world.advancement, completed_advancements(ex))
+
+    def test_does_not_walk_past_local_search_radius_when_entry_becomes_unsafe(self):
+        world = TrialWorld()
+        ex, state = self.session(world)
+        move = world.move_to
+
+        def change_entry(*args, **kwargs):
+            result = move(*args, **kwargs)
+            if len(world.moves) == 1:
+                for dx in range(-3, 4):
+                    for dz in range(-3, 4):
+                        if dx * dx + dz * dz <= 9:
+                            world.blocks[(14 + dx, 69, dz)] = "oak_planks"
+            return result
+
+        with patch.object(world, "move_to", side_effect=change_entry):
+            with self.assertRaisesRegex(BuriedRouteBlocked, "结构入口净空或承重不安全"):
+                drive(DiscoverStructure(structure="trial_chambers"), ex, state)
+
+        self.assertEqual(world.moves, [(14, 70, 0)])
+        self.assertEqual(ex.acts, ["move_to"])
+
     def test_enters_horizontally_from_connected_main_mine(self):
         world = TrialWorld()
         ex, state = self.session(world)
@@ -164,6 +227,57 @@ class BuriedStructureTests(unittest.TestCase):
         cuts = [args["pos"] for name, args in world.calls if name == "dig"]
         self.assertTrue(cuts)
         self.assertTrue(all(y in (10, 11) for _, y, _ in cuts))
+        self.assertIn(world.advancement, completed_advancements(ex))
+
+    def test_descends_around_water_or_missing_support_in_preferred_column(self):
+        support = (9, 68, 0)
+        for obstacle in ("water", "air"):
+            with self.subTest(obstacle=obstacle):
+                world = TrialWorld()
+                world.st["pos"] = [8.5, 70.0, 0.5]
+                if obstacle == "air":
+                    del world.blocks[support]
+                else:
+                    world.blocks[support] = obstacle
+                ex, state = self.session(world)
+                travel = BuriedTravel(ex, state, "trial_chambers", state.st)
+
+                drive(travel.excavate([(8, 70, 0)], world.bulb), ex, max_steps=400)
+
+                self.assertEqual(world.moves[0], (8, 69, 1))
+                self.assertEqual(world.blocks[(9, 69, 0)], "grass_block")
+                self.assertIn(world.advancement, completed_advancements(ex))
+
+    def test_turns_after_a_rejected_cut_from_the_original_footing(self):
+        world = TrialWorld()
+        world.st["pos"] = [8.5, 70.0, 0.5]
+        ex, state = self.session(world)
+        travel = BuriedTravel(ex, state, "trial_chambers", state.st)
+        dig = world.dig
+
+        def reject_preferred_cut(pos, **kwargs):
+            if tuple(pos) == (9, 69, 0):
+                raise ApiError("protected_region", "server restored the block")
+            return dig(pos, **kwargs)
+
+        with patch.object(world, "dig", side_effect=reject_preferred_cut):
+            drive(travel.excavate([(8, 70, 0)], world.bulb), ex, max_steps=400)
+
+        self.assertEqual(world.moves[0], (8, 69, 1))
+        self.assertEqual(world.blocks[(9, 69, 0)], "grass_block")
+        self.assertIn(world.advancement, completed_advancements(ex))
+
+    def test_bypasses_a_roof_when_all_four_direct_drops_lack_support(self):
+        world = TrialWorld()
+        world.st["pos"] = [8.5, 70.0, 0.5]
+        for x, z in ((9, 0), (8, 1), (7, 0), (8, -1)):
+            del world.blocks[x, 68, z]
+        ex, state = self.session(world)
+        travel = BuriedTravel(ex, state, "trial_chambers", state.st)
+
+        drive(travel.excavate([(8, 70, 0)], world.bulb), ex, max_steps=400)
+
+        self.assertEqual(world.moves[:2], [(9, 70, 0), (10, 69, 0)])
         self.assertIn(world.advancement, completed_advancements(ex))
 
     def test_water_or_lava_stops_before_opening_the_column(self):

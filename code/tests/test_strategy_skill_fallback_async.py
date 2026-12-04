@@ -7,11 +7,17 @@ from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.goals import GoalSpec
+from mcagent.loop.policy import PlanDecision
 from mcagent.loop.starter_skills import CraftGear, GatherWood, MineStone, ScoutIsland
 from mcagent.planner import llm as llm_mod
+from mcagent.planner import skill_choice
 from mcagent.planner.llm import LLMClient, LLMError
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import Skill, base as skill_base
+from mcagent.skills.end_rush import FindEndCity
+from mcagent.skills.iron import SmeltIron
+from mcagent.skills.t2_trials_oriented import UnlockTrialVault
+from mcagent.skills.t3_biomes import CatchTadpole, ManageWolfArmor, SpyglassObserve
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_soak_table_recovery import TableFailureWorld
@@ -97,6 +103,75 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.assertEqual((decision.source, decision.skill.name), ("llm", "side_route"))
         self.assertEqual(len(self.prompts), 1)
 
+    def test_smelt_iron_choice_survives_async_revalidation(self) -> None:
+        self._inventory(stone_pickaxe=1, furnace=1, coal=1)
+        self.state.completed_advancements.add("minecraft:story/smelt_iron")
+        planner = self._planner(SmeltIron, reply="smelt_iron")
+        self.reply["args"] = {"count": 2, "async_lease": False}
+        self.assertIsNone(self._select(planner).skill)
+
+        decision = self._select(planner)
+        self.assertEqual(decision.source, "llm", self.calls)
+        self.assertIsInstance(decision.skill, SmeltIron)
+        self.assertEqual(decision.skill.args, {"count": 2, "async_lease": False, "collect_only": False})
+
+    def test_completed_trial_vault_is_unavailable_and_not_a_cooldown(self) -> None:
+        self._inventory(trial_key=1)
+        name = UnlockTrialVault.name
+        registry = {name: UnlockTrialVault}
+        choice = {"skill": name}
+        self.assertIsInstance(skill_choice.resolve_choice(choice, self.state, registry, "live")[0], UnlockTrialVault)
+
+        self.state.completed_advancements.add("minecraft:adventure/under_lock_and_key")
+        ready, _, held = skill_choice.menu(self.state, registry).partition("\n暂不可启动")
+        self.assertNotIn(f"- {name}(", ready)
+        self.assertIn(f"- {name}：", held)
+        self.assertFalse(skill_choice.has_ready_skill(self.state, registry))
+
+        UnlockTrialVault().mark_failed(cooldown_s=20)
+        skill, errors, cooldown = skill_choice.resolve_choice(choice, self.state, registry, "live")
+        self.assertIsNone(skill)
+        self.assertIn("成就已达成", errors[0])
+        self.assertIsNone(cooldown)
+        self.assertFalse(skill_choice.cooling_menu_goals(self.state, registry, "live"))
+
+    def test_advancement_earned_after_async_choice_prevents_adoption(self) -> None:
+        self._inventory(trial_key=1)
+        planner = self._planner(UnlockTrialVault, reply=UnlockTrialVault.name)
+        self.assertIsNone(self._select(planner).skill)
+        self.assertIn(f"- {UnlockTrialVault.name}(", self.prompts[0])
+
+        self.state.completed_advancements.add("minecraft:adventure/under_lock_and_key")
+        self.assertIsNone(self._select(planner).skill)
+        self.assertIn("成就已达成", self.calls[-1]["errors"][0])
+
+    def test_advancement_pairs_remain_selectable_until_both_are_done(self) -> None:
+        cases = (
+            (SpyglassObserve, {"spyglass": 1}, "overworld",
+             "minecraft:adventure/spyglass_at_parrot", "minecraft:adventure/spyglass_at_ghast"),
+            (CatchTadpole, {"water_bucket": 1}, "overworld",
+             "minecraft:husbandry/tadpole_in_a_bucket", "minecraft:husbandry/froglights"),
+            (ManageWolfArmor, {"shears": 1, "armadillo_scute": 1}, "overworld",
+             "minecraft:husbandry/remove_wolf_armor", "minecraft:husbandry/repair_wolf_armor"),
+            (FindEndCity, {"ender_pearl": 1}, "the_end",
+             "minecraft:end/find_end_city", "minecraft:end/elytra"),
+        )
+        for cls, inventory, dimension, first, second in cases:
+            self.state = _fresh_state(dimension=dimension)
+            self._inventory(**inventory)
+            registry = {cls.name: cls}
+            for completed, blocked in (({first}, False), ({second}, False), ({first, second}, True)):
+                with self.subTest(skill=cls.name, completed=completed):
+                    self.state.completed_advancements = completed
+                    ready = skill_choice.menu(self.state, registry).partition("\n暂不可启动")[0]
+                    self.assertEqual(f"- {cls.name}(" in ready, not blocked)
+                    skill, errors, _ = skill_choice.resolve_choice({"skill": cls.name}, self.state, registry, "live")
+                    if blocked:
+                        self.assertIsNone(skill)
+                        self.assertIn("成就已达成", errors[0])
+                    else:
+                        self.assertIsInstance(skill, cls, errors)
+
     def test_ready_choice_does_not_override_episode_stop(self) -> None:
         goal = GoalSpec("need_wood", "补木", "T1", 5, "gather_wood", stage="graduated", max_fails_per_ep=1)
         GatherWood().mark_failed(cooldown_s=20)
@@ -117,6 +192,34 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         self.assertEqual((decision.source, decision.skill.name), ("rule", "gather_wood"))
         _wait_worker(planner)
         self.assertEqual(self.prompts, [])
+
+    def _stocked_night_mine(self) -> None:
+        self.state = _fresh_state(pos=[0.5, 23.0, 0.5], on_ground=True, is_day=False, time_of_day=16000)
+        memo_for(self.state).set_mine_shaft((0, 64, 0), lowest_y=23, lowest_pos=(0, 23, 0))
+        self.state.set_inventory({"items": [
+            {"name": "stone_pickaxe", "count": 1, "slot": 0},
+            *({"name": "cobblestone", "count": 64, "slot": slot} for slot in range(1, 5)),
+        ]})
+
+    def test_day_wake_idle_does_not_dispatch_skill_fallback(self) -> None:
+        self._stocked_night_mine()
+        planner = self._planner()
+        for advance in (0, 40):
+            decision = self._select(planner, advance)
+            self.assertIsNone(decision.skill)
+            self.assertEqual(decision.idle_wake_on, "day")
+            self.assertEqual(self.prompts, [])
+
+    def test_day_wake_idle_does_not_adopt_ready_skill_fallback(self) -> None:
+        self._stocked_night_mine()
+        planner = self._planner()
+        with patch.object(planner.rules, "choose", return_value=PlanDecision(None, "idle", "无战术技能")):
+            self.assertIsNone(self._select(planner).skill)
+        self.assertEqual(len(self.prompts), 1)
+
+        decision = self._select(planner)
+        self.assertIsNone(decision.skill)
+        self.assertEqual(decision.idle_wake_on, "day")
 
     def test_shortest_cooldown_of_eligible_gather_fallback_defers_dispatch(self) -> None:
         self._inventory(wooden_pickaxe=1)

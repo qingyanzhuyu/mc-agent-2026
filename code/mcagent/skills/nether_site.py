@@ -6,7 +6,7 @@ from math import floor, isfinite
 from ..cardhit import card_hit
 from ..runtime import Replan
 from .base import rec
-from .items import AIR, PLACEABLE_BLOCKS, SkillTerrain, bare
+from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, SOLID_SUPPORT, SkillTerrain, bare, is_clear_space
 from .observations import observe_block
 from .sightline import eye_to_block_dist
 
@@ -22,6 +22,8 @@ SOLID = (frozenset(PLACEABLE_BLOCKS) | {
 })
 # Soul sand and partial/collidable shapes are intentionally excluded from landed-position checks.
 SCAFFOLDS = frozenset(PLACEABLE_BLOCKS) - GRAVITY
+_NATURAL_STANCE_SUPPORT = SOLID_SUPPORT | {"mud", "moss_block", "snow_block", "mycelium"}
+_STANCE_COVER = PASSABLE_COVER | {"snow"}
 
 
 def _block(ex, pos):
@@ -73,10 +75,30 @@ def _flag(block, key):
     return str((block.get("properties") or {}).get(key, "")).lower() == "true"
 
 
-def _stable(ex, pos):
-    block = _block(ex, pos)
+def _stable_block(block, *, stance=False):
     name = bare(block.get("name"))
-    return (name in SOLID or name.endswith("_ore")) and not _flag(block, "waterlogged")
+    if _flag(block, "waterlogged"):
+        return False
+    if name in SOLID or name.endswith("_ore"):
+        return True
+    # Footing may use natural solids that we don't use as portal or lava-work support.
+    if stance and (name in _NATURAL_STANCE_SUPPORT or name.endswith(("_leaves", "_log"))):
+        card_hit("C-857", "站位采用干燥自然方块承重")
+        return True
+    return False
+
+
+def _stable(ex, pos):
+    return _stable_block(_block(ex, pos))
+
+
+def _stance_clear(block):
+    if bare(block.get("name")) in AIR:
+        return True
+    if is_clear_space(block) and not _flag(block, "waterlogged"):
+        card_hit("C-857", "站位净空接受干燥可通行覆盖物")
+        return True
+    return False
 
 
 def _clearance_cells(positions):
@@ -87,14 +109,17 @@ def _clearance_cells(positions):
 
 def _standable(ex, pos, *, through_portal=False, terrain=None):
     # The material whitelist and the waterlogged check require a real floor observation.
-    if not _stable(ex, _ground(pos)):
+    if not _stable_block(_block(ex, _ground(pos)), stance=True):
         return False
     if terrain is None:
         terrain = SkillTerrain(ex, _clearance_cells((pos,)))
-    if through_portal:
-        allowed = AIR | {PORTAL}
-        return terrain.name(pos) in allowed and terrain.name(_above(pos)) in allowed
-    return terrain.is_air(pos) and terrain.is_air(_above(pos))
+    for cell in _clearance_cells((pos,)):
+        name = terrain.geometry_name(cell)
+        if name in AIR or (through_portal and name == PORTAL):
+            continue
+        if name not in _STANCE_COVER or not _stance_clear(terrain.block(cell)):
+            return False
+    return True
 
 
 def _hazard(status):
@@ -102,8 +127,12 @@ def _hazard(status):
             ("on_fire", "in_lava", "in_water", "submerged", "in_vehicle")))
 
 
+def _grounded_status(status):
+    return status.get("ready") is True and status.get("on_ground") is True and not _hazard(status)
+
+
 def _standing(ex, status, *, through_portal=False, terrain=None):
-    return (status.get("ready") is True and not _hazard(status) and status.get("on_ground") is True
+    return (_grounded_status(status)
             and _standable(ex, _cell(_pos(status)), through_portal=through_portal, terrain=terrain))
 
 

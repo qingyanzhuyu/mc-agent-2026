@@ -1,12 +1,14 @@
 """离线的战斗夹具。世界变化由用例的回执明确安排。"""
 import unittest
 from copy import deepcopy
+from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.goals import GoalSpec
-from mcagent.loop.policy import CampaignPlanner
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.starter_skills import CraftGear
+from mcagent.loop.strategy_async import clone_state_for_worker
 from mcagent.runtime import EnvBlocked, Replan, SafetyMonitor, State
 from mcagent.skills import base as skill_base
 from mcagent.skills import make
@@ -304,6 +306,65 @@ class HuntMobTests(CombatTestCase):
         self.assertEqual(progress_records(records), [{KILL_MOB: True}])
         world.assert_exhausted()
 
+    def test_first_kill_can_take_a_lone_zombie_without_cover(self):
+        world = CombatWorld({"stone_sword": 1}, held="stone_sword", entities=[mob("zombie")])
+        del world.blocks[1, 65, 2], world.blocks[1, 65, 3]
+        world.attack_result(progress=(KILL_MOB,))
+        ex, _, records = self.run_skill(world, HuntMob())
+        self.assertEqual(ex.acts, ["attack"])
+        self.assertEqual(progress_records(records), [{KILL_MOB: True}])
+
+    def test_rules_dispatch_scanned_lone_zombie_before_soft_night_retreat(self):
+        zombie = mob("zombie", pos=(7.5, 64, 0.5))
+        world = CombatWorld({"stone_sword": 1}, held="stone_sword", entities=[zombie])
+        del world.blocks[1, 65, 2], world.blocks[1, 65, 3]
+        world.st["nearest_hostile"] = {"id": zombie["id"], "name": "zombie", "dist": 7}
+        world.control_supported = True
+        ex, state = world.session()
+        state.record_entity_observation(state.world_scope(), monotonic(), state.pos, 32, ("hostile",), [zombie])
+
+        def approach(w, **request):
+            self.assertTrue(request["forward"])
+            w.st["pos"] = [5.5, 64, 0.5]
+            return {"pos": w.st["pos"]}
+
+        def strike(w, **request):
+            self.assertEqual(request["hit"], 1)
+            w.entities.clear()
+            w.seen.add(KILL_MOB)
+            return {"hits": [{"entity": {"id": zombie["id"]}}]}
+
+        world.queue("control", approach, strike)
+        skill = RulePlanner().choose(state).skill
+        self.assertIsInstance(skill, HuntMob)
+        self.assertEqual(progress_records(drive(skill, ex, state)), [{KILL_MOB: True}])
+        world.assert_exhausted()
+
+    def test_open_ground_does_not_admit_a_second_hostile_creeper_or_low_health(self):
+        for name, hp, extra in (("zombie", 20, [mob("skeleton", identifier=92, pos=(-12, 64, 0.5))]),
+                                ("creeper", 20, []), ("zombie", 15, [])):
+            with self.subTest(name=name, hp=hp, extra=extra):
+                world = CombatWorld({"stone_sword": 1}, held="stone_sword", entities=[mob(name), *extra])
+                del world.blocks[1, 65, 2], world.blocks[1, 65, 3]
+                world.st["health"] = hp
+                self.assert_env(world, HuntMob(target=name), f"safe_hostile:{name}", "entity_seen")
+
+    def test_open_ground_stops_pursuit_on_new_hostile_or_hp_below_twelve(self):
+        for low_hp in (False, True):
+            with self.subTest(low_hp=low_hp):
+                world = CombatWorld({"stone_sword": 1}, held="stone_sword", entities=[mob("zombie")])
+                del world.blocks[1, 65, 2], world.blocks[1, 65, 3]
+
+                def swing(w, **_):
+                    if low_hp:
+                        w.st["health"] = 11
+                    else:
+                        w.entities.append(mob("skeleton", identifier=92, pos=(-12, 64, 0.5)))
+                    return {"killed": False, "hits": 1}
+
+                world.queue("attack", swing)
+                self.assert_replan(world, HuntMob(), "低于 12|第二只", ("attack", "move_to"))
+
     def hunt_planner(self, *, other_goals=(), clock=None):
         self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))
         kill = GoalSpec("hunt", "猎怪", "T1", 100, HuntMob.name,
@@ -550,6 +611,43 @@ class HuntMobTests(CombatTestCase):
 
 
 class DeflectTests(CombatTestCase):
+    def test_completed_progress_blocks_with_shield_and_nearby_skeleton(self):
+        world = CombatWorld({"shield": 1})
+        world.st["nearest_hostile"] = {"name": "skeleton", "dist": 10}
+        _, state = world.session()
+        state.completed_advancements = {DEFLECT}
+        for current in (state, clone_state_for_worker(state)):
+            self.assertIn("已完成 deflect_arrow", DeflectSkeletonArrow.blocked(current))
+
+    def test_nearby_skeleton_is_required_even_with_shield(self):
+        world = CombatWorld({"shield": 1})
+        for nearest in (None, {"name": "zombie", "dist": 5}, {"name": "skeleton", "dist": 24.1}):
+            with self.subTest(nearest=nearest):
+                world.st["nearest_hostile"] = nearest
+                _, state = world.session()
+                self.assertIn("未观察到骷髅", DeflectSkeletonArrow.blocked(state))
+
+    def test_nearest_skeleton_allows_unfinished_deflection(self):
+        world = CombatWorld({"shield": 1})
+        world.st["nearest_hostile"] = {"name": "minecraft:skeleton", "dist": 10}
+        _, state = world.session()
+        self.assertEqual(DeflectSkeletonArrow.blocked(state), "")
+
+    def test_recent_skeleton_scan_uses_current_position_and_reaches_worker(self):
+        world = CombatWorld({"shield": 1})
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 5}
+        _, state = world.session()
+        state.record_entity_observation(
+            state.world_scope(), monotonic(), state.pos, 32, ("hostile",),
+            [mob("parched", pos=(24.5, 64, 0.5))],
+        )
+        self.assertEqual(DeflectSkeletonArrow.blocked(state), "")
+        self.assertEqual(DeflectSkeletonArrow.blocked(clone_state_for_worker(state)), "")
+
+        world.st["pos"] = [-0.5, 64, 0.5]
+        state.set_status(world.status())
+        self.assertIn("未观察到骷髅", DeflectSkeletonArrow.blocked(state))
+
     def test_daytime_parched_equips_offhand_and_releases(self):
         world = CombatWorld({"shield": 1}, entities=[mob("parched")])
         world.st["is_day"] = True
@@ -575,12 +673,14 @@ class DeflectTests(CombatTestCase):
             world.shield_pulse()
         self.assert_replan(world, DeflectSkeletonArrow(), "3 次上限", ("use_item", "use_item", "use_item", "move_to"))
 
-    def test_damage_or_loss_releases_and_withdraws(self):
+    def test_unsafe_health_or_target_loss_releases_and_withdraws(self):
         for change in ("damaged", "disappear"):
             with self.subTest(change=change):
                 world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
+                if change == "damaged":
+                    world.st["health"] = 14  # A hit takes health below the existing combat floor.
                 world.shield_pulse(**{change: True})
-                self.assert_replan(world, DeflectSkeletonArrow(), "受伤|离开视野", ("use_item", "move_to"))
+                self.assert_replan(world, DeflectSkeletonArrow(), "生命|离开视野", ("use_item", "move_to"))
                 self.assertFalse(world.st["blocking"])
 
     def test_abort_releases_shield_and_never_restarts_pulse(self):
@@ -630,6 +730,116 @@ class RangedTests(CombatTestCase):
         shot = next(row for row in records if row["op"] == "combat_shot")
         self.assertEqual(shot["ammo_spent"], {"arrow": 1})
         self.assertEqual(progress_records(records), [{SHOOT_ARROW: True}])
+
+    def test_daylight_builds_bow_and_shoots_observed_animal_without_cover(self):
+        cow = mob("cow", category="animal")
+        world = CombatWorld({"string": 3, "stick": 3, "arrow": 1}, entities=[cow])
+        world.st["is_day"] = True
+        world.blocks.pop((1, 65, 2))
+        world.blocks.pop((1, 65, 3))
+        world.workbench()
+        world.craft_batch("bow", {"string": 3, "stick": 3})
+        world.shot(progress=(SHOOT_ARROW,))
+        ex, state, records = self.run_skill(world, ShootMob())
+        self.assertEqual(ex.acts, ["craft", "shoot"])
+        self.assertEqual((state.count("bow"), state.count("arrow")), (1, 0))
+        request = next(args for op, args in world.calls if op == "shoot")
+        self.assertEqual((request["entity_id"], request["pos"]), (cow["id"], None))
+        self.assertEqual(progress_records(records), [{SHOOT_ARROW: True}])
+
+    def test_daylight_builds_bow_and_arrows_to_hit_neutral_spider(self):
+        spider = mob("spider", category="other")
+        world = CombatWorld({"string": 3, "stick": 4, "flint": 1, "feather": 1}, entities=[spider])
+        world.st["is_day"] = True
+        world.workbench()
+        world.craft_batch("bow", {"string": 3, "stick": 3})
+        world.craft_batch("arrow", {"flint": 1, "stick": 1, "feather": 1}, output=4)
+        world.shot(progress=(SHOOT_ARROW,))
+        _, initial = world.session()
+        self.assertIn(("stick", 4, "consume"), ShootMob.material_plan({}, initial))
+        ex, state, records = self.run_skill(world, ShootMob())
+        self.assertEqual(ex.acts, ["craft", "craft", "shoot"])
+        self.assertEqual(state.count("arrow"), 3)
+        request = next(args for op, args in world.calls if op == "shoot")
+        self.assertEqual(request["entity_id"], spider["id"])
+        self.assertEqual(progress_records(records), [{SHOOT_ARROW: True}])
+
+    def test_crafts_bow_before_dispatching_skeleton_hunt_for_missing_ammo(self):
+        from mcagent.loop.goals import GOAL_MAP, is_goal_achieved
+
+        world = CombatWorld({"string": 3, "stick": 3, "flint": 1, "feather": 1, "stone_sword": 1},
+                            entities=[mob()])
+        world.st["is_day"] = True
+        world.workbench()
+        world.craft_batch("bow", {"string": 3, "stick": 3})
+        goal = GOAL_MAP["shoot_arrow"]
+        planner = RulePlanner(ledger=(goal,), target_goal=goal.id)
+        _, initial = world.session()
+        skill, reason = planner.expand_objective_skill(initial)
+        self.assertIsNotNone(skill, reason)
+        self.assertEqual(skill.name, "shoot_mob")
+        self.assertEqual(set(ShootMob.material_plan({}, initial)), {
+            ("stick", 3, "consume"), ("string", 3, "consume"),
+        })
+        ex, state, records = self.run_skill(world, skill)
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual((state.count("bow"), state.count("arrow")), (1, 0))
+        self.assertEqual(progress_records(records), [])
+        self.assertFalse(is_goal_achieved(goal, state, world.seen))
+        resupply, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(resupply, reason)
+        self.assertEqual(resupply.name, "hunt_mob")
+
+    def test_shoot_mob_keeps_last_arrow_when_only_backstop_is_available(self):
+        for weapon in ("bow", "crossbow"):
+            with self.subTest(weapon=weapon):
+                world = CombatWorld({weapon: 1, "arrow": 1})
+                world.st["is_day"] = True
+                world.blocks[(9, 65, 0)] = "stone"
+                world.visible_blocks.append((9, 65, 0))
+                self.assert_env(world, ShootMob(), "safe_combat_shot")
+                self.assertEqual(world.items["arrow"], 1)
+
+    def test_crafts_bow_but_keeps_arrow_if_there_is_no_safe_target(self):
+        world = CombatWorld({"string": 3, "stick": 3, "arrow": 1})
+        world.st["is_day"] = True
+        world.workbench()
+        world.craft_batch("bow", {"string": 3, "stick": 3})
+        ex, state, records = self.run_skill(world, ShootMob())
+        self.assertEqual(ex.acts, ["craft"])
+        self.assertEqual((state.count("bow"), state.count("arrow")), (1, 1))
+        self.assertEqual(progress_records(records), [])
+
+    def test_daylight_shot_rejects_wet_retreat_or_player_in_lane(self):
+        for hazard in ("retreat", "bystander"):
+            with self.subTest(hazard=hazard):
+                world = CombatWorld({"bow": 1, "arrow": 1}, entities=[mob("cow", category="animal")])
+                world.st["is_day"] = True
+                if hazard == "retreat":
+                    world.blocks.update(dict.fromkeys(((-1, 64, 0), (0, 64, -1), (0, 64, 1)), "water"))
+                else:
+                    world.entities.append(mob("other_team", identifier=3, pos=(2.5, 64, 0.5), category="player"))
+                self.assert_env(world, ShootMob(), "safe_combat_shot")
+                self.assertEqual(world.items["arrow"], 1)
+
+    def test_unconfirmed_daylight_shot_retreats_away_from_spider_on_open_ground(self):
+        world = CombatWorld({"bow": 1, "arrow": 1}, entities=[mob("spider", category="other")])
+        world.st["is_day"] = True
+        world.blocks.pop((1, 65, 2))
+        world.blocks.pop((1, 65, 3))
+        world.shot()
+        self.assert_replan(world, ShootMob(), "未在轮询预算内", ("shoot", "move_to"))
+        self.assertLess(world.st["pos"][0], 0.5)
+
+    def test_daylight_only_shot_does_not_relax_night_or_other_dimensions(self):
+        for daytime, dimension in ((False, "overworld"), (True, "the_nether")):
+            for name, category in (("cow", "animal"), ("spider", "other"), ("skeleton", "hostile")):
+                with self.subTest(daytime=daytime, dimension=dimension, name=name):
+                    world = CombatWorld({"bow": 1, "arrow": 1}, entities=[mob(name, category=category)])
+                    world.st.update(is_day=daytime, dimension=dimension)
+                    world.blocks.pop((1, 65, 2))
+                    world.blocks.pop((1, 65, 3))
+                    self.assert_env(world, ShootMob(), "safe_combat_shot")
 
     def test_fired_and_prediction_without_actual_hit_do_not_finish(self):
         world = CombatWorld({"bow": 1, "arrow": 1}, entities=[mob()])
@@ -711,6 +921,46 @@ class RangedTests(CombatTestCase):
         self.assertEqual(state.count("tripwire_hook"), 1)
         self.assertEqual(state.count("string"), 2)
 
+    def test_crossbow_crafts_sticks_and_hook_from_mixed_planks(self):
+        world = CombatWorld({
+            "oak_planks": 1, "spruce_planks": 1, "birch_planks": 1,
+            "string": 2, "iron_ingot": 2, "arrow": 1,
+        }, entities=[mob()])
+        world.workbench()
+        world.craft_batch("stick", {"oak_planks": 1, "spruce_planks": 1}, output=4)
+        world.craft_batch("tripwire_hook", {"stick": 1, "iron_ingot": 1, "birch_planks": 1}, output=2)
+        world.craft_batch("crossbow", {"stick": 3, "string": 2, "iron_ingot": 1, "tripwire_hook": 1})
+        world.shot(progress=(OL_BETSY, SHOOT_ARROW))
+
+        _, initial = world.session()
+        self.assertEqual(FireCrossbow.blocked(initial), "")
+        self.assertEqual(set(FireCrossbow.material_plan({}, initial)), {
+            ("oak_planks", 1, "consume"), ("spruce_planks", 1, "consume"), ("birch_planks", 1, "consume"),
+            ("string", 2, "consume"), ("iron_ingot", 2, "consume"), ("arrow", 1, "consume"),
+        })
+        ex, state, records = self.run_skill(world, FireCrossbow())
+        self.assertEqual(ex.acts, ["craft", "craft", "craft", "shoot"])
+        self.assertEqual(state.count("stick"), 0)
+        self.assertEqual(state.count("string"), 0)
+        self.assertEqual(state.count("tripwire_hook"), 1)
+        self.assertEqual(state.count("crossbow"), 1)
+        self.assertEqual(state.count("arrow"), 0)
+        self.assertEqual(progress_records(records), [{SHOOT_ARROW: True, OL_BETSY: True}])
+
+    def test_crossbow_tops_up_partial_sticks_with_existing_hook(self):
+        world = CombatWorld({
+            "stick": 2, "oak_planks": 2, "string": 2, "iron_ingot": 1, "tripwire_hook": 1, "arrow": 1,
+        }, entities=[mob()])
+        world.workbench()
+        world.craft_batch("stick", {"oak_planks": 2}, output=4)
+        world.craft_batch("crossbow", {"stick": 3, "string": 2, "iron_ingot": 1, "tripwire_hook": 1})
+        world.shot(progress=(OL_BETSY, SHOOT_ARROW))
+
+        ex, state, _ = self.run_skill(world, FireCrossbow())
+        self.assertEqual(ex.acts, ["craft", "craft", "shoot"])
+        self.assertEqual(state.count("stick"), 3)
+        self.assertEqual(state.count("oak_planks"), 0)
+
     def test_arrow_recipe_four_outputs_then_uses_one(self):
         world = CombatWorld({"bow": 1, "flint": 1, "stick": 1, "feather": 1}, entities=[mob()])
         world.workbench()
@@ -771,16 +1021,25 @@ class CombatMaterialTests(CombatTestCase):
         self.assertEqual(HuntMob.material_plan({}, state), (("stone_sword", 1, "borrow"),))
         self.assertEqual(world.calls, before)
 
-    def test_two_strings_require_existing_rod_or_more_supply(self):
+    def test_ranged_loadout_uses_actual_recipe_without_reserving_rod(self):
         world = CombatWorld({"stick": 3, "string": 2, "iron_ingot": 1, "tripwire_hook": 1, "arrow": 1})
         _, state = world.session()
         expected = {("stick", 3, "consume"), ("string", 2, "consume"), ("iron_ingot", 1, "consume"),
                     ("tripwire_hook", 1, "consume"), ("arrow", 1, "consume")}
         self.assertEqual(set(FireCrossbow.material_plan({}, state)), expected)
-        self.assert_replan(world, FireCrossbow(), "给钓竿留的 2 根")
-        world.items["fishing_rod"] = 1
-        state.set_inventory(world.inventory())
         self.assertEqual(FireCrossbow.blocked(state), "")
+        self.assertEqual(ShootMob.blocked(state), "")
+        world.items = {"stick": 3, "string": 3, "arrow": 1}
+        state.set_inventory(world.inventory())
+        self.assertEqual(ShootMob.blocked(state), "")
+        world.items["string"] = 2
+        state.set_inventory(world.inventory())
+        self.assertTrue(ShootMob.blocked(state))
+
+    def test_crossbow_does_not_spend_the_hooks_plank_on_sticks(self):
+        world = CombatWorld({"oak_planks": 2, "string": 2, "iron_ingot": 2, "arrow": 1}, entities=[mob()])
+        world.workbench()
+        self.assert_replan(world, FireCrossbow(), "还缺")
 
     def test_empty_uninitialized_menu_remains_blocked(self):
         for skill in (HuntMob, DeflectSkeletonArrow, FireCrossbow, ShootMob):

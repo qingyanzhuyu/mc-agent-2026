@@ -8,10 +8,16 @@ from mcagent.skills import REGISTRY
 NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "descend_canopy": "C-359 仅离线验证；树冠短降和红树根缺口需真机验收。",
     "drop_junk": "C-329 仅离线验证；需确认真机丢弃后持久腾格且不损失受保护物品。",
+    "loot_structure": "C-305 仅离线验证；村庄、废弃传送门与铁傀儡垫柱尚未完成真机验收。",
     "craft_copper_gear": "待真机验证满包腾位、合成及装备槽。",
     "smelt_copper": "待真机验证限量装炉、同炉让铁及近场回收。",
     "overworld_expedition": "C-258 仅离线验证；需确认真机陆路跨水、上岸及回收船。",
     "depart_ocean_spawn": "C-505 仅离线验证；需确认官方网关可游离石台、长距离游泳及登岸。",
+    "enter_spawn_shelter": "C-472 仅离线验证；需验收实际回营寻路、关门及临时封口出入。",
+    "return_to_overworld": "C-609 仅离线验证；待真机验收返门寻路、切维度就绪及主世界落点。",
+    "gather_string": "C-612 仅离线验证；待确认剑砍网掉落及白天孤蛛接近、撤退和拾取。",
+    "remedy_condition": "C-783 仅离线验证；由确定性失败补救派发，不进入模型选技菜单。",
+    "bind_spawn_bed": "C-800 仅离线验证；待确认官方网关的白天绑定、迁床及跨段落点。",
 }
 
 

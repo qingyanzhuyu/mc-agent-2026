@@ -3,7 +3,9 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from mcagent.loop import GOAL_MAP, CampaignPlanner, LoopConfig, MainLoop, PlanDecision
-from mcagent.loop.diamond_push import FULL_DIAMOND_ARMOR, diamond_survival_ready, next_core_gear_upgrade
+from mcagent.loop.diamond_push import (
+    FULL_DIAMOND_ARMOR, diamond_push_ready, diamond_survival_ready, next_core_gear_upgrade,
+)
 from mcagent.loop.goals import is_goal_achieved, rank_actionable_goals, survival_readiness_multiplier
 from mcagent.planner.objective import collect_objective_candidates, validate_objective
 from mcagent.runtime import EnvBlocked, State
@@ -35,42 +37,54 @@ def see_lava(state, level=0, dimension="overworld"):
     ]}, dimension=dimension)
 
 
+def see_fish(state, *, distance=12, health=3):
+    memo_for(state).record_objective_entities(state.world_scope(), [
+        {"id": 7, "name": "cod", "pos": [0.5 + distance, 64, 0.5], "health": health},
+    ])
+
+
 class DiamondPushTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(base._COOLDOWN, clear=True))
 
-    def test_iron_surplus_prioritizes_shield_then_boots_and_full_set(self):
-        items = {"iron_ingot": 14, "oak_planks": 6}
-        for piece, cost in (("shield", 1), ("iron_boots", 4), ("iron_chestplate", 8),
-                            ("iron_leggings", 7), ("iron_helmet", 5)):
+    def test_first_iron_gear_then_funded_reinforcement(self):
+        items, worn = {"iron_ingot": 14, "oak_planks": 6}, {}
+        for piece, cost, slot in (("shield", 1, None), ("bucket", 3, None), ("iron_helmet", 5, "head"),
+                                  ("iron_chestplate", 8, "chest"), ("iron_leggings", 7, "legs")):
             with self.subTest(piece=piece):
-                items["iron_ingot"] = max(items["iron_ingot"], cost)
-                state = state_with(("iron_pickaxe", 200), **items)
+                reinforce = bool(worn)
+                items["iron_ingot"] = max(items["iron_ingot"], cost + (3 if reinforce else 0))
+                state = state_with(("iron_pickaxe", 200), armor=worn, **items)
                 upgrade = next_core_gear_upgrade(state, set())
+                args = {"item": piece, "reinforce": True} if reinforce else {"item": piece}
                 self.assertIsNotNone(upgrade)
-                self.assertEqual(upgrade[:2], ("craft_iron_gear", {"item": piece}))
-                items[piece] = 1
+                self.assertEqual(upgrade[:2], ("craft_iron_gear", args))
+                if slot:
+                    worn[slot] = piece
+                else:
+                    items[piece] = 1
                 items["iron_ingot"] -= cost
 
     def test_core_iron_reserve_and_per_slot_replacement(self):
-        state = state_with(("iron_pickaxe", 99), iron_ingot=5, oak_planks=6, shield=1)
+        state = state_with(iron_ingot=5, oak_planks=6, shield=1)
         self.assertIsNone(next_core_gear_upgrade(state, set()))
-        state = state_with(("iron_pickaxe", 200), iron_ingot=8, shield=1, iron_boots=1)
-        state.set_inventory({**state.inventory, "armor": {"chest": {"name": "diamond_chestplate"}}})
+        state = state_with(("iron_pickaxe", 200), iron_ingot=10, shield=1, bucket=1,
+                           armor={"chest": "diamond_chestplate", "head": "iron_helmet", "feet": "iron_boots"})
         upgrade = next_core_gear_upgrade(state, set())
         self.assertIsNotNone(upgrade)
-        self.assertEqual(upgrade[1], {"item": "iron_leggings"})
+        self.assertEqual(upgrade[1], {"item": "iron_leggings", "reinforce": True})
 
     def test_day_and_night_dispatch_funded_upgrades_before_spare_pick_or_mining(self):
         for day in (True, False):
             for items, want in (
                 ({"iron_ingot": 1, "oak_planks": 6}, "shield"),
-                ({"iron_ingot": 9, "diamond": 3, "stick": 2, "diamond_boots": 1}, "diamond_pickaxe"),
-                ({"diamond": 3, "oak_planks": 2, "diamond_boots": 1}, "diamond_pickaxe"),
+                ({"iron_ingot": 9, "diamond": 3, "stick": 2}, "diamond_pickaxe"),
+                ({"diamond": 3, "oak_planks": 2}, "diamond_pickaxe"),
                 ({"diamond": 4, "diamond_pickaxe": 1}, "diamond_boots"),
             ):
                 with self.subTest(day=day, want=want):
-                    state = state_with(("iron_pickaxe", 200), day=day, crafting_table=1, **items)
+                    state = state_with(("iron_pickaxe", 200), day=day, crafting_table=1,
+                                       armor={"feet": "diamond_boots"} if want == "diamond_pickaxe" else None, **items)
                     if not day:
                         state.set_status({**state.st, "time_of_day": 16000})
                     planner = CampaignPlanner(strategy="rule")
@@ -79,11 +93,33 @@ class DiamondPushTests(unittest.TestCase):
                     self.assertIsNotNone(choice.skill, choice.reason)
                     self.assertEqual(choice.skill.args.get("item"), want, choice.reason)
 
+    def test_unfunded_iron_armor_waits_for_first_diamond_and_diamond_boots(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in (
+            "smelt_iron", "iron_tools", "obtain_armor", "mine_diamond", "shiny_gear",
+        ))
+        for diamonds, expected in ((0, "mine_diamond"), (1, "shiny_gear")):
+            with self.subTest(diamonds=diamonds):
+                state = state_with(
+                    ("iron_pickaxe", 79), ("stone_pickaxe", 100), diamond=diamonds,
+                    crafting_table=1, furnace=1, oak_log=10, shield=1,
+                )
+                self.assertFalse(diamond_push_ready(state, True))
+                candidates, suspended = collect_objective_candidates(
+                    state, ledger=ledger, completed_advs={SMELTED, IRON_TOOLS},
+                )
+                self.assertEqual([candidate.goal_id for candidate in candidates], [expected])
+                self.assertIn(
+                    ("obtain_armor", "post_iron_core_priority"),
+                    {(row.goal_id, row.missing_predicate) for row in suspended},
+                )
+
     def test_funded_iron_armor_still_dispatches_when_not_ready_for_diamonds(self):
         for day in (True, False):
             with self.subTest(day=day):
-                state = state_with(("iron_pickaxe", 200), day=day, hp=17, cooked=0,
-                                   crafting_table=1, iron_ingot=8, shield=1, iron_boots=1)
+                state = state_with(("iron_pickaxe", 200), day=day, hp=17, cooked=0, crafting_table=1,
+                                   iron_ingot=11, shield=1, bucket=1, armor={
+                                       "feet": "iron_boots", "head": "iron_helmet",
+                                   })
                 if not day:
                     state.set_status({**state.st, "time_of_day": 16000})
                 planner = CampaignPlanner(strategy="rule")
@@ -99,7 +135,7 @@ class DiamondPushTests(unittest.TestCase):
         planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS})
         choice = planner.select(state, [])
         self.assertIsNotNone(choice.skill, choice.reason)
-        self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_gear", "iron_pickaxe"))
+        self.assertEqual((choice.skill.name, choice.skill.args["item"]), ("craft_iron_gear", "iron_pickaxe"))
 
     def test_diamond_armour_saves_for_the_next_piece_and_replaces_boots_after_death(self):
         advs = {"minecraft:story/shiny_gear"}
@@ -173,9 +209,101 @@ class DiamondPushTests(unittest.TestCase):
         self.assertEqual((decision.skill.name, decision.skill.args["item"]),
                          ("craft_diamond_gear", "diamond_boots"))
 
+    def test_obsidian_then_portal_rank_before_unfunded_diamond_armor(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in (
+            FULL_DIAMOND_ARMOR, "enter_the_nether", "form_obsidian", "shiny_gear",
+            "prep_diamond_pickaxe", "mine_diamond", "smelt_iron",
+        ))
+        completed = {SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear"}
+        planner = CampaignPlanner(strategy="rule", ledger=ledger)
+        planner.rules.completed_advancements.update(completed)
+        for obsidian, first in ((0, "form_obsidian"), (10, "enter_the_nether")):
+            with self.subTest(first=first):
+                state = state_with(("diamond_pickaxe", 250), armor={"feet": "diamond_boots"},
+                                   obsidian=obsidian, flint_and_steel=1, water_bucket=1)
+                ranked = rank_actionable_goals(state, ledger, completed_advs=completed)
+                self.assertEqual([step.root_goal.id for step in ranked[:2]], [first, FULL_DIAMOND_ARMOR])
+                self.assertEqual(planner.rule_objective(state).goal_id, first)
+
+    def test_funded_full_armor_does_not_preempt_surface_score_after_obsidian_blocks(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in (
+            FULL_DIAMOND_ARMOR, "form_obsidian", "mine_diamond", "shiny_gear",
+            "prep_diamond_pickaxe", "trade",
+        ))
+        completed = {SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear"}
+        state = state_with(("diamond_pickaxe", 250), armor={"feet": "diamond_boots"},
+                           diamond=8, crafting_table=1, water_bucket=1)
+        state.set_status({**state.st, "pos": [0.5, 55, 0.5]})
+        state.completed_advancements.update(completed)
+        memo = memo_for(state)
+        memo.set_mine_shaft((0, 64, 0), lowest_y=55, lowest_pos=(0, 55, 0))
+        planner = CampaignPlanner(strategy="rule", ledger=ledger)
+        planner.rules.completed_advancements.update(completed)
+        planner.record_environment_block(
+            make("mine_obsidian", {"count": 1}),
+            EnvBlocked("无安全黑曜石来源", missing_predicate="safe_obsidian_source",
+                       searched_volume="nearby", wake_on="chunk_moved"),
+            state,
+        )
+        initial = planner.select(state, [])
+        self.assertEqual(initial.objective.goal_id, FULL_DIAMOND_ARMOR)
+        self.assertEqual(initial.skill.args, {"item": "diamond_chestplate"})
+
+        memo.record_landmark("village", (5, 64, 5))
+        ranked = rank_actionable_goals(state, ledger, completed_advs=completed, suspended_goals={"form_obsidian"})
+        self.assertEqual([step.root_goal.id for step in ranked], ["trade", FULL_DIAMOND_ARMOR])
+        menu, _ = collect_objective_candidates(
+            state, ledger=ledger, completed_advs=completed, environment_blocks=planner.rules._environment_blocks,
+        )
+        self.assertEqual([candidate.goal_id for candidate in menu], ["trade"])
+        decision = planner.select(state, [])
+        self.assertEqual(decision.objective.goal_id, "trade")
+        self.assertEqual(decision.skill.name, "return_to_surface", decision.reason)
+
+        planner.rules.completed_advancements.add("minecraft:adventure/trade")
+        self.assertEqual(planner.rule_objective(state).goal_id, FULL_DIAMOND_ARMOR)
+        self.assertEqual(planner.select(state, []).skill.args, {"item": "diamond_chestplate"})
+
+    def test_unfunded_full_armor_does_not_force_more_mining_in_a_night_tunnel(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in (
+            FULL_DIAMOND_ARMOR, "mine_diamond", "shiny_gear", "prep_diamond_pickaxe", "trade",
+        ))
+        completed = {SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear"}
+        for template in (0, 1):
+            with self.subTest(template=template):
+                state = state_with(("diamond_pickaxe", 250), ("iron_pickaxe", 200), day=False,
+                                   armor={"feet": "diamond_boots"}, shield=1, cobblestone=64,
+                                   netherite_upgrade_smithing_template=template)
+                state.set_status({**state.st, "pos": [0.5, 55, 0.5], "time_of_day": 16000})
+                state.completed_advancements.update(completed)
+                memo = memo_for(state)
+                memo.set_mine_shaft((0, 64, 0), lowest_y=55, lowest_pos=(0, 55, 0))
+                memo.record_landmark("village", (5, 64, 5))
+                planner = CampaignPlanner(strategy="rule", ledger=ledger)
+                planner.rules.completed_advancements.update(completed)
+
+                decision = planner.select(state, [])
+                if template:
+                    self.assertEqual((decision.skill.name, decision.skill.args), ("mine_diamond", {"count": 8}))
+                else:
+                    self.assertEqual(decision.objective.goal_id, "trade")
+                    self.assertEqual(decision.idle_wake_on, "day", decision.reason)
+
+    def test_core_upgrade_leaves_diamonds_for_scoring_unless_template_is_held(self):
+        completed = {"minecraft:story/shiny_gear"}
+        for template in (0, 1):
+            with self.subTest(template=template):
+                state = state_with(("diamond_pickaxe", 250), armor={"feet": "diamond_boots"},
+                                   diamond=8, netherite_upgrade_smithing_template=template)
+                upgrade = next_core_gear_upgrade(state, completed)
+                if template:
+                    self.assertEqual((upgrade[0], upgrade[1]), ("craft_diamond_gear", {"item": "diamond_chestplate"}))
+                else:
+                    self.assertIsNone(upgrade)
+
     def test_full_armor_mines_then_crafts_each_slot_and_equips_owned_pieces(self):
         goal = GOAL_MAP[FULL_DIAMOND_ARMOR]
-        planner = CampaignPlanner(strategy="rule")
+        planner = CampaignPlanner(strategy="rule", target_goal=goal.id)
         completed = planner.rules.completed_advancements
         completed.update({SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear"})
         worn = {"feet": "diamond_boots"}
@@ -197,7 +325,7 @@ class DiamondPushTests(unittest.TestCase):
             worn[slot] = item
         self.assertTrue(is_goal_achieved(goal, state_with(("diamond_pickaxe", 250), armor=worn), completed))
 
-    def test_crafting_table_does_not_let_a_new_bucket_bypass_diamond_ranking(self):
+    def test_ready_bucket_craft_precedes_diamond_departure(self):
         state = state_with(("iron_pickaxe", 100), ("iron_pickaxe", 200),
                            crafting_table=1, iron_ingot=3, oak_log=10, shield=1)
         see_lava(state)
@@ -207,12 +335,66 @@ class DiamondPushTests(unittest.TestCase):
                 planner = CampaignPlanner(strategy=strategy, ledger=ledger)
                 planner.rules.completed_advancements.update({SMELTED, IRON_TOOLS})
                 decision = planner.select(state, [])
-                self.assertEqual(decision.skill.name, "mine_diamond")
+                self.assertEqual((decision.skill.name, decision.skill.args),
+                                 ("craft_iron_gear", {"item": "bucket", "reinforce": False}))
 
-    def test_lost_pick_allows_boots_or_pick_recovery_only_after_first_diamond(self):
+    def test_ready_shore_fishing_passes_strategy_and_dispatch_during_diamond_push(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "mine_diamond", "lava_bucket", "tactical_fishing"))
+        completed = {SMELTED, IRON_TOOLS}
+        for picks, gear in (
+            ((("iron_pickaxe", 250),), {"bucket": 1}),
+            ((("iron_pickaxe", 250),), {"iron_ingot": 6, "crafting_table": 1}),
+            ((("iron_pickaxe", 250), ("iron_pickaxe", 120)), {"iron_ingot": 3, "crafting_table": 1}),
+        ):
+            state = state_with(*picks, **gear)
+            see_fish(state)
+            see_lava(state)
+            eligible, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
+            self.assertEqual({c.goal_id: c.prereqs_met for c in eligible}, {
+                "tactical_fishing": True, "mine_diamond": True,
+            })
+            for strategy in ("legacy", "rule"):
+                with self.subTest(gear=gear, strategy=strategy):
+                    planner = CampaignPlanner(strategy=strategy, ledger=ledger)
+                    planner.rules.completed_advancements.update(completed)
+                    self.assertEqual(planner.rule_objective(state).goal_id, "tactical_fishing")
+                    skill, reason = planner.rules.for_objective("tactical_fishing").expand_objective_skill(state)
+                    self.assertIsNotNone(skill, reason)
+                    self.assertEqual((skill.name, skill.args), ("catch_aquatic_mob", {"target": "fish", "radius": 20}))
+                    if "bucket" in gear or len(picks) == 2:
+                        self.assertEqual(planner.select(state, []).skill.name, "catch_aquatic_mob")
+
+    def test_shore_fishing_waits_for_live_nearby_fish_safe_stance_and_pick_budget(self):
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "mine_diamond", "tactical_fishing"))
+        for label, state, fish in (
+            ("not seen", state_with(("iron_pickaxe", 250), bucket=1), None),
+            ("too far", state_with(("iron_pickaxe", 250), bucket=1), {"distance": 20.01}),
+            ("dead", state_with(("iron_pickaxe", 250), bucket=1), {"health": 0}),
+            ("no pick", state_with(("stone_pickaxe", 100), iron_ingot=9, crafting_table=1), {}),
+            ("spare reserved", state_with(("iron_pickaxe", 250), iron_ingot=5, crafting_table=1), {}),
+            ("no table", state_with(("iron_pickaxe", 250), iron_ingot=6), {}),
+            ("night", state_with(("iron_pickaxe", 250), day=False, bucket=1), {}),
+            ("wounded", state_with(("iron_pickaxe", 250), hp=11.9, bucket=1), {}),
+            ("wet", state_with(("iron_pickaxe", 250), bucket=1), {}),
+            ("mine", state_with(("iron_pickaxe", 250), bucket=1), {}),
+        ):
+            with self.subTest(label=label):
+                if label == "wet":
+                    state.set_status({**state.st, "in_water": True})
+                elif label == "mine":
+                    memo_for(state).set_mine_shaft((0, 80, 0), lowest_y=64, lowest_pos=(0, 64, 0))
+                if fish is not None:
+                    see_fish(state, **fish)
+                completed = {SMELTED, IRON_TOOLS}
+                menu, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
+                self.assertNotIn("tactical_fishing", {candidate.goal_id for candidate in menu})
+                ranked = rank_actionable_goals(state, ledger, completed_advs=completed)
+                self.assertNotIn("tactical_fishing", {step.root_goal.id for step in ranked})
+
+    def test_first_diamond_gate_keeps_pick_restoration_separate(self):
         state = state_with(("stone_pickaxe", 120), raw_iron=6, furnace=1, coal=2, stick=4)
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "iron_tools", "mine_diamond", "shiny_gear"))
-        for diamonds, expected in ((0, None), (2, "smelt_iron"), (4, "craft_diamond_gear")):
+        for diamonds, expected in ((0, "smelt_iron"), (2, "smelt_iron"), (4, "craft_diamond_gear")):
             with self.subTest(diamonds=diamonds, expected=expected):
                 state.set_inventory({"items": [i for i in state.inventory["items"] if i["name"] != "diamond"]
                                      + [{"name": "diamond", "count": diamonds}]})
@@ -220,22 +402,25 @@ class DiamondPushTests(unittest.TestCase):
                 candidates, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
                 ids = {c.goal_id for c in candidates}
                 self.assertNotIn("mine_diamond", ids)
-                self.assertEqual("shiny_gear" in ids, expected is not None)
+                self.assertEqual("iron_tools" in ids, diamonds < 4)
+                self.assertEqual("shiny_gear" in ids, diamonds > 0)
                 valid, _ = validate_objective({"goal_id": "shiny_gear"}, state, ledger=ledger, completed_advs=completed)
-                self.assertEqual(valid, expected is not None)
+                self.assertEqual(valid, diamonds > 0)
                 planner = CampaignPlanner(strategy="rule", ledger=ledger)
                 planner.rules.completed_advancements.update(completed)
                 skill, _ = planner.rules.for_objective("shiny_gear").expand_objective_skill(state)
                 self.assertEqual(skill.name if skill else None, expected)
+                if expected == "smelt_iron":
+                    self.assertEqual(skill.args["count"], 3)
 
-    def test_lava_requires_a_local_dimension_source_and_spare_before_crafting_bucket(self):
+    def test_lava_requires_a_local_dimension_source_and_first_pick_before_crafting_bucket(self):
         ledger = (GOAL_MAP["lava_bucket"],)
-        for evidence, has_bucket, spare, allowed in (
-            ("none", True, False, False), ("flow", True, False, False), ("other_dimension", True, False, False),
+        for evidence, has_bucket, has_pick, allowed in (
+            ("none", True, True, False), ("flow", True, True, False), ("other_dimension", True, True, False),
             ("source", True, False, True), ("source", False, False, False), ("source", False, True, True),
         ):
-            with self.subTest(evidence=evidence, has_bucket=has_bucket, spare=spare):
-                picks = [("iron_pickaxe", 110)] + ([("iron_pickaxe", 100)] if spare else [])
+            with self.subTest(evidence=evidence, has_bucket=has_bucket, has_pick=has_pick):
+                picks = [("iron_pickaxe", 110)] if has_pick else []
                 state = state_with(*picks, bucket=int(has_bucket), iron_ingot=3, crafting_table=1)
                 if evidence != "none":
                     see_lava(state, level=3 if evidence == "flow" else 0,
@@ -279,6 +464,8 @@ class DiamondPushTests(unittest.TestCase):
         world.st["dimension"] = "overworld"
         state = State()
         durations = iter((0.05, 2.0, 0.05, 0.05))
+        # Distinct local causes share the goal-level environment budget, not the same-cause brake.
+        reasons = iter(("unreachable bank", "no visible source", "unsafe floor", "blocked exit"))
         selected = []
 
         class Planner(CampaignPlanner):
@@ -297,7 +484,7 @@ class DiamondPushTests(unittest.TestCase):
         def fail_fast(skill, ex, state):
             nonlocal now
             now += next(durations)
-            raise EnvBlocked("unavailable here", missing_predicate="lava_source", searched_volume="local",
+            raise EnvBlocked(next(reasons), missing_predicate="lava_source", searched_volume="local",
                              wake_on="cooldown", retry_after_s=0.01)
             yield  # pragma: no cover
 

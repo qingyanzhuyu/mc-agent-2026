@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import re
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 import mcagent.loop  # noqa: F401  触发 starter_skills 注册
@@ -143,7 +145,7 @@ class TestSurvivalReadinessGates(unittest.TestCase):
             for gid in risky_ids
         }
         sighting = {"name": "spider", "dist": 6.0}
-        bare_state = _make_state(items={"stone_pickaxe": 1}, is_day=True, nearest_hostile=sighting)
+        bare_state = _make_state(items={"stone_pickaxe": 1, "string": 3}, is_day=True, nearest_hostile=sighting)
         for gid, g in risky_specs.items():
             self.assertAlmostEqual(
                 survival_readiness_multiplier(g, g, bare_state, ()),
@@ -178,14 +180,16 @@ class TestSurvivalReadinessGates(unittest.TestCase):
 
         # Holding stone_sword + cooked_beef >= 6 unlocks 1.0
         ready_beef = _make_state(
-            items={"stone_pickaxe": 1, "stone_sword": 1, "cooked_beef": 6}, is_day=True, nearest_hostile=sighting,
+            items={"stone_pickaxe": 1, "stone_sword": 1, "string": 3, "cooked_beef": 6},
+            is_day=True, nearest_hostile=sighting,
         )
         for gid, g in risky_specs.items():
             self.assertAlmostEqual(survival_readiness_multiplier(g, g, ready_beef, ()), 1.0)
 
         # Holding stone_sword + bread x4 (restore 20 >= 18) also unlocks 1.0
         ready_bread = _make_state(
-            items={"stone_pickaxe": 1, "stone_sword": 1, "bread": 4}, is_day=True, nearest_hostile=sighting,
+            items={"stone_pickaxe": 1, "stone_sword": 1, "string": 3, "bread": 4},
+            is_day=True, nearest_hostile=sighting,
         )
         for gid, g in risky_specs.items():
             self.assertAlmostEqual(survival_readiness_multiplier(g, g, ready_bread, ()), 1.0)
@@ -678,20 +682,21 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
             self.assertIsNotNone(dec.skill)
             self.assertEqual(dec.skill.name, "sleep_in_bed")
 
-        # Does NOT trigger sleep_in_bed when hostile <= 12 (dist=11.0 falls back to relaxed night_shelter)
+        # A hostile inside sleep clearance still blocks the sleep fast path.
         st_near_mob = _make_state(
             items={"white_bed": 1, "cooked_beef": 4},
             is_day=False,
-            nearest_hostile={"name": "zombie", "dist": 11.0},
+            nearest_hostile={"name": "zombie", "dist": 8.0},
         )
         dec_near = RulePlanner(min_verified="offline").choose_survival_or_safe_mode(st_near_mob)
         if dec_near is not None and dec_near.skill is not None:
             self.assertNotEqual(dec_near.skill.name, "sleep_in_bed")
             self.assertEqual(dec_near.skill.name, "night_shelter")
 
-        # Does NOT trigger in daytime
+        # Daytime binds the spawn point without dispatching scoring sleep.
         st_day = _make_state(items={"white_bed": 1, "cooked_beef": 4}, is_day=True)
-        self.assertIsNone(RulePlanner(min_verified="offline").choose_survival_or_safe_mode(st_day))
+        self.assertEqual(RulePlanner(min_verified="offline").choose_survival_or_safe_mode(st_day).skill.name,
+                         "bind_spawn_bed")
 
         # Does NOT trigger when target_goal is set
         st_night_safe = _make_state(items={"white_bed": 1, "cooked_beef": 4}, is_day=False)
@@ -878,6 +883,41 @@ class TestEngineDeathPersistence(unittest.TestCase):
             (True, "eligible"),
         )
 
+    def test_cross_dimension_respawn_keeps_death_and_walked_route_in_original_dimension(self) -> None:
+        from mcagent.skills.mine_return import record_mine_trail
+
+        route = [(i + 0.5, 64 - i, 0.5) for i in range(12)]
+        client = _MockRespawnClient(
+            status_payload={
+                "ready": True, "alive": True, "dimension": "overworld", "pos": [0.5, 64.0, 0.5],
+                "health": 20, "food": 20, "last_death": {"pos": route[-1]},
+            },
+            inventory_items=[],
+        )
+        state = State()
+        state.set_status({"ready": True, "alive": True, "dimension": "the_nether", "pos": route[-1]})
+        executor = Executor(client, state)
+        planner = CampaignPlanner(mode="campaign", min_verified="offline")
+        loop = MainLoop(client, state, executor, planner, config=LoopConfig(enable_monitor=False), log=lambda *_: None)
+        loop._remember_session_origin()
+        record_mine_trail(state, route, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        died_at = time.monotonic() - 30
+        state._record_death(mono_ts=died_at)
+        state.set_status(client.status())  # First observed frame can already be the respawn.
+
+        self.assertTrue(loop._recover_session_or_respawn(pre_death_inv={"iron_pickaxe": 1}))
+        memo = memo_for(state)
+        self.assertIsNone(memo.get_last_death(dimension="overworld"))
+        death = memo.get_last_death(dimension="the_nether")
+        self.assertEqual(death["recorded_at"], died_at)
+        self.assertEqual(death["mine_route"], [[i, 64 - i, 0] for i in range(12)])
+        restored = type(memo)()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memo.json"
+            memo.save_checkpoint(path)
+            self.assertTrue(restored.load_checkpoint(path))
+        self.assertEqual(restored.get_last_death(dimension="the_nether"), death)
+
 
 class TestContextAndStrategyIntegration(unittest.TestCase):
     def setUp(self) -> None:
@@ -989,7 +1029,8 @@ class TestContextAndStrategyIntegration(unittest.TestCase):
         self.assertIn(dec_day.objective.goal_id, ("plant_seed", "breed_an_animal"))
 
         clock2.advance(1.0)
-        st_ug.set_status({**st_ug.snapshot(), "is_day": False})
+        memo_for(st_ug).set_mine_shaft((-2, 64, 0), lowest_y=62, lowest_pos=(0, 62, 0), heading=(1, 0))
+        st_ug.set_status({**st_ug.snapshot(), "is_day": False, "pos": [0.5, 62.0, 0.5]})
         dec_night = planner_ug.select(st_ug, [])
         self.assertIsNotNone(dec_night.objective)
         self.assertEqual(dec_night.objective_trigger, "day_night_changed")

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from mcagent.loop.goals import GoalSpec
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY, spawn_shelter
+from mcagent.skills.shelter_site import ShelterTerrainBlocked
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import ShelterWork, memo_for
 
 
 class DayShelterYieldTests(unittest.TestCase):
@@ -57,6 +60,64 @@ class DayShelterYieldTests(unittest.TestCase):
         self.world.st.update(changes)
         self.state.set_status(self.world.status())
 
+    def test_daytime_equipped_camp_prioritizes_scoring_goal(self):
+        goal = replace(self.goals[0], tier="T1", score=5)
+        for items, armor, slept, has_kit in (
+            ({"shield": 1}, 0, True, True),
+            ({"white_bed": 1}, 6, False, False),
+            ({"white_bed": 1, "iron_helmet": 1}, 0, False, True),
+        ):
+            with self.subTest(items=items, armor=armor, slept=slept, has_kit=has_kit):
+                self.ex, self.state = self.world.session()
+                self.set_status(armor_points=armor)
+                inv = self.world.inventory()
+                inv["items"].extend({"name": item, "count": count} for item, count in items.items())
+                self.state.set_inventory(inv)
+                camp = (4, 64, 0)
+                memo_for(self.state).set_camp(camp, chest=camp if has_kit else None, shelter_tier=0)
+                planner = CampaignPlanner(registry=self.registry, ledger=(goal,), clock=lambda: self.now)
+                if slept:
+                    planner.record_skill_outcome(
+                        "sleep_in_bed", ok=True, completed_advs={"minecraft:adventure/sleep_in_bed"},
+                    )
+                choice = planner.select(self.state, [])
+                self.assertEqual(getattr(choice.skill, "name", None), "craft_gear")
+                self.assertEqual(choice.goal_work_for, goal.id)
+
+    def test_new_shelter_kept_when_daytime_gate_is_not_fully_met(self):
+        for camp, bed, shield, tick in (
+            (False, True, True, 6000),
+            (True, False, True, 6000),
+            (True, True, False, 6000),
+            (True, False, True, 15000),
+        ):
+            with self.subTest(camp=camp, bed=bed, shield=shield, tick=tick):
+                self.world.items.update(white_bed=int(bed), shield=int(shield))
+                self.world.st.update(time_of_day=tick, armor_points=5)
+                self.ex, self.state = self.world.session()
+                if camp:
+                    memo_for(self.state).set_camp((4, 64, 0), chest=(4, 64, 0), shelter_tier=0)
+                self.assertIsInstance(self.select(self.planner()), BuildSpawnShelter)
+
+    def test_daytime_equipped_camp_can_resume_but_not_replace_near_complete_shelter(self):
+        self.world.items.update(shield=1, white_bed=1)
+        self.state.set_inventory(self.world.inventory())
+        memo = memo_for(self.state)
+        memo.set_camp((4, 64, 0), chest=(4, 64, 0), shelter_tier=0)
+        center = (1, 64, 0)
+        bp = spawn_shelter.shelter_blueprint(*center)
+        confirmed = set(bp["wall_cells"] + bp["roof_cells"][1:])
+        scope = {"dimension": "overworld", "server": self.state.st.get("server")}
+        memo.record_shelter_work(ShelterWork(center, (0, 1), confirmed, center, foundation_ready=True), **scope)
+        with patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]):
+            resume = self.select(self.planner())
+            self.assertIsInstance(resume, BuildSpawnShelter)
+            # The remembered site can disappear between selection and execution.
+            memo.clear_shelter_work(center, **scope)
+            with patch.object(spawn_shelter, "select_shelter_site", side_effect=AssertionError("new site search")):
+                with self.assertRaisesRegex(Replan, "近完工避难所已不可续建"):
+                    drive(resume, self.ex, self.state)
+
     def test_long_failure_yields_to_goal_until_240_seconds_even_after_move_and_reconnect(self):
         for strategy in ("legacy", "rule"):
             with self.subTest(strategy=strategy):
@@ -76,6 +137,70 @@ class DayShelterYieldTests(unittest.TestCase):
     def test_short_failure_does_not_defer(self):
         planner = self.planner()
         self.fail_new_shelter(planner, elapsed=45.0)
+        self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_two_short_failures_yield_to_scoring_goal_for_240_seconds(self):
+        goal = replace(self.goals[0], tier="T1", score=5)
+        planner = CampaignPlanner(registry=self.registry, ledger=(goal,), clock=lambda: self.now)
+        first_end = self.fail_new_shelter(planner, elapsed=5.0, environment=True)
+        self.set_status(pos=[32.5, 64.0, 0.5])  # Clear the first site's local environment block.
+        self.now = first_end + 235.0  # Second failure ends exactly 240 seconds after the first.
+        shelter = self.select(planner)
+        self.assertIsInstance(shelter, BuildSpawnShelter)
+        with patch.object(spawn_shelter, "_terrain_scan_paused", return_value=True):
+            with self.assertRaises(Replan):
+                drive(shelter, self.ex, self.state)
+        self.assertFalse(shelter.started_new_tier1)
+        self.now += 5.0
+        planner.record_skill_outcome(shelter.name, ok=False, elapsed_s=5.0)
+
+        hold = planner.rules._day_shelter
+        self.assertTrue(hold.active(self.state, ()))
+        choice = planner.select(self.state, [])
+        self.assertEqual(choice.goal_work_for, goal.id)
+        self.assertEqual(choice.skill.name, "craft_gear")
+        self.now += 239.9
+        self.assertEqual(self.select(planner).name, "craft_gear")
+        self.now += 0.1
+        self.assertFalse(hold.active(self.state, ()))
+        self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_short_terrain_failures_180_5_seconds_apart_defer(self):
+        planner = self.planner()
+        with (
+            patch.object(spawn_shelter, "monotonic", side_effect=lambda: self.now),
+            patch.object(spawn_shelter, "select_shelter_site", side_effect=ShelterTerrainBlocked((0, 64, 0))),
+        ):
+            for attempt_at in (self.now, self.now + 180.5):
+                self.now = attempt_at
+                skill = self.select(planner)
+                self.assertIsInstance(skill, BuildSpawnShelter)
+                with self.assertRaises(ShelterTerrainBlocked) as caught:
+                    drive(skill, self.ex, self.state)
+                self.now += 0.1
+                planner.record_environment_block(skill, caught.exception, self.state, elapsed_s=0.1)
+
+        self.assertTrue(planner.rules._day_shelter.active(self.state, ()))
+
+    def test_short_failures_across_states_or_outside_window_do_not_defer(self):
+        for different_state in (False, True):
+            with self.subTest(different_state=different_state):
+                planner = self.planner()
+                self.fail_new_shelter(planner, elapsed=5.0)
+                if different_state:
+                    self.ex, self.state = self.world.session()
+                else:
+                    self.now += 235.5  # The next 5-second attempt ends outside the 240-second window.
+                self.fail_new_shelter(planner, elapsed=5.0)
+                self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_success_breaks_daytime_shelter_failure_streak(self):
+        planner = self.planner()
+        self.fail_new_shelter(planner, elapsed=5.0)
+        shelter = self.select(planner)
+        self.assertIsInstance(shelter, BuildSpawnShelter)
+        planner.record_skill_outcome(shelter.name, ok=True)
+        self.fail_new_shelter(planner, elapsed=5.0)
         self.assertIsInstance(self.select(planner), BuildSpawnShelter)
 
     def test_long_environment_failure_remains_deferred_after_local_block_clears(self):

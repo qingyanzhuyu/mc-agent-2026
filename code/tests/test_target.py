@@ -4,11 +4,14 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.goals import GOAL_MAP, effective_goal_cost, rank_actionable_goals
+from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.recipes import RECIPES
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.target import HitBullseye
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 
 
 _TARGET = (32, 64, 0)
@@ -39,6 +42,79 @@ class TargetWorld(ScriptedWorld):
 
     def stop(self):
         return self._reply("stop", {}, fallback=super().stop)
+
+
+class BullseyeOpportunityTests(unittest.TestCase):
+    @staticmethod
+    def offered(state):
+        menu, _ = collect_objective_candidates(state, focus_goals=("bullseye",))
+        return {candidate.goal_id for candidate in menu}
+
+    def test_ready_stock_opens_bullseye_without_shoot_arrow(self):
+        ready = {"iron_pickaxe": 1, "bow": 1, "arrow": 1}
+        for stock in (
+            {**ready, "target": 1},
+            {**ready, "redstone": 4, "hay_block": 1},
+            {**ready, "redstone": 4, "wheat": 9},
+            {"iron_pickaxe": 1, "target": 1, "string": 3, "stick": 4, "flint": 1, "feather": 1},
+        ):
+            with self.subTest(stock=stock):
+                _, state = TargetWorld(items=stock).session()
+                self.assertEqual(self.offered(state), {"bullseye"})
+                steps = rank_actionable_goals(state, (GOAL_MAP["bullseye"], GOAL_MAP["shoot_arrow"]))
+                step = next(step for step in steps if step.root_goal.id == "bullseye")
+                self.assertEqual(step.step_goal.id, "bullseye")
+
+    def test_no_ready_kit_means_no_objective_or_cheap_target_estimate(self):
+        goal = GOAL_MAP["bullseye"]
+        ready = {"iron_pickaxe": 1, "bow": 1, "arrow": 1}
+        _, prepared = TargetWorld(items={**ready, "target": 1}).session()
+        for stock in (
+            {"target": 1, "bow": 1, "arrow": 1},
+            {**ready, "redstone": 3, "hay_block": 1},
+            {**ready, "redstone": 4, "wheat": 8},
+            {"iron_pickaxe": 1, "target": 1, "bow": 1},
+            {"iron_pickaxe": 1, "target": 1, "arrow": 1, "string": 3, "stick": 2},
+        ):
+            with self.subTest(stock=stock):
+                _, state = TargetWorld(items=stock).session()
+                self.assertEqual(self.offered(state), set())
+                self.assertEqual(rank_actionable_goals(state, (goal,)), [])
+                if "target" not in stock:
+                    self.assertGreater(effective_goal_cost(goal, state=state), effective_goal_cost(goal, state=prepared))
+
+    def test_confirmed_nearby_camp_stock_is_withdrawn_then_used(self):
+        chest = (0, 64, 2)
+        world = TargetWorld(items={"iron_pickaxe": 1, "bow": 1, "arrow": 1}, target=None)
+        world.blocks[chest] = "chest"
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_camp(state.pos, chest=(30, 64, 0), stored_items={"target": 1})
+        self.assertEqual(self.offered(state), set())
+        memo.set_camp(state.pos, chest=chest, stored_items={"target": 1}, chest_role="kit")
+        self.assertEqual(self.offered(state), {"bullseye"})
+
+        def view(world, *, target, **_):
+            self.assertEqual(target, {"pos": list(chest)})
+            items = [] if world.items.get("target") else [{"name": "target", "count": 1, "slot": 0}]
+            return {"window": "chest", "sections": {"container": items}}
+
+        def take(world, *, target, ops, **_):
+            self.assertEqual(target, {"pos": list(chest)})
+            self.assertEqual(ops, [{"op": "take", "from": "container", "item": "target", "count": 1}])
+            world.items["target"] = 1
+            return {"done": [{"op": "take", "from": "container", "took": {"target": 1}}]}
+
+        world.queue("window_view", view, view)
+        world.queue("window_act", take)
+        world.queue("advancements", _progress(), _progress(), _progress(True))
+        world.queue("find_blocks", _find())
+        world.queue("shoot", _fire)
+        drive(HitBullseye(), ex, state)
+        self.assertEqual(world.blocks[(1, 64, 0)], "target")
+        self.assertEqual(ex.acts.count("shoot"), 1)
+        self.assertNotIn("target", memo.get_camp()["stored_items"])
+        world.assert_exhausted()
 
 
 class TargetTests(unittest.TestCase):
@@ -82,8 +158,7 @@ class TargetTests(unittest.TestCase):
         world.assert_exhausted()
 
     def test_crossbow_without_compatible_ammo_and_missing_weapon_replan(self):
-        for items in ({"crossbow": 1, "firework_rocket": 1}, {"arrow": 1},
-                      {"bow": 1, "arrow": 1, "spectral_arrow": 1}):
+        for items in ({"crossbow": 1, "firework_rocket": 1}, {"arrow": 1}):
             with self.subTest(items=items):
                 world = TargetWorld(items=items)
                 world.queue("advancements", _progress())
@@ -109,17 +184,59 @@ class TargetTests(unittest.TestCase):
                 self.assertEqual(caught.exception.wake_on, "chunk_moved")
                 self.assertEqual(ex.acts, [])
 
-    @patch("mcagent.skills.encounter.time.sleep")
+    @patch("mcagent.skills.target.time.sleep")
     def test_fired_success_and_predicted_hit_cannot_replace_achievement(self, sleep):
-        world = TargetWorld()
-        world.queue("advancements", *[_progress()] * 5)
+        world = TargetWorld(items={"bow": 1, "arrow": 5})
+        world.queue("advancements", *[_progress()] * 6)
         world.queue("find_blocks", _find(("target", _TARGET)))
-        world.queue("shoot", _fire)
+        world.queue("shoot", *[_fire] * 4)
         ex, state = world.session()
         with self.assertRaisesRegex(Replan, "进度.*未确认"):
             drive(HitBullseye(), ex, state)
-        self.assertEqual(ex.acts, ["shoot"])
+        self.assertEqual(ex.acts, ["shoot"] * 4)
         sleep.assert_called()
+        world.assert_exhausted()
+
+    @patch("mcagent.skills.target.time.sleep")
+    def test_walks_one_block_slope_and_corrects_miss_with_mixed_arrows(self, sleep):
+        target = (0, 64, 0)
+        world = TargetWorld(items={"bow": 1, "arrow": 1, "spectral_arrow": 1}, target=target)
+        world.st["pos"] = [1.5, 64.0, 0.5]
+        for x in range(16, 35):
+            for z in range(-2, 3):
+                world.blocks[(x, 64, z)] = "stone"
+        world.queue("find_blocks", _find(("target", target)))
+        world.queue("advancements", _progress(), _progress(), _progress(), _progress(True))
+
+        def miss(world, **kwargs):
+            world.items["spectral_arrow"] -= 1
+            return {"fired": True}
+
+        world.queue("shoot", miss, _fire)
+        ex, state = world.session()
+        steps = drive(HitBullseye(), ex, state)
+        first, second = (call for method, call in world.calls if method == "shoot")
+        self.assertEqual(first["pos"], [0.99, 64.5, 0.5])
+        self.assertEqual(second["pos"], [0.99, 64.35, 0.5])
+        self.assertEqual(world.st["pos"], [32.5, 65.0, 0.5])
+        self.assertEqual(world.items["spectral_arrow"], 0)
+        self.assertTrue(steps[-1]["advancement_confirmed"])
+        world.assert_exhausted()
+
+    def test_no_follow_up_when_nearby_hostile_arrives(self):
+        world = TargetWorld()
+        world.queue("find_blocks", _find(("target", _TARGET)))
+        world.queue("advancements", _progress(), _progress(), _progress())
+
+        def during_flight(_delay):
+            world.st["nearest_hostile"] = {"id": 10, "name": "zombie", "dist": 10}
+
+        world.queue("shoot", _fire)
+        ex, state = world.session()
+        with patch("mcagent.skills.target.time.sleep", side_effect=during_flight):
+            with self.assertRaisesRegex(Replan, "近敌"):
+                drive(HitBullseye(), ex, state)
+        self.assertEqual(ex.acts, ["shoot"])
         world.assert_exhausted()
 
     def test_multiple_arrow_debit_stops_before_claiming_progress(self):

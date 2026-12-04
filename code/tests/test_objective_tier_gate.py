@@ -28,6 +28,7 @@ class ObjectiveTierGateTests(unittest.TestCase):
         memo_for(self.state).record_objective_entities(self.state.world_scope(), [
             {"id": 1, "name": "cod", "type": "other", "pos": [4, 64, 0]},
             {"id": 2, "name": "zombie", "type": "hostile", "pos": [5, 64, 0], "health": 20},
+            {"id": 3, "name": "skeleton", "type": "hostile", "pos": [0, 64, 12], "health": 20},
         ])
         memo_for(self.state).record_seen("lava_source", "lava", [4, 64, 0])
 
@@ -68,6 +69,7 @@ class ObjectiveTierGateTests(unittest.TestCase):
             "ride_a_boat_with_a_goat", "avoid_vibration", "follow_ender_eye", "throw_trident",
             "obtain_sniffer_egg", "brush_armadillo", "tactical_fishing", "prep_ominous_bottle",
         }
+        self.state.set_status({**self.state.st, "nearest_hostile": None})
         memo = memo_for(self.state)
         for kind, pos in (("deep_dark", [6, 37, 0]), ("jagged_peaks", [6, 64, 0]),
                           ("stronghold", [7, 36, 0]), ("warm_ocean_ruins", [8, 60, 0]),

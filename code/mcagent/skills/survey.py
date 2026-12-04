@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from itertools import chain
 from typing import Any, Callable, Generator, Optional
 
 from ..cardhit import card_hit
@@ -12,22 +11,37 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .buried_landmark import FINGERPRINTS as BURIED_FINGERPRINTS
 from .field import scan_blocks
-from .items import AIR, PASSABLE_COVER, bare, is_clear_space, is_safe_solid_floor
+from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, SOLID_SUPPORT, bare, is_clear_space, is_safe_solid_floor
 from .landmark_nav import (
     LandmarkRouteBlocked, approach_buried_structure, available_landmark_anchors, walk_to_landmark_anchor,
 )
+from .mine_shaft import horizontal_step, safe_horizontal_cell
+from .mining import MINE_FLUIDS, MineStepUnsafe, MiningToolUnavailable, matches_fluid
+from .mining_terrain import MINING_PROBE_MAX_AGE_S, mining_blocks
 from .observations import observe_block
 from .registry import register
+from .scout_breakout import forward_waypoint
 from .scout_recovery import scout_trapped
-from .sightline import block_cell, eye_to_block_dist, feet_pos
+from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .survival import _on_ground
 from .terrain_scan import OCCLUDED, has_terrain_view, section_names, terrain_block, terrain_blocks
 from .voxel_cache import has_batch_get_blocks, voxel_cache_for
-from .world_memo import SPIRAL_RING_RADII, STRUCTURE_FINGERPRINTS, entity_landmark_tags, memo_for, structure_tags_for
+from .world_memo import (
+    SPIRAL_RING_RADII, STRUCTURE_FINGERPRINTS, entity_landmark_tags, is_tree_support, memo_for, structure_tags_for,
+)
 
 NETHER_BIOMES: frozenset[str] = frozenset({"nether_wastes", "soul_sand_valley", "crimson_forest", "warped_forest", "basalt_deltas"})
 _HAZARD_BLOCKS: frozenset[str] = AIR | {"water", "lava", "flowing_water", "flowing_lava", "bubble_column", "fire", "soul_fire", "powder_snow", "magma_block", "cactus", "campfire", "soul_campfire", "sweet_berry_bush"}
 _NETHER_ADJ_HAZARDS: frozenset[str] = frozenset({"lava", "flowing_lava", "fire", "soul_fire", "magma_block"})
 _NETHER_OVERHEAD_HAZARDS: frozenset[str] = frozenset({"lava", "flowing_lava", "fire", "soul_fire"})
+_NETHER_TUNNEL_HAZARDS = _NETHER_ADJ_HAZARDS | MINE_FLUIDS | {"gravel", "void_air"}
+_NETHER_TUNNEL_ROCK = frozenset({
+    "netherrack", "basalt", "blackstone", "soul_sand", "soul_soil", "crimson_nylium", "warped_nylium",
+})
+_NETHER_TUNNEL_CLEARABLE = AIR | _NETHER_TUNNEL_ROCK
+_NETHER_TUNNEL_SUPPORT = _NETHER_TUNNEL_ROCK | SOLID_SUPPORT | {"bedrock", "obsidian", "nether_bricks", "red_nether_bricks"}
+_NETHER_TUNNEL_PICKS = frozenset({"stone_pickaxe", "iron_pickaxe", "diamond_pickaxe"})
+_SURVEY_ROUTE_FAILURES = frozenset(NAV_FAIL_CODES) | {"timeout"}
 _CARDINALS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _PASSABLE: frozenset[str] = AIR | PASSABLE_COVER
 _SHORT_HEIGHTS = (0, 1, -1)
@@ -41,6 +55,11 @@ def _norm_dim(dim: Any) -> str:
     """将维度名称规整为 overworld / the_nether / the_end 等标准短名。"""
     s = "" if dim is None else bare(str(dim)).strip().lower()
     return "the_nether" if s in ("nether", "the_nether") else ("the_end" if s in ("end", "the_end") else (s or "overworld"))
+
+
+def _is_nether_dim(dim: Any) -> bool:
+    return _norm_dim(dim) == "the_nether"
+
 
 def _state_dict(state: Any) -> dict[str, Any]:
     raw = state.snapshot() if hasattr(state, "snapshot") else getattr(state, "st", None)
@@ -80,12 +99,15 @@ def _bounded_move_to(ex: Any, pos: Sequence[float], *, rng: int = 2, timeout: fl
         return ex.move_to(pos=dest, rng=rng)
 
 def _move_step(ex: Any, pos: Sequence[float], *, avoid_recent_stalls: bool = False,
-               **fields: Any) -> Generator[dict, None, bool]:
+               route_failure_only: bool = False, **fields: Any) -> Generator[dict, None, bool]:
     dest = list(pos)
     try:
         receipt = _bounded_move_to(ex, dest, rng=2, timeout=25.0, avoid_recent_stalls=avoid_recent_stalls)
     except Replan as exc:
-        if failure(exc)[0] == "unreachable_recent":
+        code, _ = failure(exc)
+        if route_failure_only and code not in _SURVEY_ROUTE_FAILURES:
+            raise
+        if code == "unreachable_recent":
             card_hit("C-404", "扇区移动跳过近期早停路点，继续体检其他扇区")
         yield rec("move_to", {"error": str(exc)}, pos=dest, **fields)
         return False
@@ -231,8 +253,10 @@ def _is_standable_dry(read: _NameAt, wx: int, wy: int, wz: int) -> bool:
 def _is_nether_safe_waypoint(read: _NameAt, wx: int, wy: int, wz: int, dim: str) -> bool:
     if not _is_standable_dry(read, wx, wy, wz):
         return False
-    if dim != "the_nether":
+    if not _is_nether_dim(dim):
         return True
+    if dim != "the_nether":
+        card_hit("C-671", "下界维度别名应用落脚点岩浆与悬崖检查")
     overhead = read((wx, wy + 2, wz), False)
     if overhead in _NETHER_OVERHEAD_HAZARDS:
         return False
@@ -252,7 +276,7 @@ def _is_nether_safe_waypoint(read: _NameAt, wx: int, wy: int, wz: int, dim: str)
 
 def _stand_cells(wx: int, wy: int, wz: int, dim: str):
     yield from ((wx, wy + k, wz) for k in (-1, 0, 1))
-    if dim == "the_nether":
+    if _is_nether_dim(dim):
         yield wx, wy + 2, wz
         yield from ((wx + dx, wy + k, wz + dz) for dx, dz in _CARDINALS for k in (0, -1, -2))
 
@@ -321,8 +345,9 @@ def _spiral_anchor(memo: Any, st: Mapping[str, Any], dim: str) -> tuple[float, f
 def _pick_overworld_waypoint(
     ex: Any, state: Any, origin: tuple[float, float, float],
     columns: Sequence[tuple[int, int]], dy_list: tuple[int, ...], *, check_void: bool,
+    deferred_canopy: Optional[list[list[float]]] = None,
 ) -> Optional[list[float]]:
-    """Prefer ordinary landings; probe larger height changes only if none are usable."""
+    """Prefer non-tree support across both height windows; retain the first safe canopy."""
     ox, oy, oz = map(math.floor, origin)
     memo, cache = memo_for(state), voxel_cache_for(state)
     floors = [(ox, oy - k, oz) for k in (1, 2)]
@@ -343,10 +368,9 @@ def _pick_overworld_waypoint(
     reason = "体检扇区普通落脚、扩展高度与深层"
     client = ex.client
     terrain = has_terrain_view(client)
-    names = section_names(
-        client, chain(floors, ((x, y, z) for _, _, heights in stages for x, z in columns for y in heights)),
-        dimension="overworld", reason=reason,
-    )
+    # Share one rolling-window wait budget across both height stages.
+    token_wait_until = client.terrain_view.now() + 1.1 if terrain else None
+    names: dict[_Cell, str] = {}
     blocks: dict[_Cell, dict] = {}
 
     def name_at(cell: _Cell) -> str:
@@ -367,13 +391,26 @@ def _pick_overworld_waypoint(
                                          dimension="overworld", reason=reason)
         return name_at(cell) != OCCLUDED and is_safe_solid_floor(blocks[cell])
 
+    def mark_token_wait() -> None:
+        card_hit("C-731", "主世界路点预取区块段短等令牌回补")
+
+    canopy = None
     for extended, (offsets, ys, probe_ys) in enumerate(stages):
         probe = [(x, y, z) for x, z in columns for y in probe_ys]
         if not extended:
             probe.extend(floors)
         if terrain:
+            names.update(section_names(
+                client, probe, dimension="overworld", reason=reason,
+                token_wait_until=token_wait_until, on_token_wait=mark_token_wait,
+            ))
+            terrain = client.supports("get_section") is not False
+        if terrain:
+            # Missing section evidence is unknown, not a reason to point-read a whole column.
+            if any(cell not in names for cell in probe):
+                card_hit("C-731", "主世界路点区块段缺格保留未知，不逐格补查")
             blocks.update(terrain_blocks(
-                client, (cell for cell in probe if names.get(cell) in (None, "snow")),
+                client, (cell for cell in probe if names.get(cell) == "snow"),
                 names={}, dimension="overworld", reason=reason,
             ))
         else:
@@ -384,24 +421,55 @@ def _pick_overworld_waypoint(
         candidates = []
         for x, z in columns:
             # Take positive evidence before applying the blacklist, even in a preloaded checkpoint.
-            column = [(x, y, z) for y in ys]
-            if (any(name_at(cell) != OCCLUDED and is_safe_solid_floor(value(cell)) for cell in column)
-                    or any(name_at(cell) == OCCLUDED and safe_floor(cell) for cell in column)):
+            has_safe_floor = has_occluded = False
+            for y in ys:
+                cell = (x, y, z)
+                if name_at(cell) == OCCLUDED:
+                    has_occluded = True
+                elif is_safe_solid_floor(value(cell)):
+                    has_safe_floor = True
+                    break
+            if has_safe_floor or has_occluded:
+                if not has_safe_floor:
+                    # API §3.4.1: occluded proves non-void geometry, not safe support.
+                    card_hit("C-667", "仅凭遮挡实体几何剪枝虚空提示，不逐格查材质")
                 memo.prune_void_edges_near((x, z))
             for dy in offsets:
                 y = oy + dy
+                floor = (x, y - 1, z)
                 if (is_clear_space(value((x, y, z))) and is_clear_space(value((x, y + 1, z)))
-                        and safe_floor((x, y - 1, z))):
+                        and safe_floor(floor)):
                     if scout_trapped(state, (x, y, z)):
                         card_hit("C-378", "扇区体检避开已确认困点")
                         continue
-                    candidates.append((x, y, z))
-                    break
-        for x, y, z in candidates:
-            if not memo.is_near_void_edge((x, z)):
-                if extended:
-                    card_hit("C-366", "SurveyIsland 扩大高度探测后找到安全站位")
-                return [x + 0.5, float(y), z + 0.5]
+                    tree = is_tree_support(name_at(floor))
+                    candidates.append((x, y, z, tree))
+                    if not tree:
+                        break
+        for x, y, z, tree in candidates:
+            if memo.is_near_void_edge((x, z)):
+                continue
+            if tree:
+                if canopy is None:
+                    canopy = (x, y, z, extended)
+                continue
+            if canopy is not None:
+                card_hit("C-658", "SurveyIsland 优先选择非树冠安全落点")
+            if extended:
+                card_hit("C-366", "SurveyIsland 扩大高度探测后找到安全站位")
+            elif terrain:
+                card_hit("C-667", "普通高度找到安全落点，跳过扩展区块段预取")
+            return [x + 0.5, float(y), z + 0.5]
+
+    if canopy is not None:
+        x, y, z, extended = canopy
+        if extended:
+            card_hit("C-366", "SurveyIsland 扩大高度探测后找到安全站位")
+        dest = [x + 0.5, float(y), z + 0.5]
+        if deferred_canopy is None:
+            return dest
+        deferred_canopy.append(dest)
+        return None
 
     if check_void and any(safe_floor(cell) for cell in floors):
         for x, z in columns:
@@ -415,44 +483,58 @@ def _pick_overworld_waypoint(
     return None
 
 
+def _sector_direction(origin, sector_idx, total_sectors, ring_radius, anchor) -> tuple[float, float]:
+    theta = 2.0 * math.pi * (sector_idx % total_sectors) / total_sectors
+    ux, uz = math.cos(theta), math.sin(theta)
+    if ring_radius is not None:
+        ax, _, az = anchor if anchor is not None else origin
+        vx, vz = ax + ring_radius * ux - origin[0], az + ring_radius * uz - origin[2]
+        if (vlen := math.hypot(vx, vz)) >= 4.0:
+            return vx / vlen, vz / vlen
+    return ux, uz
+
+
 def _pick_sector_waypoint(
     ex: Any, state: Any, origin: tuple[float, float, float], dim: str,
     sector_idx: int, total_sectors: int, radius: int,
     *, ring_radius: Optional[int] = None, anchor: Optional[tuple[float, float, float]] = None,
     direction: Optional[tuple[float, float]] = None,
+    deferred_canopy: Optional[list[list[float]]] = None,
+    breakout_heading: int | None = None,
 ) -> Optional[list[float]]:
     """沿扇区或环形目标射线探测经方块验证的干燥安全落脚路点，并避开虚空/熔岩海与悬崖边缘。"""
-    if direction is not None:
-        ux, uz = direction
+    waypoint_dim, dim = dim, _norm_dim(dim)
+    if breakout_heading is None:
+        if direction is None:
+            direction = _sector_direction(origin, sector_idx, total_sectors, ring_radius, anchor)
+        rays = (direction,)
     else:
-        theta = 2.0 * math.pi * (sector_idx % total_sectors) / total_sectors
-        ux, uz = math.cos(theta), math.sin(theta)
+        bearings = (math.radians(breakout_heading + offset) for offset in (0, 30, -30))
+        rays = tuple((math.cos(bearing), math.sin(bearing)) for bearing in bearings)
     ox, oy, oz = origin
-    if ring_radius is not None and direction is None:
-        ax, _, az = anchor if anchor is not None else origin
-        vx, vz = (ax + ring_radius * ux) - ox, (az + ring_radius * uz) - oz
-        if (vlen := math.hypot(vx, vz)) >= 4.0:
-            ux, uz = vx / vlen, vz / vlen
     base_y, cache, memo = math.floor(oy), voxel_cache_for(state), memo_for(state)
     raw_rtt = getattr(ex.client, "smoothed_rtt_s", 0.0)
     high_rtt = (float(raw_rtt) if isinstance(raw_rtt, (int, float)) and not isinstance(raw_rtt, bool) else 0.0) > 0.25
     full_dists = (min(radius, 48), min(radius, 40), 32, 24, 16, 8, 4)
-
-    def ray_columns(dists):
-        eff = dict.fromkeys(d for d in dists if 1 <= d <= radius) or [max(1, min(radius, 4))]
-        return [(math.floor(ox + d * ux), math.floor(oz + d * uz)) for d in eff]
-
+    dists = (min(radius, 32), 16, 8) if high_rtt else full_dists
+    eff = dict.fromkeys(d for d in dists if 1 <= d <= radius) or (max(1, min(radius, 4)),)
+    columns = list(dict.fromkeys(
+        (math.floor(ox + d * ux), math.floor(oz + d * uz)) for ux, uz in rays for d in eff
+    ))
+    if breakout_heading is not None:
+        columns = [(x, z) for x, z in columns if forward_waypoint(rays[0], origin, (x + 0.5, oy, z + 0.5))]
     dy_list = _SHORT_HEIGHTS if high_rtt else _WAYPOINT_HEIGHTS
-    columns = ray_columns((min(radius, 32), 16, 8) if high_rtt else full_dists)
     check_void = not high_rtt or base_y >= 58
     if dim == "overworld":
-        return _pick_overworld_waypoint(ex, state, origin, columns, dy_list, check_void=check_void)
+        return _pick_overworld_waypoint(
+            ex, state, origin, columns, dy_list, check_void=check_void, deferred_canopy=deferred_canopy,
+        )
     origin_floors = [(math.floor(ox), base_y - k, math.floor(oz)) for k in (1, 2)]
     reason = "体检扇区非主世界落点与虚空边界"
     names = section_names(
         ex.client, (
             *origin_floors,
-            *(cell for x, z in columns for dy in dy_list for cell in _stand_cells(x, base_y + dy, z, dim)),
+            *(cell for x, z in columns for dy in dy_list for cell in _stand_cells(x, base_y + dy, z, waypoint_dim)),
             *((x, base_y + dy, z) for x, z in columns for dy in range(-4, 3)),
         ),
         dimension=dim, reason=reason,
@@ -474,7 +556,7 @@ def _pick_sector_waypoint(
             if scout_trapped(state, (wx, base_y + dy, wz)):
                 card_hit("C-378", "扇区体检避开已确认困点")
                 continue
-            if _is_nether_safe_waypoint(read, wx, base_y + dy, wz, dim):
+            if _is_nether_safe_waypoint(read, wx, base_y + dy, wz, waypoint_dim):
                 return [wx + 0.5, float(base_y + dy), wz + 0.5]
         if has_origin_floor:
             if dim == "the_nether":
@@ -535,6 +617,93 @@ def _has_active_threat(state: Any, st: Mapping[str, Any]) -> bool:
     return False
 
 
+def _nether_tunnel_step(
+    ex, state, origin, direction, max_steps=6, *, on_step: Callable[[dict], None] | None = None,
+) -> Generator[dict, None, bool]:
+    """开一段有承重的水平短巷，在每个已确认的脚格复扫；不封堵洞口或拾取掉落。"""
+    st = state.st
+    if not _is_nether_dim(st.get("dimension")) or not _on_ground(st) or _has_active_threat(state, st):
+        return False
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    state.refresh_inventory(ex.client)
+    if not any(state.count(pick) for pick in _NETHER_TUNNEL_PICKS):
+        return False
+    ux, uz = direction
+    dx, dz = ((1 if ux >= 0 else -1), 0) if abs(ux) >= abs(uz) else (0, (1 if uz >= 0 else -1))
+    here = block_cell(origin)
+    moved = cut_wall = marked = False
+
+    def require_stance(status, expected):
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch or not _on_ground(status)
+                or _has_active_threat(state, status) or block_cell(feet_pos(status)) != expected):
+            raise Replan("下界穿壁时站位变化或出现威胁，停止开凿")
+
+    for _ in range(min(max_steps, 6)):
+        require_stance(state.st, here)
+        x, y, z = landing = (here[0] + dx, here[1], here[2] + dz)
+        cuts = ((x, y + 1, z), landing)
+        floors = ((here[0], y - 1, here[2]), (x, y - 1, z))
+        envelope = tuple((x + sx, y + dy, z + sz)
+                         for sx, sz in ((0, 0), *_CARDINALS) for dy in (-1, 0, 1, 2))
+
+        def inspect():
+            blocks = mining_blocks(ex, envelope, max_age_s=MINING_PROBE_MAX_AGE_S)
+            for cell in envelope:
+                block = blocks.get(cell)
+                name = bare((block or {}).get("name"))
+                if name in ("", OCCLUDED) or matches_fluid(block, _NETHER_TUNNEL_HAZARDS):
+                    return None
+            if any(bare(blocks[cell]["name"]) not in _NETHER_TUNNEL_SUPPORT for cell in floors):
+                return None
+            if any(bare(blocks[cell]["name"]) not in _NETHER_TUNNEL_CLEARABLE for cell in cuts):
+                return None
+            return blocks
+
+        blocks = inspect()
+        if blocks is None or not safe_horizontal_cell(
+            ex, landing, solid=_NETHER_TUNNEL_SUPPORT, require_observed=True, snapshot=blocks,
+        ):
+            break
+        open_cell = all(bare(blocks[cell]["name"]) in AIR for cell in cuts)
+
+        def before_action(status, cut):
+            nonlocal marked
+            require_stance(status, here)
+            checked = inspect()
+            if checked is None:
+                raise MineStepUnsafe("cut" if cut is not None else "move", "下界短巷安全包络变化")
+            if cut is not None:
+                if (bare(checked[cut]["name"]) not in _NETHER_TUNNEL_ROCK
+                        or not can_reach_block(ex, status, cut, cache=checked, reject_waterlogged=True)):
+                    raise MineStepUnsafe("cut", "下界短巷切点岩性或视线变化")
+            elif any(bare(checked[cell]["name"]) not in AIR for cell in cuts):
+                raise MineStepUnsafe("move", "下界短巷移动前净空变化")
+            require_stance(state.st, here)
+            if not marked:
+                card_hit("C-671", "常规扇区路径受阻后沿安全下界短巷推进")
+                marked = True
+
+        try:
+            yield from horizontal_step(ex, state, landing, allowed_picks=_NETHER_TUNNEL_PICKS,
+                                       solid=_NETHER_TUNNEL_SUPPORT, avoid_caves=False,
+                                       plug_caves=False, before_action=before_action)
+        except (MineStepUnsafe, MiningToolUnavailable):
+            break
+        except Replan as exc:
+            if failure(exc)[0] not in _SURVEY_ROUTE_FAILURES:
+                raise
+            break
+        require_stance(state.st, landing)
+        moved = True
+        if on_step is not None:
+            on_step(state.st)
+        if cut_wall and open_cell:
+            break
+        cut_wall |= not open_cell
+        here = landing
+    return moved
+
+
 def survey_sector(
     ex: Any, state: Any, *, sector_idx: int = 0, total_sectors: int = 4, radius: int = 48,
     ring_radius: Optional[int] = None, anchor: Optional[tuple[float, float, float]] = None,
@@ -547,29 +716,73 @@ def survey_sector(
     st, dim = _require_ready_dim(ex, state)
     memo, scan_r = memo_for(state), 64 if eff_r >= 48 else eff_r
     cur_biome, discovered_tags, total_ingested = _sample_site(ex, state, memo, st, dim, sector_idx, scan_r)
+
+    def sample_arrival(status):
+        nonlocal cur_biome, total_ingested
+        post_biome, tags, ingested = _sample_site(ex, state, memo, status, dim, sector_idx, scan_r)
+        cur_biome = post_biome or cur_biome
+        discovered_tags.update(tags)
+        total_ingested += ingested
+
     origin = feet_pos(st)
     wp = None
-    if prefer_radar and not _has_active_threat(state, st):
+    wp_dim = st.get("dimension") or dim
+    tunnel_scope = (state.world_scope(), ex._preempt_epoch) if _is_nether_dim(wp_dim) else None
+    direction = None
+    deferred_canopy = None
+    radar_canopy = False
+    breakout = memo.get_scout_breakout(dimension=dim) if dim == "overworld" else None
+    heading = breakout.heading if breakout is not None else None
+    if heading is not None:
+        if not _has_active_threat(state, st):
+            wp = _pick_sector_waypoint(
+                ex, state, origin, wp_dim, sector_idx, total_sectors, eff_r, breakout_heading=heading,
+            )
+            if wp is not None:
+                card_hit("C-959", "无木突围期间体检选中顺向安全落点")
+    elif prefer_radar and not _has_active_threat(state, st):
         hint = memo.query_unvisited_radar_direction(origin, dimension=dim)
         if hint is not None:
             dx = hint.pos[0] + 0.5 - origin[0]
             dz = hint.pos[2] + 0.5 - origin[2]
             hop_radius = max(1, min(eff_r, round(math.hypot(dx, dz))))
-            wp = _pick_sector_waypoint(ex, state, origin, dim, sector_idx, total_sectors, hop_radius, direction=hint.direction)
+            deferred_canopy = [] if dim == "overworld" else None
+            wp = _pick_sector_waypoint(
+                ex, state, origin, wp_dim, sector_idx, total_sectors, hop_radius,
+                direction=hint.direction, deferred_canopy=deferred_canopy,
+            )
+            radar_canopy = bool(deferred_canopy)
             if wp is not None:
+                direction = hint.direction
                 card_hit("C-259", "SurveyIsland 选中雷达方向的安全落点")
-    if wp is None:
-        wp = _pick_sector_waypoint(ex, state, origin, dim, sector_idx, total_sectors, eff_r, ring_radius=ring_radius, anchor=anchor)
-    moved = (yield from _move_step(ex, wp, sector=sector_idx, avoid_recent_stalls=True)) if wp is not None else False
+    if wp is None and heading is None:
+        # A blocked forward cone is not permission to undo the breakout.
+        wp = _pick_sector_waypoint(
+            ex, state, origin, wp_dim, sector_idx, total_sectors, eff_r,
+            ring_radius=ring_radius, anchor=anchor, deferred_canopy=deferred_canopy,
+        )
+        if wp is None and deferred_canopy:
+            wp = deferred_canopy[0]
+            if radar_canopy:
+                card_hit("C-259", "SurveyIsland 选中雷达方向的安全落点")
+        elif wp is not None and radar_canopy:
+            card_hit("C-658", "SurveyIsland 雷达方向只有树冠，改走扇区的非树冠安全落点")
+    moved = (yield from _move_step(
+        ex, wp, sector=sector_idx, avoid_recent_stalls=True, route_failure_only=tunnel_scope is not None,
+    )) if wp is not None else False
     if moved:
         st2 = state.refresh_status(ex.client, max_age_s=0)
         dim = _norm_dim(st2.get("dimension") or dim)
         if _has_active_threat(state, st2):
             return {"sector": sector_idx, "dimension": dim, "moved": moved, "biome": cur_biome, "landmarks": sorted(discovered_tags), "ingested": total_ingested, "aborted_threat": True}
-        post_biome, post_tags, post_ingested = _sample_site(ex, state, memo, st2, dim, sector_idx, scan_r)
-        cur_biome = post_biome or cur_biome
-        discovered_tags.update(post_tags)
-        total_ingested += post_ingested
+        sample_arrival(st2)
+    elif tunnel_scope is not None:
+        st2 = state.refresh_status(ex.client, max_age_s=0)
+        if (state.world_scope(), ex._preempt_epoch) == tunnel_scope and _on_ground(st2):
+            origin = feet_pos(st2)
+            if direction is None:
+                direction = _sector_direction(origin, sector_idx, total_sectors, ring_radius, anchor)
+            moved = yield from _nether_tunnel_step(ex, state, origin, direction, on_step=sample_arrival)
     memo.mark_sector_done(sector_idx, dimension=dim)
     return {"sector": sector_idx, "dimension": dim, "moved": moved, "biome": cur_biome, "landmarks": sorted(discovered_tags), "ingested": total_ingested}
 
@@ -577,14 +790,16 @@ def survey_sector(
 @register
 class SurveyIsland(Skill):
     name, description, goal, verified = "survey_island", "分扇区岛体检并登记结构与群系指纹", "survey:{dimension}", "live"
+    require_relocation = False  # Internal dispatch mode; ordinary surveys may complete by scanning.
     params = {
         "dimension": Param(str, "体检维度", default="overworld", choices=("overworld", "the_nether", "the_end")),
         "sectors": Param(int, "扇区数", default=4, min=1, max=8),
         "radius": Param(int, "扫描半径", default=48, min=16, max=64),
     }
 
-    def __init__(self, **args: Any) -> None:
+    def __init__(self, *, minimum_distance: int = 0, **args: Any) -> None:
         super().__init__(**args)
+        self.minimum_distance = minimum_distance  # Internal food-recovery dispatch, not a model argument.
         self._completed_batch: bool = False
 
     @classmethod
@@ -608,11 +823,27 @@ class SurveyIsland(Skill):
         cur = memo.get_spiral_cursor(dimension=dim)
         return cur["ring"] < len(SPIRAL_RING_RADII) - 1 or cur["sector"] < 8
 
+    @staticmethod
+    def _relocated(state, start, scope, distance: int) -> bool:
+        st = state.st
+        if not _on_ground(st) or state.world_scope() != scope:
+            return False
+        x, _, z = feet_pos(st)
+        return math.hypot(x - start[0], z - start[2]) >= distance
+
     def run(self, ex, state):
         st, dim = _require_ready_dim(ex, state, self.args["dimension"])
+        distance = self.minimum_distance or (2 if self.require_relocation else 0)
+        if self.minimum_distance and (not _on_ground(st) or _has_active_threat(state, st)):
+            raise Replan("寻粮外迁需干地落脚且无近身威胁")
+        if distance:
+            start, scope = feet_pos(st), state.world_scope()
         sectors, radius, memo = self.args["sectors"], self.args["radius"], memo_for(state)
-        spawn = memo.get_spawn(dimension=dim)
-        anchor = (float(spawn[0]), float(spawn[1]), float(spawn[2])) if spawn is not None else feet_pos(st)
+        if self.minimum_distance:
+            anchor = start  # Seek new terrain from here rather than pointing back toward spawn.
+        else:
+            spawn = memo.get_spawn(dimension=dim)
+            anchor = (float(spawn[0]), float(spawn[1]), float(spawn[2])) if spawn is not None else feet_pos(st)
         missing = [i for i in range(sectors) if i not in memo.done_sectors(dimension=dim)]
         if missing:
             for offset, idx in enumerate(missing):
@@ -622,6 +853,8 @@ class SurveyIsland(Skill):
                 )
                 if isinstance(res, Mapping) and res.get("aborted_threat"):
                     raise Replan("扇区体检期间出现近身威胁或安全意图，立即让位脱险")
+                if distance and self._relocated(state, start, scope, distance):
+                    break
             if memo.get_spiral_cursor(dimension=dim)["ring"] == 0 and all(i in memo.done_sectors(dimension=dim) for i in range(sectors)):
                 memo.advance_spiral_cursor(dimension=dim, sectors_per_ring=1)
         else:
@@ -643,6 +876,8 @@ class SurveyIsland(Skill):
                     memo.clear_survey_spiral_block(dimension=dim)
                 cur = memo.advance_spiral_cursor(dimension=dim, steps=1 if any_progress else offset + 1)
                 any_progress = True
+                if distance and self._relocated(state, start, scope, distance):
+                    break
             if not any_progress:
                 latest = state.st or st
                 try:
@@ -659,6 +894,14 @@ class SurveyIsland(Skill):
                     searched_volume=f"{dim} 外扩 {sectors} 个扇区（配置半径 {radius} 格）",
                     wake_on="survey_spiral_ready",
                 )
+        if distance:
+            state.refresh_status(ex.client, max_age_s=0)
+            if not self._relocated(state, start, scope, distance):
+                if not self.minimum_distance:
+                    card_hit("C-630", "扇区换向未确认干地水平位移，不能记为外迁完成")
+                raise Replan(f"扇区外迁未完成：未确认干地水平位移至少 {distance} 格")
+            if self.minimum_distance:
+                card_hit("C-931", "扇区寻粮已确认同维度干地水平位移至少 32 格")
         self._completed_batch = True
 
     def verify_done(self, state, before_counts=None) -> str:
@@ -687,12 +930,18 @@ class DiscoverStructure(Skill):
     def _collect_targets(self, ex: Any, state: Any, structure: str, dim: str, radius: int) -> list[tuple[int, int, int]]:
         fp_blocks = STRUCTURE_FINGERPRINTS.get(structure, ())
         hits, _, _ = _sweep_blocks(ex, state, types=fp_blocks or None, radius=radius, limit=64)
-        cells: dict[tuple[int, int, int], None] = {c: None for c in memo_for(state).landmarks(structure, dimension=dim)}
+        anchors = memo_for(state).landmarks(structure, dimension=dim)
+        cells: dict[tuple[int, int, int], None] = dict.fromkeys(anchors)
         fp_set = set(fp_blocks)
         for hit in hits:
             if bare(hit.get("name")).strip().lower() in fp_set and hit.get("pos") is not None:
                 try: cells[block_cell(hit["pos"])] = None
                 except Replan: continue
+        if structure in BURIED_FINGERPRINTS:
+            # Use the same coalesced anchors as planning; raw fingerprints can bypass their cooldown.
+            if len(cells) > len(anchors):
+                card_hit("C-674", f"{structure} 跳过不在台账中的原始指纹坐标")
+            return anchors
         return list(cells)
 
     def _triangulate_stronghold(self, ex: Any, state: Any, dim: str, radius: int) -> Generator[dict, None, list[tuple[int, int, int]]]:

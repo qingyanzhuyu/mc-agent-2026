@@ -8,8 +8,9 @@ JAR SHA-1 64bb6d763bed0a9f1d632ec347938594144943ed。内嵌
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 from dataclasses import dataclass, field
+import math
 import time
 from weakref import WeakKeyDictionary
 
@@ -18,7 +19,9 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .items import bare, block_name
-from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .observations import refresh_inventory
+from .sightline import Cell, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
 
@@ -34,13 +37,12 @@ _LOG_WOODS = (
 )
 _STEM_WOODS = ("crimson", "warped")
 _WOODS = (*_LOG_WOODS, *_STEM_WOODS, "bamboo")
+WOODEN_SLAB_PLANKS = {f"{wood}_slab": f"{wood}_planks" for wood in _WOODS}
 _BED_COLORS = (
     "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
     "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
 )
-_INGREDIENT_TAGS = {
-    "#planks": tuple(f"{wood}_planks" for wood in _WOODS),
-    "#stone_crafting_materials": ("cobblestone", "blackstone", "cobbled_deepslate"),
+_WOOD_INPUTS = {
     **{
         f"#{wood}_logs": (f"{wood}_log", f"{wood}_wood", f"stripped_{wood}_log", f"stripped_{wood}_wood")
         for wood in _LOG_WOODS
@@ -49,6 +51,14 @@ _INGREDIENT_TAGS = {
         f"#{wood}_stems": (f"{wood}_stem", f"{wood}_hyphae", f"stripped_{wood}_stem", f"stripped_{wood}_hyphae")
         for wood in _STEM_WOODS
     },
+}
+_INGREDIENT_TAGS = {
+    "#planks": tuple(f"{wood}_planks" for wood in _WOODS),
+    "#wooden_slabs": tuple(WOODEN_SLAB_PLANKS),
+    "#stone_crafting_materials": ("cobblestone", "blackstone", "cobbled_deepslate"),
+    **_WOOD_INPUTS,
+    "#logs": tuple(item for items in _WOOD_INPUTS.values() for item in items),
+    "#coals": ("coal", "charcoal"),
     "#bamboo_blocks": ("bamboo_block", "stripped_bamboo_block"),
 }
 BOAT_PLANKS = {**{f"{wood}_boat": f"{wood}_planks" for wood in _LOG_WOODS},
@@ -57,16 +67,26 @@ BOAT_PLANKS = {**{f"{wood}_boat": f"{wood}_planks" for wood in _LOG_WOODS},
 # diamond_tool_materials 已展开，wooden_tool_materials 引用的标签为 planks。
 RECIPES: dict[str, Recipe] = {
     "stick": Recipe((("#planks", 2),), output=4, requires_table=False),
+    "torch": Recipe((("#coals", 1), ("stick", 1)), output=4, requires_table=False),
     **{f"{wood}_planks": Recipe(((f"#{wood}_logs", 1),), output=4, requires_table=False) for wood in _LOG_WOODS},
     **{f"{wood}_planks": Recipe(((f"#{wood}_stems", 1),), output=4, requires_table=False) for wood in _STEM_WOODS},
     "bamboo_planks": Recipe((("#bamboo_blocks", 1),), output=2, requires_table=False),
+    **{slab: Recipe(((planks, 3),), output=6) for slab, planks in WOODEN_SLAB_PLANKS.items()},
     "crafting_table": Recipe((("#planks", 4),), requires_table=False),
     **{boat: Recipe(((planks, 5),)) for boat, planks in BOAT_PLANKS.items()},
     "pumpkin_seeds": Recipe((("pumpkin", 1),), output=4, requires_table=False),
     "furnace": Recipe((("#stone_crafting_materials", 8),)),
+    "smithing_table": Recipe((("iron_ingot", 2), ("#planks", 4))),
+    "brewing_stand": Recipe((("blaze_rod", 1), ("#stone_crafting_materials", 3))),
+    "blaze_powder": Recipe((("blaze_rod", 1),), output=2, requires_table=False),
+    "ender_eye": Recipe((("blaze_powder", 1), ("ender_pearl", 1)), requires_table=False),
+    "campfire": Recipe((("stick", 3), ("#logs", 3), ("#coals", 1))),
+    "glass_bottle": Recipe((("glass", 3),), output=3),
+    "copper_block": Recipe((("copper_ingot", 9),)),
     "wooden_pickaxe": Recipe((("#planks", 3), ("stick", 2))),
     "stone_pickaxe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
     "stone_axe": Recipe((("#stone_crafting_materials", 3), ("stick", 2))),
+    "wooden_sword": Recipe((("#planks", 2), ("stick", 1))),
     "stone_sword": Recipe((("#stone_crafting_materials", 2), ("stick", 1))),
     # Java 1.21.11 copper equipment uses the 3×3 window.
     "copper_pickaxe": Recipe((("copper_ingot", 3), ("stick", 2))),
@@ -85,6 +105,9 @@ RECIPES: dict[str, Recipe] = {
     "iron_sword": Recipe((("iron_ingot", 2), ("stick", 1))),
     "flint_and_steel": Recipe((("iron_ingot", 1), ("flint", 1)), requires_table=False),
     "shears": Recipe((("iron_ingot", 2),), requires_table=False),
+    "gold_ingot": Recipe((("gold_nugget", 9),)),
+    "golden_boots": Recipe((("gold_ingot", 4),)),
+    "golden_helmet": Recipe((("gold_ingot", 5),)),
     "compass": Recipe((("iron_ingot", 4), ("redstone", 1))),
     "diamond_boots": Recipe((("diamond", 4),)),
     "diamond_chestplate": Recipe((("diamond", 8),)),
@@ -94,29 +117,53 @@ RECIPES: dict[str, Recipe] = {
     "wooden_hoe": Recipe((("#planks", 2), ("stick", 2))),
     **{f"{color}_bed": Recipe(((f"{color}_wool", 3), ("#planks", 3))) for color in _BED_COLORS},
     "fishing_rod": Recipe((("stick", 3), ("string", 2))),
+    "saddle": Recipe((("leather", 3), ("iron_ingot", 1))),
+    "warped_fungus_on_a_stick": Recipe((("fishing_rod", 1), ("warped_fungus", 1)), requires_table=False),
     "bow": Recipe((("stick", 3), ("string", 3))),
     "arrow": Recipe((("flint", 1), ("stick", 1), ("feather", 1)), output=4),
     "brush": Recipe((("feather", 1), ("copper_ingot", 1), ("stick", 1))),
+    "spyglass": Recipe((("copper_ingot", 2), ("amethyst_shard", 1))),
     "crossbow": Recipe((("stick", 3), ("iron_ingot", 1), ("string", 2), ("tripwire_hook", 1))),
     "tripwire_hook": Recipe((("iron_ingot", 1), ("stick", 1), ("#planks", 1)), output=2),
     "book": Recipe((("paper", 3), ("leather", 1)), requires_table=False),
     "paper": Recipe((("sugar_cane", 3),), output=3),
     "enchanting_table": Recipe((("book", 1), ("diamond", 2), ("obsidian", 4))),
+    "chest": Recipe((("#planks", 8),)),
+    "chiseled_bookshelf": Recipe((("#planks", 6), ("#wooden_slabs", 3))),
+    "stonecutter": Recipe((("iron_ingot", 1), ("stone", 3))),
+    "dropper": Recipe((("cobblestone", 7), ("redstone", 1))),
+    "hopper": Recipe((("iron_ingot", 5), ("chest", 1))),
+    "crafter": Recipe((("iron_ingot", 5), ("crafting_table", 1), ("redstone", 2), ("dropper", 1))),
+    "lever": Recipe((("cobblestone", 1), ("stick", 1)), requires_table=False),
+    "redstone_torch": Recipe((("redstone", 1), ("stick", 1)), requires_table=False),
+    "comparator": Recipe((("stone", 3), ("redstone_torch", 3), ("quartz", 1))),
+    "stone_button": Recipe((("stone", 1),), requires_table=False),
     "stone_bricks": Recipe((("stone", 4),), output=4, requires_table=False),
     "stone_brick_slab": Recipe((("stone_bricks", 3),), output=6),
     "chiseled_stone_bricks": Recipe((("stone_brick_slab", 2),), requires_table=False),
     "lodestone": Recipe((("chiseled_stone_bricks", 8), ("iron_ingot", 1))),
     "hay_block": Recipe((("wheat", 9),)),
     "target": Recipe((("redstone", 4), ("hay_block", 1))),
+    "resin_block": Recipe((("resin_clump", 9),)),
+    "creaking_heart": Recipe((("resin_block", 1), ("pale_oak_log", 2))),
+    "glowstone": Recipe((("glowstone_dust", 4),), requires_table=False),
+    "respawn_anchor": Recipe((("crying_obsidian", 6), ("glowstone", 3))),
 }
 
 # stick_from_bamboo_item.json；后端可在两个分支都有材料时自行选配方。
 _BAMBOO_STICK = Recipe((("bamboo", 2),), requires_table=False)
+# 调用方自备材料的 2×2 配方；只登记窗口，不把它们加入 T1 备料规划。
+_OTHER_INVENTORY_CRAFTS = frozenset({
+    "wheat", "wind_charge",
+    *(f"{wood}_button" for wood in _WOODS),
+    *(f"{color}_{kind}" for color in _BED_COLORS for kind in ("dye", "wool")),
+})
 _TABLE_RADIUS = 16
 _TABLE_LIMIT = 5
 _TABLE_REACH = STATION_EYE_REACH
 _MAX_BATCHES = 64
 CRAFT_EMPTY_RETRIES = 2
+_CRAFT_SLOT_CLEAR_ROUNDS = 2
 _CRAFT_EMPTY_POLL_DELAYS_S = (0.05, 0.1, 0.15)
 _CRAFT_WINDOW_BACKOFF_S = (30.0, 120.0, 300.0)
 
@@ -146,7 +193,7 @@ EDIBLE_FOODS: tuple[str, ...] = (
     "cooked_mutton", "cooked_salmon", "pumpkin_pie", "cooked_chicken", "mushroom_stew", "beetroot_soup",
     "cooked_rabbit", "cooked_cod", "bread", "baked_potato", "honey_bottle", "carrot", "apple",
     "beef", "porkchop", "melon_slice", "mutton", "rabbit", "salmon", "cod",
-    "sweet_berries", "glow_berries", "cookie", "potato", "beetroot", "dried_kelp", "chicken",
+    "tropical_fish", "sweet_berries", "glow_berries", "cookie", "potato", "beetroot", "dried_kelp", "chicken",
 )
 EMERGENCY_HEAL_FOODS = ("golden_apple", "enchanted_golden_apple")
 LAST_RESORT_FOODS = ("rotten_flesh",)
@@ -166,6 +213,11 @@ _STACKABLE_CRAFT_OUTPUTS = frozenset({
     "stick", "crafting_table", "pumpkin_seeds", "furnace", "compass", "arrow",
     "tripwire_hook", "book", "paper", "enchanting_table", "stone_bricks",
     "stone_brick_slab", "chiseled_stone_bricks", "lodestone", "hay_block", "target",
+    "chest", "stonecutter", "dropper", "hopper", "crafter", "lever", "redstone_torch", "stone_button",
+    "gold_ingot", "campfire", "glass_bottle", "copper_block",
+    "smithing_table", "brewing_stand", "blaze_powder", "ender_eye",
+    "resin_block", "creaking_heart",
+    "comparator", "chiseled_bookshelf", *WOODEN_SLAB_PLANKS,
 })
 
 
@@ -220,7 +272,8 @@ def _craft_needs_empty_slot(item: str, inv: dict) -> bool:
     return not affordable
 
 
-def _craft_drop_stack(rows: list[dict]) -> tuple[str, int] | None:
+def _craft_drop_stack(rows: list[dict], recent_pickups: set[str]) -> tuple[str, int] | None:
+    fallback = None
     for name, reserve in _CRAFT_DROP_RESERVES.items():
         stacks = [row for row in rows if bare(row.get("name")) == name]
         if not stacks or any(
@@ -234,71 +287,155 @@ def _craft_drop_stack(rows: list[dict]) -> tuple[str, int] | None:
         # /drop 按名称而非槽位选物品（§4.13）。最大栈数量足够清一格，
         # 但若它也能清掉两组最小的栈，则不能保证只腾一格。
         if sum(sizes) - count >= reserve and (len(sizes) == 1 or count < sizes[0] + sizes[1]):
-            return name, count
+            if name not in recent_pickups:
+                return name, count
+            if fallback is None:
+                fallback = name, count
+    return fallback
+
+
+def _craft_declutter_stack(
+    state: State, rows: list[dict], recent_pickups: set[str], protected: set[str],
+) -> tuple[str, int] | None:
+    from .declutter import select_junk
+
+    for name, surplus in select_junk(state, aggressive=True):
+        if name in recent_pickups or name in protected:
+            continue
+        # Drop at most one stack's worth, and only if it can clear a slot
+        # regardless of which same-name stack the gateway takes from first.
+        largest = max((row["count"] for row in rows if bare(row.get("name")) == name), default=0)
+        if 0 < largest <= surplus:
+            return name, largest
     return None
 
 
+def _craft_junk_pickups(inv: dict, counts_before: dict) -> set[str]:
+    """Defer junk whose observed count grew since the last action's baseline."""
+    counts: dict[str, int] = {}
+    for row in inv.get("items") or ():
+        if (isinstance(row, dict) and (name := bare(row.get("name")))
+                and type(count := row.get("count")) is int and count > 0):
+            counts[name] = counts.get(name, 0) + count
+    return {name for name, count in counts.items()
+            if type(previous := counts_before.get(name, 0)) is int and count > previous}
+
+
 def ensure_craft_slot(
-    ex: Executor, state: State, inv: dict, check_safety: Callable[[], None] | None,
+    ex: Executor, state: State, inv: dict, check_safety: Callable[[], None] | None, *,
+    item: str, target_slots: int = 1, recent_pickups: set[str] | None = None, protected: Collection[str] = (),
 ) -> Generator[dict, None, dict | None]:
+    """Best-effort buffer; stop at the first action that produces no net slot."""
     slots = inv.get("empty_slots")
-    if type(slots) is not int or slots != 0:
-        return inv if type(slots) is int and slots > 0 else None
-
-    rows = [row for row in inv.get("items") or () if isinstance(row, dict)]
-    food = next(
-        (
-            name for row in rows
-            if (name := bare(row.get("name"))) in EDIBLE_FOODS
-            # Stews and honey leave a container in the slot; raw chicken risks hunger.
-            and name not in {"chicken", "rabbit_stew", "mushroom_stew", "beetroot_soup", "honey_bottle"}
-            and row.get("count") == 1 and state.count(row["name"]) == 1
-            and not row.get("custom_name") and not row.get("enchantments")
-        ),
-        None,
-    )
-    if food is not None:
-        hunger = state.refresh_status(ex.client, max_age_s=0).get("food")
-        if type(hunger) not in (int, float) or not 0 <= hunger < 20:
-            food = None
-
-    if food is not None:
-        if check_safety is not None:
-            check_safety()
-        result = ex.use_item(food)
-        yield rec("use_item", result, item=food)
-    elif (stack := _craft_drop_stack(rows)) is not None:
-        name, count = stack
-        if check_safety is not None:
-            check_safety()
-        result = ex.drop(name, count)
-        card_hit("C-309", "满包合成时丢弃一格低价值物品")
-        if name in _CRAFT_EXTRA_DROP_RESERVES:
-            card_hit("C-360", f"腾格丢弃新增允许项 {name}")
-        yield rec("drop", result, item=name, count=count)
-    else:
+    if type(slots) is not int or slots < 0:
         return None
+    if slots >= target_slots:
+        return inv
 
-    if cause := result.get("interrupted_by"):
-        raise Replan(f"就地作业中断：{cause}")
-    inventory = state.refresh_inventory(ex.client)
-    slots = inventory.get("empty_slots")
-    return inventory if type(slots) is int and slots > 0 else None
+    item = bare(item)
+    recipe = RECIPES.get(item)
+    keep = {item, *protected}
+    if recipe is not None:
+        keep.update(name for variant in _recipe_variants(item, recipe)
+                    for ingredient, _ in variant.ingredients for name in _ingredient_items(ingredient))
+
+    recent = set(recent_pickups or ())
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    aimed = False
+    while slots < target_slots:
+        rows = [row for row in inv.get("items") or () if isinstance(row, dict)]
+        food = next(
+            (
+                name for row in rows
+                if (name := bare(row.get("name"))) in EDIBLE_FOODS
+                # Stews and honey leave a container in the slot; raw chicken risks hunger.
+                and name not in {"chicken", "rabbit_stew", "mushroom_stew", "beetroot_soup", "honey_bottle"}
+                and name not in keep and row.get("count") == 1 and state.count(row["name"]) == 1
+                and not row.get("custom_name") and not row.get("enchantments")
+            ),
+            None,
+        ) if slots == 0 else None
+        if food is not None:
+            hunger = state.refresh_status(ex.client, max_age_s=0).get("food")
+            if type(hunger) not in (int, float) or not 0 <= hunger < 20:
+                food = None
+
+        aggressive = False
+        if food is None:
+            stack = _craft_drop_stack(rows, recent)
+            if stack is None and (recipe is not None or protected):
+                stack = _craft_declutter_stack(state, rows, recent, keep)
+                aggressive = stack is not None
+            if stack is None:
+                break
+        if check_safety is not None:
+            check_safety()
+        if food is not None:
+            result = ex.use_item(food)
+            yield rec("use_item", result, item=food)
+        else:
+            if not aimed:
+                from .declutter import aim_open_throw_direction
+
+                aimed = True
+                state.refresh_status(ex.client, max_age_s=0)
+                if (yield from aim_open_throw_direction(ex, state, scope=scope, epoch=epoch)):
+                    card_hit("C-1045", "合成腾格抛投改朝开阔走廊，已等待视角同步")
+                    inv = refresh_inventory(ex, state)
+                    slots = inv.get("empty_slots")
+                    if type(slots) is not int or slots < 0:
+                        return None
+                    continue  # Re-select against the bag after the turn, and recheck safety before dropping.
+            name, count = stack
+            result = ex.drop(name, count)
+            if aggressive:
+                card_hit("C-961", f"合成 {item} 紧急腾格，丢弃富余 {name} {count} 个")
+            else:
+                card_hit("C-309", "满包合成时丢弃一格低价值物品")
+            if not aggressive and name in _CRAFT_EXTRA_DROP_RESERVES:
+                card_hit("C-360", f"腾格丢弃新增允许项 {name}")
+            if slots > 0:
+                card_hit("C-754", "已有一格后再丢一组低价值物品，预留拾取余量")
+            yield rec("drop", result, item=name, count=count)
+
+        if cause := result.get("interrupted_by"):
+            raise Replan(f"就地作业中断：{cause}")
+        if result.get("dimension_changed") or state.world_scope() != scope:
+            raise Replan("合成腾格期间切换了世界或会话")
+        inv = state.refresh_inventory(ex.client)
+        new_slots = inv.get("empty_slots")
+        if type(new_slots) is not int or new_slots <= slots:
+            if target_slots > 1:
+                card_hit("C-754", "尝试预留两格时空槽未净增，停止原地清槽")
+            return None
+        slots = new_slots
+        if slots < target_slots and isinstance(reported := result.get("inventory"), dict):
+            recent.update(_craft_junk_pickups(inv, reported))
+
+    return inv if slots > 0 else None
 
 
 def clear_craft_slot_before_request(
     ex: Executor, state: State, item: str, inv: dict, *, can_clear: bool,
     check_safety: Callable[[], None] | None = None,
+    target_slots: int | None = None, recent_pickups: set[str] | None = None,
+    protected: Collection[str] = (),
 ) -> Generator[dict, None, dict]:
-    scope = state.world_scope()
-    if can_clear and (inventory := (yield from ensure_craft_slot(ex, state, inv, check_safety))) is not None:
-        if state.world_scope() != scope:
-            raise Replan("合成腾格期间切换了世界或会话")
-        card_hit("C-360", f"合成 {item} 前确认已腾出空槽")
-        return inventory
+    if can_clear:
+        if target_slots is None:
+            from .mine_return import is_in_known_mine
+
+            target_slots = 2 if state.world_scope()[0] == "overworld" and is_in_known_mine(state, state.pos) else 1
+        inventory = yield from ensure_craft_slot(
+            ex, state, inv, check_safety, item=item, target_slots=target_slots, recent_pickups=recent_pickups,
+            protected=protected,
+        )
+        if inventory is not None:
+            card_hit("C-360", f"合成 {item} 前确认已腾出空槽")
+            return inventory
     # 实测网关可能返回 gained=0 并扣光整批材料，不能以 /craft 试探满包。
     card_hit("C-360", f"合成 {item} 前无法安全腾格，保留材料")
-    raise Replan(f"合成 {item} 前背包已满（inventory_full），未能安全腾出空槽")
+    raise Replan(f"合成 {item} 前背包已满（inventory_full），未能安全腾出空槽，请先清理杂物")
 
 
 def craft_bag_counts(state: State, inventory: dict) -> dict[str, int]:
@@ -341,7 +478,7 @@ class EmptyCraftReceipt(Replan):
 def _craft_window(item: str) -> str:
     # §4.8 /craft 不接收工作台坐标或窗口 ID，按配方使用的窗口类型共享退避。
     recipe = RECIPES.get(item)
-    return "2×2" if recipe is not None and not recipe.requires_table else "3×3"
+    return "2×2" if item in _OTHER_INVENTORY_CRAFTS or (recipe is not None and not recipe.requires_table) else "3×3"
 
 
 def _craft_chunk(state: State) -> tuple[int, int]:
@@ -435,6 +572,33 @@ def craft_table_cooling(state: State, pos: Sequence[float]) -> bool:
     )
 
 
+def _cool_craft_table(state: State, cell: Cell, dimension: str) -> None:
+    memo_for(state).mark_unreachable(
+        cell, dimension=dimension, category="station", error_code="window_timeout", block="crafting_table",
+    )
+    KNOWN_TABLES[:] = [pos for pos in KNOWN_TABLES if block_cell(pos) != cell]
+
+
+def _cool_no_window_tables(
+    state: State, table_pos: Sequence[int] | None, error: ApiError, dimension: str,
+) -> None:
+    # §4.8: the server chooses the table. Cool both the attempted worksite and
+    # the table actually clicked if the server reports a different one.
+    candidate = block_cell(table_pos) if table_pos is not None else None
+    try:
+        clicked = block_cell(error.extra.get("table"))
+    except Replan:
+        clicked = None
+    if candidate is None and clicked is None:
+        return
+    vc = voxel_cache_for(state)
+    for cell in (candidate, clicked if clicked != candidate else None):
+        if cell is not None:
+            _cool_craft_table(state, cell, dimension)
+            vc.invalidate(cell, dimension=dimension)
+    card_hit("C-768", "工作台返回 no_window，冷却失败台位并移出已知工作台")
+
+
 def craft_once(
     ex: Executor, state: State, item: str, before: int, bag_before: dict[str, int], *,
     table_pos: Sequence[int] | None = None,
@@ -453,6 +617,15 @@ def craft_once(
     try:
         receipt = ex.craft(item, 1)
     except Replan as exc:
+        error = exc.__cause__
+        if isinstance(error, ApiError) and error.code == "no_window" and str(exc) == str(error):
+            state.refresh_status(ex.client, max_age_s=0)
+            state.invalidate_inventory()
+            state.refresh_inventory(ex.client)
+            if (not inventory_window and state.world_scope() == scope
+                    and state.connection_epoch == connection_epoch):
+                _cool_no_window_tables(state, table_pos, error, scope[0])
+            raise
         if not _is_craft_window_timeout(exc):
             raise
         try:
@@ -471,12 +644,7 @@ def craft_once(
             state, window, debit_chunk=chunk if spent else None, station_only=station_only,
         )
         if station_only:
-            cell = block_cell(table_pos)
-            memo_for(state).mark_unreachable(
-                cell, dimension=scope[0], category="station", error_code="window_timeout", block="crafting_table",
-            )
-            if cell in KNOWN_TABLES:
-                KNOWN_TABLES.remove(cell)
+            _cool_craft_table(state, block_cell(table_pos), scope[0])
             card_hit("C-307", "工作台合成超时且无库存变化，冷却该台坐标")
         detail = "背包材料减少但成品未确认" if spent else "未观测到扣料或产出，但无法确认动作未提交"
         if spent and inventory_window:
@@ -518,6 +686,35 @@ def _poll_craft_inventory(
             return gained, spent
         spent = spent or any(state.count(name) < qty for name, qty in bag_before.items())
     return 0, spent
+
+
+def craft_item_verified(
+    ex: Executor, state: State, item: str, *, table_pos: Sequence[int] | None = None, count: int = 1,
+    slot_clear_protected: Collection[str] | None = None,
+) -> Generator[dict, None, int]:
+    """逐批确认实收，不补发；调用方可声明需保留的材料以启用合成前腾格。"""
+    inventory = state.refresh_inventory(ex.client)
+    gained = 0
+    for _ in range(count):
+        if slot_clear_protected is not None and _craft_needs_empty_slot(item, inventory):
+            check_craft_window_backoff(state, item)
+            inventory = yield from clear_craft_slot_before_request(
+                ex, state, item, inventory, can_clear=True, protected=slot_clear_protected,
+            )
+        before = state.count(item)
+        receipt = craft_once(ex, state, item, before, craft_bag_counts(state, inventory), table_pos=table_pos)
+        if receipt.get("recovered") and receipt.get("crafted") == item:
+            card_hit("C-458", f"迁移后的 {item} 合成经库存核对确认迟到产物")
+        yield rec("craft", receipt, item=item, count=1)
+        if cause := receipt.get("interrupted_by"):
+            raise Replan(f"合成 {item} 中断：{cause}")
+        if receipt.get("dimension_changed"):
+            raise Replan(f"合成 {item} 时切换维度")
+        inventory = state.refresh_inventory(ex.client)
+        if (delta := state.count(item) - before) <= 0:
+            break
+        gained += delta
+    return gained
 
 
 def _is_table_block(ex: Executor, pos: list[int]) -> bool:
@@ -569,17 +766,18 @@ def recheck_empty_craft(
     return inventory, after, True
 
 
-def crafting_table_unavailable() -> EnvBlocked:
+def crafting_table_unavailable(*, supplies_can_wake: bool = False) -> EnvBlocked:
     return EnvBlocked(
         "没有找到已核实可达的工作台，请先在安全位置放工作台或换区块找台",
         missing_predicate="station_ready:crafting_table",
         searched_volume=f"半径 {_TABLE_RADIUS} 格内最多 {_TABLE_LIMIT} 个暴露工作台",
-        wake_on="chunk_moved",
+        wake_on="cell_or_inventory_changed" if supplies_can_wake else "chunk_moved",
     )
 
 
 def _table_position(ex: Executor, state: State, *, local_only: bool = False) -> Generator[dict, None, list[int]]:
-    from .reach_check import move_or_fallback
+    from .nav import _wet
+    from .reach_check import DIRECT_SEGMENT_RETRY_RANGE, move_or_fallback
 
     observed = ex.client.find_blocks(types=["crafting_table"], radius=_TABLE_RADIUS, limit=_TABLE_LIMIT)
     candidates = [
@@ -596,8 +794,15 @@ def _table_position(ex: Executor, state: State, *, local_only: bool = False) -> 
             continue
         if eye_to_block_dist(state.st, pos) <= _TABLE_REACH and not _is_table_block(ex, pos):
             continue
-        dimension = state.snapshot().get("dimension")
-        yield from move_or_fallback(ex, state, pos, purpose="craft_table", rng=2)
+        status = state.snapshot()
+        dimension = status.get("dimension")
+        origin = status["pos"]
+        direct_retry = (status.get("on_ground") is True and not _wet(status)
+                        and abs(pos[1] - origin[1]) <= 6 and math.dist(origin, pos) <= DIRECT_SEGMENT_RETRY_RANGE)
+        yield from move_or_fallback(
+            ex, state, pos, purpose="craft_table", rng=2, allow_direct_after_segments=direct_retry,
+            on_near_retry=lambda: card_hit("C-961", "工作台干地近距分段受阻，尝试有界直达"),
+        )
         current = state.refresh_status(ex.client, max_age_s=0)
         if current.get("dimension") != dimension or current.get("alive") is False:
             raise Replan("接近工作台时角色死亡或切换维度，需重新核实")
@@ -637,7 +842,7 @@ def craft_recipe(
     table = None
     table_dimension = None
     batches = 0
-    cleared_before_craft = False
+    slot_clear_rounds = 0
     while current < goal_qty:
         if batches >= _MAX_BATCHES:
             raise Replan(f"合成 {item} 已用完 {_MAX_BATCHES} 批的本轮预算，请按已实收数量重新规划")
@@ -662,6 +867,9 @@ def craft_recipe(
                 guard_nonstackable_output or not shelter_only
             ):
                 table = list(table_pos)
+                if craft_table_cooling(state, table):
+                    card_hit("C-307", "拒绝使用仍在冷却的指定工作台")
+                    raise crafting_table_unavailable()
                 table_dimension = current_status.get("dimension")
             if recipe.requires_table and table is None:
                 if shelter_only:
@@ -690,9 +898,10 @@ def craft_recipe(
                 raise Replan(f"合成 {item} 前无法确认背包空位（empty_slots={slots}）")
         elif _craft_needs_empty_slot(item, inventory):
             inventory = yield from clear_craft_slot_before_request(
-                ex, state, item, inventory, can_clear=allow_slot_clear and not cleared_before_craft,
+                ex, state, item, inventory, can_clear=allow_slot_clear and slot_clear_rounds < _CRAFT_SLOT_CLEAR_ROUNDS,
+                check_safety=check_request,
             )
-            cleared_before_craft = True
+            slot_clear_rounds += 1
             current = state.count(item)
             continue  # 腾格后重新验证工作台和避难所站位。
 
@@ -702,13 +911,14 @@ def craft_recipe(
         for retry in range(empty_retries + 1):
             # §4.8 没写 count 的精确单位。统一每次请求 1，再读背包核对一份产出。
             scope = state.world_scope()
+            connection_epoch = state.connection_epoch
             if check_request is not None:
                 check_request()
             try:
                 receipt = craft_once(ex, state, item, current, bag_before, table_pos=table)
             except Replan as exc:
                 code, extra = failure(exc)
-                if code == "inventory_full":
+                if code == "inventory_full" and str(exc) == str(exc.__cause__):
                     inventory = state.refresh_inventory(ex.client)
                     after = state.count(item)
                     if after > current and after >= goal_qty:
@@ -718,15 +928,48 @@ def craft_recipe(
                         )
                         break
                     yield rec("craft", item=item, count=1, retry=retry, error_code=code)
+                    reported_gain = extra.get("gained")
+                    slots_before = inventory.get("empty_slots")
+                    if (allow_slot_clear and not guard_nonstackable_output
+                            and slot_clear_rounds < _CRAFT_SLOT_CLEAR_ROUNDS and after == current
+                            and state.world_scope() == scope
+                            and type(slots_before) is int
+                            and not (type(reported_gain) is int and reported_gain > 0)):
+                        inventory = yield from clear_craft_slot_before_request(
+                            ex, state, item, inventory, can_clear=True, check_safety=check_request,
+                            target_slots=2, recent_pickups=_craft_junk_pickups(inventory, bag_before),
+                        )
+                        slots = inventory["empty_slots"]
+                        reported_slots = extra.get("empty_slots")
+                        if slots > slots_before or (type(reported_slots) is int and slots > reported_slots):
+                            # §4.8 原料会留在背包；实测合成格退料可能晚于腾格回执。
+                            for poll in range(6):
+                                if all(
+                                    state.count(name) >= bag_before[name]
+                                    for name in input_items if name in bag_before
+                                ):
+                                    break
+                                if poll == 0:
+                                    card_hit("C-828", f"合成 {item} 满包腾格后等待材料退回")
+                                time.sleep(0.4)
+                                if check_request is not None:
+                                    check_request()
+                                state.invalidate_inventory()
+                                inventory = state.refresh_inventory(ex.client)
+                                if state.world_scope() != scope or state.connection_epoch != connection_epoch:
+                                    raise Replan(f"等待合成 {item} 材料退回时切换了世界或会话") from exc
+                            card_hit("C-754", "背包满合成失败后复核空槽净增，原地补发合成")
+                            slot_clear_rounds += 1
+                            after = None
+                            break
                     raise Replan(
-                        f"合成 {item} 时背包已满（inventory_full，现持 {after}/{goal_qty}），材料仍在包内，请先腾出一格空位"
+                        f"合成 {item} 时背包已满（inventory_full，现持 {after}/{goal_qty}），请先清理杂物"
                     ) from exc
                 yield rec("craft", item=item, count=1, retry=retry, error_code=code)
-                if code == "no_window":
-                    state.refresh_status(ex.client, max_age_s=0)
-                    state.refresh_inventory(ex.client)
+                if code == "no_window" and str(exc) == str(exc.__cause__):
+                    hint = "请换用可达工作台" if table is not None else "请重新核实合成窗口"
                     raise Replan(
-                        f"合成 {item} 时工作台窗口未打开（no_window，eye_dist={extra.get('eye_dist')}），请重新贴近无遮挡工作台"
+                        f"合成 {item} 时窗口未打开（no_window，eye_dist={extra.get('eye_dist')}），{hint}"
                     ) from exc
                 raise
             yield rec("craft", receipt, item=item, count=1, retry=retry)
@@ -762,11 +1005,14 @@ def craft_recipe(
                     expected = min(variant.output for variant in variants if _craft_capacity(variant, bag_before))
                     continue
             raise Replan(f"合成 {item} 后背包仅增加 {after - current} 件，预期至少 {expected} 件")
+        if after is None:
+            current = state.count(item)
+            continue  # 重验配方库存、避难所和工作台，再补发。
         confirm_craft_window(state, item, scope)
         batches += 1
         gained += after - current
         _record_craft_consumption(consumed, bag_before, state)
         current = after
-        cleared_before_craft = False
+        slot_clear_rounds = 0
 
     return {"item": item, "before": before, "after": current, "gained": gained, "consumed": consumed}

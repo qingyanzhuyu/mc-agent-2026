@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 Pos = Sequence[float]
 Cell = tuple[int, int, int]
 Protect = Callable[[list[int]], bool] | None
+StopOn = Callable[[], tuple[str, ...]] | None
 Flow = Generator[dict, None, bool]
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _DIAG = math.sqrt(0.5)
@@ -31,7 +32,8 @@ _FULL = SOLID_SUPPORT.union(PLACEABLE_BLOCKS, {
     "rooted_dirt", "mycelium", "snow_block", "glass", "smooth_stone", "sand", "red_sand", "gravel",
 })
 _OPEN = AIR - {"void_air"}
-_WATER = {"water", "flowing_water", "bubble_column", "seagrass", "tall_seagrass", "kelp", "kelp_plant"}
+_SURFACE_WATER = {"water", "flowing_water"}
+_WATER = _SURFACE_WATER | {"bubble_column", "seagrass", "tall_seagrass", "kelp", "kelp_plant"}
 _SWIM_CLEAR = _OPEN | _WATER
 _LAVA_CLEAR = _OPEN | {"lava", "flowing_lava"}
 _WALK_CLEAR = _OPEN | PASSABLE_COVER
@@ -100,22 +102,26 @@ def _sweep(pos: Pos, dx: float = 0, dz: float = 0, reach: float = 0, *,
 
 
 def _read_names(ex: Executor, cells: list[Cell], names: dict[Cell, str],
-                snapshot: dict[Cell, str] | None = None) -> None:
+                snapshot: dict[Cell, str] | None = None, *, dimension: str | None = None,
+                opaque: bool = True) -> None:
     missing = [c for c in cells if c not in names]
     if not missing:
         return
     reason = "短控扫掠体积直接读取区块段，保留含水方块复查"
     if snapshot is None:
-        snapshot = section_names(ex.client, missing, max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S, reason=reason)
+        snapshot = section_names(ex.client, missing, max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S,
+                                 reason=reason, dimension=dimension)
     exact = []
     for cell in missing:
         name = snapshot.get(cell)
         info = BLOCK_TABLE.get(name)
-        if name and (not _needs_state(name) or (info is not None and not info.has_states)):
+        if (name and (opaque or name != OCCLUDED)
+                and (not _needs_state(name) or (info is not None and not info.has_states))):
             names[cell] = name
         else:
             exact.append(cell)
-    for cell, block in terrain_blocks(ex.client, exact, force=True, names={}, reason=reason).items():
+    for cell, block in terrain_blocks(ex.client, exact, force=True, names={}, reason=reason,
+                                      dimension=dimension).items():
         waterlogged = (block.get("properties") or {}).get("waterlogged") in (True, "true")
         names[cell] = "" if waterlogged else bare(block.get("name"))
 
@@ -383,7 +389,8 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
           swim: bool = False, sneak: bool = False, protected_fn: Protect = None,
           can_press: Callable[[Pos], bool] | None = None,
           confirm_landing: Callable[[], bool] | None = None,
-          reach: float | None = None, short_fallback: bool = False) -> Generator[dict, None, bool | None]:
+          reach: float | None = None, short_fallback: bool = False,
+          stop_on: StopOn = None) -> Generator[dict, None, bool | None]:
     """None: no safe press. False: attempted, but no verified landing."""
     # Scoped, recorded stairs keep their existing recentering and landing checks.
     min_face = _STAIR_BACKOFF_MIN_FACE if confirm_landing is None else _HALF_WIDTH
@@ -435,7 +442,8 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
                     card_hit("C-440", "首次微退有进展但仍贴阶，复核退路后补退一次")
                 card_hit("C-408", "贴近干地台阶，先沿已核验的退路潜行微退")
                 if not (yield from _pulse(ex, "stair_backoff", back=True, sneak=True,
-                                          yaw=yaw, ms=backoff_ms, stop_on=("hurt", "death"))):
+                                          yaw=yaw, ms=backoff_ms,
+                                          stop_on=stop_on() if stop_on is not None else ("hurt", "death"))):
                     return False
                 st, pos = _observe(ex, state)
                 if (pos is None or state.world_scope() != scope or not st.get("on_ground") or not _dry(st)
@@ -453,7 +461,7 @@ def _rise(ex: Executor, state: State, pos: Pos, target: Cell, *, reason: str, ms
             if heading is None or (can_press is not None and not can_press(pos)):
                 return False
     dx, dz = heading
-    stop = {"stop_on": ("death",)} if swim else {}
+    stop = {"stop_on": stop_on()} if stop_on is not None else {"stop_on": ("death",)} if swim else {}
     if shortened:
         card_hit("C-440", "默认登阶扫区受阻，核验较短扫区后用 250ms 登阶")
     if not (yield from _pulse(ex, reason, forward=True, jump=True, yaw=math.atan2(-dx, -dz), sneak=sneak, ms=ms, **stop)):
@@ -499,7 +507,7 @@ def control_unstick(ex: Executor, state: State, dest: Pos | None = None, *, prot
 
 
 def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool = False,
-                    max_steps: int = 4, protected_fn: Protect = None) -> Flow:
+                    max_steps: int = 4, protected_fn: Protect = None, stop_on: StopOn = None) -> Flow:
     if not available(ex):
         return False
     st, pos = _observe(ex, state)
@@ -515,7 +523,8 @@ def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool 
             break
         if not pressed and height == 1:
             return bool((yield from _rise(ex, state, pos, target, reason="step_up", ms=375,
-                                          sneak=sneak or bool(st.get("sneaking")), protected_fn=protected_fn)))
+                                          sneak=sneak or bool(st.get("sneaking")), protected_fn=protected_fn,
+                                          stop_on=stop_on)))
         if height not in (-1, 0) or dist > 3.05 or dist < 0.05:
             break
         if height == -1 and abs(target[0] - current[0]) + abs(target[2] - current[2]) != 1:
@@ -544,7 +553,8 @@ def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool 
             if not _guard(ex, pos, dx, dz, max(dist, 0.65), protected_fn=protected_fn, seen=seen, snapshot=snapshot):
                 break
         before = pos
-        if not (yield from _pulse(ex, "step", forward=True, sneak=slow, yaw=math.atan2(-dx, -dz), ms=ms)):
+        stop = {"stop_on": stop_on()} if stop_on is not None else {}
+        if not (yield from _pulse(ex, "step", forward=True, sneak=slow, yaw=math.atan2(-dx, -dz), ms=ms, **stop)):
             return False
         pressed = True
         st, pos = _observe(ex, state)
@@ -592,7 +602,7 @@ def control_leave_fire(ex: Executor, state: State, st: dict, scope: tuple,
 def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *, steps: int = 1,
                         start_cell: Cell | None = None, can_press: Callable[[Pos], bool] | None = None,
                         confirm_landing: Callable[[], bool] | None = None,
-                        narrow: bool = False) -> Generator[dict, None, bool | None]:
+                        narrow: bool = False, stop_on: StopOn = None) -> Generator[dict, None, bool | None]:
     """True on verified ascent, None on rejected takeoff, False on failed control.
 
     Known stairs may supply a scoped post-release observation and a pre-press gate.
@@ -613,7 +623,7 @@ def control_climb_stair(ex: Executor, state: State, step_dir: tuple[int, int], *
         result = yield from _rise(
             ex, state, pos, (ix + dx, y + 1, iz + dz), reason="climb_stair", ms=_SHORT_STAIR_MS if narrow else 375,
             can_press=can_press, confirm_landing=confirm_landing, reach=_SHORT_STAIR_REACH if narrow else None,
-            short_fallback=not narrow,
+            short_fallback=not narrow, stop_on=stop_on,
         )
         if result is not True:
             return result
@@ -801,6 +811,212 @@ def control_swim_along_shore(
             return used, False
         progress = advanced
     return max_steps, False
+
+
+def _surface_bank_rise(floor: str, lip: str, head: str) -> int:
+    if floor == OCCLUDED or not (_full(floor) and is_safe_solid_floor(floor)):
+        return 0
+    if lip in _WALK_CLEAR and head in _OPEN:
+        return 1
+    # A raised bank needs a solid base at the waterline, not a shelf one
+    # block above open water that an ordinary swimmer cannot climb back onto.
+    if lip != OCCLUDED and _full(lip) and is_safe_solid_floor(lip) and head in _WALK_CLEAR:
+        return 2
+    return 0
+
+
+def _surface_lane(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, water_y: int,
+                  seen: dict[Cell, str], *, dimension: str | None) -> tuple[bool, bool]:
+    """Check the entire footprint for open surface water or a supported low bank."""
+    cols = _sweep(pos, dx, dz, reach)
+    heights = range(water_y, water_y + 5)
+    _read_names(ex, [(x, y, z) for x, z in sorted(cols) for y in heights], seen,
+                dimension=dimension, opaque=False)
+    bank_ahead = False
+    for x, z in cols:
+        floor, lip, head, above, roof = (seen[x, y, z] for y in heights)
+        if above not in _OPEN or roof not in _OPEN:
+            return False, False
+        if floor in _SURFACE_WATER and lip in _OPEN and head in _OPEN:
+            continue
+        if not _surface_bank_rise(floor, lip, head):
+            return False, False
+        bank_ahead |= (x + 0.5 - pos[0]) * dx + (z + 0.5 - pos[2]) * dz > 0
+    return True, bank_ahead
+
+
+def control_coastal_swim(ex: Executor, state: State, target: Pos, water_y: int, *,
+                         permitted: Callable[..., bool], segments: int) -> Flow:
+    """Cross a verified short lane to dry ground; retreat is never crossing success."""
+    if not available(ex) or segments < 1:
+        return False
+    epoch = ex._preempt_epoch
+    st, origin = _observe(ex, state)
+    scope, server, dimension = state.world_scope(), st.get("server"), st.get("dimension")
+
+    def check_context(snapshot: dict) -> None:
+        if (ex._preempt_epoch != epoch or state.world_scope() != scope
+                or snapshot.get("server") != server):
+            raise Replan("渡水被抢占或世界已变化")
+
+    def allowed(snapshot: dict, *, in_progress: bool, retreat: bool) -> bool:
+        check_context(snapshot)
+        return (
+            snapshot.get("alive") is not False and snapshot.get("ready") is not False
+            and not any(snapshot.get(k) for k in ("in_lava", "in_vehicle", "dimension_changing"))
+            and permitted(snapshot, in_progress=in_progress, retreat=retreat)
+        )
+
+    if origin is None or not allowed(st, in_progress=False, retreat=False):
+        return False
+    started_wet = _wet(st)
+    if not started_wet:
+        dry_launch = water_y + 1 <= origin[1] <= water_y + 2 and on_dry_ground(ex, st)
+        check_context(state.st)
+        if not dry_launch:
+            return False
+
+    dx, dz, distance = _unit(origin, target)
+    tx, ty, tz = block_cell(target)
+    if not 0.45 <= distance <= 16 or ty - water_y not in (1, 2):
+        return False
+    preflight: dict[Cell, str] = {}
+    safe, _ = _surface_lane(ex, origin, dx, dz, distance, water_y, preflight, dimension=dimension)
+    check_context(state.st)
+    if (not safe or _surface_bank_rise(*(preflight[tx, water_y + h, tz] for h in range(3))) != ty - water_y
+            or not any(name in _SURFACE_WATER for (x, y, z), name in preflight.items() if y == water_y)):
+        card_hit("C-435", "未确认完整短渡走廊与有支撑的低岸，不下水")
+        return False
+
+    pos = origin
+    entered = started_wet
+    marked_transient = False
+    trail: list[Pos] = []
+
+    def travel(*, retreat: bool) -> Generator[dict, None, bool | None]:
+        nonlocal st, pos, entered, marked_transient
+        reason = "coastal_return" if retreat else "coastal_swim"
+        first_press = True
+        still = lifts = 0
+        for _ in range(segments):
+            if pos is None:
+                return False
+            segment_start = pos
+            for _ in range(24):
+                if (pos is None or not water_y - 1.8 <= pos[1] <= water_y + 2
+                        or not allowed(st, in_progress=entered, retreat=retreat)):
+                    return False
+                remaining = 20 - _unit(segment_start, pos)[2]
+                if remaining < 1.7:
+                    break
+                if not entered and _unit(origin, pos)[2] >= 8:
+                    return False
+                wet = _wet(st)
+                transient = entered and not wet and st.get("on_ground") is not True
+                needs_lift = bool(st.get("submerged")) or pos[1] < water_y - 0.1
+                lift = needs_lift
+                # Prefer actual outbound positions, but validate the lane again in reverse.
+                if retreat:
+                    while trail and _unit(pos, trail[-1])[2] < 2.7:
+                        trail.pop()
+                dest = (trail[-1] if trail else origin) if retreat else target
+                dx, dz, dist = _unit(pos, dest)
+                bank = False
+                if not lift:
+                    reach, ms = (4.7, 900) if entered and remaining >= 4.7 else (2.7, 350)
+                    if reach > remaining:
+                        reach, ms = 1.7, 200
+                    if dist < 0.45:
+                        return False
+                    seen = preflight if first_press and not retreat else {}
+                    safe, bank = _surface_lane(ex, pos, dx, dz, reach, water_y, seen, dimension=dimension)
+                    if not safe and reach > 1.7:
+                        safe, bank = _surface_lane(ex, pos, dx, dz, 1.7, water_y, seen, dimension=dimension)
+                        ms = 200
+                    if not safe:
+                        if retreat and trail:
+                            trail.clear()  # Next try the direct heading to launch, also guarded.
+                            continue
+                        return False
+                    ms = min(ms, 350) if bank else ms
+                    lift = entered and bank and still == 1 and lifts == 0
+                if lift:
+                    if lifts >= 2 or not _can_surface_jump(ex, pos, _SWIM_CLEAR, dimension=dimension):
+                        return False
+                    ms = 450
+                yaw = math.atan2(-dx, -dz)
+                if not allowed(state.st, in_progress=entered, retreat=retreat):
+                    return False
+                before = pos
+                if first_press:
+                    if retreat:
+                        card_hit("C-435", "渡水失败后执行已核实的回撤控制")
+                    else:
+                        card_hit("C-435", "核实水面走廊后跳跃离岸或续游")
+                    first_press = False
+                if not marked_transient and (transient or needs_lift):
+                    card_hit("C-435", "短时沉水或浮空后继续上浮渡水")
+                    marked_transient = True
+                try:
+                    if not (yield from _pulse(ex, reason, forward=not lift, jump=True, sneak=False,
+                                              yaw=yaw, pitch=0, stop_on=("hurt", "death"), ms=ms)):
+                        return None  # Unsupported /control cannot retreat either.
+                except (ApiError, Replan) as err:
+                    check_context(state.st)
+                    if failure(err)[0] not in ("timeout", "network"):
+                        raise  # Injury, death and preemption belong to Safety.
+                    # Executor has stopped the ambiguous press. Reobserve, never reissue it.
+                    st, pos = _observe(ex, state)
+                    check_context(st)
+                    if pos is None or (not entered and not _wet(st) and st.get("on_ground") is True):
+                        raise
+                    entered |= _wet(st)
+                    card_hit("C-435", "渡水短控回执丢失，按实测站位中止前进并尝试回撤")
+                    return False
+                check_context(state.st)
+                st, pos = _observe(ex, state)
+                check_context(st)
+                if pos is None:
+                    return False
+                if not entered and not _wet(st) and st.get("on_ground") is False and pos[1] > water_y + 2:
+                    # A launch jump can be sampled above the water window before touching water.
+                    st, pos = _after_jump(ex, state, before)
+                    check_context(st)
+                    if pos is None:
+                        return False
+                entered |= _wet(st)
+                if entered and not _wet(st) and st.get("on_ground") is True:
+                    return (retreat or _unit(pos, target)[2] < distance / 2) and on_dry_ground(ex, st)
+                if not retreat and not started_wet and _unit(trail[-1] if trail else origin, pos)[2] >= 2.7:
+                    trail.append(pos)
+                if lift:
+                    lifts += 1
+                elif dist - _unit(pos, dest)[2] >= 0.12:
+                    still = lifts = 0
+                else:
+                    still += 1
+                    if still >= (3 if bank else 2):
+                        return False
+        return False
+
+    crossed = yield from travel(retreat=False)
+    check_context(state.st)
+    if crossed:
+        return True
+    if crossed is False and not _wet(st) and st.get("on_ground") is False:
+        from .reach import settle_dry_landing  # reach imports nav, which imports this module.
+
+        st = settle_dry_landing(ex, state)
+        check_context(st)
+        pos = st.get("pos")
+        if not entered and _wet(st):
+            entered = True
+            card_hit("C-435", "离岸时一度报干，确认随后落水再按水中状态回撤")
+    if (crossed is False and not started_wet and entered and pos is not None
+            and (_wet(st) or st.get("on_ground") is not True)):
+        yield from travel(retreat=True)
+        check_context(state.st)
+    return False
 
 
 def control_flee_burst(ex: Executor, state: State, threat_pos: Pos, *, steps: int = 2,

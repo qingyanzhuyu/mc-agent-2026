@@ -33,6 +33,7 @@ class _UseItemGridWorld(GridWorld):
     def use_item(self, item, target=None, ms=None, timeout_ms=None, source=None, *, stop_on=None) -> dict:
         self.calls.append(("use_item", {"item": item, "target": target}))
         self._need(item)
+        self.st["on_fire"] = False
         return {"used": item}
 
 
@@ -531,22 +532,31 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
         with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=None):
             # 有水桶时直接灭火。
             w_douse_bucket = _UseItemGridWorld(pos=(1.5, 64.0, 2.5), items={"water_bucket": 1})
+            w_douse_bucket.st["on_fire"] = True
             ex, state = w_douse_bucket.session()
             ret, steps = _drive_skill_result(make("emergency_escape", {"intent": "douse"}), ex, state)
             self.assertTrue(ret)
             self.assertEqual([s["op"] for s in steps], ["use_item"])
             self.assertEqual(steps[0]["intent"], "douse")
             self.assertIn(("use_item", {"item": "water_bucket", "target": None}), w_douse_bucket.calls)
+            self.assertFalse(state.st["on_fire"])
 
             # 无水桶时，只往观察到的水源撤退。
             w_douse_move = ScriptedWorld(pos=(1.5, 64.0, 2.5))
             w_douse_move.st["on_fire"] = True
             w_douse_move.queue("find_blocks", {"blocks": [{"pos": [1, 64, 5]}]})
+
+            def enter_water(world, *, pos, **_):
+                world.st.update(pos=list(pos), in_water=True, on_fire=False)
+                return {"pos": list(pos)}
+
+            w_douse_move.queue("move_to", enter_water)
             ex, state = w_douse_move.session()
             ret, steps = _drive_skill_result(make("emergency_escape", {"intent": "douse"}), ex, state)
             self.assertTrue(ret)
             self.assertEqual([s["op"] for s in steps], ["move_to"])
             self.assertEqual(w_douse_move.st["pos"], [1.0, 64.0, 5.0])
+            self.assertFalse(state.st["on_fire"])
 
             # 3) flee: 远离 nearest_hostile 8.0 格
             w_flee = GridWorld(pos=(10.0, 64.0, 10.0))
@@ -571,7 +581,18 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
 
         # surface
         sk_surface = make("emergency_escape", {"intent": "surface"})
-        self.assertEqual(sk_surface.verify_done(_state_with(in_water=False, submerged=False, on_ground=True), {}), "")
+        water = ScriptedWorld()
+        water.st.update(in_water=True, submerged=False, on_ground=False)
+
+        def reach_land(world, **_):
+            world.st.update(in_water=False, on_ground=True)
+            return {}
+
+        water.queue("control", reach_land, {})
+        ex, state = water.session()
+        with patch("mcagent.skills.safety_escape._resolve_escape_hazard_step", return_value=None):
+            drive(sk_surface, ex, state)
+        self.assertEqual(sk_surface.verify_done(state, {}), "")
         self.assertNotEqual(sk_surface.verify_done(_state_with(in_water=False, submerged=False, on_ground=False), {}), "")
         self.assertNotEqual(sk_surface.verify_done(_state_with(in_water=True, submerged=True, oxygen=20), {}), "")
         # A false submerged flag plus oxygen alone is not a geometric observation.
@@ -586,7 +607,15 @@ class EmergencyEscapeSkillTests(unittest.TestCase):
         # flee
         sk_flee = make("emergency_escape", {"intent": "flee"})
         self.assertEqual(sk_flee.verify_done(_state_with(nearest_hostile=None), {}), "")
-        self.assertEqual(sk_flee.verify_done(_state_with(nearest_hostile={"name": "zombie", "dist": 6.0}), {}), "")
+        self.assertEqual(sk_flee.verify_done(_state_with(
+            health=20, armor_points=5, nearest_hostile={"name": "zombie", "dist": 6.0},
+        ), {}), "")
+        self.assertNotEqual(sk_flee.verify_done(_state_with(
+            health=20, nearest_hostile={"name": "zombie", "dist": 6.0},
+        ), {}), "")
+        self.assertEqual(sk_flee.verify_done(_state_with(
+            health=20, nearest_hostile={"name": "zombie", "dist": 9.0},
+        ), {}), "")
         self.assertNotEqual(sk_flee.verify_done(_state_with(nearest_hostile={"name": "zombie", "dist": 2.5}), {}), "")
 
         # flee 位移 >= 4.0 格时即使敌对生物仍近也判定通过

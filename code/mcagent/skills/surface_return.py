@@ -5,29 +5,59 @@ import math
 import time
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import chain, pairwise
 from time import monotonic
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist
-from . import mine_exit_steps as steps, mine_exit_supply as supply, mine_return
+from . import mine_exit_steps as steps, mine_exit_supply as supply, mine_return, nav_control
+from .action_cell_backoff import attempt_cell_action, cell_action_blocked, next_cell_retry
 from .base import Skill, failure, rec
-from .items import bare, total_placeable
+from .brake_remedies import secure_footing
+from .items import AIR, bare, total_placeable
+from .mine_shaft import saved_shaft_route
+from .ocean_surface import SEA_SURFACE_Y
 from .registry import register
 from .sightline import Cell, block_cell, feet_pos
+from .terrain_scan import (
+    READ_ONLY_TERRAIN_MAX_AGE_S, WATERLOGGABLE_OR_SNOW_PROPS, has_terrain_view, section_names, terrain_block,
+)
 from .voxel_cache import get_cached_blocks
 from .world_memo import memo_for
 from .workstations import can_reclaim_station
 
 _ASCENT_STEP_BUDGET = 48
+_MAX_ASCENT_STEPS = 128
 _PROBE_S = 15.0
 _RETRY_DELAYS = (45.0, 90.0, 120.0)
-_RELOCATION_LIMIT = 3
+_STALL_MAX_Y_SPAN = 3
+_STALL_RADIUS = 6
+_RELOCATION_LIMIT = 6
 _REPAIR_LIMIT = 2
 _REPAIR_ERRORS = steps.MOVE_ERRORS | mine_return._STEP_PLACE_ERRORS | {
     "replan", "missing_item", "missing_ingredients", "need_crafting_table", "inventory_full", "no_window", "no_recipe",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class _TreadBand:
+    cell: Cell
+    low_y: int
+    high_y: int
+
+    def contains(self, cell: Cell | None) -> bool:
+        return (cell is not None and self.low_y <= cell[1] <= self.high_y
+                and max(abs(cell[0] - self.cell[0]), abs(cell[2] - self.cell[2])) <= _STALL_RADIUS)
+
+    def join(self, previous: _TreadBand) -> _TreadBand | None:
+        low, high = min(self.low_y, previous.low_y), max(self.high_y, previous.high_y)
+        if high - low <= _STALL_MAX_Y_SPAN:
+            band = _TreadBand(self.cell, low, high)
+            if band.contains(previous.cell):
+                return band
+        return None
 
 
 @dataclass(slots=True)
@@ -44,9 +74,25 @@ class _Hold:
     retry_count: int = 0
     no_resupply: bool = False
     no_route_with_pick: bool = False
+    stalled_band: _TreadBand | None = None
+    cell_retry_at: float | None = None
+    for_bypass: bool = False
+    safety_return: bool = False
+
+    @property
+    def retry_while_released(self) -> bool:
+        # A failed open tread or a cell backoff can clear without a voxel edit.
+        # Keep timed retries for these holds, but don't monopolize dispatch after the second failure.
+        return (not self.safety_return and self.stalled_band is None and self.retry_count >= 1
+                and (self.cell_retry_at is not None or bool(self.failed_open)
+                     or not (self.no_resupply or self.no_route_with_pick)))
 
     @property
     def released(self) -> bool:
+        if self.stalled_band is not None or self.retry_while_released:
+            return True
+        if self.cell_retry_at is not None:
+            return False
         if self.no_resupply:
             return self.retry_count >= 1
         # An open tread can fail transiently even without a change to its voxels.
@@ -55,11 +101,16 @@ class _Hold:
 
     @property
     def retry_at(self) -> float:
-        return self.parked_at + _RETRY_DELAYS[min(self.retry_count, len(_RETRY_DELAYS) - 1)]
+        if self.stalled_band is not None:
+            # Ignore in-band changes for one full backoff; then require fresh evidence as for other released holds.
+            return self.parked_at + _RETRY_DELAYS[-1]
+        planned = self.parked_at + _RETRY_DELAYS[min(self.retry_count, len(_RETRY_DELAYS) - 1)]
+        return max(planned, self.cell_retry_at) if self.cell_retry_at is not None else planned
 
     def error(self) -> EnvBlocked:
         return EnvBlocked(self.reason, missing_predicate="mine_exit_route", wake_on="cell_or_inventory_changed",
-                          searched_volume=f"原路与 12 跳/32 站位内干燥通路、可达工位及最多 {steps.LEVEL_BYPASS_HOPS} 格换柱")
+                          searched_volume=f"原路与 12 跳/32 站位内干燥通路、可达工位及 {steps.LEVEL_BYPASS_HOPS} 格换柱"
+                                          f"（满足水底条件时最多 {steps.RIVER_BYPASS_HOPS} 格）")
 
 
 @dataclass(slots=True)
@@ -68,6 +119,7 @@ class _Mine:
     hint: bool = False
     surface: Cell | None = None
     pending: bool = False
+    refuge_entry_y: int | None = None
     known: set[Cell] = field(default_factory=set)
     walked: set[Cell] = field(default_factory=set)
     reserved: set[tuple[int, int]] = field(default_factory=set)
@@ -77,6 +129,7 @@ class _Mine:
     failed_steps: dict = field(default_factory=dict)
     failed_work: set = field(default_factory=set)
     hold: _Hold | None = None
+    last_stalled_band: _TreadBand | None = None
     retry_cell: Cell | None = None
     retry_count: int = 0
     next_probe: float = 0.0
@@ -84,6 +137,7 @@ class _Mine:
     local_pick: tuple | None = None
     return_trip: tuple[Cell, tuple[steps.Step, ...], tuple[str, ...]] | None = None
     last_link_used: bool = False
+    breach_rims: dict[tuple[int, int], int] = field(default_factory=dict)
 
 
 _MINES = WeakKeyDictionary()
@@ -124,13 +178,17 @@ def _overworld(state):
     return state.world_scope()[0] == "overworld" and not state.is_in_sealed_shelter()
 
 
-def _danger(state, st):
+def _unsafe(state, st):
     hostile = st.get("nearest_hostile") or {}
     dist = hostile.get("dist")
-    return (state.in_safe_mode or state.is_in_sealed_shelter() or state.get_recent_hurt(max_age_s=2.0)
-            or state.get_in_wall() is not None or state.has_contact_fire(st)
-            or any(st.get(k) for k in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
+    return (state.in_safe_mode or state.is_in_sealed_shelter() or steps.exit_environment_unsafe(state, st)
+            or (steps.starving(st) and steps.starvation_exit_unsafe(st))
             or (isinstance(dist, (int, float)) and dist < effective_hostile_flee_dist(state, bare(hostile.get("name")))))
+
+
+def _danger(state, st):
+    hurt = state.get_recent_hurt(max_age_s=steps.HURT_WINDOW_S)
+    return _unsafe(state, st) or (hurt is not None and not (steps.starving(st) and steps.is_starvation_hurt(hurt)))
 
 
 def _clear_surface(mine: _Mine) -> None:
@@ -155,23 +213,77 @@ def _surface_exempt(mine: _Mine, cell: Cell) -> bool:
     return False
 
 
-def is_underground(state) -> bool:
-    if (pos := _position(state.st)) is None or not _overworld(state):
+def reset_pending_return(state) -> bool:
+    """Drop the active return and its probes without discarding route evidence."""
+    # Death may already have changed scope; clear the stored attempt before its next lookup.
+    mine = _MINES.get(state)
+    if mine is None or not (mine.pending or mine.hint or mine.hold is not None
+                            or mine.return_trip is not None or mine.probe_cell is not None):
+        return False
+    mine.pending = mine.hint = False
+    mine.refuge_entry_y = None
+    mine.hold = mine.return_trip = mine.probe_cell = None
+    mine.last_stalled_band = None
+    return True
+
+
+def defer_pending_return(state) -> None:
+    """Yield dispatch while retaining the mine latch, hold and route evidence."""
+    if (mine := _mine(state)) is not None:
+        mine.pending, mine.hint = False, True
+
+
+def _outside_return_area(mine: _Mine, pos) -> bool:
+    # Compare feet to tread centers. Entry columns have no Y; they only constrain XZ.
+    x, y, z = pos
+    x -= 0.5
+    z -= 0.5
+    nearest_xz_sq = nearest_sq = math.inf
+    rise = 0.0
+    for a, b, c in chain(mine.walked, mine.known):
+        xz_sq = (x - a) ** 2 + (z - c) ** 2
+        dy = y - b
+        dist_sq = xz_sq + dy ** 2
+        if dist_sq < 16 ** 2:
+            return False
+        nearest_xz_sq = min(nearest_xz_sq, xz_sq)
+        if dist_sq < nearest_sq or (dist_sq == nearest_sq and dy < rise):
+            nearest_sq, rise = dist_sq, dy
+    if rise >= 16:
+        return True
+    return (nearest_xz_sq >= 24 ** 2
+            and bool(mine.walked or mine.known or mine.entries)
+            and all((x - a) ** 2 + (z - c) ** 2 >= 24 ** 2 for a, c in mine.entries))
+
+
+def is_underground(state, *, ex=None, recorded_only: bool = False) -> bool:
+    """Check the latched underground state or mine geometry, optionally ignoring depth alone."""
+    st = state.st
+    if (pos := _position(st)) is None or not _overworld(state):
         return False
     if mine := _mine(state):
         if mine.surface is not None and _surface_exempt(mine, block_cell(pos)):
             return False
         if mine.pending or mine.hint:
+            if ex is not None and _outside_night_refuge(ex, state, mine, st, pos):
+                reset_pending_return(state)
+                card_hit("C-734", "夜间浅洞撤至露天海面或井口高度，清除返表状态")
+                return False
+            if _outside_return_area(mine, pos) and not mine_return.is_in_known_mine(state, pos):
+                reset_pending_return(state)
+                card_hit("C-707", "远离旧矿道且当前位置无地下证据，清除残留返表")
+                return False
             return True
     # Relative height alone also matches open hillsides beside a shaft.
-    return mine_return.is_in_known_mine(state, pos)
+    return mine_return.is_in_known_mine(state, pos, recorded_only=recorded_only)
 
 
-def remember_underground(state) -> None:
+def remember_underground(state, *, refuge_entry_y: int | None = None) -> None:
     if _position(state.st) is not None and _overworld(state):
         mine = _mine(state, create=True)
         _clear_surface(mine)
         mine.hint = True
+        mine.refuge_entry_y = refuge_entry_y
         mine.next_probe = 0.0
 
 
@@ -181,7 +293,10 @@ def return_pending(state) -> bool:
 
 def return_deferred(state) -> bool:
     mine = _mine(state)
-    return bool(mine and mine.hold and mine.hold.released and mine.hold.cell == _rest_cell(state.st))
+    if mine and (hold := mine.hold) is not None and hold.released:
+        cell = _rest_cell(state.st)
+        return hold.stalled_band.contains(cell) if hold.stalled_band is not None else hold.cell == cell
+    return False
 
 
 def landing_retry_remaining(state) -> float | None:
@@ -198,6 +313,12 @@ def confirmed_surface(state) -> Cell | None:
     return None
 
 
+def has_surface_exemption(state, cell: Cell) -> bool:
+    """Whether the observed foot cell is covered by the verified exit."""
+    mine = _mine(state)
+    return mine is not None and _surface_exempt(mine, cell)
+
+
 def has_usable_pick(state) -> bool:
     return bool(steps.pick_stock(state))
 
@@ -211,20 +332,119 @@ class _MissingVoxels(Replan):
     pass
 
 
-def _sky_obstruction(ex, cell):
-    # §3.4 supplies blocks, not a sky flag. Revalidate the nearby roof every time.
+def _sky_obstruction(ex, cell, *, force=True, max_rise=None, leaves_block=False, air_only=False):
+    # §3.4.1 provides geometry, not a sky flag. Scan upward and stop at the first roof.
     x, y, z = cell
-    low = y + 2
-    for lo in range(low, 320, 24):
-        cells = [(x, h, z) for h in range(lo, min(lo + 24, 320))]
-        blocks = get_cached_blocks(ex, cells, force=lo == low)
-        for p in cells:
-            block = blocks.get(p) or {}
+    lo = low = y + 2
+    top = 320 if max_rise is None else min(320, y + max_rise + 1)
+    client = ex.client
+    use_sections = has_terrain_view(client)
+    # A full surface column needs 16 sections; local tokens return after one second.
+    token_wait_until = client.terrain_view.now() + 1.1 if use_sections else None  # card_hit: 无（仅调整等待上限）
+    can_extend_wait = low < 128 and max_rise is None
+    dimension = ex.state.st.get("dimension") if use_sections else None
+    token_timed_out = False
+
+    def note_token_timeout():
+        nonlocal token_timed_out
+        token_timed_out = True
+
+    reason = "返表天空列读取区块段"
+    used_batch = False
+    while lo < top:
+        span = 16 - lo % 16 if use_sections else 24
+        hi = min(lo + span, top)
+        cells = [(x, h, z) for h in range(lo, hi)]
+        refresh = force and lo < low + 24
+        if use_sections:
+            names = section_names(client, cells, reason=reason, dimension=dimension, force=refresh,
+                                  token_wait_until=token_wait_until,
+                                  on_token_timeout=note_token_timeout if can_extend_wait else None)
+            if token_timed_out and can_extend_wait:
+                # A competing observer can take the tokens we just waited for.
+                # Allow one more refill for the whole column before falling back.
+                can_extend_wait = False
+                token_wait_until += 1.0
+                names = section_names(client, cells, reason=reason, dimension=dimension, force=refresh,
+                                      token_wait_until=token_wait_until)
+                if names:
+                    card_hit("C-736", "返表天空列缺段，延长令牌窗口后补齐区块段证据")
+            if names:
+                card_hit("C-594", "返表天空列使用区块段验证净空与顶板")
+            snapshots = {}
+            if len(names) < len(cells):
+                if client.supports("get_section") is False:
+                    use_sections = False
+                else:
+                    missing = [p for p in cells if p not in names]
+                    far = lo >= max(128, low + 24)
+                    if not far and not used_batch:
+                        used_batch = True
+                        card_hit("C-734", "近空区块段不全，仅对缺格强刷一次逐格批读")
+                        snapshots = client.get_blocks_batch(missing, use_cache=False, use_sections=False)
+                    else:
+                        # Unknown high cells are not air. Do not fan out beyond the one near batch.
+                        if far:
+                            card_hit("C-632", "远离近顶的高空段未观测完整，仅回退近期逐格缓存")
+                        snapshots = client.get_blocks_batch(missing, cache_only=True,
+                                                            max_age_s=READ_ONLY_TERRAIN_MAX_AGE_S)
+            blocks = (
+                terrain_block(client, p, reason=reason, names=names, force=refresh,
+                              need_props=WATERLOGGABLE_OR_SNOW_PROPS)
+                if p in names else snapshots.get(p) or {} for p in cells
+            )
+        if not use_sections:
+            snapshots = get_cached_blocks(ex, cells, force=refresh)
+            blocks = (snapshots.get(p) or {} for p in cells)
+        for p, block in zip(cells, blocks):
             if not steps.name(block):
                 raise _MissingVoxels("返表天空列观测未完成")
-            if not (steps.clear(block) or (steps.dry(block) and steps.name(block).endswith("_leaves"))):
+            transparent = steps._pillar_air(block) if air_only else (steps.clear(block) or (
+                not leaves_block and steps.dry(block) and steps.name(block).endswith("_leaves")
+            ))
+            if not transparent:
                 return p
+        lo = hi
     return None
+
+
+def _open_cap_sky(ex, air, *, force=True):
+    # The general scan starts above a player's head; start it at the cap's first air cell.
+    try:
+        return _sky_obstruction(ex, steps.above(air, -2), force=force, air_only=True) is None
+    except _MissingVoxels:
+        return False
+
+
+def _surface_footing(ex, cell, blocks, *, require_sky=False):
+    if steps._dry_gravity(blocks.get(steps.above(cell, -1), {})):
+        gravity = steps._surface_gravity_floor(
+            lambda cells: steps.read(ex, cells, force=True), cell, lambda air: _open_cap_sky(ex, air))
+        return steps.footing(cell, blocks, surface=True, gravity_cap=gravity)
+    return (steps.footing(cell, blocks, surface=True)
+            and (not require_sky or _sky_obstruction(ex, cell) is None))
+
+
+def _outside_night_refuge(ex, state, mine, st, pos):
+    entry_y = mine.refuge_entry_y
+    if entry_y is None:
+        return False
+    coastal_water = pos[1] >= SEA_SURFACE_Y - 1 and (st.get("in_water") or st.get("submerged"))
+    if pos[1] < entry_y and not coastal_water:
+        return False
+    cell = block_cell(pos)
+    try:
+        if _sky_obstruction(ex, cell, max_rise=16) is not None:
+            return False
+    except _MissingVoxels:
+        return False
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return False
+    current = _position(state.st)
+    return (current is not None and block_cell(current) == cell and mine.scope == _scope(state)
+            and not mine_return.is_in_known_mine(state, current, recorded_only=True))
 
 
 def _pillar_exit(ex, state, st, cell, obstruction, known=()):
@@ -235,15 +455,36 @@ def _pillar_exit(ex, state, st, cell, obstruction, known=()):
     if limit < steps.MIN_PILLAR_RISE or not steps.pillar_threat_clear(st):
         return None
     known_exit = None
-    for dest in steps.pillar_landings(ex, cell, limit, sky_open=obstruction is None):
+    refreshed = set() if has_terrain_view(ex.client) else None
+    for dest in steps.pillar_landings(ex, cell, limit, sky_open=obstruction is None, state=state):
+        column = dest[::2]
+        force = refreshed is None or column not in refreshed
+        if refreshed is not None:
+            if force:
+                refreshed.add(column)
+            else:
+                card_hit("C-594", "搭柱同列更高落点复用天空快照，不强刷")
         try:
-            if _sky_obstruction(ex, dest) is None:
+            if _sky_obstruction(ex, dest, force=force) is None:
                 return dest
         except _MissingVoxels:
             pass
         if obstruction is not None and known_exit is None and dest in known:
             known_exit = dest
     return known_exit
+
+
+def _cut_pillar_exit(ex, state, cell, limit, stock, known):
+    for dest, cut_top in steps.cut_pillar_landings(
+            ex, cell, limit, stock, state=state, sky_open=lambda air: _open_cap_sky(ex, air, force=False)):
+        if dest in known:
+            return dest, cut_top
+        try:
+            if _sky_obstruction(ex, dest) is None:
+                return dest, cut_top
+        except _MissingVoxels:
+            pass
+    return None
 
 
 def _edge_footing(ex, st, cell, blocks):
@@ -266,12 +507,14 @@ def _edge_footing(ex, st, cell, blocks):
             and all(steps.clear(adjacent.get(p) or {}) for col in neighbors for p in (col, steps.above(col, 1))))
 
 
-def _confirm(state, mine, cell):
+def _confirm(state, mine, cell, *, gravity=False):
     # Keep one verified anchor for nearby slopes, not the previous ascent's exclusions.
     _MINES[state] = _Mine(mine.scope, surface=cell, temporary=mine.temporary)
     mine_return.rebase_mine_trails_at_exit(state, cell)
     mine_return._PICK_WAITS.pop(state, None)
     card_hit("C-105", "实测干燥落脚及露天，解除地下门控")
+    if gravity:
+        card_hit("C-769", "落地并复核露天，允许以干燥有底的砂砾为返表落点")
 
 
 def _remember_route(state, mine):
@@ -285,7 +528,13 @@ def _remember_route(state, mine):
     if shaft := memo.get_mine_shaft():
         x, y, z = shaft["entry"]
         dx, dz = shaft["heading"]
-        mine.known.update((x + i * dx, y - i, z + i * dz) for i in range(y - shaft["lowest_y"] + 1))
+        if not shaft.get("route"):
+            mine.known.update((x + i * dx, y - i, z + i * dz) for i in range(y - shaft["lowest_y"] + 1))
+        # Load the inner routes first so a shared junction points toward the shaft mouth.
+        for cells in (list(map(tuple, shaft.get("diamond_face", ()))),
+                      list(map(tuple, shaft.get("diamond_spine", ()))), saved_shaft_route(shaft)):
+            mine.known.update(cells)
+            mine.approaches.update((cell, back) for back, cell in pairwise(cells))
         mine.known.add(tuple(shaft["lowest_pos"]))
         mine.entries.add((x, z))
         mine.entries.update((a, c) for a, _, c in shaft.get("seal_cells", ()))
@@ -296,9 +545,9 @@ def _remember_route(state, mine):
     mine.reserved.update(mine.entries)
 
 
-def _worksites(ex, state, st, hard, mine):
+def _worksites(ex, state, st, hard, mine, *, for_bypass=False):
     return supply.Supply(ex, state, st, hard, mine.reserved, mine.failed_work,
-                         entries=mine.entries, approaches=mine.approaches)
+                         entries=mine.entries, approaches=mine.approaches, for_bypass=for_bypass)
 
 
 def _near_shaft(state, cell):
@@ -323,7 +572,7 @@ def _hold_changed(ex, state, st, cell, mine, hold):
     if hold.inventory != state.inventory:
         return True
     if hold.worksites:
-        station = _worksites(ex, state, st, hold.hard, mine)
+        station = _worksites(ex, state, st, hold.hard, mine, for_bypass=hold.for_bypass)
         work_changed = any(station.at(p, actual=p == cell) != job for p, job in hold.worksites.items())
         return work_changed and station.complete
     return False
@@ -332,13 +581,16 @@ def _hold_changed(ex, state, st, cell, mine, hold):
 def observe_surface_return(ex, state) -> None:
     """Read-only wake probe for a parked return or an in-place craft candidate."""
     st = state.st
+    mine = _mine(state)
+    # A refuge exit is positional evidence, not permission to act during danger or in water.
+    if mine and mine.refuge_entry_y is not None and not is_underground(state, ex=ex):
+        return
     if (cell := _rest_cell(st)) is None or not _overworld(state) or _danger(state, st):
         return
-    mine = _mine(state)
     if mine and _surface_exempt(mine, cell):
         return
+    unresolved = not is_underground(state)
     latched = mine and (mine.hint or mine.pending)
-    unresolved = not latched and not is_underground(state)
     if unresolved and not _near_shaft(state, cell):
         return
     if not unresolved and not latched and has_usable_pick(state):
@@ -356,7 +608,8 @@ def observe_surface_return(ex, state) -> None:
     if now < mine.next_probe and mine.probe_cell == cell:
         return
     mine.next_probe, mine.probe_cell = now + _PROBE_S, cell
-    if hold is not None and not hold.released and now < hold.retry_at:
+    timed_retry = hold is not None and (not hold.released or hold.retry_while_released)
+    if hold is not None and (timed_retry or hold.stalled_band is not None) and now < hold.retry_at:
         mine.next_probe = min(mine.next_probe, hold.retry_at)
     pillar_retry = False
     try:
@@ -371,9 +624,10 @@ def observe_surface_return(ex, state) -> None:
         if not steps.complete(stance, blocks):
             return
         footing = steps.footing(cell, blocks)
-        surface_footing = steps.footing(cell, blocks, surface=True)
+        surface_footing = _surface_footing(ex, cell, blocks)
         edge = not surface_footing and _edge_footing(ex, st, cell, blocks)
-        if (surface_footing or edge) and _sky_obstruction(ex, cell) is None:
+        under_rim = cell[::2] in mine.breach_rims and cell[1] < mine.breach_rims[cell[::2]]
+        if not under_rim and (surface_footing or edge) and _sky_obstruction(ex, cell) is None:
             fresh = state.refresh_status(ex.client, max_age_s=0)
             if (_rest_cell(fresh) != cell or mine.scope != _scope(state) or _danger(state, fresh)
                     or (edge and feet_pos(fresh) != feet_pos(st))):
@@ -381,7 +635,7 @@ def observe_surface_return(ex, state) -> None:
             if not edge:
                 state.refresh_inventory(ex.client)
             if edge or _pillar_exit(ex, state, fresh, cell, None) is None:
-                _confirm(state, mine, cell)
+                _confirm(state, mine, cell, gravity=surface_footing and steps._dry_gravity(blocks[stance[0]]))
                 if edge:
                     card_hit("C-517", "挂起探测核验边缘邻格承重和露天，解除地下门控")
                 return
@@ -403,13 +657,17 @@ def observe_surface_return(ex, state) -> None:
                 card_hit("C-539", "矿道边缘承重恢复，落点挂起提前解除")
             card_hit("C-517", "脚格恢复干燥承重，不等背包刷新即恢复返表")
             return
+        # A failed attempt may itself change the fingerprint or finish one tread over.
+        # Confirmed open sky can still release the hold above; do not re-dig this band yet.
+        if hold.stalled_band is not None and now < hold.retry_at and hold.stalled_band.contains(cell):
+            return
         state.invalidate_inventory()
         inv = state.refresh_inventory(ex.client)
         ready_inventory = not state.inventory_dirty and inv.get("ready") is not False and isinstance(inv.get("items"), list)
         if not ready_inventory:
             return
         changed = _hold_changed(ex, state, st, cell, mine, hold)
-        retry = (not hold.released and now >= hold.retry_at
+        retry = (timed_retry and now >= hold.retry_at
                  and (pillar_retry or hold.no_resupply or has_usable_pick(state)))
     except _MissingVoxels:
         return
@@ -419,9 +677,9 @@ def observe_surface_return(ex, state) -> None:
         return
     if (changed or retry) and mine.scope == _scope(state) and _rest_cell(state.st) == cell:
         mine.hold = None
+        if hold.released:
+            mine.pending = True
         if changed:
-            if hold.released:
-                mine.pending = True
             mine.retry_cell, mine.retry_count = None, 0
             mine.failed_work.clear()
             card_hit("C-105", "原路、工位或补给证据变化，恢复返表")
@@ -442,18 +700,41 @@ class _LandingUnavailable(Replan):
 
 
 class _Guard:
-    def __init__(self, ex, state):
+    def __init__(self, ex, state, *, breach_rims=None):
         self.ex, self.state = ex, state
         self.scope, self.hp, self.preempt = _scope(state), state.hp, ex._preempt_epoch
+        self.hurt_seq = state.last_hurt_seq
+        self.low_y: int | None = None
+        self.high_y: int | None = None
+        self.cut_tread = False
+        self.breach_rims = {} if breach_rims is None else breach_rims
+        self.landed_on_cap = False
 
-    def check(self):
-        st = self.state.refresh_status(self.ex.client, max_age_s=0)
-        hurt = self.state.hp < self.hp or self.state.get_recent_hurt(max_age_s=2.0)
-        if (self.scope[0][0] != "overworld" or self.scope != _scope(self.state) or _position(st) is None
-                or self.ex._preempt_epoch != self.preempt or hurt or _danger(self.state, st)):
+    def sky_open(self, air):
+        return _open_cap_sky(self.ex, air)
+
+    def check(self, *, interrupted_by_hurt=False):
+        state = self.state
+        st = state.refresh_status(self.ex.client, max_age_s=0)
+        hp = float(st.get("health", 20))
+        loss = self.hp - hp
+        hurt_seq = state.last_hurt_seq
+        recent_hurt = state.get_recent_hurt(max_age_s=steps.HURT_WINDOW_S)
+        hurt = loss > 0 or recent_hurt is not None or interrupted_by_hurt
+        unsafe = (self.scope[0][0] != "overworld" or self.scope != _scope(state) or _position(st) is None
+                  or self.ex._preempt_epoch != self.preempt or _unsafe(state, st))
+        # Status can show the 1 HP tick before /events sees it. An explicit hurt
+        # interruption needs both a matching event and a new loss, not an old tick.
+        starvation_tick = (hurt and not unsafe and steps.starving(st) and loss <= steps.STARVATION_TICK_LIMIT
+                           and (not interrupted_by_hurt or (loss > 0 and recent_hurt is not None
+                                                           and hurt_seq != self.hurt_seq))
+                           and (recent_hurt is None or steps.is_starvation_hurt(recent_hurt)))
+        if unsafe or (hurt and not starvation_tick):
             cause = "hurt" if hurt else "death" if st.get("alive") is False else "safety"
             raise Replan("返表遇险，交还安全调度") from ApiError("interrupted", cause, {"cause": cause})
-        self.hp = self.state.hp
+        if starvation_tick and loss > 0:
+            card_hit("C-925", "已核验饥饿小额扣血，更新返表血量基线并继续")
+        self.hp, self.hurt_seq = hp, hurt_seq
         return st
 
     def landing(self):
@@ -468,12 +749,53 @@ class _Guard:
             if not steps.footing(cell, blocks):
                 if _edge_footing(self.ex, st, cell, blocks):
                     card_hit("C-539", "落点中心悬空，已确认落地和干燥邻格承重，无需露天")
-                elif not (steps.footing(cell, blocks, surface=True) and _sky_obstruction(self.ex, cell) is None):
+                elif not _surface_footing(self.ex, cell, blocks, require_sky=True):
                     continue
+            self.landed_on_cap = steps._dry_gravity(blocks.get(steps.above(cell, -1), {}))
             if delay == extended_delay:
                 card_hit("C-452", "原采样窗后确认干燥承重落脚，继续返表")
+            if self.low_y is None or cell[1] < self.low_y:
+                self.low_y = cell[1]
+            if self.high_y is None or cell[1] > self.high_y:
+                self.high_y = cell[1]
             return st, cell
         raise _LandingUnavailable("返表落点不稳：未确认干燥承重脚格")
+
+    def recover_landing(self):
+        """After landing checks fail, try one flat escape without reusing the old route."""
+        st = self.check()
+        if (cell := _rest_cell(st)) is None:
+            return None
+        x, y, z = cell
+        neighbors = [(x + dx, y, z + dz) for dx, dz in steps.CARDINALS]
+        blocks = steps.read(self.ex, [p for col in (cell, *neighbors) for p in steps.stance_cells(col)], force=True)
+        if steps.footing(cell, blocks):
+            return True
+        # A grounded pose on an observed dry block outside the mine whitelist is
+        # enough to step off, but not to start cutting. Never step from unknown support.
+        if not steps.footing(cell, blocks, surface=True):
+            return None
+        footprint = nav_control._sweep(feet_pos(st))
+        for dest in neighbors:
+            lane = {cell[::2], dest[::2]}
+            if (footprint <= lane and steps.footing(dest, blocks)
+                    and not cell_action_blocked(self.state, "move_to", dest)):
+                break
+        else:
+            return None
+        point = steps.center(dest)
+
+        def move():
+            fresh = self.state.st  # guard.flow rechecked before entering the action.
+            if _rest_cell(fresh) != cell or not nav_control._sweep(feet_pos(fresh)) <= lane:
+                raise _LandingUnavailable("返表落点不稳：平移前脚格变化")
+            card_hit("C-640", "矿道脚下不在承重名单，平移至已核验干燥邻格")
+            return self.ex.move_to(pos=list(point), rng=0, timeout=4, retries=0, stop_on=steps.exit_stop_on(self.state))
+
+        yield from self.flow(steps.action(
+            "move_to", move, point, state=self.state, reason="mine_exit_landing_recovery"))
+        return (_rest_cell(self.state.st) == dest
+                and steps.footing(dest, steps.read(self.ex, steps.stance_cells(dest), force=True)))
 
     def flow(self, flow):
         with closing(flow):
@@ -483,10 +805,15 @@ class _Guard:
                     record = next(flow)
                 except StopIteration as done:
                     return done.value
+                if (not self.cut_tread and record.get("op") == "dig"
+                        and record.get("reason") in ("mine_surface_tread", "mine_exit_last_link")
+                        and (dug := bare((record.get("result") or {}).get("dug"))) and dug not in AIR):
+                    self.cut_tread = True
                 yield record
-                if cause := (record.get("result") or {}).get("interrupted_by"):
+                cause = (record.get("result") or {}).get("interrupted_by")
+                if cause and cause != "hurt":
                     raise Replan("返表动作被抢占") from ApiError("interrupted", str(cause), {"cause": cause})
-                self.check()
+                self.check(interrupted_by_hurt=cause == "hurt")
 
 
 def pack_mine_table(ex, state, table):
@@ -510,7 +837,8 @@ def pack_mine_table(ex, state, table):
             or not supply._reachable(ex, st, table, blocks)):
         return False
     dug = yield from guard.flow(steps.action("dig", lambda: ex.dig(
-        list(table), collect=True, stop_on=steps.STOP_ON, retries=0), table, reason="pack_mine_table"))
+        list(table), collect=True, stop_on=steps.exit_stop_on(state), retries=0), table,
+        state=state, reason="pack_mine_table"))
     if not dug or not steps.clear(steps.read(ex, (table,))[table]):
         return False
     memo_for(state).remove_station("crafting_table", table, dimension=state.world_scope()[0])
@@ -542,22 +870,62 @@ class _KnownRoute:
         if target[1] <= origin[1] or sum(abs(origin[i] - target[i]) for i in (0, 2)) <= 1:
             raise _UseShortTread
         try:
-            return self.guard.ex.move_to(pos=pos, rng=rng, timeout=min(timeout, 10), stop_on=steps.STOP_ON, **kwargs)
+            kwargs.setdefault("retries", 0)
+            return attempt_cell_action(self.guard.state, "move_to", target, lambda: self.guard.ex.move_to(
+                pos=pos, rng=rng, timeout=min(timeout, 10), stop_on=steps.exit_stop_on(self.guard.state), **kwargs))
         except (ApiError, Replan) as err:
             if failure(err)[0] not in steps.MOVE_ERRORS or mine_return._is_preemption(err):
                 raise
             raise Replan(str(err)) from ApiError("path_not_found", str(err))
 
 
+def _follow_checkpoint(guard, mine, cell):
+    """Follow a saved flat approach only when it leads to a recorded ascent."""
+    path = []
+    seen = {cell}
+    back = cell
+    while ((dest := mine.approaches.get(back)) is not None and dest in mine.known
+           and dest not in seen and mine_return._stair_edge(dest, back)):
+        path.append(dest)
+        seen.add(dest)
+        back = dest
+    if back[1] <= cell[1]:
+        return None
+
+    ex, state = guard.ex, guard.state
+    st, current = guard.landing()
+    for index, dest in enumerate(path):
+        if current != cell or st.get("in_vehicle") or cell_action_blocked(state, "move_to", dest):
+            break
+        checks = steps._transition(cell, dest)
+        if not steps._open_transition(cell, dest, steps.read(ex, checks)):
+            break
+        point = steps.center(dest)
+        moved = yield from guard.flow(steps.action("move_to", lambda: ex.move_to(
+            pos=list(point), rng=0, timeout=4, retries=0, stop_on=steps.exit_stop_on(state)),
+            point, state=state, reason="return_checkpoint_shaft"))
+        st, current = guard.landing()
+        if not moved or current != dest:
+            break
+        if index == 0:
+            card_hit("C-1006", "内存矿道为空，沿检查点保存的矿道确认一步返表落点")
+        mine.walked.add(current)
+        cell = current
+    return st, current
+
+
 def _follow_known(guard, mine, cell, *, resuming):
+    if mine.approaches and next(mine_return.recorded_mine_waypoints(guard.state), None) is None:
+        if (landing := (yield from _follow_checkpoint(guard, mine, cell))) is not None:
+            return landing
     adapter = _KnownRoute(guard, resuming=resuming)
     try:
         with closing(guard.flow(mine_return.return_to_surface_from_mine(
                 adapter, guard.state, max_climb_steps=0))) as flow:
             for record in flow:
                 yield record
-                if cause := (record.get("result") or {}).get("interrupted_by"):
-                    raise Replan("沿原路返表被抢占") from ApiError("interrupted", str(cause), {"cause": cause})
+                if (record.get("result") or {}).get("interrupted_by"):
+                    continue  # Let guard.flow check the receipt; a partial move is not a verified waypoint.
                 current = guard.landing()[1]
                 if record.get("error_code") or current[1] <= cell[1]:
                     break
@@ -595,15 +963,21 @@ def surface_return_hold(state) -> EnvBlocked | None:
     return None
 
 
-def _park(mine, hold):
+def _park(mine, hold, *, retry_from=None):
     hold.parked_at = monotonic()
-    if not hold.landing and hold.cell == mine.retry_cell:
+    # An ordinary retry still counts if it climbed to a new cell but found no exit there.
+    if not hold.landing and (hold.cell == mine.retry_cell
+                             or (not hold.safety_return and retry_from == mine.retry_cell)):
         hold.retry_count = mine.retry_count
     mine.hold, mine.next_probe = hold, hold.parked_at + _PROBE_S
     mine.probe_cell = hold.cell
     if hold.released:
         mine.pending, mine.hint = False, True
-        if hold.no_route_with_pick:
+        if hold.stalled_band is not None:
+            card_hit("C-718", "同片短阶两次开挖未净升，暂缓返表并释放地下调度")
+        elif hold.retry_while_released or (hold.retry_count and hold.cell != mine.retry_cell):
+            card_hit("C-1002", "第二次返表仍无安全退路，退避期间放行地下作业")
+        elif hold.no_route_with_pick:
             card_hit("C-552", "余镐够用但同格重探无安全退路，放行地下调度")
         else:
             card_hit("C-474", "同格二次无补镐条件，释放调度，等待实证变化再返表")
@@ -618,6 +992,7 @@ class ReturnToSurface(Skill):
     verified = "live"
     goal = "mine_exit_route"
     cooldown_s = 1.0
+    safety_return = False  # Set by the planner for a safety-critical ascent, not a model argument.
 
     @classmethod
     def blocked(cls, state):
@@ -641,23 +1016,52 @@ class ReturnToSurface(Skill):
             mine.hold = None
         _clear_surface(mine)
         mine.pending = True
-        guard = _Guard(ex, state)
+        guard = _Guard(ex, state, breach_rims=mine.breach_rims)
         try:
-            yield from self._ascend(guard, mine, resuming=resuming)
+            try:
+                yield from self._ascend(guard, mine, resuming=resuming)
+            except _LandingUnavailable:
+                recovered = yield from guard.recover_landing()
+                if recovered is None:
+                    recovered = yield from guard.flow(secure_footing(ex, state))
+                if not recovered:
+                    raise
+                # Old plans may depend on the rejected foothold. Observe from scratch.
+                yield from self._ascend(guard, mine, resuming=True)
         except _LandingUnavailable as err:
             _park(mine, _Hold(_rest_cell(state.st), str(err), landing=True))
 
     def _ascend(self, guard, mine, *, resuming):
         ex, state = guard.ex, guard.state
+        previous_stall, mine.last_stalled_band = mine.last_stalled_band, None
         st, cell = guard.landing()
+        start_cell = cell
+        start_y = cell[1]
         state.refresh_inventory(ex.client)
         _remember_route(state, mine)  # The legacy helper may prune return waypoints on failure.
         tried_known = False
         repairs = 0
         relocated = set()
         tried_pillars = set()
+        tried_cut_pillars = set()
         allow_batch = True
-        for _ in range(_ASCENT_STEP_BUDGET):
+        max_y = cell[1]
+        used = stalled = 0
+
+        def steps_left():
+            return min(_MAX_ASCENT_STEPS - used, _ASCENT_STEP_BUDGET - stalled)
+
+        def count_treads(landing, count=1):
+            nonlocal used, stalled, max_y
+            if used <= _ASCENT_STEP_BUDGET < used + count:
+                card_hit("C-616", "净爬升重置停滞预算，本趟继续超过原 48 步")
+            used += count
+            if landing[1] > max_y:
+                max_y, stalled = landing[1], 0
+            else:
+                stalled += count
+
+        while True:
             mine.walked.add(cell)
             mine.reserved.add((cell[0], cell[2]))
             obstruction = _sky_obstruction(ex, cell)
@@ -671,36 +1075,66 @@ class ReturnToSurface(Skill):
                     st, current = yield from _follow_known(guard, mine, cell, resuming=resuming)
                 if current != cell:
                     cell = current
+                    count_treads(cell)
                     continue
             column = cell[::2]
             if column not in tried_pillars and (dest := _pillar_exit(ex, state, st, cell, obstruction, mine.known)):
+                if not steps_left():
+                    break
                 tried_pillars.add(column)
                 st, actual = yield from steps.execute_pillar(guard, cell, dest)
                 if actual != cell:
                     cell = actual
+                    count_treads(cell)
                     continue
-            if obstruction is None and column not in tried_pillars:
+            under_rim = column in mine.breach_rims and cell[1] < mine.breach_rims[column]
+            if obstruction is None and column not in tried_pillars and not under_rim:
                 st, landed = guard.landing()
                 if landed != cell:
                     cell = landed
+                    if not steps_left():
+                        break
+                    count_treads(cell)
                     continue
-                _confirm(state, mine, cell)
+                _confirm(state, mine, cell, gravity=guard.landed_on_cap)
                 yield rec("surface_confirmed", pos=list(cell))
                 return
-            search = steps.StepSearch(ex, mine.known, mine.walked, mine.failed_steps, mine.reserved, total_placeable(state))
+            if not steps_left():
+                break
+            search = steps.StepSearch(
+                ex, mine.known, mine.walked, mine.failed_steps, mine.reserved, total_placeable(state), state=state,
+                sky_open=lambda air: _open_cap_sky(ex, air, force=False),
+            )
             if obstruction is not None:
                 search.read((obstruction,))
             route, job, batched = search.open_route(cell, batch=allow_batch)
             allow_batch = True
-            if batched:
+            if batched and len(route) <= steps_left():
                 st, cell = yield from steps.execute_run(guard, cell, route)
+                count_treads(cell, len(route))
                 # A failed batch is not evidence that the component treads fail.
                 # Replan one individual tread from the observed landing.
                 allow_batch = cell == route[-1].dest
                 continue
+            if not route and obstruction is not None and column not in tried_cut_pillars:
+                tried_cut_pillars.add(column)
+                stock = steps.pick_stock(state)
+                limit = steps.cut_pillar_limit(state, cell, stock)
+                if (limit >= steps.MIN_PILLAR_RISE and not state.inventory_dirty
+                        and steps.pillar_threat_clear(st)
+                        and not (mine.known and search.open_route(cell, reconnect=True)[0])
+                        and (pillar := _cut_pillar_exit(ex, state, cell, limit, stock, mine.known))):
+                    dest, cut_top = pillar
+                    if dest[1] - cell[1] < steps.CUT_PILLAR_MIN_RISE:
+                        card_hit("C-769", "已验证浅表砂砾台沿，允许较短破顶垫柱")
+                    tried_pillars.add(column)
+                    st, cell = yield from steps.execute_pillar(guard, cell, dest, cut_top=cut_top)
+                    # Rebuild StepSearch even on a same-cell failure: the roof may have changed.
+                    continue
             station = None
             hard = ()
             need_pick = False
+            for_bypass = False
             reserve = steps.PICK_RESERVE
             last_link = False
             if not route:
@@ -731,21 +1165,48 @@ class ReturnToSurface(Skill):
                     elif stock and len(relocated) < _RELOCATION_LIMIT:
                         route = search.relocate_for_stairs(cell, stock, relocated, min_y=cell[1] - 2)
                         if route:
-                            relocated.add(route[-2].dest)
                             card_hit("C-105", "死角沿干燥短路换柱后开新阶")
-                        elif not need_pick:
-                            route = search.bypass_for_stairs(cell, stock, relocated)
-                            if route:
-                                relocated.add(route[-2].dest)
+                        elif not need_pick or steps.has_exit_pick(stock, ()):
+                            route = search.bypass_for_stairs(
+                                cell, stock, relocated, entries=mine.entries,
+                                extended_hops=0 if state.inventory_dirty else steps_left() - 1,
+                            )
+                            if route and route[-1].level_escape:
+                                if breach := search.surface_breach(cell, stock):
+                                    route = breach
+                                else:
+                                    card_hit("C-616", "八格内无可登阶，沿已验干燥平巷换柱脱顶")
+                            elif route:
                                 card_hit("C-552", "无干燥回连，平挖换到可登阶的干燥柱")
+                                if len(route) > 4:
+                                    card_hit("C-616", "平绕超过原三格探测范围后接上新阶")
+                        if len(route) > 1:
+                            endpoint = route[-1] if route[-1].level_escape else route[-2]
+                            relocated.add(endpoint.dest)
+                            if len(relocated) == 4:
+                                card_hit("C-616", "继续第四次干燥换柱")
+                if not route and job is None:
+                    route = search.surface_breach(cell, stock)
+                if (not route and job is None and not need_pick and not hard
+                        and len(relocated) < _RELOCATION_LIMIT and not steps.has_bypass_pick_budget(stock)):
+                    # A pick that covers one tread can still be too worn to cut a whole bypass.
+                    need_pick = for_bypass = True
+                    if repairs < _REPAIR_LIMIT:
+                        station = _worksites(ex, state, st, hard, mine, for_bypass=True)
+                        job = station.at(cell, actual=True)
+                        if job is None and station.item:
+                            route, job, _ = search.open_route(cell, reconnect=True, worksite=station.at)
                 if not route and job is None and station and not mine.last_link_used:
                     route, job = _last_link(ex, search, cell, candidates, station)
                     if route:
                         mine.last_link_used = last_link = True
             route_start = cell
             for step in route:
+                if not steps_left():
+                    break
                 origin = cell
                 if not search.allows(origin, step):
+                    count_treads(origin)
                     job = None
                     break
                 if step.dest[1] > origin[1] and not (step.cuts or step.pad):
@@ -757,6 +1218,7 @@ class ReturnToSurface(Skill):
                 except _LandingUnavailable:
                     steps.remember_failure(ex, origin, step, mine.failed_steps)
                     raise
+                count_treads(actual)
                 if reason is None and actual == cell == step.dest:
                     mine.walked.add(cell)
                     mine.approaches[cell] = origin
@@ -768,18 +1230,22 @@ class ReturnToSurface(Skill):
                 yield rec("mine_tread_failed", origin=list(origin), target=list(step.dest), pos=list(cell),
                           reason=reason or "短阶未落到目标格")
                 break
-            if job is not None:
+            if job is not None and steps_left():
                 if route and hard and not last_link:
                     visited = (route_start, *(step.dest for step in route[:-1]))
                     mine.return_trip = cell, tuple(steps.Step(p) for p in reversed(visited)), hard
                 state.invalidate_inventory()
                 state.refresh_inventory(ex.client)
                 if station.covered():
+                    if not route:
+                        count_treads(cell)
                     card_hit("C-105", "到工位复核已有够用镐，略过合成")
                     continue
                 repairs += 1
                 try:
                     yield from supply.craft_pick(guard, cell, job, station, mine.temporary)
+                    if for_bypass and station.item == "stone_pickaxe":
+                        card_hit("C-889", "常规短阶和平绕均不可用时补造石镐，重新搜索平绕")
                     card_hit("C-105", "到达安全工位并确认替换镐入包")
                 except (ApiError, Replan) as err:
                     if (job.table in mine.temporary or mine_return._is_preemption(err)
@@ -788,6 +1254,8 @@ class ReturnToSurface(Skill):
                     mine.failed_work.add((cell, job))
                     yield rec("mine_exit_supply_failed", pos=list(cell), reason=str(err))
                 st, cell = guard.landing()
+                if not route:
+                    count_treads(cell)
             if route or job is not None:
                 continue
             work = "无需补镐" if not need_pick else "无已核验可用工位" if station else "已用完本轮补镐预算"
@@ -795,8 +1263,18 @@ class ReturnToSurface(Skill):
             reason = f"矿道返表受阻：无安全回连或可登短阶；工位：{work}；余镐：{remaining or '无'}（硬块 {len(hard)}）"
             observed = not state.inventory_dirty and steps.complete(search.blocks, search.blocks)
             no_resupply = observed and station is not None and station.complete and not station.can_place
+            stalled_band = None
+            if (guard.cut_tread and cell[1] <= start_y and guard.low_y is not None and guard.high_y is not None
+                    and guard.high_y - guard.low_y <= _STALL_MAX_Y_SPAN):
+                band = _TreadBand(cell, guard.low_y, guard.high_y)
+                stalled_band = band.join(previous_stall) if previous_stall is not None else None
+                mine.last_stalled_band = stalled_band or band
+                if stalled_band is not None:
+                    reason += "；同片短阶往返未净升，暂缓返表"
             _park(mine, _Hold(cell, reason, {p: steps.fingerprint(b) for p, b in search.blocks.items()},
                               state.inventory, hard, station.checked if station else {},
                               failed_open=search.failed_open, no_resupply=no_resupply,
-                              no_route_with_pick=observed and not need_pick))
+                              no_route_with_pick=observed and not need_pick, stalled_band=stalled_band,
+                              cell_retry_at=next_cell_retry(state, search.blocks), for_bypass=for_bypass,
+                              safety_return=self.safety_return), retry_from=start_cell)
         raise Replan("地下矿道尚未返表，从已核验落点继续")

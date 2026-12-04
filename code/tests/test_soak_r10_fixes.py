@@ -58,8 +58,9 @@ class TestSoakR10Fixes(unittest.TestCase):
             "dimension": "overworld",
             "ready": True,
             "alive": True,
+            "on_ground": True,
             "health": 18.0,
-            "food": 17.0,
+            "food": 20.0,
             "is_day": True,
             "nearest_hostile": None,
         })

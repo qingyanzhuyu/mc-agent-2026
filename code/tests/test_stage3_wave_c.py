@@ -1792,7 +1792,8 @@ class WaveCLedgerAndContractTests(_WaveCTestBase):
                     self.assertEqual(goal.score, ADVANCEMENT_SCORES_V2[adv])
 
     def test_rank_actionable_goals_3way_shared_subgraph_amortization_for_prep_ominous_bottle(self) -> None:
-        st = _state_with(items=[])
+        st = _state_with(items=[{"name": "iron_pickaxe", "count": 1}])
+        st.set_status({**st.st, "armor_points": 6})
         from mcagent.skills.world_memo import memo_for
         memo = memo_for(st)
         memo.record_landmark("village", [10, 64, 10], dimension="overworld")

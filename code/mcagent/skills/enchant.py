@@ -4,14 +4,22 @@ from __future__ import annotations
 import math
 from collections import Counter
 from dataclasses import dataclass
+from time import sleep
 
+from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, failure, rec
+from .batch_dig import FAST_DIG_REACH
 from .encounter import _completed, _retreat_clear
 from .field import (
-    _cell, _grounded, _observed_block, _standable_cell, equip_item, move_local, place_block, scan_blocks,
+    LocalMoveMiss, _cell, _drop_landing, _grounded, _observed_block, _standable_cell, collect_drops,
+    equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
+from .food_forage import _dig_forage
 from .items import bare
+from .landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome
+from .nav import NavRouteBlocked
+from .night_shelter import _dry_shore_route
 from .recipes import RECIPES, craft_recipe
 from .registry import register
 from .sightline import STATION_EYE_REACH, can_reach_block
@@ -27,6 +35,8 @@ _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _NEAR_RADIUS = 8
 _NEAR_LIMIT = 5
 _REACH = STATION_EYE_REACH
+_CANE_RADIUS = 24
+_BOOK_LANDMARKS = ("village", "trial_chambers")
 _ENCHANTABLE = frozenset({"bow", "crossbow", "fishing_rod", "trident", "mace"})
 _GEAR_SUFFIXES = ("_sword", "_pickaxe", "_axe", "_shovel", "_hoe", "_helmet", "_chestplate", "_leggings", "_boots")
 _CURSES = frozenset({"binding_curse", "vanishing_curse"})
@@ -447,22 +457,140 @@ def disenchant_book_at_grindstone(ex, state, needed=1):
     return gained
 
 
-def acquire_books_without_sugarcane(ex, state, needed=1):
-    """无甘蔗补书总调度：先采挖近场书架，仍不足再尝试砂轮祛魔无诅咒附魔书。"""
+def _cane_reachable(ex, status, pos):
+    return can_reach_block(ex, status, pos, reach=FAST_DIG_REACH, reject_waterlogged=True)
+
+
+def _move_on_dry_shore(ex, state, status, dest, *, max_distance, require_move=False):
+    origin, target = _cell(status["pos"]), _cell(dest)
+    if math.dist(status["pos"], dest) > max_distance:
+        return False
+    if not _dry_shore_route(ex, state, origin, target, status["dimension"]):
+        return False
+    try:
+        yield from move_local(
+            ex, state, dest, rng=0, max_distance=max_distance, retries=0, stop_on=("hurt", "death"),
+            require_move=require_move,
+        )
+    except LocalMoveMiss:
+        return False
+    return True
+
+
+def _approach_cane(ex, state, status, pos):
+    if _cane_reachable(ex, status, pos):
+        return True
+    y = _cell(status["pos"])[1]
+    x, _, z = pos
+    for dy in (0, -1, 1):
+        for dx, dz in _ADJACENT:
+            stand = (x + dx, y + dy, z + dz)
+            feet = (stand[0] + 0.5, stand[1], stand[2] + 0.5)
+            if not _standable_cell(ex, stand) or not _cane_reachable(ex, {"pos": feet}, pos):
+                continue
+            if (yield from _move_on_dry_shore(ex, state, status, feet, max_distance=_CANE_RADIUS + 2)):
+                return _cane_reachable(ex, _site_state(ex, state), pos)
+            # A missed approach may have moved the player; recheck before any next candidate.
+            status = _site_state(ex, state)
+    return False
+
+
+def _harvest_sugar_cane_for_book(ex, state, needed_cane=3):
+    """Cut observed upper stalks first and collect only along confirmed dry ground."""
+    if not state.count("leather") or state.count("sugar_cane") >= needed_cane:
+        return
+    scan = scan_blocks(ex, state, ("sugar_cane",), radius=_CANE_RADIUS, limit=12, verify=False)
+    if not scan["ready"]:
+        raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描甘蔗")
+
+    def walk_to_drop(drop):
+        st = _site_state(ex, state)
+        dest = drop if _standable_cell(ex, drop) else _drop_landing(ex, drop, names=None, dimension=st["dimension"])
+        if dest is not None:
+            yield from _move_on_dry_shore(ex, state, st, dest, max_distance=4, require_move=True)
+
+    for block in sorted(scan["blocks"], key=lambda row: -row["pos"][1]):
+        short = needed_cane - state.count("sugar_cane")
+        if short <= 0:
+            return
+        pos = tuple(block["pos"])
+        if not (yield from _approach_cane(ex, state, _site_state(ex, state), pos)):
+            continue
+        if bare(_observed_block(ex, pos, force=True).get("name")) != "sugar_cane":
+            continue
+        card_hit("C-897", "从已确认的干岸采甘蔗补书，不让挖掘追拾掉落物")
+        if not (yield from _dig_forage(ex, list(pos), collect=False)):
+            continue
+        # Wait out the pickup delay without letting /dig pathfind to a wet drop.
+        sleep(0.5)
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        short = needed_cane - state.count("sugar_cane")
+        if short <= 0:
+            return
+        drops = scan_entities(ex, state, "item", radius=4)
+        if not drops["ready"]:
+            raise Replan("世界实体加载尚未就绪（not_ready），暂无法拾取甘蔗")
+        yield from collect_drops(
+            ex, state, "sugar_cane", count=short, max_targets=3, observed=drops["entities"], walk_to_drop=walk_to_drop,
+        )
+
+
+def acquire_books_without_sugarcane(ex, state, needed=1, memo_nav=True):
+    """先试近场现成书，再补齐造纸材料，最后到地标复扫书架。"""
     state.refresh_inventory(ex.client)
     if needed <= 0 or state.count("book") >= needed:
         return 0
     gained = yield from mine_bookshelf_for_books(ex, state, needed=needed)
     if state.count("book") < needed and _disenchantable_book(state.inventory) is not None:
         gained += yield from disenchant_book_at_grindstone(ex, state, needed=needed)
+    missing = needed - state.count("book")
+    if missing <= 0:
+        return gained
+
+    leather = state.count("leather")
+    paper = state.count("paper")
+    cane_needed = 3 * ((3 * min(missing, leather) - paper + 2) // 3)
+    if leather and cane_needed > state.count("sugar_cane"):
+        yield from _harvest_sugar_cane_for_book(ex, state, needed_cane=cane_needed)
+
+    # Already collected farm inputs are crafted by the caller's existing recipe plan.
+    craftable_books = min(leather, paper // 3 + state.count("sugar_cane") // 3)
+    if memo_nav and craftable_books < missing:
+        try:
+            arrived = yield from goto_known_landmark_or_biome(
+                ex, state, _BOOK_LANDMARKS, max_distance=96.0, allow_excavate=False,
+            )
+        except (LandmarkRouteBlocked, NavRouteBlocked):
+            return gained
+        except EnvBlocked as exc:
+            if exc.missing_predicate.startswith("buried_access:"):
+                return gained
+            raise
+        if arrived:
+            card_hit("C-897", "已到达村庄或试炼密室地标，复扫近场书架补书")
+            gained += yield from mine_bookshelf_for_books(ex, state, needed=needed)
     return gained
 
 
-def _enchant_crafts(state, item):
-    requirements = {_STATION: 1}
+def _enchant_input(state):
+    item = _enchantable(state.inventory)
+    if item is not None:
+        return item
+    if state.count("leather") >= 1 and (state.count("paper") >= 3 or state.count("sugar_cane") >= 3):
+        return "book"
+    return None
+
+
+def _enchant_crafts(state, item, *, make_station=True):
+    requirements = {_STATION: 1} if make_station else {}
     if item == "book":
         requirements["book"] = 1
     return _craft_plan(state, requirements, {_STATION, "book", "paper"})
+
+
+def _can_supply_table(state):
+    return state.count(_STATION) >= 1 or (state.count("diamond") >= 2 and state.count("obsidian") >= 4)
 
 
 @register
@@ -476,7 +604,7 @@ class EnchantItem(Skill):
     def blocked(cls, state):
         if _enchanted_in_bag(state.inventory):
             return ""
-        if not _enchantable(state.inventory):
+        if _enchant_input(state) is None and not _can_supply_table(state):
             return "缺少未附魔的书或装备"
         if state.count("lapis_lazuli") < 1:
             return "缺少青金石"
@@ -486,17 +614,15 @@ class EnchantItem(Skill):
 
     @classmethod
     def material_plan(cls, args, state) -> tuple[tuple[str, int, str], ...]:
-        item = _enchantable(state.inventory)
-        if not item or _enchanted_in_bag(state.inventory) or cls.blocked(state):
+        if _enchanted_in_bag(state.inventory) or cls.blocked(state):
             return ()
+        item = _enchant_input(state) or "book"
         lapis = min(3, state.count("lapis_lazuli"), state.snapshot()["xp_level"])
-        result = ((item, 1, "consume" if item == "book" else "borrow"), ("lapis_lazuli", lapis, "consume"))
-        craft = _enchant_crafts(state, item)
-        if craft.missing:
-            return result
-        # 计划需要一件作为附魔输入；配方结果已包含原有普通书的同一份预留。
-        consumables = tuple(entry for entry in result if entry[0] != "book")
-        return consumables + craft.consumed
+        consumables = (("lapis_lazuli", lapis, "consume"),)
+        if item != "book":
+            consumables += ((item, 1, "borrow"),)
+        # Reserve stock already held, not the books or cane this run must find in the field.
+        return consumables + _enchant_crafts(state, item, make_station=_can_supply_table(state)).consumed
 
     def run(self, ex, state):
         if _completed(ex, _ADVANCEMENT):
@@ -512,7 +638,7 @@ class EnchantItem(Skill):
                 and state.count("lapis_lazuli") >= 1
                 and (state.snapshot().get("xp_level") or 0) >= 1
                 and state.count("book") == 0
-                and (state.count(_STATION) >= 1 or (state.count("diamond") >= 2 and state.count("obsidian") >= 4))
+                and _can_supply_table(state)
             )
             if not can_disenchant_for_book:
                 yield rec("enchantment_evidence", None, held_product=True, advancement_confirmed=False)
@@ -520,7 +646,7 @@ class EnchantItem(Skill):
         _site_state(ex, state)
         if reason := self.blocked(state):
             raise Replan(reason)
-        item = _enchantable(inventory)
+        item = _enchant_input(state)
         if item is None:
             if (_disenchantable_book(inventory) is not None
                     and state.count("lapis_lazuli") >= 1
@@ -528,11 +654,10 @@ class EnchantItem(Skill):
                 yield from disenchant_book_at_grindstone(ex, state, needed=1)
                 inventory = state.refresh_inventory(ex.client)
                 item = _enchantable(inventory)
-            if item is None:
-                if _enchanted_in_bag(inventory):
-                    yield rec("enchantment_evidence", None, held_product=True, advancement_confirmed=False)
-                    return
-                raise Replan("缺少未附魔的书或装备")
+            if item is None and _enchanted_in_bag(inventory):
+                yield rec("enchantment_evidence", None, held_product=True, advancement_confirmed=False)
+                return
+            item = item or "book"  # A bookshelf can supply both the recipe and the enchantment input.
         newly_placed_table = False
         candidates = _nearby_blocks(ex, state, (_STATION,))
         pos = None
@@ -558,23 +683,29 @@ class EnchantItem(Skill):
                             break
                     if pos is not None:
                         break
+        craft = _enchant_crafts(state, item, make_station=pos is None)
         if pos is None:
-            craft = _enchant_crafts(state, item)
+            # Farm materials already in the bag take precedence over field book sources.
             books_needed = (1 if state.count(_STATION) == 0 else 0) + (1 if item == "book" else 0)
-            if (state.count("book") < books_needed
-                    and state.count(_STATION) == 0
-                    and state.count("diamond") >= 2
-                    and state.count("obsidian") >= 4):
+            if craft.missing and state.count("book") < books_needed and _can_supply_table(state):
                 yield from acquire_books_without_sugarcane(ex, state, needed=books_needed)
                 inventory = state.refresh_inventory(ex.client)
                 item = _enchantable(inventory) or item
                 craft = _enchant_crafts(state, item)
-            sites = _placement_sites(ex, state)
-            if craft.missing or not sites:
+            if craft.missing or not _placement_sites(ex, state):
                 raise EnvBlocked("8 格内未确认可达附魔台，需安全落点和足够配方材料",
                                  missing_predicate="station_ready:enchanting_table",
                                  searched_volume="半径 8 格 5 个附魔台候选及四邻落点", wake_on="chunk_moved")
+        if craft.steps or craft.missing:
+            if not craft.missing and any(product == "book" for product, _ in craft.steps):
+                card_hit("C-623", "用背包纸或甘蔗和皮革合成附魔用书")
+            stand = state.pos if pos is not None else None
             yield from craft.run(ex, state)
+            if pos is not None:
+                if not _face_reachable(ex, _site_state(ex, state), pos):
+                    yield from move_local(ex, state, stand, max_distance=20)
+                pos = yield from _approach_block(ex, state, (pos, _STATION, None))
+        if pos is None:
             # 合成可能走向工作台，放置候选须重新观察。
             sites = _placement_sites(ex, state)
             if not sites:

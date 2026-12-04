@@ -8,29 +8,37 @@ import time
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
-from .base import Param, Skill, rec
-from .encounter import _ARROWS, shoot_projectile, verify_shot_lane
+from .base import Param, Skill, failure, rec
+from .buried_landmark import filter_buried_hits
+from .combat_control import entity_dead, world_stamp
+from .deep_dark import AVOID_GOAL, SENSORS, entry_block as deep_dark_entry_block, underground_trip
+from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .field import (
-    _NEW_MINE_SUPPORT, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell, _state_dim,
-    collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
+    LocalMoveMiss, _NEW_MINE_SUPPORT, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell,
+    _state_dim, _support_cells,
+    approach_move_limit, collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import ensure_plank_fuel, lease_book_for
 from .interaction import _clear_posture, use_item_on
-from .items import AIR, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
+from .items import AIR, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome
-from .mine_return import ensure_crafting_table_ready
+from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
+from .nav import overlaps_player_aabb
+from .night_shelter import is_night_pickaxe_window, safe_for_night_work
 from .observations import completed_advancements, observation_state, observe_block, refresh_inventory
+from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_status, iron_pick_stock_covered
 from .reach_check import move_or_fallback
-from .recipes import craft_recipe
+from .recipes import RECIPES, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
-    block_center, can_reach_block, eye_to_block_dist, eye_to_point_dist,
+    block_center, can_reach_block, eye_pos, eye_to_block_dist, eye_to_point_dist, feet_pos, ray_clear_to_point,
 )
+from .surface_return import is_underground
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
-from .world_memo import SIGN_BLOCKS, memo_for
+from .world_memo import PUMPKIN_BLOCKS, SIGN_BLOCKS, memo_for
 from .workstations import find_known_station, reclaim_field_station
 
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -49,13 +57,23 @@ _LOG_TO_PLANK = {
 _LOG_ITEMS = tuple(_LOG_TO_PLANK.keys())
 _PLANK_ITEMS = tuple(dict.fromkeys((*_LOG_TO_PLANK.values(), "bamboo_planks")))
 _SIGN_RADIUS = 8
+_CAMPFIRES = ("campfire", "soul_campfire")
+_NEST_SMOKE_DEPTH = 5
+_NEST_SURFACE_COVER = frozenset({
+    "dirt", "grass_block", "podzol", "coarse_dirt", "moss_block", "mud", "sand", "gravel",
+})
+_NEST_PAD_ITEMS = tuple(dict.fromkeys((*PLACEABLE_BLOCKS, *_PLANK_ITEMS)))
+_NEST_PAD_BUDGET = 2
+_NEST_FIRE_COOLDOWN_S = 600.0
+_NEST_RESCAN_S = 60.0
 _UNWAXED_COPPER = ("copper_block", "exposed_copper", "weathered_copper", "oxidized_copper", "cut_copper",
                    "exposed_cut_copper", "weathered_cut_copper", "oxidized_cut_copper", "chiseled_copper", "copper_grate", "copper_bulb")
 _WAXED_COPPER = tuple(f"waxed_{c}" for c in _UNWAXED_COPPER)
 _COPPER_ORES = ("copper_ore", "deepslate_copper_ore")
 _FISH_SPECIES = ("cod", "salmon", "pufferfish", "tropical_fish")
 _FISH_BUCKETS = tuple(f"{s}_bucket" for s in _FISH_SPECIES)
-_SCULK_BLOCKS = ("sculk_sensor", "sculk_shrieker", "calibrated_sculk_sensor")
+TACTICAL_FISHING_RADIUS = 20
+_BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
 _WATER_PASSABLE = AIR | {"water", "flowing_water"}
 _BURNABLE_PLANK_ITEMS = tuple(f"{w}_planks" for w in _OVERWORLD_WOODS) + ("bamboo_planks",)
 _BURNABLE_LOG_ITEMS = tuple(
@@ -68,6 +86,15 @@ _SMELT_FUELS: tuple[tuple[str, float], ...] = (
     *((p, 1.5) for p in _BURNABLE_PLANK_ITEMS),
     ("stick", 0.5),
     *((lg, 1.5) for lg in _BURNABLE_LOG_ITEMS),
+)
+_GOLEM_PUMPKIN_RADIUS = 32
+_GOLEM_STOP_ON = ("hurt", "death")
+_GOLEM_IRON_RESERVES = tuple(
+    (dict(RECIPES[item].ingredients)["iron_ingot"], names) for item, names in (
+        ("shield", ("shield",)),
+        ("bucket", ("bucket", "water_bucket", "lava_bucket")),
+        ("iron_helmet", ("iron_helmet", "diamond_helmet", "netherite_helmet")),
+    )
 )
 
 
@@ -96,7 +123,7 @@ def _inv_item(state, pred) -> str | None:
 
 def _count_logs(state) -> int: return sum(state.count(n) for n in _LOG_ITEMS)
 def _count_planks(state) -> int: return sum(state.count(n) for n in _PLANK_ITEMS)
-def _has_campfire(state) -> bool: return state.count("campfire") >= 1 or state.count("soul_campfire") >= 1
+def _has_campfire(state) -> bool: return any(state.count(item) >= 1 for item in _CAMPFIRES)
 
 
 def _can_craft_sticks(state, need: int, *, reserve_logs: int = 0, reserve_planks: int = 0) -> bool:
@@ -260,38 +287,64 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
     if need:
         if dest is None:
             raise _blocked("目标附近无安全站位", "standable_approach", "目标附近")
-        yield from move_local(ex, state, dest, rng=1, max_distance=max_distance)
+        # The scan bounds the target, not its safe stance or drift since the scan.
+        move_limit = int(approach_move_limit(max_distance, reach=reach))
+        check_start = None
+        if move_limit > max_distance and os.getenv("MCAGENT_CARD_HITS"):
+            def check_start(st):
+                if max_distance < math.dist(feet_pos(st), dest) <= move_limit:
+                    card_hit("C-918", "局部距离闸放行原上限外的安全站位")
+                    card_hit("C-939", "主世界接近使用共用裕度放行原半径外站位")
+        yield from move_local(ex, state, dest, rng=1, max_distance=move_limit, check_start=check_start)
 
 
 def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: bool = False,
-              reach: float = ENTITY_EYE_REACH, filt=None, wake_on="chunk_moved"):
+              reach: float = ENTITY_EYE_REACH, filt=None, wake_on="chunk_moved", buried_kind: str | None = None,
+              entity_passable=None):
     scan = scan_entities(ex, state, types, radius=radius) if entity else scan_blocks(ex, state, types, radius=radius, limit=12)
     if scan.get("ready") is False:
         raise Replan("世界加载尚未就绪")
     st = state.refresh_status(ex.client, max_age_s=0)
+    hits = scan["entities" if entity else "blocks"]
+    if buried_kind is not None:
+        hits = filter_buried_hits(st, buried_kind, hits)
     if not entity:
-        blocks = scan["blocks"]
-        if not blocks:
+        if not hits:
             raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格", wake_on=wake_on)
-        return sorted(blocks, key=lambda b: eye_to_block_dist(st, b["pos"]))
-    targets = sorted((e for e in scan["entities"] if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"]))
-    if targets and eye_to_point_dist(st, targets[0]["pos"]) <= reach:
+        return sorted(hits, key=lambda b: eye_to_block_dist(st, b["pos"]))
+    targets = sorted((e for e in hits if filt is None or filt(e)), key=lambda e: eye_to_point_dist(st, e["pos"]))
+
+    def usable(stance, ent):
+        return entity_passable is None or (
+            math.dist(st["pos"], ent["pos"]) <= radius
+            and math.dist(st["pos"], feet_pos(stance)) <= radius
+            and ray_clear_to_point(ex, eye_pos(stance), ent["pos"], passable=entity_passable)
+        )
+
+    if targets and eye_to_point_dist(st, targets[0]["pos"]) <= reach and usable(st, targets[0]):
         return targets[0]
     terrain = _entity_stances(ex, st, targets, reach)
     for ent in targets:
         need, dest = _reach_dest(ex, st, ent["pos"], reach, terrain=terrain)
-        if not need or dest is not None:
+        if (stance := dest if need else st) is not None and usable(stance, ent):
             return ent
     raise EnvBlocked(msg, missing_predicate=pred, searched_volume=f"半径 {radius} 格实体", wake_on=wake_on)
 
 
-def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *, landmark: str | Sequence[str] | None = None, entity: bool = False, reach: float = ENTITY_EYE_REACH, filt=None):
+def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
+                          landmark: str | Sequence[str] | None = None, entity: bool = False,
+                          reach: float = ENTITY_EYE_REACH, filt=None, buried_kind: str | None = None,
+                          allow_excavate: bool = False):
     try:
-        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt)
+        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
+                         buried_kind=buried_kind)
     except EnvBlocked:
-        if not landmark or not (yield from goto_known_landmark_or_biome(ex, state, landmark)):
+        if not landmark or not (yield from goto_known_landmark_or_biome(
+            ex, state, landmark, allow_excavate=allow_excavate,
+        )):
             raise
-        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt)
+        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
+                         buried_kind=buried_kind)
 
 
 def _find_level_retreat(ex, start, away_from):
@@ -347,12 +400,10 @@ def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
 
 
 def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True, reserve_planks: int = 0):
+    table_pos = None
     if require_table:
-        yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks)
-    before = state.count(item)
-    yield rec("craft", ex.craft(item, 1), item=item, count=1)
-    refresh_inventory(ex, state)
-    if state.count(item) <= before:
+        table_pos = yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks)
+    if not (yield from craft_item_verified(ex, state, item, table_pos=table_pos)):
         raise Replan(err_msg)
 
 
@@ -428,6 +479,62 @@ def fish_observation_types():
     return _FISH_SPECIES
 
 
+def live_fish(entity):
+    hp = entity.get("health")
+    return bare(entity.get("name")) in _FISH_SPECIES and (
+        hp is None or (type(hp) in (int, float) and math.isfinite(hp) and hp > 0)
+    )
+
+
+def fishing_stance_safe(state, st):
+    if (bare(st.get("dimension") or "overworld") != "overworld"
+            or st.get("ready") is not True or st.get("alive") is False
+            or st.get("is_day") is not True or is_night_pickaxe_window(st)
+            or st.get("on_ground") is not True or type(st.get("health")) not in (int, float)
+            or not safe_for_night_work(state, st, clear_dist=12, min_hp=12)
+            or state.is_in_sealed_shelter()):
+        return False
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return False
+    return not is_in_known_mine(state, origin)
+
+
+def _can_spend_bucket_iron(state):
+    from ..loop.reserve import reservation_book_for
+
+    if state.inventory_dirty or not iron_pick_count(state):
+        return False
+    # C-611 removed the global spare-pick floor after the first pick. Fishing still keeps it.
+    reserve = 0 if iron_pick_stock_covered(state) else IRON_PICK_INGOTS
+    book = reservation_book_for(state)
+    if book is None:
+        return state.count("iron_ingot") - reserve >= _BUCKET_INGOTS
+    reserved_for_pick = sum(entry.count for entry in book.entries
+                            if entry.for_pick and entry.item == "iron_ingot" and entry.mode != "in_transit")
+    return book.available(state, "iron_ingot") - max(0, reserve - reserved_for_pick) >= _BUCKET_INGOTS
+
+
+def fishing_bucket_ready(state, st, memo):
+    """Planning evidence only; run verifies the actual table and remaining iron."""
+    if state.inventory_dirty:
+        return False
+    if state.count("bucket") or state.count("water_bucket"):
+        return True
+    if not _can_spend_bucket_iron(state):
+        return False
+    if state.count("crafting_table"):
+        return True
+    dim = state.world_scope()[0]
+    try:
+        return any(eye_to_block_dist(st, pos) <= STATION_EYE_REACH
+                   and not memo.is_blocked(pos, dimension=dim, category="station")
+                   for pos in memo.stations("crafting_table", dimension=dim))
+    except Replan:
+        return False
+
+
 def bucket_fish_seen(terrain, status, rows, radius):
     targets = []
     for ent in rows:
@@ -455,34 +562,179 @@ def _ensure_campfire(ex, state) -> str:
     if not _can_craft_campfire(state):
         raise Replan("背包缺少营火或合成材料（3原木+3木棍+1煤炭/木炭）")
     yield from _ensure_sticks(ex, state, 3, reserve_logs=3)
-    yield from _craft_with_table(ex, state, "campfire", "合成营火未增加数量", reserve_planks=12)
+    table = yield from _ready_crafting_table(ex, state, "campfire", reserve_planks=12)
+    result = yield from craft_recipe(ex, state, "campfire", table_pos=table)
+    if result["gained"] > 0:
+        card_hit("C-697", "使用原木、木棍和煤或木炭合成营火")
     return "campfire"
 
 
-def _ensure_campfire_under_nest(ex, state, npos: tuple[int, int, int]):
+def _lit_campfire(block: dict) -> bool:
+    return (bare(block.get("name")) in _CAMPFIRES
+            and (block.get("properties") or {}).get("lit") in (True, "true"))
+
+
+def _nest_fire_support(name):
+    return _is_safe_support(name) or name in _LOG_TO_PLANK or name in _PLANK_ITEMS or name == "moss_block"
+
+
+def _dry_nest_fire_support(block):
+    return (_nest_fire_support(bare(block.get("name")))
+            and (block.get("properties") or {}).get("waterlogged") not in (True, "true"))
+
+
+def _clearable_nest_cover(block, *, soil):
+    name = bare(block.get("name"))
+    return ((name in _NEST_SURFACE_COVER if soil else name.endswith("_leaves"))
+            and block.get("diggable") is not False
+            and (block.get("properties") or {}).get("waterlogged") not in (True, "true"))
+
+
+def _nest_fire_site(ex, npos):
+    # Java checks only the nest's vertical column. Read at most two cells past
+    # the normal floor to allow a short pedestal.
     nx, ny, nz = npos
-    cells = [(nx, ny - d, nz) for d in (1, 2, 3)]
-    already_has_campfire = _has_campfire(state)
-    site_cells = [(nx, ny - d, nz) for d in (1, 2, 3, 4)]
-    terrain = SkillTerrain(ex, site_cells if already_has_campfire else cells)
-    existing = any(terrain.name(c) in ("campfire", "soul_campfire") for c in cells)
-    if terrain.used_section:
-        card_hit("C-489", "蜂巢下使用分节地形查找现有营火")
-    if existing:
-        return
-    campfire_item = yield from _ensure_campfire(ex, state)
-    ox, oy, oz = _cell(state.refresh_status(ex.client, max_age_s=0)["pos"])
-    if not already_has_campfire:
-        terrain = SkillTerrain(ex, site_cells)
-    cpos = next((c for c in cells
-                 if terrain.is_air(c) and _is_safe_support(terrain.name((c[0], c[1] - 1, c[2])))
-                 and not ((nx, nz) == (ox, oz) and abs(c[1] - oy) <= 1)), None)
-    if terrain.used_section:
-        card_hit("C-489", "蜂巢下使用分节地形筛选营火放置点")
-    if cpos is None:
-        raise Replan("蜂巢正下方缺少安全营火位置")
-    yield from _approach(ex, state, cpos, reach=DIG_EYE_REACH, max_distance=16, is_block=True)
-    yield from place_block(ex, state, campfire_item, cpos)
+    depth = _NEST_SMOKE_DEPTH
+    column = [(nx, ny - dy, nz) for dy in range(1, depth + _NEST_PAD_BUDGET + 2)]
+    terrain = SkillTerrain(ex, column)
+    leaves = []
+    for i, pos in enumerate(column):
+        name = terrain.name(pos)
+        if name in AIR:
+            continue
+        if name.endswith("_leaves"):
+            leaves.append((pos, False))
+            continue
+        if i < depth and name in _CAMPFIRES and _lit_campfire(terrain.block(pos)):
+            return pos, leaves[::-1], [], True
+        if i < 2 and name in _NEST_SURFACE_COVER:
+            for j in range(i + 1, i + 3):
+                if terrain.name(column[j]) in _NEST_SURFACE_COVER:
+                    continue
+                if (_dry_nest_fire_support(terrain.block(column[j]))
+                        and all(_clearable_nest_cover(terrain.block(p), soil=True) for p in column[i:j])):
+                    # Dig soil top-down so a sand/gravel layer can't fall into the next target.
+                    clear = [(p, True) for p in column[i:j]] + leaves[::-1]
+                    return column[j - 1], clear, [], False
+                break
+        if i == 0 or not _nest_fire_support(name):
+            break
+        if terrain.used_section:
+            card_hit("C-489", "蜂巢下使用分节地形筛选营火放置点")
+        return column[min(i, depth) - 1], leaves[::-1], column[depth:i][::-1], False
+    return None
+
+
+def _nest_pad_supplies(ex, state, npos):
+    refresh_inventory(ex, state)
+    supplies = []
+    for item in _NEST_PAD_ITEMS:
+        supplies.extend([item] * min(state.count(item), _NEST_PAD_BUDGET - len(supplies)))
+        if len(supplies) == _NEST_PAD_BUDGET:
+            return supplies
+    raise _nest_fire_blocked(state, npos, "高挂蜂巢需要至少 2 块不受重力影响的垫块")
+
+
+def _nest_fire_blocked(state, npos, reason):
+    memo_for(state).record_blocked_region(f"nest_campfire:{_dim(state)}", npos, ttl_s=_NEST_FIRE_COOLDOWN_S)
+    card_hit("C-785", f"蜂巢 {npos} 缺少安全营火位置，冷却 600 秒")
+    return EnvBlocked(f"{reason}（蜂巢 {npos}）", missing_predicate="campfire_site:bee_nest",
+                      searched_volume="蜂巢正下方 5 格", wake_on="cooldown", retry_after_s=_NEST_RESCAN_S)
+
+
+def _approach_nest_fire(ex, state, npos, pos):
+    try:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if overlaps_player_aabb(st["pos"], pos):
+            dest = _standable_near(ex, block_center(pos), st["pos"], DIG_EYE_REACH, target_block=pos)
+            if dest is None:
+                raise _blocked("营火位置附近无安全站位", "standable_approach", "营火附近")
+            yield from move_local(ex, state, dest, rng=0)
+            card_hit("C-785", f"移到烟柱旁站位以腾出蜂巢 {npos} 的营火操作格")
+        else:
+            yield from _approach(ex, state, pos, reach=DIG_EYE_REACH, max_distance=16, is_block=True)
+    except (EnvBlocked, LocalMoveMiss) as exc:
+        raise _nest_fire_blocked(state, npos, "营火位置附近无可达站位") from exc
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (not _grounded(ex, st) or overlaps_player_aabb(st["pos"], pos)
+            or not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, passable=_PASSABLE,
+                                   reject_waterlogged=True)):
+        raise _nest_fire_blocked(state, npos, "未确认可安全操作营火位置")
+    return st
+
+
+def _ensure_campfire_under_nest(ex, state, npos: tuple[int, int, int]):
+    site = _nest_fire_site(ex, npos)
+    if site is None:
+        raise _nest_fire_blocked(state, npos, "蜂巢正下方缺少安全营火位置")
+    cpos, clear, pads, existing = site
+    excavate = any(soil for _, soil in clear)
+    base = pads[0] if pads else cpos
+    floor = (base[0], base[1] - 1, base[2])
+    if not existing:
+        campfire_item = yield from _ensure_campfire(ex, state)
+    pad_items = _nest_pad_supplies(ex, state, npos) if pads else ()
+    for pos, soil in clear:
+        st = yield from _approach_nest_fire(ex, state, npos, pos)
+        block = observe_block(ex, pos, force=True)
+        name = bare(block.get("name"))
+        if name in AIR:
+            continue
+        if (not _clearable_nest_cover(block, soil=soil)
+                or pos in _support_cells(st["pos"])
+                or (soil and not _dry_nest_fire_support(observe_block(ex, floor, force=True)))):
+            raise _nest_fire_blocked(state, npos, "营火烟路覆土或树叶不可安全清理")
+        receipt = ex.dig(list(pos), collect=False, stop_on=("hurt", "death"))
+        voxel_cache_for(state).invalidate(pos, dimension=_dim(state))
+        if not soil:
+            card_hit("C-785", f"为蜂巢 {npos} 清理营火烟路树叶 {pos}")
+        yield rec("dig", receipt, pos=list(pos))
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("清理营火烟路中断")
+        if bare(observe_block(ex, pos, force=True).get("name")) not in AIR:
+            raise _nest_fire_blocked(state, npos, "清理后未确认营火烟路净空")
+        if soil:
+            card_hit("C-955", f"清除蜂巢 {npos} 下方浅层覆土 {pos}")
+    for pos, item in zip(pads, pad_items):
+        yield from _approach_nest_fire(ex, state, npos, pos)
+        if not _dry_nest_fire_support(observe_block(ex, (pos[0], pos[1] - 1, pos[2]), force=True)):
+            raise _nest_fire_blocked(state, npos, "营火垫块下方缺少干燥实心支撑")
+        yield from place_block(ex, state, item, pos)
+        card_hit("C-955", f"为高悬蜂巢 {npos} 放置营火底座 {pos}")
+    if not existing:
+        yield from _approach_nest_fire(ex, state, npos, cpos)
+        if (pads or excavate) and not _dry_nest_fire_support(
+                observe_block(ex, (cpos[0], cpos[1] - 1, cpos[2]), force=True)):
+            raise _nest_fire_blocked(state, npos, "营火下方缺少干燥实心支撑")
+        fire = yield from place_block(ex, state, campfire_item, cpos)
+        if not _lit_campfire(fire):
+            raise _nest_fire_blocked(state, npos, "放置后未确认营火点燃")
+    if pads or excavate:
+        smoke_cells = [(npos[0], y, npos[2]) for y in range(cpos[1] + 1, npos[1])]
+        terrain = SkillTerrain(ex, smoke_cells, fresh=True)
+        if any(terrain.name(pos) not in AIR for pos in smoke_cells):
+            raise _nest_fire_blocked(state, npos, "营火点燃后烟路未确认净空")
+    if npos[1] - cpos[1] >= 4:
+        card_hit("C-785", f"使用蜂巢正下方第 {npos[1] - cpos[1]} 格的营火")
+
+
+def _prepare_smoked_nest(ex, state, npos, radius):
+    harvest_pos = tuple(state.pos)
+    yield from _ensure_campfire_under_nest(ex, state, npos)
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if (tuple(st["pos"]) != harvest_pos
+            and not can_reach_block(ex, st, npos, reach=STATION_EYE_REACH, passable=_PASSABLE)
+            and _standable_cell(ex, harvest_pos)
+            and can_reach_block(ex, harvest_pos, npos, reach=STATION_EYE_REACH, passable=_PASSABLE)):
+        move_limit = int(approach_move_limit(radius, reach=STATION_EYE_REACH))
+        check_start = None
+        if move_limit > radius and os.getenv("MCAGENT_CARD_HITS"):
+            def check_start(start):
+                if radius < math.dist(feet_pos(start), harvest_pos) <= move_limit:
+                    card_hit("C-939", "共用裕度放行原半径外的蜂巢采集站位")
+        yield from move_local(ex, state, harvest_pos, rng=0, max_distance=move_limit, check_start=check_start)
+        card_hit("C-785", f"营火就绪后返回蜂巢 {npos} 的可采集站位")
+    yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
 
 
 def _pick_smelt_fuel(state, need_items: int) -> tuple[str, int, int] | None:
@@ -627,71 +879,170 @@ class _OverworldSkill(Skill):
 class SummonIronGolem(_OverworldSkill):
     name, description, goal = "summon_iron_golem", "用 4 个铁块与南瓜召唤铁傀儡，普通南瓜先雕刻", "t2:iron_golem"
     verified = "live"
-    _done_msg = "未确认铁傀儡建造或雕刻南瓜消耗"
+    _done_msg = "未确认铁傀儡召唤"
+
+    @staticmethod
+    def _pumpkin_targets(state, memo=None):
+        if not state.st.get("pos"):
+            return ()
+        memo = memo_for(state) if memo is None else memo
+        return (row for row in memo.query("pumpkin", origin=state.st["pos"])
+                if eye_to_block_dist(state.st, row.pos) <= _GOLEM_PUMPKIN_RADIUS)
+
+    @staticmethod
+    def _surplus_ingots(state):
+        pick_reserve = 0 if iron_pick_status(state) == "ok" else IRON_PICK_INGOTS
+        reserve = pick_reserve + sum(
+            cost for cost, names in _GOLEM_IRON_RESERVES if not any(state.count(name) for name in names)
+        )
+        spendable = max(0, state.count("iron_ingot") - reserve)
+        return spendable - 9 * max(0, 4 - state.count("iron_block"))
 
     @classmethod
-    def blocked(cls, state) -> str:
-        carve = state.count("carved_pumpkin") < 1
-        if carve and state.count("pumpkin") < 1:
-            return "背包缺少南瓜或雕刻南瓜"
-        missing_blocks = max(0, 4 - state.count("iron_block"))
-        surplus_ingots = state.count("iron_ingot") - 9 * missing_blocks
-        if surplus_ingots < 0:
-            return "缺少 4 个铁块或 36 个铁锭"
-        if carve and state.count("shears") < 1 and surplus_ingots < 2:
-            return "雕刻南瓜需要剪刀或合成铁块后富余的 2 个铁锭"
-        return ""
+    def _can_carve(cls, state):
+        return state.count("shears") > 0 or cls._surplus_ingots(state) >= 2
 
-    def _delta_done(self, state, before: dict) -> bool: return state.count("carved_pumpkin") < before.get("carved_pumpkin", 0)
+    @classmethod
+    def blocked(cls, state, *, memo=None) -> str:
+        if _dim(state) != "overworld" or state.is_in_sealed_shelter():
+            return "铁傀儡需要主世界开阔站位"
+        if cls._surplus_ingots(state) < 0:
+            return "缺少 4 个铁块或其等量铁锭"
+        if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
+            return "缺少失败时能回收铁块的镐"
+        if state.count("carved_pumpkin"):
+            return ""
+        can_carve = cls._can_carve(state)
+        if can_carve and state.count("pumpkin"):
+            return ""
+        if any(row.block == "carved_pumpkin" or can_carve for row in cls._pumpkin_targets(state, memo)):
+            return ""
+        return ("未持有或观测到近场南瓜" if can_carve else
+                "需雕刻南瓜，或普通南瓜加剪刀／合成铁块后富余的 2 个铁锭")
 
-    def _find_t_shape(self, ex, state, *, carve: bool):
+    def _collect_known_pumpkin(self, ex, state):
+        memo = memo_for(state)
+        can_carve = self._can_carve(state)
+        for row in self._pumpkin_targets(state, memo):
+            if row.block == "pumpkin" and not can_carve:
+                continue
+            pos = row.pos
+            try:
+                yield from _approach(ex, state, pos, reach=DIG_EYE_REACH,
+                                     max_distance=_GOLEM_PUMPKIN_RADIUS, is_block=True)
+            except (EnvBlocked, LocalMoveMiss):
+                memo.mark_unreachable(pos, category="pumpkin", block=row.block, reason="unreachable")
+                continue
+            name = bare(observe_block(ex, pos, force=True).get("name"))
+            if name not in PUMPKIN_BLOCKS:
+                if name:
+                    memo.mark_depleted(pos, category="pumpkin")
+                continue
+            if name == "pumpkin" and not can_carve:
+                continue
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if not self._can_dig(ex, st, pos):
+                memo.mark_unreachable(pos, category="pumpkin", block=name, reason="unreachable")
+                continue
+            card_hit("C-644", "采集雷达已记录且现场复核可挖的南瓜")
+            yield from self._dig(ex, state, pos)
+            if bare(observe_block(ex, pos, force=True).get("name")) in AIR:
+                memo.mark_depleted(pos, category="pumpkin")
+            refresh_inventory(ex, state)
+            if state.count(name):
+                return
+        raise _blocked("没有可采集并带回的已知南瓜", "reachable:pumpkin", f"半径 {_GOLEM_PUMPKIN_RADIUS} 格")
+
+    def _find_t_shape(self, ex, state):
         st = state.refresh_status(ex.client, max_age_s=0)
         ox, oy, oz = _cell(st["pos"])
-        offsets = sorted(((dx, dz) for dx in range(-3, 4) for dz in range(-3, 4) if dx or dz), key=lambda d: d[0] * d[0] + d[1] * d[1])
-        sites = []
-        for by in (oy, oy - 1, oy + 1):
-            for dx, dz in offsets:
-                bx, bz = ox + dx, oz + dz
-                base = (bx, by, bz)
-                axes = []
-                for ax, az in ((1, 0), (0, 1)):
-                    feet = ((bx + ax, by, bz + az), (bx - ax, by, bz - az))
-                    if all((x, z) != (ox, oz) for x, _, z in feet):
-                        pts = (base, (bx, by + 1, bz), (bx + ax, by + 1, bz + az), (bx - ax, by + 1, bz - az), (bx, by + 2, bz))
-                        axes.append((pts, feet))
-                sites.append(((bx, by - 1, bz), axes))
+        offsets = sorted(((dx, dz) for dx in range(-3, 4) for dz in range(-3, 4) if dx or dz),
+                         key=lambda d: d[0] ** 2 + d[1] ** 2)
+        sites = [(ox + dx, y, oz + dz) for y in (oy, oy - 1, oy + 1) for dx, dz in offsets]
 
-        def cells():
-            for floor, axes in sites:
-                yield floor
-                for pts, feet in axes:
-                    yield from pts
-                    yield from feet
+        def footprint(base, levels):
+            bx, by, bz = base
+            return ((bx + dx, by + dy, bz + dz)
+                    for dx in (-1, 0, 1) for dz in (-1, 0, 1) for dy in levels)
 
-        terrain = SkillTerrain(ex, cells())
-        for floor, axes in sites:
-            if not _is_safe_support(terrain.name(floor)):
+        terrain = SkillTerrain(ex, (cell for base in sites for cell in footprint(base, range(-1, 3))))
+
+        def read_cell(cell):
+            return {"name": terrain.name(cell)}
+
+        for base in sites:
+            if not all(_is_safe_support(terrain.name(p)) for p in footprint(base, (-1,))):
                 continue
-            for pts, feet in axes:
-                if all(terrain.is_air(p) for p in (*pts, *feet)):
-                    if not carve or can_reach_block(ex, st, pts[0], reach=STATION_EYE_REACH):
-                        if terrain.used_section:
-                            card_hit("C-489", "铁傀儡使用分节地形筛选 T 字净空")
-                        return pts
-                    break
+            if not all(terrain.is_air(p) for p in footprint(base, (0, 1, 2))):
+                continue
+            bx, by, bz = base
+            axes = ((1, 0), (0, 1)) if abs(bz - oz) >= abs(bx - ox) else ((0, 1), (1, 0))
+            for ax, az in axes:
+                pts = (base, (bx, by + 1, bz), (bx + ax, by + 1, bz + az),
+                       (bx - ax, by + 1, bz - az), (bx, by + 2, bz))
+                if any(overlaps_player_aabb(st["pos"], p) for p in pts):
+                    continue
+                if not all(can_reach_block(ex, st, p, reach=STATION_EYE_REACH, read_block=read_cell) for p in pts):
+                    continue
+                if terrain.used_section:
+                    card_hit("C-489", "铁傀儡使用分节地形筛选 T 字净空")
+                card_hit("C-644", "找到有平整支撑且三层净空的 3×3 铁傀儡工位")
+                return pts
         return None
+
+    @staticmethod
+    def _can_dig(ex, st, pos):
+        return (pos not in _support_cells(st["pos"])
+                and _grounded(ex, st, force=True)
+                and can_reach_block(ex, st, pos, reach=DIG_EYE_REACH, passable=_PASSABLE))
+
+    @staticmethod
+    def _dig(ex, state, pos):
+        receipt = ex.dig(list(pos), collect=True, stop_on=_GOLEM_STOP_ON)
+        voxel_cache_for(state).invalidate(pos, dimension=_dim(state))
+        yield rec("dig", receipt, pos=list(pos))
+        if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            raise Replan("铁傀儡材料挖掘中断")
+
+    @staticmethod
+    def _summoned(ex, state, shape, before_head):
+        refresh_inventory(ex, state)
+        return state.count("carved_pumpkin") < before_head and all(
+            bare(observe_block(ex, pos, force=True).get("name")) in AIR for pos in shape
+        )
+
+    def _reclaim(self, ex, state, placed, check_status):
+        refresh_inventory(ex, state)
+        before = state.count("iron_block")
+        expected = sum(item == "iron_block" for item, _ in placed)
+        for item, pos in reversed(placed):
+            if bare(observe_block(ex, pos, force=True).get("name")) != item:
+                continue
+            st = state.refresh_status(ex.client, max_age_s=0)
+            check_status(st)
+            if self._can_dig(ex, st, pos):
+                card_hit("C-644", "放置失败后拆回本趟确认摆放的材料")
+                yield from self._dig(ex, state, pos)
+        refresh_inventory(ex, state)
+        if state.count("iron_block") < before + expected:
+            raise Replan("失败建筑的铁块未全部安全回收入包")
 
     def run(self, ex, state):
         self._begin(ex, state)
+        if not state.count("carved_pumpkin") and not (state.count("pumpkin") and self._can_carve(state)):
+            yield from self._collect_known_pumpkin(ex, state)
         carve = state.count("carved_pumpkin") < 1
+        if state.count("iron_block") < 4:
+            yield from _ready_crafting_table(ex, state, "iron_block")
+        if (shape := self._find_t_shape(ex, state)) is None:
+            raise _blocked("附近缺少有承重和净空的 3×3 铁傀儡工位", "clear_t_shape:iron_golem", "半径 3 格")
         if carve and state.count("shears") < 1:
             yield from _craft_with_table(ex, state, "shears", "合成剪刀未增加数量", require_table=False)
         while state.count("iron_block") < 4:
-            yield from _craft_with_table(ex, state, "iron_block", "合成铁块未增加数量")
-        if (shape := self._find_t_shape(ex, state, carve=carve)) is None:
-            raise _blocked("附近缺少可用的 T 字形铁傀儡空地", "clear_t_shape:iron_golem", "半径 3 格")
+            yield from _craft_with_table(ex, state, "iron_block", "合成铁块未增加数量", require_table=False)
         if carve:
             base = shape[0]
+            before_carve = state.st["pos"]
             yield from place_block(ex, state, "pumpkin", base)
             st = state.refresh_status(ex.client, max_age_s=0)
             if not can_reach_block(ex, st, base, reach=STATION_EYE_REACH):
@@ -701,41 +1052,78 @@ class SummonIronGolem(_OverworldSkill):
                 and bare(ev["after"]["block"].get("name")) == "carved_pumpkin"
             ))
             st = state.refresh_status(ex.client, max_age_s=0)
-            if not can_reach_block(ex, st, base, reach=DIG_EYE_REACH):
+            if not self._can_dig(ex, st, base):
                 raise Replan("雕刻南瓜不在可见、可挖掘的范围内")
             before = state.count("carved_pumpkin")
-            yield rec("dig", ex.dig(list(base), collect=True), pos=base)
+            yield from self._dig(ex, state, base)
             refresh_inventory(ex, state)
             if state.count("carved_pumpkin") <= before or not _is_air(ex, base):
                 raise Replan("挖掘后未收回雕刻南瓜或底座未清空")
-        for pos in shape[:-1]:
-            yield from place_block(ex, state, "iron_block", pos)
-        before_p, head = state.count("carved_pumpkin"), shape[-1]
+            # /dig collect can move to the pickup; don't build into the new stance.
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if st["pos"] != before_carve and (shape := self._find_t_shape(ex, state)) is None:
+                raise _blocked("拾取南瓜后缺少 3×3 铁傀儡工位", "clear_t_shape:iron_golem", "半径 3 格")
+
+        scope, hurt_at = state.world_scope(), state.last_hurt_at
+
+        def check_status(st):
+            if (state.world_scope() != scope or state.last_hurt_at > hurt_at or st.get("alive") is False
+                    or st.get("on_ground") is not True or state.safety_intent
+                    or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):
+                raise Replan("铁傀儡施工站位或安全条件已变化")
+
+        placed = []
+
+        def place(item, pos):
+            n = len(placed)
+            yield from place_block(ex, state, item, pos, check_status=check_status,
+                                   on_confirmed=lambda cell, _: placed.append((item, cell)))
+            if len(placed) == n:
+                raise Replan(f"铁傀儡工位 {pos} 已被占用")
+
+        before_head = None
         try:
-            yield from place_block(ex, state, "carved_pumpkin", head)
-        except Replan:
+            for pos in shape[:-1]:
+                yield from place("iron_block", pos)
             refresh_inventory(ex, state)
-            if state.count("carved_pumpkin") < before_p and _is_air(ex, head):
-                self._done = True; return
+            before_head = state.count("carved_pumpkin")
+            yield from place("carved_pumpkin", shape[-1])
+            if not self._summoned(ex, state, shape, before_head):
+                raise Replan("完整 T 字结构未触发铁傀儡召唤")
+        except Replan as exc:
+            code, detail = failure(exc)
+            if (code in ("interrupted", "dimension_changed", "dead", "not_connected", "not_ready")
+                    or detail.get("interrupted_by") or detail.get("dimension_changed") or "抢占" in str(exc)):
+                raise
+            check_status(state.refresh_status(ex.client, max_age_s=0))
+            # The game can consume the pattern before /place ever observes the head.
+            if (before_head is not None and code in ("place_failed", "timeout", "read_timeout")
+                    and self._summoned(ex, state, shape, before_head)):
+                self._done = True
+                return
+            if placed:
+                yield from self._reclaim(ex, state, placed, check_status)
             raise
         self._done = True
 
 
 @register
 class SniperDuel(_OverworldSkill):
-    name, description, goal = "sniper_duel", "在 50 格以上用弓射杀骷髅完成狙击手对决", "t2:sniper_duel"
+    name, description, goal = "sniper_duel", "在 50 格外用弓或弩补射骷髅直至击杀", "t2:sniper_duel"
     verified = "live"
     params = {"radius": Param(int, "搜索骷髅半径", default=64, min=32, max=64)}
-    _done_msg = "未确认 50 格狙击发射"
+    _done_msg = "未确认远距骷髅击杀或狙击手对决进度"
+    _advancement = "minecraft:adventure/sniper_duel"
+    _min_range = 51
+    _max_range = 60
 
     @classmethod
     def blocked(cls, state) -> str:
-        return "背包缺少弓" if state.count("bow") < 1 else ("" if sum(state.count(a) for a in _ARROWS) >= 4 else "背包箭矢不足 4 支")
+        if not (state.count("bow") or state.count("crossbow")):
+            return "背包缺少弓或弩"
+        return "" if sum(state.count(a) for a in _ARROWS) >= 4 else "背包箭矢不足 4 支"
 
-    def _delta_done(self, state, before: dict) -> bool:
-        return sum(state.count(a) for a in _ARROWS) < sum(before.get(a, 0) for a in _ARROWS)
-
-    def _step_back_site(self, ex, st, target_pos):
+    def _step_back_site(self, ex, st, target_pos, *, short):
         px, py, pz = st["pos"]
         dx, dz = px - target_pos[0], pz - target_pos[2]
         norm = math.hypot(dx, dz)
@@ -748,33 +1136,109 @@ class SniperDuel(_OverworldSkill):
                 for dy in (0, 1, -1):
                     cell = (math.floor(target_pos[0] + rx * dist), math.floor(py) + dy, math.floor(target_pos[2] + rz * dist))
                     dest = _centered_stance(cell)
-                    if 50.5 <= _hdist(dest, target_pos) <= 63.0 and math.dist(st["pos"], dest) <= 64.0:
+                    if (self._min_range <= _hdist(dest, target_pos) <= self._max_range
+                            and math.dist(st["pos"], dest) <= (6 if short else 64)):
                         candidates.append((cell, dest))
         terrain = SkillTerrain(ex, standing_cells(c for c, _ in candidates))
-        dest = next((p for c, p in candidates if _section_standable_cell(ex, terrain, c)), None)
+        dest = next((p for c, p in candidates if _section_standable_cell(ex, terrain, c)
+                     and (not short or _retreat_clear(ex, st["pos"], p))), None)
         if terrain.used_section:
             card_hit("C-489", "狙击后退使用分节地形筛选远距安全站位")
         return dest
 
+    @staticmethod
+    def _check_safety(state, st, scope, hp, started):
+        if st.get("ready") is False or st.get("alive") is False or world_stamp(st) != scope:
+            raise Replan("狙击期间生命或世界状态已变化")
+        if _hp_critical(state, st) or state.hp < hp or state.last_hurt_at > started:
+            card_hit("C-614", "狙击受伤或残血，停止射击")
+            raise Replan("狙击受伤或血量不足，交还安全层")
+        dist = (st.get("nearest_hostile") or {}).get("dist")
+        if type(dist) in (int, float) and dist <= 12:
+            card_hit("C-614", "狙击发现 12 格内近敌，停止射击")
+            raise Replan("狙击出现近敌，交还安全层")
+
+    @staticmethod
+    def _scan_skeletons(ex, state, radius):
+        scan = scan_entities(ex, state, "skeleton", radius=radius)
+        if not scan["ready"]:
+            raise Replan("世界加载尚未就绪")
+        return scan["entities"]
+
     def run(self, ex, state):
-        self._begin(ex, state); radius = self.args["radius"]
-        scan = scan_entities(ex, state, ("skeleton", "parched"), radius=radius)
-        if scan.get("ready") is False: raise Replan("世界加载尚未就绪")
-        if not scan["entities"]: raise _blocked(f"半径 {radius} 格内未发现骷髅", "visible_entity:skeleton", f"半径 {radius} 格实体")
+        self._done = _completed(ex, self._advancement)
+        if self._done:
+            return
+        self._begin(ex, state)
+        radius = self.args["radius"]
+        started = time.monotonic()
         st = state.refresh_status(ex.client, max_age_s=0)
-        target = min(scan["entities"], key=lambda e: (0 if 50.0 <= _hdist(st["pos"], e["pos"]) <= 64.0 else 1, abs(_hdist(st["pos"], e["pos"]) - 52.0)))
-        if _hdist(st["pos"], target["pos"]) < 50.0:
-            if (dest := self._step_back_site(ex, st, target["pos"])) is None:
-                raise _blocked("无法找到 50 格以上安全后退站位", "sniper_range:>=50", f"半径 {radius} 格")
-            yield from move_local(ex, state, dest, rng=1, max_distance=64)
-            if _hdist(state.refresh_status(ex.client, max_age_s=0)["pos"], target["pos"]) < 50.0:
-                raise _blocked("后退后仍不足 50 格水平射距", "sniper_range:>=50", f"半径 {radius} 格")
-        if (retreat := _find_retreat(ex, state, target["pos"])) is None: raise Replan("缺少同高水平撤离格")
-        aiming = (target["pos"][0], target["pos"][1] + 0.5, target["pos"][2])
-        if (lane := verify_shot_lane(ex, state, aiming, retreat_pos=retreat, min_horizontal=50, max_distance=64))["status"] != "clear":
-            raise Replan(lane["reason"])
-        yield from shoot_projectile(ex, state, entity=target, weapon="bow", charge_ms=1100, retreat_pos=retreat, min_horizontal=50, max_distance=64)
-        self._done = True
+        scope, hp = world_stamp(st), state.hp
+        targets = self._scan_skeletons(ex, state, radius)
+        st = state.st
+        self._check_safety(state, st, scope, hp, started)
+        candidates = [e for e in targets if not entity_dead(e) and _hdist(st["pos"], e["pos"]) <= self._max_range]
+        if not candidates:
+            raise _blocked(f"半径 {radius} 格内没有射程内的活骷髅", "visible_entity:skeleton", f"半径 {radius} 格实体")
+        target = min(candidates, key=lambda e: (max(0, self._min_range - _hdist(st["pos"], e["pos"])),
+                                                abs(_hdist(st["pos"], e["pos"]) - 52)))
+        eid = target["id"]
+        weapon = "bow" if state.count("bow") else "crossbow"
+
+        for shot in range(6):
+            if _hdist(st["pos"], target["pos"]) < self._min_range:
+                dest = self._step_back_site(ex, st, target["pos"], short=shot > 0)
+                if dest is None or not _grounded(ex, st):
+                    raise _blocked("无法找到 51 格以上安全后退站位", "sniper_range:>=51", f"半径 {radius} 格")
+                yield from move_local(ex, state, dest, rng=0, max_distance=6 if shot else 64,
+                                      stop_on=("hurt", "death"))
+                target = next((e for e in self._scan_skeletons(ex, state, 64) if e["id"] == eid), None)
+                st = state.st
+                self._check_safety(state, st, scope, hp, started)
+                if shot and (_completed(ex, self._advancement) or (target is not None and entity_dead(target))):
+                    self._done = True
+                    return
+                if target is None or entity_dead(target) or _hdist(st["pos"], target["pos"]) < self._min_range:
+                    raise Replan("后退后未观测到足够射距的活骷髅")
+                if shot:
+                    card_hit("C-614", "骷髅靠近后短退，重新核实至少 51 格射距")
+            if _hdist(st["pos"], target["pos"]) > self._max_range:
+                raise Replan("骷髅已超出狙击射距")
+            refresh_inventory(ex, state)
+            if not state.count(weapon) or not any(state.count(a) for a in _ARROWS):
+                raise Replan("狙击已没有可用弓弩或箭矢")
+            retreat = _find_level_retreat(ex, st["pos"], target["pos"])
+            x, y, z = target["pos"]
+            lane = verify_shot_lane(ex, state, (x, y + 0.5, z), retreat_pos=retreat,
+                                    min_horizontal=self._min_range, max_distance=64)
+            if lane["status"] != "clear":
+                raise Replan(lane["reason"])
+            self._check_safety(state, state.st, scope, hp, started)
+            if _hdist(state.pos, target["pos"]) > self._max_range:
+                raise Replan("骷髅已超出狙击射距")
+            receipt = ex.shoot(entity_id=eid, weapon=weapon, charge_ms=1100, stop_on=("hurt", "death"))
+            yield rec("shoot", receipt, entity_id=eid, weapon=weapon, horizontal=lane["horizontal_dist"])
+            if receipt.get("interrupted_by") or receipt.get("dimension_changed") or receipt.get("fired") is not True:
+                raise Replan("狙击发射被中断或未确认")
+            if shot:
+                card_hit("C-614", "远距骷髅仍存活，发射补箭")
+            elif weapon == "crossbow":
+                card_hit("C-614", "使用弩发起远距狙击")
+
+            ticks = (receipt.get("aim") or {}).get("flight_ticks")
+            delay = min(2.2, max(1.5, ticks / 20 + 0.2)) if type(ticks) in (int, float) else 1.8
+            for _ in range(4):
+                self._check_safety(state, state.refresh_status(ex.client, max_age_s=0), scope, hp, started)
+                time.sleep(delay / 4)
+            target = next((e for e in self._scan_skeletons(ex, state, 64) if e["id"] == eid), None)
+            st = state.st
+            self._check_safety(state, st, scope, hp, started)
+            if _completed(ex, self._advancement) or (target is not None and entity_dead(target)):
+                self._done = True
+                return
+            if target is None:
+                raise Replan("骷髅已离开观测范围，未确认击杀或进度")
+        raise Replan(self._done_msg)
 
 
 @register
@@ -827,28 +1291,59 @@ class CatchAquaticMob(_OverworldSkill):
 
     @classmethod
     def blocked(cls, state) -> str:
-        return "" if (state.count("water_bucket") >= 1 or state.count("bucket") >= 1) else "背包缺少水桶或空桶"
+        return "" if fishing_bucket_ready(state, state.st, memo_for(state)) else "缺水桶或空桶，也没有富余铁锭和近场工作台造桶"
+
+    def can_start(self, state) -> bool:
+        if not state.inventory_dirty and (state.count("water_bucket") or state.count("bucket")):
+            return True
+        return self.args["target"] == "fish" and fishing_stance_safe(state, state.st) and not self.blocked(state)
+
+    def _craft_fishing_bucket(self, ex, state):
+        def check():
+            if not fishing_stance_safe(state, state.st) or not _can_spend_bucket_iron(state):
+                raise Replan("就地造桶条件已变化：站位不安全或富余铁锭不足")
+
+        check()
+        table, reason = yield from _local_crafting_table(
+            ex, state, can_supply=bool(state.count("crafting_table")), allow_walk=False,
+        )
+        if table is None:
+            raise _blocked(reason, "station_ready:crafting_table", "当前站位交互距离")
+        card_hit("C-780", "鲜见可达鱼且保留备镐铁料，使用就地工作台造桶")
+        yield from craft_recipe(ex, state, "bucket", table_pos=table, check_request=check)
 
     def _delta_done(self, state, before: dict) -> bool:
         buckets = _FISH_BUCKETS if self.args["target"] == "fish" else ("axolotl_bucket",)
         return sum(state.count(b) for b in buckets) > sum(before.get(b, 0) for b in buckets)
 
     def run(self, ex, state):
-        self._begin(ex, state); target, radius = self.args["target"], self.args["radius"]
+        self._begin(ex, state)
+        target, radius = self.args["target"], self.args["radius"]
         species, buckets = (_FISH_SPECIES, _FISH_BUCKETS) if target == "fish" else (("axolotl",), ("axolotl_bucket",))
         if target == "fish":
-            ent = _scan_req(ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish",
-                            entity=True, wake_on="entity_seen")
+            craft_bucket = not (state.count("bucket") or state.count("water_bucket"))
+            if craft_bucket:
+                radius = min(radius, TACTICAL_FISHING_RADIUS)
+            ent = _scan_req(
+                ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish", entity=True,
+                wake_on="entity_seen", filt=live_fish, entity_passable=_WATER_PASSABLE if craft_bucket else None,
+            )
+            if craft_bucket:
+                yield from self._craft_fishing_bucket(ex, state)
         else:
             ent = yield from _scan_req_or_landmark(
                 ex, state, species, radius, "未找到可达的 axolotl", "visible_entity:axolotl",
-                landmark="lush_caves", entity=True,
+                landmark=("axolotl", "lush_caves"), entity=True, buried_kind="lush_caves", allow_excavate=True,
             )
         if state.count("water_bucket") < 1:
             yield from _fill_water_bucket(ex, state, radius, wake_on="site_seen" if target == "fish" else "chunk_moved")
-            refreshed = scan_entities(ex, state, species, radius=radius)
-            if refreshed.get("ready") is not False:
-                ent = next((e for e in refreshed["entities"] if e["id"] == ent["id"]), ent)
+            if target == "fish":
+                ent = _scan_req(ex, state, species, radius, "未找到可达的 fish", "visible_entity:fish",
+                                entity=True, wake_on="entity_seen", filt=live_fish)
+            else:
+                refreshed = scan_entities(ex, state, species, radius=radius)
+                if refreshed.get("ready") is not False:
+                    ent = next((e for e in refreshed["entities"] if e["id"] == ent["id"]), ent)
         yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
         before_b = sum(state.count(b) for b in buckets)
         yield from _use_check(ex, state, ent["id"], "water_bucket", lambda _: sum(state.count(b) for b in buckets) > before_b, "捕捉水生生物后未确认获得对应生物桶")
@@ -897,8 +1392,8 @@ class HarvestHoneyAndWax(_OverworldSkill):
         return _can_craft_campfire(state) and _can_craft_glass_bottle(state)
 
     @classmethod
-    def _can_wax_on(cls, state) -> bool:
-        return state.count("honeycomb") >= 1 or state.count("shears") >= 1
+    def wax_on_supplied(cls, state) -> bool:
+        return state.count("honeycomb") >= 1 or state.count("shears") >= 1 or state.count("iron_ingot") >= 2
 
     @classmethod
     def _can_wax_off(cls, state) -> bool:
@@ -906,7 +1401,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
 
     @classmethod
     def blocked(cls, state) -> str:
-        ok = cls._can_honey(state) or cls._can_wax_on(state) or cls._can_wax_off(state)
+        ok = cls._can_honey(state) or cls.wax_on_supplied(state) or cls._can_wax_off(state)
         return "" if ok else "缺少蜂巢采蜜或涂蜡/刮蜡所需物品或合成材料"
 
     def can_start(self, state) -> bool:
@@ -914,22 +1409,37 @@ class HarvestHoneyAndWax(_OverworldSkill):
         if m == "honey":
             return self._can_honey(state)
         if m == "wax_on":
-            return self._can_wax_on(state)
+            return self.wax_on_supplied(state)
         return self._can_wax_off(state)
 
     def _find_full_nest(self, ex, state, radius: int):
-        hits = yield from _scan_req_or_landmark(
+        scanned = yield from _scan_req_or_landmark(
             ex, state, ("bee_nest", "beehive"), radius, "未找到蜂巢或蜂箱",
             "visible_block:bee_nest", landmark="bee_nest",
         )
         memo, dimension = memo_for(state), _dim(state)
+        hits = []
+        for hit in scanned:
+            if memo.is_region_blocked(f"nest_campfire:{dimension}", hit["pos"]):
+                card_hit("C-785", f"跳过营火位置仍在冷却的蜂巢 {hit['pos']}")
+            else:
+                hits.append(hit)
+        if not hits:
+            raise EnvBlocked("附近蜂巢的营火位置仍在冷却", missing_predicate="campfire_site:bee_nest",
+                             searched_volume=f"半径 {radius} 格", wake_on="cooldown", retry_after_s=_NEST_RESCAN_S)
         unknown_level = False
-        for hit in hits:
+        for idx, hit in enumerate(hits):
             level = str((hit.get("properties") or {}).get("honey_level"))
+            if level not in ("0", "1", "2", "3", "4", "5") and idx < 3:
+                observed = observe_block(ex, hit["pos"], force=True)
+                if bare(observed.get("name")) in ("bee_nest", "beehive"):
+                    level = str((observed.get("properties") or {}).get("honey_level"))
+                    if level in ("0", "1", "2", "3", "4", "5"):
+                        card_hit("C-697", f"鲜读确认扫描缺失的蜂巢蜜量：{level}")
             if level == "5":
                 npos = tuple(hit["pos"])
                 memo.record_landmark("bee_nest", npos, dimension=dimension)
-                if hit is not hits[0]:
+                if idx > 0:
                     card_hit("C-308", "跳过较近的未确认满巢，改为接近满巢")
                 return npos
             if level not in ("0", "1", "2", "3", "4"):
@@ -946,13 +1456,23 @@ class HarvestHoneyAndWax(_OverworldSkill):
         if state.count("honeycomb") >= 1:
             return
         if state.count("shears") < 1:
-            raise Replan("背包缺少蜜脾与剪刀，无法采集蜜脾")
+            card_hit("C-829", "涂蜡仅凭铁锭开工，改为先探巢再合剪刀")
         npos = yield from self._find_full_nest(ex, state, radius)
         yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius,
                              is_block=True, passable=_PASSABLE)
-        yield from _ensure_campfire_under_nest(ex, state, npos)
-        yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius,
-                             is_block=True, passable=_PASSABLE)
+        if state.count("shears") < 1:
+            if not can_reach_block(ex, state.st, npos, reach=STATION_EYE_REACH, passable=_PASSABLE):
+                raise _blocked("合剪刀前未确认可触及蜂巢", "standable_approach", "目标附近")
+            nest = observe_block(ex, npos, force=True)
+            if (bare(nest.get("name")) not in ("bee_nest", "beehive")
+                    or str((nest.get("properties") or {}).get("honey_level")) != "5"):
+                raise EnvBlocked("合剪刀前未确认满巢(honey_level=5)",
+                                 missing_predicate="full_honey_nest", searched_volume=f"半径 {radius} 格",
+                                 wake_on="cooldown", retry_after_s=60.0)
+            result = yield from craft_recipe(ex, state, "shears")
+            if result["gained"] > 0:
+                card_hit("C-697", "用 2 个铁锭就地合剪刀以采蜜脾")
+        yield from _prepare_smoked_nest(ex, state, npos, radius)
         before_hc = state.count("honeycomb")
         ev = yield from use_item_on(ex, state, npos, "shears")
         if state.count("honeycomb") <= before_hc:
@@ -979,7 +1499,10 @@ class HarvestHoneyAndWax(_OverworldSkill):
             if state.count("copper_ingot") < 9:
                 yield from _smelt_copper_ingots(ex, state, 9, radius)
             if state.count("copper_ingot") >= 9:
-                yield from _craft_with_table(ex, state, "copper_block", "合成铜块未增加数量")
+                table = yield from _ready_crafting_table(ex, state, "copper_block")
+                result = yield from craft_recipe(ex, state, "copper_block", table_pos=table)
+                if result["gained"] > 0:
+                    card_hit("C-697", "用 9 个铜锭合成待涂蜡的铜块")
                 bag_copper = "copper_block"
         if bag_copper is not None:
             if (cpos := _clear_floor_site(ex, state, 3)) is None:
@@ -993,17 +1516,27 @@ class HarvestHoneyAndWax(_OverworldSkill):
             return cpos
         raise _blocked("附近未找到可涂蜡的铜方块", "visible_block:copper_block", f"半径 {radius} 格")
 
+    def _scrape_wax(self, ex, state, pos, axe: str):
+        yield from _use_check(
+            ex, state, pos, axe,
+            lambda ev: bare(ev["after"]["block"].get("name")) in _UNWAXED_COPPER
+            or ev["receipt"].get("changed") is True,
+            "刮蜡后未确认铜块脱蜡",
+        )
+
     def run(self, ex, state):
         self._begin(ex, state); mode, radius = self.args["mode"], self.args["radius"]
         if mode == "honey":
             if state.count("glass_bottle") < 1:
                 if state.count("glass") < 3:
                     raise Replan("背包缺少玻璃瓶或 3 块玻璃")
-                yield from _craft_with_table(ex, state, "glass_bottle", "合成玻璃瓶未增加数量")
+                table = yield from _ready_crafting_table(ex, state, "glass_bottle")
+                result = yield from craft_recipe(ex, state, "glass_bottle", table_pos=table)
+                if result["gained"] > 0:
+                    card_hit("C-697", "把 3 块玻璃合成为一批采蜜用玻璃瓶")
             npos = yield from self._find_full_nest(ex, state, radius)
             yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
-            yield from _ensure_campfire_under_nest(ex, state, npos)
-            yield from _approach(ex, state, npos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
+            yield from _prepare_smoked_nest(ex, state, npos, radius)
             before_hb = state.count("honey_bottle")
             yield from _use_check(ex, state, npos, "glass_bottle", lambda ev: state.count("honey_bottle") > before_hb or ev["receipt"].get("changed") is True, "采蜜后未确认获得蜂蜜瓶")
         elif mode == "wax_on":
@@ -1012,7 +1545,11 @@ class HarvestHoneyAndWax(_OverworldSkill):
             cpos = yield from self._obtain_unwaxed_copper(ex, state, radius)
             before_hc = state.count("honeycomb")
             yield from _use_check(ex, state, cpos, "honeycomb", lambda ev: state.count("honeycomb") < before_hc or _obs(ex, cpos).startswith("waxed_") or ev["receipt"].get("changed") is True, "涂蜡后未确认生效")
-            memo_for(state).record_landmark("waxed_copper", cpos, dimension=_dim(state))
+            if (axe := _inv_item(state, lambda n: n.endswith("_axe"))) is not None:
+                yield from self._scrape_wax(ex, state, cpos, axe)
+                card_hit("C-697", "用随身斧立即刮掉同一铜块的蜡")
+            else:
+                memo_for(state).record_landmark("waxed_copper", cpos, dimension=_dim(state))
         else:
             axe = _inv_item(state, lambda n: n.endswith("_axe"))
             if axe is None:
@@ -1032,7 +1569,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 if bag_waxed is None or (wpos := _clear_floor_site(ex, state, 3)) is None:
                     raise
                 yield from place_block(ex, state, bag_waxed, wpos)
-            yield from _use_check(ex, state, wpos, axe, lambda ev: not _obs(ex, wpos).startswith("waxed_") or ev["receipt"].get("changed") is True, "刮蜡后方块仍带蜡")
+            yield from self._scrape_wax(ex, state, wpos, axe)
         self._done = True
 
 
@@ -1063,7 +1600,7 @@ class BiomeQuickAction(_OverworldSkill):
     def can_start(self, state) -> bool:
         a = self.args["action"]
         if a == "avoid_vibration":
-            return True
+            return not deep_dark_entry_block(state)
         if a == "powder_snow":
             return _can_get_leather_boots(state)
         if a == "brush_armadillo":
@@ -1083,27 +1620,16 @@ class BiomeQuickAction(_OverworldSkill):
         return False
 
     def _avoid_vibration(self, ex, state, radius: int):
-        hits = yield from _scan_req_or_landmark(ex, state, _SCULK_BLOCKS, radius, "未找到幽匿传感器或尖啸体", "visible_block:sculk_sensor", landmark="deep_dark")
-        sensor_pos = tuple(hits[0]["pos"])
-        memo_for(state).record_landmark("sculk_sensor", sensor_pos, dimension=_dim(state))
-        st = state.refresh_status(ex.client, max_age_s=0)
-        if eye_to_block_dist(st, sensor_pos) > 7.5:
-            yield from _approach(ex, state, block_center(sensor_pos), reach=6.5, max_distance=radius, is_block=False)
-        ox, oy, oz = _cell(state.refresh_status(ex.client, max_age_s=0)["pos"])
-        paths = [((ox + dx, oy, oz + dz), (ox + 2 * dx, oy, oz + 2 * dz)) for dx, dz in _CARDINAL]
-        terrain = SkillTerrain(ex, standing_cells(c for path in paths for c in path))
-        steps = next((tuple(_centered_stance(c) for c in path) for path in paths
-                      if all(_section_standable_cell(ex, terrain, c) for c in path)), None)
-        if terrain.used_section:
-            card_hit("C-489", "潜行避震使用分节地形复核两格连续站位")
-        if steps is None: raise _blocked("附近缺少两格连续安全潜行地面", "standable_path:2", "四邻 2 格")
-        try:
-            yield rec("posture", ex.posture(sneak=True), sneak=True)
-            yield from move_local(ex, state, steps[0], rng=1, max_distance=8, require_move=True)
-            yield from move_local(ex, state, steps[1], rng=1, max_distance=8, require_move=True)
-        finally:
-            cleared = _clear_posture(ex, state, sneak=False)
-        yield rec("posture", cleared, sneak=False)
+        if reason := deep_dark_entry_block(state):
+            raise Replan(reason)
+        if is_underground(state):
+            yield from underground_trip(ex, state, AVOID_GOAL, radius=48)
+            return
+        yield from _scan_req_or_landmark(
+            ex, state, SENSORS, radius, "未找到幽匿感测体", "visible_block:sculk_sensor",
+            landmark="deep_dark", buried_kind="deep_dark", allow_excavate=True,
+        )
+        yield from underground_trip(ex, state, AVOID_GOAL, radius=radius, cut_allowed=lambda: False)
 
     def _powder_snow(self, ex, state, radius: int):
         if not _has_leather_boots(state):

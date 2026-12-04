@@ -16,8 +16,8 @@ class IronOreWalkabilityTests(unittest.TestCase):
     def test_high_surface_prospects_without_walking_to_deep_ore(self):
         deep = [(x, 32, 0) for x in range(1, 5)]
         world = ProspectingWorld(
-            blocks={**dict.fromkeys(deep, "iron_ore"), (1, 93, 0): "stone",
-                    (1, 94, 0): "stone", (2, 94, 0): "iron_ore"},
+            blocks={**dict.fromkeys(deep, "iron_ore"), (0, 94, 0): "stone",
+                    (1, 93, 0): "stone", (1, 94, 0): "stone", (2, 94, 0): "iron_ore"},
             exposed_after={(2, 94, 0): (1, 94, 0)},
         )
         world.st["pos"][1] = 95.0

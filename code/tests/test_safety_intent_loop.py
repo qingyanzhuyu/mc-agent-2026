@@ -298,12 +298,11 @@ class TestSafetyIntentConsumption(unittest.TestCase):
         reg_no_escape = _make_registry(escape_cls=None, scout_cls=_MockScoutIsland, gather_cls=_MockGatherWood)
         for raw_intent, expected_radius in (
             ({"kind": "flee", "why": "skeleton 4m", "severity": "soft"}, 24),
-            ({"kind": "surface", "why": "oxygen 6", "severity": "urgent"}, 16),
             ({"kind": "douse", "why": "on_fire", "severity": "soft"}, 16),
             ({"kind": "escape_lava", "why": "in_lava", "severity": "urgent"}, 16),
         ):
             with self.subTest(raw_intent=raw_intent):
-                state = _make_state(submerged=raw_intent["kind"] == "surface")
+                state = _make_state()
                 state.set_safety_intent(raw_intent)
                 rule_dec = RulePlanner(registry=reg_no_escape, min_verified="offline").choose(state)
                 self.assertIsNotNone(rule_dec.skill)
@@ -316,6 +315,16 @@ class TestSafetyIntentConsumption(unittest.TestCase):
                 self.assertEqual(camp_dec.skill.name, "scout_island")
                 self.assertEqual(camp_dec.skill.args["radius"], expected_radius)
                 self.assertTrue(camp_dec.safety_escape)
+
+    def test_submerged_without_emergency_escape_waits_instead_of_scouting(self) -> None:
+        registry = _make_registry(escape_cls=None, scout_cls=_MockScoutIsland, gather_cls=_MockGatherWood)
+        state = _make_state(in_water=True, submerged=True, oxygen=6)
+        rule = RulePlanner(registry=registry, min_verified="offline")
+        campaign = CampaignPlanner(mode="campaign", strategy="rule", min_verified="offline", registry=registry)
+        for decision in (rule.choose(state), campaign.select(state, [])):
+            self.assertIsNone(decision.skill)
+            self.assertTrue(decision.safety_escape)
+            self.assertIn("物理险情未解除", decision.reason)
 
 
 class TestDirectPhysicalHazards(unittest.TestCase):
@@ -722,12 +731,16 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
         self.assertIsNone(state.safety_intent)
 
     def test_pinned_flee_replans_into_scout_without_acknowledging_failure(self) -> None:
+        clock = _FakeClock()
+
         class PinnedEscapeWorld(_LoopMockClient):
             def control(self, **keys: Any) -> dict:
+                clock.sleep(keys["ms"] / 1000)
                 return {"pos": list(self.st["pos"]), "moved": 0, "on_ground": False}
 
             def move_to(self, *args, rng=1, **kwargs) -> dict:
                 if rng == 2:
+                    clock.sleep(2.0)
                     raise ApiError("timeout", "Read timed out")
                 result = super().move_to(*args, rng=rng, **kwargs)
                 self.st.pop("nearest_hostile", None)
@@ -751,6 +764,7 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
             client, state, ex, planner,
             config=LoopConfig(max_steps=20, idle_sleep_s=0, enable_monitor=False, enable_roadside_scan=False),
             log=logs.append,
+            clock=clock, sleep=clock.sleep,
         )
         with patch("mcagent.skills.base.time.time", return_value=1000.0):
             res = loop.run()
@@ -763,7 +777,19 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
         ))
 
     def test_pinned_creeper_in_trigger_range_replans_into_scout(self) -> None:
-        client = _PinnedCreeperTunnel()
+        clock = _FakeClock()
+
+        class TimedPinnedCreeper(_PinnedCreeperTunnel):
+            def control(self, **keys: Any) -> dict:
+                clock.sleep(keys["ms"] / 1000)
+                return super().control(**keys)
+
+            def move_to(self, *args, rng=1, **kwargs) -> dict:
+                if rng == 2:
+                    clock.sleep(1.0)
+                return super().move_to(*args, rng=rng, **kwargs)
+
+        client = TimedPinnedCreeper()
         ex, state = client.session()
         planner = CampaignPlanner(
             mode="campaign", strategy="rule", min_verified="offline",
@@ -774,6 +800,7 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
             client, state, ex, planner,
             config=LoopConfig(max_steps=20, idle_sleep_s=0, enable_monitor=False, enable_roadside_scan=False),
             log=logs.append,
+            clock=clock, sleep=clock.sleep,
         )
         with patch("mcagent.skills.base.time.time", return_value=1000.0):
             res = loop.run()
@@ -830,6 +857,7 @@ class TestMainLoopSafetyIntentAck(unittest.TestCase):
                         started.append(self.name)
                         yield from super().run(ex, state)
                         if state.refresh_status(ex.client, max_age_s=0)["nearest_hostile"]["dist"] <= 6:
+                            clock.sleep(1.0)  # This case exercises dispatch after an ordinary cooldown.
                             raise Replan("脱离未完成：敌对生物仍处于近战威胁距离")
 
                 class InterruptedScout(_MockScoutIsland):

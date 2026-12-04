@@ -10,25 +10,31 @@ import unittest
 from typing import Any, Callable, Optional
 from unittest.mock import patch
 
-from mcagent.client import ApiError
+from mcagent.client import ApiError, Client, Config
 from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.planner.skill_choice import validate_choice
-from mcagent.runtime import EnvBlocked, Replan, State
+from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import REGISTRY, bind_args, contract_errors, make
 from mcagent.skills.base import FORBIDDEN_PARAMS, PARAM_TYPES, _COOLDOWN
 from mcagent.skills.expedition import OverworldExpedition
 from mcagent.skills.items import bare
+from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.scout_terrain import sample_outer_land
 from mcagent.skills.survey import (
     NETHER_BIOMES,
     DiscoverStructure,
     SurveyIsland,
+    _is_nether_safe_waypoint,
+    _pick_overworld_waypoint,
+    _stand_cells,
     resolve_eye_bearings,
     survey_sector,
 )
+from mcagent.skills.terrain_scan import OCCLUDED
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.voxel_cache import reset_all_voxel_caches, voxel_cache_for
+from mcagent.skills.voxel_cache import get_cached_blocks, reset_all_voxel_caches, voxel_cache_for
 from mcagent.skills.world_memo import (
     SPIRAL_RING_RADII,
     STRUCTURE_FINGERPRINTS,
@@ -37,6 +43,7 @@ from mcagent.skills.world_memo import (
     reset_all_world_memos,
     structure_tags_for,
 )
+from tests.test_terrain_view import _Clock, _Gateway
 
 _COORD_TRIPLET_RE = re.compile(r"-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+")
 _BRACKETED_COORD_RE = re.compile(r"[\[(]\s*-?\d+[^\]\)\n]*-?\d+[^\]\)\n]*-?\d+\s*[\])]")
@@ -469,6 +476,182 @@ class ExpeditionTests(unittest.TestCase):
         self.assertGreaterEqual(state.pos[0], -400)
         self.assertTrue(all(p[0] < 0 for p in world.move_calls))
 
+    def test_observed_canopy_or_air_is_not_an_expedition_start(self) -> None:
+        for support in ("birch_leaves", "air"):
+            with self.subTest(support=support):
+                world = self._world(hazards={(0, 73, 0): support})
+                world.st["pos"][1] = 74
+                ex, state = world.session()
+                get_cached_blocks(ex, [(0, 73, 0)], state=state)
+                self.assertEqual(rank_actionable_goals(state, (GOAL_MAP["adventuring_time"],)), [])
+                with self.assertRaises(Replan):
+                    drive(make("overworld_expedition"), ex, state)
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(world.find_calls, [])
+
+    def test_unobserved_canopy_is_checked_before_scouting(self) -> None:
+        world = self._world(hazards={(0, 73, 0): "birch_leaves"})
+        world.st["pos"][1] = 74
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked):
+            drive(make("overworld_expedition"), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(world.find_calls, [])
+        self.assertEqual(rank_actionable_goals(state, (GOAL_MAP["adventuring_time"],)), [])
+
+    def test_two_block_descent_requires_clear_landing_and_drop_column(self) -> None:
+        for overhang in (False, True):
+            with self.subTest(overhang=overhang):
+                world = self._world(biome_fn=lambda pos: "meadow" if pos[0] > 3 else "plains")
+                world.blocks = {(0, 63, 0): "grass_block"}
+                world.blocks.update({(x, 61, 0): "grass_block" for x in range(1, 13)})
+                if overhang:
+                    world.blocks.update({(1, y, 0): "stone" for y in (64, 65)})
+                ex, state = world.session()
+                if overhang:
+                    with self.assertRaises(EnvBlocked):
+                        drive(make("overworld_expedition"), ex, state)
+                    self.assertEqual(ex.acts, [])
+                else:
+                    drive(make("overworld_expedition"), ex, state)
+                    self.assertGreater(state.pos[0], 3)
+                    self.assertEqual(state.pos[1], 62)
+                    self.assertIn("meadow", memo_for(state).biomes())
+
+    def test_short_side_step_finds_opening_past_two_block_rise(self) -> None:
+        world = self._world(biome_fn=lambda pos: "meadow" if pos[0] > 3 else "plains")
+        world.blocks = {(0, 63, z): "grass_block" for z in range(5)}
+        world.blocks.update({(x, 63, 1): "grass_block" for x in range(1, 13)})
+        world.blocks.update({(1, y, 0): "stone" for y in (63, 64, 65)})
+        ex, state = world.session()
+        drive(make("overworld_expedition"), ex, state)
+        self.assertEqual(world.move_calls[0], [.5, 64, 1.5])
+        self.assertGreater(state.pos[0], 3)
+        self.assertIn("meadow", memo_for(state).biomes())
+
+    def test_mine_treads_are_not_a_dry_lane_from_the_shaft_exit(self) -> None:
+        for source, side_path in (("shaft", True), ("trail", True), ("trail", False)):
+            with self.subTest(source=source, side_path=side_path):
+                world = self._world(biome_fn=lambda pos: "meadow" if pos[0] > 4 and pos[2] > 1 else "plains")
+                world.st["pos"][1] = 91
+                treads = [(x, 91 - x, 0) for x in range(13)]
+                world.blocks = {(x, y - 1, z): "stone" for x, y, z in treads}
+                if side_path:
+                    world.blocks.update({(x, 90, 1): "grass_block" for x in range(13)})
+                ex, state = world.session()
+                if source == "shaft":
+                    memo_for(state).set_mine_shaft(treads[0], lowest_y=treads[-1][1], lowest_pos=treads[-1])
+                else:
+                    record_mine_trail(state, treads, scope=state.world_scope())
+
+                skill = make("overworld_expedition")
+                if side_path:
+                    drive(skill, ex, state)
+                    self.assertEqual(world.move_calls[0], [.5, 91, 1.5])
+                    self.assertTrue(all(p[1] == 91 and p[2] == 1.5 for p in world.move_calls))
+                    self.assertIn("meadow", memo_for(state).biomes())
+                else:
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(skill, ex, state)
+                    self.assertEqual(blocked.exception.wake_on, "cooldown")
+                    self.assertEqual(ex.acts, [])
+
+    def test_unexpected_mine_landing_blocks_retry_across_return_to_exit(self) -> None:
+        world = self._world()
+        world.st["pos"] = [15.5, 91, .5]
+        world.blocks = {(15, 90, 0): "grass_block", (16, 90, 0): "grass_block", (17, 89, 0): "stone"}
+        ex, state = world.session()
+        # Mine tread reached by an unexpected pathfinder detour, in the next chunk.
+        memo_for(state).set_mine_shaft((16, 92, -1), lowest_y=89, lowest_pos=(18, 89, 0),
+                                      route=((16, 92, -1), (17, 91, -1), (17, 90, 0), (18, 89, 0)))
+        original_move = world.move_to
+
+        def drift(*args, **kwargs):
+            return original_move(*args, **{**kwargs, "pos": (17.5, 90, .5)})
+
+        skill = make("overworld_expedition")
+        with patch.object(world, "move_to", side_effect=drift) as move:
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(skill, ex, state)
+        self.assertEqual(move.call_args.kwargs["pos"], (16.5, 91, .5))
+        self.assertEqual(ex.acts, ["move_to"])
+
+        planner = RulePlanner(ledger=(), registry={skill.name: type(skill)})
+        planner.record_environment_block(skill, blocked.exception, state)
+        world.st["pos"] = [15.5, 91, .5]  # Recovery reached the mouth, across a chunk boundary.
+        state.refresh_status(ex.client, max_age_s=0)
+        planner.refresh_environment_blocks(state)
+        self.assertIsNotNone(planner.environment_block(skill.goal))
+
+    def test_airborne_move_miss_settles_before_trying_side_lane(self) -> None:
+        world = self._world(biome_fn=lambda pos: "meadow" if pos[0] > 3 and pos[2] > 1 else "plains")
+        ex, state = world.session()
+        original_move, read_status = world.move_to, world.status
+        origin = list(state.pos)
+
+        def miss_first_move(*args, **kwargs):
+            if not world.move_calls:
+                world.st["on_ground"] = False
+                kwargs["pos"] = origin
+            return original_move(*args, **kwargs)
+
+        def observe():
+            status = read_status()
+            world.st["on_ground"] = True
+            return status
+
+        with (patch.object(world, "move_to", side_effect=miss_first_move),
+              patch.object(world, "status", side_effect=observe)):
+            drive(make("overworld_expedition"), ex, state)
+        self.assertEqual(world.move_calls[:2], [origin, [.5, 64, 1.5]])
+        self.assertIn("meadow", memo_for(state).biomes())
+
+    def test_route_exhaustion_after_a_leg_finishes_without_environment_block(self) -> None:
+        world = self._world()
+        world.blocks = {(x, 63, 0): "grass_block" for x in range(73)}
+        ex, state = world.session()
+        drive(make("overworld_expedition"), ex, state)
+        self.assertEqual(state.pos, [72.5, 64, .5])
+
+    def test_first_hop_blockage_cools_down_across_chunk_boundary(self) -> None:
+        world = self._world()
+        world.st["pos"] = [15.5, 64, .5]
+        world.blocks = {(15, 63, 0): "grass_block"}
+        ex, state = world.session()
+        skill = make("overworld_expedition")
+        clock = _Clock()
+        planner = RulePlanner(ledger=(), registry={skill.name: type(skill)}, clock=clock)
+
+        with self.assertRaisesRegex(EnvBlocked, "远征未找到连续干地") as blocked:
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, [])
+        error = blocked.exception
+        self.assertEqual(error.wake_on, "cooldown")
+        delay = max(45.0, skill.cooldown_s)
+        self.assertEqual(error.retry_after_s, delay)
+        planner.record_environment_block(skill, error, state)
+
+        clock.advance(5.0)
+        world.st["pos"] = [16.5, 64, .5]  # A short scout step into the next chunk.
+        state.refresh_status(ex.client, max_age_s=0)
+        planner.refresh_environment_blocks(state)
+        self.assertIs(planner.environment_block(skill.goal), error)
+
+        clock.advance(delay - 5.0)
+        planner.refresh_environment_blocks(state)
+        self.assertIsNone(planner.environment_block(skill.goal))
+
+    def test_route_blockage_after_short_progress_still_wakes_on_chunk_move(self) -> None:
+        world = self._world()
+        world.blocks = {(x, 63, 0): "grass_block" for x in range(3)}
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(EnvBlocked, "远征未找到连续干地") as blocked:
+            drive(make("overworld_expedition"), ex, state)
+
+        self.assertEqual(state.pos, [2.5, 64, .5])
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+
     def test_unverified_water_has_no_walking_destination_across_it(self) -> None:
         world = self._world()
         world.blocks = {(x, 63, z): "water" if x >= 1 else name
@@ -552,6 +735,128 @@ class SurveyIslandSkillTests(unittest.TestCase):
             biome_fn=biome_at,
         )
 
+    def test_nether_alias_prefetches_and_checks_lava_cliffs_and_overhead(self) -> None:
+        for dim in ("nether", "the_nether"):
+            cells = set(_stand_cells(0, 64, 0, dim))
+            for hazard, safe in (
+                ({}, True),
+                ({(1, 63, 0): "lava"}, False),
+                ({(0, 66, 0): "flowing_lava"}, False),
+                ({(1, 63, 0): "air", (-1, 63, 0): "air", (0, 63, 1): "air"}, False),
+            ):
+                with self.subTest(dim=dim, hazard=hazard):
+                    blocks = _flat_ground("netherrack", extent=1, hazards=hazard)
+                    names = {cell: blocks.get(cell, "air") for cell in cells}
+                    self.assertEqual(
+                        _is_nether_safe_waypoint(lambda cell, _: names[cell], 0, 64, 0, dim), safe,
+                    )
+
+    def _sealed_nether_world(self, *, waypoint_beyond_wall=False):
+        # Eastward exit crosses the x=32 survey-grid boundary, four cuts from the room.
+        class SealedRoom(_SurveyGridWorld):
+            def find_blocks(self, *args, **kwargs):
+                result = super().find_blocks(*args, **kwargs)
+                if self.st["pos"][0] < 33.0:
+                    if isinstance(result["blocks"], dict):
+                        result["blocks"].pop("nether_bricks", None)
+                    else:
+                        result["blocks"] = [hit for hit in result["blocks"] if hit["name"] != "nether_bricks"]
+                        result["total"] = len(result["blocks"])
+                return result
+
+            def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
+                dest = tuple(map(math.floor, pos))
+                here = tuple(map(math.floor, self.st["pos"]))
+                if math.dist(here, dest) != 1 or any(
+                    (dest[0], dest[1] + dy, dest[2]) in self.blocks for dy in (0, 1)
+                ):
+                    self.calls.append(("blocked_move", {"pos": list(pos)}))
+                    raise ApiError("path_not_found", "the Nether wall blocks the route")
+                return super().move_to(x=x, z=z, y=y, entity_id=entity_id, rng=rng, pos=pos,
+                                       timeout=timeout, stop_on=stop_on)
+
+        blocks = {(x, y, z): "netherrack" for x in range(26, 38)
+                  for y in range(63, 69) for z in range(-2, 3)}
+        for x in (28, *range(33, 37 if waypoint_beyond_wall else 36)):
+            for y in (64, 65):
+                del blocks[x, y, 0]
+        blocks[33, 64, 1] = "nether_bricks"
+        return SealedRoom(
+            pos=(28.5, 64.0, 0.5), blocks=blocks, items={"iron_pickaxe": 1}, dimension="nether",
+            biome_fn=lambda pos: "warped_forest" if pos[0] >= 33 else "nether_wastes",
+        )
+
+    def test_nether_sector_tunnels_through_wall_then_samples_exit(self) -> None:
+        for blocked_move in (False, True):
+            with self.subTest(blocked_move=blocked_move):
+                world = self._sealed_nether_world(waypoint_beyond_wall=blocked_move)
+                ex, state = world.session()
+                drive(survey_sector(ex, state, radius=8, sector_idx=2,
+                                    ring_radius=8, anchor=(44.5, 64, 0.5)), ex, state)
+                cuts = [tuple(args["pos"]) for action, args in world.calls if action == "dig"]
+                self.assertEqual(cuts, [(x, y, 0) for x in range(29, 33) for y in (65, 64)])
+                self.assertEqual([dest[0] for dest in world.move_calls], [29.5, 30.5, 31.5, 32.5, 33.5])
+                self.assertEqual(any(action == "blocked_move" for action, _ in world.calls), blocked_move)
+                self.assertTrue(all(world.blocks[x, 63, 0] == "netherrack" for x in range(29, 34)))
+                memo = memo_for(state)
+                self.assertTrue(memo.is_grid_visited((33.5, 64, 0.5), dimension="the_nether"))
+                self.assertIn("warped_forest", memo.biomes(dimension="the_nether"))
+                self.assertTrue(memo.has_landmark("nether_fortress", dimension="the_nether"))
+
+    def test_nether_sector_stops_before_hazardous_tunnel_faces(self) -> None:
+        for cell, hazard in (
+            ((31, 65, 0), "lava"),
+            ((30, 64, 1), "flowing_lava"),
+            ((30, 63, 1), "magma_block"),
+            ((30, 65, -1), "fire"),
+            ((30, 66, 1), "soul_fire"),
+            ((30, 66, -1), "gravel"),
+            ((30, 63, 0), "air"),
+        ):
+            with self.subTest(cell=cell, hazard=hazard):
+                world = self._sealed_nether_world()
+                world.blocks[cell] = hazard
+                ex, state = world.session()
+                drive(survey_sector(ex, state, radius=8), ex, state)
+                cuts = [tuple(args["pos"]) for action, args in world.calls if action == "dig"]
+                self.assertEqual(cuts, [(29, 65, 0), (29, 64, 0)])
+                self.assertEqual(world.move_calls, [[29.5, 64.0, 0.5]])
+                self.assertEqual(world.blocks[cell], hazard)
+
+    def test_nether_tunnel_rechecks_overhead_after_opening_the_head_cell(self) -> None:
+        world = self._sealed_nether_world()
+        ex, state = world.session()
+        dig = world.dig
+
+        def reveal_lava(pos, **kwargs):
+            result = dig(pos, **kwargs)
+            world.blocks[29, 66, 0] = "lava"
+            return result
+
+        with patch.object(world, "dig", side_effect=reveal_lava):
+            drive(survey_sector(ex, state, radius=8), ex, state)
+
+        self.assertNotIn((29, 65, 0), world.blocks)
+        self.assertEqual(world.blocks[29, 64, 0], "netherrack")
+        self.assertEqual(world.blocks[29, 66, 0], "lava")
+        self.assertFalse(world.move_calls)
+
+    def test_nether_sector_does_not_tunnel_without_a_pick_or_while_threatened(self) -> None:
+        for flags, items in (
+            ({}, {"wooden_pickaxe": 1}),
+            ({"on_fire": True}, {"iron_pickaxe": 1}),
+            ({"in_lava": True}, {"iron_pickaxe": 1}),
+            ({"nearest_hostile": {"name": "hoglin", "dist": 3}}, {"iron_pickaxe": 1}),
+        ):
+            with self.subTest(flags=flags, items=items):
+                world = self._sealed_nether_world()
+                world.st.update(flags)
+                world.items = items
+                ex, state = world.session()
+                drive(survey_sector(ex, state, radius=8), ex, state)
+                self.assertNotIn("dig", ex.acts)
+                self.assertFalse(world.move_calls)
+
     def test_survey_sector_primitive_records_sector_biome_and_voxel_cache(self) -> None:
         world = self._build_overworld_survey_world()
         ex, state = world.session()
@@ -562,6 +867,173 @@ class SurveyIslandSkillTests(unittest.TestCase):
         self.assertIn(0, memo.done_sectors(dimension="overworld"))
         self.assertTrue(memo.biomes(dimension="overworld"))
         self.assertGreater(voxel_cache_for(state).stats()["ingested"], 0)
+
+    def _terrain_session(self, *, y=69, clock=None):
+        gateway = _Gateway()
+        gateway.position[1] = float(y)
+        gateway.blocks[(0, y - 1, 0)] = "stone"
+        client = Client(Config("http://example.invalid", "", "", block_cache_ttl_s=15), log=lambda _: None)
+        self.addCleanup(client.session.close)
+        client._call = gateway
+        client.terrain_view = type(client.terrain_view)(client, clock=_Clock() if clock is None else clock)
+        state = State()
+        state.refresh_status(client, max_age_s=0)
+        return Executor(client, state), state, gateway
+
+    def test_ordinary_waypoint_prunes_occluded_column_without_point_reads_or_deep_sections(self):
+        ex, state, gateway = self._terrain_session()
+        origin = tuple(gateway.position)
+        wall, landing = (16, 0), (24, 0)
+        for y in range(48, 72):
+            cell = (wall[0], y, wall[1])
+            gateway.blocks[cell] = "stone"
+            gateway.section_names[cell] = OCCLUDED
+        gateway.blocks[(landing[0], 68, landing[1])] = "stone"
+        memo = memo_for(state)
+        memo.record_void_edge(wall)
+
+        self.assertEqual(
+            _pick_overworld_waypoint(ex, state, origin, (wall, landing), (0, 1, -1), check_void=True),
+            [24.5, 69.0, 0.5],
+        )
+        self.assertEqual(memo.void_edges(), [])
+        self.assertFalse(gateway.reads)
+        self.assertEqual({cy for _, cy, _ in gateway.sections}, {4})
+
+    def test_expanded_waypoint_reads_opaque_support_material_but_not_buried_geometry(self):
+        ex, state, gateway = self._terrain_session()
+        origin = tuple(gateway.position)
+        unsafe_floor, buried, safe_floor = (16, 61, 0), (16, 53, 0), (32, 61, 0)
+        gateway.blocks.update({unsafe_floor: "lava", buried: "stone", safe_floor: "stone"})
+        # C-658: an ordinary canopy landing should still allow the search for ground.
+        gateway.blocks[(24, 68, 0)] = "oak_log"
+        # Model a material change between the section snapshot and the point read.
+        gateway.section_names.update({unsafe_floor: OCCLUDED, buried: OCCLUDED})
+
+        self.assertEqual(
+            _pick_overworld_waypoint(ex, state, origin, ((16, 0), (24, 0), (32, 0)), (0, 1, -1), check_void=True),
+            [32.5, 62.0, 0.5],
+        )
+        self.assertEqual(gateway.reads, {unsafe_floor: 1})
+        self.assertIn((1, 3, 0), gateway.sections)
+
+    def test_expanded_waypoint_waits_for_section_tokens_instead_of_point_reads(self):
+        clock = _Clock()
+        ex, state, gateway = self._terrain_session(y=85, clock=clock)
+        columns = tuple((x, 0) for x in range(16, 113, 16))
+        gateway.blocks[(112, 78, 0)] = "stone"  # Landing in the last column, below the ordinary window.
+        issued_at = []
+        gateway.on_section = lambda: issued_at.append(clock())
+        started = clock()
+
+        with patch("mcagent.skills.terrain_view.time.sleep", side_effect=clock.advance):
+            waypoint = _pick_overworld_waypoint(
+                ex, state, tuple(gateway.position), columns, (0, 1, -1), check_void=True,
+            )
+
+        self.assertEqual(waypoint, [112.5, 79.0, 0.5])
+        expected_sections = {(cx, cy, 0): 1 for cx in range(1, 8) for cy in (3, 4, 5)}
+        expected_sections[(0, 5, 0)] = 1
+        self.assertEqual(gateway.sections, expected_sections)
+        self.assertEqual(sum(at < started + 1 for at in issued_at), 15)
+        self.assertLessEqual(clock(), started + 1.1)
+        self.assertFalse(gateway.reads)
+
+    def test_waypoint_leaves_unobserved_sections_unknown_when_shared_wait_expires(self):
+        clock = _Clock()
+        ex, state, gateway = self._terrain_session(y=85, clock=clock)
+        columns = tuple((x, 0) for x in range(16, 113, 16))
+        # Another reader uses the current rolling window; both height stages
+        # must share the next one instead of opening a third.
+        ex.client.terrain_view.prefetch(
+            (16 * cx, 64, 16 * cz) for cx in range(1, 6) for cz in range(1, 4)
+        )
+        gateway.blocks[(112, 78, 0)] = "stone"
+        started = clock()
+
+        with patch("mcagent.skills.terrain_view.time.sleep", side_effect=clock.advance):
+            waypoint = _pick_overworld_waypoint(
+                ex, state, tuple(gateway.position), columns, (0, 1, -1), check_void=True,
+            )
+
+        self.assertIsNone(waypoint)
+        self.assertNotIn(columns[-1], memo_for(state).void_edges())
+        self.assertLessEqual(clock(), started + 1.1)
+        self.assertFalse(gateway.reads)
+
+    def test_waypoint_keeps_point_read_compatibility_when_sections_are_unsupported(self):
+        ex, state, gateway = self._terrain_session()
+        gateway.section_errors[(1, 4, 0)] = ApiError("unknown_api", "section endpoint unavailable")
+        gateway.blocks[(16, 68, 0)] = "stone"
+
+        self.assertEqual(
+            _pick_overworld_waypoint(ex, state, tuple(gateway.position), ((16, 0),), (0, 1, -1), check_void=True),
+            [16.5, 69.0, 0.5],
+        )
+
+    def test_outer_land_waits_for_section_tokens_and_only_confirms_snow_and_hidden_floor(self):
+        clock = _Clock()
+        ex, state, gateway = self._terrain_session(y=64, clock=clock)
+        ex.client.terrain_view.prefetch(
+            (x, 64, z) for x in range(16, 113, 16) for z in (16, 32)
+        )
+        landing, snowy_floor = (0, 63, -14), (0, 63, 14)
+        snow = (0, 64, 14)
+        gateway.blocks.update({landing: "stone", snowy_floor: "stone"})
+        gateway.section_names.update({landing: OCCLUDED, snow: "snow"})
+        point_block = gateway.block_at
+
+        def block_at(cell):
+            if cell == snow:
+                return {"name": "snow", "pos": list(cell), "properties": {"layers": 8}}
+            return point_block(cell)
+
+        started = clock()
+        with (patch("mcagent.skills.terrain_view.time.sleep", side_effect=clock.advance),
+              patch.object(gateway, "block_at", new=block_at)):
+            land = sample_outer_land(ex.client, voxel_cache_for(state), tuple(gateway.position),
+                                     dimension="overworld", radius=14, ground_types={"stone"})
+
+        self.assertEqual(land, [{"name": "stone", "pos": list(landing)}])
+        self.assertGreaterEqual(clock(), started + 1)
+        self.assertLessEqual(clock(), started + 1.1)
+        self.assertEqual(gateway.reads, {snow: 1, landing: 1})
+
+    def test_outer_land_does_not_point_read_missing_clearance_after_wait_expires(self):
+        clock = _Clock()
+        ex, state, gateway = self._terrain_session(clock=clock)
+        ex.client.terrain_view.prefetch(
+            (16 * cx, 64, 16 * cz) for cx in range(4, 9) for cz in range(1, 4)
+        )
+        # The refill covers the southern column only up to Y=63; its known
+        # floor and foot position do not prove head clearance at Y=64.
+        landing, unverified_floor = (14, 68, 0), (0, 62, -20)
+        gateway.blocks.update({landing: "stone", unverified_floor: "stone"})
+        started = clock()
+        with patch("mcagent.skills.terrain_view.time.sleep", side_effect=clock.advance):
+            land = sample_outer_land(ex.client, voxel_cache_for(state), tuple(gateway.position),
+                                     dimension="overworld", radius=26, ground_types={"stone"})
+
+        self.assertEqual(land, [{"name": "stone", "pos": list(landing)}])
+        self.assertGreaterEqual(clock(), started + 1)
+        self.assertLessEqual(clock(), started + 1.1)
+        self.assertIn((0, 3, -2), gateway.sections)
+        self.assertNotIn((0, 4, -2), gateway.sections)
+        self.assertFalse(gateway.reads)
+
+    def test_outer_land_falls_back_to_point_reads_when_section_support_is_rejected(self):
+        ex, state, gateway = self._terrain_session()
+        landing, head = (14, 62, 0), (14, 64, 0)
+        gateway.blocks[landing] = "stone"
+        gateway.section_errors[(0, 4, 0)] = ApiError("unknown_api", "section endpoint unavailable")
+
+        land = sample_outer_land(ex.client, voxel_cache_for(state), tuple(gateway.position),
+                                 dimension="overworld", radius=14, ground_types={"stone"})
+
+        self.assertEqual(land, [{"name": "stone", "pos": list(landing)}])
+        self.assertIs(ex.client.supports("get_section"), False)
+        self.assertEqual(gateway.reads[landing], 1)  # Even the partially sampled section falls back.
+        self.assertEqual(gateway.reads[head], 1)
 
     def test_survey_island_sweeps_all_sectors_avoids_hazards_and_records_landmarks(self) -> None:
         world = self._build_overworld_survey_world()

@@ -1,4 +1,4 @@
-"""Admit at most one canopy recovery per cell per 45 seconds of repeated stalls."""
+"""Try canopy recovery at session arrival or after repeated same-place stalls."""
 from __future__ import annotations
 
 import math
@@ -12,6 +12,7 @@ from ..skills.sightline import Cell, Point3, block_cell
 from .policy import CampaignPlanner, PlanDecision
 
 _STALLS = {"stalled", "stalled_early", "path_not_found"}
+_RETRY_RADIUS_SQ = 4 ** 2
 _Context = tuple[tuple[str, int, int], int | None]
 
 
@@ -29,10 +30,18 @@ class _Streak:
 class CanopyRecovery:
     def __init__(self):
         self._streak: _Streak | None = None
+        self._arrival: tuple[_Context, Cell] | None = None
         self._retry_after: dict[Cell, float] = {}
 
     def reset(self) -> None:
         self._streak = None
+        self._arrival = None
+
+    def mark_arrival(self, loop) -> None:
+        """Arm one check for the ready foot cell, without clearing its cooldown."""
+        self.reset()
+        pos = loop._pos_tuple(loop.state.st)
+        self._arrival = (self.context(loop.state, loop.executor), block_cell(pos)) if pos is not None else None
 
     @staticmethod
     def context(state, executor) -> _Context:
@@ -63,25 +72,53 @@ class CanopyRecovery:
         else:
             self._streak = _Streak(context, start)
 
+    def _cooling_down(self, cell: Cell, now: float) -> bool:
+        if self._retry_after.get(cell, 0.0) > now:
+            return True
+        x, y, z = cell
+        for (sx, sy, sz), until in self._retry_after.items():
+            if until > now and sy == y and (sx - x) ** 2 + (sz - z) ** 2 <= _RETRY_RADIUS_SQ:
+                card_hit("C-762", "同层四格内已尝试树冠脱困，沿用冷却")
+                return True
+        return False
+
     def choose(self, loop, pos: Point3 | None) -> PlanDecision | None:
-        if (streak := self._streak) is None:
+        arrival, self._arrival = self._arrival, None
+        streak = self._streak
+        if arrival is None and streak is None:
             return None
         state, ex, planner = loop.state, loop.executor, loop.planner
-        if (pos is None or not _near(streak.origin, pos) or streak.context != self.context(state, ex)
-                or not meets_verification(DescendCanopy, getattr(planner, "min_verified", "live"))):
+        context = self.context(state, ex)
+        if pos is None or not meets_verification(DescendCanopy, getattr(planner, "min_verified", "live")):
             self.reset()
             return None
-        if streak.count < 3 or self._retry_after.get(block_cell(pos), 0.0) > loop._clock():
+        cell = block_cell(pos)
+        on_arrival = arrival == (context, cell)
+        if not on_arrival:
+            if streak is None or streak.context != context or not _near(streak.origin, pos):
+                self.reset()
+                return None
+            if streak.count < 3:
+                return None
+        if self._cooling_down(cell, loop._clock()):
             return None
         try:
             st = state.refresh_status(ex.client, max_age_s=0)
             pos = loop._pos_tuple(st)
-            if (pos is None or not _near(streak.origin, pos) or loop.safety.check(state) is not None
-                    or not canopy_candidate(ex, state, st, dispatch=True)):
+            if pos is None or loop.safety.check(state) is not None:
                 self.reset()
                 return None
-            # Leave the normal planner in charge of urgent-skill selection and bookkeeping.
-            if isinstance(planner, CampaignPlanner) and planner.rules.choose_urgent_survival_or_safe_mode(state) is not None:
+            if on_arrival:
+                same_site = st.get("on_ground") is True and block_cell(pos) == cell
+            else:
+                same_site = _near(streak.origin, pos)
+            if not same_site or not canopy_candidate(ex, state, st, dispatch=True):
+                self.reset()
+                return None
+            # At arrival the Safety gate still wins, but routine night shelter
+            # selection must not send the bot off the crown before descent.
+            if (not on_arrival and isinstance(planner, CampaignPlanner)
+                    and planner.rules.choose_urgent_survival_or_safe_mode(state) is not None):
                 self.reset()
                 return None
         except ApiError as err:
@@ -91,9 +128,14 @@ class CanopyRecovery:
             return None
         self.reset()
         now, cell = loop._clock(), block_cell(pos)
-        if streak.context != self.context(state, ex) or self._retry_after.get(cell, 0.0) > now:
+        if context != self.context(state, ex) or self._cooling_down(cell, now):
+            return None
+        if not on_arrival and isinstance(planner, CampaignPlanner) and planner.rules.brake_blocks(DescendCanopy.name, state):
             return None
         self._retry_after = {site: until for site, until in self._retry_after.items() if until > now}
         self._retry_after[cell] = now + 45.0
+        if on_arrival:
+            card_hit("C-560", "会话就绪落脚树冠，首拍先派发安全下树")
+            return PlanDecision(DescendCanopy(), "rule", "会话就绪落脚树冠，先安全下树")
         card_hit("C-359", "同位连续三次寻路卡停，插入树冠脱困")
         return PlanDecision(DescendCanopy(), "rule", "跨技能同位卡停，先脱离树冠")

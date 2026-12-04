@@ -11,15 +11,16 @@ from tests.test_iron import ProspectingWorld
 class StairCoalWorld(ProspectingWorld):
     def __init__(self, *, fuel=None, lower_cut="stone", floor="stone", move_error=None,
                  second_step=False, first_receipt=None, changed_support=False):
-        ore = (3, 62, 0) if second_step else (2, 63, 0)
+        # End the search on an exposed iron sighting outside in-place sweep reach.
+        ore = (7, 62, 0) if second_step else (6, 63, 0)
         blocks = {
             (1, 65, 0): "coal_ore", (1, 64, 0): "deepslate_coal_ore",
             (1, 63, 0): lower_cut, (1, 62, 0): "stone",
             (1, 62, 1): floor, (1, 62, -1): floor, ore: "iron_ore",
         }
         if second_step:
-            blocks.update({(2, 64, 0): "coal_ore", (2, 63, 0): "stone",
-                           (2, 62, 0): "stone", (2, 61, 0): "stone"})
+            blocks.update({(2, 64, 0): "stone", (2, 63, 0): "stone",
+                           (2, 62, 0): "coal_ore", (2, 61, 0): "stone"})
         super().__init__(items={"stone_pickaxe": 2, **(fuel or {})}, blocks=blocks,
                          exposed_after={ore: (2, 62, 0) if second_step else (1, 63, 0),
                                         (1, 63, 0): (1, 64, 0)})

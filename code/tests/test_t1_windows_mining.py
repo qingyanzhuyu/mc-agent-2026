@@ -235,15 +235,13 @@ class WindowScriptsTests(unittest.TestCase):
 
     def test_furnace_output_confirms_delayed_inventory_without_repeating_take(self):
         empty_output = window(output=[])
-        for receipt, stale in (
-            (empty_output, 1),
-            ({"done": [{"op": "take", "from": "output", "took": {"iron_ingot": 1}}],
-              "window": window("blast_furnace", output=[])}, 2),
-        ):
-            with self.subTest(receipt=receipt):
-                world = ScriptedWorld(items={"iron_ingot": 2})
+        committed = {"done": [{"op": "take", "from": "output", "took": {"iron_ingot": 2}}],
+                     "window": window("blast_furnace", output=[])}
+        for receipt, stale in ((empty_output, 1), (committed, 2), (committed, 3), (committed, 4)):
+            with self.subTest(stale=stale):
+                world = ScriptedWorld(items={"iron_ingot": 1})
                 ex, state = world.session()
-                before = window(output=[{"name": "iron_ingot", "count": 1}])
+                before = window(output=[{"name": "iron_ingot", "count": 2}])
                 after = {"items": [{"name": "iron_ingot", "count": 3}]}
                 world.queue("inventory", *([state.inventory] * stale), after)
                 world.queue("window_act", receipt)
@@ -256,8 +254,8 @@ class WindowScriptsTests(unittest.TestCase):
 
                 with patch("mcagent.skills.windows.sleep") as wait:
                     drive(collect(), ex)
-                self.assertEqual(wait.call_args_list, [call(0.15), call(0.25)][:stale])
-                self.assertEqual((result["count"], state.count("iron_ingot")), (1, 3))
+                self.assertEqual(wait.call_args_list, [call(0.15), call(0.25), call(0.5), call(0.8)][:stale])
+                self.assertEqual((result["count"], state.count("iron_ingot")), (2, 3))
                 self.assertEqual(ex.acts, ["window/act"])
                 world.assert_exhausted()
 
@@ -266,11 +264,11 @@ class WindowScriptsTests(unittest.TestCase):
         ex, state = world.session()
         before = window(output=[{"name": "iron_ingot", "count": 1}])
         world.queue("window_act", window(output=[]))
-        world.queue("inventory", state.inventory, state.inventory, state.inventory)
+        world.queue("inventory", *([state.inventory] * 5))
         with patch("mcagent.skills.windows.sleep") as wait:
             with self.assertRaisesRegex(Replan, "背包铁锭未确认增加 1 个"):
                 drive(collect_furnace(ex, state, TARGET, item="iron_ingot", view=before), ex)
-        self.assertEqual(wait.call_args_list, [call(0.15), call(0.25)])
+        self.assertEqual(wait.call_args_list, [call(0.15), call(0.25), call(0.5), call(0.8)])
         self.assertEqual(ex.acts, ["window/act"])
         world.assert_exhausted()
 
@@ -344,22 +342,25 @@ class MineStepTests(unittest.TestCase):
         self.assertEqual(world.calls, [("equip", {"item": "iron_pickaxe", "slot": "hand"})])
 
     def test_observed_column_leaves_floor_and_reaches_landing(self):
-        world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks={(1, y, 0): "stone" for y in range(62, 66)})
+        world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks={
+            (0, 63, 0): "stone", **{(1, y, 0): "stone" for y in range(62, 66)},
+        })
         ex, state = world.session()
         drive(mine_step(ex, state, (1, 63, 0)), ex)
         self.assertEqual(state.pos, [1.5, 63.0, 0.5])
-        self.assertEqual(world.blocks, {(1, 62, 0): "stone"})
+        self.assertEqual(world.blocks, {(0, 63, 0): "stone", (1, 62, 0): "stone"})
         self.assertEqual([op for op, _ in world.calls if op != "equip"], ["dig", "dig", "dig", "move_to"])
 
     def test_dangerous_observed_roof_fails_before_any_action(self):
-        world = ScriptedWorld(blocks={(1, 62, 0): "stone", (1, 66, 0): "gravel"})
+        world = ScriptedWorld(blocks={(0, 63, 0): "stone", (1, 62, 0): "stone", (1, 66, 0): "gravel"})
         ex, state = world.session()
         with self.assertRaises(MineStepUnsafe):
             drive(mine_step(ex, state, (1, 63, 0)), ex)
         self.assertEqual(ex.acts, [])
 
     def test_mine_step_persistent_dig_unconfirmed_raises_cut_unsafe_unless_moved(self):
-        world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks={(1, y, 0): "stone" for y in range(62, 66)})
+        blocks = {(0, 63, 0): "stone", **{(1, y, 0): "stone" for y in range(62, 66)}}
+        world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks=blocks)
         world.queue("equip", {"equipped": "iron_pickaxe"})
         world.queue("dig", ApiError("dig_unconfirmed", "first attempt unconfirmed"),
                     ApiError("dig_unconfirmed", "retry unconfirmed"))
@@ -369,7 +370,7 @@ class MineStepTests(unittest.TestCase):
         self.assertEqual(caught.exception.stage, "cut")
         world.assert_exhausted()
 
-        moved_world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks={(1, y, 0): "stone" for y in range(62, 66)})
+        moved_world = ScriptedWorld(items={"iron_pickaxe": 1}, blocks=blocks)
         moved_world.queue("equip", {"equipped": "iron_pickaxe"})
 
         def walk_and_fail(w, **kwargs):

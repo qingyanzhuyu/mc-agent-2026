@@ -144,7 +144,7 @@ class NightDiamondIronPickupTests(unittest.TestCase):
 
         lease = self.lease()
         self.book.record_iron_pickup_failure(lease, origin=(0, 64, 0))
-        self.now += 6  # Backed-off ready_at is now within 12s, but the route still failed.
+        self.now += 110  # The batch is mature, but departure should not wait on the failed route.
         self.assertEqual(self.select().skill.name, "mine_diamond")
 
         self.lease()
@@ -183,7 +183,7 @@ class NightDiamondIronPickupTests(unittest.TestCase):
         self.world.items.update(iron_pickaxe=1, iron_ingot=3, stick=2, crafting_table=1)
         self.state.set_inventory(self.world.inventory())
         craft = self.select().skill
-        self.assertEqual((craft.name, craft.args["item"]), ("craft_gear", "iron_pickaxe"))
+        self.assertEqual((craft.name, craft.args["item"]), ("craft_iron_gear", "bucket"))
 
         self.world.st["in_lava"] = True
         self.state.set_status(self.world.status())
@@ -496,7 +496,7 @@ class HybridFurnaceTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 4)
         self.assertEqual(book.active_leases(), [])
 
-    def test_three_stalled_pickups_release_lease_and_stop_priority_dispatch(self):
+    def test_two_stalled_pickups_release_lease_and_stop_priority_dispatch(self):
         world = FurnaceWorld([_station_view()], items={
             "raw_iron": 4, "coal": 1, "iron_ingot": 1, "furnace": 1,
         }, pos=(8.5, 64, 0.5))
@@ -511,22 +511,32 @@ class HybridFurnaceTests(unittest.TestCase):
             # Expire both the lease retry and the Executor's same-origin stall cache.
             executor_clock.monotonic.side_effect = lambda: time.monotonic() + clock.return_value - 100.0
             lease = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=100.0)
-            for attempt in range(3):
+            for attempt in range(2):
                 decision = planner.choose_proactive_survival(state)
                 self.assertIsNotNone(decision)
                 self.assertTrue(decision.skill.args["collect_only"])
                 with self.assertRaisesRegex(Replan, "stalled_early"):
                     drive(decision.skill, ex, state)
-                if attempt < 2:
-                    self.assertIs(book.get_lease(FURNACE), lease)
-                    self.assertEqual(lease.pickup_failures, attempt + 1)
                 self.assertIsNone(planner.choose_proactive_survival(state))
-                clock.return_value += 61.0
+                if attempt == 0:
+                    self.assertIs(book.get_lease(FURNACE), lease)
+                    clock.return_value = 219.9
+                    world.st["pos"] = [9.5, 64, 0.5]
+                    state.set_status(world.status())
+                    self.assertFalse(has_ready_iron_lease(state))
+                    self.assertTrue(SmeltIron().can_start(state))
+                    world.st["pos"] = [8.5, 64, 0.5]
+                    state.set_status(world.status())
+                    clock.return_value = 220.0
             self.assertIsNone(book.get_lease(FURNACE))
             self.assertIsNone(planner.choose_proactive_survival(state))
             self.assertTrue(SmeltIron().can_start(state))
             drive(SmeltIron(count=4), ex, state)
-        self.assertEqual(move.call_count, 3)
+            clock.return_value = 459.9
+            self.assertTrue(book.iron_approach_deferred(FURNACE, dimension="overworld", origin=(8, 64, 0)))
+            clock.return_value = 460.0
+            self.assertFalse(book.iron_approach_deferred(FURNACE, dimension="overworld", origin=(8, 64, 0)))
+        self.assertEqual(move.call_count, 2)
         local, = [tuple(req["pos"]) for op, req in world.calls if op == "place"]
         self.assertNotEqual(local, FURNACE)
         self.assertEqual(world.ops(), [
@@ -582,50 +592,49 @@ class HybridFurnaceTests(unittest.TestCase):
                         ])
                 self.assertTrue({"dig", "place"}.isdisjoint(ex.acts))
 
-    def test_deep_lease_pickup_tries_gateway_once_after_segments_fail(self):
-        for failure_mode in ("blacklist", "deadline", "no_waypoint"):
-            for arrives in (False, True):
-                with self.subTest(failure_mode=failure_mode, arrives=arrives):
-                    exhausted = failure_mode == "deadline"
-                    world = FurnaceWorld([_station_view(output=4)], pos=(3.5, 92, 0.5))
-                    ex, state = world.session()
-                    book = lease_book_for(state)
-                    lease = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=0.0)
-                    now = 10.0
+    def test_cross_layer_lease_does_not_go_direct_when_segments_fail(self):
+        for failure_mode in ("blacklist", "no_waypoint"):
+            with self.subTest(failure_mode=failure_mode):
+                world = FurnaceWorld([_station_view(output=4)], pos=(3.5, 92, 0.5))
+                ex, state = world.session()
+                book = lease_book_for(state)
+                lease = book.register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=0.0)
+                if failure_mode == "blacklist":
+                    nav._blacklist_hop(state, "overworld", FURNACE, FURNACE)
+                with patch.object(world, "move_to") as move, self.assertRaises(EnvBlocked):
+                    drive(SmeltIron(collect_only=True), ex, state)
+                move.assert_not_called()
+                self.assertEqual(world.ops(), [])
+                self.assertEqual(lease.pickup_failures, 1)
 
-                    def segment_clock():
-                        nonlocal now
-                        if exhausted:
-                            now += 24.0
-                        return now
+    def test_same_layer_lease_gateway_retry_respects_deadline_and_timeout_cap(self):
+        for elapsed in (6.0, 18.0):
+            with self.subTest(elapsed=elapsed):
+                world = FurnaceWorld([_station_view(output=4)], pos=(20.5, 64, 0.5))
+                ex, state = world.session()
+                lease_book_for(state).register_lease(FURNACE, input_item="raw_iron", count=4, ready_at=0.0)
+                now = 100.0
 
-                    if failure_mode == "blacklist":
-                        nav._blacklist_hop(state, "overworld", FURNACE, FURNACE)
+                def blocked(*args, **kwargs):
+                    nonlocal now
+                    now += elapsed
+                    yield from ()
+                    raise nav.SegmentedRouteLimit("分段移动耗尽路点或时间预算")
 
-                    def gateway(*args, **kwargs):
-                        if not arrives:
-                            raise ApiError("path_not_found", "井梯受阻")
-                        return world.move_to_observed_stance(*args, **kwargs)
-
-                    with (patch.object(nav, "monotonic", side_effect=segment_clock),
-                          patch("mcagent.skills.reach_check.monotonic", side_effect=lambda: now),
-                          patch.object(world, "move_to", side_effect=gateway) as move):
-                        if arrives:
+                with (patch.object(nav, "move_segmented", side_effect=blocked),
+                      patch("mcagent.skills.iron.time", wraps=time) as iron_clock,
+                      patch("mcagent.skills.reach_check.monotonic", side_effect=lambda: now),
+                      patch.object(world, "move_to", side_effect=world.move_to_observed_stance) as move):
+                    iron_clock.monotonic.side_effect = lambda: now
+                    if elapsed == 18.0:
+                        with self.assertRaises(EnvBlocked):
                             drive(SmeltIron(collect_only=True), ex, state)
-                        else:
-                            with self.assertRaisesRegex(EnvBlocked, "井梯受阻") as blocked:
-                                drive(SmeltIron(collect_only=True), ex, state)
-                            self.assertEqual(blocked.exception.wake_on, "cooldown")
-                    move.assert_called_once()
-                    self.assertEqual(move.call_args.kwargs["pos"], list(FURNACE))
-                    self.assertEqual(move.call_args.kwargs["rng"], 2)
-                    self.assertEqual(move.call_args.kwargs["timeout"], 15.0 if exhausted else 24.0)
-                    if arrives:
-                        self.assertEqual(state.count("iron_ingot"), 4)
-                        self.assertIsNone(book.get_lease(FURNACE))
+                        move.assert_not_called()
                     else:
-                        self.assertEqual(world.ops(), [])
-                        self.assertEqual(lease.pickup_failures, 1)
+                        drive(SmeltIron(collect_only=True), ex, state)
+                        move.assert_called_once()
+                        self.assertEqual(move.call_args.kwargs["timeout"], 10.0)
+                        self.assertEqual(state.count("iron_ingot"), 4)
 
     def test_cached_pickup_route_miss_does_not_spend_lease_failure_budget(self):
         world = FurnaceWorld([_station_view()], pos=(8.5, 64, 0.5))
@@ -641,6 +650,7 @@ class HybridFurnaceTests(unittest.TestCase):
         with patch("mcagent.skills.iron.move_or_fallback", side_effect=cached_miss):
             with self.assertRaises(EnvBlocked) as blocked:
                 drive(SmeltIron(collect_only=True), ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "leased_furnace_reachable")
         self.assertEqual(blocked.exception.wake_on, "cooldown")
         self.assertIs(book.get_lease(FURNACE), lease)
         self.assertEqual((lease.pickup_failures, lease.ready_at), (0, 0.0))
@@ -748,15 +758,16 @@ class HybridFurnaceTests(unittest.TestCase):
                 with patch.object(world, "move_to", side_effect=ApiError("path_not_found", "no route")):
                     with self.assertRaisesRegex(Replan, "path_not_found"):
                         drive(SmeltIron(collect_only=True), ex, state)
-                clock.return_value += 60.0
 
             miss()
-            miss()
+            clock.return_value = 130.0
+            world.st["pos"] = [3.5, 64, 0.5]
+            state.set_status(world.status())
             drive(SmeltIron(collect_only=True), ex, state)
             self.assertEqual((state.count("iron_ingot"), lease.count), (3, 1))
             world.st["pos"] = list(start)
             state.set_status(world.status())
-            clock.return_value += 60.0
+            clock.return_value = 220.0
             miss()
             self.assertIs(book.get_lease(FURNACE), lease)
 

@@ -1,17 +1,187 @@
 """Time-sensitive bed work in the planner's existing proactive priority order."""
+
+import math
+from dataclasses import dataclass
+
 from ..cardhit import card_hit
-from ..runtime import Replan
+from ..client import FATAL, ApiError
+from ..runtime import EnvBlocked, Replan, State
 from ..skills.night_shelter import safe_for_night_work
+from ..skills.observations import CachedTerrain, observe_block
+from ..skills.sightline import STATION_EYE_REACH, Point3, block_center, can_reach_block, feet_pos
+from ..skills.spawn_bed import BindSpawnBed
 from ..skills.survival_camp import (
-    _can_sleep_now, _sleep_window, has_existing_bed, nearby_village_bed, plan_wool_dyeing, same_color_wool_count,
+    BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BEDS, _can_sleep_now, _held_bed, _nearby_known_bed, _sleep_window,
+    bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, dusk_bed_target, has_existing_bed,
+    nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
-from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out
+from ..skills.voxel_cache import voxel_cache_for
+from ..skills.world_memo import memo_for
+from .diamond_push import IMMEDIATE_OPPORTUNITY_GOALS
+from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied
+from .objective_opportunities import immediate_opportunity_ready
 
 
-def choose_bed_priority(rules, state, st, *, collect_food_first, first_iron=False):
-    from .policy import PlanDecision, _supplies
+_MAX_SLEEP_WAIT_S = 20.0
+_SLEEP_MOVE_DIST = 2.0
+_SLEEP_BED_RADIUS = 4
 
+
+@dataclass(slots=True)
+class _SleepEpisode:
+    scope: tuple[State, tuple[str, int, int], int]
+    started_at: float
+    origin: Point3 | None = None
+    bed: Point3 | None = None
+    confirmed: bool = False
+    rejected: str = ""
+
+
+class SleepWait:
+    """Bound the dispatch pause without rewriting the raw §3.1 status."""
+
+    def __init__(self, clock):
+        self._clock = clock
+        self._episode: _SleepEpisode | None = None
+
+    @staticmethod
+    def _scope(state):
+        return state, state.world_scope(), state.connection_epoch
+
+    def observe(self, state, st):
+        if st.get("is_sleeping") is not True:
+            self._episode = None
+            return
+        scope, now = self._scope(state), self._clock()
+        episode = self._episode
+        if episode is None or episode.scope != scope:
+            episode = self._episode = _SleepEpisode(scope, now)
+        # A rejected true streak never re-arms through moving back or another night.
+        if episode.rejected:
+            return
+        if scope[1][0] != "overworld" or _can_sleep_now(st) is not True:
+            episode.rejected = "不在主世界睡眠时段"
+        elif now - episode.started_at >= _MAX_SLEEP_WAIT_S:
+            episode.rejected = "连续睡眠标志已达 20 秒"
+        else:
+            try:
+                pos = feet_pos(st)
+            except Replan:
+                episode.rejected = "缺少有效位置"
+                return
+            if episode.origin is None:
+                episode.origin = pos
+            elif math.dist(episode.origin, pos) >= _SLEEP_MOVE_DIST:
+                episode.rejected = "睡眠标志出现后已位移至少 2 格"
+
+    def observe_step(self, state, step):
+        self.observe(state, state.st)
+        receipt = step.get("result") if step and step.get("op") == "interact" else None
+        if not isinstance(receipt, dict):
+            return
+        slept, woke = receipt.get("slept"), receipt.get("woke") is True
+        if not isinstance(slept, bool) and not woke:
+            return
+        # §4.4 receipt can precede the first post-interaction status frame.
+        if self._episode is None:
+            self._episode = _SleepEpisode(self._scope(state), self._clock())
+        if woke or slept is False or receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+            self._episode.rejected = "点床回执未确认仍在睡眠"
+        else:
+            self._episode.confirmed = True
+
+    @staticmethod
+    def _find_bed(client):
+        find_blocks = getattr(client, "find_blocks", None)
+        if find_blocks is not None:
+            try:
+                rows = find_blocks(types=list(_BEDS), radius=_SLEEP_BED_RADIUS, limit=1).get("blocks") or ()
+                if rows:
+                    return block_center(rows[0].get("pos"))
+            except ApiError as exc:
+                if exc.kind == FATAL:
+                    raise
+            except Replan:
+                pass
+        return None
+
+    def waiting(self, st, client):
+        episode = self._episode
+        if episode is None or st.get("is_sleeping") is not True:
+            return False
+        if not episode.rejected and not episode.confirmed:
+            if episode.bed is None:
+                episode.bed = self._find_bed(client)
+            if episode.bed is None or math.dist(st["pos"], episode.bed) > _SLEEP_BED_RADIUS:
+                episode.rejected = "4 格内未确认有床"
+        if episode.rejected:
+            # The 20 s and position checks only discredit an uncorroborated status flag.
+            # A live sleep event can precede the receipt or occur during a spawn-bed click.
+            state = episode.scope[0]
+            if (st.get("ready") is True and st.get("alive") is True and episode.scope[1][0] == "overworld"
+                    and _can_sleep_now(st) is True and state.has_live_sleep_event()):
+                card_hit("C-985", "同会话 sleep 事件仍有效，不因超时或位置漂移派发挖洞")
+                return True
+            card_hit("C-772", f"忽略残留 is_sleeping，恢复派发：{episode.rejected}")
+            return False
+        return True
+
+
+class BedWindowPause(EnvBlocked):
+    """Wait on world time, not a wall-clock failure budget."""
+
+    @staticmethod
+    def phase(status):
+        if (status.get("ready") is not True or status.get("alive") is not True
+                or status.get("dimension") not in ("overworld", "minecraft:overworld")):
+            return None
+        can_sleep = _can_sleep_now(status)
+        if can_sleep is True:
+            return "open"
+        if (tick := bed_day_tick(status)) is not None and BED_DUSK_TICK <= tick < BED_NIGHT_START:
+            return "dusk"
+        return "day" if can_sleep is False else None
+
+
+def bed_window_pause(skill_name, error, status):
+    if skill_name != SleepInBed.name or (detail := daytime_sleep_denial(error)) is None:
+        return None
+    # In twilight we've already passed the departure threshold; wait for sleep itself.
+    wake_on = "night" if BedWindowPause.phase(status) == "dusk" else "bed_dusk"
+    card_hit("C-645", f"白天拒睡，挂起到 {wake_on}，不计技能失败")
+    return BedWindowPause(detail, missing_predicate="sleep_at_night",
+                          searched_volume="当前主世界 /status 昼夜快照", wake_on=wake_on)
+
+
+def _sheltered_bed_reachable(rules, state, st, pos):
+    terrain = CachedTerrain(voxel_cache_for(state), st["dimension"])
+
+    def read_block(cell):
+        block = observe_block(terrain, cell, require_snapshot=False)
+        if block or rules._read_block is None:
+            return block
+        try:
+            return rules._read_block(cell)
+        except ApiError as exc:
+            if exc.kind == FATAL:
+                raise
+            return {}
+
+    return can_reach_block(terrain, st, pos, reach=STATION_EYE_REACH, read_block=read_block)
+
+
+def choose_sleep_priority(
+    rules, state, st, *, collect_food_first=False, first_iron=False, sealed_stance=False,
+):
+    from .policy import PlanDecision
+
+    if bed_reclaim_ready(state, st):
+        if (skill := rules._try_make("sleep_in_bed", {"reclaim": True}, state)) is not None:
+            return PlanDecision(skill, "rule", "醒后回收仍在安全触达范围内的临时床")
+    dusk = dusk_bed_target(state, st)
+    if st.get("is_sleeping") or (_can_sleep_now(st) is not True and dusk is None):
+        return None
     goal = rules.ledger_map.get("sleep_in_bed")
     if (goal is None or goal not in rules.active_goals or goal.id in rules._abandoned_goals
             or state.inventory_dirty or st.get("dimension") not in ("overworld", "minecraft:overworld")):
@@ -19,19 +189,32 @@ def choose_bed_priority(rules, state, st, *, collect_food_first, first_iron=Fals
     repeat = is_goal_achieved(goal, state, rules.completed_advancements)
     if not repeat and is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed):
         return None
-    if (
-        _can_sleep_now(st) is True and safe_for_night_work(state, st, clear_dist=12.0)
-        and (first_iron_can_sleep(state) if first_iron else (
-            has_existing_bed(state) or (
-                check_item_expr(state, "@bed_wood>=3")
-                and (same_color_wool_count(state) >= 3 or plan_wool_dyeing(state) is not None)
-            )
-        ))
-    ):
+    bound = memo_for(state).get_respawn_bed()
+    sheltered = sealed_stance or state.is_in_sealed_shelter()
+    if bound is not None:
+        if not st.get("pos") or (bound_dist := math.dist(st["pos"], block_center(bound["pos"]))) > 48:
+            return None
+        if sealed_stance and bound_dist > 6:
+            card_hit("C-865", "封口洞内跳过 6 格外的已绑定重生床")
+            return None
+    if sheltered and bound is not None:
+        if not _sheltered_bed_reachable(rules, state, st, bound["pos"]):
+            card_hit("C-860", "封口内绑定床超出交互眼距或无法确认无遮挡，留在避难所")
+            return None
+        existing = True
+    else:
+        existing = (_held_bed(state) or _nearby_known_bed(state, st)) if sheltered else has_existing_bed(state)
+    ready = (
+        first_iron_can_sleep(state) if first_iron and not sheltered else existing or (
+            check_item_expr(state, "@bed_wood>=3")
+            and (same_color_wool_count(state) >= 3 or (not first_iron and plan_wool_dyeing(state) is not None))
+        )
+    )
+    if ready and safe_for_night_work(state, st, clear_dist=sleep_clearance(state)):
         try:
-            _sleep_window(st)
+            _sleep_window(st, state, travelling=dusk is not None)
         except Replan:
-            pass  # Before dusk, consider preparation rather than binding a spawn point.
+            return None
         else:
             if (skill := rules._try_make(goal.skill, {**goal.args_dict, "repeat": repeat}, state)) is not None:
                 if collect_food_first and has_ready_food_lease(state):
@@ -39,18 +222,66 @@ def choose_bed_priority(rules, state, st, *, collect_food_first, first_iron=Fals
                     if pickup is not None:
                         return PlanDecision(pickup, "rule", "熟食租约已就绪，先取回再睡")
                 rules._last_selected_goal_id = None if repeat else goal.id
+                if _can_sleep_now(st) is False:
+                    return PlanDecision(skill, "rule", "按路程在黄昏提前前往已登记床位")
+                if sheltered or not safe_for_night_work(state, st, clear_dist=12.0):
+                    card_hit("C-510", "封口内或床边敌距放宽，改为优先入睡跳夜")
                 card_hit("C-023", "原版睡眠窗口开启，优先派发已有床或床料齐全的睡眠")
-                if nearby_village_bed(state):
+                if bound is None and not sheltered and nearby_village_bed(state):
                     card_hit("C-258", "夜间派发借用村内登记床位")
                     return PlanDecision(skill, "rule", "借用附近村庄的已登记床位")
                 return PlanDecision(skill, "rule", "安全入睡跳过黑夜并绑定重生点")
-    if not repeat:
-        for requirement, name, args in _supplies(goal, state, completed_advs=rules.completed_advancements):
-            if first_iron:
-                card_hit("C-372", f"首镐前跳过备床料 {requirement}")
+    return None
+
+
+def choose_spawn_bed_priority(rules, state):
+    from .policy import PlanDecision
+
+    skill = rules._try_make(BindSpawnBed.name, {}, state)
+    if skill is None:
+        return None
+    st = state.snapshot()
+    if st.get("is_day") is True and BedWindowPause.phase(st) == "day" and not state.safety_intent:
+        # This existing accessor includes both the explicit focus and the live campaign objective.
+        for gid in rules.copper_target_goals():
+            if gid not in IMMEDIATE_OPPORTUNITY_GOALS:
+                continue
+            goal = rules.ledger_map.get(gid)
+            if (goal is None or goal not in rules.active_goals or gid in rules._abandoned_goals
+                    or is_goal_achieved(goal, state, rules.completed_advancements)
+                    or is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed)):
+                continue
+            args = goal.for_state(state).args_dict
+            if (immediate_opportunity_ready(gid, state, st, memo_for(state), animal=args.get("animal", "auto"))
+                    and not rules.blocked_targets(state, gid, refresh=False)
+                    and all(is_prereq_satisfied(parent, state, rules.completed_advancements)
+                            for pid in goal.active_prereqs(state) if (parent := rules.ledger_map.get(pid)) is not None)
+                    and rules._diagnose_goal_skill(goal, args, state)[0] is not None):
+                card_hit("C-944", f"白天近场 {gid} 可立即执行，暂缓绑定或搬迁重生床")
                 return None
-            if (skill := rules._try_make(name, args, state)) is not None:
-                rules._last_selected_goal_id = goal.id
-                card_hit("C-023", f"站位安全且有备料机会，优先处理床料 {requirement}")
-                return PlanDecision(skill, "rule", f"白天优先备床料（{requirement}）")
+    return PlanDecision(skill, "rule", "下矿前在安全工作点安放或搬迁重生床")
+
+
+def choose_bed_priority(rules, state, st, *, collect_food_first, first_iron=False):
+    from .policy import PlanDecision, _supplies
+
+    if (decision := choose_sleep_priority(
+        rules, state, st, collect_food_first=collect_food_first, first_iron=first_iron,
+    )) is not None:
+        return decision
+    if (decision := choose_spawn_bed_priority(rules, state)) is not None:
+        return decision
+    goal = rules.ledger_map.get("sleep_in_bed")
+    if (goal is None or goal not in rules.active_goals or goal.id in rules._abandoned_goals
+            or is_goal_achieved(goal, state, rules.completed_advancements)
+            or is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed)):
+        return None
+    for requirement, name, args in _supplies(goal, state, completed_advs=rules.completed_advancements):
+        if first_iron:
+            card_hit("C-372", f"首镐前跳过备床料 {requirement}")
+            return None
+        if (skill := rules._try_make(name, args, state)) is not None:
+            rules._last_selected_goal_id = goal.id
+            card_hit("C-023", f"站位安全且有备料机会，优先处理床料 {requirement}")
+            return PlanDecision(skill, "rule", f"白天优先备床料（{requirement}）")
     return None

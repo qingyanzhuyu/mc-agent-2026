@@ -3,19 +3,25 @@ import time
 import unittest
 from unittest.mock import patch
 
-from mcagent.client import ApiError
+from mcagent.client import ApiError, Client, Config
+from mcagent.loop.bed_dispatch import choose_bed_priority
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import day_bed_prep_ready
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import make
-from mcagent.skills.survival_camp import _shear_for_wool
+from mcagent.skills.survival_camp import (
+    SleepInBed, _bed_placement, _dye_mixed_wool_for_bed, _shear_for_wool, needs_wool_for_bed,
+)
+from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.wool_surface import nearest_wool_landmark
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal, _hostile
 from test_survival import SLEEP, progress
+from test_t1_recipes import FullCraftWorld
+from test_terrain_view import _Gateway
 
 
 def sheep(eid, x, **extra):
@@ -62,12 +68,29 @@ class WoolWorld(FoodWorld):
 
     def interact(self, pos=None, entity_id=None, item=None, **kwargs):
         assert self.blocks[tuple(pos)] == "white_bed"
-        assert self.st["time_of_day"] >= 12542
+        assert self.st["time_of_day"] >= 12542 or self.st.get("thundering") is True
         self.st["is_sleeping"] = self.slept = True
         return {"slept": True}
 
     def advancements(self, status="completed", include_recipes=False):
         return progress(SLEEP if self.slept else None)
+
+
+class ShearDropWorld(WoolWorld):
+    def interact(self, pos=None, entity_id=None, item=None, **kwargs):
+        if item != "shears":
+            return super().interact(pos, entity_id, item, **kwargs)
+        self.calls.append(("interact", {"entity_id": entity_id, "item": item}))
+        self._need(item)
+        animal = next(e for e in self.entities if e["id"] == entity_id)
+        if animal.get("sheared") or animal.get("is_baby"):
+            raise ApiError("cannot_interact", "sheep cannot be sheared")
+        animal["sheared"] = True
+        self._next_drop_id += 1
+        self.entities.append({"id": self._next_drop_id, "type": "item", "name": "item",
+                              "item": "white_woolx2", "pos": list(animal["pos"])})
+        # §4.4 gained describes inventory, not wool still on the ground.
+        return {"entity": {"id": entity_id, "name": "sheep"}, "gained": {}}
 
 
 class TimeoutWorld(WoolWorld):
@@ -144,11 +167,16 @@ class Day1WoolBedTests(unittest.TestCase):
             self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
             self.assertFalse(make("gather_food", {"for_wool": True}).can_start(state))
             self.assertIsNone(nearest_wool_landmark(state, state.pos))
-            clock.return_value = 279.0
+            self.assertEqual(memo.landmarks("sheep"), [(100, 64, 0)])
+            self.assertEqual(memo.landmarks("sheep_flock"), [])
+            self.assertEqual(memo.landmarks("sheep", dimension="the_nether"), [(27, 64, 0)])
+            clock.return_value = 280.0
             self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
             self.assertEqual(nearest_wool_landmark(state, (36.5, 64, 0.5)), (100, 64, 0))
-            clock.return_value = 280.0
-            self.assertTrue(day_bed_prep_ready(state, state.snapshot(), ()))
+            clock.return_value = 699.0
+            memo.record_landmark("sheep", flock)  # The same cell can be observed again after cleanup.
+            self.assertIsNone(nearest_wool_landmark(state, state.pos))
+            clock.return_value = 700.0
             self.assertEqual(nearest_wool_landmark(state, state.pos), flock)
         calls = world.calls[before:]
         self.assertEqual([tuple(args["pos"]) for op, args in calls if op == "move_to"], [(35.5, 64, 0.5)])
@@ -157,12 +185,60 @@ class Day1WoolBedTests(unittest.TestCase):
                             for op, args in calls[after_move + 1:]))
         self.assertFalse(world.attacked)
 
-    def test_flock_cools_only_the_target_if_unreached_unsafe_or_rescan_sees_sheep(self):
+    def test_flock_rescan_accepts_dry_landing_2_15_blocks_from_target(self):
+        flock = (35, 64, 0)
+        world = WoolWorld(pos=(13.5, 64, 0.5), time_of_day=9000,
+                          blocks={(33, 63, 0): "stone", (35, 63, 0): "stone"})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("sheep_flock", flock)
+
+        def stop_within_tolerance(*_, pos, rng, **__):
+            self.assertEqual((pos, rng), ((35.5, 64, 0.5), 2))
+            world.st["pos"] = [33.35, 64.0, 0.5]
+            return {"pos": list(world.st["pos"]), "dist": 2.15}
+
+        with (patch.object(voxel_cache_for(state), "_clock", return_value=100.0) as clock,
+              patch.object(world, "move_to", side_effect=stop_within_tolerance)):
+            with self.assertRaises(EnvBlocked):
+                drive(make("gather_food", {"for_wool": True}), ex, state)
+            clock.return_value = 150.0
+            self.assertFalse(memo.has_landmark("sheep_flock"))
+            self.assertFalse(make("gather_food", {"for_wool": True}).can_start(state))
+
+    def test_failed_or_short_flock_leg_does_not_trigger_a_rescan(self):
+        for outcome in ("path_not_found", "read_timeout", "stopped_short"):
+            with self.subTest(outcome=outcome):
+                world = WoolWorld(pos=(13.5, 64, 0.5), time_of_day=9000, blocks={(35, 63, 0): "stone"})
+                ex, state = world.session()
+                memo = memo_for(state)
+                flock = (35, 64, 0)
+                memo.record_landmark("sheep", flock)
+
+                def move(*_, **__):
+                    if outcome != "stopped_short":
+                        raise ApiError(outcome, "flock approach failed")
+                    world.st["pos"] = [32.9, 64.0, 0.5]
+                    return {"pos": list(world.st["pos"]), "dist": 2.6}
+
+                with (patch.object(voxel_cache_for(state), "_clock", return_value=100.0) as clock,
+                      patch.object(world, "move_to", side_effect=move) as attempt):
+                    with self.assertRaises(EnvBlocked):
+                        drive(make("gather_food", {"for_wool": True}), ex, state)
+                    attempt.assert_called_once()
+                    scans = [args["radius"] for op, args in world.calls
+                             if op == "get_entities" and "sheep" in (args["types"] or ())]
+                    self.assertEqual(scans, [36])
+                    self.assertIsNone(nearest_wool_landmark(state, state.pos))
+                    clock.return_value = 150.0
+                    self.assertEqual(nearest_wool_landmark(state, state.pos), flock)
+
+    def test_flock_cools_only_the_target_if_unreached_or_rescan_sees_sheep(self):
         flock, neighbor = (35, 64, 0), (47, 64, 0)
-        for obstacle in ("unreached", "wet_target", "sheep_outside_hunt_radius"):
+        for obstacle in ("unreached", "sheep_outside_hunt_radius"):
             with self.subTest(obstacle=obstacle):
                 world = WoolWorld(pos=(13.5, 64, 0.5), time_of_day=9000,
-                                  blocks={(35, 63, 0): "water" if obstacle == "wet_target" else "stone"},
+                                  blocks={(35, 63, 0): "stone", (47, 63, 0): "stone"},
                                   entities=[sheep(1, 64.5)] if obstacle == "sheep_outside_hunt_radius" else [])
                 ex, state = world.session()
                 memo = memo_for(state)
@@ -177,6 +253,49 @@ class Day1WoolBedTests(unittest.TestCase):
                     clock.return_value = 150.0
                     self.assertEqual(nearest_wool_landmark(state, state.pos), flock)
 
+    def test_unsafe_flock_stance_cools_then_hunt_prefers_a_flatter_backup(self):
+        first, steep, flat = (20, 64, 0), (25, 84, 0), (46, 64, 0)
+        for obstacle in ({(20, 65, 0): "stone"}, {(20, 63, 0): "water"}):
+            with self.subTest(obstacle=obstacle):
+                world = WoolWorld(items={"white_wool": 2}, time_of_day=9000, entities=[sheep(7, 46.5)],
+                                  blocks={**obstacle, (25, 83, 0): "stone", (46, 63, 0): "grass_block"})
+                ex, state = world.session()
+                origin = state.pos
+                memo = memo_for(state)
+                memo.record_landmark("sheep", first)
+                memo.record_landmark("sheep", steep)
+                memo.record_landmark("sheep_flock", flat)
+
+                with patch.object(voxel_cache_for(state), "_clock", return_value=100.0) as clock:
+                    drive(make("gather_food", {"for_wool": True}), ex, state)
+                    self.assertEqual(nearest_wool_landmark(state, origin), steep)
+                    clock.return_value = 150.0
+                    self.assertEqual(nearest_wool_landmark(state, origin), first)
+
+                moves = [tuple(args["pos"]) for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves[0], (46.5, 64, 0.5))
+                self.assertEqual(world.attacked, [7])
+                self.assertEqual(state.count("white_wool"), 3)
+
+    def test_unsafe_flock_search_stops_after_four_distinct_candidates(self):
+        blocked = [(x, 64, 0) for x in (5, 15, 25, 35)]  # Space beyond the memo's 8-block merge radius.
+        available = (46, 64, 0)
+        world = WoolWorld(time_of_day=9000, entities=[sheep(7, 46.5)],
+                          blocks={(x, y + 1, z): "stone" for x, y, z in blocked}
+                          | {(46, 63, 0): "grass_block"})
+        ex, state = world.session()
+        memo = memo_for(state)
+        for cell in blocked:
+            memo.record_landmark("sheep", cell)
+        memo.record_landmark("sheep_flock", blocked[0])
+        memo.record_landmark("sheep_flock", available)
+
+        with self.assertRaises(EnvBlocked):
+            drive(make("gather_food", {"for_wool": True}), ex, state)
+
+        self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+        self.assertEqual(nearest_wool_landmark(state, state.pos), available)
+
     def test_morning_shears_dispatch_to_flock_and_collect_wool_without_killing(self):
         class ShearWorld(WoolWorld):
             def interact(self, pos=None, entity_id=None, item=None, **kwargs):
@@ -185,7 +304,7 @@ class Day1WoolBedTests(unittest.TestCase):
                 self.items["white_wool"] = self.items.get("white_wool", 0) + 3
                 return {"used": True}
 
-        world = ShearWorld(items={"shears": 1, "oak_planks": 3, "crafting_table": 1},
+        world = ShearWorld(items={"stone_sword": 0, "shears": 1, "oak_planks": 3, "crafting_table": 1},
                            entities=[sheep(7, 35.5)], blocks={(35, 63, 0): "grass_block"})
         ex, state = world.session()
         memo_for(state).record_landmark("sheep_flock", (35, 64, 0))
@@ -236,6 +355,7 @@ class Day1WoolBedTests(unittest.TestCase):
                                 "oak_planks": 3, "cooked_beef": 4},
                           blocks={(-2, 64, 0): "crafting_table"},
                           entities=[sheep(1, 2.5, color="brown"), sheep(2, 8.5, color="white"), sheep(3, 6.5)])
+        world.st["armor_points"] = 3
         ex, state = world.session()
         rules = RulePlanner(target_goal="sleep_in_bed")
         memo_for(state).record_station("crafting_table", (-2, 64, 0), dimension="overworld")
@@ -257,6 +377,115 @@ class Day1WoolBedTests(unittest.TestCase):
         self.assertEqual([state.count(w) for w in ("white_wool", "red_wool", "blue_wool")], [0, 1, 1])
         self.assertTrue(any(s["op"] == "verify_sleep" and s["result"]["advancement_confirmed"] for s in steps))
 
+    def test_full_bag_clears_surplus_to_prepare_blue_wool_for_bed(self):
+        for needs_dye in (False, True):
+            with self.subTest(needs_dye=needs_dye):
+                world = FullCraftWorld({
+                    "cobblestone": 256, "raw_copper": 64, "poppy": 4,
+                    "white_wool": 2, "blue_wool": 1, "blue_dye": 1 if needs_dye else 2,
+                    "oak_planks": 3, **({"cornflower": 2} if needs_dye else {}),
+                })
+                wool = ({"gained": 1}, {"white_wool": -1, "blue_dye": -1, "blue_wool": 1})
+                world.crafts.clear()
+                if needs_dye:
+                    world.crafts.append(({"gained": 1}, {"cornflower": -1, "blue_dye": 1}))
+                world.crafts.extend((wool, wool))
+                ex, state = world.session()
+                self.assertEqual(world.inventory()["empty_slots"], 0)
+
+                steps = drive(_dye_mixed_wool_for_bed(ex, state), ex)
+
+                self.assertEqual([(step["op"], step["item"]) for step in steps], [
+                    ("drop", "poppy"), *([("craft", "blue_dye")] if needs_dye else []),
+                    ("craft", "blue_wool"), ("craft", "blue_wool"),
+                ])
+                self.assertEqual(state.count("blue_wool"), 3)
+                self.assertEqual(state.count("oak_planks"), 3)
+                self.assertEqual(state.count("raw_copper"), 64)
+                self.assertEqual(state.count("cornflower"), int(needs_dye))
+
+    def test_shears_only_dispatches_daylight_wool_and_funds_dusk_sleep(self):
+        world = ShearDropWorld(items={"stone_sword": 0, "shears": 1, "oak_planks": 3, "crafting_table": 1},
+                               entities=[sheep(1, 3.5, is_baby=True), sheep(2, 4.5, sheared=True),
+                                         sheep(3, 6.5, color="white"), sheep(4, 11.5, color="white")],
+                               armor_points=1)
+        ex, state = world.session()
+        sight(world, state)
+        self.assertTrue(needs_wool_for_bed(state))
+        self.assertTrue(make("gather_food", {"for_wool": True, "cook": False}).can_start(state))
+        self.assertFalse(GatherFood(cook=False).can_start(state))
+        rules = RulePlanner(target_goal="sleep_in_bed")
+        skill = rules.choose_for_objective(state).skill
+        self.assertTrue(dispatch_wool(skill), skill)
+        drive(skill, ex, state)
+        self.assertEqual([args["entity_id"] for op, args in world.calls if op == "interact"], [3, 4])
+        self.assertEqual(world.attacked, [])
+        self.assertGreaterEqual(state.count("white_wool"), 3)
+        self.assertFalse(needs_wool_for_bed(state))
+
+        world.st.update(time_of_day=12542, is_day=False)
+        state.set_status(world.status())
+        sleep = RulePlanner().choose(state).skill
+        self.assertEqual(sleep.name if sleep else None, "sleep_in_bed")
+        drive(sleep, ex, state)
+        self.assertTrue(world.slept)
+
+    def test_daylight_shearing_collects_airborne_wool_from_supported_neighbor(self):
+        world = EdgeWoolWorld(items={"white_wool": 2, "shears": 1},
+                              blocks={(3, 63, 0): "air"}, entities=[sheep(2, 2.8)])
+        ex, state = world.session()
+        sight(world, state)
+        drive(make("gather_food", {"for_wool": True, "cook": False}), ex, state)
+        self.assertEqual(world.attacked, [])
+        self.assertEqual(state.count("white_wool"), 3)
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"],
+                         [(4.5, 64, 0.5)])
+
+    def test_rejected_shears_fall_back_to_weapon(self):
+        class RejectedShearsWorld(WoolWorld):
+            def interact(self, pos=None, entity_id=None, item=None, **kwargs):
+                if item == "shears":
+                    raise ApiError("cannot_interact", "shears rejected")
+                return super().interact(pos, entity_id, item, **kwargs)
+
+        world = RejectedShearsWorld(items={"white_wool": 2, "shears": 1}, entities=[sheep(1, 4.5)])
+        ex, state = world.session()
+        sight(world, state)
+        drive(make("gather_food", {"for_wool": True, "cook": False}), ex, state)
+        self.assertEqual(world.attacked, [1])
+        self.assertEqual(state.count("white_wool"), 3)
+
+    def test_daylight_shearing_aborts_if_approach_reveals_hostile(self):
+        class HostileOnApproachWorld(ShearDropWorld):
+            def move_to(self, *args, **kwargs):
+                result = super().move_to(*args, **kwargs)
+                self.entities.append(_hostile("zombie", 99, (9.5, 64, 0.5)))
+                return result
+
+        world = HostileOnApproachWorld(items={"shears": 1}, entities=[sheep(1, 6.5)])
+        ex, state = world.session()
+        sight(world, state)
+        with self.assertRaises(EnvBlocked):
+            drive(make("gather_food", {"for_wool": True, "cook": False}), ex, state)
+        self.assertEqual(ex.acts, ["move_to"])
+
+    def test_night_shears_require_a_recent_shearable_sheep_within_eight(self):
+        for entities, age, expected in (
+            ([], 0, False),
+            ([sheep(1, 8.6), sheep(2, 4.5, is_sheared=True)], 0, False),
+            ([sheep(1, 7.5)], 11, False),
+            ([sheep(1, 7.5)], 0, True),
+        ):
+            with self.subTest(entities=entities, age=age):
+                world = WoolWorld(items={"shears": 1, "oak_planks": 3, "crafting_table": 1},
+                                  entities=entities, time_of_day=13000, is_day=False, armor_points=1)
+                _, state = world.session()
+                sight(world, state, age=age)
+                planner = CampaignPlanner(mode="focus", focus_skill=SleepInBed.name)
+                self.assertEqual(planner.select(state, []).skill is not None, expected)
+                skill = RulePlanner(target_goal="sleep_in_bed").choose_for_objective(state).skill
+                self.assertEqual(skill is not None and skill.name == SleepInBed.name, expected)
+
     def test_main_loop_observes_flock_before_first_successful_skill(self):
         class ClosingDayWorld(WoolWorld):
             def wait_ready(self, timeout):
@@ -270,6 +499,7 @@ class Day1WoolBedTests(unittest.TestCase):
 
         world = ClosingDayWorld(items={"white_wool": 2, "oak_planks": 3, "crafting_table": 1},
                                 entities=[sheep(1, 6.5)])
+        world.st["armor_points"] = 3
         ex, state = world.session()
         planner = CampaignPlanner(strategy="rule", target_goal="sleep_in_bed")
         config = LoopConfig(target_goal="sleep_in_bed", stop_on_goal=True, max_steps=30, max_seconds=5,
@@ -282,7 +512,7 @@ class Day1WoolBedTests(unittest.TestCase):
     def test_ready_bed_still_sleeps_after_prior_advancement(self):
         world = WoolWorld(items={"white_bed": 1}, time_of_day=12542)
         ex, state = world.session()
-        rules = RulePlanner()
+        rules = RulePlanner(station_client=world)
         rules.completed_advancements.add(SLEEP)
         sleep = rules.choose(state).skill
         self.assertEqual(sleep.name, "sleep_in_bed")
@@ -292,6 +522,139 @@ class Day1WoolBedTests(unittest.TestCase):
             self.assertTrue(world.slept)
             self.assertEqual(state.count("white_bed"), before - 1)
         self.assertIsNone(rules.choose(state).skill)
+
+    def test_sleep_precedes_night_wait_when_hostile_is_outside_sleep_clearance(self):
+        for sealed, distance in ((False, 8.6), (False, 10), (True, 10)):
+            with self.subTest(sealed=sealed, distance=distance):
+                world = WoolWorld(items={"white_bed": 1}, time_of_day=14000, is_day=False,
+                                  nearest_hostile={"id": 99, "name": "zombie", "dist": distance})
+                ex, state = world.session()
+                if sealed:
+                    state.set_sealed_shelter({"pos": state.pos, "dim": "overworld"})
+                rules = RulePlanner()
+                self.assertEqual(choose_bed_priority(rules, state, state.snapshot(),
+                                                     collect_food_first=False).skill.name, "sleep_in_bed")
+                drive(rules.choose(state).skill, ex, state)
+                self.assertTrue(world.slept)
+
+    def test_thunderstorm_uses_local_bed_materials_during_daylight(self):
+        table = (-2, 64, 1)
+        world = WoolWorld(items={"white_wool": 3, "oak_planks": 3}, blocks={table: "crafting_table"},
+                          thundering=True, armor_points=6, time_of_day=4000)
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", table)
+        drive(RulePlanner().choose(state).skill, ex, state)
+        self.assertTrue(world.slept)
+        self.assertEqual(ex.acts, ["craft", "place", "interact"])
+
+    def test_crafts_places_and_sleeps_on_two_cells_under_leaves(self):
+        foot, head = (0, 64, 2), (0, 64, 3)
+        table = (-2, 64, 0)
+        leaves = (0, 66, 3)
+        unrelated_cover = (1, 64, 2)
+
+        class ForestWorld(WoolWorld):
+            def place(self, item, pos=None, **kwargs):
+                if item != "white_bed":
+                    return super().place(item, pos=pos, **kwargs)
+                # The gateway re-aims at the foot support; the player must be
+                # north of it and looking predominantly south after re-aiming.
+                px, _, pz = self.st["pos"]
+                self_test.assertEqual(tuple(pos), foot)
+                self_test.assertGreater(foot[2] + 0.5 - pz, abs(foot[0] + 0.5 - px))
+                for cell in (foot, head):
+                    self_test.assertNotIn(cell, self.blocks)
+                receipt = FoodWorld.place(self, item, pos=pos, **kwargs)
+                self.blocks[head] = item
+                self.block_props[foot] = {"part": "foot", "facing": "south"}
+                self.block_props[head] = {"part": "head", "facing": "south"}
+                return receipt
+
+        self_test = self
+        world = ForestWorld(items={"white_wool": 5, "oak_planks": 3}, armor_points=7,
+                            time_of_day=14000, is_day=False)
+        world.blocks = {
+            (0, 63, 0): "grass_block", (0, 63, 2): "grass_block", (0, 63, 3): "grass_block",
+            (1, 62, 2): "dirt", (-1, 66, 2): "birch_leaves",
+            table: "crafting_table", (-2, 63, 0): "stone",
+            foot: "wildflowers", head: "wildflowers", leaves: "birch_leaves",
+            unrelated_cover: "short_grass",
+        }
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", table)
+        drive(make("sleep_in_bed"), ex, state)
+        self.assertTrue(world.slept)
+        self.assertEqual({cell for cell, name in world.blocks.items() if name == "white_bed"}, {foot, head})
+        self.assertEqual(world.blocks[leaves], "birch_leaves")
+        self.assertEqual(world.blocks[unrelated_cover], "short_grass")
+
+    def test_bed_site_scans_one_section_and_rejects_blocked_headroom(self):
+        foot, head = (5, 70, 7), (5, 70, 8)
+        for roof_y in (71, 72):
+            with self.subTest(roof_y=roof_y):
+                gateway = _Gateway()
+                gateway.position = [5.5, 70, 5.5]
+                gateway.blocks.update({
+                    (5, 69, 5): "grass_block", (5, 69, 7): "grass_block",
+                    (5, 69, 8): "grass_block", (5, roof_y, 8): "birch_leaves",
+                    (4, 68, 7): "dirt", (6, 72, 7): "birch_leaves",
+                })
+                client = Client(Config("http://example.invalid", "", "", max_rps=100000), log=lambda _: None)
+                self.addCleanup(client.session.close)
+                client._call = gateway
+                state = State()
+                status = state.refresh_status(client, max_age_s=0)
+                ex = Executor(client, state)
+                if roof_y == 71:
+                    with self.assertRaises(EnvBlocked) as caught:
+                        _bed_placement(ex, status)
+                    self.assertEqual(caught.exception.missing_predicate, "supported_bed_space")
+                else:
+                    self.assertEqual(_bed_placement(ex, status), (foot, head))
+                self.assertEqual(gateway.sections, {(0, 4, 0): 1})
+                self.assertFalse(gateway.reads)
+
+    def test_recovers_placed_bed_after_natural_wake(self):
+        world = WoolWorld(items={"white_bed": 1}, time_of_day=14000, is_day=False)
+        ex, state = world.session()
+        rules = RulePlanner(station_client=world)
+        drive(rules.choose(state).skill, ex, state)
+        self.assertEqual(state.count("white_bed"), 0)
+        self.assertIsNone(rules.choose(state).skill)
+        world.st.update(is_sleeping=False, is_day=True, time_of_day=0)
+        state.set_status(world.status())
+        rules.completed_advancements.add(SLEEP)
+        drive(rules.choose(state).skill, ex, state)
+        self.assertEqual(state.count("white_bed"), 1)
+        self.assertEqual(ex.acts.count("dig"), 1)
+
+    def test_morning_top_up_matching_wool_from_a_nearby_flock(self):
+        for memo_only in (False, True):
+            with self.subTest(memo_only=memo_only):
+                floor = {(x, 63, 0): "stone" for x in range(26, 33)}
+                world = WoolWorld(items={"white_wool": 2, "cooked_beef": 4}, blocks=floor,
+                                  entities=[sheep(1, 29.5, color="white"), sheep(2, 3.5, color="black")])
+                ex, state = world.session()
+                if memo_only:
+                    memo_for(state).record_landmark("sheep_flock", (29, 64, 0))
+                else:
+                    sight(world, state)
+                rules = RulePlanner()
+                skill = choose_bed_priority(rules, state, state.snapshot(), collect_food_first=False).skill
+                self.assertTrue(dispatch_wool(skill))
+                drive(skill, ex, state)
+                self.assertEqual(world.attacked, [1])
+                self.assertEqual(state.count("white_wool"), 3)
+
+    def test_daylight_top_up_uses_shears_instead_of_killing_sheep(self):
+        world = EdgeWoolWorld(items={"white_wool": 2, "shears": 1}, entities=[sheep(2, 2.5, color="white")])
+        ex, state = world.session()
+        sight(world, state)
+        skill = choose_bed_priority(RulePlanner(), state, state.snapshot(), collect_food_first=False).skill
+        drive(skill, ex, state)
+        self.assertEqual(world.attacked, [])
+        self.assertTrue(world.entities[0]["sheared"])
+        self.assertEqual(state.count("white_wool"), 3)
 
     def test_missing_table_keeps_wood_fallback_available_until_both_recipes_are_funded(self):
         world = WoolWorld(items={"white_wool": 3, "oak_log": 1}, time_of_day=9000)
@@ -312,12 +675,14 @@ class Day1WoolBedTests(unittest.TestCase):
                 drive(make("gather_food", {"cook": False}), ex, state)
                 self.assertEqual(world.attacked, [1] if hp >= 8 else [])
 
-    def test_ordinary_hunt_continues_after_restore_target_at_most_three_kills(self):
-        world = WoolWorld(entities=[sheep(i, 2.5 + i) for i in range(1, 5)])
-        ex, state = world.session()
-        drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
-        self.assertEqual(world.attacked, [1, 2, 3])
-        self.assertEqual(state.count("white_wool"), 3)
+    def test_wool_topup_stops_at_three_but_a_nearby_herd_can_supply_more_food(self):
+        for fourth_x, expected in ((11.5, [1, 2, 3]), (6.5, [1, 2, 3, 4])):
+            with self.subTest(fourth_x=fourth_x):
+                world = WoolWorld(entities=[sheep(i, x) for i, x in enumerate((3.5, 4.5, 5.5, fourth_x), 1)])
+                ex, state = world.session()
+                drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
+                self.assertEqual(world.attacked, expected)
+                self.assertEqual(state.count("white_wool"), len(expected))
 
     def test_productive_timeout_rescans_moving_sheep_beyond_six_second_cap(self):
         world = TimeoutWorld(productive=True, items={"white_wool": 2}, entities=[sheep(1, 15.5)])

@@ -51,7 +51,9 @@ class CraftGearBlockedTests(unittest.TestCase):
         ready = skill_choice.menu(stocked, registry).split("\n暂不可启动", 1)[0]
         self.assertIn("- craft_gear(", ready)
         self.assertTrue(CraftGear(item="stone_pickaxe").can_start(stocked))
-        self.assertFalse(CraftGear(item="stick").can_start(stocked))
+        self.assertTrue(CraftGear(item="stick").can_start(stocked))
+        topped_up = _state(**{**inventory, "stick": 2}, oak_log=1)
+        self.assertFalse(CraftGear(item="stick").can_start(topped_up))
 
     def test_tactical_menu_advertises_only_startable_items_and_restores_furnace(self):
         inventory = {

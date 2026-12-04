@@ -10,10 +10,16 @@ from mcagent.loop.starter_skills import CraftGear, GatherWood
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nav
 from mcagent.skills.base import _COOLDOWN, rec
+from mcagent.skills.batch_dig import FAST_DIG_REACH
+from mcagent.skills.field import collect_drops
 from mcagent.skills.mine_return import _climb_out_stairs, is_underground_in_mine
+from mcagent.skills.reach_check import log_base_stance
+from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.sightline import can_reach_block, eye_to_block_dist
 from mcagent.skills.surface_return import observe_surface_return, remember_underground
 from mcagent.skills.t2_overworld import HarvestHoneyAndWax
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import WoodPickupWorld
 from tests.test_starter_sightline import SightlineSkillWorld
@@ -343,14 +349,91 @@ class WoodStockFallbackTests(unittest.TestCase):
         planner = RulePlanner(ledger=())
 
         def choose():
-            skill, _, _ = planner._choose_explore_fallback(
+            decision = planner._choose_explore_fallback(
                 self.state, scout_radius=12, scout_reason="附近陆地", nearby_land_only=True,
             )
-            return skill.name
+            return decision.skill.name
 
         self.assertEqual(choose(), "scout_island")
         remember_underground(self.state)
         self.assertEqual(choose(), "return_to_surface")
+
+
+class WoodBaseStanceTests(unittest.TestCase):
+    def test_mangrove_has_a_dry_stance_two_blocks_from_the_trunk(self):
+        log = (0, 68, 0)
+        for floor in ("mud", "mangrove_roots", "muddy_mangrove_roots"):
+            with self.subTest(floor=floor):
+                world = _BatchWorld(pos=(2.5, 64, 0.5), blocks={
+                    log: "mangrove_log",
+                    **{(0, y, 0): "mangrove_roots" for y in range(65, 68)},
+                    (2, 63, 0): floor,
+                })
+                ex, state = world.session()
+                stance = log_base_stance(ex, state, log, protected=lambda _: False)
+                self.assertEqual(stance, (2.5, 64, 0.5))
+                self.assertLessEqual(eye_to_block_dist(stance, log), FAST_DIG_REACH)
+                self.assertTrue(can_reach_block(ex, stance, log, reach=FAST_DIG_REACH))
+
+    def test_mangrove_approach_moves_to_footing_then_harvests(self):
+        log = (0, 68, 0)
+        world = SightlineSkillWorld(pos=(4.5, 64, 0.5), blocks={
+            log: "mangrove_log",
+            **{(0, y, 0): "mangrove_roots" for y in range(65, 68)},
+            (2, 63, 0): "mud",
+            (3, 63, 0): "mud",
+            (4, 63, 0): "mud",
+        })
+        ex, state = world.session()
+        steps = drive(GatherWood(count=1), ex, state)
+        self.assertEqual([(step["op"], step["pos"]) for step in steps],
+                         [("move_to", [2.5, 64, 0.5]), ("dig", list(log))])
+        self.assertEqual(state.count("mangrove_log"), 1)
+
+    def test_contiguous_trunk_can_be_cut_from_its_lower_base(self):
+        log, base = (0, 70, 0), (0, 64, 0)
+        world = _BatchWorld(pos=(2.5, 64, 2.5), blocks={
+            **{(0, y, 0): "birch_log" for y in range(64, 71)},
+            (1, 63, 1): "dirt",
+            (2, 63, 2): "dirt",
+        })
+        ex, state = world.session()
+        stance = log_base_stance(ex, state, log, protected=lambda _: False)
+        self.assertEqual(stance, (1.5, 64, 1.5))
+        self.assertGreater(eye_to_block_dist(stance, log), FAST_DIG_REACH)
+        self.assertTrue(can_reach_block(ex, stance, base, reach=FAST_DIG_REACH))
+
+    def test_mangrove_skips_wet_or_occluded_footing(self):
+        log = (0, 68, 0)
+        for obstacle in ("waterlogged", "wall"):
+            with self.subTest(obstacle=obstacle):
+                world = _BatchWorld(pos=(2.5, 64, 0.5), blocks={
+                    log: "mangrove_log",
+                    **{(0, y, 0): "muddy_mangrove_roots" for y in range(65, 68)},
+                    (2, 63, 0): "mangrove_roots",
+                    (-2, 63, 0): "mud",
+                })
+                if obstacle == "wall":
+                    world.blocks.update({(1, y, 0): "stone" for y in range(64, 71)})
+
+                def get_block(pos):
+                    block = GridWorld.get_block(world, pos)
+                    if obstacle == "waterlogged" and tuple(pos) == (2, 63, 0):
+                        block["properties"] = {"waterlogged": True}
+                    return block
+
+                ex, state = world.session()
+                with patch.object(world, "get_block", side_effect=get_block):
+                    stance = log_base_stance(ex, state, log, protected=lambda _: False)
+                self.assertEqual(stance, (-1.5, 64, 0.5))
+
+    def test_floating_canopy_has_no_stance_with_ground_outside_eye_reach(self):
+        log = (0, 71, 0)
+        for blocks in ({}, {(1, 63, 0): "dirt", (2, 65, 2): "dirt"}):
+            with self.subTest(blocks=blocks):
+                world = _BatchWorld(blocks={log: "oak_log", **blocks})
+                ex, state = world.session()
+                self.assertIsNone(log_base_stance(ex, state, log, protected=lambda _: False))
 
 
 class WoodShoreTests(unittest.TestCase):
@@ -453,6 +536,78 @@ class WoodShoreTests(unittest.TestCase):
                          [("move_to", [7, 64, 0]), ("dig", [7, 64, 0])])
         self.assertEqual(state.count("birch_log"), 1)
 
+    def test_near_steep_birch_still_blocks_navigation(self):
+        # The base is 19 blocks up and 14.7 blocks horizontally from the feet.
+        base = (14, 83, 0)
+        world = SightlineSkillWorld(pos=(-0.2, 64, 0.5), blocks={
+            base: "birch_log", (14, 84, 0): "birch_log",
+            (14, 82, 0): "dirt", (13, 82, 0): "dirt",
+        })
+        ex, state = world.session()
+        with self.assertRaisesRegex(EnvBlocked, "高出站位超过十格"):
+            drive(GatherWood(count=1), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertTrue(voxel_cache_for(state).is_unreachable("gather_wood", base))
+
+    def test_far_gentle_hillside_reaches_the_trunk_base(self):
+        base = (40, 78, 0)
+        for nearby_cliff in (False, True):
+            with self.subTest(nearby_cliff=nearby_cliff):
+                blocks = {(x, 64 + x * 13 // 40, 0): "dirt" for x in range(41)}
+                blocks.update({base: "oak_log", (40, 79, 0): "oak_log"})
+                if nearby_cliff:
+                    blocks[(14, 84, 4)] = "birch_log"
+                world = SightlineSkillWorld(pos=(0.5, 65, 0.5), blocks=blocks)
+                ex, state = world.session()
+                steps = drive(GatherWood(count=1), ex, state)
+                moves = [s["pos"] for s in steps if s["op"] == "move_to"]
+                self.assertGreater(len(moves), 1)
+                self.assertGreaterEqual(moves[-1][1], 76)
+                self.assertEqual((steps[-1]["op"], steps[-1]["pos"]), ("dig", list(base)))
+                self.assertEqual(state.count("oak_log"), 1)
+
+    def test_expanded_scan_prefers_low_trunk_over_gentle_hillside(self):
+        high = (24, 78, 0)
+        for low_y in (65, 75):
+            with self.subTest(low_y=low_y):
+                low = (-40, low_y, 0)
+                blocks = {(-x, 64 + x * (low_y - 65) // 40, 0): "dirt" for x in range(41)}
+                blocks.update({low: "oak_log", high: "birch_log", (24, 77, 0): "dirt", (23, 77, 0): "dirt"})
+                world = SightlineSkillWorld(pos=(0.5, 65, 0.5), blocks=blocks)
+                ex, state = world.session()
+                steps = drive(GatherWood(count=1), ex, state)
+                self.assertTrue(all(s["pos"][0] < 0 for s in steps if s["op"] == "move_to"))
+                self.assertEqual((steps[-1]["op"], steps[-1]["pos"]), ("dig", list(low)))
+                self.assertEqual(state.count("oak_log"), 1)
+
+    def test_memo_high_trunk_uses_resolved_base_for_rise_limit(self):
+        base, top = (40, 78, 0), (40, 91, 0)
+        blocks = {(x, 64 + x * 13 // 40, 0): "dirt" for x in range(41)}
+        blocks.update({(40, y, 0): "oak_log" for y in range(base[1], top[1] + 1)})
+        world = SightlineSkillWorld(pos=(0.5, 65, 0.5), blocks=blocks)
+        ex, state = world.session()
+        memo_for(state).mark_reachable(top, category="wood", block="oak_log")
+        with patch.object(world, "find_blocks", return_value={"blocks": []}):
+            steps = drive(GatherWood(count=1), ex, state)
+        self.assertEqual((steps[-1]["op"], steps[-1]["pos"]), ("dig", list(base)))
+        self.assertEqual(state.count("oak_log"), 1)
+
+    def test_far_steep_log_is_not_cached_as_unreachable(self):
+        base = (16, 76, 0)
+        blocks = {(x, 69 + (x - 1) * 6 // 15, 0): "dirt" for x in range(1, 17)}
+        blocks.update({base: "birch_log", (0, 64, 0): "dirt"})
+        world = SightlineSkillWorld(pos=(0.5, 65, 0.5), blocks=blocks)
+        ex, state = world.session()
+        with self.assertRaisesRegex(EnvBlocked, "高出站位超过十格"):
+            drive(GatherWood(count=1), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(voxel_cache_for(state).is_unreachable("gather_wood", base))
+
+        world.st["pos"] = [1.5, 70, 0.5]  # Still within the voxel cache's 6-block clearing radius.
+        steps = drive(GatherWood(count=1), ex, state)
+        self.assertEqual((steps[-1]["op"], steps[-1]["pos"]), ("dig", list(base)))
+        self.assertEqual(state.count("birch_log"), 1)
+
     def test_two_stationary_timeouts_only_require_relocation_at_the_shore(self):
         targets = ((6, 64, 0), (12, 64, 0))
         for shore in (False, True):
@@ -517,3 +672,61 @@ class WoodShoreTests(unittest.TestCase):
         steps = drive(second, ex, state)
         self.assertEqual([(step["op"], step["pos"]) for step in steps], [("dig", list(new_trunk))])
         self.assertEqual(state.count("acacia_log"), 2)
+
+
+class FallingWoodPickupTests(unittest.TestCase):
+    def test_observed_upper_trunk_drop_is_collected_under_the_tree(self):
+        lower, upper = (2, 64, 0), (2, 65, 0)
+        world = ScriptedWorld(blocks={
+            (0, 63, 0): "dirt", (2, 63, 0): "dirt", lower: "oak_log", upper: "oak_log",
+        })
+        ex, state = world.session()
+        drops = [{"id": 7, "item": "oak_logx2", "pos": [2.5, 65.2, 0.5]}]
+
+        def arrive(w, *, pos, **_):
+            w.st["pos"] = list(pos)
+            return {"pos": pos}
+
+        def land_drop(_delay):
+            if world.st["pos"] == [2.5, 64, 0.5]:
+                world.items["oak_log"] = 2
+
+        def cut_and_collect():
+            for pos in (lower, upper):
+                yield rec("dig", ex.dig(pos, collect=False), pos=pos)
+            yield from collect_drops(ex, state, "oak_log", count=2, observed=drops)
+
+        world.queue("move_to", arrive)
+        with patch("mcagent.skills.field.time.sleep", side_effect=land_drop):
+            drive(cut_and_collect(), ex)
+        self.assertEqual(ex.acts, ["dig", "dig", "move_to"])
+        self.assertEqual(state.count("oak_log"), 2)
+
+    def test_scanned_drop_can_land_three_blocks_below(self):
+        world = ScriptedWorld(blocks={(0, 63, 0): "dirt", (2, 63, 0): "dirt"})
+        ex, state = world.session()
+        world.queue("get_entities", {"entities": [
+            {"id": 7, "name": "item", "item": "oak_logx1", "pos": [2.5, 67.2, 0.5]},
+        ]})
+
+        def arrive(w, *, pos, **_):
+            w.st["pos"] = list(pos)
+            if pos == [2.5, 64, 0.5]:
+                w.items["oak_log"] = 1
+            return {"pos": pos}
+
+        world.queue("move_to", arrive)
+        with patch("mcagent.skills.field.time.sleep"):
+            drive(collect_drops(ex, state, "oak_log", max_targets=1), ex)
+        self.assertEqual(state.count("oak_log"), 1)
+
+    def test_does_not_project_drops_through_liquid_or_beyond_three_blocks(self):
+        for obstructed, drop_y in (("water", 67.2), ("lava", 67.2), ("air", 68.2)):
+            with self.subTest(obstructed=obstructed, drop_y=drop_y):
+                world = ScriptedWorld(blocks={
+                    (0, 63, 0): "dirt", (2, 63, 0): "dirt", (2, 66, 0): obstructed,
+                })
+                ex, state = world.session()
+                drops = [{"id": 7, "item": "oak_logx1", "pos": [2.5, drop_y, 0.5]}]
+                drive(collect_drops(ex, state, "oak_log", observed=drops), ex)
+                self.assertEqual(ex.acts, [])

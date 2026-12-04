@@ -14,7 +14,9 @@ from .items import SkillTerrain, bare, standing_cells
 from .observations import refresh_inventory
 from .registry import register
 from .sightline import ENTITY_EYE_REACH, block_cell, eye_to_block_dist, eye_to_point_dist, feet_pos
+from .strider_supply import in_strider, prepare_strider_gear, supply_blocker
 from .strider_track import TRACK_SCAN_TYPES, is_lava_source, verify_overworld_lava_track
+from .t_common import portal_skill_dim as _dim
 from .world_memo import memo_for
 
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -27,9 +29,6 @@ _SAFE_TRIDENT_TARGETS = (
 _SAFE_TRIDENT_SET = frozenset(_SAFE_TRIDENT_TARGETS)
 _B13_UNSUPPORTED_MSG = "api_b13_unsupported: 诡异菌钓竿未触发耐久 -1，当前端点不支持 B13 加速"
 
-def _dim(state: State) -> str:
-    raw = bare((state.st or {}).get("dimension")).strip().lower()
-    return "the_nether" if raw in ("the_nether", "nether") else ("the_end" if raw in ("the_end", "end") else (raw or "overworld"))
 def _is_preemption(exc: BaseException) -> bool: return failure(exc)[0] in ("replan", "interrupted") or "抢占" in str(exc)
 def _inv_stacks(state: State, *, include_armor: bool = False) -> list[Mapping[str, Any]]:
     inv = state.inventory or {}
@@ -40,9 +39,6 @@ def _gate_base(state: State, empty_msg: str) -> str:
     if not state.ready: return "世界尚未就绪（ready=false）"
     if (state.st or {}).get("alive") is False: return "角色当前未存活，无法执行炽足兽或三叉戟技能"
     return "" if _inv_stacks(state, include_armor=True) else empty_msg
-def _in_strider(state: State) -> bool:
-    veh = (state.st or {}).get("in_vehicle")
-    return bare(veh.get("name") or veh.get("type")).lower() == "strider" if isinstance(veh, Mapping) else (isinstance(veh, str) and bare(veh).lower() == "strider")
 def _obs_call(fn, *args, **kwargs):
     try: res = fn(*args, **kwargs)
     except ApiError as exc:
@@ -218,12 +214,14 @@ class RideStriderBoost(_StriderTridentSkill):
     @classmethod
     def blocked(cls, state: State) -> str:
         if msg := _gate_base(state, "背包为空，缺少诡异菌钓竿与鞍"): return msg
-        if state.count("warped_fungus_on_a_stick") < 1: return "背包缺少诡异菌钓竿（warped_fungus_on_a_stick）"
-        ok = state.count("saddle") >= 1 or _in_strider(state) or memo_for(state).has_landmark("saddled_strider", dimension=_dim(state))
-        return "" if ok else "缺少鞍（saddle）且未骑乘或记录已上鞍炽足兽"
+        return supply_blocker(state, _dim(state))
     def _run(self, ex: Executor, state: State):
-        self._boosted, st, dim = False, self._begin(ex, state), _dim(state)
-        riding, strider_pos = _in_strider(state), block_cell(feet_pos(st))
+        self._boosted = False
+        self._begin(ex, state)
+        dim = _dim(state)
+        yield from prepare_strider_gear(ex, state, dim, dismount=_safe_land_dismount)
+        st = state.st
+        riding, strider_pos = in_strider(state), block_cell(feet_pos(st))
         if not riding:
             strider = yield from _lure_or_approach_strider(ex, state, st, _nearest_strider(ex, st))
             strider_pos, st, riding = block_cell(strider["pos"]), (yield from _mount_strider(ex, state, st, strider)), True
@@ -245,7 +243,7 @@ class RideStriderOverworld(_StriderTridentSkill):
         if state.count("warped_fungus_on_a_stick") < 1: return "背包缺少诡异菌钓竿（warped_fungus_on_a_stick）"
         dim, memo = _dim(state), memo_for(state)
         if dim == "the_end": return "当前位于末地，无法执行主世界岩浆骑乘炽足兽"
-        if not (state.count("saddle") >= 1 or _in_strider(state) or memo.has_landmark("saddled_strider", dimension=dim) or memo.has_landmark("saddled_strider", dimension="overworld")):
+        if not (state.count("saddle") >= 1 or in_strider(state) or memo.has_landmark("saddled_strider", dimension=dim) or memo.has_landmark("saddled_strider", dimension="overworld")):
             return "缺少鞍（saddle）且未骑乘或记录已上鞍炽足兽"
         if dim == "the_nether" and not any(state.count(k) >= 1 for k in ("lead", "warped_fungus", "warped_fungus_on_a_stick")):
             return "下界转移炽足兽缺少拴绳或诡异菌诱饵"
@@ -269,7 +267,7 @@ class RideStriderOverworld(_StriderTridentSkill):
             yield rec("move_to", ex.move_to(pos=ppos, rng=1), pos=ppos); st = state.refresh_status(ex.client, max_age_s=0)
             if _dim(state) != "overworld": raise Replan("尚未将炽足兽带入下界传送门")
         if _dim(state) != "overworld": raise Replan(f"当前维度 {_dim(state)} 非主世界，禁止执行主世界岩浆骑行")
-        riding = _in_strider(state); strider = None if riding else _nearest_strider(ex, st, "主世界附近")
+        riding = in_strider(state); strider = None if riding else _nearest_strider(ex, st, "主世界附近")
         start_cell, grid, chosen = _find_lava_start(ex, feet_pos(st) if riding else strider["pos"]), _scan_track_grid(ex), None
         for repair in (False, True):
             for dx, dz in _CARDINALS:

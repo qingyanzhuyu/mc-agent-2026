@@ -2,15 +2,23 @@
 from __future__ import annotations
 
 import math
+import tempfile
 import unittest
 from copy import deepcopy
+from pathlib import Path
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.goals import GOAL_MAP, check_item_expr
+from mcagent.loop.goals import GOAL_MAP, GoalSpec, check_item_expr, rank_actionable_goals
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan, State
+from mcagent.skills.buried_landmark import nearby_shaft_route
+from mcagent.skills.landmark_nav import approach_buried_structure
+from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.recipes import RECIPES, has_craft_materials
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.t2_trials_oriented import (
     ReadChiseledBookshelf,
     ScrapeLitCopperBulb,
@@ -88,8 +96,159 @@ class TrialApproachTests(unittest.TestCase):
         move.assert_called_once()
 
 
+class UndergroundTrialAccessTests(unittest.TestCase):
+    kind = "trial_chambers"
+
+    def _tunnel_world(self, target):
+        tx, ty, tz = target
+        blocks = {(x, y, z): "stone" for x in range(-2, tx + 4)
+                  for y in range(ty - 2, 21) for z in range(tz - 2, tz + 3)}
+        for y in (16, 17):
+            del blocks[(0, y, 0)]
+        room = {(x, ty + dy, z) for x in range(tx - 2, tx + 2)
+                for z in range(tz - 1, tz + 2) for dy in (0, 1)}
+        for x, y, z in room:
+            del blocks[(x, y, z)]
+            blocks[(x, ty - 1, z)] = "tuff_bricks"
+        blocks[target] = "vault"
+        world = GridWorld(pos=(0.5, 16, 0.5), blocks=blocks, items={"stone_pickaxe": 1})
+        world.st.update(dimension="overworld", is_day=True)
+
+        def find_blocks(*, types, radius, **_):
+            dist = math.dist(world.st["pos"], target)
+            return {"blocks": [{"name": "vault", "pos": target, "dist": dist}]
+                    if "vault" in types and dist <= radius else []}
+
+        world.find_blocks = find_blocks
+        return world, room
+
+    def _start(self, world, target):
+        ex, state = world.session()
+        memo_for(state).record_landmark(self.kind, target)
+        return ex, state
+
+    def _excavate(self, ex, state, target):
+        return approach_buried_structure(ex, state, state.st, self.kind, target, excavate=True)
+
+    def test_reuses_connected_main_shaft_ninety_blocks_from_trial(self):
+        _, state = GridWorld().session()
+        shaft = tuple((x, 64 - x, 0) for x in range(49))
+        memo_for(state).set_mine_shaft(shaft[0], lowest_pos=shaft[-1], route=shaft)
+        self.assertEqual(nearby_shaft_route(state, self.kind, (138, -3, 0)), shaft)
+        self.assertEqual(nearby_shaft_route(state, self.kind, (209, -3, 0)), ())
+
+    def test_reuses_recorded_side_mine_when_primary_is_too_far(self):
+        _, state = GridWorld().session()
+        primary = ((-201, 17, 0), (-200, 16, 0))
+        side = ((-2, 18, 0), (-1, 17, 0), (0, 16, 0))
+        memo_for(state).set_mine_shaft(primary[0], lowest_pos=primary[-1], route=primary)
+        record_mine_trail(state, side, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        self.assertEqual(nearby_shaft_route(state, self.kind, (90, -3, 0)), side)
+
+    def test_low_covered_stance_descends_towards_chamber_then_walks_in_at_target_level(self):
+        target = (27, -3, 0)
+        world, room = self._tunnel_world(target)
+        ex, state = self._start(world, target)
+        with patch("mcagent.skills.landmark_nav.walk_to_landmark_anchor",
+                   side_effect=AssertionError("underground stance must not use landmark pathfinding")):
+            self.assertTrue(_run_gen(self._excavate(ex, state, target), ex))
+        _, route, complete = memo_for(state).landmark_accesses(self.kind)[0]
+        self.assertTrue(complete)
+        self.assertEqual(route[:20], tuple((x, 16 - x, 0) for x in range(20)))
+        self.assertTrue(all(y == -3 and z == 0 for _, y, z in route[20:]))
+        self.assertIn(block_cell(state.pos), room)
+
+    def test_no_roof_at_low_y_still_uses_surface_approach(self):
+        target = (27, -3, 0)
+        world = GridWorld(pos=(0.5, 16, 0.5), items={"stone_pickaxe": 1},
+                          blocks={(0, 15, 0): "stone"})
+        ex, state = self._start(world, target)
+        with patch("mcagent.skills.landmark_nav.walk_to_landmark_anchor", return_value=iter(())) as approach:
+            with self.assertRaisesRegex(EnvBlocked, "地标正上方"):
+                drive(self._excavate(ex, state, target), ex)
+        self.assertTrue(approach.call_args.kwargs["surface"])
+        self.assertEqual(ex.acts, [])
+
+    def test_segment_saves_partial_and_new_session_follows_it_before_digging(self):
+        target = (45, -3, 0)
+        world, room = self._tunnel_world(target)
+        ex, state = self._start(world, target)
+        with self.assertRaises(EnvBlocked) as paused:
+            drive(self._excavate(ex, state, target), ex)
+        self.assertEqual(paused.exception.retry_after_s, 2.0)
+        memo = memo_for(state)
+        _, route, complete = memo.landmark_accesses(self.kind)[0]
+        self.assertFalse(complete)
+        self.assertGreater(len(route), 20)
+        self.assertEqual(route[-1], block_cell(state.pos))
+        self.assertFalse(memo.is_blocked(target, category="landmark"))
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "memo.json"
+            memo.save_checkpoint(checkpoint)
+            # A retreat to an earlier tread survives a process restart.
+            x, y, z = route[20]
+            world.st["pos"] = [x + 0.5, y, z + 0.5]
+            world.calls.clear()
+            ex, state = world.session()
+            self.assertTrue(memo_for(state).load_checkpoint(checkpoint))
+            with patch("mcagent.skills.landmark_nav.walk_to_landmark_anchor",
+                       side_effect=AssertionError("resuming on a tread must not leave the tunnel")):
+                drive(self._excavate(ex, state, target), ex)
+        first_dig = next(i for i, (op, _) in enumerate(world.calls) if op == "dig")
+        replayed = [block_cell(args["pos"]) for op, args in world.calls[:first_dig] if op == "move_to"]
+        self.assertEqual(replayed, list(route[21:]))
+        self.assertTrue(memo_for(state).landmark_accesses(self.kind)[0][2])
+        self.assertIn(block_cell(state.pos), room)
+
+    def test_safety_stop_preserves_treads_since_last_periodic_checkpoint(self):
+        target = (27, -3, 0)
+        world, _ = self._tunnel_world(target)
+        ex, state = self._start(world, target)
+        move = world.move_to
+
+        def move_until_hurt(*args, pos, **kwargs):
+            receipt = move(*args, pos=pos, **kwargs)
+            if block_cell(pos) == (11, 5, 0):
+                world.st["health"] = 13
+            return receipt
+
+        with patch.object(world, "move_to", side_effect=move_until_hurt):
+            with self.assertRaises(Replan):
+                drive(self._excavate(ex, state, target), ex)
+        self.assertEqual(state.hp, 13)
+        memo = memo_for(state)
+        _, route, complete = memo.landmark_accesses(self.kind)[0]
+        self.assertFalse(complete)
+        self.assertEqual(route[-1], (10, 6, 0))
+        self.assertFalse(memo.is_blocked(target, category="landmark"))
+
+    def test_safe_stone_pick_underground_raises_only_unfinished_trial_objective(self):
+        trial = GOAL_MAP["minecraft_trials_edition"]
+        other = GoalSpec("regular", "常规目标", "T2", 15, "craft_gear", est_cost_s=150)
+        for distance, hp, item, done, expected in (
+            (96, 14, "stone_pickaxe", False, trial.id),
+            (96, 14, "iron_pickaxe", False, trial.id),
+            (97, 14, "stone_pickaxe", False, other.id),
+            (96, 13, "stone_pickaxe", False, other.id),
+            (96, 14, "wooden_pickaxe", False, other.id),
+            (96, 14, "stone_pickaxe", True, other.id),
+        ):
+            with self.subTest(distance=distance, hp=hp, item=item, done=done):
+                world = GridWorld(pos=(0.5, 16, 0.5), items={item: 1})
+                world.st.update(dimension="overworld", health=hp, is_day=False)
+                _, state = self._start(world, (distance, -3, 0))
+                ranked = rank_actionable_goals(
+                    state, (other, trial), completed_advs=trial.done_advancements if done else (),
+                )
+                self.assertEqual(ranked[0].root_goal.id, expected)
+                if done:
+                    self.assertNotIn(trial.id, [step.root_goal.id for step in ranked])
+
+
 class TrialsWorld(ScriptedWorld):
     """支持方块属性、朝向模拟、红石通电、铜灯刮氧化、试炼怪与风弹弹跳的离线夹具。"""
+
+    passive_dig_drops = frozenset({"crafting_table"})
 
     def __init__(self, pos=(0.5, 64.0, 0.5), *, blocks=None, items=None, item_meta=None, entities=None, block_props=None, hp=20.0):
         floor = _flat_floor()
@@ -204,7 +363,7 @@ class TrialsWorld(ScriptedWorld):
         cell = tuple(int(v) for v in pos)
         self.block_props.pop(cell, None)
         dug = self.blocks.pop(cell, "air")
-        if dug != "air" and collect:
+        if dug != "air" and (collect or dug in self.passive_dig_drops):
             if dug == "creaking_heart":
                 if not self.silk_required_for_heart or self._held_has_silk():
                     self.items["creaking_heart"] = self.items.get("creaking_heart", 0) + 1
@@ -222,13 +381,23 @@ class TrialsWorld(ScriptedWorld):
             "wind_charge": ((("breeze_rod", 1),), 4),
             "resin_block": ((("resin_clump", 9),), 1),
             "creaking_heart": ((("resin_block", 1), ("pale_oak_log", 2)), 1),
+            "pale_oak_planks": ((("pale_oak_log", 1),), 4),
+            "crafting_table": ((("pale_oak_planks", 4),), 1),
             "lever": ((("stick", 1), ("cobblestone", 1)), 1),
             "stone_button": ((("stone", 1),), 1),
             "oak_button": ((("oak_planks", 1),), 1),
+            "redstone_torch": ((("redstone", 1), ("stick", 1)), 1),
+            "oak_slab": ((("oak_planks", 3),), 6),
+            "comparator": ((("stone", 3), ("redstone_torch", 3), ("quartz", 1)), 1),
+            "chiseled_bookshelf": ((("oak_planks", 6), ("oak_slab", 3)), 1),
         }
         if item not in recipes:
             raise ApiError("missing_recipe", f"未知测试配方 {item}")
         ings, out_qty = recipes[item]
+        if item in ("resin_block", "creaking_heart", "oak_slab", "comparator", "chiseled_bookshelf") and not any(
+            hit["dist"] <= 4 for hit in self.find_blocks(["crafting_table"])["blocks"]
+        ):
+            raise ApiError("need_crafting_table", "没有就近工作台")
         for ing, need in ings:
             if self.items.get(ing, 0) < need * count:
                 raise ApiError("missing_item", f"合成 {item} 缺少 {ing}")
@@ -696,9 +865,179 @@ class ScrapeLitCopperBulbTests(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
 
 
+class BuriedTrialSkillTests(unittest.TestCase):
+    anchor = (14, 46, 0)
+
+    def test_unfinished_buried_route_requires_a_usable_pick(self):
+        for cls, supplies in (
+            (UnlockTrialVault, {"trial_key": 1}),
+            (ScrapeLitCopperBulb, {"iron_axe": 1}),
+            (WindChargeBounce, {"iron_sword": 1}),
+        ):
+            with self.subTest(skill=cls.name):
+                world = TrialsWorld(items={**supplies, "wooden_pickaxe": 1, "iron_pickaxe": 1},
+                                    item_meta={"iron_pickaxe": {"durability": [0, 250]}})
+                _, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("trial_chambers", self.anchor)
+                self.assertIn("石镐", cls.blocked(state))
+
+                route = tuple((14 + (y % 2), y, 0) for y in range(64, 45, -1))
+                memo.record_landmark("trial_chambers", self.anchor, meta={"access_route": route[:2]})
+                self.assertIn("石镐", cls.blocked(state))
+                world.items["stone_pickaxe"] = 1
+                state.set_inventory(world.inventory())
+                self.assertEqual(cls.blocked(state), "")
+
+                del world.items["stone_pickaxe"]
+                state.set_inventory(world.inventory())
+                # On the chamber level, local observations don't require a surface entrance.
+                world.st["pos"] = [12.5, 46.0, 0.5]
+                state.set_status(world.status())
+                self.assertEqual(cls.blocked(state), "")
+                world.st["pos"] = [0.5, 64.0, 0.5]
+                state.set_status(world.status())
+                memo.record_landmark("trial_chambers", self.anchor, meta={
+                    "access_route": route,
+                    "access_complete": True,
+                })
+                self.assertEqual(cls.blocked(state), "")
+
+    def test_trial_skills_excavate_without_a_recorded_entrance(self):
+        x, y, z = self.anchor
+        for skill, supplies, expected in (
+            (UnlockTrialVault(clear_wave=False), {"trial_key": 1}, "vault"),
+            (ScrapeLitCopperBulb(), {"iron_axe": 1}, "bulb"),
+            (WindChargeBounce(), {"iron_sword": 1}, "breeze"),
+            (WindChargeBounce(), {"wind_charge": 1}, "headroom"),
+        ):
+            with self.subTest(path=expected):
+                blocks = {(i, j, k): "stone" for i in range(-1, 25)
+                          for j in range(y - 2, 64) for k in range(-10, 11)}
+                for i in range(x - 2, x + 3):
+                    for k in range(z - 2, z + 3):
+                        blocks[(i, y + 2, k)] = "tuff_bricks"
+                        del blocks[(i, y, k)], blocks[(i, y + 1, k)]
+                blocks[self.anchor] = "vault" if expected == "vault" else "oxidized_copper_bulb"
+                blocks[(0, 68, 0)] = "stone"
+                world = TrialsWorld(
+                    blocks=blocks, items={**supplies, "stone_pickaxe": 1},
+                    block_props={self.anchor: {"lit": "true", "vault_state": "active"}},
+                    entities=[{"id": 1, "type": "hostile", "name": "breeze",
+                               "pos": [x + 0.5, y, z + 1.5], "health": 30}] if expected == "breeze" else [],
+                )
+                world.on_attack_fn = lambda w, _: w.items.__setitem__("breeze_rod", 1)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("trial_chambers", self.anchor)
+                if expected in ("breeze", "headroom"):
+                    with self.assertRaisesRegex(Replan, "头顶净空不足"):
+                        drive(skill, ex, state)
+                    self.assertEqual(state.count("wind_charge"), 4 if expected == "breeze" else 1)
+                    self.assertNotIn("use_item", ex.acts)
+                else:
+                    drive(skill, ex, state)
+                    if expected == "vault":
+                        self.assertEqual(state.count("trial_key"), 0)
+                    else:
+                        self.assertEqual(world.blocks[self.anchor], "weathered_copper_bulb")
+                self.assertIn("dig", ex.acts)
+                _, route, complete = memo.landmark_accesses("trial_chambers")[0]
+                self.assertTrue(complete)
+                self.assertEqual((route[0][1], route[-1][1]), (64, y))
+
+    def test_wind_charge_can_bounce_outside_a_buried_chamber_without_a_pick(self):
+        world = TrialsWorld(items={"wind_charge": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("trial_chambers", self.anchor)
+        world.status_y_seq = [64.0, 71.0]
+        drive(WindChargeBounce(), ex, state)
+        self.assertEqual(ex.acts, ["use_item"])
+        self.assertEqual(state.count("wind_charge"), 0)
+
+    def test_low_ceiling_without_pick_parks_before_using_wind_charge(self):
+        world = TrialsWorld(blocks={(0, 68, 0): "stone"}, items={"wind_charge": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("trial_chambers", self.anchor)
+        with self.assertRaisesRegex(EnvBlocked, "石镐") as caught:
+            drive(WindChargeBounce(), ex, state)
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(state.count("wind_charge"), 1)
+
+
 class ReadChiseledBookshelfTests(unittest.TestCase):
     def setUp(self):
         reset_all_voxel_caches()
+
+    def test_java_1_21_11_bookshelf_recipes(self):
+        woods = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "pale_oak",
+                 "mangrove", "cherry", "crimson", "warped", "bamboo")
+        for wood in woods:
+            slab = f"{wood}_slab"
+            with self.subTest(wood=wood):
+                recipe = RECIPES[slab]
+                self.assertEqual(recipe.ingredients, ((f"{wood}_planks", 3),))
+                self.assertEqual(recipe.output, 6)
+                self.assertTrue(recipe.requires_table)
+                self.assertTrue(has_craft_materials("chiseled_bookshelf", {"oak_planks": 6, slab: 3}))
+        for item, ingredients in (
+            ("chiseled_bookshelf", {"#planks": 6, "#wooden_slabs": 3}),
+            ("comparator", {"stone": 3, "redstone_torch": 3, "quartz": 1}),
+        ):
+            with self.subTest(item=item):
+                recipe = RECIPES[item]
+                self.assertEqual(dict(recipe.ingredients), ingredients)
+                self.assertEqual(recipe.output, 1)
+                self.assertTrue(recipe.requires_table)
+        for slab in ("stone_slab", "bamboo_mosaic_slab"):
+            self.assertFalse(has_craft_materials("chiseled_bookshelf", {"oak_planks": 6, slab: 3}))
+
+    def test_goal_crafts_pair_and_recovers_carried_table_before_inserting_book(self):
+        world = TrialsWorld(items={
+            "quartz": 1, "redstone": 3, "stone": 3, "oak_planks": 12, "stick": 3, "book": 1, "crafting_table": 1,
+        })
+        ex, state = world.session()
+        self.assertEqual(ReadChiseledBookshelf.blocked(state), "")
+        nether = GOAL_MAP["enter_the_nether"]
+        bookshelf = GOAL_MAP["read_power_of_chiseled_bookshelf"]
+        planner = RulePlanner(ledger=(nether, bookshelf))
+        planner.completed_advancements.update(nether.done_advancements)
+        skill, why = planner.expand_objective_skill(state)
+        self.assertIsInstance(skill, ReadChiseledBookshelf, why)
+        drive(skill, ex, state)
+        self.assertEqual(world.items["quartz"], 0)
+        self.assertEqual(world.items["oak_planks"], 3)
+        self.assertEqual(world.items["oak_slab"], 3)
+        self.assertEqual(world.items["crafting_table"], 1)
+        self.assertNotIn("crafting_table", world.blocks.values())
+        self.assertEqual(world.items["book"], 0)
+        comp = next(pos for pos, name in world.blocks.items() if name == "comparator")
+        self.assertEqual(world.block_props[comp]["powered"], "true")
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_reuses_local_table_and_crafts_only_missing_torch_and_comparator(self):
+        table = (1, 64, 0)
+        world = TrialsWorld(blocks={table: "crafting_table"}, items={
+            "quartz": 1, "redstone": 1, "stone": 3, "stick": 1, "redstone_torch": 2,
+            "book": 1, "chiseled_bookshelf": 1,
+        })
+        ex, state = world.session()
+        drive(ReadChiseledBookshelf(), ex, state)
+        self.assertEqual(world.blocks[table], "crafting_table")
+        self.assertEqual(world.items["redstone_torch"], 0)
+        self.assertEqual(world.items["book"], 0)
+
+    def test_slab_batch_must_leave_six_planks_for_the_bookshelf(self):
+        for stock, blocked in (
+            ({"oak_planks": 8}, True),
+            ({"oak_planks": 9}, False),
+            ({"oak_planks": 6, "warped_slab": 2, "birch_slab": 1}, False),
+            ({"oak_planks": 6, "stone_slab": 3}, True),
+        ):
+            with self.subTest(stock=stock):
+                _, state = TrialsWorld(items={"comparator": 1, "book": 1, "crafting_table": 1, **stock}).session()
+                self.assertEqual(bool(ReadChiseledBookshelf.blocked(state)), blocked)
 
     def test_places_comparator_reads_facing_places_bookshelf_and_inserts_book(self):
         world = TrialsWorld(items={"comparator": 1, "chiseled_bookshelf": 1, "book": 1})
@@ -732,10 +1071,140 @@ class ReadChiseledBookshelfTests(unittest.TestCase):
         self.assertEqual(world.items["writable_book"], 0)
 
 
+class PaleGardenWorld(TrialsWorld):
+    """Heart loot is an entity until the bot reaches the landing cell."""
+
+    def dig(self, pos, collect=True, *, stop_on=None):
+        loot = "creaking_heart" if self._held_has_silk() else "resin_clump"
+        before = self.items.get(loot, 0)
+        result = super().dig(pos, collect=collect, stop_on=stop_on)
+        if result["dug"] == "creaking_heart" and (gained := self.items.get(loot, 0) - before):
+            self.items[loot] = before
+            self.entities.append({
+                "id": 100, "name": "item", "type": "item", "item": f"{loot}x{gained}",
+                "pos": [pos[0] + 0.5, self.st["pos"][1], pos[2] + 0.5],
+            })
+        return result
+
+    def move_to(self, *args, **kwargs):
+        result = super().move_to(*args, **kwargs)
+        for drop in self.entities[:]:
+            if math.dist(self.st["pos"], drop["pos"]) <= 0.5:
+                loot, count = drop["item"].rsplit("x", 1)
+                self.items[loot] = self.items.get(loot, 0) + int(count)
+                self.entities.remove(drop)
+        return result
+
+
 class TransplantCreakingHeartTests(unittest.TestCase):
     def setUp(self):
         reset_all_voxel_caches()
         reset_all_world_memos()
+
+    def test_java_1_21_11_heart_recipes_require_a_table(self):
+        for item, ingredients in (
+            ("resin_block", {"resin_clump": 9}),
+            ("creaking_heart", {"pale_oak_log": 2, "resin_block": 1}),
+        ):
+            with self.subTest(item=item):
+                recipe = RECIPES[item]
+                self.assertEqual(dict(recipe.ingredients), ingredients)
+                self.assertEqual(recipe.output, 1)
+                self.assertTrue(recipe.requires_table)
+
+    def test_night_waits_for_day_unless_ready_to_place(self):
+        world = TrialsWorld(blocks={(3, 64, 1): "creaking_heart"}, items={"pale_oak_log": 2})
+        world.st.update(time_of_day=16000, biome="pale_garden")
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as ctx:
+            drive(TransplantCreakingHeart(), ex, state)
+        self.assertEqual(ctx.exception.wake_on, "day")
+        self.assertEqual(ex.acts, [])
+
+        del world.blocks[(3, 64, 1)]
+        world.items["creaking_heart"] = 1
+        drive(TransplantCreakingHeart(), ex, state)
+        self.assertEqual(ex.acts.count("place"), 3)
+
+    def test_second_anchor_finds_distant_hearts_and_uses_loot_to_craft_and_place(self):
+        blocks = _flat_floor(x0=0, x1=145)
+        hearts = {(134, 66, 0), (137, 66, 2), (139, 66, -2)}
+        blocks.update(dict.fromkeys(hearts, "creaking_heart"))
+        blocks.update({(x, 64, 3): "pale_oak_log" for x in range(134, 139)})
+        world = PaleGardenWorld(blocks=blocks, items={"iron_axe": 1})
+        world.silk_required_for_heart = True
+        world.st["time_of_day"] = 1000
+        ex, state = world.session()
+        memo = memo_for(state)
+        for x in (38, 94):
+            memo.record_biome("pale_garden", pos=[x, 64, 0], dimension="overworld")
+
+        skill = TransplantCreakingHeart(radius=16)
+        steps = drive(skill, ex, state)
+
+        visited = [s["pos"][0] for s in steps if s.get("landmark") == "pale_garden"]
+        self.assertIn(38.5, visited)
+        self.assertTrue(any(abs(x - 94.5) <= 4 for x in visited[visited.index(38.5) + 1:]))
+        dug = {tuple(s["pos"]) for s in steps if s["op"] == "dig"}
+        self.assertTrue(hearts <= dug)
+        self.assertEqual(world.entities, [])
+        self.assertEqual([s["item"] for s in steps if s["op"] == "craft"],
+                         ["pale_oak_planks", "crafting_table", "resin_block", "creaking_heart"])
+        self.assertEqual(world.items["resin_clump"], 0)
+        mid, = (pos for pos, name in world.blocks.items() if name == "creaking_heart")
+        for dy, name in ((-1, "pale_oak_log"), (0, "creaking_heart"), (1, "pale_oak_log")):
+            cell = mid[0], mid[1] + dy, mid[2]
+            self.assertEqual(world.get_block(cell), {"name": name, "properties": {"axis": "y"}})
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_landmark_hurt_resumes_only_without_immediate_danger(self):
+        for hp, distance, severity in ((16, None, None), (16, 10, "soft"), (8, None, None),
+                                       (16, 5, None), (16, None, "urgent")):
+            with self.subTest(hp=hp, distance=distance, severity=severity):
+                blocks = _flat_floor(x0=0, x1=66)
+                blocks.update({(59, 64, 0): "creaking_heart", (60, 64, 1): "pale_oak_log",
+                               (61, 64, 1): "pale_oak_log"})
+                world = TrialsWorld(blocks=blocks, items={"diamond_axe": 1}, item_meta={
+                    "diamond_axe": {"enchantments": [{"name": "silk_touch", "level": 1}]},
+                })
+                ex, state = world.session()
+                memo_for(state).record_biome("pale_garden", pos=[54, 64, 0])
+                move = world.move_to
+
+                def trip(*args, **kwargs):
+                    result = move(*args, **kwargs)
+                    if world.st["health"] == 20:
+                        world.st["health"] = hp
+                        if distance is not None:
+                            world.st["nearest_hostile"] = {"name": "zombie", "dist": distance}
+                        if severity:
+                            state.set_safety_intent({"kind": "flee", "severity": severity, "dist": distance})
+                    return result
+
+                skill = TransplantCreakingHeart(radius=16)
+                with patch.object(world, "move_to", side_effect=trip):
+                    if hp < 12 or distance == 5 or severity == "urgent":
+                        with self.assertRaisesRegex(Replan, "地标分段导航遇险或受伤"):
+                            drive(skill, ex, state)
+                        self.assertEqual(ex.acts, ["move_to"])
+                    else:
+                        drive(skill, ex, state)
+                        self.assertEqual(ex.acts.count("place"), 3)
+                        self.assertNotIn((59, 64, 0), world.blocks)
+
+    def test_landmark_stays_bounded_when_mild_hurt_repeats(self):
+        world = TrialsWorld(blocks=_flat_floor(x0=0, x1=60))
+        ex, state = world.session()
+        memo_for(state).record_biome("pale_garden", pos=[54, 64, 0])
+
+        def hurt_without_progress(*_args, **_kwargs):
+            world.st["health"] -= 1
+            return {"pos": world.st["pos"]}
+
+        with patch.object(world, "move_to", side_effect=hurt_without_progress):
+            with self.assertRaisesRegex(Replan, "地标分段导航遇险或受伤"):
+                drive(TransplantCreakingHeart(), ex, state)
+        self.assertEqual(ex.acts, ["move_to"] * 3)
 
     def test_places_vertical_pale_oak_and_creaking_heart_axis_y(self):
         world = TrialsWorld(items={"pale_oak_log": 2, "creaking_heart": 1})
@@ -755,7 +1224,7 @@ class TransplantCreakingHeartTests(unittest.TestCase):
         blocks[(62, 64, 0)] = "creaking_heart"
         blocks[(63, 64, 0)] = "pale_oak_log"
         blocks[(63, 65, 0)] = "pale_oak_log"
-        world = TrialsWorld(
+        world = PaleGardenWorld(
             pos=(0.5, 64.0, 0.5),
             blocks=blocks,
             items={"diamond_axe": 1},
@@ -773,6 +1242,7 @@ class TransplantCreakingHeartTests(unittest.TestCase):
         self.assertEqual(world.blocks[(mid[0], mid[1] - 1, mid[2])], "pale_oak_log")
         self.assertEqual(world.blocks[(mid[0], mid[1] + 1, mid[2])], "pale_oak_log")
         self.assertEqual(skill.verify_done(state), "")
+        self.assertEqual(world.entities, [])
 
     def test_pale_garden_anchor_resin_craft_route_builds_heart_and_places(self):
         blocks = _flat_floor(x0=0, x1=68, z0=-5, z1=5)

@@ -37,6 +37,10 @@ class _ReachIronWorld(GridWorld):
         self.last_view = _furnace_view()
         self.track_held = track_held
 
+    def inventory(self, timeout=10):
+        inv = super().inventory(timeout)
+        return {**inv, "empty_slots": 36 - len(inv["items"])}
+
     def equip(self, item, slot="hand", *, stop_on=None) -> dict:
         res = super().equip(item, slot=slot, stop_on=stop_on)
         if self.track_held and slot == "hand":
@@ -55,8 +59,14 @@ class _ReachIronWorld(GridWorld):
             ][:limit]
         }
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tool is not None:
+            self._need(tool)
+            if self.track_held:
+                self.st["held"] = {"name": tool}
         result = super().dig(pos, collect=collect, stop_on=stop_on)
+        if tool is not None:
+            result["tool"] = tool
         name = result["dug"]
         if name in ("iron_ore", "deepslate_iron_ore", "coal_ore", "deepslate_coal_ore"):
             if collect:
@@ -154,7 +164,7 @@ class IronReachIntegrationTests(unittest.TestCase):
             )
         )
 
-    def test_obstructed_ore_within_reach_clears_los_and_mines(self) -> None:
+    def test_obstructed_ore_without_dry_bypass_requires_clearance_before_mining(self) -> None:
         for blocker_name, track_held in (("dirt", False), ("stone", True)):
             with self.subTest(blocker=blocker_name):
                 world = _ReachIronWorld(
@@ -162,13 +172,17 @@ class IronReachIntegrationTests(unittest.TestCase):
                     views=[_furnace_view(), _furnace_view(output=1), _furnace_view()],
                     track_held=track_held,
                 )
+                world.blocks = {pos: name for pos, name in world.blocks.items() if pos[2] == 0}
                 ex, state = world.session()
                 steps = drive(SmeltIron(count=1), ex, state)
                 digs = [s["pos"] for s in steps if s.get("op") == "dig" and s.get("reason") != "reclaim_station"]
                 self.assertEqual(digs, [[1, 65, 0], [2, 65, 0]])
                 self.assertEqual(steps[-1].get("reason"), "reclaim_station")
-                self.assertFalse(any(op == "move_to" for op, _ in world.calls))
-                self.assertTrue(any(s.get("op") == "dig" and s.get("reason") == "clear_los" for s in steps))
+                approach = [(s["op"], s["pos"]) for s in steps if s.get("reason") in (
+                    "short_ore_tunnel", "short_ore_vein",
+                )]
+                self.assertEqual(approach, [("dig", [1, 65, 0]), ("move_to", [1.5, 64.0, 0.5]),
+                                            ("dig", [2, 65, 0])])
                 self.assertEqual(state.count("iron_ingot"), 1)
 
     def test_dry_landing_settle_runs_after_approach_move(self) -> None:

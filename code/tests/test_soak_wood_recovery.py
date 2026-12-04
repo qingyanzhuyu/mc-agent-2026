@@ -11,6 +11,8 @@ from mcagent.loop import reset_world_memo
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.buried_landmark import BuriedRouteBlocked, BuriedTravel
+from mcagent.skills.mining import try_craft_spare_stone_pick
 from mcagent.skills.testing import drive
 from tests.test_loop_soak import RichGridWorld
 
@@ -133,6 +135,28 @@ class WoodRecoveryTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["dig"])
         self.assertEqual(state.count("birch_log"), 1)
 
+    def test_wood_recenters_and_retries_on_dry_leaf_litter(self):
+        trunk = (2, 64, 0)
+
+        class UnconfirmedOnceWorld(RichGridWorld):
+            def dig(self, pos, **kwargs):
+                if not any(op == "dig" for op, _ in self.calls):
+                    self.calls.append(("dig", {"pos": list(pos)}))
+                    raise ApiError("dig_unconfirmed", "injected dig failure")
+                return super().dig(pos, **kwargs)
+
+        world = UnconfirmedOnceWorld(pos=(0.4, 64, 0.5), blocks={
+            trunk: "birch_log", (0, 64, 0): "leaf_litter", (0, 63, 0): "grass_block",
+        })
+        ex, state = world.session()
+        drive(make("gather_wood", {"count": 1}), ex, state)
+
+        self.assertEqual(
+            [(op, tuple(args["pos"])) for op, args in world.calls if op in ("dig", "move_to")],
+            [("dig", trunk), ("move_to", (0.5, 64, 0.5)), ("dig", trunk)],
+        )
+        self.assertEqual(state.count("birch_log"), 1)
+
     def test_wood_skips_out_of_reach_and_unconfirmed_without_safe_footing(self):
         first, spare = (2, 64, 0), (0, 64, 3)
         for code in ("out_of_reach", "dig_unconfirmed"):
@@ -196,6 +220,56 @@ class WoodRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(Replan, "interrupted"):
             drive(make("gather_wood", {"count": 1}), ex, state)
         self.assertEqual(ex.acts, ["move_to"])
+
+
+class SurfaceFootingTests(unittest.TestCase):
+    CASES = (
+        ("grass_block", "leaf_litter", True),
+        ("grass_block", "glow_lichen", False),  # waterlogged passable cover
+        ("grass_block", "water", False),
+        ("air", "leaf_litter", False),
+    )
+
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def world(self, floor, feet, *, items=None):
+        class FootingWorld(RichGridWorld):
+            def get_block(self, pos):
+                block = super().get_block(pos)
+                if block["name"] == "glow_lichen":
+                    block["properties"] = {"waterlogged": True}
+                return block
+
+        return FootingWorld(blocks={(0, 63, 0): floor, (0, 64, 0): feet, (1, 63, 0): "stone"}, items=items)
+
+    def test_mining_places_table_and_crafts_pick_only_on_dry_supported_footing(self):
+        for floor, feet, allowed in self.CASES:
+            with self.subTest(floor=floor, feet=feet):
+                world = self.world(floor, feet, items={"crafting_table": 1, "cobblestone": 3, "stick": 2})
+                ex, state = world.session()
+                drive(try_craft_spare_stone_pick(ex, state), ex)
+                if allowed:
+                    self.assertIn(("place", {"item": "crafting_table", "pos": [1, 64, 0]}), world.calls)
+                    self.assertEqual(state.count("stone_pickaxe"), 1)
+                else:
+                    self.assertEqual(ex.acts, [])
+
+    def test_buried_route_starts_only_from_dry_supported_entry(self):
+        entry, landing = (0, 64, 0), (1, 64, 0)
+        for floor, feet, allowed in self.CASES:
+            with self.subTest(floor=floor, feet=feet):
+                ex, state = self.world(floor, feet).session()
+                travel = BuriedTravel(ex, state, "trial_chambers", state.st)
+                flow = travel.follow(state.st, (entry, landing))
+                if allowed:
+                    drive(flow, ex)
+                    self.assertEqual(state.pos, [1.5, 64, 0.5])
+                else:
+                    with self.assertRaisesRegex(BuriedRouteBlocked, "结构入口净空或承重不安全"):
+                        drive(flow, ex)
+                    self.assertEqual(ex.acts, [])
 
 
 if __name__ == "__main__":

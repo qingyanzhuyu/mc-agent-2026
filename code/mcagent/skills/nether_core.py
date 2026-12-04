@@ -2,33 +2,34 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Generator, Sequence
 
 from ..cardhit import card_hit
-from ..client import ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import Param, Skill, failure, rec
+from .combat_control import check_interrupted, entity_dead
 from .encounter import combat_melee, shoot_projectile, verify_shot_lane
 from .field import _cell, _drop_name, _observed_block, _standable_cell, collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities
-from .interaction import use_item_on
 from .items import AIR, bare
 from .landmark_nav import goto_known_landmark_or_biome
-from .mining import MineStepUnsafe, mine_step, reach_ore, sort_ore_candidates
-from .recipes import _table_position
+from .nether_debris import MIN_DEBRIS_HP, debris_pick, excavate_debris
+from .nether_glowstone import supply_glowstone
+from .nether_gold import (
+    BARTER_LIMIT, GOLD_ARMOR, NUGGETS_PER_INGOT, ensure_gold_armor, gold_pick,
+    level_lane_clear, nether_work_guard, prepare_nether_gold, wearing_gold_armor,
+)
+from .nether_site import _stable
+from .observations import completed_advancements
+from .recipes import _table_position, craft_recipe
 from .registry import register
 from .shelter_repair import local_failure
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, can_reach_block, eye_to_block_dist
-from .voxel_cache import voxel_cache_for
+from .sightline import STATION_EYE_REACH, can_reach_block, eye_pos, eye_to_block_dist, ray_clear_to_point
 from .windows import is_storage_window, take_container_item, window_amount, window_section, window_view
 from .world_memo import memo_for
 from .workstations import find_known_station, reclaim_field_station
 
-_GOLD_ARMOR = (("golden_helmet", "head"), ("golden_chestplate", "torso"), ("golden_leggings", "legs"), ("golden_boots", "feet"))
-_GOLD_NAMES = frozenset(n for n, _ in _GOLD_ARMOR)
-_DIAMOND_PICKS = frozenset({"diamond_pickaxe", "netherite_pickaxe"})
 _SWORDS = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword")
-_LAVA = frozenset({"lava", "flowing_lava"})
-_NETHER_SOLID = frozenset({"netherrack", "basalt", "smooth_basalt", "blackstone", "polished_blackstone", "soul_soil", "nether_bricks", "nether_quartz_ore", "nether_gold_ore", "ancient_debris", "crying_obsidian", "obsidian", "cobblestone", "stone"})
 _BASTION_BLOCKS = frozenset({"blackstone", "polished_blackstone_bricks", "gilded_blackstone", "gold_block", "cracked_polished_blackstone_bricks", "chiseled_polished_blackstone"})
 BASTION_LOOT: tuple[str, ...] = ("netherite_upgrade_smithing_template", "ancient_debris", "netherite_scrap", "netherite_ingot", "crying_obsidian", "gold_ingot", "obsidian", "arrow")
 _LOOT_RANK = {n: i for i, n in enumerate((*BASTION_LOOT, "enchanted_golden_apple", "golden_apple", "diamond", "emerald", "iron_ingot", "ender_pearl", "blaze_rod", "gold_nugget"))}
@@ -36,13 +37,17 @@ _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _OFFSETS_6 = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 
 def _in_nether(st: dict | None) -> bool:
-    return bare((st or {}).get("dimension")) == "the_nether"
+    dim = bare((st or {}).get("dimension"))
+    if dim == "nether":
+        card_hit("C-607", "下界技能接受 nether 维度别名")
+        return True
+    return dim == "the_nether"
 
 def _nether_gate(state: State, *, min_hp: float | None = None) -> str:
     if not state.ready:
         return "世界尚未就绪（ready=false）"
     if not _in_nether(state.st):
-        return "当前不在下界（the_nether）"
+        return "当前不在下界"
     return f"生命值过低（{state.hp:.1f} < {min_hp:.0f}）" if (min_hp is not None and state.hp < min_hp) else ""
 
 def _fresh_bag(ex: Executor, state: State) -> State:
@@ -87,8 +92,9 @@ def _find_place_cell(ex: Executor, st: dict) -> list[int] | None:
     for dy in (0, 1):
         for dx, dz in _CARDINALS:
             cand = (cx + dx, cy + dy, cz + dz)
-            below = bare(_observed_block(ex, (cand[0], cand[1] - 1, cand[2])).get("name"))
-            if bare(_observed_block(ex, cand).get("name")) in AIR and below and below not in (AIR | _LAVA | {"fire", "soul_fire"}):
+            if (bare(_observed_block(ex, cand).get("name")) in (AIR - {"void_air"})
+                    and _stable(ex, (cand[0], cand[1] - 1, cand[2]))
+                    and can_reach_block(ex, st, cand, reach=STATION_EYE_REACH, reject_waterlogged=True)):
                 return list(cand)
     return None
 
@@ -140,33 +146,12 @@ def drop_item(ex: Executor, state: State, item: str, count: int = 1) -> Generato
     item = bare(item)
     if (before := _fresh_bag(ex, state).count(item)) < count:
         raise Replan(f"背包缺少 {count} 个 {item}（当前 {before}）")
-    receipt = ex.drop(item, count)
+    receipt = ex.drop(item, count, stop_on=("hurt", "death"))
     yield rec("drop", receipt, item=item, count=count)
+    check_interrupted(receipt)
     if before - (after := _fresh_bag(ex, state).count(item)) < count:
         raise Replan(f"丢弃 {item} 后背包未确认减少 {count} 个")
     return {"receipt": receipt, "item": item, "dropped": before - after, "before": before, "after": after}
-
-def ensure_gold_armor(ex: Executor, state: State, *, optional: bool = False) -> Generator[dict, None, bool]:
-    """确认已穿戴任意金护甲；未穿戴但包内有时装备一件。"""
-    armor = state.refresh_inventory(ex.client).get("armor") or {}
-    if isinstance(armor, dict) and any(bare((armor.get(s) or {}).get("name")) in _GOLD_NAMES for s in ("head", "torso", "chest", "legs", "feet")):
-        return True
-    for piece, slot in _GOLD_ARMOR:
-        if not state.count(piece):
-            continue
-        scope, epoch = state.world_scope(), ex._preempt_epoch
-        try:
-            yield from equip_item(ex, state, piece, slot)
-        except (ApiError, Replan) as exc:
-            if (not optional or state.world_scope() != scope or ex._preempt_epoch != epoch
-                    or not local_failure(exc, {"missing_item", "equip_failed", "replan"})):
-                raise
-            yield rec("equip", item=piece, slot=slot, error_code=failure(exc)[0])
-            return False
-        if optional:
-            card_hit("C-592", "跨门前顺手穿戴已有金甲")
-        return True
-    return False
 
 def loot_container_items(ex: Executor, state: State, pos: Sequence[float], *, wanted: tuple[str, ...] = ()) -> Generator[dict, None, list[str]]:
     """安全抵近容器并按优先级逐项取出战利品（遇满包优雅停止），返回实取物品名列表。"""
@@ -205,49 +190,16 @@ def loot_container_items(ex: Executor, state: State, pos: Sequence[float], *, wa
 @register
 class MineAncientDebris(Skill):
     name, goal, verified = "mine_ancient_debris", "nether:ancient_debris", "live"
-    description = "在下界探测暴露远古残骸或安全阶梯下行采掘"
-    params = {"count": Param(int, "目标远古残骸数", default=1, min=1, max=8), "max_steps": Param(int, "阶梯掘进步数", default=24, min=4, max=48)}
+    description = "在下界安全下探到残骸富集层，再水平开巷采掘"
+    params = {"count": Param(int, "目标远古残骸数", default=1, min=1, max=8), "max_steps": Param(int, "阶梯掘进步数基线", default=24, min=4, max=48)}
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _nether_gate(state) or ("" if any(state.count(p) >= 1 for p in _DIAMOND_PICKS) else "缺少钻石镐或下界合金镐")
+        return _nether_gate(state, min_hp=MIN_DEBRIS_HP) or (
+            "" if debris_pick(state.inventory) else "缺少耐久足够的钻石镐或下界合金镐"
+        )
     def run(self, ex: Executor, state: State):
-        target_count, max_steps = self.args["count"], self.args["max_steps"]
-        _fresh_bag(ex, state)
-        for step_idx in range(max_steps):
-            if state.count("ancient_debris") >= target_count:
-                return
-            st = _nether_status(ex, state, "已离开下界，停止采掘远古残骸")
-            if (pick := next((p for p in ("netherite_pickaxe", "diamond_pickaxe") if state.count(p) >= 1), None)) is None:
-                raise Replan("背包缺少钻石镐或下界合金镐")
-            if blocks := _scan_blocks_ready(ex, state, "ancient_debris", radius=16, limit=12, skill_name=self.name):
-                ordered = sort_ore_candidates(st.get("pos") or state.pos, blocks)
-                safe = [b for b in ordered if not any(bare(_observed_block(ex, (_cell(b["pos"])[0] + dx, _cell(b["pos"])[1] + dy, _cell(b["pos"])[2] + dz)).get("name")) in _LAVA for dx, dy, dz in _OFFSETS_6)]
-                pos = [int(v) for v in (safe or ordered)[0]["pos"]]
-                if not can_reach_block(ex, st, pos, reach=DIG_EYE_REACH):
-                    pos = yield from reach_ore(ex, state, pos, skill_name=self.name)
-                yield from equip_item(ex, state, pick, "hand")
-                res = ex.dig(pos, collect=True)
-                voxel_cache_for(state).invalidate(pos, dimension=str(state.st.get("dimension") or "the_nether"))
-                yield rec("dig", res, pos=pos)
-                _fresh_bag(ex, state)
-                continue
-            cur = _cell(st.get("pos") or state.pos)
-            if cur[1] <= 15:
-                break
-            for idx in range(4):
-                dx, dz = _CARDINALS[(step_idx + idx) % 4]
-                nx, ny, nz = cur[0] + dx, cur[1] - 1, cur[2] + dz
-                if ny <= 6 or any(bare(_observed_block(ex, (nx, ny + dy, nz)).get("name")) in _LAVA for dy in range(-1, 4)):
-                    continue
-                try:
-                    yield from mine_step(ex, state, [nx, ny, nz], allowed_picks=_DIAMOND_PICKS, solid=_NETHER_SOLID)
-                    break
-                except MineStepUnsafe:
-                    continue
-            else:
-                break
-        if state.count("ancient_debris") < target_count:
-            raise EnvBlocked("未发现暴露的远古残骸", missing_predicate="ancient_debris", searched_volume="半径 16 格", wake_on="chunk_moved")
+        st = _nether_status(ex, state, "已离开下界，停止采掘远古残骸", min_hp=MIN_DEBRIS_HP)
+        yield from excavate_debris(ex, state, st, count=self.args["count"], max_steps=self.args["max_steps"])
     def verify_done(self, state: State, before_counts=None) -> str:
         need, have = self.args["count"], state.count("ancient_debris")
         return "" if have >= need else f"远古残骸数量不足（现有 {have}，目标 {need}）"
@@ -307,100 +259,277 @@ class LootBastion(Skill):
         ok = getattr(self, "_looted", []) or (before_counts and any(state.count(i) > before_counts.get(i, 0) for i in BASTION_LOOT))
         return "" if ok else "未从堡垒箱子取得任何战利品"
 
+def _check_anchor_dimension(st: dict) -> None:
+    if not _in_nether(st):
+        raise Replan("严禁在非下界维度操作重生锚（防爆炸）")
+    if not st.get("ready") or st.get("alive") is False:
+        raise Replan("下界尚未就绪，停止操作重生锚")
+
+
+def _anchor_charges(ex: Executor, pos) -> int:
+    block = _observed_block(ex, pos, force=True)
+    charges = str((block.get("properties") or {}).get("charges"))
+    if bare(block.get("name")) != "respawn_anchor" or charges not in ("0", "1", "2", "3", "4"):
+        raise Replan("未确认目标仍是重生锚及其当前充能，停止右键")
+    return int(charges)
+
+
 @register
 class ChargeRespawnAnchor(Skill):
     name, goal, verified = "charge_respawn_anchor", "nether:respawn_anchor", "live"
-    description = "仅在下界制作/放置并用萤石充能重生锚（严禁非下界操作）"
+    description = "仅在下界补齐萤石物资、制作/放置重生锚并充能"
     params = {"charges": Param(int, "充能次数", default=4, min=1, max=4)}
     @classmethod
     def blocked(cls, state: State) -> str:
         return _nether_gate(state)
     def run(self, ex: Executor, state: State):
         self._charges_done, target_charges = 0, self.args["charges"]
-        _nether_status(ex, state, "严禁在非下界维度操作重生锚（防爆炸）")
+
+        def check_request():
+            st = state.refresh_status(ex.client, max_age_s=0)
+            _check_anchor_dimension(st)
+            return st
+
+        check_request()
         _fresh_bag(ex, state)
-        if anchors := _scan_blocks_ready(ex, state, "respawn_anchor", radius=16, limit=4, skill_name=self.name):
-            anchor_pos = _cell(anchors[0]["pos"])
-            self._charges_done = min(int((anchors[0].get("properties") or {}).get("charges", 0) or 0), target_charges)
-        else:
-            if state.count("respawn_anchor") < 1:
-                if state.count("crying_obsidian") < 6 or state.count("glowstone") < 3:
-                    raise Replan("合成重生锚缺少哭泣的黑曜石（需 6）或萤石（需 3）")
-                temp_table_pos = None
-                try:
-                    yield from _table_position(ex, state)
-                except EnvBlocked:
-                    if (known := find_known_station(ex, state, "crafting_table", dimension="the_nether", max_dist=16.0)) is not None:
-                        if eye_to_block_dist(state.refresh_status(ex.client, max_age_s=0), known) > STATION_EYE_REACH:
-                            yield from _move_to_cell(ex, state, known, rng=2)
-                    else:
-                        if state.count("crafting_table") < 1 or (tpos := _find_place_cell(ex, state.refresh_status(ex.client, max_age_s=0))) is None:
-                            raise
-                        yield from place_block(ex, state, "crafting_table", tpos)
-                        temp_table_pos = tuple(tpos)
-                before_cnt = state.count("respawn_anchor")
-                yield rec("craft", ex.craft("respawn_anchor", 1), item="respawn_anchor", count=1)
-                if _fresh_bag(ex, state).count("respawn_anchor") <= before_cnt:
-                    raise Replan("合成重生锚后背包未确认增加")
-                if temp_table_pos is not None:
-                    yield from reclaim_field_station(ex, state, "crafting_table", temp_table_pos, dimension="the_nether", newly_placed=True)
-            if (place_cell := _find_place_cell(ex, state.refresh_status(ex.client, max_age_s=0))) is None:
+        anchors = _scan_blocks_ready(ex, state, "respawn_anchor", radius=16, limit=4, skill_name=self.name)
+        check_request()
+        anchor_pos = _cell(anchors[0]["pos"]) if anchors else None
+        if anchor_pos is not None:
+            self._charges_done = _anchor_charges(ex, anchor_pos)
+        if self._charges_done >= target_charges:
+            return
+        needs_craft = anchor_pos is None and state.count("respawn_anchor") < 1
+        if needs_craft and state.count("crying_obsidian") < 6:
+            raise EnvBlocked("合成重生锚需要 6 个哭泣的黑曜石", missing_predicate="crying_obsidian>=6",
+                             searched_volume="附近重生锚与背包", wake_on="inventory_changed")
+        needed = target_charges - self._charges_done + (3 if needs_craft else 0)
+        yield from supply_glowstone(ex, state, needed, check_status=_check_anchor_dimension)
+
+        if needs_craft:
+            temp_table = None
+            try:
+                table = yield from _table_position(ex, state)
+            except EnvBlocked:
+                st = check_request()
+                table = find_known_station(ex, state, "crafting_table", max_dist=16.0)
+                if table is not None:
+                    if not can_reach_block(ex, st, table, reach=STATION_EYE_REACH):
+                        yield from _move_to_cell(ex, state, table, rng=2)
+                else:
+                    table = _find_place_cell(ex, st) if state.count("crafting_table") else None
+                    if table is None:
+                        raise
+                    yield from place_block(ex, state, "crafting_table", table, check_status=_check_anchor_dimension)
+                    temp_table = table
+            yield from craft_recipe(ex, state, "respawn_anchor", table_pos=table,
+                                    allow_slot_clear=False, check_request=check_request)
+            if temp_table is not None:
+                check_request()
+                yield from reclaim_field_station(ex, state, "crafting_table", temp_table, newly_placed=True)
+
+        st = check_request()
+        if anchor_pos is None:
+            place_cell = _find_place_cell(ex, st)
+            if place_cell is None:
                 raise Replan("未找到可放置重生锚的安全空位")
-            yield from place_block(ex, state, "respawn_anchor", place_cell)
-            anchor_pos = tuple(place_cell)
-        if eye_to_block_dist(state.refresh_status(ex.client, max_age_s=0), anchor_pos) > STATION_EYE_REACH:
+            yield from place_block(ex, state, "respawn_anchor", place_cell, check_status=_check_anchor_dimension)
+            anchor_pos = _cell(place_cell)
+        elif eye_to_block_dist(st, anchor_pos) > STATION_EYE_REACH:
             yield from _move_to_cell(ex, state, anchor_pos, rng=2)
         while self._charges_done < target_charges:
-            _nether_status(ex, state, "已离开下界，立即中止重生锚充能（防爆炸）")
+            st = check_request()
+            before = _anchor_charges(ex, anchor_pos)
+            if before >= target_charges:
+                self._charges_done = before
+                return
+            if not can_reach_block(ex, st, anchor_pos, reach=STATION_EYE_REACH, reject_waterlogged=True):
+                raise Replan("未确认可原地触达重生锚，停止充能")
             if _fresh_bag(ex, state).count("glowstone") < 1:
                 raise Replan("背包缺少萤石（glowstone），停止充能（严禁空手右键）")
-            yield from use_item_on(ex, state, anchor_pos, "glowstone")
-            self._charges_done += 1
+            check_request()
+            receipt = ex.interact(pos=list(anchor_pos), item="glowstone", stop_on=("hurt", "death"))
+            yield rec("interact", receipt, pos=list(anchor_pos), item="glowstone")
+            if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                raise Replan("重生锚充能已中断")
+            check_request()
+            self._charges_done = _anchor_charges(ex, anchor_pos)
+            if self._charges_done <= before:
+                raise Replan("未确认重生锚充能增加，停止重复交互")
     def verify_done(self, state: State, before_counts=None) -> str:
         if not _in_nether(state.st):
-            return "当前不在下界（the_nether），重生锚状态不安全"
+            return "当前不在下界，重生锚状态不安全"
         done, need = getattr(self, "_charges_done", 0), self.args["charges"]
         return "" if done >= need else f"重生锚充能次数不足（已完成 {done}/{need}）"
+
+_PIGLIN_PROGRESS = "nether/distract_piglin"
+_BARTER_ITEMS = ("crying_obsidian", "ender_pearl", "obsidian")
+_BARTER_POLL_S = 0.9
+_BARTER_MIN_S = 6.0
+_BARTER_MAX_S = 9.0
+_PIGLIN_MIN_DIST = 3.5
+_PIGLIN_MAX_DIST = 6.0
+
+
+def _piglin_offering_stance(ex, state, check, radius):
+    st = check()
+    _, piglins = _scan_named(ex, state, "piglin", radius)
+    piglins = [e for e in piglins if not entity_dead(e) and e.get("is_baby") is not True]
+    if not piglins:
+        raise EnvBlocked("附近未发现普通猪灵", missing_predicate="piglin", searched_volume=f"半径 {radius} 格", wake_on="chunk_moved")
+    for piglin in sorted(piglins, key=lambda e: math.dist(st["pos"], e["pos"])):
+        px, py, pz = piglin["pos"]
+        aim = (px, py + 1.0, pz)
+        dist = math.dist(st["pos"], piglin["pos"])
+        if (_PIGLIN_MIN_DIST <= dist <= _PIGLIN_MAX_DIST and level_lane_clear(ex, st, piglin["pos"])
+                and ray_clear_to_point(ex, eye_pos(st), aim)):
+            return piglin
+        if _cell(piglin["pos"])[1] != _cell(st["pos"])[1]:
+            continue
+        sx, sy, sz = st["pos"]
+        dx, dz = sx - px, sz - pz
+        norm = math.hypot(dx, dz)
+        if not norm:
+            continue
+        dest = (px + dx * 4.5 / norm, sy, pz + dz * 4.5 / norm)
+        projected = {**st, "pos": dest}
+        if not (level_lane_clear(ex, st, dest) and level_lane_clear(ex, projected, piglin["pos"])
+                and ray_clear_to_point(ex, eye_pos(projected), aim)):
+            continue
+        _barter_safe(check, state, piglin["id"])
+        yield from move_local(ex, state, dest, rng=0, max_distance=24, retries=0, stop_on=("hurt", "death"))
+        # Movement may let a piglin wander out of range or into melee distance.
+        st = check()
+        _, fresh = _scan_named(ex, state, "piglin", radius)
+        for current in fresh:
+            if current["id"] == piglin["id"] and not entity_dead(current):
+                x, y, z = current["pos"]
+                if (_PIGLIN_MIN_DIST <= math.dist(st["pos"], current["pos"]) <= _PIGLIN_MAX_DIST
+                        and level_lane_clear(ex, st, current["pos"])
+                        and ray_clear_to_point(ex, eye_pos(st), (x, y + 1.0, z))):
+                    return current
+        break
+    raise Replan("没有同层干燥且可安全投金的猪灵站位")
+
+
+def _barter_safe(check, state, target_id):
+    st = check()
+    hostile = st.get("nearest_hostile") or {}
+    name, dist = bare(hostile.get("name")), hostile.get("dist")
+    if name in ("enderman", "zombified_piglin"):
+        return st
+    if name == "piglin" and wearing_gold_armor(state):
+        return st
+    if name == "piglin" and hostile.get("id") == target_id and dist is not None and dist >= 2.5:
+        return st
+    if name and (dist is None or dist < 8.0):
+        raise Replan(f"{name} 逼近，停止猪灵交易")
+    return st
+
+
+def _wait_for_barter(ex, state, check, target, previous, *, barter, pending_armor):
+    began = time.monotonic()
+    deadline = began + _BARTER_MAX_S
+    if barter:
+        card_hit("C-608", "投金后进入有界猪灵交易等待，不立即判失败")
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(_BARTER_POLL_S, remaining))
+            yield rec("wait_piglin", entity_id=target["id"])
+        st = _barter_safe(check, state, target["id"])
+        if (not barter or pending_armor) and _PIGLIN_PROGRESS in completed_advancements(ex):
+            if not barter:
+                return True
+            yield from ensure_gold_armor(ex, state)
+            pending_armor = False
+            st = _barter_safe(check, state, target["id"])
+        if barter and time.monotonic() - began >= _BARTER_MIN_S:
+            drops = _ready(scan_entities(ex, state, "item", radius=8))["entities"]
+            observed = [e for e in drops if _drop_name(e) in _BARTER_ITEMS
+                        and previous.get(e["id"]) != e.get("item")
+                        and math.dist(target["pos"], e["pos"]) <= 4.0
+                        and level_lane_clear(ex, st, e["pos"])]
+            if observed:
+                card_hit("C-608", "交付后观察到新的高价值交易掉落物")
+                for item in _BARTER_ITEMS:
+                    if any(_drop_name(e) == item for e in observed):
+                        st = _barter_safe(check, state, target["id"])
+                        reachable = [e for e in observed if _drop_name(e) == item and level_lane_clear(ex, st, e["pos"])]
+                        yield from collect_drops(ex, state, item, radius=8, observed=reachable)
+                return False
+        if time.monotonic() >= deadline:
+            return False
+
 
 @register
 class DistractPiglin(Skill):
     name, goal, verified = "distract_piglin", "nether:piglin_{mode}", "live"
-    description = "向普通猪灵投掷金锭引开注意或交易换取哭泣黑曜石"
+    description = "补金、穿金甲并向普通猪灵投金，等待交易换取哭泣黑曜石"
     params = {"mode": Param(str, "猪灵交互模式", default="distract", choices=("distract", "barter_crying_obsidian")), "radius": Param(int, "找猪灵半径", default=24, min=8, max=48)}
+
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _nether_gate(state) or ("" if state.count("gold_ingot") >= 1 else "背包缺少金锭（gold_ingot）")
+        return _nether_gate(state, min_hp=14) or (
+            "" if (state.count("gold_ingot") or state.count("gold_nugget") >= NUGGETS_PER_INGOT
+                   or gold_pick(state) or state.count("raw_gold")) else "缺少金锭、可合成金锭的金粒或采金工具"
+        )
+
     def run(self, ex: Executor, state: State):
-        self._dropped_gold, mode, radius = False, self.args["mode"], self.args["radius"]
-        _nether_status(ex, state, "当前不在下界，停止向猪灵投金")
-        if _fresh_bag(ex, state).count("gold_ingot") < 1:
-            raise Replan("背包缺少金锭（gold_ingot）")
+        barter = self.args["mode"] == "barter_crying_obsidian"
+        self._distracted = False
+        _fresh_bag(ex, state)
         self._crying_before = state.count("crying_obsidian")
-        _, piglins = _scan_named(ex, state, "piglin", radius)
-        if not piglins:
-            raise EnvBlocked("附近未发现普通猪灵", missing_predicate="piglin", searched_volume=f"半径 {radius} 格", wake_on="chunk_moved")
-        st = state.snapshot()
-        target = min(piglins, key=lambda e: math.dist(st["pos"], e["pos"]))
-        dist = math.dist(st["pos"], target["pos"])
-        if dist > 8.0:
-            yield from _move_to_cell(ex, state, target["pos"], rng=5)
-        elif dist < 3.5:
-            dx, dz = st["pos"][0] - target["pos"][0], st["pos"][2] - target["pos"][2]
-            norm, (cx, cy, cz) = math.hypot(dx, dz) or 1.0, _cell(st["pos"])
-            back = (cx + round(2 * dx / norm), cy, cz + round(2 * dz / norm))
-            if back != (cx, cy, cz) and _standable_cell(ex, back):
-                yield from move_local(ex, state, [back[0] + 0.5, float(back[1]), back[2] + 0.5], rng=1, max_distance=6)
-        yield from drop_item(ex, state, "gold_ingot", 1)
-        self._dropped_gold = True
-        if mode == "barter_crying_obsidian":
-            yield from _collect_drop_if_seen(ex, state, "crying_obsidian", radius=8)
-            if _fresh_bag(ex, state).count("crying_obsidian") <= self._crying_before:
-                raise Replan("投掷金锭后尚未获得哭泣的黑曜石")
+        state.refresh_status(ex.client, max_age_s=0)
+        check = nether_work_guard(ex, state)
+        yield from prepare_nether_gold(ex, state, check=check, wear=False)
+        pending_armor = not wearing_gold_armor(state) and any(state.count(item) for item, _ in GOLD_ARMOR)
+        # Java 1.21 advancement requires an adult piglin to pick up gold while we wear no gold armor.
+        if not barter or pending_armor:
+            self._distracted = _PIGLIN_PROGRESS in completed_advancements(ex)
+        if pending_armor and (self._distracted or not state.count("gold_ingot")):
+            check()
+            yield from ensure_gold_armor(ex, state)
+            pending_armor = False
+        if not barter and self._distracted:
+            return
+        if not barter and wearing_gold_armor(state):
+            raise Replan("金甲会阻止「噢，闪亮亮」，无法执行无金甲诱饵")
+        if not state.count("gold_ingot"):
+            raise EnvBlocked("没有可安全取得的交易金锭", missing_predicate="nether_gold_ore",
+                             searched_volume="半径 24 格内的暴露金矿与近场熔炉", wake_on="chunk_moved")
+
+        for attempt in range(BARTER_LIMIT if barter else 1):
+            if not state.count("gold_ingot"):
+                break
+            target = yield from _piglin_offering_stance(ex, state, check, self.args["radius"])
+            previous = ({e["id"]: e.get("item") for e in _ready(scan_entities(ex, state, "item", radius=8))["entities"]}
+                        if barter else {})
+            _barter_safe(check, state, target["id"])
+            yield rec("look", ex.look(entity_id=target["id"]), entity_id=target["id"])
+            _barter_safe(check, state, target["id"])
+            if attempt:
+                card_hit("C-608", "前一锭未换到哭泣黑曜石，继续下一次交易")
+            yield from drop_item(ex, state, "gold_ingot", 1)
+            if (yield from _wait_for_barter(ex, state, check, target, previous, barter=barter,
+                                           pending_armor=pending_armor)):
+                self._distracted = True
+            if pending_armor:
+                if not wearing_gold_armor(state):
+                    check()
+                    yield from ensure_gold_armor(ex, state)
+                pending_armor = False
+            check()
+            _fresh_bag(ex, state)
+            if (barter and state.count("crying_obsidian") > self._crying_before) or (not barter and self._distracted):
+                return
+        raise Replan("交易预算内未拾取哭泣黑曜石" if barter else "未确认普通猪灵拾取金锭并触发进度")
+
     def verify_done(self, state: State, before_counts=None) -> str:
         if self.args["mode"] == "barter_crying_obsidian":
             before = getattr(self, "_crying_before", (before_counts or {}).get("crying_obsidian", 0))
             return "" if state.count("crying_obsidian") > before else "未确认获得新的哭泣黑曜石"
-        return "" if getattr(self, "_dropped_gold", False) else "未确认投出金锭引开猪灵"
+        return "" if getattr(self, "_distracted", False) else "未确认「噢，闪亮亮」进度"
 
 @register
 class HuntWitherSkull(Skill):
