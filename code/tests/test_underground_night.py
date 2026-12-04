@@ -20,7 +20,7 @@ from mcagent.skills.world_memo import memo_for
 
 
 class MineWorld(ScriptedWorld):
-    PICK_MAX = {'stone_pickaxe': 131, 'iron_pickaxe': 250}
+    PICK_MAX = {'stone_pickaxe': 131, 'copper_pickaxe': 190, 'iron_pickaxe': 250}
 
     def __init__(self, *, y=12, cobble=8, pick='stone_pickaxe'):
         self.y = y
@@ -401,6 +401,94 @@ class UndergroundNightTests(unittest.TestCase):
                 drive(planner.choose(state).skill, ex, state)
                 self.assertFalse(state.is_in_sealed_shelter())
                 self.assertEqual(state.pos, [0.5, float(y), 0.5])
+
+    def test_sealed_mine_descends_to_ore_and_retraces_to_root_at_dawn(self):
+        for y, target, pick, ore, drop, skill_cls in (
+                (61, 16, 'copper_pickaxe', 'iron_ore', 'raw_iron', SmeltIron),
+                (-12, -54, 'iron_pickaxe', 'deepslate_diamond_ore', 'diamond', MineDiamond)):
+            with self.subTest(pick=pick):
+                world = MineWorld(y=y, pick=pick)
+                for h in range(target - 2, y - 2):
+                    for x in range(-9, 10):
+                        for z in range(-(y - target) - 9, 10):
+                            world.blocks[x, h, z] = 'stone' if h > 0 else 'deepslate'
+                for z in range(-(y - target) - 7, -2):
+                    world.blocks[1, target, z] = ore
+                ex, state, planner = self.seal(world)
+                info = state.get_sealed_shelter()
+                root, seals = info['pos'], info['exit_plan']['seal_cells']
+
+                for expected_y in range(y - 1, target - 1, -1):
+                    work = planner.choose(state).skill
+                    self.assertIsInstance(work, skill_cls)
+                    drive(work, ex, state)
+                    self.assertEqual(state.pos[1], expected_y)
+                    self.assertTrue(state.is_in_sealed_shelter())
+                drive(planner.choose(state).skill, ex, state)
+                self.assertEqual(state.pos[1], target)
+                self.assertGreater(state.count(drop), 0)
+                self.assertTrue(all(world.blocks[p] == 'cobblestone' for p in seals))
+
+                parents = state.get_sealed_shelter()['mine_cells']
+                cell = tuple(int(p // 1) for p in state.pos)
+                ascent = []
+                for _ in parents:
+                    if cell == root:
+                        break
+                    parent = parents[cell]
+                    self.assertEqual(abs(cell[0] - parent[0]) + abs(cell[2] - parent[2]), 1)
+                    self.assertIn(parent[1] - cell[1], (0, 1))
+                    if parent[1] > cell[1]:
+                        x, h, z = cell
+                        self.assertTrue(all((x, h + gap, z) not in world.blocks for gap in range(3)))
+                    ascent.append(parent)
+                    cell = parent
+                self.assertEqual(cell, root)
+                self.assertEqual([p[1] for p in ascent if p[1] < y], list(range(target + 1, y)))
+
+                world.calls.clear()
+                world.st.update(is_day=True, time_of_day=0)
+                state.refresh_status(world, max_age_s=0)
+                drive(planner.choose(state).skill, ex, state)
+                self.assertEqual(actions(world), [
+                    *[('move_to', (x + 0.5, float(h), z + 0.5)) for x, h, z in ascent],
+                    *[('dig', p) for p in reversed(seals)],
+                ])
+                self.assertIsNone(state.get_sealed_shelter())
+
+    def test_high_sealed_stair_repairs_fluid_breach_before_moving(self):
+        world = MineWorld(y=61)
+        ex, state, planner = self.seal(world)
+        dig = world.dig
+        breaches = []
+
+        def dig_into_fluid(pos, collect=True, *, tool=None, stop_on=None):
+            result = dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+            if pos[1] == 60:
+                breaches.append(tuple(pos))
+                world.blocks[pos[0], 59, pos[2]] = 'lava'
+            return result
+
+        world.dig = dig_into_fluid
+        drive(planner.choose(state).skill, ex, state)
+        breach, = breaches
+        self.assertEqual(actions(world)[-2:], [('dig', breach), ('place', breach)])
+        info = state.get_sealed_shelter()
+        self.assertNotIn(breach, info['mine_cells'])
+        self.assertIn(breach, info['breach_plugs'])
+        self.assertEqual(world.blocks[breach], 'cobblestone')
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_high_sealed_mine_does_not_get_deep_health_or_food_exemption(self):
+        world = MineWorld(y=61, pick='iron_pickaxe')
+        world.items.pop('bread')
+        _, state, planner = self.seal(world)
+        for health, food in ((13, 20), (20, 17)):
+            with self.subTest(health=health, food=food):
+                world.st.update(health=health, food=food)
+                state.refresh_status(world, max_age_s=0)
+                self.assertEqual(planner.choose(state).skill.name, 'night_shelter')
+                self.assertTrue(state.is_in_sealed_shelter())
 
     def test_enclosed_diamond_branch_spends_stone_on_deepslate_not_iron(self):
         world = MineWorld(y=-54, pick='iron_pickaxe')

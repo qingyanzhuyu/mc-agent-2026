@@ -12,7 +12,7 @@ from .camp_plan import is_protected_cell
 from .diamond_site import DIAMOND_ORES
 from .items import AIR, NAV_FAIL_CODES, STONE_OR_BETTER_PICKS, bare, stack_remaining_durability
 from .mine_return import is_in_known_mine, recorded_mine_waypoints
-from .mine_shaft import DIAMOND_LAYER_Y, branch_mine_level, saved_shaft_route
+from .mine_shaft import IRON_LAYER_Y, branch_mine_level, saved_shaft_route
 from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, SOLID_SUPPORT, MineStepUnsafe, dry_footing, matches_fluid, mine_step,
     prepare_mining_pick,
@@ -22,7 +22,7 @@ from .night_shelter import (
     DEEP_MINE_WORK_CLEARANCE, _box_solid, _is_solid_stable, deep_sealed_mine, hostile_clear, is_night_shelter_window,
     safe_for_night_work, shelter_at_stance, shelter_hazard,
 )
-from .ore_ledger import mine_reachable_ores_and_record
+from .ore_ledger import IRON_OR_BETTER_PICK_ORDER, mine_reachable_ores_and_record
 from .shelter_terrain import needs_dry_state, shelter_blocks
 from .sightline import block_cell, can_reach_block
 from .surface_return import confirmed_surface, has_surface_exemption
@@ -34,6 +34,9 @@ MINE_WORK_MIN_FOOD = 18
 _BUILDING_BLOCK = 'cobblestone'
 _AIR = AIR - {'void_air'}
 _STONE_PICK = frozenset({'stone_pickaxe'})
+_IRON_DESCENT_START_Y = 24
+_DIAMOND_DESCENT_START_Y = -16
+_SEALED_DIAMOND_Y = -54
 
 
 def _up(cell, n=1):
@@ -156,6 +159,17 @@ def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS):
             and bool(_picks(state, info['exit_pick_uses'] + 1, picks)))
 
 
+def _descent_target(state, info, y):
+    # Entry thresholds only start a stair; keep following it across later dispatches.
+    committed = info.get('descent_target_y')
+    if (y > _SEALED_DIAMOND_Y and (y > _DIAMOND_DESCENT_START_Y or committed == _SEALED_DIAMOND_Y)
+            and _picks(state, info['exit_pick_uses'] + 1, IRON_OR_BETTER_PICK_ORDER)):
+        return _SEALED_DIAMOND_Y
+    if y > _IRON_DESCENT_START_Y or (y > IRON_LAYER_Y and committed is not None):
+        return IRON_LAYER_Y
+    return None
+
+
 def mine_work_candidates(state, st, info):
     if deep_sealed_mine(state, st) and mine_work_safe(state, st, info):
         from .shelter_work import SmeltShelterIron
@@ -163,7 +177,9 @@ def mine_work_candidates(state, st, info):
         if state.count('raw_iron') or info.get('work_stations'):
             yield SmeltShelterIron.name, {}
     if mine_work_ready(state, st, info):
-        if block_cell(st['pos'])[1] <= -16 and state.count('diamond') < 4:
+        y = block_cell(st['pos'])[1]
+        if state.count('diamond') < 4 and (
+                y <= _DIAMOND_DESCENT_START_Y or _descent_target(state, info, y) == _SEALED_DIAMOND_Y):
             yield 'mine_diamond', {'count': 4}
         if state.count('raw_iron') < 8:
             yield 'smelt_iron', {}
@@ -409,7 +425,7 @@ def mine_shelter_retreat(state, st):
 
 
 def mine_enclosed_branch(ex, state, info, *, ores, picks):
-    """Use the existing fishbone routing, but reserve the exit and repair every new face."""
+    """Mine reachable ore, then extend the reversible stair without reopening the shelter."""
     st = state.refresh_status(ex.client, max_age_s=0)
     reserve = info['exit_pick_uses'] + 1
     state.refresh_inventory(ex.client)
@@ -491,35 +507,58 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
                 if step['op'] == 'dig' and (yield from repair_mine_cut(ex, state, info)):
                     return None
 
-    hits = yield from guarded(branch_mine_level(
-        ex, state, level_y=start[1], target_ores=ores, collect_bonus=False, allowed_picks=allowed,
-        max_length=5, scan_stride=1, scan_radius=5, prepare_picks=prepare_branch_picks,
-        skip_target=lambda cell: not candidate(cell), before_dig=before_cut, before_move=before_move,
-        track_primary_shaft=False, heading_override=info['heading'], interior_air=info['work_air'],
-    ))
-    mined = 0
-    if hits:
-        blocks = _read(ex, map(tuple, hits))
+    def mine_hits(*, blocks=None, candidates=()):
+        nonlocal cut_picks
         cut_picks = _picks(state, reserve, picks)
-        mined = yield from guarded(mine_reachable_ores_and_record(
-            ex, state, candidates=((bare(b.get('name')), c) for c, b in blocks.items()),
-            eligible_ores=ores, allowed_picks=cut_picks, before_dig=before_cut, max_mine=4,
+        return (yield from guarded(mine_reachable_ores_and_record(
+            ex, state, eligible_ores=ores, allowed_picks=cut_picks, before_dig=before_cut, max_mine=4,
+            blocks=blocks, candidates=candidates, skip_ore=(lambda cell: not candidate(cell)) if blocks else None,
             in_place_hostile_clearance=DEEP_MINE_WORK_CLEARANCE if deep_sealed_mine(state, state.st) else 8.0,
-        ))
+        ))) or 0
 
-    if (not mined and ores == DIAMOND_ORES and deep_sealed_mine(state, state.st)
-            and block_cell(state.pos)[1] > DIAMOND_LAYER_Y):
-        origin = x, y, z = block_cell(state.pos)
+    def mine_branch():
+        hits = yield from guarded(branch_mine_level(
+            ex, state, level_y=start[1], target_ores=ores, collect_bonus=False, allowed_picks=allowed,
+            max_length=5, scan_stride=1, scan_radius=5, prepare_picks=prepare_branch_picks,
+            skip_target=lambda cell: not candidate(cell), before_dig=before_cut, before_move=before_move,
+            track_primary_shaft=False, heading_override=info['heading'], interior_air=info['work_air'],
+        ))
+        if not hits:
+            return 0
+        blocks = _read(ex, map(tuple, hits))
+        return (yield from mine_hits(candidates=((bare(b.get('name')), c) for c, b in blocks.items())))
+
+    # Probe existing ore at each new tread, not five more horizontal cuts at every Y.
+    stair_in_progress = info.get('descent_target_y') is not None and _descent_target(state, info, start[1]) is not None
+    if stair_in_progress:
+        blocks = ex.client.find_blocks(types=list(ores), radius=5, limit=32).get('blocks') or ()
+        mined = yield from mine_hits(blocks=blocks)
+    else:
+        mined = yield from mine_branch()
+
+    may_descend = not mined and mine_work_ready(state, state.st, info, picks)
+    origin = x, y, z = block_cell(state.pos) if may_descend else start
+    target = _descent_target(state, info, y) if may_descend else None
+    if may_descend and (target is not None or (
+            ores == DIAMOND_ORES and y > _SEALED_DIAMOND_Y and deep_sealed_mine(state, state.st))):
         # One bounded step per batch; the next dispatch can eat, smelt, or change jobs.
-        for dx, dz in CARDINALS:
+        parent = info['mine_cells'][origin]
+        if target is not None:
+            forward = (x - parent[0], z - parent[2]) if parent and parent[1] == y + 1 else info['heading']
+            directions = (forward, *(d for d in CARDINALS if d != forward))
+        else:
+            directions = CARDINALS
+        stair_ores = DIAMOND_ORES.union(ores)
+        for dx, dz in directions:
             landing = (x + dx, y - 1, z + dz)
             cuts = (landing, _up(landing), _up(landing, 2))
             if any(c in info['exit_plan']['seal_cells'] or c in info['breach_plugs']
-                   or _up(c) in info['mine_cells'] or is_protected_cell(c) for c in cuts):
+                   or _up(c) in info['mine_cells'] or _up(c) in info['exit_cells'] or is_protected_cell(c)
+                   for c in cuts):
                 continue
             if any(c in info['mine_cells'] for c in cuts):
                 continue
-            if any(foreign or bare(block.get('name')) in DIAMOND_ORES
+            if any(foreign or bare(block.get('name')) in stair_ores
                    for block, foreign in (_boundary_open(ex, c, info['work_air']) for c in cuts)):
                 continue
             cut_picks = yield from prepare_branch_picks(cuts)
@@ -536,8 +575,13 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
 
             def after_step(_st):
                 info['mine_cells'][landing] = origin
+                if target is not None:
+                    info['descent_target_y'] = target
                 state.set_sealed_shelter(info)
-                card_hit('C-967', '保留原封口和上行落点，确认深层矿道下阶')
+                if target is not None:
+                    card_hit('C-980', '封口内安全下探一阶，记入黎明回程')
+                else:
+                    card_hit('C-967', '保留原封口和上行落点，确认深层矿道下阶')
 
             try:
                 dest, plugged = yield from mine_step(
@@ -552,6 +596,9 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks):
                 continue
             if dest is not None or plugged:
                 break
+    if (stair_in_progress and not mined and len(info['breach_plugs']) == repairs_before
+            and len(info['mine_cells']) == size_before):
+        mined = yield from mine_branch()  # A blocked stair can still leave horizontal work.
     progress = mined or len(info['mine_cells']) > size_before or len(info['breach_plugs']) > repairs_before
     if not progress:
         info['mining_exhausted'] = True
