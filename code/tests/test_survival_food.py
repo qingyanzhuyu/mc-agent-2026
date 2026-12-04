@@ -734,7 +734,7 @@ class TestNightCooking(unittest.TestCase):
 class TestEmergencyForage(unittest.TestCase):
     def test_sowing_without_food_defers_immediate_redispatch(self):
         world = ProvisionWorld(blocks={(1, 63, 0): "farmland"},
-                               items={"bread": 1, "wheat_seeds": 1}, food=17)
+                               items={"cooked_chicken": 2, "wheat_seeds": 2}, food=17)
         ex, state = world.session()
         planner = CampaignPlanner(mode="focus", focus_skill="gather_food",
                                   focus_args={"target_restore": 16}, clock=lambda: 100.0)
@@ -745,10 +745,25 @@ class TestEmergencyForage(unittest.TestCase):
             drive(skill, ex, state)
 
         self.assertEqual(world.blocks[(1, 64, 0)], "wheat")
-        self.assertEqual(state.count("wheat_seeds"), 0)
-        self.assertEqual(effective_food_restore(state), 5)
+        self.assertEqual(state.count("wheat_seeds"), 1)
+        self.assertEqual(effective_food_restore(state), 12)
         planner.record_environment_block(skill, blocked.exception, state)
         self.assertIsNone(planner.select(state, []).skill)
+
+    def test_sowing_without_food_continues_to_a_safe_surface_stride(self):
+        world = ProvisionWorld(
+            blocks={(1, 63, 0): "farmland", **{(x, 63, 0): "grass_block" for x in range(13, 21)}},
+            items={"cooked_chicken": 2, "wheat_seeds": 2}, food=17,
+        )
+        ex, state = world.session()
+
+        with self.assertRaises(FoodSourceBlocked):
+            drive(GatherFood(target_restore=16), ex, state)
+
+        self.assertEqual(world.blocks[(1, 64, 0)], "wheat")
+        self.assertEqual(state.count("wheat_seeds"), 1)
+        self.assertEqual(effective_food_restore(state), 12)
+        self.assertGreaterEqual(state.pos[0] - 0.5, 16)
 
     def test_picks_up_fallen_apples_without_leaving_barren_patch(self):
         world = FoodWorld(entities=[{"id": 1, "name": "item", "type": "item", "item": "applex2", "pos": [3.5, 64, 0.5]}])

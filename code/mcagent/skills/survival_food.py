@@ -1875,9 +1875,6 @@ class GatherFood(Skill):
                             raw_only_blocked = True
                             break
                     return
-                if self._planted_wheat:
-                    card_hit("C-873", "仅播种小麦未获食，挂起补粮而非报完成")
-                    break
                 if underground:
                     if attempt == 1 and not underground0 and food_landmark is not None:
                         card_hit("C-649", "追食物地标进入遮蔽站位，冷却地标并改按区域挂起")
@@ -1898,6 +1895,8 @@ class GatherFood(Skill):
                     if scan_empty is not None and not seen_prey:
                         food_landmark = yield from self._follow_food_landmark(ex, state, st, deadline, epoch=epoch)
                         if food_landmark is not None:
+                            if self._planted_wheat:
+                                card_hit("C-915", "播种未获食后沿食源地标外迁复扫")
                             continue  # The second pass reuses the local entity, static food and kelp scans.
                     last_failure = _FOOD_SOURCE_FAILURES.get(state)
                     if (last_failure is not None and last_failure[0] == state.world_scope()
@@ -1905,6 +1904,8 @@ class GatherFood(Skill):
                         card_hit("C-115", "近 120 秒已报食物源缺失，仅就地搜索")
                         break
                 # 卡住时只尝试短距脱困，不属于长距离外迁。
+                if self._planted_wheat:
+                    card_hit("C-915", "播种未获食后尝试沿安全地表外迁")
                 if not (yield from forage_surface_stride(ex, state, deadline=deadline, recovery=stuck)):
                     break
             if food_landmark is not None:
@@ -1917,6 +1918,9 @@ class GatherFood(Skill):
                       "补粮已到本轮时间上限" if monotonic() >= deadline else
                       f"台账食物地标 {anchor} 方向复扫仍未获食" if food_landmark is not None else
                       "附近未找到可获取的动物、干草、掉落食物或可用的小麦、海带、钓点、浆果与苹果")
+            if self._planted_wheat and not raw_only_blocked:
+                card_hit("C-873", "仅播种小麦未获食，挂起补粮而非报完成")
+                reason = f"本轮已播种小麦但未增加食物；{reason}"
             _FOOD_SOURCE_FAILURES[state] = state.world_scope(), monotonic()
             raise FoodSourceBlocked(
                 reason, seen_prey=seen_prey, empty_scan=empty_scan is True,
