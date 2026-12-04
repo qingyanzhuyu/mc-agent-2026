@@ -1,0 +1,143 @@
+"""One-action control-flow checks for an exposed ore behind a cave wall."""
+from math import dist
+import unittest
+
+from mcagent.skills.diamond import MineDiamond
+from mcagent.skills.diamond_wall import mine_wall_ore, wall_plan
+from mcagent.skills.testing import GridWorld, drive
+
+
+ORE = (4, -56, 0)
+ORIGIN = (0, -56, 0)
+
+
+class WallWorld(GridWorld):
+    def __init__(self, *, hp=20, cobble=20, mobs=(), sculk=False, ore=ORE, second=None):
+        self.targets = (ore,) if second is None else (ore, second)
+        xs = [0, *(t[0] for t in self.targets)]
+        blocks = {(x, y, z): "deepslate" for x in range(min(xs) - 4, max(xs) + 5)
+                  for y in range(-59, -51) for z in range(-3, 4)}
+        for cell in (ORIGIN, (0, -55, 0)):
+            del blocks[cell]
+        for target in self.targets:
+            x, y, z = target
+            far = x + (1 if x > 0 else -1)
+            blocks[target] = "deepslate_diamond_ore"
+            blocks[(far, y, z)] = "cave_air"
+            del blocks[(far, y + 1, z)]
+        if sculk:
+            blocks[(5, -55, 0)] = "sculk_sensor"
+        super().__init__(pos=(0.5, -56, 0.5), blocks=blocks,
+                         items={"iron_pickaxe": 1, "shield": 1, "cobblestone": cobble, "torch": 1})
+        self.st.update(health=hp, dimension="overworld")
+        self.mobs = mobs
+
+    def inventory(self, timeout=10):
+        snapshot = super().inventory(timeout)
+        for entry in snapshot["items"]:
+            if entry["name"] == "iron_pickaxe":
+                entry["durability"] = [250, 250]
+        return {**snapshot, "offhand": {"name": "shield"},
+                "armor": {"chest": {"name": "iron_chestplate"}}}
+
+    def get_entities(self, radius=32, types=None):
+        self.calls.append(("entities", {"radius": radius}))
+        return {"entities": [{"name": mob, "pos": [5, -56, 0]} for mob in self.mobs]}
+
+    def find_blocks(self, *, types, radius, limit, properties=None, mature=None):
+        self.calls.append(("find_blocks", {"types": types, "radius": radius}))
+        return {"blocks": [{"name": name, "pos": pos} for pos, name in self.blocks.items()
+                           if name in types and dist(self.st["pos"], pos) <= radius][:limit]}
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        self.assert_no_pathing_pickup(collect)
+        result = super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+        if tuple(pos) in self.targets:
+            self.items["diamond"] = self.items.get("diamond", 0) + 1  # Passive pickup without pathing.
+        return result
+
+    @staticmethod
+    def assert_no_pathing_pickup(collect):
+        if collect:
+            raise AssertionError("auto-collect may path into the cave")
+
+
+class DiamondWallTest(unittest.TestCase):
+    def work(self, world):
+        ex, state = world.session()
+        plan = wall_plan(world.st, ORE)
+        steps = drive(mine_wall_ore(ex, state, ORE, plan, known_air={ORIGIN, (0, -55, 0)},
+                                   protected=(), pick="iron_pickaxe", guard=lambda: None), ex)
+        return steps
+
+    def test_last_cut_is_ore_and_next_action_seals_then_retreats(self):
+        # Explicitly drive the action generator to enforce one action per yield.
+        world = WallWorld()
+        self.work(world)
+        actions = [(name, row["pos"]) for name, row in world.calls if name in {"dig", "place", "move_to"}]
+        breach = actions.index(("dig", list(ORE)))
+        self.assertEqual(actions[breach + 1], ("place", list(ORE)))
+        self.assertTrue(all(pos[0] < ORE[0] for name, pos in actions if name == "move_to"))
+        self.assertEqual(world.st["pos"], [0.5, -56, 0.5])
+        self.assertEqual(world.blocks[ORE], "cobblestone")
+        self.assertEqual(world.items["diamond"], 1)
+
+    def test_low_hp_or_cobblestone_never_opens(self):
+        for world in (WallWorld(hp=10), WallWorld(cobble=0)):
+            with self.subTest(world=world.items):
+                self.work(world)
+                self.assertEqual(world.blocks[ORE], "deepslate_diamond_ore")
+                self.assertFalse(any(op == "dig" for op, _ in world.calls))
+
+    def test_skeleton_creeper_group_and_sculk_do_not_open(self):
+        for world in (WallWorld(mobs=("skeleton",)), WallWorld(mobs=("creeper",)),
+                      WallWorld(mobs=("zombie",) * 3), WallWorld(sculk=True)):
+            with self.subTest(mobs=world.mobs):
+                self.work(world)
+                self.assertEqual(world.blocks[ORE], "deepslate_diamond_ore")
+                self.assertEqual(world.st["pos"], [0.5, -56, 0.5])
+
+    def test_remote_wall_precedes_fishbone_and_skips_skeleton_at_first_target(self):
+        remote = (-36, -56, 0)
+        world = WallWorld(mobs=("skeleton",), second=remote)
+        ex, state = world.session()
+        drive(MineDiamond(count=1), ex, state, max_steps=250)
+        self.assertEqual(world.blocks[ORE], "deepslate_diamond_ore")
+        self.assertEqual(world.blocks[remote], "cobblestone")
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual(world.st["pos"], [0.5, -56, 0.5])
+        self.assertTrue(any(op == "find_blocks" and row["radius"] == 128 for op, row in world.calls))
+        self.assertTrue(all(row["pos"][2] == 0 for op, row in world.calls if op == "dig"))
+
+    def test_abort_after_opening_closes_the_wall_before_releasing_skill(self):
+        world = WallWorld()
+        ex, state = world.session()
+        flow = mine_wall_ore(ex, state, ORE, wall_plan(world.st, ORE),
+                             known_air={ORIGIN, (0, -55, 0)}, protected=(),
+                             pick="iron_pickaxe", guard=lambda: None)
+        try:
+            for step in flow:
+                if step.get("reason") == "diamond_wall_opening":
+                    self.assertNotIn(ORE, world.blocks)
+                    break
+            else:
+                self.fail("fixture never opened the wall")
+        finally:
+            flow.close()
+        self.assertEqual(world.blocks[ORE], "cobblestone")
+
+    def test_lava_shelf_under_cave_vetoes_opening(self):
+        world = WallWorld()
+        world.blocks[(6, -59, 0)] = "lava"
+        self.work(world)
+        self.assertEqual(world.blocks[ORE], "deepslate_diamond_ore")
+
+    def test_lit_return_tread_can_start_the_next_wall_target(self):
+        near, other = (2, -56, 0), (-2, -56, 0)
+        world = WallWorld(ore=near, second=other)
+        ex, state = world.session()
+        drive(MineDiamond(count=2), ex, state)
+        self.assertEqual(world.blocks[ORIGIN], "torch")
+        self.assertEqual(world.blocks[near], "cobblestone")
+        self.assertEqual(world.blocks[other], "cobblestone")
+        self.assertEqual(state.count("diamond"), 2)

@@ -507,6 +507,27 @@ class WorldMemoIsolationAndSanitizationTests(unittest.TestCase):
         reset_all_world_memos()
         self.addCleanup(reset_all_world_memos)
 
+    def test_checkpoint_skips_invalid_exposed_ore_without_losing_valid_observations(self):
+        memo = WorldResourceMemo()
+        with patch("mcagent.skills.world_memo.time.time", return_value=1000.0):
+            for x in (1, 2, 3):
+                memo.record_exposed_ore("diamond_ore", "deepslate_diamond_ore", (x, -58, 0), cave_adjacent=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            memo.save_checkpoint(path)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            for row in payload["resources"]:
+                if row["pos"][0] == 1:
+                    row["ore_confirmed_at"] = -1
+                elif row["pos"][0] == 2:
+                    row["cave_adjacent"] = "true"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            loaded = WorldResourceMemo()
+            self.assertTrue(loaded.load_checkpoint(path))
+
+        entries = loaded.query("diamond_ore", dimension="overworld", origin=(0, -58, 0))
+        self.assertEqual([(e.pos, e.ore_confirmed_at, e.cave_adjacent) for e in entries], [((3, -58, 0), 1000.0, True)])
+
     def test_weakref_isolation_per_state_and_reset(self):
         s1, s2 = State(), State()
         m1, m2 = memo_for(s1), memo_for(s2)

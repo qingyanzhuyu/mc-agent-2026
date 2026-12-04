@@ -770,6 +770,8 @@ class ResourceEntry:
     stall_cooldown_s: float = 0.0
     water_access: str | None = None
     water_confirmed_at: float | None = None  # Epoch time, independent of route cooldown.
+    ore_confirmed_at: float | None = None  # Epoch time, independent of reachability.
+    cave_adjacent: bool | None = None  # Most recent observed adjacency, if known.
 
 
 GoalEnvScope = tuple[str, str, str]  # server, username, dimension; checkpoint scopes the episode
@@ -1109,6 +1111,7 @@ class WorldResourceMemo:
             dist_val if dist_val is not None else prev.last_dist, prev.attempts, next_at, tag if tag is not None else prev.tag,
             stall_streak=stall_streak, stall_cooldown_s=stall_cooldown_s,
             water_access=prev.water_access, water_confirmed_at=prev.water_confirmed_at,
+            ore_confirmed_at=prev.ore_confirmed_at, cave_adjacent=prev.cave_adjacent,
         ))
         if used_fb and drop_fb:
             self._entries.pop((dim, _FALLBACK_CAT, cell), None)
@@ -1122,6 +1125,32 @@ class WorldResourceMemo:
             raise ValueError(f"非法状态 {status!r}，必须属于 {VALID_STATUSES}")
         with self._lock:
             return self._upsert_seen(category, bare(block).strip(), block_cell(pos), _norm_dim(dimension), _finite_float(dist), tag, status, True)
+
+    def record_exposed_ore(
+        self, category: str, block: str, cell: Cell, *, dimension: str = "overworld",
+        cave_adjacent: bool | None = None, dist: float | None = None,
+    ) -> ResourceEntry:
+        """C-1259: confirm an exposed ore without changing its route state or cooldown."""
+        dim, pos, name = _norm_dim(dimension), block_cell(cell), bare(block).strip()
+        confirmed_at, distance = time.time(), _finite_float(dist)
+        with self._lock:
+            entry = self._entries.get((dim, category, pos))
+            if entry is None:
+                self.checkpoint_revision += 1
+                return self._put(ResourceEntry(
+                    category, name, pos, dim, last_dist=distance, updated_at=self._clock(),
+                    ore_confirmed_at=confirmed_at, cave_adjacent=cave_adjacent,
+                ))
+            if (entry.ore_confirmed_at is None or entry.ore_confirmed_at // 60 != confirmed_at // 60
+                    or entry.block != name or (cave_adjacent is not None and cave_adjacent != entry.cave_adjacent)):
+                self.checkpoint_revision += 1
+            entry.block = name
+            entry.ore_confirmed_at = confirmed_at
+            if cave_adjacent is not None:
+                entry.cave_adjacent = cave_adjacent
+            if distance is not None:
+                entry.last_dist = distance
+            return replace(entry)
 
     def _water_entries(self, dim: str):
         return (e for (d, cat, _), e in self._entries.items()
@@ -1225,7 +1254,7 @@ class WorldResourceMemo:
         """Remove an observation disproved by a fresh block read."""
         with self._lock:
             removed = self._entries.pop((_norm_dim(dimension), category, block_cell(pos)), None)
-            if removed is not None and removed.water_confirmed_at is not None:
+            if removed is not None and (removed.water_confirmed_at is not None or removed.ore_confirmed_at is not None):
                 self.checkpoint_revision += 1
 
     def _update_status(
@@ -1278,6 +1307,8 @@ class WorldResourceMemo:
                     stall_streak=stall_streak, stall_cooldown_s=stall_cooldown_s,
                     water_access=prev.water_access if prev else None,
                     water_confirmed_at=prev.water_confirmed_at if prev else None,
+                    ore_confirmed_at=prev.ore_confirmed_at if prev else None,
+                    cave_adjacent=prev.cave_adjacent if prev else None,
                 ))
             assert last_saved is not None
             return last_saved
@@ -3330,6 +3361,8 @@ class WorldResourceMemo:
                     **({"stall_cooldown_s": e.stall_cooldown_s} if e.stall_cooldown_s else {}),
                     **({"water_confirmed_at": e.water_confirmed_at, "water_access": e.water_access}
                        if e.water_confirmed_at is not None else {}),
+                    **({"ore_confirmed_at": e.ore_confirmed_at, "cave_adjacent": e.cave_adjacent}
+                       if e.ore_confirmed_at is not None else {}),
                 }
                 for e in self._entries.values()
             ]
@@ -3552,6 +3585,13 @@ class WorldResourceMemo:
                     or (confirmed_raw is not None and (confirmed_at is None or confirmed_at < 0))):
                 skipped["resources 水源访问或确认时间非法"] += 1
                 continue
+            ore_confirmed_raw = item.get("ore_confirmed_at")
+            ore_confirmed_at = _finite_float(ore_confirmed_raw)
+            cave_adjacent = item.get("cave_adjacent")
+            if ((ore_confirmed_raw is not None and (ore_confirmed_at is None or ore_confirmed_at < 0))
+                    or (cave_adjacent is not None and (type(cave_adjacent) is not bool or ore_confirmed_at is None))):
+                skipped["resources 矿石确认时间或临洞标记非法"] += 1
+                continue
             if not custom_cooldown_seen and stall_cooldown_s not in (0.0, RECENT_MOVE_STALL_S, *_STALL_COOLDOWNS_S):
                 card_hit("C-1253", f"接受旧白名单外的检查点冷却 {stall_cooldown_s:g}s")
                 custom_cooldown_seen = True
@@ -3560,6 +3600,7 @@ class WorldResourceMemo:
                 cat, bare(block).strip(), cell, dim, status, error_code, last_dist, attempts, updated_at, tag,
                 stall_cooldown_s=stall_cooldown_s,
                 water_access=access, water_confirmed_at=confirmed_at,
+                ore_confirmed_at=ore_confirmed_at, cave_adjacent=cave_adjacent,
             )
 
         biome_sets: dict[str, dict[str, set[str]]] = {"visited_biomes": {}, "confirmed_biomes": {}}

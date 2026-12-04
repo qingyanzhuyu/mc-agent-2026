@@ -16,7 +16,7 @@ from test_diamond import IRON, ProspectWorld
 Y = -58
 BOTTOM = (0, Y, 0)
 SHAFT = [(0, Y + z, z) for z in range(4, -1, -1)]
-# The shaft runs north; its fourth fishbone is at z=-9.
+# The shaft runs north; the ore exposure is beyond the first three rib groups.
 ORES = [(x, Y + 1, -10) for x in (1, 2, 3)]
 
 
@@ -109,8 +109,9 @@ class DiamondBranchUntilQuotaTests(unittest.TestCase):
         west_treads = [(x, Y, 0) for x in range(-1, -7, -1)]
         self.assertEqual([tuple(step["pos"]) for step in steps
                           if step["op"] == "dig" and tuple(step["pos"]) in west_treads], west_treads)
+        # Two completed two-cell groups become the spine before the ore interrupts the next group.
         self.assertEqual([tuple(cell) for cell in memo.get_mine_shaft()["diamond_spine"]],
-                         [*spine, *west_treads[:3]])
+                         [*spine, *west_treads[:4]])
         self.assertEqual(world.items["diamond"], 4)
 
     def test_single_unconfirmed_spine_cut_recenters_then_continues(self):
@@ -178,7 +179,7 @@ class DiamondBranchUntilQuotaTests(unittest.TestCase):
                     steps = drive(MineDiamond(count=4), ex, state, max_steps=800)
                 moves = [tuple(map(floor, step["pos"])) for step in steps if step["op"] == "move_to"]
                 if reenter:
-                    self.assertEqual(moves[:4], [(0, Y, -z) for z in range(4)])
+                    self.assertEqual(moves[:4], [BOTTOM, (0, Y, -1), (0, Y, -2), (-1, Y, -2)])
                 else:
                     x, _, z = interrupted
                     self.assertEqual(moves[0], (x + (-1 if x > 0 else 1), Y, z))
