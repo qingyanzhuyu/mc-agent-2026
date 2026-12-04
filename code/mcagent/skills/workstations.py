@@ -753,11 +753,13 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
                     raise
                 if code == "protected_region":
                     _record_protected_cell(cell, memo, dim)
-                yield rec("dig", pos=pos, reason="temp_station_site", error_code=code)
+                yield rec("dig", pos=pos, collect=False, reason="temp_station_site", error_code=code)
                 continue
             voxel_cache_for(state).invalidate(cell, dimension=dim)
             excavated |= dig
-            yield rec("dig", receipt, pos=pos, reason="temp_station_site")
+            if bare(receipt.get("dug")) == "snow" and receipt.get("warning") == "no proper tool: block drops nothing":
+                card_hit("C-1111", "临时工位清雪回执记录不拾取，适用工具告警豁免")
+            yield rec("dig", receipt, pos=pos, collect=False, reason="temp_station_site")
             if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
                 raise Replan("临时工位清理中断") from ApiError("interrupted", extra=receipt)
             if tool is not None and receipt.get("tool") is not None and bare(receipt["tool"]) != tool:

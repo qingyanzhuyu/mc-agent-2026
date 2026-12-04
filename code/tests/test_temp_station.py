@@ -1,13 +1,15 @@
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import brake_ledger
+from mcagent.loop.auditor import SoakObserver
 from mcagent.runtime import EnvBlocked
 from mcagent.skills.copper_smelt import SmeltCopper
 from mcagent.skills.recipes import craft_recipe
-from mcagent.skills.testing import drive
-from mcagent.skills.workstations import TempStationUnavailable, temp_station
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.workstations import TempStationUnavailable, _temp_position, temp_station
 from mcagent.skills.world_memo import memo_for
 
 from test_copper_age_smelting import CopperFurnaceWorld
@@ -32,6 +34,37 @@ class StationWorld(CopperFurnaceWorld):
 
 
 class TempStationTests(unittest.TestCase):
+    def test_snow_clear_records_no_collection_for_auditor(self):
+        snow, fallback = (1, 64, 0), (-2, 64, 0)
+        for error in (None, "dig_unconfirmed"):
+            with self.subTest(error=error), TemporaryDirectory() as run_dir:
+                world = GridWorld(
+                    blocks={snow: "snow", (0, 63, 0): "stone", (1, 63, 0): "stone", (-2, 63, 0): "stone"},
+                    items={"furnace": 1},
+                )
+                ex, state = world.session()
+                original_dig = world.dig
+
+                def dig(pos, collect=True, **kwargs):
+                    if error:
+                        raise ApiError(error)
+                    return {**original_dig(pos, collect, **kwargs), "tool": "iron_sword",
+                            "warning": "no proper tool: block drops nothing"}
+
+                with patch.object(world, "dig", side_effect=dig):
+                    steps = drive(_temp_position(
+                        ex, state, state.st, "furnace", world.status, lambda cell: cell in (snow, fallback),
+                        excavate=True, hand_stone=False, placed=[], excavation_tool=None,
+                    ), ex)
+
+                clear, = (step for step in steps if step["op"] == "dig")
+                observer = SoakObserver(run_dir)
+                observer._check_step_cheap(None, clear, state)
+                self.assertFalse(observer._incidents)
+                self.assertIs(clear["collect"], False)
+                self.assertEqual(clear.get("error_code"), error)
+                self.assertEqual(world.blocks[fallback if error else snow], "furnace")
+
     def craft_pick(self, blocks, **stock):
         world = StationWorld({"diamond": 3, "stick": 2, **stock}, blocks=blocks)
         ex, state = world.session()
