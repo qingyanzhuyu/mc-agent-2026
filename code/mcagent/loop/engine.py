@@ -51,7 +51,6 @@ from ..skills.string_gather import mine_web_survey_needed
 from ..skills.surface_return import (
     confirmed_surface, observe_surface_return, reset_pending_return, surface_return_hold,
 )
-from ..skills.survival_food import GatherFood
 from ..skills.voxel_cache import get_block_snapshot
 from ..skills.world_memo import (
     BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, PUMPKIN_BLOCKS, SIGN_BLOCKS,
@@ -927,11 +926,6 @@ class MainLoop:
             return 0.0
         if outcome != "env_blocked" and not session_interrupted and isinstance(self.planner, CampaignPlanner):
             self.planner.rules.clear_observation_streak(skill.attempted_scope)
-        if (brake_outcome == "safety_preempted" and ordinary_cooldown
-                and isinstance(skill, GatherFood) and skill.wide_search):
-            card_hit("C-969", "宽域补粮被安全层抢占，脱险后立即重新评估食源")
-            self._fast_fail_streak = None
-            return 0.0
         cooldown_s = None
         defense_acted = isinstance(skill, EmergencyEscape) and skill.stalled_flee_acted
         fast_failure = (not session_interrupted and outcome != "completed" and elapsed_s < 1.0
