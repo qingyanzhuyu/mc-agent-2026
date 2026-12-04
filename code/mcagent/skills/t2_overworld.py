@@ -9,7 +9,7 @@ import time
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist, safety_proximity_hostile
+from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist, is_night_shelter_window, safety_proximity_hostile
 from .aquatic_swim import catch_from_water, shore_reachable, swim_site
 from .axolotl_hunt import AXOLOTL_LANDMARKS, axolotl_capture_blocked, live_axolotl
 from .base import Param, Skill, failure, rec
@@ -34,11 +34,12 @@ from .furnace_lease import ensure_plank_fuel, lease_book_for, smelt_seconds_per_
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
 from .landmark_nav import (
-    goto_known_landmark_or_biome, pending_landmark_route, select_landmark_anchor, walk_to_landmark_anchor,
+    LandmarkRouteBlocked, goto_known_landmark_or_biome, landmark_travel_ready, pending_landmark_route,
+    select_landmark_anchor, walk_to_landmark_anchor,
 )
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .mining import CARDINALS
-from .nav import PLACE_REACH, overlaps_player_aabb
+from .nav import PLACE_REACH, NavRouteBlocked, overlaps_player_aabb
 from .night_shelter import hostile_clear, is_night_pickaxe_window, safe_for_night_work, shelter_at_stance
 from .observations import completed_advancements, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_reserve, iron_pick_status, iron_pick_stock_covered
@@ -71,7 +72,9 @@ _LOG_TO_PLANK = {
 _LOG_ITEMS = tuple(_LOG_TO_PLANK.keys())
 _PLANK_ITEMS = tuple(dict.fromkeys((*_LOG_TO_PLANK.values(), "bamboo_planks")))
 _SIGN_RADIUS = 8
+GLOW_SQUID_RADIUS = 24
 _CAMPFIRES = ("campfire", "soul_campfire")
+HIVE_OPPORTUNITY_RADIUS = 48
 _NEST_SMOKE_DEPTH = 5
 _NEST_SURFACE_COVER = frozenset({
     "dirt", "grass_block", "podzol", "coarse_dirt", "moss_block", "mud", "sand", "gravel",
@@ -112,7 +115,8 @@ _SMELT_FUELS: tuple[tuple[str, float], ...] = (
     ("stick", 0.5),
     *((lg, 1.5) for lg in _BURNABLE_LOG_ITEMS),
 )
-_GOLEM_PUMPKIN_RADIUS = 32
+_GOLEM_LOCAL_PUMPKIN_RADIUS = 32
+_GOLEM_PUMPKIN_RADIUS = 64
 _GOLEM_STOP_ON = ("hurt", "death")
 _GOLEM_IRON_RESERVES = tuple(
     (dict(RECIPES[item].ingredients)["iron_ingot"], names) for item, names in (
@@ -120,6 +124,11 @@ _GOLEM_IRON_RESERVES = tuple(
         ("bucket", ("bucket", "water_bucket", "lava_bucket")),
         ("iron_helmet", ("iron_helmet", "diamond_helmet", "netherite_helmet")),
     )
+)
+_GOLEM_CORE_GEAR = (
+    "diamond_pickaxe", "netherite_pickaxe",
+    "iron_chestplate", "diamond_chestplate", "netherite_chestplate",
+    "iron_leggings", "diamond_leggings", "netherite_leggings",
 )
 
 
@@ -172,6 +181,18 @@ def _can_craft_campfire(state) -> bool:
 
 def _can_craft_glass_bottle(state) -> bool:
     return state.count("glass_bottle") >= 1 or state.count("glass") >= 3
+
+
+def waxed_copper_nearby(state, status, memo) -> bool:
+    if not status.get("pos"):
+        return False
+    dim = state.world_scope()[0]
+    origin = feet_pos(status)
+    return any(
+        math.dist(origin, block_center(pos)) <= HIVE_OPPORTUNITY_RADIUS
+        and not memo.is_blocked(pos, dimension=dim)
+        for pos in memo.landmarks("waxed_copper", dimension=dim)
+    )
 
 
 def _can_craft_wooden_axe(state) -> bool:
@@ -436,11 +457,17 @@ def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
         return nearby()
 
 
-def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
+def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0, local_only: bool = False):
     st = state.refresh_status(ex.client, max_age_s=0)
     scan = scan_blocks(ex, state, "crafting_table", radius=16, limit=5)
     if not scan["blocks"]:
-        tpos = yield from ensure_crafting_table_ready(ex, state, reserve_planks=reserve_planks, skip_nearby_scan=True)
+        table_stock = 4 + reserve_planks
+        if (local_only and not state.count("crafting_table")
+                and _count_planks(state) < table_stock <= _count_planks(state) + 4 * _count_logs(state)):
+            yield from _ensure_planks(ex, state, table_stock)
+        tpos = yield from ensure_crafting_table_ready(
+            ex, state, reserve_planks=reserve_planks, skip_nearby_scan=True, local_only=local_only,
+        )
         if tpos is not None:
             return tpos
     else:
@@ -469,10 +496,11 @@ def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
     raise _blocked(f"合成 {item} 附近缺少可用工作台", "station_ready:crafting_table", "半径 16 格")
 
 
-def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True, reserve_planks: int = 0):
+def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True,
+                      reserve_planks: int = 0, local_only: bool = False):
     table_pos = None
     if require_table:
-        table_pos = yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks)
+        table_pos = yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks, local_only=local_only)
     if not (yield from craft_item_verified(ex, state, item, table_pos=table_pos)):
         raise Replan(err_msg)
 
@@ -1209,55 +1237,81 @@ class SummonIronGolem(_OverworldSkill):
 
     @staticmethod
     def _pumpkin_targets(state, memo=None):
-        if not state.st.get("pos"):
-            return ()
+        st = state.st
+        if not st.get("pos"):
+            return
         memo = memo_for(state) if memo is None else memo
-        return (row for row in memo.query("pumpkin", origin=state.st["pos"])
-                if eye_to_block_dist(state.st, row.pos) <= _GOLEM_PUMPKIN_RADIUS)
+        travel_ready = None
+        for row in memo.query("pumpkin", origin=st["pos"]):
+            distance = eye_to_block_dist(st, row.pos)
+            if distance <= _GOLEM_LOCAL_PUMPKIN_RADIUS:
+                yield row
+            elif distance <= _GOLEM_PUMPKIN_RADIUS:
+                if travel_ready is None:
+                    travel_ready = landmark_travel_ready(state, st, night=is_night_shelter_window(st))
+                if travel_ready:
+                    yield row
+
+    @classmethod
+    def pumpkin_material(cls, state, memo=None):
+        if state.count("carved_pumpkin"):
+            return "carved_pumpkin"
+        plain = bool(state.count("pumpkin"))
+        for row in cls._pumpkin_targets(state, memo):
+            if row.block == "carved_pumpkin":
+                return row.block
+            plain |= row.block == "pumpkin"
+        return "pumpkin" if plain else None
 
     @staticmethod
-    def _surplus_ingots(state):
+    def _legacy_iron_reserve(state):
         pick_reserve = 0 if iron_pick_status(state) == "ok" else IRON_PICK_INGOTS
-        reserve = pick_reserve + sum(
+        return pick_reserve + sum(
             cost for cost, names in _GOLEM_IRON_RESERVES if not any(state.count(name) for name in names)
         )
-        spendable = max(0, state.count("iron_ingot") - reserve)
-        return spendable - 9 * max(0, 4 - state.count("iron_block"))
+
+    @classmethod
+    def iron_shortfall(cls, state, *, carve=False):
+        cost = 9 * max(0, 4 - state.count("iron_block"))
+        if carve and not state.count("shears"):
+            cost += _SHEARS_INGOTS
+        if not cost:
+            return 0  # Finished materials need no additional iron spend or reserve funding.
+        ingots = state.count("iron_ingot")
+        if ("minecraft:story/shiny_gear" in state.completed_advancements
+                or any(map(state.count, _GOLEM_CORE_GEAR))):
+            reserve = iron_pick_reserve(state, "iron_ingot")
+            if (cost + reserve <= ingots and os.getenv("MCAGENT_CARD_HITS")
+                    and ingots < cost + cls._legacy_iron_reserve(state)):
+                card_hit("C-1390", "铁傀儡成熟装备只保留补镐铁锭，解锁合成")
+        else:
+            reserve = cls._legacy_iron_reserve(state)
+        return max(0, cost + reserve - ingots)
 
     @classmethod
     def _can_carve(cls, state):
-        return state.count("shears") > 0 or cls._surplus_ingots(state) >= 2
+        return not cls.iron_shortfall(state, carve=True)
 
-    @classmethod
-    def carving_iron_shortfall(cls, state, memo=None):
-        if (state.count("shears") or state.count("carved_pumpkin") or cls._surplus_ingots(state) < 0
-                or _dim(state) != "overworld" or state.is_in_sealed_shelter()
-                or best_pickaxe(state) not in STONE_OR_BETTER_PICKS):
-            return 0
-        pumpkin = bool(state.count("pumpkin"))
-        for row in cls._pumpkin_targets(state, memo):
-            if row.block == "carved_pumpkin":
-                return 0
-            pumpkin |= row.block == "pumpkin"
-        return max(0, 2 - cls._surplus_ingots(state)) if pumpkin else 0
+    @staticmethod
+    def site_blocker(state) -> str:
+        if _dim(state) != "overworld" or state.is_in_sealed_shelter():
+            return "铁傀儡需要主世界开阔站位"
+        if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
+            return "缺少失败时能回收铁块的镐"
+        return ""
 
     @classmethod
     def blocked(cls, state, *, memo=None) -> str:
-        if _dim(state) != "overworld" or state.is_in_sealed_shelter():
-            return "铁傀儡需要主世界开阔站位"
-        if cls._surplus_ingots(state) < 0:
+        if reason := cls.site_blocker(state):
+            return reason
+        if cls.iron_shortfall(state):
             return "缺少 4 个铁块或其等量铁锭"
-        if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
-            return "缺少失败时能回收铁块的镐"
-        if state.count("carved_pumpkin"):
-            return ""
-        can_carve = cls._can_carve(state)
-        if can_carve and state.count("pumpkin"):
-            return ""
-        if any(row.block == "carved_pumpkin" or can_carve for row in cls._pumpkin_targets(state, memo)):
-            return ""
-        return ("未持有或观测到近场南瓜" if can_carve else
-                "需雕刻南瓜，或普通南瓜加剪刀／合成铁块后富余的 2 个铁锭")
+        head = cls.pumpkin_material(state, memo)
+        if not head:
+            return "未持有或观测到可安全接近的南瓜"
+        if head == "pumpkin" and not cls._can_carve(state):
+            return "需雕刻南瓜，或普通南瓜加剪刀／合成铁块后富余的 2 个铁锭"
+        return ""
 
     def _collect_known_pumpkin(self, ex, state):
         memo = memo_for(state)
@@ -1266,9 +1320,17 @@ class SummonIronGolem(_OverworldSkill):
             if row.block == "pumpkin" and not can_carve:
                 continue
             pos = row.pos
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if eye_to_block_dist(st, pos) > _GOLEM_LOCAL_PUMPKIN_RADIUS:
+                card_hit("C-1390", "铁傀儡已观测南瓜超过近场，沿分段地标路线采集")
+                try:
+                    yield from walk_to_landmark_anchor(ex, state, st, pos, label="pumpkin", cool_on_failure=False)
+                except (LandmarkRouteBlocked, NavRouteBlocked):
+                    memo.mark_unreachable(pos, category="pumpkin", block=row.block, reason="unreachable")
+                    continue
             try:
                 yield from _approach(ex, state, pos, reach=DIG_EYE_REACH,
-                                     max_distance=_GOLEM_PUMPKIN_RADIUS, is_block=True)
+                                     max_distance=_GOLEM_LOCAL_PUMPKIN_RADIUS, is_block=True)
             except (EnvBlocked, LocalMoveMiss):
                 memo.mark_unreachable(pos, category="pumpkin", block=row.block, reason="unreachable")
                 continue
@@ -1377,6 +1439,8 @@ class SummonIronGolem(_OverworldSkill):
                     or st.get("on_ground") is not True or state.safety_intent
                     or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):
                 raise Replan("铁傀儡施工站位或安全条件已变化")
+            if reason := self.site_blocker(state):
+                raise Replan(reason)
 
         carve = state.count("carved_pumpkin") < 1
         if state.count("iron_block") < 4:
@@ -1622,6 +1686,79 @@ class SniperDuel(_OverworldSkill):
             if target is None:
                 raise Replan("骷髅已离开观测范围，未确认击杀或进度")
         raise Replan(self._done_msg)
+
+
+def _safe_glow_squid_stance(state, status):
+    return (status.get("ready") is True and status.get("on_ground") is True
+            and not status.get("is_sleeping") and not status.get("in_water") and not status.get("submerged")
+            and not state.safety_intent and not state.active_escape_intent
+            and hostile_clear(status, GLOW_SQUID_RADIUS)
+            and safe_for_night_work(state, status, min_hp=12, clear_dist=GLOW_SQUID_RADIUS))
+
+
+def _live_glow_squid(entity):
+    return bare(entity.get("name")) == "glow_squid" and not entity_dead(entity)
+
+
+def glow_squid_opportunity(state, status, memo) -> bool:
+    scope = state.world_scope()
+    if (scope[0] != "overworld" or state.inventory_dirty or state.count("glow_ink_sac")
+            or not _safe_glow_squid_stance(state, status) or not status.get("pos")):
+        return False
+    origin = feet_pos(status)
+    return any(
+        _live_glow_squid(row) and math.dist(origin, row["pos"]) <= GLOW_SQUID_RADIUS
+        and not memo.is_blocked(row["pos"], dimension=scope[0])
+        for row in memo.recent_objective_entities(scope, max_age_s=30)
+    )
+
+
+@register
+class GatherGlowInk(_OverworldSkill):
+    name, description, goal = "gather_glow_ink", "从安全岸边获取附近发光鱿鱼的荧光墨囊", "t2:glow_ink"
+    verified = "offline"
+    _done_msg = "未确认获得荧光墨囊"
+
+    @classmethod
+    def blocked(cls, state):
+        return "" if glow_squid_opportunity(state, state.st, memo_for(state)) else "未实见安全近场发光鱿鱼"
+
+    def _delta_done(self, state, before):
+        return state.count("glow_ink_sac") > before.get("glow_ink_sac", 0)
+
+    def run(self, ex, state):
+        self._begin(ex, state)
+        scope = state.world_scope()
+        scanned = scan_entities(ex, state, "glow_squid", radius=GLOW_SQUID_RADIUS)["entities"]
+        target = _select_entity(
+            ex, state.st, scanned, GLOW_SQUID_RADIUS, reach=ENTITY_EYE_REACH, filt=_live_glow_squid,
+            entity_passable=_WATER_PASSABLE, reposition_for_los=True,
+        )
+        if target is None:
+            raise _blocked("岸边未见可触达的发光鱿鱼", "visible_entity:glow_squid", "半径 24 格")
+        yield from _approach(
+            ex, state, target["pos"], reach=ENTITY_EYE_REACH, max_distance=GLOW_SQUID_RADIUS,
+            entity_passable=_WATER_PASSABLE,
+        )
+        current = scan_entities(ex, state, "glow_squid", radius=5)["entities"]
+        st = state.st
+        if (state.world_scope() != scope or not _safe_glow_squid_stance(state, st)
+                or not _grounded(ex, st, force=True)):
+            raise Replan("发光鱿鱼岸边站位已不安全")
+        if not any(row["id"] == target["id"] and _live_glow_squid(row)
+                   and _entity_in_reach(ex, st, row["pos"], ENTITY_EYE_REACH, _WATER_PASSABLE)
+                   for row in current):
+            raise Replan("发光鱿鱼已离开岸边可达范围")
+        card_hit("C-1374", "近场实见发光鱿鱼，从干燥岸边站桩获取墨囊")
+        yield rec("attack", ex.attack(target["id"], timeout_ms=4500, chase=False, stop_on=("hurt", "death")),
+                  entity_id=target["id"])
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if state.world_scope() != scope or not _safe_glow_squid_stance(state, st):
+            raise Replan("拾取荧光墨囊前站位已不安全")
+        refresh_inventory(ex, state)
+        if not state.count("glow_ink_sac"):
+            yield from collect_drops(ex, state, "glow_ink_sac", radius=6, max_targets=1)
+        self._done = state.count("glow_ink_sac") > 0
 
 
 @register
@@ -2375,6 +2512,13 @@ class HarvestHoneyAndWax(_OverworldSkill):
             return cpos
         raise _blocked("附近未找到可涂蜡的铜方块", "visible_block:copper_block", f"半径 {radius} 格")
 
+    def _craft_axe(self, ex, state, *, local_only=False):
+        yield from _ensure_sticks(ex, state, 2, reserve_planks=3)
+        yield from _ensure_planks(ex, state, 3)
+        yield from _craft_with_table(
+            ex, state, "wooden_axe", "合成木斧未增加数量", reserve_planks=3, local_only=local_only,
+        )
+
     def _scrape_wax(self, ex, state, pos, axe: str):
         yield from _use_check(
             ex, state, pos, axe,
@@ -2382,6 +2526,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
             or ev["receipt"].get("changed") is True,
             "刮蜡后未确认铜块脱蜡",
         )
+        memo_for(state).forget_landmarks(("waxed_copper",), {tuple(pos)}, dimension=_dim(state))
 
     def run(self, ex, state):
         self._begin(ex, state); mode, radius = self.args["mode"], self.args["radius"]
@@ -2410,12 +2555,17 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 card_hit("C-697", "用随身斧立即刮掉同一铜块的蜡")
             else:
                 memo_for(state).record_landmark("waxed_copper", cpos, dimension=_dim(state))
+                if _can_craft_wooden_axe(state):
+                    # Wax is already confirmed; a failed optional scrape leaves the anchor for wax_off.
+                    with suppress(Replan):
+                        yield from self._craft_axe(ex, state, local_only=True)
+                        yield from _approach(ex, state, cpos, reach=STATION_EYE_REACH, max_distance=16, is_block=True)
+                        yield from self._scrape_wax(ex, state, cpos, "wooden_axe")
+                        card_hit("C-1374", "涂蜡后现做木斧并给同一铜件刮蜡")
         else:
             axe = _inv_item(state, lambda n: n.endswith("_axe"))
             if axe is None:
-                yield from _ensure_sticks(ex, state, 2, reserve_planks=3)
-                yield from _ensure_planks(ex, state, 3)
-                yield from _craft_with_table(ex, state, "wooden_axe", "合成木斧未增加数量", reserve_planks=3)
+                yield from self._craft_axe(ex, state)
                 axe = "wooden_axe"
             try:
                 hits = yield from _scan_req_or_landmark(

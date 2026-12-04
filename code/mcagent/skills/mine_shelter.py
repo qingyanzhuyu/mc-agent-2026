@@ -547,6 +547,8 @@ def seal_mine(ex, state, st, *, diamond_shaft=None):
             count, interior, observe_interior = diamond_shaft
             verified_air = observe_interior(root, air, rear_plugs, front_plugs, side_plugs)
             if not verified_air:
+                reject_plan()
+                card_hit("C-1389", "旧钻井下阶封闭校验失败，记录当前矿阶封口退避")
                 raise MineSealUnavailable('旧井下阶不再完整封闭，保留原矿道')
             air, front_plugs = verified_air, ()
         plugs = front_plugs + side_plugs + rear_plugs

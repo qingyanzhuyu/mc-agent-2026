@@ -584,7 +584,7 @@ class TestSurvivalPolicyLayer(unittest.TestCase):
 
         # Before first iron, hunger or injury can still trigger gathering without a sword.
         for st_low in (
-            _make_state(items={}, food=14, health=20.0, is_day=True),
+            _make_state(items={}, food=11, health=20.0, is_day=True),
             _make_state(items={}, food=20, health=15.5, is_day=True),
         ):
             dec_low = self.planner.choose_survival_or_safe_mode(st_low)

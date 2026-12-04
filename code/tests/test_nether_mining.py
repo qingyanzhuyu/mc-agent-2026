@@ -2,6 +2,7 @@ from math import dist
 import unittest
 from unittest.mock import patch
 
+from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import lava_expedition, lava_mine_route
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -84,6 +85,67 @@ class ObsidianSourceTests(unittest.TestCase):
         self.assertEqual(state.count("obsidian"), 1)
         self.assertEqual(state.count("water_bucket"), 1)
         self.assertEqual([tuple(r["pos"]) for r in steps if r["op"] == "dig"], [source])
+
+    def test_partial_lava_landmark_trip_casts_from_a_verified_higher_bank(self):
+        self._cast_after_partial_lava_trip(dry_stairs=True)
+
+    def test_partial_lava_landmark_trip_cannot_cast_without_a_dry_ascent(self):
+        self._cast_after_partial_lava_trip(dry_stairs=False)
+
+    def _cast_after_partial_lava_trip(self, *, dry_stairs):
+        anchor, source = (42, 66, 0), (38, 66, 0)
+        floor = {(x, 63, z): "stone" for x in range(43) for z in range(-2, 3)}
+        if dry_stairs:
+            floor[(33, 64, 0)] = "stone"
+        floor.update({(x, 65, 0): "stone" for x in range(34, 39)})
+        world = NetherWorld(items={"diamond_pickaxe": 1, "bucket": 1, "water_bucket": 1},
+                            extra={**floor, source: "lava"}, observed=(source,))
+        world.properties[source] = {"level": 0}
+        world.st.update(is_day=True, time_of_day=4500)
+        partial = [27.5, 64, 0.5]
+
+        def move(*args, pos, **kwargs):
+            if block_cell(pos) == anchor:
+                world.st["pos"] = list(partial)
+                raise ApiError("path_not_found", "fixture reached the valley, not the mapped lava cell")
+            return GridWorld.move_to(world, *args, pos=pos, **kwargs)
+
+        def pour(world, *, pos, item, **_):
+            self.assertEqual(item, "water_bucket")
+            self.assertEqual(tuple(_gateway_pour_target(world, pos)), tuple(pos))
+            self.assertEqual(world.st["pos"][1], 66)
+            world.blocks.update({source: "obsidian", tuple(pos): "water"})
+            world.properties[tuple(pos)] = {"level": 0}
+            world.items.update(bucket=2, water_bucket=0)
+            return {"target": list(pos), "changed": True}
+
+        def recover(world, *, pos, item, **_):
+            self.assertEqual(item, "bucket")
+            self.assertEqual(world.blocks.pop(tuple(pos)), "water")
+            world.items.update(bucket=1, water_bucket=1)
+            return {"target": list(pos), "changed": True}
+
+        world.move_to = move
+        ex, state = world.session()
+        memo_for(state).record_landmark("surface_lava", anchor)
+        if not dry_stairs:
+            with self.assertRaisesRegex(EnvBlocked, "黑曜石实持 0/1"):
+                drive(MineObsidian(), ex, state)
+            self.assertNotIn("interact", ex.acts)
+            self.assertEqual(world.blocks[source], "lava")
+            return
+
+        world.queue("interact", pour, recover)
+        world.queue("equip", _equip)
+        world.queue("dig", _dig)
+
+        steps = drive(MineObsidian(), ex, state)
+
+        self.assertTrue(any(r.get("error_code") == "path_not_found" for r in steps))
+        self.assertEqual([tuple(r["pos"]) for r in steps if r["op"] == "dig"], [source])
+        self.assertEqual(state.count("obsidian"), 1)
+        self.assertEqual(state.count("water_bucket"), 1)
+        world.assert_exhausted()
 
     def test_casts_and_mines_carried_lava_in_a_dry_mold_away_from_any_pool(self):
         for fetch_water in (False, True):

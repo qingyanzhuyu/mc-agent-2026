@@ -21,7 +21,10 @@ from .landmark_nav import goto_known_landmark_or_biome
 from .nav import NavRouteBlocked, UnsafeSegmentedRoute, move_segmented
 from .observations import refresh_inventory
 from .reach_check import move_or_fallback, within_dry_segment_retry
-from .recipes import RECIPES, craft_bag_counts, craft_item_verified, craft_recipe, has_craft_materials
+from .recipes import (
+    RECIPES, _ingredient_items, craft_bag_counts, craft_item_verified,
+    craft_recipe, crafting_table_unavailable, has_craft_materials,
+)
 from .registry import register
 from .sightline import (
     ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos,
@@ -40,6 +43,7 @@ from .workstations import TempStationUnavailable, reclaim_field_station, verify_
 _ADJACENT = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _TRIM_MATERIALS = ("iron_ingot", "copper_ingot", "gold_ingot", "lapis_lazuli", "emerald", "diamond", "redstone", "quartz", "amethyst_shard", "netherite_ingot")
 _ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
+_TRIM_BOOTS = ("iron_boots", "golden_boots", "leather_boots")
 _BREW_INGREDIENTS = {"mundane": "redstone", "weakness": "fermented_spider_eye", "weakness_splash": "fermented_spider_eye"}
 _MERCHANTS = ("villager", "wandering_trader")
 _MERCHANT_LABEL = "村民或流浪商人"
@@ -114,28 +118,68 @@ def _find_station_nearby(ex, state, station: str, radius: int, *, skill_name: st
     return None
 
 
-def _ensure_station_tracked(
-    ex, state, station: str, radius: int, *, skill_name: str = "",
-    landmark: Optional[str] = None, reserve_item: Optional[str] = None,
-):
-    if (found := (yield from _find_station_nearby(ex, state, station, radius, skill_name=skill_name))) is not None:
-        return found, False
-    status = state.refresh_status(ex.client, max_age_s=0)
+def _known_station_candidates(state, station, status):
+    if not status.get("pos"):
+        return
     dim = str(status.get("dimension") or "overworld")
     memo = memo_for(state)
     origin = feet_pos(status)
-    for known in sorted(memo.stations(station, dimension=dim), key=lambda pos: math.dist(origin, block_center(pos))):
-        if math.dist(origin, block_center(known)) > 16.0:
-            break
-        if memo.is_blocked(known, dimension=dim, category="station"):
-            continue
+    for pos in memo.stations(station, dimension=dim):
+        distance = math.dist(origin, block_center(pos))
+        if distance <= 16.0 and not memo.is_blocked(pos, dimension=dim, category="station"):
+            yield distance, pos
+
+
+def _find_existing_station(ex, state, station, radius, *, skill_name):
+    if (found := (yield from _find_station_nearby(ex, state, station, radius, skill_name=skill_name))) is not None:
+        return found
+    status = state.refresh_status(ex.client, max_age_s=0)
+    dim = str(status.get("dimension") or "overworld")
+    for _, known in sorted(_known_station_candidates(state, station, status)):
         if not verify_or_prune_station(ex, state, station, known, dimension=dim):
             continue
         if (yield from _approach_station(
             ex, state, status, station, known, dim=dim, max_distance=min(max(radius, 16), 64),
         )):
-            return list(known), False
+            return list(known)
         status = state.st
+    return None
+
+
+def _field_station_sites(ex, status):
+    px, py, pz = _cell(status.get("pos"))
+    for dx, dz in _ADJACENT:
+        cand = (px + dx, py, pz + dz)
+        if _standable_cell(ex, cand):
+            yield cand
+
+
+def _place_field_station(ex, state, station, *, craft_missing=False):
+    status = state.refresh_status(ex.client, max_age_s=0)
+    if (cand := next(_field_station_sites(ex, status), None)) is None:
+        return None
+    if craft_missing and not state.count(station):
+        yield from craft_recipe(ex, state, station, allow_slot_clear=False)
+    yield from place_block(ex, state, station, cand)
+    dim = str(status.get("dimension") or "overworld")
+    memo_for(state).record_station(station, cand, dimension=dim)
+    return list(cand)
+
+
+def _station_unavailable(station, radius):
+    return EnvBlocked(
+        f"{radius} 格内未找到可达的 {station}，且缺少可放置工作站或安全落点",
+        missing_predicate=f"station_ready:{station}", searched_volume=f"半径 {radius} 格 {station}",
+        wake_on="chunk_moved",
+    )
+
+
+def _ensure_station_tracked(
+    ex, state, station: str, radius: int, *, skill_name: str = "",
+    landmark: Optional[str] = None, reserve_item: Optional[str] = None,
+):
+    if (found := (yield from _find_existing_station(ex, state, station, radius, skill_name=skill_name))) is not None:
+        return found, False
     inventory = refresh_inventory(ex, state)
     if not state.count(station) and station in ("smithing_table", "brewing_stand"):
         stock = craft_bag_counts(state, inventory)
@@ -153,19 +197,12 @@ def _ensure_station_tracked(
             else:
                 card_hit("C-652", f"缺少可达及随身工作站，就地合成 {station}")
     if state.count(station) >= 1:
-        status = state.refresh_status(ex.client, max_age_s=0)
-        dim = str(status.get("dimension") or "overworld")
-        px, py, pz = _cell(status.get("pos"))
-        for dx, dz in _ADJACENT:
-            cand = (px + dx, py, pz + dz)
-            if _standable_cell(ex, cand):
-                yield from place_block(ex, state, station, cand)
-                memo_for(state).record_station(station, cand, dimension=dim)
-                return list(cand), True
+        if (pos := (yield from _place_field_station(ex, state, station))) is not None:
+            return pos, True
     if landmark and (yield from goto_known_landmark_or_biome(ex, state, landmark)):
         if (found := (yield from _find_station_nearby(ex, state, station, radius, skill_name=skill_name))) is not None:
             return found, False
-    raise EnvBlocked(f"{radius} 格内未找到可达的 {station}，且缺少可放置工作站或安全落点", missing_predicate=f"station_ready:{station}", searched_volume=f"半径 {radius} 格 {station}", wake_on="chunk_moved")
+    raise _station_unavailable(station, radius)
 
 
 def _ensure_station(ex, state, station: str, radius: int, *, skill_name: str = "", landmark: Optional[str] = None):
@@ -215,6 +252,7 @@ def _got_items(got) -> dict[str, int]:
 
 
 def _trim_inputs(state) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    # §3.2 separates the bag from equipped armor; smithing takes from the bag.
     template = first_armor_trim_template(state)
     armor = next((
         name for row in (state.inventory or {}).get("items") or ()
@@ -222,6 +260,42 @@ def _trim_inputs(state) -> tuple[Optional[str], Optional[str], Optional[str]]:
         and (name := bare(row.get("name"))).endswith(_ARMOR_SUFFIXES)
     ), None)
     return template, armor, next((m for m in _TRIM_MATERIALS if state.count(m) >= 1), None)
+
+
+def _trim_station_supplied(state, station):
+    return state.count(station) >= 1 or next(_known_station_candidates(state, station, state.st), None) is not None
+
+
+def _trim_budget_after_stations(state, *, crafting_ready: bool, smithing_ready: bool) -> Optional[dict[str, int]]:
+    budget = {material: state.count(material) for material in _TRIM_MATERIALS}
+    if not smithing_ready:
+        budget["iron_ingot"] -= 2
+        if budget["iron_ingot"] < 0:
+            return None
+    if not crafting_ready or not smithing_ready:
+        planks = [state.count(item) for item in _ingredient_items("#planks")]
+        plank_budget = 4 * (int(not crafting_ready) + int(not smithing_ready))
+        if sum(planks) < plank_budget or (not crafting_ready and max(planks) < 4):
+            return None
+    return budget
+
+
+def _trim_craft_candidate(state, *, crafting_ready: bool, smithing_ready: bool) -> Optional[str]:
+    # 预留工作站后，合成盔甲仍必须至少留一份可放入 addition 的矿物。
+    budget = _trim_budget_after_stations(state, crafting_ready=crafting_ready, smithing_ready=smithing_ready)
+    if budget is None:
+        return None
+
+    equipped = (state.inventory or {}).get("armor") or {}
+    candidates = ("iron_helmet", *_TRIM_BOOTS) if equipped.get("feet") and not equipped.get("head") else _TRIM_BOOTS
+    budget["leather"] = state.count("leather")
+    for item in candidates:
+        (ingredient, cost), = RECIPES[item].ingredients
+        if budget[ingredient] >= cost and any(
+            budget[material] > (cost if material == ingredient else 0) for material in _TRIM_MATERIALS
+        ):
+            return item
+    return None
 
 
 def _has_weakness_splash(inventory) -> bool:
@@ -607,20 +681,86 @@ class TrimArmor(Skill):
         template, armor, material = _trim_inputs(state)
         if not template:
             return "背包缺少盔甲纹饰锻造模板"
-        return "背包缺少待锻造的盔甲" if not armor else ("" if material else "背包缺少可用的纹饰矿物材料")
+        if not material:
+            return "背包缺少可用的纹饰矿物材料"
+        if not armor and not _trim_craft_candidate(
+            state,
+            crafting_ready=_trim_station_supplied(state, "crafting_table"),
+            smithing_ready=_trim_station_supplied(state, "smithing_table"),
+        ):
+            return "背包没有待锻造的盔甲，也不能合成盔甲并预留锻造台与纹饰材料"
+        return ""
+
+    @classmethod
+    def opportunity_ready(cls, state) -> bool:
+        """Use cached station and stock evidence; run still verifies access and placement."""
+        template, armor, material = _trim_inputs(state)
+        if not (template and material):
+            return False
+        smithing_ready = _trim_station_supplied(state, "smithing_table")
+        if armor and smithing_ready:
+            return True
+        crafting_ready = _trim_station_supplied(state, "crafting_table")
+        if armor:
+            budget = _trim_budget_after_stations(
+                state, crafting_ready=crafting_ready, smithing_ready=smithing_ready,
+            )
+            return budget is not None and any(budget.values())
+        return _trim_craft_candidate(
+            state, crafting_ready=crafting_ready, smithing_ready=smithing_ready,
+        ) is not None
 
     def run(self, ex, state):
         self._smith_result = None
         refresh_inventory(ex, state)
         template, armor, material = _trim_inputs(state)
-        if not (template and armor and material):
-            raise Replan(self.blocked(state) or "缺少纹饰锻造所需材料")
+        if not (template and material):
+            raise Replan(self.blocked(state))
+        radius = self.args["radius"]
+        table_pos, table_new = None, False
+        if not armor:
+            if reason := self.blocked(state):
+                raise Replan(reason)
+            smith_pos = yield from _find_existing_station(ex, state, "smithing_table", radius, skill_name=self.name)
+            table_pos = yield from _find_existing_station(ex, state, "crafting_table", radius, skill_name=self.name)
+            refresh_inventory(ex, state)
+            template, _, material = _trim_inputs(state)
+            if not (template and material):
+                raise Replan(self.blocked(state))
+            armor = _trim_craft_candidate(
+                state,
+                crafting_ready=table_pos is not None or state.count("crafting_table") > 0,
+                smithing_ready=smith_pos is not None or state.count("smithing_table") > 0,
+            )
+            if not armor:
+                raise Replan("核实工作站后，无法合成盔甲并预留锻造台与纹饰材料")
+            if smith_pos is None:
+                # The crafting table stays placed until smithing is done, so it needs a separate site.
+                sites = _field_station_sites(ex, state.st)
+                if table_pos is None and next(sites, None) is None:
+                    raise crafting_table_unavailable(supplies_can_wake=True)
+                if next(sites, None) is None:
+                    raise _station_unavailable("smithing_table", radius)
+            if table_pos is None:
+                table_pos = yield from _place_field_station(ex, state, "crafting_table", craft_missing=True)
+                if table_pos is None:
+                    raise crafting_table_unavailable(supplies_can_wake=True)
+                table_new = True
+            # count() 包括装备栏：同名已装备盔甲不能算成 /window/act 的背包输入。
+            craft = yield from craft_recipe(
+                ex, state, armor, table_pos=table_pos, goal_qty=state.count(armor) + 1, allow_slot_clear=False,
+            )
+            if craft["gained"]:
+                card_hit("C-1390", f"缺少背包盔甲，合成 {armor} 用于纹饰锻造")
+            _, _, material = _trim_inputs(state)
+            if material is None:
+                raise Replan("锻造前背包缺少可用的纹饰矿物材料")
         # 合台可以用掉铁锭，但没有替代矿物时要保留最后一枚作纹饰。
         iron_only = material == "iron_ingot" and not any(
             state.count(m) for m in _TRIM_MATERIALS if m != material
         )
         pos, newly_placed = yield from _ensure_station_tracked(
-            ex, state, "smithing_table", self.args["radius"], skill_name=self.name,
+            ex, state, "smithing_table", radius, skill_name=self.name,
             reserve_item="iron_ingot" if iron_only else None,
         )
         if state.count(material) < 1:
@@ -631,6 +771,8 @@ class TrimArmor(Skill):
         self._smith_result = res
         yield rec("trim_armor_evidence", res, template=template, armor=armor, material=material)
         yield from reclaim_field_station(ex, state, "smithing_table", pos, newly_placed=newly_placed)
+        if table_new:
+            yield from reclaim_field_station(ex, state, "crafting_table", table_pos, newly_placed=True)
 
     def verify_done(self, state, before_counts=None) -> str:
         res = self._smith_result

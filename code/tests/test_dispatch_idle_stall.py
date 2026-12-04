@@ -9,12 +9,14 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.auditor import SoakObserver
+from mcagent.loop.breakout_control import BreakoutConfig, BreakoutControl, chunk_of
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.night_prep import (
     FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_scout,
 )
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
+from mcagent.loop.routine_explore import ROUTINE_EXPLORE_WAKE
 from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Skill, make, rec
@@ -25,6 +27,7 @@ from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import SPIRAL_RING_RADII, memo_for
 from tests.test_idle_unstick import blocked_scout
 from tests.test_loop_soak import RichGridWorld
+from tests.test_night_respawn_bury import CAP, D1, D2, RespawnWorld, edits, shaft
 
 
 class _Clock:
@@ -61,10 +64,10 @@ class DispatchIdleTests(unittest.TestCase):
         self.world = RichGridWorld(pos=(-3.5, 32., 1.5))
         self.observer = SoakObserver(tmp.name, ledger=())
 
-    def _run(self, planner, *, max_seconds, sleep=None):
+    def _run(self, planner, *, max_seconds, sleep=None, max_steps=1):
         return MainLoop(
             self.world, self.state, CountingExecutor(self.world, self.state), planner,
-            config=LoopConfig(max_seconds=max_seconds, max_steps=1, idle_sleep_s=5, enable_monitor=False,
+            config=LoopConfig(max_seconds=max_seconds, max_steps=max_steps, idle_sleep_s=5, enable_monitor=False,
                               enable_roadside_scan=False, enable_mob_relog=False),
             observer=self.observer, clock=self.clock, sleep=sleep or self.clock.advance, log=lambda *_: None,
         ).run()
@@ -119,6 +122,83 @@ class DispatchIdleTests(unittest.TestCase):
             result = self._run(planner, max_seconds=80)
         self.assertEqual(result.steps, 1)
         self.assertEqual(self._incidents(), [])
+
+    def test_held_goal_releases_selection_and_allows_safe_filler(self):
+        self.world = RichGridWorld()
+        self.world.st.update(is_day=True, time_of_day=400)
+        self.state.set_status(self.world.status())
+        self.state.set_inventory(self.world.inventory())
+        planner = CampaignPlanner(ledger=(), clock=self.clock)
+        control = planner.rules.breakout = BreakoutControl(BreakoutConfig(), lambda *_: None)
+        for i in range(8):
+            control.observe(self.clock() - 8 + i, chunk_of(self.state), tuple(self.state.pos), {}, 0)
+            control.failure(self.clock() - 8 + i, "held_a" if i % 2 else "held_b", "work", ("replan", "stalled"))
+        planner._last_selected_goal_id = planner.rules._last_selected_goal_id = "held_a"
+        with patch.object(planner, "_select_skill", return_value=PlanDecision(_MineExit(), "rule", "目标工作")):
+            idle = planner.select(self.state, [])
+
+        self.assertIsNone(idle.skill)
+        self.assertTrue(idle.objective_deferred)
+        self.assertEqual((idle.idle_wake_on, idle.cooldown_remaining_s), ("cooldown", 10.0))
+        self.assertIsNone(planner._last_selected_goal_id)
+        self.assertIsNone(planner.rules._last_selected_goal_id)
+        self.assertEqual(planner._choose_idle_filler(self.state, idle).skill.name, "gather_wood")
+
+    def test_respawn_without_refuge_has_short_recheck(self):
+        planner = CampaignPlanner(registry={}, ledger=(), clock=self.clock)
+        self.world.st.update(is_day=False, time_of_day=18000)
+        self.state.set_status(self.world.status())
+        idle = planner.rules._choose_respawn_refuge(self.state)
+
+        self.assertIsNone(idle.skill)
+        self.assertEqual((idle.idle_wake_on, idle.cooldown_remaining_s), ("night_safety_recheck", 4.0))
+
+    def test_safe_mode_idle_rechecks_by_day_by_night_and_in_focus(self):
+        for tod, remaining, focus, expected in ((400, 65., False, 10.), (18000, 5., False, 5.),
+                                                 (400, 0.5, True, 2.)):
+            with self.subTest(tod=tod, remaining=remaining, focus=focus):
+                planner = self._mine_planner() if focus else CampaignPlanner(registry={}, ledger=(), clock=self.clock)
+                self.world.st.update(is_day=tod == 400, time_of_day=tod)
+                self.state.set_status(self.world.status())
+                self.state.set_inventory(self.world.inventory())
+                self.state.safe_mode_until = self.clock() + remaining
+                idle = planner.select(self.state, [])
+
+                self.assertIsNone(idle.skill)
+                self.assertEqual((idle.idle_wake_on, idle.cooldown_remaining_s), ("cooldown", expected))
+
+    def test_routine_explore_backoff_reports_deadline_and_caps_sleep(self):
+        planner = CampaignPlanner(registry={}, ledger=(), clock=self.clock)
+        idle = PlanDecision(None, "idle", "探索退避", idle_wake_on=ROUTINE_EXPLORE_WAKE,
+                            cooldown_remaining_s=2.5)
+        with (patch.object(planner, "select", return_value=idle),
+              patch.object(self.observer, "on_dispatch_idle", wraps=self.observer.on_dispatch_idle) as observe):
+            self._run(planner, max_seconds=2.5)
+
+        self.assertEqual(observe.call_args.kwargs["wake_on"], ROUTINE_EXPLORE_WAKE)
+        self.assertEqual(observe.call_args.kwargs["deadline_mono"], 1002.5)
+        self.assertEqual(self.clock(), 1002.5)
+
+    def test_exposed_night_after_three_timed_rechecks_seals_a_pit(self):
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+        self.enterContext(patch("mcagent.loop.starter_skills.PROTECTED_ZONES", []))
+        self.world = RespawnWorld(blocks=shaft(support=True))
+        memo_for(self.state).set_spawn((10, 64, 0), overwrite=True)
+        planner = CampaignPlanner(registry={}, ledger=(), clock=self.clock)
+        idle = PlanDecision(None, "idle", "普通封洞和探路均挂起", idle_wake_on="day", cooldown_remaining_s=4.0)
+        with (patch.object(self.world, "wait_ready", self.world.status, create=True),
+              patch.object(planner, "select", return_value=idle),
+              patch.object(self.observer, "on_skill_start", wraps=self.observer.on_skill_start) as start):
+            result = self._run(planner, max_seconds=15, max_steps=0)
+
+        self.assertEqual(result.skills_completed, 1)
+        rows = [json.loads(line) for line in self.observer.timeline_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row["elapsed_s"] for row in rows if row["event"] == "skill_start"], [12.0])
+        skill = start.call_args.args[0]
+        self.assertEqual(skill.name, "breakout_terrain")
+        self.assertTrue(skill.shelter_only)
+        self.assertEqual(edits(self.world), [("dig", D1), ("dig", D2), ("place", CAP)])
+        self.assertTrue(self.state.is_in_sealed_shelter())
 
     def test_post_diamond_survey_backoff_allows_same_cell_unstick_before_stall(self):
         self.enterContext(patch.dict(_COOLDOWN, clear=True))

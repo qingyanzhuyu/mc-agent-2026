@@ -123,6 +123,20 @@ class T1CombatChainTests(CombatTestCase):
         self.assertEqual(state.count("arrow"), 3)
         self.assertEqual(progress_records(records), [{OL_BETSY: True, SHOOT_ARROW: False}])
 
+    def test_daytime_betsy_uses_a_backstop_even_with_a_hostile_in_range(self):
+        world = CombatWorld({"crossbow": 1, "arrow": 1}, entities=[mob(pos=(10.5, 64, 2.5))])
+        world.st["is_day"] = True
+        backstop = (9, 65, 0)
+        world.blocks[backstop] = "stone"
+        world.visible_blocks.append(backstop)
+        world.shot(progress=(OL_BETSY,))
+
+        _, state, records = self.run_skill(world, make("fire_crossbow", {}))
+        shot = next(args for op, args in world.calls if op == "shoot")
+        self.assertEqual((shot["entity_id"], shot["pos"]), (None, [9.5, 65.5, 0.5]))
+        self.assertEqual(state.count("arrow"), 0)
+        self.assertEqual(progress_records(records), [{OL_BETSY: True, SHOOT_ARROW: False}])
+
     def test_ol_betsy_ammo_gate_checks_wood_stock_and_inventory_freshness(self):
         goal = GOAL_MAP["ol_betsy"]
         for wood, ready in (({"oak_log": 1}, True), ({"oak_planks": 2}, True),

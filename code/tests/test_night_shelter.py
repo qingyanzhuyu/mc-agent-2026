@@ -8,6 +8,7 @@ from mcagent.client import ApiError, Client, Config
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills.base import failure
+from mcagent.skills.mine_shelter import MineSealUnavailable, can_seal_mine, mine_shelter_retreat, seal_mine
 from mcagent.skills.night_shelter import (
     NightShelter, NightShelterSiteBlocked, _plan_dig2_anchor_fill1, _plan_dig3_fill1, _probe_shelter,
 )
@@ -355,6 +356,88 @@ class NightShelterMineRefugeTests(unittest.TestCase):
         ex, state = world.session()
         memo_for(state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
         return world, ex, state, landing, (rear, (rear[0], rear[1] + 1, rear[2]))
+
+    def test_seal_rejection_retreats_to_a_covered_tread(self):
+        world, ex, state, landing, (root, _) = self._mine({"cobblestone": 8})
+        x, y, z = root
+        # High roof: underground, but too tall for a local seal.
+        world.blocks[x, y + 4, z] = "stone"
+        world.st["pos"] = [x + 0.5, y, z + 0.5]
+        state.refresh_status(world, max_age_s=0)
+        self.assertTrue(can_seal_mine(state, state.st))
+
+        steps = drive(NightShelter(max_wait_s=0), ex, state)
+
+        self.assertEqual(steps[0]["phase"], "night_mine_refuge")
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertEqual(state.get_sealed_shelter()["pos"], landing)
+
+    def test_seal_rejection_underground_without_dry_route_waits_for_a_change(self):
+        world, ex, state, root, _ = self._mine({"cobblestone": 1})
+        x, y, z = root
+        world.st["pos"] = [x + 0.5, y, z + 0.5]
+        world.blocks[x + 1, y - 1, z] = "water"
+        state.refresh_status(world, max_age_s=0)
+        self.assertTrue(can_seal_mine(state, state.st))
+
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(NightShelter(max_wait_s=0), ex, state)
+
+        self.assertEqual(blocked.exception.missing_predicate, "safe_mine_seal")
+        self.assertEqual(blocked.exception.wake_on, "cell_or_inventory_changed")
+        self.assertEqual(blocked.exception.searched_volume, "当前矿道断面")
+        self.assertEqual(ex.acts, [])
+
+    def test_seal_rejection_on_open_tread_falls_through_to_a_surface_pit(self):
+        x, y, z = _ORIGIN
+        world = shelter_fixtures._ShelterGridWorld(
+            blocks=_flat_ground("dirt"), pos=(x + 0.5, y, z + 0.5),
+            items={"stone_pickaxe": 1, "cobblestone": 8}, tod_seq=[18000],
+        )
+        ex, state = world.session()
+        route = [(x - 1, y + 1, z), _ORIGIN, (x + 1, y - 1, z)]
+        memo_for(state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+        self.assertTrue(can_seal_mine(state, state.st))
+
+        drive(NightShelter(max_wait_s=0), ex, state)
+
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertEqual(state.get_sealed_shelter()["kind"], "dig3_fill1")
+
+    def test_rejected_diamond_interior_marks_tread_unavailable_for_reseal(self):
+        world, ex, state, root, _ = self._mine({"cobblestone": 8})
+        x, y, z = root
+        world.st["pos"] = [x + 0.5, y, z + 0.5]
+        state.refresh_status(world, max_age_s=0)
+
+        with self.assertRaisesRegex(MineSealUnavailable, "旧井下阶"):
+            drive(seal_mine(ex, state, state.st, diamond_shaft=(1, (root,), lambda *_: None)), ex)
+
+        self.assertTrue(mine_shelter_retreat(state, state.st))
+        self.assertFalse(can_seal_mine(state, state.st))
+        self.assertEqual(ex.acts, [])
+
+    def test_mine_refuge_preflight_miss_cools_shaft_across_stances(self):
+        world, ex, state, _, _ = self._mine({"cobblestone": 8})
+        x, y, z = _ORIGIN
+        world.blocks[x + 1, y - 1, z] = "water"
+        now = 100.0
+        with patch("mcagent.skills.night_refuge.monotonic", lambda: now):
+            first = NightShelter(mine_refuge_only=True, max_wait_s=0)
+            self.assertTrue(first.can_start(state))
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(first, ex, state)
+            self.assertEqual(blocked.exception.wake_on, "cooldown")
+            self.assertEqual(blocked.exception.retry_after_s, 60)
+            self.assertEqual(ex.acts, [])
+
+            world.st["pos"][2] += 2
+            state.refresh_status(world, max_age_s=0)
+            retry = NightShelter(mine_refuge_only=True, max_wait_s=0)
+            now += 119
+            self.assertFalse(retry.can_start(state))
+            now += 1
+            self.assertTrue(retry.can_start(state))
 
     def test_retreat_prefers_full_seal_and_dawn_reopens_recorded_exit(self):
         world, ex, state, landing, rear = self._mine({"cobblestone": 8})

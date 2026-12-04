@@ -3,9 +3,12 @@ import unittest
 from math import dist, floor
 from unittest.mock import patch
 
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import nether_portal
 from mcagent.skills.nether import BuildAndEnterPortal
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked
+from mcagent.skills.nether_cast_access import approach_lava_pool
+from mcagent.skills.nether_portal_site import plan_worksite, prepare_worksite
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_nether import _arrive, _move
@@ -45,6 +48,78 @@ class PortalRecoveryTests(unittest.TestCase):
         self.assertTrue(steps[-1]["advancement_confirmed"])
         world.assert_exhausted()
         return overworld, steps
+
+    def test_levels_first_apron_cell_from_a_dry_neighbor(self):
+        start = (0, 64, -1)
+        frame = nether_portal.Frame((-1, 64, 1), "x")
+        pit = (0, 63, 0)
+        raised_head = (0, 65, 0)
+        # Other apron columns are also uneven, so none is a live walking goal.
+        bumps = {(x, 64, 0): "dirt" for x in (-1, 1, 2)}
+        for edit in ("cut", "fill"):
+            with self.subTest(edit=edit):
+                world, ex, state = self._world(items={"water_bucket": 1, "lava_bucket": 1},
+                                               extra={**bumps, (0, 62, 0): "stone"}, sources=())
+                if edit == "fill":
+                    del world.blocks[pit]
+                    target, op = pit, "place"
+                else:
+                    world.blocks[raised_head] = "dirt"
+                    target, op = raised_head, "dig"
+                site = plan_worksite(ex, state, start, frame, (0, -1), (), cast=True, open_rear=True)
+                self.assertIsNotNone(site)
+                self.assertEqual(site.apron[site.first], (0, 64, 0))
+                self.assertNotIn(site.apron[site.first], site.route)
+                steps = drive(prepare_worksite(ex, state, site), ex, state)
+                edit_index = next(i for i, s in enumerate(steps) if s["op"] == op and tuple(s["pos"]) == target)
+                step_index = next(i for i, s in enumerate(steps) if s["op"] == "move_to" and s["pos"] == [0, 64, 0])
+                self.assertLess(edit_index, step_index)
+                self.assertEqual(world.blocks.get(target, "air"), "air" if edit == "cut" else "cobblestone")
+
+    def test_casts_and_enters_open_rear_portal_facing_east_or_south(self):
+        for front, frame in (
+            ((1, 0), nether_portal.Frame((-4, 64, -2), "z")),
+            ((0, 1), nether_portal.Frame((-1, 64, -3), "x")),
+        ):
+            with self.subTest(front=front):
+                world, ex, state = self._world(items={"water_bucket": 1, "lava_bucket": 10}, extra={}, sources=())
+                actions = _BucketActions(self, ())
+                # Constrain the frame to the plot under test; generation still chooses its orientation.
+                with patch("mcagent.skills.nether_portal_site.site_cooling",
+                           side_effect=lambda _state, _kind, candidate: candidate != frame):
+                    overworld, steps = self._cast_and_enter(world, ex, state, actions, scoops=0)
+                self.assertEqual(world.frame, frame)
+                last_tread = next(step["pos"] for step in reversed(steps) if "from_cell" in step)
+                self.assertIn(tuple(last_tread), _apron(frame, front))
+                self.assertTrue(_backing(frame, front).isdisjoint(overworld))
+                self.assertEqual(actions.recovered, set(frame.ring))
+
+    def test_blocked_descent_reports_missing_lava_and_cools_route(self):
+        source = (20, 11, -1)
+        midway = (17, 54, -1)
+        tunnel = {(x, y, z): "stone" for x in range(12, 23) for y in range(53, 59)
+                  for z in range(-5, 4) if z != -1 or y not in (54, 55)}
+        world, ex, state = self._world(items={"water_bucket": 1, "bucket": 1}, extra=tunnel, sources=())
+        memo_for(state).record_seen("lava_source", "lava", source)
+
+        def descend(executor, current, target, **_):
+            self.assertEqual(target, source)
+            yield {"op": "move_to", "result": executor.move_to(pos=[17.5, 54, -0.5], rng=0)}
+            current.refresh_status(executor.client, max_age_s=0)
+            return False
+
+        with (patch("mcagent.skills.nether_cast_access.walk_recorded_lava_route", side_effect=descend) as route,
+              patch.object(memo_for(state), "get_camp", return_value=None)):
+            with self.assertRaisesRegex(EnvBlocked, "地下.*mine_obsidian") as caught:
+                drive(BuildAndEnterPortal(build_only=True), ex, state)
+            self.assertEqual(caught.exception.missing_predicate, "portal_lava_sources")
+            self.assertEqual(caught.exception.wake_on, "cooldown")
+            self.assertIn("需 10 块黑曜石", BuildAndEnterPortal.blocked(state))
+            with self.assertRaises(LandmarkRouteBlocked):
+                drive(approach_lava_pool(ex, state, midway), ex, state)
+            route.assert_called_once()
+        self.assertEqual(tuple(map(floor, state.pos)), midway)
+        self.assertEqual(ex.acts, ["move_to"])
 
     def test_first_attempt_excavates_levels_casts_and_enters_near_pool(self):
         sources = {(x, 63, 6) for x in range(-10, 13, 2)}

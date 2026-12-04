@@ -110,7 +110,7 @@ def local_portal_anchors(state, start):
     return tuple(p for p in anchors if p[1] == start[1] and sum(abs(a - b) for a, b in zip(p, start)) <= 6)
 
 
-def worksite_candidates(state, start, *, cast):
+def worksite_candidates(state, start, *, cast, allow_all_fronts=False):
     from .nether_portal import Frame
 
     local = local_portal_anchors(state, start)
@@ -120,8 +120,8 @@ def worksite_candidates(state, start, *, cast):
         for ox, oy, oz in origins:
             for depth in (1, 2, 3, 4):
                 for front in ((0, -1), (-1, 0), (0, 1), (1, 0)):
-                    if cast and max(front) > 0:
-                        continue  # §4.4: use the side from which the water click never auto-walks.
+                    if cast and not allow_all_fronts and max(front) > 0:
+                        continue  # A backed site cannot use the opposite side for the water click.
                     x, y, z = _shift((ox, oy + dy, oz), front, -depth)
                     axis = "x" if front[1] else "z"
                     for u in (1, 2):
@@ -201,18 +201,30 @@ def plan_worksite(ex, state, start, frame, front, anchors, *, cast, open_rear=Fa
         return None
     backfill.sort(key=lambda p: p in BLAST_BLOCKS)
     missing = tuple(p for p in frame.ring if bare(blocks[p].get("name")) != OBSIDIAN)
-    goals = {apron[u]: u for u in (1, 2, 0, 3)
-             if _standable(ex, apron[u]) and not cut.intersection((apron[u], _above(apron[u])))}
+    goals = {}
+    for u in (1, 2, 0, 3):
+        foot = apron[u]
+        floor_cell = _ground(foot)
+        if floor_cell in fill or {foot, _above(foot)} & cut:
+            # Clearance and the foundation for every fill were verified above.
+            # Never walk onto a future tread: reach a dry neighbor first and level it from there.
+            for staging in _neighbors(foot):
+                goals.setdefault(staging, []).append(u)
+        elif _standable(ex, foot):
+            goals.setdefault(foot, []).insert(0, u)
+    reserved = occupied | cut | fill | set(map(_above, cut))
     if start[1] == frame.base[1]:
-        options = [(u, route) for p, u in goals.items() if (route := _approach(ex, start, p)) is not None
-                   and occupied.isdisjoint(route)]
+        routes = ((goal, route) for goal in goals if goal not in reserved
+                  and (goal != start or _standable(ex, start))
+                  and (route := _approach(ex, start, goal)) is not None
+                  and all(p not in reserved and _above(p) not in reserved for p in route))
     else:
         low, high = sorted((start[1], frame.base[1]))
-        options = [(goals[p], route) for p, route in dry_bank_routes(
-            ex, start, goals, min_y=low, max_y=high, max_steps=6, reserved=occupied | cut | fill,
-        )]
-    for first, route in sorted(options, key=lambda pair: len(pair[1])):
-        plan = plan_shaped_cast(ex, state, apron[first], front, missing, cut=cut, fill=fill) if cast else (None, 0)
+        routes = dry_bank_routes(ex, start, goals, min_y=low, max_y=high, max_steps=6, reserved=reserved)
+    options = [(u, route, p != apron[u]) for p, route in routes for u in goals[p]]
+    for first, route, _ in sorted(options, key=lambda option: (len(option[1]) + option[2], option[2])):
+        plan = (plan_shaped_cast(ex, state, apron[first], front, missing, frame=frame, cut=cut, fill=fill)
+                if cast else (None, 0))
         if plan is None:
             continue
         access, peak = plan
@@ -250,7 +262,9 @@ def prepare_worksite(ex, state, site):
     if frame.base[1] != origin[1]:
         card_hit("C-1350", "沿已核验干燥台阶到高低一格的门位")
     yield from _walk(ex, state, site.route, "overworld", allow_steps=True)
-    stand = site.apron[site.first]
+    stand = site.route[-1] if site.route else origin
+    if stand != site.apron[site.first]:
+        card_hit("C-1377", "在已核验的相邻踏格施工，先补挖再进入首个门前站位")
 
     def fill_floor(cell, check):
         if not _dry_full(_fresh(ex, _ground(cell))):

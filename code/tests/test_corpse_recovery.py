@@ -51,6 +51,76 @@ class CorpseWorld(GridWorld):
         return result
 
 
+class StarterCorpseWorld(CorpseWorld):
+    DEATH = (12, 60, 0)
+    LOST = {"diamond_pickaxe": 1, "iron_chestplate": 1}
+
+    def __init__(self, *, nearby_wood=True, items=None):
+        super().__init__(
+            floor=[(x, 64, z) for x in range(-8, 14) for z in range(-2, 3)],
+            drops=[(i, name, (12.5, 60, 0.5)) for i, name in enumerate(self.LOST, 1)],
+            items=items,
+        )
+        for x in range(6, 14):
+            for y in range(59, 64):
+                for z in range(-1, 2):
+                    self.blocks[x, y, z] = "stone"
+        del self.blocks[self.DEATH], self.blocks[12, 61, 0]
+        self.wood = {(-7, y, 0) for y in range(64, 67)} if nearby_wood else set()
+        self.stone = {(x, 64, -2) for x in range(-4, 1)}
+        self.blocks.update(dict.fromkeys(self.wood, "oak_log"))
+        self.blocks.update(dict.fromkeys(self.stone, "stone"))
+        self.descents = []
+
+    def respawn(self, *, lost=None, age=0):
+        ex, state = self.session()
+        state._record_death()
+        death = memo_for(state).record_death(
+            self.DEATH, now=time.monotonic() - age, lost_items=self.LOST if lost is None else lost,
+        )
+        state.respawn_corpse = (state.death_epoch, "overworld", death["id"])
+        voxel_cache_for(state).get_block(self, (12, 62, 0))
+        return ex, state
+
+    def find_blocks(self, types=None, radius=16, limit=20, **_):
+        cells = sorted(self.wood | self.stone | {
+            p for p, name in self.blocks.items() if name == "crafting_table"
+        }, key=lambda p: math.dist(p, self.st["pos"]))
+        return {"blocks": [
+            {"name": self.blocks[p], "pos": list(p)} for p in cells
+            if self.blocks.get(p) in types and math.dist(p, self.st["pos"]) <= radius
+        ][:limit]}
+
+    def craft(self, item, count=1, *, stop_on=None):
+        materials, output = {
+            "oak_planks": ({"oak_log": 1}, 4),
+            "stick": ({"oak_planks": 2}, 4),
+            "crafting_table": ({"oak_planks": 4}, 1),
+            "wooden_pickaxe": ({"oak_planks": 3, "stick": 2}, 1),
+            "stone_pickaxe": ({"cobblestone": 3, "stick": 2}, 1),
+        }[item]
+        if item.endswith("_pickaxe"):
+            assert any(name == "crafting_table" and math.dist(p, self.st["pos"]) <= 4
+                       for p, name in self.blocks.items())
+        for name, amount in materials.items():
+            assert self.items.get(name, 0) >= amount * count
+            self.items[name] -= amount * count
+        self.items[item] = self.items.get(item, 0) + output * count
+        self.calls.append(("craft", {"item": item}))
+        return {"crafted": item, "gained": output * count}
+
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+        if tuple(pos) in self.stone:
+            assert tool and tool.endswith("_pickaxe") and self.items.get(tool, 0) >= 1
+            receipt = super().dig(pos, collect=False, tool=tool, stop_on=stop_on)
+            self.items["cobblestone"] = self.items.get("cobblestone", 0) + 1
+            return {**receipt, "gained": {"cobblestone": 1}}
+        if not collect and pos[1] < 64:
+            self.descents.append((self.items.get("stone_pickaxe", 0), self.items.get("cobblestone", 0)))
+        return super().dig(pos, collect=collect, tool=tool, stop_on=stop_on)
+
+
+
 def record_loss(state, pos, *, age=0, cause="", dimension="overworld"):
     return memo_for(state).record_death(
         pos, now=time.monotonic() - age, cause=cause, dimension=dimension,
@@ -392,6 +462,71 @@ class CorpseRecoveryTests(unittest.TestCase):
         steps = drive(decision.skill, ex, state)
         self.assertTrue(any(step["op"] == "dig" and step["pos"][1] < 64 for step in steps))
         self.assertEqual(steps[-1]["result"]["recovered"], ["iron_pickaxe"])
+
+    def test_roofed_rush_can_plan_starter_kit_from_stock_or_nearby_sources(self):
+        for items, nearby_wood, expected in (
+            ({}, True, True),
+            ({"oak_planks": 4}, False, True),
+            ({"iron_pickaxe": 1}, False, True),
+            ({}, False, False),
+        ):
+            with self.subTest(items=items, nearby_wood=nearby_wood):
+                world = StarterCorpseWorld(nearby_wood=nearby_wood, items=items)
+                _, state = world.respawn()
+                plan = plan_corpse_recovery(state, state.snapshot(), client=world)
+                if not expected:
+                    self.assertIsNone(plan)
+                    continue
+                self.assertTrue(plan.rush and plan.excavate and plan.needs_starter_kit)
+                self.assertFalse(plan.stairs)
+                self.assertFalse(memo_for(state).get_last_death().get("deferred_reason"))
+
+        for loss in ({"diamond_sword": 1}, None):
+            world = StarterCorpseWorld()
+            _, state = world.respawn(lost=loss, age=301 if loss is None else 0)
+            self.assertIsNone(plan_corpse_recovery(state, state.snapshot(), client=world))
+
+    def test_empty_respawn_crafts_stone_pick_and_keeps_two_seals_before_cutting(self):
+        world = StarterCorpseWorld()
+        ex, state = world.respawn()
+
+        steps = drive(ManageCampChest(mode="recover_corpse"), ex, state)
+
+        self.assertTrue(world.descents)
+        self.assertTrue(all(pick == 1 and cobble >= 2 for pick, cobble in world.descents))
+        self.assertEqual(steps[-1]["result"]["recovered"], sorted(world.LOST))
+        self.assertEqual(memo_for(state).get_last_death()["recovered_items"], world.LOST)
+
+    def test_ready_pick_only_mines_the_missing_seals_before_cutting(self):
+        world = StarterCorpseWorld(nearby_wood=False, items={"iron_pickaxe": 1, "cobblestone": 1})
+        ex, state = world.respawn()
+
+        drive(ManageCampChest(mode="recover_corpse"), ex, state)
+
+        self.assertTrue(world.descents)
+        self.assertEqual(world.descents[0], (0, 2))
+        self.assertFalse(any(op == "craft" for op, _ in world.calls))
+        self.assertEqual(memo_for(state).get_last_death()["recovered_items"], world.LOST)
+
+    def test_starter_kit_stops_before_the_next_action_at_either_deadline(self):
+        for loaded, elapsed, reason in ((0, 35, "补给已用完时间预算"), (239, 31, "30秒止损线")):
+            with self.subTest(loaded=loaded):
+                world = StarterCorpseWorld()
+                ex, state = world.respawn(age=loaded)
+                memo = memo_for(state)
+                started = time.monotonic()
+                if loaded:
+                    memo.observe_death_position(None)
+                    memo.observe_death_position(state.pos, now=started - loaded)
+                    memo.observe_death_position(state.pos, now=started)
+                skill = ManageCampChest(mode="recover_corpse")
+                with patch("mcagent.skills.corpse_recovery.monotonic", return_value=started) as clock:
+                    self.assertFalse(skill.step(ex, state))
+                    self.assertEqual(skill.last["op"], "move_to")
+                    clock.return_value += elapsed
+                    with self.assertRaisesRegex(Replan, reason):
+                        skill.step(ex, state)
+                self.assertEqual(ex.acts, ["move_to"])
 
     def test_nondry_surface_death_falls_back_to_dry_ground_and_collects_nearby_drop(self):
         death = (6, 64, 0)

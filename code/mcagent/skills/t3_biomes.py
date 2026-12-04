@@ -3,17 +3,19 @@ from __future__ import annotations
 
 import math, sys
 from collections.abc import Generator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from functools import partial
-from time import monotonic
+from time import monotonic, time
+from weakref import WeakKeyDictionary
 
-from ..client import ApiError
+from ..client import ApiError, FATAL
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State, has_equipped_armor
 from .allay_approach import ALLAY_RADIUS, allay_approach_blocked, approach_allay_outpost
 from .axolotl_hunt import (
     AXOLOTL_HUNT_RADIUS, AXOLOTL_LANDMARKS, AXOLOTL_RELEASE_RADIUS, axolotl_hunt_blocked, live_axolotl,
 )
-from .base import Param, Skill, rec
+from .base import Param, Skill, _COOLDOWN, rec
 from .buried_landmark import (
     GEODE_MAX_DESCENT, PASSIVE_GEODE_MIN_HP, BuriedTravel,
     blocked_access, buried_access_retry_remaining, buried_work_ready, filter_cave_targets,
@@ -37,7 +39,7 @@ from .reach_check import _protected, move_or_fallback
 from .recipes import RECIPES, craft_item_verified, craft_recipe, crafting_table_unavailable
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, Cell, block_cell,
-                        block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
+                        block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3)
 from .surface_return import is_underground
 from .t_common import (
     _block_approach_cells,
@@ -825,11 +827,251 @@ class SilkTouchBeeNest(_BiomeSkill):
         if state.count("bee_nest") <= before_n: raise Replan("精准采集蜂巢后背包未确认获得 bee_nest")
         self._done = True
 
+_TADPOLE_RADIUS = 24
+_TADPOLE_SWAMPS = ("swamp", "mangrove_swamp")
+_FROGSPAWN = "frogspawn"
+_FROGSPAWN_CHECK_S = 45.0
+_FROGSPAWN_WATCH_S = 720.0
+_TADPOLE_EMPTY_COOLDOWN_S = 120.0
+_TADPOLE_ENTITY_AGE_S = 12.0
+
+
+@dataclass(frozen=True, slots=True)
+class _TadpoleWatch:
+    scope: tuple[str, int, int]
+    cell: Cell
+    egg: bool  # False is the site of two confirmed feeds, not a frogspawn observation.
+    retry_at: float
+    expires_at: float
+
+
+_TADPOLE_WATCHES: WeakKeyDictionary[State, _TadpoleWatch] = WeakKeyDictionary()
+
+
+def _tadpole_watch(state, scope, origin, radius, now):
+    watch = _TADPOLE_WATCHES.get(state)
+    if (watch is not None and watch.scope == scope and now < watch.expires_at
+            and math.dist(origin, block_center(watch.cell)) <= radius):
+        return watch
+    return None
+
+
+def _tadpole_region(scope, pos):
+    dim, death, dimension = scope
+    x, _, z = block_cell(pos)
+    return f"catch_tadpole:{dim}", (death, dimension, x // 16, z // 16)
+
+
+def _tadpole_site_allowed(memo, scope, pos):
+    return not (memo.is_region_blocked(*_tadpole_region(scope, pos))
+                or memo.is_blocked(pos, dimension=scope[0]))
+
+
+def _live_tadpole_source(row, name):
+    hp = row.get("health")
+    return (bare(row.get("name")) == name and type(row.get("id")) is int
+            and row.get("alive") is not False
+            and (hp is None or (type(hp) in (int, float) and hp > 0)))
+
+
+def _local_tadpole_entities(rows, names, memo, scope, origin, radius):
+    for row in rows:
+        name = bare(row.get("name"))
+        if name not in names or not _live_tadpole_source(row, name):
+            continue
+        try:
+            pos = point3(row.get("pos"))
+        except Replan:
+            continue
+        if math.dist(origin, pos) <= radius and _tadpole_site_allowed(memo, scope, pos):
+            yield row
+
+
+def _tadpole_observations(state, memo, scope, now):
+    # A newer scan (even an empty one) supersedes older sightings it covers.
+    scans = state.recent_entity_observations(after=now - _TADPOLE_ENTITY_AGE_S)
+    newer = []
+    seen = set()
+    sources = (*scans, None)  # The roadside memo is also populated by callers without a State scan.
+    for scan in sources:
+        rows = scan.rows if scan is not None else memo.recent_objective_entities(
+            scope, max_age_s=_TADPOLE_ENTITY_AGE_S,
+        )
+        for row in rows:
+            name = bare(row.get("name"))
+            identity = name, row["id"]
+            if name not in ("frog", "tadpole") or identity in seen:
+                continue
+            seen.add(identity)
+            if not any((not old.types or name in old.types or row.get("type") in old.types)
+                       and math.dist(old.origin, row["pos"]) <= old.radius for old in newer):
+                yield row
+        if scan is not None:
+            newer.append(scan)
+
+
+def tadpole_source_ready(state: State, status: Mapping, memo: WorldResourceMemo) -> bool:
+    """Read-only near-field source gate; the skill re-observes before interacting."""
+    scope = state.world_scope()
+    if (scope[0] != "overworld" or normalized_skill_dim(status) != scope[0]
+            or status.get("ready") is False or status.get("alive") is False
+            or time() < _COOLDOWN.get(CatchTadpole.goal, 0.0)):
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    if not _tadpole_site_allowed(memo, scope, origin):
+        return False
+    now = monotonic()
+    bait = not state.inventory_dirty and state.count("slime_ball") >= 2
+    names = ("tadpole", "frog") if bait else ("tadpole",)
+    frog = False
+    for row in _local_tadpole_entities(_tadpole_observations(state, memo, scope, now), names,
+                                       memo, scope, origin, _TADPOLE_RADIUS):
+        if bare(row["name"]) == "tadpole":
+            return True
+        frog = True
+    if _tadpole_watch(state, scope, origin, _TADPOLE_RADIUS, now) is not None:
+        # Ambient entity scans wake the goal on a live tadpole; don't dispatch empty hatch checks.
+        return False
+    # A live voxel observation is evidence of a block; an entity/tag named frogspawn is not.
+    if any(math.dist(origin, block_center(cell)) <= _TADPOLE_RADIUS
+           and _tadpole_site_allowed(memo, scope, cell)
+           for cell in voxel_cache_for(state).observed_positions(
+               {_FROGSPAWN}, origin=origin, radius=_TADPOLE_RADIUS + 1, dimension=scope[0], after=0,
+           )):
+        return True
+    return bait and (frog or bare(status.get("biome")) in _TADPOLE_SWAMPS or any(
+        math.dist(origin, block_center(cell)) <= _TADPOLE_RADIUS and _tadpole_site_allowed(memo, scope, cell)
+        for cell in memo.biome_or_landmark_positions("|".join(_TADPOLE_SWAMPS), dimension=scope[0])
+    ))
+
+
+def _wait_for_tadpole(watch):
+    # EnvBlocked is a Replan, but a timed wake does not report a missing
+    # environment/ordinary skill failure to the campaign stop-loss.
+    raise EnvBlocked(
+        "已实见蛙卵，稍后复核孵化" if watch.egg else "两只青蛙均已消耗饲料，稍后观察产卵",
+        missing_predicate="tadpole_incubation", searched_volume=f"近场 {watch.cell}",
+        wake_on="cooldown", retry_after_s=max(0.001, watch.retry_at - monotonic()),
+    )
+
+
+def _observe_tadpole_entities(ex, state, memo, scope, radius):
+    scan = _ready(scan_entities(ex, state, ("tadpole", "frog"), radius=radius))
+    if state.world_scope() != scope:
+        raise Replan("观察蝌蚪和青蛙时世界已变化")
+    return _local_tadpole_entities(scan["entities"], ("tadpole", "frog"), memo, scope, feet_pos(scan["origin"]), radius)
+
+
+def _observe_frogspawn(ex, state, memo, scope, radius):
+    scan = _ready(scan_blocks(ex, state, _FROGSPAWN, radius=radius, limit=4, skill_name="catch_tadpole"))
+    if state.world_scope() != scope:
+        raise Replan("观察蛙卵时世界已变化")
+    origin = feet_pos(scan["origin"])
+    return min((block_cell(row["pos"]) for row in scan["blocks"]
+                if math.dist(origin, block_center(row["pos"])) <= radius
+                and _tadpole_site_allowed(memo, scope, row["pos"])),
+               key=lambda cell: math.dist(origin, block_center(cell)), default=None)
+
+
+def survey_pending_frogspawn(ex: Executor, state: State) -> None:
+    """Roadside observer: promote a local, due breeding clue only on a real egg block."""
+    watch = _TADPOLE_WATCHES.get(state)
+    now = monotonic()
+    if watch is None or watch.egg or not watch.retry_at <= now < watch.expires_at:
+        return
+    scope, st = state.world_scope(), state.snapshot()
+    if (watch.scope != scope or scope[0] != "overworld" or not st.get("ready")
+            or st.get("alive") is False or state.safety_intent):
+        return
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return
+    if math.dist(origin, block_center(watch.cell)) > _TADPOLE_RADIUS:
+        return
+    memo = memo_for(state)
+    if not _tadpole_site_allowed(memo, scope, watch.cell):
+        return
+    _TADPOLE_WATCHES[state] = replace(watch, retry_at=min(watch.expires_at, now + _FROGSPAWN_CHECK_S))
+    try:
+        egg = _observe_frogspawn(ex, state, memo, scope, _TADPOLE_RADIUS)
+    except Replan:
+        return
+    except ApiError as exc:
+        if exc.kind == FATAL:
+            raise
+        return
+    if egg is not None:
+        now = monotonic()
+        _TADPOLE_WATCHES[state] = _TadpoleWatch(scope, egg, True, now, now + _FROGSPAWN_WATCH_S)
+        card_hit("C-1374", f"沿途复核投喂点已产蛙卵 {egg}，继续等候实见活蝌蚪")
+
+
+def _watch_frogspawn(state, scope, cell):
+    now = monotonic()
+    watch = _TadpoleWatch(scope, cell, True, now + _FROGSPAWN_CHECK_S, now + _FROGSPAWN_WATCH_S)
+    card_hit("C-1374", f"登记实见蛙卵方块 {cell}，非阻塞等候孵化")
+    _defer_tadpole_watch(state, watch)
+
+
+def _defer_tadpole_watch(state, watch):
+    watch = replace(watch, retry_at=min(watch.expires_at, monotonic() + _FROGSPAWN_CHECK_S))
+    _TADPOLE_WATCHES[state] = watch
+    _wait_for_tadpole(watch)
+
+
+def _tadpole_target_in_reach(ex, state, memo, scope, radius, ent):
+    st = state.st
+    if eye_to_point_dist(st, ent["pos"]) <= ENTITY_EYE_REACH:
+        return ent
+    yield from _approach_ent(ex, state, ent, reach=ENTITY_EYE_REACH)
+    name = bare(ent["name"])
+    for fresh in _observe_tadpole_entities(ex, state, memo, scope, radius):
+        if (bare(fresh["name"]) == name and fresh["id"] == ent["id"]
+                and eye_to_point_dist(state.st, fresh["pos"]) <= ENTITY_EYE_REACH):
+            return fresh
+    raise Replan(f"接近后未确认 {name} 仍存活且可达")
+
+
+def _breed_tadpole_source(ex, state, memo, scope, radius, frogs):
+    first, second = sorted(frogs.values(), key=lambda row: eye_to_point_dist(state.st, row["pos"]))[:2]
+    for target in (first, second):
+        if target is second:
+            target = next((row for row in _observe_tadpole_entities(ex, state, memo, scope, radius)
+                           if bare(row["name"]) == "frog" and row["id"] == second["id"]), None)
+            if target is None:
+                raise Replan("第二只青蛙已离开近场或不再存活")
+        target = yield from _tadpole_target_in_reach(ex, state, memo, scope, radius, target)
+        before = state.count("slime_ball")
+        if before < 1:
+            raise Replan("背包缺少供青蛙消耗的粘液球")
+        eid = target["id"]
+        receipt = ex.interact(entity_id=eid, item="slime_ball", retries=0)
+        yield rec("interact", receipt, item="slime_ball", entity_id=eid)
+        refresh_inventory(ex, state)
+        if state.world_scope() != scope:
+            raise Replan("确认青蛙投喂时世界已变化")
+        if state.count("slime_ball") != before - 1:
+            memo.record_blocked_region(*_tadpole_region(scope, feet_pos(state.st)), ttl_s=_TADPOLE_EMPTY_COOLDOWN_S)
+            raise Replan("喂食青蛙后未确认消耗一颗粘液球")
+    now = monotonic()
+    watch = _TadpoleWatch(scope, block_cell(target["pos"]), False, now + _FROGSPAWN_CHECK_S,
+                          now + _TADPOLE_EMPTY_COOLDOWN_S)
+    _TADPOLE_WATCHES[state] = watch
+    card_hit("C-1374", "确认两只不同活蛙各消耗一颗粘液球；只记录待产卵线索")
+    if (egg := _observe_frogspawn(ex, state, memo, scope, radius)) is not None:
+        _watch_frogspawn(state, scope, egg)
+    _defer_tadpole_watch(state, watch)
+
+
 @register
 class CatchTadpole(_BiomeSkill):
-    name, goal, description = "catch_tadpole", "t3:tadpole_bucket", "必要时先装水再靠近蝌蚪用水桶将其装入蝌蚪桶"
+    name, goal, description = "catch_tadpole", "t3:tadpole_bucket", "近场捞蝌蚪，或喂食两只青蛙后等待实见蛙卵孵化"
     verified = "live"
-    params = {"radius": Param(int, "搜索蝌蚪半径", default=24, min=8, max=64)}
+    params = {"radius": Param(int, "近场搜索半径", default=_TADPOLE_RADIUS, min=8, max=_TADPOLE_RADIUS)}
     _done_msg = "未确认捕获蝌蚪装桶"
     @classmethod
     def blocked(cls, state: State) -> str:
@@ -850,16 +1092,60 @@ class CatchTadpole(_BiomeSkill):
             raise Replan("向水源使用空桶后未确认获得水桶（water_bucket）")
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
-        tads = yield from _req_ents_or_landmark(ex, state, "tadpole", radius, f"半径 {radius} 格内未发现蝌蚪", "visible_entity:tadpole", "swamp|mangrove_swamp")
-        yield from self._ensure_water_bucket(ex, state, radius)
-        st = state.refresh_status(ex.client, max_age_s=0)
-        tad = min(tads, key=lambda e: eye_to_point_dist(st, e["pos"]))
-        yield from _approach_ent(ex, state, tad, reach=ENTITY_EYE_REACH)
-        before_tb, before_wb = state.count("tadpole_bucket"), state.count("water_bucket")
-        ev = yield from use_item_on(ex, state, tad["id"], "water_bucket")
-        if state.count("tadpole_bucket") <= before_tb and not (state.count("water_bucket") < before_wb and ev["receipt"].get("changed") is True):
-            raise Replan("捕捞蝌蚪后未确认获得蝌蚪桶")
-        self._done = True
+        memo, scope = memo_for(state), state.world_scope()
+        if scope[0] != "overworld":
+            raise Replan("蝌蚪来源仅在主世界查找")
+        origin = feet_pos(st)
+        if not _tadpole_site_allowed(memo, scope, origin):
+            raise Replan("当前蝌蚪搜索区仍在冷却或不可达")
+        entities = list(_observe_tadpole_entities(ex, state, memo, scope, radius))
+        tad = min((row for row in entities if bare(row["name"]) == "tadpole"),
+                  key=lambda row: eye_to_point_dist(state.st, row["pos"]), default=None)
+        if tad is not None:
+            origin = feet_pos(state.st)
+            yield from self._ensure_water_bucket(ex, state, radius)
+            if state.world_scope() != scope:
+                raise Replan("为蝌蚪备水时世界已变化")
+            if feet_pos(state.st) != origin:
+                tad = next((row for row in _observe_tadpole_entities(ex, state, memo, scope, radius)
+                            if bare(row["name"]) == "tadpole" and row["id"] == tad["id"]), None)
+                if tad is None:
+                    raise Replan("装水后未重新观察到活蝌蚪")
+            tad = yield from _tadpole_target_in_reach(ex, state, memo, scope, radius, tad)
+            before = state.count("tadpole_bucket")
+            yield from use_item_on(ex, state, tad["id"], "water_bucket")
+            if state.count("tadpole_bucket") <= before:
+                raise Replan("捕捞蝌蚪后未确认获得蝌蚪桶")
+            _TADPOLE_WATCHES.pop(state, None)
+            self._done = True
+            card_hit("C-1374", "以背包增量确认成功捕获活蝌蚪")
+            return
+        watch = _tadpole_watch(state, scope, origin, radius, monotonic())
+        if watch is not None:
+            if monotonic() < watch.retry_at:
+                _wait_for_tadpole(watch)
+            if watch.egg and _tadpole_site_allowed(memo, scope, watch.cell):
+                name = bare(observe_block(ex, watch.cell, force=True).get("name"))
+                if state.world_scope() != scope:
+                    raise Replan("复核蛙卵时世界已变化")
+                if not name or name == _FROGSPAWN:
+                    _defer_tadpole_watch(state, watch)
+                # A vanished egg is not proof of hatching. Only a real tadpole scan can confirm it.
+                _TADPOLE_WATCHES.pop(state, None)
+        if (egg := _observe_frogspawn(ex, state, memo, scope, radius)) is not None:
+            _watch_frogspawn(state, scope, egg)
+        if watch is not None and not watch.egg:
+            _defer_tadpole_watch(state, watch)
+        if state.count("slime_ball") >= 2:
+            frogs = {row["id"]: row for row in entities if bare(row["name"]) == "frog"}
+            if len(frogs) >= 2:
+                yield from _breed_tadpole_source(ex, state, memo, scope, radius, frogs)
+                return
+        memo.record_blocked_region(*_tadpole_region(scope, origin), ttl_s=_TADPOLE_EMPTY_COOLDOWN_S)
+        card_hit("C-1374", "近场无蝌蚪、实见蛙卵或可投喂双亲，冷却区域而不走空沼泽")
+        raise EnvBlocked("近场没有活蝌蚪、蛙卵或可投喂的两只活蛙",
+                         missing_predicate="tadpole_source", searched_volume=f"半径 {radius} 格实体与方块",
+                         wake_on="cooldown", retry_after_s=_TADPOLE_EMPTY_COOLDOWN_S)
 
 @register
 class SpyglassObserve(_BiomeSkill):

@@ -504,7 +504,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         for food, hp, skill, smelted in (
             (14, 13, "smelt_iron", False),
             (14, 15, "smelt_iron", True),
-            (14, 20, "smelt_iron", True),
+            (11, 20, "smelt_iron", True),
             (11, 20, "smelt_iron", False),
             (19, 20, "mine_diamond", True),
         ):
@@ -527,7 +527,7 @@ class FoodAndNightIronTests(unittest.TestCase):
                 self.assertIs(self.planner._apply_pre_mine_food_gate(state, choice), choice)
 
     def test_low_food_and_deep_mining_fail_open_after_food_relocation_attempts(self):
-        for food, skill in ((13, "smelt_iron"), (19, "mine_diamond")):
+        for food, skill in ((11, "smelt_iron"), (19, "mine_diamond")):
             with self.subTest(food=food, skill=skill):
                 self.now += 600
                 world, state, choice = self.food_gate(food=food, skill=skill, items={
@@ -692,7 +692,7 @@ class FoodAndNightIronTests(unittest.TestCase):
 
     def test_model_can_select_only_known_reachable_cooking_while_wet(self):
         world, state, _ = self.food_gate(
-            food=13, items={"beef": 1, "coal": 1, "furnace": 1, "iron_pickaxe": 1}, food_blocked=False,
+            food=11, items={"beef": 1, "coal": 1, "furnace": 1, "iron_pickaxe": 1}, food_blocked=False,
         )
         state.set_status({**state.snapshot(), "in_water": True, "on_ground": False})
         self.assert_dispatch(self.planner.rules.choose_proactive_survival(state),

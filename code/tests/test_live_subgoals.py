@@ -1079,15 +1079,17 @@ class LiveDecisionContextTests(unittest.TestCase):
         self.assertEqual(format_world_landmarks(ctx_no_landmark_goals.world_landmarks), "")
         self.assertNotIn("已知设施与地标：", ctx_no_landmark_goals.render())
 
-        ctx_default = build_decision_context(state)
+        ledger = tuple(GOAL_MAP[gid] for gid in ("wax_on", "tadpole_in_a_bucket", "safely_harvest_honey"))
+        ctx_default = build_decision_context(state, ledger=ledger)
         self.assertIsInstance(ctx_default.world_landmarks, dict)
         assert ctx_default.world_landmarks is not None
         self.assertEqual(ctx_default.world_landmarks.get("stations_ready"), [])
         self.assertEqual(ctx_default.world_landmarks.get("landmarks_discovered"), [])
         self.assertFalse(ctx_default.world_landmarks.get("active_portal"))
         self.assertEqual(ctx_default.world_landmarks.get("resource_counts"), {})
-        self.assertEqual(ctx_default.world_landmarks.get("pending_landmark_goals"), 64)
-        self.assertEqual(format_world_landmarks(ctx_default.world_landmarks), "已知设施与地标：待勘探目标=64项")
+        # Honey and waxing still need a nest; a swamp is no longer a tadpole prospect.
+        self.assertEqual(ctx_default.world_landmarks.get("pending_landmark_goals"), 2)
+        self.assertEqual(format_world_landmarks(ctx_default.world_landmarks), "已知设施与地标：待勘探目标=2项")
 
     def test_backward_compatibility_without_new_fields_and_custom_subgoal_provider(self) -> None:
         state = _make_state(inventory={"items": [{"name": "iron_ingot", "count": 6, "slot": 0}]})

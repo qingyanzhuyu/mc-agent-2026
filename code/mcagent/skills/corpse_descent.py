@@ -33,6 +33,7 @@ _AIR = AIR - {"void_air"}
 _WALLS = SOLID_SUPPORT | {"bedrock", "obsidian"}
 _DRY = _AIR | _WALLS
 _SEAL_BLOCKS = 2
+_DESCENT_PICK_USES = MIN_EXIT_USES + 3
 _MAX_STEPS = 32
 DIRECT_DESCENT_STEPS = 64
 _DETOUR_STEPS = 8
@@ -42,7 +43,7 @@ _STOP = ("hurt", "death")
 
 def descent_budget_ready(state: State) -> bool:
     """Keep two mine-seal blocks and the normal mine-exit pick reserve after a full tread."""
-    return state.count("cobblestone") >= _SEAL_BLOCKS and bool(_picks(state, MIN_EXIT_USES + 3))
+    return state.count("cobblestone") >= _SEAL_BLOCKS and bool(_picks(state, _DESCENT_PICK_USES))
 
 
 def _up(cell: Cell, dy: int = 1) -> Cell:

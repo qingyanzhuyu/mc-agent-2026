@@ -3,16 +3,19 @@ from ..cardhit import card_hit
 from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import ARROWS, craftable_arrow_ready
 from ..skills.copper_smelt import SmeltCopper
-from ..skills.iron import SmeltIron, departure_iron_lease
+from ..skills.furnace_lease import IRON_LEASE_PICKUP_LEAD_S
+from ..skills.iron import SmeltIron, carried_iron_input_count, departure_iron_lease
 from ..skills.lodestone import lodestone_missing_only_redstone
+from ..skills.night_shelter import safe_for_night_work
+from ..skills.ore_ledger import query_harvestable_memo_ores
 from ..skills.pick_budget import iron_pick_count
 from ..skills.side_glass import GatherSand, SmeltGlass, glass_fuel_capacity, glass_lease_state, sand_stock
 from ..skills.side_materials import GatherCoal, GatherLeather, GatherRawCopper, GatherRedstone
 from ..skills.sightline import eye_to_block_dist
 from ..skills.string_gather import string_source_observed
 from ..skills.t2_overworld import (
-    SniperDuel, SummonIronGolem, _can_craft_campfire, _can_craft_glass_bottle, _can_craft_sticks, _can_get_leather_boots,
-    _count_logs, _count_planks,
+    HarvestHoneyAndWax, SniperDuel, SummonIronGolem, _can_craft_campfire, _can_craft_glass_bottle, _can_craft_sticks,
+    _can_get_leather_boots, _count_logs, _count_planks,
 )
 from ..skills.t2_trials_oriented import ReadChiseledBookshelf, bookshelf_opening_stock, bookshelf_wood_ready
 from ..skills.t4_quick_exploits import CrafterChain, _crafter_plan
@@ -43,6 +46,7 @@ DYNAMIC_SUPPLY_SKILLS = {
 _READY = {
     "@honey_bottle": _can_craft_glass_bottle,
     "@honey_fire": _can_craft_campfire,
+    "@wax_off_ready": HarvestHoneyAndWax._can_wax_off,
     "@leather_boots": _can_get_leather_boots,
     "@bookshelf_ready": lambda state: not ReadChiseledBookshelf.blocked(state),
     "@bookshelf_wood": bookshelf_wood_ready,
@@ -105,25 +109,54 @@ def _pending_honey(state):
     return tuple(steps)
 
 
-def _stocked_iron_step(state, amount, *, partial=False):
+def _stocked_iron_step(state, amount, *, partial=False, stock_only=False):
     if amount < 1 or state.inventory_dirty:
         return None
     ingots = state.count("iron_ingot")
-    if (lease := departure_iron_lease(state, max_eta_s=30)) is not None and (partial or lease.count >= amount):
+    pickup_eta = IRON_LEASE_PICKUP_LEAD_S if stock_only else 30
+    if (lease := departure_iron_lease(state, max_eta_s=pickup_eta)) is not None and (partial or lease.count >= amount):
         count = min(lease.count, amount)
         return _step(f"iron_ingot>={ingots + count}", SmeltIron.name, count=count, collect_only=True)
-    raw = state.count("raw_iron") + state.count("raw_iron_block") * 9
+    raw = (carried_iron_input_count(state) if stock_only
+           else state.count("raw_iron") + state.count("raw_iron_block") * 9)
     if raw >= amount or (partial and raw):
         count = min(raw, amount)
+        if stock_only:
+            if SmeltIron.blocked(state):
+                return None
+            return _step(f"iron_ingot>={ingots + count}", SmeltIron.name, count=count,
+                         stock_only=True, async_lease=False)
         return _step(f"iron_ingot>={ingots + count}", SmeltIron.name, count=count)
     return None
 
 
 def golem_iron_supply(state, memo=None):
-    short = SummonIronGolem.carving_iron_shortfall(state, memo)
-    if step := _stocked_iron_step(state, short):
+    golem = SummonIronGolem
+    if state.inventory_dirty or golem.site_blocker(state):
+        return ()
+    if (head := golem.pumpkin_material(state, memo)) is None:
+        return ()
+    block_short = golem.iron_shortfall(state)
+    short = golem.iron_shortfall(state, carve=True) if head == "pumpkin" else block_short
+    if not short:
+        return ()
+    # Preserve the legacy in-stock shears step, even below the wider supply threshold.
+    if not block_short and (step := _stocked_iron_step(state, short)):
         return (step,)
-    return ()
+    ingots = state.count("iron_ingot")
+    if ingots + state.count("raw_iron") + 9 * state.count("iron_block") < 18:
+        return ()
+    count = min(short, SmeltIron.params["count"].max)
+    if step := _stocked_iron_step(state, count, partial=True, stock_only=True):
+        card_hit("C-1390", "铁傀儡南瓜路线就绪，分批收取或熔炼现有铁料")
+        return (step,)
+    st = state.st
+    if (SmeltIron.has_furnace_work(state) or SmeltIron.prospecting_cooling()
+            or st.get("on_ground") is not True or not safe_for_night_work(state, st, clear_dist=8.0)
+            or SmeltIron.blocked(state) or not query_harvestable_memo_ores(state, ("iron_ore",), max_dist=16)):
+        return ()
+    card_hit("C-1390", "铁傀儡已备过半铁料且近场有已观察铁矿，派有界补采")
+    return (_step(f"iron_ingot>={ingots + count}", SmeltIron.name, count=count, async_lease=False),)
 
 
 def _pending_crafter(state):
@@ -163,16 +196,16 @@ def lodestone_redstone_available(state, status, memo):
 
 
 def _pending_ranged(goal_id, state, memo):
-    if not state.count("bow") and state.count("crossbow") and state.count("firework_rocket"):
+    if state.inventory_dirty or (not state.count("bow") and state.count("crossbow") and state.count("firework_rocket")):
         return ()
-    missing = (HitBullseye.assisted_shot_missing(state, memo) if goal_id == BULLSEYE
-               else SniperDuel.loadout_plan(state).missing)
-    shortages = dict(missing)
+    bullseye = goal_id == BULLSEYE
+    plan = HitBullseye.assisted_shot_plan(state, memo) if bullseye else SniperDuel.loadout_plan(state)
+    shortages = dict(plan.missing)
     status = state.st
     result = []
     ammo_parts = {"flint", "feather", "arrow"}
-    local_arrow = "arrow" in shortages and craftable_arrow_ready(state)
-    if ammo_parts.intersection(shortages):
+    local_arrow = ("arrow" in shortages or (bullseye and ("arrow", 1) in plan.steps)) and craftable_arrow_ready(state)
+    if local_arrow or ammo_parts.intersection(shortages):
         need = 4 if goal_id == SNIPER else 1
         requirement = f"{'|'.join(ARROWS)}>={need}"
         if local_arrow:
@@ -208,6 +241,9 @@ def _pending_ranged(goal_id, state, memo):
         del shortages["redstone"]
     if shortages:
         return ()
+    if bullseye and ("hay_block", 1) in plan.steps:
+        result.append(_step("hay_block>=1", "craft_gear", item="hay_block"))
+        card_hit("C-1374", "靶心备料用小麦合成干草块，先排可用箭矢和顺采红石")
     if local_arrow:
         card_hit("C-1345", f"{goal_id} 用随身燧石和羽毛合箭，不派骷髅补箭")
     return tuple(result)

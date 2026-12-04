@@ -5735,8 +5735,15 @@ class NightShelter(Skill):
         if is_night_shelter_window(st):
             _guard_shelter_excavation(state, st)
         if self.args["mine_refuge_only"]:
-            if not is_night_shelter_window(st) or not (yield from retreat_to_mine(ex, state, st)):
-                raise Replan("附近没有可复核干燥和顶板的已知矿梯")
+            if not is_night_shelter_window(st):
+                raise Replan("当前非黄昏/夜间窗口，暂无需沿矿梯避险")
+            if not (yield from retreat_to_mine(ex, state, st)):
+                card_hit("C-1389", "只沿矿梯避险落空，挂起专用目标 60 秒")
+                raise EnvBlocked(
+                    "附近没有可复核干燥和顶板的已知矿梯",
+                    missing_predicate="dry_mine_refuge_route", searched_volume="已知矿井入口及前段矿梯",
+                    wake_on="cooldown", retry_after_s=60,
+                )
             yield from self._finish_mine_refuge(ex, state)
             return
         state.refresh_inventory(ex.client)
@@ -5748,12 +5755,33 @@ class NightShelter(Skill):
         if entry_recheck:
             st = yield from self._settle_entry(ex, state, st, hold)
             entry_guard = (_entry_scope(state, st), st.get("health"), ex._preempt_epoch)
-        from .mine_shelter import can_seal_mine, seal_mine
+        from .mine_shelter import MineSealUnavailable, can_seal_mine, seal_mine
 
         if can_seal_mine(state, st):
-            yield from seal_mine(ex, state, st)
-            self._completed_safely = True
-            return
+            seal_guard = (_entry_scope(state, st), st.get("health"), ex._preempt_epoch)
+            try:
+                yield from seal_mine(ex, state, st)
+            except MineSealUnavailable as err:
+                from .mine_return import has_open_mine_ceiling, is_underground_in_mine
+
+                # Seal preflight can backtrack before rejecting a different tread.
+                st = state.refresh_status(ex.client, max_age_s=0)
+                if _entry_unsafe(ex, state, st, *seal_guard) or st.get("on_ground") is not True:
+                    raise Replan("矿道封口落空后站位或险情已变化") from err
+                if is_underground_in_mine(ex, state) and not has_open_mine_ceiling(ex, st["pos"]):
+                    if (yield from retreat_to_mine(ex, state, st)):
+                        card_hit("C-1389", "原矿阶不可封，转入已复核的旧矿梯避险")
+                        yield from self._finish_mine_refuge(ex, state)
+                        return
+                    card_hit("C-1389", "地下断面不可封且无可用矿梯，等待站位或背包变化")
+                    raise EnvBlocked(
+                        str(err), missing_predicate="safe_mine_seal", searched_volume="当前矿道断面",
+                        wake_on="cell_or_inventory_changed",
+                    ) from err
+                card_hit("C-1389", "露天矿阶不可封，继续常规避难所预检")
+            else:
+                self._completed_safely = True
+                return
         if not is_night_shelter_window(st):
             raise Replan("当前非黄昏/夜间窗口，暂无需挖洞避险")
         reason = _shelter_precondition_reason(state)

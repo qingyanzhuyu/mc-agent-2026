@@ -319,6 +319,8 @@ def _unavailable_opportunity_suspension(
     # These readiness checks run before the normal chain suspension pass.
     if goal.id in ("lava_bucket", "enchant_item", "use_lodestone"):
         return _local_opportunity_suspension(goal, goal, state, status, memo)
+    if goal.id == "tadpole_in_a_bucket":
+        return _side_target_suspension(goal, (goal,), state, status, memo, completed_advs=())
     return None
 
 
@@ -640,7 +642,9 @@ def collect_objective_candidates(
                     armor.goal_id, armor.title, armor.score, "portal_chain_changed", "portal_before_armor", why,
                 ))
                 card_hit("C-1077", why)
-    if any(c.goal_id == c.step_id == "summon_iron_golem" and c.prereqs_met and not c.env_retry for c in eligible):
+    golem_ready = any(c.goal_id == c.step_id == "summon_iron_golem"
+                      and c.prereqs_met and not c.env_retry for c in eligible)
+    if golem_ready:
         # Keep C-644's funded golem ahead of a portal cast, without suppressing other opportunities.
         eligible = [
             replace(c, progression_priority=0)
@@ -660,6 +664,9 @@ def collect_objective_candidates(
 
         core_priority = max((priority(c) for c in core_candidates
                              if c.progression_priority != PICK_RESTORE_PRIORITY), default=0)
+        if core_active and golem_ready:
+            # Its quick-score promotion must not reopen later core stages in the same menu.
+            core_priority = max(core_priority, post_iron_core_priority("summon_iron_golem"))
         if core_priority or core_roi:
             allowed = []
             for c in eligible:

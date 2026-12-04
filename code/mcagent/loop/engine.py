@@ -29,6 +29,7 @@ from ..runtime import (
 from ..skills import mine_exit_steps
 from ..skills.allay_approach import AllayApproachDeferred, observe_allay_approach
 from ..skills.base import Skill, failure, rec
+from ..skills.breakout import BreakoutTerrain, _dry_at
 from ..skills.camp_access import observe_camp_deposit_access, observe_camp_withdraw_access
 from ..skills.canopy_escape import DescendCanopy
 from ..skills.combat_eval import (
@@ -47,7 +48,7 @@ from ..skills.mine_shelter import mine_transition_relog_protected
 from ..skills.mining_terrain import mining_blocks
 from ..skills.night_shelter import (
     SHELTER_DAWN_TICK, NightShelter, is_night_pickaxe_window, is_night_shelter_window,
-    safe_for_night_work, shelter_at_stance,
+    _in_spawn_column, safe_for_night_work, shelter_at_stance,
 )
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.pick_budget import iron_pick_count
@@ -60,6 +61,7 @@ from ..skills.surface_return import (
     confirmed_surface, is_underground, observe_surface_return, reset_pending_return, surface_return_hold,
 )
 from ..skills.survival_food import GatherFood
+from ..skills.t3_biomes import survey_pending_frogspawn
 from ..skills.tunnel_seal import tunnel_hostile_isolated
 from ..skills.voxel_cache import get_block_snapshot
 from ..skills.world_memo import (
@@ -88,7 +90,9 @@ from .night_prep import FOOD_RECHECK_S, FOOD_RECHECK_WAKE
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
 from .policy import (
     MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, RulePlanner, _is_urgent_escape_hazard, _requires_physical_escape,
+    _NIGHT_RECHECK_S, _NIGHT_RECHECK_WAKE,
 )
+from .routine_explore import ROUTINE_EXPLORE_WAKE
 
 
 @dataclass
@@ -146,7 +150,8 @@ _RADAR_CELL_SIZE = 32
 _RADAR_Y_OFFSET = _RADAR_CELL_SIZE // 2  # Keep the usual surface band (Y=48..79) together.
 _RadarCell = tuple[str, int, int, int]  # Dimension, X/Y/Z grids; the exploration map stays 2D.
 _SAFETY_RECHECK_S = 0.25
-_NIGHT_RECHECK_WAKE = "night_safety_recheck"
+_TIMED_IDLE_WAKES = ("cooldown", FOOD_RECHECK_WAKE, _NIGHT_RECHECK_WAKE, ROUTINE_EXPLORE_WAKE)
+_IDLE_SLEEP_WAKES = (*_TIMED_IDLE_WAKES, "day", MINE_RETURN_WAKE)
 _NIGHT_HOLD_RETRY_S = 10.0
 _TIER3_MAX_ABANDONED_GOALS = 6
 _TIER3_MAX_ABANDONED_PER_PREDICATE = 2
@@ -333,6 +338,7 @@ class MainLoop:
         self._tier3_rejected_night_goals: set[str] = set()
         self._night_mine_refuge_attempts: set[tuple[_WorldScope, Cell]] = set()
         self._night_scout_retry_scope: Optional[_WorldScope] = None
+        self._night_hold_rechecks: Optional[tuple[tuple[_WorldScope, Cell], float, int]] = None
         # Keep site history across tier resets: completing a skill in place does not change the site.
         self._tier3_abandoned_by_site: dict[tuple[_WorldScope, Cell, str], set[str]] = {}
         self._tier3_env_idle_since: Optional[float] = None
@@ -993,10 +999,33 @@ class MainLoop:
                 return choice
         return None
 
+    def _night_hold_pit(self, rules: RulePlanner, site: tuple[_WorldScope, Cell]) -> Optional[BreakoutTerrain]:
+        state = self.state
+        if _in_spawn_column(site[1], memo_for(state).get_spawn(dimension="overworld")):
+            return None
+        skill = BreakoutTerrain(shelter_only=True)
+        if (skill.is_cooling(state) or rules.environment_block(skill.cooldown_key(state)) is not None
+                or self._breakout.skill_held(skill.name, chunk_of(state), self._clock())):
+            return None
+        try:
+            dry = _dry_at(self.executor, state, site[1])
+        except ApiError as exc:
+            if exc.kind == FATAL:
+                raise
+            return None
+        st = state.st  # The monitor can publish a different stance during the terrain read.
+        if (dry and self._night_hold_site(st) == site and self._night_route_safe(st)
+                and is_night_shelter_window(st) and not (st.get("is_sleeping") or state.in_safe_mode
+                     or state.safety_intent or shelter_at_stance(state, st) is not None)):
+            return skill
+        return None
+
     def _resolve_night_hold(self, decision: PlanDecision, *, retry_due: bool) -> PlanDecision:
         """Only label dawn as the wake condition when the current stance offers refuge."""
         state = self.state
         st = state.st
+        previous, self._night_hold_rechecks = self._night_hold_rechecks, None
+        recheck_s = _NIGHT_RECHECK_S
         if (site := self._night_hold_site(st)) is not None:
             if state.is_in_sealed_shelter() and shelter_at_stance(state, st):
                 return replace(decision, idle_wake_on="day")
@@ -1030,9 +1059,25 @@ class MainLoop:
                             rules, st, site[0], decision.reason,
                         )) is not None:
                             return recovery
+                        if not (state.in_safe_mode or state.safety_intent or st.get("is_sleeping")
+                                or shelter_at_stance(state, st) is not None):
+                            now = self._clock()
+                            # Count completed 4s waits, not planner polls (normally every 0.2s).
+                            due, count = previous[1:] if previous is not None and previous[0] == site else (
+                                now + _NIGHT_RECHECK_S, 0)
+                            if now >= due:
+                                count = min(3, count + 1)
+                                due = now + _NIGHT_RECHECK_S
+                                if count == 3 and (pit := self._night_hold_pit(rules, site)) is not None:
+                                    card_hit("C-1352", "同一露天干地三次复核仍无避难路线，派发两格速埋")
+                                    return PlanDecision(pit, "rule", "连续夜间复核无可用避难路线，尝试就地速埋",
+                                                        objective_deferred=True)
+                            self._night_hold_rechecks = site, due, count
+                            recheck_s = due - now
         card_hit("C-615", "夜间未确认安全避难点，不以天亮为唤醒条件")
         return replace(decision, reason=f"夜间未确认安全避难点，下一拍复核 ({decision.reason})",
-                       idle_wake_on=_NIGHT_RECHECK_WAKE)
+                       idle_wake_on=_NIGHT_RECHECK_WAKE, cooldown_remaining_s=min(
+                           recheck_s, decision.cooldown_remaining_s or _NIGHT_RECHECK_S))
 
     def _escape_scope(self) -> Optional[_WorldScope]:
         st = self.state.st
@@ -1594,6 +1639,7 @@ class MainLoop:
                 payload = self._read_roadside_blocks(find_blocks, list(SIGN_BLOCKS), radius, limit)
                 if payload is not None:
                     memo.ingest_find_blocks(payload, dimension=dim, origin=cur_pos)
+            survey_pending_frogspawn(self.executor, self.state)
 
         get_entities = getattr(self.client, "get_entities", None)
         if callable(get_entities):
@@ -2335,6 +2381,7 @@ class MainLoop:
 
     def _end_dispatch_idle(self, reason: str) -> None:
         self._tier3_env_idle_since = None
+        self._night_hold_rechecks = None
         if reason == "safety_escape":
             # Telemetry excludes safety waits, but they still have no dispatched skill.
             self._track_relog_return_idle()
@@ -2389,8 +2436,10 @@ class MainLoop:
                 block_for_scope = getattr(getattr(self.planner, "rules", None), "environment_block", None)
                 if block_for_scope is not None:
                     environment = block_for_scope(last_env_scope)
-            if wake_on in (FOOD_RECHECK_WAKE, _NIGHT_RECHECK_WAKE) and decision.cooldown_remaining_s is not None:
+            if wake_on in _TIMED_IDLE_WAKES and decision.cooldown_remaining_s is not None:
                 deadline_mono = time.monotonic() + decision.cooldown_remaining_s
+                if wake_on == ROUTINE_EXPLORE_WAKE:
+                    card_hit("C-1352", "探索退避的复查期限写入空转观测")
             elif environment is not None:
                 wake_on = wake_on or environment.wake_on
             elif getattr(decision, "cooldown_blocked", False):
@@ -2752,6 +2801,8 @@ class MainLoop:
                         wake_on = getattr(decision, "idle_wake_on", None)
                         if wake_on in ("day", _NIGHT_RECHECK_WAKE) or (night_hold and wake_on is None):
                             decision = self._resolve_night_hold(decision, retry_due=night_retry_due)
+                        else:
+                            self._night_hold_rechecks = None
                     if (decision.skill is None and not filled_gap and isinstance(self.planner, CampaignPlanner)
                             and self._clock() - last_work_end >= FILLER_MIN_GAP_S):
                         if tier1_pending:
@@ -2775,9 +2826,12 @@ class MainLoop:
                             if night_recheck_at is None or night_retry_due:
                                 night_recheck_at = now + _NIGHT_HOLD_RETRY_S
                             idle_sleep_s = min(idle_sleep_s, max(0.0, night_recheck_at - now))
-                        if (decision.idle_wake_on in ("day", _NIGHT_RECHECK_WAKE, MINE_RETURN_WAKE)
-                                and (remaining := decision.cooldown_remaining_s) is not None and remaining > 0):
-                            idle_sleep_s = min(idle_sleep_s, remaining)
+                        if (decision.idle_wake_on in _IDLE_SLEEP_WAKES
+                                and (remaining := decision.cooldown_remaining_s) is not None
+                                and 0 < remaining < idle_sleep_s):
+                            if decision.idle_wake_on == ROUTINE_EXPLORE_WAKE:
+                                card_hit("C-1352", "空转休眠截在探索退避结束前")
+                            idle_sleep_s = remaining
                         if idle_sleep_s > 0:
                             self._do_sleep(idle_sleep_s)
                         if self.observer is not None:
@@ -2788,6 +2842,7 @@ class MainLoop:
                             break
                         continue
                 self._tier3_env_idle_since = None
+                self._night_hold_rechecks = None
                 if (not decision.safety_escape
                         and self._breakout.skill_held(decision.skill.name, chunk_of(self.state), self._clock())):
                     if callable(release := getattr(self.planner, "release_skill_materials", None)):

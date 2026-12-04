@@ -35,13 +35,14 @@ def _drift_after_selection(world, select, x):
 class WorkstationWorld(ScriptedWorld):
     """Stateful ScriptedWorld for merchant, smithing, brewing, crafting, and entity ops."""
 
-    def __init__(self, *, blocks=None, items=None, entities=None, merchant_options=None, item_meta=None):
+    def __init__(self, *, blocks=None, items=None, entities=None, merchant_options=None, item_meta=None, armor=None):
         ground = {(x, 63, z): "stone" for x in range(-4, 5) for z in range(-4, 5)}
         if blocks:
             ground.update({tuple(k): v for k, v in blocks.items()})
         super().__init__(blocks=ground, items=items or {})
         self.st["dimension"] = "overworld"
         self.entities, self.item_meta = list(entities or []), dict(item_meta or {})
+        self.armor = dict(armor or {})
         self.merchant_options = list(merchant_options or [])
         self.smith = {"template": [], "base": [], "addition": [], "output": []}
         self.brew = {"bottles": [], "ingredient": [], "fuel": []}
@@ -49,15 +50,24 @@ class WorkstationWorld(ScriptedWorld):
         self.smith_empty_output = self.brew_hang = False
 
     _WORKSTATION_RECIPES = {
+        "crafting_table": ({"oak_planks": 4}, 1, False),
         "smithing_table": ({"iron_ingot": 2, "oak_planks": 4}, 1, True),
         "brewing_stand": ({"blaze_rod": 1, "cobblestone": 3}, 1, True),
         "blaze_powder": ({"blaze_rod": 1}, 2, False),
         "glass_bottle": ({"glass": 3}, 3, True),
         "ender_eye": ({"blaze_powder": 1, "ender_pearl": 1}, 1, False),
     }
+    _ARMOR_RECIPES = {
+        "iron_boots": ({"iron_ingot": 4}, 1, True),
+        "iron_helmet": ({"iron_ingot": 5}, 1, True),
+        "golden_boots": ({"gold_ingot": 4}, 1, True),
+        "leather_boots": ({"leather": 4}, 1, True),
+    }
 
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
+        if self.armor:
+            inv["armor"] = deepcopy(self.armor)
         for row in inv["items"]:
             row.update(self.item_meta.get(row["name"], {}))
         return inv
@@ -104,8 +114,8 @@ class WorkstationWorld(ScriptedWorld):
             self._take_item("apple", count)
             self.items["golden_apple"] = self.items.get("golden_apple", 0) + count
             return {"crafted": item, "gained": count}
-        if item in self._WORKSTATION_RECIPES:
-            inputs, output, needs_table = self._WORKSTATION_RECIPES[item]
+        if recipe := self._WORKSTATION_RECIPES.get(item) or self._ARMOR_RECIPES.get(item):
+            inputs, output, needs_table = recipe
             if item == "brewing_stand" and self.items.get("blackstone", 0) >= 3:
                 inputs = {"blaze_rod": 1, "blackstone": 3}
             if needs_table and "crafting_table" not in self.blocks.values():
@@ -555,6 +565,129 @@ class Stage2WorkstationsTests(unittest.TestCase):
         self.assertEqual(state.count("smithing_table"), 1)
         self.assertFalse(memo_for(state).has_station("smithing_table"))
         self.assertEqual(world.blocks[table], "crafting_table")
+
+    def test_trim_crafts_boots_for_equipped_only_armor_and_preserves_last_iron_for_smith(self):
+        template = "coast_armor_trim_smithing_template"
+        items = {template: 1, "iron_ingot": 7, "oak_planks": 8}
+        equipped = {"chest": {"name": "iron_chestplate", "count": 1, "slot": 6}}
+        world = WorkstationWorld(items=items, armor=equipped)
+        ex, state = world.session()
+        skill = TrimArmor()
+        self.assertEqual(state.count("iron_chestplate"), 1)
+        self.assertEqual(skill.blocked(state), "")
+        self.assertTrue(skill.opportunity_ready(state))
+        records = drive(skill, ex, state)
+        self.assertEqual(
+            [c["item"] for m, c in world.calls if m == "craft"],
+            ["crafting_table", "iron_boots", "smithing_table"],
+        )
+        self.assertTrue(memo_for(state).has_station("crafting_table"))
+        ops = [op for m, c in world.calls if m == "window_act" for op in c["ops"]]
+        self.assertEqual([(op["to"], op["item"], op["count"]) for op in ops if op["op"] == "put"], [
+            ("template", template, 1), ("base", "iron_boots", 1), ("addition", "iron_ingot", 1),
+        ])
+        self.assertTrue(any(op["op"] == "take" and op["from"] == "output" for op in ops))
+        evidence = next(row for row in records if row["op"] == "trim_armor_evidence")
+        self.assertEqual((evidence["armor"], evidence["material"]), ("iron_boots", "iron_ingot"))
+        self.assertEqual(skill.verify_done(state, items), "")
+        self.assertEqual((state.count(template), state.count("iron_ingot"), state.count("iron_boots")), (0, 0, 1))
+        self.assertEqual(world.armor, equipped)
+
+    def test_trim_does_not_craft_base_if_combined_budget_is_infeasible(self):
+        template = "coast_armor_trim_smithing_template"
+        cases = (
+            {"iron_ingot": 6, "oak_planks": 8},
+            {"iron_ingot": 7, "oak_planks": 7},
+            {"iron_ingot": 2, "gold_ingot": 4, "oak_planks": 8},
+            {"iron_ingot": 2, "leather": 4, "oak_planks": 8},
+        )
+        for stock in cases:
+            with self.subTest(stock=stock):
+                items = {template: 1, **stock}
+                world = WorkstationWorld(items=items)
+                ex, state = world.session()
+                self.assertTrue(TrimArmor.blocked(state))
+                self.assertFalse(TrimArmor.opportunity_ready(state))
+                with self.assertRaises(Replan):
+                    drive(TrimArmor(), ex, state)
+                self.assertEqual(world.items, items)
+                self.assertFalse(any(m in ("craft", "place", "window_act") for m, _ in world.calls))
+
+    def test_trim_crafts_base_with_existing_stations_and_uses_a_true_addition(self):
+        template = "coast_armor_trim_smithing_template"
+        crafting, smithing = (0, 64, 2), (2, 64, 0)
+        for base, stock, material, equipped in (
+            ("iron_boots", {"iron_ingot": 5}, "iron_ingot", {}),
+            ("iron_boots", {"iron_ingot": 5}, "iron_ingot", {
+                "feet": {"name": "iron_boots", "count": 1, "slot": 8},
+            }),
+            ("iron_helmet", {"iron_ingot": 6}, "iron_ingot", {
+                "feet": {"name": "iron_boots", "count": 1, "slot": 8},
+            }),
+            ("golden_boots", {"gold_ingot": 4, "copper_ingot": 1}, "copper_ingot", {}),
+            ("leather_boots", {"leather": 4, "amethyst_shard": 1}, "amethyst_shard", {}),
+        ):
+            with self.subTest(base=base):
+                items = {template: 1, **stock}
+                blocks = {crafting: "crafting_table", smithing: "smithing_table"}
+                world = WorkstationWorld(blocks=blocks, items=items, armor=equipped)
+                ex, state = world.session()
+                for pos, station in blocks.items():
+                    memo_for(state).record_station(station, pos, dimension="overworld")
+                skill = TrimArmor()
+                self.assertEqual(skill.blocked(state), "")
+                records = drive(skill, ex, state)
+                self.assertEqual([c["item"] for m, c in world.calls if m == "craft"], [base])
+                evidence = next(row for row in records if row["op"] == "trim_armor_evidence")
+                self.assertEqual((evidence["armor"], evidence["material"]), (base, material))
+                self.assertEqual(skill.verify_done(state, items), "")
+
+    def test_trim_revalidates_remembered_station_before_using_its_budget(self):
+        items = {"coast_armor_trim_smithing_template": 1, "iron_ingot": 5}
+        world = WorkstationWorld(items=items, blocks={(0, 64, 2): "crafting_table"})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_station("crafting_table", (0, 64, 2), dimension="overworld")
+        memo.record_station("smithing_table", (2, 64, 0), dimension="overworld")
+        self.assertEqual(TrimArmor.blocked(state), "")
+        with self.assertRaises(Replan):
+            drive(TrimArmor(), ex, state)
+        self.assertFalse(memo.has_station("smithing_table"))
+        self.assertEqual(world.items, items)
+        self.assertFalse(any(m in ("craft", "place", "window_act") for m, _ in world.calls))
+
+    def test_trim_does_not_spend_materials_if_stations_cannot_both_be_placed(self):
+        items = {"coast_armor_trim_smithing_template": 1, "iron_ingot": 7, "oak_planks": 8}
+        blocks = {(x, 63, z): "air" for x, z in ((-1, 0), (0, -1), (0, 1))}
+        world = WorkstationWorld(items=items, blocks=blocks)
+        ex, state = world.session()
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(TrimArmor(), ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "station_ready:smithing_table")
+        self.assertEqual(world.items, items)
+        self.assertFalse(any(m in ("craft", "place", "window_act") for m, _ in world.calls))
+
+    def test_trim_opportunity_requires_a_complete_cached_budget_even_for_bag_armor(self):
+        base = {"coast_armor_trim_smithing_template": 1, "iron_chestplate": 1}
+        for supplies, ready in (
+            ({"iron_ingot": 1}, False),
+            ({"iron_ingot": 2, "oak_planks": 8}, False),
+            ({"iron_ingot": 3, "oak_planks": 7}, False),
+            ({"iron_ingot": 3, "oak_planks": 8}, True),
+            ({"iron_ingot": 2, "oak_planks": 4, "crafting_table": 1, "emerald": 1}, True),
+            ({"iron_ingot": 1, "smithing_table": 1}, True),
+        ):
+            with self.subTest(supplies=supplies):
+                _, state = WorkstationWorld(items={**base, **supplies}).session()
+                self.assertEqual(TrimArmor.blocked(state), "")
+                self.assertEqual(TrimArmor.opportunity_ready(state), ready)
+
+        _, state = WorkstationWorld(items={**base, "iron_ingot": 1}).session()
+        memo = memo_for(state)
+        memo.record_station("smithing_table", (32, 64, 0), dimension="overworld")
+        self.assertFalse(TrimArmor.opportunity_ready(state))
+        memo.record_station("smithing_table", (2, 64, 0), dimension="overworld")
+        self.assertTrue(TrimArmor.opportunity_ready(state))
 
     def test_station_craft_does_not_spend_last_trim_material_or_brewing_fuel(self):
         cases = (

@@ -32,6 +32,9 @@ _CLOSE_MELEE_RETRY_RANGE = STALLED_FLEE_COUNTER_DETECT_RANGE
 _CLOSE_MELEE_BACKOFF_S = 5.0
 _STALLED_COUNTER_WINDOW_S = 60.0
 _STALLED_COUNTER_FAILURES = 3
+_COMPLETED_CHASE_WINDOW_S = 25.0
+_COMPLETED_CHASE_CLEAR_RANGE = 12.0
+_COMPLETED_CHASE_CONTACT_S = 4.0
 _QUIET_FLEE_FAILURES = 5
 _QUIET_FLEE_HOLD_S = 120.0
 CLOSE_FLEE_MOVE_FAILURES = {"path_not_found", "stalled"}
@@ -52,6 +55,12 @@ _Cell = tuple[int, int, int]
 _Point = tuple[float, float, float]
 _Threat = tuple[str, int]
 _UNOBSERVED_COUNTER_TARGET: tuple[()] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _FleeCandidate:
+    threat: _Threat | None
+    event_seq: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +100,7 @@ class _CloseStall:
     end: _Point
     at: float
     count: int
+    completed: bool = False
 
 
 @dataclass(slots=True)
@@ -104,9 +114,18 @@ class _MeleeFailures:
 
 
 @dataclass(slots=True)
+class _CompletedChase:
+    scope: _Scope
+    threat: _Threat
+    attempts: deque[tuple[float, _Point]]
+    contact_at: float = -math.inf
+
+
+@dataclass(slots=True)
 class _StalledCounterFailures:
     scope: _Scope
     attempts: dict[_Threat, deque[float]]
+    completed: _CompletedChase | None = None
 
 
 @dataclass(slots=True)
@@ -122,6 +141,7 @@ _fast_stalls: WeakKeyDictionary[State, tuple[_Scope, _Cell, tuple[str, int] | No
 _close_stalls: WeakKeyDictionary[State, _CloseStall] = WeakKeyDictionary()
 _melee_failures: WeakKeyDictionary[State, _MeleeFailures] = WeakKeyDictionary()
 _stalled_counter_failures: WeakKeyDictionary[State, _StalledCounterFailures] = WeakKeyDictionary()
+_completed_flee_chases: WeakKeyDictionary[State, _CompletedChase] = WeakKeyDictionary()
 _quiet_flee_failures: WeakKeyDictionary[State, _QuietFleeFailures] = WeakKeyDictionary()
 
 
@@ -145,6 +165,7 @@ def clear_flee_retry(state: State) -> None:
     _fast_stalls.pop(state, None)
     _close_stalls.pop(state, None)
     _melee_failures.pop(state, None)
+    _completed_flee_chases.pop(state, None)
     counter = _stalled_counter_failures.get(state)
     if counter is not None and counter.scope != flee_retry_scope(state):
         _stalled_counter_failures.pop(state, None)
@@ -194,9 +215,12 @@ def _melee_key(hostile: dict) -> tuple[str, int] | None:
     return (bare(hostile["name"]), hostile["id"]) if hostile else None
 
 
-def _observed_counter_threat(state: State, st: dict, client=None) -> tuple[_Threat, float] | None:
+def _observed_counter_threat(
+    state: State, st: dict, client=None, *, allow_creeper: bool = False,
+) -> tuple[_Threat, float] | None:
     hostile = safety_proximity_hostile(state, st, client=client, close_contact=True)
-    if hostile.get("type") not in (None, "hostile") or stalled_flee_kind(hostile, radius=math.inf) != "melee":
+    kind = stalled_flee_kind(hostile, radius=math.inf)
+    if hostile.get("type") not in (None, "hostile") or not (kind == "melee" or allow_creeper and kind == "creeper"):
         return None
     pos, hostile_pos = st.get("pos"), hostile.get("pos")
     has_geometry = _move_position(pos) and _move_position(hostile_pos)
@@ -209,12 +233,16 @@ def _observed_counter_threat(state: State, st: dict, client=None) -> tuple[_Thre
     return (bare(hostile["name"]).strip().lower(), hostile["id"]), dist
 
 
-def flee_threat_candidate(state: State, client=None) -> _Threat | None:
-    """Snapshot the threat before dispatch so a different mob cannot inherit the attempt."""
+def _current_flee_threat(state: State, client) -> _Threat | None:
     mob = safety_proximity_hostile(state, state.st, client=client, close_contact=True)
     name = bare(mob.get("name")).strip().lower()
     entity_id = mob.get("id")
     return (name, entity_id) if name and type(entity_id) is int and mob.get("type") != "player" else None
+
+
+def flee_threat_candidate(state: State, client=None) -> _FleeCandidate:
+    """Snapshot the threat and event cursor before dispatch; the engine passes them back unchanged."""
+    return _FleeCandidate(_current_flee_threat(state, client), state.last_seq)
 
 
 def _record_quiet_flee(
@@ -238,6 +266,97 @@ def _record_quiet_flee(
         card_hit("C-1346", "同一敌怪六十秒内五次撤退失败且未掉血，暂不按其距离打断作业")
 
 
+def _recent_completed_chase(state: State, scope: _Scope, now: float) -> _CompletedChase | None:
+    chase = _completed_flee_chases.get(state)
+    if chase is not None and chase.scope == scope:
+        while chase.attempts and now - chase.attempts[0][0] >= _COMPLETED_CHASE_WINDOW_S:
+            chase.attempts.popleft()
+        if chase.attempts:
+            return chase
+    _completed_flee_chases.pop(state, None)
+    return None
+
+
+def _completed_chase_ready(chase: _CompletedChase, target: _Threat, dist: float, now: float) -> bool:
+    return (len(chase.attempts) == _STALLED_COUNTER_FAILURES and chase.threat == target
+            and (dist <= STALLED_FLEE_COUNTER_DETECT_RANGE
+                 or dist <= STALLED_FLEE_TRACK_RANGE and now - chase.contact_at <= _COMPLETED_CHASE_CONTACT_S))
+
+
+def _arm_completed_cover(state: State, scope: _Scope, pos: _Point, now: float) -> bool:
+    if not total_placeable(state):
+        return False
+    cover = _recent_close_stall(state, scope, pos, now)
+    if cover is None or not cover.completed:
+        _close_stalls[state] = _CloseStall(scope, tuple(pos), now, 2, completed=True)
+        card_hit("C-1378", "同一敌怪连续三次撤退完成仍追击，转原地垫高或封口")
+    return True
+
+
+def _completed_contact_at(state: State, target: _Threat, start_seq: int, now: float) -> float:
+    # Completion can clear the recent-hurt latch before reporting the result. Use the
+    # retained event and require a new confirmed hit rather than trusting likely_attacker.
+    seq = state.last_hurt_seq
+    if seq is None or seq <= start_seq:
+        return -math.inf
+    for event in reversed(list(state.events)):
+        if event.get("seq") != seq:
+            continue
+        damage, source = event.get("damage"), event.get("source_entity")
+        if (event.get("type") != "hurt" or bare(event.get("source")) != "mob_attack"
+                or not _move_coordinate(damage) or damage <= 0 or not isinstance(source, dict)
+                or (bare(source.get("name")).strip().lower(), source.get("id")) != target):
+            break
+        at_ms = event.get("t")
+        age = max(0.0, time.time() - at_ms / 1000) if _move_coordinate(at_ms) else 0.0
+        return now - age
+    return -math.inf
+
+
+def _record_completed_chase(
+    state: State, scope: _Scope, pos: _Point, now: float, *,
+    candidate: _FleeCandidate | _Threat | tuple[()] | None, damage_epoch: int | None, client,
+) -> bool:
+    st = state.st
+    observed = (_observed_counter_threat(state, st, client, allow_creeper=True)
+                if st.get("ready") and st.get("alive") is not False and state.hp > 0
+                and not state.is_in_sealed_shelter() else None)
+    if observed is None or observed[1] > _COMPLETED_CHASE_CLEAR_RANGE:
+        _completed_flee_chases.pop(state, None)
+        return False
+    target, dist = observed
+    chase = _recent_completed_chase(state, scope, now)
+    if chase is not None and chase.threat != target:
+        _completed_flee_chases.pop(state, None)
+        chase = None
+    start_threat = candidate.threat if isinstance(candidate, _FleeCandidate) else candidate
+    if start_threat not in (_UNOBSERVED_COUNTER_TARGET, None, target):
+        return False
+    hurt = damage_epoch is not None and state.damage_epoch > damage_epoch
+    if dist > STALLED_FLEE_TRACK_RANGE and not hurt:
+        return False  # A temporary gap does not add a chase observation or erase recent ones.
+    if chase is None:
+        chase = _completed_flee_chases[state] = _CompletedChase(
+            scope, target, deque(maxlen=_STALLED_COUNTER_FAILURES),
+        )
+    if hurt and isinstance(candidate, _FleeCandidate):
+        chase.contact_at = max(chase.contact_at, _completed_contact_at(state, target, candidate.event_seq, now))
+    chase.attempts.append((now, tuple(pos)))
+    if len(chase.attempts) < _STALLED_COUNTER_FAILURES:
+        return False
+    creeper = target[0] == "creeper"
+    if not creeper:
+        history = _recent_stalled_counter(state, scope, now)
+        if history is None:
+            history = _stalled_counter_failures[state] = _StalledCounterFailures(scope, {})
+        history.completed = chase
+    if not can_defend_from_stance(state, st) or not _completed_chase_ready(chase, target, dist, now):
+        return False
+    if creeper or safety_flee_required(state, st, client):
+        return _arm_completed_cover(state, scope, pos, now)
+    return True
+
+
 def _recent_stalled_counter(state: State, scope: _Scope, now: float) -> _StalledCounterFailures | None:
     history = _stalled_counter_failures.get(state)
     if history is None:
@@ -249,30 +368,46 @@ def _recent_stalled_counter(state: State, scope: _Scope, now: float) -> _Stalled
                 attempts.popleft()
             if not attempts:
                 del history.attempts[target]
-        if history.attempts:
+        if history.completed is not None:
+            chase = _recent_completed_chase(state, scope, now)
+            if chase is not history.completed or len(chase.attempts) < _STALLED_COUNTER_FAILURES:
+                history.completed = None
+        if history.attempts or history.completed is not None:
             return history
     _stalled_counter_failures.pop(state, None)
     return None
 
 
 def stalled_counter_target(state: State, client=None) -> tuple[str, int] | None:
-    """Return the current in-range melee threat with three qualifying retreat failures."""
+    """Return the current melee threat with three qualifying failed or completed retreats."""
     if state not in _stalled_counter_failures:
         return None
-    history = _recent_stalled_counter(state, flee_retry_scope(state), time.monotonic())
+    now = time.monotonic()
+    history = _recent_stalled_counter(state, flee_retry_scope(state), now)
     st = state.st
     if (history is None or not _move_position(st.get("pos")) or not can_defend_from_stance(state, st)
             or state.is_in_sealed_shelter()):
         return None
     observed = _observed_counter_threat(state, st, client)
+    chase = history.completed
+    if chase is not None and (
+        observed is None or observed[0] != chase.threat or observed[1] > _COMPLETED_CHASE_CLEAR_RANGE
+    ):
+        _completed_flee_chases.pop(state, None)
+        history.completed = chase = None
     if observed is None:
         return None
     target, dist = observed
-    if dist <= STALLED_FLEE_COUNTER_DETECT_RANGE and len(history.attempts.get(target, ())) >= _STALLED_COUNTER_FAILURES:
+    failed = (dist <= STALLED_FLEE_COUNTER_DETECT_RANGE
+              and len(history.attempts.get(target, ())) >= _STALLED_COUNTER_FAILURES)
+    completed = chase is not None and _completed_chase_ready(chase, target, dist, now)
+    if failed or completed:
         if safety_flee_required(state, st, client):
             card_hit("C-1346", "已达反击门槛，但真实危险保留撤退或取掩护")
             return None
-        if dist > STALLED_FLEE_STRIKE_RANGE:
+        if completed and not failed:
+            card_hit("C-1378", "同一近战怪连续三次撤退完成仍追击，锁定反击")
+        if failed and dist > STALLED_FLEE_STRIKE_RANGE:
             card_hit("C-1347", "三次撤退停滞后锁定旧挥击圈外的同一近战怪")
         return target
     return None
@@ -280,12 +415,15 @@ def stalled_counter_target(state: State, client=None) -> tuple[str, int] | None:
 
 def clear_stalled_counter(state: State, target: tuple[str, int]) -> None:
     """Consume only this entity's failures after confirmed defeat or protective cover."""
+    chase = _completed_flee_chases.get(state)
+    if chase is not None and chase.threat == target:
+        _completed_flee_chases.pop(state, None)
     if state not in _stalled_counter_failures:
         return
     history = _recent_stalled_counter(state, flee_retry_scope(state), time.monotonic())
     if history is not None:
         history.attempts.pop(target, None)
-        if not history.attempts:
+        if not history.attempts and history.completed is None:
             _stalled_counter_failures.pop(state, None)
 
 
@@ -364,10 +502,20 @@ def stalled_flee_ready(state: State, client=None) -> bool:
     """Legacy pre-dispatch defense for creepers and repeated hurt interruptions."""
     st = state.st
     pos = st.get("pos")
-    if state not in _close_stalls or not _move_position(pos) or not can_defend_from_stance(state, st):
+    if (state not in _close_stalls and state not in _completed_flee_chases
+            or not _move_position(pos) or not can_defend_from_stance(state, st)):
         return False
-    prior = _recent_close_stall(state, flee_retry_scope(state), pos, time.monotonic())
-    if prior is None or prior.count < 2:
+    scope, now = flee_retry_scope(state), time.monotonic()
+    chase = _recent_completed_chase(state, scope, now)
+    if chase is not None and not state.is_in_sealed_shelter():
+        observed = _observed_counter_threat(state, st, client, allow_creeper=True)
+        if observed is None or observed[0] != chase.threat or observed[1] > _COMPLETED_CHASE_CLEAR_RANGE:
+            _completed_flee_chases.pop(state, None)
+        elif (_completed_chase_ready(chase, *observed, now)
+              and (chase.threat[0] == "creeper" or safety_flee_required(state, st, client))):
+            return _arm_completed_cover(state, scope, pos, now)
+    prior = _recent_close_stall(state, scope, pos, now)
+    if prior is None or prior.completed or prior.count < 2:
         return False
     kind = _close_defense_kind(safety_proximity_hostile(state, st, client=client))
     return bool(kind and (total_placeable(state) or (
@@ -376,7 +524,9 @@ def stalled_flee_ready(state: State, client=None) -> bool:
 
 
 def consume_close_flee_stalls(state: State) -> None:
-    _close_stalls.pop(state, None)
+    prior = _close_stalls.pop(state, None)
+    if prior is not None and prior.completed:
+        _completed_flee_chases.pop(state, None)
 
 
 def _uncleared_threat(state: State, st: dict, *, extended_range: bool, local_fast: bool = False) -> _Threat | None:
@@ -488,13 +638,13 @@ def flee_stall_active(state: State) -> bool:
 def record_flee_result(
     state: State, scope: _Scope, start: _Point | None, reason: str, *,
     fast: bool = False, hurt_interrupted: bool = False, error_code: str = "",
-    counter_candidate: tuple[str, int] | tuple[()] | None = _UNOBSERVED_COUNTER_TARGET,
+    counter_candidate: _FleeCandidate | _Threat | tuple[()] | None = _UNOBSERVED_COUNTER_TARGET,
     damage_epoch: int | None = None, client=None,
 ) -> bool:
     """Record progress and return whether a close-retreat ledger owns this retry.
 
-    Pass a start-of-retreat counter candidate, or None if no melee threat was
-    observed then. Without a start observation, use the result snapshot.
+    A known start threat must match the result. An explicitly absent start
+    threat can seed a completed chase from the result, but not a failed counter.
     """
     _fast_stalls.pop(state, None)
     pos = state.st.get("pos")
@@ -502,13 +652,23 @@ def record_flee_result(
         clear_flee_retry(state)
         return False
     now = time.monotonic()
+    if not (reason or error_code or hurt_interrupted):
+        _stalls.pop(state, None)
+        _oscillations.pop(state, None)
+        _close_stalls.pop(state, None)
+        _melee_failures.pop(state, None)
+        return _record_completed_chase(
+            state, scope, pos, now, candidate=counter_candidate, damage_epoch=damage_epoch, client=client,
+        )
+    if isinstance(counter_candidate, _FleeCandidate):
+        counter_candidate = counter_candidate.threat
     local = _local_flee_stall(start, pos)
     failure_reason = close_flee_failure_reason(reason, error_code)
     close_reason = "贴身受击中断" if hurt_interrupted else failure_reason
     # Count far-retreat text only here, not in the skill's immediate defense path.
     far_stall = not close_reason and reason.startswith(_FAR_STALL_FAILURE)
     if not hurt_interrupted and (reason or error_code):
-        current = flee_threat_candidate(state, client)
+        current = _current_flee_threat(state, client)
         if counter_candidate == _UNOBSERVED_COUNTER_TARGET or counter_candidate == current:
             _record_quiet_flee(state, scope, current, now,
                                state.damage_epoch if damage_epoch is None else damage_epoch, client)

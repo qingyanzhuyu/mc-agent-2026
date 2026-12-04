@@ -312,7 +312,7 @@ class DayShelterYieldTests(unittest.TestCase):
     def test_proactive_food_takes_precedence_during_yield(self):
         planner = self.planner(goals=False)
         self.fail_new_shelter(planner)
-        self.set_status(food=13)
+        self.set_status(food=11)
         self.assertEqual(self.select(planner).name, "gather_food")
 
     def test_same_chunk_second_failure_holds_construction_even_without_a_candidate(self):

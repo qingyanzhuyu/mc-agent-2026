@@ -672,12 +672,14 @@ def _shaped_cell_peak(ex, status, read_site, pos, front, work):
     return peak
 
 
-def plan_shaped_cast(ex, state, start, front, missing, *, cut, fill):
+def plan_shaped_cast(ex, state, start, front, missing, *, frame, cut, fill):
     """Budget reusable blocks on the finished site, including earlier casts in ring order."""
     if not missing:
         return None, 0
-    if max(front) > 0:
-        return None
+    # §4.4 goNear measures to the click's integer corner. Keep the mold on
+    # the negative side and reach it around the frame, never through the future doorway.
+    cast_front = (-abs(front[0]), -abs(front[1]))
+    face_cells = {frame.at(u, 0) for u in range(4)} if cast_front != front else ()
 
     @cache
     def observed(cell):
@@ -694,9 +696,11 @@ def plan_shaped_cast(ex, state, start, front, missing, *, cut, fill):
     side = (front[1], -front[0])
     for depth in range(4):
         for lateral in (3, -3, 4, -4, 2, -2):
-            home = _shift(_shift(start, side, lateral), front, depth)
+            home = _shift(_shift(start, side, lateral), cast_front, depth + (2 if face_cells else 0))
             approaches = (_work_corridor(start, home, axes) for axes in ((0, 2), (2, 0)))
-            approach = next((route for route in approaches if all(map(standable, route))), None)
+            approach = next((route for route in approaches if all(
+                p not in face_cells and standable(p) for p in route
+            )), None)
             if approach is None:
                 continue
             work = []
@@ -707,14 +711,14 @@ def plan_shaped_cast(ex, state, start, front, missing, *, cut, fill):
                 return {"name": OBSIDIAN} if cell in cast else observed(cell)
 
             for pos in missing:
-                step = _work_steps(ex, pos, home, front, standable)
-                if step is None or (need := _shaped_cell_peak(ex, state.st, read, pos, front, step)) is None:
+                step = _work_steps(ex, pos, home, cast_front, standable)
+                if step is None or (need := _shaped_cell_peak(ex, state.st, read, pos, cast_front, step)) is None:
                     break
                 peak = max(peak, need)
                 work.append(step)
                 cast.add(pos)
             else:
-                return (approach, work, front), peak
+                return (approach, work, cast_front), peak
 
 
 def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work, *, resupply=None,

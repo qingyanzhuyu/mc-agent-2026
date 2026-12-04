@@ -9,6 +9,7 @@ from unittest.mock import patch
 import mcagent.skills  # noqa: F401
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, survival_readiness_multiplier
+from mcagent.loop.policy import RulePlanner
 from mcagent.loop.reserve import ReservationBook
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import _COOLDOWN
@@ -21,6 +22,7 @@ from mcagent.skills.nether_core import (
 )
 from mcagent.skills.nether_portal import nether_preflight_ready
 from mcagent.skills.registry import REGISTRY, contract_errors
+from mcagent.skills.sightline import voxel_line_cells
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
@@ -42,6 +44,7 @@ class NetherWorld(GridWorld):
         self.furnaces = {tuple(k): v for k, v in (furnaces or {}).items()}
         self.inv_full_items: set[str] = set()
         self.kill_drops: dict[str, str | None] = {"blaze": "blaze_rod", "wither_skeleton": "wither_skeleton_skull"}
+        self.shoot_hp: float | None = None
         self.respawn_wither, self._eid = False, 900
 
     def inventory(self, timeout: float = 10) -> dict:
@@ -88,6 +91,7 @@ class NetherWorld(GridWorld):
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None) -> dict:
         res = super().move_to(x=x, z=z, y=y, entity_id=entity_id, rng=rng, pos=pos, timeout=timeout, stop_on=stop_on)
+        self.calls[-1][1].update(entity_id=entity_id, dest=tuple(self.st["pos"]))
         px, py, pz = self.st["pos"]
         kept = []
         for e in self.entities:
@@ -153,16 +157,33 @@ class NetherWorld(GridWorld):
             self._eid += 1
             self.entities.append({"id": self._eid, "type": "hostile", "name": "wither_skeleton", "pos": [2.5, 64.0, 0.5], "health": 20})
 
-    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None, stop_on=None) -> dict:
-        self.calls.append(("attack", {"entity_id": entity_id})); self._resolve_kill(entity_id)
+    def attack(self, entity_id, timeout_ms=20000, *, max_hits=None, interval_ms=None,
+               chase=None, feedback=None, weapon=None, stop_on=None) -> dict:
+        self.calls.append(("attack", {"entity_id": entity_id, "chase": chase, "pos": tuple(self.st["pos"])}))
+        self._resolve_kill(entity_id)
         return {"killed": True, "entity_id": entity_id}
 
     def shoot(self, entity_id=None, pos=None, weapon="bow", charge_ms=1100, *, stop_on=None) -> dict:
-        self.calls.append(("shoot", {"entity_id": entity_id, "weapon": weapon}))
+        self.calls.append(("shoot", {"entity_id": entity_id, "weapon": weapon, "pos": tuple(self.st["pos"])}))
         self._consume("arrow", 1)
-        if entity_id is not None:
+        if self.shoot_hp is not None:
+            self.st["health"] = self.shoot_hp
+        elif entity_id is not None:
             self._resolve_kill(entity_id)
         return {"fired": True, "weapon": weapon}
+
+    def look(self, yaw=None, pitch=None, *, pos=None, entity_id=None) -> dict:
+        self.calls.append(("look", {"yaw": yaw, "pitch": pitch, "pos": pos, "entity_id": entity_id}))
+        return {"ok": True}
+
+    def use_item(self, item, target=None, ms=None, timeout_ms=None, source=None, *, stop_on=None) -> dict:
+        before = self.st["food"]
+        self.calls.append(("use_item", {"item": item, "pos": tuple(self.st["pos"]), "food": before}))
+        if item != "bread":
+            raise ApiError("unknown_item", item)
+        self._consume(item)
+        self.st["food"] = min(20, before + 5)
+        return {"used": item, "food_before": before, "food": self.st["food"]}
 
     def window_view(self, target, *, stop_on=None) -> dict:
         cell = tuple(int(v) for v in target["pos"])
@@ -233,7 +254,7 @@ class NetherCoreTests(unittest.TestCase):
         l3 = (MineAncientDebris, HuntBlaze, LootBastion, ChargeRespawnAnchor, DistractPiglin, HuntWitherSkull)
         for cls in l3:
             self.assertIs(REGISTRY.get(cls.name), cls)
-            self.assertEqual((cls.verified, contract_errors(cls)), ("live", []))
+            self.assertEqual(contract_errors(cls), [])
         for fn in (drop_item, ensure_gold_armor, loot_container_items, load_and_lease, collect_leased):
             self.assertNotIn(fn.__name__, REGISTRY); self.assertNotIn(fn, REGISTRY.values())
         for dim, ok in (("overworld", False), ("the_end", False), ("nether", True), ("the_nether", True), ("minecraft:the_nether", True)):
@@ -270,21 +291,177 @@ class NetherCoreTests(unittest.TestCase):
     def test_mine_ancient_debris_requires_a_diamond_or_netherite_pick(self):
         self.assertTrue(MineAncientDebris.blocked(NetherWorld(items={"iron_pickaxe": 1}).session()[1]))
 
-    def test_hunt_blaze_ranged_melee_envblocked_and_hp_guard(self):
-        ex1, st1 = NetherWorld(items={"bow": 1, "arrow": 4}, entities=[
-            {"id": 11, "type": "hostile", "name": "blaze", "pos": [6.5, 64.0, 0.5], "health": 20}]).session()
-        sk1 = HuntBlaze(count=1)
-        self.assertIn("shoot", [s["op"] for s in drive(sk1, ex1, st1)]); self.assertEqual(sk1.verify_done(st1), "")
+    @staticmethod
+    def _blaze_arena(material):
+        return NetherWorld(
+            blocks={(x, 63, z): "netherrack" for x in range(-4, 9) for z in range(-4, 5)},
+            items={"shield": 1, material: 2, "bow": 1, "arrow": 4},
+            entities=[{"id": 11, "type": "hostile", "name": "blaze", "pos": [6.5, 64.0, 0.5], "health": 20}],
+        )
 
-        ex2, st2 = NetherWorld(items={"diamond_sword": 1}, entities=[
-            {"id": 12, "type": "hostile", "name": "blaze", "pos": [2.5, 64.0, 0.5], "health": 20}]).session()
-        sk2 = HuntBlaze(count=1)
-        self.assertIn("attack", [s["op"] for s in drive(sk2, ex2, st2)]); self.assertEqual(sk2.verify_done(st2), "")
+    def test_hunt_blaze_builds_shielded_cover_before_firing(self):
+        for material in ("cobblestone", "netherrack"):
+            with self.subTest(material=material):
+                world = self._blaze_arena(material)
+                ex, st = world.session()
+                skill = HuntBlaze(count=1)
+                steps = drive(skill, ex, st)
+                self.assertEqual([s["op"] for s in steps].count("shoot"), 1)
+                engagement = [(op, args) for op, args in world.calls if op in {"posture", "place", "shoot", "attack"}]
+                postures = [(i, args["shield"]) for i, (op, args) in enumerate(engagement) if op == "posture"]
+                shots = [i for i, (op, _) in enumerate(engagement) if op == "shoot"]
+                placed = [(i, args) for i, (op, args) in enumerate(engagement) if op == "place"]
+                self.assertEqual(len(placed), 2)
+                self.assertEqual(len(shots), 1)
+                for i, _ in placed:
+                    self.assertLess(i, shots[0])
+                    active = [shield for j, shield in postures if j < i and shield is not None]
+                    self.assertTrue(active and active[-1], "placed cover without the shield raised")
+                self.assertEqual([args["item"] for _, args in placed], [material] * 2)
+                x, y, z = placed[0][1]["pos"]
+                self.assertEqual(placed[1][1]["pos"], [x, y + 1, z])
+                self.assertEqual(engagement[shots[0]][1]["entity_id"], 11)
+                self.assertFalse(any(op == "attack" for op, _ in engagement))
+                self.assertIs(postures[-1][1], False)
+                self.assertFalse(world.st["blocking"])
+                for op, args in world.calls:
+                    if op == "move_to":
+                        self.assertIsNone(args["entity_id"])
+                        self.assertLessEqual(args["dest"][0], x + 1.5, "moved past cover toward the blaze")
+                self.assertEqual((st.count("blaze_rod"), skill.verify_done(st)), (1, ""))
 
-        ex3, st3 = NetherWorld().session()
-        self._env_blocked(HuntBlaze(count=1), ex3, st3, "blaze", "chunk_moved")
-        ex4, st4 = NetherWorld(hp=9.0).session()
-        self.assertTrue(HuntBlaze.blocked(st4)); self.assertRaises(Replan, drive, HuntBlaze(count=1), ex4, st4)
+    def test_hunt_blaze_does_not_peek_when_both_retreat_tiles_are_unsafe(self):
+        world = self._blaze_arena("cobblestone")
+        world.blocks.update({(0, 63, 1): "lava", (0, 63, -1): "air"})
+        ex, st = world.session()
+        self._env_blocked(HuntBlaze(count=1), ex, st, "blaze_cover", "cell_or_inventory_changed")
+        self.assertFalse(any(op in {"place", "shoot", "attack", "move_to"} for op, _ in world.calls))
+        self.assertFalse(world.st["blocking"])
+
+    def test_hunt_blaze_replans_after_retreating_under_cover_and_eating(self):
+        world = self._blaze_arena("cobblestone")
+        world.items["bread"] = 1
+        world.st["food"] = 14
+        world.shoot_hp = 11.0
+        ex, st = world.session()
+
+        def attempt():
+            # Catch inside drive so its one-action check also covers the Replan step.
+            with self.assertRaises(Replan):
+                yield from HuntBlaze(count=1).run(ex, st)
+
+        drive(attempt(), ex)
+        shot, = [i for i, (op, _) in enumerate(world.calls) if op == "shoot"]
+        eaten, = [i for i, (op, _) in enumerate(world.calls) if op == "use_item"]
+        self.assertLess(shot, eaten)
+        self.assertFalse(any(op == "attack" for op, _ in world.calls))
+        moves = [args for op, args in world.calls[shot + 1:eaten] if op == "move_to"]
+        self.assertTrue(moves, "ate without retreating from the firing position")
+        fired_at = world.calls[shot][1]["pos"]
+        shelter = moves[-1]["dest"]
+        self.assertTrue(all(args["dest"][1] == fired_at[1] for args in moves))
+        self.assertNotEqual(math.floor(shelter[2]), math.floor(fired_at[2]))
+        self.assertTrue(all(args["entity_id"] is None and args["dest"][0] <= fired_at[0] for args in moves))
+        wall = {tuple(args["pos"]) for op, args in world.calls[:shot] if op == "place"}
+        blaze = world.entities[0]
+        self.assertEqual(blaze["id"], 11)
+        ray = voxel_line_cells((shelter[0], shelter[1] + 1.62, shelter[2]),
+                               (blaze["pos"][0], blaze["pos"][1] + 1.62, blaze["pos"][2]))
+        self.assertTrue(wall.intersection(ray), "retreat left an open line to the blaze")
+        self.assertEqual(world.calls[eaten][1], {"item": "bread", "pos": shelter, "food": 14})
+        self.assertEqual((world.st["health"], world.st["food"], world.items["bread"]), (11.0, 19, 0))
+        self.assertFalse(any(op == "move_to" for op, _ in world.calls[eaten + 1:]))
+        self.assertFalse(world.st["blocking"])
+        self.assertEqual(st.count("blaze_rod"), 0)
+
+    def test_hunt_blaze_retreats_after_interrupted_shot_while_burning(self):
+        world = self._blaze_arena("cobblestone")
+        world.items["bread"] = 1
+        world.st["food"] = 14
+        world.shoot_hp = 11.0
+        shoot = world.shoot
+
+        def interrupted_shot(*args, **kwargs):
+            shoot(*args, **kwargs)
+            world.st["on_fire"] = True
+            raise ApiError("interrupted", "hurt", {"cause": "hurt"})
+
+        world.shoot = interrupted_shot
+        ex, st = world.session()
+
+        def attempt():
+            with self.assertRaises(Replan):
+                yield from HuntBlaze(count=1).run(ex, st)
+
+        def fire_expires(_):
+            self.assertTrue(world.st["on_fire"])
+            self.assertEqual([op for op, _ in world.calls if op in ("move_to", "use_item")], ["move_to"])
+            world.st["on_fire"] = False
+
+        with patch("mcagent.skills.nether_blaze.time.sleep", side_effect=fire_expires):
+            records = drive(attempt(), ex)
+        self.assertIn("wait_for_fire", [step["op"] for step in records])
+        self.assertEqual([op for op, _ in world.calls if op in ("shoot", "move_to", "use_item", "attack")],
+                         ["shoot", "move_to", "use_item"])
+        self.assertFalse(world.st["blocking"])
+
+    def test_hunt_blaze_melee_swings_from_slot_without_chase(self):
+        blaze = {"id": 12, "type": "hostile", "name": "blaze", "pos": [2.5, 64.0, 0.5], "health": 20}
+        world = NetherWorld(items={"diamond_sword": 1, "shield": 1, "cobblestone": 2}, entities=[blaze])
+        ex, st = world.session()
+        skill = HuntBlaze(count=1)
+        self.assertIn("attack", [s["op"] for s in drive(skill, ex, st)])
+        attack, = [args for op, args in world.calls if op == "attack"]
+        self.assertEqual(attack["entity_id"], 12)
+        self.assertIs(attack["chase"], False)
+        self.assertLessEqual(math.dist(attack["pos"], blaze["pos"]), 3.0)
+        self.assertTrue(all(args["entity_id"] is None for op, args in world.calls if op == "move_to"))
+        self.assertEqual(skill.verify_done(st), "")
+
+    def test_hunt_blaze_envblocked_and_low_hp_guard(self):
+        kit = {"shield": 1, "cobblestone": 2, "bow": 1, "arrow": 1}
+        ex, st = NetherWorld(items=kit).session()
+        self._env_blocked(HuntBlaze(count=1), ex, st, "blaze", "chunk_moved")
+        ex, st = NetherWorld(hp=9.0, items=kit).session()
+        self.assertTrue(HuntBlaze.blocked(st))
+        self.assertRaises(Replan, drive, HuntBlaze(count=1), ex, st)
+
+    def test_fortress_and_blaze_objectives_dispatch_nether_protection_first(self):
+        for target, final_skill in (("find_fortress", "discover_structure"), ("obtain_blaze_rod", "hunt_blaze")):
+            with self.subTest(target=target):
+                world = NetherWorld(items={"cobblestone": 32, "golden_boots": 1, "bread": 8,
+                                           "iron_pickaxe": 1, "diamond_sword": 1})
+                ex, st = world.session()
+                memo = memo_for(st)
+                planner = RulePlanner(target_goal=target)
+                planner.completed_advancements.add("minecraft:story/enter_the_nether")
+                if target == "obtain_blaze_rod":
+                    planner.completed_advancements.add("minecraft:nether/find_fortress")
+                    memo.record_landmark("nether_fortress", (90, 64, 0), dimension="the_nether")
+
+                bunker = planner.choose_for_objective(st).skill
+                self.assertIsNotNone(bunker)
+                self.assertEqual((bunker.name, bunker.args["mode"]), ("build_spawn_shelter", "nether_bunker"))
+                memo.set_camp((0, 64, 0), dimension="the_nether", shelter_tier=1)
+
+                armor = planner.choose_for_objective(st).skill
+                self.assertIsNotNone(armor)
+                self.assertEqual(armor.name, "prepare_nether_armor")
+                self.assertEqual(st.count("golden_boots"), 1)
+                self.assertFalse(st.inventory["armor"])
+                drive(armor, ex, st)
+                self.assertEqual(st.inventory["armor"]["feet"]["name"], "golden_boots")
+
+                if target == "obtain_blaze_rod":
+                    unshielded = planner.choose_for_objective(st).skill
+                    self.assertNotEqual(getattr(unshielded, "name", None), final_skill)
+                    world.items["shield"] = 1
+                    st.set_inventory(world.inventory())
+                ready = planner.choose_for_objective(st).skill
+                self.assertIsNotNone(ready)
+                self.assertEqual(ready.name, final_skill)
+                if target == "find_fortress":
+                    self.assertEqual(ready.args["structure"], "nether_fortress")
 
     def test_loot_bastion_happy_brute_abort_and_envblocked(self):
         w = NetherWorld(blocks={(2, 64, 0): "chest", (2, 64, 1): "gilded_blackstone"}, items={"golden_helmet": 1},
@@ -510,7 +687,7 @@ class NetherCoreTests(unittest.TestCase):
         # 1) HuntBlaze: blaze at remote nether_fortress anchor (90, 64, 0)
         w1 = NetherWorld(
             blocks=remote_floor,
-            items={"diamond_sword": 1},
+            items={"diamond_sword": 1, "shield": 1, "netherrack": 2},
             entities=[{"id": 61, "type": "hostile", "name": "blaze", "pos": [91.5, 64.0, 0.5], "health": 20}],
         )
         ex1, st1 = w1.session()

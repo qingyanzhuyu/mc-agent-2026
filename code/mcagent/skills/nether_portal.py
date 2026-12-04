@@ -399,7 +399,7 @@ def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None
             not state.count("water_bucket")
             or not (state.count("lava_bucket") or state.count("bucket")))):
         return None
-    for frame, front, anchors in worksite_candidates(state, start, cast=cast):
+    for frame, front, anchors in worksite_candidates(state, start, cast=cast, allow_all_fronts=open_rear):
         if sources is not None and not any(
                 max(dist(frame.at(u, 0), p) for u in (1, 2)) <= 8 for p in sources):
             continue
@@ -418,10 +418,13 @@ def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None
                 access, peak = site.cast_access, site.mold_peak
                 if open_rear and (site.cut or site.fill):
                     # Replan against the floor and clearance actually prepared.
-                    plan = plan_shaped_cast(ex, state, stand, front, missing, cut=frozenset(), fill=frozenset())
+                    plan = plan_shaped_cast(ex, state, stand, front, missing, frame=frame, cut=frozenset(),
+                                            fill=frozenset())
                     if plan is None:
                         raise Replan("整平后未确认模具、施工台阶和干燥退路")
                     access, peak = plan
+                if access[2] != front:
+                    card_hit("C-1377", "东或南向门位从已核验的负轴侧浇铸，保留原进门方向")
                 if open_rear:
                     card_hit("C-1322", "在距岩浆池八格内的自建场地浇铸" if sources is not None
                              else "从干地工位用桶运岩浆浇铸，不在池岸造框")

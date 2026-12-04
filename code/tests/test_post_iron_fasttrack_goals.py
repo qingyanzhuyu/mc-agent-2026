@@ -487,7 +487,7 @@ class PostIronFastTrackTests(unittest.TestCase):
 
     def test_honey_requires_nearby_nest_outside_both_cooldowns(self):
         goal = "safely_harvest_honey"
-        for nest in (None, (33, 64, 0), (20, 73, 0)):
+        for nest in (None, (49, 64, 0), (20, 77, 0)):
             with self.subTest(nest=nest):
                 state, _ = self.natural_world(goal, nest=nest)
                 self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
@@ -501,6 +501,15 @@ class PostIronFastTrackTests(unittest.TestCase):
             self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
             clock.return_value += 10
             self.assert_natural_rank(goal, state)
+
+    def test_nearby_waxed_copper_bypasses_wax_on_but_not_site_cooldown(self):
+        goal = "wax_off"
+        state, memo = self.natural_world(goal, supplies={"wooden_axe": 1})
+        copper = (40, 64, 0)
+        memo.record_landmark("waxed_copper", copper)
+        self.assert_natural_rank(goal, state)
+        memo.mark_unreachable(copper, category="landmark")
+        self.assertNotIn(goal, {step.root_goal.id for step in self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)})
 
     def test_tadpole_requires_recent_live_entity_not_a_swamp_or_old_sighting(self):
         goal = "tadpole_in_a_bucket"

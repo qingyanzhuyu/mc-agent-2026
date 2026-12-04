@@ -1005,6 +1005,15 @@ def _hay_sources(state, status, memo):
             sorted(villages, key=lambda p: eye_to_block_dist(status, p)))
 
 
+def local_breeding_supply_radius(state, species):
+    """Shortcuts funded by carried hay or one seed, not by distant forage leads."""
+    if species in ("cow", "sheep") and state.count("wheat") < 2 and state.count("hay_block"):
+        return 16
+    if species == "chicken" and state.count(_WHEAT) == 1:
+        return 12
+    return 0
+
+
 def can_feed_species(state, status, species, *, terrain=None):
     """Read-only evidence for dispatch/wake; actions re-observe crops and parents."""
     if _available_feed(state, species):
@@ -1121,6 +1130,10 @@ def _select_animal_pair(ex, state, animals, *, radius=_ANIMAL_RADIUS):
     for sp in species:
         if food := _available_feed(state, sp):
             return sp, paired[sp], food, ()
+    if "chicken" in paired and (local_radius := local_breeding_supply_radius(state, "chicken")):
+        origin = feet_pos(status)
+        if all(math.dist(origin, parent["pos"]) <= local_radius for parent in paired["chicken"]):
+            return "chicken", paired["chicken"], _WHEAT, ()
     crops = None
     for sp in species:
         if _FEEDS[sp][0] == "wheat":
@@ -1514,6 +1527,7 @@ class BreedAnimal(Skill):
                        if any(math.dist(feeding_origin, parent["pos"]) > _ANIMAL_RADIUS for parent in parents)
                        else _ANIMAL_RADIUS)
         if state.count(food) < 2:
+            local_radius = local_breeding_supply_radius(state, species)
             if food == "wheat":
                 if crops:
                     yield from _harvest_mature_wheat(ex, state, candidates=crops)
@@ -1522,8 +1536,14 @@ class BreedAnimal(Skill):
                 ):
                     yield from _unpack_breeding_hay(ex, state)
             elif food == _WHEAT:
+                local = local_radius and all(
+                    math.dist(feeding_origin, parent["pos"]) <= local_radius for parent in parents
+                )
+                if local:
+                    card_hit("C-1390", "近场成对鸡已有一份种子，就地补第二份后喂食")
                 try:
-                    yield from _gather_wheat(ex, state, 2, radius=32, limit=48)
+                    yield from _gather_wheat(ex, state, 2, radius=local_radius if local else 32,
+                                             limit=48)
                 except EnvBlocked as exc:
                     if exc.missing_predicate != "reachable_wheat_seeds":
                         raise

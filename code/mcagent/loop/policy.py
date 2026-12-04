@@ -193,7 +193,7 @@ from .night_mine_work import mine_supply_candidates
 from .night_prep import (
     FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_dawn_departure_scout,
     choose_day_food, choose_food_prep, choose_food_scout, choose_food_survey, choose_hungry_pit_handoff,
-    critical_food_shortage, day_food_handoff_due,
+    critical_food_shortage, day_food_handoff_due, day_food_opportunistic,
     daytime_food_shortage, food_sensitive_departure, try_relocation_skill,
 )
 from .objective_opportunities import (
@@ -250,6 +250,8 @@ _LOW_HP_SHIELD_THRESHOLD = 12.0
 _FIRST_IRON_SURVEY_AFTER = 2
 _FIRST_IRON_RELOCATE_BACKOFF_S = 30.0
 _NIGHT_DIAMOND_IRON_WAIT_S = 12.0
+_NIGHT_RECHECK_WAKE = "night_safety_recheck"
+_NIGHT_RECHECK_S = 4.0
 _SURFACE_IRON_WAIT_S = 25.0
 _IRON_LEASE_WAKE = "iron_lease_ready"
 _IRON_RESERVE_COSTS = {
@@ -366,6 +368,12 @@ class PlanDecision:
         return self.idle_wake_on in (MINE_RETURN_WAKE, _IRON_LEASE_WAKE) or (
             self.skill is not None and self.skill.name == ReturnToSurface.name
         )
+
+
+def _safe_mode_idle(state: State, reason: str) -> PlanDecision:
+    remaining = min(10.0, max(2.0, state.safe_mode_remaining))
+    card_hit("C-1352", "safe_mode 驻留按剩余冷却短期复核")
+    return PlanDecision(None, "idle", reason, idle_wake_on="cooldown", cooldown_remaining_s=remaining)
 
 
 def _mine_retry_decision(retry: MineRetry) -> PlanDecision:
@@ -3505,7 +3513,9 @@ class RulePlanner:
         if (skill := self._try_make("night_shelter", {"emergency_bury": True}, state)) is not None:
             card_hit("C-664", "本夜确认死亡且无甲无可用镐，派发紧急速埋避险")
             return PlanDecision(skill, "rule", "夜死重生无甲无镐，优先紧急避险", objective_deferred=True)
-        return PlanDecision(None, "idle", "夜死重生等待可用避险条件，不派露天作业", objective_deferred=True)
+        card_hit("C-1352", "夜死重生暂无可用避难技能，四秒后复核")
+        return PlanDecision(None, "idle", "夜死重生等待可用避险条件，不派露天作业", objective_deferred=True,
+                            idle_wake_on=_NIGHT_RECHECK_WAKE, cooldown_remaining_s=_NIGHT_RECHECK_S)
 
     @staticmethod
     def _corpse_recovery_decision(state: State, corpse: Skill) -> PlanDecision:
@@ -3677,15 +3687,17 @@ class RulePlanner:
             if not self.target_goal and is_night_shelter_window(st):
                 if (reason := _night_shelter_reason(state)) is not None:
                     if (decision := self._night_surface_guard(state, st, reason)) is not None:
-                        return decision
+                        if decision.skill is not None or decision.safety_escape:
+                            return decision
+                        return _safe_mode_idle(state, decision.reason)
                 return (self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
-                        or PlanDecision(None, "idle", "safe_mode 夜间避险驻留"))
+                        or _safe_mode_idle(state, "safe_mode 夜间避险驻留"))
             for item in ("stone_sword", "stone_pickaxe", "wooden_pickaxe"):
                 if state.count(item) < 1 and can_afford_gear(state, item, assume_no_table=True):
                     c = self._try_make("craft_gear", {"item": item}, state)
                     if c is not None:
                         return PlanDecision(c, "rule", f"safe_mode 期间原地合成 {item}")
-            return PlanDecision(None, "idle", f"safe_mode 避险驻留中（剩 {state.safe_mode_remaining:.0f}s）")
+            return _safe_mode_idle(state, f"safe_mode 避险驻留中（剩 {state.safe_mode_remaining:.0f}s）")
 
         if not urgent and not underground:
             migration = choose_barren_migration(self, state, opening=not self.target_goal or self._autonomous_target)
@@ -3826,9 +3838,9 @@ class RulePlanner:
             deferred.discard("obtain_armor")
         if portal_frame_supplied(state):
             deferred.discard("enter_the_nether")  # A looted frame and igniter do not require a first pick.
-        if "summon_iron_golem" in deferred and golem_opportunity_ready(state, self.completed_advancements):
+        if "summon_iron_golem" in deferred and golem_opportunity_ready(state):
             deferred.remove("summon_iron_golem")
-            card_hit("C-644", "已有钻石证据且材料齐备，首镐门不拦铁傀儡")
+            card_hit("C-1390", "铁傀儡物资齐备且站位安全，不等首把铁镐")
         return deferred
 
     def _has_first_iron(self, state: State) -> bool:
@@ -4417,6 +4429,7 @@ class RulePlanner:
                 and (food <= 17.0 or hp < 18.0 or (has_sword and not (self._hub_suspensions and not self._rank(state))))
             ))
             and not daytime_food_shortage(state, st, force_wide=self._food_search.needs_wide_search(state))
+            and not day_food_opportunistic(state, st)
             and (eff_restore := effective_food_restore(state)) < FOOD_RESERVE_LOW_WATER
         ):
             if defer_food:
@@ -4446,6 +4459,7 @@ class RulePlanner:
                     return PlanDecision(gf_cook, "rule", "有可用熔炉或就地造炉材料，仅烹煮食物(不狩猎)")
                 card_hit("C-584", "井下血量与饱食充足，推迟仅烹煮，不为生肉返表")
         if (not self.target_goal and "gather_food" in self.registry
+                and not day_food_opportunistic(state, st)
                 and (stock := self._ready_restricted_work(GatherFood.for_surface_stock(), state)) is not None):
             card_hit("C-1343", "原 C-1316：白天用可确认食源补足十份熟食")
             return PlanDecision(stock, "rule", "补齐十份随身熟食")
@@ -5134,7 +5148,7 @@ class RulePlanner:
             return PlanDecision(shelter, "rule", "夜间险情，先就地避难")
         card_hit("C-1340", "夜间停步时带四秒复检期限，不无期限驻留")
         return PlanDecision(None, "idle", wait_reason, objective_deferred=True,
-                            cooldown_remaining_s=4.0, idle_wake_on="day")
+                            cooldown_remaining_s=_NIGHT_RECHECK_S, idle_wake_on="day")
 
     def _night_surface_guard(self, state: State, st: Mapping[str, Any], reason: str) -> Optional[PlanDecision]:
         if not state.is_in_sealed_shelter() and (ocean := self._choose_ocean_departure(state)) is not None:
@@ -6742,7 +6756,7 @@ class CampaignPlanner:
             self._last_selected_goal_id = None
             return escape
         if state.in_safe_mode:
-            return PlanDecision(None, "idle", f"safe_mode 冷却中（{state.safe_mode_remaining:.0f}s）")
+            return _safe_mode_idle(state, f"safe_mode 冷却中（{state.safe_mode_remaining:.0f}s）")
         if getattr(state, "safety_intent", None) and "emergency_escape" in self.registry:
             esc = self.rules._choose_safety_escape(state)
             if esc is not None:
@@ -6823,6 +6837,9 @@ class CampaignPlanner:
             return choice
         st = self._pre_mine_surface_status(state, choice.skill)
         if st is None:
+            return choice
+        if day_food_opportunistic(state, st):
+            card_hit("C-1380", "白天血食足，保留原作业，不为行前食物底仓盲搜")
             return choice
         food = float(st.get("food", 20))
         hp = float(st.get("health", 20))
@@ -6990,7 +7007,7 @@ class CampaignPlanner:
         recovery_hold = wake in HEALTH_RECOVERY_WAKES
         if (self.mode != "campaign" or self.target_goal or idle.skill is not None or idle.safety_escape
                 or idle.stop_episode or not (recovery_hold or wake in
-                (None, "day", MINE_RETURN_WAKE, MINE_RETRY_WAKE, ROUTINE_EXPLORE_WAKE))):
+                (None, "day", "cooldown", MINE_RETURN_WAKE, MINE_RETRY_WAKE, ROUTINE_EXPLORE_WAKE))):
             return None
         if immediate and wake is not None:
             return None  # Explicit safety, day and mine holds retain their own wake/filler logic.
@@ -7038,7 +7055,10 @@ class CampaignPlanner:
             objective = choice.objective
             if held.intersection((choice.goal_work_for, self._last_selected_goal_id,
                                   getattr(objective, "goal_id", None), choice.skill.goal)):
-                return PlanDecision(None, "idle", "同因回环目标暂挂起")
+                self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+                card_hit("C-1352", "回环目标解绑，短冷却期间允许安全填充")
+                return PlanDecision(None, "idle", "同因回环目标暂挂起", objective_deferred=True,
+                                    idle_wake_on="cooldown", cooldown_remaining_s=10.0)
         if choice.skill is None and (choice.objective or choice.objective_trigger
                                      or (self.scheduler and self.scheduler.has_pending())):
             if (filler := self._choose_idle_filler(state, choice, immediate=True)) is not None:

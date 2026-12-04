@@ -84,6 +84,8 @@ class FoodSearchBudget:
         if isinstance(skill, GatherFood) and skill.wide_search:
             self.preempted_wide_scope = None
             return
+        if isinstance(skill, GatherFood) and skill.local_search:
+            return  # A missed opportunistic top-up does not call for a wider search.
         if skill.attempted_scope != GatherFood.goal:
             return
         if not missing_food:
@@ -180,11 +182,36 @@ def try_relocation_skill(rules, state, name, args):
     return rules._try_make(name, args, state, on_blocked=blocked)
 
 
-def daytime_food_shortage(state, st, *, force_wide=False) -> bool:
+def day_food_opportunistic(state, st) -> bool:
+    return state.hp >= 18 and 12 <= float(st.get("food", 20)) < 18
+
+
+def _daytime_food_window(state, st, *, force_wide) -> bool:
     return (state.world_scope()[0] == "overworld" and is_daytime(state) is True
             and not is_night_shelter_window(st) and not state.in_safe_mode
             and float(st.get("food", 20)) < 18
             and (state.hp >= 6 or force_wide or recent_hungry_pit_exit(state)))
+
+
+def daytime_food_shortage(state, st, *, force_wide=False) -> bool:
+    from .starter_skills import best_food
+
+    return _daytime_food_window(state, st, force_wide=force_wide) and (
+        not day_food_opportunistic(state, st)
+        or (not state.inventory_dirty and best_food(state) is not None)
+        or _day_food_seen(state, st)
+    )
+
+
+def _day_food_seen(state, st) -> bool:
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return False
+    if _nearby_food_seen(state, origin, allow_landmarks=False):
+        return True
+    card_hit("C-1380", "白天血量至少 18、饱食 12 至 17 且未实见食源，跳过盲搜")
+    return False
 
 
 def day_food_handoff_due(rules, state, st) -> bool:
@@ -215,23 +242,30 @@ def choose_day_food(rules, state, st):
     from .policy import PlanDecision, _is_urgent_escape_hazard
 
     force_wide = rules._food_search.needs_wide_search(state)
-    if (not daytime_food_shortage(state, st, force_wide=force_wide) or state.inventory_dirty
+    if (not _daytime_food_window(state, st, force_wide=force_wide) or state.inventory_dirty
             or state.is_in_sealed_shelter() or is_underground(state) or state.active_escape_intent
             or state.get_in_wall() is not None):
         return None
+    opportunistic = day_food_opportunistic(state, st)
     if not food_hunt_stance_ready(st):
-        return _choose_food_water_surface(rules, state, st)
+        return None if opportunistic else _choose_food_water_surface(rules, state, st)
     if _is_urgent_escape_hazard(state):
         return None
     if (eat := rules._try_make("eat_food", {}, state)) is not None:
         card_hit("C-969", "白天饱食不足 18，先吃随身食物")
         return PlanDecision(eat, "rule", "白天先吃到回血饱食线", objective_deferred=True)
+    if opportunistic and not _day_food_seen(state, st):
+        return None
     low_hp = state.hp < 6
     if (safe_for_night_work(state, st, clear_dist=12, min_hp=0 if low_hp else 6)
             and not rules.brake_blocks(GatherFood.name, state) and not GatherFood.blocked(state)):
         resume = rules._food_search.preempted_wide_scope == state.world_scope()
-        candidate = GatherFood.for_wide_search(allow_low_hp=low_hp, resume=resume)
+        candidate = (GatherFood.for_local_search() if opportunistic
+                     else GatherFood.for_wide_search(allow_low_hp=low_hp, resume=resume))
         if (gather := rules._ready_restricted_work(candidate, state)) is not None:
+            if opportunistic:
+                card_hit("C-1380", "白天血食足且实见食源，仅派近场补粮")
+                return PlanDecision(gather, "rule", "白天顺手获取近场食物", objective_deferred=True)
             if resume:
                 card_hit("C-969", "脱险后复扫刚见到的活食源，跳过旧地标")
             elif force_wide:
@@ -241,6 +275,8 @@ def choose_day_food(rules, state, st):
             else:
                 card_hit("C-969", "白天饱食不足 18，先派发宽域补粮")
             return PlanDecision(gather, "rule", "白天优先补粮至回血饱食线", objective_deferred=True)
+    if opportunistic:
+        return None  # No speculative hunting or relocation for a top-up.
     zombie = st.get("nearest_hostile") or {}
     distance = zombie.get("dist")
     if (str(zombie.get("name", "")).removeprefix("minecraft:") == "zombie"
@@ -355,7 +391,7 @@ def choose_critical_food(rules, state):
                         blocked_goal_id="gather_food", cooldown_remaining_s=FOOD_RECHECK_S)
 
 
-def _nearby_food_seen(state, origin) -> bool:
+def _nearby_food_seen(state, origin, *, allow_landmarks=True) -> bool:
     if local_food_seen(state, origin):
         return True
     for scan in state.recent_entity_observations(after=-inf):
@@ -370,6 +406,8 @@ def _nearby_food_seen(state, origin) -> bool:
         ("hay_block", "sweet_berry_bush"), dimension=dim, origin=origin, radius=_STATIC_FOOD_RADIUS, after=-inf,
     )):
         return True
+    if not allow_landmarks:
+        return False
     memo = memo_for(state)
     return any(
         dist(origin, pos) <= FOOD_SOURCE_SCAN_RADIUS
@@ -411,6 +449,7 @@ def choose_food_prep(rules, state, st, *, dusk: bool, critical=False, departing=
             return PlanDecision(cook, "rule", reason, objective_deferred=True)
 
     if (not is_night_shelter_window(st) and (dusk or is_daytime(state) is True)
+            and (dusk or not day_food_opportunistic(state, st))
             and (critical or reserve < FOOD_RESERVE_LOW_WATER and (
                 departing or (local_food_seen(state, origin, stable_only=True) if stable_only else _nearby_food_seen(state, origin))
             ))):

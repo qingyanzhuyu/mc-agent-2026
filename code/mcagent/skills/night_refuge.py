@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import math
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan, is_mine_night_window
+from ..runtime import Replan, State, is_mine_night_window
 from .base import failure, rec
 from .camp_plan import is_protected_cell
 from .items import bare, is_open_air_block
@@ -14,9 +15,14 @@ from .mine_return import _dry_reentry_cells, checkpoint_iron_route, iron_reentry
 from .mine_shaft import shaft_entry_cooling
 from .mining import SOLID_SUPPORT
 from .mining_terrain import mining_blocks
-from .sightline import block_cell
+from .sightline import Cell, block_cell
 from .surface_return import remember_underground
 from .world_memo import memo_for
+
+
+_MINE_REFUGE_BACKOFF_S = 120.0
+_MineRefugeKey = tuple[tuple[str, int, int], Cell]
+_MINE_REFUGE_MISSES: WeakKeyDictionary[State, dict[_MineRefugeKey, float]] = WeakKeyDictionary()
 
 
 def _seal_refuge_stair(ex, state, st, landing, rear, live_stance):
@@ -55,7 +61,8 @@ def _seal_refuge_stair(ex, state, st, landing, rear, live_stance):
 
 
 def mine_refuge_route(state, st, *, radius=48):
-    if state.world_scope()[0] != "overworld" or not iron_reentry_stance_safe(st):
+    scope = state.world_scope()
+    if scope[0] != "overworld" or not iron_reentry_stance_safe(st):
         return ()
     shaft = memo_for(state).get_mine_shaft(dimension="overworld")
     if not shaft or shaft["entry"][1] - shaft["lowest_y"] < 2:
@@ -64,15 +71,19 @@ def mine_refuge_route(state, st, *, radius=48):
     if (math.dist(st["pos"], (entry[0] + 0.5, entry[1], entry[2] + 0.5)) > radius
             or shaft_entry_cooling(state, entry, dimension="overworld")):
         return ()
+    misses = _MINE_REFUGE_MISSES.get(state)
+    if misses and (until := misses.get((scope, entry))) is not None and monotonic() < until:
+        return ()
     # Checkpoint geometry (including old straight shafts) is a proposal, not live terrain.
     route = checkpoint_iron_route(shaft)[:9]
     return route if route and route[-1][1] <= entry[1] - 2 else ()
 
 
 def retreat_to_mine(ex, state, st):
+    scope = state.world_scope()
     if not (route := mine_refuge_route(state, st)):
         return False
-    scope, epoch, hurt_at = state.world_scope(), ex._preempt_epoch, state.last_hurt_at
+    epoch, hurt_at = ex._preempt_epoch, state.last_hurt_at
     hp = state.hp
     entry = route[0]
     here = block_cell(st["pos"])
@@ -99,6 +110,13 @@ def retreat_to_mine(ex, state, st):
             end = i
             break
     if end is None:
+        now = monotonic()
+        misses = _MINE_REFUGE_MISSES.get(state)
+        active = {key: until for key, until in misses.items()
+                  if key[0] == scope and until > now} if misses else {}
+        active[scope, entry] = now + _MINE_REFUGE_BACKOFF_S
+        _MINE_REFUGE_MISSES[state] = active
+        card_hit("C-1389", "矿梯未确认连续干路与顶板，按井口退避 120 秒")
         return False
 
     check_stance(state.refresh_status(ex.client, max_age_s=0), here)
