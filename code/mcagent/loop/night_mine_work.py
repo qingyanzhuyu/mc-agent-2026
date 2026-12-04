@@ -1,9 +1,7 @@
 """Order mining supplies by unresolved scoring goals, without expanding surface tasks."""
 from ..skills.mine_shelter import KIND as MINE_SHELTER
 from ..skills.night_mine_branch import NightMineBranch
-from ..skills.t2_overworld import SummonIronGolem
 from ..skills.t4_quick_exploits import _crafter_plan
-from ..skills.world_memo import memo_for
 from .goals import is_goal_achieved, is_goal_stopped_out
 
 _MATERIAL = 'night_mine_materials'
@@ -49,11 +47,6 @@ def mine_supply_candidates(rules, state, shelter):
         needed = 4 * (not state.count('compass')) + (not state.count('lodestone'))
         if ingots + raw < needed:
             yield 'use_lodestone', _BRANCH, {'item': 'raw_iron'}
-    if _pending(rules, state, 'summon_iron_golem'):
-        pumpkin = (state.count('carved_pumpkin') or state.count('pumpkin')
-                   or next(iter(SummonIronGolem._pumpkin_targets(state, memo_for(state))), None))
-        if pumpkin and SummonIronGolem._surplus_ingots(state) + raw < 0:
-            yield 'summon_iron_golem', _BRANCH, {'item': 'raw_iron'}
     if ((lava or obsidian or enchant) and sum(state.count(item) for item in _BUCKETS) == 1
             and ingots + raw < 3):
         yield 'lava_bucket' if lava else 'form_obsidian' if obsidian else 'enchant_item', _BRANCH, {'item': 'raw_iron'}

@@ -177,6 +177,35 @@ class CombatShieldAndCooldownTests(unittest.TestCase):
                 self.assertFalse(world.st["blocking"])
                 world.assert_exhausted()
 
+    def test_deflect_rechecks_knockback_that_arrives_while_reading_progress(self):
+        for preempted in (False, True):
+            with self.subTest(preempted=preempted):
+                world = CombatWorld({"shield": 1}, entities=[mob()], offhand="shield")
+                ex, state = world.session()
+
+                def delayed_knockback(w, **_):
+                    w.st.update(pos=[-1.0, 64.0, -0.5], health=18)
+                    if preempted:
+                        ex._preempt_epoch += 1
+                    return {"ready": True, "advancements": []}
+
+                world.queue("advancements", {"ready": True, "advancements": []}, delayed_knockback)
+                world.shield_pulse()
+                if preempted:
+                    with self.assertRaisesRegex(Replan, "抢占"):
+                        drive(DeflectSkeletonArrow(), ex, state)
+                    self.assertEqual(ex.acts, ["use_item"])
+                else:
+                    world.queue("advancements", {"ready": True, "advancements": [
+                        {"id": DEFLECT, "status": "completed"},
+                    ]})
+                    world.shield_pulse()
+                    steps = drive(DeflectSkeletonArrow(), ex, state)
+                    self.assertEqual(ex.acts, ["use_item", "use_item"])
+                    self.assertEqual(progress_records(steps), [{DEFLECT: False}, {DEFLECT: True}])
+                self.assertFalse(world.st["blocking"])
+                world.assert_exhausted()
+
     def test_deflect_withdraws_on_cumulative_knockback_low_health_fall_or_flank(self):
         for change, reason in (
             ("drift", "2.5"), ("health", "生命"), ("fall", "站位"),

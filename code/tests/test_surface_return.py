@@ -7,12 +7,13 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills import mine_return, surface_return
+from mcagent.skills import mine_exit_steps as steps, mine_return, surface_return
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.survival_farm import PlantSeed
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
+from tests.test_underground_surface_return_gate import CutPillarWorld
 
 
 EXIT = (-0.5, 63, 0.5)
@@ -287,6 +288,73 @@ class SurfaceReturnThreatTest(unittest.TestCase):
                     drive(surface_return.ReturnToSurface(), ex, state)
                 self.assertIsNone(surface_return.landing_retry_remaining(state))
                 self.assertEqual(surface_return.ReturnToSurface.blocked(state), "")
+
+
+class ShallowCutPillarReturnTest(unittest.TestCase):
+    @staticmethod
+    def world_at_rise(rise):
+        world = CutPillarWorld(stock=16)
+        start_y = 59
+        rim_y = start_y + rise
+        world.st["pos"] = [0.5, start_y, 0.5]
+        world.rest_y = start_y
+        world.blocks = {(0, start_y - 1, 0): "stone"}
+        for x, z in ((0, 0), *steps.CARDINALS):
+            bottom = start_y + 2 if x == z == 0 else start_y
+            for y in range(bottom, rim_y):
+                world.blocks[x, y, z] = "grass_block" if y == rim_y - 1 else "dirt"
+        world.edges = {((0.5, rim_y, 0.5), (1.5, rim_y, 0.5))}
+        return world
+
+    def test_breaks_through_shallow_soil_to_open_sky(self):
+        for rise in (3, 4, 5):
+            with self.subTest(rise=rise):
+                world = self.world_at_rise(rise)
+                ex, state = world.session()
+                surface_return.remember_underground(state)
+                rim_y = 59 + rise
+
+                records = drive(surface_return.ReturnToSurface(), ex, state)
+
+                self.assertEqual(world.cuts, [(0, y, 0) for y in range(61, rim_y)])
+                self.assertEqual(world.placed, [("cobblestone", (0, y, 0)) for y in range(59, rim_y)])
+                self.assertEqual(records[-1]["op"], "surface_confirmed")
+                self.assertEqual(surface_return.confirmed_surface(state), (1, rim_y, 0))
+
+    def test_shallow_soil_landing_requires_sky_evidence(self):
+        origin = (0, 59, 0)
+        for evidence in ("not checked", "roofed", "unknown"):
+            with self.subTest(evidence=evidence):
+                world = self.world_at_rise(4)
+                for x, z in steps.CARDINALS:
+                    if evidence == "roofed":
+                        world.blocks[x, 75, z] = "stone"
+                    elif evidence == "unknown":
+                        world.blocks[x, 75, z] = None
+                ex, state = world.session()
+                sky_open = None if evidence == "not checked" else lambda air: surface_return._open_cap_sky(ex, air)
+
+                plans = list(steps.cut_pillar_landings(
+                    ex, origin, 5, steps.pick_stock(state), state=state, sky_open=sky_open))
+
+                self.assertEqual(plans, [])
+
+    def test_known_shallow_landing_is_rechecked_before_selection(self):
+        world = self.world_at_rise(4)
+        ex, state = world.session()
+        origin, known = (0, 59, 0), (1, 63, 0)
+        open_sky = surface_return._open_cap_sky
+
+        def roof_after_probe(executor, air, *, force):
+            clear = open_sky(executor, air, force=force)
+            if clear and air == known:
+                for x, z in steps.CARDINALS:
+                    world.blocks[x, 75, z] = "stone"
+            return clear
+
+        with patch.object(surface_return, "_open_cap_sky", side_effect=roof_after_probe):
+            self.assertIsNone(surface_return._cut_pillar_exit(
+                ex, state, origin, 5, steps.pick_stock(state), {known}))
 
 
 class SurfaceReturnHandoffTest(unittest.TestCase):

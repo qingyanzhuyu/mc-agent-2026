@@ -25,7 +25,7 @@ from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
 from ..skills.brake_remedies import RemedyCondition
-from ..skills.camp_access import restart_deposit_site, withdraw_targets
+from ..skills.camp_access import restart_deposit_site, withdraw_requests, withdraw_targets
 from ..skills.camp_base import NETHER_BACKUP_MODE
 from ..skills.camp_field import FIELD_STASH_MODE, field_work_blocker, inventory_full_recent, inventory_pressure
 from ..skills.combat import HuntMob, HuntStanceBlocked
@@ -40,7 +40,7 @@ from ..skills.diamond import (
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.escape import (
     CoveredWaterRetreat, covered_water_recovery_pending, open_water_shore_available, open_water_surface_cooling,
-    passive_douse_deferred, shore_flee_deferred,
+    passive_douse_deferred, review_in_wall_retry, shore_flee_deferred,
 )
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import FurnaceLease, best_fuel_for
@@ -70,6 +70,7 @@ from ..skills.nether_portal import (
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
 from ..skills.night_mine_branch import NEARBY_BRANCH_ORE
+from ..skills.barren_migration import RelocateBarrenArea
 from ..skills.night_shelter import (
     BURY_MODE, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
     DEEP_MINE_WORK_CLEARANCE, deep_sealed_mine,
@@ -132,15 +133,17 @@ from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
 from . import brake_ledger
+from .canopy_recovery import choose_night_canopy_descent, reopen_shelter_after_canopy_descent
 from .idle_filler import FILLER_MIN_COOLDOWN_S, HEALTH_RECOVERY_WAKES, choose_idle_work
 from .bed_dispatch import (
     BedWindowPause, SleepWait, choose_bed_priority, choose_sleep_priority, choose_spawn_bed_priority,
 )
+from .chest_supply import material_requests, smelting_requests, wood_requests
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, REINFORCE_IRON_ARMOR, SMALL_GOALS,
     POST_IRON_CORE_GOALS, diamond_milestone_reached, underground_side_work,
-    diamond_departure_supply,
+    diamond_departure_supply, golem_opportunity_ready,
     diamond_push_ready, diamond_survival_ready, iron_armor_earned, iron_armor_upgrade, is_protection_upgrade,
     next_core_gear_upgrade,
 )
@@ -185,7 +188,7 @@ from .starter_skills import (
     starter_pick_wood_ready,
 )
 from .wood_canopy import CanopyLogRouteBlocked
-from .wood_migration import can_swim, water_entry_locked, wooded_radar
+from .wood_migration import can_swim, choose_barren_migration, record_barren_failure, water_entry_locked, wooded_radar
 
 if TYPE_CHECKING:
     from .strategy import StrategyOrchestrator
@@ -253,7 +256,7 @@ _SURFACE_SKILLS = frozenset({
     "gather_wood", "scout_island", "survey_island", "gather_food", "plant_seed", "breed_animal",
     "build_spawn_shelter", "night_shelter", "sleep_in_bed", "manage_camp_chest", "catch_fish",
     "tame_animal", "harvest_honey_wax", "trade_villager",
-    DepartOceanSpawn.name,
+    DepartOceanSpawn.name, RelocateBarrenArea.name,
 })
 _OUTWARD_EXPLORATION = frozenset({ScoutIsland.name, SurveyIsland.name, OverworldExpedition.name})
 MINE_RETURN_WAKE = "mine_exit_route_changed"
@@ -1474,6 +1477,7 @@ class RulePlanner:
             self._last_selected_goal_id = None
             return
         self._food_search.record_gather_result(state, skill, missing_food=error.missing_predicate == "food_source")
+        record_barren_failure(state, skill, error)
         if isinstance(skill, ReturnToSurface) or (
             skill.name == "gather_wood" and error.missing_predicate == "mine_exit_route"
         ):
@@ -2037,6 +2041,8 @@ class RulePlanner:
         if mine_exit_recovery_active(state):
             card_hit("C-165", "返表失镐，禁止通用外迁兜底")
             return budget.record_none("factory", "mine_exit")
+        if (migration := choose_barren_migration(self, state)) is not None:
+            return migration.skill
         food_search = critical_food_shortage(state)
         if food_search:
             if is_night_shelter_window(state.st) or state.in_safe_mode:
@@ -2250,7 +2256,15 @@ class RulePlanner:
         if extracted is None:
             return _wait_for_physical_escape("等待复核水或岩浆险情") if physical_hazard else None
         intent, why = extracted
-        if state.get_in_wall() is not None:
+        if (hit := state.get_in_wall()) is not None:
+            if intent == "in_wall" and state.in_wall_attempted(hit):
+                retry = review_in_wall_retry(self.station_client, state, hit)
+                if retry is False:
+                    return None
+                if retry is None:
+                    card_hit("C-1148", f"不按已处理的窒息 seq={hit.seq} 重派，等待新伤害或净空复核")
+                    return PlanDecision(None, "idle", "窒息未解除，等待新伤害或净空复核", safety_escape=True)
+                why = "脚或头格实测仍有实心阻挡"
             esc = self._build_emergency_escape(intent, state, confirmed=True)
             if esc is None or esc.is_cooling(state):
                 if physical_hazard:
@@ -2471,6 +2485,8 @@ class RulePlanner:
             and safe_for_night_work(state, st, clear_dist=12.0)
             and _at_overworld_mine_surface(state, st)
         ):
+            if stored := self._chest_prerequisite(state, ("stick>=2",)):
+                return stored
             return self._try_make("gather_wood", {"count": 1, "night_start": is_night_shelter_window(st)}, state)
         return None
 
@@ -2482,6 +2498,10 @@ class RulePlanner:
         furnace_ready = check_item_expr(state, "@furnace_ready>=1")
         shortfall = starter_kit_stone_shortfall(state, furnace_ready=furnace_ready)
         if shortfall > 0:
+            if stored := self._chest_prerequisite(state, (
+                f"cobblestone|cobbled_deepslate>={total_cobble(state) + shortfall}",
+            )):
+                return stored
             args = {"count": shortfall}
             if night:
                 args["night_fallback"] = True
@@ -2579,6 +2599,10 @@ class RulePlanner:
     ) -> tuple[Optional[Skill], str, Optional[float]]:
         if overworld_return_needed(goal, state):
             return self._diagnose_skill(ReturnToOverworld.name, {}, state)
+        if goal.skill == SmeltIron.name and (stored := self._chest_smelting_input(state, args)):
+            return stored, "从附近箱子补齐冶炼物资", None
+        if goal.id == "prep_wood" and (stored := self._chest_prerequisite(state, goal.done_items)):
+            return stored, "从附近箱子补齐开局木料", None
         if goal.id == "prep_furnace" and not SmeltIron.has_iron_input(state) and has_active_iron_lease(state):
             card_hit("C-554", "铁料已经入炉，跳过台账直接派发的备用熔炉")
             return None, "铁料已经入炉，无需合成备用熔炉", None
@@ -2586,6 +2610,12 @@ class RulePlanner:
             return self._diagnose_skill(goal.skill, args, state, pickaxe_prep=True)
         if goal.id == "upgrade_tools":
             return self._diagnose_skill(goal.skill, args, state, stone_plus=True)
+        if (goal.id == "iron_tools" and goal.skill == CraftIronGear.name
+                and (block := self.environment_block(CraftIronGear.goal.format(item="iron_pickaxe"))) is not None
+                and block.missing_predicate == "station_ready:crafting_table"
+                and not state.count("crafting_table") and not can_afford_gear(state, "crafting_table")):
+            if stored := self._chest_prerequisite(state, ("crafting_table>=1", "@gear_ready:crafting_table>=1")):
+                return stored, "从附近箱子补齐工作台或木料", None
         if goal.id == "iron_tools" and _can_prep_iron_table(
             goal, state, self.environment_block(CraftIronGear.goal.format(item="iron_pickaxe")),
         ):
@@ -2686,22 +2716,41 @@ class RulePlanner:
                 continue
             yield supply
 
-    def _field_prerequisite(self, state: State, requirements: Collection[str]) -> Optional[Skill]:
-        if not requirements or not (stock := memo_for(state).field_chests(dimension=state.world_scope()[0])):
-            return None
-        for requirement in requirements:
-            item, op, qty = requirement.partition(">=")
-            if (op and qty.isdecimal() and 0 < (count := int(qty)) <= 64 and state.count(item) < count
-                    and any(chest.get(item, 0) for chest in stock.values())):
+    def _chest_supply(self, state: State, requests: Mapping[str, int]) -> Optional[Skill]:
+        if not state.inventory_dirty:
+            for item, count, _, _ in withdraw_requests(state, requests):
                 if skill := self._try_make("manage_camp_chest", {"mode": "withdraw", "item": item, "count": count}, state):
                     return skill
+        return None
+
+    def _chest_prerequisite(self, state: State, requirements: Collection[str]) -> Optional[Skill]:
+        if (not requirements or state.inventory_dirty
+                or not memo_for(state).has_chest_stock(dimension=state.world_scope()[0])):
+            return None
+        requests = {}
+        for requirement in requirements:
+            for item, count in material_requests(state, requirement).items():
+                if 0 < count <= 64:
+                    requests[item] = max(count, requests.get(item, 0))
+        return self._chest_supply(state, requests)
+
+    def _chest_smelting_input(self, state: State, args: Mapping[str, Any]) -> Optional[Skill]:
+        # A live lease already owns the furnace. Otherwise, check stock before collecting inputs.
+        if (args.get("collect_only") or state.inventory_dirty
+                or not memo_for(state).has_chest_stock(dimension=state.world_scope()[0]) or has_active_iron_lease(state)):
+            return None
+        for requests in smelting_requests(state, args.get("count", 3)):
+            if stored := self._chest_supply(state, requests):
+                return stored
         return None
 
     def _diagnose_supply(
         self, goal: GoalSpec, requirement: str, name: str, args: dict, state: State,
     ) -> tuple[Optional[Skill], str, Optional[float], str]:
-        if skill := self._field_prerequisite(state, (requirement,)):
-            return skill, f"从附近野外箱补齐 {requirement}", None, goal.id
+        if skill := self._chest_prerequisite(state, (requirement,)):
+            return skill, f"从附近箱子补齐 {requirement}", None, goal.id
+        if name == SmeltIron.name and (skill := self._chest_smelting_input(state, args)):
+            return skill, "从附近箱子补齐冶炼物资", None, goal.id
         inst, reason, remaining = self._diagnose_skill(name, args, state)
         if inst is None:
             return None, reason, remaining, goal.id
@@ -2783,6 +2832,9 @@ class RulePlanner:
             if inst is not None:
                 return inst, why
             ready = all(check_item_expr(state, expr) for expr in parent.prereq_items)
+            if not ready and (stored := self._chest_prerequisite(state, parent.prereq_items)) is not None:
+                self._last_selected_goal_id = parent.id
+                return stored, f"从附近箱子补齐 {parent.id} 的前置物资"
             if ready:
                 cand, _, _ = self._diagnose_goal_skill(parent, parent.args_dict, state)
                 if cand is not None:
@@ -2909,6 +2961,17 @@ class RulePlanner:
             if not goal_opportunity_available(goal, state, completed_advs=self.completed_advancements,
                                               allow_diamond_prereqs=self._allow_diamond_prereqs):
                 return None, f"目标 {goal.id} 尚缺现场机会或物资"
+            # Pull these direct supplies before expanding acquisition prerequisites: lapis otherwise sends
+            # enchanting back to the diamond chain, and a lost pick otherwise sends us back to mining.
+            if goal.id in ("enchant_item", "iron_tools") and (
+                goal.id not in self._hub_suspensions and goal.id not in self._abandoned_goals
+                and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
+                and not goal_env_hold(goal.id, state) and not overworld_return_needed(goal, state)
+            ):
+                need = ("lapis_lazuli>=1",) if goal.id == "enchant_item" else goal.prereq_items
+                if stored := self._chest_prerequisite(state, need):
+                    self._last_selected_goal_id = goal.id
+                    return stored, f"从附近箱子补齐 {goal.id} 的前置物资"
         opportunity_reasons: list[tuple[str, str]] = []
         ranked = self._rank(state, opportunity_reasons=opportunity_reasons, record_env_miss=record_env_miss)
         if not ranked:
@@ -2956,9 +3019,9 @@ class RulePlanner:
                     cooling = g.id, remaining
                 mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining)
             if not needs_return and (not ready or g.gather_when_blocked):
-                if not ready and (stored := self._field_prerequisite(state, g.prereq_items)) is not None:
+                if not ready and (stored := self._chest_prerequisite(state, g.prereq_items)) is not None:
                     self._last_selected_goal_id = g.id
-                    return stored, f"从附近野外箱补齐 {g.id} 的前置物资"
+                    return stored, f"从附近箱子补齐 {g.id} 的前置物资"
                 matched_fb = False
                 for req_expr, fb_skill, fb_args in self._goal_supplies(g, state):
                     matched_fb = True
@@ -3063,6 +3126,15 @@ class RulePlanner:
             return PlanDecision(skill, "rule", "夜死重生无甲无镐，优先紧急避险", objective_deferred=True)
         return PlanDecision(None, "idle", "夜死重生等待可用避险条件，不派露天作业", objective_deferred=True)
 
+    @staticmethod
+    def _corpse_recovery_decision(state: State, corpse: Skill) -> PlanDecision:
+        route = corpse.corpse_plan
+        if not route.delayed and (not any(state.count(s) for s in _SURVIVAL_SWORDS)
+                                  or inventory_food_restore(state) < 4):
+            card_hit("C-987", "死后不要求随身剑粮即去捡尸")
+        card_hit("C-1102", f"派出{'延后' if route.delayed else '当场'}回收死亡#{route.death_id}，{route.dist:.0f}格")
+        return PlanDecision(corpse, "rule", "优先回收死亡台账中的待回收装备")
+
     def choose_urgent_survival_or_safe_mode(
         self, state: State, *, defer_mine_work: bool = False,
     ) -> Optional[PlanDecision]:
@@ -3079,8 +3151,8 @@ class RulePlanner:
         if shelter is None:
             if (entry := self._choose_unsettled_shelter(state, st, read_block=read_block)) is not None:
                 return entry
-        if state.get_in_wall() is not None:
-            return self._choose_safety_escape(state)
+        if state.get_in_wall() is not None and (escape := self._choose_safety_escape(state)) is not None:
+            return escape
         if state.has_contact_fire(st):
             card_hit("C-227", "接触火焰期间拦截补粮补木等常规派发")
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "等待确认已脱离火格")
@@ -3141,9 +3213,7 @@ class RulePlanner:
             if mine and defer_mine_work and not state.in_safe_mode and not state.safety_intent:
                 return None  # After food, let strategic work use the covered work slot.
             return self._choose_shelter_work(state, st, shelter)
-        if not underground and night_respawn_eligible(state):
-            defer_corpse_for_safety(state, st, "夜死重生先紧急避险")
-            return self._choose_respawn_refuge(state)
+        respawn_refuge = not underground and night_respawn_eligible(state)
         if underground:
             if (covered_water_recovery_pending(state) or state.in_safe_mode
                     or _extract_escape_intent(state, read_block=read_block, hostile_isolated=hostile_isolated) is not None):
@@ -3173,11 +3243,26 @@ class RulePlanner:
                         # Breadcrumb-only sites retain their existing night work and furnace pickup options.
                         card_hit("C-646", "已验证矿井不能就地封口，沿原返表流程撤离")
                     return self._choose_surface_return(state, reason)
-        elif mine_exit_recovery_active(state):
+        elif not respawn_refuge and mine_exit_recovery_active(state):
             recovery = (self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
                         or self._choose_mine_exit_pick_recovery(state))
             if recovery is not None:
                 return recovery
+        if (respawn := state.respawn_corpse) is not None:
+            state.respawn_corpse = None  # Ordinary ledger dispatch owns later retries.
+            if (respawn[:2] == (state.death_epoch, state.world_scope()[0])
+                    and not urgent and not return_pending(state) and not mine_exit_recovery_active(state)
+                    and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state))
+                    and corpse.corpse_plan.death_id == respawn[2] and not corpse.corpse_plan.delayed):
+                if (escape := self._choose_safety_escape(
+                    state, read_block=read_block, hostile_isolated=hostile_isolated,
+                )) is not None:
+                    return escape
+                card_hit("C-1155", f"重生后先派失装回收#{respawn[2]}，{corpse.corpse_plan.dist:.0f}格")
+                return self._corpse_recovery_decision(state, corpse)
+        if respawn_refuge:
+            defer_corpse_for_safety(state, st, "夜死重生先紧急避险")
+            return self._choose_respawn_refuge(state)
 
         if state.in_safe_mode:
             if not self.target_goal and is_night_shelter_window(st):
@@ -3192,6 +3277,9 @@ class RulePlanner:
                     if c is not None:
                         return PlanDecision(c, "rule", f"safe_mode 期间原地合成 {item}")
             return PlanDecision(None, "idle", f"safe_mode 避险驻留中（剩 {state.safe_mode_remaining:.0f}s）")
+
+        if not urgent and not underground and (migration := choose_barren_migration(self, state)) is not None:
+            return migration
 
         if day_food_handoff_due(self, state, st) and (food_handoff := choose_day_food(self, state, st)) is not None:
             return food_handoff
@@ -3224,12 +3312,7 @@ class RulePlanner:
             return escape
         if (not urgent and not return_pending(state) and not mine_exit_recovery_active(state)
                 and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state))):
-            route = corpse.corpse_plan
-            if not route.delayed and (not any(state.count(s) for s in _SURVIVAL_SWORDS)
-                                      or inventory_food_restore(state) < 4):
-                card_hit("C-987", "死后不要求随身剑粮即去捡尸")
-            card_hit("C-1102", f"派出{'延后' if route.delayed else '当场'}回收死亡#{route.death_id}，{route.dist:.0f}格")
-            return PlanDecision(corpse, "rule", "优先回收死亡台账中的待回收装备")
+            return self._corpse_recovery_decision(state, corpse)
         if not self.target_goal and bed_reclaim_ready(state, st):
             if (sleep := choose_sleep_priority(self, state, st, first_iron=self.first_iron_rush(state))) is not None:
                 return sleep
@@ -3311,6 +3394,8 @@ class RulePlanner:
             if self._opening_kit_step(goal.id, state) is not None:
                 return True
             ready = all(check_item_expr(state, expr) for expr in goal.prereq_items)
+            if not ready and self._chest_prerequisite(state, goal.prereq_items) is not None:
+                return True
             if ready and self._diagnose_goal_skill(goal, goal.args_dict, state)[0] is not None:
                 return True
             if (not ready or goal.gather_when_blocked) and any(
@@ -3328,6 +3413,9 @@ class RulePlanner:
             deferred.discard("sleep_in_bed")
         if portal_frame_supplied(state):
             deferred.discard("enter_the_nether")  # A looted frame and igniter do not require a first pick.
+        if "summon_iron_golem" in deferred and golem_opportunity_ready(state, self.completed_advancements):
+            deferred.remove("summon_iron_golem")
+            card_hit("C-644", "已有钻石证据且材料齐备，首镐门不拦铁傀儡")
         return deferred
 
     def _has_first_iron(self, state: State) -> bool:
@@ -3503,6 +3591,9 @@ class RulePlanner:
             for pid in goal.prereq_goals
         ):
             return None
+        if stored := self._chest_prerequisite(state, goal.prereq_items):
+            self._last_selected_goal_id = gid
+            return self._goal_decision(stored, "从附近箱子补齐铁镐所需物资")
         if (skill := self._try_make(goal.skill, goal.args_dict, state)) is not None:
             self._last_selected_goal_id = gid
             return PlanDecision(skill, "rule", f"就地合成，推进目标 {gid}（{goal.title}）", goal_work_for=gid)
@@ -4225,6 +4316,8 @@ class RulePlanner:
         count_for_stop_loss: bool = True,
     ) -> Optional[str]:
         """同步服务端已达成进度，并将本轮技能耗时与失败次数记入对应目标以支持单轮止损。"""
+        if ok:
+            reopen_shelter_after_canopy_descent(self, skill_name, NightShelter.goal)
         if completed_advs:
             self.completed_advancements.update(completed_advs)
         self._day_shelter.finish_attempt(skill_name, ok, elapsed_s, self.completed_advancements, self.active_goals)
@@ -4512,6 +4605,9 @@ class RulePlanner:
                     self._night_medium_scout_cells.add(cell)
                     card_hit("C-529", "夜间短程外迁额度已用尽，派发一次 24 格探路")
                     return PlanDecision(scout, "rule", "夜间短程外迁额度已用尽，尝试寻找可封洞的干地")
+        if canopy_site and relocation_safe:
+            if (descent := choose_night_canopy_descent(self, state, st, NightShelter.goal)) is not None:
+                return descent
         if exposed_site and relocation_safe:
             # A safe exposed stance may use regular planning and bounded recovery, even at low HP.
             if canopy_site and (canopy_route_blocked or state.hp < 14.0):
@@ -4763,6 +4859,8 @@ class RulePlanner:
         local = local_iron_furnaces(state, st) if shelter is None else frozenset()
         failures = {craft for craft, miss in self._night_furnace_failures if miss.blocks(state, st, local, held)}
         if not failures and (held or local):
+            if stored := self._chest_smelting_input(state, iron.args):
+                return PlanDecision(stored, "rule", "从附近箱子补齐夜间冶炼物资")
             iron.night_furnace = True
             iron.covered_mining = covered
             iron.start_from_shelter = shelter is not None
@@ -5376,9 +5474,9 @@ class RulePlanner:
                         shortest_cooldown = min(shortest_cooldown or remaining, remaining)
                         mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining)
                 if not needs_return and (not ready or g.gather_when_blocked):
-                    if not ready and (stored := self._field_prerequisite(state, g.prereq_items)) is not None:
+                    if not ready and (stored := self._chest_prerequisite(state, g.prereq_items)) is not None:
                         self._last_selected_goal_id = g.id
-                        return self._goal_decision(stored, f"从附近野外箱补齐 {g.id} 的前置物资")
+                        return self._goal_decision(stored, f"从附近箱子补齐 {g.id} 的前置物资")
                     for req_expr, fb_skill, fb_args in self._goal_supplies(g, state):
                         inst, why, remaining, owner = self._diagnose_supply(g, req_expr, fb_skill, fb_args, state)
                         if inst is not None:
@@ -5520,6 +5618,8 @@ class RulePlanner:
 
         # 常规战役模式：已激活台账目标全部达成后维持基础物资安全库存并持续探索
         if total_logs(state) * 4 + total_planks(state) < 8 and self._wood_stock_allowed(state):
+            if stored := self._chest_prerequisite(state, ("@wood_equiv>=8",)):
+                return PlanDecision(stored, "rule", "从附近箱子补齐木料安全库存", routine_fallback=True)
             gw = self._try_make("gather_wood", {"count": 3}, state)
             if gw is not None:
                 self._wood_stock_pending = (gw, state)
@@ -5990,6 +6090,8 @@ class CampaignPlanner:
                 return choice
             name, args = supply
             reason = "深钻行前先备四原木等量木料及随身工作台"
+            budget = 16 if state.count("crafting_table") else 20
+            deficit = budget - 4 * total_logs(state) - total_planks(state) - state.count("stick")
         else:
             logs = pre_mine_wood_equivalent(state.count)
             if logs >= PRE_MINE_LOG_EQUIV:
@@ -6004,7 +6106,12 @@ class CampaignPlanner:
                 axe = self.rules._try_make("craft_gear", {"item": "stone_axe"}, state)
             name, args = "gather_wood", {"count": shortfall if axe_ready else min(4, shortfall)}
             reason = f"下矿前木料不足 ({logs}/{PRE_MINE_LOG_EQUIV} 等效原木)，先在地表补木"
-        supply_skill, _, cooldown = (axe, "", None) if axe is not None else self.rules._diagnose_skill(name, args, state)
+            deficit = 4 * shortfall - total_planks(state) % 4
+        stored = None
+        if name == "gather_wood" and memo_for(state).has_chest_stock(dimension=state.world_scope()[0]):
+            stored = self.rules._chest_supply(state, wood_requests(state, deficit))
+        supply_skill, _, cooldown = ((stored or axe, "", None) if stored or axe
+                                     else self.rules._diagnose_skill(name, args, state))
         if supply_skill is None and cooldown is None:
             return choice  # 环境挂起等无法补料的情况仍可推进采矿。
         surface = self._mine_surface_observer(state) if self._mine_surface_observer is not None else None
@@ -6013,6 +6120,8 @@ class CampaignPlanner:
                 card_hit("C-267", "站位仍在矿道，跳过预防性补木并保留原采矿决策")
             return choice
         self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+        if stored is not None:
+            return replace(choice, skill=stored, source="rule", routine_fallback=False, reason="从附近箱子补齐下矿木料")
         if axe is not None:
             card_hit("C-372", "采铁前先就地制斧，再补下矿木料")
             return replace(choice, skill=axe, source="rule", reason="先合成石斧再补下矿木料")
@@ -6106,6 +6215,14 @@ class CampaignPlanner:
             if choice.skill.allow_copper_handoff and state.count("raw_copper") and self.rules.first_iron_rush(state):
                 choice.skill.allow_copper_handoff = False
                 card_hit("C-372", "首镐前不接续铜炉")
+        # Only log the selected substitute after all strategy and departure gates, never while probing menus.
+        if (choice.source == "rule" and choice.skill is not None and choice.skill.name == "manage_camp_chest"
+                and choice.skill.args["mode"] == "withdraw" and (item := choice.skill.args.get("item"))):
+            count = choice.skill.args["count"]
+            if source := next(withdraw_requests(state, {item: count}), None):
+                _, _, cell, amount = source
+                distance = eye_to_block_dist(state.st, cell)
+                card_hit("C-1143", f"派发取箱补料 {item} ×{amount}（随身目标 {count}），箱位 {cell}，眼距 {distance:.1f} 格")
         if choice.skill is None or not (plan := _material_plan(choice.skill, state)):
             return choice
         consumer = f"{self._last_selected_goal_id or 'skill'}:{choice.skill.goal}"
@@ -6119,7 +6236,10 @@ class CampaignPlanner:
 
     def _select_skill(self, state: State, recent_failures: list[str]) -> PlanDecision:
         if state.get_in_wall() is not None:
-            return self.rules.choose_urgent_survival_or_safe_mode(state) or PlanDecision(None, "idle", "复核窒息状态")
+            if (escape := self.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
+                return escape
+            if state.get_in_wall() is not None:
+                return PlanDecision(None, "idle", "复核窒息状态", safety_escape=True)
         if state.has_contact_fire() or mine_exit_recovery_active(state):
             self._last_selected_goal_id = self.rules._last_selected_goal_id = None
             recovery = self.rules.choose_urgent_survival_or_safe_mode(state)

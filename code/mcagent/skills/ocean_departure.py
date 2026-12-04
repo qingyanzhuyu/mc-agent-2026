@@ -453,14 +453,14 @@ def _avoid_drowned(dx, dz, pos, threats, reach):
     return True
 
 
-def _route(view, pos, dx, dz, reach, threats, *, offsets=(0, 1, -1, 2, -2), water_end=False):
+def _route(view, pos, dx, dz, reach, threats, *, offsets=(0, 1, -1, 2, -2), water_end=False, lane=_lane):
     for offset in offsets:
         # Exact quarter turns keep an orthogonal route from rounding toward a close mob.
         sin, north = _DIRECTIONS[offset % 8]
         a, b = -dx * north - dz * sin, dx * sin - dz * north
         if water_end and not _open_water(view, _sweep((pos[0] + reach * a, pos[1], pos[2] + reach * b))):
             continue
-        if _avoid_drowned(a, b, pos, threats, reach) and _lane(view, pos, a, b, reach):
+        if _avoid_drowned(a, b, pos, threats, reach) and lane(view, pos, a, b, reach):
             if any(math.hypot(x - pos[0], z - pos[2]) < _THREAT_CLEARANCE for x, _, z in threats):
                 card_hit("C-573", "放行背离或横穿近身敌怪的已核验航线")
             if offset and threats and not _avoid_drowned(dx, dz, pos, threats, reach):

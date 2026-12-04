@@ -1614,7 +1614,7 @@ def _probe_shelter(
     exits = {}
     if allow_vertical or soil_stock:
         exits = {(dx, dz): _collect_exit_cells_for_dir(fx, fy, fz, dx, dz) for dx, dz in _CARDINAL_DIRS}
-    box_cells = _box_probe_cells(origin) if allow_vertical and (not soft_landing or has_pick) else ()
+    box_cells = _box_probe_cells(origin) if not soft_landing or (allow_vertical and has_pick) else ()
     groups = (landing if fresh_landing or soft_landing else (), core, pit_core,
               *alcoves.values(), *exits.values(), box_cells)
     read = _terrain_reader(
@@ -1799,7 +1799,8 @@ def _probe_shelter(
                 return plan, snap, False
     # Apply the expanded box plan to the current grounded stance, not as a
     # reason to jump down onto a canopy relocation candidate.
-    if excavation is None and box_cells and landing_snapshot is None and (prefer_soil or not fresh_landing):
+    if (excavation is None and box_cells and landing_snapshot is None and (prefer_soil or not fresh_landing)
+            and (allow_vertical or _water_under_platform(snap, origin))):
         # A hard block needs a pick to harvest, not to break at dawn (collect=False).
         items, count = _pickless_box_stock(state, allow_rock=True)
         if count >= _BOX_FALLBACK_MIN_STOCK:
@@ -1809,12 +1810,15 @@ def _probe_shelter(
             if shore:
                 box_cells = _box_probe_cells(origin, shore=True)
             if _fetch_missing(box_cells):
-                plan = _plan_pickless_box(snap, origin, state, items, count, spawn=spawn, reject=reject)
-                if plan is not None:
+                if allow_vertical and (plan := _plan_pickless_box(
+                    snap, origin, state, items, count, spawn=spawn, reject=reject,
+                )) is not None:
                     plan["expanded_surface_box"] = True
                     plan["shore_box"] = shore
                     return plan, snap, False
                 if (plan := _plan_water_platform_box(snap, origin, items, count, spawn=spawn)) is not None:
+                    if not allow_vertical:
+                        card_hit("C-1151", "出生圈禁止竖挖，水上实底仍通过就地围盒预检")
                     return plan, snap, False
             else:
                 declined("box", "budget")
@@ -2887,8 +2891,21 @@ class NightShelter(Skill):
                         on_placed(item)
                     yield rec("place", res, item=item, pos=pos)
                     raise Replan(f"围盒放置中断：{cause}")
+                record = rec("place", res, item=item, pos=pos)
+                actual = bare(res.get("placed"))
+                if actual and actual != item:
+                    # An empty box_items tuple requires the exact planned block.
+                    if box_items is None or actual not in box_items:
+                        can_substitute = box_items is None or (
+                            bool(box_items) and _known_box_solid({"name": actual})
+                        )
+                        if not can_substitute or not _is_usable_cap(actual, has_pick=best_pickaxe(state) is not None):
+                            yield record
+                            raise Replan(f"封口格 {cell} 请求放置 {item}，实际放置的 {actual} 不适用")
+                    card_hit("C-1152", f"封口回执建材 {item} → {actual}，按实际材质登记")
+                    item = actual
                 mark_sealed(item)
-                yield rec("place", res, item=item, pos=pos)
+                yield record
                 break
         if box_items is None and item.endswith("_planks"):
             card_hit("C-286", "复用可徒手拆离的木板封口")
@@ -4872,11 +4889,12 @@ class NightShelter(Skill):
         if material is None:
             raise Replan("首格实收不足以封顶并垫出两格，停止加深")
         anchor_item = material[1]
+        # The bury plan relies on recovering the specific anchor and cap at dawn.
         if anchor is not None:
             if _block_name(snap.get(anchor)) not in AIR or is_protected_cell(anchor):
                 raise Replan("速埋锚点已不可放")
             yield from self._place_cell(ex, state, anchor_item, anchor, stand_cell=d1, dim=dim,
-                                        box_items=(anchor_item,))
+                                        box_items=())
             st = self._bury_stand(ex, state, d1, dim, scope)
             snap = _terrain(ex.client, cells, dimension=dim, force=True, reason="速埋放锚后复核实块及余料")
             projected = _bury_stock(state)
@@ -4904,7 +4922,7 @@ class NightShelter(Skill):
             "exit_cells": (d1, cap), "exit_pick_uses": 0,
         }
         yield from self._place_cell(ex, state, cap_item, cap, stand_cell=d2, dim=dim,
-                                    shelter=info, box_items=(cap_item,))
+                                    shelter=info, box_items=())
         sealed = state.get_sealed_shelter()
         if sealed is not None:
             card_hit("C-664", "已封顶，保留垫脚材料等天亮")

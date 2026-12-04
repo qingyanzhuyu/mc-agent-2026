@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ..cardhit import card_hit
 from ..client import ApiError, FATAL
 from ..planner.skill_choice import meets_verification
-from ..skills.canopy_escape import DescendCanopy, canopy_candidate
+from ..skills.canopy_escape import DescendCanopy, can_rework_canopy, canopy_candidate
 from ..skills.sightline import Cell, Point3, block_cell
-from .policy import CampaignPlanner, PlanDecision
+
+if TYPE_CHECKING:
+    from .policy import PlanDecision, RulePlanner
 
 _STALLS = {"stalled", "stalled_early", "path_not_found"}
 _RETRY_RADIUS_SQ = 4 ** 2
@@ -18,6 +21,35 @@ _Context = tuple[tuple[str, int, int], int | None]
 
 def _near(origin: Point3, pos: Point3) -> bool:
     return math.hypot(pos[0] - origin[0], pos[2] - origin[2]) < 1.5
+
+
+def choose_night_canopy_descent(rules: RulePlanner, state, st, shelter_goal: str) -> PlanDecision | None:
+    """Spend one local descent attempt per failed shelter site before settling for a night hold."""
+    from .policy import PlanDecision
+
+    block = rules._environment_blocks.get(shelter_goal)
+    site = block.active_failure if block is not None else None
+    if (site is None or site.relocation_attempted or not can_rework_canopy(state, st)
+            or rules.registry.get(DescendCanopy.name) is not DescendCanopy
+            or not meets_verification(DescendCanopy, rules.min_verified)
+            or rules.brake_blocks(DescendCanopy.name, state)):
+        return None
+    # The failed shelter plus unavailable scouting is new evidence after the initial descent.
+    block.mark_relocation_attempted(site, rules._env_recovery_cell(state))
+    card_hit("C-997", "夜间树冠封洞与探路均不可派发，先试一次近场下树")
+    return PlanDecision(DescendCanopy(), "rule", "夜间树冠受阻，驻留前先尝试安全下树",
+                        objective_deferred=True)
+
+
+def reopen_shelter_after_canopy_descent(rules: RulePlanner, skill_name: str, shelter_goal: str) -> None:
+    if skill_name != DescendCanopy.name:
+        return
+    block = rules._environment_blocks.get(shelter_goal)
+    site = block.active_failure if block is not None else None
+    if site is not None and site.relocation_attempted:
+        # The prior rejection describes the crown, not the newly verified landing.
+        block.release_active()
+        card_hit("C-997", "树冠短降完成，释放旧站位的封洞挂起")
 
 
 @dataclass(slots=True)
@@ -60,10 +92,11 @@ class CanopyRecovery:
     def record_failure(self, loop, context: _Context, start: Point3 | None, code: str, detail: str) -> None:
         state = loop.state
         end = loop._pos_tuple(state.st)
+        scout_pit = code in ("envblocked", "env_blocked") and detail.startswith("探索反复落在同一凹坑")
         if (start is None or end is None or not _near(start, end)
                 or context[0][0] != "overworld" or context[1] is None or context != self.context(state, loop.executor)
                 or state.safety_intent or state.in_safe_mode or state.get_active_escape()
-                or not (code in _STALLS or detail in _STALLS or "未确认安全落地" in detail)):
+                or not (scout_pit or code in _STALLS or detail in _STALLS or "未确认安全落地" in detail)):
             self.reset()
             return
         streak = self._streak
@@ -71,6 +104,8 @@ class CanopyRecovery:
             streak.count = min(streak.count + 1, 3)
         else:
             self._streak = _Streak(context, start)
+        if scout_pit:
+            card_hit("C-997", "同位反复落坑的探路环境失败计入树冠卡停")
 
     def _cooling_down(self, cell: Cell, now: float) -> bool:
         if self._retry_after.get(cell, 0.0) > now:
@@ -87,6 +122,8 @@ class CanopyRecovery:
         streak = self._streak
         if arrival is None and streak is None:
             return None
+        from .policy import CampaignPlanner, PlanDecision
+
         state, ex, planner = loop.state, loop.executor, loop.planner
         context = self.context(state, ex)
         if pos is None or not meets_verification(DescendCanopy, getattr(planner, "min_verified", "live")):
@@ -118,9 +155,10 @@ class CanopyRecovery:
             # At arrival the Safety gate still wins, but routine night shelter
             # selection must not send the bot off the crown before descent.
             if (not on_arrival and isinstance(planner, CampaignPlanner)
-                    and planner.rules.choose_urgent_survival_or_safe_mode(state) is not None):
+                    and (urgent := planner.rules.choose_urgent_survival_or_safe_mode(state)) is not None):
                 self.reset()
-                return None
+                # The night guard can itself select a bounded canopy retry.
+                return urgent if isinstance(urgent.skill, DescendCanopy) else None
         except ApiError as err:
             if err.kind == FATAL:
                 raise

@@ -1744,6 +1744,13 @@ class MainLoop:
                 and isinstance(pos, (list, tuple)) and len(pos) >= 3 and (pos[0] or pos[1] or pos[2])):
             self._last_ready_session_status = st
 
+    def _death_inventory(self, fallback: dict[str, int]) -> dict[str, int]:
+        if (before := _inv_fingerprint(self.state.last_alive_inventory)) is not None:
+            if before != fallback:
+                card_hit("C-1155", "用最后存活背包替代死亡前后已变化的背包计数")
+            return before
+        return fallback
+
     def _recover_session_or_respawn(
         self,
         pre_death_inv: dict[str, int],
@@ -1758,6 +1765,7 @@ class MainLoop:
         if pending is None:
             self._remember_session_origin()
             pending = self._pending_session_recovery = _PendingSessionRecovery(pre_death_inv)
+        self.state.pause_alive_inventory()
         before_st = self._last_ready_session_status
         # Hold dispatch even if ready or inventory times out before the chunk fence.
         pending.triggered_death_loop |= bool(initial_err and initial_err.code == "death_loop_cooldown")
@@ -1877,6 +1885,7 @@ class MainLoop:
         self._canopy_recovery.mark_arrival(self)
         self._last_ready_session_status = last_st
         if not pending.death_confirmed:
+            self.state.resume_alive_inventory(death_epoch, inv, new_life=False)
             if (before_st is not None and (before := self._pos_tuple(before_st)) is not None
                     and (after := self._pos_tuple(last_st)) is not None
                     and (bare(before_st.get("dimension")) or "overworld") == (bare(last_st.get("dimension")) or "overworld")
@@ -1899,15 +1908,18 @@ class MainLoop:
         cause = str(ld.get("cause") or "")
         death_pos = ld.get("pos")
         after_fp = _inv_fingerprint(inv) or {}
+        before_fp = self._death_inventory(pending.pre_death_inv)
+        self.state.resume_alive_inventory(death_epoch, inv)
+        self.state.respawn_corpse = None
         lost_items = {
             k: int(v) - int(after_fp.get(k, 0))
-            for k, v in pending.pre_death_inv.items()
+            for k, v in before_fp.items()
             if int(v) > int(after_fp.get(k, 0))
         }
         if isinstance(death_pos, (list, tuple)) and len(death_pos) >= 3:
             death_dim = bare((before_st or last_st).get("dimension")) or "overworld"
             try:
-                memo_for(self.state).record_death(
+                death = memo_for(self.state).record_death(
                     death_pos,
                     cause=cause,
                     lost_items=lost_items,
@@ -1918,6 +1930,9 @@ class MainLoop:
             except Exception:
                 pass
             else:
+                if any(name.startswith(("diamond", "iron_")) or name.endswith(("_pickaxe", "_bucket"))
+                       or name in ("bucket", "flint_and_steel") for name in death["lost_items"]):
+                    self.state.respawn_corpse = (death_epoch, death_dim, death["id"])
                 self._save_checkpoint_if_configured(only_if_leases_changed=True)
         self.log(f"[loop] 重生就绪 ({recovery_ms:.0f}ms) pos={self.state.pos} cause={cause!r}")
 
@@ -1927,7 +1942,7 @@ class MainLoop:
                 respawn_ms=recovery_ms,
                 cause=cause,
                 death_pos=death_pos,
-                before_inv_fp=pending.pre_death_inv,
+                before_inv_fp=before_fp,
                 after_inv_fp=after_fp,
                 triggered_death_loop=pending.triggered_death_loop,
             )
@@ -1941,6 +1956,8 @@ class MainLoop:
         cause_hint: str = "",
     ) -> None:
         """在 `--stop-on-death` 模式下记录完整死亡上下文（不等待重生），随后交给主循环干净退出。"""
+        self.state.pause_alive_inventory()
+        pre_death_inv = self._death_inventory(pre_death_inv)
         last_st = self.state.snapshot()
         try:
             st_now = self.client.status()
@@ -2114,6 +2131,7 @@ class MainLoop:
                 self.state.invalidate_inventory()  # 留给第一拍的刷新补读
                 self._note_outage(e)
             self._seen_death_epoch = self.state.death_epoch
+            self.state.resume_alive_inventory(self._seen_death_epoch, self.state.inventory)
             self._canopy_recovery.mark_arrival(self)
             if st.get("ready") and self._pos_tuple(st) is not None:
                 try:

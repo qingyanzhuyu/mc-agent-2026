@@ -104,6 +104,26 @@ class FoodFallbackTests(unittest.TestCase):
         reset_all_world_memos()
         self.addCleanup(reset_all_world_memos)
 
+    def test_empty_landmark_rescan_prunes_sheep_around_scan_origin(self):
+        world = FoodWorld(blocks={(x, 63, 0): "stone" for x in range(13, 101)}, food=16)
+        ex, state = world.session()
+        memo = memo_for(state)
+        anchor = (70, 64, 0)
+        outside = (89, 64, 0)
+        for cell in (anchor, (76, 64, 19), (76, 64, -19), outside):
+            memo.record_landmark("sheep", cell)
+        memo.record_landmark("village", (85, 64, 0))
+
+        with self.assertRaisesRegex(FoodSourceBlocked, r"\(70, 64, 0\) 方向复扫仍未获食"):
+            drive(make("gather_food", {"cook": False}), ex, state)
+
+        self.assertEqual(memo.landmarks("sheep"), [outside])
+        self.assertEqual(memo.landmarks("village"), [(85, 64, 0)])
+
+        # The retained village is nearer than the sheep beyond the empty scan's prune radius.
+        with self.assertRaisesRegex(FoodSourceBlocked, r"\(85, 64, 0\) 方向复扫仍未获食"):
+            drive(make("gather_food", {"cook": False}), ex, state)
+
     def test_low_health_picks_up_nearby_rotten_flesh_when_no_food(self):
         for wide in (False, True):
             with self.subTest(wide=wide):

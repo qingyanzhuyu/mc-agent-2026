@@ -1,19 +1,22 @@
 import unittest
+from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.auditor import SoakObserver
 from mcagent.loop.engine import MainLoop
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.combat_eval import should_relog_clear_hostiles
 from mcagent.skills.diamond import MineDiamond
+from mcagent.skills.diamond_site import DIAMOND_ORES
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron, SmeltSafetyInterrupted, _TripRetreat, has_ready_iron_lease
 from mcagent.skills.iron_trip import check_trip_worksite
 from mcagent.skills.mine_return import recorded_mine_waypoints, return_to_surface_from_mine
-from mcagent.skills.mine_shelter import can_seal_mine, mine_night_site, mine_shelter_retreat
+from mcagent.skills.mine_shelter import can_seal_mine, mine_enclosed_branch, mine_night_site, mine_shelter_retreat
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -446,7 +449,9 @@ class UndergroundNightTests(unittest.TestCase):
                 info = state.get_sealed_shelter()
                 root, seals = info['pos'], info['exit_plan']['seal_cells']
 
-                for expected_y in range(y - 1, target - 1, -1):
+                batch_steps = 8 if skill_cls is MineDiamond else 1
+                for remaining_y in range(y, target, -batch_steps):
+                    expected_y = max(target, remaining_y - batch_steps)
                     work = planner.choose(state).skill
                     self.assertIsInstance(work, skill_cls)
                     drive(work, ex, state)
@@ -483,6 +488,106 @@ class UndergroundNightTests(unittest.TestCase):
                     *[('dig', p) for p in reversed(seals)],
                 ])
                 self.assertIsNone(state.get_sealed_shelter())
+
+    def sealed_diamond_stair(self):
+        world = MineWorld(y=61, pick='iron_pickaxe')
+        y = world.y
+        world.blocks.update({(x, h, z): 'stone'
+                             for x in range(-9, 10) for h in range(y - 11, y - 2) for z in range(-9, 10)})
+        ex, state, _ = self.seal(world)
+        info = state.get_sealed_shelter()
+        info['descent_target_y'] = -54
+        state.set_sealed_shelter(info)
+        world.calls.clear()
+        return world, ex, state, info
+
+    def test_sealed_diamond_batch_stops_at_changed_conditions(self):
+        for reason in ('food', 'health', 'dawn', 'seal', 'exit_pick', 'deadline'):
+            with self.subTest(reason=reason):
+                world, ex, state, info = self.sealed_diamond_stair()
+                reserve = info['exit_pick_uses']
+                save_shelter = state.set_sealed_shelter
+                changed = False
+                now = 0
+
+                def after_landing(saved):
+                    nonlocal changed, now
+                    save_shelter(saved)
+                    if changed or len(saved['mine_cells']) != 3:
+                        return
+                    changed = True
+                    if reason == 'food':
+                        world.st['food'] = 17
+                    elif reason == 'health':
+                        world.st['health'] = 13
+                    elif reason == 'dawn':
+                        world.st.update(time_of_day=23500, is_day=True)
+                    elif reason == 'seal':
+                        del world.blocks[info['exit_plan']['seal_cells'][0]]
+                    elif reason == 'exit_pick':
+                        world.pick_uses['iron_pickaxe'] = reserve
+                        state.invalidate_inventory()
+                    elif reason == 'deadline':
+                        now = 1
+                    state.refresh_status(world, max_age_s=0)
+
+                state.set_sealed_shelter = after_landing
+                with patch('mcagent.skills.mine_shelter.monotonic', side_effect=lambda: now):
+                    drive(mine_enclosed_branch(ex, state, info, ores=DIAMOND_ORES,
+                                               picks=frozenset({'iron_pickaxe'}), deadline=1), ex)
+
+                self.assertEqual([pos[1] for kind, pos in actions(world) if kind == 'move_to'],
+                                 [world.y - 1, world.y - 2])
+                self.assertEqual(actions(world)[-1][0], 'move_to')
+                saved = state.get_sealed_shelter()
+                self.assertEqual(len(saved['mine_cells']), 3)
+                self.assertFalse(saved.get('mining_exhausted'))
+                self.assertEqual(bool(saved.get('retreat')), reason == 'seal')
+                if reason == 'exit_pick':
+                    self.assertEqual(world.pick_uses['iron_pickaxe'], reserve)
+
+    def test_sealed_diamond_batch_mines_newly_exposed_ore_before_more_stairs(self):
+        world, ex, state, info = self.sealed_diamond_stair()
+        dx, dz = info['heading']
+        x, y, z = info['pos']
+        ore = (x + 2 * dx - dz, y - 2, z + 2 * dz + dx)
+        world.blocks[ore] = 'diamond_ore'
+
+        drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([pos[1] for kind, pos in actions(world) if kind == 'move_to'],
+                         [y - 1, y - 2])
+        self.assertEqual(actions(world)[-1], ('dig', ore))
+        self.assertEqual(state.count('diamond'), 1)
+        self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_productive_sealed_diamond_batches_do_not_mask_real_dispatch_spam(self):
+        world = MineWorld(y=26, pick='iron_pickaxe')
+        world.blocks.update({(x, y, z): 'stone'
+                             for x in range(-2, 3) for y in range(-56, 24) for z in range(-81, 1)})
+        ex, state, planner = self.seal(world)
+        info = state.get_sealed_shelter()
+        info['descent_target_y'] = -54
+        state.set_sealed_shelter(info)
+        with TemporaryDirectory() as run_dir, TemporaryDirectory() as stalled_dir:
+            observer = SoakObserver(run_dir)
+            stalled = SoakObserver(stalled_dir)
+            y = world.y
+            for target_y in range(y - 8, -55, -8):
+                work = planner.choose(state).skill
+                self.assertIsInstance(work, MineDiamond)
+                observer.on_skill_start(work, 'rule', 'sealed diamond stair', state)
+                stalled.on_skill_start(work, 'rule', 'sealed diamond stair', state)
+                stalled.on_skill_end(work, 'completed', state)
+                drive(work, ex, state)
+                observer.on_skill_end(work, 'completed', state)
+                self.assertEqual(state.pos[1], target_y)
+            observer.on_run_end(state, stop_reason='max_steps')
+            stalled.on_run_end(state, stop_reason='max_steps')
+
+            self.assertEqual(observer.skill_stats['mine_diamond']['started'], 10)
+            self.assertFalse(list(observer.incidents_dir.glob('*-skill_spam_loop-mine_diamond.json')))
+            self.assertTrue(list(stalled.incidents_dir.glob('*-P2-skill_spam_loop-mine_diamond.json')))
 
     def test_high_sealed_stair_repairs_fluid_breach_before_moving(self):
         world = MineWorld(y=61)

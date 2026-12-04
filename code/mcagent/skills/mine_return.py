@@ -872,8 +872,11 @@ def iron_reentry_stance_safe(st: dict) -> bool:
 
 def _reentry_cells_dry(ex: Executor, entry: Cell, steps: Sequence[Cell]) -> bool | None:
     """Distinguish an observed obstruction from missing block observations."""
-    clearance = (0, 1, 2) if steps and steps[0][1] < entry[1] else (0, 1)
-    columns = [(entry, (0, 1)), *((cell, clearance) for cell in steps)]
+    columns = [(entry, (0, 1))]
+    previous_y = entry[1]
+    for cell in steps:
+        columns.append((cell, (0, 1, 2) if cell[1] < previous_y else (0, 1)))
+        previous_y = cell[1]
     cells = [(x, y + dy, z) for (x, y, z), offsets in columns for dy in (-1, *offsets)]
     blocks = mining_blocks(ex, cells, force=True)
     complete = True
@@ -2577,6 +2580,7 @@ def return_to_surface_from_mine(
     ex: Executor, state: State, *, target_y: Optional[float] = None, max_climb_steps: int = 64,
     stop_after_pick: Callable[[], bool] | None = None,
     stop_at_stance: Callable[[dict], bool] | None = None,
+    walked_ascent: list[Cell] | None = None,
 ) -> Generator[dict, None, bool]:
     """回溯矿道，再尝试锚点和开阶；提前到达调用方工位时返回 False 且保留矿道。"""
     st, cur, dim = _cur_status(ex, state)
@@ -2606,6 +2610,8 @@ def return_to_surface_from_mine(
         wps = trail.waypoints
         if (return_end := trail.return_end) is not None and return_end != -1:
             wps = wps[:return_end + 1]
+        tread_index = ({block_cell(wp): i for i, wp in enumerate(wps)}
+                       if walked_ascent and not trail.shelter else {})
         last_idx = idx = segment_tail = len(wps) - 1
         if stop_at_stance is not None and not trail.shelter:
             # When already on the recorded route, resume from this tread, not its old tail.
@@ -2667,6 +2673,13 @@ def return_to_surface_from_mine(
                 failed_hops.add(block_cell(wp))
                 trail_failed = True
                 break
+            if tread_index and walked_ascent[-1] == prev_cell:
+                landed = block_cell(cur)
+                before, after = tread_index.get(prev_cell, -1), tread_index.get(landed, -1)
+                # A ranged hop may stop short of the requested waypoint. Only
+                # retain the recorded segment bounded by the two actual feet cells.
+                if 0 <= after < before:
+                    walked_ascent.extend(block_cell(wps[i]) for i in range(before - 1, after - 1, -1))
             if _at_surface(cur):
                 _retire_return_trail(state, trail, reason="returned_to_surface")
                 return True

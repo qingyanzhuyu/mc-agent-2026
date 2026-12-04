@@ -3,7 +3,7 @@
 遵守 `AGENTS.md` §9（一文件一职责、零阻塞动作、零 HTTP 调用、导入不触发 `@register`）：
 - 坐标经 `skills.sightline.block_cell` 规整为整数角点 `(bx, by, bz)`；
 - 兼容 `/find_blocks` 明细与摘要模式；普通黑曜石只记资源，哭泣黑曜石另记废弃传送门指纹；
-- 常规技能复用已返回的扫描结果与状态快照采集地标，不发额外观察请求；
+- 常规技能复用已返回的扫描结果与状态快照采集地标、资源和工作站，不发额外观察请求；
 - 状态粘性：`protected`/`depleted` 永久保留，`reachable` 不被 `untested` 降级，
   `unreachable` 在冷却窗（默认 120s，可注入单调时钟）内不被重扫洗白；
 - 按 `State` 弱引用隔离台账；`summarize()`/`format_memo_summary()` 绝不输出三维坐标（J17）。
@@ -167,6 +167,15 @@ _PASSIVE_BLOCK_LANDMARKS = {
     "lava": "surface_lava",
     **SCULK_LANDMARKS,
 }
+_PASSIVE_RESOURCE_CATEGORIES = {
+    **dict.fromkeys(PUMPKIN_BLOCKS, "pumpkin"),
+    "sugar_cane": "sugar_cane",
+    "bookshelf": "bookshelf",
+    "crying_obsidian": "obsidian",
+}
+_PASSIVE_STATIONS = frozenset({
+    "crafting_table", "furnace", "blast_furnace", "enchanting_table", "brewing_stand",
+})
 _PASSIVE_ENTITY_LANDMARKS = {"armadillo": ENTITY_LANDMARK_TAGS["armadillo"][0], "bee": "bee_sighting"}
 _PASSIVE_BIOMES = frozenset({
     "badlands", "wooded_badlands", "eroded_badlands",
@@ -176,6 +185,10 @@ _PASSIVE_BIOMES = frozenset({
 VALID_STATUSES: tuple[str, ...] = ("untested", "reachable", "unreachable", "protected", "depleted")
 _STALL_COOLDOWNS_S = (120.0, 300.0, 900.0)
 SPIRAL_RING_RADII: tuple[int, ...] = (48, 96, 160, 240, 320)
+BARREN_MIGRATION_RANGE = 400
+_BARREN_AREA_RADIUS_SQ = 96 ** 2
+_BARREN_AREA_LIMIT = 32
+_BARREN_PREDICATES = frozenset({"exposed_log", "food_source", "wood_across_water"})
 _SURVEY_SPIRAL_ESCAPE_DIST = 32.0
 _SURVEY_SPIRAL_INITIAL_COOLDOWN_S = 120.0
 _SURVEY_SPIRAL_MAX_COOLDOWN_S = 240.0
@@ -243,6 +256,10 @@ def _parse_cell(value: Any) -> Optional[Cell]:
     return (int(value[0]), int(value[1]), int(value[2]))
 
 
+def _horizontal_dist_sq(a: Cell, b: Cell) -> int:
+    return (a[0] - b[0]) ** 2 + (a[2] - b[2]) ** 2
+
+
 def _respawn_bed_record(pos: Any, foot: Any, bed: Any, dim: str, bound_at: Any) -> dict[str, Any] | None:
     head_cell, foot_cell = _parse_cell(pos), _parse_cell(foot)
     name, timestamp = bare(bed), _finite_float(bound_at)
@@ -302,6 +319,66 @@ def _validate_strict_items(items: Any) -> Optional[dict[str, int]]:
     return out
 
 
+@dataclass(frozen=True, slots=True)
+class _ChestStock:
+    cells: tuple[Cell, ...]
+    role: str
+    items: dict[str, int]
+    items_known: bool = False
+    updated_at: float = 0.0  # Wall clock, stable across checkpoints.
+    source: str = "observed"
+    stand: Cell | None = None
+    underground: bool | None = None
+    mine_entry: Cell | None = None
+    sealed_shelter: bool = False
+    invalid_reason: str = ""
+    placed_at: float | None = None  # Session monotonic clock for the field placement cooldown.
+
+    def describe(self, dim: str, distance: float | None = None) -> dict[str, Any]:
+        return {
+            "pos": list(self.cells[0]), "cells": [list(cell) for cell in self.cells],
+            "dimension": dim, "role": self.role, "items": self.items.copy(), "items_known": self.items_known,
+            "updated_at": self.updated_at, "source": self.source, "distance": distance,
+            "stand": list(self.stand) if self.stand is not None else None, "underground": self.underground,
+            "mine_entry": list(self.mine_entry) if self.mine_entry is not None else None,
+            "sealed_shelter": self.sealed_shelter, "valid": not self.invalid_reason,
+            "invalid_reason": self.invalid_reason,
+        }
+
+    @classmethod
+    def from_checkpoint(cls, row: Mapping[str, Any], wall: float, now: float) -> _ChestStock:
+        cells = tuple(_parse_cell(cell) for cell in row["cells"])
+        items = _validate_strict_items(row["items"])
+        stamp = _finite_float(row["updated_at"])
+        placed = _finite_float(row.get("placed_at_wall"))
+        if (not 1 <= len(cells) <= 2 or None in cells or tuple(sorted(set(cells))) != cells
+                or cells[0] != _parse_cell(row["pos"]) or (len(cells) == 2 and not _chest_adjacent(*cells))
+                or items is None or stamp is None or not isinstance(row["role"], str) or not row["role"]
+                or row["source"] not in ("deposit", "withdraw", "observed")
+                or type(row["items_known"]) is not bool or type(row["sealed_shelter"]) is not bool
+                or (row["underground"] is not None and type(row["underground"]) is not bool)
+                or not isinstance(row["invalid_reason"], str) or row["valid"] is not (not row["invalid_reason"])):
+            raise ValueError("invalid chest ledger row")
+        stand, entry = (_parse_cell(row[k]) for k in ("stand", "mine_entry"))
+        if (row["stand"] is not None and stand is None) or (row["mine_entry"] is not None and entry is None):
+            raise ValueError("invalid chest access location")
+        return cls(cells, row["role"], items, row["items_known"], stamp, row["source"], stand, row["underground"],
+                   entry, row["sealed_shelter"], row["invalid_reason"],
+                   now - max(0.0, wall - placed) if placed is not None else None)
+
+
+def _chest_adjacent(a: Cell, b: Cell) -> bool:
+    return a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+
+
+def _camp_chest_snapshots(camp: Mapping[str, Any]):
+    chests = camp["chests"] or ({"kit": camp["chest"]} if camp["chest"] else {})
+    only_cell = len({tuple(pos) for pos in chests.values()}) == 1
+    buckets = camp["chest_items"]
+    for role, pos in chests.items():
+        yield role, tuple(pos), buckets.get(role, camp["stored_items"] if only_cell and not buckets else None)
+
+
 _CAMP_CHEST_ROLES: tuple[str, ...] = ("kit", "vault", "bulk")
 _CAMP_OVERFLOW_PREFIX = "overflow_"
 
@@ -352,6 +429,22 @@ def _clear_replaced_restart_kit(camp: dict[str, Any], previous: Mapping[str, Any
     for name, count in tagged.items():
         removed[name] = max(count, removed.get(name, 0))
     _subtract_stored_items(camp["stored_items"], removed)
+
+
+def _new_camp(pos: Cell) -> dict[str, Any]:
+    return {
+        "pos": list(pos),
+        "chest": None,
+        "bed": None,
+        "furnace": None,
+        "crafting_table": None,
+        "stored_items": {},
+        "shelter_tier": 0,
+        "chests": {},
+        "chest_items": {},
+        "mine_entry": None,
+        "kit_depleted": False,
+    }
 
 
 def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
@@ -609,6 +702,16 @@ class ShelterWork:
     foundation_ready: bool = False
 
 
+@dataclass(slots=True)
+class _BarrenArea:
+    evidence: dict[str, Cell]
+    arrival: Cell | None = None
+
+    @property
+    def confirmed(self) -> bool:
+        return len(self.evidence) == len(_BARREN_PREDICATES)
+
+
 @dataclass
 class ResourceEntry:
     """台账中的单格资源记录。"""
@@ -681,7 +784,8 @@ def _goal_env_names(kinds: tuple[str, ...]) -> tuple[frozenset[str], frozenset[s
 class WorldResourceMemo:
     """单会话世界资源台账：按 `(dimension, category, pos)` 存储并执行状态粘性与容量裁剪。"""
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic, max_per_bucket: int = 256, unreachable_cooldown_s: float = 120.0) -> None:
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic, max_per_bucket: int = 256,
+                 unreachable_cooldown_s: float = 120.0, state_ref=None) -> None:
         if max_per_bucket < 1:
             raise ValueError("max_per_bucket 必须 >= 1")
         self._clock, self._max_per_bucket, self._default_cooldown_s = clock, int(max_per_bucket), float(unreachable_cooldown_s)
@@ -691,8 +795,8 @@ class WorldResourceMemo:
         self._stall_blacklist: dict[tuple[str, str, Cell], str] = {}
         self._stations: dict[tuple[str, str], list[Cell]] = {}
         self._station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
-        # A removed field chest keeps its placement time but has no confirmed stock.
-        self._field_chests: dict[tuple[str, Cell], tuple[float, dict[str, int] | None]] = {}
+        self._chests: dict[tuple[str, Cell], _ChestStock] = {}
+        self._state_ref = state_ref
         self._landmarks: dict[tuple[str, str], list[tuple[Cell, dict[str, Any]]]] = {}
         self._portals: dict[str, list[Cell]] = {}
         self._blocked_regions: dict[tuple[str, tuple[int, ...]], float] = {}
@@ -704,6 +808,8 @@ class WorldResourceMemo:
         self._last_biome_sample: tuple[tuple[str, str], float] | None = None
         self.survey_sectors_done: dict[str, set[int]] = {}
         self._camps: dict[str, dict[str, Any]] = {}
+        self._barren_areas: dict[Cell, _BarrenArea] = {}
+        self._active_barren_origin: Cell | None = None
         self._shelter_work: dict[tuple[str, str | None, Cell], ShelterWork] = {}
         self._mine_shafts: dict[str, dict[str, Any]] = {}
         self._mine_shelter_exit: tuple[tuple[str, int, int], Cell, tuple[Cell, ...]] | None = None
@@ -733,7 +839,7 @@ class WorldResourceMemo:
             self._stall_blacklist.clear()
             self._stations.clear()
             self._station_meta.clear()
-            self._field_chests.clear()
+            self._chests.clear()
             self._landmarks.clear()
             self._portals.clear()
             self._blocked_regions.clear()
@@ -745,6 +851,8 @@ class WorldResourceMemo:
             self._last_biome_sample = None
             self.survey_sectors_done.clear()
             self._camps.clear()
+            self._barren_areas.clear()
+            self._active_barren_origin = None
             self._shelter_work.clear()
             self._mine_shafts.clear()
             self._mine_shelter_exit = None
@@ -1069,20 +1177,10 @@ class WorldResourceMemo:
         if not k:
             raise ValueError(f"非法工作站类型: {kind!r}")
         now = float(self._clock())
-        if k == "chest":
-            exact_meta = self._station_meta.get((dim, k, cell))
-            if exact_meta is not None and exact_meta.get("role") == "field":
-                exact_meta["verified_at"] = now
-                exact_meta["status"] = str(status or "active")
-                return
         cells = self._stations.setdefault((dim, k), [])
         target_cell = cell
         for existing in cells:
-            if math.dist(cell, existing) <= 1.5:
-                if k == "chest":
-                    neighbor = self._station_meta.get((dim, k, existing))
-                    if neighbor is not None and neighbor.get("role") == "field":
-                        continue
+            if (existing == cell if k == "chest" else math.dist(cell, existing) <= 1.5):
                 target_cell = existing
                 break
         else:
@@ -1097,6 +1195,7 @@ class WorldResourceMemo:
         self._station_meta[meta_key] = {
             "scope": inferred_scope,
             "placed_at": float(prev["placed_at"]) if (prev and "placed_at" in prev) else now,
+            **({"role": prev["role"]} if prev and "role" in prev else {}),
             "verified_at": now,
             "status": str(status or "active"),
         }
@@ -1120,7 +1219,7 @@ class WorldResourceMemo:
     def record_station(
         self, kind: str, pos: Any, *, dimension: str = "overworld", scope: Optional[str] = None,
     ) -> None:
-        """记录工作站坐标，同维度同类型 1.5 格内去重，并登记 camp/field 标签与核验时间。"""
+        """记录工作站坐标与核验时间；箱子按精确坐标登记，其余同类站点在 1.5 格内去重。"""
         k = bare(kind).strip().lower()
         if not k:
             raise ValueError(f"非法工作站类型: {kind!r}")
@@ -1130,41 +1229,187 @@ class WorldResourceMemo:
         with self._lock:
             self._record_station_locked(k, cell, dim, scope=scope)
 
-    def record_field_chest(self, pos: Any, *, dimension: str = "overworld") -> None:
-        """Register a successfully placed, empty field chest at its exact cell."""
+    def _chest_at_locked(self, dim: str, cell: Cell) -> _ChestStock | None:
+        row = self._chests.get((dim, cell))
+        if row is not None:
+            return row
+        return next((r for (d, _), r in self._chests.items() if d == dim and cell in r.cells), None)
+
+    def record_chest(self, pos: Any, *, dimension: str = "overworld", role: str | None = None,
+                     items: Mapping[str, int] | None = None, source: str = "observed", partner: Cell | None = None,
+                     stand: Cell | None = None, underground: bool | None = None, mine_entry: Cell | None = None,
+                     sealed_shelter: bool = False, placed: bool = False) -> None:
+        """Record one physical container. Both halves of a confirmed double chest share one snapshot."""
         dim, cell = _norm_dim(dimension), block_cell(pos)
         with self._lock:
-            now = float(self._clock())
-            cells = self._stations.setdefault((dim, "chest"), [])
-            if cell not in cells:
-                cells.append(cell)
-            self._station_meta[(dim, "chest", cell)] = {
-                "scope": "field", "role": "field", "placed_at": now, "verified_at": now, "status": "active",
-            }
-            self._field_chests[(dim, cell)] = (now, {})
-            self.checkpoint_revision += 1
+            old = self._chest_at_locked(dim, cell)
+            if partner is not None and _chest_adjacent(cell, partner):
+                cells = tuple(sorted((cell, partner)))
+            else:
+                cells = old.cells if items is None and not placed and old else (cell,)
+            covered = [r for (d, _), r in self._chests.items() if d == dim and any(c in r.cells for c in cells)]
+            camp = self._camps.get(dim)
+            camp_roles = [r for r, c, _ in _camp_chest_snapshots(camp) if c in cells] if camp else []
+            role = (role if role in camp_roles else next(iter(camp_roles), None)) or role or (old.role if old else "field")
+            if camp_roles and (kit := camp.get("restart_kit")) and tuple(kit["cell"]) in cells:
+                role = next(r for r in camp_roles if _camp_role_cell(camp, r) == kit["cell"])
+            stock = _normalize_stored_items(items) if items is not None else (old.items if old and not placed else {})
+            known = items is not None or bool(old and old.items_known and not placed)
+            if old and source == "observed" and old.items_known == known and old.items == stock and not old.invalid_reason:
+                source = old.source
+            placement_times = [r.placed_at for r in covered if r.placed_at is not None]
+            if placed and role == "field":
+                placement_times.append(self._clock())
+            use_old_location = stand is None and old is not None and not placed
+            row = _ChestStock(cells, role, stock, known, old.updated_at if old else 0.0, source,
+                              old.stand if use_old_location else stand,
+                              old.underground if use_old_location else underground,
+                              old.mine_entry if use_old_location else mine_entry,
+                              old.sealed_shelter if use_old_location else sealed_shelter,
+                              "" if items is not None or placed or not old else old.invalid_reason,
+                              max(placement_times, default=None))
+            if row != old or len(covered) != 1:
+                now = time.time()
+                for previous in covered:
+                    del self._chests[dim, previous.cells[0]]
+                    for former_half in set(previous.cells).difference(cells):
+                        self._chests[dim, former_half] = replace(previous, cells=(former_half,), updated_at=now,
+                                                               invalid_reason="chest_shape_changed")
+                self._chests[dim, cells[0]] = replace(row, updated_at=now)
+                self.checkpoint_revision += 1
+                if placed:
+                    card_hit("C-1143", f"放置时登记空箱 {dim}:{cells[0]}，站位 {stand}，井口 {mine_entry}")
+                if source in ("deposit", "withdraw") and (old is None or old.items != stock):
+                    before = old.items if old else {}
+                    delta = {name: stock.get(name, 0) - before.get(name, 0) for name in stock.keys() | before.keys()
+                             if stock.get(name, 0) != before.get(name, 0)}
+                    card_hit("C-1143", f"{source} 箱 {dim}:{cells[0]} 实读台账更新，数量变化 {delta}")
+            for half in cells:
+                self._record_station_locked("chest", half, dim, scope="camp" if camp_roles or role == "camp" else "field")
+                if role == "field":
+                    self._station_meta[dim, "chest", half]["role"] = "field"
+            if camp_roles and known and not row.invalid_reason:
+                for other in camp_roles:
+                    if other != role:
+                        camp["chest_items"].pop(other, None)
+                self._update_camp_stored_locked(camp, stock, role)
+
+    def _seed_camp_chests_locked(self, dim: str, camp: Mapping[str, Any]) -> None:
+        for role, cell, items in _camp_chest_snapshots(camp):
+            row = self._chest_at_locked(dim, cell)
+            if row is None:
+                self._chests[dim, cell] = _ChestStock((cell,), role, _normalize_stored_items(items),
+                                                     bool(items), time.time())
+                self.checkpoint_revision += 1
+            elif row.role == "camp":
+                self._chests[dim, row.cells[0]] = replace(row, role=role)
+                self.checkpoint_revision += 1
+
+    def _invalidate_chest_locked(self, dim: str, cell: Cell, reason: str) -> bool:
+        row = self._chest_at_locked(dim, cell)
+        if row is None or row.invalid_reason == reason:
+            return False
+        self._chests[dim, row.cells[0]] = replace(row, updated_at=time.time(), invalid_reason=reason)
+        self.checkpoint_revision += 1
+        if reason == "missing_block" and (camp := self._camps.get(dim)):
+            for role, pos, _ in tuple(_camp_chest_snapshots(camp)):
+                if pos in row.cells:
+                    self._update_camp_stored_locked(camp, {}, role)
+                    camp["chests"].pop(role, None)
+                    camp["chest_items"].pop(role, None)
+            if camp["chest"] is not None and tuple(camp["chest"]) in row.cells:
+                camp["chest"] = camp["chests"].get("kit") or next(iter(camp["chests"].values()), None)
+        card_hit("C-1143", f"箱 {dim}:{row.cells[0]} 已从可取台账失效：{reason}")
+        return True
+
+    def invalidate_chest(self, pos: Any, *, dimension: str = "overworld", reason: str) -> bool:
+        """Retain the last observed stock and position, but don't offer it as supply."""
+        with self._lock:
+            return self._invalidate_chest_locked(_norm_dim(dimension), block_cell(pos), reason)
+
+    def chest_record(self, pos: Any, *, dimension: str = "overworld") -> dict[str, Any] | None:
+        dim, cell = _norm_dim(dimension), block_cell(pos)
+        with self._lock:
+            row = self._chest_at_locked(dim, cell)
+            return row.describe(dim) if row else None
+
+    def _chest_origin(self, origin: Any, dimension: str | None) -> tuple[Point3 | None, str]:
+        if origin is None and self._state_ref is not None and (state := self._state_ref()) is not None:
+            snap = state.snapshot()
+            origin = snap.get("pos")
+            dimension = dimension or snap.get("dimension")
+        return (point3(origin) if origin is not None else None), _norm_dim(dimension or "overworld")
+
+    def _nearby_chests_locked(self, origin: Point3 | None, dim: str, max_dist: float | None, include_invalid: bool):
+        for (d, _), row in self._chests.items():
+            if d == dim and (include_invalid or not row.invalid_reason):
+                distance = (min(math.dist(origin, block_center(cell)) for cell in row.cells)
+                            if origin is not None else None)
+                if max_dist is None or distance is None or distance <= max_dist:
+                    yield row, distance
+
+    def chest_records(self, *, dimension: str | None = None, origin: Any = None, max_dist: float | None = None,
+                      include_invalid: bool = False) -> list[dict[str, Any]]:
+        """Physical storage list for deterministic planning/audit, not the coordinate-free model summary."""
+        at, dim = (point3(origin) if origin is not None else None), _norm_dim(dimension or "overworld")
+        with self._lock:
+            rows = sorted(self._nearby_chests_locked(at, dim, max_dist, include_invalid),
+                          key=lambda pair: (pair[1] or 0.0, pair[0].cells[0]))
+            return [row.describe(dim, distance) for row, distance in rows]
+
+    def chest_has(self, item: str, *, dimension: str | None = None, origin: Any = None,
+                  max_dist: float = 64.0) -> list[tuple[Cell, int, float | None]]:
+        at, dim = self._chest_origin(origin, dimension)
+        name = bare(item)
+        with self._lock:
+            return sorted(((row.cells[0], count, distance)
+                           for row, distance in self._nearby_chests_locked(at, dim, max_dist, False)
+                           if (count := row.items.get(name, 0)) > 0),
+                          key=lambda result: (result[2] or 0.0, result[0]))
+
+    def has_chest_stock(self, *, dimension: str = "overworld") -> bool:
+        dim = _norm_dim(dimension)
+        with self._lock:
+            return any(d == dim and row.items_known and row.items and not row.invalid_reason
+                       for (d, _), row in self._chests.items())
+
+    def chest_total(self, item: str, *, dimension: str | None = None, origin: Any = None,
+                    max_dist: float = 64.0) -> int:
+        at, dim = self._chest_origin(origin, dimension)
+        name = bare(item)
+        with self._lock:
+            return sum(row.items.get(name, 0)
+                       for row, _ in self._nearby_chests_locked(at, dim, max_dist, False))
+
+    def update_chest_items(self, pos: Any, items: Mapping[str, int], *, dimension: str, source: str) -> None:
+        """Reconcile another view of the just-opened chest, retaining its verified geometry."""
+        dim, cell = _norm_dim(dimension), block_cell(pos)
+        with self._lock:
+            row = self._chest_at_locked(dim, cell)
+            if row is not None:
+                partner = next((c for c in row.cells if c != cell), None)
+                self.record_chest(cell, dimension=dim, role=row.role, items=items, partner=partner, source=source)
+
+    def record_field_chest(self, pos: Any, *, dimension: str = "overworld", **location: Any) -> None:
+        """Register a successfully placed, empty field chest at its exact cell."""
+        self.record_chest(pos, dimension=dimension, role="field", items={}, placed=True, **location)
 
     def update_field_chest(self, pos: Any, stock: Mapping[str, int], *, dimension: str = "overworld") -> bool:
-        """Replace confirmed stock at an exact registered cell; return False if absent."""
         dim, cell = _norm_dim(dimension), block_cell(pos)
-        key = (dim, cell)
         with self._lock:
-            field_chest = self._field_chests.get(key)
-            if field_chest is None or field_chest[1] is None:
+            row = self._chest_at_locked(dim, cell)
+            if row is None or row.role != "field" or row.invalid_reason:
                 return False
-            self._station_meta[(dim, "chest", cell)]["verified_at"] = float(self._clock())
-            items = _normalize_stored_items(stock)
-            if field_chest[1] != items:
-                self._field_chests[key] = (field_chest[0], items)
-                self.checkpoint_revision += 1
+            self.record_chest(cell, dimension=dim, role="field", items=stock,
+                              partner=next((c for c in row.cells if c != cell), None))
             return True
 
     def field_chests(self, *, dimension: str = "overworld") -> dict[Cell, dict[str, int]]:
         """Copy the confirmed stock of each active field chest, including empty chests."""
         dim = _norm_dim(dimension)
         with self._lock:
-            return {cell: stock.copy() for (d, cell), (_, stock) in self._field_chests.items()
-                    if d == dim and stock is not None}
+            return {cell: row.items.copy() for (d, cell), row in self._chests.items()
+                    if d == dim and row.role == "field" and not row.invalid_reason}
 
     def recent_field_chest(
         self, pos: Any, *, dimension: str = "overworld", radius: float = 32.0, window_s: float = 600.0,
@@ -1173,8 +1418,8 @@ class WorldResourceMemo:
         dim, origin = _norm_dim(dimension), point3(pos)
         with self._lock:
             now = float(self._clock())
-            return any(d == dim and 0.0 <= now - placed_at < window_s and math.dist(origin, cell) <= radius
-                       for (d, cell), (placed_at, _) in self._field_chests.items())
+            return any(d == dim and row.placed_at is not None and 0.0 <= now - row.placed_at < window_s
+                       and math.dist(origin, cell) <= radius for (d, cell), row in self._chests.items())
 
     def remove_station(
         self, kind: Optional[str], pos: Any, *, dimension: str = "overworld", exact: bool = False,
@@ -1187,6 +1432,8 @@ class WorldResourceMemo:
             return False
         removed = False
         with self._lock:
+            if k is None or k == "chest":
+                removed = self._invalidate_chest_locked(dim, cell, "missing_block")
             for (d, sk) in list(self._stations.keys()):
                 if d != dim:
                     continue
@@ -1198,13 +1445,9 @@ class WorldResourceMemo:
                     if math.dist(cell, existing) <= radius:
                         meta_key = (d, sk, existing)
                         meta = self._station_meta.get(meta_key)
-                        if meta is not None and meta.get("role") == "field":
-                            if existing != cell:
-                                kept.append(existing)
-                                continue
-                            placed_at, _ = self._field_chests[(d, existing)]
-                            self._field_chests[(d, existing)] = (placed_at, None)
-                            self.checkpoint_revision += 1
+                        if meta is not None and meta.get("role") == "field" and existing != cell:
+                            kept.append(existing)
+                            continue
                         removed = True
                         self._station_meta.pop(meta_key, None)
                     else:
@@ -1978,6 +2221,96 @@ class WorldResourceMemo:
         with self._lock:
             return self._mine_shelter_exit == (scope, center, ())
 
+    def _nearby_barren_areas_locked(self, pos: Cell) -> Iterable[tuple[int, Cell, _BarrenArea]]:
+        for origin, area in self._barren_areas.items():
+            dist_sq = _horizontal_dist_sq(pos, origin)
+            # A completed migration should not send the player away from the new shore.
+            if dist_sq <= _BARREN_AREA_RADIUS_SQ and (
+                area.arrival is None or dist_sq <= _horizontal_dist_sq(pos, area.arrival)
+            ):
+                yield dist_sq, origin, area
+
+    def _add_barren_area_locked(self, origin: Cell) -> _BarrenArea:
+        if len(self._barren_areas) >= _BARREN_AREA_LIMIT:
+            # Evict the oldest partial area first; never evict the in-flight source.
+            oldest = min(
+                (cell for cell in self._barren_areas if cell != self._active_barren_origin),
+                key=lambda cell: self._barren_areas[cell].confirmed,
+            )
+            del self._barren_areas[oldest]
+        area = self._barren_areas[origin] = _BarrenArea({})
+        return area
+
+    def record_barren_evidence(self, pos: Any, predicate: str) -> bool:
+        """Record one Overworld miss; return True only when it confirms a new area."""
+        if predicate not in _BARREN_PREDICATES:
+            return False
+        cell = block_cell(pos)
+        with self._lock:
+            nearest: _BarrenArea | None = None
+            best_dist_sq = _BARREN_AREA_RADIUS_SQ + 1
+            for dist_sq, _, area in self._nearby_barren_areas_locked(cell):
+                if area.confirmed:
+                    return False
+                if dist_sq < best_dist_sq and all(
+                    _horizontal_dist_sq(cell, sample) <= _BARREN_AREA_RADIUS_SQ
+                    for sample in area.evidence.values()
+                ):
+                    nearest, best_dist_sq = area, dist_sq
+            if nearest is None:
+                nearest = self._add_barren_area_locked(cell)
+            if predicate in nearest.evidence:
+                return False
+            nearest.evidence[predicate] = cell
+            self.checkpoint_revision += 1
+            return nearest.confirmed
+
+    def barren_migration_origin(self, pos: Any) -> Cell | None:
+        """Resume an Overworld migration in range, otherwise find a confirmed local source."""
+        cell = block_cell(pos)
+        with self._lock:
+            active = self._active_barren_origin
+            if active is not None and _horizontal_dist_sq(cell, active) <= BARREN_MIGRATION_RANGE ** 2:
+                return active
+            nearest = min(
+                ((dist_sq, origin) for dist_sq, origin, area in self._nearby_barren_areas_locked(cell)
+                 if area.confirmed),
+                default=None,
+            )
+            return nearest[1] if nearest is not None else None
+
+    def barren_migration_arrival(self, origin: Cell) -> Cell | None:
+        """A prior dry arrival is a useful bearing after respawning at the source."""
+        with self._lock:
+            area = self._barren_areas.get(origin)
+            return area.arrival if area is not None else None
+
+    def start_barren_migration(self, origin: Any) -> None:
+        """Persist the in-flight Overworld source before leaving it."""
+        cell = block_cell(origin)
+        with self._lock:
+            area = self._barren_areas.get(cell)
+            if area is not None and area.confirmed and self._active_barren_origin != cell:
+                self._active_barren_origin = cell
+                self.checkpoint_revision += 1
+
+    def finish_barren_migration(self, origin: Any, pos: Any) -> None:
+        """Commit a caller-verified dry Overworld landing for the current migration."""
+        source, arrival = block_cell(origin), block_cell(pos)
+        with self._lock:
+            if source != self._active_barren_origin:
+                return
+            area = self._barren_areas[source]
+            camp = self._camps.get("overworld")
+            if camp is not None and math.dist(camp["pos"], arrival) <= 16:
+                camp["pos"] = list(arrival)
+            else:
+                # Change the camp profile, not the station ledger or the bound respawn bed.
+                self._camps["overworld"] = _new_camp(arrival)
+            area.arrival = arrival
+            self._active_barren_origin = None
+            self.checkpoint_revision += 1
+
     def set_camp(
         self,
         pos: Any,
@@ -2020,19 +2353,7 @@ class WorldResourceMemo:
             raise ValueError(f"shelter_tier 必须为 0/1/2；收到 {shelter_tier!r}")
         with self._lock:
             existing = self._camps.get(dim)
-            camp = _copy_camp(existing) if existing is not None else {
-                "pos": list(pos_cell),
-                "chest": None,
-                "bed": None,
-                "furnace": None,
-                "crafting_table": None,
-                "stored_items": {},
-                "shelter_tier": 0,
-                "chests": {},
-                "chest_items": {},
-                "mine_entry": None,
-                "kit_depleted": False,
-            }
+            camp = _copy_camp(existing) if existing is not None else _new_camp(pos_cell)
             camp["pos"] = list(pos_cell)
             for kind, cell in station_updates.items():
                 camp[kind] = list(cell)
@@ -2062,6 +2383,13 @@ class WorldResourceMemo:
             if camp["chest"] is None and camp["chests"]:
                 primary = camp["chests"].get("kit") or next(iter(camp["chests"].values()))
                 camp["chest"] = list(primary)
+            if existing is not None:
+                for role, old_cell, _ in _camp_chest_snapshots(existing):
+                    if (new_cell := _camp_role_cell(camp, role)) is not None and tuple(new_cell) != old_cell:
+                        if removed := camp["chest_items"].pop(role, None):
+                            _subtract_stored_items(camp["stored_items"], removed)
+                        elif len(existing["chests"]) == 1 and not existing["chest_items"]:
+                            camp["stored_items"] = {}
             if shelter_tier is not None:
                 camp["shelter_tier"] = max(int(camp.get("shelter_tier", 0)), int(shelter_tier))
             if mine_cell is not None:
@@ -2080,6 +2408,9 @@ class WorldResourceMemo:
                 else:
                     camp["stored_items"] = normalized
             self._camps[dim] = camp
+            self._seed_camp_chests_locked(dim, camp)
+            if stored_items is not None and _is_camp_chest_role(norm_role):
+                self.update_camp_stored(stored_items, dimension=dim, role=norm_role)
             return _copy_camp(camp)
 
     def get_camp(self, *, dimension: str = "overworld") -> Optional[dict[str, Any]]:
@@ -2095,6 +2426,7 @@ class WorldResourceMemo:
         *,
         dimension: str = "overworld",
         role: Optional[str] = None,
+        source: str = "observed",
     ) -> None:
         """更新指定维度主营地的箱内存储物品清单，按仓位聚合。"""
         dim = _norm_dim(dimension)
@@ -2104,33 +2436,36 @@ class WorldResourceMemo:
             camp = self._camps.get(dim)
             if camp is None:
                 return
-            kit = camp.get("restart_kit")
-            observes_tagged_box = kit is not None and (
-                _camp_role_cell(camp, norm_role) == kit["cell"]
-                or (norm_role is None and camp["chest"] == kit["cell"]
-                    and all(pos == kit["cell"] for pos in camp["chests"].values()))
-            )
-            if _is_camp_chest_role(norm_role):
-                camp.setdefault("chest_items", {})[norm_role] = normalized
-                merged: dict[str, int] = {}
-                for bucket in camp["chest_items"].values():
-                    for k, v in bucket.items():
-                        merged[k] = merged.get(k, 0) + v
-                camp["stored_items"] = merged
+            roles = list(_camp_chest_snapshots(camp))
+            if norm_role is None and len({cell for _, cell, _ in roles}) == 1:
+                norm_role = roles[0][0]
+            cell = _camp_role_cell(camp, norm_role)
+            if cell is not None:
+                cell = tuple(cell)
+                row = self._chest_at_locked(dim, cell)
+                partner = next((c for c in row.cells if c != cell), None) if row else None
+                self.record_chest(cell, dimension=dim, role=norm_role, items=normalized, partner=partner, source=source)
             else:
-                camp["stored_items"] = normalized
-                if observes_tagged_box:
-                    # A single-box read also supersedes older snapshots for that box.
-                    for bucket_role in camp["chest_items"]:
-                        if _camp_role_cell(camp, bucket_role) == kit["cell"]:
-                            camp["chest_items"][bucket_role] = normalized.copy()
-            if observes_tagged_box:
-                clamped = {name: min(count, normalized[name]) for name, count in kit["items"].items()
-                           if name in normalized}
-                if clamped:
-                    kit["items"] = clamped
-                else:
-                    camp.pop("restart_kit")
+                self._update_camp_stored_locked(camp, normalized, norm_role)
+
+    @staticmethod
+    def _update_camp_stored_locked(camp, normalized: dict[str, int], role: str | None) -> None:
+        if not _is_camp_chest_role(role):
+            camp["stored_items"] = normalized
+            return
+        camp["chest_items"][role] = normalized
+        merged: dict[str, int] = {}
+        for bucket in camp["chest_items"].values():
+            for name, count in bucket.items():
+                merged[name] = merged.get(name, 0) + count
+        camp["stored_items"] = merged
+        if (kit := camp.get("restart_kit")) is not None and _camp_role_cell(camp, role) == kit["cell"]:
+            clamped = {name: min(count, normalized[name]) for name, count in kit["items"].items()
+                       if name in normalized}
+            if clamped:
+                kit["items"] = clamped
+            else:
+                camp.pop("restart_kit")
 
     def update_camp_restart_kit(self, cell: Cell, items: Mapping[str, int]) -> None:
         """Replace the reservation for the primary Overworld box with confirmed stock."""
@@ -2705,13 +3040,22 @@ class WorldResourceMemo:
                     list(pt) for pt, verified in self._void_edges.get("overworld", {}).items() if verified
                 ],
             }
-            if self._field_chests:
-                # Persist wall time, then rebase to the new process's monotonic clock on load.
-                wall, now = time.time(), self._clock()
-                payload["field_chests"] = [
-                    {"dimension": dim, "pos": cell, "placed_at_wall": wall + (placed_at - now), "stock": stock}
-                    for (dim, cell), (placed_at, stock) in self._field_chests.items()
+            if self._barren_areas:
+                payload["barren_areas"] = [
+                    {"origin": origin, "evidence": area.evidence.copy(), "arrival": area.arrival}
+                    for origin, area in self._barren_areas.items()
                 ]
+            if self._active_barren_origin is not None:
+                payload["barren_migration_origin"] = self._active_barren_origin
+            if self._chests:
+                wall, now = time.time(), self._clock()
+                payload["chests"] = []
+                for (dim, _), row in self._chests.items():
+                    stored = row.describe(dim)
+                    del stored["distance"]
+                    if row.placed_at is not None:
+                        stored["placed_at_wall"] = wall + (row.placed_at - now)
+                    payload["chests"].append(stored)
             if self._goal_env_misses:
                 payload["goal_env_misses"] = [
                     {"scope": scope, "goal": goal, "failures": miss.failures, "retry_at": miss.retry_at,
@@ -3001,6 +3345,39 @@ class WorldResourceMemo:
                         }
                     new_camps[dim] = parsed_camp
 
+            barren_rows = data.get("barren_areas", [])
+            if not isinstance(barren_rows, list) or len(barren_rows) > _BARREN_AREA_LIMIT:
+                return False
+            new_barren_areas: dict[Cell, _BarrenArea] = {}
+            for row in barren_rows:
+                if not isinstance(row, Mapping):
+                    return False
+                origin = _parse_cell(row.get("origin"))
+                evidence_raw = row.get("evidence")
+                arrival_raw = row.get("arrival")
+                arrival = _parse_cell(arrival_raw)
+                if (origin is None or origin in new_barren_areas or not isinstance(evidence_raw, Mapping)
+                        or not evidence_raw or (arrival_raw is not None and arrival is None)):
+                    return False
+                evidence: dict[str, Cell] = {}
+                for predicate, sample_raw in evidence_raw.items():
+                    sample = _parse_cell(sample_raw)
+                    if (predicate not in _BARREN_PREDICATES or sample is None
+                            or _horizontal_dist_sq(sample, origin) > _BARREN_AREA_RADIUS_SQ
+                            or any(_horizontal_dist_sq(sample, p) > _BARREN_AREA_RADIUS_SQ
+                                   for p in evidence.values())):
+                        return False
+                    evidence[predicate] = sample
+                if arrival is not None and len(evidence) != len(_BARREN_PREDICATES):
+                    return False
+                new_barren_areas[origin] = _BarrenArea(evidence, arrival)
+            active_barren_origin = None
+            if "barren_migration_origin" in data:
+                active_barren_origin = _parse_cell(data["barren_migration_origin"])
+                active = new_barren_areas.get(active_barren_origin)
+                if active is None or not active.confirmed:
+                    return False
+
             new_spawn_pos: dict[str, Cell] = {}
             if "spawn_positions" in data:
                 spawns_raw = data["spawn_positions"]
@@ -3150,12 +3527,30 @@ class WorldResourceMemo:
                         "status": str(row.get("status") or "active"),
                     }
 
-            new_field_chests: dict[tuple[str, Cell], tuple[float, dict[str, int] | None]] = {}
+            new_chests: dict[tuple[str, Cell], _ChestStock] = {}
+            wall, now = time.time(), self._clock()
+            if "chests" in data:
+                if not isinstance(data["chests"], list):
+                    return False
+                seen: set[tuple[str, Cell]] = set()
+                for raw in data["chests"]:
+                    if not isinstance(raw, Mapping) or not isinstance(raw.get("dimension"), str):
+                        return False
+                    dim, row = _norm_dim(raw["dimension"]), _ChestStock.from_checkpoint(raw, wall, now)
+                    keys = {(dim, cell) for cell in row.cells}
+                    if keys & seen:
+                        return False
+                    seen.update(keys)
+                    new_chests[dim, row.cells[0]] = row
+                    if row.role == "field":
+                        for cell in row.cells:
+                            if meta := new_station_meta.get((dim, "chest", cell)):
+                                meta["role"] = "field"
             if "field_chests" in data:
                 field_raw = data["field_chests"]
                 if not isinstance(field_raw, list):
                     return False
-                wall, now = time.time(), self._clock()
+                # Older variants stored the cooldown and field inventory in a separate section.
                 for row in field_raw:
                     if not isinstance(row, Mapping):
                         return False
@@ -3175,7 +3570,10 @@ class WorldResourceMemo:
                         verified_delay = meta["verified_at"] - meta["placed_at"]
                         meta.update(scope="field", role="field", placed_at=placed_at,
                                     verified_at=min(now, placed_at + verified_delay))
-                    new_field_chests[(dim, cell)] = (placed_at, stock)
+                    new_chests.setdefault((dim, cell), _ChestStock(
+                        (cell,), "field", stock or {}, stock is not None, placed_at_wall,
+                        invalid_reason="missing_block" if stock is None else "", placed_at=placed_at,
+                    ))
 
             new_visited_grid: dict[str, set[tuple[int, int]]] = {}
             if "visited_grid" in data:
@@ -3271,7 +3669,7 @@ class WorldResourceMemo:
                 self._stall_blacklist.clear()
                 self._stations = new_stations
                 self._station_meta = new_station_meta
-                self._field_chests = new_field_chests
+                self._chests = new_chests
                 self._landmarks = new_landmarks
                 self._portals = new_portals
                 self.visited_biomes = biome_sets["visited_biomes"]
@@ -3280,6 +3678,10 @@ class WorldResourceMemo:
                 self._last_biome_sample = None
                 self.survey_sectors_done = new_sectors
                 self._camps = new_camps
+                self._barren_areas = new_barren_areas
+                self._active_barren_origin = active_barren_origin
+                for dim, camp in new_camps.items():
+                    self._seed_camp_chests_locked(dim, camp)
                 self._shelter_work.clear()
                 self._mine_shafts = new_mine_shafts
                 self._mine_shelter_exit = None
@@ -3325,7 +3727,7 @@ def memo_for(state: Any) -> WorldResourceMemo:
     with _MEMO_LOCK:
         try:
             if (memo := _STATE_MEMOS.get(state)) is None:
-                memo = WorldResourceMemo()
+                memo = WorldResourceMemo(state_ref=weakref.ref(state))
                 _STATE_MEMOS[state] = memo
             return memo
         except TypeError:
@@ -3354,7 +3756,7 @@ def harvest_passive_landmarks(
     biome: str | None = None,
     snapshot: Mapping[str, Any] | None = None,
 ) -> None:
-    """Record already observed hits in their scan dimension, without reading from the API."""
+    """Record landmarks, resources and stations from existing hits in their scan dimension."""
     st = (state.st or {}) if snapshot is None else snapshot
     if st.get("ready") is False or st.get("alive") is False:
         return
@@ -3365,13 +3767,18 @@ def harvest_passive_landmarks(
         (blocks, _PASSIVE_BLOCK_LANDMARKS, "block"),
         (entities, _PASSIVE_ENTITY_LANDMARKS, "entity"),
     ):
+        is_block = source == "block"
         for row in rows or ():
             name = bare(row.get("name"))
-            if (tag := tags.get(name)) is None:
-                continue
-            if tag in _EXACT_SCULK_LANDMARKS and _norm_dim(dim) != "overworld":
-                continue
-            if source == "block" and tag in STRUCTURE_FINGERPRINTS and tag not in fingerprints:
+            tag = tags.get(name)
+            category = _PASSIVE_RESOURCE_CATEGORIES.get(name) if is_block else None
+            is_station = is_block and name in _PASSIVE_STATIONS
+            if tag is not None and (
+                (tag in _EXACT_SCULK_LANDMARKS and _norm_dim(dim) != "overworld")
+                or (is_block and tag in STRUCTURE_FINGERPRINTS and tag not in fingerprints)
+            ):
+                tag = None
+            if tag is None and category is None and not is_station:
                 continue
             pos = row.get("pos")
             if tag == "surface_lava" and (
@@ -3382,11 +3789,18 @@ def harvest_passive_landmarks(
             if memo is None:
                 memo = memo_for(state)
             try:
-                meta = {source: name, "source": "passive_scan"}
-                memo.record_landmark(tag, pos, dimension=dim, meta=meta)
-                if tag in _EXACT_SCULK_LANDMARKS:
-                    memo.record_landmark("deep_dark", pos, dimension=dim, meta=meta)
-            except Replan:
+                if category is not None:
+                    memo.record_seen(category, name, pos, dimension=dim, status="untested")
+                    card_hit("C-1125", "复用扫描命中登记稀缺资源")
+                if is_station:
+                    memo.record_station(name, pos, dimension=dim)
+                    card_hit("C-1125", "复用扫描命中登记工作站")
+                if tag is not None:
+                    meta = {source: name, "source": "passive_scan"}
+                    memo.record_landmark(tag, pos, dimension=dim, meta=meta)
+                    if tag in _EXACT_SCULK_LANDMARKS:
+                        memo.record_landmark("deep_dark", pos, dimension=dim, meta=meta)
+            except (Replan, ValueError):
                 continue  # Invalid coordinates must not interrupt the scan caller.
 
     if (name := bare(biome).strip().lower()) in _PASSIVE_BIOMES:
@@ -3418,7 +3832,7 @@ def format_memo_summary(state: Any, **kwargs: Any) -> str:
 
 __all__ = [
     "ALL_LOG_BLOCKS", "BED_BLOCKS", "BIOME_BLOCK_FINGERPRINTS", "CATEGORY_BLOCKS", "ENTITY_LANDMARK_TAGS",
-    "SIGN_BLOCKS", "SPIRAL_RING_RADII", "STRUCTURE_FINGERPRINTS", "VALID_STATUSES",
+    "BARREN_MIGRATION_RANGE", "SIGN_BLOCKS", "SPIRAL_RING_RADII", "STRUCTURE_FINGERPRINTS", "VALID_STATUSES",
     "ResourceEntry", "WorldResourceMemo", "classify_block", "entity_landmark_tags",
     "structure_fingerprints_for", "structure_tags_for", "harvest_passive_landmarks",
     "memo_for", "reset_all_world_memos", "format_memo_summary",

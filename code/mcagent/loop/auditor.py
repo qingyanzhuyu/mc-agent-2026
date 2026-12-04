@@ -29,6 +29,9 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, State, _inv_fingerprint
 from ..skills.furnace_lease import SMELTING_STATIONS
 from ..skills.items import AIR, bare
+from ..skills.world_memo import memo_for
+from ..skills.mine_shelter import mine_shelter_at_stance
+from ..skills.sightline import block_cell
 from .draft_scores import ADVANCEMENT_SCORES_V2
 from .goals import GOALS, GoalSpec, diagnose_goal_gap, is_goal_achieved, normalize_goal_ids
 from .tape import TapeRecorder
@@ -498,11 +501,20 @@ class SoakObserver:
             "pre_blocking": bool(st.get("blocking", False)),
             "steps": 0,
         }
+        if skill.name == "mine_diamond" and (mine := mine_shelter_at_stance(state, st)) is not None:
+            self._skill_ctx["sealed_mine_before"] = (mine["scope"], mine["pos"], len(mine["mine_cells"]))
         stat = self.skill_stats.setdefault(skill.name, {"started": 0, "ok": 0, "replan": 0, "budget_stopped": 0, "bug": 0})
         stat["started"] += 1
         arg_entry = self._ensure_skill_arg_entry(skill.name, args_dict)
         arg_entry["started"] += 1
         self.decision_sources[plan_source] = self.decision_sources.get(plan_source, 0) + 1
+        chest_context = {}
+        if skill.name == "manage_camp_chest" and st.get("pos"):
+            chests = memo_for(state).chest_records(dimension=state.world_scope()[0], origin=st["pos"], max_dist=64.0)
+            chest_context["nearby_chests"] = [
+                {key: row[key] for key in ("pos", "cells", "dimension", "role", "distance", "items")}
+                for row in chests
+            ]
         self._append_jsonl(self.timeline_path, {
             "event": "skill_start",
             "elapsed_s": self._elapsed_s(),
@@ -511,6 +523,7 @@ class SoakObserver:
             "source": plan_source,
             "reason": reason,
             "pos": state.pos,
+            **chest_context,
         })
         return fp
 
@@ -764,6 +777,14 @@ class SoakObserver:
         elif outcome == "completed":
             stat["ok"] += 1
             arg_entry["ok"] += 1
+            if (before := ctx.get("sealed_mine_before")) is not None:
+                # A confirmed multi-tread extension is productive, not a repeated empty dispatch.
+                if (block_cell(state.pos)[1] <= block_cell(ctx["initial_status"]["pos"])[1] - 2
+                        and (mine := mine_shelter_at_stance(state)) is not None
+                        and (mine["scope"], mine["pos"]) == before[:2]
+                        and len(mine["mine_cells"]) >= before[2] + 2):
+                    arg_entry["advancing_stair_batches"] = arg_entry.get("advancing_stair_batches", 0) + 1
+                    card_hit("C-1154", "异常统计区分实推多阶采钻批次与重复空转")
             # 经后置判据确认的成功打断该目标的连续失败与断线累计，其他目标/技能历史保持不变。
             self._goal_failures.pop(skill.goal, None)
             for intr_key in [k for k in self._session_interruptions if k[0] == skill.name]:
@@ -1348,8 +1369,9 @@ class SoakObserver:
             })
             if args_dict and args_dict not in grp["args_variants"]:
                 grp["args_variants"].append(copy.deepcopy(args_dict))
-            grp["started"] += int(entry.get("started", 0))
-            grp["ok"] += int(entry.get("ok", 0))
+            advancing_stair_batches = int(entry.get("advancing_stair_batches", 0))
+            grp["started"] += int(entry.get("started", 0)) - advancing_stair_batches
+            grp["ok"] += int(entry.get("ok", 0)) - advancing_stair_batches
             grp["replan"] += int(entry.get("replan", 0))
             grp["env_blocked"] += int(entry.get("env_blocked", 0))
             grp["total_elapsed_s"] += float(entry.get("total_elapsed_s", 0.0))

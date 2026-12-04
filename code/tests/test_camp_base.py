@@ -7,7 +7,10 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.camp_base import ManageCampChest
+from mcagent.skills.camp_field import pressure_chests
+from mcagent.skills.sightline import block_center
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from tests.test_sprint1_camp_base import CampGridWorld
@@ -289,3 +292,220 @@ class FieldStashTests(unittest.TestCase):
         state.set_sealed_shelter({"pos": world.st["pos"], "dim": self.DIM, "cap": (0, 66, 0)})
         self.assertTrue(ManageCampChest(mode="field_stash").can_start(state))
         self.assertEqual(ex.acts, [])
+
+
+class DoubleChestWorld(FieldStashWorld):
+    """Two east-west blocks with one north-facing 54-slot inventory."""
+
+    LEFT = (1, 64, 0)
+    RIGHT = (2, 64, 0)
+
+    def __init__(self, stock, *, items):
+        halves = (self.LEFT, self.RIGHT)
+        super().__init__(
+            blocks={**dict.fromkeys(halves, "chest"), (0, 63, 0): "grass_block"},
+            items=items, containers={self.LEFT: stock}, double_chests=halves,
+        )
+        self.containers[self.RIGHT] = self.containers[self.LEFT]
+
+    def get_block(self, pos):
+        block = super().get_block(pos)
+        cell = tuple(pos)
+        if block["name"] == "chest" and cell in self.double_chests:
+            block["properties"] = {"type": "left" if cell == self.LEFT else "right", "facing": "north"}
+        return block
+
+    def window_view(self, target, *, stop_on=None):
+        view = super().window_view(target, stop_on=stop_on)
+        if tuple(target["pos"]) in self.double_chests:
+            view["window"] = "generic_9x6"
+        return view
+
+
+class ChestLedgerTests(unittest.TestCase):
+    FIELD_STOCK = {"lapis_lazuli": 36, "raw_gold": 14}
+
+    def field_stash_world(self, y=64, *, floor="grass_block"):
+        return FieldStashWorld(
+            pos=(0.5, y, 0.5),
+            blocks={(x, y - 1, z): floor for x in range(-1, 2) for z in range(-1, 2)},
+            # Untouched filler stacks put the bag under pressure without adding depositable junk.
+            items={"chest": 1, "lapis_lazuli": 100, "raw_gold": 14, "torch": 31 * 64},
+        )
+
+    def session(self, world):
+        world.st.update(is_day=True, time_of_day=1000, in_water=False, in_lava=False, submerged=False)
+        ex, state = world.session()
+        return ex, state, memo_for(state)
+
+    def field_chest(self, *, actual, remembered):
+        cell = (1, 64, 0)
+        world = FieldStashWorld(
+            blocks={cell: "chest", (0, 63, 0): "grass_block"}, containers={cell: actual},
+        )
+        ex, state, memo = self.session(world)
+        memo.record_field_chest(cell)
+        memo.update_field_chest(cell, remembered)
+        return world, ex, state, memo, cell
+
+    def test_field_stash_is_registered_before_open_then_tracks_exact_put_and_take(self):
+        world = self.field_stash_world()
+        ex, state, memo = self.session(world)
+        stash = ManageCampChest(mode="field_stash")
+        self.assertTrue(stash.can_start(state))
+        at_open = []
+        window_view = world.window_view
+
+        def capture_open(target, *, stop_on=None):
+            cell = tuple(target["pos"])
+            at_open.append(memo.chest_record(cell))
+            return window_view(target, stop_on=stop_on)
+
+        with patch.object(world, "window_view", side_effect=capture_open):
+            drive(stash, ex, state)
+
+        self.assertEqual(stash.verify_done(state), "")
+        first = at_open[0]
+        self.assertIsNotNone(first)
+        self.assertEqual((first["role"], first["items"], first["valid"]), ("field", {}, True))
+        cell = tuple(first["pos"])
+        record = memo.chest_record(cell)
+        self.assertEqual(memo.chest_records(), [record])
+        self.assertEqual(record["cells"], [list(cell)])
+        self.assertEqual(record["stand"], [0, 64, 0])
+        self.assertEqual(record["dimension"], "overworld")
+        self.assertFalse(record["sealed_shelter"])
+        self.assertIsNone(record["mine_entry"])
+        self.assertEqual((record["source"], record["items"]), ("deposit", self.FIELD_STOCK))
+        self.assertEqual(world.containers[cell], self.FIELD_STOCK)
+        self.assertEqual(state.count("lapis_lazuli"), 64)
+        self.assertEqual(state.count("raw_gold"), 0)
+
+        # The player used the carried stack elsewhere; retrieve three from the same field box.
+        del world.items["lapis_lazuli"]
+        state.set_inventory(world.inventory())
+        withdraw = ManageCampChest(mode="withdraw", item="lapis_lazuli", count=3)
+        self.assertTrue(withdraw.can_start(state))
+        drive(withdraw, ex, state)
+
+        self.assertEqual(withdraw.verify_done(state), "")
+        self.assertEqual(state.count("lapis_lazuli"), 3)
+        remaining = {**self.FIELD_STOCK, "lapis_lazuli": 33}
+        self.assertEqual(world.containers[cell], remaining)
+        record = memo.chest_record(cell)
+        self.assertEqual((record["source"], record["items"]), ("withdraw", remaining))
+        origin = world.st["pos"]
+        self.assertEqual(memo.chest_has("lapis_lazuli", origin=origin), [
+            (cell, 33, math.dist(origin, block_center(cell))),
+        ])
+        self.assertEqual(memo.chest_records(origin=origin, max_dist=1), [])
+        self.assertEqual(memo.chest_records(dimension="the_nether", origin=origin), [])
+
+    def test_opening_corrects_stale_stock_even_without_a_transfer(self):
+        actual = {"raw_gold": 14, "redstone": 5}
+        world, ex, state, memo, cell = self.field_chest(actual=actual, remembered=self.FIELD_STOCK)
+        withdraw = ManageCampChest(mode="withdraw", item="lapis_lazuli", count=3)
+        self.assertTrue(withdraw.can_start(state))
+
+        with self.assertRaises(Replan):
+            drive(withdraw, ex, state)
+
+        self.assertEqual(ex.acts, ["window/view"])
+        self.assertEqual(world.containers[cell], actual)
+        record = memo.chest_record(cell)
+        self.assertEqual((record["source"], record["items"]), ("observed", actual))
+        self.assertTrue(record["valid"])
+        self.assertEqual(memo.chest_has("lapis_lazuli", origin=world.st["pos"]), [])
+        self.assertFalse(withdraw.can_start(state))
+
+    def test_confirmed_non_chest_invalidates_nearby_field_target(self):
+        world, ex, state, memo, cell = self.field_chest(actual=self.FIELD_STOCK, remembered=self.FIELD_STOCK)
+        withdraw = ManageCampChest(mode="withdraw", item="lapis_lazuli", count=3)
+        self.assertTrue(withdraw.can_start(state))
+        self.assertEqual([target for _, target in pressure_chests(state, state.st)], [cell])
+        world.blocks[cell] = "stone"
+        del world.containers[cell]
+        world.invalidate_block_cache(cell)
+
+        with self.assertRaises(Replan):
+            drive(withdraw, ex, state)
+
+        self.assertEqual(ex.acts, [])
+        invalid = memo.chest_record(cell)
+        self.assertIsNotNone(invalid)
+        self.assertFalse(invalid["valid"])
+        self.assertEqual(memo.chest_records(), [])
+        self.assertEqual(memo.chest_records(include_invalid=True), [invalid])
+        self.assertEqual(memo.chest_has("lapis_lazuli", origin=world.st["pos"]), [])
+        self.assertFalse(withdraw.can_start(state))
+        self.assertEqual(pressure_chests(state, state.st), [])
+
+    def test_ordinary_camp_deposit_updates_ledger_and_both_compatibility_stocks(self):
+        cell = (1, 64, 0)
+        world = CampGridWorld(
+            blocks={cell: "chest", (0, 63, 0): "grass_block"}, items={"lapis_lazuli": 8},
+            containers={cell: {"raw_gold": 14}},
+        )
+        ex, state, memo = self.session(world)
+        memo.set_camp(cell, chests={"vault": cell})
+        observe_camp_deposit_access(ex, state)
+        deposit = ManageCampChest(mode="deposit")
+        self.assertTrue(deposit.can_start(state))
+
+        drive(deposit, ex, state)
+
+        self.assertEqual(deposit.verify_done(state), "")
+        stock = {"lapis_lazuli": 8, "raw_gold": 14}
+        self.assertEqual(world.containers[cell], stock)
+        self.assertEqual(state.count("lapis_lazuli"), 0)
+        record = memo.chest_record(cell)
+        self.assertEqual((record["role"], record["source"], record["items"]), ("vault", "deposit", stock))
+        camp = memo.get_camp()
+        self.assertEqual(camp["stored_items"], stock)
+        self.assertEqual(camp["chest_items"], {"vault": stock})
+
+    def test_underground_field_stash_records_shaft_entry(self):
+        world = self.field_stash_world(y=50, floor="stone")
+        world.blocks.update({(0, y, 0): "stone" for y in range(53, 61)})
+        ex, state, memo = self.session(world)
+        entry = (-14, 64, 0)
+        memo.set_mine_shaft(entry, lowest_pos=(0, 50, 0))
+        stash = ManageCampChest(mode="field_stash")
+        self.assertTrue(stash.can_start(state))
+
+        drive(stash, ex, state)
+
+        self.assertEqual(stash.verify_done(state), "")
+        record, = memo.chest_records()
+        self.assertEqual(record["role"], "field")
+        self.assertTrue(record["underground"])
+        self.assertEqual(record["mine_entry"], list(entry))
+        self.assertEqual(record["stand"], [0, 50, 0])
+        self.assertFalse(record["sealed_shelter"])
+        self.assertEqual(record["items"], self.FIELD_STOCK)
+
+    def test_confirmed_double_chest_has_one_inventory_from_either_half(self):
+        halves = (DoubleChestWorld.LEFT, DoubleChestWorld.RIGHT)
+        for opened in halves:
+            with self.subTest(registered_half=opened):
+                world = DoubleChestWorld(self.FIELD_STOCK, items={"lapis_lazuli": 1})
+                ex, state, memo = self.session(world)
+                memo.record_field_chest(opened)
+                memo.update_field_chest(opened, self.FIELD_STOCK)
+                withdraw = ManageCampChest(mode="withdraw", item="lapis_lazuli", count=3)
+                self.assertTrue(withdraw.can_start(state))
+
+                drive(withdraw, ex, state)
+
+                self.assertEqual(withdraw.verify_done(state), "")
+                self.assertEqual(state.count("lapis_lazuli"), 3)
+                record, = memo.chest_records()
+                self.assertCountEqual(record["cells"], [list(cell) for cell in halves])
+                stock = {**self.FIELD_STOCK, "lapis_lazuli": 34}
+                self.assertEqual(record["items"], stock)
+                for half in halves:
+                    self.assertEqual(memo.chest_record(half), record)
+                    self.assertEqual(world.containers[half], stock)
+                origin = world.st["pos"]
+                sources = memo.chest_has("lapis_lazuli", origin=origin)
+                self.assertEqual([(cell, count) for cell, count, _ in sources], [(tuple(record["pos"]), 34)])

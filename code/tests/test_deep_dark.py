@@ -1,4 +1,4 @@
-"""C-990: route, vibration and pursuit contracts in an offline mining world."""
+"""Route, vibration and pursuit contracts in an offline mining world."""
 from __future__ import annotations
 
 import math
@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from mcagent.runtime import Replan
 from mcagent.loop.policy import PlanDecision, RulePlanner
+from mcagent.skills.deep_dark import AVOID_GOAL, _NoRoute, _Trip
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.surface_return import remember_underground
 from mcagent.skills.t2_overworld import BiomeQuickAction
@@ -21,10 +22,10 @@ Y = -50
 
 
 class MiningWorld(BiomeWorld):
-    def __init__(self, *, blocks=None, entities=(), hp=20):
-        floor = {(x, Y - 1, z): "stone" for x in range(-2, 46) for z in range(-2, 3)}
+    def __init__(self, *, blocks=None, entities=(), hp=20, y=Y):
+        floor = {(x, y - 1, z): "stone" for x in range(-2, 46) for z in range(-2, 3)}
         floor.update(blocks or {})
-        super().__init__(pos=(0.5, Y, 0.5), blocks=floor, entities=entities, hp=hp,
+        super().__init__(pos=(0.5, y, 0.5), blocks=floor, entities=entities, hp=hp,
                          items={"stone_pickaxe": 1, "cobblestone": 8, "iron_sword": 1})
         self.moves = []
         self.edits = []
@@ -107,6 +108,91 @@ class DeepDarkTests(unittest.TestCase):
         self.assertTrue(any(pos[0] > 22 and sneaking for pos, sneaking in world.moves))
         self.assertTrue(all(sneaking for pos, sneaking in world.moves if 14.5 <= pos[0]))
         self.assertEqual(state.pos, [0.5, Y, 0.5])
+
+    def test_lower_sensor_cuts_one_step_then_sneaks_through_and_retraces(self):
+        # The first cut must stay outside 8 m; an existing second step enters the quiet zone.
+        world = MiningWorld(y=-34, blocks={
+            (-1, -33, 0): "stone", (-1, -34, 0): "stone", (-1, -36, 0): "stone",
+            (-2, -35, 0): "air",
+            **{(x, -37, 0): "stone" for x in (-2, -3, -4)},
+            (-9, -38, 0): "sculk_sensor",
+        })
+        ex, state = world.session()
+        drive(BiomeQuickAction(action="avoid_vibration"), ex, state)
+
+        self.assertEqual([(kind, pos) for kind, pos, _, _ in world.edits],
+                         [("dig", (-1, y, 0)) for y in (-33, -34, -35)])
+        cells = [tuple(map(math.floor, pos)) for pos, _ in world.moves]
+        self.assertEqual(cells, [(-1, -35, 0), (-2, -36, 0), (-3, -36, 0), (-4, -36, 0),
+                                 (-3, -36, 0), (-2, -36, 0), (-1, -35, 0), (0, -34, 0)])
+        self.assertTrue(all(sneaking for _, sneaking in world.moves))
+        self.assertEqual(state.pos, [0.5, -34, 0.5])
+        self.assertFalse(world.st["sneaking"])
+
+    def test_close_lower_sensor_blocks_excavation_even_with_a_solid_stair_column(self):
+        sensor = (-4, -38, 0)
+        world = MiningWorld(y=-34, blocks={
+            (-1, -33, 0): "stone", (-1, -34, 0): "stone", (-1, -36, 0): "stone",
+            sensor: "sculk_sensor",
+        })
+        ex, state = world.session()
+        trip = _Trip(ex, state, mode=AVOID_GOAL, protected=(), cut_allowed=None, deadline=math.inf)
+        st, _, _ = trip.poll()
+        with self.assertRaises(_NoRoute):
+            drive(trip.advance(st, sensor), ex)
+        self.assertEqual(world.edits, [])
+        self.assertEqual(world.moves, [])
+
+    def test_newly_exposed_sensor_stops_the_rest_of_the_downhill_cut(self):
+        world = MiningWorld(y=-34, blocks={
+            (-1, -33, 0): "stone", (-1, -34, 0): "stone", (-1, -36, 0): "stone",
+        })
+        ex, state = world.session()
+        trip = _Trip(ex, state, mode=AVOID_GOAL, protected=(), cut_allowed=None, deadline=math.inf)
+        dig = world.dig
+
+        def expose_sensor(*args, **kwargs):
+            receipt = dig(*args, **kwargs)
+            world.blocks[(-4, -38, 0)] = "sculk_sensor"
+            return receipt
+
+        with patch.object(world, "dig", side_effect=expose_sensor), self.assertRaisesRegex(_NoRoute, "贴近幽匿"):
+            drive(trip.advance(trip.status(), (-9, -38, 0)), ex)
+        self.assertEqual([(kind, pos) for kind, pos, _, _ in world.edits], [("dig", (-1, -33, 0))])
+        self.assertEqual(world.moves, [])
+
+    def test_cut_uphill_then_walk_back_through_the_lower_overhead_clearance(self):
+        arch, uphill, head = (0, Y + 2, 0), (1, Y + 1, 0), (1, Y + 2, 0)
+        world = MiningWorld(blocks={arch: "stone", uphill: "stone", head: "stone", (1, Y, 0): "stone"})
+        ex, state = world.session()
+        trip = _Trip(ex, state, mode=AVOID_GOAL, protected=(), cut_allowed=None, deadline=math.inf)
+        drive(trip.advance(trip.status(), (4, Y + 4, 0)), ex)
+
+        self.assertEqual({(kind, pos) for kind, pos, _, _ in world.edits},
+                         {("dig", c) for c in (arch, uphill, head)})
+        self.assertTrue(trip.walkable(uphill, (0, Y, 0)))
+        drive(trip.retreat(), ex)
+        self.assertEqual([pos for pos, _ in world.moves], [[1.5, Y + 1, 0.5], [0.5, Y, 0.5]])
+        self.assertEqual(world.blocks[(1, Y, 0)], "stone")
+
+    def test_uphill_cut_rejects_falling_roof_fluid_protected_arch_and_denied_budget(self):
+        arch, uphill, head = (0, Y + 2, 0), (1, Y + 1, 0), (1, Y + 2, 0)
+        for extra, protected, cut_allowed in (
+            ({(0, Y + 3, 0): "gravel"}, (), None),
+            ({(0, Y + 2, 1): "water"}, (), None),
+            ({}, (arch,), None),
+            ({}, (), lambda: False),
+        ):
+            with self.subTest(extra=extra, protected=protected, cut_allowed=cut_allowed):
+                world = MiningWorld(blocks={arch: "stone", uphill: "stone", head: "stone",
+                                            (1, Y, 0): "stone", (1, Y - 1, 0): "air", **extra})
+                ex, state = world.session()
+                trip = _Trip(ex, state, mode=AVOID_GOAL, protected=protected,
+                             cut_allowed=cut_allowed, deadline=math.inf)
+                with self.assertRaises(_NoRoute):
+                    drive(trip.advance(trip.status(), (4, Y + 4, 0)), ex)
+                self.assertEqual(world.edits, [])
+                self.assertEqual(world.moves, [])
 
     def test_sensor_six_blocks_away_walks_two_dry_cells_then_retraces(self):
         world = MiningWorld(blocks={(6, Y, 0): "sculk_sensor"})

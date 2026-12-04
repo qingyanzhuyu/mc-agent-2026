@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop import RulePlanner, reset_world_memo
-from mcagent.loop.starter_skills import CraftTableStanceBlocked
+from mcagent.loop.starter_skills import CraftGear, CraftTableStanceBlocked
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
 from mcagent.skills.base import _COOLDOWN
@@ -116,6 +116,42 @@ class CraftGearWorksiteTests(unittest.TestCase):
                 self.assertEqual(state.count("crafting_table"), 1)
                 self.assertEqual(state.count("furnace"), 1)
                 self.assertNotIn(tuple(placed["pos"]), world.blocks)
+
+    def test_mining_pick_restock_carves_one_recess_and_reclaims_table(self):
+        blocks = {(x, y, z): "stone" for x in range(-4, 5)
+                  for y in range(24, 35) for z in range(-4, 5)}
+        del blocks[0, 28, 0], blocks[0, 29, 0]
+
+        class WornPickWorld(_ExcavationWorld):
+            def inventory(self, timeout=10):
+                inv = super().inventory(timeout)
+                for stack in inv["items"]:
+                    if stack["name"] == "stone_pickaxe" and stack["count"] == 1:
+                        stack["durability_used"] = 123  # 8 of 131 uses left
+                return inv
+
+        world = WornPickWorld(
+            pos=(0.5, 28, 0.5), blocks=blocks, items={"stone_pickaxe": 1, "oak_log": 2, "cobblestone": 3},
+        )
+        ex, state = world.session()
+        steps = drive(CraftGear.for_mining_pick_restock("stone_pickaxe"), ex, state)
+
+        cut, placed, crafted, packed = (
+            step for step in steps if step["op"] in ("dig", "place") or step.get("item") == "stone_pickaxe"
+        )
+        self.assertEqual([step["op"] for step in (cut, placed, crafted, packed)], ["dig", "place", "craft", "dig"])
+        x, y, z = recess = tuple(cut["pos"])
+        self.assertEqual(abs(x) + abs(z), 1)
+        self.assertIn(y, (28, 29))
+        self.assertEqual(cut["pos"], placed["pos"])
+        self.assertEqual(placed["pos"], packed["pos"])
+        self.assertEqual(placed["item"], "crafting_table")
+        self.assertEqual(cut["result"]["tool"], "stone_pickaxe")
+        self.assertNotIn("move_to", ex.acts)
+        del blocks[recess]
+        self.assertEqual(world.blocks, blocks)
+        self.assertEqual(state.count("stone_pickaxe"), 2)
+        self.assertEqual(state.count("crafting_table"), 1)
 
     def test_recess_declines_a_wet_or_unharvestable_wall(self):
         for rock, backing in (("deepslate_gold_ore", "bedrock"), ("deepslate", "water")):

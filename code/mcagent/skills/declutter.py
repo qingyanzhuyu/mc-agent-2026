@@ -78,11 +78,13 @@ class _RecentDrop(NamedTuple):
     pos: Point3
     drops: dict[str, tuple[int, float]]  # item -> (expected remaining count, drop time)
     hits: int
-    until: float | None  # None until the current drop's first suspected pickup.
+    until: float | None  # The first suspected pickup starts the site's cooldown.
+    picked_up: frozenset[str] = frozenset()
 
 
 _RECENT_DROPS: WeakKeyDictionary[State, _RecentDrop] = WeakKeyDictionary()
 _THROW_AIMS: WeakKeyDictionary[State, tuple[_WorldScope, Cell, float, int]] = WeakKeyDictionary()
+_NO_PICKUP = (0.0, frozenset())
 
 
 def _observed_pos(state: State) -> Point3 | None:
@@ -107,34 +109,44 @@ def _remember_drop(state: State, scope: _WorldScope, pos: Point3, item: str, rem
     now = monotonic()
     if recent is None:
         _RECENT_DROPS[state] = _RecentDrop(scope, pos, {item: (remaining, now)}, 0, None)
-    elif recent.until is None:
-        recent.drops[item] = (remaining, now)
-    elif now >= recent.until:
+    elif recent.until is None or now < recent.until:
+        if item not in recent.picked_up:
+            recent.drops[item] = (remaining, now)
+    else:
         # Start a new round without old pickup evidence, retaining the site anchor and hits.
-        _RECENT_DROPS[state] = recent._replace(drops={item: (remaining, now)}, until=None)
+        _RECENT_DROPS[state] = recent._replace(
+            drops={item: (remaining, now)}, until=None, picked_up=frozenset(),
+        )
+
+
+def _pickup_status(state: State) -> tuple[float, frozenset[str]]:
+    if state not in _RECENT_DROPS or (pos := _observed_pos(state)) is None:
+        return _NO_PICKUP
+    recent = _nearby_drop(state, state.world_scope(), pos)
+    if recent is None:
+        return _NO_PICKUP
+
+    now = monotonic()
+    # Emergency drops can add fresh evidence during a cooldown. Do not extend its deadline.
+    returned = frozenset(item for item, (remaining, dropped_at) in recent.drops.items()
+                         if now - dropped_at < _PICKUP_WINDOW_S and state.count(item) > remaining)
+    if returned:
+        for item in returned:
+            del recent.drops[item]
+        recent = recent._replace(picked_up=recent.picked_up | returned)
+        if recent.until is None:
+            hits = min(recent.hits + 1, _PICKUP_BACKOFF_MAX_HITS)
+            delay = min(_PICKUP_BACKOFF_CAP_S, _PICKUP_BACKOFF_S * 2**(hits - 1))
+            recent = recent._replace(hits=hits, until=now + delay)
+            card_hit("C-942", f"检测到 {', '.join(sorted(returned))} 回吸，整站清包冷却 {delay:g} 秒")
+            card_hit("C-402", "近站位满包且疑似吸回刚丢的杂物，暂缓再次清包")
+        _RECENT_DROPS[state] = recent
+    return (max(0.0, recent.until - now), recent.picked_up) if recent.until is not None else _NO_PICKUP
 
 
 def pickup_backoff_remaining(state: State) -> float:
     """Observe recent pickup evidence and return the remaining site-wide delay."""
-    if state not in _RECENT_DROPS or (pos := _observed_pos(state)) is None:
-        return 0.0
-    recent = _nearby_drop(state, state.world_scope(), pos)
-    if recent is None:
-        return 0.0
-
-    now = monotonic()
-    if recent.until is not None:
-        return max(0.0, recent.until - now)
-
-    for item, (remaining, dropped_at) in recent.drops.items():
-        if now - dropped_at < _PICKUP_WINDOW_S and state.count(item) > remaining:
-            hits = min(recent.hits + 1, _PICKUP_BACKOFF_MAX_HITS)
-            delay = min(_PICKUP_BACKOFF_CAP_S, _PICKUP_BACKOFF_S * 2**(hits - 1))
-            _RECENT_DROPS[state] = recent._replace(hits=hits, until=now + delay)
-            card_hit("C-942", f"检测到 {item} 回吸，整站清包冷却 {delay:g} 秒")
-            card_hit("C-402", "近站位满包且疑似吸回刚丢的杂物，暂缓再次清包")
-            return delay
-    return 0.0
+    return _pickup_status(state)[0]
 
 
 def _emergency_tool_quotas(inv: Mapping) -> dict[str, int]:
@@ -252,9 +264,9 @@ def _pre_throw_axis(state: State, scope: _WorldScope, cell: Cell, yaw: float) ->
 
 
 def _open_throw_yaw(
-    ex: Executor, state: State, pos: Point3, yaw: object,
-) -> tuple[float, float, int, bool] | None:
-    """Return yaw, pitch, original facing axis, and whether this is a proactive rear throw."""
+    ex: Executor, state: State, pos: Point3, yaw: object, *, prefer_flat: bool = False,
+) -> tuple[float, float, int, bool | None] | None:
+    """Return yaw, pitch, facing, and aim reason: rear (True), wall (False), pickup (None)."""
     if (facing := _facing_axis(yaw)) is None:
         return None
 
@@ -306,9 +318,10 @@ def _open_throw_yaw(
     if missing:
         read_missing(missing)
 
-    if not any((name := names.get(cell)) == OCCLUDED
-               or ((info := BLOCK_TABLE.get(name)) is not None and info.collision == "block")
-               for cell in ahead):
+    wall_ahead = any((name := names.get(cell)) == OCCLUDED
+                     or ((info := BLOCK_TABLE.get(name)) is not None and info.collision == "block")
+                     for cell in ahead)
+    if not wall_ahead:
         # Chained normal/aggressive cleanup and crafting must not reverse the previous throw.
         if _pre_throw_axis(state, scope, origin, yaw) is not None:
             return None
@@ -322,8 +335,11 @@ def _open_throw_yaw(
                 roof_name = bare(observe_block(ex, roof, require_snapshot=False).get("name"))
             if roof_name in SOLID_SUPPORT:
                 return angle, pitch, facing, True
-        return None
+        if not prefer_flat:
+            return None
     for angle, pitch, lane in lanes:
+        if pitch != 0.0 and not wall_ahead:
+            break
         clear = flat_clear if pitch == 0.0 else AIR.__contains__
         missing = tuple(cell for cell in lane if cell not in names)
         if missing:
@@ -331,14 +347,24 @@ def _open_throw_yaw(
                 continue
             read_missing(missing)
         if all(clear(names.get(cell)) for cell in lane):
-            return angle, pitch, facing, False
+            return angle, pitch, facing, False if wall_ahead else None
     return None
 
 
-def aim_open_throw_direction(ex: Executor, state: State, *, scope: _WorldScope, epoch: int):
-    """Aim down a clear corridor and return the applied (yaw, pitch), or None if unchanged."""
+def aim_open_throw_direction(
+    ex: Executor, state: State, *, scope: _WorldScope, epoch: int, after_pickup: bool = False,
+):
+    """Return the applied (yaw, pitch) after steering away from a wall or suspected pickup."""
     pos = _observed_pos(state)
-    aim = _open_throw_yaw(ex, state, pos, state.st.get("yaw")) if pos is not None else None
+    st = state.st
+    prefer_flat = False
+    if (after_pickup and pos is not None and scope[0] == "overworld" and st.get("on_ground")
+            and not (st.get("in_water") or st.get("in_lava") or st.get("submerged")
+                     or state.is_in_sealed_shelter())):
+        from .mine_return import has_open_mine_ceiling
+
+        prefer_flat = has_open_mine_ceiling(ex, pos)
+    aim = _open_throw_yaw(ex, state, pos, st.get("yaw"), prefer_flat=prefer_flat) if pos is not None else None
     if state.world_scope() != scope or ex._preempt_epoch != epoch:
         raise Replan("抛投转向被安全状态或世界变更中断")
     if aim is None:
@@ -364,6 +390,8 @@ def aim_open_throw_direction(ex: Executor, state: State, *, scope: _WorldScope, 
     _THROW_AIMS[state] = scope, block_cell(pos), yaw, facing
     if rear:
         card_hit("C-1015", "地下或有岩顶时前方未见阻挡，仍朝身后两格净空抛投")
+    elif rear is None:
+        card_hit("C-1020", "本站曾回吸，露天改朝确认畅通的方向水平抛投")
     elif pitch == 0.0:
         card_hit("C-942", "抛投前避开矿壁，转向两格通畅走廊")
     return yaw, pitch
@@ -436,15 +464,17 @@ def _leave_pickup_site(ex: Executor, state: State, *, scope: _WorldScope, epoch:
 
 def drop_junk_in_place(
     ex: Executor, state: State, *, target_slots: int, protected: Collection[str] = (), aggressive: bool = False,
-    allow_recent_pickup: bool = False, relocate_on_pickup: bool = False, stop_on=None,
+    allow_recent_pickup: bool = False, relocate_on_pickup: bool = False,
+    allow_emergency_bypass: bool = True, stop_on=None,
 ):
-    """Drop surplus; opt-in callers may leave a locked site once, not bypass its backoff."""
+    """Drop surplus within carry quotas; urgent clears can bypass the lock for other items."""
     scope, epoch = state.world_scope(), ex._preempt_epoch
     refresh_inventory(ex, state)
     slots = empty_slot_count(state)
     if slots is None or slots > PRESSURE_SLOTS:
         return
     attempted = set()
+    avoid_first = set()
     aimed = False
     while slots is not None and slots < target_slots:
         if state.world_scope() != scope or ex._preempt_epoch != epoch:
@@ -457,7 +487,16 @@ def drop_junk_in_place(
                 if row[0] not in attempted and row[0] not in protected]
         if not plan:
             return
-        if not allow_recent_pickup and pickup_backoff_remaining(state) > 0:
+        delay, picked_up = _pickup_status(state)
+        avoid_first.update(picked_up)
+        bypass = False
+        if delay > 0 and not allow_recent_pickup:
+            if aggressive and allow_emergency_bypass:
+                other = [row for row in plan if row[0] not in picked_up]
+                if other:
+                    plan = other
+                    bypass = True
+        if delay > 0 and not allow_recent_pickup and not bypass:
             if not relocate_on_pickup or slots != 0:
                 return
             relocate_on_pickup = False
@@ -469,11 +508,15 @@ def drop_junk_in_place(
             continue
         if not aimed:
             aimed = True
-            if (yield from aim_open_throw_direction(ex, state, scope=scope, epoch=epoch)) is not None:
+            aim = yield from aim_open_throw_direction(
+                ex, state, scope=scope, epoch=epoch, after_pickup=bool(picked_up),
+            )
+            if aim is not None:
                 refresh_inventory(ex, state)
                 slots = empty_slot_count(state)
                 continue
-        item, count = plan[0]
+        first = plan[0]
+        item, count = next((row for row in plan if row[0] not in avoid_first), first)
         attempted.add(item)
         before = state.count(item)
         if aggressive:
@@ -487,6 +530,10 @@ def drop_junk_in_place(
         remaining = state.count(item)
         if before - remaining < count:
             raise DropUnconfirmed(f"丢弃 {item} 后背包未确认减少 {count} 个")
+        if bypass:
+            card_hit("C-1020", f"整站冷却中紧急清包，确认丢弃未回吸的 {item}")
+        elif item != first[0]:
+            card_hit("C-1020", "再次清包优先丢弃未回吸的杂物")
         if not aggressive and item == "raw_copper":
             from .iron_gear import has_outgrown_copper
 
@@ -522,6 +569,8 @@ class DropJunk(Skill):
         yield from drop_junk_in_place(ex, state, target_slots=_TARGET_SLOTS)
         slots = empty_slot_count(state)
         if slots is not None and slots <= PRESSURE_SLOTS:
-            yield from drop_junk_in_place(ex, state, target_slots=_TARGET_SLOTS, aggressive=True)
+            yield from drop_junk_in_place(
+                ex, state, target_slots=_TARGET_SLOTS, aggressive=True, allow_emergency_bypass=False,
+            )
             if (after := empty_slot_count(state)) is not None and after > slots:
                 card_hit("C-1069", f"常规清包后仍背包紧张，紧急配额将空槽从 {slots} 增至 {after}")

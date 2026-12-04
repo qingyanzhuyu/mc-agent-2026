@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from mcagent.runtime import State
 from mcagent.skills import REGISTRY, Skill, load_all, world_memo
+from mcagent.skills.t2_overworld import SummonIronGolem
 from mcagent.skills.world_memo import (
     ALL_LOG_BLOCKS,
     BED_BLOCKS,
@@ -170,11 +171,78 @@ class WorldMemoModuleContractTests(unittest.TestCase):
             {"name": "obsidian", "pos": [0, 64, 0]},
             {"name": "crying_obsidian", "pos": [64, 64, 0]},
         ])
+        self.assertEqual(
+            [(entry.block, entry.pos) for entry in memo_for(state).query("obsidian")],
+            [("crying_obsidian", (64, 64, 0))],
+        )
         self.assertEqual(memo_for(state).landmarks("ruined_portal"), [(64, 64, 0)])
         harvest_passive_landmarks(state, snapshot={"dimension": "the_end"}, blocks=[
             {"name": "crying_obsidian", "pos": [0, 64, 0]},
         ])
         self.assertFalse(memo_for(state).has_landmark("ruined_portal", dimension="the_end"))
+        self.assertEqual(
+            [(entry.block, entry.pos) for entry in memo_for(state).query("obsidian", dimension="the_end")],
+            [("crying_obsidian", (0, 64, 0))],
+        )
+
+    def test_passive_block_hits_supply_golem_targets_and_enchanting_materials(self):
+        state = State()
+        state.set_status({"pos": [0.5, 64, 0.5], "dimension": "overworld", "ready": True})
+        memo = memo_for(state)
+        blocks = [
+            {"name": "pumpkin", "pos": [10, 64, 10]},
+            {"name": "minecraft:carved_pumpkin", "pos": [11, 64, 10]},
+            {"name": "bookshelf", "pos": [12, 65, 10]},
+            {"name": "sugar_cane", "pos": [14, 63, 10]},
+            {"name": "crafting_table", "pos": [16, 64, 10]},
+        ]
+        harvest_passive_landmarks(state, blocks=blocks)
+        memo.mark_reachable([10, 64, 10], category="pumpkin")
+        harvest_passive_landmarks(state, blocks=blocks)
+
+        self.assertEqual(
+            [(entry.block, entry.pos, entry.status) for entry in SummonIronGolem._pumpkin_targets(state, memo)],
+            [("pumpkin", (10, 64, 10), "reachable"), ("carved_pumpkin", (11, 64, 10), "untested")],
+        )
+        self.assertEqual([entry.pos for entry in memo.query("bookshelf")], [(12, 65, 10)])
+        self.assertEqual([entry.pos for entry in memo.query("sugar_cane")], [(14, 63, 10)])
+        self.assertEqual(memo.stations("crafting_table"), [(16, 64, 10)])
+
+    def test_passive_station_hits_preserve_camp_and_use_scan_dimension(self):
+        state = State()
+        memo = memo_for(state)
+        table, furnace = (1, 64, 0), (2, 64, 0)
+        camp = memo.set_camp((0, 64, 0), crafting_table=table, furnace=furnace)
+        harvest_passive_landmarks(state, blocks=[
+            {"name": "crafting_table", "pos": [1, 64, 1]},  # Native 1.5-block dedup.
+            {"name": "furnace", "pos": furnace},
+            {"name": "crafting_table", "pos": [16, 64, 0]},
+            {"name": "bookshelf", "pos": None},
+            {"name": "furnace", "pos": [2, 64]},
+            {"name": "furnace", "pos": [17, 64, 0]},
+            {"name": "enchanting_table", "pos": [4, 64, 0]},
+        ])
+
+        self.assertEqual(memo.get_camp(), camp)
+        for kind, camp_pos, field_pos in (
+            ("crafting_table", table, (16, 64, 0)),
+            ("furnace", furnace, (17, 64, 0)),
+        ):
+            self.assertEqual(memo.stations(kind), [camp_pos, field_pos])
+            self.assertEqual(memo.get_station_meta(kind, camp_pos)["scope"], "camp")
+            self.assertEqual(memo.get_station_meta(kind, field_pos)["scope"], "field")
+        self.assertEqual(memo.get_station_meta("enchanting_table", (4, 64, 0))["scope"], "camp")
+        self.assertEqual(memo.query("bookshelf"), [])
+
+        harvest_passive_landmarks(state, snapshot={"dimension": "minecraft:the_nether"}, blocks=[
+            {"name": "blast_furnace", "pos": [1, 64, 0]},
+            {"name": "brewing_stand", "pos": [2, 64, 0]},
+            {"name": "bookshelf", "pos": [3, 64, 0]},
+        ])
+        self.assertEqual(memo.stations("blast_furnace", dimension="the_nether"), [(1, 64, 0)])
+        self.assertEqual(memo.stations("brewing_stand", dimension="the_nether"), [(2, 64, 0)])
+        self.assertEqual([entry.pos for entry in memo.query("bookshelf", dimension="the_nether")], [(3, 64, 0)])
+        self.assertEqual(memo.stations("blast_furnace"), [])
 
     def test_anvil_family_matches_chipped_and_damaged(self):
         for variant in ("chipped_anvil", "damaged_anvil"):
@@ -586,6 +654,58 @@ class DeathLedgerTests(unittest.TestCase):
         self.assertEqual(death["loaded_s"], 0)
         self.assertEqual(death["lost_items"], {"diamond": 3})
         self.assertTrue(death["lost_pickaxe"])
+
+
+class ChestLedgerTests(unittest.TestCase):
+    def test_checkpoint_preserves_chest_stock_location_and_invalid_history(self):
+        memo = WorldResourceMemo()
+        missing, left, right = (2, 61, 0), (7, 61, 0), (8, 61, 0)
+        memo.record_chest(missing, items={"lapis_lazuli": 5}, role="field")
+        memo.record_chest(right, partner=left, items={"lapis_lazuli": 33, "raw_gold": 14},
+                          role="field", stand=(8, 61, 1), underground=True,
+                          mine_entry=(2, 64, 0), sealed_shelter=True, source="withdraw")
+        memo.remove_station("chest", missing, exact=True)
+        memo.record_death((0, 64, 0), cause="fall")
+        origin = (0.5, 61.5, 0.5)
+        before = memo.chest_records(origin=origin, include_invalid=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            memo.save_checkpoint(path)
+            loaded = WorldResourceMemo()
+            self.assertTrue(loaded.load_checkpoint(path))
+        self.assertEqual(loaded.chest_records(origin=origin, include_invalid=True), before)
+        self.assertFalse(loaded.chest_record(missing)["valid"])
+        self.assertEqual(loaded.chest_record(right), loaded.chest_record(left))
+        self.assertEqual(loaded.chest_has("minecraft:lapis_lazuli", origin=origin), [(left, 33, 7.0)])
+        self.assertEqual(loaded.chest_total("raw_gold", origin=origin), 14)
+        self.assertEqual(loaded.chest_total("lapis_lazuli", origin=origin, max_dist=6), 0)
+        self.assertEqual(loaded.chest_has("lapis_lazuli", dimension="the_nether", origin=origin), [])
+
+    def test_legacy_field_and_exact_camp_stock_are_available_after_resume(self):
+        camp, field = [12, 64, 0], [16, 64, 0]
+        legacy = {
+            "schema_version": 1, "landmark_version": 0,
+            "stations": {"overworld": {"chest": [camp, field]}},
+            "station_meta": [{"dimension": "overworld", "kind": "chest", "pos": field, "scope": "field"}],
+            "landmarks": {}, "portals": {}, "resources": [],
+            "camps": {"overworld": {"pos": camp, "chest": camp, "stored_items": {"iron_ingot": 3}}},
+            "field_chests": [{"dimension": "overworld", "pos": field, "placed_at_wall": 900,
+                              "stock": {"iron_ingot": 2}}],
+        }
+        memo = WorldResourceMemo()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            with patch("mcagent.skills.world_memo.time.time", return_value=1000):
+                self.assertTrue(memo.load_checkpoint(path))
+                self.assertTrue(memo.recent_field_chest(field))
+        self.assertEqual(memo.chest_has("iron_ingot", origin=(0.5, 64.5, 0.5)),
+                         [(tuple(camp), 3, 12.0), (tuple(field), 2, 16.0)])
+        self.assertTrue(memo.remove_station("chest", camp, exact=True))
+        self.assertEqual(memo.get_camp()["stored_items"], {})
+        self.assertIsNone(memo.get_camp()["chest"])
+        self.assertEqual(memo.chest_total("iron_ingot"), 2)
+        self.assertEqual(memo.chest_record(camp)["items"], {"iron_ingot": 3})
 
 
 if __name__ == "__main__":

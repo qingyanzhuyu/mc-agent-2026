@@ -39,6 +39,7 @@ _REFUGE_PICKS = frozenset(PICKAXE_ORDER)
 _IRON_DESCENT_START_Y = 24
 _DIAMOND_DESCENT_START_Y = -16
 _SEALED_DIAMOND_Y = -54
+_DIAMOND_DESCENT_BATCH_STEPS = 8
 _SIDE_WALL_UNSAFE = '矿道横向存在未确认实体的侧壁或液体'
 
 
@@ -597,13 +598,17 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
     def ready(st):
         return mine_work_ready(state, st, info, picks)
 
+    def has_budget():
+        return deadline is None or monotonic() < deadline
+
     def check_budget():
-        if deadline is not None and monotonic() >= deadline:
+        if not has_budget():
             raise Replan('本趟封口支道作业预算已用完')
 
     if not ready(st):
         raise Replan('当前不宜继续开挖封口矿段')
     start = block_cell(st['pos'])
+    ore_y = start[1]
     if not check_mine_seals(ex, state, info):
         raise Replan('已记录的矿道封口不再完好')
     repairs_before = len(info['breach_plugs'])
@@ -612,7 +617,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
 
     def candidate(cell, *, descending=False):
         st = state.st
-        if ((not descending and not start[1] <= cell[1] <= start[1] + 1)
+        if ((not descending and not ore_y <= cell[1] <= ore_y + 1)
                 or is_protected_cell(cell) or _up(cell) in info['mine_cells']
                 or cell in info['exit_plan']['seal_cells'] or cell in info['breach_plugs']
                 or not can_reach_block(ex, st, cell)):
@@ -702,28 +707,18 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
         blocks = _read(ex, map(tuple, hits))
         return (yield from mine_hits(candidates=((bare(b.get('name')), c) for c, b in blocks.items())))
 
-    # Probe existing ore at each new tread, not five more horizontal cuts at every Y.
-    stair_in_progress = (not level_only and info.get('descent_target_y') is not None
-                         and _descent_target(state, info, start[1]) is not None)
-    if stair_in_progress:
+    def mine_nearby():
         blocks = ex.client.find_blocks(types=list(ores), radius=5, limit=32).get('blocks') or ()
-        mined = yield from mine_hits(blocks=blocks)
-    else:
-        mined = yield from mine_branch()
+        return (yield from mine_hits(blocks=blocks))
 
-    may_descend = not level_only and not mined and ready(state.st)
-    origin = x, y, z = block_cell(state.pos) if may_descend else start
-    target = _descent_target(state, info, y) if may_descend else None
-    if may_descend and (target is not None or (
-            ores == DIAMOND_ORES and y > _SEALED_DIAMOND_Y and deep_sealed_mine(state, state.st))):
-        # One bounded step per batch; the next dispatch can eat, smelt, or change jobs.
+    def descend_one(origin, target, stair_ores):
+        x, y, z = origin
         parent = info['mine_cells'][origin]
         if target is not None:
             forward = (x - parent[0], z - parent[2]) if parent and parent[1] == y + 1 else info['heading']
             directions = (forward, *(d for d in CARDINALS if d != forward))
         else:
             directions = CARDINALS
-        stair_ores = DIAMOND_ORES.union(ores)
         for dx, dz in directions:
             landing = (x + dx, y - 1, z + dz)
             cuts = (landing, _up(landing), _up(landing, 2))
@@ -768,8 +763,51 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
                 if exc.stage != 'cut' or info.get('pending_cut'):
                     raise
                 continue
-            if dest is not None or plugged:
+            if dest is not None:
+                return landing
+            if plugged:
                 break
+
+    # Probe existing ore at each new tread, not five more horizontal cuts at every Y.
+    stair_in_progress = (not level_only and info.get('descent_target_y') is not None
+                         and _descent_target(state, info, start[1]) is not None)
+    if stair_in_progress:
+        mined = yield from mine_nearby()
+    else:
+        mined = yield from mine_branch()
+
+    may_descend = not level_only and not mined and ready(state.st)
+    origin = block_cell(state.pos) if may_descend else start
+    y = origin[1]
+    target = _descent_target(state, info, y) if may_descend else None
+    diamond = ores == DIAMOND_ORES
+    if may_descend and (target is not None or (
+            diamond and y > _SEALED_DIAMOND_Y and deep_sealed_mine(state, state.st))):
+        max_descent_steps = _DIAMOND_DESCENT_BATCH_STEPS if diamond else 1
+        target_y = target if target is not None else _SEALED_DIAMOND_Y
+        stair_ores = DIAMOND_ORES.union(ores)
+
+        def can_continue_from(landing):
+            return has_budget() and ready(state.st) and block_cell(state.pos) == landing
+
+        for step in range(1, max_descent_steps + 1):
+            landing = yield from descend_one(origin, target, stair_ores)
+            if landing is None:
+                break
+            if step == 2:
+                card_hit('C-1154', '同一采钻批次确认第二级封口矿阶并登记回程')
+            if step == max_descent_steps or landing[1] <= target_y or not has_budget():
+                break
+            if len(info['breach_plugs']) != repairs_before:
+                break
+            state.refresh_inventory(ex.client)
+            if not can_continue_from(landing) or not check_mine_seals(ex, state, info):
+                break
+            ore_y = landing[1]
+            mined = yield from mine_nearby()
+            if mined or len(info['breach_plugs']) != repairs_before or not can_continue_from(landing):
+                break
+            origin = landing
     if (stair_in_progress and not mined and len(info['breach_plugs']) == repairs_before
             and len(info['mine_cells']) == size_before):
         mined = yield from mine_branch()  # A blocked stair can still leave horizontal work.

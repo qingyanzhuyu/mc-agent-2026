@@ -14,6 +14,7 @@ from time import sleep
 from typing import Any
 
 from ..cardhit import card_hit
+from ..client import FATAL, ApiError
 from ..runtime import EnvBlocked, Executor, Replan, State, _move_coordinate, safety_proximity_hostile
 from .base import failure, rec
 from .block_table import NAV_STATE_BLOCKS
@@ -290,6 +291,51 @@ def remember_shaft_descent(
         memo.set_mine_shaft(entry, dimension=dim, lowest_y=low[1], lowest_pos=low, heading=heading, route=cells)
         card_hit("C-463", "由实走干燥深井接管主矿井并保存转折路点")
     return entry
+
+
+def remember_returned_shaft(
+    ex: Executor, state: State, ascent: Sequence[Cell], exit_cell: Cell, *,
+    scope: tuple[str, int, int], epoch: int,
+) -> None:
+    """Promote a confirmed surface exit only if the walked stairs also work downhill."""
+    dim = scope[0]
+    if (dim != "overworld" or not ascent or ascent[-1] != exit_cell
+            or not _same_descent_context(ex, state, scope, epoch)):
+        return
+    low = ascent[0]
+    if low[1] > DEEP_SHAFT_MAX_Y or exit_cell[1] - low[1] < DEEP_SHAFT_MIN_DROP:
+        return
+    memo = memo_for(state)
+    primary = memo.get_mine_shaft(dimension=dim)
+    old = block_cell(primary["entry"]) if primary is not None else None
+    old_cooling = old is not None and shaft_entry_cooling(state, old, dimension=dim)
+    if (primary is not None and primary["lowest_y"] <= low[1] and not old_cooling
+            or old != exit_cell and shaft_entry_cooling(state, exit_cell, dimension=dim)):
+        return
+    route = list(reversed(ascent))
+    if len(set(route)) != len(route) or not all(_stair_edge(a, b) for a, b in pairwise(route)):
+        return
+    try:
+        if not _dry_reentry_cells(ex, exit_cell, route[1:]):
+            return
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return  # Missing terrain evidence must not prevent an otherwise successful return.
+    st = state.st
+    if (not _same_descent_context(ex, state, scope, epoch) or not _grounded_dry(st)
+            or block_cell(st["pos"]) != exit_cell):
+        return
+    prev = route[-2]
+    heading = (low[0] - prev[0], low[2] - prev[2])
+    if old == exit_cell and primary["lowest_y"] > low[1]:
+        memo.update_mine_shaft(dimension=dim, lowest_y=low[1], lowest_pos=low, heading=heading, route=route)
+    else:
+        memo.set_mine_shaft(exit_cell, dimension=dim, lowest_pos=low, heading=heading, route=route)
+    if old == exit_cell and old_cooling:
+        memo.forget_seen(_ENTRY_CATEGORY, exit_cell, dimension=dim)
+        memo.forget_seen(_LEGACY_ENTRY_CATEGORY, exit_cell, dimension=dim)
+    card_hit("C-1110", f"露天返表后反向保存干燥主井 Y={low[1]} 至 Y={exit_cell[1]}")
 
 
 def _shaft_route(state: State, entry: Cell, low: Cell, target_y: int) -> list[Cell]:

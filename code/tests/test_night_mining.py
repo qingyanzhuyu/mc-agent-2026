@@ -49,6 +49,102 @@ class NightMiningTests(unittest.TestCase):
         self.assertEqual((choice.skill.name, choice.skill.args['item']), ('night_mine_materials', 'lava_bucket'))
         self.assertEqual(choice.goal_work_for, 'lava_bucket')
 
+    def test_night_flint_cuts_one_foot_level_pocket_and_reuses_it(self):
+        world, ex, state, rules = self.session('enter_the_nether', tick=16000, y=5)
+        world.items['gravel'] = 4
+        self.seal(rules, ex, state)
+        before = world.blocks.copy()
+        info = state.get_sealed_shelter()
+        reserve = info['exit_pick_uses']
+        world.pick_uses['iron_pickaxe'] = reserve + 1
+        state.invalidate_inventory()
+        state.refresh_inventory(world)
+        world.calls.clear()
+        dig = world.dig
+        get_block = world.get_block
+        drops = iter(('gravel', 'flint'))
+
+        def dig_with_drop(pos, *, tool, collect, stop_on):
+            self.assertFalse(collect)
+            block = world.blocks[tuple(pos)]
+            self.assertEqual(tool, 'hand' if block == 'gravel' else 'iron_pickaxe')
+            if block == 'gravel':
+                self.assertNotEqual(world.held, 'iron_pickaxe')  # "hand" retains the equipped item.
+            result = dig(pos, tool=tool, collect=collect, stop_on=stop_on)
+            if block == 'gravel':
+                item = next(drops)
+                world.items[item] = world.items.get(item, 0) + 1
+            return result
+
+        def block_snapshot(pos):
+            return {**get_block(pos), 'diggable': True, 'harvest_tool_ok': True}
+
+        skill = make('night_mine_materials', {'item': 'flint'})
+        self.assertTrue(skill.can_start(state))
+        with patch.object(world, 'dig', side_effect=dig_with_drop), patch.object(
+            world, 'get_block', side_effect=block_snapshot,
+        ):
+            drive(skill, ex, state)
+        actions = [(op, tuple(req['pos'])) for op, req in world.calls if op in ('dig', 'place', 'move_to')]
+        cell = actions[0][1]
+        self.assertIn(cell, ((0, world.y, -1), (0, world.y, 1)))
+        self.assertEqual(actions, [(op, cell) for op in ('dig', 'place', 'dig', 'place', 'dig')])
+        del before[cell]
+        self.assertEqual(world.blocks, before)
+        self.assertEqual(state.pos, [.5, world.y, .5])
+        self.assertEqual(state.count('flint'), 1)
+        self.assertEqual(world.pick_uses['iron_pickaxe'], reserve)
+        self.assertIn(cell, state.get_sealed_shelter()['work_air'])
+        self.assertEqual(state.get_sealed_shelter()['exit_plan'], info['exit_plan'])
+
+    def test_night_flint_no_safe_pocket_suppresses_redispatch(self):
+        for condition in ('ore_and_open_back', 'exit_pick_reserve'):
+            with self.subTest(condition=condition):
+                world, ex, state, rules = self.session('enter_the_nether', tick=16000, y=5)
+                world.items['gravel'] = 4
+                self.seal(rules, ex, state)
+                info = state.get_sealed_shelter()
+                if condition == 'ore_and_open_back':
+                    for y in (world.y, world.y + 1):
+                        world.blocks[0, y, -1] = 'iron_ore'
+                        del world.blocks[0, y, 2]  # The opposite wall would open onto unverified air.
+                else:
+                    world.pick_uses['iron_pickaxe'] = info['exit_pick_uses']
+                    state.invalidate_inventory()
+                    state.refresh_inventory(world)
+
+                world.calls.clear()
+                skill = make('night_mine_materials', {'item': 'flint'})
+                with patch('mcagent.skills.night_mine_materials.monotonic', return_value=1000):
+                    with self.assertRaises(EnvBlocked) as miss:
+                        drive(skill, ex, state)
+                self.assertGreater(miss.exception.retry_after_s, 30)
+                with patch('mcagent.skills.night_mine_materials.monotonic', return_value=1031):
+                    self.assertFalse(make('night_mine_materials', {'item': 'flint'}).can_start(state))
+                self.assertEqual(world.calls, [])
+                self.assertEqual(state.count('gravel'), 4)
+
+    def test_night_flint_exhausted_stock_defers_next_dispatch(self):
+        world, ex, state, rules = self.session('enter_the_nether', tick=16000, y=5)
+        world.items['gravel'] = 1
+        self.seal(rules, ex, state)
+        cell = (0, world.y + 1, 1)
+        del world.blocks[cell]
+        skill = make('night_mine_materials', {'item': 'flint'})
+        world.calls.clear()
+        # Unlike collected drops, the default collect=False dig does not add loot to this fixture.
+        with patch('mcagent.skills.night_mine_materials.sleep'), self.assertRaises(EnvBlocked) as miss:
+            drive(skill, ex, state)
+        self.assertGreater(miss.exception.retry_after_s, 30)
+        self.assertEqual([(op, tuple(req['pos'])) for op, req in world.calls if op in ('dig', 'place')],
+                         [('place', cell), ('dig', cell)])
+        self.assertEqual(state.count('gravel'), 0)
+        self.assertEqual(state.count('flint'), 0)
+        world.items['gravel'] = 1
+        state.invalidate_inventory()
+        state.refresh_inventory(world)
+        self.assertFalse(make('night_mine_materials', {'item': 'flint'}).can_start(state))
+
     def test_completed_scoring_goals_do_not_stop_enclosed_branch_work(self):
         world, ex, state, rules = self.session('lava_bucket')
         rules.completed_advancements.add('minecraft:story/lava_bucket')

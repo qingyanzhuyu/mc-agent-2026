@@ -92,6 +92,14 @@ def pressure_chests(state, status, *, full=()):
     camp = camp_chests(memo.get_camp(dimension=dim) or {})
     candidates = {cell: None for cell in memo.stations("chest", dimension=dim)}
     candidates.update((cell, role) for role, cell in camp.items())
+    for row in memo.chest_records(dimension=dim, include_invalid=True):
+        if row["invalid_reason"] == "missing_block":
+            for half in row["cells"]:
+                candidates.pop(tuple(half), None)
+        elif len(row["cells"]) == 2:
+            a, b = map(tuple, row["cells"])
+            farther = b if eye_to_block_dist(status, a) <= eye_to_block_dist(status, b) else a
+            candidates.pop(farther, None)
     local_only = state.is_in_sealed_shelter()
     return sorted(
         ((role, cell) for cell, role in candidates.items()

@@ -142,7 +142,7 @@ _FOOD_LANDMARK_KEY = "gather_food:landmark"
 _FOOD_LANDMARK_RETRY_S = 300.0
 _FOOD_EMPTY_ANIMAL_RETRY_S = 600.0
 _FOOD_LANDMARK_CONFIRM_DIST = 24.0
-_FOOD_LANDMARK_PRUNE_RADIUS = 16.0
+_FOOD_LANDMARK_PRUNE_RADIUS = FOOD_SOURCE_SCAN_RADIUS - 8
 FOOD_SOURCE_STARTUP_WINDOW_S = 3.0
 _FOOD_SOURCE_WAKE_DELAY_S = 5.0
 _FOOD_SOURCE_WAKE_DISTANCE = 16.0
@@ -206,7 +206,7 @@ def _cool_hunt_prey(state: State, eid: int, reason: str) -> None:
 
 class FoodSourceBlocked(EnvBlocked):
     def __init__(self, reason: str, *, seen_prey: set[int], empty_scan: bool, retry_local: bool = False,
-                 wide: bool = False) -> None:
+                 wide: bool = False, local_sources_missing: bool = False) -> None:
         volume = ("48 → 64 → 96 → 128 格食物线索及近场备选食源" if wide else
                   f"半径 {FOOD_SOURCE_SCAN_RADIUS} 格动物、24 格静态食物及近场备选食源")
         super().__init__(reason, missing_predicate="food_source", searched_volume=volume,
@@ -215,6 +215,7 @@ class FoodSourceBlocked(EnvBlocked):
         self.wide = wide
         self.seen_prey = frozenset(seen_prey)
         self.empty_scan = empty_scan
+        self.local_sources_missing = local_sources_missing
 
 
 @dataclass(frozen=True)
@@ -2122,11 +2123,17 @@ class GatherFood(Skill):
             if kind == "village":
                 card_hit("C-914", "接近村庄后未获食，保留建筑地标并冷却 300 秒")
             elif (kind in _FOOD_ANIMAL_LANDMARKS and confirmed_empty_origin is not None
-                  and math.dist(confirmed_empty_origin, anchor_stance)
-                  <= FOOD_SOURCE_SCAN_RADIUS - _FOOD_LANDMARK_PRUNE_RADIUS):
-                memo_for(state).remove_landmarks(
-                    _FOOD_ANIMAL_LANDMARKS, anchor, dimension=dim, radius=_FOOD_LANDMARK_PRUNE_RADIUS,
-                )
+                  and math.dist(confirmed_empty_origin, anchor_stance) <= _FOOD_LANDMARK_PRUNE_RADIUS):
+                memo = memo_for(state)
+                stale_cells = {
+                    (bx, by, bz)
+                    for animal_kind in _FOOD_ANIMAL_LANDMARKS
+                    for bx, by, bz in memo.landmarks(animal_kind, dimension=dim)
+                    if math.dist(confirmed_empty_origin, (bx + 0.5, by, bz + 0.5)) <= _FOOD_LANDMARK_PRUNE_RADIUS
+                }
+                if stale_cells:
+                    memo.forget_landmarks(_FOOD_ANIMAL_LANDMARKS, stale_cells, dimension=dim)
+                    card_hit("C-1018", f"按空扫站位清除 40 格内 {len(stale_cells)} 个动物地标格")
                 retry_s = _FOOD_EMPTY_ANIMAL_RETRY_S
                 card_hit("C-914", f"复扫确认 {anchor} 附近无动物，清理台账并冷却 600 秒")
         voxel_cache_for(state).mark_unreachable(_FOOD_LANDMARK_KEY, anchor, dimension=dim, ttl_s=retry_s)
@@ -2417,9 +2424,11 @@ class GatherFood(Skill):
             if food_landmark is not None:
                 self._cool_food_landmark(state, food_landmark, landmark_stop,
                                          None if raw_only_blocked else confirmed_empty_origin)
+            timed_out = monotonic() >= deadline
+            local_sources_missing = not (raw_only_blocked or stuck or timed_out or food_landmark or seen_prey)
             reason = ("生肉未能烹煮且即食食物未增加，暂缓原地补粮" if raw_only_blocked else
                       "连续两次追击失败且水平位移不足 1.5 格，未能继续补粮" if stuck else
-                      "补粮已到本轮时间上限" if monotonic() >= deadline else
+                      "补粮已到本轮时间上限" if timed_out else
                       f"食物地标 {food_landmark[1]} 方向复扫仍未获食" if food_landmark is not None else
                       "附近未找到可获取的动物、干草、掉落食物或可用的小麦、海带、钓点、浆果与苹果")
             if self._planted_wheat and not raw_only_blocked:
@@ -2431,7 +2440,7 @@ class GatherFood(Skill):
             raise FoodSourceBlocked(
                 reason, seen_prey=seen_prey, empty_scan=not wide and empty_scan is True,
                 retry_local=wide or local_food_seen(state, feet_pos(state.snapshot())),
-                wide=wide,
+                wide=wide, local_sources_missing=local_sources_missing,
             )
 
     def verify_done(self, state, before_counts=None) -> str:

@@ -3699,6 +3699,9 @@ def rank_actionable_goals(
                     or (node.id == "enter_the_nether" and frame_ready)
                     or end_goal_bypasses_iron(node.id, state)):
                 return allow_node(node)
+            # Chains have already passed the diamond and surplus-material opportunity gate.
+            if node.id == "summon_iron_golem":
+                return allow_node(node)
             if (node.id == "tame_an_animal" and not state.inventory_dirty
                     and immediate_opportunity_ready(node.id, state, state.st, resolved_memo)
                     and allow_node(node)):
@@ -3885,6 +3888,11 @@ def rank_actionable_goals(
                 or (portal_before_armor and step.step_goal.id == FULL_DIAMOND_ARMOR))
 
     if core_active or diamond_ready:
+        golem_ready = core_active and any(
+            prio[0] and step.root_goal.id == step.step_goal.id == "summon_iron_golem"
+            for prio, step in raw_candidates
+        )
+
         def core_rank(item):
             prio, step = item
             root_id, step_id = step.root_goal.id, step.step_goal.id
@@ -3895,8 +3903,11 @@ def rank_actionable_goals(
             if (root_id == step_id == "enter_the_nether" and state.count("obsidian") < 10
                     and cast_supplied(state) and nether_preflight_ready(state)
                     and (cast_scaffold(state) or (is_underground(state) and best_pickaxe(state)))):
-                diamond_priority = QUICK_OPPORTUNITY_PRIORITY
-                card_hit("C-908", "铸门与行前物资齐备，优先于再挖钻石")
+                if golem_ready:
+                    card_hit("C-644", "钻后铁傀儡可立即开工，铸门沿用常规铁后顺序")
+                else:
+                    diamond_priority = QUICK_OPPORTUNITY_PRIORITY
+                    card_hit("C-908", "铸门与行前物资齐备，优先于再挖钻石")
             if (
                 root_id == step_id and root_id in QUICK_OPPORTUNITY_GOALS
                 and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)

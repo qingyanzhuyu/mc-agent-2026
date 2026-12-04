@@ -814,10 +814,15 @@ def _try_craft_spare_pick(
         with closing(work()) as flow:
             while True:
                 try:
-                    yield next(flow)
+                    action = next(flow)
                 except StopIteration as done:
                     crafted = bool(done.value)
                     break
+                if replace_worn and can_carve and action.get("reason") == "temp_station_site":
+                    dug = bare((action.get("result") or {}).get("dug"))
+                    if dug and dug not in TEMP_STATION_PASSABLE:
+                        card_hit("C-923", f"矿道原地补造 {pick} 时挖开侧壁工作台龛位")
+                yield action
                 # temp_station guards cleanup itself. It can leave us off the
                 # original tread after the last pickup; recheck once it finishes.
                 if not reclaiming:

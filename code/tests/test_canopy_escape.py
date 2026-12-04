@@ -13,7 +13,7 @@ from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.camp_access import withdraw_on_backoff
 from mcagent.skills.canopy_escape import canopy_candidate
 from mcagent.skills.camp_base import _reach_chest_for_withdraw
-from mcagent.skills.night_shelter import NightShelter
+from mcagent.skills.night_shelter import NightShelter, NightShelterSiteBlocked
 from mcagent.skills.testing import GridWorld, drive
 
 
@@ -39,13 +39,16 @@ class CanopyWorld(GridWorld):
         x, y, z = map(math.floor, self.st["pos"])
         tx, ty, tz = map(math.floor, pos)
         if (not 0 < max(abs(tx - x), abs(tz - z)) <= 1
-                or not 0 <= y - ty <= (3 if self.st["health"] <= 4 else 4)):
-            raise AssertionError("Not a short, adjacent descent")
+                or not -1 <= y - ty <= (3 if self.st["health"] <= 4 else 4)):
+            raise AssertionError("Not a short, adjacent step")
+        if ty > y and self.blocks.get((x, y + 2, z), "air") != "air":
+            raise AssertionError("No headroom to step up")
         wet = self.blocks.get((tx, ty, tz)) == "water"
-        if any(self.blocks.get((tx, h, tz), "air") != "air" for h in range(ty + wet, y + 2)):
+        if any(self.blocks.get((tx, h, tz), "air") != "air" for h in range(ty + wet, max(y, ty) + 2)):
             raise AssertionError("Moved before clearing the descent column")
         floor = self.blocks.get((tx, ty - 1, tz), "")
-        if floor not in ("dirt", "mangrove_roots") and not floor.endswith(("_leaves", "_log")):
+        if (floor not in ("dirt", "mangrove_roots", "cobblestone", "crafting_table")
+                and not floor.endswith(("_leaves", "_log"))):
             raise AssertionError("No solid tread in the fixture")
         # Update the stance reported by the deterministic move receipt.
         self.st.update(on_ground=not wet, in_water=wet)
@@ -58,6 +61,29 @@ def birch_world(floor_y=77):
         **{(x, floor_y, z): "dirt" for x in range(-4, 5) for z in range(-4, 5)},
         **{(x, y, z): "birch_leaves" for x, z in ((-1, 0), (1, 0), (0, -1), (0, 1)) for y in (82, 83)},
     })
+
+
+def high_spruce_world(*, pads=6, anchor="spruce_log"):
+    world = CanopyWorld(pos=(0.5, 71, 0.5), items={"cobblestone": pads, "stone_pickaxe": 1}, blocks={
+        (0, 70, 0): "spruce_leaves", (1, 69, 1): anchor, (2, 66, 0): "spruce_leaves", (3, 64, 0): "dirt",
+    })
+    world.st.update(is_day=False, time_of_day=18000, health=11, food=13)
+    return world
+
+
+def repeated_scout_pit():
+    return EnvBlocked(
+        "探索反复落在同一凹坑，其他安全出口和上阶均未能脱困",
+        missing_predicate="safe_scout_route", searched_volume="近场落脚点", wake_on="pit_exit_or_inventory_changed",
+    )
+
+
+class FailedScout(Skill):
+    name = "scout_island"
+    goal = "scout"
+
+    def run(self, ex, state):
+        raise repeated_scout_pit()
 
 
 class FailedSkill(Skill):
@@ -232,6 +258,107 @@ class CanopyEscapeTests(unittest.TestCase):
         self.assertEqual(result.skills_replan, 3)
         self.assertEqual(result.skills_completed, 1)
         self.assertEqual([op for op, _ in world.calls], ["dig", "dig", "move_to"])
+
+    def test_same_place_scout_pit_counts_toward_canopy_retry(self):
+        world = birch_world()
+
+        def choices():
+            yield FailedSkill("first")
+            yield FailedScout()
+            self.assertFalse(world.calls)
+            yield FailedScout()
+            self.assert_dry_landing(world)
+
+        result = self.run_loop(world, choices(), start_off_canopy=True)
+        self.assertEqual(result.skills_completed, 1)
+
+    def test_high_spruce_uses_anchored_pad_without_calling_it_ground(self):
+        for health in (11, 4):
+            with self.subTest(health=health):
+                world = high_spruce_world()
+                world.st["health"] = health
+                ex, state = world.session()
+                drive(make("descend_canopy", {}), ex, state)
+                self.assert_dry_landing(world)
+                self.assertEqual([op for op, _ in world.calls], ["place", "move_to", "move_to", "move_to"])
+                self.assertEqual(world.blocks[1, 69, 0], "cobblestone")
+                self.assertEqual(world.blocks[1, 69, 1], "spruce_log")
+
+    def test_high_spruce_does_not_step_on_unconfirmed_pad(self):
+        world = high_spruce_world()
+        ex, state = world.session()
+        with patch.object(world, "place", return_value={"placed": "cobblestone"}):
+            with self.assertRaisesRegex(Replan, "踏板未确认"):
+                drive(make("descend_canopy", {}), ex, state)
+        self.assertEqual(ex.acts, ["place"])
+        self.assertEqual(world.st["pos"], [0.5, 71, 0.5])
+
+    def test_high_spruce_keeps_snowy_workstation_as_perch_not_exit(self):
+        blocks = {
+            (0, 70, 0): "spruce_leaves", (0, 70, 1): "spruce_leaves",
+            (0, 71, 1): "crafting_table", (0, 72, 1): "snow",
+            (1, 68, 1): "spruce_leaves", (2, 65, 1): "spruce_leaves", (3, 63, 1): "dirt",
+        }
+        for pos in ((0.5, 71, 0.5), (0.5, 72, 1.5)):
+            with self.subTest(pos=pos):
+                world = CanopyWorld(pos=pos, blocks=blocks)
+                world.st["is_day"] = False
+                ex, state = world.session()
+                drive(make("descend_canopy", {}), ex, state)
+                self.assert_dry_landing(world)
+                self.assertEqual(world.blocks[0, 71, 1], "crafting_table")
+                if pos[1] == 71:
+                    self.assertNotIn((0, 72, 1), world.blocks)
+
+    def test_high_spruce_refuses_unanchored_pad_or_insufficient_stock(self):
+        for pads, anchor in ((6, "air"), (6, "water"), (5, "spruce_log")):
+            with self.subTest(pads=pads, anchor=anchor):
+                world = high_spruce_world(pads=pads, anchor=anchor)
+                ex, state = world.session()
+                with self.assertRaises(Replan):
+                    drive(make("descend_canopy", {}), ex, state)
+                self.assertFalse(world.calls)
+
+    def test_high_spruce_descends_trunk_one_verified_tread_at_a_time(self):
+        world = CanopyWorld(pos=(0.5, 71, 0.5), items={"stone_axe": 1}, blocks={
+            (0, 70, 0): "spruce_leaves",
+            **{(0, y, 0): "spruce_log" for y in (68, 67, 66)},
+            (0, 64, 0): "dirt",
+        })
+        ex, state = world.session()
+        drive(make("descend_canopy", {}), ex, state)
+        self.assert_dry_landing(world)
+        self.assertEqual([(op, call["pos"][1]) for op, call in world.calls],
+                         [("dig", height) for height in (70, 68, 67, 66)])
+
+    def test_night_guard_retries_canopy_after_blocked_scout_but_not_in_danger(self):
+        world = high_spruce_world()
+        ex, state = world.session()
+        registry = {name: type(make(name, {})) for name in ("night_shelter", "descend_canopy", "scout_island")}
+        rules = CampaignPlanner(ledger=(), registry=registry, min_verified="offline").rules
+        rules.record_environment_block(make("night_shelter", {}), NightShelterSiteBlocked(
+            "无安全封口位", floor="spruce_leaves", searched_volume="近场",
+        ), state)
+        rules.record_environment_block(make("scout_island", {"radius": 12}), repeated_scout_pit(), state)
+
+        def guard():
+            return rules._night_surface_guard(state, state.snapshot(), "夜间低血无粮")
+
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 11}
+        state.set_status(world.status())
+        self.assertIsNone(guard().skill)
+        world.st["nearest_hostile"] = None
+        state.set_status(world.status())
+        with patch.dict(_COOLDOWN, {"survive:descend_canopy": math.inf}):
+            decision = guard()
+            self.assertIsNotNone(decision)
+            self.assertEqual(decision.skill.name, "descend_canopy")
+            second = guard()  # Same blocked stance: do not bypass the normal cooldown repeatedly.
+            self.assertTrue(second is None or second.skill is None)
+            drive(decision.skill, ex, state)
+        self.assert_dry_landing(world)
+        rules.record_skill_outcome(decision.skill.name, ok=True, count_for_stop_loss=False)
+        self.assertIsInstance(guard().skill, NightShelter)
 
     def test_mangrove_cage_cuts_a_two_block_gap_then_exits(self):
         blocks = {(x, 63, z): "dirt" for x in range(-4, 5) for z in range(-4, 5)}

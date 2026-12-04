@@ -265,7 +265,8 @@ class InWallEscapeTests(unittest.TestCase):
                 world.hurt("fall")
                 with patch("mcagent.runtime.time.monotonic", return_value=state.events_at + 10):
                     state.drain(world)
-                    self.assertEqual(RulePlanner(min_verified="offline").choose(state).skill.args["intent"], "in_wall")
+                    planner = RulePlanner(min_verified="offline", station_client=world)
+                    self.assertEqual(planner.choose(state).skill.args["intent"], "in_wall")
 
     @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
     def test_digs_only_the_intersecting_non_support_block(self):
@@ -340,6 +341,70 @@ class InWallEscapeTests(unittest.TestCase):
         self.assertEqual([op for op, _ in world.calls], ["dig", "stop"])
         self.assertIn("窒息未解除", result.stop_reason)
         self.assertEqual(Safety().check(state)["kind"], "in_wall")
+
+    def setup_gravel_edge(self):
+        world, ex, state = self.setup_tunnel(safe_floor=False, obstruction=None)
+        world.blocks[1, 24, -1] = world.blocks[1, 25, -1] = "gravel"
+        world.st["pos"] = [1.5, 24, 0.3]  # Rounded shoulder touches the gravel column, not the body cells.
+        world.hurt()
+        state.set_status(world.status())
+        state.drain(world)
+        planner = RulePlanner(min_verified="offline", station_client=world)
+        with self.assertRaisesRegex(Replan, "窒息未解除"):
+            drive(self.choose(state), ex, state)
+        self.assertEqual(world.calls, [])
+        return world, state, planner, state.get_in_wall().observed_at
+
+    def test_same_hurt_holds_instead_of_redispatching_but_new_hurt_preempts(self):
+        world, state, planner, start = self.setup_gravel_edge()
+        with patch("mcagent.runtime.time.monotonic", return_value=start + 2):
+            for _ in range(4):
+                decision = planner.choose_urgent_survival_or_safe_mode(state)
+                self.assertIsNone(decision.skill)
+                self.assertTrue(decision.safety_escape)
+
+            world.blocks[1, 25, 0] = "stone"
+            world.hurt()
+            state.set_status(world.status())
+            state.drain(world)
+            self.assertEqual(planner.choose_urgent_survival_or_safe_mode(state).skill.args["intent"], "in_wall")
+
+    def test_quiet_air_at_gravel_edge_releases_latch_without_a_retreat(self):
+        world, state, planner, start = self.setup_gravel_edge()
+        with patch("mcagent.runtime.time.monotonic", return_value=start + 9.9):
+            self.assertIsNotNone(planner.choose_urgent_survival_or_safe_mode(state))
+        world.items["stone_pickaxe"] = 1
+        state.set_inventory(world.inventory())
+        campaign = CampaignPlanner(mode="focus", focus_skill="mine_stone", min_verified="offline")
+        campaign.rules.station_client = world
+        with patch("mcagent.runtime.time.monotonic", return_value=start + 10):
+            self.assertEqual(campaign.select(state, []).skill.name, "mine_stone")
+            self.assertIsNone(state.get_in_wall())
+            self.assertIsNone(state.get_recent_hurt(max_age_s=60))
+        self.assertEqual(world.calls, [])
+
+    def test_quiet_window_restarts_on_status_health_loss_even_after_healing(self):
+        world, state, planner, start = self.setup_gravel_edge()
+        with patch("mcagent.runtime.time.monotonic", return_value=start + 9):
+            world.st["health"] -= 1
+            state.set_status(world.status())
+            world.st["health"] += 1
+            state.set_status(world.status())
+        with patch("mcagent.runtime.time.monotonic", return_value=start + 10):
+            self.assertIsNotNone(planner.choose_urgent_survival_or_safe_mode(state))
+            self.assertIsNotNone(state.get_in_wall())
+        with patch("mcagent.runtime.time.monotonic", return_value=start + 19):
+            self.assertIsNone(planner.choose_urgent_survival_or_safe_mode(state))
+
+    def test_processed_hurt_can_retry_on_fresh_solid_but_not_unknown_head(self):
+        world, state, planner, start = self.setup_gravel_edge()
+        with patch("mcagent.runtime.time.monotonic", return_value=start + 11):
+            world.blocks[1, 25, 0] = "stone"
+            self.assertEqual(planner.choose_urgent_survival_or_safe_mode(state).skill.args["intent"], "in_wall")
+            with patch.object(world, "get_block", side_effect=ApiError("not_loaded", "no terrain")):
+                decision = planner.choose_urgent_survival_or_safe_mode(state)
+                self.assertIsNone(decision.skill)
+                self.assertIsNotNone(state.get_in_wall())
 
     @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
     def test_open_body_after_one_hurt_requires_no_action(self):

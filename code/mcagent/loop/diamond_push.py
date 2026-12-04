@@ -240,9 +240,9 @@ def underground_side_work(goal, step, state, status, memo):
 
 
 def _golem_diamond_ready(state, completed_advs):
-    return ("minecraft:story/mine_diamond" in completed_advs
+    return (diamond_milestone_reached(state, completed_advs)
             or "minecraft:story/shiny_gear" in completed_advs
-            or state.count("diamond") > 0
+            or "minecraft:story/shiny_gear" in state.completed_advancements
             or any(_already_has_gear(item, state) for item in (
                 *DIAMOND_ARMOR_ORDER, "diamond_pickaxe", "diamond_sword",
                 "diamond_axe", "diamond_shovel", "diamond_hoe",

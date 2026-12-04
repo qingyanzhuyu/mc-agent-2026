@@ -968,13 +968,18 @@ class NightShelterSkillTests(unittest.TestCase):
         blocks = {(x, y, z): "water" for x in range(-2, 3) for z in range(-2, 3) for y in range(59, 63)}
         blocks[0, 62, 0] = "cobblestone"
         shell = {roof, *((dx, 63 + dy, dz) for dx, dz in dirs for dy in (0, 1))}
-        for stock, lose_roof in ((16, False), (12, False), (11, False), (16, True)):
-            with self.subTest(stock=stock, lose_roof=lose_roof):
+        for stock, lose_roof, spawn in (
+            (16, False, None), (12, False, None), (11, False, None), (16, True, None),
+            (16, False, (2, 64, 2)), (12, False, (2, 64, 2)), (16, False, (1, 64, 0)),
+        ):
+            with self.subTest(stock=stock, lose_roof=lose_roof, spawn=spawn):
                 world = WaterPlatform(blocks=blocks.copy(), pos=(0.5, 63.0, 0.5),
                                       items={"cobblestone": stock}, tod_seq=[18000])
                 ex, state = world.session()
+                if spawn is not None:
+                    memo_for(state).set_spawn(spawn)
                 shelter = NightShelter(max_wait_s=0, poll_interval_s=0)
-                if stock < 12:
+                if stock < 12 or spawn == (1, 64, 0):
                     with self.assertRaises(NightShelterSiteBlocked):
                         drive(shelter, ex, state)
                     self.assertNotIn("place", ex.acts)
@@ -1497,6 +1502,48 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertTrue(all(w.blocks[cell] == "stone" for cell in natural))
                 self.assertIsNone(state.get_sealed_shelter())
                 self.assertEqual(skill.verify_done(state), "")
+
+    def test_surface_box_records_actual_material_without_adding_a_pick_requirement(self):
+        roof, wall = (0, 66, 0), (1, 64, 0)
+        blocks = {(x, 63, z): "stone" for x in range(-2, 3) for z in range(-2, 3)}
+        blocks[roof] = blocks[wall] = "stone"
+        missing = {(dx, y, dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                   for y in (64, 65)} - {wall}
+
+        class SwappingWorld(_ShelterGridWorld):
+            def place(self, item, pos=None, *, stop_on=None):
+                self.requested.append(item)
+                return super().place("cobblestone", pos, stop_on=stop_on)
+
+        for dirt, cobble_planned in ((3, True), (10, False)):
+            with self.subTest(cobble_planned=cobble_planned):
+                # Fewer than four soft blocks selects the expanded box, which
+                # can already use rock without a pick (exit digs do not collect).
+                world = SwappingWorld(blocks=blocks.copy(), items={"dirt": dirt, "cobblestone": 7},
+                                      tod_seq=[18000])
+                world.requested = []
+                ex, state = world.session()
+                shelter = NightShelter(max_wait_s=0, poll_interval_s=0)
+                if not cobble_planned:
+                    with self.assertRaises(Replan):
+                        drive(shelter, ex, state)
+                    self.assertIsNone(state.get_sealed_shelter())
+                    self.assertEqual(world.requested, ["dirt"])
+                    continue
+
+                drive(shelter, ex, state)
+                info = state.get_sealed_shelter()
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertEqual(info["kind"], "surface_box")
+                self.assertEqual(world.requested, ["dirt"] * len(missing))
+                self.assertEqual(info["exit_plan"]["placed"], dict.fromkeys(missing, "cobblestone"))
+                self.assertTrue(all(world.blocks[cell] == "cobblestone" for cell in missing))
+
+                world.set_dawn(23600)
+                drive(NightShelter(poll_interval_s=0), ex, state)
+                self.assertIsNone(state.get_sealed_shelter())
+                self.assertEqual(world.blocks[roof], "stone")
+                self.assertEqual(world.blocks[wall], "stone")
 
     def test_pickless_rock_cannot_box_below_hard_block_stock_floor(self):
         blocks = {(x, y, z): "stone" for x in range(-2, 3) for y in range(60, 64) for z in range(-2, 3)}

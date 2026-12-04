@@ -24,6 +24,7 @@ from ..runtime import (
 )
 from . import nav, nav_control
 from .base import Skill, failure, rec
+from .block_table import BLOCK_TABLE
 from .camp_plan import is_protected_cell
 from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
@@ -1098,6 +1099,12 @@ def _open_water_heading(
     return yaw, search, "blind", None
 
 
+def _water_place_reachable(ex: Executor, st: dict, pos: Sequence[float], cell: Cell) -> bool:
+    return (not nav.overlaps_player_aabb(pos, cell) and not is_protected_cell(cell)
+            and can_reach_block(ex, st, cell, reach=PLACE_EYE_REACH,
+                                passable=_COVERED_CLEAR, reject_waterlogged=True))
+
+
 def _find_step_cell(
     ex: "Executor", state: "State", st: dict, cache: Any, dim: str, tried_places: set[Cell],
     *, bank: Optional[Cell] = None, at_waterline: bool = False,
@@ -1138,11 +1145,7 @@ def _find_step_cell(
                 continue
             if any(_covered_block_name(read((x, y, z))) not in _COVERED_AIR for y in (sy + 1, sy + 2)):
                 continue
-            if (bank is not None or at_waterline) and (
-                nav.overlaps_player_aabb(pos, cand) or is_protected_cell(cand)
-                or not can_reach_block(ex, st, cand, reach=PLACE_EYE_REACH,
-                                       passable=_COVERED_CLEAR, reject_waterlogged=True)
-            ):
+            if (bank is not None or at_waterline) and not _water_place_reachable(ex, st, pos, cand):
                 continue
             for ox, oy, oz in ((0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
                 if not _covered_floor(_covered_support(read, (x + ox, sy + oy, z + oz), exact)):
@@ -2102,6 +2105,209 @@ def _board_emergency_boat(ex: "Executor", state: "State", st: dict, cache: Any, 
             and isinstance(vehicle, Mapping) and vehicle.get("id") == entity_id)
 
 
+@dataclass(frozen=True, slots=True)
+class _WaterPillar:
+    base: Cell
+    support: Cell
+    landing: Cell
+    staging: tuple[float, float, float] | None
+    dive: bool
+
+
+def _water_pillar_support(block: Optional[dict]) -> bool:
+    name = _covered_block_name(block)
+    return name != OCCLUDED and nav_control._full(name) and _covered_floor(block)
+
+
+def _find_water_pillar(ex: Executor, state: State, st: dict, cache: Any, dim: str,
+                       pos: tuple[float, float, float], tried: set[Cell], budget: int) -> _WaterPillar | None:
+    fx, fy, fz = block_cell(pos)
+    columns = [(fx + dx, fz + dz) for _, dx, dz in _shore_columns(2) if dx * dx + dz * dz <= 4]
+    columns.append((fx, fz))
+    read = _terrain_reader(
+        ex.client, cache, dim,
+        ((x, y, z) for x, z in columns for y in range(fy - 6, fy + 5)),
+        reason="水柱实底、岩壁、水面与落脚净空", fresh=True, opaque=False,
+    )
+
+    def name(cell: Cell) -> str:
+        return _covered_block_name(read(cell))
+
+    water_y = next((y for y in (SEA_SURFACE_Y - 1, fy + 1, fy, fy - 1)
+                    if abs(y - fy) <= 1 and name((fx, y, fz)) in _WATER_BLOCKS
+                    and name((fx, y + 1, fz)) in _COVERED_AIR), None)
+    if water_y is None:
+        return None
+    backoff = _water_step_backoff(state)
+    blocked = backoff.blocked if backoff else ()
+    count = total_placeable(state)
+    best = None
+    best_cost = budget + 1
+    for x, z in columns:
+        cap = (x, water_y, z)
+        landing = (x, water_y + 1, z)  # First dry feet height: Y=63 at sea level.
+        if not all(name((x, y, z)) in _COVERED_AIR for y in range(water_y + 1, water_y + 4)):
+            continue
+        staging = None
+        if math.hypot(x + 0.5 - pos[0], z + 0.5 - pos[2]) > 1.5 or nav.overlaps_player_aabb(pos, cap):
+            for dx, dz in sorted(_CARDINALS, key=lambda d: math.hypot(x + d[0] + 0.5 - pos[0],
+                                                                       z + d[1] + 0.5 - pos[2])):
+                dest = (x + dx + 0.5, pos[1], z + dz + 0.5)
+                ux, uz, length = nav_control._unit(pos, dest)
+                if 0.25 <= length <= 1.5 and nav_control._swim_lane(ex, pos, ux, uz, length):
+                    staging = dest
+                    break
+            else:
+                continue
+        for y in range(water_y, water_y - min(5, count), -1):
+            base = (x, y, z)
+            if (base in tried or base in blocked or is_protected_cell(base)
+                    or name(base) not in _WATER_BLOCKS):
+                break
+            depth = water_y - y + 1
+            if depth == 1:  # Ordinary one-block treads were already considered.
+                continue
+            below = (x, y - 1, z)
+            support = below if _water_pillar_support(read(below)) else next(
+                (side for dx, dz in _CARDINALS if name(side := (x + dx, y, z)) in _COVERED_ROCK), None,
+            )
+            if support is None:
+                continue
+            dive = eye_to_block_dist(staging or pos, base, sneaking=bool(st.get("sneaking"))) > PLACE_EYE_REACH
+            cost = depth + 2 + (staging is not None) + dive  # Reserve a float and a climb.
+            if cost < best_cost and (not dive or (type(st.get("oxygen")) in (int, float) and st["oxygen"] >= 12)):
+                best = _WaterPillar(base, support, landing, staging, dive)
+                best_cost = cost
+            break
+        if best_cost == 4:
+            break
+    return best
+
+
+def _water_pillar_swimming(state: State, st: dict, scope: tuple[str, int, int], dim: str) -> bool:
+    return (state.world_scope() == scope and _water_escape_active(st, dim)
+            and not st.get("dimension_changing") and st.get("in_water") is True and not st.get("in_vehicle"))
+
+
+def _float_water_pillar(ex: Executor, pos: Sequence[float], dim: str, *, building: bool) -> Generator[dict, None, bool]:
+    if not nav_control._can_surface_jump(ex, pos, _COVERED_CLEAR, allow_bank=True, dimension=dim):
+        return False
+    card_hit("C-856", "水柱放置前恢复氧气或放置距离" if building else "水柱搭成后短控上浮至可攀高度")
+    return (yield from nav_control._pulse(ex, "water_pillar_float", jump=True, ms=500, stop_on=("hurt", "death")))
+
+
+def _climb_water_pillar(ex: Executor, state: State, st: dict, dim: str,
+                        landing: Cell, *, floats_left: int) -> Generator[dict, None, bool]:
+    scope = state.world_scope()
+    max_floats = min(3, floats_left)
+    for attempt in range(max_floats + 1):
+        pos = _valid_vec3(st.get("pos"))
+        if pos is None or not _water_pillar_swimming(state, st, scope, dim):
+            return False
+        if st.get("submerged") is False and pos[1] >= landing[1] - 0.35:
+            break
+        if attempt == max_floats or not (yield from _float_water_pillar(ex, pos, dim, building=False)):
+            return False
+        st = _refresh_status(ex, state)
+    dx, dz, length = nav_control._unit(pos, (landing[0] + 0.5, landing[1], landing[2] + 0.5))
+    if (landing[1] - math.floor(pos[1]) not in (0, 1) or not 0.3 <= length <= 1.65
+            or not nav_control._guard(ex, pos, dx, dz, length, landing=landing,
+                                      swim=True, jump=True, protected_fn=is_protected_cell)):
+        return False
+    # The checked sweep ends on the column; don't use a bank's longer runout.
+    card_hit("C-856", "向已搭成的一格干地柱短跳，复核干地落脚")
+    ok = yield from nav_control._pulse(ex, "water_pillar_climb", forward=True, jump=True,
+                                       yaw=math.atan2(-dx, -dz), ms=500, stop_on=("hurt", "death"))
+    st, landed = _water_landing(ex, state, _refresh_status(ex, state), dim)
+    return bool(ok and landed and state.world_scope() == scope and block_cell(st["pos"]) == landing)
+
+
+def _build_water_pillar(ex: Executor, state: State, st: dict, cache: Any, dim: str, plan: _WaterPillar,
+                        tried: set[Cell], budget: int) -> Generator[dict, None, bool]:
+    scope = state.world_scope()
+    stop_on = ("hurt", "death")
+    x, bottom, z = plan.base
+    floats_left = budget - (plan.landing[1] - bottom) - 1 - (plan.staging is not None) - plan.dive
+    recoveries_left = 2
+    pos = _valid_vec3(st.get("pos"))
+    if pos is None or not _water_pillar_swimming(state, st, scope, dim):
+        return False
+    if plan.staging is not None:
+        dx, dz, length = nav_control._unit(pos, plan.staging)
+        if not 0.25 <= length <= 1.5 or not nav_control._swim_lane(ex, pos, dx, dz, length):
+            return False
+        jump = not st.get("submerged") and nav_control._can_surface_jump(
+            ex, pos, _COVERED_CLEAR, allow_bank=True, dimension=dim,
+        )
+        if jump:
+            card_hit("C-856", "靠近水柱时沿已核验水道踩水防沉")
+        ok = yield from nav_control._pulse(ex, "water_pillar_approach", forward=True, jump=jump,
+                                           yaw=math.atan2(-dx, -dz), ms=min(400, max(150, int(280 * length))),
+                                           stop_on=stop_on)
+        st = _refresh_status(ex, state)
+        if not ok or not _water_pillar_swimming(state, st, scope, dim):
+            return False
+    if plan.dive:
+        pos = _valid_vec3(st.get("pos"))
+        if (pos is None or not _breathing_at_surface(ex, st) or type(st.get("oxygen")) not in (int, float)
+                or not st["oxygen"] >= 12):
+            return False
+        fy = math.floor(pos[1])
+        if not all(_covered_block_name(_read_block(cache, ex.client, (a, y, b), dim, fresh=True)) in _WATER_BLOCKS
+                   for a, b in nav_control._sweep(pos) for y in range(fy - 2, fy)):
+            return False
+        ok = yield from nav_control._pulse(ex, "water_pillar_dip", sneak=True, ms=450, stop_on=stop_on)
+        st = _refresh_status(ex, state)
+        if not ok:
+            return False
+
+    def place(item: str, cell: Cell) -> dict:
+        result = ex.place(item, pos=list(cell), stop_on=stop_on, retries=0)
+        if result.get("interrupted_by") or result.get("dimension_changed"):
+            raise Replan("水柱放置被中断") from ApiError("interrupted")
+        return result
+
+    support = plan.support
+    for y in range(bottom, plan.landing[1]):
+        cell = (x, y, z)
+        while True:
+            pos = _valid_vec3(st.get("pos"))
+            if (pos is None or not _water_pillar_swimming(state, st, scope, dim)
+                    or math.hypot(x + 0.5 - pos[0], z + 0.5 - pos[2]) > 1.65
+                    or _covered_block_name(_read_block(cache, ex.client, cell, dim, fresh=True)) not in _WATER_BLOCKS
+                    or not _water_pillar_support(_read_block(cache, ex.client, support, dim, fresh=True))):
+                return False
+            oxygen = st.get("oxygen")
+            breath_ok = st.get("submerged") is False or (type(oxygen) in (int, float) and oxygen >= 10)
+            if breath_ok and _water_place_reachable(ex, st, pos, cell):
+                if st.get("submerged") and not plan.dive:
+                    card_hit("C-856", "放置潜行后沉头，氧气与距离仍足够，继续搭柱")
+                break
+            if not (recoveries_left and floats_left and (st.get("submerged") or pos[1] < plan.landing[1] - 0.35)
+                    and (yield from _float_water_pillar(ex, pos, dim, building=True))):
+                return False
+            recoveries_left -= 1
+            floats_left -= 1
+            st = _refresh_status(ex, state)
+        state.refresh_inventory(ex.client)
+        if not total_placeable(state):
+            return False
+        item = pick_placeable(state)
+        if y == bottom:
+            card_hit("C-856", "无可达干岸与可用船，沿观测实底或岩壁开始搭水柱")
+        tried.add(cell)
+        placed = yield from _exec_step(
+            "place", lambda: place(item, cell),
+            on_ok=lambda: _remember_water_step(state, cache, dim, cell),
+            item=item, pos=list(cell), reason="water_pillar",
+        )
+        if not placed or _covered_block_name(_read_block(cache, ex.client, cell, dim, fresh=True)) != item:
+            return False
+        st = _refresh_status(ex, state)
+        support = cell
+    return (yield from _climb_water_pillar(ex, state, st, dim, plan.landing, floats_left=floats_left))
+
+
 def escape_water_to_shore(
     ex: "Executor", state: "State", *, max_steps: int = 10, stop_at_open_water: bool = False,
     night_surface: bool = False,
@@ -2126,6 +2332,8 @@ def escape_water_to_shore(
     surface_pulsed = False
     checked_inlet = False
     boat_attempted = False
+    pillar_attempted = False
+    pillar_misses = 0
     night_open_water = False
     extra_swim_pulses = _NIGHT_SWIM_EXTRA_PULSES
 
@@ -2201,6 +2409,48 @@ def escape_water_to_shore(
             "place", lambda: ex.place(block, pos=step_pos), on_ok=remember_step, item=block, pos=step_pos,
         ))
 
+    def can_try_pillar(under_fire: bool) -> bool:
+        return (not (shore_only or pillar_attempted or control_unsupported)
+                and (night_surface or st.get("is_day") is False or under_fire)
+                and steps_left >= 3 and st.get("in_water") is True and st.get("submerged") is False
+                and active() and not st.get("dimension_changing") and not st.get("in_vehicle")
+                and nav_control.available(ex))
+
+    def try_pillar(under_fire: bool) -> Generator[dict, None, bool | None]:
+        from .recipes import BOAT_PLANKS
+
+        nonlocal st, pillar_attempted, boat_attempted
+        if not can_try_pillar(under_fire) or (pos := _valid_vec3(st.get("pos"))) is None:
+            return None
+        state.refresh_inventory(ex.client)
+        if total_placeable(state) < 4 or not _breathing_at_surface(ex, st):
+            return None
+        pillar_attempted = True
+        budget = steps_left + 1
+        plan = _find_water_pillar(ex, state, st, cache, dim, pos, tried_places, budget)
+        if plan is None:
+            return None
+        if not boat_attempted and any(state.count(boat) for boat in BOAT_PLANKS):
+            scope = state.world_scope()
+            boat_attempted = True
+            if (yield from _board_emergency_boat(ex, state, st, cache, dim)):
+                return True
+            st = _refresh_status(ex, state)
+            if state.world_scope() != scope or not active() or st.get("in_vehicle"):
+                return False
+            after = _valid_vec3(st.get("pos"))
+            if after is None or math.dist(after, pos) > 0.35 or not _breathing_at_surface(ex, st):
+                return check_landing() is True  # The boat attempt invalidated the build plan.
+        landed = yield from _build_water_pillar(ex, state, st, cache, dim, plan, tried_places, budget)
+        if landed:
+            _OPEN_WATER_SEARCHES.pop(state, None)
+            clear_pending_water_steps(state)
+        elif plan.base in tried_places:
+            backoff = _water_step_backoff(state, create=True)
+            assert backoff is not None
+            backoff.blocked[plan.base] = time.monotonic() + _WATER_STEP_BACKOFF_S
+        return landed
+
     while True:
         landing = check_landing()
         if landing is not None:
@@ -2216,11 +2466,14 @@ def escape_water_to_shore(
         nh_dist_raw = nh_cur.get("dist") if nh_cur else None
         nh_dist = float(nh_dist_raw) if isinstance(nh_dist_raw, (int, float)) and not isinstance(nh_dist_raw, bool) else 99.0
         recent_hurt = state.get_recent_hurt(max_age_s=6.0) if hasattr(state, "get_recent_hurt") else None
-        if ((night_surface or (stop_at_open_water and st.get("submerged") is False))
+        if ((night_surface or stop_at_open_water)
                 and isinstance(recent_hurt, dict) and bare(recent_hurt.get("source")) == "drown"):
-            if night_surface:
-                card_hit("C-733", "夜间上浮后旧溺水伤害不把登岸短控转成交战脱敌")
-            recent_hurt = None  # Old drowning damage is not an attacker to flee.
+            if st.get("submerged") is False:
+                if night_surface:
+                    card_hit("C-733", "夜间上浮后旧溺水伤害不把登岸短控转成交战脱敌")
+                recent_hurt = None  # Old drowning damage is not an attacker to flee.
+            elif night_surface:
+                card_hit("C-929", "夜间未确认头部出水，保留近期溺水伤情")
         under_hostile_fire = (nh_cur is not None and nh_dist <= 16.0) or isinstance(recent_hurt, dict)
         flee_thresh = effective_hostile_flee_dist(state, nh_name) if nh_cur else 9.0
         # 仅当敌怪真正进入逃跑预警圈（nh_dist < flee_thresh）或 6s 内刚受击时，浮水态才转交 _flee_hostile；
@@ -2238,6 +2491,8 @@ def escape_water_to_shore(
             return check_landing() is True
 
         if placed_shore is None and shore_fails >= 2 and failed_shore is not None and not under_solid_roof():
+            if (landing := (yield from try_pillar(under_hostile_fire))) is not None:
+                return landing
             approach = _valid_vec3(st.get("pos")) or failed_shore
             used, relocated = yield from nav_control.control_swim_along_shore(
                 ex, state, failed_shore, max_steps=steps_left + 1,
@@ -2248,6 +2503,7 @@ def escape_water_to_shore(
                 return (yield from finish_shore(approach)) is True
             tried_shores.clear()
             failed_shore, shore_fails = None, 0
+            pillar_misses = 0
             continue
 
         shore, placed_shore = placed_shore, None
@@ -2413,6 +2669,7 @@ def escape_water_to_shore(
                             raise Replan("堵水后未确认干地承重")
                         return landed is True
                 shore_fails = shore_fails + 1 if shore == failed_shore else 1
+                pillar_misses += 1
                 failed_shore = shore
                 if st.get("submerged") and (covered or under_solid_roof()):
                     st, steps_left, roof_attempted = yield from _escape_covered_water(
@@ -2440,6 +2697,7 @@ def escape_water_to_shore(
                         steps_left -= 1
                         if slid:
                             shore_fails = 0  # Rescan from here, retaining rejected shore cells.
+                            pillar_misses = 0
                         landing = yield from finish_shore(approach)
                         if landing is not None:
                             return landing
@@ -2475,9 +2733,17 @@ def escape_water_to_shore(
                     if (not st.get("in_vehicle") and _breathing_at_surface(ex, st)
                             and (pos := _valid_vec3(st.get("pos"))) is not None
                             and math.dist(pos, p_cur) < 2):
+                        if (landing := (yield from try_pillar(under_hostile_fire))) is not None:
+                            return landing
                         _note_shoreless_surface(search, pos, immediate=night_surface and started_submerged)
                         return False
                     continue  # A boat action changed the observed stance; rescan before doing anything else.
+                pillar_misses += 1
+                progressing_to_low_bank = (swim_shore is not None and cur_fy is not None
+                                           and swim_shore[1] <= cur_fy + 1 and not search.detour_idx)
+                if pillar_misses >= 2 and mode != "retreat" and not progressing_to_low_bank:
+                    if (landing := (yield from try_pillar(under_hostile_fire))) is not None:
+                        return landing
                 swim_ms = 600
                 if (swim_shore is not None and p_cur is not None and cur_fy is not None
                         and swim_shore[1] > cur_fy + 2 and not st.get("submerged")):
@@ -2495,9 +2761,12 @@ def escape_water_to_shore(
                         if slid is not None:
                             search.detour_idx = 0
                             if slid:
+                                pillar_misses = 0
                                 continue
-                            return (yield from finish_shore(p_cur)) is True
-                        if not can_approach:
+                        if slid is False or not can_approach:
+                            if pillar_misses == 1 and can_try_pillar(under_hostile_fire) and total_placeable(state) >= 4:
+                                steps_left -= int(slid is False)
+                                continue  # Recheck the shoreline once before building.
                             return (yield from finish_shore(p_cur)) is True
                         if not active() or not st.get("in_water") or st.get("submerged") or _valid_vec3(st.get("pos")) != p_cur:
                             continue
@@ -6165,6 +6434,7 @@ _WALL_CUTTABLE = SOLID_SUPPORT | {"gravel", "sand", "red_sand"}
 _FALLING_ROOF = {"sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel",
                  "anvil", "chipped_anvil", "damaged_anvil", "pointed_dripstone"}
 _WALL_UNSAFE = _FLUID_OR_FIRE | {"void_air", "powder_snow"}
+_WALL_STALE_QUIET_S = 10.0
 
 
 def _wall_stance(st: dict) -> tuple[float, float, float] | None:
@@ -6174,17 +6444,17 @@ def _wall_stance(st: dict) -> tuple[float, float, float] | None:
     return _valid_vec3(st.get("pos"))
 
 
-def _wall_columns(start: Sequence[float], end: Sequence[float]) -> Iterator[tuple[int, int]]:
+def _wall_columns(start: Sequence[float], end: Sequence[float],
+                  w: float = _OBSERVED_HALF_WIDTH) -> Iterator[tuple[int, int]]:
     # Only used for a short one-column transition; a bounding rectangle safely overapproximates the sweep.
-    w = _OBSERVED_HALF_WIDTH
     for x in range(math.floor(min(start[0], end[0]) - w), math.floor(max(start[0], end[0]) + w) + 1):
         for z in range(math.floor(min(start[2], end[2]) - w), math.floor(max(start[2], end[2]) + w) + 1):
             yield x, z
 
 
-def _wall_body(pos: tuple[float, float, float]) -> tuple[Cell, ...]:
+def _wall_body(pos: tuple[float, float, float], w: float = _OBSERVED_HALF_WIDTH) -> tuple[Cell, ...]:
     y = pos[1]
-    return tuple((x, h, z) for x, z in _wall_columns(pos, pos)
+    return tuple((x, h, z) for x, z in _wall_columns(pos, pos, w)
                  for h in range(math.floor(y), math.ceil(y + nav.PLAYER_HEIGHT + 0.05)))
 
 
@@ -6239,6 +6509,49 @@ def _confirm_wall_clear(ex: "Executor", state: "State", hit: "InWallHurt") -> bo
     card_hit("C-202", "确认落地净空且无新增窒息，解除锁存")
     ex.log(f"  [safety] 窒息解除: first_hurt_seq={hit.first_seq} hurt_seq={hit.seq} pos={pos}")
     return True
+
+
+def review_in_wall_retry(client, state: "State", hit: "InWallHurt") -> bool | None:
+    """True: freshly confirmed collision. False: cleared. None: wait for proof or new hurt."""
+    st = state.snapshot()
+    pos = _wall_stance(st)
+    if client is None or pos is None or st.get("on_ground") is not True:
+        return None
+    # The outer 0.05m rounding band is appropriate for authorizing a move,
+    # but an adjacent block in that band alone is not evidence of suffocation.
+    cells = _wall_body(pos, w=0.25)  # 0.3m half-width minus §3.1 rounding margin
+    try:
+        blocks = terrain_blocks(client, cells, reason="窒息重复派发前复核头脚净空",
+                                dimension=st.get("dimension"), force=True,
+                                need_props=_wet_or_snow_props, opaque=False)
+        clear = True
+        for cell in cells:
+            name = _wall_name(blocks.get(cell, {}))
+            info = BLOCK_TABLE.get(name)
+            if name in _WALL_FLOORS or name in _WALL_CUTTABLE or (
+                info is not None and info.collision == "block" and not info.dynamic_state
+            ):
+                if state.get_in_wall() is hit and _wall_stance(state.snapshot()) == pos:
+                    return True
+                return None
+            clear &= (
+                name in _COVERED_AIR or (
+                    name not in _WALL_UNSAFE and info is not None
+                    and info.collision == "empty" and not info.fluid and not info.danger
+                )
+            )
+        if not clear or not state.in_wall_health_quiet(_WALL_STALE_QUIET_S):
+            return None
+        state.refresh_status(client, max_age_s=0, force_network=True)
+        state.drain(client)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return None  # Missing position, terrain or events cannot prove clearance.
+    if state.clear_in_wall(hit, pos, quiet_hp_s=_WALL_STALE_QUIET_S):
+        card_hit("C-1148", f"伤害安静 10 秒且实测头脚非实心，清除旧窒息 seq={hit.seq}")
+        return False
+    return None
 
 
 def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell,
@@ -6335,12 +6648,14 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
     hit = state.get_in_wall()
     if hit is None:
         return False
+    state.note_in_wall_attempt(hit)
     st = _refresh_status(ex, state)
     pos = _wall_stance(st)
     current = state.get_in_wall()
     if pos is None or st.get("on_ground") is not True or current is None or current.episode != hit.episode:
         return False
     hit = current
+    state.note_in_wall_attempt(hit)
 
     def recheck():
         latest = _refresh_status(ex, state)
@@ -6371,12 +6686,14 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
         if current is None or current is hit:
             return False
         hit = current
+        state.note_in_wall_attempt(hit)
         names = wall_evidence()
         body, blocks = _wall_observe(ex, pos, names)
     if not _wall_supported(pos, blocks) or any(
         not (name := _wall_name(blocks[cell])) or name in _WALL_UNSAFE for cell in body
     ):
-        return False
+        return (state.in_wall_health_quiet(_WALL_STALE_QUIET_S)
+                and review_in_wall_retry(ex.client, state, hit) is False)
 
     footings = state.recent_dry_footings()
     if nav_control.available(ex):
@@ -6389,6 +6706,7 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
             current, latest = recheck()
             if current is None or (keys["sneak"] is False and (latest.get("speed") or 0) > 0.8):
                 return False
+            state.note_in_wall_attempt(current)
             if target in footings:
                 reason = "in_wall_retreat"
                 card_hit("C-195", "窒息时短控退往已观测且重新验证的干燥落脚格")
@@ -6403,11 +6721,13 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
             return _confirm_wall_clear(ex, state, current)
     target = _wall_cut(ex, state, st, pos, footings, body, blocks, names)
     if target is None:
-        return False
+        return (state.in_wall_health_quiet(_WALL_STALE_QUIET_S)
+                and review_in_wall_retry(ex.client, state, hit) is False)
     current, latest = recheck()
     if (current is None or latest.get("held") != st.get("held") or latest.get("sneaking") != st.get("sneaking")
             or not state.claim_in_wall_cut(current)):
         return False
+    state.note_in_wall_attempt(current)
     card_hit("C-195", "没有安全退路，原地仅挖一格已实证的非承重阻塞")
     card_hit("C-202", "无安全退路，仅执行一次原地窒息清障")
     yield from _exec_step(
