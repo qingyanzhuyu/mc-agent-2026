@@ -175,7 +175,7 @@ _PASSIVE_RESOURCE_CATEGORIES = {
     "crying_obsidian": "obsidian",
 }
 _PASSIVE_STATIONS = frozenset({
-    "crafting_table", "furnace", "blast_furnace", "enchanting_table", "brewing_stand",
+    "crafting_table", "furnace", "blast_furnace", "enchanting_table", "brewing_stand", "lodestone", "stonecutter",
 })
 _PASSIVE_ENTITY_LANDMARKS = {"armadillo": ENTITY_LANDMARK_TAGS["armadillo"][0], "bee": "bee_sighting"}
 _PASSIVE_BIOMES = frozenset({
@@ -3869,6 +3869,8 @@ def harvest_passive_landmarks(
                     card_hit("C-1125", "复用扫描命中登记稀缺资源")
                 if is_station:
                     memo.record_station(name, pos, dimension=dim)
+                    if name in ("lodestone", "stonecutter"):
+                        card_hit("C-1228", f"登记已观察的磁石绑定工作站 {name}")
                     card_hit("C-1125", "复用扫描命中登记工作站")
                 if tag is not None:
                     meta = {source: name, "source": "passive_scan"}

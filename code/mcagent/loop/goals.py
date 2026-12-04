@@ -74,7 +74,8 @@ from .gear_rebuild import (
 from .goal_environment import goal_env_rank, goal_env_scope
 from .objective_opportunities import (
     bullseye_opportunity_ready, enchant_goal_blocker, enchant_inputs_ready, has_ominous_bottle_source,
-    immediate_opportunity_ready, nearby_hostile_observed, sniper_opportunity_ready,
+    immediate_opportunity_ready, lodestone_goal_blocker, lodestone_inputs_ready, nearby_hostile_observed,
+    sniper_opportunity_ready,
 )
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .starter_skills import (
@@ -2678,6 +2679,11 @@ def goal_opportunity_available(
                 and (diamond_milestone_reached(state, completed_advs) or not goal.active_prereqs(state))):
             card_hit("C-1195", "已有钻石或可复用附魔台，不等冰桶挑战即开放附魔目标")
         return True
+    if goal.id == "use_lodestone":
+        if lodestone_goal_blocker(state, state.st, memo if memo is not None else memo_for(state)):
+            card_hit("C-1228", "无磁石兑现条件或安全铁红石预算，跳过盲派")
+            return False
+        return True
     if goal.id == "summon_iron_golem":
         if not golem_opportunity_ready(state, completed_advs, memo=memo):
             return False  # This opportunity never expands into a mining/smelting prerequisite.
@@ -3150,6 +3156,9 @@ def effective_goal_cost(
     if goal.id == "enchant_item" and state is not None and enchant_inputs_ready(state, state.st):
         card_hit("C-1195", "附魔台与附魔材料齐备，排序只计制作和附魔耗时")
         return 30.0
+    if goal.id == "use_lodestone" and state is not None and lodestone_inputs_ready(state, state.st, memo_for(state)):
+        card_hit("C-1228", "磁石与指南针已齐料，估值按 35 秒且不计历史未命中惩罚")
+        return 35.0
     funded = state is not None and _craft_materials_ready(goal, state)
     estimate = goal.est_cost_s
     if goal.id == "bullseye":
@@ -3662,7 +3671,7 @@ def survival_readiness_multiplier(
         mult *= 2.5
 
     if dim == "overworld" and step_goal.id == root_goal.id:
-        if root_goal.id == "use_lodestone" and REGISTRY["attune_lodestone"].materials_ready(state):
+        if root_goal.id == "use_lodestone" and lodestone_inputs_ready(state, st, resolved_memo):
             card_hit("C-622", "磁石与指南针齐料，磁石目标提权 2.5 倍")
             mult *= 2.5
         elif root_goal.id == "crafters_crafting_crafters" and not REGISTRY["crafter_chain"].blocked(state):

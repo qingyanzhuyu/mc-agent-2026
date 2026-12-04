@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, failure, rec
+from .camp_access import withdraw_requests
 from .enchant import (
     _approach_block, _craft_plan, _inventory_rows, _nearby_blocks, _place_checked, _placement_sites,
     _require_placement_sites, _site_state,
@@ -46,16 +47,20 @@ _FUEL_PLANKS = tuple(dict.fromkeys(LOG_TO_PLANK_FUEL.values()))
 _TABLE = "crafting_table"
 
 
-def _known_nearby(state, item):
+def _nearby_stations(state, item, status, memo):
     dim = state.world_scope()[0]
-    memo = memo_for(state)
     try:
-        return any(eye_to_block_dist(state.st, pos) <= 8
-                   and not memo.is_blocked(pos, dimension=dim, category="station")
-                   and (item != _TABLE or not craft_table_cooling(state, pos))
-                   for pos in memo.stations(item, dimension=dim))
+        for pos in memo.stations(item, dimension=dim):
+            if (eye_to_block_dist(status, pos) <= 8
+                    and not memo.is_blocked(pos, dimension=dim, category="station")
+                    and (item != _TABLE or not craft_table_cooling(state, pos))):
+                yield pos
     except Replan:
-        return False
+        return
+
+
+def _known_nearby(state, item):
+    return next(_nearby_stations(state, item, state.st, memo_for(state)), None) is not None
 
 
 def _table_wood(state):
@@ -89,8 +94,8 @@ class _AfterTable:
         return stock - self.wood.get(item, 0)
 
 
-def _table_ingredients(state, compass, placed):
-    if (not compass.steps and (placed or state.count(_STONE))) or _known_nearby(state, _TABLE):
+def _table_ingredients(state, craft_compass, placed, *, nearby_table):
+    if (not craft_compass and (placed or state.count(_STONE))) or nearby_table:
         return (), None
     if not state.count(_TABLE) and (wood := _table_wood(state)) is not None:
         return tuple((item, n, "consume") for item, n in wood.items()), wood
@@ -305,11 +310,13 @@ def _stone_supply(state, fallback, *, nearby_cutter=False, after_table=None, min
     options = []
     if have_cutter:
         options.append((cut_short, True, False))
+    elif _remaining_iron_for_lodestone(state) >= 2:
+        cut_and_cutter = max(0, 3 - state.count("stone"),
+                             3 + deficit - state.count("stone") - state.count("stone_bricks"))
+        if plain_short is None or cut_and_cutter < plain_short:
+            options.append((cut_and_cutter, True, True))
     if plain_short is not None and len(fallback.missing) == 1:
         options.append((plain_short, False, False))
-    if not have_cutter and _remaining_iron_for_lodestone(state) >= 2:
-        options.append((max(0, 3 - state.count("stone"),
-                            3 + deficit - state.count("stone") - state.count("stone_bricks")), True, True))
     for count, cut, make_cutter in options:
         if count == 0:
             return count, None, cut, make_cutter
@@ -406,6 +413,77 @@ def _bound_count(inventory, pos=None, dimension=None):
     return count
 
 
+def _inputs_ready(state, status, memo, stock):
+    craft_compass = not stock.count(_COMPASS)
+    if craft_compass:
+        if any(stock.count(item) < qty for item, qty in RECIPES[_COMPASS].ingredients):
+            return False
+    elif stock.count(_STONE):
+        return True
+    placed = next(_nearby_stations(state, _STONE, status, memo), None) is not None
+    table, wood = _table_ingredients(
+        stock, craft_compass, placed, nearby_table=next(_nearby_stations(state, _TABLE, status, memo), None) is not None,
+    )
+    if table and wood is None and not stock.count(_TABLE):
+        return False
+    if placed or stock.count(_STONE):
+        return True
+    fallback = _craft_plan(stock, {_COMPASS: 1, _STONE: 1}, _CRAFTABLE)
+    if not fallback.missing:
+        return True
+    supply = _stone_supply(
+        stock, fallback, nearby_cutter=next(_nearby_stations(state, _STONECUTTER, status, memo), None) is not None,
+        after_table=_AfterTable(stock, wood) if wood else None,
+    )
+    if supply is None:
+        return False
+    count, _, _, _ = supply
+    if not count or stock.count("furnace") or _can_make_furnace(stock, count):
+        return True
+    # The general station family includes blast furnaces and smokers; neither can smelt stone.
+    dim = state.world_scope()[0]
+    return any(
+        not has_active_furnace_lease(state, pos)
+        and pos not in memo.stations("blast_furnace", dimension=dim)
+        and pos not in memo.stations("smoker", dimension=dim)
+        for pos in _nearby_stations(state, "furnace", status, memo)
+    )
+
+
+def lodestone_inputs_ready(state, status, memo) -> bool:
+    """Whether the confirmed bag and nearby stations cover the binding recipe."""
+    return not state.inventory_dirty and (
+        bool(_bound_count(state.inventory)) or _inputs_ready(state, status, memo, state)
+    )
+
+
+@dataclass(frozen=True)
+class _AfterWithdrawal:
+    state: object
+    items: set[str]
+
+    def count(self, item):
+        return self.state.count(item) + (item in self.items)
+
+
+def lodestone_chest_supply(state, status, memo) -> str | None:
+    """Return the first known item to withdraw if it completes a feasible recipe."""
+    if state.inventory_dirty or not memo.has_chest_stock(dimension=state.world_scope()[0]):
+        return None
+    items = set()
+    first = None
+    for item, _, _, _ in withdraw_requests(state, {_COMPASS: 1, _STONE: 1}):
+        if item in items:
+            continue
+        if _inputs_ready(state, status, memo, _AfterWithdrawal(state, {item})):
+            return item
+        first = first or item
+        items.add(item)
+        if len(items) == 2:
+            return first if _inputs_ready(state, status, memo, _AfterWithdrawal(state, items)) else None
+    return None
+
+
 def _find_stone(ex, state):
     """复用已静态验证可达的放置物；否则查有现场证据的近处容器。"""
     blocks = _nearby_blocks(ex, state, (_STONE,))
@@ -478,28 +556,23 @@ class AttuneLodestone(Skill):
         if compass.missing:
             return "缺普通指南针，或缺制作它的 4 铁锭与 1 红石粉"
         placed = _known_nearby(state, _STONE)
-        table, wood = _table_ingredients(state, compass, placed)
+        table, wood = _table_ingredients(state, bool(compass.steps), placed, nearby_table=_known_nearby(state, _TABLE))
         if table and wood is None and not state.count(_TABLE):
             card_hit("C-1014", "无近场工作台且木料不足，暂缓派发")
             return "缺可用工作台，或缺造台所需的 4 同种木板或 1 原木"
         if wood and not placed:
+            nearby_cutter = _known_nearby(state, _STONECUTTER)
             plan = _craft_plan(state, {_COMPASS: 1, _STONE: 1}, _CRAFTABLE)
-            if (_stone_supply(state, plan) is not None
-                    and _stone_supply(state, plan, after_table=_AfterTable(state, wood)) is None):
+            if (_stone_supply(state, plan, nearby_cutter=nearby_cutter) is not None
+                    and _stone_supply(state, plan, nearby_cutter=nearby_cutter,
+                                      after_table=_AfterTable(state, wood)) is None):
                 card_hit("C-1014", "扣除造台木料后烧石燃料不足，暂缓派发")
                 return "造台后烧石燃料不足"
         return ""
 
     @classmethod
     def materials_ready(cls, state):
-        if _bound_count(state.inventory):
-            return True
-        if cls.blocked(state):
-            return False
-        if _known_nearby(state, _STONE):
-            return True
-        plan = _craft_plan(state, {_COMPASS: 1, _STONE: 1}, _CRAFTABLE)
-        return not plan.missing or _stone_supply(state, plan) is not None
+        return lodestone_inputs_ready(state, state.st, memo_for(state))
 
     @classmethod
     def material_plan(cls, args, state) -> tuple[tuple[str, int, str], ...]:
@@ -509,13 +582,15 @@ class AttuneLodestone(Skill):
         if compass.missing:
             return ()
         placed = _known_nearby(state, _STONE)
-        table, wood = _table_ingredients(state, compass, placed)
+        table, wood = _table_ingredients(state, bool(compass.steps), placed, nearby_table=_known_nearby(state, _TABLE))
         if placed:
             return (*compass.consumed, *table)
         fallback = _craft_plan(state, {_COMPASS: 1, _STONE: 1}, _CRAFTABLE)
         if not fallback.missing:
             return (*fallback.consumed, *table)
-        supply = _stone_supply(state, fallback, after_table=_AfterTable(state, wood) if wood else None)
+        nearby_cutter = _known_nearby(state, _STONECUTTER)
+        supply = _stone_supply(state, fallback, nearby_cutter=nearby_cutter,
+                               after_table=_AfterTable(state, wood) if wood else None)
         if supply is not None:
             count, fuel, cut, make_cutter = supply
             cobble_cost = count
@@ -553,7 +628,7 @@ class AttuneLodestone(Skill):
                     counts[item] += qty
                     modes[item] = "consume"
             plan = [(item, count, modes[item]) for item, count in counts.items() if count > 0]
-            if not make_cutter:
+            if not make_cutter and not nearby_cutter:
                 plan.append((_STONECUTTER, 1, "borrow"))
             return tuple(plan)
         card_hit("C-1180", "无已知磁石且无法补齐石料，物资计划保留配方缺额")
@@ -619,8 +694,9 @@ class AttuneLodestone(Skill):
                         card_hit("C-909", "将原木拆成足量木板供临时烧石")
                     yield from _fire_stone(ex, state, count, fuel, table_pos=table_pos, niche=niche)
                 if make_cutter:
-                    card_hit("C-622", "石材不足以手合雕纹石砖，制作切石机走 1:1 路线")
-                    yield from craft_recipe(ex, state, _STONECUTTER)
+                    card_hit("C-1228", "按切石机配方启用六铁路线")
+                    card_hit("C-622", "制作切石机走省石材的 1:1 路线")
+                    yield from craft_recipe(ex, state, _STONECUTTER, table_pos=table_pos)
                 if cut:
                     yield from cut_chiseled_bricks_at_stonecutter(ex, state, candidates=candidates, niche=niche)
         prepare = _craft_plan(state, requirements, _CRAFTABLE)
