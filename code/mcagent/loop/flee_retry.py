@@ -28,6 +28,7 @@ _PATH_STALL_REASON = "path_not_found"
 _NO_ROUTE_REASON = "未找到可确认的安全退路"
 _STALL_REASONS = ("水平位移不足", _NO_ROUTE_REASON, _FAR_STALL_REASON, _PATH_STALL_REASON)
 _NO_ROUTE_FAILURE = "脱离未完成：" + _NO_ROUTE_REASON
+_FAR_STALL_FAILURE = "脱离未完成：" + _FAR_STALL_REASON
 _CLOSE_THREAT_FAILURE = "脱离未完成：敌对生物仍处于近战威胁距离"
 _EXTENDED_THREAT_FAILURES = (
     "脱离未完成：" + _FAR_STALL_REASON,
@@ -70,6 +71,7 @@ class _MeleeFailures:
     scope: _Scope
     start: _Point
     threat: tuple[str, int]
+    hurt_interrupted: bool
     reason: str
     attempts: deque[float]
 
@@ -150,17 +152,22 @@ def close_flee_failure_reason(reason: str, code: str = "") -> str:
 
 def _record_melee_failure(
     state: State, scope: _Scope, start: _Point, threat: tuple[str, int], reason: str, now: float,
+    *, hurt_interrupted: bool,
 ) -> None:
     history = _melee_failures.get(state)
-    if (history is None or history.scope != scope or history.threat != threat or history.reason != reason
+    if (history is None or history.scope != scope or history.threat != threat
+            or history.hurt_interrupted != hurt_interrupted
             or math.dist(start, history.start) >= FLEE_MIN_HORIZONTAL_PROGRESS):
-        history = _melee_failures[state] = _MeleeFailures(scope, start, threat, reason, deque())
+        history = _melee_failures[state] = _MeleeFailures(scope, start, threat, hurt_interrupted, reason, deque())
     while history.attempts and now - history.attempts[0] >= _CLOSE_MELEE_WINDOW_S:
         history.attempts.popleft()
+    if history.attempts and history.reason != reason:
+        card_hit("C-1264", "同一贴身威胁下，撤退失败文案切换仍累计")
+    history.reason = reason
     history.attempts.append(now)
     if len(history.attempts) == _CLOSE_MELEE_FAILURES:
         _melee_failures.pop(state, None)
-        detail = f"贴身撤退同因 10 秒内连败三次：{reason}"
+        detail = f"贴身撤退 10 秒内连败三次：{history.reason}"
         mark_fast_flee_stall(state, threat=threat, reason=detail)
         card_hit("C-1230", f"{detail}，申请改走既有脱险兜底")
 
@@ -288,7 +295,9 @@ def record_flee_result(
     now = time.monotonic()
     local = _local_flee_stall(start, pos)
     close_reason = "贴身受击中断" if hurt_interrupted else close_flee_failure_reason(reason, error_code)
-    threat = close_melee_stall(state, state.st, start) if close_reason else None
+    # Count far-retreat text only here, not in the skill's immediate defense path.
+    far_stall = not close_reason and reason.startswith(_FAR_STALL_FAILURE)
+    threat = close_melee_stall(state, state.st, start) if close_reason or far_stall else None
     stalled = any(marker in reason for marker in _STALL_REASONS)
     if (local and (hurt_interrupted or (threat is None and (stalled or reason.startswith(_CLOSE_THREAT_FAILURE))))
             and (kind := stalled_flee_kind(safety_proximity_hostile(state, state.st)))
@@ -300,7 +309,10 @@ def record_flee_result(
     if threat is not None:
         _stalls.pop(state, None)
         _oscillations.pop(state, None)
-        _record_melee_failure(state, scope, start, threat, close_reason, now)
+        if far_stall:
+            card_hit("C-1264", "贴身零位移的远距撤退失败纳入三败统计")
+        _record_melee_failure(state, scope, start, threat, close_reason or reason, now,
+                              hurt_interrupted=hurt_interrupted)
         return True
     _melee_failures.pop(state, None)
     if fast:
