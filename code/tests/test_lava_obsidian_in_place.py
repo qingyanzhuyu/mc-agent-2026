@@ -270,11 +270,11 @@ class LavaObsidianInPlaceTests(unittest.TestCase):
         planner = CampaignPlanner(strategy="rule", ledger=ledger)
         planner.rules.completed_advancements.update(completed)
         water_key = MineObsidian(fill_bucket=True).cooldown_key(state)
-        for remaining, expected_armor in ((30, False), (120, True), (0, False)):
+        for remaining in (30, 120, 0):
             with self.subTest(remaining=remaining), patch.dict(_COOLDOWN, {water_key: time.time() + remaining},
                                                                clear=True):
                 menu, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
-                self.assertEqual(any(c.goal_id == armor for c in menu), expected_armor)
+                self.assertNotIn(armor, {c.goal_id for c in menu})
                 skill, _ = planner.rules.expand_objective_skill(state)
                 if remaining == 30:
                     self.assertIsNone(skill)

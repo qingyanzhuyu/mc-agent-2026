@@ -1105,6 +1105,9 @@ class FoodAndNightIronTests(unittest.TestCase):
         inv = world.inventory()
         next(item for item in inv["items"] if item["name"] == "diamond_pickaxe")["durability"] = [250, 1561]
         state.set_inventory({**inv, "armor": {"feet": {"name": "diamond_boots"}}})
+        memo_for(state).ingest_find_blocks({"blocks": [
+            {"name": "lava", "pos": [3, 64, 1], "properties": {"level": 0}},
+        ]}, dimension="overworld")
 
         self.assertEqual(planner.rule_objective(state).goal_id, "form_obsidian")
         planner.record_environment_block(
@@ -1116,7 +1119,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         self.assertEqual(planner.rule_objective(state).goal_id, "fishy_business")
 
         planner.rules.completed_advancements.add("minecraft:husbandry/fishy_business")
-        self.assertEqual(planner.rule_objective(state).goal_id, "full_diamond_armor")
+        self.assertIsNone(planner.rule_objective(state))
 
     def test_shelter_window_defers_surface_iron_pick_even_at_safe_distance(self):
         world = GridWorld(items={"stone_pickaxe": 1, "iron_ingot": 3, "stick": 2})

@@ -94,6 +94,88 @@ class NightShelterPitTests(unittest.TestCase):
                 self.assertFalse(gateway.reads, "section-covered walls must not trigger /get_block")
 
 
+class NightShelterIceBoxTests(unittest.TestCase):
+    origin = (16, 63, 24)
+
+    def _world(self, ice="ice", *, side_floor=None, obstruction=None, stock=20, waterlogged=False):
+        x, y, z = self.origin
+        floor = (x, y - 1, z)
+        side_floor = ice if side_floor is None else side_floor
+        blocks = {(x + dx, y - d, z + dz): "water"
+                  for (dx, dz), d in product(((0, 0), *_SIDES), range(1, 5))}
+        blocks.update({(x + dx, y - 1, z + dz): side_floor for dx, dz in _SIDES})
+        blocks[floor] = ice
+        if obstruction is not None:
+            blocks[obstruction] = ice
+
+        class IceWorld(shelter_fixtures._ShelterGridWorld):
+            def get_block(self, pos, *, use_cache=True):
+                block = super().get_block(pos, use_cache=use_cache)
+                if tuple(pos) == floor and waterlogged:
+                    block["properties"] = {"waterlogged": "true"}
+                return block
+
+        world = IceWorld(blocks=blocks, pos=(x + 0.5, y, z + 0.5),
+                         items={"cobblestone": stock, "iron_pickaxe": 1}, tod_seq=[18000])
+        return world, *world.session()
+
+    def _probe(self, ex, state):
+        rejected = {}
+        plan, _, _ = _probe_shelter(
+            ex, state, self.origin, dim="overworld", has_pick=True, inv_caps=state.count("cobblestone"),
+            allow_vertical=True, spawn=None, failed_entries=(), prefer_pit=True, reject=rejected.__setitem__,
+        )
+        return plan, rejected
+
+    def test_dry_ice_over_water_plans_box_not_pit_or_stair(self):
+        for ice in ("ice", "packed_ice", "blue_ice"):
+            with self.subTest(ice=ice):
+                _, ex, state = self._world(ice)
+                plan, rejected = self._probe(ex, state)
+                self.assertEqual(plan and plan["mode"], "surface_box", rejected)
+                self.assertNotIn("box", rejected)
+                self.assertEqual(rejected["pit"], "unsafe_neighbor")
+                self.assertEqual(rejected["stair"], "unsafe_neighbor")
+
+    def test_ice_box_builds_and_exits_without_breaking_ice(self):
+        x, y, z = self.origin
+        shell = {(x, y + 2, z), *((x + dx, y + dy, z + dz) for dx, dz in _SIDES for dy in (0, 1))}
+        for side_floor in ("ice", "water"):
+            with self.subTest(side_floor=side_floor):
+                world, ex, state = self._world(side_floor=side_floor)
+                initial_ice = {cell for cell, name in world.blocks.items() if name == "ice"}
+                drive(NightShelter(max_wait_s=0), ex, state)
+                info = state.get_sealed_shelter()
+                self.assertEqual(info["kind"], "surface_box")
+                self.assertTrue(all(world.blocks.get(cell) == "cobblestone" for cell in shell))
+                self.assertNotIn("dig", ex.acts)
+                self.assertNotIn("move_to", ex.acts)
+
+                exit_x, exit_y, exit_z = info["exit_cells"][-1]
+                self.assertEqual(world.blocks[exit_x, exit_y - 1, exit_z],
+                                 "ice" if side_floor == "ice" else "cobblestone")
+                world.set_dawn(23600)
+                drive(NightShelter(poll_interval_s=0), ex, state)
+                self.assertEqual(tuple(state.pos), (exit_x + 0.5, exit_y, exit_z + 0.5))
+                self.assertTrue(all(world.blocks.get(cell) == "ice" for cell in initial_ice))
+                self.assertIsNone(state.get_sealed_shelter())
+
+    def test_isolated_ice_with_too_few_pads_does_not_start_a_jump_column(self):
+        _, ex, state = self._world(side_floor="water", stock=12)
+        with self.assertRaises(NightShelterSiteBlocked):
+            drive(NightShelter(max_wait_s=0), ex, state)
+        self.assertNotIn("place", ex.acts)
+
+    def test_ice_is_not_a_wall_or_roof_and_requires_dry_floor_and_stock(self):
+        x, y, z = self.origin
+        for kwargs in ({"obstruction": (x + 1, y, z)}, {"obstruction": (x, y + 2, z)},
+                       {"waterlogged": True}, {"stock": 9}):
+            with self.subTest(**kwargs):
+                _, ex, state = self._world(**kwargs)
+                plan, _ = self._probe(ex, state)
+                self.assertIsNone(plan)
+
+
 class NightShelterSpawnSoilTests(unittest.TestCase):
     def _world(self, *, spawn_offset=0, items=None, floor="dirt", step=False):
         x, y, z = _ORIGIN

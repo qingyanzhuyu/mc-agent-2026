@@ -178,7 +178,9 @@ class AxolotlHuntGateTests(unittest.TestCase):
     def test_known_target_still_requires_health_and_hostile_clearance(self):
         self._observe_axolotl()
         for hp, nearest, blocked in (
-            (12, None, True),
+            (9, None, True),
+            (10, None, False),
+            (12, None, False),
             (14, {"name": "zombie", "dist": 7.9}, True),
             (14, {"name": "zombie", "dist": 8}, False),
         ):

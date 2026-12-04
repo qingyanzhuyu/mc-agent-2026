@@ -16,12 +16,14 @@ from requests import ReadTimeout
 from mcagent.client import ApiError
 from mcagent.loop import CampaignPlanner, RulePlanner
 from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.loop.starter_skills import ScoutIsland, reset_world_memo
 from mcagent.planner import skill_choice
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import REGISTRY
 from mcagent.skills import base as skill_base
 from mcagent.skills import reach
+from mcagent.skills.declutter import drop_junk_in_place
 from mcagent.skills.field import LocalMoveMiss, _KNOWN_SUPPORT, _standable_cell, move_local
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import (
@@ -174,6 +176,20 @@ class MineFurnaceWorld(IronWorld):
         self.items[material] -= cost * count
         self.items[item] = self.items.get(item, 0) + count
         return {"crafted": item, "gained": count}
+
+
+class _StackedIronWorld(IronWorld):
+    def inventory(self, timeout=10):
+        stacks = []
+        for item, count in self.items.items():
+            for start in range(0, count, 64):
+                stacks.append({"name": item, "count": min(64, count - start), "slot": len(stacks)})
+        return {"items": stacks, "empty_slots": 36 - len(stacks)}
+
+    def drop(self, item, count, *, stop_on=None):
+        self.calls.append(("drop", {"item": item, "count": count}))
+        self.items[item] -= count
+        return {"inventory": dict(self.items)}
 
 
 class VeinWorld(IronWorld):
@@ -950,6 +966,79 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(SmeltIron().verify_done(state, {}), "")
         self.assertIn("未增加", SmeltIron().verify_done(state, {"iron_ingot": 3}))
         self.assertEqual(self.sleep.call_count, 1)
+
+    def test_full_bag_at_start_drops_bulk_stone_and_continues_to_smelt(self):
+        world = _StackedIronWorld(
+            items={"stone_pickaxe": 1, "furnace": 1, "coal": 1,
+                   "cobblestone": 766, "dirt": 178, "copper_ingot": 18 * 64},
+            blocks={(2, 64, z): "iron_ore" for z in (-1, 0, 1)},
+        )
+        ex, state = world.session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+        self.assertEqual(state.count("raw_iron"), 0)
+        book = ReservationBook()
+        self.assertTrue(book.reserve(state, "build", "dirt", 178))
+        bind_reservation_book(state, book)
+
+        steps = drive(SmeltIron(count=3, async_lease=False), ex, state)
+
+        first_work = next(s for s in steps if s["op"] in ("drop", "dig"))
+        self.assertEqual((first_work["op"], first_work["item"], first_work["count"]),
+                         ("drop", "cobblestone", 702))
+        self.assertTrue(any(s["op"] == "dig" and s["result"]["dug"] == "iron_ore" for s in steps))
+        self.assertEqual(state.count("cobblestone"), 64)
+        self.assertEqual(state.count("dirt"), 178)
+        self.assertEqual(state.count("iron_ingot"), 3)
+
+    def test_full_bag_pickup_backoff_stays_blocked_after_copper_inventory_changes(self):
+        world = _StackedIronWorld(items={"stone_pickaxe": 1, "furnace": 1, "coal": 1,
+                                        "cobblestone": 766, "copper_ingot": 21 * 64})
+        ex, state = world.session()
+        self.enterContext(patch.dict(skill_base._COOLDOWN, clear=True))
+        now = 100.0
+        self.enterContext(patch("mcagent.skills.declutter.monotonic", side_effect=lambda: now))
+        planner = RulePlanner(registry={SmeltIron.name: SmeltIron}, ledger=(), clock=lambda: now)
+        # Seed a real same-site pickup lock with no other discardable item.
+        drive(drop_junk_in_place(ex, state, target_slots=2), ex)
+        now += 2.0
+        world.items["cobblestone"] = 766
+        skill = SmeltIron()
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(skill, ex, state)
+        self.assertEqual(caught.exception.missing_predicate, "iron_pickup_space")
+        self.assertEqual(caught.exception.wake_on, "cooldown")
+        self.assertEqual(caught.exception.retry_after_s, 30.0)
+        self.assertEqual(state.inventory["empty_slots"], 0)
+        self.assertEqual(ex.acts, ["drop"])
+        planner.record_environment_block(skill, caught.exception, state)
+        retry_at = now + caught.exception.retry_after_s
+
+        for delta in (1, -1):
+            world.items["copper_ingot"] -= delta
+            state.set_inventory(world.inventory())
+            self.assertEqual(state.inventory["empty_slots"], 0)
+            now += 1.0
+            planner.refresh_environment_blocks(state)
+            self.assertIsNone(planner._try_make(SmeltIron.name, {}, state))
+
+        now = retry_at
+        planner.refresh_environment_blocks(state)
+        self.assertIsInstance(planner._try_make(SmeltIron.name, {}, state), SmeltIron)
+
+    def test_full_bag_does_not_drop_from_stationary_mode_or_without_support(self):
+        for stationary in (True, False):
+            with self.subTest(stationary=stationary):
+                world = _StackedIronWorld(
+                    items={"stone_pickaxe": 1, "furnace": 1, "coal": 1, "cobblestone": 33 * 64},
+                    blocks=None if stationary else {(0, 63, 0): "water"},
+                )
+                ex, state = world.session()
+                skill = SmeltIron()
+                skill.covered_mining = stationary
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(skill, ex, state)
+                self.assertEqual(caught.exception.missing_predicate, "iron_pickup_space")
+                self.assertFalse(ex.acts)
 
     def test_tactical_menu_only_exposes_public_iron_args(self):
         _, state = IronWorld().session()

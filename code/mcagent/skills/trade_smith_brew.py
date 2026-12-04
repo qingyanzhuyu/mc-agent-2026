@@ -9,6 +9,7 @@ from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import Optional
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import Executor, Replan, State
 from .base import rec
@@ -165,8 +166,10 @@ def trade_once(
     if (check_start is not None and prepare_emerald is not None
             and (chosen is None or chosen.reward != "emerald")):
         sales = [o for o in offers if o.reward == "emerald" and len(o.needed) == 1
-                 and next(iter(o.needed)) in ("stick", "wheat")]
+                 and next(iter(o.needed)) in ("stick", "wheat", "paper")]
         if sales:
+            if any("paper" in offer.needed for offer in sales):
+                card_hit("C-1123", "将缺纸的绿宝石报价交给村庄补给")
             yield from prepare_emerald(sales)
             view = yield from _trade_view(ex, target, check_start)
             refresh_inventory(ex, state)

@@ -843,7 +843,8 @@ class LodestoneAltRoutesTests(unittest.TestCase):
         plan = AttuneLodestone.material_plan({}, state)
         self.assertEqual(
             set(plan),
-            {("compass", 1, "consume"), ("iron_ingot", 1, "consume"), ("stone", 8, "consume"), ("stonecutter", 1, "borrow")},
+            {("compass", 1, "consume"), ("iron_ingot", 1, "consume"), ("stone", 8, "consume"),
+             ("stonecutter", 1, "borrow"), ("crafting_table", 1, "borrow")},
         )
 
         world.queue("find_blocks", _find())  # no nearby stonecutter -> place held

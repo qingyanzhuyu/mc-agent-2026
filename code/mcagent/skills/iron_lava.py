@@ -21,6 +21,7 @@ from .landmark_nav import (
     SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, _nearby_landmark_anchors, available_landmark_anchors,
     walk_to_landmark_anchor,
 )
+from .lava_expedition import can_depart_for_memo_lava, expedition_cooling, has_memo_lava_expedition, visit_memo_lava
 from .lava_mine_route import walk_recorded_lava_route
 from .lava_tunnel import LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
 from .mine_return import is_underground_in_mine, recorded_mine_waypoints
@@ -552,12 +553,12 @@ def _rescan_landmark(ex, state, status, start, observed):
     memo = memo_for(state)
     dimension = status["dimension"]
     anchors, surface_anchors = _lava_anchors(memo, dimension)
-    candidates = (cell for cell in anchors if eye_to_block_dist(status, cell) <= _MEMO_RANGE)
+    # Underground anchors are handled by the expedition, not surface navigation.
+    candidates = (cell for cell in anchors if eye_to_block_dist(status, cell) <= _MEMO_RANGE
+                  and (dimension != "overworld" or cell[1] >= SURFACE_LAVA_MIN_Y))
     last_blocked = None
     ordered = sorted(candidates, key=lambda cell: (anchors[cell] != "lava_source", eye_to_block_dist(status, cell)))
     for anchor in available_landmark_anchors(memo, ordered, dimension=dimension):
-        if dimension == "overworld" and anchor[1] < SURFACE_LAVA_MIN_Y:
-            continue  # Underground sources only go through the dry mine corridor path.
         surface = _is_surface_anchor(anchor, surface_anchors)
         gap = abs(anchor[1] - start[1])
         if gap > _MEMO_MAX_VERTICAL_GAP and not surface:
@@ -668,6 +669,16 @@ def _surface_lava_wait(state, status):
     )
 
 
+def _fill_expedition(ex, state):
+    def fill(source):
+        if (yield from try_fill_mine_lava(ex, state, state.st, sources=(source,))):
+            card_hit("C-1140", f"地下远征在 {source} 装到岩浆桶")
+            return True
+        return False
+
+    return (yield from visit_memo_lava(ex, state, fill))
+
+
 def _fill_underground(ex, state, sources=None, *, covered_only=False):
     """Use recorded treads before cutting, then share one short-tunnel budget."""
     if bare(state.st["dimension"]) != "overworld":
@@ -706,10 +717,12 @@ def _fill_underground(ex, state, sources=None, *, covered_only=False):
         yield from _fill_source(ex, state, source, underground=True)
         return True
 
-    entries = () if covered_only else memo_for(state).query("lava_source", dimension="overworld", origin=state.st)
+    memo = memo_for(state)
+    entries = (memo.query("lava_source", dimension="overworld", origin=state.st)
+               if not covered_only and can_depart_for_memo_lava(ex, state, state.st) else ())
     for entry in entries:
         source = entry.pos
-        if entry.block != "lava" or source[1] >= SURFACE_LAVA_MIN_Y:
+        if entry.block != "lava" or source[1] >= SURFACE_LAVA_MIN_Y or expedition_cooling(memo, source):
             continue
         if not (yield from walk_recorded_lava_route(ex, state, source)):
             continue
@@ -732,6 +745,8 @@ def _fill_underground(ex, state, sources=None, *, covered_only=False):
         found = True
         if source not in tried and (yield from fill_from_tunnel(source)):
             return True
+    if not covered_only and (yield from _fill_expedition(ex, state)):
+        return True
     _LOCAL_MISS[state] = (_scan_region(state, state.st), monotonic())
     if not found and (pause := _surface_lava_wait(state, state.st)) is not None:
         raise pause
@@ -946,6 +961,8 @@ class FillLavaBucket(Skill):
         if underground:
             memo = memo_for(state)
             entries = memo.query("lava_source", dimension=dimension, origin=status)
+            if night and has_memo_lava_expedition(state, status):
+                return ""
             if night and not (
                 any(_in_local_range(status, e.pos) for e in entries)
                 or (any(e.pos[1] < SURFACE_LAVA_MIN_Y for e in entries)
@@ -1028,6 +1045,12 @@ class FillLavaBucket(Skill):
                 if status["pos"] != before and lava_underground(state, ex):
                     underground = True
                     continue
+                if (yield from _fill_expedition(ex, state)):
+                    return
+                if lava_underground(state, ex):
+                    underground = True
+                    continue
+                status = state.st
                 start = _grounded_cell(ex, status)
                 anchor = yield from _rescan_landmark(ex, state, status, start, {tuple(b["pos"]) for b in blocks})
                 if anchor is None and lava_underground(state, ex):

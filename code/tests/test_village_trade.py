@@ -67,11 +67,12 @@ class VillageWorld(GridWorld):
         self.calls.append(("craft", {"item": item, "count": count, "stop_on": stop_on}))
         if self.interrupt_craft:
             return {"interrupted_by": "hurt"}
-        if item == "bread" and not any(name == "crafting_table" and dist(pos, self.st["pos"]) < 4
-                                       for pos, name in self.blocks.items()):
+        if item in ("bread", "paper") and not any(name == "crafting_table" and dist(pos, self.st["pos"]) < 4
+                                                  for pos, name in self.blocks.items()):
             raise ApiError("need_crafting_table", item)
         material, cost, made = {"stick": ("oak_planks", 2, 4), "oak_planks": ("oak_log", 1, 4),
                                 "wheat": ("hay_block", 1, 9), "bread": ("wheat", 3, 1),
+                                "paper": ("sugar_cane", 3, 3),
                                 "crafting_table": ("oak_planks", 4, 1)}[item]
         self._take(material, cost * count)
         self.items[item] = self.items.get(item, 0) + made * count
@@ -203,6 +204,58 @@ class VillageTradeTests(unittest.TestCase):
         self.assertEqual(state.count("apple"), 1)
         self.assertEqual(trade.verify_done(state), "")
         self.assertEqual([call["ops"][0]["option"] for op, call in world.calls if op == "window_act"], [2])
+
+    def test_paper_quote_harvests_cane_and_crafts_only_missing_paper(self):
+        class CaneWorld(VillageWorld):
+            drop = None
+
+            def dig(self, pos, collect=True, **kwargs):
+                if self.blocks.get(tuple(pos)) == "sugar_cane":
+                    if collect:
+                        raise AssertionError("gateway must not chase shore drops")
+                    self.drop = {"id": 100, "name": "item", "item": "sugar_cane",
+                                 "pos": [pos[0] + 0.5, pos[1], pos[2] + 0.5]}
+                return super().dig(pos, collect=collect, **kwargs)
+
+            def get_entities(self, radius=32, types=None):
+                obs = super().get_entities(radius, types)
+                if self.drop and (not types or "item" in types) and dist(self.drop["pos"], self.st["pos"]) <= radius:
+                    obs["entities"].append(deepcopy(self.drop))
+                return obs
+
+            def move_to(self, *args, **kwargs):
+                receipt = super().move_to(*args, **kwargs)
+                if self.drop and dist(self.drop["pos"], self.st["pos"]) <= 0.5:
+                    self.items["sugar_cane"] = self.items.get("sugar_cane", 0) + 1
+                    self.drop = None
+                return receipt
+
+        cane = {(x, 64, 2) for x in (2, 3, 4)}
+        water = {(x, 63, 3): "water" for x, _, _ in cane}
+        world = CaneWorld(
+            items={"paper": 18, "sugar_cane": 3}, offers=[offer(0, "paper", 24)],
+            blocks={**dict.fromkeys(cane, "sugar_cane"), **water, (0, 64, -2): "crafting_table"},
+        )
+        ex, state = world.session()
+        records = drive(TradeVillager(), ex, state)
+        self.assertEqual([r["result"]["gave"] for r in records if r["op"] == "trade_evidence"], [{"paper": 24}])
+        self.assertEqual({tuple(c["pos"]) for op, c in world.calls if op == "dig"}, cane)
+        self.assertEqual(world.crafts(), ["paper", "paper"])
+        self.assertEqual((state.count("emerald"), state.count("paper"), state.count("sugar_cane")), (1, 0, 0))
+
+    def test_stocked_recipe_beats_smaller_quote_that_needs_forage(self):
+        world = VillageWorld(
+            items={"stick": 3, "wheat": 9, "hay_block": 2, "paper": 23},
+            blocks={(0, 64, -2): "crafting_table", (2, 64, 2): "sugar_cane",
+                    (3, 64, 2): "sugar_cane", (4, 64, 2): "sugar_cane"},
+            offers=[offer(0, "stick", 4), offer(1, "paper", 24), offer(2, "wheat", 20)],
+        )
+        ex, state = world.session()
+        records = drive(TradeVillager(), ex, state)
+        self.assertEqual([r["result"]["gave"] for r in records if r["op"] == "trade_evidence"], [{"wheat": 20}])
+        sale = next(i for i, (op, _) in enumerate(world.calls) if op == "window_act")
+        self.assertEqual([c["item"] for op, c in world.calls[:sale] if op == "craft"], ["wheat", "wheat"])
+        self.assertNotIn("dig", ex.acts)
 
     def test_prepared_offer_is_rechecked_and_unconfirmed_sale_fails(self):
         for price, confirm in ((8, True), (None, False)):

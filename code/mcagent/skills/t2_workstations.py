@@ -30,7 +30,7 @@ from .sightline import (
 from .survival import _on_ground, _stand_for
 from .trade_smith_brew import TradeUnavailable, brew_batch, smith_once, trade_once
 from .village_run import VILLAGE_RUN_DISTANCE, VillageRun, safe_village_run, village_plan_ready, village_run_anchor
-from .village_supplies import VILLAGE_RADIUS, VillageSupplies, safe_village_work
+from .village_supplies import TRADE_HAY_RADIUS, VILLAGE_RADIUS, VillageSupplies, safe_village_work
 from .world_memo import memo_for
 from .workstations import reclaim_field_station, verify_or_prune_station
 
@@ -495,8 +495,12 @@ class TradeVillager(Skill):
                         local_visit = visit
 
                 def prepare(sales):
-                    yield from local_visit.prepare_emerald(sales)
+                    payment = local_visit.prepare_emerald(sales)
+                    yield from (local_visit.within_budget(payment) if run is None else payment)
                     local_radius = 2 * local_visit.radius
+                    if not local_visit.contains(state.snapshot()):
+                        local_radius = 2 * TRADE_HAY_RADIUS
+                        card_hit("C-1123", "扩距补齐交易原料后重新定位村民")
                     st, current = _find_merchant(ex, state, eid, scope, local_radius)
                     guard(st)
                     if not _merchant_visible(ex, st, current):

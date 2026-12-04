@@ -31,6 +31,7 @@ from .sightline import (
 )
 from .stronghold import BRICKS, PORTAL_SCAN_BLOCKS, STRONGHOLD_MASONRY
 from .terrain_scan import OCCLUDED
+from .voxel_cache import voxel_cache_for
 from .world_memo import STRUCTURE_FINGERPRINTS, memo_for
 
 CAVE_LANDMARK_FINGERPRINTS = {
@@ -76,10 +77,12 @@ GEODE_MAX_DESCENT = 24
 GEODE_ACCESS_BACKOFF_S = 600.0
 GEODE_APPROACH_BUDGET_S = 45.0
 DEFAULT_BURIED_MIN_HP = 10.0
+CAVE_ENTRY_MIN_HP = 14
 PASSIVE_GEODE_MIN_HP = 10.0
 _GEODE_CLUSTER = "amethyst_cluster"
 _GEODE_NO_CUT = frozenset({"budding_amethyst", _GEODE_CLUSTER})
 _BURIED_HOSTILE_RANGE = 6.0
+_AQUATIC_SIGHT = AIR | {"water", "flowing_water"}
 
 
 class BuriedRouteBlocked(EnvBlocked):
@@ -135,7 +138,51 @@ def buried_work_ready(state: State, st: dict, *, min_hp: float) -> bool:
 
 
 def is_buried(kind: str, st: dict, target: Cell) -> bool:
-    return kind in FINGERPRINTS and feet_pos(st)[1] - target[1] >= _MIN_BURIED_DEPTH
+    depth = 1 if kind in CAVE_LANDMARK_FINGERPRINTS else _MIN_BURIED_DEPTH
+    return kind in FINGERPRINTS and feet_pos(st)[1] - target[1] >= depth
+
+def shallow_cave_anchor(kind: str, st: dict, target: Cell) -> bool:
+    return kind in CAVE_LANDMARK_FINGERPRINTS and 1 <= feet_pos(st)[1] - target[1] < _MIN_BURIED_DEPTH
+
+
+def _cave_hit_direct(st: dict, pos, *, entity: bool, ex=None, read_block=None) -> bool:
+    depth = feet_pos(st)[1] - block_cell(pos)[1]
+    if abs(depth) >= _MIN_BURIED_DEPTH:
+        return False
+    if depth <= 1:  # The current layer includes its floor and shallow pool.
+        return True
+    if entity:
+        return ray_clear_to_point(ex, eye_pos(st), pos, passable=_AQUATIC_SIGHT, read_block=read_block)
+    return can_see_block(ex, st, pos, passable=_AQUATIC_SIGHT, read_block=read_block)
+
+
+def cached_cave_hit_direct(state: State, st: dict, pos, *, entity: bool = False) -> bool:
+    dim = str(st.get("dimension") or state.world_scope()[0])
+    cache = voxel_cache_for(state)
+    return _cave_hit_direct(st, pos, entity=entity, read_block=lambda cell: cache.peek_block(cell, dimension=dim))
+
+
+def filter_cave_targets(ex: Executor, st: dict, kind: str, hits: list[dict], *, entity: bool = False) -> list[dict]:
+    direct = []
+    for hit in filter_buried_hits(st, kind, hits):
+        if _cave_hit_direct(st, hit["pos"], entity=entity, ex=ex):
+            direct.append(hit)
+        else:
+            card_hit("C-972", f"{kind} 浅层目标被遮挡，不作直达目标")
+    return direct
+
+
+def cached_cave_blocks(state: State, st: dict, memo, names: tuple[str, ...], radius: float) -> bool:
+    try:
+        origin = feet_pos(st)
+    except Replan:
+        return False
+    dim = state.world_scope()[0]
+    hits = voxel_cache_for(state).observed_positions(
+        names, dimension=str(st.get("dimension") or dim), origin=origin, radius=radius, after=-math.inf,
+    )
+    return any(not memo.is_blocked(cell, dimension=dim, category="landmark")
+               and cached_cave_hit_direct(state, st, cell) for cell in hits)
 
 
 def filter_buried_hits(st: dict, kind: str, hits: list[dict]) -> list[dict]:

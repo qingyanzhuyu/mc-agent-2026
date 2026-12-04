@@ -350,12 +350,15 @@ class SideQuestTests(unittest.TestCase):
         self.assertEqual(decision.objective.goal_id, "prep_spyglass")
 
     def test_stalled_scoring_prefers_one_daylight_survey_before_armor(self):
+        self.stock(diamond_pickaxe=1, diamond=10)
         planner = self.planner(OBSIDIAN, ARMOR)
         self.cool_obsidian(planner)
         survey = planner.select(self.state, [])
         self.assertEqual(survey.skill.name, "survey_island")
         self.assertEqual((survey.skill.args["sectors"], survey.skill.args["radius"]), (4, 64))
-        self.assertEqual(planner.select(self.state, []).skill.args["item"], "diamond_chestplate")
+        armor = planner.select(self.state, [])
+        self.assertEqual(armor.goal_work_for, ARMOR)
+        self.assertEqual(armor.skill.args["item"], "diamond_chestplate")
 
     def test_main_loop_stops_long_side_skill_before_its_next_action(self):
         outer = self

@@ -222,8 +222,10 @@ class DiamondPushTests(unittest.TestCase):
             with self.subTest(first=first):
                 state = state_with(("diamond_pickaxe", 250), armor={"feet": "diamond_boots"},
                                    obsidian=obsidian, flint_and_steel=1, water_bucket=1)
+                see_lava(state)
                 ranked = rank_actionable_goals(state, ledger, completed_advs=completed)
-                self.assertEqual([step.root_goal.id for step in ranked[:2]], [first, FULL_DIAMOND_ARMOR])
+                self.assertEqual(ranked[0].root_goal.id, first)
+                self.assertNotIn(FULL_DIAMOND_ARMOR, {step.root_goal.id for step in ranked})
                 self.assertEqual(planner.rule_objective(state).goal_id, first)
 
     def test_funded_full_armor_does_not_preempt_surface_score_after_obsidian_blocks(self):
@@ -247,12 +249,12 @@ class DiamondPushTests(unittest.TestCase):
             state,
         )
         initial = planner.select(state, [])
-        self.assertEqual(initial.objective.goal_id, FULL_DIAMOND_ARMOR)
-        self.assertEqual(initial.skill.args, {"item": "diamond_chestplate"})
+        self.assertIsNone(initial.objective)
+        self.assertNotEqual(initial.skill and initial.skill.name, "craft_diamond_gear")
 
         memo.record_landmark("village", (5, 64, 5))
         ranked = rank_actionable_goals(state, ledger, completed_advs=completed, suspended_goals={"form_obsidian"})
-        self.assertEqual([step.root_goal.id for step in ranked], ["trade", FULL_DIAMOND_ARMOR])
+        self.assertEqual([step.root_goal.id for step in ranked], ["trade"])
         menu, _ = collect_objective_candidates(
             state, ledger=ledger, completed_advs=completed, environment_blocks=planner.rules._environment_blocks,
         )
@@ -262,8 +264,9 @@ class DiamondPushTests(unittest.TestCase):
         self.assertEqual(decision.skill.name, "return_to_surface", decision.reason)
 
         planner.rules.completed_advancements.add("minecraft:adventure/trade")
-        self.assertEqual(planner.rule_objective(state).goal_id, FULL_DIAMOND_ARMOR)
-        self.assertEqual(planner.select(state, []).skill.args, {"item": "diamond_chestplate"})
+        self.assertIsNone(planner.rule_objective(state))
+        choice = planner.select(state, [])
+        self.assertNotEqual(choice.skill and choice.skill.name, "craft_diamond_gear")
 
     def test_unfunded_full_armor_does_not_force_more_mining_in_a_night_tunnel(self):
         ledger = tuple(GOAL_MAP[gid] for gid in (
@@ -298,6 +301,36 @@ class DiamondPushTests(unittest.TestCase):
                     self.assertEqual((upgrade[0], upgrade[1]), ("craft_diamond_gear", {"item": "diamond_chestplate"}))
                 else:
                     self.assertIsNone(upgrade)
+
+    def test_autonomous_mining_has_only_the_remaining_score_and_pick_quota(self):
+        from mcagent.loop.policy import RulePlanner
+
+        rules = RulePlanner()
+        for used, enchant_done, stock, expected in (
+            (300, False, 1, 2), (300, False, 2, None),
+            (299, False, 4, 5), (299, False, 5, None),
+            (299, True, 2, 3), (299, True, 3, None),
+            (300, True, 0, None),
+        ):
+            with self.subTest(uses=used, enchanted=enchant_done, stock=stock):
+                state = state_with(("diamond_pickaxe", used), diamond=stock)
+                rules.completed_advancements = {"minecraft:story/shiny_gear"}
+                if enchant_done:
+                    rules.completed_advancements.add("minecraft:story/enchant_item")
+                skill, _, _ = rules._diagnose_skill("mine_diamond", {"count": 8}, state)
+                self.assertEqual(skill.args["count"] if skill else None, expected)
+        rules.completed_advancements.clear()
+        first, _, _ = rules._diagnose_skill("mine_diamond", {"count": 4}, state)
+        self.assertEqual(first.args["count"], 4)
+
+    def test_async_diamond_suggestion_cannot_bypass_optional_armor_quota(self):
+        rules = CampaignPlanner().rules
+        rules.completed_advancements.add("minecraft:story/shiny_gear")
+        state = state_with(("diamond_pickaxe", 299), diamond=5, crafting_table=1)
+        mine = PlanDecision(make("mine_diamond", {"count": 2}), "llm", "旧库存下的采钻建议")
+        leggings = PlanDecision(make("craft_diamond_gear", {"item": "diamond_leggings"}), "llm", "补甲")
+        self.assertIsNone(rules._gate_surface_dispatch(state, mine).skill)
+        self.assertIsNone(rules._gate_surface_dispatch(state, leggings).skill)
 
     def test_full_armor_mines_then_crafts_each_slot_and_equips_owned_pieces(self):
         goal = GOAL_MAP[FULL_DIAMOND_ARMOR]

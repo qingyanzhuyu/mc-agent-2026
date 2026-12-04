@@ -63,7 +63,11 @@ _COVERED_SOIL = frozenset({"dirt", "grass_block", "coarse_dirt", "rooted_dirt", 
 _COVERED_ROCK = frozenset({
     "stone", "andesite", "diorite", "granite", "deepslate", "cobblestone", "sandstone", "red_sandstone", "tuff",
 })
-_COVERED_ROOF = _COVERED_SOIL | _COVERED_ROCK | {"gravel"}
+_COVERED_ICE = frozenset({"ice", "packed_ice", "blue_ice"})
+_COVERED_HARD_ICE = _COVERED_ICE - {"ice"}
+_COVERED_SNOW = frozenset({"snow", "snow_block"})
+_COVERED_FROZEN = _COVERED_ICE | _COVERED_SNOW
+_COVERED_ROOF = _COVERED_SOIL | _COVERED_ROCK | _COVERED_FROZEN | {"gravel"}
 _COVERED_LOCAL_RADIUS = 4  # Five columns from the starting column, inclusive.
 _COVERED_SWIM_RADIUS = 10
 _COVERED_LOCAL_RISE = 2
@@ -1747,7 +1751,7 @@ def _try_break_covered_roof(
         return _read_block(cache, ex.client, cell, dim, fresh=True, section_attempted=True)
 
     read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for h in range(y - 3, y + 8)),
-                           reason=reason, fresh=True)
+                           reason=reason, need_props=_snow_props, fresh=True)
     roof = _solid_overhead(read, feet)
     if roof is None:
         return st, steps_left, False
@@ -1756,6 +1760,7 @@ def _try_break_covered_roof(
         return st, steps_left, False
     attempted = False
     cut_through = roof_y - 1
+    cut_ice: set[int] = set()
     equipped = False
     while steps_left and _water_escape_active(st, dim) and not emerged(st):
         pos = _valid_vec3(st.get("pos"))
@@ -1777,6 +1782,8 @@ def _try_break_covered_roof(
             material = _covered_block_name(block)
             if material in _COVERED_AIR:
                 continue
+            if h in cut_ice and material in _WATER_BLOCKS:
+                continue  # Ordinary ice can leave water in the cut cell instead of air.
             if (h <= cut_through or material not in _COVERED_ROOF or block.get("diggable") is False
                     or (h != roof_y and _is_falling_block(material))):
                 return st, steps_left, attempted
@@ -1806,28 +1813,34 @@ def _try_break_covered_roof(
                 block = exact
             if not st.get("submerged") or target[1] <= fy:
                 break
+            frozen_shaft = all(kind in _COVERED_FROZEN for _, kind, _ in cuts)
             if cuts[-1][0][1] == roof_y + 2:
-                # Do not free a gravity block (or unknown material) into the shaft.
+                # An ice/snow shaft must open within the cut budget. Never free a gravity block.
                 above_cell = (x, roof_y + 3, z)
                 above = _covered_block_name(read(above_cell))
                 if view_enabled and above == OCCLUDED:
                     above = _covered_block_name(_read_dig_block(cache, ex.client, above_cell, dim))
-                if above not in _COVERED_AIR and (above not in _COVERED_ROOF or _is_falling_block(above)):
+                if above not in _COVERED_AIR and (
+                    frozen_shaft or above not in _COVERED_ROOF or _is_falling_block(above)
+                ):
                     break
             layered = len(cuts) > 1 or target != roof
-            needs_pick = layered or material in _COVERED_ROCK
-            if needs_pick and st.get("on_ground") is not True and _covered_water_support(
+            hard_ice = any(kind in _COVERED_HARD_ICE for _, kind, _ in cuts)
+            needs_footing = not frozen_shaft and (layered or material in _COVERED_ROCK)
+            needs_pick = hard_ice or needs_footing
+            if needs_footing and st.get("on_ground") is not True and _covered_water_support(
                 read, (fx, fy, fz), exact_support if view_enabled else None,
             ) != "floor":
                 card_hit("C-855", "脚下无已确认的实底支撑，跳过岩石或多层顶板")
                 return st, steps_left, attempted
-            if layered and any(kind in _COVERED_ROCK for _, kind, _ in cuts):
+            if hard_ice or (layered and any(kind in _COVERED_ROCK for _, kind, _ in cuts)):
                 oxygen = st.get("oxygen")
                 if not (isinstance(oxygen, (int, float)) and 12 <= oxygen < math.inf):
-                    card_hit("C-855", "氧气未达 12，停止开凿多层岩石顶板")
+                    if not hard_ice:
+                        card_hit("C-855", "氧气未达 12，停止开凿多层岩石顶板")
                     return st, steps_left, attempted
             held = bare((st.get("held") or {}).get("name"))
-            if len(cuts) > 1 and steps_left <= len(cuts) + int(held not in PICKAXE_ORDER):
+            if len(cuts) > 1 and steps_left <= len(cuts) + int(needs_pick and held not in PICKAXE_ORDER):
                 break
             ray_blocks = {target: block}
             if not can_reach_block(ex, st, target, passable=_COVERED_CLEAR, reject_waterlogged=True,
@@ -1850,9 +1863,14 @@ def _try_break_covered_roof(
                 attempted = True
                 steps_left -= 1
                 dig_pos = list(target)
-                # Keep the equipped pick when an intermediate soil cut precedes more rock.
-                tool = "hand" if len(cuts) > 1 and material not in _COVERED_ROCK else None
-                if layered or material == "gravel":
+                # Keep the equipped pick on hard ice or between layers that need it.
+                keep_hand = material in _COVERED_HARD_ICE or (
+                    needs_pick and len(cuts) > 1 and material not in _COVERED_ROCK
+                )
+                tool = "hand" if keep_hand else None
+                if material in _COVERED_FROZEN:
+                    card_hit("C-1157", f"破开冻洋顶板的已核验冰雪层: {material}")
+                elif layered or material == "gravel":
                     card_hit("C-737", f"破开已核验的有顶水路岩土层: {material}")
                 elif material != "stone":
                     card_hit("C-714", f"破开有已验证换气净空的天然顶板: {material}")
@@ -1862,6 +1880,8 @@ def _try_break_covered_roof(
                 )):
                     return _refresh_status(ex, state), steps_left, True
                 cut_through = target[1]
+                if material == "ice":
+                    cut_ice.add(cut_through)
         st = _refresh_status(ex, state)
         # The next stance can be as low as roof_y - 4, with support three cells below.
         read = _terrain_reader(ex.client, cache, dim, ((x, h, z) for h in range(roof_y - 7, roof_y + 4)),

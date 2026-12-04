@@ -496,6 +496,7 @@ def collect_objective_candidates(
     status = state.snapshot()
     diamond_ready = focus_ids is None and diamond_push_ready(state, is_daytime(state))
     post_diamond = focus_ids is None and diamond_milestone_reached(state, completed_advs)
+    armor_is_fallback = focus_ids is None and diamond_armor_is_optional(state, completed_advs)
     if core_only:
         active_pool = tuple(g for g in active_pool if g.id in POST_IRON_CORE_GOALS)
     direct_end_entry = goals_mod.end_entry_priority(state, memo)
@@ -525,6 +526,8 @@ def collect_objective_candidates(
         if g.id not in focused and goals_mod.goal_defers_to_smelting(g, state, completed_advs):
             continue
         chain = _remaining_chain(g, state, ledger_map, completed_advs, memo)
+        if armor_is_fallback and any(node.id == FULL_DIAMOND_ARMOR for node in chain):
+            continue  # The tactical recovery queue owns optional armor, not a persistent objective.
         estimate = side_trip_estimate(
             g, chain, state, status, memo, telemetry=telemetry,
             failed=(side_trip_fails or {}).get(g.id, 0) or (ep_goal_fails or {}).get(g.id, 0),
@@ -654,10 +657,7 @@ def collect_objective_candidates(
             if c.side_trip else c for c in eligible
             if not (has_side_trip and c.step_id == FULL_DIAMOND_ARMOR and c.goal_id != FULL_DIAMOND_ARMOR)
         ]
-    if focus_ids is None and (
-        has_side_trip
-        or (diamond_armor_is_optional(state, completed_advs) and any(c.score > 0 for c in eligible))
-    ):
+    if focus_ids is None and has_side_trip:
         for idx, candidate in enumerate(eligible):
             if candidate.goal_id == FULL_DIAMOND_ARMOR:
                 eligible.pop(idx)
@@ -802,6 +802,9 @@ def resolve_objective(
         missing = f"触发物资 {list(goal.prereq_items)}" if goal.requires_prereq_items_to_plan else "启动机会或物资"
         return None, [f"目标 {goal_id} 尚缺{missing}，请改选其他目标"]
     chain = _remaining_chain(goal, state, ledger_map, completed_advs, memo)
+    if (not focus_goals and diamond_armor_is_optional(state, completed_advs)
+            and any(node.id == FULL_DIAMOND_ARMOR for node in chain)):
+        return None, [f"目标 {goal_id} 需要零分钻甲，由战术兜底排序派发"]
     if info := _side_target_suspension(goal, chain, state, status, memo, completed_advs=completed_advs):
         return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
     if any(not goals_mod.goal_opportunity_available(
@@ -833,7 +836,6 @@ def resolve_objective(
     if not focus_goals and (
         post_iron_core_active(state, completed_advs) or diamond_push_ready(state, is_daytime(state))
         or diamond_milestone_reached(state, completed_advs)
-        or (goal_id == FULL_DIAMOND_ARMOR and diamond_armor_is_optional(state, completed_advs))
     ):
         # Revalidate the live menu: observations and the best core stage may change
         # while an asynchronous model decision is in flight.

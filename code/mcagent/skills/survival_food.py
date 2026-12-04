@@ -27,11 +27,11 @@ from .food_forage import (
 )
 from .furnace import collect_furnace, load_furnace, reclaim_empty_furnace
 from .furnace_lease import (
-    LOG_TO_PLANK_FUEL, FurnaceLease, best_fuel_for, checked_smelting_station, collect_leased, ensure_plank_fuel,
-    lease_book_for, smelt_output_for, smelt_seconds_per_item, window_open_timeout,
+    EXTENDED_FUEL_BURNS, LOG_TO_PLANK_FUEL, FurnaceLease, best_fuel_for, checked_smelting_station,
+    collect_leased, ensure_plank_fuel, lease_book_for, smelt_output_for, smelt_seconds_per_item, window_open_timeout,
 )
 from .items import SkillTerrain, bare
-from .mine_return import is_underground_in_mine
+from .mine_return import is_in_known_mine, is_underground_in_mine
 from .night_shelter import hostile_clear, is_night_shelter_window, shelter_at_stance, shelter_static_allowed
 from .observations import observe_block
 from .reach_check import DIRECT_SEGMENT_RETRY_RANGE, move_or_fallback
@@ -39,8 +39,9 @@ from .recipes import CraftWindowFault, EmptyCraftReceipt, craft_item_verified, c
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, TEMP_STATION_REACH,
-    Point3, block_cell, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3,
+    Cell, Point3, block_cell, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos, point3,
 )
+from .surface_return import is_underground
 from .survival import _cell, _on_ground, _stand_for
 from .survival_farm import SeedWorkInterrupted, farm_food_wheat
 from .survival_fish import FishFoodUnavailable, can_fish_for_food, fish_for_food
@@ -82,6 +83,11 @@ _WEAPONS = (
 )
 _HUNT_DROPS = frozenset(RAW_MEAT_TO_COOKED) | frozenset(_WOOLS) | {"leather"}
 _FOOD_STATIONS = ("smoker", "furnace")
+_COOK_SITE_WAKE_ITEMS = tuple(dict.fromkeys((
+    *(item for item in FOOD_RESTORE if item not in RAW_MEAT_TO_COOKED),
+    *_FOOD_STATIONS, "cobblestone", "cobbled_deepslate", "blackstone",
+    *(fuel for fuel in EXTENDED_FUEL_BURNS if fuel != "lava_bucket"), *LOG_TO_PLANK_FUEL,
+)))
 _ATTACK_FAILURES = FOOD_MOVE_FAILURES | {"not_found", "no_such_entity", "blocked_by_wall"}
 _HARVEST_FAILURES = FOOD_MOVE_FAILURES | {"cannot_interact", "nothing_to_dig", "dig_unconfirmed", "protected_region"}
 _FOOD_BUDGET_S = 20.0
@@ -108,10 +114,12 @@ _FOOD_WINDOW_RETRY_S = 0.3
 _FOOD_WINDOW_BACKOFF_S = 15.0
 _FOOD_COOK_SITE_KEY = "gather_food:cook_site"
 _FOOD_COOK_SITE_BACKOFF_S = 15.0
+_RAW_FOOD_RETRY_S = 45.0
 _FOOD_STATION_RETRY_S = 180.0
 _MAX_MEMO_STATION_DIST: float = 32.0
 _MAX_FOOD_LEASE_DIST = 48.0
 _MAX_FOOD_LEASE_ELEVATION_DELTA = 18.0
+_MAX_UNDERGROUND_FOOD_LEASE_RISE = 4
 _FOOD_LEASE_RETRY_S = 120.0
 _FOOD_LEASE_HEIGHT_GAIN = 4.0
 _FOOD_LEASE_CHUNK_GAIN = 8.0
@@ -204,9 +212,31 @@ def _cool_hunt_prey(state: State, eid: int, reason: str) -> None:
         card_hit("C-724", f"放弃追丢或未捕获的猎物并冷却：{reason}")
 
 
+@dataclass(frozen=True, slots=True)
+class _CookSiteWait:
+    scope: tuple[str, int, int]
+    stance: Cell
+    inventory_at: float
+    counts: tuple[int, ...]
+    stations: frozenset[Cell]
+
+    def inventory_improved(self, state: State) -> bool:
+        return (
+            not state.inventory_dirty and state.inventory_at > self.inventory_at
+            and any(state.count(item) > old for item, old in zip(_COOK_SITE_WAKE_ITEMS, self.counts))
+        )
+
+    def new_station_near(self, state: State, st: dict, feet: Point3) -> bool:
+        return not self.stations.issuperset(_nearby_cook_stations(state, st, feet))
+
+
+_COOK_SITE_FAILURES: WeakKeyDictionary[State, _CookSiteWait] = WeakKeyDictionary()
+
+
 class FoodSourceBlocked(EnvBlocked):
     def __init__(self, reason: str, *, seen_prey: set[int], empty_scan: bool, retry_local: bool = False,
-                 wide: bool = False, local_sources_missing: bool = False) -> None:
+                 wide: bool = False, local_sources_missing: bool = False,
+                 cook_wait: _CookSiteWait | None = None) -> None:
         volume = ("48 → 64 → 96 → 128 格食物线索及近场备选食源" if wide else
                   f"半径 {FOOD_SOURCE_SCAN_RADIUS} 格动物、24 格静态食物及近场备选食源")
         super().__init__(reason, missing_predicate="food_source", searched_volume=volume,
@@ -216,6 +246,7 @@ class FoodSourceBlocked(EnvBlocked):
         self.seen_prey = frozenset(seen_prey)
         self.empty_scan = empty_scan
         self.local_sources_missing = local_sources_missing
+        self.cook_wait = cook_wait
 
 
 @dataclass(frozen=True)
@@ -231,6 +262,7 @@ class FoodSourceWait:
     local_inputs: tuple[bool, ...]
     local_retry_at: float
     wide: bool = False
+    cook_wait: _CookSiteWait | None = None
 
     @classmethod
     def observe(cls, error: EnvBlocked, state: State, *, now: float, startup: bool) -> FoodSourceWait:
@@ -246,9 +278,27 @@ class FoodSourceWait:
             _food_fallback_inputs(state),
             now + LOCAL_FOOD_RETRY_S if isinstance(error, FoodSourceBlocked) and error.retry_local else math.inf,
             wide=isinstance(error, FoodSourceBlocked) and error.wide,
+            cook_wait=error.cook_wait if isinstance(error, FoodSourceBlocked) else None,
         )
 
     def wake_reason(self, state: State, status: dict, *, now: float, read_only: bool) -> str:
+        if self.cook_wait is not None:
+            if self.cook_wait.inventory_improved(state):
+                return "背包新增即食食物或烹煮物资，解除生肉补粮挂起"
+            if status.get("ready") is not True or status.get("alive") is not True:
+                return ""
+            if now - self.blocked_at >= _RAW_FOOD_RETRY_S:
+                return "烹煮站位退避已满，复查熟食炉"
+            try:
+                feet = feet_pos(status)
+            except Replan:
+                return ""
+            if self.cook_wait.new_station_near(state, status, feet):
+                return "进入新烹煮站点交互距离，解除生肉补粮挂起"
+            if (not read_only and self.origin is not None
+                    and math.hypot(feet[0] - self.origin[0], feet[2] - self.origin[2]) >= _FOOD_SOURCE_WAKE_DISTANCE):
+                card_hit("C-1010", "寻粮已横移 16 格但仍无新烹煮信号，保持挂起")
+            return ""
         if (not state.inventory_dirty and state.inventory_at > self.inventory_at
                 and any(state.count(item) > count for item, count in zip(FOOD_RESTORE, self.food_counts))):
             return "背包新增食物，解除补粮挂起"
@@ -361,6 +411,7 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
         feet = None
     now = monotonic()
     cache = voxel_cache_for(state)
+    underground = None
     for lease in leases:
         if shelter is not None:
             if (lease.consumer != "gather_food" or lease.station_kind not in _FOOD_STATIONS
@@ -374,6 +425,12 @@ def _food_leases(state, *, ready_only: bool) -> Iterator[FurnaceLease]:
                 if not ready_only and not _food_approach_deferred(lease, feet, now):
                     card_hit("C-1057", "站位未知或熟食炉超距、超高差，不计入有效底仓")
                 continue
+            if dim == "overworld" and lease.pos[1] > feet[1] + _MAX_UNDERGROUND_FOOD_LEASE_RISE:
+                if underground is None:
+                    underground = is_underground(state) or is_in_known_mine(state, feet)
+                if underground:
+                    card_hit("C-1010", "在地下矿道跳过高于脚下 4 格的熟食炉租约")
+                    continue
         if _food_approach_deferred(lease, feet, now):
             if ready_only:
                 card_hit("C-300", "冷却中的熟食炉跳过优先派发和回炉尝试")
@@ -457,8 +514,47 @@ def _has_cooking_fuel(state) -> bool:
     )
 
 
+def _nearby_cook_stations(state: State, st: dict, feet: Point3) -> frozenset[Cell]:
+    """Observed station leads in eye reach; the skill still verifies the route and window."""
+    dim, cache, memo = _state_dim(st), voxel_cache_for(state), memo_for(state)
+    # The voxel lookup uses feet and block corners; the final range check uses eye and center.
+    observed = cache.observed_positions(
+        _FOOD_STATIONS, dimension=dim, origin=feet, radius=STATION_EYE_REACH + 3, after=-math.inf,
+    )
+    stations = set(observed)
+    for kind in _FOOD_STATIONS:
+        stations.update(memo.stations(kind, dimension=dim))
+    stations.update(lease.pos for lease in lease_book_for(state).ready_leases(dimension=dim)
+                    if lease.expected_output in COOKED_FOODS)
+    return frozenset(pos for pos in stations if eye_to_block_dist(st, pos) <= STATION_EYE_REACH)
+
+
+def _cool_cook_site(state: State, *, backoff_s: float) -> _CookSiteWait:
+    st = state.snapshot()
+    feet = feet_pos(st)
+    wait = _CookSiteWait(
+        state.world_scope(), block_cell(feet), state.inventory_at,
+        tuple(state.count(item) for item in _COOK_SITE_WAKE_ITEMS), _nearby_cook_stations(state, st, feet),
+    )
+    voxel_cache_for(state).mark_unreachable(
+        _FOOD_COOK_SITE_KEY, wait.stance, dimension=_state_dim(st), ttl_s=backoff_s,
+    )
+    _COOK_SITE_FAILURES[state] = wait
+    return wait
+
+
 def _cook_site_cooling(state, st) -> bool:
-    return voxel_cache_for(state).is_unreachable(_FOOD_COOK_SITE_KEY, st.get("pos"), dimension=_state_dim(st))
+    if not voxel_cache_for(state).is_unreachable(_FOOD_COOK_SITE_KEY, st.get("pos"), dimension=_state_dim(st)):
+        return False
+    wait = _COOK_SITE_FAILURES.get(state)
+    if wait is None or state.world_scope() != wait.scope:
+        return True
+    try:
+        feet = feet_pos(st)
+    except Replan:
+        return False
+    return (block_cell(feet) != wait.stance
+            or not (wait.inventory_improved(state) or wait.new_station_near(state, st, feet)))
 
 
 def _food_fallback_inputs(state):
@@ -1134,11 +1230,17 @@ class GatherFood(Skill):
                 card_hit("C-725", "夜间烹煮失败保留开窗冷却或租约唤醒")
             self._raise_cooking_blocked()
         if defer_if_blocked and cooked_food_count(state) <= self._before_cooked:
-            st = state.st
-            cache.mark_unreachable(
-                _FOOD_COOK_SITE_KEY, st.get("pos"), dimension=_state_dim(st), ttl_s=_FOOD_COOK_SITE_BACKOFF_S,
-            )
-            card_hit("C-899", "补粮收尾找不到可用熟食炉，短期冷却当前烹煮站位")
+            if not self._window_deferred:
+                st = state.snapshot()
+                current_dim, memo = _state_dim(st), memo_for(state)
+                # Like window failures, timed-out approaches already have a per-furnace retry deadline.
+                if not any(
+                    cache.is_unreachable(self.name, pos, dimension=current_dim, stance_cell=st.get("pos"))
+                    for kind in _FOOD_STATIONS for pos in memo.stations(kind, dimension=current_dim)
+                ):
+                    _cool_cook_site(state, backoff_s=_FOOD_COOK_SITE_BACKOFF_S)
+                    card_hit("C-899", "补粮找不到可用熟食炉，短期冷却当前烹煮站位")
+                    card_hit("C-1010", "烹煮未取得熟食，冷却当前烹煮站位")
             return True
 
     def _cook_quantity(self, state, raw_item, raw_qty):
@@ -2208,7 +2310,7 @@ class GatherFood(Skill):
                 kinds=_FOOD_STATIONS, consumer=self.name,
             )
         else:
-            yield from self._cook_food(ex, state, deadline, defer_if_blocked=wide)
+            yield from self._cook_food(ex, state, deadline, defer_if_blocked=True)
         hunt = self.args["hunt"]
         if hunt:
             st = state.refresh_status(ex.client, max_age_s=0)
@@ -2237,8 +2339,22 @@ class GatherFood(Skill):
             tried_fishing = False
             hunted, stuck = 0, False
             raw_only_blocked = False
+            cook_deferred = False
             wide_memory_tried = self.resume_live_search
             wide_rings_tried = False
+
+            def raw_stock_blocked():
+                if (wide or not self.args["cook"] or self._loaded_furnace
+                        or cooked_food_count(state) > self._before_cooked
+                        or _direct_food_restore(state) > before_direct_food
+                        or (ready := self._ready_food_stock(state)) >= self._target):
+                    return False
+                if portion_target:
+                    return ready + raw_meat_count(state) >= self._target
+                return ready + sum(
+                    state.count(raw) * FOOD_RESTORE[cooked] for raw, cooked in RAW_MEAT_TO_COOKED.items()
+                ) >= self._target
+
             for attempt in range(3 if wide else 2):
                 if monotonic() >= deadline:
                     break
@@ -2368,17 +2484,19 @@ class GatherFood(Skill):
                     if (self.args["cook"] and not self._loaded_furnace and raw_meat_count(state)
                             and cooked_food_count(state) <= self._before_cooked and _has_cooking_fuel(state)):
                         cook_deferred = yield from self._cook_food(ex, state, deadline, defer_if_blocked=True)
-                        if (not wide and cook_deferred and cooked_food_count(state) <= self._before_cooked
-                                and _direct_food_restore(state) <= before_direct_food):
-                            if self._temp_furnace_miss is not None:
-                                raise self._temp_furnace_miss
-                            card_hit("C-899", "只有生肉且无可用炉位，不报补粮完成")
-                            raw_only_blocked = True
-                            break
+                    if (not wide and cook_deferred and cooked_food_count(state) <= self._before_cooked
+                            and _direct_food_restore(state) <= before_direct_food):
+                        if self._temp_furnace_miss is not None:
+                            raise self._temp_furnace_miss
+                        card_hit("C-899", "只有生肉且无可用炉位，不报补粮完成")
+                        raw_only_blocked = True
+                        break
                     return
                 if self._food_craft_space_error:
                     break  # Local alternatives made no progress; moving alone cannot free output space.
                 if underground:
+                    if raw_stock_blocked():
+                        break  # New cooking supplies may unblock this before leaving the mine.
                     if attempt > 0 and not underground0 and food_landmark is not None:
                         card_hit("C-649", "追食物地标进入遮蔽站位，冷却地标并改按区域挂起")
                         break  # Use the normal landmark backoff and FoodSourceBlocked below.
@@ -2421,6 +2539,14 @@ class GatherFood(Skill):
             if (not wide and self._temp_furnace_miss is not None and empty_scan is None
                     and not seen_prey and monotonic() >= deadline):
                 raise self._temp_furnace_miss
+            raw_only_blocked = raw_only_blocked or raw_stock_blocked()
+            cook_wait = None
+            if raw_only_blocked:
+                cook_wait = _cool_cook_site(
+                    # Preserve the existing 15-second cook-only retry when the raw stock is below target.
+                    state, backoff_s=_RAW_FOOD_RETRY_S if raw_stock_blocked() else _FOOD_COOK_SITE_BACKOFF_S,
+                )
+                card_hit("C-1010", "生肉未能烹煮，挂起至库存改善、抵达新炉或冷却到期")
             if food_landmark is not None:
                 self._cool_food_landmark(state, food_landmark, landmark_stop,
                                          None if raw_only_blocked else confirmed_empty_origin)
@@ -2441,6 +2567,7 @@ class GatherFood(Skill):
                 reason, seen_prey=seen_prey, empty_scan=not wide and empty_scan is True,
                 retry_local=wide or local_food_seen(state, feet_pos(state.snapshot())),
                 wide=wide, local_sources_missing=local_sources_missing,
+                cook_wait=cook_wait,
             )
 
     def verify_done(self, state, before_counts=None) -> str:

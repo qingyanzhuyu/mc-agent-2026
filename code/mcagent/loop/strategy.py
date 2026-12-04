@@ -17,10 +17,10 @@ from mcagent.cardhit import card_hit
 from ..planner import objective
 from ..planner.objective import Objective
 from ..planner.scheduler import DecisionScheduler
-from ..runtime import State, _inv_fingerprint, is_mine_night_window
+from ..runtime import State, _inv_fingerprint
 from ..skills.base import _COOLDOWN
-from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
-from ..skills.surface_return import ReturnToSurface, is_underground
+from ..skills.night_shelter import is_night_shelter_window
+from ..skills.surface_return import ReturnToSurface
 from ..skills.world_memo import memo_for
 from .context import (
     DEFAULT_MATCH_SECONDS, DecisionContext, ObjectiveRecord, build_decision_context, classify_failure_kind, is_daytime,
@@ -28,7 +28,7 @@ from .context import (
 from .diamond_push import (
     DIAMOND_DEFERRED_GOALS, FULL_DIAMOND_ARMOR, POST_IRON_CORE_GOALS, diamond_armor_is_optional,
     post_iron_core_active, post_iron_core_priority,
-    SIDE_TRIP_COOLDOWN_S, SIDE_TRIP_SURVEY_BUDGET_S, diamond_milestone_reached, side_trip_estimate,
+    SIDE_TRIP_COOLDOWN_S, diamond_milestone_reached, side_trip_estimate,
 )
 from .goal_environment import absence_kinds
 from .goals import (
@@ -61,7 +61,6 @@ _SIDE_TRIP_CORE_REVIEW_S = 5.0
 _SIDE_TRIP_MIN_COMMIT_S = 60.0
 _SIDE_CORE_MISS_WINDOW_S = 120.0
 _SIDE_CORE_MISS_RADIUS = 48.0
-_SIDE_TRIP_SURVEY_RETRY_S = 240.0
 _SIDE_TRIP_EXITS = frozenset({"side_trip_timeout", "side_trip_failed", "side_trip_core_resumed", "side_trip_unavailable"})
 _POST_IRON_SIDE_RETRY_DIST = 32.0
 _EXPANSION_STATUS_KEYS = ("ready", "alive", "on_ground", "in_water", "submerged", "in_lava",
@@ -156,7 +155,6 @@ class StrategyOrchestrator:
         self._side_core_misses: dict[str, deque[_SideCoreMiss]] = {}
         self._side_core_chunk_steps: set[str] = set()
         self._last_post_diamond = False
-        self._last_side_survey_at = float("-inf")
         self._expansion_inventory: Optional[dict] = None
         self._expansion_counts: Optional[dict[str, int]] = None
         self.recent_objectives: deque[ObjectiveRecord] = deque(maxlen=10)
@@ -389,27 +387,6 @@ class StrategyOrchestrator:
                 and self.records_side_attempt(decision.skill.name)):
             return self._side_trip_status(state, self.clock(), in_skill=True)
         return None
-
-    def _choose_side_survey(self, state: State, now: float) -> Optional[PlanDecision]:
-        from .policy import PlanDecision
-
-        rules = self.planner.rules
-        st = state.st
-        if (self.planner.target_goal or self.current_objective is None
-                or self.current_objective.goal_id != FULL_DIAMOND_ARMOR
-                or not diamond_armor_is_optional(state, rules.completed_advancements)
-                or now - self._last_side_survey_at < _SIDE_TRIP_SURVEY_RETRY_S
-                or state.world_scope()[0] != "overworld" or is_daytime(state) is not True
-                or is_night_shelter_window(st) or is_mine_night_window(st) or is_underground(state)
-                or st.get("food", 0) < 14 or not safe_for_night_work(state, st, clear_dist=12.0)):
-            return None
-        if (skill := rules._try_make("survey_island", {"sectors": 4, "radius": 64}, state)) is None:
-            return None
-        self._last_side_survey_at = now
-        rules._last_selected_goal_id = self.planner._last_selected_goal_id = None
-        card_hit("C-1082", "无可推进计分目标，先做有界白昼地标勘探，不直接兜底钻甲")
-        return PlanDecision(skill, "rule", "钻石后正分目标受阻，短途勘探新机会",
-                            objective_deferred=True, work_budget_s=SIDE_TRIP_SURVEY_BUDGET_S)
 
     def current_objective_elapsed(self, _now: float) -> float:
         """无进展窗口内的目标技能耗时，不含避险、空闲与规划墙钟。"""
@@ -788,8 +765,11 @@ class StrategyOrchestrator:
         if p.rules.blocked_targets(state, spec.id, refresh=False):
             return "env_blocked", "env_blocked", "env_blocked"
         if (spec.id == FULL_DIAMOND_ARMOR and not p.target_goal
-                and (diamond_armor_is_optional(state, p.rules.completed_advancements)
-                     or diamond_milestone_reached(state, p.rules.completed_advancements))
+                and diamond_armor_is_optional(state, p.rules.completed_advancements)):
+            card_hit("C-1021", "结束战略全套钻甲，改由战术兜底处理")
+            return "post_diamond_preparation", "switched", "none"
+        if (spec.id == FULL_DIAMOND_ARMOR and not p.target_goal
+                and diamond_milestone_reached(state, p.rules.completed_advancements)
                 and (next_objective := self.rule_objective(state, now=now)) is not None
                 and p.rules.ledger_map[next_objective.goal_id].score > 0):
             card_hit("C-943", f"中断兜底全套钻甲，转向正分目标 {next_objective.goal_id}")
@@ -1130,8 +1110,6 @@ class StrategyOrchestrator:
         for _ in range(2):
             if self.current_objective is None:
                 break
-            if post_diamond and (survey := self._choose_side_survey(state, now)) is not None:
-                return survey
             expanded = self._try_expand_current(state, fired_trigger, now)
             if expanded.skill is not None or expanded.objective_deferred:
                 return record_shelter_yield(expanded) if shelter_fallback is not None else expanded

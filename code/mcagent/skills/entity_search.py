@@ -7,7 +7,7 @@ from contextlib import closing
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure
-from .buried_landmark import is_buried_route_failure
+from .buried_landmark import is_buried_route_failure, shallow_cave_anchor
 from .field import scan_entities
 from .items import bare
 from .landmark_nav import (
@@ -48,7 +48,8 @@ def _rescan_route(ex, state, route, scan_local, check, before, pause):
 def search_entities(
     ex, state, types, radius: int, msg: str, pred: str, *, landmarks: str = "", select=None,
     wake_on: str = "chunk_moved", allow_excavate=False, before_travel=None,
-    at_empty_anchor=None, max_distance: float = math.inf,
+    on_scan_miss=None, at_empty_anchor=None, max_distance: float = math.inf,
+    strict_cave_entry: bool = False,
 ):
     """Use the caller's eligibility filter for every scan; never treat unready as empty."""
     scope = state.world_scope()
@@ -85,6 +86,8 @@ def search_entities(
 
     if rows := scan(radius) or expanded():
         return rows
+    if on_scan_miss is not None and (rows := (yield from on_scan_miss())):
+        return rows
 
     def pause():
         return Replan(_SAFETY_PAUSE)
@@ -113,12 +116,15 @@ def search_entities(
                              for other_stale, other_distance, _, _ in available):
             card_hit("C-1081", f"{pred} 优先前往 {kind}，不先追过期实体锚点")
         check()
-        if distance > _ARRIVAL_RANGE:
+        cave_kind = "lush_caves" if kind == "axolotl" else kind
+        if distance > _ARRIVAL_RANGE or (
+            allow_excavate and shallow_cave_anchor(cave_kind, state.st, cell)
+        ):
             card_hit("C-1081", f"{pred} 两轮扫空，改走记忆地标 {kind} {cell}")
             route = goto_known_landmark_or_biome(
                 ex, state, kind, rng=_ARRIVAL_RANGE, min_dist=0, only_anchor=cell,
                 allow_excavate=allow_excavate() if callable(allow_excavate) else allow_excavate,
-                respect_region_cooldown=False,
+                respect_region_cooldown=False, strict_cave_entry=strict_cave_entry,
             )
             try:
                 arrived, rows = yield from _rescan_route(ex, state, route, lambda: scan(radius), check, state.st, pause)

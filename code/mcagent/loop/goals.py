@@ -3681,8 +3681,11 @@ def rank_actionable_goals(
     backoff_memo = resolved_memo if isinstance(resolved_memo, WorldResourceMemo) else memo_for(state)
     scope = goal_env_scope(state)
     env_ranks = {}
+    defer_armor_to_recovery = not target_ids and diamond_armor_is_optional(state, completed_advs)
 
     def allow_node(node: GoalSpec) -> bool:
+        if defer_armor_to_recovery and node.id == FULL_DIAMOND_ARMOR:
+            return False  # Only the deterministic post-diamond fallback can spend surplus diamonds.
         if node.id not in env_ranks:
             env_ranks[node.id] = goal_env_rank(backoff_memo, scope, node.id, state)
         return env_ranks[node.id] != GoalEnvRank.BLOCKED
@@ -3863,11 +3866,7 @@ def rank_actionable_goals(
             card_hit("C-337", "未进末地也可直接推进青蛙变体")
         raw_candidates.append((prio, step))
 
-    armor_fallback = (
-        not target_ids and diamond_armor_is_optional(state, completed_advs)
-        and any(step.root_goal.score > 0 and step.step_goal.id != FULL_DIAMOND_ARMOR
-                for _, step in raw_candidates)
-    )
+    # Before the post-diamond milestone, preserve the existing portal tie-break.
     portal_before_armor = False
     if (not target_ids and state.world_scope()[0] == "overworld" and obsidian_pick_ready(state)
             and any(step.step_goal.id == FULL_DIAMOND_ARMOR for _, step in raw_candidates)):
@@ -3884,8 +3883,7 @@ def rank_actionable_goals(
                 card_hit("C-1077", "有可用钻石镐，黑曜石与下界门优先于零分全套钻甲")
 
     def defer_armor(step: GoalPlanStep) -> bool:
-        return ((armor_fallback and step.root_goal.id == FULL_DIAMOND_ARMOR)
-                or (portal_before_armor and step.step_goal.id == FULL_DIAMOND_ARMOR))
+        return portal_before_armor and step.step_goal.id == FULL_DIAMOND_ARMOR
 
     if core_active or diamond_ready:
         golem_ready = core_active and any(

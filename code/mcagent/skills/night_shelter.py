@@ -95,6 +95,7 @@ _BOX_FALLBACK_MIN_STOCK = 10
 _WATER_BOX_MIN_STOCK = 12
 _WATER_BOX_FOOTING_TARGETS = AIR | {"water", "flowing_water"}
 _SAND_TYPES = frozenset({"sand", "red_sand"})
+_BOX_ICE_FLOORS = frozenset({"ice", "packed_ice", "blue_ice"})
 _SAND_SUPPORT_DEPTH = 4
 _SAND_PILLAR_HEIGHT = 3
 _PILLAR_THREATS = tuple(sorted(_RANGED_HOSTILES | {
@@ -1389,16 +1390,18 @@ def _box_probe_cells(base, *, shore=False):
     return sorted(cells)
 
 
-def _box_exits(snap, base, removable):
+def _box_exits(snap, base, removable, *, allow_ice=False):
     x, y, z = base
     roof = (x, y + 2, z)
     # 下坡时身体先水平跨出盒；上坡时先给盒内跳跃净空。
     for rise in (0, -1, 1):
+        ice_routes = []
         for dx, dz in _CARDINAL_DIRS:
             sx, sz = x + dx, z + dz
             floor = (sx, y + rise - 1, sz)
             above = snap.get((sx, y + max(2, rise + 2), sz))
-            if not _surface_footing(snap, floor) or not _block_name(above) or _is_hazard_above(above):
+            if (not _surface_footing(snap, floor, allow_ice=allow_ice)
+                    or not _block_name(above) or _is_hazard_above(above)):
                 continue
             path = [(sx, y + dy, sz) for dy in range(1 + max(0, rise), min(0, rise) - 1, -1)]
             if rise > 0:
@@ -1407,7 +1410,12 @@ def _box_exits(snap, base, removable):
                     continue
                 path.insert(0, roof)
             if all(c in removable or _box_replaceable(snap.get(c)) for c in path):
-                yield (sx, y + rise, sz), tuple(c for c in path if c in removable)
+                route = (sx, y + rise, sz), tuple(c for c in path if c in removable)
+                if allow_ice and _dry_box_ice(snap.get(floor)):
+                    ice_routes.append(route)
+                else:
+                    yield route
+        yield from ice_routes
 
 
 def _plan_surface_box(snap, base, materials, reusable, *, reject=None):
@@ -1417,15 +1425,19 @@ def _plan_surface_box(snap, base, materials, reusable, *, reject=None):
 
     x, y, z = base
     roof, *walls = _box_shell(base)
-    if not _surface_footing(snap, (x, y - 1, z)):
+    base_floor = (x, y - 1, z)
+    ice_box = _dry_box_ice(snap.get(base_floor))
+    if not _surface_footing(snap, base_floor, allow_ice=ice_box):
         return declined("unsafe_neighbor")
     if not all(_box_replaceable(snap.get((x, y + dy, z))) for dy in (0, 1)):
         return declined("headroom")
     solid = {cell for cell, block in snap.items() if _known_box_solid(block)}
-    # Supported sand can anchor a wall from below, but is never part of the shell.
+    # These footings can anchor a wall from below, but are never part of the shell.
     for dx, dz in _CARDINAL_DIRS:
         floor = (x + dx, y - 1, z + dz)
-        if _block_name(snap.get(floor)) in _SAND_TYPES and _surface_footing(snap, floor):
+        block = snap.get(floor)
+        if ((ice_box and _dry_box_ice(block))
+                or (_block_name(block) in _SAND_TYPES and _surface_footing(snap, floor))):
             solid.add(floor)
     pending = [cell for cell in (roof, *walls) if cell not in solid]
     if len(pending) > materials:
@@ -1434,7 +1446,7 @@ def _plan_surface_box(snap, base, materials, reusable, *, reject=None):
         return declined("protected")
     if any(not _box_replaceable(snap.get(cell)) for cell in pending):
         return declined("unsafe_neighbor")
-    exits = tuple(_box_exits(snap, base, set(pending)))
+    exits = tuple(_box_exits(snap, base, set(pending), allow_ice=ice_box))
     if not exits:
         return declined("reach")
 
@@ -1456,7 +1468,9 @@ def _plan_surface_box(snap, base, materials, reusable, *, reject=None):
             support = (x + dx, y + 2, z + dz)
             if _box_replaceable(snap.get(support)) and not is_protected_cell(support):
                 order = supported_order([roof, support, *(c for c in pending if c != roof)], solid)
-                supported_exits = tuple(_box_exits({**snap, support: {"name": "cobblestone"}}, base, set(pending)))
+                supported_exits = tuple(_box_exits(
+                    {**snap, support: {"name": "cobblestone"}}, base, set(pending), allow_ice=ice_box,
+                ))
                 if order is not None and supported_exits:
                     return {"mode": "surface_box", "stand_y": y, "cap_cell": roof, "order": order,
                             "exit": supported_exits[0][0]}
@@ -1519,14 +1533,19 @@ def _plan_pickless_box(snap, base, state, items, count, *, spawn, reject=None):
             return None
         plan["items"] = items
         plan["wall_stations"] = _plan_box_stations(snap, base, plan, state)
+        if _dry_box_ice(snap.get((base[0], base[1] - 1, base[2]))):
+            plan["ice_box"] = True
+            card_hit("C-1158", "原地围盒以干燥冰面承重，墙顶和出口通过预检")
     return plan
 
 
 def _plan_water_platform_box(snap, base: Cell, items, count, *, spawn):
     """Extend solid supports without cutting the platform or stepping into water."""
     x, y, z = base
+    floor_block = snap.get((x, y - 1, z))
+    ice_box = _dry_box_ice(floor_block)
     if (count < _WATER_BOX_MIN_STOCK or not _water_under_platform(snap, base)
-            or not _known_box_solid(snap.get((x, y - 1, z)))
+            or not (ice_box or _known_box_solid(floor_block))
             or not all(_block_name(snap.get((x, y + dy, z))) in AIR for dy in range(4))):
         return None
 
@@ -1543,8 +1562,13 @@ def _plan_water_platform_box(snap, base: Cell, items, count, *, spawn):
                 and _block_name(snap.get(floor)) in _WATER_BOX_FOOTING_TARGETS}
     support = {"name": items[0]}
     exits = tuple(
-        cell for cell, _ in _box_exits({**snap, **dict.fromkeys(fillable, support)}, base, pending)
-        if cell[1] == y and (floors[cell] in fillable or _known_box_solid(snap.get(floors[cell])))
+        cell for cell, _ in _box_exits(
+            {**snap, **dict.fromkeys(fillable, support)}, base, pending, allow_ice=ice_box,
+        )
+        if cell[1] == y and (
+            floors[cell] in fillable or _known_box_solid(snap.get(floors[cell]))
+            or (ice_box and _dry_box_ice(snap.get(floors[cell])))
+        )
     )
     if not exits:
         return None
@@ -1553,13 +1577,16 @@ def _plan_water_platform_box(snap, base: Cell, items, count, *, spawn):
     exit_pad = (exit_floor,) if exit_floor in fillable else ()
     unbraced = tuple(lower for lower, floor in floors.items()
                      if lower in pending and (lower[0], y + 1, lower[2]) in pending
-                     and not (_surface_footing(snap, floor) or floor == exit_floor))
+                     and not (_surface_footing(snap, floor, allow_ice=ice_box) or floor == exit_floor))
 
     def plan_with(pads, raised):
         projected = {**snap, **dict.fromkeys((*pads, *raised), support)}
         plan = _plan_surface_box(projected, base, count - len(pads) - len(raised) - bool(raised), None)
         if plan is None or any(not writable(cell) for cell in plan["order"]):
             return None
+        if ice_box:
+            plan["ice_box"] = True
+            card_hit("C-1158", "孤立冰面围盒通过预检，借助非冰垫块保留承重和出口")
         return {**plan, "exit": exit_cell, "items": items, "wall_stations": {},
                 "water_box_footings": pads, "water_box_raised": raised}
 
@@ -1568,7 +1595,8 @@ def _plan_water_platform_box(snap, base: Cell, items, count, *, spawn):
             return plan
     # With only twelve blocks on an isolated platform, one temporary center
     # block can anchor three lower walls instead of extending all four sides.
-    if unbraced and writable(base):
+    # Ice is verified for stationary loads here, not for the generic jump-and-place primitive.
+    if unbraced and not ice_box and writable(base):
         return plan_with(exit_pad, unbraced)
     return None
 
@@ -1837,7 +1865,14 @@ def _in_spawn_column(cell: Cell, spawn: Sequence[int] | None) -> bool:
     return spawn is not None and cell[::2] == (spawn[0], spawn[2])
 
 
-def _surface_footing(snap: Mapping[Cell, dict], floor: Cell) -> bool:
+def _dry_box_ice(blk: Any) -> bool:
+    return _block_name(blk) in _BOX_ICE_FLOORS and not _is_waterlogged(blk)
+
+
+def _surface_footing(snap: Mapping[Cell, dict], floor: Cell, *, allow_ice: bool = False) -> bool:
+    # Ice is a direct box footing only, not a sand substrate or a diggable floor.
+    if allow_ice and _dry_box_ice(snap.get(floor)):
+        return True
     x, y, z = floor
     for depth in range(_SAND_SUPPORT_DEPTH + 1):
         blk = snap.get((x, y - depth, z))
@@ -3745,7 +3780,7 @@ class NightShelter(Skill):
         # 只拆本技能确认放下的块；若原出口塌落、进水或变高，重新从预检的邻格选路。
         removable = {cell for cell, item in placed.items()
                      if _box_wall_matches(item, _block_name(snap.get(cell))) and not is_protected_cell(cell)}
-        exits = list(_box_exits(snap, base, removable))
+        exits = list(_box_exits(snap, base, removable, allow_ice=bool(plan.get("ice_box"))))
         if pair := plan.get("bed_cells"):
             exits = [route for route in exits if route[0][::2] != pair[0][::2]]
         if not exits:
@@ -3977,7 +4012,7 @@ class NightShelter(Skill):
             yield from self._box_move(ex, state, base, dim)
 
         build_guard = check_bed_build if bed_room else None
-        closing_cell = plan["order"][-1] if (bed_room or water_box) and plan["order"] else None
+        closing_cell = plan["order"][-1] if (bed_room or water_box or plan.get("ice_box")) and plan["order"] else None
 
         def finish_box(item):
             # Register the confirmed exit before yielding the last placement to Safety.
@@ -4022,11 +4057,12 @@ class NightShelter(Skill):
         # Here masking can confirm only that they still close the shell.
         natural_shell = set(shell) - placed.keys() - station_cells.keys()
         water_box = "water_box_footings" in plan
-        floor_cells = ()
+        ice_box = bool(plan.get("ice_box"))
+        x, y, z = base
+        floor_cells = ((x, y - 1, z),) if water_box or ice_box else ()
         if water_box:
-            x, y, z = base
             sx, sy, sz = plan["exit"]
-            floor_cells = ((x, y - 1, z), (sx, sy - 1, sz))
+            floor_cells += ((sx, sy - 1, sz),)
         snap = _terrain(
             ex.client, (*shell, *floor_cells), dimension=dim, force=True, reason="围盒完工整段验收墙顶",
             solid_only=natural_shell,
@@ -4034,9 +4070,11 @@ class NightShelter(Skill):
         if (not all((_box_solid if cell in natural_shell else _known_box_solid)(snap[cell]) for cell in shell)
                 or any(cell in shell and _block_name(snap.get(cell)) != item for cell, item in placed.items())):
             raise Replan("未确认围盒四壁与屋顶封闭")
-        if water_box:
+        if floor_cells:
             st = self._cap_status(ex, state, base, dim)
-            if shelter_hazard(state, st) or not all(_known_box_solid(snap[cell]) for cell in floor_cells):
+            if shelter_hazard(state, st) or not all(
+                _surface_footing(snap, cell, allow_ice=ice_box) for cell in floor_cells
+            ):
                 raise Replan("未确认水上围盒站位干燥、地板与出口承重")
             shell = (*shell, floor_cells[0])
         st = self._cap_status(ex, state, base, dim) if station_cells else None

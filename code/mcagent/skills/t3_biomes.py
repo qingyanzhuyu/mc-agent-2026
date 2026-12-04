@@ -10,14 +10,20 @@ from ..client import ApiError
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State, has_equipped_armor
 from .allay_approach import ALLAY_RADIUS, allay_approach_blocked, approach_allay_outpost
+from .axolotl_hunt import (
+    AXOLOTL_HUNT_RADIUS, AXOLOTL_LANDMARKS, AXOLOTL_RELEASE_RADIUS, axolotl_hunt_blocked, live_axolotl,
+)
 from .base import Param, Skill, rec
 from .buried_landmark import (
     GEODE_MAX_DESCENT, PASSIVE_GEODE_MIN_HP, BuriedTravel,
-    blocked_access, buried_access_retry_remaining, buried_work_ready, filter_buried_hits,
+    blocked_access, buried_access_retry_remaining, buried_work_ready, filter_cave_targets,
 )
 from .camp_plan import empty_slot_count
 from .declutter import drop_junk_in_place
-from .deep_dark import KILL_GOAL, entry_block as deep_dark_entry_block, underground_catalyst_ready, underground_trip
+from .deep_dark import (
+    CATALYST, KILL_GOAL, deep_dark_target_blocked, entry_block as deep_dark_entry_block,
+    underground_catalyst_ready, underground_trip,
+)
 from .encounter import _ARROWS, combat_melee, shoot_projectile
 from .entity_search import search_entities
 from .field import (DropNotCollected, LocalMoveMiss, _grounded, collect_drops, equip_item, mine_block_batch,
@@ -116,7 +122,7 @@ def _req_blks(ex: Executor, state: State, types, radius: int, msg: str, pred: st
               *, buried_kind: str | None = None) -> list[dict]:
     blks = _ready(scan_blocks(ex, state, types, radius=radius, limit=8, skill_name=skill))["blocks"]
     if buried_kind is not None:
-        blks = filter_buried_hits(state.st, buried_kind, blks)
+        blks = filter_cave_targets(ex, state.st, buried_kind, blks)
     if not blks: raise _env_blocked(msg, pred, f"半径 {radius} 格")
     return blks
 def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str) -> Generator[dict, None, list[dict]]:
@@ -133,6 +139,7 @@ def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: s
     except EnvBlocked:
         if not (yield from goto_known_landmark_or_biome(
             ex, state, landmark, allow_excavate=allow_excavate,
+            strict_cave_entry=buried_kind is not None,
         )):
             raise
         return nearby()
@@ -423,11 +430,12 @@ def lure_entity(ex: Executor, state: State, entity_types: str | Sequence[str], b
 # ---- L3 技能基类与 8 项注册技能
 class _BiomeSkill(Skill):
     verified, _done_msg = "offline", "未确认群系技能完成"
-    def _begin(self, ex: Executor, state: State) -> dict:
+    def _begin(self, ex: Executor, state: State, *, check_start: bool = True) -> dict:
         self._done = False; refresh_inventory(ex, state)
         st = state.refresh_status(ex.client, max_age_s=0)
-        if reason := self.blocked(state): raise Replan(reason)
-        if not self.can_start(state): raise Replan(f"{self.name} 当前参数条件不满足")
+        if check_start:
+            if reason := self.blocked(state): raise Replan(reason)
+            if not self.can_start(state): raise Replan(f"{self.name} 当前参数条件不满足")
         return st
     def run(self, ex: Executor, state: State):
         try: yield from self._run(ex, state)
@@ -445,23 +453,35 @@ class KillNearSculkCatalyst(_BiomeSkill):
     params = {"radius": Param(int, "搜索幽匿催发体半径", default=24, min=8, max=64)}
     _done_msg = "未确认在幽匿催发体 8 格内完成击杀"
     @classmethod
-    def blocked(cls, state: State) -> str:
-        if reason := deep_dark_entry_block(state):
+    def blocked(cls, state: State, *, status=None, memo=None, radius=None, require_anchor=False) -> str:
+        if reason := deep_dark_target_blocked(
+            state, state.st if status is None else status, memo_for(state) if memo is None else memo,
+            KILL_GOAL, cls.params["radius"].default if radius is None else radius, require_anchor=require_anchor,
+        ):
             return reason
+        return cls._weapon_blocked(state)
+
+    @classmethod
+    def _weapon_blocked(cls, state: State) -> str:
         return _biome_gate(state, pick_melee(state) is not None or (not is_underground(state) and _has_bow(state)),
                            "缺少近战武器，或地表可用的弓箭")
 
     def can_start(self, state: State) -> bool:
-        return not is_underground(state) or underground_catalyst_ready(state, self.args["radius"])
+        return not self.blocked(state, radius=self.args["radius"])
 
     def _run(self, ex: Executor, state: State):
-        st, radius = self._begin(ex, state), self.args["radius"]
+        # Refresh before deciding whether the live scan needs the stricter buried approach.
+        st, radius = self._begin(ex, state, check_start=False), self.args["radius"]
+        if reason := deep_dark_entry_block(state) or self._weapon_blocked(state):
+            raise Replan(reason)
         if is_underground(state):
+            if not underground_catalyst_ready(state, radius):
+                raise Replan("地下未发现近场催发体和可引导的敌怪")
             yield from underground_trip(ex, state, KILL_GOAL, radius=radius)
             self._done = True
             return
         cats = yield from _req_blks_or_landmark(
-            ex, state, "sculk_catalyst", radius, f"半径 {radius} 格内未发现幽匿催发体",
+            ex, state, CATALYST, radius, f"半径 {radius} 格内未发现幽匿催发体",
             "visible_block:sculk_catalyst", "deep_dark", self.name, allow_excavate=True,
         )
         st = state.refresh_status(ex.client, max_age_s=0)
@@ -484,7 +504,7 @@ class KillNearSculkCatalyst(_BiomeSkill):
 
 def _scan_axolotls(ex: Executor, state: State, radius: int) -> list[dict]:
     hits = _ready(scan_entities(ex, state, "axolotl", radius=radius))["entities"]
-    return filter_buried_hits(state.st, "lush_caves", hits)
+    return filter_cave_targets(ex, state.st, "lush_caves", [row for row in hits if live_axolotl(row)], entity=True)
 
 
 @register
@@ -495,9 +515,6 @@ class AssistAxolotlHunt(_BiomeSkill):
     _done_msg = "未确认协助美西螈击杀水生猎物"
     @classmethod
     def blocked(cls, state: State) -> str:
-        from .axolotl_hunt import axolotl_hunt_blocked
-        from .world_memo import memo_for
-
         if reason := _biome_gate(state, pick_melee(state, allow_trident=True) is not None, "缺少近战武器（剑/斧/三叉戟/重锤）"):
             return reason
 
@@ -510,13 +527,14 @@ class AssistAxolotlHunt(_BiomeSkill):
         radius = self.args["radius"]
 
         def local_axolotls(rows, _radius):
-            return filter_buried_hits(state.st, "lush_caves", rows)
+            return filter_cave_targets(ex, state.st, "lush_caves", [row for row in rows if live_axolotl(row)], entity=True)
 
         def release_bucket():
-            if state.count("axolotl_bucket") and (
-                waters := _ready(scan_blocks(ex, state, "water", radius=min(radius, 16), limit=6,
-                                             skill_name=self.name))["blocks"]
-            ):
+            if not state.count("axolotl_bucket"):
+                return []
+            waters = _ready(scan_blocks(ex, state, "water", radius=min(radius, AXOLOTL_RELEASE_RADIUS),
+                                        limit=6, skill_name=self.name))["blocks"]
+            if waters := filter_cave_targets(ex, state.st, "lush_caves", waters):
                 wpos = block_cell(min(waters, key=lambda b: eye_to_block_dist(state.st, b["pos"]))["pos"])
                 yield from _approach_block(ex, state, wpos, reach=STATION_EYE_REACH)
                 yield from use_item_on(ex, state, wpos, "axolotl_bucket")
@@ -526,15 +544,12 @@ class AssistAxolotlHunt(_BiomeSkill):
         def at_empty_anchor(_kind, _cell):
             return (yield from release_bucket())
 
-        try:
-            axos = yield from search_entities(
-                ex, state, "axolotl", radius, f"半径 {radius} 格内未发现美西螈", "visible_entity:axolotl",
-                landmarks="lush_caves|axolotl", allow_excavate=True, select=local_axolotls,
-                at_empty_anchor=at_empty_anchor,
-            )
-        except EnvBlocked as exc:
-            if exc.missing_predicate != "visible_entity:axolotl" or not (axos := (yield from release_bucket())):
-                raise
+        axos = yield from search_entities(
+            ex, state, "axolotl", radius, f"半径 {radius} 格内未发现美西螈", "visible_entity:axolotl",
+            landmarks="|".join(AXOLOTL_LANDMARKS), allow_excavate=True, select=local_axolotls,
+            on_scan_miss=release_bucket, at_empty_anchor=at_empty_anchor, max_distance=AXOLOTL_HUNT_RADIUS,
+            strict_cave_entry=True,
+        )
         st = state.refresh_status(ex.client, max_age_s=0)
         axo = min(axos, key=lambda e: eye_to_point_dist(st, e["pos"]))
         if eye_to_point_dist(st, axo["pos"]) > radius:

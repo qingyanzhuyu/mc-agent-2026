@@ -18,6 +18,7 @@ from .iron_lava import (
 )
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare
 from .landmark_nav import SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, goto_known_landmark_or_biome, walk_to_landmark_anchor
+from .lava_expedition import can_depart_for_memo_lava, expedition_cooling, visit_memo_lava
 from .lava_mine_route import walk_recorded_lava_route
 from .lava_tunnel import LAVA_SCAN_RADIUS, LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
 from .mine_return import ensure_crafting_table_ready
@@ -43,7 +44,7 @@ _WINDOW_UNREACHABLE = {
     "out_of_reach", "out_of_range", "path_not_found", "cannot_interact", "not_loaded", "no_window", "stalled",
 }
 _PICKS = PICKAXE_ORDER[:2]
-_LAVA_RADIUS = 24
+_LAVA_RADIUS = 32
 _LAVA_LIMIT = 48
 _OBSIDIAN_RADIUS = 24
 _WATER_PREP_RADIUS = 12
@@ -752,6 +753,24 @@ def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried
     yield from _mine_nearby_obsidian(ex, state, goal_qty, "overworld", underground=True)
 
 
+def _cast_expedition(ex, state, goal_qty, sweep, tried):
+    if not state.count("water_bucket") or not _durable_pick(state):
+        return False
+    # Get portal stock while already at the lake. Do not invalidate an advancement
+    # run that safely brought back the smaller quantity its caller asked for.
+    target = max(10, goal_qty)
+
+    def cast(source):
+        before = state.count(OBSIDIAN)
+        yield from _cast_underground_obsidian(ex, state, target, sweep, source=source, tried=tried)
+        if (gain := state.count(OBSIDIAN) - before) > 0:
+            card_hit("C-1140", f"地下远征在 {source} 浇铸实收 {gain} 块，现持 {state.count(OBSIDIAN)}/{target}")
+        return state.count(OBSIDIAN) >= goal_qty
+
+    yield from visit_memo_lava(ex, state, cast, excluded=tried)
+    return state.count(OBSIDIAN) >= goal_qty
+
+
 def _return_to_cast_level(ex, state, y):
     """The dig endpoint can walk into the cleared cell to collect the drop."""
     here = _cell(_pos(state.st))
@@ -965,22 +984,30 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
         memo = memo_for(state)
         anchors = {entry.pos for entry in memo.query("lava_source", dimension=dimension)
                    if entry.block == "lava"}
-        anchors.update(p for p in memo.landmarks("lava_source", dimension=dimension) if p[1] >= SURFACE_LAVA_MIN_Y)
-        anchors.update(memo.landmarks("surface_lava", dimension=dimension))
-        for pos in sorted(anchors, key=lambda p: eye_to_block_dist(state.st, p)):
-            if pos in tried:
+        deep = (p for p in anchors if p[1] < SURFACE_LAVA_MIN_Y)
+        for pos in sorted(deep, key=lambda p: eye_to_block_dist(state.st, p)):
+            if (pos in tried or expedition_cooling(memo, pos)
+                    or not can_depart_for_memo_lava(ex, state, state.st)):
                 continue
-            if pos[1] < SURFACE_LAVA_MIN_Y:
-                if not (yield from walk_recorded_lava_route(
-                    ex, state, pos, on_waypoint=lambda pose: sweep.collect(ex, state, pose, excluded=(pos,)),
-                )):
-                    continue
-                card_hit("C-1077", "近处不够，沿矿道到台账地下岩浆点复核")
-                yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension, underground=True)
-                if state.count(OBSIDIAN) < goal_qty:
-                    yield from _cast_underground_obsidian(ex, state, goal_qty, sweep, source=pos, tried=tried)
-            elif (not _obsidian_underground(ex, state) and not _near(state.st, pos, radius=8)
-                  and not memo.is_blocked(pos, category="landmark", dimension=dimension)):
+            if not (yield from walk_recorded_lava_route(
+                ex, state, pos, on_waypoint=lambda pose: sweep.collect(ex, state, pose, excluded=(pos,)),
+            )):
+                continue
+            card_hit("C-1077", "近处不够，沿矿道到台账地下岩浆点复核")
+            yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension, underground=True)
+            if state.count(OBSIDIAN) < goal_qty:
+                yield from _cast_underground_obsidian(ex, state, goal_qty, sweep, source=pos, tried=tried)
+            if state.count(OBSIDIAN) >= goal_qty:
+                return
+        if (yield from _cast_expedition(ex, state, goal_qty, sweep, tried)):
+            return
+
+        surface = {p for p in anchors if p[1] >= SURFACE_LAVA_MIN_Y}
+        surface.update(p for p in memo.landmarks("lava_source", dimension=dimension) if p[1] >= SURFACE_LAVA_MIN_Y)
+        surface.update(memo.landmarks("surface_lava", dimension=dimension))
+        for pos in sorted(surface, key=lambda p: eye_to_block_dist(state.st, p)):
+            if (pos not in tried and not _obsidian_underground(ex, state) and not _near(state.st, pos, radius=8)
+                    and not memo.is_blocked(pos, category="landmark", dimension=dimension)):
                 yield from _ensure_cast_kit(ex, state)
                 if not (yield from _goto_obsidian_landmark(ex, state, ("lava_source", "surface_lava"), only_anchor=pos)):
                     continue

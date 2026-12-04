@@ -1094,6 +1094,71 @@ class TestEscapeWater(unittest.TestCase):
                 if "iron_pickaxe" in items:
                     self.assertEqual(world.st["held"]["name"], "iron_pickaxe")
 
+    def test_surface_cuts_a_frozen_roof_without_a_solid_floor(self) -> None:
+        for roof, items, held, expected_actions in (
+            (("ice",), {}, None, ["dig", "control"]),
+            (("ice", "snow"), {}, None, ["dig", "dig", "control"]),
+            (("packed_ice",), {"iron_pickaxe": 1}, None, ["equip", "dig", "control"]),
+            (("blue_ice", "packed_ice", "snow_block"), {"iron_pickaxe": 1}, {"name": "iron_pickaxe"},
+             ["dig", "dig", "dig", "control"]),
+        ):
+            with self.subTest(roof=roof):
+                blocks = _basin_blocks(fy=60, depth=6, radius=0)
+                cells = [(0, y, 0) for y in range(66, 66 + len(roof))]
+                blocks.update(zip(cells, roof))
+                world = EscapeWorld(pos=(0.5, 64.7, 0.5), blocks=blocks, items=items,
+                                    in_water=True, submerged=True, held=held)
+                world.st.update(on_ground=False, oxygen=12)
+
+                def after_dig(pos):
+                    cell = tuple(pos)
+                    if blocks[cell] == "ice":
+                        world.blocks[cell] = "water"  # The broken ice can leave water behind.
+
+                def surface(req):
+                    self.assertTrue(req.get("jump"))
+                    self.assertTrue(all(world.blocks.get(cell) in (None, "water") for cell in cells))
+                    y = 66 if roof[0] == "ice" else 65
+                    world.st.update(pos=[0.5, y + 0.5, 0.5], submerged=False)
+
+                world.on_dig, world.on_control = after_dig, surface
+                world.on_move = _unreachable_shore
+                ex, state = world.session()
+                skill = EmergencyEscape(intent="surface")
+
+                with patch.object(world, "dig", wraps=world.dig) as dig:
+                    drive(skill, ex, state)
+
+                self.assertEqual(skill.verify_done(state), "")
+                self.assertFalse(state.st["submerged"])
+                self.assertEqual(ex.acts, expected_actions)
+                self.assertEqual([tuple(call.args[0]) for call in dig.call_args_list], cells)
+                for material, call in zip(roof, dig.call_args_list):
+                    if material in ("packed_ice", "blue_ice"):
+                        self.assertEqual(call.kwargs["tool"], "hand")  # Keep the equipped pick.
+
+    def test_frozen_roof_respects_tool_oxygen_and_dig_safety(self) -> None:
+        for roof, upper, held, oxygen, protected in (
+            ("packed_ice", (), None, 20, None),
+            ("blue_ice", (), {"name": "iron_pickaxe"}, 11, None),
+            ("ice", ("packed_ice",), None, 20, None),  # Do not start a shaft that needs a missing pick.
+            ("ice", ("gravel",), None, 20, None),
+            ("ice", ("snow",), None, 20, (0, 67, 0)),
+            ("ice", ("ice", "ice", "snow_block"), None, 20, None),  # Beyond the three-cut budget.
+        ):
+            with self.subTest(roof=roof, upper=upper, oxygen=oxygen, protected=protected):
+                blocks = _covered_basin(roof, open_above=True)
+                blocks.update({(0, y, 0): material for y, material in enumerate(upper, 67)})
+                world = EscapeWorld(blocks=blocks, in_water=True, submerged=True, held=held)
+                world.st["oxygen"] = oxygen
+                ex, state = world.session()
+
+                with patch("mcagent.skills.escape.is_protected_cell", side_effect=lambda cell: cell == protected):
+                    with self.assertRaisesRegex(Replan, _NO_COVERED_EXIT):
+                        drive(EmergencyEscape(intent="surface"), ex, state)
+
+                self.assertEqual(ex.acts, [])
+
     def test_surface_never_digs_protected_natural_roof(self) -> None:
         for roof in ("andesite", "dirt"):
             with self.subTest(roof=roof):

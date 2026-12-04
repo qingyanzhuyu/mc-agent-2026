@@ -4,31 +4,36 @@ from __future__ import annotations
 import math
 from collections import Counter
 from dataclasses import dataclass
-from time import sleep
+from time import monotonic, sleep
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, failure, rec
 from .batch_dig import FAST_DIG_REACH
-from .camp_plan import is_protected_cell
+from .camp_plan import full_without_pickup_stack, is_protected_cell
+from .combat_control import check_interrupted, check_preempted, dry_combat_stance, entity_dead, hostile_near
+from .combat_materials import carried_sword
 from .encounter import _completed, _retreat_clear
 from .field import (
     LocalMoveMiss, _cell, _drop_landing, _grounded, _observed_block, _standable_cell, collect_drops,
     equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
 from .food_forage import _dig_forage
-from .items import AIR, STONE_OR_BETTER_PICKS, bare
+from .items import AIR, PASSABLE_COVER, STONE_OR_BETTER_PICKS, bare, best_axe
 from .landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome
 from .mine_return import _table_route_columns, is_underground_in_mine
 from .nav import NavRouteBlocked, overlaps_player_aabb
 from .night_shelter import _bury_full, _can_dig_cell, _dry_shore_route, safe_for_night_work, shelter_at_stance
 from .recipes import RECIPES, craft_recipe
 from .registry import register
-from .sightline import STATION_EYE_REACH, can_reach_block
+from .sightline import (
+    ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos, point3, ray_clear_to_point,
+)
 from .voxel_cache import track_local_mutation
 from .windows import (
     _receipt_inventory_full, apply_window_ops, take_container_item, window_amount, window_section, window_view,
 )
+from .world_memo import memo_for
 from .workstations import find_known_station, reclaim_field_station, record_placed_station
 
 
@@ -39,6 +44,12 @@ _NEAR_RADIUS = 8
 _NEAR_LIMIT = 5
 _REACH = STATION_EYE_REACH
 _CANE_RADIUS = 24
+_COW_RADIUS = 12
+_COW_SCAN_RADIUS = _COW_RADIUS + 8  # Check for hostiles at both ends of the approach.
+_COW_SIGHTING_S = 15.0
+_COW_SCAN_TYPES = ("cow", "hostile")
+_STOP_ON_HARM = ("hurt", "death")
+_COW_ATTACK_MISSES = frozenset({"not_found", "no_such_entity", "out_of_reach", "blocked_by_wall"})
 _BOOK_LANDMARKS = ("village", "trial_chambers")
 _ENCHANTABLE = frozenset({"bow", "crossbow", "fishing_rod", "trident", "mace"})
 _GEAR_SUFFIXES = ("_sword", "_pickaxe", "_axe", "_shovel", "_hoe", "_helmet", "_chestplate", "_leggings", "_boots")
@@ -603,20 +614,31 @@ def _approach_cane(ex, state, status, pos):
     return False
 
 
-def _harvest_sugar_cane_for_book(ex, state, needed_cane=3):
-    """Cut observed upper stalks first and collect only along confirmed dry ground."""
-    if not state.count("leather") or state.count("sugar_cane") >= needed_cane:
-        return
-    scan = scan_blocks(ex, state, ("sugar_cane",), radius=_CANE_RADIUS, limit=12, verify=False)
-    if not scan["ready"]:
-        raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描甘蔗")
-
+def _collect_dry_book_drops(ex, state, item, short, *, radius):
     def walk_to_drop(drop):
         st = _site_state(ex, state)
         dest = drop if _standable_cell(ex, drop) else _drop_landing(ex, drop, names=None, dimension=st["dimension"])
         if dest is not None:
-            yield from _move_on_dry_shore(ex, state, st, dest, max_distance=4, require_move=True)
+            yield from _move_on_dry_shore(ex, state, st, dest, max_distance=radius, require_move=True)
 
+    drops = scan_entities(ex, state, "item", radius=radius)
+    if not drops["ready"]:
+        raise Replan(f"世界实体加载尚未就绪（not_ready），暂无法拾取 {item}")
+    yield from collect_drops(
+        ex, state, item, count=short, radius=radius, max_targets=3, observed=drops["entities"], walk_to_drop=walk_to_drop,
+    )
+
+
+def _harvest_sugar_cane_for_book(ex, state, needed_cane=3, *, anchors=()):
+    """Cut observed upper stalks first and collect only along confirmed dry ground."""
+    if state.count("sugar_cane") >= needed_cane:
+        return
+    scan = scan_blocks(ex, state, ("sugar_cane",), radius=_CANE_RADIUS, limit=12, verify=False)
+    if not scan["ready"]:
+        raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描甘蔗")
+    if anchors and not scan["blocks"]:
+        # A fresh, empty scan invalidates the in-range anchors, not unseen shores.
+        memo_for(state).forget_landmarks(("sugar_cane",), set(anchors), dimension=scan["dimension"])
     for block in sorted(scan["blocks"], key=lambda row: -row["pos"][1]):
         short = needed_cane - state.count("sugar_cane")
         if short <= 0:
@@ -627,6 +649,8 @@ def _harvest_sugar_cane_for_book(ex, state, needed_cane=3):
         if bare(_observed_block(ex, pos, force=True).get("name")) != "sugar_cane":
             continue
         card_hit("C-897", "从已确认的干岸采甘蔗补书，不让挖掘追拾掉落物")
+        if anchors:
+            card_hit("C-1021", "从台账中已观察的干岸补齐附魔用甘蔗")
         if not (yield from _dig_forage(ex, list(pos), collect=False)):
             continue
         # Wait out the pickup delay without letting /dig pathfind to a wet drop.
@@ -636,12 +660,7 @@ def _harvest_sugar_cane_for_book(ex, state, needed_cane=3):
         short = needed_cane - state.count("sugar_cane")
         if short <= 0:
             return
-        drops = scan_entities(ex, state, "item", radius=4)
-        if not drops["ready"]:
-            raise Replan("世界实体加载尚未就绪（not_ready），暂无法拾取甘蔗")
-        yield from collect_drops(
-            ex, state, "sugar_cane", count=short, max_targets=3, observed=drops["entities"], walk_to_drop=walk_to_drop,
-        )
+        yield from _collect_dry_book_drops(ex, state, "sugar_cane", short, radius=4)
 
 
 def acquire_books_without_sugarcane(ex, state, needed=1, memo_nav=True):
@@ -699,6 +718,166 @@ def _enchant_crafts(state, item, *, make_station=True):
 
 def _can_supply_table(state):
     return state.count(_STATION) >= 1 or (state.count("diamond") >= 2 and state.count("obsidian") >= 4)
+
+
+def enchant_book_material_needs(state) -> tuple[int, int]:
+    """Missing leather and cane, after accounting for the existing enchant recipe and stock."""
+    if _enchanted_in_bag(state.inventory):
+        return 0, 0
+    table_needed = find_known_station(None, state, _STATION, max_dist=16.0, verify=False) is None
+    plan = _enchant_crafts(state, _enchant_input(state) or "book", make_station=table_needed)
+    missing = dict(plan.missing)
+    return missing.get("leather", 0), missing.get("sugar_cane", 0)
+
+
+def _cow_position(row, origin):
+    if (type(row.get("id")) is not int or bare(row.get("name") or row.get("type")) != "cow"
+            or entity_dead(row) or row.get("baby") is True or row.get("is_baby") is True):
+        return None
+    try:
+        pos = point3(row.get("pos"))
+    except Replan:
+        return None
+    if abs(pos[1] - origin[1]) <= 2 and math.dist(origin, pos) <= _COW_RADIUS:
+        return pos
+    return None
+
+
+def _seen_cows(state, origin):
+    scope = state.world_scope()
+    scans = state.recent_entity_observations(after=monotonic() - _COW_SIGHTING_S)
+    covered = []
+    seen = set()
+    candidates = []
+
+    def add(rows):
+        for row in rows:
+            eid = row["id"]
+            if eid not in seen and (pos := _cow_position(row, origin)) is not None and not any(
+                math.dist(pos, scan.origin) <= scan.radius for scan in covered
+            ):
+                candidates.append((math.dist(origin, pos), eid))
+            seen.add(eid)
+
+    for scan in scans:
+        add(scan.rows)
+        if not scan.types or scan.types.intersection(("cow", "passive")):
+            covered.append(scan)
+    add(memo_for(state).recent_objective_entities(scope, max_age_s=_COW_SIGHTING_S))
+    return tuple(eid for _, eid in sorted(candidates))
+
+
+def _seen_cane(state, origin):
+    dim = state.world_scope()[0]
+    return tuple(cell for cell in memo_for(state).landmarks("sugar_cane", dimension=dim)
+                 if math.dist(origin, block_center(cell)) <= _CANE_RADIUS)
+
+
+def enchant_book_material_evidence(state) -> tuple[str, ...]:
+    """Local sightings for missing book ingredients; planner may rank but not act on them."""
+    st = state.snapshot()
+    if not st.get("pos") or state.world_scope()[0] != "overworld":
+        return ()
+    leather, cane = enchant_book_material_needs(state)
+    origin = st["pos"]
+    return tuple(item for item, available in (
+        ("leather", leather and not full_without_pickup_stack(state, ("leather",)) and _seen_cows(state, origin)),
+        ("sugar_cane", cane and not full_without_pickup_stack(state, ("sugar_cane",)) and _seen_cane(state, origin)),
+    ) if available)
+
+
+def _harvest_cow_leather(ex, state, candidates, needed):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    origin = state.pos
+    for eid in candidates[:3]:
+        hit = False
+        for _ in range(4):
+            scan = scan_entities(ex, state, _COW_SCAN_TYPES, radius=_COW_SCAN_RADIUS)
+            st = _site_state(ex, state)
+            check_preempted(ex, state, epoch)
+            if not scan["ready"] or state.world_scope() != scope or not dry_combat_stance(st) or hostile_near(st):
+                raise Replan("收集附魔材料时世界、站位或近敌状态已变化")
+            target = next((row for row in scan["entities"] if row["id"] == eid), None)
+            if target is None or (pos := _cow_position(target, origin)) is None:
+                break
+            if hostile_near(st, scan["entities"], st["pos"], pos):
+                break
+            eye = eye_pos(st)
+            aim = (pos[0], pos[1] + 0.8, pos[2])
+            if (math.dist(st["pos"], pos) > 3 or math.dist(eye, aim) > ENTITY_EYE_REACH
+                    or not ray_clear_to_point(ex, eye, aim, passable=AIR | PASSABLE_COVER, reject_waterlogged=True)):
+                if not (yield from _move_on_dry_shore(ex, state, st, pos, max_distance=_COW_RADIUS)):
+                    break
+                continue
+            if ((weapon := carried_sword(state) or best_axe(state))
+                    and bare((state.inventory.get("held") or {}).get("name")) != weapon):
+                yield from equip_item(ex, state, weapon)
+                continue  # Equipping yielded; the cow must still be in reach on the next step.
+            card_hit("C-1021", "复核已观察成年牛的干地近接，从原地攻击补附魔用皮革")
+            try:
+                result = ex.attack(eid, timeout_ms=4500, max_hits=5, chase=False, stop_on=_STOP_ON_HARM)
+            except Replan as exc:
+                code, extra = failure(exc)
+                if code not in _COW_ATTACK_MISSES or extra.get("interrupted_by") or "抢占" in str(exc):
+                    raise
+                yield rec("attack", entity_id=eid, error_code=code)
+                break
+            yield rec("attack", result, entity_id=eid)
+            check_interrupted(result)
+            killed = result.get("killed") is True
+            hit |= killed or (result.get("hits") or 0) > 0
+            if killed or not result.get("hits"):
+                break
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        if hit and (short := needed - state.count("leather")) > 0:
+            yield from _collect_dry_book_drops(ex, state, "leather", short, radius=6)
+        if state.count("leather") >= needed:
+            return
+
+
+@register
+class GatherEnchantBookMaterial(Skill):
+    name = "gather_enchant_book_material"
+    description = "只从附近已观察的成年牛或干岸甘蔗收集缺少的附魔用书材料"
+    goal = "acq:enchant_book_material"
+
+    @classmethod
+    def blocked(cls, state):
+        st = state.snapshot()
+        if (state.world_scope()[0] != "overworld" or not st.get("pos") or st.get("ready") is False
+                or st.get("alive") is False or st.get("on_ground") is not True
+                or not dry_combat_stance(st) or hostile_near(st)):
+            return "需要主世界安全干燥的落地站位"
+        if not any(enchant_book_material_needs(state)):
+            return "附魔用书不缺皮革或甘蔗"
+        if not enchant_book_material_evidence(state):
+            return "没有附近可收集的已观察成年牛或甘蔗"
+        return ""
+
+    def run(self, ex, state):
+        state.invalidate_inventory()
+        state.refresh_inventory(ex.client)
+        _site_state(ex, state)
+        if reason := self.blocked(state):
+            raise Replan(reason)
+        stock = state.count("leather"), state.count("sugar_cane")
+        leather, _ = enchant_book_material_needs(state)
+        if leather and not full_without_pickup_stack(state, ("leather",)):
+            cows = _seen_cows(state, state.pos)
+            if cows:
+                yield from _harvest_cow_leather(ex, state, cows, stock[0] + leather)
+        _, cane = enchant_book_material_needs(state)
+        if cane and not full_without_pickup_stack(state, ("sugar_cane",)):
+            anchors = _seen_cane(state, state.pos)
+            if anchors:
+                yield from _harvest_sugar_cane_for_book(
+                    ex, state, needed_cane=state.count("sugar_cane") + cane, anchors=anchors,
+                )
+        if (state.count("leather"), state.count("sugar_cane")) == stock:
+            raise EnvBlocked("已观察的牛或甘蔗未能安全收集入包",
+                             missing_predicate="enchant_book_material:reachable",
+                             searched_volume="12 格内成年牛及 24 格内干岸甘蔗", wake_on="chunk_moved")
 
 
 @register

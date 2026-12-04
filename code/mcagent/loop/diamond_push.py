@@ -7,7 +7,8 @@ import math
 from ..cardhit import card_hit
 from ..runtime import Replan, is_night_shelter_window
 from ..skills.archaeology_sniffer import ARCHAEOLOGY_LANDMARKS
-from ..skills.axolotl_hunt import axolotl_hunt_blocked
+from ..skills.axolotl_hunt import axolotl_capture_blocked, axolotl_hunt_blocked
+from ..skills.deep_dark import AVOID_GOAL, GOALS as DEEP_DARK_GOALS, deep_dark_target_blocked
 from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_armor_equipped, diamond_gear_inputs_ready, diamond_night_site,
 )
@@ -16,7 +17,7 @@ from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
 from ..skills.night_shelter import covered_landmark_mine, is_night_pickaxe_window, safe_for_night_work
 from ..skills.pick_budget import (
-    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count,
+    IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count, iron_pick_entries,
     iron_pick_replacement_due, iron_pick_reserve, iron_pick_status, total_iron_pick_durability,
 )
 from ..skills.recipes import RECIPES
@@ -26,10 +27,10 @@ from ..skills.survival_farm import _FEEDS, breeding_flock_anchor
 from ..skills.survival_fish import FISH_WATER_RADIUS, cached_cast_water_seen
 from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
-    TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS, SummonIronGolem,
+    TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, TAMING_RADIUS, BiomeQuickAction, CatchAquaticMob, SummonIronGolem,
     fishing_bucket_ready, fishing_stance_safe, live_fish, observed_taming_target,
 )
-from ..skills.t3_biomes import SilkTouchBeeNest
+from ..skills.t3_biomes import KillNearSculkCatalyst, SilkTouchBeeNest
 from .subgoals import tool_ready
 
 DIAMOND_DEFERRED_GOALS = frozenset({
@@ -73,16 +74,14 @@ IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "lava_
 _ANIMAL_TARGETS = {
     "brush_armadillo": ("armadillo",),
     "tadpole_in_a_bucket": ("tadpole",),
-    "axolotl_in_a_bucket": ("axolotl",),
-    "kill_axolotl_target": ("axolotl",),
     "ride_a_boat_with_a_goat": ("goat",),
     "spyglass_at_parrot": ("parrot",),
     "leash_all_frog_variants": ("frog", "tadpole"),
     "tame_an_animal": TAMING_ENTITY_TYPES,
     "breed_an_animal": tuple(_FEEDS),
 }
-EXACT_SIDE_TARGET_GOALS = frozenset((*_ANIMAL_TARGETS, "heart_transplanter"))
-_SURFACE_GOALS = (frozenset(_ANIMAL_TARGETS) - {"axolotl_in_a_bucket", "kill_axolotl_target"}) | HIVE_GOALS | {
+EXACT_SIDE_TARGET_GOALS = frozenset((*_ANIMAL_TARGETS, "axolotl_in_a_bucket", "kill_axolotl_target", "heart_transplanter"))
+_SURFACE_GOALS = frozenset(_ANIMAL_TARGETS) | HIVE_GOALS | {
     "heart_transplanter", "plant_seed",
 }
 _SURFACE_LANDMARKS = frozenset({
@@ -97,7 +96,6 @@ _UNDERGROUND_LANDMARKS = frozenset({
 _OCEAN_SURFACE_Y = 63
 SIDE_TRIP_MAX_S = 600.0
 SIDE_TRIP_COOLDOWN_S = 1800.0
-SIDE_TRIP_SURVEY_BUDGET_S = 120.0
 
 
 def diamond_milestone_reached(state, completed_advs):
@@ -360,6 +358,15 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
         if reason and memo.has_landmark("lush_caves", dimension=state.world_scope()[0]):
             card_hit("C-906", f"战略暂缓协助美西螈：{reason}")
         return reason
+    if gid == "axolotl_in_a_bucket":
+        radius = goal.args_dict.get("radius", CatchAquaticMob.params["radius"].default)
+        return axolotl_capture_blocked(state, status, memo, radius, require_anchor=True)
+    if gid in DEEP_DARK_GOALS:
+        if gid == AVOID_GOAL:
+            radius = goal.args_dict.get("radius", BiomeQuickAction.params["radius"].default)
+            return deep_dark_target_blocked(state, status, memo, gid, radius, require_anchor=True)
+        radius = goal.args_dict.get("radius", KillNearSculkCatalyst.params["radius"].default)
+        return KillNearSculkCatalyst.blocked(state, status=status, memo=memo, radius=radius, require_anchor=True)
     if gid == "prep_ominous_bottle":
         from .objective_opportunities import local_opportunity_reason
 
@@ -499,11 +506,21 @@ def diamond_armor_is_optional(state, completed_advs) -> bool:
             and not state.count("netherite_upgrade_smithing_template"))
 
 
+def diamond_stock_quota(state, completed_advs) -> int | None:
+    """Held diamond budget for scoring and replacing a worn primary pick."""
+    if not diamond_armor_is_optional(state, completed_advs):
+        return None
+    primary = max(
+        (300 if left is None else left for name, _, left in iron_pick_entries(state) if name == "diamond_pickaxe"),
+        default=0,  # Owned but no usable pick entry (exhausted).
+    )
+    return (0 if "minecraft:story/enchant_item" in completed_advs else 2) + (3 if primary < 300 else 0)
+
+
 def diamond_push_ready(state, is_day):
     if not _diamond_push_context_ready(state, is_day):
         return False
-    if (diamond_armor_is_optional(state, state.completed_advancements)
-            and not state.is_in_sealed_shelter()):
+    if diamond_armor_is_optional(state, state.completed_advancements) and not state.is_in_sealed_shelter():
         # Open mine work and field crafting should go through the scoring queue.
         # Sealed shelters retain their separate safe in-place work and exit restrictions.
         if next_diamond_armor(state) is not None:
@@ -552,9 +569,10 @@ def next_core_gear_upgrade(state, completed_advs) -> tuple[str, dict, str, str |
     shiny_done = _SHINY_GEAR in completed_advs or any(_already_has_gear(item, state) for item in DIAMOND_ARMOR_ORDER)
     boots = "diamond_boots"
     if not diamond_armor_equipped(boots, state) and (
-        _already_has_gear(boots, state) or diamond_gear_inputs_ready(boots, state)
+        _already_has_gear(boots, state)
+        or (not diamond_armor_is_optional(state, completed_advs) and diamond_gear_inputs_ready(boots, state))
     ):
-        return "craft_diamond_gear", {"item": boots}, "优先制作并穿戴钻石靴", None if shiny_done else "shiny_gear"
+        return "craft_diamond_gear", {"item": boots}, "优先取得并穿戴钻石靴", None if shiny_done else "shiny_gear"
     armor_earned = iron_armor_earned(state, completed_advs)
     if upgrade := iron_armor_upgrade(state, earned=armor_earned):
         return upgrade

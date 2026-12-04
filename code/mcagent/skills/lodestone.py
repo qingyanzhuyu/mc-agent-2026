@@ -21,9 +21,10 @@ from .furnace_lease import (
 )
 from .interaction import use_item_on
 from .items import bare
-from .mine_return import ensure_crafting_table_ready
-from .recipes import RECIPES, _ingredient_items, craft_recipe, crafting_table_unavailable
+from .mine_return import _PLANK_INPUTS, ensure_crafting_table_ready
+from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, crafting_table_unavailable
 from .registry import register
+from .sightline import eye_to_block_dist
 from .windows import (
     apply_window_ops, is_storage_window, take_container_item, window_amount, window_section, window_view,
 )
@@ -42,6 +43,58 @@ _STONECUTTER_INPUTS = ("stone_bricks", "stone")
 _CRAFTABLE = {_COMPASS, _STONE, _CHISELED, "stone_brick_slab", "stone_bricks"}
 _FURNACE_COBBLE = 8
 _FUEL_PLANKS = tuple(dict.fromkeys(LOG_TO_PLANK_FUEL.values()))
+_TABLE = "crafting_table"
+
+
+def _known_nearby(state, item):
+    dim = state.world_scope()[0]
+    memo = memo_for(state)
+    try:
+        return any(eye_to_block_dist(state.st, pos) <= 8
+                   and not memo.is_blocked(pos, dimension=dim, category="station")
+                   and (item != _TABLE or not craft_table_cooling(state, pos))
+                   for pos in memo.stations(item, dimension=dim))
+    except Replan:
+        return False
+
+
+def _table_wood(state):
+    """Reserve the matching plank stock that the local table builder would use."""
+    for plank in _PLANK_INPUTS:
+        if state.count(plank) >= 4:
+            return {plank: 4}
+    for plank, inputs in _PLANK_INPUTS.items():
+        present = state.count(plank)
+        batches = math.ceil((4 - present) / RECIPES[plank].output)
+        wood = {plank: present} if present else {}
+        for item in inputs:
+            if take := min(batches, state.count(item)):
+                wood[item] = take
+                batches -= take
+            if not batches:
+                return wood
+    return None
+
+
+@dataclass(frozen=True)
+class _AfterTable:
+    state: object
+    wood: dict[str, int]
+
+    def count(self, item):
+        stock = self.state.count(item)
+        # The server can choose any eligible plank stack for the table.
+        if stock >= 4 and item in _PLANK_INPUTS:
+            return stock - 4
+        return stock - self.wood.get(item, 0)
+
+
+def _table_ingredients(state, compass, placed):
+    if (not compass.steps and (placed or state.count(_STONE))) or _known_nearby(state, _TABLE):
+        return (), None
+    if not state.count(_TABLE) and (wood := _table_wood(state)) is not None:
+        return tuple((item, n, "consume") for item, n in wood.items()), wood
+    return ((_TABLE, 1, "borrow"),), None
 
 
 def _remaining_iron_for_lodestone(state) -> int:
@@ -237,7 +290,7 @@ def _can_make_furnace(state, count):
     return state.count("cobblestone") >= count + _FURNACE_COBBLE
 
 
-def _stone_supply(state, fallback, *, nearby_cutter=False):
+def _stone_supply(state, fallback, *, nearby_cutter=False, after_table=None, min_logs=2):
     """Return (cobblestone to fire, fuel, cutter route, craft cutter), or no feasible route."""
     if not fallback.missing:
         return None
@@ -260,8 +313,10 @@ def _stone_supply(state, fallback, *, nearby_cutter=False):
     for count, cut, make_cutter in options:
         if count == 0:
             return count, None, cut, make_cutter
-        if state.count("cobblestone") >= count and (fuel := _stone_fuel(state, count)):
-            return count, fuel, cut, make_cutter
+        if state.count("cobblestone") >= count:
+            fuel = _stone_fuel(after_table or state, count, min_logs=min_logs)
+            if fuel is not None:
+                return count, fuel, cut, make_cutter
     return None
 
 
@@ -396,6 +451,18 @@ def _attune(ex, state, pos):
     yield rec("lodestone_advancement_evidence", None, advancement_confirmed=confirmed)
 
 
+def _ready_table(ex, state, niche, *, existing_only=False):
+    def on_placed(_pos):
+        if not held_table:
+            card_hit("C-1014", "以随身木料制备磁石所需工作台")
+        card_hit("C-1014", "在可保留退路的近场放置随身工作台")
+
+    held_table = state.count(_TABLE) > 0
+    return (yield from ensure_crafting_table_ready(
+        ex, state, local_only=True, placement_pos=niche, existing_only=existing_only, on_placed=on_placed,
+    ))
+
+
 @register
 class AttuneLodestone(Skill):
     name = "attune_lodestone"
@@ -407,23 +474,48 @@ class AttuneLodestone(Skill):
     def blocked(cls, state):
         if _bound_count(state.inventory):
             return ""
-        if _craft_plan(state, {_COMPASS: 1}, _CRAFTABLE).missing:
+        compass = _craft_plan(state, {_COMPASS: 1}, _CRAFTABLE)
+        if compass.missing:
             return "缺普通指南针，或缺制作它的 4 铁锭与 1 红石粉"
+        placed = _known_nearby(state, _STONE)
+        table, wood = _table_ingredients(state, compass, placed)
+        if table and wood is None and not state.count(_TABLE):
+            card_hit("C-1014", "无近场工作台且木料不足，暂缓派发")
+            return "缺可用工作台，或缺造台所需的 4 同种木板或 1 原木"
+        if wood and not placed:
+            plan = _craft_plan(state, {_COMPASS: 1, _STONE: 1}, _CRAFTABLE)
+            if (_stone_supply(state, plan) is not None
+                    and _stone_supply(state, plan, after_table=_AfterTable(state, wood)) is None):
+                card_hit("C-1014", "扣除造台木料后烧石燃料不足，暂缓派发")
+                return "造台后烧石燃料不足"
         return ""
 
     @classmethod
     def materials_ready(cls, state):
+        if _bound_count(state.inventory):
+            return True
+        if cls.blocked(state):
+            return False
+        if _known_nearby(state, _STONE):
+            return True
         plan = _craft_plan(state, {_COMPASS: 1, _STONE: 1}, _CRAFTABLE)
-        return not cls.blocked(state) and (not plan.missing or _stone_supply(state, plan) is not None)
+        return not plan.missing or _stone_supply(state, plan) is not None
 
     @classmethod
     def material_plan(cls, args, state) -> tuple[tuple[str, int, str], ...]:
-        if _bound_count(state.inventory) or cls.blocked(state):
+        if _bound_count(state.inventory):
             return ()
+        compass = _craft_plan(state, {_COMPASS: 1}, _CRAFTABLE)
+        if compass.missing:
+            return ()
+        placed = _known_nearby(state, _STONE)
+        table, wood = _table_ingredients(state, compass, placed)
+        if placed:
+            return (*compass.consumed, *table)
         fallback = _craft_plan(state, {_COMPASS: 1, _STONE: 1}, _CRAFTABLE)
         if not fallback.missing:
-            return fallback.consumed
-        supply = _stone_supply(state, fallback)
+            return (*fallback.consumed, *table)
+        supply = _stone_supply(state, fallback, after_table=_AfterTable(state, wood) if wood else None)
         if supply is not None:
             count, fuel, cut, make_cutter = supply
             cobble_cost = count
@@ -431,12 +523,11 @@ class AttuneLodestone(Skill):
                 # Budget for a portable furnace if the local search doesn't find an empty one.
                 cobble_cost += _FURNACE_COBBLE
             if not cut:
-                return (*fallback.consumed, ("cobblestone", cobble_cost, "consume"),
+                return (*fallback.consumed, *table, ("cobblestone", cobble_cost, "consume"),
                         *((item, qty, "consume") for item, qty in fuel.materials))
-            compass_consumed = _craft_plan(state, {_COMPASS: 1}, _CRAFTABLE).consumed
             counts: Counter[str] = Counter()
             modes: dict[str, str] = {}
-            for item, qty, mode in compass_consumed:
+            for item, qty, mode in (*compass.consumed, *table):
                 counts[item] += qty
                 modes[item] = mode
             counts["iron_ingot"] += 1 + make_cutter
@@ -465,7 +556,7 @@ class AttuneLodestone(Skill):
             if not make_cutter:
                 plan.append((_STONECUTTER, 1, "borrow"))
             return tuple(plan)
-        return _craft_plan(state, {_COMPASS: 1}, _CRAFTABLE).consumed
+        return (*compass.consumed, *table)
 
     def run(self, ex, state):
         if _completed(ex, _ADVANCEMENT):
@@ -475,34 +566,53 @@ class AttuneLodestone(Skill):
         if _bound_count(inventory):
             yield rec("lodestone_binding_evidence", None, variant_confirmed=True, advancement_confirmed=False)
             return
-        if reason := self.blocked(state):
-            raise Replan(reason)
+        if _craft_plan(state, {_COMPASS: 1}, _CRAFTABLE).missing:
+            raise Replan("缺普通指南针，或缺制作它的 4 铁锭与 1 红石粉")
         pos = yield from _find_stone(ex, state)
         niche = None
         if pos is None and _can_use_stonecutter_materials(state):
-            yield from cut_chiseled_bricks_at_stonecutter(ex, state, needed=_CHISELED_NEEDED)
+            try:
+                _, niche = yield from _require_placement_sites(ex, state)
+            except EnvBlocked:
+                card_hit("C-1014", "开始制备前无承重放置格及退路，挂起至换区块")
+                raise
+            yield from cut_chiseled_bricks_at_stonecutter(ex, state, needed=_CHISELED_NEEDED, niche=niche)
         requirements = {_COMPASS: 1}
         if pos is None:
             requirements[_STONE] = 1
+        table_pos = None
         if pos is None and (fallback := _craft_plan(state, requirements, _CRAFTABLE)).missing:
             candidates = ()
             if not state.count(_STONECUTTER) and _remaining_iron_for_lodestone(state) >= 1 and state.count("cobblestone"):
                 candidates = _nearby_blocks(ex, state, (_STONECUTTER,))
-            if (supply := _stone_supply(state, fallback, nearby_cutter=bool(candidates))) is not None:
-                count, _, cut, make_cutter = supply
+            if _stone_supply(state, fallback, nearby_cutter=bool(candidates)) is not None:
                 try:
-                    _, niche = yield from _require_placement_sites(ex, state)
+                    _, niche = yield from _require_placement_sites(ex, state, preferred=niche)
                 except EnvBlocked:
                     card_hit("C-1043", "制备磁石前无安全放置格，挂起至换区块")
                     raise
-                table_pos = yield from ensure_crafting_table_ready(ex, state, local_only=True, placement_pos=niche)
-                if table_pos is None:
-                    raise crafting_table_unavailable()
+                wood = _table_wood(state) if not state.count(_TABLE) else None
+                existing_only = wood is not None and _stone_supply(
+                    state, fallback, nearby_cutter=bool(candidates), after_table=_AfterTable(state, wood),
+                ) is None
+                table_pos = yield from _ready_table(ex, state, niche, existing_only=existing_only)
+                if table_pos is None and not existing_only:
+                    raise crafting_table_unavailable(supplies_can_wake=True)
+                # Replan the fuel against the actual inventory after local table setup.
+                supply = None if table_pos is None else _stone_supply(
+                    state, fallback, nearby_cutter=bool(candidates), min_logs=1,
+                )
+                if supply is None:
+                    if table_pos is None:
+                        card_hit("C-1014", "扣除造台木料后烧石燃料不足，未消耗木料造台")
+                    else:
+                        card_hit("C-1014", "工作台就绪后复核剩余燃料不足")
+                    raise EnvBlocked("没有可兼顾工作台与烧石燃料的备料方案",
+                                     missing_predicate="station_ready:lodestone",
+                                     searched_volume="扣除工作台耗材后的背包燃料",
+                                     wake_on="cell_or_inventory_changed")
+                count, fuel, cut, make_cutter = supply
                 if count:
-                    # The workbench may have spent planks or converted a log since the preflight.
-                    fuel = _stone_fuel(state, count, min_logs=1)
-                    if fuel is None:
-                        raise Replan(f"备好工作台后，背包燃料不足以烧制 {count} 块石头")
                     if state.count(fuel.item) < fuel.count:
                         yield from craft_recipe(ex, state, fuel.item, goal_qty=fuel.count)
                         card_hit("C-909", "将原木拆成足量木板供临时烧石")
@@ -520,7 +630,14 @@ class AttuneLodestone(Skill):
                              searched_volume="半径 8 格 5 个磁石和 5 个容器候选及四邻落点", wake_on="chunk_moved")
         if pos is None and prepare.steps:
             _, niche = yield from _require_placement_sites(ex, state, preferred=niche)
-        yield from prepare.run(ex, state)
+        if prepare.steps and table_pos is None:
+            table_pos = yield from _ready_table(ex, state, niche)
+            if table_pos is None:
+                raise crafting_table_unavailable(supplies_can_wake=True)
+            for item, qty in prepare.steps:
+                yield from craft_recipe(ex, state, item, goal_qty=qty, table_pos=table_pos)
+        else:
+            yield from prepare.run(ex, state)
         # 合成工作台可能改变站位，先重扫，再选新落点。
         if pos is not None and prepare.steps:
             reused = _nearby_blocks(ex, state, (_STONE,))
@@ -534,4 +651,5 @@ class AttuneLodestone(Skill):
                 card_hit("C-1043", "制备后复查无安全放置格，挂起至换区块")
                 raise
             pos = yield from _place_checked(ex, state, _STONE, sites[0])
+        memo_for(state).record_station(_STONE, pos, dimension=state.world_scope()[0])
         yield from _attune(ex, state, pos)

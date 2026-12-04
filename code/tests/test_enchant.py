@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import unittest
 from math import dist
+from time import monotonic
 
 from mcagent.client import ApiError
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.enchant import EnchantItem, _option
+from mcagent.skills.enchant import EnchantItem, GatherEnchantBookMaterial, _option, enchant_book_material_evidence
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -280,6 +281,115 @@ class EnchantTests(unittest.TestCase):
                     self.assertEqual(steps[-1]["reason"], "reclaim_station")
                     self.assertEqual(state.count("enchanting_table"), 1)
                 world.assert_exhausted()
+
+    def test_observed_cow_and_cane_supply_one_enchant_without_exploring(self):
+        gear = "diamond_pickaxe"
+        world = EnchantWorld(items={gear: 1, "diamond": 2, "obsidian": 4, "lapis_lazuli": 1},
+                             at_table=False, xp=1)
+        world.blocks.update({(x, 63, z): "stone" for x in range(4, 13) for z in range(-2, 4)})
+        cow = {"id": 8, "name": "cow", "type": "passive", "pos": [7.5, 64, 0.5]}
+        drop = {"id": 9, "type": "item", "item": "leatherx1", "pos": [7.5, 64, 1.5]}
+        stalk = [(9, y, 0) for y in range(64, 68)]
+        world.blocks.update(dict.fromkeys(stalk, "sugar_cane"))
+        table = (7, 64, 3)
+        world.blocks[table] = "crafting_table"
+        ex, state = world.session()
+        gather = GatherEnchantBookMaterial()
+        self.assertFalse(gather.can_start(state))
+        self.assertEqual(enchant_book_material_evidence(state), ())
+        state.record_entity_observation(state.world_scope(), monotonic(), state.pos, 12, ("cow",), [cow])
+        memo_for(state).record_landmark("sugar_cane", stalk[0], dimension="overworld")
+        self.assertCountEqual(enchant_book_material_evidence(state), ("leather", "sugar_cane"))
+        self.assertTrue(gather.can_start(state))
+
+        def attack(w, *, entity_id, chase, stop_on, **_):
+            self.assertEqual(entity_id, cow["id"])
+            self.assertFalse(chase)
+            self.assertEqual(tuple(stop_on), ("hurt", "death"))
+            self.assertLessEqual(dist(w.st["pos"], cow["pos"]), 3)
+            return {"hits": 3, "killed": True}
+
+        def pickup_leather(w, *, pos, **_):
+            self.assertEqual(list(pos), drop["pos"])
+            w.st["pos"] = list(pos)
+            w.items["leather"] = 1
+            return {"pos": w.st["pos"]}
+
+        def move_to_cow(w, *, pos, entity_id, **_):
+            self.assertIsNone(entity_id, "approach the verified location, not an unchecked live-follow")
+            self.assertLessEqual(dist(pos, cow["pos"]), 3)
+            w.st["pos"] = list(pos)
+            return {"pos": w.st["pos"]}
+
+        def cut(w, *, pos, collect, **_):
+            self.assertFalse(collect)
+            self.assertEqual(w.blocks.pop(tuple(pos)), "sugar_cane")
+            w.items["sugar_cane"] = w.items.get("sugar_cane", 0) + 1
+            return {"dug": "sugar_cane"}
+
+        def reclaim(w, *, pos, **_):
+            self.assertEqual(w.blocks.pop(tuple(pos)), "enchanting_table")
+            w.items["enchanting_table"] = 1
+            return {"dug": "enchanting_table", "gained": {"enchanting_table": 1}}
+
+        world.queue("get_entities", {"entities": [cow]}, {"entities": [cow]}, {"entities": [drop]},
+                    {"entities": []}, {"entities": []})
+        world.queue("move_to", move_to_cow, pickup_leather)
+        world.queue("attack", attack)
+        world.queue("dig", cut, cut, cut, reclaim)
+        world.queue("find_blocks", _find(*[("sugar_cane", pos) for pos in stalk]),
+                    _find(), _find(("crafting_table", table)), _find(("crafting_table", table)))
+        world.queue("advancements", _progress())
+        _arrange_table_crafts(self, world, "paper", "book", "enchanting_table")
+        _arrange_exchange(world, item=gear)
+
+        drive(gather, ex, state)
+        self.assertEqual((state.count("leather"), state.count("sugar_cane")), (1, 3))
+        self.assertEqual(world.blocks[stalk[0]], "sugar_cane")
+        self.assertFalse(gather.can_start(state))
+        self.assertNotIn("craft", ex.acts)
+        steps = drive(EnchantItem(), ex, state)
+        self.assertTrue(next(step for step in steps if step["op"] == "enchantment_evidence")["advancement_confirmed"])
+        self.assertEqual(tuple(state.count(item) for item in ("leather", "sugar_cane", "diamond", "obsidian", "lapis_lazuli")),
+                         (0, 0, 0, 0, 0))
+        self.assertEqual(ex.acts.count("window/act"), 1)
+        world.assert_exhausted()
+
+    def test_memoized_cane_can_be_gathered_without_leather(self):
+        world = EnchantWorld(items={_ITEM: 1, "sugar_cane": 2}, at_table=False)
+        pos = (2, 65, 1)
+        world.blocks[pos] = "sugar_cane"
+        ex, state = world.session()
+        memo_for(state).record_landmark("sugar_cane", pos, dimension="overworld")
+        self.assertEqual(enchant_book_material_evidence(state), ("sugar_cane",))
+        world.queue("find_blocks", _find(("sugar_cane", pos)))
+
+        def cut(w, *, pos, collect, **_):
+            self.assertFalse(collect)
+            w.items["sugar_cane"] += 1
+            return {"dug": w.blocks.pop(tuple(pos))}
+
+        world.queue("dig", cut)
+        drive(GatherEnchantBookMaterial(), ex, state)
+        self.assertEqual(state.count("sugar_cane"), 3)
+        self.assertEqual(ex.acts, ["dig"])
+        world.assert_exhausted()
+
+    def test_vanished_cow_does_not_authorize_a_blind_chase(self):
+        world = EnchantWorld(items={_ITEM: 1, "paper": 3}, at_table=False)
+        ex, state = world.session()
+        memo_for(state).record_objective_entities(state.world_scope(), [
+            {"id": 8, "name": "cow", "type": "passive", "pos": [7.5, 64, 0.5]},
+        ])
+        self.assertEqual(enchant_book_material_evidence(state), ("leather",))
+        world.queue("get_entities", {"entities": [
+            {"id": 9, "name": "cow", "type": "passive", "pos": [2.5, 64, 0.5], "baby": True},
+        ]})
+        with self.assertRaises(EnvBlocked):
+            drive(GatherEnchantBookMaterial(), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(enchant_book_material_evidence(state), ())
+        world.assert_exhausted()
 
     def test_harvests_cane_from_dry_shore_and_enchants_with_crafted_table(self):
         cane, table = (20, 64, 0), (19, 64, 2)
