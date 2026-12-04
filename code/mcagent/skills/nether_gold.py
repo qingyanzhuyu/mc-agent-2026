@@ -21,7 +21,9 @@ from .furnace import inspect_furnace
 from .furnace_lease import best_fuel_for, collect_leased, lease_book_for, load_and_lease
 from .items import AIR, PICKAXE_ORDER, SkillTerrain, bare
 from .mining import sort_ore_candidates
+from .nether_site import _center
 from .observations import refresh_inventory
+from .ore_ledger import _dry_edge
 from .recipes import _table_position, craft_recipe, crafting_table_unavailable
 from .shelter_repair import local_failure
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, can_reach_block, voxel_line_cells
@@ -111,20 +113,43 @@ def nether_work_guard(ex, state):
 
 
 def level_lane_clear(ex, st, dest):
-    """A floor-backed corridor, including both side cells at diagonal crossings."""
-    if _cell(st["pos"])[1] != _cell(dest)[1]:
+    """Prove a floor-backed corridor with at most one reversible cardinal step."""
+    start = st["pos"]
+    sy, dy = _cell(start)[1], _cell(dest)[1]
+    if abs(sy - dy) > 1 or math.dist(start, dest) > _RADIUS:
         return False
-    # Cell membership needs only the foot Y; snap moving item/entity Y to this same level.
-    start, end = st["pos"], (dest[0], st["pos"][1], dest[2])
-    if math.dist(start, end) > _RADIUS:
-        return False
-    ray = voxel_line_cells(start, end)
+    ray = voxel_line_cells(start, (dest[0], start[1], dest[2]))
     cells = set(ray)
     for (x, y, z), (nx, _, nz) in pairwise(ray):
         if x != nx and z != nz:
             cells.update(((nx, y, z), (x, y, nz)))
-    names = _support_snapshot(ex, (c for cell in cells for c in _stance_cells(cell)), dimension=st.get("dimension"))
-    return all(_standable_cell(ex, cell, names=names) for cell in cells)
+    levels = (sy,) if sy == dy else (sy, dy)
+    names = _support_snapshot(
+        ex, (c for x, _, z in cells for y in levels
+             for c in _stance_cells((x, y, z))), dimension=st.get("dimension"),
+    )
+    if sy == dy:
+        return all(_standable_cell(ex, cell, names=names) for cell in cells)
+
+    y = sy
+    if not _standable_cell(ex, ray[0], names=names):
+        return False
+    for (x, _, z), (nx, _, nz) in pairwise(ray):
+        diagonal = x != nx and z != nz
+        if diagonal and not (_standable_cell(ex, (nx, y, z), names=names)
+                             and _standable_cell(ex, (x, y, nz), names=names)):
+            return False
+        if _standable_cell(ex, (nx, y, nz), names=names):
+            continue
+        step = (nx, dy, nz)
+        if (y == dy or diagonal or not _standable_cell(ex, step, names=names)
+                or _dry_edge(ex, _center((x, y, z)), _center(step), {}, single_step=True) is None):
+            return False
+        y = dy
+    if y != dy:
+        return False
+    card_hit("C-1354", "下界通道通过一格台阶的实底、净空与防液体复核")
+    return True
 
 
 def _check_work(check, *, mining=False):
@@ -282,12 +307,16 @@ def _gold_table(ex, state, check):
 
 
 def prepare_nether_gold(ex, state, *, check=None, wear=True):
-    """Supply at least one trade ingot when possible, reserving four for protection first."""
+    """Supply one lure ingot, or prepare a trade stash and protection."""
     check = check or nether_work_guard(ex, state)
     check()
     refresh_inventory(ex, state)
-    armor = not wearing_gold_armor(state) and not any(state.count(item) for item, _ in GOLD_ARMOR)
+    armor = wear and not wearing_gold_armor(state) and not any(state.count(item) for item, _ in GOLD_ARMOR)
     ingots = state.count("gold_ingot")
+    if not wear and ingots:
+        if ingots >= GOLD_PER_BOOTS or state.count("gold_nugget") >= NUGGETS_PER_INGOT:
+            card_hit("C-1354", "无甲诱饵已有金锭，跳过额外合金或制靴")
+        return
     target = 1 + (GOLD_PER_BOOTS if armor else 0)
     available = ingots + state.count("gold_nugget") // NUGGETS_PER_INGOT
     # Work toward armor on a goldless entry, but don't mine just to enlarge an existing trade stash.
@@ -303,7 +332,8 @@ def prepare_nether_gold(ex, state, *, check=None, wear=True):
             yield from _mine_nuggets(ex, state, missing, check)
 
     ingots = state.count("gold_ingot")
-    goal = min(BARTER_LIMIT + (GOLD_PER_BOOTS if armor else 0), ingots + state.count("gold_nugget") // NUGGETS_PER_INGOT)
+    limit = BARTER_LIMIT + (GOLD_PER_BOOTS if armor else 0) if wear else target
+    goal = min(limit, ingots + state.count("gold_nugget") // NUGGETS_PER_INGOT)
     pos, portable = None, False
     if goal > ingots or (armor and ingots >= GOLD_PER_BOOTS):
         pos, portable = yield from _gold_table(ex, state, check)
@@ -311,6 +341,8 @@ def prepare_nether_gold(ex, state, *, check=None, wear=True):
             raise crafting_table_unavailable()
     if pos is not None and goal > ingots:
         card_hit("C-608", "在近场工作台把金粒合成交易金锭")
+        if not wear:
+            card_hit("C-1354", "无金甲诱饵只合成一锭，不为金靴补金")
         yield from craft_recipe(ex, state, "gold_ingot", goal_qty=goal, table_pos=pos,
                                 check_request=lambda: _check_work(check), allow_slot_clear=False)
     if pos is not None and armor and state.count("gold_ingot") >= GOLD_PER_BOOTS:
