@@ -7,7 +7,6 @@ from mcagent.loop.starter_skills import (
 from mcagent.runtime import Replan
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
-from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -107,27 +106,30 @@ class FirstIronOpeningKitTests(unittest.TestCase):
                 self.assertEqual(state.count("cobblestone"), cobble - sum(_COSTS[item][0] for item in expected))
                 world.assert_exhausted()
 
-    def test_new_table_stays_for_second_pass_without_placing_again(self):
+    def test_each_batch_uses_and_reclaims_one_portable_table(self):
         world = ScriptedWorld(
             blocks={(x, 63, z): "stone" for x in range(-2, 3) for z in range(-2, 3)},
-            items={"wooden_pickaxe": 1, "cobblestone": 6, "stick": 5, "crafting_table": 2},
+            items={"wooden_pickaxe": 1, "cobblestone": 6, "stick": 5, "crafting_table": 1},
         )
         world.queue("find_blocks", *[{"blocks": []}] * 4)
         world.queue("craft", *[self.craft] * 4)
         ex, state = world.session()
-        # Away from spawn, the freshly crafted axe would normally allow field-table reclamation.
-        memo_for(state).set_spawn((100, 64, 100))
         first = self.run_craft(ex, state, "stone_pickaxe")
-        table, = (list(pos) for pos, block in world.blocks.items() if block == "crafting_table")
+        table, = (step["pos"] for step in first if step["op"] == "place")
         self.assert_crafts(first, table, ("stone_pickaxe", "stone_axe"))
-        self.assertEqual(ex.acts, ["place", "craft", "craft"])
+        self.assertEqual(ex.acts, ["place", "craft", "craft", "dig"])
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertNotIn(tuple(table), world.blocks)
         world.items["cobblestone"] += 10
         state.set_inventory(world.inventory())
 
-        # Even if the second scan is empty, the workshop was recorded on the first pass.
+        # A second batch can use the same portable table without extra wood.
         second = self.run_craft(ex, state, "stone_sword")
-        self.assert_crafts(second, table, ("stone_sword", "furnace"))
-        self.assertEqual(ex.acts, ["place"] + ["craft"] * 4)
+        second_table, = (step["pos"] for step in second if step["op"] == "place")
+        self.assert_crafts(second, second_table, ("stone_sword", "furnace"))
+        self.assertEqual(ex.acts, ["place", "craft", "craft", "dig"] * 2)
+        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertNotIn(tuple(second_table), world.blocks)
         self.assertEqual(state.count("cobblestone"), 0)
         world.assert_exhausted()
 

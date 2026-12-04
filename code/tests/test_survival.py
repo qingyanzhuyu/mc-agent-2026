@@ -14,6 +14,7 @@ from mcagent.skills.survival_farm import BreedAnimal, PlantSeed
 from mcagent.skills.survival_fish import CatchFish
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal
 
@@ -80,6 +81,12 @@ def place_table(world, *, item, pos, **_):
     return {"placed": item, "pos": pos}
 
 
+def reclaim_table(world, *, pos, collect, **_):
+    assert collect and world.blocks.pop(tuple(pos)) == "crafting_table"
+    world.items["crafting_table"] += 1
+    return {"dug": "crafting_table"}
+
+
 def craft_hoe(world, *, item, **_):
     world.items["oak_planks"] -= 2
     world.items["stick"] -= 2
@@ -143,8 +150,13 @@ class SurvivalTests(unittest.TestCase):
         world.queue("find_blocks", blocks((FIELD, base)))
         return world
 
-    def plant_with_owned_table(self, extra, **status):
-        plot = (0, 63, 2)
+    def plant_with_owned_table(self, extra, *, isolated=False, **status):
+        plot = (0, 63, 6) if isolated else (0, 63, 2)
+        if isolated:
+            outside = {(x, y, z): "void_air" for x in range(-5, 6) for y in range(60, 70) for z in range(-5, 6)}
+            # The plot has a valid stand, but its blocks cannot support a station at the starting stance.
+            extra = {**outside, (0, 63, 0): "stone", (0, 64, 0): "air", (0, 65, 0): "air",
+                     (1, 63, 6): "stone", **extra}
         world = SurvivalWorld(
             {"wheat_seeds": 1, "crafting_table": 1, "oak_planks": 2, "stick": 2},
             extra={plot: "dirt", **extra}, **status,
@@ -167,19 +179,23 @@ class SurvivalTests(unittest.TestCase):
                     world.queue("dig", cut_grass)
                 world.queue("place", place_table)
                 world.queue("craft", craft_hoe)
+                world.queue("dig", reclaim_table)
                 world.queue("interact", till, plant)
 
                 actions, steps = self.run_skill(world, "plant_seed")
 
                 self.assertEqual(actions, (["dig"] if needs_clear else []) +
-                                 ["place", "craft", "interact", "interact"])
+                                 ["place", "craft", "dig", "interact", "interact"])
                 placed = next(req for op, req in world.calls if op == "place")
                 table_pos = tuple(placed["pos"])
-                self.assertEqual(world.blocks[table_pos], "crafting_table")
+                self.assertNotIn(table_pos, world.blocks)
+                dig_calls = [req for op, req in world.calls if op == "dig"]
+                self.assertEqual(tuple(dig_calls[-1]["pos"]), table_pos)
+                self.assertTrue(dig_calls[-1]["collect"])
+                self.assertEqual(world.items["crafting_table"], 1)
                 if needs_clear:
-                    dig = next(req for op, req in world.calls if op == "dig")
-                    self.assertEqual(tuple(dig["pos"]), table_pos)
-                    self.assertFalse(dig["collect"])
+                    self.assertEqual(tuple(dig_calls[0]["pos"]), table_pos)
+                    self.assertFalse(dig_calls[0]["collect"])
                 else:
                     self.assertEqual(table_pos, (-1, 64, 0))
                 self.assertEqual(world.items["wooden_hoe"], 1)
@@ -187,14 +203,14 @@ class SurvivalTests(unittest.TestCase):
                 self.assertEqual(world.blocks[(plot[0], plot[1] + 1, plot[2])], "wheat")
                 self.assertEqual(steps[-1]["result"], {"crop": "wheat", "advancement_confirmed": True})
 
-    def test_plant_suspends_on_no_safe_table_spot_without_digging_or_placing(self):
+    def test_plant_replans_on_no_temporary_table_site_without_digging_or_placing(self):
         wet = (0, 64, -1)
         world, _ = self.plant_with_owned_table({
-            (1, 64, 0): "leaf_litter",   # Overlaps the player at x=0.8.
-            (-1, 64, 0): "leaf_litter", (-1, 63, 0): "magma_block",
-            (0, 63, 1): "air",          # No support under the only air candidate.
-            wet: "leaf_litter",
-        }, pos=[0.8, 64.0, 0.5])
+            (1, 64, 0): "leaf_litter", (1, 65, 0): "air", (1, 63, 0): "stone",  # Overlaps the player.
+            (-1, 64, 0): "air", (-1, 65, 0): "air",                            # No support.
+            wet: "leaf_litter", (0, 65, -1): "air", (0, 63, -1): "stone",
+        }, isolated=True, pos=[0.8, 64.0, 0.5])
+        world.queue("find_blocks", blocks())
         get_block = world.get_block
 
         def with_waterlogged(pos):
@@ -205,23 +221,29 @@ class SurvivalTests(unittest.TestCase):
 
         ex, state = world.session()
         with (patch.object(world, "get_block", side_effect=with_waterlogged),
-              self.assertRaisesRegex(EnvBlocked, "无安全工作台放置位") as ctx):
+              self.assertRaises(TempStationUnavailable) as ctx):
             drive(make("plant_seed", {}), ex, state)
 
         world.assert_exhausted()
         self.assertEqual(ex.acts, [])
-        self.assertEqual(ctx.exception.missing_predicate, "safe_placement_site:crafting_table")
-        self.assertEqual(ctx.exception.wake_on, "cell_or_inventory_changed")
+        self.assertFalse(ctx.exception.missing_supplies)
+        self.assertEqual((state.count("wheat_seeds"), state.count("crafting_table"),
+                          state.count("oak_planks"), state.count("stick")), (1, 1, 2, 2))
 
     def test_plant_does_not_place_if_leaf_litter_remains_after_dig(self):
-        leaves = dict.fromkeys(((1, 64, 0), (-1, 64, 0), (0, 64, 1), (0, 64, -1)), "leaf_litter")
-        world, _ = self.plant_with_owned_table(leaves)
+        cover = (1, 64, 0)
+        world, _ = self.plant_with_owned_table({
+            cover: "leaf_litter", (1, 63, 0): "stone", (1, 65, 0): "air",
+        }, isolated=True)
+        world.queue("find_blocks", blocks())
         world.queue("dig", {"dug": "leaf_litter"})
         ex, state = world.session()
-        with self.assertRaisesRegex(Replan, "清理覆盖物后.+空位未确认"):
+        with self.assertRaises(TempStationUnavailable):
             drive(make("plant_seed", {}), ex, state)
         world.assert_exhausted()
         self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(world.blocks[cover], "leaf_litter")
+        self.assertEqual(state.count("crafting_table"), 1)
 
     def test_plant_reuses_farmland_and_verifies_seed_debit_and_crop(self):
         world = self.plant_world()

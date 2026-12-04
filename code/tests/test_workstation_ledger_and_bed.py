@@ -302,7 +302,12 @@ class TieredReclamationTests(unittest.TestCase):
         ex, state = w.session()
         memo_for(state).record_station("furnace", [24, 64, 0], dimension="overworld")
         skill = SmeltIron(count=1)
-        gen = skill._furnace(ex, state, item="raw_iron")
+
+        def work(pos, _kind, **_):
+            yield from ()
+            return pos
+
+        gen = skill._furnace(ex, state, item="raw_iron", work=work)
         steps = []
         try:
             while True:
@@ -310,7 +315,8 @@ class TieredReclamationTests(unittest.TestCase):
         except StopIteration as stop:
             fpos = stop.value
         self.assertEqual(fpos, [24, 64, 0])
-        self.assertFalse(getattr(skill, "_furnace_newly_placed", True))
+        self.assertEqual(w.blocks[(24, 64, 0)], "furnace")
+        self.assertFalse(any(op == "place" for op, _ in w.calls))
         self.assertEqual(steps[0]["op"], "move_to")
 
 

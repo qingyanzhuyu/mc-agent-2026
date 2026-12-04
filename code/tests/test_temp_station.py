@@ -1,0 +1,132 @@
+import unittest
+from unittest.mock import patch
+
+from mcagent.loop import brake_ledger
+from mcagent.runtime import EnvBlocked
+from mcagent.skills.copper_smelt import SmeltCopper
+from mcagent.skills.recipes import craft_recipe
+from mcagent.skills.testing import drive
+from mcagent.skills.workstations import TempStationUnavailable, temp_station
+from mcagent.skills.world_memo import memo_for
+
+from test_copper_age_smelting import CopperFurnaceWorld
+
+
+class StationWorld(CopperFurnaceWorld):
+    def craft(self, item, count=1, *, stop_on=None):
+        if item != "diamond_pickaxe":
+            return super().craft(item, count, stop_on=stop_on)
+        assert "crafting_table" in self.blocks.values()
+        assert self.items["diamond"] >= 3 and self.items["stick"] >= 2
+        self.items["diamond"] -= 3
+        self.items["stick"] -= 2
+        self.items[item] = self.items.get(item, 0) + 1
+        self.calls.append(("craft", {"item": item}))
+        return {"crafted": item, "gained": 1, "used_table": True}
+
+    def dig(self, pos, collect=True, *, stop_on=None, tool=None):
+        if self.blocks[tuple(pos)] in ("furnace", "stone"):
+            assert tool == "stone_pickaxe"
+        return super().dig(pos, collect, stop_on=stop_on, tool=tool)
+
+
+class TempStationTests(unittest.TestCase):
+    def craft_pick(self, blocks, **stock):
+        world = StationWorld({"diamond": 3, "stick": 2, **stock}, blocks=blocks)
+        ex, state = world.session()
+
+        def work(pos):
+            self.assertEqual(world.blocks[pos], "crafting_table")
+            yield from craft_recipe(ex, state, "diamond_pickaxe", table_pos=pos)
+
+        drive(temp_station(ex, state, state.snapshot(), work=work), ex)
+        self.assertEqual(world.items["diamond_pickaxe"], 1)
+        return world, state
+
+    def test_fully_enclosed_tunnel_carves_one_cell_and_recovers_table(self):
+        blocks = {(x, y, z): "stone" for x in range(-1, 2) for y in range(63, 67)
+                  for z in range(-1, 2) if (x, y, z) not in {(0, 64, 0), (0, 65, 0)}}
+        world, _ = self.craft_pick(blocks, crafting_table=1, stone_pickaxe=1)
+        self.assertEqual([op for op, _ in world.calls], ["dig", "place", "craft", "dig"])
+        self.assertEqual(len(blocks.keys() - world.blocks.keys()), 1)
+        self.assertEqual(world.blocks[0, 63, 0], "stone")
+        self.assertEqual(world.items["crafting_table"], 1)
+
+    def test_one_standable_neighbor_and_side_anchor_work_without_excavation(self):
+        # The west block supports the player; only the east neighbor has a floor.
+        blocks = {(0, 63, 0): "stone", (1, 63, 0): "stone", (0, 66, 0): "stone"}
+        world, _ = self.craft_pick(blocks, crafting_table=1)
+        self.assertEqual([op for op, _ in world.calls], ["place", "craft", "dig"])
+        self.assertEqual(world.blocks, blocks)
+        self.assertEqual(world.items["crafting_table"], 1)
+
+        world, _ = self.craft_pick({(0, 66, 0): "stone"}, crafting_table=1)
+        placed = next(args["pos"] for op, args in world.calls if op == "place")
+        self.assertEqual(sum(abs(a - b) for a, b in zip(placed, (0, 66, 0))), 1)
+        self.assertEqual(world.items["crafting_table"], 1)
+
+    def test_four_planks_make_a_portable_table(self):
+        world, _ = self.craft_pick({(0, 63, 0): "stone", (1, 63, 0): "stone"}, oak_planks=4)
+        self.assertEqual(world.calls[0], ("craft", {"item": "crafting_table"}))
+        self.assertEqual(world.items["crafting_table"], 1)
+
+    def test_hostile_within_three_blocks_defers_before_any_work(self):
+        world = StationWorld({"crafting_table": 1}, blocks={(0, 63, 0): "stone"})
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 3.0}
+        ex, state = world.session()
+        with self.assertRaises(TempStationUnavailable):
+            drive(temp_station(ex, state, state.snapshot(), work=lambda _: self.fail("unsafe work")), ex)
+        self.assertEqual(world.calls, [])
+
+    def test_existing_camp_table_is_used_and_not_broken(self):
+        table = (2, 65, 0)
+        blocks = {table: "crafting_table", (0, 63, 0): "stone"}
+        world = StationWorld({"diamond": 3, "stick": 2, "crafting_table": 1}, blocks=blocks)
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", table, scope="camp")
+        drive(temp_station(ex, state, state.snapshot(), work=lambda pos: craft_recipe(
+            ex, state, "diamond_pickaxe", table_pos=pos)), ex)
+        self.assertEqual(world.calls, [("craft", {"item": "diamond_pickaxe"})])
+        self.assertEqual(world.blocks[table], "crafting_table")
+        self.assertEqual(world.items["diamond_pickaxe"], 1)
+
+    def test_copper_batch_makes_furnace_waits_and_recovers_it(self):
+        blocks = {(0, 63, 0): "stone", (1, 63, 0): "stone", (0, 63, 1): "stone"}
+        world = StationWorld({"cobblestone": 8, "oak_planks": 4, "stone_pickaxe": 1,
+                              "raw_copper": 3, "coal": 1}, blocks=blocks, smelt_after=4)
+        ex, state = world.session()
+        original_dig = world.dig
+
+        def delayed_drop(pos, *args, **kwargs):
+            kind = world.blocks[tuple(pos)]
+            receipt = original_dig(pos, *args, **kwargs)
+            if kind == "furnace":
+                del world.items[kind]
+                receipt["gained"] = {}
+            return receipt
+
+        with (world.copper_clock(),
+              patch.object(world, "dig", side_effect=delayed_drop),
+              patch("mcagent.skills.workstations.sleep", side_effect=lambda _: world.items.update(furnace=1))):
+            drive(SmeltCopper(), ex, state)
+        self.assertEqual(world.items.get("copper_ingot"), 3)
+        self.assertEqual(world.items.get("furnace"), 1)
+        self.assertEqual(world.items.get("crafting_table"), 1)
+        self.assertEqual(world.blocks, blocks)
+        self.assertFalse(any(op == "move_to" for op, _ in world.calls))
+
+    def test_worksite_rejections_do_not_accumulate_area_bans(self):
+        world = StationWorld({}, blocks={})
+        _, state = world.session()
+        errors = (
+            TempStationUnavailable("4 格内未能放置临时 crafting_table"),
+            EnvBlocked("当前站位没有可达工作台或可安全放台的空位",
+                       missing_predicate="crafting_table_worksite", searched_volume="当前工位",
+                       wake_on="cell_or_inventory_changed"),
+        )
+        for error in errors:
+            for now in range(4):
+                self.assertIsNone(brake_ledger.record_failure(
+                    state, "craft_gear", "replan", "replan", str(error), error, now=float(now),
+                ))
+            self.assertFalse(brake_ledger.area_banned("craft_gear", state, now=4.0))

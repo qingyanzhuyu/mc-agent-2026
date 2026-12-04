@@ -421,7 +421,7 @@ class DispatchRemedyTests(unittest.TestCase):
         world = _StationWorld(blocks=_flat_terrain(radius=2), items={"crafting_table": 1})
         ex, state = world.session()
         planner = RulePlanner(ledger=(), min_verified="live", clock=lambda: 10.0)
-        reason = "铜炉装料没有找到已核实可达的工作台"
+        reason = "附近缺少可用工作台"
         error = EnvBlocked(reason, missing_predicate="station_ready:crafting_table",
                            searched_volume="近场", wake_on="cell_or_inventory_changed")
         for _ in range(2):

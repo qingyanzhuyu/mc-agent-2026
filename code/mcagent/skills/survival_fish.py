@@ -6,7 +6,7 @@ from time import monotonic
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Executor, Replan, State
+from ..runtime import Executor, Replan, State
 from .base import Skill, failure, rec
 from .combat_control import hostile_near
 from .field import scan_blocks
@@ -17,12 +17,11 @@ from .registry import register
 from .sightline import block_center, eye_pos, ray_clear_to_point
 from .surface_return import is_underground
 from .survival import (
-    _FISH_PROGRESS, _PLANKS, _above, _approach, _block, _center, _fresh_inventory,
+    _FISH_PROGRESS, _above, _approach, _block, _center, _fresh_inventory,
     _has_progress, _on_ground, _require_ready, _site_missing, _stand_for,
 )
-from .survival_farm import _craft_planks_from_logs, _place_local_table
 from .voxel_cache import voxel_cache_for
-from .workstations import reclaim_field_station
+from .workstations import TempStationUnavailable
 
 
 _EDIBLE_FISH = frozenset({"cod", "salmon", "tropical_fish"})
@@ -160,20 +159,8 @@ def _fish(ex: Executor, state: State, *, food_deadline: float | None = None) -> 
         else:
             try:
                 yield from craft_recipe(ex, state, _ROD, goal_qty=1, check_request=check_craft_request)
-            except EnvBlocked as exc:
-                if exc.missing_predicate != "station_ready:crafting_table":
-                    raise
-                check_craft_request()
-                if not state.count("crafting_table"):
-                    yield from _craft_planks_from_logs(ex, state, 4)
-                    if sum(state.count(plank) for plank in _PLANKS) < 4:
-                        raise
-                    yield from craft_recipe(ex, state, "crafting_table", goal_qty=1, check_request=check_craft_request)
-                check_craft_request()
-                table, placed = yield from _place_local_table(ex, state)
-                yield from craft_recipe(ex, state, _ROD, goal_qty=1, table_pos=table, check_request=check_craft_request)
-                if monotonic() < food_deadline:
-                    yield from reclaim_field_station(ex, state, "crafting_table", table, newly_placed=placed)
+            except TempStationUnavailable as exc:
+                raise FishFoodUnavailable(str(exc)) from exc
         cast_timeout_ms()
     pos, stand, status = _cast_site(ex, state)
     cast_timeout_ms()

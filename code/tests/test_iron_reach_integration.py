@@ -131,9 +131,10 @@ class IronReachIntegrationTests(unittest.TestCase):
         vc.mark_unreachable("smelt_iron", [2, 64, 0], dimension="overworld", stance_cell=(0, 64, 0))
 
         steps = drive(SmeltIron(count=1), ex, state)
-        digs = [s["pos"] for s in steps if s.get("op") == "dig" and s.get("reason") != "reclaim_station"]
+        digs = [s["pos"] for s in steps if s.get("op") == "dig"
+                and s.get("reason") not in ("reclaim_station", "temp_station_reclaim")]
         self.assertEqual(digs, [[3, 64, 0]])
-        self.assertEqual(steps[-1].get("reason"), "reclaim_station")
+        self.assertEqual(steps[-1].get("reason"), "temp_station_reclaim")
         self.assertFalse(any(s.get("op") == "ore_route_skip" for s in steps))
         self.assertEqual(state.count("iron_ingot"), 1)
 
@@ -148,11 +149,11 @@ class IronReachIntegrationTests(unittest.TestCase):
         orig_dig = world2.dig
         failed = {"done": False}
 
-        def flaky_dig(pos, collect=True, *, stop_on=None):
+        def flaky_dig(pos, collect=True, *, stop_on=None, tool=None):
             if list(pos) == [2, 64, 0] and not failed["done"]:
                 failed["done"] = True
                 raise ApiError("dig_unconfirmed", "unconfirmed")
-            return orig_dig(pos, collect=collect, stop_on=stop_on)
+            return orig_dig(pos, collect=collect, stop_on=stop_on, tool=tool)
 
         world2.dig = flaky_dig
         ex2, state2 = world2.session()
@@ -175,9 +176,10 @@ class IronReachIntegrationTests(unittest.TestCase):
                 world.blocks = {pos: name for pos, name in world.blocks.items() if pos[2] == 0}
                 ex, state = world.session()
                 steps = drive(SmeltIron(count=1), ex, state)
-                digs = [s["pos"] for s in steps if s.get("op") == "dig" and s.get("reason") != "reclaim_station"]
+                digs = [s["pos"] for s in steps if s.get("op") == "dig"
+                        and s.get("reason") not in ("reclaim_station", "temp_station_reclaim")]
                 self.assertEqual(digs, [[1, 65, 0], [2, 65, 0]])
-                self.assertEqual(steps[-1].get("reason"), "reclaim_station")
+                self.assertEqual(steps[-1].get("reason"), "temp_station_reclaim")
                 approach = [(s["op"], s["pos"]) for s in steps if s.get("reason") in (
                     "short_ore_tunnel", "short_ore_vein",
                 )]
