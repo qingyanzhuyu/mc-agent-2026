@@ -3732,14 +3732,14 @@ class SmeltIron(Skill):
                     entry = route[0] if route else block_cell(trail[0])
                 note_searched_shaft(entry, bottom)
 
-        def align_trail(status: dict, origin: Cell) -> None:
+        def align_trail(status: dict, origin: Cell, *, lost_tread: Cell | None = None) -> None:
             nonlocal waypoints, surface_entry, surface_checked, track_primary, seed_shaft
             nonlocal start, start_y, start_chunk, max_steps, high_shaft, lowest_y, deepest_trail
             if not _batch_footing(status):
                 return
             tail = block_cell(waypoints[-1])
             if (len(waypoints) == 1 and completed_steps == shaft_start_step
-                    and not resume_route and surface_checked != origin):
+                    and (not resume_route or tail == lost_tread) and surface_checked != origin):
                 ox, oy, oz = origin
                 if tail != origin:
                     chunk = (ox // 16, oz // 16)
@@ -3768,7 +3768,7 @@ class SmeltIron(Skill):
                     return
             ox, oy, oz = origin
             point = [ox + 0.5, float(oy), oz + 0.5]
-            if _stair_edge(tail, origin) and _dry_reentry_cells(ex, tail, (origin,)):
+            if tail != lost_tread and _stair_edge(tail, origin) and _dry_reentry_cells(ex, tail, (origin,)):
                 preserve_bottom()
                 waypoints.append(point)
                 return
@@ -4156,6 +4156,7 @@ class SmeltIron(Skill):
                     with closing(mine_step(
                         ex, state, pos, collect_ores=_IRON_VEIN_ORES, spare_pick_reserved=visited, surface=surface,
                         dig_resync_stances=dig_resync_stances,
+                        allow_entry_reanchor=stance_retries < 4,
                         **budget,
                     )) as cuts_flow:
                         while True:
@@ -4180,10 +4181,24 @@ class SmeltIron(Skill):
                         if state.count("raw_iron"):
                             return []
                         continue
-                    if err.stage == "stance" and stance_retries < 4:
-                        if (err.raised_stance is not None and block_cell(waypoints[-1]) == origin
-                                and (len(waypoints) == 1
-                                     or _stair_edge(block_cell(waypoints[-2]), err.raised_stance))):
+                    if err.stage == "stance":
+                        _check_ore_context(ex, state, prospect_epoch, trail_scope)
+                        if err.reason == "entry_footing" or stance_retries >= 4:
+                            card_hit("C-1282", "探铁起点未能确认稳定实底或站位重试耗尽，挂起至换区")
+                            raise EnvBlocked(
+                                str(err), missing_predicate="dry_iron_shaft", wake_on="chunk_moved",
+                                searched_volume=f"探矿脚格 {err.origin or origin} 及紧邻踏格",
+                            ) from err
+                        if err.reason == "entry_reanchored":
+                            current = state.st
+                            new_origin = block_cell(current["pos"])
+                            _check_blocked_chunk((new_origin[0] // 16, new_origin[2] // 16))
+                            align_trail(current, new_origin, lost_tread=err.origin)
+                            if long_trip:
+                                self._anchor_trip(ex, state, new_origin)
+                        elif (err.raised_stance is not None and block_cell(waypoints[-1]) == origin
+                              and (len(waypoints) == 1
+                                   or _stair_edge(block_cell(waypoints[-2]), err.raised_stance))):
                             _, raised_y, _ = err.raised_stance
                             preserve_bottom()
                             waypoints[-1] = [x + 0.5, float(raised_y), z + 0.5]
