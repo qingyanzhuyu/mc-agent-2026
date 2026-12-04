@@ -17,6 +17,7 @@ from mcagent.skills.iron import SmeltIron, SmeltSafetyInterrupted, _TripRetreat,
 from mcagent.skills.iron_trip import check_trip_worksite
 from mcagent.skills.mine_return import recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shelter import can_seal_mine, mine_enclosed_branch, mine_night_site, mine_shelter_retreat
+from mcagent.skills.night_mine_branch import NightMineBranch
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
@@ -433,6 +434,90 @@ class UndergroundNightTests(unittest.TestCase):
                 drive(planner.choose(state).skill, ex, state)
                 self.assertFalse(state.is_in_sealed_shelter())
                 self.assertEqual(state.pos, [0.5, float(y), 0.5])
+
+    def sealed_fishbone(self):
+        world = MineWorld(y=19)
+        y = world.y
+        root = (0, y, 0)
+        plugs = ((-1, y, 0), (-1, y + 1, 0), (2, y, 0), (2, y + 1, 0))
+        world.blocks.update(dict.fromkeys(plugs, 'cobblestone'))
+        parents = {root: None}
+        for direction in (1, -1):
+            for step in range(1, 6):
+                z = direction * step
+                parents[0, y, z] = (0, y, z - direction)
+                del world.blocks[0, y, z], world.blocks[0, y + 1, z]
+        ex, state = world.underground_session()
+        info = {
+            'kind': 'mine', 'dim': 'overworld', 'scope': state.world_scope(), 'pos': root, 'cap': plugs[1],
+            'mine_cells': parents, 'work_air': tuple((x, h + dy, z) for x, h, z in parents for dy in (0, 1)),
+            'exit_cells': ((-2, y, 0),), 'exit_pick_uses': len(plugs), 'exit_plan': {'seal_cells': plugs},
+            'breach_plugs': (), 'heading': (1, 0),
+        }
+        state.set_sealed_shelter(info)
+        return world, ex, state, info
+
+    def test_sealed_fishbone_stops_at_unverified_spine_air_without_rewalking(self):
+        for level_only in (False, True):
+            for verified_offsets in ((), (0,), (1,)):
+                with self.subTest(level_only=level_only, verified_offsets=verified_offsets):
+                    world, ex, state, info = self.sealed_fishbone()
+                    y = world.y
+                    # A single foreign air pocket prevents C-1187 from admitting the missing clearance.
+                    del world.blocks[1, y + 2, 0]
+                    info['work_air'] += tuple((1, y + dy, 0) for dy in verified_offsets)
+                    state.set_sealed_shelter(info)
+                    self.assertTrue(SmeltIron().can_start(state))
+                    self.assertTrue(NightMineBranch().can_start(state))
+                    result = []
+
+                    def work():
+                        result.append((yield from mine_enclosed_branch(
+                            ex, state, info, ores={'iron_ore'}, picks=frozenset({'stone_pickaxe'}),
+                            level_only=level_only,
+                        )))
+
+                    drive(work(), ex)
+
+                    self.assertEqual(result, [False])
+                    self.assertEqual(actions(world), [
+                        ('move_to', (0.5, float(y), z + 0.5))
+                        for z in (1, 2, 3, 4, 5, 0, -1, -2, -3, -4, -5, 0)
+                    ])
+                    self.assertTrue(state.is_in_sealed_shelter())
+                    self.assertFalse(SmeltIron().can_start(state))
+                    self.assertFalse(NightMineBranch().can_start(state))
+
+    def test_sealed_fishbone_stops_before_returning_to_unverified_spine(self):
+        world, ex, state, info = self.sealed_fishbone()
+        y = world.y
+        info['work_air'] = tuple(cell for cell in info['work_air'] if cell != (0, y + 1, 0))
+        state.set_sealed_shelter(info)
+
+        drive(mine_enclosed_branch(ex, state, info, ores={'iron_ore'},
+                                   picks=frozenset({'stone_pickaxe'}), level_only=True), ex)
+
+        self.assertEqual(actions(world), [
+            ('move_to', (0.5, float(y), z + 0.5)) for z in range(1, 6)
+        ])
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertFalse(NightMineBranch().can_start(state))
+
+    def test_sealed_fishbone_still_replans_if_night_work_ends_before_return(self):
+        world, ex, state, info = self.sealed_fishbone()
+        y = world.y
+
+        def work():
+            for step in mine_enclosed_branch(ex, state, info, ores={'iron_ore'},
+                                             picks=frozenset({'stone_pickaxe'}), level_only=True):
+                if step['op'] == 'move_to' and step['pos'][2] == 5.5:
+                    world.st.update(is_day=True, time_of_day=0)
+                yield step
+
+        with self.assertRaisesRegex(Replan, '矿道移动前封口作业条件已失效'):
+            drive(work(), ex)
+        self.assertEqual(world.st['pos'], [0.5, float(y), 5.5])
+        self.assertFalse(state.get_sealed_shelter().get('mining_exhausted'))
 
     def test_sealed_mine_descends_to_ore_and_retraces_to_root_at_dawn(self):
         for y, target, pick, ore, drop, skill_cls in (

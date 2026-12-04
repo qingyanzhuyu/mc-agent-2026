@@ -56,6 +56,10 @@ class _WideSideOpening(MineSealUnavailable):
     pass
 
 
+class _MineBoundaryBlocked(MineStepUnsafe):
+    """The sealed segment does not authorize the requested step."""
+
+
 def _up(cell, n=1):
     x, y, z = cell
     return x, y + n, z
@@ -626,6 +630,8 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
     repairs_before = len(info['breach_plugs'])
     size_before = len(info['mine_cells'])
     cut_picks = allowed
+    boundary_blocked = False
+    return_blocked = False
 
     def candidate(cell, *, descending=False):
         st = state.st
@@ -668,10 +674,15 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
         state.set_sealed_shelter(info)
 
     def before_move(st, dest):
+        nonlocal boundary_blocked
         check_budget()
-        if (state.world_scope() != info['scope'] or not ready(st)
-                or not st.get('pos') or (here := block_cell(st['pos'])) not in info['mine_cells']):
-            raise Replan('矿道移动须留在已核验的封闭段')
+        if state.world_scope() != info['scope'] or not st.get('pos') or not ready(st):
+            raise Replan('矿道移动前封口作业条件已失效')
+        here = block_cell(st['pos'])
+        if here not in info['mine_cells']:
+            boundary_blocked = True
+            card_hit('C-1189', '起点不在已核验封口矿段，停止当前方向步进')
+            raise _MineBoundaryBlocked('cut', '矿道移动须留在已核验的封闭段')
         clearance = (dest, _up(dest))
         missing = tuple(cell for cell in clearance if cell not in info['work_air'])
         if not missing:
@@ -684,8 +695,10 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
                 or not dry_footing(ex, dest, SOLID_SUPPORT)
                 or any(foreign or not is_open_air_block(block)
                        for block, foreign in (_boundary_open(ex, c, work_air) for c in clearance))):
+            boundary_blocked = True
+            card_hit('C-1189', '封口矿段边界未核验，停止当前方向步进')
             card_hit('C-1187', '未登记的矿道前格不安全，放弃当前支道')
-            raise MineStepUnsafe('cut', '矿道前格未核验封闭')
+            raise _MineBoundaryBlocked('cut', '矿道前格未核验封闭')
         info['work_air'] = work_air
         state.set_sealed_shelter(info)
         card_hit('C-1187', '补登迟到的同层封闭空气格后继续掘进')
@@ -724,12 +737,19 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
         ))) or 0
 
     def mine_branch():
-        hits = yield from guarded(branch_mine_level(
-            ex, state, level_y=start[1], target_ores=ores, collect_bonus=False, allowed_picks=allowed,
-            max_length=5, scan_stride=1, scan_radius=5, prepare_picks=prepare_branch_picks,
-            skip_target=lambda cell: not candidate(cell), before_dig=before_cut, before_move=before_move,
-            track_primary_shaft=False, heading_override=info['heading'], interior_air=info['work_air'],
-        ))
+        nonlocal return_blocked
+        try:
+            hits = yield from guarded(branch_mine_level(
+                ex, state, level_y=start[1], target_ores=ores, collect_bonus=False, allowed_picks=allowed,
+                max_length=5, scan_stride=1, scan_radius=5, prepare_picks=prepare_branch_picks,
+                skip_target=lambda cell: not candidate(cell), before_dig=before_cut, before_move=before_move,
+                track_primary_shaft=False, heading_override=info['heading'], interior_air=info['work_air'],
+            ))
+        except _MineBoundaryBlocked:
+            # Straight corridors handle this locally; a vetoed return to the spine ends the batch.
+            return_blocked = True
+            card_hit('C-1189', '回脊柱的落点未核验，结束本批封口支道')
+            return 0
         if not hits:
             return 0
         blocks = _read(ex, map(tuple, hits))
@@ -804,7 +824,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
     else:
         mined = yield from mine_branch()
 
-    may_descend = not level_only and not mined and ready(state.st)
+    may_descend = not level_only and not mined and not return_blocked and ready(state.st)
     origin = block_cell(state.pos) if may_descend else start
     y = origin[1]
     target = _descent_target(state, info, y) if may_descend else None
@@ -840,7 +860,13 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
             and len(info['mine_cells']) == size_before):
         mined = yield from mine_branch()  # A blocked stair can still leave horizontal work.
     progress = mined or len(info['mine_cells']) > size_before or len(info['breach_plugs']) > repairs_before
-    if not progress and not level_only:
+    st = state.st
+    if not progress and (not level_only or (
+            boundary_blocked and state.world_scope() == info['scope'] and st.get('pos')
+            and (return_blocked or block_cell(st['pos']) == start) and ready(st))):
+        # Rewalking old ribs, including a vetoed return, did not create new work.
+        if level_only:
+            card_hit('C-1189', '封口支道碰到边界且无新进展，标记耗尽以免重走')
         info['mining_exhausted'] = True
         state.set_sealed_shelter(info)
     return bool(progress)
