@@ -31,6 +31,7 @@ from mcagent.skills.iron import (
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.iron_trip import MIN_EXIT_USES
+from mcagent.skills.landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
     branch_mine_level, column_has_water, horizontal_step, navigate_to_shaft, safe_horizontal_cell,
@@ -43,6 +44,7 @@ from mcagent.skills.ore_ledger import mine_reachable_ores_and_record, record_ore
 from mcagent.skills.recipes import CraftWindowFault, craft_recipe
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
+from mcagent.skills.surface_return import is_underground, remember_underground
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
@@ -4073,6 +4075,166 @@ class FillLavaBucketTests(unittest.TestCase):
                     drive(FillLavaBucket(), ex, state)
                     self.assertEqual(ex.acts, ["move_to", "move_to", "interact"])
                     self.assertEqual(state.count("lava_bucket"), 1)
+                world.assert_exhausted()
+
+    def test_underground_does_not_cool_off_level_lava_anchors(self):
+        for anchor, category in (((18, 64, 0), "surface_lava"), ((18, 41, 0), "lava_source")):
+            with self.subTest(category=category):
+                world = LavaFixture(source=None)
+                world.st["pos"] = [0.5, 25, 0.5]
+                world.blocks = {(0, 24, 0): "stone", (0, 27, 0): "stone"}
+                ex, state = world.session()
+                remember_underground(state)
+                memo = memo_for(state)
+                if category == "lava_source":
+                    memo.ingest_find_blocks(
+                        {"blocks": [{"name": "lava", "pos": anchor, "properties": {"level": "0"}}]})
+                else:
+                    memo.record_landmark(category, anchor)
+
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(FillLavaBucket(), ex, state)
+                self.assertEqual(caught.exception.missing_predicate, "lava_source")
+                self.assertFalse(memo.is_blocked(anchor, category="landmark"))
+                self.assertEqual(ex.acts, [])
+                world.assert_exhausted()
+
+    def test_daytime_returns_from_deep_mine_then_fills_at_surface_memo(self):
+        for route_kind in ("shaft", "trail"):
+            with self.subTest(route_kind=route_kind):
+                world = LavaFixture(source=(149, 65, 0))
+                depth = 45 if route_kind == "shaft" else 126
+                bottom = (-depth, 70 - depth, 0)
+                world.st["pos"] = [bottom[0] + 0.5, bottom[1], 0.5]
+                world.blocks.update({(x, 69 + x, 0): "stone" for x in range(-depth, 0)})
+                world.blocks.update({(x, 73 + x, 0): "stone" for x in range(-depth, -3)})
+                world.blocks.update({(x, max(64, 69 - max(0, x - 140)), 0): "stone"
+                                     for x in range(151)})
+                # Before departure the pool is outside both the scan and memo range.
+                # It is within memo range of the recorded mouth, but still outside the surface scan.
+                world.queue("find_blocks", world._find_source, world._find_source)
+                self._expect_fill(world)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.ingest_find_blocks({"blocks": [{"name": "lava", "pos": world.source}]})
+                if route_kind == "shaft":
+                    memo.set_mine_shaft((0, 70, 0), lowest_pos=bottom, heading=(-1, 0))
+                else:
+                    trail = [(x + 0.5, 70 + x, 0.5) for x in range(0, -depth - 1, -1)]
+                    record_mine_trail(state, trail, scope=state.world_scope(), surface_entry=True)
+                self.assertTrue(is_underground(state))
+
+                steps = drive(FillLavaBucket(), ex, state)
+
+                ops = [step["op"] for step in steps]
+                self.assertLess(ops.index("surface_confirmed"), ops.index("interact"))
+                self.assertEqual(state.count("lava_bucket"), 1)
+                self.assertFalse(memo.is_blocked(world.source, category="landmark"))
+                world.assert_exhausted()
+
+    def test_night_rejects_distant_memo_sources_but_allows_nearby_source(self):
+        for local in (False, True):
+            with self.subTest(local=local):
+                world = LavaFixture(source=(2 if local else 18, 50, 0), scan=False)
+                world.st.update(pos=[0.5, 50, 0.5], time_of_day=15000)
+                world.blocks.update({(x, 49, 0): "stone" for x in range(-2, 19)})
+                ex, state = world.session()
+                remember_underground(state)
+                memo = memo_for(state)
+                memo.record_landmark("surface_lava", (40, 65, 0))
+                memo.ingest_find_blocks(
+                    {"blocks": [{"name": "lava", "pos": world.source, "properties": {"level": "0"}}]})
+
+                if local:
+                    self._expect_fill(world)
+                    self.assertEqual(FillLavaBucket.blocked(state), "")
+                    drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    self.assertEqual(ex.acts, ["interact"])
+                else:
+                    self.assertIn("夜间", FillLavaBucket.blocked(state))
+                    with self.assertRaisesRegex(Replan, "夜间") as caught:
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertNotIsInstance(caught.exception, EnvBlocked)
+                    self.assertEqual(ex.acts, [])
+                world.assert_exhausted()
+
+    def test_underground_same_level_source_stops_short_of_lava(self):
+        world = LavaFixture(source=(18, 50, 0), scan=False)
+        world.st["pos"] = [0.5, 50, 0.5]
+        world.blocks.update({(x, 49, 0): "stone" for x in range(19)})
+        world.queue("find_blocks", {"blocks": []}, world._find_source)
+
+        def stop_short(w, pos, rng, **_):
+            self.assertEqual(pos, [18.5, 50.0, 0.5])
+            self.assertEqual(rng, 4)
+            w.st["pos"] = [16.5, 50, 0.5]
+            return {"pos": w.st["pos"]}
+
+        world.queue("move_to", stop_short)
+        self._expect_fill(world)
+        ex, state = world.session()
+        remember_underground(state)
+        memo_for(state).ingest_find_blocks(
+            {"blocks": [{"name": "lava", "pos": world.source, "properties": {"level": "0"}}]})
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual(block_cell(state.pos), (16, 50, 0))
+        world.assert_exhausted()
+
+    def test_lava_landmark_finds_dry_valley_bank_below_current_height_band(self):
+        world = LavaFixture(source=(18, 64, 0))
+        world.st["pos"] = [0.5, 83, 0.5]
+        world.blocks = {(0, 82, 0): "stone", world.source: "lava"}
+        world.blocks.update({(x, 63, 0): "stone" for x in range(14, 22)})
+        world.queue("find_blocks", world._find_source)
+        self._expect_fill(world)
+        ex, state = world.session()
+        memo_for(state).record_landmark("surface_lava", world.source)
+
+        steps = drive(FillLavaBucket(), ex, state)
+
+        landing = block_cell(next(step["pos"] for step in steps if step["op"] == "move_to"))
+        self.assertEqual(landing[1], 64)
+        self.assertNotEqual(landing, world.source)
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
+
+    def test_surface_nav_does_not_use_anchor_height_for_deep_buried_structures(self):
+        target = (18, 64, 0)
+        world = LavaFixture(source=None, scan=False)
+        world.st["pos"] = [0.5, 83, 0.5]
+        world.blocks = {(0, 82, 0): "stone", (18, 63, 0): "stone"}
+        ex, state = world.session()
+
+        with self.assertRaises(LandmarkRouteBlocked):
+            drive(walk_to_landmark_anchor(ex, state, state.st, target, label="trial_chambers", surface=True), ex)
+        self.assertTrue(memo_for(state).is_blocked(target, category="landmark"))
+        self.assertEqual(ex.acts, [])
+
+    def test_blocked_lava_landmark_tries_the_next_anchor(self):
+        first, second = (14, 64, 0), (0, 64, 38)
+        for second_reachable in (True, False):
+            with self.subTest(second_reachable=second_reachable):
+                world = LavaFixture(source=second if second_reachable else None)
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("surface_lava", first)
+                memo.record_landmark("surface_lava", second)
+                if second_reachable:
+                    world.blocks.update({(0, 63, z): "stone" for z in range(1, 39)})
+                    world.queue("find_blocks", world._find_source)
+                    self._expect_fill(world)
+                    drive(FillLavaBucket(), ex, state)
+                    self.assertEqual(state.count("lava_bucket"), 1)
+                    self.assertFalse(memo.is_blocked(second, category="landmark"))
+                else:
+                    with self.assertRaises(LandmarkRouteBlocked):
+                        drive(FillLavaBucket(), ex, state)
+                    self.assertTrue(memo.is_blocked(second, category="landmark"))
+                self.assertTrue(memo.is_blocked(first, category="landmark"))
                 world.assert_exhausted()
 
     def test_visits_lava_landmark_beyond_old_range_and_height_limits(self):

@@ -35,6 +35,7 @@ _DEEP_VERTICAL_GAP = 12.0
 _ROUTE_COOLDOWN_S = 120.0
 _LANDMARK_SUPPORT = nav._HOP_SUPPORT | {"moss_block", "pale_moss_block", "soul_sand", "soul_soil"}
 _BURIED_ENTRY_RADIUS = 8
+SURFACE_LAVA_MIN_Y = 50  # Matches passive surface_lava registration in world_memo.
 
 
 class LandmarkRouteBlocked(EnvBlocked):
@@ -122,10 +123,10 @@ def _horizontal_distance(a: Point3, b: Point3) -> float:
 
 
 def _surface_waypoint(
-    ex: Executor, state: State, dim: str, cur: Point3, cell: Cell, *, excluded: Cell | None = None,
+    ex: Executor, state: State, dim: str, cur: Point3, cell: Cell, *, label: str, excluded: Cell | None = None,
     surface_support: frozenset[str] = _LANDMARK_SUPPORT,
 ) -> Point3 | None:
-    x, _, z = cell
+    x, anchor_y, z = cell
     y = math.floor(cur[1])
     offsets = sorted(((dx, dz) for dx in range(-3, 4) for dz in range(-3, 4)),
                      key=lambda d: abs(d[0]) + abs(d[1]))
@@ -133,6 +134,13 @@ def _surface_waypoint(
     candidates = [(x + dx, y + dy, z + dz) for dx, dz in offsets for dy in ys
                   if (x + dx, y + dy, z + dz) != excluded]
     waypoint = nav._stand_waypoint(ex, state, dim, candidates, support=surface_support)
+    if waypoint is None and abs(anchor_y - y) > 6 and not is_buried(label, {"pos": cur}, cell):
+        anchor_ys = [anchor_y + dy for dy in (0, 1, -1, 2, -2, 3, -3) if abs(anchor_y + dy - y) > 6]
+        candidates = [(x + dx, ny, z + dz) for dx, dz in offsets for ny in anchor_ys
+                      if (x + dx, ny, z + dz) != excluded]
+        waypoint = nav._stand_waypoint(ex, state, dim, candidates, support=surface_support)
+        if waypoint is not None:
+            card_hit("C-798", f"地标 {label} 在锚点高度找到干燥实底站位")
     if waypoint is not None and surface_support != _LANDMARK_SUPPORT:
         card_hit("C-738", f"地表开阶落点按地下入口承重规则选为 {block_cell(waypoint)}")
     return waypoint
@@ -258,7 +266,7 @@ def walk_to_landmark_anchor(
             _check_landmark_travel(state, st)
         if final:
             # Surface travel aims for a dry stand cell, not the buried block.
-            target = (_surface_waypoint(ex, state, scope[0], cur, approach, excluded=failed_final,
+            target = (_surface_waypoint(ex, state, scope[0], cur, approach, label=label, excluded=failed_final,
                                         surface_support=surface_support) if surface else dest)
         else:
             candidates = _toward_landmark(cur, dest, distance, attempted)

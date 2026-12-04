@@ -667,10 +667,13 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
             return {row.goal_id for row in menu}
 
         self.inventory(iron_pickaxe=1, bucket=1, shield=1)
+        self.state.set_status({**self.status, "is_day": True, "time_of_day": 6000})
         memo.record_seen("lava_source", "lava", [17, 64, 0])
         self.assertEqual(offered("lava_bucket"), {core.id})
         memo.record_seen("lava_source", "lava", [15, 64, 0])
         self.assertEqual(offered("lava_bucket"), {core.id, "lava_bucket"})
+        self.state.set_status(self.status)
+        self.assertEqual(offered("lava_bucket"), {core.id})
 
         self.state.set_status({**self.status, "nearest_hostile": {"name": "skeleton", "dist": 12.1}})
         self.assertEqual(offered("deflect_arrow"), {core.id})

@@ -10,19 +10,25 @@ from .base import Skill, failure, rec
 from .field import LocalMoveMiss, move_local, scan_blocks
 from .interaction import use_item_on
 from .items import AIR, NAV_FAIL_CODES, PLACEABLE_BLOCKS, bare
-from .landmark_nav import available_landmark_anchors, walk_to_landmark_anchor
+from .landmark_nav import (
+    SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, available_landmark_anchors, landmark_travel_ready,
+    walk_to_landmark_anchor,
+)
+from .mine_return import recorded_mine_waypoints
 from .mining import SOLID_SUPPORT
 from .mining_terrain import mining_name, section_mining_blocks
 from .nav import NavRouteBlocked
-from .night_shelter import safe_for_night_work
+from .night_shelter import is_night_shelter_window, safe_for_night_work
 from .observations import completed_advancements, observe_block
 from .registry import register
 from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .surface_return import ReturnToSurface, is_underground
 from .world_memo import is_lava_bucket_source, memo_for
 
 
 _RADIUS = 32
 _MEMO_RANGE = 160
+_MEMO_MAX_VERTICAL_GAP = 12
 _LIMIT = 32
 _MAX_ROUTE = 8
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -192,7 +198,10 @@ def _in_local_range(status, stance):
 
 def _choose_approach(ex, status, start, sources, *, rescan=False):
     options = []
+    local_only = is_night_shelter_window(status)
     for source in sources:
+        if local_only and not _in_local_range(status, source):
+            continue
         x, y, z = source
         rise = start[1] - y
         if -1 <= rise <= 2:
@@ -209,7 +218,7 @@ def _choose_approach(ex, status, start, sources, *, rescan=False):
             continue
         local = _in_local_range(status, stance)
         down_bank = start[1] - source[1] > 2
-        if not local and (rescan or down_bank):
+        if not local and (rescan or down_bank or local_only):
             continue
         pose = status if stance == start else {**status, "pos": _foot_center(stance)}
         if not ((rescan or can_reach_block(ex, pose, source)) and _retreat_safe(ex, source, stance)):
@@ -263,29 +272,84 @@ def _scan_lava(ex, state):
     return scan["blocks"], status, _grounded_cell(ex, status)
 
 
+def _lava_anchors(memo, dimension):
+    surface_anchors = set(memo.landmarks("surface_lava", dimension=dimension))
+    anchors = {entry.pos: "lava_source" for entry in memo.query("lava_source", dimension=dimension)}
+    for cell in memo.biome_or_landmark_positions("lava|surface_lava", dimension=dimension):
+        anchors.setdefault(cell, "landmark")
+    for entry in memo.query("lava", dimension=dimension):
+        if entry.pos[1] >= SURFACE_LAVA_MIN_Y:
+            anchors.setdefault(entry.pos, "memo_lava")
+    return anchors, surface_anchors
+
+
+def _is_surface_anchor(cell, surface_anchors):
+    return cell in surface_anchors or cell[1] >= SURFACE_LAVA_MIN_Y
+
+
+def _mine_exits(state, memo, dimension):
+    if shaft := memo.get_mine_shaft(dimension=dimension):
+        yield _foot_center(shaft["entry"])
+    for trail in recorded_mine_waypoints(state):
+        yield trail[0]
+
+
 def _rescan_landmark(ex, state, status, start, observed):
+    """Return the visited anchor, or indicate that a surface target needs a recorded exit."""
     memo = memo_for(state)
     dimension = status["dimension"]
-    anchors = {entry.pos: True for entry in memo.query("lava_source", dimension=dimension)}
-    for cell in memo.biome_or_landmark_positions("lava|surface_lava", dimension=dimension):
-        anchors.setdefault(cell, False)
-    candidates = (cell for cell in anchors if eye_to_block_dist(status, cell) <= _MEMO_RANGE)
+    anchors, surface_anchors = _lava_anchors(memo, dimension)
+    underground = is_underground(state)
+    exits = tuple(_mine_exits(state, memo, dimension)) if underground else ()
+    candidates = (cell for cell in anchors
+                  if eye_to_block_dist(status, cell) <= _MEMO_RANGE
+                  or (_is_surface_anchor(cell, surface_anchors)
+                      and any(eye_to_block_dist(exit_pos, cell) <= _MEMO_RANGE for exit_pos in exits)))
+    skipped_surface_anchor = False
+    last_blocked = None
     for anchor in sorted(available_landmark_anchors(memo, candidates, dimension=dimension),
-                         key=lambda cell: (not anchors[cell], eye_to_block_dist(status, cell))):
-        local = _in_local_range(status, anchor)
+                         key=lambda cell: (anchors[cell] != "lava_source", eye_to_block_dist(status, cell))):
+        surface = _is_surface_anchor(anchor, surface_anchors)
+        gap = abs(anchor[1] - start[1])
+        if gap > _MEMO_MAX_VERTICAL_GAP and (underground or not surface):
+            skipped_surface_anchor |= surface
+            card_hit("C-798", "跳过隔层岩浆锚点，不冷却路线")
+            continue
+        if eye_to_block_dist(status, anchor) > _MEMO_RANGE:
+            continue
+        local = _in_local_range(status, anchor) and (not surface or underground or gap <= 6)
+        if not local and is_night_shelter_window(status):
+            continue
         if local:
             if anchor in observed or (approach := _choose_approach(ex, status, start, (anchor,), rescan=True)) is None:
                 continue
             _, stance, _ = approach
-        if anchors[anchor]:
+        if last_blocked is not None:
+            card_hit("C-798", "岩浆地标路线受阻后改试未冷却的备选锚点")
+        if anchors[anchor] == "lava_source":
             card_hit("C-706", "选中已确认源格地标，优先于普通岩浆锚点")
+        elif anchors[anchor] == "memo_lava":
+            card_hit("C-798", "选用资源台账中未登记为地标的地表岩浆")
         card_hit("C-621", "近场未见可装桶源格，走向未冷却地标旁的干燥站位复扫")
         try:
             if local:
                 yield from _move_to_approach(ex, state, status, anchor, stance)
             else:
                 card_hit("C-706", "远距岩浆地标交给分段导航，到干燥站位后再查源格与高差")
-                yield from walk_to_landmark_anchor(ex, state, status, anchor, label="surface_lava", rng=5, surface=True)
+                if surface and not underground:
+                    yield from walk_to_landmark_anchor(ex, state, status, anchor, label="surface_lava",
+                                                       rng=5, surface=True)
+                else:
+                    card_hit("C-798", "洞穴岩浆走同层接近路线，不搜索地表落点")
+                    yield from walk_to_landmark_anchor(ex, state, status, anchor, label="lava_source", rng=4)
+        except LandmarkRouteBlocked as err:
+            last_blocked = err
+            status = state.st
+            if block_cell(status["pos"]) != start:
+                start = _grounded_cell(ex, status)
+                underground = is_underground(state)
+                observed = ()
+            continue
         except Replan as err:
             code, extra = failure(err)
             if not extra.get("target_unloaded") and (
@@ -293,8 +357,10 @@ def _rescan_landmark(ex, state, status, start, observed):
             ):
                 memo.mark_unreachable(anchor, dimension=dimension, category="landmark", error_code="route_blocked")
             raise
-        return anchor
-    return None
+        return anchor, False
+    if last_blocked is not None:
+        raise last_blocked
+    return None, skipped_surface_anchor and bool(exits)
 
 
 def _blocked(missing):
@@ -390,7 +456,21 @@ class FillLavaBucket(Skill):
 
     @classmethod
     def blocked(cls, state):
-        return "" if state.count("lava_bucket") or state.count("bucket") else "先制作一个空桶"
+        if state.count("lava_bucket"):
+            return ""
+        if not state.count("bucket"):
+            return "先制作一个空桶"
+        status = state.st
+        if is_night_shelter_window(status) and status.get("pos"):
+            dimension = status.get("dimension") or "overworld"
+            memo = memo_for(state)
+            anchors, surface_anchors = _lava_anchors(memo, dimension)
+            nearby = (cell for cell in anchors if _in_local_range(status, cell)
+                      and (anchors[cell] == "lava_source" or _is_surface_anchor(cell, surface_anchors)))
+            if next(available_landmark_anchors(memo, nearby, dimension=dimension), None) is None:
+                card_hit("C-798", "夜间没有近场岩浆线索，派发前跳过远行取浆")
+                return "夜间暂不远行寻访岩浆地标，待天亮后再取岩浆"
+        return ""
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
@@ -409,14 +489,29 @@ class FillLavaBucket(Skill):
             raise Replan("世界区块加载尚未就绪（not_ready），暂无法扫描岩浆源")
         start = _grounded_cell(ex, status)
         choice = _remembered_approach(ex, state, status, start)
-        if choice is None:
+        while choice is None:
             blocks, status, start = _scan_lava(ex, state)
             dimension = status["dimension"]
             sources = _resolve_lava_sources(ex, blocks)
             choice = _choose_approach(ex, status, start, sources)
             anchor = None
             if choice is None:
-                anchor = yield from _rescan_landmark(ex, state, status, start, {tuple(b["pos"]) for b in blocks})
+                anchor, needs_exit = yield from _rescan_landmark(
+                    ex, state, status, start, {tuple(b["pos"]) for b in blocks})
+                if needs_exit and is_underground(state):
+                    status = state.st
+                    if (is_night_shelter_window(status) or state.safety_intent
+                            or not landmark_travel_ready(state, status, night=False)
+                            or ReturnToSurface.blocked(state)):
+                        raise Replan("已知岩浆在地表，等待安全返表后再取浆")
+                    card_hit("C-798", "矿内无可取岩浆，沿已记录矿道返表后继续同次取浆")
+                    yield from ReturnToSurface().run(ex, state)
+                    status = state.refresh_status(ex.client, max_age_s=0)
+                    if status.get("dimension") != dimension or is_underground(state):
+                        raise Replan("未确认返表，暂不前往地表岩浆锚点")
+                    if reason := self.blocked(state):
+                        raise Replan(reason)
+                    continue
                 if anchor is not None:
                     blocks, status, start = _scan_lava(ex, state)
                     if status["dimension"] != dimension:
