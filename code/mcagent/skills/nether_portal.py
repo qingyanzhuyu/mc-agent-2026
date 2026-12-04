@@ -23,7 +23,7 @@ from .nether_site import (
     _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _walk, portal_igniter,
 )
 from .shelter_repair import BLAST_BLOCKS
-from .survival_food import cooked_food_count, raw_meat_count
+from .survival_food import cooked_food_count
 from .world_memo import memo_for
 
 _HAND_SCAFFOLDS = frozenset({"dirt", *(b for b in PLACEABLE_BLOCKS if b.endswith("_planks"))})
@@ -34,10 +34,9 @@ _POLL_LIMIT = 12
 _PROTECTION_ARMOR = frozenset(
     f"{t}_{s}" for t in ("iron", "diamond", "netherite") for s in ("helmet", "chestplate", "leggings", "boots")
 )
-NETHER_FOOD_MIN = 4
-# Carry the actual 3x3 landing bunker's 32-block budget; frame scaffolds are checked separately.
+NETHER_FOOD_MIN = 8
 NETHER_BLAST_BLOCK_MIN = 32
-NETHER_FOOD_REQUIREMENT = f"nether_food>={NETHER_FOOD_MIN}"
+NETHER_FOOD_REQUIREMENT = f"cooked_food>={NETHER_FOOD_MIN}"
 NETHER_BLOCK_REQUIREMENT = f"cobblestone>={NETHER_BLAST_BLOCK_MIN}"
 
 
@@ -455,13 +454,11 @@ def nether_preflight_missing(state) -> list[str]:
     checks = (
         ("iron_armor", bool(equipped & _PROTECTION_ARMOR) or any(state.count(a) >= 1 for a in _PROTECTION_ARMOR)),
         ("shield", state.count("shield") >= 1 or "shield" in equipped),
-        (NETHER_FOOD_REQUIREMENT, food >= NETHER_FOOD_MIN or food + raw_meat_count(state) >= NETHER_FOOD_MIN),
+        (NETHER_FOOD_REQUIREMENT, food >= NETHER_FOOD_MIN),
         (NETHER_BLOCK_REQUIREMENT, blast_blocks >= NETHER_BLAST_BLOCK_MIN),
         ("flint_and_steel", portal_igniter(state) is not None),
     )
     missing = [code for code, ok in checks if not ok]
-    if not missing and food < 8:
-        card_hit("C-1117", "随身熟食与可食生肉合计满足四份，放行下界行前检查")
     if not missing and (
         food < 24 or blast_blocks < 96
         or not any(item in equipped or state.count(item) for item in ("golden_boots", "golden_helmet"))

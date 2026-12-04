@@ -183,8 +183,7 @@ class BuildAndEnterPortal(Skill):
     description = "复用活动门或补齐最小门框，进入下界后停步核验"
     params = {
         "allow_lava_ignition": Param(bool, "岩浆引火备选开关，待实测", default=False),
-        "strict_preflight": Param(bool, "跨门进下界前是否强制检查护甲、盾牌、点火物、食物和建材", default=False),
-        "build_only": Param(bool, "只在主世界准备并记录活动门，不穿门", default=False, internal=True),
+        "strict_preflight": Param(bool, "跨门进下界前是否强制检查护甲、盾牌、点火物、熟食和建材", default=False),
         "auto_bunker": Param(bool, "落地后是否立即建 3x3 圆石防恶魂碉堡", default=False),
     }
     goal = "route:nether"
@@ -205,8 +204,6 @@ class BuildAndEnterPortal(Skill):
         return "未发现已点燃的主世界下界门；需 10 块黑曜石或可用的桶、水、岩浆和点火物"
 
     def can_start(self, state):
-        if self.args["build_only"]:
-            return _dimension(state.st) == "overworld" and not self.blocked(state)
         return (_dimension(state.st) == "nether" or not self.args["strict_preflight"]
                 or nether_preflight_ready(state))
 
@@ -241,15 +238,14 @@ class BuildAndEnterPortal(Skill):
         status = state.refresh_status(ex.client, max_age_s=0)
         if status.get("ready") is not True:
             raise Replan("世界加载尚未就绪（ready=false），请等新世界区块和实体到齐后再重试")
-        build_only = self.args["build_only"]
-        if _dimension(status) == "nether" and not build_only:
+        if _dimension(status) == "nether":
             landing = verify_portal_landing(ex, state)
             if isinstance(landing, dict) and landing.get("pos"):
                 memo_for(state).record_active_portal(landing["pos"], dimension="the_nether")
             return
         if _dimension(status) != "overworld" or not _standing(ex, status, through_portal=True):
             raise Replan("未确认主世界的安全站位，请先离开流体或危险边缘")
-        if not build_only and self.args["strict_preflight"]:
+        if self.args.get("strict_preflight"):
             missing = nether_preflight_missing(state)
             if missing:
                 raise Replan(f"下界远征行前检查未通过，缺少：{', '.join(missing)}")
@@ -259,9 +255,6 @@ class BuildAndEnterPortal(Skill):
             entry = yield from self._prepare_portal(ex, state, start)
         memo = memo_for(state)
         memo.record_active_portal(entry.foot, dimension="overworld")
-        if build_only:
-            card_hit("C-1117", "主世界活动门已确认并登记，不穿门")
-            return
         yield from ensure_gold_armor(ex, state, optional=True)
         landing = yield from traverse_portal(ex, state, entry)
         if isinstance(landing, dict) and landing.get("pos"):
@@ -329,5 +322,5 @@ class BuildAndEnterPortal(Skill):
         if igniter == "fire_charge":
             card_hit("C-989", "火焰弹点燃下界门")
         if cast:
-            card_hit("C-984", "铸门后点火确认活动门")
+            card_hit("C-984", "铸门后点火进入下界")
         return Entry(foot, ())
