@@ -3,12 +3,80 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.diamond_push import tactical_fishing_opportunity_reason
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.t2_overworld import _ensure_campfire_under_nest, _smelt_copper_ingots
+from mcagent.skills.t2_overworld import CatchAquaticMob, _ensure_campfire_under_nest, _smelt_copper_ingots
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
 
 from test_copper_age_smelting import CopperFurnaceWorld, FURNACE
+from test_stage2_overworld import OverworldTestWorld
+
+
+class TacticalFishingLandmarkTests(unittest.TestCase):
+    def test_uncooled_nearby_river_opens_fishing_without_a_live_sighting(self):
+        for x, day, eligible in ((95, True, True), (97, True, False), (24, False, False)):
+            with self.subTest(x=x, day=day):
+                world = GridWorld(items={"bucket": 1, "iron_pickaxe": 1})
+                world.st.update(is_day=day, time_of_day=6000 if day else 16000)
+                _, state = world.session()
+                memo = memo_for(state)
+                memo.record_landmark("river", (x, 65, 0))
+                self.assertEqual(not tactical_fishing_opportunity_reason(state, state.st, memo), eligible)
+
+    def test_empty_river_cools_other_hints_in_its_chunk_but_not_the_next_chunk(self):
+        world = OverworldTestWorld(blocks={(x, 63, 0): "stone" for x in range(50)},
+                                   items={"bucket": 1, "iron_pickaxe": 1})
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("river", (24, 64, 0))
+        memo.record_seen("water", "water", (28, 64, 0))
+        now = 100.0
+        planner = RulePlanner(clock=lambda: now)
+        with patch.object(memo, "_clock", new=lambda: now):
+            skill = CatchAquaticMob(target="fish", radius=20)
+            with self.assertRaises(EnvBlocked) as ctx:
+                drive(skill, ex, state)
+            planner.record_environment_block(skill, ctx.exception, state)
+            self.assertEqual(ex.acts, ["move_to"])
+            self.assertTrue(tactical_fishing_opportunity_reason(state, state.st, memo))
+            planner.refresh_environment_blocks(state)
+            self.assertIsNotNone(planner.environment_block(skill.goal))
+            memo.record_landmark("ocean", (40, 64, 0))
+            self.assertEqual(tactical_fishing_opportunity_reason(state, state.st, memo), "")
+            planner.refresh_environment_blocks(state)
+            self.assertIsNone(planner.environment_block(skill.goal))
+            memo.remove_landmarks(("ocean",), (40, 64, 0))
+            now += 120
+            self.assertEqual(tactical_fishing_opportunity_reason(state, state.st, memo), "")
+
+    def test_fish_found_after_landmark_travel_allows_bucket_crafting(self):
+        water = (26, 64, 0)
+        world = OverworldTestWorld(
+            blocks={**{(x, 63, z): "stone" for x in range(29) for z in range(-1, 3)},
+                    water: "water", (24, 64, 1): "crafting_table"},
+            items={"iron_ingot": 6, "iron_pickaxe": 1, "crafting_table": 1},
+        )
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("river", (24, 64, 0))
+        get_entities = world.get_entities
+        cod = {"id": 11, "name": "cod", "type": "animal", "pos": [26.5, 64.0, 0.5], "health": 3}
+
+        def observe(**kwargs):
+            if not world.entities and world.st["pos"][0] >= 23 and not world.items.get("cod_bucket"):
+                world.entities.append(cod)
+            return get_entities(**kwargs)
+
+        self.assertEqual(tactical_fishing_opportunity_reason(state, state.st, memo), "")
+        with patch.object(world, "get_entities", side_effect=observe):
+            drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "craft", "interact", "interact"])
+        self.assertEqual(state.count("cod_bucket"), 1)
+        self.assertEqual(state.count("iron_ingot"), 3)
 
 
 class WaxFurnaceWorld(CopperFurnaceWorld):

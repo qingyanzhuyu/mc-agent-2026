@@ -29,6 +29,48 @@ from test_food_fallback_sources import ProvisionWorld, ShoreKelpWorld
 from test_sprint1_survival_food import FoodWorld, _animal
 
 
+class BreedFlockSearchTests(unittest.TestCase):
+    def test_all_empty_stops_after_three_clusters_and_leaves_unvisited_flock(self):
+        anchors = [(x, 64, 0) for x in (8, 18, 28, 39)]
+        alias = (9, 64, 0)
+        world = FoodWorld(items={"hay_block": 1}, blocks={(x, 63, 0): "stone" for x in range(40)})
+        ex, state = world.session()
+        memo = memo_for(state)
+        for anchor in anchors:
+            memo.record_landmark("sheep_flock", anchor)
+        memo.record_landmark("sheep", alias)
+        scans = []
+        get_entities = world.get_entities
+
+        def observe(**kwargs):
+            scans.append(world.st["pos"][0])
+            return get_entities(**kwargs)
+
+        with patch.object(world, "get_entities", side_effect=observe):
+            with self.assertRaisesRegex(EnvBlocked, "羊群地标"):
+                drive(make("breed_animal", {"animal": "sheep"}), ex, state)
+
+        self.assertEqual(scans, [0.5, 8.5, 8.5, 18.5, 18.5, 28.5, 28.5])
+        self.assertEqual(memo.landmarks("sheep_flock"), [anchors[-1]])
+        self.assertNotIn(alias, memo.landmarks("sheep"))
+        self.assertEqual(ex.acts, ["move_to"] * 3)
+        self.assertEqual(state.count("hay_block"), 1)
+
+    def test_unready_second_scan_does_not_remove_the_flock(self):
+        anchor = (8, 64, 0)
+        world = FoodWorld(items={"wheat": 2})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("sheep_flock", anchor)
+
+        with patch.object(world, "get_entities",
+                          side_effect=[{"entities": []}, {"entities": []}, ApiError("not_ready")]):
+            with self.assertRaisesRegex(Replan, "not_ready"):
+                drive(make("breed_animal", {"animal": "sheep"}), ex, state)
+        self.assertEqual(memo.landmarks("sheep_flock"), [anchor])
+        self.assertFalse(memo.is_blocked(anchor, category="landmark"))
+
+
 class StackedFoodWorld(FoodWorld):
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)

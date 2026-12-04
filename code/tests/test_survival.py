@@ -658,7 +658,7 @@ class SurvivalTests(unittest.TestCase):
                 self.assertEqual(ex.acts, [])
                 world.assert_exhausted()
 
-    def test_breed_cools_empty_flock_and_visits_another_after_skill_retry(self):
+    def test_breed_prunes_empty_flock_and_visits_another_in_the_same_attempt(self):
         empty, occupied = (10, 64, 0), (20, 64, 0)
         world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,
                               extra={(x, 63, z): "stone" for x in range(9, 25) for z in range(-1, 2)})
@@ -667,7 +667,7 @@ class SurvivalTests(unittest.TestCase):
         def observe_flock(w, **_):
             return entities(*sheep) if w.st["pos"][0] >= 19 else entities()
 
-        world.queue("advancements", progress(), progress(), progress(BREED))
+        world.queue("advancements", progress(), progress(BREED))
         world.queue("get_entities", *([observe_flock] * 8))
         world.queue("interact", feed, feed)
         ex, state = world.session()
@@ -676,20 +676,11 @@ class SurvivalTests(unittest.TestCase):
             memo.record_landmark("sheep_flock", pos)
 
         now = 100.0
-        planner = RulePlanner(clock=lambda: now)
-        skill = make("breed_animal", {})
         with patch.object(memo, "_clock", new=lambda: now):
-            with self.assertRaises(EnvBlocked) as ctx:
-                drive(skill, ex, state)
-            self.assertEqual(tuple(world.st["pos"]), (10.5, 64, 0.5))
-            planner.record_environment_block(skill, ctx.exception, state)
-            for elapsed, expected in ((89, True), (90, False)):
-                now = 100.0 + elapsed
-                planner.refresh_environment_blocks(state)
-                self.assertEqual(planner.environment_block(skill.goal) is not None, expected)
-
             steps = drive(make("breed_animal", {}), ex, state)
-            for elapsed, expected in ((299, True), (300, False)):
+            self.assertNotIn(empty, memo.landmarks("sheep_flock"))
+            self.assertIn(occupied, memo.landmarks("sheep_flock"))
+            for elapsed, expected in ((599, True), (600, False)):
                 now = 100.0 + elapsed
                 self.assertEqual(memo.is_blocked(empty, category="landmark", error_code="empty_flock_anchor"), expected)
 

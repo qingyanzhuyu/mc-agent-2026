@@ -82,6 +82,9 @@ _COPPER_ORES = ("copper_ore", "deepslate_copper_ore")
 _FISH_SPECIES = ("cod", "salmon", "pufferfish", "tropical_fish")
 _FISH_BUCKETS = tuple(f"{s}_bucket" for s in _FISH_SPECIES)
 TACTICAL_FISHING_RADIUS = 20
+FISHING_TARGET_MISSING = "fish_at_water"
+_FISH_LANDMARK_RADIUS = 96
+_FISH_WATER_LANDMARKS = "water|river|ocean"
 _BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
 _WATER_PASSABLE = AIR | {"water", "flowing_water"}
 _BURNABLE_PLANK_ITEMS = tuple(f"{w}_planks" for w in _OVERWORLD_WOODS) + ("bamboo_planks",)
@@ -524,13 +527,32 @@ def live_fish(entity):
     )
 
 
+def _fishing_anchor_region(dim, pos):
+    return f"fishing_water:{dim}", (pos[0] // 16, pos[2] // 16)
+
+
+def fishing_water_anchor_seen(state, st, memo):
+    dim = state.world_scope()[0]
+
+    def available(pos):
+        return (
+            eye_to_block_dist(st, pos) <= _FISH_LANDMARK_RADIUS
+            and not memo.is_blocked(pos, dimension=dim, category="landmark")
+            and not memo.is_region_blocked(*_fishing_anchor_region(dim, pos))
+        )
+
+    return any(available(pos) for pos in memo.biome_or_landmark_positions(_FISH_WATER_LANDMARKS, dimension=dim)) or any(
+        available(entry.pos) for entry in memo.query("water", dimension=dim)
+    )
+
+
 def fishing_stance_safe(state, st):
     if (bare(st.get("dimension") or "overworld") != "overworld"
             or st.get("ready") is not True or st.get("alive") is False
             or st.get("is_day") is not True or is_night_pickaxe_window(st)
             or st.get("on_ground") is not True or type(st.get("health")) not in (int, float)
             or not safe_for_night_work(state, st, clear_dist=12, min_hp=12)
-            or state.is_in_sealed_shelter()):
+            or state.is_in_sealed_shelter() or state.safety_intent):
         return False
     try:
         origin = feet_pos(st)
@@ -1525,6 +1547,27 @@ class CatchAquaticMob(_OverworldSkill):
         buckets = _FISH_BUCKETS if self.args["target"] == "fish" else ("axolotl_bucket",)
         return sum(state.count(b) for b in buckets) > sum(before.get(b, 0) for b in buckets)
 
+    def _find_fish(self, ex, state, radius, msg, *, for_crafting=False):
+        def select(rows, scan_radius):
+            ent = _select_entity(
+                ex, state.st, rows, min(radius, scan_radius) if for_crafting else scan_radius,
+                reach=ENTITY_EYE_REACH, filt=live_fish,
+                entity_passable=_WATER_PASSABLE if for_crafting else None,
+            )
+            return [ent] if ent is not None else []
+
+        def check_shore(status):
+            if not fishing_stance_safe(state, status):
+                raise Replan("前往水域捞鱼需要保持白天安全干岸站位")
+
+        hits = yield from search_entities(
+            ex, state, _FISH_SPECIES, radius, msg, FISHING_TARGET_MISSING,
+            landmarks=_FISH_WATER_LANDMARKS, select=select,
+            wake_on="entity_seen", before_travel=check_shore, max_distance=_FISH_LANDMARK_RADIUS,
+            empty_anchor_region=_fishing_anchor_region,
+        )
+        return hits[0]
+
     def run(self, ex, state):
         target, radius = self.args["target"], self.args["radius"]
         fish = target == "fish"
@@ -1532,27 +1575,24 @@ class CatchAquaticMob(_OverworldSkill):
         self._begin(ex, state, check_start=fish)
         if not fish and not (state.count("water_bucket") or state.count("bucket")):
             raise Replan("捕捉美西螈需要已备好的水桶或空桶")
-        species, buckets = (_FISH_SPECIES, _FISH_BUCKETS) if fish else (("axolotl",), ("axolotl_bucket",))
-        msg, pred = f"未找到可达的 {target}", f"visible_entity:{target}"
-        entity_wake = "entity_seen" if fish else "chunk_moved"
+        buckets = _FISH_BUCKETS if fish else ("axolotl_bucket",)
+        msg = f"未找到可达的 {target}"
         water_wake = "site_seen" if fish else "chunk_moved"
         fill_radius = radius
 
         def find_target():
+            if fish:
+                return (yield from self._find_fish(ex, state, radius, msg))
             return (yield from _scan_req_or_landmark(
-                ex, state, species, radius, msg, pred, entity=True,
-                landmark="water|river|ocean" if fish else AXOLOTL_LANDMARKS,
-                wake_on=entity_wake, filt=live_fish if fish else live_axolotl,
-                buried_kind=None if fish else "lush_caves", allow_excavate=not fish,
+                ex, state, ("axolotl",), radius, msg, "visible_entity:axolotl", entity=True,
+                landmark=AXOLOTL_LANDMARKS, filt=live_axolotl,
+                buried_kind="lush_caves", allow_excavate=True,
             ))
 
         if fish and not (state.count("bucket") or state.count("water_bucket")):
-            # On-demand crafting requires fresh, strictly local fish and a clear line of sight.
+            # Do not spend iron on a landmark alone; require a fresh local fish even after travel.
             fill_radius = min(radius, TACTICAL_FISHING_RADIUS)
-            _scan_req(
-                ex, state, species, fill_radius, msg, pred, entity=True,
-                wake_on=entity_wake, filt=live_fish, entity_passable=_WATER_PASSABLE,
-            )
+            yield from self._find_fish(ex, state, fill_radius, msg, for_crafting=True)
             yield from self._craft_fishing_bucket(ex, state)
 
         ent = yield from find_target()
