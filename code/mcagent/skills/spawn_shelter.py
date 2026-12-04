@@ -22,7 +22,7 @@ from .nav import (
     is_hop_cluster_blocked, move_segmented, overlaps_player_aabb,
 )
 from .nav_control import available as control_available
-from .night_shelter import _CAP_BLOCK_ORDER, _box_solid, hostile_clear, is_night_shelter_window, safe_for_night_work
+from .night_shelter import _CAP_BLOCK_ORDER, _box_solid, hostile_clear, is_night_shelter_window, night_work_safety
 from .observations import observe_block, refresh_inventory
 from .reach_check import DIRECT_SEGMENT_RETRY_RANGE
 from .registry import register
@@ -1545,9 +1545,11 @@ _REFUGE_RADIUS = 48.0
 _REFUGE_RETRY_S = 300.0
 _REFUGE_WOUNDED_RADIUS = 16.0
 _REFUGE_WOUNDED_HP = 10.0
+_REFUGE_CLOSE_ENTRY_RADIUS = 4.0
 _REFUGE_CLEAR_DIST = 12.0
 _REFUGE_THREAT_RETRY_S = 120.0
 _REFUGE_HURT = "回营期间受伤"
+_REFUGE_HOSTILE = "回营期间发现 12 格内敌怪"
 
 
 class _RefugeCheckFailed(Replan):
@@ -1575,14 +1577,24 @@ def _foot_center(cell: Cell) -> Point3:
     return x + 0.5, y, z + 0.5
 
 
-def _camp_safe_to_approach(state: "State", st: Mapping[str, Any]) -> bool:
-    return (_dry_grounded(st) and state.get_in_wall() is None
-            and safe_for_night_work(state, st, clear_dist=_REFUGE_CLEAR_DIST, min_hp=4.0))
+def _near_refuge_entry(pos: Point3, center: Cell, entry: Cell | None = None) -> bool:
+    if entry is not None:
+        return math.dist(pos, _foot_center(entry)) <= _REFUGE_CLOSE_ENTRY_RADIUS
+    # The memo has no door orientation. Only preflight can confirm which threshold is usable.
+    return any(math.dist(pos, _foot_center(shelter_passage(center, direction)[1])) <= _REFUGE_CLOSE_ENTRY_RADIUS
+               for direction in _DOOR_DIRECTIONS)
+
+
+def _camp_approach_blocker(state: "State", st: Mapping[str, Any]) -> str:
+    if not _dry_grounded(st) or state.get_in_wall() is not None:
+        return "stance"
+    return night_work_safety(state, st, clear_dist=_REFUGE_CLEAR_DIST, min_hp=4.0)[0]
 
 
 def nearby_spawn_refuge(state: "State", st: Mapping[str, Any]) -> dict | None:
     """Recorded camp within safe approach range; callers enforce their own time window."""
-    if not _camp_safe_to_approach(state, st):
+    blocker = _camp_approach_blocker(state, st)
+    if blocker and blocker != "hostile_clearance":
         return None
     from .surface_return import is_underground
 
@@ -1593,12 +1605,16 @@ def nearby_spawn_refuge(state: "State", st: Mapping[str, Any]) -> dict | None:
         return None
     try:
         center = block_cell(camp["pos"])
-        distance = math.dist(feet_pos(st), _foot_center(center))
+        pos = feet_pos(st)
+        distance = math.dist(pos, _foot_center(center))
     except Replan:
         return None
     if distance > _REFUGE_RADIUS:
         return None
-    if distance > _REFUGE_WOUNDED_RADIUS and st.get("health", 20.0) < _REFUGE_WOUNDED_HP:
+    night = is_night_shelter_window(st)
+    if blocker and not (night and _near_refuge_entry(pos, center)):
+        return None
+    if night and distance > _REFUGE_WOUNDED_RADIUS and st.get("health", 20.0) < _REFUGE_WOUNDED_HP:
         card_hit("C-946", "夜间低血跳过 16 格外的营地")
         return None
     scope = state.world_scope()
@@ -1761,27 +1777,57 @@ class EnterSpawnShelter(Skill):
         center = block_cell(camp["pos"])
         scope, hp = _shelter_scope(state, st), st.get("health", 20.0)
         threat = ""
+        entry = None
+        took_near_entry = False
 
         def observed_threat(status) -> str:
             health = status.get("health", hp)
             if state.last_hurt_at > hurt_at or (isinstance(health, (int, float)) and health < hp):
                 return _REFUGE_HURT
             if not hostile_clear(status, _REFUGE_CLEAR_DIST):
-                return "回营期间发现 12 格内敌怪"
+                return _REFUGE_HOSTILE
             return ""
 
+        def eligible_for_backoff(status, reason) -> bool:
+            if reason == _REFUGE_HURT:
+                return True
+            health = status.get("health", hp)
+            if reason != _REFUGE_HOSTILE or not (isinstance(health, (int, float)) and health < _REFUGE_WOUNDED_HP):
+                return False
+            try:
+                return not _near_refuge_entry(feet_pos(status), center, entry)
+            except Replan:
+                return False
+
         def check(status) -> bool:
-            nonlocal threat, hp
+            nonlocal threat, hp, took_near_entry
             _check_site_world(state, status, scope)
-            if threat := observed_threat(status):
-                raise Replan(threat)
-            if not is_night_shelter_window(status) or not _camp_safe_to_approach(state, status):
+            reason = observed_threat(status)
+            if reason and not (reason == _REFUGE_HOSTILE and entry is not None
+                               and _near_refuge_entry(feet_pos(status), center, entry)):
+                if eligible_for_backoff(status, reason):
+                    threat = reason
+                raise Replan(reason)
+            blocker = _camp_approach_blocker(state, status)
+            if not is_night_shelter_window(status) or (blocker and blocker != "hostile_clearance"):
                 raise Replan("回营期间站位不安全")
+            if reason and not took_near_entry:
+                took_near_entry = True
+                card_hit("C-946", "敌怪靠近时优先进入四格内已核验可封闭的营地")
             hp = status.get("health", hp)
             return False  # A safety check does not replace the destination check in move_segmented.
 
         try:
-            with closing(self._enter(ex, state, camp, center, check, scope)) as entry_steps:
+            try:
+                plan = _refuge_entry(ex, state, center)
+            except _RefugeCheckFailed as exc:
+                # Observations may overlap Safety's polling. Do not blame the camp if danger arrived.
+                check(state.refresh_status(ex.client, max_age_s=0))
+                _refuge_cooldowns(state, scope[0])[center] = monotonic() + _REFUGE_RETRY_S
+                card_hit("C-869", f"营地入口预检失败，原址冷却 300 秒：{exc}")
+                raise
+            entry = plan[0][1]
+            with closing(self._enter(ex, state, camp, center, check, plan)) as entry_steps:
                 for step in entry_steps:
                     receipt = step["result"]
                     if isinstance(receipt, dict) and receipt.get("interrupted_by") == "hurt":
@@ -1798,20 +1844,15 @@ class EnterSpawnShelter(Skill):
                 else:
                     status = state.snapshot()
                     if _shelter_scope(state, status) == scope:
-                        threat = observed_threat(status)
+                        reason = observed_threat(status)
+                        if eligible_for_backoff(status, reason):
+                            threat = reason
             if threat:
                 _record_refuge_threat(state, scope[0], center, threat)
             raise
 
-    def _enter(self, ex: "Executor", state: "State", camp: dict, center: Cell, check, scope):
-        try:
-            passage, threshold, shell, door, existing_plug, plug = _refuge_entry(ex, state, center)
-        except _RefugeCheckFailed as exc:
-            # Observations may overlap Safety's polling. Do not blame the camp if danger arrived.
-            check(state.refresh_status(ex.client, max_age_s=0))
-            _refuge_cooldowns(state, scope[0])[center] = monotonic() + _REFUGE_RETRY_S
-            card_hit("C-869", f"营地入口预检失败，原址冷却 300 秒：{exc}")
-            raise
+    def _enter(self, ex: "Executor", state: "State", camp: dict, center: Cell, check, plan):
+        passage, threshold, shell, door, existing_plug, plug = plan
         inner, entry, outer = passage
         st = state.refresh_status(ex.client, max_age_s=0)
         check(st)
