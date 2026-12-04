@@ -229,7 +229,7 @@ class NightShelterDigCooldownTests(unittest.TestCase):
 
 
 class NightShelterMineRefugeTests(unittest.TestCase):
-    def _mine(self, stock, *, side_open=False):
+    def _mine(self, stock, *, side_fluid=False):
         x, y, z = _ORIGIN
         route = [(x + i, y - i, z) for i in range(6)]
         blocks = {(bx, by, bz): "stone" for bx, by, bz in
@@ -238,8 +238,8 @@ class NightShelterMineRefugeTests(unittest.TestCase):
             for dy in range(3 if i >= 4 else y + 4 - by):
                 del blocks[bx, by + dy, bz]
         landing, rear = route[4], route[3]
-        if side_open:
-            del blocks[landing[0], landing[1], z + 1]
+        if side_fluid:
+            blocks[landing[0], landing[1], z + 1] = "water"
         world = shelter_fixtures._ShelterGridWorld(
             blocks=blocks, pos=(x + 0.5, y, z + 0.5), items={"stone_pickaxe": 1, **stock}, tod_seq=[18000],
         )
@@ -269,13 +269,13 @@ class NightShelterMineRefugeTests(unittest.TestCase):
         self.assertFalse(set(rear + front) & world.blocks.keys())
 
     def test_retreat_seals_only_uphill_tread_when_full_enclosure_is_unavailable(self):
-        for stock, side_open, materials in (
+        for stock, side_fluid, materials in (
             ({"cobblestone": 256}, True, ("cobblestone", "cobblestone")),
             ({"cobblestone": 2}, False, ("cobblestone", "cobblestone")),
             ({"cobblestone": 1, "dirt": 1}, False, ("cobblestone", "dirt")),
         ):
-            with self.subTest(stock=stock, side_open=side_open):
-                world, ex, state, landing, rear = self._mine(stock, side_open=side_open)
+            with self.subTest(stock=stock, side_fluid=side_fluid):
+                world, ex, state, landing, rear = self._mine(stock, side_fluid=side_fluid)
                 steps = drive(NightShelter(mine_refuge_only=True, max_wait_s=0), ex, state)
 
                 self.assertEqual([step["op"] for step in steps], ["move_to"] * 4 + ["place"] * 2)
