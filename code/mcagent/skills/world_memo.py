@@ -1564,15 +1564,32 @@ class WorldResourceMemo:
             miss = self._goal_env_misses.get(key)
             if miss is None:
                 return GoalEnvRank.NORMAL
-            if (miss.parts and supplied()) or self._goal_env_evidence(scope[2], miss.kinds) - miss.evidence:
-                del self._goal_env_misses[key]
-                self.checkpoint_revision += 1
+            if not miss.parts:
+                return self._rank_goal_env_miss_locked(key, miss)
+
+        # Status publication holds the State lock while updating this memo.
+        # The supply probe reads State, so it must not hold the memo lock.
+        card_hit("C-1215", "材料退避在释放世界记忆锁后复核背包")
+        has_parts = supplied()
+        with self._lock:
+            current = self._goal_env_misses.get(key)
+            if current is None:
                 return GoalEnvRank.NORMAL
-            if miss.failures < 2:
-                return GoalEnvRank.NORMAL
-            if miss.failures == 2 and time.time() >= miss.retry_at:
-                return GoalEnvRank.RETRY_LAST
-            return GoalEnvRank.BLOCKED
+            return self._rank_goal_env_miss_locked(key, current, supplied=has_parts and current is miss)
+
+    def _rank_goal_env_miss_locked(
+        self, key: tuple[GoalEnvScope, str], miss: _GoalEnvMiss, *, supplied: bool = False,
+    ) -> GoalEnvRank:
+        scope, _ = key
+        if supplied or self._goal_env_evidence(scope[2], miss.kinds) - miss.evidence:
+            del self._goal_env_misses[key]
+            self.checkpoint_revision += 1
+            return GoalEnvRank.NORMAL
+        if miss.failures < 2:
+            return GoalEnvRank.NORMAL
+        if miss.failures == 2 and time.time() >= miss.retry_at:
+            return GoalEnvRank.RETRY_LAST
+        return GoalEnvRank.BLOCKED
 
     def record_goal_env_miss(
         self, scope: GoalEnvScope, goal_id: str, kinds: tuple[str, ...] = (), *, parts: bool = False,
