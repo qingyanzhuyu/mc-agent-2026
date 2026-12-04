@@ -46,6 +46,15 @@ class StackedFoodWorld(FoodWorld):
         return {"inventory": self.inventory()}
 
 
+class FullBreadWorld(StackedFoodWorld):
+    def craft(self, item, count=1, *, stop_on=None):
+        inv = self.inventory()
+        if item == "bread" and inv["empty_slots"] == 0 and not self.items.get("bread"):
+            self.calls.append(("craft", {"item": item, "count": count}))
+            raise ApiError("inventory_full", "no room for bread", {"gained": 0, "empty_slots": 0})
+        return super().craft(item, count, stop_on=stop_on)
+
+
 class MovingCowWorld(FoodWorld):
     def __init__(self, *flee_positions, timeout=False):
         super().__init__(
@@ -794,6 +803,47 @@ class TestDenseForage(unittest.TestCase):
 
         self.assertEqual(ex.acts, ["drop", "interact"])
         self.assertEqual(state.count("sweet_berries"), 3)
+
+    def test_full_bag_clears_junk_and_bakes_bread_at_existing_table(self):
+        world = FullBreadWorld(blocks={(1, 64, 0): "crafting_table"},
+                               items={"diamond": 34 * 64, "andesite": 8, "wheat": 9}, food=16)
+        ex, state = world.session()
+        self.assertEqual(state.inventory["empty_slots"], 0)
+        skill = GatherFood(target_restore=8)
+
+        drive(skill, ex, state)
+
+        actions = [(op, req["item"]) for op, req in world.calls if op in ("craft", "drop")]
+        self.assertEqual(actions, [("craft", "bread"), ("drop", "andesite"),
+                                   ("craft", "bread"), ("craft", "bread")])
+        self.assertEqual(state.count("bread"), 2)
+        self.assertEqual(state.count("diamond"), 34 * 64)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_full_bag_with_protected_items_waits_for_space_not_raw_hay(self):
+        for harvest in (False, True):
+            with self.subTest(harvest=harvest):
+                blocks = {(1, 64, 0): "crafting_table"}
+                items = {"diamond": 35 * 64, "wheat": 9}
+                if harvest:
+                    blocks[(-1, 64, 0)] = "hay_block"
+                    items.update(diamond=34 * 64, hay_block=1)
+                world = FullBreadWorld(blocks=blocks, items=items, food=16)
+                ex, state = world.session()
+                self.assertEqual(state.inventory["empty_slots"], 0)
+                skill = GatherFood(target_restore=8)
+
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(skill, ex, state)
+
+                self.assertEqual((blocked.exception.missing_predicate, blocked.exception.wake_on),
+                                 ("inventory:space", "inventory_changed"))
+                self.assertEqual([op for op in ex.acts if op in ("drop", "craft")], ["craft"])
+                self.assertEqual(state.count("bread"), 0)
+                self.assertEqual(state.count("wheat"), 9)
+                if harvest:
+                    self.assertEqual(state.count("hay_block"), 2)
+                    self.assertTrue(skill.verify_done(state))
 
     def test_near_herd_is_not_cut_short_at_the_normal_food_target(self):
         world = FoodWorld(items={"stone_sword": 1}, entities=[

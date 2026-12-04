@@ -18,7 +18,7 @@ from .combat_control import (
     check_interrupted, check_preempted, control_available, control_chase_and_strike,
     dry_combat_stance, entity_dead, hostile_near, world_stamp,
 )
-from .declutter import drop_junk_in_place
+from .declutter import DropUnconfirmed, drop_junk_in_place
 from .field import LocalMoveMiss, _standable_cell, scan_blocks
 from .food_forage import (
     APPLE_LEAVES, FOOD_MOVE_FAILURES, LOCAL_FOOD_RADIUS, LOCAL_FOOD_RETRY_S, SHORE_KELP_RADIUS,
@@ -752,6 +752,7 @@ class GatherFood(Skill):
         self._before_restore, self._before_cooked, self._loaded_furnace = 0, 0, False
         self._planted_wheat = False
         self._before_hay_restore = 0
+        self._food_craft_space_error = ""
         self._temp_furnace_miss: TempStationUnavailable | None = None
         self._lease_pickup_failure = ""
         self._lease_unreachable = False
@@ -897,7 +898,9 @@ class GatherFood(Skill):
     def _made_progress(self, state) -> bool:
         if self._emergency_food_collected or wool_total(state) > self._before_wool:
             return True
-        if (self.args["hunt"] or self.args["hay_only"]) and _hay_restore(state) > self._before_hay_restore:
+        # Ingredients alone do not resolve a known obstacle to making them edible.
+        if (not self._food_craft_space_error and (self.args["hunt"] or self.args["hay_only"])
+                and _hay_restore(state) > self._before_hay_restore):
             return True
         if self._loaded_furnace or cooked_food_count(state) > self._before_cooked:
             return True
@@ -1707,9 +1710,10 @@ class GatherFood(Skill):
             )
 
     def _craft_hay(self, ex, state, deadline: float):
-        if not _hay_restore(state) or self._target_reached(state) or monotonic() >= deadline:
+        if (self._food_craft_space_error or not _hay_restore(state) or self._target_reached(state)
+                or monotonic() >= deadline):
             return
-        if state.count("wheat") < 3 and not (yield from self._try_food_craft(ex, state, "wheat")):
+        if state.count("wheat") < 3 and not (yield from self._try_food_craft(ex, state, "wheat", deadline=deadline)):
             return
         if monotonic() >= deadline:
             return
@@ -1719,9 +1723,9 @@ class GatherFood(Skill):
                 if state.count("wheat") < 3:
                     if not state.count("hay_block"):
                         break
-                    if not (yield from self._try_food_craft(ex, state, "wheat")) or monotonic() >= deadline:
+                    if not (yield from self._try_food_craft(ex, state, "wheat", deadline=deadline)) or monotonic() >= deadline:
                         break
-                if not (yield from self._try_food_craft(ex, state, "bread", table_pos=pos)):
+                if not (yield from self._try_food_craft(ex, state, "bread", deadline=deadline, table_pos=pos)):
                     break
 
         attempted = set()
@@ -1744,21 +1748,49 @@ class GatherFood(Skill):
             if exc.nearby_hostile:
                 raise
 
-    @staticmethod
-    def _try_food_craft(ex, state, item, *, table_pos=None):
-        try:
-            gained = yield from craft_item_verified(ex, state, item, table_pos=table_pos)
-        except Replan as exc:
-            code, extra = failure(exc)
-            if (code not in {"need_crafting_table", "no_window", "missing_ingredients", "inventory_full"}
-                    or extra.get("interrupted_by") or extra.get("dimension_changed")
-                    or extra.get("cause") in ("hurt", "death") or "抢占" in str(exc)):
-                raise
-            yield rec("craft", item=item, count=1, error_code=code)
-            return False
-        if item == "bread" and not gained:
-            card_hit("C-458", "面包未确认入包，停止余下合成批次")
-        return gained > 0
+    def _try_food_craft(self, ex, state, item, *, deadline, table_pos=None):
+        before = state.count(item)
+        scope, epoch = state.world_scope(), ex._preempt_epoch
+        for attempt in range(2):
+            try:
+                gained = yield from craft_item_verified(ex, state, item, table_pos=table_pos)
+            except Replan as exc:
+                code, extra = failure(exc)
+                if (code not in {"need_crafting_table", "no_window", "missing_ingredients", "inventory_full"}
+                        or extra.get("interrupted_by") or extra.get("dimension_changed")
+                        or extra.get("cause") in ("hurt", "death") or "抢占" in str(exc)):
+                    raise
+                yield rec("craft", item=item, count=1, error_code=code)
+                if code != "inventory_full":
+                    return False
+                _refresh_inv(ex, state)
+                check_preempted(ex, state, epoch)
+                if state.world_scope() != scope:
+                    raise Replan("补粮合成期间切换了世界或会话") from exc
+                if state.count(item) > before:
+                    return True  # A full-bag reply may include a confirmed partial gain (§4.8).
+                reported_gain = extra.get("gained")
+                if attempt == 0 and not (type(reported_gain) is int and reported_gain > 0):
+                    for aggressive in (False, True):
+                        if (empty_slot_count(state) or 0) > 0 or monotonic() >= deadline:
+                            break
+                        try:
+                            yield from drop_junk_in_place(ex, state, target_slots=1, aggressive=aggressive,
+                                                          protected=("rotten_flesh",), stop_on=("hurt", "death"))
+                        except DropUnconfirmed:
+                            break  # Do not discard more on the strength of an unconfirmed drop.
+                    check_preempted(ex, state, epoch)
+                    if state.world_scope() != scope:
+                        raise Replan("补粮清包期间切换了世界或会话") from exc
+                    if (empty_slot_count(state) or 0) > 0 and monotonic() < deadline:
+                        card_hit("C-1136", f"合成 {item} 报满包后确认有空槽，原地重试一次")
+                        continue
+                food = "面包" if item == "bread" else "小麦"
+                self._food_craft_space_error = f"合成{food}时背包已满，等待背包腾出产物空间"
+                return False
+            if item == "bread" and not gained:
+                card_hit("C-458", "面包未确认入包，停止余下合成批次")
+            return gained > 0
 
     def _gather_hay_and_berries(self, ex, state, deadline: float, *, hay_only=False, berries_only=False, local_only=False):
         """Finish a nearby hay pile once started; the stock cap is a gate, not a mid-pile cutoff."""
@@ -1878,7 +1910,8 @@ class GatherFood(Skill):
     def _gather_stable_food(self, ex, state, deadline):
         """Prioritize the nearby field and shore before chasing animals."""
         seeds = state.count("wheat_seeds") > 0
-        if not food_source_cooling(state, "wheat", inputs=seeds) and monotonic() < deadline:
+        if (not self._food_craft_space_error and not food_source_cooling(state, "wheat", inputs=seeds)
+                and monotonic() < deadline):
             bread = state.count("bread")
             epoch, scope = ex._preempt_epoch, state.world_scope()
             wheat_failed = field_seen = False
@@ -2113,6 +2146,7 @@ class GatherFood(Skill):
             raise Replan("已不在安全的白天站位，停止宽域补粮")
         _refresh_inv(ex, state)
         self._before_hay_restore = _hay_restore(state)
+        self._food_craft_space_error = ""
         if self.args["hay_only"]:
             if (self.args["shelter_only"] or dedicated or not _nearby_hay_seen(state, st)
                     or shelter_at_stance(state, st) is not None or is_underground_in_mine(ex, state)):
@@ -2264,7 +2298,7 @@ class GatherFood(Skill):
                     if not portion_target and not stuck and self._target_reached(state):
                         yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
                 if not (underground or self._made_progress(state) or (stuck and not wide)) and monotonic() < hunt_deadline:
-                    if wide:
+                    if wide and not self._food_craft_space_error:
                         if not wide_memory_tried:
                             wide_memory_tried = True
                             food_landmark = yield from self._follow_food_landmark(
@@ -2335,6 +2369,8 @@ class GatherFood(Skill):
                             raw_only_blocked = True
                             break
                     return
+                if self._food_craft_space_error:
+                    break  # Local alternatives made no progress; moving alone cannot free output space.
                 if underground:
                     if attempt > 0 and not underground0 and food_landmark is not None:
                         card_hit("C-649", "追食物地标进入遮蔽站位，冷却地标并改按区域挂起")
@@ -2369,6 +2405,12 @@ class GatherFood(Skill):
                     card_hit("C-915", "播种未获食后尝试沿安全地表外迁")
                 if not (yield from forage_surface_stride(ex, state, deadline=deadline, recovery=stuck)):
                     break
+            if self._food_craft_space_error:
+                card_hit("C-1136", "满包未能制成食物，也没有备选补粮进展，等待背包变化")
+                raise EnvBlocked(
+                    self._food_craft_space_error, missing_predicate="inventory:space",
+                    searched_volume="当前背包与可安全清理的杂物", wake_on="inventory_changed",
+                )
             if (not wide and self._temp_furnace_miss is not None and empty_scan is None
                     and not seen_prey and monotonic() >= deadline):
                 raise self._temp_furnace_miss
@@ -2400,4 +2442,6 @@ class GatherFood(Skill):
                           or wool_total(state) > self._before_wool) else "未拾到羊毛"
         if (self.args["target_cooked"] or self.args["hunt"] or not self.args["cook"]) and self._target_reached(state):
             return ""
-        return "" if self._made_progress(state) else "补粮结束后食物回复量与熟食均未增加且未装炉"
+        if self._made_progress(state):
+            return ""
+        return self._food_craft_space_error or "补粮结束后食物回复量与熟食均未增加且未装炉"
