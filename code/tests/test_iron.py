@@ -4506,6 +4506,37 @@ class FillLavaBucketTests(unittest.TestCase):
                 self.assertEqual(any(op == "find_blocks" for op, _ in world.calls), scans)
                 world.assert_exhausted()
 
+    def test_frozen_ocean_waits_for_departure_then_finds_lava_from_snowy_sand(self):
+        class SnowyBeach(LavaFixture):
+            def get_block(self, pos):
+                block = super().get_block(pos)
+                if block["name"] == "snow":
+                    block["properties"] = {"layers": 1}
+                return block
+
+        world = SnowyBeach(source=(4, 64, 0), scan=False)
+        world.st.update(pos=[-16.5, 64, 0.5], time_of_day=6000)
+        world.blocks.update({(-17, 63, 0): "ice", (-17, 62, 0): "water",
+                             (0, 63, 0): "sand", (0, 64, 0): "snow", (3, 63, 0): "stone",
+                             (1, 63, 1): "stone"})  # Verified lateral retreat from the working bank.
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_seen("lava_source", "lava", world.source)
+        with self.assertRaises(EnvBlocked) as paused:
+            drive(FillLavaBucket(), ex, state)
+        self.assertEqual(paused.exception.wake_on, "chunk_moved")
+        self.assertEqual(ex.acts, [])
+        self.assertFalse(memo.is_blocked(world.source, category="landmark"))
+
+        # The ocean departure skill leaves the player on the beach in another chunk.
+        world.st["pos"] = [0.5, 64, 0.5]
+        self._expect_fill(world)
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(ex.acts, ["move_to", "interact"])
+        self.assertEqual(block_cell(state.pos), (1, 64, 0))
+        self.assertEqual(state.count("lava_bucket"), 1)
+        world.assert_exhausted()
+
     def test_nearby_cave_memo_is_checked_before_scanning_for_lava(self):
         source = (1, 32, 1)
         for stale in (False, True):

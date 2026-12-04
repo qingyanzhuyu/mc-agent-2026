@@ -27,7 +27,7 @@ from .lava_mine_route import lava_work_threat_status, walk_recorded_lava_route
 from .lava_tunnel import LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
 from .mine_return import is_underground_in_mine, recorded_mine_waypoints
 from .mine_shelter import mine_seals_intact, mine_shelter_at_stance
-from .mining import MINE_FLUIDS, SOLID_SUPPORT, _thin_snow, matches_fluid
+from .mining import MINE_FLUIDS, SOLID_SUPPORT, WATER_BLOCKS, _thin_snow, matches_fluid
 from .mining_terrain import mining_block, mining_name, section_mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import is_night_shelter_window, safe_for_night_work
@@ -180,6 +180,16 @@ def _grounded_cell(ex, status):
             else:
                 card_hit("C-933", "格边落地且净空，采用脚框覆盖的唯一干实心承重点")
             return candidate
+        if status["dimension"] == "overworld":
+            # Settled sand is a departure point, not an eligible working bank.
+            if bare(floor["name"]) == "sand":
+                card_hit("C-1217", "已落地的沙岸可作为取浆起点，仍另验装桶实底")
+                return cell
+            if bare(floor["name"]) == "ice" and mining_name(ex, (x, y - 2, z)) in WATER_BLOCKS:
+                card_hit("C-1217", "脚下冰层盖水，挂起取浆并保留岩浆记忆")
+                raise EnvBlocked("当前站在冰盖水面，离开冰面后再取浆",
+                                 missing_predicate="lava_dry_shore", searched_volume="当前脚下两层",
+                                 wake_on="chunk_moved")
     raise Replan("当前脚下承重和净空未确认，先退到干燥平台")
 
 
@@ -835,9 +845,19 @@ def _start_covered_lava_from_slope(ex, state, status, start, anchor):
 
 def _fill_covered_lava(ex, state, status, start, sources, *, anchor=None):
     """An exposed scan hit can still be under solid rock at a surface-like Y."""
-    if (status["dimension"] != "overworld" or is_night_shelter_window(status) or state.safety_intent
-            or not any(state.count(tool) for tool in STONE_OR_BETTER_PICKS)
-            or not safe_for_night_work(state, status, clear_dist=8.0, min_hp=12.0)):
+    if (status["dimension"] != "overworld" or state.safety_intent
+            or not any(state.count(tool) for tool in STONE_OR_BETTER_PICKS)):
+        return False
+    if is_night_shelter_window(status):
+        # A confirmed roof is a daylight-only approach, not evidence of an impassable pool.
+        if any(start[1] - source[1] > _MAX_BANK_DROP and _covered_lava_source(ex, source)
+               for source in sources):
+            card_hit("C-1217", "抵达有顶岩浆后入夜，待天亮再查坡道，不冷却泉眼")
+            raise EnvBlocked("已确认有顶岩浆源，等待天亮后沿干燥坡道接近",
+                             missing_predicate="safe_landmark_travel", searched_volume="已观测岩浆源上方",
+                             wake_on="day")
+        return False
+    if not safe_for_night_work(state, status, clear_dist=8.0, min_hp=12.0):
         return False
     covered = [source for source in sources if start[1] - source[1] > _MAX_BANK_DROP
                and lava_tunnel_range(start, source) and _covered_lava_source(ex, source)]

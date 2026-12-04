@@ -2532,7 +2532,18 @@ class RulePlanner:
                     block = blocked_branch(prereq, seen)
                     if block is not None:
                         return block
-            return goal_env_hold(goal.id, state) or (self._block_for_goal(goal, state) if self._environment_blocks else None)
+            if block := goal_env_hold(goal.id, state) or (
+                self._block_for_goal(goal, state) if self._environment_blocks else None
+            ):
+                return block
+            if (goal.id == "lava_bucket" and goal.id in focused and not state.inventory_dirty
+                    and state.count("bucket") and goal.id not in self._abandoned_goals
+                    and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
+                    and not goal_opportunity_available(goal, state)):
+                card_hit("C-1217", "定向取浆已有空桶，缺岩浆观测转环境探索而非止损")
+                return EnvBlocked("已携空桶，待探索发现岩浆源", missing_predicate="lava_source",
+                                  searched_volume="当前维度世界记忆", wake_on="chunk_moved")
+            return None
 
         targets = {}
         for gid in normalize_goal_ids(target_goals):

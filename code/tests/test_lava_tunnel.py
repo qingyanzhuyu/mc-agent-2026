@@ -2,6 +2,8 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.iron_lava import FillLavaBucket
 from mcagent.skills.lava_tunnel import underground_lava_sources
@@ -159,6 +161,43 @@ class UndergroundLavaTests(unittest.TestCase):
         self.assertTrue(any(row["op"] == "lava_tunnel" for row in records))
         self.assertIn((9, 77, 0), [block_cell(q["pos"]) for op, q in world.calls if op == "move_to"])
         self.assertEqual(world.blocks[9, 77, 0], "short_grass")
+        world.assert_exhausted()
+
+    def test_covered_lava_observed_at_dusk_waits_for_day_without_cooling_source(self):
+        source = (14, 77, 0)
+        terrain = {(x, y + 113, z): name for (x, y, z), name in _stair_terrain().items()}
+        terrain[(14, 81, 0)] = "stone"
+        world = Cave(terrain, source, bucket=1, water_bucket=1, iron_pickaxe=1)
+        world.st.update(pos=[0.5, 83, 0.5], time_of_day=12527)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("surface_lava", source)
+        find_blocks = world.find_blocks
+
+        def scan_at_dusk(**kwargs):
+            world.st.update(time_of_day=12607, is_day=True)  # Gateway is still reporting daytime.
+            return find_blocks(**kwargs)
+
+        skill = FillLavaBucket()
+        with patch.object(world, "find_blocks", side_effect=scan_at_dusk):
+            with self.assertRaises(EnvBlocked) as paused:
+                drive(skill, ex, state)
+        self.assertEqual(paused.exception.wake_on, "day")
+        self.assertFalse(ex.acts)
+        self.assertFalse(memo.is_blocked(source, category="landmark"))
+
+        goal = GOAL_MAP["lava_bucket"]
+        planner = RulePlanner(ledger=(goal,), target_goal=goal.id)
+        planner.record_environment_block(skill, paused.exception, state)
+        self.assertIn(goal.id, planner.blocked_targets(state, goal.id))
+
+        world.st.update(time_of_day=1000, is_day=True)
+        state.refresh_status(ex.client, max_age_s=0)
+        self.assertNotIn(goal.id, planner.blocked_targets(state, goal.id))
+        world.expect_fill()
+        drive(FillLavaBucket(), ex, state)
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual(world.blocks[(14, 81, 0)], "stone")
         world.assert_exhausted()
 
     def test_high_landmark_uses_ten_block_fallback_when_no_lower_slope(self):
