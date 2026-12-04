@@ -149,6 +149,33 @@ class AsyncSkillFallbackTests(unittest.TestCase):
                     self.assertTrue(errors, choice)
                 self.assertIs(make(cls.name, {param: True}).args[param], True)
 
+    def test_gather_food_menu_and_choice_require_cooking_or_foraging(self) -> None:
+        self.state = _fresh_state(on_ground=True, time_of_day=1000)
+        self._inventory(stone_sword=1, beef=2, coal=1, furnace=1)
+        registry = {GatherFood.name: GatherFood}
+        menu = skill_choice.menu(self.state, registry)
+        self.assertIn("- gather_food(", menu)
+        self.assertIn("cook 与 hunt 不能同时为 false", menu)
+
+        args = {"target_restore": 32, "target_cooked": 0, "cook": False, "hunt": False, "for_wool": False}
+        choice = {"skill": GatherFood.name, "args": args}
+        for state in (self.state, None):
+            with self.subTest(has_state=state is not None):
+                skill, errors, cooldown = skill_choice.resolve_choice(choice, state, registry, "live")
+                self.assertIsNone(skill)
+                self.assertIsNone(cooldown)
+                self.assertIn("cook 与 hunt 不能同时为 false", " ".join(errors))
+                self.assertIn("cook=true", " ".join(errors))
+                self.assertIn("hunt=true", " ".join(errors))
+
+        for enabled in ("cook", "hunt"):
+            with self.subTest(enabled=enabled):
+                corrected = {**choice, "args": {**args, enabled: True}}
+                skill, errors, _ = skill_choice.resolve_choice(corrected, self.state, registry, "live")
+                self.assertIsInstance(skill, GatherFood, errors)
+
+        self.assertEqual(make(GatherFood.name, {**args, "hay_only": True}).goal, "survival:gather_hay")
+
     def test_completed_trial_vault_is_unavailable_and_not_a_cooldown(self) -> None:
         self._inventory(trial_key=1)
         name = UnlockTrialVault.name

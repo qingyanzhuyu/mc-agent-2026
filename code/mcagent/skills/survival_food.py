@@ -835,12 +835,13 @@ def _food_window_open_error(exc: ApiError | Replan) -> ApiError | None:
 @register
 class GatherFood(Skill):
     name = "gather_food"
-    description = "底仓不足时补粮；白天顺手收干草、浆果或近处畜群，也可单独烹煮"
+    _COOK_OR_HUNT = "cook 与 hunt 不能同时为 false"
+    description = f"补粮：收干草、浆果、狩猎或烹煮；{_COOK_OR_HUNT}"
     params = {
         "target_restore": Param(int, "常规补粮目标回复量，富集食源可顺手多收", default=TWO_DAY_FOOD_RESTORE, min=4, max=192),
         "target_cooked": Param(int, "目标熟食/即食份数，非零时替代饱食回复量目标", default=0, min=0, max=64),
-        "cook": Param(bool, "是否尽量烹煮原料", default=True),
-        "hunt": Param(bool, "不足时是否外出狩猎或采食（仅烹煮/取炉时设为False）", default=True),
+        "cook": Param(bool, "是否尽量烹煮原料；hunt=false 时须为 true", default=True),
+        "hunt": Param(bool, "是否外出狩猎或采食；仅烹煮/取炉时设为 false 并保持 cook=true", default=True),
         "shelter_only": Param(bool, "只允许在封口避难所原地烹煮或取炉", default=False, internal=True),
         "for_wool": Param(bool, "专程狩猎以凑齐三块同色羊毛", default=False),
         "hay_only": Param(bool, "只收已观测的近场干草，不外出觅食", default=False, internal=True),
@@ -853,6 +854,13 @@ class GatherFood(Skill):
     wide_search = False
     allow_low_hp = False  # Internal handoff after two local misses or a hungry pit exit.
     resume_live_search = False
+
+    @classmethod
+    def bound_args_error(cls, args: dict) -> str:
+        if not (args["cook"] or args["hunt"] or args.get("hay_only")):
+            card_hit("C-1172", "拒绝既不烹煮也不采食的补粮参数，给出替代取值")
+            return f"{cls._COOK_OR_HUNT}；仅烹煮或取炉请设 cook=true，外出采食或狩猎请设 hunt=true"
+        return ""
 
     def __init__(self, **args):
         super().__init__(**args)
@@ -933,7 +941,7 @@ class GatherFood(Skill):
         if self.args["shelter_only"]:
             return False
         if not self.args["hunt"]:
-            if not self.args["cook"] or not has_cookable_food(state):
+            if not has_cookable_food(state):
                 return False
             if _cook_site_cooling(state, st) and not has_ready_food_lease(state):
                 card_hit("C-899", "当前站位熟食炉短期冷却，拒绝立刻派发仅烹煮")
