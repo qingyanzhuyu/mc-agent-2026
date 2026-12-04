@@ -1253,7 +1253,13 @@ class MineDiamond(Skill):
                 status = _safe_status(ex, state, "overworld")
                 if sources := mine_lava_sources(ex, state, status):
                     yield from _use_prospect_lava(ex, state, status, sources)
-            yield from mine_enclosed_branch(ex, state, shelter, ores=DIAMOND_ORES, picks=frozenset(_IRON_PICKS))
+            done = yield from mine_enclosed_branch(
+                ex, state, shelter, ores=DIAMOND_ORES, picks=frozenset(_IRON_PICKS),
+            )
+            if not done and state.count("diamond") < self.args["count"]:
+                card_hit("C-1279", "封口采钻无进展且未达标，按矿面受阻结束")
+                raise EnvBlocked("封口矿段未采齐钻石且无可续掘方向", missing_predicate="covered_mining_face",
+                                 searched_volume="封口矿道已核验阶梯与支道", wake_on="cell_or_inventory_changed")
 
     def is_cooling(self, state=None) -> bool:
         return (state is not None and mine_shelter_at_stance(state) is None and _stance_cooling(state)

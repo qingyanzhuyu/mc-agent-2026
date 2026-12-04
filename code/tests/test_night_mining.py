@@ -217,9 +217,9 @@ class NightMiningTests(unittest.TestCase):
                     still_blocked = rules.environment_block(skill.cooldown_key(state))
                     self.assertIs(still_blocked, error if error.missing_predicate == 'dry_exit' else None)
 
-    def enclosed_dead_end(self):
+    def enclosed_dead_end(self, *, y=12):
         world, ex, state, rules = self.session(
-            'crafters_crafting_crafters', 'use_lodestone', 'shiny_gear', tick=16000, y=12,
+            'crafters_crafting_crafters', 'use_lodestone', 'shiny_gear', tick=16000, y=y,
         )
         for y in (world.y, world.y + 1):
             world.blocks[1, y, 0] = 'stone'  # Only the rear needs sealing on entry.
@@ -255,13 +255,16 @@ class NightMiningTests(unittest.TestCase):
                 self.assertFalse(request.can_start(state))
         self.assertIsNone(rules._choose_mine_supply(state, state.get_sealed_shelter()))
 
-    def test_prior_diamond_exhaustion_prevents_first_branch_dispatch(self):
-        ex, state, rules = self.enclosed_dead_end()
-        diamond = make('mine_diamond', {'count': 5})
-        self.assertTrue(diamond.can_start(state))
-        drive(diamond, ex, state)
-        self.assertTrue(state.get_sealed_shelter()['mining_exhausted'])
-        self.assertIsNone(rules._choose_mine_supply(state, state.get_sealed_shelter()))
+    def test_prior_diamond_stop_prevents_first_branch_dispatch(self):
+        for y, exhausted in ((12, False), (-54, True)):
+            with self.subTest(y=y):
+                ex, state, rules = self.enclosed_dead_end(y=y)
+                diamond = make('mine_diamond', {'count': 5})
+                self.assertTrue(diamond.can_start(state))
+                with self.assertRaises(EnvBlocked):
+                    drive(diamond, ex, state)
+                self.assertEqual(bool(state.get_sealed_shelter().get('mining_exhausted')), exhausted)
+                self.assertIsNone(rules._choose_mine_supply(state, state.get_sealed_shelter()))
 
     def test_elapsed_branch_budget_prevents_further_cuts(self):
         world, ex, state, rules = self.session()

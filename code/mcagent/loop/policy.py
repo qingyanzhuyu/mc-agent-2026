@@ -63,7 +63,7 @@ from ..skills.mine_return import (
 )
 from ..skills.mine_shelter import (
     KIND as MINE_SHELTER, MINE_WORK_MIN_FOOD, can_seal_mine, mine_needs_dusk_resupply, mine_night_site,
-    mine_shelter_retreat, mine_work_candidates, mine_work_scope,
+    mine_shelter_retreat, mine_work_candidates, mine_work_scope, shallow_mine_exit_ready,
 )
 from ..skills.mine_spider import close_spider_candidate
 from ..skills.mining import WATER_BLOCKS, night_mine_pick_ready
@@ -4706,7 +4706,9 @@ class RulePlanner:
                 )) is not None):
             return sleep.skill.name
         work = self._select_shelter_work(state, state.snapshot(), info, now=now)
-        return work[0].name if work is not None else None
+        if work is not None:
+            return work[0].name
+        return NightShelter.name if shallow_mine_exit_ready(state, state.st, info) else None
 
     def _choose_shelter_work(self, state: State, st: Mapping[str, Any], info: dict) -> PlanDecision:
         opening = info.get("opening") or should_open_shelter(state, st)
@@ -4784,6 +4786,12 @@ class RulePlanner:
                                         idle_wake_on="day")
                 if (wait := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
                                            ignore_environment=True)) is not None:
+                    if shallow_mine_exit_ready(state, st, info):
+                        wait.relocate_shallow_mine = True
+                        card_hit("C-1279", "封口内无其他就地作业，派发浅停撤离而非等待天亮")
+                        return PlanDecision(wait, "rule", "封口矿道浅层下探受阻，沿已记录上行出口撤离")
+                    if info.get("shallow_descent_blocked"):
+                        return PlanDecision(wait, "rule", "封口矿道浅层下探受阻，等待安全撤离条件")
                     if stalled:
                         return PlanDecision(wait, "rule", "封口内无可用镐或矿面，等炉务、补给或天亮")
                     return PlanDecision(wait, "rule", "封口矿道内等待安全作业或天亮")

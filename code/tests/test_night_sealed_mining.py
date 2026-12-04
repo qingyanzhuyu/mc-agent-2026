@@ -11,7 +11,7 @@ from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.night_mine_work import mine_supply_candidates
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import CraftGear, CraftTableStanceBlocked, MineStone, StoneSiteBlocked
-from mcagent.runtime import Replan, State
+from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import base as skill_base
 from mcagent.skills.diamond import CraftDiamondGear, MineDiamond
 from mcagent.skills.furnace_lease import lease_book_for
@@ -690,6 +690,64 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         skill = armor.choose(state).skill
         self.assertEqual((skill.name, skill.args), ("craft_diamond_gear", {"item": "diamond_chestplate"}))
         self.assertEqual(armor._shelter_work_ready(state, info, now=100), skill.name)
+
+    def test_sealed_diamond_no_progress_reports_environment_block(self):
+        world, ex, state = self._blocked_shallow_diamond_mine()
+        with self.assertRaisesRegex(EnvBlocked, "封口矿段未采齐钻石且无可续掘方向") as blocked:
+            drive(MineDiamond(count=4), ex, state)
+        self.assertEqual(blocked.exception.missing_predicate, "covered_mining_face")
+        self.assertEqual(blocked.exception.wake_on, "cell_or_inventory_changed")
+        self.assertEqual(state.count("diamond"), 0)
+        self.assertEqual(actions(world), [])
+
+    @staticmethod
+    def _blocked_shallow_diamond_mine():
+        world = MineWorld(y=58, pick="iron_pickaxe")
+        ex, state = world.underground_session()
+        drive(seal_mine(ex, state, state.st), ex)
+        info = state.get_sealed_shelter()
+        for z in (-1, 1):
+            for y in range(57, 60):
+                world.blocks[0, y, z] = "bedrock"
+        info["descent_target_y"] = -54
+        state.set_sealed_shelter(info)
+        world.calls.clear()
+        return world, ex, state
+
+    def test_shallow_sealed_diamond_stop_reopens_uphill_exit_at_night(self):
+        world, ex, state = self._blocked_shallow_diamond_mine()
+        planner = RulePlanner()
+        with self.assertRaises(EnvBlocked):
+            drive(MineDiamond(count=4), ex, state)
+        info = state.get_sealed_shelter()
+        self.assertFalse(info.get("mining_exhausted"))
+        rear = memo_for(state).mine_shelter_exit(state.world_scope(), info["pos"])
+        front = set(info["exit_plan"]["seal_cells"]) - set(rear)
+
+        # Conditions can change between the plan and the first opening action.
+        leave = planner.choose(state).skill
+        self.assertIsInstance(leave, NightShelter)
+        world.st["nearest_hostile"] = {"name": "zombie", "dist": 7, "pos": [-6.5, 58, 0.5]}
+        with self.assertRaises(Replan):
+            drive(leave, ex, state)
+        self.assertEqual(actions(world), [])
+        self.assertTrue(state.is_in_sealed_shelter())
+
+        wait = planner.choose(state).skill
+        self.assertIsInstance(wait, NightShelter)
+        self.assertFalse(wait._wake_for_work(ex, state, state.st, info, time.monotonic()))
+        world.st["nearest_hostile"] = None
+        state.refresh_status(ex.client, max_age_s=0)
+        self.assertTrue(wait._wake_for_work(ex, state, state.st, info, time.monotonic()))
+        steps = drive(planner.choose(state).skill, ex, state)
+
+        self.assertTrue(rear and front)
+        self.assertEqual([step["op"] for step in steps], ["dig"] * len(rear))
+        self.assertEqual(actions(world), [("dig", cell) for cell in reversed(rear)])
+        self.assertTrue(all(world.blocks[cell] == "cobblestone" for cell in front))
+        self.assertIsNone(state.get_sealed_shelter())
+        self.assertFalse(can_seal_mine(state, state.st))
+        self.assertEqual(planner.choose(state).skill.name, "return_to_surface")
 
     def test_optional_armor_sealed_mine_uses_scoring_budget_then_lapis_or_waits(self):
         # Enchanting needs two diamonds; a worn pick adds three for its replacement.

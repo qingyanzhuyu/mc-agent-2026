@@ -2764,6 +2764,7 @@ class NightShelter(Skill):
     cooldown_s = 15.0
     work_ready: Optional[Callable[["State", dict, float], Optional[str]]] = None
     prefer_pit = False  # Internal dispatch preference, not a model parameter.
+    relocate_shallow_mine = False
 
     def __init__(self, **args):
         super().__init__(**args)
@@ -5974,7 +5975,9 @@ class NightShelter(Skill):
         yield from audit_rejections()
 
     def _finish_mine_shelter(self, ex, state, st, info):
-        from .mine_shelter import check_mine_seals, mine_shelter_hazard, open_mine_shelter, repair_mine_cut
+        from .mine_shelter import (
+            check_mine_seals, mine_shelter_hazard, open_mine_shelter, repair_mine_cut, shallow_mine_exit_ready,
+        )
 
         state.refresh_inventory(ex.client)
         retreat = shelter_hazard(state, st) or mine_shelter_hazard(state, st, info)
@@ -5998,6 +6001,12 @@ class NightShelter(Skill):
                 retreat = shelter_hazard(state, st) or mine_shelter_hazard(state, st, info)
             elif not check_mine_seals(ex, state, info):
                 retreat = True
+            elif self.relocate_shallow_mine:
+                if not shallow_mine_exit_ready(state, st, info):
+                    raise Replan("矿道浅停撤离前安全条件已变化")
+                yield from open_mine_shelter(ex, state, info, shallow_exit=True)
+                self._completed_safely = True
+                return
             else:
                 if self.work_ready is not None and (ready := self.work_ready(state, info, time.monotonic())) is not None:
                     card_hit("C-967", f"矿道封口复核后已有 {ready} 可派，直接交还调度")
