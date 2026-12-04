@@ -1628,6 +1628,7 @@ class MineDiamond(Skill):
             return
         prospect_epoch = ex._preempt_epoch
         approached_shaft_tip = None
+        rewalked_upper_tread = False
         shallow_stalls = _SHALLOW_STALLS.get(vc) if vc is not None else None
 
         def shallow_chunk_cooling(entry):
@@ -1818,6 +1819,10 @@ class MineDiamond(Skill):
                         here = _cell(start["pos"])
                         if existing_shaft is not None and here != start_cell and here == _cell(existing_shaft["lowest_pos"]):
                             approached_shaft_tip = here
+                        elif (0 < here[1] <= _DIAMOND_MAX_GEN_Y and here[1] < start_cell[1]
+                              and here in primary_route):
+                            # Navigation may settle on a verified tread just before an obstructed anchor.
+                            rewalked_upper_tread = True
                         resume_shallow = (not night_work and existing_shaft is not None and here[1] > _MIN_Y
                                           and here == _cell(existing_shaft["lowest_pos"]))
                         if resume_shallow or (here[1] <= _MIN_Y and here in shaft_anchors):
@@ -1852,6 +1857,7 @@ class MineDiamond(Skill):
         shallow_stopped = False
         descent_reasons = {}
         hollow_detours = 0
+        fork_shelter = None
         branch_progress = BranchProgress()
         branch_resync_stances: set[Cell] = set()
         branch_intermediate: list[Cell] = []
@@ -1895,6 +1901,10 @@ class MineDiamond(Skill):
                     route = [*shelter_trail[:-1], *route]
                 remembered = _remember_sealed_diamond_descent(
                     ex, state, memo, shelter, route, scope=trail_scope, epoch=prospect_epoch,
+                )
+            elif fork_shelter is not None:
+                remembered = _remember_sealed_diamond_descent(
+                    ex, state, memo, fork_shelter, dry_waypoints, scope=trail_scope, epoch=prospect_epoch,
                 )
             else:
                 remembered = remember_shaft_descent(
@@ -2009,7 +2019,8 @@ class MineDiamond(Skill):
                 align_descent(pos, cell)
             visited_columns.add((cell[0], cell[2]))
             heading = self._normalize_heading(cell[0] - previous[0], cell[2] - previous[2], heading)
-            if memo is not None and connected_step and not bypass_shaft and not primary_route and same_prospect():
+            if (memo is not None and connected_step and fork_shelter is None
+                    and not bypass_shaft and not primary_route and same_prospect()):
                 if existing_shaft is None:
                     existing_shaft = memo.set_mine_shaft(
                         _cell(dry_waypoints[0]), dimension="overworld",
@@ -3473,6 +3484,7 @@ class MineDiamond(Skill):
                         origin = _cell(status["pos"])
                         if origin == path[-1] and origin[1] > _DEEP_BRANCH_Y:
                             tip, original_heading = len(path) - 1, heading
+                            adopted_covered_route = False
                             if deferred_branch:
                                 card_hit("C-841", f"Y={origin[1]} 下阶受阻，先核查绕洞及回退分叉")
                             if hollow_detours < _MAX_HOLLOW_DETOURS:
@@ -3490,11 +3502,27 @@ class MineDiamond(Skill):
                                         ex, state, path, visited_columns, heading, record_advance, down_step,
                                         guard=guard_day_patch,
                                     ), descending=True, preserve_prospect=True)
+                            if (step is None and not night_work and origin[1] > 0
+                                    and len(path) == 1 and _cell(state.pos) == origin and descent_reasons):
+                                covered_shelter, covered_route, _ = _shelter_trail(state, status)
+                                if len(covered_route) > 2 and _excavatable_shelter(covered_shelter):
+                                    # At dawn the normal descent starts with only the current foot cell.
+                                    # Recover the walked staircase so the existing fork can retreat from a cave lip.
+                                    path[:] = map(_cell, covered_route)
+                                    waypoints[:] = dry_waypoints[:] = covered_route
+                                    visited_columns.update((x, z) for x, _, z in path)
+                                    x, _, z = path[-2]
+                                    original_heading = self._normalize_heading(origin[0] - x, origin[2] - z, heading)
+                                    tip = len(path) - 1
+                                    fork_shelter = covered_shelter
+                                    adopted_covered_route = True
                             if step is None and tip >= (1 if origin[1] > 0 else 3) and not night_work:
                                 step = yield from within_budget(self._fork_after_hollow(
                                     ex, state, path, waypoints, dry_waypoints, visited_columns,
-                                    tip, original_heading, prospect_lava,
+                                    tip, original_heading, prospect_lava, first_tread=1 if fork_shelter else 0,
                                 ), preserve_prospect=True)
+                                if adopted_covered_route and len(path) - 1 < tip:
+                                    card_hit("C-1302", "白天在受阻井底沿已走过的覆盖矿梯回退，另选干燥分叉")
                             origin = path[-1]
                     upper_stall = (step is None and not stop_descent and branch_room and not tried_upper_fishbone
                                    and 0 < origin[1] <= _DIAMOND_MAX_GEN_Y)
@@ -3603,12 +3631,13 @@ class MineDiamond(Skill):
                 if len(waypoints) > 1:
                     route = [*shelter_trail[:-1], *waypoints] if shelter_trail and not continuation else waypoints
                     record_mine_trail(state, route, scope=trail_scope, extend=True, shelter=True)
-            else:
-                if len(waypoints) > 1 and (resume_workings or waypoints != dry_waypoints):
-                    record_mine_trail(state, waypoints, scope=trail_scope, extend=resume_workings or branched,
-                                      allow_level=bool(deep_spine))
+            elif fork_shelter is not None:
+                record_mine_trail(state, waypoints, scope=trail_scope, extend=True, shelter=True)
+            elif len(waypoints) > 1 and (resume_workings or waypoints != dry_waypoints):
+                record_mine_trail(state, waypoints, scope=trail_scope, extend=resume_workings or branched,
+                                  allow_level=bool(deep_spine))
             remember_trail()
-            if shelter is None and shallow_stopped:
+            if shelter is None and fork_shelter is None and shallow_stopped:
                 remember_shallow_tip()
             primary_entry = (
                 _cell(existing_shaft["entry"]) if track_primary and not bypass_shaft and existing_shaft is not None
@@ -3665,11 +3694,14 @@ class MineDiamond(Skill):
         # The terminal foothold can be past the recorded tip after a dry bypass fails to descend.
         upper_entry_cooled = (
             primary_entry is not None and same_prospect() and descent_stopped and collected == initial
-            and approached_shaft_tip is not None and blocked_upper_tip == origin == path[-1]
+            and (approached_shaft_tip is not None or rewalked_upper_tread) and blocked_upper_tip == origin == path[-1]
         )
         if upper_entry_cooled:
             cool_shaft_entry(state, primary_entry, dimension="overworld", ttl_s=300.0)
-            card_hit("C-1269", f"复走主井末端后在 Y={origin[1]} 下阶、绕洞与鱼骨均受阻，冷却井口 300 秒")
+            if rewalked_upper_tread:
+                card_hit("C-1302", f"复走主井停在 Y={origin[1]} 的旧阶，下阶、绕洞与鱼骨均受阻，冷却井口")
+            else:
+                card_hit("C-1269", f"复走主井末端后在 Y={origin[1]} 下阶、绕洞与鱼骨均受阻，冷却井口 300 秒")
         if collected:
             yield self._partial(initial, collected, goal_qty)
         descent_evidence = ("；下探否决 " + ", ".join(f"{d}={why}" for d, why in descent_reasons.items())
@@ -3842,7 +3874,7 @@ class MineDiamond(Skill):
         return None
 
     def _fork_after_hollow(
-        self, ex, state, path, waypoints, dry_waypoints, visited_columns, tip, heading, prospect_lava,
+        self, ex, state, path, waypoints, dry_waypoints, visited_columns, tip, heading, prospect_lava, *, first_tread=0,
     ):
         """Backtrack to one of the three earlier treads at the blocked descent."""
         hx, hz = heading
@@ -3850,7 +3882,7 @@ class MineDiamond(Skill):
         dry_cells = list(map(_cell, dry_waypoints))
         known_air = {_above(cell, dy) for cell in dry_cells for dy in (0, 1)}
         known_air.update(_above(b, 2) for a, b in zip(dry_cells, dry_cells[1:]) if a[1] > b[1])
-        for i in range(tip - 1, max(-1, tip - 4), -1):
+        for i in range(tip - 1, max(first_tread - 1, tip - 4), -1):
             tail = path[i:]
             n = len(tail)
             if (list(map(_cell, dry_waypoints[-n:])) != tail or list(map(_cell, waypoints[-n:])) != tail

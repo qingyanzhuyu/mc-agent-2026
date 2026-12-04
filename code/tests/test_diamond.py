@@ -4324,6 +4324,31 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual([tuple(map(floor, wp)) for wp in next(recorded_mine_waypoints(state))], route)
         self.assertEqual(saved_shaft_route(memo_for(state).get_mine_shaft()), route)
 
+    def test_dawn_forks_from_verified_covered_stairs_when_the_tip_is_blocked(self):
+        world, upper, lower = self._midlevel_fork_world()
+        trail = [(x + 0.5, float(y), z + 0.5) for x, y, z in upper]
+        for x, y, z in upper[1:]:
+            for dy in (0, 1, 2):
+                world.blocks[x, y + dy, z] = "air"
+        cap = (0, 26, 0)
+        world.blocks[cap] = "cobblestone"
+        world.st["pos"] = list(trail[-1])
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            "kind": "dig2", "dim": "overworld", "pos": trail[0], "cap": cap, "departed_for_mine": True,
+        })
+        record_mine_trail(state, trail, scope=state.world_scope(), shelter=True)
+
+        steps = drive(MineDiamond(count=1), ex, state, max_steps=500)
+
+        moves = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
+        self.assertEqual(moves, [upper[-2], upper[-3], *lower])
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual(world.blocks[cap], "cobblestone")
+        self.assertIn([*upper[:-2], *lower], [
+            [tuple(map(floor, wp)) for wp in route] for route in recorded_mine_waypoints(state, shelter=True)
+        ])
+
     def test_midlevel_hollow_does_not_fork_if_retreat_landing_is_unconfirmed(self):
         world, upper, lower = self._midlevel_fork_world()
         ex, state = world.session()
@@ -5039,6 +5064,26 @@ class DiamondTests(unittest.TestCase):
                     self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
                     clock.return_value = 400.0
                     self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
+
+    def test_blocked_upper_fishbone_cools_shaft_when_saved_route_stops_short(self):
+        y = 7
+        route = [(x, y - x, 0) for x in range(-60, 2)]
+        entry, last_dry, blocked_tread = route[0], route[-2], route[-1]
+        world = self._blocked_stair_world(y=y)
+        world.blocks = dict.fromkeys(world.blocks, "bedrock")
+        for x, height, z in route[:-1]:
+            world.blocks[x, height - 1, z] = "stone"
+            for dy in (0, 1, 2):
+                world.blocks[x, height + dy, z] = "air"
+        world.st["pos"] = [entry[0] + 0.5, entry[1], 0.5]
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(entry, lowest_pos=blocked_tread, heading=(1, 0), route=route)
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual(tuple(map(floor, state.pos)), last_dry)
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
 
     def test_prospect_budget_stops_before_second_cut(self):
         for branch in (False, True):
