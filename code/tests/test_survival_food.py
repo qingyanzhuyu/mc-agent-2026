@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import time
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from requests import ReadTimeout
@@ -814,21 +816,54 @@ class TestFoodLandmarkForage(unittest.TestCase):
         self.assertEqual([req["entity_id"] for op, req in world.calls if op == "attack"], [1])
         self.assertEqual(state.count("cooked_mutton"), 2)
 
-    def test_stale_flock_cools_both_aliases_and_is_not_retried(self):
+    def landmark_miss(self, ex, state, anchor, retry_s):
+        cache = voxel_cache_for(state)
+        now = 100.0
+        with patch.object(cache, "_clock", new=lambda: now):
+            with self.assertRaisesRegex(FoodSourceBlocked, "方向复扫仍未获食") as raised:
+                drive(make("gather_food", {"cook": False}), ex, state)
+            now += retry_s - 0.5
+            self.assertTrue(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchor))
+            now += 0.5
+            self.assertFalse(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchor))
+        return raised.exception
+
+    def test_empty_flock_is_removed_and_not_revisited_after_checkpoint_reload(self):
         world = self.field()
         ex, state = world.session()
         memo = memo_for(state)
-        memo.record_landmark("sheep_flock", (70, 64, 0))
-        memo.record_landmark("sheep", (70, 64, 0))
+        anchor = (70, 64, 0)
+        outside = (121, 64, 0)
+        memo.record_landmark("sheep_flock", anchor)
+        memo.record_landmark("sheep", anchor)
+        memo.record_landmark("cow", (86, 64, 0))  # At the removal radius.
+        memo.record_landmark("sheep", outside)
+        memo.record_landmark("sheep", anchor, dimension="the_nether")
+        memo.record_landmark("ruined_portal", (86, 64, 0))
+        version, revision = memo.landmark_version, memo.checkpoint_revision
 
-        with self.assertRaises(EnvBlocked) as raised:
-            drive(make("gather_food", {"cook": False}), ex, state)
+        blocked = self.landmark_miss(ex, state, anchor, 600.0)
 
-        self.assertEqual(raised.exception.wake_on, "food_source_moved")
+        self.assertEqual(blocked.wake_on, "food_source_moved")
         self.assertGreater(state.pos[0], 0.5)
         self.assertLessEqual(state.pos[0] - 0.5, 48)
         self.assertGreaterEqual(sum(op == "get_entities" and req["radius"] == 48
                                     for op, req in world.calls), 2)
+        self.assertEqual(memo.landmark_version, version + 1)
+        self.assertEqual(memo.checkpoint_revision, revision + 1)
+        self.assertEqual(memo.landmarks("sheep_flock"), [])
+        self.assertEqual(memo.landmarks("sheep"), [outside])
+        self.assertEqual(memo.landmarks("cow"), [])
+        self.assertEqual(memo.landmarks("sheep", dimension="the_nether"), [anchor])
+        self.assertEqual(memo.landmarks("ruined_portal"), [(86, 64, 0)])
+        with TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "memo.json"
+            memo.save_checkpoint(checkpoint)
+            ex, state = world.session()
+            memo = memo_for(state)
+            self.assertTrue(memo.load_checkpoint(checkpoint))
+        self.assertEqual(memo.landmarks("sheep_flock"), [])
+        self.assertEqual(memo.landmarks("sheep"), [outside])
         from_x = state.pos[0]
         world.calls.clear()
         memo.record_landmark("village", (-4, 64, 0))
@@ -838,8 +873,50 @@ class TestFoodLandmarkForage(unittest.TestCase):
         drive(make("gather_food", {"target_restore": 4, "cook": False}), ex, state)
 
         first_move = next(req["pos"] for op, req in world.calls if op == "move_to")
-        self.assertLess(first_move[0], from_x)  # The cooled flock was closer than the village.
+        self.assertLess(first_move[0], from_x)  # A resurrected flock would be nearer than this village.
         self.assertEqual(state.count("sweet_berries"), 3)
+
+    def test_empty_village_is_retained_with_longer_backoff(self):
+        world = self.field()
+        ex, state = world.session()
+        memo = memo_for(state)
+        anchor = (70, 64, 0)
+        memo.record_landmark("village", anchor)
+
+        self.landmark_miss(ex, state, anchor, 300.0)
+
+        self.assertGreaterEqual(state.pos[0], 46.5)
+        self.assertEqual(memo.landmarks("village"), [anchor])
+
+    def test_timeout_outside_confirmation_range_keeps_flock_with_short_backoff(self):
+        world = self.field()
+        ex, state = world.session()
+        memo = memo_for(state)
+        anchor = (70, 64, 0)
+        memo.record_landmark("sheep_flock", anchor)
+
+        def partial_move_then_timeout(*args, **kwargs):
+            world.st["pos"] = [8.5, 64.0, 0.5]
+            raise ApiError("timeout")
+
+        with patch.object(world, "move_to", side_effect=partial_move_then_timeout) as move:
+            self.landmark_miss(ex, state, anchor, 60.0)
+
+        self.assertTrue(move.called)
+        self.assertLess(state.pos[0], 46.5)
+        self.assertEqual(memo.landmarks("sheep_flock"), [anchor])
+
+    def test_observed_but_unreachable_sheep_does_not_invalidate_flock(self):
+        anchor = (70, 64, 0)
+        world = self.field(items={"stone_sword": 1}, entities=[_animal("sheep", 1, (70.5, 78, 0.5))])
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("sheep_flock", anchor)
+
+        self.landmark_miss(ex, state, anchor, 60.0)
+
+        self.assertGreaterEqual(state.pos[0], 46.5)
+        self.assertEqual(memo.landmarks("sheep_flock"), [anchor])
 
     def test_unmoved_landmark_cools_before_trying_the_next_dry_short_leg(self):
         first, second = (-13, 71, 0), (14, 70, 0)
@@ -861,7 +938,7 @@ class TestFoodLandmarkForage(unittest.TestCase):
             selected = yield from GatherFood(cook=False)._follow_food_landmark(
                 ex, state, state.snapshot(), time.monotonic() + 20, epoch=ex._preempt_epoch,
             )
-            self.assertEqual(selected, ("overworld", second))
+            self.assertEqual(selected, ("overworld", second, "village"))
 
         with patch.object(nav, "move_segmented", side_effect=no_waypoint):
             drive(follow(), ex)

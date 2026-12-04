@@ -119,13 +119,19 @@ _HUNT_UNSAFE_RETRY_S = 12.0
 _HUNT_PREY_RETRY_S = 60.0
 _HUNT_PREY_COOLDOWNS: WeakKeyDictionary[State, tuple[tuple[str, int, int], dict[int, float]]] = WeakKeyDictionary()
 FOOD_SOURCE_SCAN_RADIUS = 48
-_FOOD_LANDMARK_KINDS = (*PASSIVE_FOOD_MOBS, "sheep_flock", "village")
+_FOOD_SCAN_ENTITY_LIMIT = 40  # get_entities returns at most 40 rows (API §3.5).
+_FOOD_ANIMAL_LANDMARKS = (*PASSIVE_FOOD_MOBS, "sheep_flock")
+_FOOD_LANDMARK_KINDS = (*_FOOD_ANIMAL_LANDMARKS, "village")
 _FOOD_LANDMARK_RADIUS = 128.0
 _FOOD_LANDMARK_LEG = 48.0
 _FOOD_LANDMARK_MOVE_BUDGET_S = 10.0
 _FOOD_LANDMARK_MAX_TRIES = 3
 _FOOD_LANDMARK_KEY = "gather_food:landmark"
 _FOOD_LANDMARK_RETRY_S = 60.0
+_FOOD_VILLAGE_RETRY_S = 300.0
+_FOOD_EMPTY_ANIMAL_RETRY_S = 600.0
+_FOOD_LANDMARK_CONFIRM_DIST = 24.0
+_FOOD_LANDMARK_PRUNE_RADIUS = 16.0
 FOOD_SOURCE_STARTUP_WINDOW_S = 3.0
 _FOOD_SOURCE_WAKE_DELAY_S = 5.0
 _FOOD_SOURCE_WAKE_DISTANCE = 16.0
@@ -1303,7 +1309,7 @@ class GatherFood(Skill):
     def _hunt_animals(self, ex, state, attempted: set[int], hunted: int, deadline: float,
                       *, before_forage, epoch, seen_prey: set[int], berries_deferred=False):
         if len(attempted) - hunted >= MAX_HUNT_ATTEMPTS or monotonic() >= deadline:
-            return hunted, False, None
+            return hunted, False, None, None
         scope, observed_at = state.world_scope(), monotonic()
         try:
             radius = self.idle_hunt_radius or FOOD_SOURCE_SCAN_RADIUS
@@ -1404,7 +1410,7 @@ class GatherFood(Skill):
             else:
                 killed, stalls = yield from self._hunt_single_animal(ex, state, eid, stalls, deadline)
             if stalls >= _HUNT_STALL_LIMIT:
-                return hunted, True, False
+                return hunted, True, False, None
             if not killed:
                 if not dry_combat_stance(state.snapshot()):
                     break  # 落地复核未恢复干燥站位，不派发下一只猎物。
@@ -1418,7 +1424,11 @@ class GatherFood(Skill):
                     yield wool_pickup(state, wool, eid, "food_hunt")
             yield rec("food_hunt_pickup", entity_id=eid, gained=gained)
             hunted += 1
-        return hunted, False, not entities
+        # A full response may hide more animals; even unhuntable animals keep the landmark valid.
+        empty_food_scan = origin if len(entities) < _FOOD_SCAN_ENTITY_LIMIT and not any(
+            bare(ent.get("name")) in PASSIVE_FOOD_MOBS and ent.get("alive") is not False for ent in entities
+        ) else None
+        return hunted, False, not entities, empty_food_scan
 
     def _top_up_wool(self, ex, state, deadline, *, attempted=None, hunted=0):
         if monotonic() >= deadline or hunted >= _BASE_HUNT_ANIMALS:
@@ -1665,7 +1675,7 @@ class GatherFood(Skill):
                 dest = (x + 0.5, y, z + 0.5)
                 distance = math.dist(origin, dest)
                 if distance <= _FOOD_LANDMARK_RADIUS:
-                    candidates[cell] = distance, dest
+                    candidates[cell] = distance, dest, kind
         move_deadline = min(deadline - _STRIDE_RESERVE_S, monotonic() + _FOOD_LANDMARK_MOVE_BUDGET_S)
         nearest = sorted(candidates, key=lambda cell: candidates[cell][0])
         for anchor in nearest[:_FOOD_LANDMARK_MAX_TRIES]:
@@ -1673,7 +1683,7 @@ class GatherFood(Skill):
             if timeout <= 0 or not food_hunt_stance_ready(st):
                 break
             self._validate_hunt_stance(ex, state, st, st, epoch)
-            distance, target = candidates[anchor]
+            distance, target, kind = candidates[anchor]
             if distance > 2.0:
                 if distance > _FOOD_LANDMARK_LEG:
                     fraction = _FOOD_LANDMARK_LEG / distance
@@ -1692,7 +1702,7 @@ class GatherFood(Skill):
                     raise Replan("地标补粮期间进入夜间避险窗口")
                 # Even a failed approach may lead to a new scan position.
                 if block_cell(after["pos"]) != block_cell(st["pos"]):
-                    return dim, anchor
+                    return dim, anchor, kind
                 st = after
             cache.mark_unreachable(_FOOD_LANDMARK_KEY, anchor, dimension=dim, ttl_s=_FOOD_LANDMARK_RETRY_S)
             card_hit("C-902", f"食物地标 {anchor} 未带来换格，立即冷却并换目标或外迁")
@@ -1784,6 +1794,7 @@ class GatherFood(Skill):
             seen_prey: set[int] = set()
             empty_scan = None
             food_landmark = None
+            landmark_stop = confirmed_empty_origin = None
             underground0 = False
             tried_fishing = False
             hunted, stuck = 0, False
@@ -1829,12 +1840,14 @@ class GatherFood(Skill):
                 if underground:
                     card_hit("C-447", "确认身处矿道，跳过地表狩猎")
                 else:
-                    hunted, stuck, scan_empty = yield from self._hunt_animals(
+                    hunted, stuck, scan_empty, empty_food_scan = yield from self._hunt_animals(
                         ex, state, attempted, hunted, hunt_deadline,
                         before_forage=before_forage, epoch=epoch, seen_prey=seen_prey, berries_deferred=fish_ready,
                     )
                     if scan_empty is not None:
                         empty_scan = scan_empty and empty_scan is not False
+                    if attempt == 1:
+                        confirmed_empty_origin = empty_food_scan
                     if not portion_target and not stuck and self._target_reached(state):
                         yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
                 if not (underground or stuck or self._made_progress(state)) and monotonic() < hunt_deadline:
@@ -1895,6 +1908,7 @@ class GatherFood(Skill):
                     if scan_empty is not None and not seen_prey:
                         food_landmark = yield from self._follow_food_landmark(ex, state, st, deadline, epoch=epoch)
                         if food_landmark is not None:
+                            landmark_stop = state.pos
                             if self._planted_wheat:
                                 card_hit("C-915", "播种未获食后沿食源地标外迁复扫")
                             continue  # The second pass reuses the local entity, static food and kelp scans.
@@ -1909,10 +1923,25 @@ class GatherFood(Skill):
                 if not (yield from forage_surface_stride(ex, state, deadline=deadline, recovery=stuck)):
                     break
             if food_landmark is not None:
-                dim, anchor = food_landmark
-                voxel_cache_for(state).mark_unreachable(_FOOD_LANDMARK_KEY, anchor, dimension=dim,
-                                                       ttl_s=_FOOD_LANDMARK_RETRY_S)
-                card_hit("C-456", f"台账食物地标 {anchor} 接近后未获食，短期退避")
+                dim, anchor, kind = food_landmark
+                x, y, z = anchor
+                anchor_stance = (x + 0.5, y, z + 0.5)
+                retry_s = _FOOD_LANDMARK_RETRY_S
+                if math.dist(landmark_stop, anchor_stance) <= _FOOD_LANDMARK_CONFIRM_DIST:
+                    if kind == "village":
+                        retry_s = _FOOD_VILLAGE_RETRY_S
+                        card_hit("C-914", "接近村庄后未获食，保留建筑地标并冷却 300 秒")
+                    elif (kind in _FOOD_ANIMAL_LANDMARKS and not raw_only_blocked
+                          and confirmed_empty_origin is not None
+                          and math.dist(confirmed_empty_origin, anchor_stance)
+                          <= FOOD_SOURCE_SCAN_RADIUS - _FOOD_LANDMARK_PRUNE_RADIUS):
+                        memo_for(state).remove_landmarks(
+                            _FOOD_ANIMAL_LANDMARKS, anchor, dimension=dim, radius=_FOOD_LANDMARK_PRUNE_RADIUS,
+                        )
+                        retry_s = _FOOD_EMPTY_ANIMAL_RETRY_S
+                        card_hit("C-914", f"复扫确认 {anchor} 附近无动物，清理台账并冷却 600 秒")
+                voxel_cache_for(state).mark_unreachable(_FOOD_LANDMARK_KEY, anchor, dimension=dim, ttl_s=retry_s)
+                card_hit("C-456", f"台账食物地标 {anchor} 接近后未获食，退避 {retry_s:g} 秒")
             reason = ("生肉未能烹煮且即食食物未增加，暂缓原地补粮" if raw_only_blocked else
                       "连续两次追击失败且水平位移不足 1.5 格，未能继续补粮" if stuck else
                       "补粮已到本轮时间上限" if monotonic() >= deadline else

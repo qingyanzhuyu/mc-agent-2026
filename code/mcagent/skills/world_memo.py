@@ -1177,6 +1177,18 @@ class WorldResourceMemo:
 
     def forget_landmarks(self, kinds: Collection[str], cells: set[Cell], *, dimension: str = "overworld") -> None:
         """Remove exact landmark cells invalidated by a fresh observation."""
+        self._remove_landmarks(kinds, cells.__contains__, dimension=dimension)
+
+    def remove_landmarks(
+        self, kinds: Collection[str], pos: Any, *, dimension: str = "overworld", radius: float = 16.0,
+    ) -> None:
+        """Remove landmarks of the given kinds within an inclusive radius of a cell."""
+        center = block_cell(pos)
+        self._remove_landmarks(kinds, lambda cell: math.dist(center, cell) <= radius, dimension=dimension)
+
+    def _remove_landmarks(
+        self, kinds: Collection[str], matches: Callable[[Cell], bool], *, dimension: str,
+    ) -> None:
         dim = _norm_dim(dimension)
         with self._lock:
             changed = False
@@ -1185,7 +1197,7 @@ class WorldResourceMemo:
                 items = self._landmarks.get(key)
                 if not items:
                     continue
-                kept = [(cell, meta) for cell, meta in items if cell not in cells]
+                kept = [(cell, meta) for cell, meta in items if not matches(cell)]
                 if len(kept) == len(items):
                     continue
                 if kept:
