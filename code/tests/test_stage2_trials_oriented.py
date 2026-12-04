@@ -2,16 +2,22 @@
 from __future__ import annotations
 
 import math
+import tempfile
 import unittest
 from copy import deepcopy
+from pathlib import Path
 from unittest.mock import patch
 
 from mcagent.client import ApiError
-from mcagent.loop.goals import GOAL_MAP, check_item_expr
+from mcagent.loop.goals import GOAL_MAP, GoalSpec, check_item_expr, rank_actionable_goals
 from mcagent.runtime import EnvBlocked, Replan, State
+from mcagent.skills.buried_landmark import nearby_shaft_route
+from mcagent.skills.landmark_nav import approach_buried_structure
+from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.recipes import RECIPES
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
+from mcagent.skills.sightline import block_cell
 from mcagent.skills.t2_trials_oriented import (
     ReadChiseledBookshelf,
     ScrapeLitCopperBulb,
@@ -87,6 +93,155 @@ class TrialApproachTests(unittest.TestCase):
                     drive(_approach_block(ex, state, target), ex)
                 self.assertEqual(blocked.exception.wake_on, "cooldown")
         move.assert_called_once()
+
+
+class UndergroundTrialAccessTests(unittest.TestCase):
+    kind = "trial_chambers"
+
+    def _tunnel_world(self, target):
+        tx, ty, tz = target
+        blocks = {(x, y, z): "stone" for x in range(-2, tx + 4)
+                  for y in range(ty - 2, 21) for z in range(tz - 2, tz + 3)}
+        for y in (16, 17):
+            del blocks[(0, y, 0)]
+        room = {(x, ty + dy, z) for x in range(tx - 2, tx + 2)
+                for z in range(tz - 1, tz + 2) for dy in (0, 1)}
+        for x, y, z in room:
+            del blocks[(x, y, z)]
+            blocks[(x, ty - 1, z)] = "tuff_bricks"
+        blocks[target] = "vault"
+        world = GridWorld(pos=(0.5, 16, 0.5), blocks=blocks, items={"stone_pickaxe": 1})
+        world.st.update(dimension="overworld", is_day=True)
+
+        def find_blocks(*, types, radius, **_):
+            dist = math.dist(world.st["pos"], target)
+            return {"blocks": [{"name": "vault", "pos": target, "dist": dist}]
+                    if "vault" in types and dist <= radius else []}
+
+        world.find_blocks = find_blocks
+        return world, room
+
+    def _start(self, world, target):
+        ex, state = world.session()
+        memo_for(state).record_landmark(self.kind, target)
+        return ex, state
+
+    def _excavate(self, ex, state, target):
+        return approach_buried_structure(ex, state, state.st, self.kind, target, excavate=True)
+
+    def test_reuses_connected_main_shaft_ninety_blocks_from_trial(self):
+        _, state = GridWorld().session()
+        shaft = tuple((x, 64 - x, 0) for x in range(49))
+        memo_for(state).set_mine_shaft(shaft[0], lowest_pos=shaft[-1], route=shaft)
+        self.assertEqual(nearby_shaft_route(state, self.kind, (138, -3, 0)), shaft)
+        self.assertEqual(nearby_shaft_route(state, self.kind, (209, -3, 0)), ())
+
+    def test_reuses_recorded_side_mine_when_primary_is_too_far(self):
+        _, state = GridWorld().session()
+        primary = ((-201, 17, 0), (-200, 16, 0))
+        side = ((-2, 18, 0), (-1, 17, 0), (0, 16, 0))
+        memo_for(state).set_mine_shaft(primary[0], lowest_pos=primary[-1], route=primary)
+        record_mine_trail(state, side, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        self.assertEqual(nearby_shaft_route(state, self.kind, (90, -3, 0)), side)
+
+    def test_low_covered_stance_descends_towards_chamber_then_walks_in_at_target_level(self):
+        target = (27, -3, 0)
+        world, room = self._tunnel_world(target)
+        ex, state = self._start(world, target)
+        with patch("mcagent.skills.landmark_nav.walk_to_landmark_anchor",
+                   side_effect=AssertionError("underground stance must not use landmark pathfinding")):
+            self.assertTrue(_run_gen(self._excavate(ex, state, target), ex))
+        _, route, complete = memo_for(state).landmark_accesses(self.kind)[0]
+        self.assertTrue(complete)
+        self.assertEqual(route[:20], tuple((x, 16 - x, 0) for x in range(20)))
+        self.assertTrue(all(y == -3 and z == 0 for _, y, z in route[20:]))
+        self.assertIn(block_cell(state.pos), room)
+
+    def test_no_roof_at_low_y_still_uses_surface_approach(self):
+        target = (27, -3, 0)
+        world = GridWorld(pos=(0.5, 16, 0.5), items={"stone_pickaxe": 1},
+                          blocks={(0, 15, 0): "stone"})
+        ex, state = self._start(world, target)
+        with patch("mcagent.skills.landmark_nav.walk_to_landmark_anchor", return_value=iter(())) as approach:
+            with self.assertRaisesRegex(EnvBlocked, "地标正上方"):
+                drive(self._excavate(ex, state, target), ex)
+        self.assertTrue(approach.call_args.kwargs["surface"])
+        self.assertEqual(ex.acts, [])
+
+    def test_segment_saves_partial_and_new_session_follows_it_before_digging(self):
+        target = (45, -3, 0)
+        world, room = self._tunnel_world(target)
+        ex, state = self._start(world, target)
+        with self.assertRaises(EnvBlocked) as paused:
+            drive(self._excavate(ex, state, target), ex)
+        self.assertEqual(paused.exception.retry_after_s, 2.0)
+        memo = memo_for(state)
+        _, route, complete = memo.landmark_accesses(self.kind)[0]
+        self.assertFalse(complete)
+        self.assertGreater(len(route), 20)
+        self.assertEqual(route[-1], block_cell(state.pos))
+        self.assertFalse(memo.is_blocked(target, category="landmark"))
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "memo.json"
+            memo.save_checkpoint(checkpoint)
+            # A retreat to an earlier tread survives a process restart.
+            x, y, z = route[20]
+            world.st["pos"] = [x + 0.5, y, z + 0.5]
+            world.calls.clear()
+            ex, state = world.session()
+            self.assertTrue(memo_for(state).load_checkpoint(checkpoint))
+            with patch("mcagent.skills.landmark_nav.walk_to_landmark_anchor",
+                       side_effect=AssertionError("resuming on a tread must not leave the tunnel")):
+                drive(self._excavate(ex, state, target), ex)
+        first_dig = next(i for i, (op, _) in enumerate(world.calls) if op == "dig")
+        replayed = [block_cell(args["pos"]) for op, args in world.calls[:first_dig] if op == "move_to"]
+        self.assertEqual(replayed, list(route[21:]))
+        self.assertTrue(memo_for(state).landmark_accesses(self.kind)[0][2])
+        self.assertIn(block_cell(state.pos), room)
+
+    def test_safety_stop_preserves_treads_since_last_periodic_checkpoint(self):
+        target = (27, -3, 0)
+        world, _ = self._tunnel_world(target)
+        ex, state = self._start(world, target)
+        move = world.move_to
+
+        def move_until_hurt(*args, pos, **kwargs):
+            receipt = move(*args, pos=pos, **kwargs)
+            if block_cell(pos) == (11, 5, 0):
+                world.st["health"] = 13
+            return receipt
+
+        with patch.object(world, "move_to", side_effect=move_until_hurt):
+            with self.assertRaises(Replan):
+                drive(self._excavate(ex, state, target), ex)
+        self.assertEqual(state.hp, 13)
+        memo = memo_for(state)
+        _, route, complete = memo.landmark_accesses(self.kind)[0]
+        self.assertFalse(complete)
+        self.assertEqual(route[-1], (10, 6, 0))
+        self.assertFalse(memo.is_blocked(target, category="landmark"))
+
+    def test_safe_stone_pick_underground_raises_only_unfinished_trial_objective(self):
+        trial = GOAL_MAP["minecraft_trials_edition"]
+        other = GoalSpec("regular", "常规目标", "T2", 15, "craft_gear", est_cost_s=150)
+        for distance, hp, item, done, expected in (
+            (96, 14, "stone_pickaxe", False, trial.id),
+            (96, 14, "iron_pickaxe", False, trial.id),
+            (97, 14, "stone_pickaxe", False, other.id),
+            (96, 13, "stone_pickaxe", False, other.id),
+            (96, 14, "wooden_pickaxe", False, other.id),
+            (96, 14, "stone_pickaxe", True, other.id),
+        ):
+            with self.subTest(distance=distance, hp=hp, item=item, done=done):
+                world = GridWorld(pos=(0.5, 16, 0.5), items={item: 1})
+                world.st.update(dimension="overworld", health=hp, is_day=False)
+                _, state = self._start(world, (distance, -3, 0))
+                ranked = rank_actionable_goals(
+                    state, (other, trial), completed_advs=trial.done_advancements if done else (),
+                )
+                self.assertEqual(ranked[0].root_goal.id, expected)
+                if done:
+                    self.assertNotIn(trial.id, [step.root_goal.id for step in ranked])
 
 
 class TrialsWorld(ScriptedWorld):

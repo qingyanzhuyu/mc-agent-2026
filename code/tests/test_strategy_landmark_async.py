@@ -364,19 +364,21 @@ class BuriedLandmarkCooldownTests(unittest.TestCase):
         return ex, state, memo, clock
 
     def test_goto_only_opens_unregistered_buried_access_when_excavation_is_allowed(self):
-        entry = (2, 64, 0)
-        ex, state, _, clock = self.session({(2, 63, 0): "stone"})
-        with (patch("time.monotonic", clock),
-              patch.object(BuriedTravel, "excavate", side_effect=lambda *_, **__: iter(())) as excavate):
+        cut = (3, 64, 0)
+        ex, state, _, clock = self.session({(2, 63, 0): "stone", (3, 62, 0): "stone", cut: "stone"})
+        with patch("time.monotonic", clock):
             with self.assertRaisesRegex(EnvBlocked, "尚未登记"):
                 drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
-            excavate.assert_not_called()
             with self.assertRaisesRegex(EnvBlocked, "冷却"):
                 drive(goto_known_landmark_or_biome(ex, state, self.kind, allow_excavate=True), ex)
+            self.assertEqual(ex.client.blocks[cut], "stone")
+            self.assertEqual(ex.acts, [])
             clock.advance(90.0)
-            steps = drive(goto_known_landmark_or_biome(ex, state, self.kind, allow_excavate=True), ex)
-        self.assertEqual([step["pos"] for step in steps], [[2.5, 64.0, 0.5]])
-        excavate.assert_called_once_with([entry], self.target, horizontal_only=False)
+            # The first tread is safe, but the void below it rules out further descent.
+            with self.assertRaisesRegex(EnvBlocked, "缺少承重"):
+                drive(goto_known_landmark_or_biome(ex, state, self.kind, allow_excavate=True), ex)
+        self.assertNotIn(cut, ex.client.blocks)
+        self.assertEqual(state.pos, [3.5, 63.0, 0.5])
 
     def test_failed_excavation_cools_anchor_for_planner_and_discovery(self):
         # The fresh scan reports a closer fingerprint of the same memoized landmark.

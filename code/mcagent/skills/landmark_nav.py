@@ -18,7 +18,7 @@ from . import nav
 from .base import failure, rec
 from .buried_landmark import (
     BuriedRouteBlocked, BuriedTravel, CAVE_LANDMARK_FINGERPRINTS, FINGERPRINTS, GEODE_UNDERGROUND_Y,
-    access_route, blocked_access, is_buried, is_buried_route_failure, nearby_shaft_route,
+    access_route, blocked_access, is_buried, is_buried_route_failure, nearby_shaft_route, underground_start,
 )
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
 from .mining import dry_footing
@@ -402,7 +402,8 @@ def approach_buried_structure(
         excavate and kind == "amethyst_geode" and target[1] < current[1] < GEODE_UNDERGROUND_Y
         and _horizontal_distance(current, target) <= _GEODE_DESCENT_RADIUS
     )
-    if not (local_geode_descent or is_buried(kind, st, target) or (access and current in access[1])):
+    local_start = excavate and not (access and current in access[1]) and underground_start(ex, current, target)
+    if not (local_geode_descent or local_start or access or is_buried(kind, st, target)):
         return None
     travel = BuriedTravel(ex, state, kind, st, target=target, check_now=False)
     if not access and not excavate:
@@ -419,23 +420,41 @@ def approach_buried_structure(
         state.refresh_inventory(ex.client)
         if not any(state.count(pick) for pick in STONE_OR_BETTER_PICKS):
             raise travel.blocked("开凿地下结构入口需要石镐或更好的镐", route_failed=False)
+    entry = path[0] if path else current
+    if local_start and path and current not in path:
+        # Rejoin an existing access at a nearby tread instead of climbing back to its mouth.
+        # A complete route is already the preferred way in, even if the rejoin is farther away.
+        rejoin = min((cell for cell in path if cell[1] <= current[1] + 2),
+                     key=lambda cell: math.dist(current, cell), default=None) if access else None
+        if rejoin is not None and (complete or math.dist(current, rejoin) <= 8):
+            entry = rejoin
+        elif not complete:
+            path = ()
     try:
         if path:
             approached = current not in path
             if approached:
-                travel.require_dry_entry(path[0])
-                yield from walk_to_landmark_anchor(ex, state, st, target, label=kind, rng=0, approach=path[0])
+                travel.require_dry_entry(entry)
+                yield from walk_to_landmark_anchor(ex, state, st, target, label=kind, rng=0, approach=entry)
             moved = yield from travel.follow(state.st, path)
             if complete:
                 travel.clear_backoff()
                 return approached or moved
             route = list(path)
-            if shaft:
-                card_hit("C-415", f"{kind} 复用相近同层主矿井，改走水平掘进")
+            if access:
+                card_hit("C-705", f"{kind} 从已保存的地下通路末端续挖")
+            elif shaft[-1][1] >= 20 or not 0 <= shaft[-1][1] - target[1] <= 2 or math.dist(shaft[-1], target) > 64:
+                card_hit("C-705", f"{kind} 使用放宽深度和水平距离门槛后可复用的矿道")
+            else:
+                card_hit("C-415", f"{kind} 复用相近同层主矿井")
         elif local_geode_descent:
             travel.require_dry_entry(current)
             route = [current]
             card_hit("C-670", f"晶洞从当前地下干燥站位 {current} 开始斜掘")
+        elif local_start:
+            travel.require_dry_entry(current)
+            route = [current]
+            card_hit("C-705", f"{kind} 从低处有顶板的干燥站位就地开挖")
         else:
             card_hit("C-415", f"{kind} 深埋地标改走地表入口")
             yield from walk_to_landmark_anchor(
@@ -450,9 +469,10 @@ def approach_buried_structure(
                     raise travel.blocked(f"结构入口净空或承重不安全: {entry}")
                 entry = neighbor
             route = [entry]
+        anchor = access[0] if access and path else target
         if kind in CAVE_LANDMARK_FINGERPRINTS:
-            card_hit("C-696", f"{kind} 已确认开凿站位，开始{'同层平推' if shaft else '阶梯下掘'}")
-        yield from travel.excavate(route, target, horizontal_only=bool(shaft))
+            card_hit("C-696", f"{kind} 已确认开凿站位，开始{'同层平推' if route[-1][1] <= anchor[1] else '阶梯下掘'}")
+        yield from travel.excavate(route, anchor, underground=bool(path) or local_start or local_geode_descent)
         travel.clear_backoff()
         return True
     except Replan as err:
@@ -460,7 +480,7 @@ def approach_buried_structure(
             raise
         if state.world_scope() == travel.scope and ex._preempt_epoch == travel.epoch:
             memo = memo_for(state)
-            if access and not complete:
+            if access and path and not complete:
                 memo.record_landmark(kind, access[0], dimension=dim,
                                      meta={"access_route": None, "access_complete": False})
             memo.mark_unreachable(target, dimension=dim, category="landmark",
