@@ -139,9 +139,32 @@ def _put(ex, state, pos, item, owned, check, *, clear_cover=False):
             or not _reach(ex, stance, pos, passable=AIR | PASSABLE_COVER if clear_cover else AIR)
             or not any(_solid(ex, p) for p in (*_neighbors(pos), _ground(pos), _above(pos)))):
         raise Replan("未确认铸门模具的干燥空格、贴面或触达")
+    scope, epoch, hurt = state.world_scope(), ex._preempt_epoch, state.last_hurt_at
+    placed_before = len(owned)
     yield from place_block(ex, state, item, pos, check_status=lambda _: check(),
                            on_confirmed=lambda cell, _: owned.append(cell))
-    check()
+    try:
+        check()
+    except Replan:
+        # A high placement can make the gateway step closer despite valid eye reach.
+        # Restore the exact casting pose; do not adopt a new position for the bucket face.
+        pose = _pos(stance)
+        stand = _cell(pose)
+        after = state.snapshot()  # The guard refreshed status before checking the pose.
+        landed = _pos(after)
+        x, y, z = _cell(landed)
+        if (len(owned) == placed_before or _dimension(after) != "overworld"
+                or y != stand[1] or abs(x - stand[0]) + abs(z - stand[2]) != 1
+                or dist(pose, landed) > 1.0 or after.get("health", 20) < stance.get("health", 20)
+                or not _work_standing(ex, after, force=True)
+                or not _work_standing(ex, {**after, "pos": pose}, force=True)
+                or state.world_scope() != scope or ex._preempt_epoch != epoch or state.last_hurt_at > hurt
+                or state.safety_intent or state.get_active_escape()):
+            raise
+        yield rec("move_to", ex.move_to(pos=list(pose), rng=0, stop_on=_STOP),
+                  from_cell=[x, y, z], pos=list(stand), purpose="portal_cast_restore_stance")
+        check()
+        card_hit("C-1365", "高处放置后偏到相邻干格，原路返回并复核铸门站位")
 
 
 def _remove(ex, state, pos, item, check, *, passable=AIR):

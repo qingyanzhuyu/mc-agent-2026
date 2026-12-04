@@ -2,7 +2,9 @@
 import unittest
 from math import floor
 
+from mcagent.runtime import Replan
 from mcagent.skills.nether import BuildAndEnterPortal
+from mcagent.skills.nether_cast import _guard, _put
 from mcagent.skills.nether_portal import Frame
 from mcagent.skills.nether_portal_site import plan_worksite
 from mcagent.skills.nether_site import _above, _ground, _step_head
@@ -61,6 +63,44 @@ class _UnevenCastWorld(_CampWorld):
 
 
 class PortalCastWorksiteTests(unittest.TestCase):
+    def test_high_placement_restores_the_original_cast_pose_only_from_safe_dry_ground(self):
+        target = (2, 68, 0)
+        start = [0.7, 64, 0.5]
+        for drift, status_changes, unsafe_floor in (
+            ([1.5, 64, 0.5], {}, None),
+            ([1.5, 64, 0.5], {"in_water": True}, None),
+            ([1.5, 64, 0.5], {"health": 19}, None),
+            ([1.5, 64, 0.5], {}, (0, 63, 0)),
+            ([2.5, 64, 0.5], {}, None),
+        ):
+            with self.subTest(drift=drift, status=status_changes, missing_floor=unsafe_floor):
+                world = _CampWorld(self, items={"cobblestone": 2}, extra={(2, 68, 1): "stone"})
+                world.st["pos"] = start.copy()
+                ex, state = world.session()
+                place = world.place
+
+                def approach_then_place(item, pos=None, *, stop_on=None):
+                    result = place(item, pos, stop_on=stop_on)
+                    world.st.update(pos=drift.copy(), **status_changes)
+                    if unsafe_floor:
+                        del world.blocks[unsafe_floor]
+                    return result
+
+                world.place = approach_then_place
+                placed = []
+                attempt = _put(ex, state, target, "cobblestone", placed,
+                               lambda: _guard(ex, state, (0, 64, 0), 20))
+                if not (status_changes or unsafe_floor) and drift[0] == 1.5:
+                    drive(attempt, ex, state)
+                    self.assertEqual(ex.acts, ["place", "move_to"])
+                    self.assertEqual(world.st["pos"], start)
+                else:
+                    with self.assertRaisesRegex(Replan, "站位不稳"):
+                        drive(attempt, ex, state)
+                    self.assertEqual(ex.acts, ["place"])
+                self.assertEqual(placed, [target])
+                self.assertEqual(world.blocks[target], "cobblestone")
+
     def test_levels_both_sides_and_casts_entire_ring_using_twenty_cobble(self):
         world = _UnevenCastWorld(self)
         ex, state = world.session()
