@@ -16,6 +16,7 @@ from mcagent.planner.objective import collect_objective_candidates, render_objec
 from mcagent.runtime import EnvBlocked, State
 from mcagent.skills import REGISTRY, Skill
 from mcagent.skills import base as skill_base
+from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import harvest_passive_landmarks, memo_for
 
@@ -961,6 +962,27 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         skill, reason = planner.expand_objective_skill(self.state)
         self.assertIsNone(skill)
         self.assertIn("没观察到成对动物", reason)
+
+    def test_breeding_flock_is_not_an_opportunity_from_a_mine_or_sealed_shelter(self):
+        goal = GOAL_MAP["breed_an_animal"]
+        self.inventory(wheat=2)
+        memo_for(self.state).record_landmark("sheep_flock", (20, 64, 0))
+        surface = {**self.status, "is_day": True, "time_of_day": 5000}
+        self.state.set_status(surface)
+        self.assert_breeding_menu_and_expansion(goal)
+
+        underground = {**surface, "pos": [0.5, 61, 0.5]}
+        self.state.set_status(underground)
+        record_mine_trail(self.state, ((-2.5, 64, 0.5), underground["pos"]), scope=self.state.world_scope())
+
+        for status, shelter in ((underground, None), (surface, {"pos": surface["pos"]})):
+            with self.subTest(pos=status["pos"], shelter=bool(shelter)):
+                self.state.set_status(status)
+                self.state.set_sealed_shelter(shelter)
+                self.assertEqual(collect_objective_candidates(self.state, ledger=(goal,))[0], [])
+                skill, reason = RulePlanner(ledger=(goal,), target_goal=goal.id).expand_objective_skill(self.state)
+                self.assertIsNone(skill)
+                self.assertIn("没观察到成对动物", reason)
 
     def assert_breeding_menu_and_expansion(self, goal):
         eligible, _ = collect_objective_candidates(self.state, ledger=(goal,))

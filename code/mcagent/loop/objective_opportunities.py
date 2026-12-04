@@ -373,7 +373,7 @@ def local_opportunity_reason(
                 if _FEEDS[name][0] == "wheat" and state.count("wheat") < 2:
                     card_hit("C-698", "繁殖目标接受干草块或近场成熟小麦作为饲料")
                 return ""
-        if origin is not None and breeding_flock_anchor(state, status, species, memo):
+        if breeding_flock_anchor(state, status, species, memo) is not None:
             card_hit("C-698", "繁殖目标接受带饲料可前往的羊群地标")
             return ""
         return "附近的成对动物缺少对应饲料" if has_pair else BREED_PAIR_MISSING

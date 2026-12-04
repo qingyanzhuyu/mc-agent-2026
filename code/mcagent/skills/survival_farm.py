@@ -20,10 +20,11 @@ from .field import (
 )
 from .interaction import use_item_on
 from .items import AIR, NAV_FAIL_CODES, SkillTerrain, bare
-from .landmark_nav import _landmark_region, available_landmark_anchors, walk_to_landmark_anchor
+from .landmark_nav import _landmark_region, available_landmark_anchors, landmark_travel_ready, walk_to_landmark_anchor
 from .mine_return import is_in_known_mine, is_underground_in_mine
 from .mining import dry_footing
 from .nav import overlaps_player_aabb
+from .night_shelter import is_night_shelter_window
 from .observations import CachedTerrain, observe_block
 from .recipes import RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .registry import register
@@ -1018,13 +1019,18 @@ def can_feed_species(state, status, species, *, terrain=None):
 
 def breeding_flock_anchor(state, status, requested, memo, *, max_dist=math.inf):
     """Use the same nearby, uncooled flock target for planning and execution."""
-    if requested not in ("auto", "sheep") or _wheat_equivalent(state) < 2:
+    if (requested not in ("auto", "sheep") or _wheat_equivalent(state) < 2
+            or status.get("ready") is not True or status.get("alive") is False):
         return None
     try:
         origin = feet_pos(status)
     except Replan:
         return None
     dim = state.world_scope()[0]
+    if (dim != "overworld" or state.is_in_sealed_shelter() or is_in_known_mine(state, origin)
+            or state.safety_intent
+            or not landmark_travel_ready(state, status, night=is_night_shelter_window(status))):
+        return None
     key, chunk = _landmark_region(state, status, _FLOCK_ROUTE)
     if memo.is_region_blocked(key, chunk):
         return None
@@ -1201,7 +1207,6 @@ class BreedAnimal(Skill):
             if anchor := breeding_flock_anchor(state, status, requested, memo):
                 dim, pos = anchor
                 card_hit("C-698", "原地无可喂双亲，带小麦饲料前往已知羊群")
-                status = state.refresh_status(ex.client, max_age_s=0)
                 if eye_to_block_dist(status, pos) <= 8:
                     card_hit("C-824", "原地未见可喂双亲，复查八格内羊群锚点")
                 yield from walk_to_landmark_anchor(ex, state, status, pos, label=_FLOCK_ROUTE)

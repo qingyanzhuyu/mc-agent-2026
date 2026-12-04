@@ -520,6 +520,38 @@ class SurvivalTests(unittest.TestCase):
                                  [(21, "wheat"), (22, "wheat")])
                 self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
 
+    def test_breed_skips_the_recently_empty_flock_and_feeds_at_the_next_anchor(self):
+        empty, occupied = (10, 64, 0), (20, 64, 0)
+        world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,
+                              extra={(x, 63, z): "stone" for x in range(9, 25) for z in range(-1, 2)})
+        sheep = [_animal("sheep", i, (x, 64, 0.5)) for i, x in ((21, 21.5), (22, 22.5))]
+
+        def observe_flock(w, **_):
+            return entities(*sheep) if w.st["pos"][0] >= 19 else entities()
+
+        world.queue("advancements", progress(), progress(), progress(BREED))
+        world.queue("get_entities", *([observe_flock] * 8))
+        world.queue("interact", feed, feed)
+        ex, state = world.session()
+        origin = list(world.st["pos"])
+        memo = memo_for(state)
+        for pos in (empty, occupied):
+            memo.record_landmark("sheep_flock", pos)
+
+        with self.assertRaises(EnvBlocked) as ctx:
+            drive(make("breed_animal", {}), ex, state)
+        self.assertEqual(ctx.exception.wake_on, "entity_seen")
+        self.assertEqual(tuple(world.st["pos"]), (10.5, 64, 0.5))
+        world.st["pos"] = origin
+
+        steps = drive(make("breed_animal", {}), ex, state)
+        world.assert_exhausted()
+        self.assertEqual([tuple(req["pos"]) for op, req in world.calls if op == "move_to"],
+                         [(10.5, 64, 0.5), (20.5, 64, 0.5)])
+        self.assertEqual([(req["entity_id"], req["item"]) for op, req in world.calls if op == "interact"],
+                         [(21, "wheat"), (22, "wheat")])
+        self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
+
     def test_breed_visits_flock_instead_of_trying_to_feed_local_pigs_without_feed(self):
         world = SurvivalWorld({"wheat": 2}, is_day=True, time_of_day=6000,
                               extra={(x, 63, z): "stone" for x in range(19, 25) for z in range(-1, 2)})
