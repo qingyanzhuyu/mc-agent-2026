@@ -1,3 +1,4 @@
+from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,72 @@ from tests.test_cooldown_state_machine import _FakeClock
 from tests.test_loop_soak import RichGridWorld
 from tests.test_t1_recipes import CraftWorld
 from tests.test_underground_night import MineWorld
+from tests.test_sprint1_camp_base import CampGridWorld
+
+
+class FieldStashPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def _site(self, *, wood=5, slots=0, is_day=True, local=False):
+        chest = (24 if local else 179, 64, 0)
+        world = CampGridWorld(
+            items={"oak_log": wood, "dirt": 1, "andesite": 64, "diamond_pickaxe": 1,
+                   "water_bucket": 1, "flint_and_steel": 1, "iron_ingot": 4, "bread": 16, "shield": 1},
+            blocks={chest: "chest", (0, 63, 0): "grass_block"},
+        )
+        world.st.update(is_day=is_day, time_of_day=5000 if is_day else 16000, on_ground=True)
+        _, state = world.session()
+        state.set_inventory({**state.inventory, "empty_slots": slots})
+        memo = memo_for(state)
+        memo.set_camp(chest, chest=chest)
+        memo.record_station("chest", chest)
+        return state
+
+    def test_full_bag_prefers_nearby_storage_then_new_field_chest_then_drop(self):
+        for local, wood, name, mode in (
+            (True, 5, "manage_camp_chest", "deposit"),
+            (False, 5, "manage_camp_chest", "field_stash"),
+            (False, 0, "drop_junk", None),
+        ):
+            with self.subTest(local=local, wood=wood):
+                state = self._site(wood=wood, local=local)
+                choice = RulePlanner(ledger=()).choose(state)
+                self.assertIsNotNone(choice.skill, choice.reason)
+                self.assertEqual(choice.skill.name, name, choice.reason)
+                self.assertEqual(choice.skill.args.get("mode"), mode)
+
+    def test_failed_output_with_reported_spare_slots_stashes_before_queued_drop(self):
+        state = self._site(slots=3)
+        clock = _FakeClock()
+        brake_ledger.record_failure(state, "craft_gear", "replan", "inventory_full",
+                                    "cannot fit output", None, now=clock())
+        choice = RulePlanner(ledger=(), clock=clock).choose(state)
+        self.assertEqual(choice.skill.args.get("mode"), "field_stash", choice.reason)
+
+    def test_exposed_night_does_not_dispatch_a_field_chest(self):
+        state = self._site(is_day=False)
+        choice = RulePlanner(ledger=()).choose(state)
+        self.assertFalse(choice.skill and choice.skill.args.get("mode") == "field_stash")
+
+    def test_focused_objective_also_frees_slots_before_work(self):
+        state = self._site()
+        choice = RulePlanner(target_goal="form_obsidian").choose_for_objective(state)
+        self.assertIsNotNone(choice.skill, choice.reason)
+        self.assertEqual((choice.skill.name, choice.skill.args["mode"]), ("manage_camp_chest", "field_stash"))
+
+    def test_goal_missing_lapis_requests_it_from_a_field_chest(self):
+        state = self._site(slots=8)
+        memo = memo_for(state)
+        cell = (1, 64, 0)
+        memo.record_field_chest(cell)
+        memo.update_field_chest(cell, {"lapis_lazuli": 6})
+        goal = replace(GOAL_MAP["enchant_item"], prereq_goals=(), gather_fallbacks=(),
+                       prereq_items=("lapis_lazuli>=1",), stage="graduated")
+        choice, why = RulePlanner(ledger=(goal,), target_goal=goal.id).expand_objective_skill(state)
+        self.assertIsNotNone(choice, why)
+        self.assertEqual(choice.name, "manage_camp_chest")
+        self.assertEqual(choice.args, {"mode": "withdraw", "item": "lapis_lazuli", "count": 1})
 
 
 class DeferredMinePolicyTests(unittest.TestCase):
