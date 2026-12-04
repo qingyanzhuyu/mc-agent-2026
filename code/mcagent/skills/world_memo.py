@@ -691,6 +691,8 @@ class WorldResourceMemo:
         self._stall_blacklist: dict[tuple[str, str, Cell], str] = {}
         self._stations: dict[tuple[str, str], list[Cell]] = {}
         self._station_meta: dict[tuple[str, str, Cell], dict[str, Any]] = {}
+        # A removed field chest keeps its placement time but has no confirmed stock.
+        self._field_chests: dict[tuple[str, Cell], tuple[float, dict[str, int] | None]] = {}
         self._landmarks: dict[tuple[str, str], list[tuple[Cell, dict[str, Any]]]] = {}
         self._portals: dict[str, list[Cell]] = {}
         self._blocked_regions: dict[tuple[str, tuple[int, ...]], float] = {}
@@ -718,7 +720,7 @@ class WorldResourceMemo:
         self._void_edges: dict[str, dict[tuple[int, int], bool]] = {}  # XZ -> verified by the current survey rules
         self._objective_entities: tuple[tuple[str, int, int], float, tuple[dict, ...]] | None = None
         self._goal_env_misses: dict[tuple[GoalEnvScope, str], _GoalEnvMiss] = {}
-        self.checkpoint_revision = 0  # Bed bindings and goal holds need saves between goal completions.
+        self.checkpoint_revision = 0  # Durable changes that need saves between goal completions.
         self.landmark_version: int = 0
 
     def __len__(self) -> int:
@@ -731,6 +733,7 @@ class WorldResourceMemo:
             self._stall_blacklist.clear()
             self._stations.clear()
             self._station_meta.clear()
+            self._field_chests.clear()
             self._landmarks.clear()
             self._portals.clear()
             self._blocked_regions.clear()
@@ -1066,10 +1069,20 @@ class WorldResourceMemo:
         if not k:
             raise ValueError(f"非法工作站类型: {kind!r}")
         now = float(self._clock())
+        if k == "chest":
+            exact_meta = self._station_meta.get((dim, k, cell))
+            if exact_meta is not None and exact_meta.get("role") == "field":
+                exact_meta["verified_at"] = now
+                exact_meta["status"] = str(status or "active")
+                return
         cells = self._stations.setdefault((dim, k), [])
         target_cell = cell
         for existing in cells:
             if math.dist(cell, existing) <= 1.5:
+                if k == "chest":
+                    neighbor = self._station_meta.get((dim, k, existing))
+                    if neighbor is not None and neighbor.get("role") == "field":
+                        continue
                 target_cell = existing
                 break
         else:
@@ -1117,6 +1130,52 @@ class WorldResourceMemo:
         with self._lock:
             self._record_station_locked(k, cell, dim, scope=scope)
 
+    def record_field_chest(self, pos: Any, *, dimension: str = "overworld") -> None:
+        """Register a successfully placed, empty field chest at its exact cell."""
+        dim, cell = _norm_dim(dimension), block_cell(pos)
+        with self._lock:
+            now = float(self._clock())
+            cells = self._stations.setdefault((dim, "chest"), [])
+            if cell not in cells:
+                cells.append(cell)
+            self._station_meta[(dim, "chest", cell)] = {
+                "scope": "field", "role": "field", "placed_at": now, "verified_at": now, "status": "active",
+            }
+            self._field_chests[(dim, cell)] = (now, {})
+            self.checkpoint_revision += 1
+
+    def update_field_chest(self, pos: Any, stock: Mapping[str, int], *, dimension: str = "overworld") -> bool:
+        """Replace confirmed stock at an exact registered cell; return False if absent."""
+        dim, cell = _norm_dim(dimension), block_cell(pos)
+        key = (dim, cell)
+        with self._lock:
+            field_chest = self._field_chests.get(key)
+            if field_chest is None or field_chest[1] is None:
+                return False
+            self._station_meta[(dim, "chest", cell)]["verified_at"] = float(self._clock())
+            items = _normalize_stored_items(stock)
+            if field_chest[1] != items:
+                self._field_chests[key] = (field_chest[0], items)
+                self.checkpoint_revision += 1
+            return True
+
+    def field_chests(self, *, dimension: str = "overworld") -> dict[Cell, dict[str, int]]:
+        """Copy the confirmed stock of each active field chest, including empty chests."""
+        dim = _norm_dim(dimension)
+        with self._lock:
+            return {cell: stock.copy() for (d, cell), (_, stock) in self._field_chests.items()
+                    if d == dim and stock is not None}
+
+    def recent_field_chest(
+        self, pos: Any, *, dimension: str = "overworld", radius: float = 32.0, window_s: float = 600.0,
+    ) -> bool:
+        """Check successful placements within a 3-D radius, including removed chests."""
+        dim, origin = _norm_dim(dimension), point3(pos)
+        with self._lock:
+            now = float(self._clock())
+            return any(d == dim and 0.0 <= now - placed_at < window_s and math.dist(origin, cell) <= radius
+                       for (d, cell), (placed_at, _) in self._field_chests.items())
+
     def remove_station(
         self, kind: Optional[str], pos: Any, *, dimension: str = "overworld", exact: bool = False,
     ) -> bool:
@@ -1137,8 +1196,17 @@ class WorldResourceMemo:
                 kept: list[Cell] = []
                 for existing in cells:
                     if math.dist(cell, existing) <= radius:
+                        meta_key = (d, sk, existing)
+                        meta = self._station_meta.get(meta_key)
+                        if meta is not None and meta.get("role") == "field":
+                            if existing != cell:
+                                kept.append(existing)
+                                continue
+                            placed_at, _ = self._field_chests[(d, existing)]
+                            self._field_chests[(d, existing)] = (placed_at, None)
+                            self.checkpoint_revision += 1
                         removed = True
-                        self._station_meta.pop((d, sk, existing), None)
+                        self._station_meta.pop(meta_key, None)
                     else:
                         kept.append(existing)
                 if kept:
@@ -1167,26 +1235,33 @@ class WorldResourceMemo:
     def get_station_meta(
         self, kind: Optional[str], pos: Any, *, dimension: str = "overworld",
     ) -> Optional[dict[str, Any]]:
-        """查询工作站的元数据副本（scope / placed_at / verified_at / status）。"""
+        """查询工作站元数据副本；显式野外箱只按精确坐标匹配。"""
         dim, cell = _norm_dim(dimension), block_cell(pos)
         k = bare(kind).strip().lower() if kind is not None else None
         with self._lock:
+            if k in (None, "chest"):
+                exact_meta = self._station_meta.get((dim, "chest", cell))
+                if exact_meta is not None and exact_meta.get("role") == "field":
+                    return dict(exact_meta)
             for (d, sk, scell), meta in self._station_meta.items():
                 if d != dim:
                     continue
                 if k is not None and not self._station_kind_matches(sk, k):
                     continue
-                if math.dist(cell, scell) <= 1.5:
+                if meta.get("role") != "field" and math.dist(cell, scell) <= 1.5:
                     return dict(meta)
         return None
 
     def is_camp_station(self, kind: Optional[str], pos: Any, *, dimension: str = "overworld") -> bool:
-        """判断指定工作站是否属于基地常驻设施（scope=='camp' 或紧邻基地锚点）。"""
+        """判断指定工作站是否属于基地，显式野外箱不受基地邻近推断影响。"""
         dim, cell = _norm_dim(dimension), block_cell(pos)
         with self._lock:
             meta = self.get_station_meta(kind, cell, dimension=dim)
-            if meta is not None and meta.get("scope") == "camp":
-                return True
+            if meta is not None:
+                if meta.get("role") == "field":
+                    return False
+                if meta.get("scope") == "camp":
+                    return True
             return self._is_near_camp_locked(cell, dim)
 
     def has_station(self, kind: str, *, dimension: str = "overworld") -> bool:
@@ -2630,6 +2705,13 @@ class WorldResourceMemo:
                     list(pt) for pt, verified in self._void_edges.get("overworld", {}).items() if verified
                 ],
             }
+            if self._field_chests:
+                # Persist wall time, then rebase to the new process's monotonic clock on load.
+                wall, now = time.time(), self._clock()
+                payload["field_chests"] = [
+                    {"dimension": dim, "pos": cell, "placed_at_wall": wall + (placed_at - now), "stock": stock}
+                    for (dim, cell), (placed_at, stock) in self._field_chests.items()
+                ]
             if self._goal_env_misses:
                 payload["goal_env_misses"] = [
                     {"scope": scope, "goal": goal, "failures": miss.failures, "retry_at": miss.retry_at,
@@ -3068,6 +3150,33 @@ class WorldResourceMemo:
                         "status": str(row.get("status") or "active"),
                     }
 
+            new_field_chests: dict[tuple[str, Cell], tuple[float, dict[str, int] | None]] = {}
+            if "field_chests" in data:
+                field_raw = data["field_chests"]
+                if not isinstance(field_raw, list):
+                    return False
+                wall, now = time.time(), self._clock()
+                for row in field_raw:
+                    if not isinstance(row, Mapping):
+                        return False
+                    dim_raw = row.get("dimension")
+                    cell = _parse_cell(row.get("pos"))
+                    placed_at_wall = _finite_float(row.get("placed_at_wall"))
+                    if not isinstance(dim_raw, str) or cell is None or placed_at_wall is None:
+                        return False
+                    dim = _norm_dim(dim_raw)
+                    placed_at = now - max(0.0, wall - placed_at_wall)
+                    stock = None
+                    if row["stock"] is not None:
+                        stock = _validate_strict_items(row["stock"])
+                        meta = new_station_meta.get((dim, "chest", cell))
+                        if stock is None or meta is None or cell not in new_stations.get((dim, "chest"), ()):
+                            return False
+                        verified_delay = meta["verified_at"] - meta["placed_at"]
+                        meta.update(scope="field", role="field", placed_at=placed_at,
+                                    verified_at=min(now, placed_at + verified_delay))
+                    new_field_chests[(dim, cell)] = (placed_at, stock)
+
             new_visited_grid: dict[str, set[tuple[int, int]]] = {}
             if "visited_grid" in data:
                 grid_raw = data["visited_grid"]
@@ -3162,6 +3271,7 @@ class WorldResourceMemo:
                 self._stall_blacklist.clear()
                 self._stations = new_stations
                 self._station_meta = new_station_meta
+                self._field_chests = new_field_chests
                 self._landmarks = new_landmarks
                 self._portals = new_portals
                 self.visited_biomes = biome_sets["visited_biomes"]
