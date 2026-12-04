@@ -4,14 +4,14 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError, Client, Config
-from mcagent.loop.bed_dispatch import choose_bed_priority
+from mcagent.loop.bed_dispatch import choose_bed_priority, choose_sleep_priority
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import day_bed_prep_ready
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import make
 from mcagent.skills.survival_camp import (
-    SleepInBed, _bed_placement, _dye_mixed_wool_for_bed, _shear_for_wool, needs_wool_for_bed,
+    SleepInBed, _bed_placement, _dye_mixed_wool_for_bed, _shear_for_wool, known_bed_for_sleep, needs_wool_for_bed,
 )
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
@@ -508,6 +508,74 @@ class Day1WoolBedTests(unittest.TestCase):
         self.assertEqual(result.stop_reason, "goal_reached")
         self.assertEqual(world.attacked, [1])
         self.assertTrue(world.slept)
+
+    def test_far_or_blocked_remembered_bed_does_not_replace_missing_wool(self):
+        for camp in (False, True):
+            for distance in (5, 127):
+                with self.subTest(camp=camp, distance=distance):
+                    world = WoolWorld(items={"white_wool": 1, "black_wool": 2, "oak_planks": 3},
+                                      time_of_day=15000, is_day=False, armor_points=6)
+                    _, state = world.session()
+                    memo = memo_for(state)
+                    bed = (distance, 64, 0)
+                    if camp:
+                        memo.set_camp(bed, bed=bed)
+                    else:
+                        memo.record_station("white_bed", bed)
+                    rules = RulePlanner(target_goal="sleep_in_bed")
+
+                    if distance == 5:
+                        self.assertTrue(known_bed_for_sleep(state))
+                        self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name,
+                                         "sleep_in_bed")
+                        memo.mark_unreachable(bed, category="station", cooldown_s=90)
+                    self.assertFalse(known_bed_for_sleep(state))
+                    self.assertIsNone(choose_sleep_priority(rules, state, state.snapshot()))
+
+    def test_surface_bed_does_not_pull_sleep_out_of_mine_or_shelter(self):
+        for sealed in (False, True):
+            with self.subTest(sealed=sealed):
+                world = WoolWorld(items={"white_wool": 1, "black_wool": 2, "oak_planks": 3},
+                                  time_of_day=15000, is_day=False, armor_points=6)
+                _, state = world.session()
+                memo = memo_for(state)
+                bed = (0, 94, 0)
+                memo.set_camp(bed, bed=bed)
+                rules = RulePlanner(target_goal="sleep_in_bed")
+                self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name, "sleep_in_bed")
+                if sealed:
+                    state.set_sealed_shelter({"pos": state.pos, "dim": "overworld"})
+                else:
+                    memo.set_mine_shaft(entry=bed, lowest_pos=(0, 64, 0))
+                for first_iron in (False, True):
+                    self.assertIsNone(choose_sleep_priority(rules, state, state.snapshot(), first_iron=first_iron))
+                choice = rules.choose_for_objective(state)
+                self.assertIsNone(choice.skill, choice.reason)
+                memo.record_station("white_bed", (2, 64, 0))
+                self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name, "sleep_in_bed")
+
+    def test_sleep_dispatched_before_move_away_from_bed_cools_for_sixty_seconds(self):
+        for first_iron in (False, True):
+            with self.subTest(first_iron=first_iron):
+                world = WoolWorld(items={"white_wool": 1, "black_wool": 2, "oak_log": 1},
+                                  time_of_day=15000, is_day=False, armor_points=6)
+                ex, state = world.session()
+                memo_for(state).record_station("white_bed", (8, 64, 0))
+                rules = RulePlanner(target_goal="sleep_in_bed")
+                with patch("mcagent.skills.survival_camp.monotonic", return_value=1000.0) as clock:
+                    sleep = choose_sleep_priority(rules, state, state.snapshot(), first_iron=first_iron).skill
+                    sleep.ready_materials_only = first_iron
+                    world.st["pos"] = [135.5, 64, 0.5]
+                    with self.assertRaisesRegex(Replan, "3 块同色羊毛"):
+                        drive(sleep, ex, state)
+                    self.assertEqual(ex.acts, [])
+
+                    world.st["pos"] = [0.5, 64, 0.5]
+                    state.set_status(world.status())
+                    clock.return_value = 1059.0
+                    self.assertIsNone(choose_sleep_priority(rules, state, state.snapshot()))
+                    clock.return_value = 1060.0
+                    self.assertEqual(choose_sleep_priority(rules, state, state.snapshot()).skill.name, "sleep_in_bed")
 
     def test_ready_bed_still_sleeps_after_prior_advancement(self):
         world = WoolWorld(items={"white_bed": 1}, time_of_day=12542)
