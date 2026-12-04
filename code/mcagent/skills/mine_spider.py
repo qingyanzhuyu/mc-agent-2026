@@ -19,7 +19,7 @@ from .encounter import _retreat_clear, wait_attack_cooldown
 from .field import _drop_name, _standable_cell, collect_drops, equip_item, scan_entities
 from .items import AIR, PLACEABLE_BLOCKS, SOLID_SUPPORT, bare, best_axe, best_pickaxe, pick_placeable
 from .observations import observe_block, refresh_inventory
-from .sightline import block_cell, can_reach_block, feet_pos
+from .sightline import block_cell, can_reach_block, feet_pos, foot_center
 from .surface_return import is_underground
 from .tunnel_seal import TunnelSeal
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
@@ -103,11 +103,6 @@ def _wall(block):
     return bare(block.get("name")) in _WALL and (block.get("properties") or {}).get("waterlogged") not in (True, "true")
 
 
-def _center(cell):
-    x, y, z = cell
-    return x + 0.5, y, z + 0.5
-
-
 @dataclass(frozen=True)
 class Mouth:
     gate: tuple[int, int, int]
@@ -122,7 +117,7 @@ class Mouth:
         return abs(ty - y) <= 1 and (tx - x - 0.5) * dx + (tz - z - 0.5) * dz >= 0.5
 
     def faces(self, st):
-        x, _, z = _center(self.gate)
+        x, _, z = foot_center(self.gate)
         dx, dz = self.direction
         return x + dx, st["pos"][1] + 0.8, z + dz
 
@@ -172,9 +167,9 @@ def _move(ex, state, pos):
 
 
 def _retreat_and_seal(ex, state, st, mouth, target_id, scope, epoch):
-    if not _retreat_clear(ex, st["pos"], _center(mouth.retreat), max_distance=2):
+    if not _retreat_clear(ex, st["pos"], foot_center(mouth.retreat), max_distance=2):
         raise Replan("未确认矿道后退落脚点")
-    st = yield from _move(ex, state, _center(mouth.retreat))
+    st = yield from _move(ex, state, foot_center(mouth.retreat))
     x, y, z = mouth.firing
     seal = TunnelSeal(mouth.firing, mouth.retreat, target_id, (scope, state.connection_epoch),
                       state.last_hurt_at, state.last_hurt_seq, st["health"])
@@ -241,9 +236,9 @@ def fight_mine_spider(ex, state, st, spider, weapon, *, mouth=None, resume=False
     try:
         _guard(ex, state, scope, epoch)
         if mouth:
-            if not _retreat_clear(ex, home, _center(mouth.firing), max_distance=2):
+            if not _retreat_clear(ex, home, foot_center(mouth.firing), max_distance=2):
                 raise Replan("未确认矿道口退一格的站位")
-            st = yield from _move(ex, state, _center(mouth.firing))
+            st = yield from _move(ex, state, foot_center(mouth.firing))
             _guard(ex, state, scope, epoch)
             ex.look(pos=mouth.faces(st))  # §4.17, does not acquire the action lock.
         firing = block_cell(st["pos"])

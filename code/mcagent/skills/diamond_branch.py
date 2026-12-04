@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from ..cardhit import card_hit
 from ..runtime import Replan
-from .diamond_site import _cell, _center
 from .mine_return import recorded_mine_waypoints
 from .mine_shaft import DIAMOND_LAYER_Y, shaft_waypoints
 from .ore_ledger import _walk_edge
+from .sightline import block_cell, foot_center
 from .world_memo import memo_for
 
 
@@ -16,7 +16,7 @@ SHAFT_TREAD_JOIN_RADIUS = 7
 def primary_diamond_spine(shaft):
     if shaft is None or shaft["lowest_y"] > DIAMOND_LAYER_Y:
         return []
-    return list(map(_cell, shaft.get("diamond_spine") or (shaft["lowest_pos"],)))
+    return list(map(block_cell, shaft.get("diamond_spine") or (shaft["lowest_pos"],)))
 
 
 def spine_rejoin(state, here, spine, working_path=(), saved_face=()):
@@ -24,7 +24,7 @@ def spine_rejoin(state, here, spine, working_path=(), saved_face=()):
     if here in spine:
         return spine[spine.index(here):]
     for trail in (working_path, saved_face, *reversed(tuple(recorded_mine_waypoints(state)))):
-        cells = list(map(_cell, trail))
+        cells = list(map(block_cell, trail))
         if here not in cells:
             continue
         i = cells.index(here)
@@ -57,7 +57,7 @@ def can_resume_primary_diamond_branch(state):
     spine = primary_diamond_spine(shaft)
     if not spine:
         return False
-    here = _cell(st["pos"])
+    here = block_cell(st["pos"])
     return bool(nearby_shaft_tread(here, shaft_waypoints(state, shaft, target_y=DIAMOND_LAYER_Y)) is not None
                 or spine_rejoin(state, here, spine, saved_face=shaft.get("diamond_face", ())))
 
@@ -66,7 +66,7 @@ def walk_spine_rejoin(ex, state, route, *, scope, epoch):
     """Recheck each level edge before moving; old waypoints are not safety proof."""
     for dest in route[1:]:
         if not (yield from _walk_edge(
-            ex, state, tuple(state.pos), _center(dest), dim=scope[0], scope=scope, epoch=epoch,
+            ex, state, tuple(state.pos), foot_center(dest), dim=scope[0], scope=scope, epoch=epoch,
             reason="diamond_spine_resume", single_step=True,
         )):
             raise Replan(f"主井鱼骨旧支道在 {dest} 无法确认干燥退路，保留断点")

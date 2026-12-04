@@ -17,7 +17,7 @@ from .mining import dry_footing, recenter_for_dig
 from .nav import overlaps_player_aabb
 from .observations import fire_landing_blocked, observation_state
 from .observations import observe_block as _observed_block
-from .sightline import API_DIG_EYE_REACH, can_reach_block
+from .sightline import API_DIG_EYE_REACH, block_cell, can_reach_block
 from .terrain_scan import (
     OCCLUDED, READ_ONLY_TERRAIN_MAX_AGE_S, has_terrain_view, section_names, terrain_block, terrain_blocks,
 )
@@ -53,7 +53,7 @@ def _position(value):
 
 
 def _cell(value):
-    return tuple(map(math.floor, _position(value)))
+    return block_cell(_position(value))
 
 
 def _state_dim(state) -> str:

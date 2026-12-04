@@ -21,7 +21,7 @@ from .mine_shelter import _picks
 from .mining import CARDINALS, dry_footing, matches_fluid, prepare_mining_pick, recenter_for_dig, select_conservation_pick
 from .mining_terrain import mining_blocks
 from .ore_ledger import required_picks_for_ore
-from .sightline import Cell, Point3, block_cell, feet_pos
+from .sightline import Cell, block_cell, feet_pos, foot_center
 from .surface_return import remember_underground
 from .tunnel_seal import protected_tunnel_seal
 from .voxel_cache import get_block_snapshot
@@ -47,11 +47,6 @@ def descent_budget_ready(state: State) -> bool:
 def _up(cell: Cell, dy: int = 1) -> Cell:
     x, y, z = cell
     return x, y + dy, z
-
-
-def _center(cell: Cell) -> Point3:
-    x, y, z = cell
-    return x + 0.5, float(y), z + 0.5
 
 
 def _dry_name(blocks: Mapping[Cell, dict], cell: Cell) -> str:
@@ -144,7 +139,7 @@ def excavate_to_corpse(
     if dimension != "overworld" or not descent_in_range(start, target):
         raise Replan("死亡点不在主世界矿道的短程下探范围内")
     entry_y = route[0][1]
-    waypoints = list(map(_center, route))
+    waypoints = list(map(foot_center, route))
     protected = {_up(cell, -1) for cell in route}
     noted = False
 
@@ -211,7 +206,7 @@ def excavate_to_corpse(
                     pick = next(name for name in PICKAXE_ORDER if name in allowed)
                 if hypot(st["pos"][0] - (x + 0.5), st["pos"][2] - (z + 0.5)) > 0.35:
                     guard(origin)
-                    yield from recenter_for_dig(ex, list(_center(origin)))
+                    yield from recenter_for_dig(ex, list(foot_center(origin)))
                     guard(origin)
                 picked = frozenset({pick})
 
@@ -245,7 +240,7 @@ def excavate_to_corpse(
             if (tread.inspect(ex, state, protected, entry_y) != ()
                     or not _dry_reentry_cells(ex, origin, (cell,))):
                 raise Replan("捡尸矿梯下步前未确认干燥双向通行")
-            dest = _center(cell)
+            dest = foot_center(cell)
             guard(origin)
             result = ex.move_to(pos=list(dest), rng=0.35, timeout=4.0, retries=0, stop_on=_STOP)
             step = rec("move_to", result, pos=dest, reason="corpse_descent_tread")

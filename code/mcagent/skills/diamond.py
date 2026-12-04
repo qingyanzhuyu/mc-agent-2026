@@ -21,7 +21,7 @@ from .diamond_branch import (
 )
 from .diamond_site import (
     CARDINALS, CONTAINERS, DIAMOND_ORES, Cell, DiamondStanceBlocked, DiamondStanceUnconfirmed,
-    _above, _approach, _cell, _center,
+    _above, _approach,
     _DescentRejection, _dry_name, _in_reach, _nearby, _observe_excavation, _patch_descent_faces,
     _grounded_dry_status, _safe_excavation, _safe_status, _settled_status, _stance_hazard,
     _standing, _standing_with, ensure_stable_diamond_stance,
@@ -83,6 +83,8 @@ from .shelter_work import (
     shelter_mining_safety_pause, shelter_seals_intact,
 )
 from .sightline import DIG_EYE_REACH, eye_to_block_dist, feet_pos
+from .sightline import block_cell as _cell
+from .sightline import foot_center as _center
 from .stronghold import STRONGHOLD_SCAN_BLOCKS
 from .voxel_cache import VoxelCache
 from .windows import is_storage_window, take_container_item, window_amount, window_view

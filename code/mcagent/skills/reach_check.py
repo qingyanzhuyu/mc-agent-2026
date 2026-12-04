@@ -19,7 +19,7 @@ from .furnace_lease import has_active_furnace_lease
 from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, pick_placeable, total_placeable
 from .mining import CARDINALS, MineStepUnsafe, MiningToolUnavailable, mine_step, safe_mine_column
 from .observations import fire_landing_blocked, observe_block
-from .sightline import block_cell, can_reach_block, eye_to_block_dist, sight_envelope
+from .sightline import block_cell, can_reach_block, eye_to_block_dist, foot_center, sight_envelope
 from .terrain_scan import OCCLUDED, WATERLOGGABLE_OR_SNOW_PROPS, section_block, section_names, terrain_block, terrain_blocks
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
@@ -76,10 +76,6 @@ def reach_hint(state, target, *, target_block=None, known_stairs=None) -> Litera
     return "too_low" if dy < -3 else "ok"
 
 
-def _center(cell):
-    return cell[0] + 0.5, cell[1], cell[2] + 0.5
-
-
 def _horizontal(pos, dest):
     return math.hypot(dest[0] - pos[0], dest[2] - pos[2])
 
@@ -114,7 +110,7 @@ def log_base_stance(ex, state, log, *, protected):
         # move_or_fallback also uses this for generic solid targets.
         candidates = [(x + dx, y + dy, z + dz) for dy in (0, -1, -2, 1, -3)
                       for dx, dz in CARDINALS if not protected((x + dx, y + dy, z + dz))]
-        candidates.sort(key=lambda c: (abs(y - c[1]) > 2, abs(c[1] - cur[1]) > 2, math.dist(cur, _center(c))))
+        candidates.sort(key=lambda c: (abs(y - c[1]) > 2, abs(c[1] - cur[1]) > 2, math.dist(cur, foot_center(c))))
         return nav._stand_waypoint(ex, state, dim, candidates, reason=reason)
 
     base = target
@@ -130,12 +126,12 @@ def log_base_stance(ex, state, log, *, protected):
     for dy in (0, -1, -2, -3, -4, 1):
         for dx, dz in _WOOD_STANCE_OFFSETS:
             cell = (x + dx, base_y + dy, z + dz)
-            stance = _center(cell)
+            stance = foot_center(cell)
             cuts = tuple(cut for cut in targets if eye_to_block_dist(stance, cut) <= FAST_DIG_REACH)
             if cuts and not protected(cell):
                 reachable[cell] = cuts
     candidates = sorted(reachable, key=lambda c: (
-        max(abs(x - c[0]), abs(z - c[2])) == 2, abs(base_y - c[1]) > 2, math.dist(cur, _center(c)),
+        max(abs(x - c[0]), abs(z - c[2])) == 2, abs(base_y - c[1]) > 2, math.dist(cur, foot_center(c)),
     ))
     names = nav._stance_sections(ex, dim, candidates, reason=reason)
     while candidates:
@@ -335,7 +331,7 @@ def _leaf_waypoint(ex, state, dim, origin, candidates, sides):
                 blocks[p] = {"name": "air"}
             if (nav._dry_stance(blocks, cell) and bare(blocks[head].get("name")) in _OPEN
                     and bare(blocks[feet].get("name")) in nav_control._WALK_CLEAR):
-                return _center(cell), leaves
+                return foot_center(cell), leaves
     return None, ()
 
 
@@ -367,17 +363,17 @@ def _step_approach(ex, state, goal, check, allow_edits, *, arrived, deadline):
             return
 
         dim = str(st.get("dimension") or "overworld")
-        center = _center(origin)
+        center = foot_center(origin)
         candidates = nav._corridor_waypoints(center, goal, 2.5, grade=(-1, 1))
         candidates = [c for c in candidates if c != origin and (c[1] == y or _cardinal_neighbor(origin, c))
-                      and abs(c[1] - target[1]) <= 1 and _horizontal(pos, _center(c)) <= _STEP_RANGE]
+                      and abs(c[1] - target[1]) <= 1 and _horizontal(pos, foot_center(c)) <= _STEP_RANGE]
         candidates.sort(key=lambda c: not _cardinal_neighbor(origin, c))
         sides = []
         if y == target[1]:
             sides = [(x + dx, y, z + dz) for dx, dz in CARDINALS]
             distance = math.dist(center, goal)
-            sides = [c for c in sides if c not in candidates and math.dist(_center(c), goal) < distance]
-            sides.sort(key=lambda c: math.dist(_center(c), goal))
+            sides = [c for c in sides if c not in candidates and math.dist(foot_center(c), goal) < distance]
+            sides.sort(key=lambda c: math.dist(foot_center(c), goal))
 
         waypoints = _step_waypoints(ex, state, dim, candidates, sides)
         for attempt, (waypoint, side_step) in enumerate(islice(waypoints, 3)):
@@ -530,12 +526,12 @@ def _climb_steps(ex, state, origin, dest, directions, *, allow_edits, placed, di
     x, y, z = origin
     floor = (x, y - 1, z)
     takeoff_head = (x, y + 2, z)
-    origin_dist = math.dist(_center(origin), dest)
+    origin_dist = math.dist(foot_center(origin), dest)
     candidates = []
     for dx, dz in directions:
         tread = (x + dx, y, z + dz)
         land = (tread[0], y + 1, tread[2])
-        distance = math.dist(_center(land), dest)
+        distance = math.dist(foot_center(land), dest)
         if distance >= origin_dist:  # Never build away from the approach corridor.
             continue
         lower = (tread[0], y - 1, tread[2])
@@ -686,9 +682,9 @@ def _ascending(ex, state, dest, arrived, check, allow_edits, deadline, *, st):
             if flat_steps == 2:
                 break
             # A break in the slope can leave an observed flat cell before the next riser.
-            remaining = _horizontal(_center(origin), dest)
+            remaining = _horizontal(foot_center(origin), dest)
             neighbors = ((x + dx, y, z + dz) for dx, dz in CARDINALS)
-            ranked = sorted((_horizontal(_center(c), dest), c) for c in neighbors if c not in visited)
+            ranked = sorted((_horizontal(foot_center(c), dest), c) for c in neighbors if c not in visited)
             candidates = [cell for distance, cell in ranked if distance < remaining]
             tried = False
             st = check()
@@ -764,8 +760,9 @@ def _descending(ex, state, dest, arrived, check, allow_edits, deadline):
             break
         heights = (-1, 0) if y > dest_y else (0,)
         edges = [(x + dx, y + dy, z + dz) for dy in heights for dx, dz in CARDINALS]
-        edges = [c for c in edges if c not in visited and math.dist(_center(c), dest) <= math.dist(_center(origin), dest) + 0.8]
-        edges.sort(key=lambda c: (c[1] == y, math.dist(_center(c), dest)))
+        edges = [c for c in edges if c not in visited
+                 and math.dist(foot_center(c), dest) <= math.dist(foot_center(origin), dest) + 0.8]
+        edges.sort(key=lambda c: (c[1] == y, math.dist(foot_center(c), dest)))
         dim = str(state.st.get("dimension") or "overworld")
         reason = "逐级下坡沿近邻批量观察低一级与同层站位"
         names = None
@@ -777,7 +774,7 @@ def _descending(ex, state, dest, arrived, check, allow_edits, deadline):
                 names = nav._stance_sections(ex, dim, edges, reason=reason)
             if not nav._stand_waypoint(ex, state, dim, [cell], names=names, reason=reason):
                 continue
-            if (yield from nav_control.control_step_to(ex, state, _center(cell), max_steps=2)):
+            if (yield from nav_control.control_step_to(ex, state, foot_center(cell), max_steps=2)):
                 card_hit("C-405", "下坡优先走已确认的下一级或同层旁格，不先挖路")
                 moved = True
                 break

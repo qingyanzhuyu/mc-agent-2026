@@ -23,6 +23,7 @@ from mcagent.skills.sightline import (
     eye_to_block_dist,
     eye_to_point_dist,
     feet_pos,
+    foot_center,
     voxel_line_cells,
 )
 from mcagent.skills.testing import GridWorld
@@ -62,6 +63,10 @@ class SightlineGeometryTests(unittest.TestCase):
         west = eye_to_block_dist(st, [-3, 64, 0])
         self.assertAlmostEqual(east, west, places=9)
         self.assertLessEqual(west, STATION_EYE_REACH)
+
+    def test_foot_center_uses_containing_cell_without_raising_y(self):
+        self.assertEqual(foot_center((-3, 64, 0)), (-2.5, 64.0, 0.5))
+        self.assertEqual(foot_center([3.9, -0.1, -2.1]), (3.5, -1.0, -2.5))
 
     def test_overhead_trunk_vs_diagonal_downward_block_distance(self):
         st = {"pos": [0.5, 64.0, 0.5], "sneaking": False}

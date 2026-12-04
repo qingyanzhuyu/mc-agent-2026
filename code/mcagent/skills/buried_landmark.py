@@ -27,7 +27,7 @@ from .pick_budget import iron_pick_count
 from .reach_check import _protected
 from .sightline import (
     ENTITY_EYE_REACH, Cell, block_cell, can_reach_block, can_see_block, eye_pos,
-    eye_to_point_dist, feet_pos, ray_clear_to_point,
+    eye_to_point_dist, feet_pos, foot_center, ray_clear_to_point,
 )
 from .stronghold import BRICKS, PORTAL_SCAN_BLOCKS, STRONGHOLD_MASONRY
 from .terrain_scan import OCCLUDED
@@ -250,11 +250,6 @@ def underground_start(ex: Executor, current: Cell, target: Cell) -> bool:
                              opaque_roof=True) is True)
 
 
-def _center(cell: Cell) -> list[float]:
-    x, y, z = cell
-    return [x + 0.5, float(y), z + 0.5]
-
-
 def _room_at(
     ex: Executor, st: dict, kind: str, cell: Cell, hits: list[dict], visited: set[Cell], *, solid: frozenset[str],
 ) -> bool:
@@ -454,7 +449,7 @@ class BuriedTravel:
 
     def _step(self, landing: Cell, *, reason: str) -> Generator[dict, None, dict]:
         self.check_budget()
-        dest = _center(landing)
+        dest = list(foot_center(landing))
         receipt = self.ex.move_to(pos=dest, rng=0, timeout=6, retries=0, stop_on=("hurt", "death"))
         yield rec("move_to", receipt, pos=dest, landmark=self.kind, reason=reason)
         if receipt.get("interrupted_by") or receipt.get("dimension_changed"):

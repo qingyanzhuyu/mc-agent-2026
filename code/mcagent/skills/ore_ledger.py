@@ -29,7 +29,7 @@ from .mining_terrain import (
 )
 from .sightline import (
     DIG_EYE_REACH, Point3, block_cell, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
-    sight_envelope, voxel_line_cells,
+    foot_center, sight_envelope, voxel_line_cells,
 )
 from .stronghold import STRONGHOLD_SCAN_BLOCKS, record_stronghold
 from .terrain_scan import OCCLUDED, terrain_blocks
@@ -558,11 +558,6 @@ def _neighbors(cell: Cell, offsets: Iterable[Cell] = _FACES) -> Iterator[Cell]:
     return ((x + dx, y + dy, z + dz) for dx, dy, dz in offsets)
 
 
-def _center(cell: Cell) -> Point3:
-    x, y, z = cell
-    return x + 0.5, float(y), z + 0.5
-
-
 def _footprint(src: Point3, dest: Point3) -> Iterator[Cell]:
     # Sweep the 0.6-wide player box, including off-center entry and return.
     x, y, z = src
@@ -796,11 +791,11 @@ def _plan_route(
         depth = cost - distance
         if depth != depths[here]:
             continue
-        pos = start if here == src else origin if here == origin_cell else _center(here)
+        pos = start if here == src else origin if here == origin_cell else foot_center(here)
         if goal(st if here == src else {**st, "pos": pos}, evidence):
             path = []
             while here != src:
-                path.append(origin if here == origin_cell else _center(here))
+                path.append(origin if here == origin_cell else foot_center(here))
                 here = parents[here]
             path.reverse()
             return path
@@ -815,7 +810,7 @@ def _plan_route(
             guess = estimate(dest)
             if depth + 1 + guess > steps or depth + 1 >= depths.get(dest, steps + 1):
                 continue
-            end = origin if dest == origin_cell else _center(dest)
+            end = origin if dest == origin_cell else foot_center(dest)
             if math.dist(origin, end) > radius:
                 continue
             geometry = _edge_geometry(pos, end)
@@ -1177,7 +1172,7 @@ def _pickup_route(
     site = _pickup_site(ex, cell, y, evidence)
     if site is None:
         return None
-    center = _center(site)
+    center = foot_center(site)
     high = site[1] > y
     exact = not high and _dry_edge(ex, center, center, evidence) is not None
 

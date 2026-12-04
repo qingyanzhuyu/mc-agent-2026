@@ -28,11 +28,11 @@ from .observations import CachedTerrain, observe_block
 from .recipes import RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_recipe, craft_window_backoff_reason
 from .registry import register
 from .sightline import (
-    DIG_EYE_REACH, ENTITY_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos,
+    DIG_EYE_REACH, ENTITY_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos, foot_center,
 )
 from .survival import (
     _BREED_PROGRESS, _PASSABLE, _PLANKS, _PLANT_PROGRESS, _above, _approach, _block,
-    _can_reach, _cell, _center, _fresh_inventory, _has_progress, _on_ground,
+    _can_reach, _fresh_inventory, _has_progress, _on_ground,
     _plank_plan, _require_ready, _site_missing, _stand_for,
 )
 from .surface_return import confirmed_surface, is_underground
@@ -226,7 +226,7 @@ def _require_seed_stance(ex, state, status, before=None, *, force=False, farmlan
             for support in _support_cells(pos)
         ):
             return status
-        if dry_footing(ex, _cell(pos), _KNOWN_SUPPORT, force=force, allow_cover=True):
+        if dry_footing(ex, block_cell(pos), _KNOWN_SUPPORT, force=force, allow_cover=True):
             card_hit("C-810", "采种站位允许地被净空，已核实下方有干燥承重")
             return status
     card_hit("C-810", "采种站位仍不安全，短暂挂起而非立即重试")
@@ -284,7 +284,7 @@ def _move_to_seed_patch(ex, state, status, stand, max_distance, routes, *, entit
         _require_seed_stance(ex, state, current, before, force=True)
         # A known stalled route is worth caching; a rejected stance, unloaded chunk or despawn is not.
         if move_reported and not unloaded and code != "no_such_entity":
-            routes.misses[_cell(stand)] = monotonic() + _SEED_MISS_TTL_S
+            routes.misses[block_cell(stand)] = monotonic() + _SEED_MISS_TTL_S
             if code == "unreachable_recent":
                 card_hit("C-404", "采种跳过近期早停的路线，尝试其他站位或挂起")
         return False
@@ -313,7 +313,7 @@ def _harvest_pumpkin(ex, state):
         now = monotonic()
 
         def clear(spot):
-            cell = _cell(spot)
+            cell = block_cell(spot)
             return tuple(spot) == here or (not routes.paused_at(here, now) and cell not in tried_stands
                                            and routes.misses.get(cell, 0) <= now)
 
@@ -321,7 +321,7 @@ def _harvest_pumpkin(ex, state):
         if stand is None:
             continue
         if stand != here:
-            tried_stands.add(_cell(stand))
+            tried_stands.add(block_cell(stand))
             yield from _move_to_seed_patch(ex, state, status, stand, _PUMPKIN_RADIUS, routes)
             status = state.snapshot()
         if _block(ex, pos) != "pumpkin" or not can_reach_block(ex, status, pos, passable=_PASSABLE):
@@ -350,7 +350,7 @@ def _sweep_wheat_seeds(ex, state, goal_qty, status, routes, tried_stands):
         if _drop_name(drop) != _WHEAT:
             continue
         pos = drop["pos"]
-        cell = _cell(pos)
+        cell = block_cell(pos)
         now = monotonic()
         if (until := routes.misses.get(cell, 0)) > now:
             blocked_until = min(blocked_until, until)
@@ -430,15 +430,15 @@ def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIM
                                 "reachable_wheat_seeds", radius, limit, wake=wake)
 
         def cluster_rank(anchor):
-            feet = _center(anchor)
+            feet = foot_center(anchor)
             density = sum(eye_to_block_dist(feet, pos) <= FAST_DIG_REACH for pos in pending)
             return -density, eye_to_block_dist(status, anchor)
 
-        here = _cell(status["pos"])
+        here = block_cell(status["pos"])
 
         def new_stand(spot):
             nonlocal blocked_until
-            cell = _cell(spot)
+            cell = block_cell(spot)
             if cell == here or cell in tried_stands:
                 return False
             if (until := routes.misses.get(cell, 0)) > now:
@@ -456,7 +456,7 @@ def _gather_wheat(ex, state, goal_qty, *, radius=_GRASS_RADIUS, limit=_GRASS_LIM
             if stand is None:
                 continue
             tried_anchors.add(anchor)
-            cell = _cell(stand)
+            cell = block_cell(stand)
             tried_stands.add(cell)
             if (yield from _move_to_seed_patch(ex, state, status, stand, max_distance, routes)):
                 approach_fails = 0

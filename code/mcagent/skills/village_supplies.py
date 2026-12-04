@@ -21,8 +21,10 @@ from .nav import _UNSAFE_ROOF_BLOCKS, overlaps_player_aabb
 from .night_shelter import _dry_shore_route, safe_for_night_work
 from .observations import observe_block, refresh_inventory
 from .recipes import RECIPES, _craft_needs_empty_slot, _ingredient_items, craft_window_backoff_reason
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_to_block_dist, feet_pos
-from .survival import _PLANKS, _above, _cell, _neighbors, _on_ground, _stand_for
+from .sightline import (
+    DIG_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block, eye_to_block_dist, feet_pos,
+)
+from .survival import _PLANKS, _above, _neighbors, _on_ground, _stand_for
 from .survival_camp import register_village_beds
 from .survival_food import FOOD_RESERVE_LOW_WATER, TWO_DAY_FOOD_RESTORE, inventory_food_restore
 from .world_memo import memo_for
@@ -312,11 +314,11 @@ class VillageSupplies:
 
         def pickup(drop):
             st = self._status(radius=radius)
-            here = _cell(st["pos"])
+            here = block_cell(st["pos"])
             stand = _nearby_pickup_stance(
-                ex, st, drop, _cell(drop), self.deadline,
+                ex, st, drop, block_cell(drop), self.deadline,
                 shore_route=lambda dest: (self.contains({"pos": dest}, radius=radius)
-                                          and _dry_shore_route(ex, state, here, _cell(dest), st["dimension"])),
+                                          and _dry_shore_route(ex, state, here, block_cell(dest), st["dimension"])),
             )
             if stand is None:
                 return False
@@ -429,7 +431,7 @@ class VillageSupplies:
                     and eye_to_block_dist(st, pos) <= STATION_EYE_REACH)
 
         status = self._status(radius=radius)
-        pos = next((p for p in _neighbors(_cell(status["pos"])) if placeable(status, p)), None)
+        pos = next((p for p in _neighbors(block_cell(status["pos"])) if placeable(status, p)), None)
         if pos is None:
             return None
         if not state.count("crafting_table"):

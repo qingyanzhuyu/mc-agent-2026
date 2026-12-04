@@ -101,6 +101,12 @@ def block_center(pos: Any) -> Point3:
     return (bx + 0.5, by + 0.5, bz + 0.5)
 
 
+def foot_center(pos: Any) -> Point3:
+    """返回包含该坐标的方块底面中心，作为整格站位的脚底目标。"""
+    bx, by, bz = block_cell(pos)
+    return (bx + 0.5, float(by), bz + 0.5)  # card_hit: 无（C-1146 仅收拢等价坐标转换）
+
+
 def eye_to_block_dist(source: Any, block_pos: Any, *, sneaking: bool | None = None) -> float:
     """零网络请求：计算玩家眼睛到目标方块几何中心的欧氏距离（对齐规范 §4.2 `eye_dist`）。"""
     return math.dist(eye_pos(source, sneaking=sneaking), block_center(block_pos))

@@ -28,10 +28,11 @@ from .recipes import (
 )
 from .registry import register
 from .sightline import (
-    DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_center, can_reach_block, eye_pos, eye_to_block_dist, feet_pos,
+    DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell, block_center, can_reach_block,
+    eye_pos, eye_to_block_dist, feet_pos,
 )
 from .survival import (
-    _PLANKS, _SLEEP_PROGRESS, _SUPPORT, _above, _approach, _can_reach, _cell,
+    _PLANKS, _SLEEP_PROGRESS, _SUPPORT, _above, _approach, _can_reach,
     _fresh_inventory, _has_progress, _neighbors, _on_ground, _plank_plan,
     _site_missing, _stand_for,
 )
@@ -763,7 +764,7 @@ def _bed_head(status, foot):
 
 def _bed_placement(ex, status, *, accepts=None, pair=None):
     """Pick two same-height cells, or recheck a shelter's reserved bed pair."""
-    origin = _cell(status["pos"])
+    origin = block_cell(status["pos"])
     if pair is not None:
         pairs = [pair] if _bed_head(status, pair[0]) == pair[1] else []
         feet = (pair[0],)
@@ -1109,7 +1110,7 @@ class SleepInBed(Skill):
                 from .shelter_work import require_shelter_worksite
 
                 _, info = require_shelter_worksite(ex, state)
-                if _cell(state.pos) != tuple(info["pos"]):
+                if block_cell(state.pos) != tuple(info["pos"]):
                     raise Replan("睡床围盒内未确认独立摆床站位")
         dusk_bed = None if sheltered else dusk_bed_target(state, status, memo=memo)
         _sleep_window(status, state, travelling=dusk_bed is not None)

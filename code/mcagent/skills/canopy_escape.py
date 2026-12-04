@@ -21,7 +21,7 @@ from .nav import _UNSAFE_ROOF_BLOCKS, overlaps_player_aabb
 from .reach import settle_dry_landing
 from .registry import register
 from .shelter_terrain import needs_dry_state, point_block_or_empty, point_blocks, section_blocks, shelter_blocks
-from .sightline import Cell, Point3, block_cell, can_reach_block, feet_pos
+from .sightline import Cell, Point3, block_cell, can_reach_block, feet_pos, foot_center
 
 _DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _HANGING = {"vine", "pale_hanging_moss"}
@@ -158,11 +158,6 @@ class _Hop:
         return self.floor == "water"
 
 
-def _center(cell: Cell) -> Point3:
-    x, y, z = cell
-    return x + 0.5, y, z + 0.5
-
-
 def _escaped(origin: Point3, pos: Point3, floor: str) -> bool:
     return _solid(floor) and ((not (_canopy(floor) or _trunk(floor)) and pos[1] < origin[1] - 0.5)
                               or math.hypot(pos[0] - origin[0], pos[2] - origin[2]) >= 3)
@@ -288,8 +283,8 @@ def _hops(ex, pos: Point3, origin: Point3, cache: dict[Cell, dict], *,
 
 
 def _bank_exists(ex, hop: _Hop, origin: Point3, cache: dict[Cell, dict], *, prefetched=False) -> bool:
-    return any(_escaped(origin, _center(bank.cell), bank.floor) for bank in _hops(
-        ex, _center(hop.cell), origin, cache, swimming=True, allow_cut=False, allow_water=False,
+    return any(_escaped(origin, foot_center(bank.cell), bank.floor) for bank in _hops(
+        ex, foot_center(hop.cell), origin, cache, swimming=True, allow_cut=False, allow_water=False,
         prefetched=prefetched,
     ))
 
@@ -360,11 +355,11 @@ def _next_hop(ex, st, pos: Point3, origin: Point3, rejected: set[Cell], remainin
                 if water is None and _bank_exists(ex, hop, origin, cache, prefetched=True):
                     water = first or hop
                 continue  # Search all dry routes before choosing a shallow-water one.
-            if not hop.pad and tread not in changes and arrived(origin, _center(hop.cell), hop.floor):
+            if not hop.pad and tread not in changes and arrived(origin, foot_center(hop.cell), hop.floor):
                 return first or hop
             if left > 1 and not wet:
                 seen.add(hop.cell)
-                queue.append((_center(hop.cell), first or hop, left - 1, next_changes, pads_left - hop.pad))
+                queue.append((foot_center(hop.cell), first or hop, left - 1, next_changes, pads_left - hop.pad))
     return water
 
 
@@ -552,7 +547,7 @@ class DescendCanopy(Skill):
                 if current.pad or current.cuts or current.floor != item:
                     raise Replan("高树冠踏板未确认承重净空")
             check_context(state.st)
-            dest = _center(hop.cell)
+            dest = foot_center(hop.cell)
             if _wet(fresh) and hop.cell[1] > here[1] and nav_control.available(ex):
                 if (yield from nav_control.control_shore_climb(ex, state, hop.cell)):
                     continue
