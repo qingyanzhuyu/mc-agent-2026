@@ -739,6 +739,36 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
                 else:
                     self.assertEqual(world.blocks[copper], "waxed_copper_block")
 
+    def test_wax_on_reaches_full_nest_at_scan_edge_via_farther_stance(self):
+        nest, copper = (31, 65, 0), (34, 64, 0)
+        # The path is one block below the nest's candidate stance band until x=33.
+        blocks = _flat_floor(x0=1, x1=32, z0=0, z1=0, y=62)
+        blocks.update({
+            (-1, 63, 0): "stone", (0, 63, 0): "stone", (33, 63, 0): "stone",
+            (31, 64, 0): "campfire", nest: "bee_nest", copper: "copper_block",
+        })
+        world = OverworldTestWorld(
+            pos=(0.0, 64.0, 0.5), blocks=blocks, items={"shears": 1}, honey_levels={nest: 5},
+        )
+        ex, state = world.session()
+
+        drive(HarvestHoneyAndWax(mode="wax_on", radius=32), ex, state)
+
+        self.assertEqual(tuple(state.pos), (33.5, 64.0, 0.5))
+        self.assertEqual(world.blocks[copper], "waxed_copper_block")
+
+    def test_approach_does_not_expand_past_local_move_cap(self):
+        nest = (62, 65, 0)
+        world = OverworldTestWorld(
+            pos=(0.0, 64.0, 0.5), blocks={(0, 63, 0): "stone", (64, 63, 0): "stone", nest: "bee_nest"},
+        )
+        ex, state = world.session()
+
+        with self.assertRaisesRegex(t2.LocalMoveMiss, "目标超出局部移动范围 64 格"):
+            drive(t2._approach(ex, state, nest, max_distance=64, is_block=True), ex, state)
+
+        self.assertNotIn("move_to", ex.acts)
+
     def test_wax_on_shears_nest_through_ground_cover(self):
         nest, copper = (3, 64, 0), (5, 64, 1)
         blocks = _flat_floor()

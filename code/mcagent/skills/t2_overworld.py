@@ -280,7 +280,14 @@ def _approach(ex, state, target_pos, *, reach: float = STATION_EYE_REACH, max_di
     if need:
         if dest is None:
             raise _blocked("目标附近无安全站位", "standable_approach", "目标附近")
-        yield from move_local(ex, state, dest, rng=1, max_distance=max_distance)
+        # The scan bounds the target, not its safe stance or drift since the scan.
+        move_limit = min(64, max(max_distance, math.ceil(max_distance + reach + 4)))
+        check_start = None
+        if move_limit > max_distance and os.getenv("MCAGENT_CARD_HITS"):
+            def check_start(st):
+                if max_distance < math.dist(feet_pos(st), dest) <= move_limit:
+                    card_hit("C-918", "局部距离闸放行原上限外的安全站位")
+        yield from move_local(ex, state, dest, rng=1, max_distance=move_limit, check_start=check_start)
 
 
 def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: bool = False,
