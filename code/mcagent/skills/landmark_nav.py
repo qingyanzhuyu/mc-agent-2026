@@ -91,9 +91,10 @@ def available_landmark_anchors(
 
 
 def select_landmark_anchor(
-    state: State, st: dict, kinds: str | Sequence[str], *, min_dist: float = 8.0, excluded: Collection[Cell] = (),
+    state: State, st: dict, kinds: str | Sequence[str], *, min_dist: float = 8.0,
+    max_distance: float = math.inf, excluded: Collection[Cell] = (),
 ) -> tuple[str, tuple[int, int, int]] | None:
-    """Select the nearest anchor outside min_dist without moving or refreshing status."""
+    """Select the nearest available anchor in (min_dist, max_distance] without refreshing status."""
     dim = _norm_dim(state)
     best_dist = float("inf")
     best_cell = None
@@ -103,7 +104,7 @@ def select_landmark_anchor(
             distance = eye_to_block_dist(st, cell)
         except Replan:
             continue
-        if min_dist < distance < best_dist:
+        if min_dist < distance <= max_distance and distance < best_dist:
             best_dist, best_cell = distance, cell
     return (dim, best_cell) if best_cell is not None else None
 
@@ -498,6 +499,7 @@ def goto_known_landmark_or_biome(
     *,
     rng: int = 4,
     min_dist: float = 8.0,
+    max_distance: float = math.inf,
     try_alternate_anchors: bool = False,
     allow_excavate: bool = False,
 ) -> Generator[dict, None, bool]:
@@ -505,6 +507,7 @@ def goto_known_landmark_or_biome(
 
     - 严格复用 `sightline.eye_to_block_dist` 排序与测距（AGENTS.md §9.2 #8）；
     - 若最近锚点已在 `min_dist` 格内，不发多余 `move_to`，返回 `False`；
+    - 不使用超过 `max_distance` 眼距的锚点（含备选）。
     - 远距使用已确认可站立的航点，每次移动都先 yield，再复查状态。
     - 有可导航锚点但出行门槛不满足时挂起当前目标，而非回报未找到锚点。
     - 分段无干燥航点或确认受阻时冷却锚点；允许备选时改试其他未冷却锚点。
@@ -520,7 +523,9 @@ def goto_known_landmark_or_biome(
             raise LandmarkRouteBlocked(label_check, cooling=True)
     tried: set[Cell] = set()
     blocked = None
-    while (anchor := select_landmark_anchor(state, st, kinds, min_dist=min_dist, excluded=tried)) is not None:
+    while (anchor := select_landmark_anchor(
+        state, st, kinds, min_dist=min_dist, max_distance=max_distance, excluded=tried,
+    )) is not None:
         if blocked is not None:
             card_hit("C-414", f"绕过受阻地标，改试 {label_check} 备选锚点")
         geode_attempt = allow_excavate and label_check == "amethyst_geode" and anchor[0] == "overworld"
