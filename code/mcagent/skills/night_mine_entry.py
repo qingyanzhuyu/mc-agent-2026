@@ -1,0 +1,304 @@
+"""Reach a sealable own mine from the surface, or cut a bounded dry staircase."""
+from itertools import pairwise
+from math import dist, isfinite
+
+from ..cardhit import card_hit
+from ..client import ApiError
+from ..runtime import Replan, is_mine_night_window
+from .base import Skill, failure, rec
+from .camp_plan import is_protected_cell
+from .field import settle_local_status
+from .items import AIR, bare
+from .mine_return import (
+    _dry_reentry_cells, _stair_edge, has_open_mine_ceiling, is_in_known_mine,
+    record_mine_trail, recorded_mine_waypoints,
+)
+from .mine_shaft import saved_shaft_route, shaft_entry_cooling
+from .mine_shelter import _picks, _seal_plan, can_seal_mine, mine_shelter_retreat, seal_mine
+from .mining import (
+    CARDINALS, SOLID_SUPPORT, MineStepUnsafe, cuttable_ground_cover, dry_footing, matches_fluid, mine_step,
+)
+from .mining_terrain import mining_blocks
+from .nav import move_segmented
+from .night_shelter import _is_solid_stable, safe_for_night_work, shelter_hazard
+from .ore_ledger import required_picks_for_ore
+from .registry import register
+from .sightline import block_cell
+from .surface_return import confirmed_surface, remember_underground
+from .world_memo import memo_for
+
+_ENTRY_RADIUS = 48
+_MAX_DROP = 8
+_NEW_MINE_PLUGS = 2
+_AIR = AIR - {'void_air'}
+_FACES = (*((dx, 0, dz) for dx, dz in CARDINALS), (0, 1, 0), (0, -1, 0))
+
+
+def _center(cell):
+    x, y, z = cell
+    return (x + 0.5, float(y), z + 0.5)
+
+
+def _up(cell, dy=1):
+    x, y, z = cell
+    return (x, y + dy, z)
+
+
+def _safe(state, st):
+    pos = st.get('pos')
+    return (st.get('ready') is True and st.get('alive') is True and st.get('on_ground') is True
+            and isinstance(pos, (list, tuple)) and len(pos) == 3
+            and all(type(axis) in (int, float) and isfinite(axis) for axis in pos)
+            and not st.get('dimension_changing') and not state.has_contact_fire(st)
+            and (state.safety_intent or {}).get('severity') != 'urgent'
+            and is_mine_night_window(st) and not shelter_hazard(state, st)
+            and st.get('food', 0) >= 18
+            and safe_for_night_work(state, st, clear_dist=12.0))
+
+
+def _known_routes(state, st):
+    shaft = saved_shaft_route(memo_for(state).get_mine_shaft())
+    routes = {tuple(shaft)} if shaft else set()
+    for waypoints in recorded_mine_waypoints(state):
+        route = tuple(map(block_cell, waypoints))
+        if len(route) > 1 and len(set(route)) == len(route) and all(_stair_edge(a, b) for a, b in pairwise(route)):
+            routes.add(route)
+    nearby = [(dist(st['pos'], _center(route[0])), route) for route in routes if route[-1][1] < route[0][1]]
+    return (route for distance, route in sorted(nearby, key=lambda row: (row[0], -len(row[1]), row[1]))
+            if distance <= _ENTRY_RADIUS and not shaft_entry_cooling(state, route[0], dimension='overworld'))
+
+
+def _sealable(ex, state, st, root, rear):
+    if mine_shelter_retreat(state, {**st, 'pos': _center(root)}):
+        return False
+    try:
+        _seal_plan(ex, state, root, rear)
+    except Replan:
+        return False
+    return True
+
+
+def _seal_prefix(ex, state, st, route):
+    entry = route[0]
+    if not has_open_mine_ceiling(ex, entry):
+        return ()
+    for i, (rear, root) in enumerate(pairwise(route), start=1):
+        if not _dry_reentry_cells(ex, rear, (root,)):
+            break
+        if root[1] < entry[1] and _sealable(ex, state, st, root, rear):
+            return route[:i + 1]
+    return ()
+
+
+def _solid(block):
+    return bare(block.get('name')) in SOLID_SUPPORT and _is_solid_stable(block)
+
+
+def _cut_envelope(ex, state, cuts, known_air, surface_y, *, cleared=()):
+    """Allow only intact rock, connected stair air, and dry cover at the surface lip."""
+    boundary = {(x + dx, y + dy, z + dz) for x, y, z in cuts for dx, dy, dz in _FACES}.difference(cuts)
+    blocks = mining_blocks(ex, (*cuts, *sorted(boundary)), state=state, force=True)
+    floor, roof = _up(cuts[0], -1), _up(cuts[-1])
+    if not _solid(blocks.get(floor, {})):
+        return None
+    for cell in boundary:
+        block = blocks.get(cell, {})
+        name = bare(block.get('name'))
+        if matches_fluid(block):
+            return None
+        if _solid(block):
+            continue
+        if cell != roof and cell in known_air and name in _AIR:
+            continue
+        if cell[1] >= surface_y and (name == 'air' or cuttable_ground_cover(name, block)):
+            continue
+        return None
+    remaining = []
+    for cell in cuts:
+        block = blocks.get(cell, {})
+        name = bare(block.get('name'))
+        if matches_fluid(block):
+            return None
+        if name in _AIR and (cell in cleared or (cell[1] >= surface_y and name == 'air')):
+            continue
+        if is_protected_cell(cell) or block.get('diggable') is False:
+            return None
+        if _solid(block) or (cell[1] >= surface_y and cuttable_ground_cover(name, block)):
+            remaining.append(name)
+        else:
+            return None
+    return remaining
+
+
+class _Descent:
+    def __init__(self, ex, state, st):
+        self.ex, self.state = ex, state
+        self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
+        self.hp, self.hurt = st.get('health', 20), state.last_hurt_at
+
+    def check(self, st, cell=None):
+        if (self.scope != self.state.world_scope() or self.epoch != self.ex._preempt_epoch
+                or not _safe(self.state, st) or self.state.last_hurt_at > self.hurt or st.get('health', 20) < self.hp
+                or (cell is not None and block_cell(st['pos']) != cell)):
+            raise Replan('下井避险期间站位、时段、敌情或会话已变化')
+        return st
+
+    def stance(self, cell):
+        return self.check(self.state.refresh_status(self.ex.client, max_age_s=0), cell)
+
+    def walk(self, start, target):
+        ex, state = self.ex, self.state
+        # The lower tread needs all three air cells to step down or jump back up.
+        lower, upper = (start, target) if start[1] < target[1] else (target, start)
+        if not _dry_reentry_cells(ex, upper, (lower,)):
+            raise Replan('已知矿梯不再干燥、承重或保有返程净空')
+        self.stance(start)
+        dest = _center(target)
+        try:
+            result = ex.move_to(pos=list(dest), rng=0, timeout=4.0, retries=0, stop_on=('hurt', 'death'))
+        except Replan as err:
+            yield rec('move_to', pos=dest, reason='night_mine_tread', error_code=failure(err)[0])
+            raise
+        yield rec('move_to', result, pos=dest, reason='night_mine_tread')
+        if result.get('interrupted_by') or result.get('dimension_changed'):
+            raise Replan('沿矿梯移动被中断') from ApiError('interrupted', extra=result)
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if st.get('on_ground') is False and st.get('pos') and block_cell(st['pos']) == target:
+            st = settle_local_status(ex, state)
+        self.check(st, target)
+        if not _dry_reentry_cells(ex, upper, (lower,)):
+            raise Replan('矿梯抵达后未确认干燥落脚与退路')
+
+    def record(self, route):
+        record_mine_trail(self.state, list(map(_center, route)), scope=self.scope,
+                          dry_descent=True, surface_entry=True)
+
+    def follow(self, route):
+        ex, state = self.ex, self.state
+        entry = route[0]
+
+        def on_hop(st):
+            self.check(st)
+            return False
+
+        st = yield from move_segmented(ex, state, entry, rng=0, shore_on_wet=False, reached=on_hop)
+        self.check(st, entry)
+        for i, (start, target) in enumerate(pairwise(route), start=2):
+            yield from self.walk(start, target)
+            if target[1] < entry[1]:
+                self.record(route[:i])
+
+    def excavate(self, entry):
+        ex, state = self.ex, self.state
+        route = [entry]
+        known_air = {entry, _up(entry)}
+        visited = {(entry[0], entry[2])}
+        directions = CARDINALS
+        for _ in range(_MAX_DROP):
+            origin = x, y, z = route[-1]
+            self.stance(origin)
+            for dx, dz in directions:
+                landing = (x + dx, y - 1, z + dz)
+                col = (landing[0], landing[2])
+                if col in visited:
+                    continue
+                cuts = (landing, _up(landing), _up(landing, 2))
+                remaining = _cut_envelope(ex, state, cuts, known_air, entry[1])
+                if not remaining:
+                    continue
+                # One pick must pay for the whole step and still be able to remove the plugs.
+                allowed = _picks(state, len(remaining) + _NEW_MINE_PLUGS)
+                for block in remaining:
+                    if required := required_picks_for_ore(block):
+                        allowed = allowed.intersection(required)
+                if not allowed:
+                    continue
+                committed = False
+
+                def before_action(st, target):
+                    nonlocal committed
+                    self.check(st, origin)
+                    self.stance(origin)
+                    pending = _cut_envelope(ex, state, cuts, known_air, entry[1], cleared=cuts)
+                    if pending is None or (target is None and pending):
+                        raise MineStepUnsafe('cut', '新矿梯围护、承重或退路已变化')
+                    if target is not None and not _picks(state, len(pending) + _NEW_MINE_PLUGS, allowed):
+                        raise MineStepUnsafe('budget', '新矿梯保留拆封耐久，停止开凿')
+                    self.check(state.st, origin)
+                    committed = True
+
+                try:
+                    dest, _ = yield from mine_step(ex, state, landing, allowed_picks=allowed,
+                                                   plug_caves=False, before_action=before_action, strict=True,
+                                                   ground_cover=True, explicit_pick=True)
+                except MineStepUnsafe as err:
+                    if committed or err.stage != 'cut':
+                        raise
+                    self.stance(origin)
+                    continue
+                self.stance(landing)
+                if dest is None or not dry_footing(ex, landing, SOLID_SUPPORT):
+                    raise Replan('未确认新矿梯安全落脚')
+                route.append(landing)
+                self.record(route)
+                known_air.update(cuts)
+                visited.add(col)
+                directions = ((dx, dz), *(d for d in CARDINALS if d != (dx, dz)))
+                break
+            else:
+                break
+        return route
+
+
+@register
+class NightMineEntry(Skill):
+    name = 'night_mine_entry'
+    goal = 'survive:night_mine_entry'
+    description = '黄昏沿自家干燥矿梯下井封口，无旧路则开挖短矿梯'
+
+    @classmethod
+    def blocked(cls, state):
+        st = state.st
+        if state.world_scope()[0] != 'overworld' or not _safe(state, st) or state.is_in_sealed_shelter():
+            return '仅限黄昏或夜间安全站稳的主世界地表'
+        if confirmed_surface(state) != block_cell(st['pos']) and is_in_known_mine(state, st['pos'], recorded_only=True):
+            return '已在已知矿道内，交给原矿道封口或撤离'
+        if not state.inventory_dirty and (not state.count('cobblestone') or not _picks(state, 1)):
+            return '缺少圆石封口或可拆封的镐'
+        return ''
+
+    def run(self, ex, state):
+        st = state.refresh_status(ex.client, max_age_s=0)
+        state.refresh_inventory(ex.client)
+        if reason := self.blocked(state):
+            raise Replan(reason)
+        entry = block_cell(st['pos'])
+        if not has_open_mine_ceiling(ex, entry) or not dry_footing(ex, entry, SOLID_SUPPORT, allow_cover=True):
+            raise Replan('下井前未确认当前位置是干燥的地表落脚格')
+        trip = _Descent(ex, state, st)
+        for route in _known_routes(state, st):
+            if prefix := _seal_prefix(ex, state, st, route):
+                trip.stance(entry)
+                yield from trip.follow(prefix)
+                remember_underground(state, refuge_entry_y=prefix[0][1])
+                yield from seal_mine(ex, state, trip.stance(prefix[-1]))
+                card_hit('C-986', '黄昏走回自家矿井下井过夜')
+                return
+        if state.count('cobblestone') < _NEW_MINE_PLUGS:
+            raise Replan('新矿道需要两块圆石及可拆封的镐')
+        route = yield from trip.excavate(entry)
+        st = trip.stance(route[-1])
+        if len(route) == 1:
+            raise Replan('地表四向均未确认可安全开凿的下阶与拆封余量')
+        if not can_seal_mine(state, st) or not _sealable(ex, state, st, route[-1], route[-2]):
+            for lower, upper in pairwise(reversed(route)):
+                yield from trip.walk(lower, upper)
+            raise Replan('新矿梯未确认可封口，沿已验原路返回地表')
+        memo = memo_for(state)
+        # Do not replace a different primary mine. The new route is still reusable in this life.
+        if memo.get_mine_shaft() is None:
+            rear, root = route[-2:]
+            memo.set_mine_shaft(entry, lowest_pos=root, heading=(root[0] - rear[0], root[2] - rear[2]), route=route)
+        remember_underground(state, refuge_entry_y=entry[1])
+        yield from seal_mine(ex, state, trip.stance(route[-1]))
+        card_hit('C-986', '黄昏开凿并逐阶记录干燥新矿梯，封口过夜')

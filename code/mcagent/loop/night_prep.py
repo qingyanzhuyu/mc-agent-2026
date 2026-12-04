@@ -1,9 +1,9 @@
 """Discretionary dusk and mine-departure food work, based on carried supplies."""
 from dataclasses import dataclass, replace
-from math import dist, inf, isfinite
+from math import dist, inf
 
 from ..cardhit import card_hit
-from ..runtime import Replan
+from ..runtime import Replan, in_dusk_food_window
 from ..skills.field import _drop_name
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.recipes import EDIBLE_FOODS as ALL_ORDINARY_FOODS, EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS
@@ -30,11 +30,6 @@ _FOOD_SCOUT_REPEAT_BACKOFF_S = 180.0
 _FOOD_SURVEY_BACKOFF_S = 180.0
 FOOD_RECHECK_S = 20.0
 FOOD_RECHECK_WAKE = "food_recheck"
-
-
-def in_dusk_food_window(st) -> bool:
-    tick = st.get("time_of_day")
-    return type(tick) in (int, float) and isfinite(tick) and 10500 <= tick % 24000 <= 12400
 
 
 def food_sensitive_departure(skill, state, *, critical=False) -> bool:
