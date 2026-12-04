@@ -6,8 +6,9 @@ from mcagent.loop import CampaignPlanner, GOAL_MAP, LoopConfig, MainLoop, RulePl
 from mcagent.planner.skill_choice import from_choice, validate_choice
 from mcagent.runtime import EnvBlocked
 from mcagent.skills.mine_shaft import horizontal_step
-from mcagent.skills.string_gather import GatherString, _lone_spider, string_source_observed
+from mcagent.skills.string_gather import GatherString, _NO_SOURCE_RETRY_S, _lone_spider, string_source_observed
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import harvest_passive_landmarks, memo_for
 from mcagent.client import ApiError
 
@@ -351,6 +352,42 @@ class GatherStringTests(unittest.TestCase):
         next_skill, reason = planner.expand_objective_skill(state)
         self.assertIsNotNone(next_skill, reason)
         self.assertEqual((next_skill.name, next_skill.args["count"]), ("gather_string", 3))
+
+    def test_high_web_is_cooled_before_falling_back_to_daytime_spider(self):
+        web = (2, 72, 0)
+        world = StringWorld(webs=[web], mobs=[mob()])
+        ex, state = world.session()
+        with patch("mcagent.skills.string_gather.wait_attack_cooldown"):
+            drive(GatherString(), ex, state)
+        self.assertEqual(state.count("string"), 2)
+        self.assertEqual(ex.acts, ["equip", "attack", "attack", "move_to"])
+        self.assertTrue(voxel_cache_for(state).is_unreachable(
+            "gather_string", web, dimension="overworld", stance_cell=(0, 64, 0)
+        ))
+
+    def test_unreachable_web_path_is_not_retried_from_same_stance(self):
+        class UnreachableWorld(StringWorld):
+            def move_to(self, *args, **kwargs):
+                raise ApiError("path_not_found", "test terrain")
+
+        world = UnreachableWorld(webs=[(8, 64, 0)])
+        ex, state = world.session()
+        for expected_actions in (["move_to"], []):
+            with self.subTest(expected_actions=expected_actions):
+                ex.acts.clear()
+                with self.assertRaises(EnvBlocked) as err:
+                    drive(GatherString(), ex, state)
+                self.assertEqual((err.exception.wake_on, err.exception.retry_after_s),
+                                 ("cooldown", _NO_SOURCE_RETRY_S))
+                self.assertEqual(ex.acts, expected_actions)
+
+    def test_unreachable_web_and_failed_spider_approach_use_no_source_cooldown(self):
+        world = StringWorld(webs=[(2, 72, 0)], mobs=[mob(pos=(5.5, 62, 0.5))])
+        ex, state = world.session()
+        with self.assertRaisesRegex(EnvBlocked, "本次蜘蛛实收 0 根") as err:
+            drive(GatherString(), ex, state)
+        self.assertEqual(err.exception.retry_after_s, _NO_SOURCE_RETRY_S)
+        self.assertEqual(ex.acts, [])
 
     def test_daytime_neutral_spider_is_reobserved_and_drops_are_collected(self):
         spider = mob()

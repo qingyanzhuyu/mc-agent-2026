@@ -38,6 +38,7 @@ from .ore_ledger import _dry_edge, _walk_edge
 from .recipes import RECIPES, _ingredient_items, craft_recipe, craft_table_cooling, craft_window_backoff_reason
 from .registry import register
 from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
 _WEB_RADIUS = 24
@@ -219,17 +220,21 @@ def _known_mineshaft(ex, state, st, *, stairs_only):
     leads = tuple(_mineshaft_leads(state, st, memo_for(state)))
     if not leads:
         return None
-    y = block_cell(st["pos"])[1]
-    for cell in sorted(leads, key=lambda p: (abs(p[1] - y) > 2, eye_to_block_dist(st, p))):
-        stairs = abs(cell[1] - y) > 2
+    stance = block_cell(st["pos"])
+    vc = voxel_cache_for(state)
+    dimension = state.world_scope()[0]
+    for cell in sorted(leads, key=lambda p: (abs(p[1] - stance[1]) > 2, eye_to_block_dist(st, p))):
+        stairs = abs(cell[1] - stance[1]) > 2
         if (stairs_only and not stairs) or eye_to_block_dist(st, cell) <= _WEB_REACH:
+            continue
+        if vc.is_unreachable("gather_string", cell, dimension=dimension, stance_cell=stance):
             continue
         name = bare(observe_block(ex, cell, force=True).get("name"))
         if name in {"rail", "cobweb"}:
             if dest := _stand_near(ex, st, cell, reach_web=stairs and name == "cobweb"):
                 return dest, stairs
             blocked = True
-    if blocked:
+    if blocked and not stairs_only:  # Visible webs are handled by the per-web loop.
         raise _unavailable("矿井线索已复核，但没有安全落脚点")
     return None
 
@@ -283,7 +288,7 @@ def _follow_mine_stairs(ex, state, st, dest, scope, epoch):
     src = feet_pos(st)
     route = _mine_stair_route(ex, src, dest)
     if not route:
-        raise _unavailable("邻层矿井未确认有连续干燥台阶")
+        return "邻层矿井未确认有连续干燥台阶"
     used_stairs = False
     for point in route:
         _check_attempt(ex, state, scope, epoch)
@@ -291,7 +296,7 @@ def _follow_mine_stairs(ex, state, st, dest, scope, epoch):
         landed = yield from _walk_edge(ex, state, src, point, dim=scope[0], scope=scope, epoch=epoch,
                                        single_step=True, reason="string_mineshaft_stair")
         if landed is None:
-            raise _unavailable("邻层矿井台阶已变化或未抵达确认站位")
+            return "邻层矿井台阶已变化或未抵达确认站位"
         if not used_stairs and point[1] != src[1]:
             used_stairs = True
             card_hit("C-977", "沿复核的干燥台阶走向已登记的邻层矿井")
@@ -310,41 +315,59 @@ def _cut_webs(ex, state, target_count, sword, scope, epoch):
         dest, stairs = approach
         _require_web_stance(ex, state, st)
         if stairs:
-            yield from _follow_mine_stairs(ex, state, st, dest, scope, epoch)
+            miss = yield from _follow_mine_stairs(ex, state, st, dest, scope, epoch)
+            if miss and not scan["blocks"]:
+                raise _unavailable(miss)
         else:
             try:
                 card_hit("C-612", "沿已记录矿井到确认的落脚点后复扫蜘蛛网")
                 yield from move_local(ex, state, dest, rng=0, max_distance=34, retries=0, stop_on=_STOP_ON)
             except LocalMoveMiss as exc:
                 raise _unavailable("矿井线索的安全站位暂不可达") from exc
-        scan = scan_blocks(ex, state, "cobweb", radius=_WEB_RADIUS, verify=False)
-        _check_attempt(ex, state, scope, epoch)
-        if not scan["ready"]:
-            raise _unavailable("进矿道后区块尚未就绪，不能确认蜘蛛网")
+            miss = None
+        if miss is None:
+            scan = scan_blocks(ex, state, "cobweb", radius=_WEB_RADIUS, verify=False)
+            _check_attempt(ex, state, scope, epoch)
+            if not scan["ready"]:
+                raise _unavailable("进矿道后区块尚未就绪，不能确认蜘蛛网")
         st = state.snapshot()
     cells = sorted({block_cell(row["pos"]) for row in scan["blocks"] if row["name"] == "cobweb"},
                    key=lambda cell: eye_to_block_dist(st, cell))
+    vc = voxel_cache_for(state)
+    dimension = scope[0]
     moves_left = 2
     inaccessible = False
     for cell in cells:
         st = state.refresh_status(ex.client, max_age_s=0)
         _check_attempt(ex, state, scope, epoch)
-        if not _web_reachable(ex, st, cell):
-            if not moves_left or abs(cell[1] - st["pos"][1]) > 3 or (
-                dest := _stand_near(ex, st, cell, reach_web=True)
-            ) is None:
-                inaccessible = True
-                continue
-            _require_web_stance(ex, state, st)
-            moves_left -= 1
-            try:
-                st = yield from move_local(ex, state, dest, rng=0, max_distance=26, retries=0, stop_on=_STOP_ON)
-            except LocalMoveMiss:
-                inaccessible = True
-                continue
-        if not _web_reachable(ex, st, cell):
+        stance = block_cell(st["pos"])
+        if vc.is_unreachable("gather_string", cell, dimension=dimension, stance_cell=stance):
+            card_hit("C-806", "同站位跳过冷却中的蜘蛛网")
             inaccessible = True
             continue
+        reachable = _web_reachable(ex, st, cell)
+        if not reachable:
+            within_height = abs(cell[1] - st["pos"][1]) <= 3
+            if within_height and not moves_left:
+                inaccessible = True
+                continue  # A spent move budget does not establish unreachability.
+            if within_height and (dest := _stand_near(ex, st, cell, reach_web=True)) is not None:
+                _require_web_stance(ex, state, st)
+                moves_left -= 1
+                try:
+                    landed = yield from move_local(ex, state, dest, rng=0, max_distance=26, retries=0, stop_on=_STOP_ON)
+                except LocalMoveMiss:
+                    landed = None  # Cool the stance from which the route failed.
+                _check_attempt(ex, state, scope, epoch)
+                if landed is not None:
+                    st = landed
+                    stance = block_cell(st["pos"])
+                    reachable = _web_reachable(ex, st, cell)
+            if not reachable:
+                vc.mark_unreachable("gather_string", cell, dimension=dimension, stance_cell=stance)
+                card_hit("C-806", "无安全采集站位的蜘蛛网进入冷却")
+                inaccessible = True
+                continue
         _require_web_stance(ex, state, st)
         _check_attempt(ex, state, scope, epoch)
         yield from equip_item(ex, state, sword)
@@ -372,9 +395,8 @@ def _cut_webs(ex, state, target_count, sword, scope, epoch):
         if state.count("string") <= before:
             raise _unavailable("砍网后背包未确认丝线增加")
         if state.count("string") >= target_count:
-            return
-    if inaccessible:
-        raise _unavailable("已观察到蜘蛛网，但没有确认的安全采集站位")
+            return False
+    return inaccessible
 
 
 def _threats(ex, st):
@@ -665,18 +687,29 @@ class GatherString(Skill):
             if can_craft or not (state.count("string") < ACTIVE_STOCK and mine_weapon(state)
                                  and underground_spider_context(state, st, ex.client)):
                 sword = yield from _prepare_web_sword(ex, state, scope, epoch)
+        inaccessible = False
         if sword:
             card_hit("C-612", "缺线且持剑，派发近场采线探测")  # card_hit 在入口：无候选也要记录实际派发
-            yield from _cut_webs(ex, state, target_count, sword, scope, epoch)
+            inaccessible = yield from _cut_webs(ex, state, target_count, sword, scope, epoch)
             if state.count("string") >= target_count:
                 return
             st = state.refresh_status(ex.client, max_age_s=0)
         if state.count("string") >= ACTIVE_STOCK:
             raise _unavailable("已有三根丝线，不再主动猎蛛")
         hunt_count = min(target_count, ACTIVE_STOCK)
-        if sword is None or underground_spider_context(state, st, ex.client):
-            yield from _hunt_mine_spider(ex, state, st, hunt_count, scope, epoch)
-        else:
-            yield from _hunt_spider(ex, state, sword, hunt_count, scope, epoch)
+        before = state.count("string")
+        try:
+            if sword is None or underground_spider_context(state, st, ex.client):
+                yield from _hunt_mine_spider(ex, state, st, hunt_count, scope, epoch)
+            else:
+                if inaccessible:
+                    card_hit("C-806", "蜘蛛网不可采且丝线不足，转入白天猎蛛兜底")
+                yield from _hunt_spider(ex, state, sword, hunt_count, scope, epoch)
+        except EnvBlocked as exc:
+            if inaccessible and state.count("string") <= before and exc.retry_after_s != _NO_SOURCE_RETRY_S:
+                _check_attempt(ex, state, scope, epoch)
+                card_hit("C-806", "蛛网不可采且猎蛛未获线，按无来源挂起")
+                raise _unavailable(str(exc), retry_after_s=_NO_SOURCE_RETRY_S) from exc
+            raise
         if state.count("string") < target_count:
             raise _unavailable("已有三根丝线，不再主动猎蛛")
