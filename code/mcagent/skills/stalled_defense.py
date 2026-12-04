@@ -11,17 +11,20 @@ from ..runtime import Replan
 from .base import failure, rec
 from .combat_control import check_interrupted, dry_combat_stance, level_backstep_clear
 from .combat_eval import (
-    STALLED_FLEE_STRIKE_RANGE, STALLED_FLEE_TRACK_RANGE, decide_combat_or_flee,
-    observe_nearby_hostiles, stalled_flee_kind,
+    RANGED_MOBS, STALLED_FLEE_STRIKE_RANGE, STALLED_FLEE_TRACK_RANGE, best_melee_weapon,
+    decide_combat_or_flee, observe_nearby_hostiles, stalled_flee_kind,
 )
-from .encounter import _held_weapon_name, pillar_up, wait_attack_cooldown, weapon_cooldown_s
+from .encounter import _held_weapon_name, _target_aim_point, pillar_up, wait_attack_cooldown, weapon_cooldown_s
 from .escape import (
     _avoids_recent_seal, _is_fast_breachable, _is_soft_overhang, _try_seal_underground_tunnel, _tunnel_mouth,
     is_dry_landing,
 )
-from .items import AIR, SOLID_SUPPORT, SkillTerrain, bare, best_pickaxe, total_placeable
+from .items import AIR, PLACEABLE_BLOCKS, SOLID_SUPPORT, SkillTerrain, bare, best_pickaxe, total_placeable
 from .safety_escape import _active_safety_kind
-from .sightline import block_cell, can_reach_block, feet_pos, point3
+from .sightline import (
+    ENTITY_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_point_dist, feet_pos, point3,
+    ray_clear_to_point,
+)
 from .tunnel_seal import tunnel_hostile_isolated
 from .voxel_cache import voxel_cache_for
 
@@ -29,6 +32,13 @@ _OPEN_HEADROOM = AIR - {"void_air"}
 _MAX_STRIKES = 4
 _RETURN_WAIT_S = 1.2
 _RETURN_POLL_S = 0.15
+_PILLAR_STRIKE_RANGE = 3.5
+_PILLAR_RANGED_RADIUS = 16  # Same outer threat ring as the tactical evaluator.
+# §3.5 does not expose mob equipment; don't assume drowned or piglins are melee-only.
+_PILLAR_RANGED = RANGED_MOBS | {
+    "drowned", "piglin", "witch", "blaze", "ghast", "shulker", "breeze", "guardian",
+    "elder_guardian", "evoker", "warden", "wither", "ender_dragon",
+}
 
 
 def can_defend_from_stance(state, st):
@@ -94,11 +104,98 @@ def _wall_pocket(ex, state, st, target, scope):
     return sealed and tunnel_hostile_isolated(state, state.st, ex.client)
 
 
-def _take_cover(ex, state, st, target, scope, blocks, *, allow_pocket):
+def _pillar_hostiles(ex, state):
+    hostiles = observe_nearby_hostiles(ex, state, radius=_PILLAR_RANGED_RADIUS, require_entities=True)
+    if any(bare(mob.get("name")).strip().lower() in _PILLAR_RANGED for mob in hostiles):
+        return None
+    return hostiles
+
+
+def _defend_pillar(ex, state, top, scope, target_id):
+    # Releasing continuous jump can leave the bot airborne for the remainder of a jump.
+    deadline = time.monotonic() + 0.5
+    st = state.refresh_status(ex.client, max_age_s=0)
+    while st.get("on_ground") is False and _above_pillar(st, top) and time.monotonic() < deadline:
+        time.sleep(0.05)
+        st = state.refresh_status(ex.client, max_age_s=0)
+    if not _safe_stance(state, st, scope) or block_cell(st["pos"]) != top:
+        return False
+    support = top[0], top[1] - 1, top[2]
+    if SkillTerrain(ex, (support,), fresh=True).name(support) not in PLACEABLE_BLOCKS:
+        return False
+
+    hp = state.hp
+    for strikes in range(_MAX_STRIKES + 1):
+        if not _safe_stance(state, st, scope) or block_cell(st["pos"]) != top or state.hp < hp:
+            return False
+        hostiles = _pillar_hostiles(ex, state)
+        if hostiles is None:
+            return False
+        target = None
+        for mob in hostiles:
+            if mob["dist"] > _PILLAR_STRIKE_RANGE:
+                break
+            if (stalled_flee_kind(mob, radius=_PILLAR_STRIKE_RANGE) != "melee" or mob.get("pos") is None
+                    or st["pos"][1] - point3(mob["pos"])[1] < 2.0):
+                return False  # A climber or another enemy now reaches our perch.
+            if mob["id"] == target_id:
+                target = mob
+        if target is None or strikes == _MAX_STRIKES or state.in_safe_mode:
+            return True
+        weapon = best_melee_weapon(state, st)
+        aim = _target_aim_point(target)
+        if not weapon or eye_to_point_dist(st, aim) > ENTITY_EYE_REACH or not ray_clear_to_point(ex, eye_pos(st), aim):
+            return True
+
+        card_hit("C-1029", "两格柱顶站稳，向下原地补刀且不追击")
+        try:
+            result = ex.attack(target_id, timeout_ms=600, max_hits=1, chase=False, weapon=weapon, stop_on=("death",))
+        except (ApiError, Replan) as err:
+            code, _ = failure(err)
+            if code not in ("no_such_entity", "out_of_reach", "blocked_by_wall"):
+                raise
+            yield rec("attack", entity_id=target_id, weapon=weapon, tactical="stalled_pillar_defense", error_code=code)
+            target_id = None
+        else:
+            landed_at = time.monotonic()
+            yield rec("attack", result, entity_id=target_id, weapon=weapon, tactical="stalled_pillar_defense")
+            check_interrupted(result)
+            if result.get("killed") or not result.get("hits"):
+                target_id = None
+            elif strikes + 1 < _MAX_STRIKES:
+                interval_ms = result.get("interval_ms")
+                wait_attack_cooldown(landed_at, max(
+                    weapon_cooldown_s(weapon), interval_ms / 1000 if type(interval_ms) in (int, float) else 0,
+                ))
+        st = state.refresh_status(ex.client, max_age_s=0)
+
+
+def _above_pillar(st, top):
+    pos = st.get("pos")
+    return (pos is not None and st.get("alive") is not False and st.get("ready") is not False
+            and not (st.get("in_water") or st.get("in_lava"))
+            and block_cell(pos)[::2] == top[::2] and pos[1] >= top[1])
+
+
+def _take_cover(ex, state, st, target, scope, blocks, *, kind, legacy_cover, allow_pocket):
     x, y, z = block_cell(st["pos"])
     terrain = SkillTerrain(ex, ((x, y + 2, z), (x, y + 3, z)), fresh=True)
+    height = 0
     if terrain.name((x, y + 2, z)) in _OPEN_HEADROOM:
-        height = 2 if blocks >= 2 and terrain.name((x, y + 3, z)) in _OPEN_HEADROOM else 1
+        if blocks >= 2 and terrain.name((x, y + 3, z)) in _OPEN_HEADROOM:
+            height = 2
+        elif legacy_cover:
+            height = 1
+    if height and kind == "melee" and _pillar_hostiles(ex, state) is None:
+        height = 0  # An exposed pillar is not cover from ranged attacks.
+    if height == 2 and kind == "melee":
+        card_hit("C-1029", "连续两次近战撤退停滞，优先原地垫高两格")
+        yield from pillar_up(ex, state, height=2)
+        if (yield from _defend_pillar(ex, state, (x, y + 2, z), scope, target["id"])):
+            card_hit("C-1029", "确认两格柱顶护身完成，免验水平撤退")
+            return "pillar"
+        return False  # A failed perch goes back to ordinary escape, not a ground-combat backstep.
+    if height:
         card_hit("C-970", "贴身险情或击退留下空窗，优先原地跳垫")
         if (yield from pillar_up(ex, state, height=height)):
             return "pillar"
@@ -171,10 +268,16 @@ def _defend(ex, state):
         critical = state.hp <= 3
         out_of_reach = target["dist"] > STALLED_FLEE_STRIKE_RANGE
         cover_priority = 2 if critical or kind == "creeper" else 1
+        legacy_cover = cover_priority == 2 or decision.action != "fight" or not stalled_flee_kind(target)
         if (blocks and cover_priority > cover_checked
-                and (cover_priority == 2 or decision.action != "fight" or not stalled_flee_kind(target))):
+                and (legacy_cover or (kind == "melee" and blocks >= 2))):
             cover_checked = cover_priority
-            cover = yield from _take_cover(ex, state, st, target, scope, blocks, allow_pocket=kind == "melee" and critical)
+            cover = yield from _take_cover(
+                ex, state, st, target, scope, blocks, kind=kind, legacy_cover=legacy_cover,
+                allow_pocket=kind == "melee" and critical,
+            )
+            if cover is False:
+                return None
             if cover:
                 return cover
             continue  # Cover may have moved us or changed the equipped tool; recheck before a swing.
