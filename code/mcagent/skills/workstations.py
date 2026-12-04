@@ -680,8 +680,7 @@ def temp_station_site(ex, state, st, *, excavate=True, available=None):
     return next((p for p, _, _ in _temp_sites(ex, state, st, available or (lambda _: True), excavate)), None)
 
 
-def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
-                   on_carve):
+def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool):
     from .field import _fresh_block, _support_cells
     from .nav import overlaps_player_aabb
 
@@ -770,8 +769,6 @@ def _temp_position(ex, state, st, kind, checked_stance, allowed, excavate, hand_
                 raise Replan("开凿临时工位后相邻方块变动，停止放置")
             if not usable(cell, now) or bare(_fresh_block(ex, cell).get("name")) not in _TEMP_AIR or not has_anchor(cell):
                 continue
-            if dig and on_carve is not None:
-                on_carve()
 
         try:
             receipt = ex.place(kind, pos=pos, retries=0, stop_on=("hurt", "death"))
@@ -893,7 +890,7 @@ def _reclaim_temp_station(ex, state, kind, cell, scope, epoch, checked_stance):
 
 def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, available=None,
                  excavate=True, check=None, reserve_planks=0, ensure_space=None, hand_stone=False,
-                 excavation_tool=None, reserve_inputs=(), on_carve=None):
+                 excavation_tool=None, reserve_inputs=()):
     """Run ``work(cell)`` in reach, reclaiming only blocks owned by this invocation."""
     from .night_shelter import DEEP_MINE_NO_FOOD_MINE_FLOOR, deep_sealed_mine
 
@@ -941,7 +938,6 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
     try:
         cell = yield from _temp_position(
             ex, state, st, kind, checked_stance, allowed, excavate, hand_stone, placed, excavation_tool,
-            on_carve,
         )
         checked_stance()
         result = yield from work(cell)
