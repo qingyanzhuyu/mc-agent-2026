@@ -945,6 +945,13 @@ def _plan_dig3_fill1(
     d3 = (fx, fy - 3, fz)
     floor = (fx, fy - 4, fz)
     pit_cells = (d1, d2, d3)
+    foot = (fx, fy, fz)
+    cover = snap.get(foot)
+    if _block_name(cover) == "snow" and (
+        foot in cooling or is_protected_cell(foot) or not _can_dig_cell(cover, has_pick=False)[0]
+    ):
+        card_hit("C-1066", "挖三填一跳过不能清除脚下顶层雪的站点")
+        return None
     if any(c in cooling for c in pit_cells):
         card_hit("C-994", "挖三填一跳过未确认的冷却挖掘格")
         return None
@@ -1018,7 +1025,11 @@ def _plan_dig2_anchor_fill1(
         return None
     if any(is_protected_cell(c) for c in (d1, d2, cap)):
         return None
-    if not is_clear_space(snap.get(cap)):
+    cover = snap.get(cap)
+    if not is_clear_space(cover):
+        return None
+    if _block_name(cover) == "snow" and not _can_dig_cell(cover, has_pick=False)[0]:
+        card_hit("C-1066", "挖二锚点坑跳过不能清除脚下顶层雪的站点")
         return None
     if not _is_solid_non_fluid(snap.get(floor)):
         return None
@@ -4984,6 +4995,10 @@ class NightShelter(Skill):
                     continue
                 need_collect = _count_cap_blocks(state) < req_caps
                 if depth == 1:
+                    # Thin snow is walkable but still blocks the dig ray to y-1.
+                    if _block_name(snap[origin]) == "snow":
+                        card_hit("C-1066", f"{mode} 下挖前先清除脚下顶层雪")
+                        yield from self._dig_at(ex, state, origin, target_name="snow", collect=False, dim=dim)
                     guard = state.world_scope(), state.hp, state.last_hurt_at
                 yield from self._dig_cell(ex, state, cell, snap[cell], collect=need_collect, dim=dim)
                 # 挖掘成功不代表入包；硬块挖完也可能已经没有镐可拆岩石封口。
