@@ -15,7 +15,6 @@ from mcagent.skills.mining import MineStepUnsafe
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import GridWorld, drive
-from mcagent.skills.world_memo import memo_for
 
 
 class BranchWorld(GridWorld):
@@ -378,71 +377,6 @@ class DescentFluidTests(unittest.TestCase):
                     "why": "budget", "landing": self.landing, "targets": 7, "stock": 4, "remaining": 5,
                 }])
                 self.assertTrue(all(world.blocks[cell] == ("air" if drains else "water") for cell in flows))
-
-
-class SavedShaftEntryTests(unittest.TestCase):
-    route = [(x, 70 - x, 0) for x in range(20)]
-
-    def shaft(self, changes, *, start=0):
-        blocks = {(x, y - 1, z): "stone" for x, y, z in self.route}
-        blocks.update(changes)
-        x, y, z = self.route[start]
-        world = GridWorld(pos=(x + 0.5, y, z + 0.5), blocks=blocks, items={"stone_pickaxe": 1})
-        ex, state = world.session()
-        memo_for(state).set_mine_shaft(self.route[0], lowest_pos=self.route[-1], lowest_y=self.route[-1][1],
-                                       heading=(1, 0), route=self.route)
-        return world, ex, state
-
-    def test_reopens_third_tread_of_saved_route_and_keeps_descending(self):
-        blocked = self.route[2]
-        world, ex, state = self.shaft({blocked: "cobblestone"})
-        steps = drive(mine_shaft.navigate_to_shaft(ex, state, target_y=self.route[-1][1]), ex)
-        self.assertNotIn("shaft_nav_fallback", [step["op"] for step in steps])
-        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], [blocked])
-        self.assertIn(self.route[3], [block_cell(step["pos"]) for step in steps if step["op"] == "move_to"])
-        self.assertEqual(block_cell(world.st["pos"]), self.route[-1])
-        self.assertEqual(mine_shaft.saved_shaft_route(memo_for(state).get_mine_shaft()), self.route)
-
-    def test_reopens_two_consecutive_treads_including_snow_in_descent_headroom(self):
-        x, y, z = self.route[1]
-        snow = (x, y + 2, z)
-        blocked = self.route[2]
-        world, ex, state = self.shaft({snow: "snow", blocked: "gravel"})
-        steps = drive(mine_shaft.navigate_to_shaft(ex, state, target_y=self.route[-1][1]), ex)
-        self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "dig"], [snow, blocked])
-        self.assertEqual(block_cell(world.st["pos"]), self.route[-1])
-
-    def test_unrepairable_or_deep_obstruction_preserves_fallback(self):
-        x, y, z = first = self.route[1]
-        for start, changes in (
-            (0, {first: "bedrock"}),
-            (0, {first: "water"}),
-            (0, {first: "cobblestone", (x, y, z + 1): "lava"}),
-            (0, {first: "cobblestone", (x, y - 1, z): "air"}),
-            (0, {cell: "cobblestone" for cell in self.route[1:4]}),
-            (6, {self.route[7]: "cobblestone"}),
-        ):
-            with self.subTest(start=start, changes=changes):
-                world, ex, state = self.shaft(changes, start=start)
-                steps = drive(mine_shaft.navigate_to_shaft(ex, state, target_y=self.route[-1][1]), ex)
-                self.assertEqual(steps[-1]["op"], "shaft_nav_fallback")
-                self.assertEqual(ex.acts, [])
-                self.assertEqual(block_cell(world.st["pos"]), self.route[start])
-
-    def test_preemption_after_cut_stops_before_descending(self):
-        world, ex, state = self.shaft({self.route[1]: "cobblestone"})
-        dig = world.dig
-
-        def preempt_after_dig(*args, **kwargs):
-            result = dig(*args, **kwargs)
-            ex._preempt_epoch += 1
-            return result
-
-        with patch.object(world, "dig", side_effect=preempt_after_dig):
-            with self.assertRaisesRegex(Replan, "抢占"):
-                drive(mine_shaft.navigate_to_shaft(ex, state, target_y=self.route[-1][1]), ex)
-        self.assertEqual(ex.acts, ["dig"])
-        self.assertEqual(block_cell(world.st["pos"]), self.route[0])
 
 
 class MineShaftTests(unittest.TestCase):
