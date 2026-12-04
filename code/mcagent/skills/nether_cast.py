@@ -46,12 +46,13 @@ def cast_supplied(state) -> bool:
     """Cheap dispatch evidence only. The caster rechecks sources, stance, and containment."""
     if not state.ready or _dimension(state.st) != "overworld":
         return False
-    if not (portal_igniter(state) or (state.count("flint") and state.count("iron_ingot"))):
+    igniter = portal_igniter(state)
+    if not (igniter or (state.count("flint") and state.count("iron_ingot"))):
         return False
     if state.count("water_bucket"):
         return bool(state.count("lava_bucket") or lava_anchors(state))
     if not state.count("bucket"):
-        return False
+        return bool(state.count("lava_bucket") and state.count("iron_ingot") >= (3 if igniter else 4))
     lava = bool(lava_anchors(state))
     if _local(state.st, _anchors(state, "water", "water_source")):
         return lava or bool(state.count("lava_bucket"))
@@ -78,7 +79,7 @@ def _guard(ex, state, stand, health):
     status = state.refresh_status(ex.client, max_age_s=0)
     if (_dimension(status) != "overworld" or _cell(_pos(status)) != stand
             or status.get("health", 20) < health or not _work_standing(ex, status, force=True)):
-        raise Replan("铸门时未保持原干燥承重站位，或已受伤")
+        raise Replan("站位不稳：铸门时未保持原干燥承重站位，或已受伤")
     return status
 
 
@@ -153,9 +154,9 @@ def _stairs(pos, front, ground_y):
 def _step(ex, state, start, dest, health, *, aim=None):
     _guard(ex, state, start, health)
     if not _standable(ex, dest, fresh=True):
-        raise Replan("铸门阶梯的下一格未确认干燥承重和净空")
+        raise Replan("站位不稳：铸门阶梯的下一格未确认干燥承重和净空")
     if (head := _step_head(start, dest)) is not None and mining_name(ex, head, force=True) not in AIR:
-        raise Replan("铸门阶梯缺少跨层净空")
+        raise Replan("站位不稳：铸门阶梯缺少跨层净空")
     yield rec("move_to", ex.move_to(pos=aim or _center(dest), rng=0, stop_on=_STOP),
               pos=list(dest), purpose="portal_cast_stair")
     return _guard(ex, state, dest, health)
@@ -412,7 +413,7 @@ def _collect_lava(ex, state, home, rows, health, *, required=True):
             continue
         if not (yield from plug_lava_flows(ex, state, status, source)):
             memo_for(state).record_lava_failure(source)
-            raise Replan("铸门取浆位未能挡住流浆")
+            raise Replan("挡流没确认：铸门取浆位未能挡住流浆")
         status = _guard(ex, state, stand, health)
         if not _interact_here(status, source):
             raise Replan("装岩浆前未确认不会触发自动寻路")
@@ -681,8 +682,8 @@ def plan_shaped_cast(ex, state, start, front, missing, *, cut, fill):
                 return (approach, work, front), peak
 
 
-def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work, *, resupply=None, cover=(),
-               mold_peak=0):
+def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work, *, resupply=None,
+               needed=1, cover=(), mold_peak=0):
     stairs, route = work
     stored = not state.count("lava_bucket") and not state.count("bucket")
     if resupply is not None and (stored or not state.count("water_bucket")):
@@ -694,7 +695,7 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work,
         if resupply is None:
             yield from _collect_lava(ex, state, home, rows, health)
         elif not (yield from _collect_lava(ex, state, home, rows, health, required=False)):
-            yield from resupply(ex, state, home, health)
+            yield from resupply(ex, state, home, health, needed=needed)
     if resupply is not None:
         state.refresh_inventory(ex.client)
         if state.count(item) < mold_peak:
@@ -815,9 +816,10 @@ def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, w
     if shaped:
         from .nether_portal_supply import fetch_portal_lava
 
-        for pos, work_step in zip(missing, work):
+        for index, (pos, work_step) in enumerate(zip(missing, work)):
             yield from _cast_cell(ex, state, pos, home, cast_front, item, rows, health, reservoir,
-                                  work_step, resupply=fetch_portal_lava, mold_peak=mold_peak)
+                                  work_step, resupply=fetch_portal_lava, needed=len(missing) - index,
+                                  mold_peak=mold_peak)
     else:
         for pos, work_step in zip(missing, work):
             yield from caster(ex, state, pos, home, cast_front, item, rows, health, reservoir, work_step)

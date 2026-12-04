@@ -23,6 +23,10 @@ _LAVA = "lava_source"
 _POOL_REACH = 4.0
 
 
+class UnstableLavaBank(Replan):
+    """The approach ended by the pool but did not certify a casting stance."""
+
+
 def lava_anchors(state, *, include_cooling=False):
     memo, dim = memo_for(state), state.world_scope()[0]
     cells = dict.fromkeys(memo.lava_candidates(dimension=dim, origin=state.st))
@@ -72,7 +76,7 @@ def approach_lava_pool(ex, state, start):
 
     def confirm_bank(status, here, anchor, *, route=(), source=None):
         if not _work_standing(ex, status, force=True):
-            raise Replan("岩浆池边施工位未确认干燥实底，停止浇铸")
+            raise UnstableLavaBank("站位不稳：岩浆池边施工位未确认干燥实底")
         # A failed saved-bank approach and its fallback are one pool attempt.
         misses.pop(pool_keys.get(anchor, anchor), None)
         for missed in misses.values():

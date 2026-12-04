@@ -3,17 +3,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import Replan
+from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .field import is_placement_space
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mining_terrain import mining_blocks
 from .nether_cast import _STOP, _fresh, _guard, _put, _reach, _shift, plan_shaped_cast
 from .nether_site import (
-    OBSIDIAN, SCAFFOLDS, _above, _approach, _flag, _ground, _grounded_status, _neighbors,
-    _stable_block, _standable, _walk,
+    OBSIDIAN, SCAFFOLDS, _above, _approach, _cell, _flag, _ground, _grounded_status,
+    _hazard, _neighbors, _pos, _stable_block, _standable, _walk,
 )
 from .shelter_repair import BLAST_BLOCKS
 from .sightline import Cell
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 # Do not excavate camp fixtures, masonry, ores, gravity blocks or unrecognized blocks.
 _CUT = frozenset({"stone", "deepslate", "tuff", "andesite", "diorite", "granite", "calcite",
                   "dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "moss_block"})
+_cast_failures = WeakKeyDictionary()
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,7 @@ class Worksite:
     mold_item: str | None
     cut: frozenset[Cell]
     fill: frozenset[Cell]
+    rear_apron: tuple[Cell, ...] = ()
 
 
 def site_category(kind, frame):
@@ -58,24 +61,57 @@ def cool_site(state, kind, frame, reason):
     card_hit("C-1249", f"{kind} 门位 {frame.base} 冷却：{reason}")
 
 
-def record_site_failure(ex, state, snap, kind, frame, err):
+def portal_failure(reason, err):
+    """Keep the wake condition and exception chain when adding a casting diagnosis."""
+    message = str(err)
+    if not message.startswith(("没找到平地：", "挡流没确认：", "站位不稳：")):
+        message = f"{reason}：{message}"
+    if isinstance(err, EnvBlocked):
+        return EnvBlocked(message, missing_predicate=err.missing_predicate, searched_volume=err.searched_volume,
+                          wake_on=err.wake_on, retry_after_s=err.retry_after_s)
+    return Replan(message)
+
+
+def clear_cast_failure(state, frame):
+    if (record := _cast_failures.get(state)) is not None and record[0] == state.world_scope():
+        record[1].pop(frame, None)
+
+
+def record_site_failure(ex, state, snap, kind, frame, err, *, casting=False):
     scope, epoch, hurt_at, hp = snap
     st = state.refresh_status(ex.client, max_age_s=0)
     code, detail = failure(err)
+    safe_to_count = st.get("ready") is True and not _hazard(st) if casting else _grounded_status(st)
     if (state.world_scope() == scope and ex._preempt_epoch == epoch and state.last_hurt_at <= hurt_at
-            and _grounded_status(st) and st.get("health", 20) >= hp and not state.safety_intent
-            and not detail.get("interrupted_by") and code not in ("not_ready", "interrupted", "busy")):
+            and safe_to_count and st.get("health", 20) >= hp and not state.safety_intent
+            and not state.get_active_escape() and not detail.get("interrupted_by")
+            and code not in ("not_ready", "interrupted", "busy")):
+        if casting:
+            if (record := _cast_failures.get(state)) is None or record[0] != scope:
+                record = scope, {}
+                _cast_failures[state] = record
+            counts = record[1]
+            if (count := counts.get(frame, 0) + 1) < 3:
+                counts[frame] = count
+                return
+            counts.pop(frame, None)
+            kind = "cast"
+            card_hit("C-1322", f"{frame.base} 的铸门位失败三次，冷却并换下一处：{err}")
         cool_site(state, kind, frame, err)
+
+
+def local_portal_anchors(state, start):
+    memo = memo_for(state)
+    camp = memo.get_camp() or {}
+    shaft = memo.get_mine_shaft() or {}
+    anchors = tuple(tuple(p) for p in (camp.get("pos"), camp.get("mine_entry"), shaft.get("entry")) if p)
+    return tuple(p for p in anchors if p[1] == start[1] and sum(abs(a - b) for a, b in zip(p, start)) <= 6)
 
 
 def worksite_candidates(state, start, *, cast):
     from .nether_portal import Frame
 
-    memo = memo_for(state)
-    camp = memo.get_camp() or {}
-    shaft = memo.get_mine_shaft() or {}
-    anchors = tuple(tuple(p) for p in (camp.get("pos"), camp.get("mine_entry"), shaft.get("entry")) if p)
-    local = tuple(p for p in anchors if p[1] == start[1] and sum(abs(a - b) for a, b in zip(p, start)) <= 6)
+    local = local_portal_anchors(state, start)
     seen = set()
     for origin in dict.fromkeys((*local, start)):
         for depth in (1, 2, 3, 4):
@@ -87,7 +123,8 @@ def worksite_candidates(state, start, *, cast):
                 for u in (1, 2):
                     frame = Frame((x - (u if axis == "x" else 0), y, z - (u if axis == "z" else 0)), axis)
                     key = frame, front
-                    if key not in seen and not site_cooling(state, "self", frame):
+                    if (key not in seen and not site_cooling(state, "self", frame)
+                            and not (cast and site_cooling(state, "cast", frame))):
                         seen.add(key)
                         yield frame, front, local
 
@@ -105,14 +142,20 @@ def _dig_neighbors(cell):
     return (*_neighbors(cell), _above(cell), _ground(cell))
 
 
-def plan_worksite(ex, state, start, frame, front, anchors, *, cast):
+def plan_worksite(ex, state, start, frame, front, anchors, *, cast, open_rear=False):
+    # Keep the approach and its reverse on the front side of the future frame.
+    if open_rear and (start[0] - frame.base[0]) * front[0] + (start[2] - frame.base[2]) * front[1] <= 0:
+        return None
     face = tuple(frame.at(u, v) for u in range(4) for v in range(5))
     backing = tuple(_shift(p, front, -1) for p in face)
     apron = tuple(_shift(frame.at(u, 0), front) for u in range(4))
-    floor = (*map(_ground, apron), *map(_ground, face[::5]), *map(_ground, backing[::5]))
-    clearance = (*face, *apron, *map(_above, apron), *(_above(_above(p)) for p in apron))
+    rear_apron = backing[::5]
+    floor = (*map(_ground, apron), *map(_ground, face[::5]), *map(_ground, rear_apron))
+    strip = (*apron, *rear_apron) if open_rear else apron
+    clearance = (*face, *strip, *map(_above, strip), *(_above(_above(p)) for p in strip))
+    support = floor if open_rear else (*floor, *backing)
     occupied = set(face) | set(backing)
-    blocks = mining_blocks(ex, (*clearance, *floor, *backing), state=state)
+    blocks = mining_blocks(ex, (*clearance, *support), state=state)
     # Neither the live position nor the recorded home/entry may be excavated or walled in.
     if occupied.intersection((*anchors, start)):
         return None
@@ -125,7 +168,7 @@ def plan_worksite(ex, state, start, frame, front, anchors, *, cast):
         if not _can_cut(block):
             return None
         cut.add(p)
-    for p in (*floor, *backing):
+    for p in support:
         block = blocks.get(p, {})
         if _dry_full(block):
             continue
@@ -163,7 +206,7 @@ def plan_worksite(ex, state, start, frame, front, anchors, *, cast):
                           if build is None or stock[build] >= len(fill) + (peak if build == mold else 0)), None)
         if materials is not None:
             return Worksite(frame, front, apron, tuple(route), first, missing, access, peak,
-                            *materials, frozenset(cut), frozenset(fill))
+                            *materials, frozenset(cut), frozenset(fill), rear_apron if open_rear else ())
     return None
 
 
@@ -175,8 +218,9 @@ def _dig(ex, state, cell, check):
     if (not _can_cut(closed.get(cell, {})) or not _reach(ex, st, cell, passable=AIR | PASSABLE_COVER)
             or any(not _dry_full(block) and not is_placement_space(block) for block in closed.values())
             or len(closed) != 7):
-        raise Replan(f"门位挖掘前未确认 {cell} 的视线或无重力块、流体和未知邻格")
-    yield rec("dig", ex.dig(list(cell), collect=False, stop_on=_STOP), pos=list(cell), purpose="portal_site")
+        raise Replan(f"挡流没确认：门位挖掘前未确认 {cell} 的视线或无重力块、流体和未知邻格")
+    yield rec("dig", ex.dig(list(cell), collect=False, stop_on=_STOP), pos=list(cell),
+              collect=False, purpose="portal_site")
     check()
     if bare(_fresh(ex, cell).get("name")) not in AIR:
         raise Replan(f"门位挖掘后未确认 {cell} 净空")
@@ -185,6 +229,7 @@ def _dig(ex, state, cell, check):
 def prepare_worksite(ex, state, site):
     frame, front = site.frame, site.front
     health = state.st.get("health", 20)
+    origin = _cell(_pos(state.st))
     yield from _walk(ex, state, site.route, "overworld", allow_steps=True)
     stand = site.apron[site.first]
 
@@ -213,12 +258,19 @@ def prepare_worksite(ex, state, site):
                 if (p := frame.at(u, v)) in site.cut:
                     yield from _dig(ex, state, p, check)
             base = frame.at(u, 0)
-            for p in (_ground(base), _ground(_shift(base, front, -1))):
+            rear = _shift(base, front, -1)
+            if site.rear_apron:
+                # Work from the dry front after removing the intervening face.
+                for p in (_above(_above(rear)), _above(rear), rear):
+                    if p in site.cut:
+                        yield from _dig(ex, state, p, check)
+            for p in (_ground(base), _ground(rear)):
                 if p in site.fill:
                     yield from fill_floor(p, check)
-            for v in range(5):
-                if (p := _shift(frame.at(u, v), front, -1)) in site.fill:
-                    yield from _put(ex, state, p, site.fill_item, [], check, clear_cover=True)
+            if not site.rear_apron:
+                for v in range(5):
+                    if (p := _shift(frame.at(u, v), front, -1)) in site.fill:
+                        yield from _put(ex, state, p, site.fill_item, [], check, clear_cover=True)
             if stand != dest or not _standable(ex, dest):
                 raise Replan("门位施工后未确认干燥站位")
         # The return to the center runs entirely across the already prepared strip.
@@ -232,14 +284,30 @@ def prepare_worksite(ex, state, site):
            for p in site.apron):
         raise Replan("门位施工后未确认四格门前承重和三格净空")
     face = tuple(frame.at(u, v) for u in range(4) for v in range(5))
-    backing = tuple(_shift(p, front, -1) for p in face)
-    foundations = (*map(_ground, face[::5]), *map(_ground, backing[::5]))
-    blocks = mining_blocks(ex, (*face, *backing, *foundations), state=state, force=True)
+    rear_cells = site.rear_apron
+    if rear_cells:
+        rear_clearance = (*rear_cells, *map(_above, rear_cells), *(_above(_above(p)) for p in rear_cells))
+        backing = ()
+    else:
+        rear_cells = tuple(_shift(p, front, -1) for p in face[::5])
+        rear_clearance = ()
+        backing = tuple(_shift(p, front, -1) for p in face)
+    foundations = (*map(_ground, face[::5]), *map(_ground, rear_cells))
+    if site.rear_apron:
+        foundations += tuple(map(_ground, site.apron))
+    blocks = mining_blocks(ex, (*face, *backing, *foundations, *rear_clearance), state=state, force=True)
     existing = set(frame.ring).difference(site.missing)
     if (any(bare(blocks.get(p, {}).get("name")) not in ({OBSIDIAN} if p in existing else AIR)
             for p in face)
             or any(not _dry_full(blocks.get(p, {})) for p in (*backing, *foundations))):
-        raise Replan("门位施工后未确认门面净空、背墙和干燥实底")
-    if site.cut or site.fill:
+        raise Replan("门位施工后未确认门面净空和干燥实底（有背墙门位另需核实背墙）")
+    if site.rear_apron:
+        if any(bare(blocks.get(p, {}).get("name")) not in AIR for p in rear_clearance):
+            raise Replan("站位不稳：浇铸前未确认门后三格干燥净空")
+        if not all(_standable(ex, p, fresh=True) for p in dict.fromkeys((*site.route, origin))):
+            raise Replan("站位不稳：浇铸前未确认门前干燥退路")
+        _guard(ex, state, stand, health)
+        card_hit("C-1322", "确认无永久背墙的干燥门位、前后站位及退路")
+    elif site.cut or site.fill:
         card_hit("C-1249", "挖平或补平门前站位并完成有背墙的 4×5 门位")
     return stand

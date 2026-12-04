@@ -14,13 +14,14 @@ from .base import failure, rec
 from .field import equip_item, place_block, scan_blocks
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mining_terrain import mining_block, mining_name
-from .nether_cast import cast_frame_cells, cast_space, dry_bank_routes, plan_cast_access
+from .nether_cast import cast_frame_cells, cast_space, dry_bank_routes, plan_cast_access, plan_shaped_cast
 from .nether_cast_access import lava_anchors
 from .nether_cast_pool import plan_pool_bottom, pool_bases
 from .nether_cast_wall import clear_wall_inside, wall_backing
 from .nether_mining import _obsidian_underground
 from .nether_portal_site import (
-    plan_worksite, prepare_worksite, record_site_failure, site_cooling, worksite_candidates,
+    clear_cast_failure, plan_worksite, portal_failure, prepare_worksite, record_site_failure,
+    site_cooling, worksite_candidates,
 )
 from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
@@ -320,7 +321,8 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
         frames = ruins if ruins_only else (*ruins, *pool_frames, *_new_frames(start))
     for frame in dict.fromkeys(frames):
         kind = "pool" if frame in pool_frames else "ruin" if frame in ruins else "nearby"
-        if site_cooling(state, kind, frame) or (kind == "nearby" and site_cooling(state, "self", frame)):
+        if (site_cooling(state, "cast", frame) or site_cooling(state, kind, frame)
+                or (kind == "nearby" and site_cooling(state, "self", frame))):
             continue
         direct = frame.ring[:2] if frame in pool_frames else ()
         if not direct and start[1] not in (frame.base[1], frame.base[1] + 1):
@@ -353,6 +355,7 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
                 continue
             health = state.st.get("health", 20)
             snap = state.world_scope(), ex._preempt_epoch, state.last_hurt_at, health
+            reason = "站位不稳"
             try:
                 if expanded_sources.intersection(direct):
                     card_hit("C-1288", "采用原铸门扫描半径之外的已确认门底岩浆源")
@@ -361,18 +364,21 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
                     yield from _walk(ex, state, bank_route, "overworld", allow_steps=True)
                     if home[1] == start[1] == frame.base[1] + 1:
                         card_hit("C-1288", "沿干岸到与起点同高、比岩浆高一格的门口")
+                reason = "挡流没确认"
                 if missing or pool_work:
                     yield from cast_frame_cells(ex, state, frame, home, front, item, missing, access,
                                                 wall=underground, pool_work=pool_work, cover=cover)
                 if any(mining_name(ex, p, force=True) != OBSIDIAN for p in frame.ring):
                     raise Replan("铸门后未确认十格黑曜石框架")
+                reason = "站位不稳"
                 yield from _walk(ex, state, entry.route, "overworld")
                 if underground:
                     yield from clear_wall_inside(ex, state, frame, stand, front, health)
             except Replan as err:
                 if not isinstance(err, EnvBlocked) or err.missing_predicate != "portal_lava_sources":
-                    record_site_failure(ex, state, snap, kind, frame, err)
-                raise
+                    record_site_failure(ex, state, snap, kind, frame, err, casting=True)
+                raise portal_failure(reason, err) from err
+            clear_cast_failure(state, frame)
             if missing or pool_work:
                 card_hit("C-908", "浇铸门框施工完成，交回点火和进门")
             if kind == "ruin" and ruins_only:
@@ -380,18 +386,21 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_onl
             return entry.foot, stand
     if ruins_only or pool_only:
         return None
-    raise EnvBlocked("未确认干燥净空且可进入的铸门位置", missing_predicate="safe_portal_site",
+    raise EnvBlocked("没找到平地：未确认干燥净空且可进入的铸门位置", missing_predicate="safe_portal_site",
                      searched_volume="池边源格对、最多 16 处残框及 8 处邻近新门位", wake_on="chunk_moved")
 
 
-def build_shaped_portal(ex, state, start, *, cast):
-    """Prepare a witnessed local face when no existing ruin or dry pool sill works."""
+def build_shaped_portal(ex, state, start, *, cast, open_rear=False, sources=None):
+    """Prepare a witnessed local face, optionally within eight blocks of a live lava source."""
     if not best_pickaxe(state) or (cast and (
             not state.count("water_bucket")
             or not (state.count("lava_bucket") or state.count("bucket")))):
         return None
     for frame, front, anchors in worksite_candidates(state, start, cast=cast):
-        site = plan_worksite(ex, state, start, frame, front, anchors, cast=cast)
+        if sources is not None and not any(
+                max(dist(frame.at(u, 0), p) for u in (1, 2)) <= 8 for p in sources):
+            continue
+        site = plan_worksite(ex, state, start, frame, front, anchors, cast=cast, open_rear=open_rear)
         if site is None:
             continue
         snap = state.world_scope(), ex._preempt_epoch, state.last_hurt_at, state.hp
@@ -399,10 +408,23 @@ def build_shaped_portal(ex, state, start, *, cast):
         if cast and missing:
             card_hit("C-1314", f"采用自建 4×5 铸门位：永久填补 {len(site.fill)} 格，模具峰值 {site.mold_peak} 块")
         try:
+            reason = "站位不稳"
             stand = yield from prepare_worksite(ex, state, site)
             if cast and missing:
-                yield from cast_frame_cells(ex, state, frame, stand, front, site.mold_item, missing, site.cast_access,
-                                            shaped=True, mold_peak=site.mold_peak)
+                reason = "挡流没确认"
+                access, peak = site.cast_access, site.mold_peak
+                if open_rear and (site.cut or site.fill):
+                    # Replan against the floor and clearance actually prepared.
+                    plan = plan_shaped_cast(ex, state, stand, front, missing, cut=frozenset(), fill=frozenset())
+                    if plan is None:
+                        raise Replan("整平后未确认模具、施工台阶和干燥退路")
+                    access, peak = plan
+                if open_rear:
+                    card_hit("C-1322", "在距岩浆池八格内的自建场地浇铸" if sources is not None
+                             else "从干地工位用桶运岩浆浇铸，不在池岸造框")
+                yield from cast_frame_cells(ex, state, frame, stand, front, site.mold_item, missing, access,
+                                            shaped=True, mold_peak=peak)
+            reason = "站位不稳"
             u = min((1, 2), key=lambda col: abs(col - site.first))
             goal = site.apron[u]
             route = _approach(ex, stand, goal)
@@ -415,8 +437,14 @@ def build_shaped_portal(ex, state, start, *, cast):
                     or any(mining_name(ex, p, force=True) not in AIR for p in frame.inside)):
                 raise Replan("自建门位未确认完整十格和门内净空")
         except Replan as err:
+            if cast:
+                if not isinstance(err, EnvBlocked) or err.missing_predicate != "portal_lava_sources":
+                    record_site_failure(ex, state, snap, "self", frame, err, casting=True)
+                raise portal_failure(reason, err) from err
             record_site_failure(ex, state, snap, "self", frame, err)
             raise
+        if cast:
+            clear_cast_failure(state, frame)
         card_hit("C-1249", "自建门位的十格门框和净空已确认，交回点火")
         return frame.at(u, 1), goal
     return None
