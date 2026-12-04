@@ -158,6 +158,18 @@ def shelter_exit_cells(center: Cell) -> Iterator[Cell]:
             yield from shelter_stance_cells(stance)
 
 
+def camp_refuge_apron_footings(state: State, *, dimension: str) -> tuple[Cell, ...]:
+    """Keep the exterior treads of a recorded Tier 1 shelter out of excavation plans."""
+    if dimension != "overworld" or not (camp := memo_for(state).get_camp(dimension=dimension)):
+        return ()
+    if camp["shelter_tier"] < 1:
+        return ()
+    center = block_cell(camp["pos"])
+    # The camp memo has no door orientation. Reserve one support cell per possible door.
+    return tuple(shelter_stance_cells(shelter_passage(center, direction)[2])[0]
+                 for direction in _DOOR_DIRECTIONS)
+
+
 def _site_coverage(center: Cell, radius: int, *, max_delta: int = 0) -> Iterator[Cell]:
     cx, cy, cz = center
     for dx, dz in _footprint_columns(radius):
