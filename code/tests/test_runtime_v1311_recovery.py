@@ -939,7 +939,7 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
         ):
             with self.subTest(item=item):
                 world = _SlottedCraftWorld({
-                    "cobblestone": 128, "stick": 2, "oak_log": 3, "crafting_table": 1,
+                    "cobblestone": 10 * 64, "stick": 2, "oak_log": 3, "crafting_table": 1,
                     "oak_planks": 12, "leaf_litter": 37, "dirt": 134,
                 })
                 ex, state = world.session()
@@ -951,7 +951,7 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
                                  [{"item": "leaf_litter", "count": 37}])
                 self.assertEqual(state.count(item), before + gained)
                 self.assertEqual(state.count("dirt"), 134)
-                self.assertEqual(state.count("cobblestone"), 128 - (3 if table else 0))
+                self.assertEqual(state.count("cobblestone"), 10 * 64 - (3 if table else 0))
 
     def test_full_craft_prefers_single_food_before_first_request(self) -> None:
         world = _SlottedCraftWorld({"oak_planks": 8, "leaf_litter": 14, "bread": 1}, food=16)
