@@ -1005,7 +1005,7 @@ class TestFoodLandmarkForage(unittest.TestCase):
         self.assertGreaterEqual(state.pos[0], 46.5)
         self.assertEqual(memo.landmarks("village"), [anchor])
 
-    def test_timeout_outside_confirmation_range_keeps_flock_with_short_backoff(self):
+    def test_timeout_outside_confirmation_range_keeps_flock_with_five_minute_backoff(self):
         world = self.field()
         ex, state = world.session()
         memo = memo_for(state)
@@ -1017,7 +1017,7 @@ class TestFoodLandmarkForage(unittest.TestCase):
             raise ApiError("timeout")
 
         with patch.object(world, "move_to", side_effect=partial_move_then_timeout) as move:
-            self.landmark_miss(ex, state, anchor, 60.0)
+            self.landmark_miss(ex, state, anchor, 300.0)
 
         self.assertTrue(move.called)
         self.assertLess(state.pos[0], 46.5)
@@ -1030,7 +1030,7 @@ class TestFoodLandmarkForage(unittest.TestCase):
         memo = memo_for(state)
         memo.record_landmark("sheep_flock", anchor)
 
-        self.landmark_miss(ex, state, anchor, 60.0)
+        self.landmark_miss(ex, state, anchor, 300.0)
 
         self.assertGreaterEqual(state.pos[0], 46.5)
         self.assertEqual(memo.landmarks("sheep_flock"), [anchor])

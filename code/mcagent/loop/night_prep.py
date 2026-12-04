@@ -8,7 +8,10 @@ from ..cardhit import card_hit
 from ..runtime import Replan, in_dusk_food_window
 from ..skills.base import rec
 from ..skills.field import _drop_name
-from ..skills.night_shelter import is_night_shelter_window, night_work_safety, safe_for_night_work
+from ..skills.night_shelter import (
+    hungry_pit_surface_safe, is_night_shelter_window, night_work_safety, recent_hungry_pit_exit,
+    safe_for_night_work, shelter_hunger_critical,
+)
 from ..skills.recipes import EDIBLE_FOODS as ALL_ORDINARY_FOODS, EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS
 from ..skills.sightline import feet_pos
 from ..skills.surface_return import is_underground
@@ -65,6 +68,25 @@ class FoodSearchBudget:
     survey_retry_sector: int | None = None
     survey_shortfalls: deque[float] = field(default_factory=deque)
     on_relocate_none: Callable[[dict], None] | None = None
+    ordinary_food_misses: tuple[tuple[str, int, int], int] | None = None
+    preempted_wide_scope: tuple[str, int, int] | None = None
+
+    def needs_wide_search(self, state) -> bool:
+        scope = state.world_scope()
+        return self.preempted_wide_scope == scope or self.ordinary_food_misses == (scope, 2)
+
+    def record_gather_result(self, state, skill, *, missing_food: bool) -> None:
+        if isinstance(skill, GatherFood) and skill.wide_search:
+            self.preempted_wide_scope = None
+            return
+        if skill.attempted_scope != GatherFood.goal:
+            return
+        if not missing_food:
+            self.ordinary_food_misses = None
+            return
+        scope = state.world_scope()
+        previous = self.ordinary_food_misses
+        self.ordinary_food_misses = scope, 2 if previous and previous[0] == scope else 1
 
     def record_none(self, source: str, why: str, **details) -> None:
         if self.on_relocate_none is not None:
@@ -78,8 +100,13 @@ class FoodSearchBudget:
             self.survey_shortfalls.append(now)
 
     def observe(self, state):
-        if (self.scout_attempts and not state.inventory_dirty
-                and any(state.count(item) for item in _CARRIED_FOODS)):
+        if self.ordinary_food_misses is None and self.preempted_wide_scope is None and not self.scout_attempts:
+            return
+        has_food = not state.inventory_dirty and any(state.count(item) for item in _CARRIED_FOODS)
+        if has_food or float(state.st.get("food", 20)) >= 18:
+            self.ordinary_food_misses = None
+            self.preempted_wide_scope = None
+        if self.scout_attempts and has_food:
             self.scout_attempts = 0
             self.scout_retry = None
 
@@ -123,16 +150,25 @@ def try_relocation_skill(rules, state, name, args):
     return rules._try_make(name, args, state, on_blocked=blocked)
 
 
-def daytime_food_shortage(state, st) -> bool:
+def daytime_food_shortage(state, st, *, force_wide=False) -> bool:
     return (state.world_scope()[0] == "overworld" and is_daytime(state) is True
             and not is_night_shelter_window(st) and not state.in_safe_mode
-            and float(st.get("food", 20)) < 18 and state.hp >= 6)
+            and float(st.get("food", 20)) < 18
+            and (state.hp >= 6 or force_wide or recent_hungry_pit_exit(state)))
+
+
+def day_food_handoff_due(rules, state, st) -> bool:
+    force_wide = rules._food_search.needs_wide_search(state)
+    return (force_wide or (state.hp <= 8 and recent_hungry_pit_exit(state))) and daytime_food_shortage(
+        state, st, force_wide=force_wide,
+    )
 
 
 def choose_day_food(rules, state, st):
     from .policy import PlanDecision, _is_urgent_escape_hazard
 
-    if (not daytime_food_shortage(state, st) or state.inventory_dirty
+    force_wide = rules._food_search.needs_wide_search(state)
+    if (not daytime_food_shortage(state, st, force_wide=force_wide) or state.inventory_dirty
             or state.is_in_sealed_shelter() or is_underground(state) or state.active_escape_intent
             or not food_hunt_stance_ready(st) or state.get_in_wall() is not None
             or _is_urgent_escape_hazard(state)):
@@ -140,10 +176,20 @@ def choose_day_food(rules, state, st):
     if (eat := rules._try_make("eat_food", {}, state)) is not None:
         card_hit("C-969", "白天饱食不足 18，先吃随身食物")
         return PlanDecision(eat, "rule", "白天先吃到回血饱食线", objective_deferred=True)
-    if (safe_for_night_work(state, st, clear_dist=12, min_hp=6)
+    low_hp = state.hp < 6
+    if (safe_for_night_work(state, st, clear_dist=12, min_hp=0 if low_hp else 6)
             and not rules.brake_blocks(GatherFood.name, state) and not GatherFood.blocked(state)):
-        if (gather := rules._ready_restricted_work(GatherFood.for_wide_search(), state)) is not None:
-            card_hit("C-969", "白天饱食不足 18，先派发宽域补粮")
+        resume = rules._food_search.preempted_wide_scope == state.world_scope()
+        candidate = GatherFood.for_wide_search(allow_low_hp=low_hp, resume=resume)
+        if (gather := rules._ready_restricted_work(candidate, state)) is not None:
+            if resume:
+                card_hit("C-969", "脱险后复扫刚见到的活食源，跳过旧地标")
+            elif force_wide:
+                card_hit("C-969", "普通补粮连续两次缺食源，改派 8 点宽域补粮")
+            elif state.hp <= 8 and recent_hungry_pit_exit(state):
+                card_hit("C-969", "残血出坑短搜后仍缺食，白天派发宽域补粮")
+            else:
+                card_hit("C-969", "白天饱食不足 18，先派发宽域补粮")
             return PlanDecision(gather, "rule", "白天优先补粮至回血饱食线", objective_deferred=True)
     zombie = st.get("nearest_hostile") or {}
     distance = zombie.get("dist")
@@ -163,6 +209,21 @@ def choose_day_food(rules, state, st):
         return PlanDecision(survey, "rule", "寻粮短探不可用，扇区外迁寻粮",
                             objective_deferred=True, environment_recovery=True)
     return None
+
+
+def choose_hungry_pit_handoff(rules, state, st):
+    from .policy import PlanDecision
+
+    if not (shelter_hunger_critical(st) and recent_hungry_pit_exit(state) and hungry_pit_surface_safe(state, st)):
+        return None
+    if (eat := rules._try_make("eat_food", {}, state)) is not None:
+        eat.night_recovery = True
+        card_hit("C-969", "残血出坑后先吃随身食物，不再入坑等待")
+        return PlanDecision(eat, "rule", "残血出坑，原地进食回血", objective_deferred=True)
+    card_hit("C-969", "夜间出坑短搜无粮，跳过再次挖坑，复核天亮或危险")
+    return PlanDecision(None, "idle", "出坑短搜后等待白天宽域补粮，持续复核近敌",
+                        objective_deferred=True, idle_wake_on=FOOD_RECHECK_WAKE,
+                        cooldown_remaining_s=FOOD_RECHECK_S)
 
 
 def choose_food_scout(rules, state, st):
@@ -220,7 +281,7 @@ def choose_critical_food(rules, state):
     from .policy import PlanDecision, _night_shelter_reason
 
     st = state.snapshot()
-    if daytime_food_shortage(state, st):
+    if daytime_food_shortage(state, st, force_wide=rules._food_search.needs_wide_search(state)):
         if (food := choose_day_food(rules, state, st)) is not None:
             return food
     elif (prep := choose_food_prep(rules, state, st, dusk=in_dusk_food_window(st), critical=True)) is not None:

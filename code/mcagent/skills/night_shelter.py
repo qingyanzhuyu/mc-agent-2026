@@ -30,6 +30,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
@@ -65,6 +66,8 @@ _BOX_FACES = tuple((dx, 0, dz) for dx, dz in _CARDINAL_DIRS) + ((0, -1, 0), (0, 
 _WORK_POLL_S = 15.0
 _WORK_WAIT_MIN_S = 0.2
 _HUNGRY_PIT_WAIT_S = 120.0
+_HUNGRY_PIT_EXIT_S = 600.0  # Retain the handoff through the remaining night and into daylight.
+_hungry_pit_exits: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
 _WORK_CREEPER_RADIUS = 8
 _MINING_SAFE_SAMPLE_GAP_S = 4.0
 DEEP_MINE_WORK_MAX_Y = 40
@@ -361,6 +364,19 @@ def _pick_cap_block(state: "State", *, exclude: str | None = None) -> Optional[s
 def shelter_hunger_critical(st: Mapping[str, Any]) -> bool:
     return (is_night_shelter_window(st) and float(st.get("health", 20)) <= 8
             and float(st.get("food", 20)) < 18)
+
+
+def recent_hungry_pit_exit(state: "State") -> bool:
+    exit_record = _hungry_pit_exits.get(state)
+    return (exit_record is not None and exit_record[0] == state.world_scope()
+            and time.monotonic() < exit_record[1])
+
+
+def hungry_pit_surface_safe(state: "State", st: Mapping[str, Any]) -> bool:
+    return (st.get("on_ground") is True and not state.active_escape_intent
+            and not state.support.get("risk") and state.get_in_wall() is None
+            and not state.get_recent_hurt(max_age_s=5)
+            and not _night_work_blocker(state, st, clear_dist=24, min_hp=0))
 
 
 def _pick_edible_food(state: "State", *, emergency: bool = False) -> Optional[str]:
@@ -5123,9 +5139,8 @@ class NightShelter(Skill):
                 from .food_forage import collect_visible_drops, forage_surface_stride
 
                 st = state.refresh_status(ex.client, max_age_s=0)
-                if (state.world_scope()[0] == "overworld" and hostile_clear(st, 24)
-                        and st.get("on_ground") is True and not shelter_hazard(state, st)
-                        and not state.active_escape_intent and not state.get_recent_hurt(max_age_s=5)):
+                scope = state.world_scope()
+                if scope[0] == "overworld" and hungry_pit_surface_safe(state, st):
                     deadline = time.monotonic() + 6
                     yield from collect_visible_drops(
                         ex, state, {*EDIBLE_FOODS, *EMERGENCY_HEAL_FOODS, *LAST_RESORT_FOODS},
@@ -5133,6 +5148,11 @@ class NightShelter(Skill):
                     )
                     if not _pick_edible_food(state, emergency=True):
                         yield from forage_surface_stride(ex, state, deadline=deadline, recovery=True)
+                    if state.world_scope() == scope:
+                        # Exiting or striding dirties inventory; confirm any passive pickup before dispatch.
+                        state.invalidate_inventory()
+                        state.refresh_inventory(ex.client)
+                        _hungry_pit_exits[state] = scope, time.monotonic() + _HUNGRY_PIT_EXIT_S
         self._completed_safely = True
 
     def verify_done(self, state: "State", before_counts: Optional[dict[str, int]] = None) -> str:

@@ -51,6 +51,7 @@ from ..skills.string_gather import mine_web_survey_needed
 from ..skills.surface_return import (
     confirmed_surface, observe_surface_return, reset_pending_return, surface_return_hold,
 )
+from ..skills.survival_food import GatherFood
 from ..skills.voxel_cache import get_block_snapshot
 from ..skills.world_memo import (
     BIOME_BLOCK_FINGERPRINTS, PALE_GARDEN_DENSE_FINGERPRINTS, PUMPKIN_BLOCKS, SIGN_BLOCKS,
@@ -927,6 +928,16 @@ class MainLoop:
             return 0.0
         if outcome != "env_blocked" and not session_interrupted and isinstance(self.planner, CampaignPlanner):
             self.planner.rules.clear_observation_streak(skill.attempted_scope)
+            if (brake_outcome != "safety_preempted" and error_code not in ("safety_preempted", "void_risk")
+                    and isinstance(skill, GatherFood)):
+                self.planner.rules._food_search.record_gather_result(self.state, skill, missing_food=False)
+        if (ordinary_cooldown and not session_interrupted and isinstance(skill, GatherFood) and skill.wide_search
+                and (brake_outcome == "safety_preempted" or error_code in ("safety_preempted", "void_risk"))):
+            card_hit("C-969", "宽域补粮被安全层抢占，脱险后立即重新评估食源")
+            if isinstance(self.planner, CampaignPlanner):
+                self.planner.rules._food_search.preempted_wide_scope = self.state.world_scope()
+            self._fast_fail_streak = None
+            return 0.0
         temporary_worksite = brake_ledger.temporary_worksite_failure(error_msg, error)
         cooldown_s = None
         defense_acted = isinstance(skill, EmergencyEscape) and skill.stalled_flee_acted
@@ -2655,6 +2666,13 @@ class MainLoop:
                         if sleep_pause is not None:
                             environment = sleep_pause
                         route_deferred = isinstance(e, AllayApproachDeferred)
+                        safety_preempted |= canopy_context[1] != getattr(self.executor, "_preempt_epoch", None)
+                        if isinstance(active_skill, GatherFood) and active_skill.wide_search and not needs_session_recovery:
+                            intent = self.state.safety_intent or {}
+                            if (safety_preempted or code in ("safety_preempted", "void_risk")
+                                    or intent.get("severity") == "urgent"):
+                                # An aborted scan is not evidence that this area has no food.
+                                safety_preempted, environment = True, None
                         outcome = "env_blocked" if environment is not None else (
                             "session_interrupted" if session_interrupted else "replan"
                         )
@@ -2676,7 +2694,6 @@ class MainLoop:
                                 self._path_failures[scope] = streak
                             elif not session_interrupted:
                                 self._path_failures.pop(scope, None)
-                        safety_preempted |= canopy_context[1] != getattr(self.executor, "_preempt_epoch", None)
                         brake_outcome = "safety_preempted" if safety_preempted else outcome
                         if decision.filler:
                             if not needs_session_recovery and not safety_preempted and code != "interrupted":

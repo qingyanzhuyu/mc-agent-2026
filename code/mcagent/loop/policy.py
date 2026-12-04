@@ -110,6 +110,7 @@ from ..skills.survival_food import (
     PASSIVE_FOOD_MOBS,
     TWO_DAY_FOOD_RESTORE,
     FoodSourceWait,
+    GatherFood,
     can_prepare_food_furnace,
     cooked_food_count,
     cooked_food_restore,
@@ -154,9 +155,9 @@ from .goals import (
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from .night_mine_work import mine_supply_candidates
 from .night_prep import (
-    FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_prep, choose_food_scout, choose_food_survey,
-    critical_food_shortage, daytime_food_shortage, food_sensitive_departure,
-    try_relocation_skill,
+    FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_prep,
+    choose_food_scout, choose_food_survey, choose_hungry_pit_handoff, critical_food_shortage, day_food_handoff_due,
+    daytime_food_shortage, food_sensitive_departure, try_relocation_skill,
 )
 from .objective_opportunities import BREED_PAIR_MISSING, chain_opportunity_reason
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
@@ -1447,6 +1448,7 @@ class RulePlanner:
             card_hit("C-981", "临时工位旧环境失败不写目标冷却")
             self._last_selected_goal_id = None
             return
+        self._food_search.record_gather_result(state, skill, missing_food=error.missing_predicate == "food_source")
         if isinstance(skill, ReturnToSurface) or (
             skill.name == "gather_wood" and error.missing_predicate == "mine_exit_route"
         ):
@@ -3071,6 +3073,9 @@ class RulePlanner:
                         return PlanDecision(c, "rule", f"safe_mode 期间原地合成 {item}")
             return PlanDecision(None, "idle", f"safe_mode 避险驻留中（剩 {state.safe_mode_remaining:.0f}s）")
 
+        if day_food_handoff_due(self, state, st) and (food_handoff := choose_day_food(self, state, st)) is not None:
+            return food_handoff
+
         if not underground and not urgent and not self.target_goal:
             iron_rush = self.first_iron_rush(state)
             if not safe_for_night_work(state, st, clear_dist=12.0):
@@ -3624,7 +3629,7 @@ class RulePlanner:
                 diamond is None and self._has_first_iron(state)
                 and (food <= 17.0 or hp < 18.0 or (has_sword and not (self._hub_suspensions and not self._rank(state))))
             ))
-            and not daytime_food_shortage(state, st)
+            and not daytime_food_shortage(state, st, force_wide=self._food_search.needs_wide_search(state))
             and (eff_restore := effective_food_restore(state)) < FOOD_RESERVE_LOW_WATER
         ):
             if defer_food:
@@ -4196,6 +4201,8 @@ class RulePlanner:
             return PlanDecision(camp, "rule", f"回营地入室避险 ({reason})")
         if (entry := self._choose_dusk_mine_entry(state)) is not None:
             return entry
+        if (handoff := choose_hungry_pit_handoff(self, state, st)) is not None:
+            return handoff
         if (shelter := self._try_make("night_shelter", {}, state)) is not None:
             return PlanDecision(shelter, "rule", f"夜间/黄昏主动挖洞封口避险 ({reason})")
         if (recovery := self._choose_stone_canopy_recovery(state)) is not None:
@@ -5623,16 +5630,25 @@ class CampaignPlanner:
     def _apply_pre_mine_food_gate(self, state: State, choice: PlanDecision) -> PlanDecision:
         """白天地表首铁可直通；缺粮时优先补给，避免找不到食物就罚站。"""
         skill = choice.skill
-        if skill is None or not food_sensitive_departure(skill, state):
+        if skill is None:
+            return choice
+        force_wide = self.rules._food_search.needs_wide_search(state)
+        ordinary_retry = force_wide and isinstance(skill, GatherFood) and skill.attempted_scope == GatherFood.goal
+        if not ordinary_retry and not food_sensitive_departure(skill, state):
             return choice
         st = state.snapshot()
-        if daytime_food_shortage(state, st):
-            if (choice.safety_escape or choice.mine_recovery or choice.environment_recovery
-                    or (critical_food_shortage(state) and not food_sensitive_departure(skill, state, critical=True))):
+        if daytime_food_shortage(state, st, force_wide=force_wide):
+            if (choice.safety_escape or choice.mine_recovery or (choice.environment_recovery and not ordinary_retry)
+                    or (not ordinary_retry and critical_food_shortage(state)
+                        and not food_sensitive_departure(skill, state, critical=True))):
                 return choice
             if (meal := choose_day_food(self.rules, state, st)) is not None:
                 return replace(meal, objective=choice.objective, objective_source=choice.objective_source,
                                objective_trigger=choice.objective_trigger)
+            if ordinary_retry:
+                return replace(choice, skill=None, source="idle", reason="宽域补粮和备选食源暂不可用，短期复核",
+                               objective_deferred=True, idle_wake_on=FOOD_RECHECK_WAKE,
+                               cooldown_remaining_s=FOOD_RECHECK_S, blocked_goal_id=GatherFood.name)
             return choice
         if (self.mode == "campaign" and skill.name != "mine_stone"
                 and not (choice.safety_escape or choice.mine_recovery or choice.environment_recovery)):

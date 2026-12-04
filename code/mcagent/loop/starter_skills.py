@@ -48,7 +48,8 @@ from ..skills.mining import (
     try_craft_night_furnace, try_craft_spare_iron_pick, try_craft_spare_stone_pick,
 )
 from ..skills.night_shelter import (
-    hostile_clear, is_night_pickaxe_window, is_night_shelter_window, safe_for_night_work, shelter_at_stance,
+    hostile_clear, hungry_pit_surface_safe, is_night_pickaxe_window, is_night_shelter_window, recent_hungry_pit_exit,
+    safe_for_night_work, shelter_at_stance, shelter_hunger_critical,
 )
 from ..skills.observations import observe_block
 from ..skills.ore_ledger import (
@@ -1376,9 +1377,11 @@ class EatFood(Skill):
                 st, _ = require_shelter_worksite(ex, state)
             elif self.night_recovery:
                 st = state.refresh_status(ex.client, max_age_s=0)
+                post_pit_meal = (shelter_hunger_critical(st) and recent_hungry_pit_exit(state)
+                                 and hungry_pit_surface_safe(state, st))
                 if (st.get("on_ground") is not True or not is_night_shelter_window(st)
                         or shelter_at_stance(state, st) is not None
-                        or not safe_for_night_work(state, st, clear_dist=12.0, min_hp=10.0)):
+                        or not (post_pit_meal or safe_for_night_work(state, st, clear_dist=12.0, min_hp=10.0))):
                     card_hit("C-285", "夜间地表进食前安全条件变化，取消进食")
                     raise Replan("夜间地表进食前安全条件已变化")
             else:
