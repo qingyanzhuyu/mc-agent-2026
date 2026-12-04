@@ -4582,10 +4582,12 @@ class DiamondTests(unittest.TestCase):
 
                 actions = [(op, tuple(map(floor, req["pos"])), req.get("collect"), req.get("tool"))
                            for op, req in world.calls if op in ("dig", "move_to")]
+                cut_pick = IRON if pick == IRON else STONE  # The gold case carries 450 iron uses.
                 self.assertEqual(actions, [
-                    ("dig", (0, -57, 1), False, STONE), ("dig", rib, False, STONE), ("move_to", rib, None, None),
+                    ("dig", (0, -57, 1), False, cut_pick), ("dig", rib, False, cut_pick),
+                    ("move_to", rib, None, None),
                     ("dig", ore, False, pick), ("move_to", pickup, None, None), ("move_to", rib, None, None),
-                    ("dig", (0, -57, 2), False, STONE), ("dig", next_rib, False, STONE),
+                    ("dig", (0, -57, 2), False, cut_pick), ("dig", next_rib, False, cut_pick),
                     ("move_to", next_rib, None, None), ("dig", diamond, True, None),
                 ])
                 self.assertEqual(next(req["stance"] for op, req in world.calls

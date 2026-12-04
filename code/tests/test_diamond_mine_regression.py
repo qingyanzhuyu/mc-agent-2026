@@ -8,11 +8,13 @@ from mcagent.skills.iron_trip import MIN_EXIT_USES
 from mcagent.skills.mine_shaft import horizontal_step
 from mcagent.skills.mining import MiningToolUnavailable, mine_step
 from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import memo_for
 
 IRON = "iron_pickaxe"
 STONE = "stone_pickaxe"
 COPPER = "copper_pickaxe"
-LIMITS = {IRON: 250, STONE: 131, COPPER: 190}
+DIAMOND = "diamond_pickaxe"
+LIMITS = {IRON: 250, STONE: 131, COPPER: 190, DIAMOND: 1561}
 
 
 class MiningWorld(GridWorld):
@@ -175,6 +177,63 @@ class ConservationDigTests(unittest.TestCase):
         drive(mine_step(ex, state, (1, 63, 0), plug_caves=False, allowed_picks=plan.exception.value), ex)
         self.assertEqual([tool for _, tool, *_ in world.digs], [STONE] * 3)
         self.assertEqual(world.tools, [(IRON, 36), (STONE, 0)])
+
+    def test_diamond_descent_spends_surplus_wear_without_restocking_stone(self):
+        cases = (
+            ([(DIAMOND, 1000), (IRON, 120)], 100, None, DIAMOND),
+            ([(DIAMOND, 1000)], 1, None, DIAMOND),
+            ([(DIAMOND, 300)], 1, 100, DIAMOND),
+            ([(DIAMOND, 30), (IRON, 200), (IRON, 150)], 1, 100, IRON),
+        )
+        for stock, cheap_wear, reserve, expected in cases:
+            with self.subTest(stock=stock, cheap_wear=cheap_wear, reserve=reserve):
+                y = -8
+                blocks = {(1, y + dy, 0): "deepslate" for dy in (-2, -1, 0, 1)}
+                blocks[0, y, -1] = "crafting_table"
+                world = MiningWorld(blocks, tools=[*stock, (STONE, cheap_wear)], held=len(stock),
+                                    pos=(0.5, y, 0.5), items={"cobblestone": 295, "stick": 3})
+                ex, state = world.session()
+
+                def descend():
+                    picks = yield from _terrain_picks(
+                        ex, state, ("deepslate",) * 3, path=((0, y, 0),), exit_reserve=reserve,
+                    )
+                    yield from mine_step(ex, state, (1, y - 1, 0), plug_caves=False, allowed_picks=picks,
+                                         before_dig=allow_cut if reserve is not None else None)
+
+                drive(descend(), ex)
+                self.assertNotIn("craft", ex.acts)
+                self.assertEqual([tool for _, tool, *_ in world.digs], [expected] * 3)
+                self.assertEqual(world.tools[-1], (STONE, cheap_wear))
+
+    def test_diamond_descent_keeps_stone_when_fast_pick_wear_is_committed_or_too_low(self):
+        cases = (
+            ([(DIAMOND, 299), (DIAMOND, 299)], None, None),
+            ([(IRON, 200), (IRON, 149)], None, None),
+            ([(DIAMOND, 300)], 101, None),
+            ([(IRON, 200), (IRON, 150)], 101, None),
+            ([(DIAMOND, 300)], None, 299),
+        )
+        for stock, reserve, ore_uses in cases:
+            with self.subTest(stock=stock, reserve=reserve, ore_uses=ore_uses):
+                y = -8
+                blocks = {(1, y + dy, 0): "deepslate" for dy in (-2, -1, 0, 1)}
+                world = MiningWorld(blocks, tools=[*stock, (STONE, 100)], pos=(0.5, y, 0.5))
+                ex, state = world.session()
+                if ore_uses is not None:
+                    memo_for(state).record_seen("diamond_ore_known", "diamond_ore", (2, y, 0),
+                                                tag=f"pick_uses:{ore_uses}")
+
+                def descend():
+                    picks = yield from _terrain_picks(
+                        ex, state, ("deepslate",) * 3, path=((0, y, 0),), exit_reserve=reserve,
+                    )
+                    yield from mine_step(ex, state, (1, y - 1, 0), plug_caves=False, allowed_picks=picks,
+                                         before_dig=allow_cut if reserve is not None else None)
+
+                drive(descend(), ex)
+                self.assertEqual([tool for _, tool, *_ in world.digs], [STONE] * 3)
+                self.assertEqual(world.tools[:-1], stock)
 
     def test_restock_cheap_pick_at_underground_stance_before_iron_wear(self):
         for stage in ("budget", "stair", "branch"):

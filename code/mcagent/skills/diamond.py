@@ -399,6 +399,13 @@ def _terrain_picks(ex, state, names, *, path, cuts=(), water_detour=False, exit_
     reserve = exit_reserve or 0
     if cheaper and wear >= 4 and all(name in AIR or name in CONSERVATION_BLOCKS for name in names):
         target = next(name for name in names if name in CONSERVATION_BLOCKS)
+        post_cut_wear = wear - remaining
+        if (post_cut_wear >= reserve + _PROSPECT_PICK_USES
+                and (fast_pick := select_conservation_pick(state, target, picks, fast_pick_reserve=reserve))
+                and not _known_diamond_needs_pick(state, bare(state.st.get("dimension")), post_cut_wear)):
+            # A singleton also prevents cheap-pick restocking inside the staircase or branch primitive.
+            card_hit("C-1044", f"常规岩层使用余量充足的 {fast_pick}，跳过石镐省镐及补镐")
+            return frozenset({fast_pick})
         exit_stock = _exit_pick_stock(state)
         # Allow top-up before budgeting the cut, but keep room for worksite preparation and cleanup.
         if ((exit_reserve is None or exit_stock > reserve + 1)

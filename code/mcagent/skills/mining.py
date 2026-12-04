@@ -239,9 +239,9 @@ def low_conservation_pick_budget(
 
 def select_conservation_pick(
     state: State, target_name: str, allowed_picks: Collection[str], *,
-    minimum: int = 2, guarded: bool = False,
+    minimum: int = 2, guarded: bool = False, fast_pick_reserve: int | None = None,
 ) -> str | None:
-    """Choose a named low-tier pick without spending a guarded return spare."""
+    """Choose a named pick for common terrain; only opt-in callers may spend surplus high-tier wear."""
     if bare(target_name) not in CONSERVATION_BLOCKS:
         return None
     reserve = 0
@@ -253,6 +253,7 @@ def select_conservation_pick(
     offhand_slot = (inv.get("offhand") or {}).get("slot")
     best = {}
     high_pick = False
+    iron_uses = 0
     spares = 0
     for row in inv.get("items") or ():
         if (not isinstance(row, Mapping) or not row.get("count")
@@ -267,6 +268,13 @@ def select_conservation_pick(
             best[pick] = max(left, best.get(pick, 0))
         else:
             high_pick = True
+            if fast_pick_reserve is not None and pick in allowed_picks:
+                if pick == "diamond_pickaxe" and left >= max(300, fast_pick_reserve + 200):
+                    return pick
+                if pick == "iron_pickaxe":
+                    iron_uses += left
+    if fast_pick_reserve is not None and iron_uses >= max(350, fast_pick_reserve + 250):
+        return "iron_pickaxe"
     if not high_pick:
         return None
     if spares > 2:
