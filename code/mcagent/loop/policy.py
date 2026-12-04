@@ -71,7 +71,7 @@ from ..skills.ocean_departure import DepartOceanSpawn
 from ..skills.pick_budget import (
     IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, iron_pick_count, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
 )
-from ..skills.safety_escape import BlockReader, surface_escape_required
+from ..skills.safety_escape import BlockReader, EmergencyEscape, surface_escape_required
 from ..skills.recipes import RECIPES
 from ..skills.scout_recovery import SCOUT_EXIT_LIMIT, scout_pit_recovery_available, scout_trapped
 from ..skills.shelter_descent import COVERED_MINING_STAIR
@@ -124,7 +124,9 @@ from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, SMALL_GOALS, deep_descent_restock_needed, diamond_departure_supply,
     diamond_push_ready, diamond_survival_ready, next_core_gear_upgrade,
 )
-from .flee_retry import flee_hostile_isolated, flee_stall_active, take_fast_flee_stall
+from .flee_retry import (
+    consume_close_flee_stalls, flee_hostile_isolated, flee_stall_active, stalled_flee_ready, take_fast_flee_stall,
+)
 from .floating_surface import FloatingSurfaceBudget
 from .gear_table_wait import GearTableBlocked, gear_table_block
 from .goal_environment import goal_env_hold, record_goal_env_failure
@@ -2096,7 +2098,8 @@ class RulePlanner:
             state, state.st, read_block=read_block,
         )
         stall_backoff = not physical_hazard and flee_stall_active(state)
-        if close_only and fight is None and not physical_hazard and not stall_backoff:
+        defend = not (physical_hazard or hostile_isolated) and stalled_flee_ready(state)
+        if close_only and fight is None and not physical_hazard and not stall_backoff and not defend:
             return None
         mine_wait = is_underground(state) or mine_exit_recovery_active(state)
         covered_recovery = mine_wait and covered_water_recovery_pending(state)
@@ -2162,6 +2165,12 @@ class RulePlanner:
                 card_hit("C-852", "已核验海面净空与氧量，波浪下沉不抢占上浮")
             return PlanDecision(None, "idle", "开阔水域无可达干岸，浮面等待复查", safety_escape=True)
         stalled_flee = intent == "flee" and stall_backoff
+        if intent == "flee" and defend:
+            esc = self._try_make("emergency_escape", {"intent": "flee"}, state, ignore_cooldown=True)
+            if isinstance(esc, EmergencyEscape):
+                esc.stalled_flee = True
+                consume_close_flee_stalls(state)
+                return PlanDecision(esc, "rule", "两次撤退无位移，改用有界近距自保", safety_escape=True)
         esc = None if defer_surface or stalled_flee else self._build_emergency_escape(intent, state, confirmed=confirmed)
         if covered_recovery and intent == "surface" and fight is None and relog_reason is None and (
             not physical_hazard or (esc is not None and esc.is_cooling(state))

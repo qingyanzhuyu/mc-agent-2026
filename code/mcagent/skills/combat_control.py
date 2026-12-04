@@ -246,10 +246,10 @@ def dry_combat_stance(st):
     return not any(st.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle", "on_fire", "is_sleeping", "held_controls"))
 
 
-def level_backstep_clear(ex, st, yaw):
+def level_backstep_clear(ex, st, yaw, *, distance=2.5):
     x, y, z = feet = feet_pos(st)
     return (st.get("on_ground") is True and dry_combat_stance(st)
-            and _level_clear(ex, feet, (x + 2.5 * math.sin(yaw), y, z + 2.5 * math.cos(yaw)), {}))
+            and _level_clear(ex, feet, (x + distance * math.sin(yaw), y, z + distance * math.cos(yaw)), {}))
 
 
 def _sidestep(ex, feet, pos):

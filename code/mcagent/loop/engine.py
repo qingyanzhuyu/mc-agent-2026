@@ -44,6 +44,7 @@ from ..skills.night_shelter import (
 )
 from ..skills.ore_ledger import ores_for_dimension, record_ore_observations
 from ..skills.pick_budget import iron_pick_count
+from ..skills.safety_escape import EmergencyEscape
 from ..skills.shelter_work import clear_shelter_mining_safety_pause
 from ..skills.sightline import Cell, block_cell, block_center
 from ..skills.surface_return import (
@@ -63,7 +64,7 @@ from .bed_dispatch import bed_window_pause
 from .canopy_recovery import CanopyRecovery
 from .flee_retry import (
     clear_flee_retry, flee_oscillation_active, flee_retry_scope, flee_stall_active, mark_fast_flee_stall,
-    record_flee_result,
+    record_flee_result, stalled_flee_ready,
 )
 from .gear_table_wait import observe_gear_table_wait
 from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
@@ -386,6 +387,12 @@ class MainLoop:
         now = self._clock()
         if not self.config.enable_mob_relog or self.state.get_in_wall() is not None:
             return False
+        if isinstance(active_skill, EmergencyEscape) and active_skill.stalled_flee:
+            return False  # Let the bounded defense finish equipping/striking before considering relog.
+        if active_skill is None and stalled_flee_ready(self.state):
+            escape_cls = self.planner.registry.get("emergency_escape")
+            if escape_cls is not None and issubclass(escape_cls, EmergencyEscape):
+                return False
         st = self.state.st
         nearest = st.get("nearest_hostile") or {}
         nearest_dist = nearest.get("dist", math.inf)
@@ -2376,7 +2383,9 @@ class MainLoop:
                 if callable(verifier) and before_counts is None:
                     before_counts = _inv_fingerprint(self.state.inventory) or {}
                 steps_at_skill_start = steps
-                flee = active_skill.name == "emergency_escape" and active_skill.args.get("intent") == "flee"
+                stalled_defense = isinstance(active_skill, EmergencyEscape) and active_skill.stalled_flee
+                flee = (active_skill.name == "emergency_escape" and active_skill.args.get("intent") == "flee"
+                        and not stalled_defense)
                 flee_scope = flee_retry_scope(self.state) if flee else None
                 relog_flee = flee and self.config.enable_mob_relog
                 escape_step_hp = None
@@ -2607,10 +2616,9 @@ class MainLoop:
                         if failed_name == "emergency_escape" or getattr(decision, "safety_escape", False):
                             self._acknowledge_safety_intent(completed=False)
                         if flee_scope is not None:
-                            # Fast failures use the one-shot dispatch fallback, not the terrain cooldown.
-                            reason = "" if needs_session_recovery or skill_dt < 1.0 else str(e)
                             record_flee_result(
-                                self.state, flee_scope, skill_start_pos, reason,
+                                self.state, flee_scope, skill_start_pos, "" if needs_session_recovery else str(e),
+                                fast=skill_dt < 1.0, hurt_interrupted=not needs_session_recovery and interrupted_by == "hurt",
                             )
                         if relog_flee and not needs_session_recovery and not self._is_dead_now() and (
                             "脱离未完成" in str(e) or "未找到可确认的安全退路" in str(e)
@@ -2780,10 +2788,13 @@ class MainLoop:
                     if not in_wall_escape and (finished_name == "emergency_escape" or getattr(decision, "safety_escape", False)):
                         self._acknowledge_safety_intent(completed=ok)
                     if flee_scope is not None:
-                        reason = "" if self._is_dead_now() or skill_dt < 1.0 else post_err
                         record_flee_result(
-                            self.state, flee_scope, skill_start_pos, reason,
+                            self.state, flee_scope, skill_start_pos, "" if self._is_dead_now() else post_err,
+                            fast=skill_dt < 1.0,
                         )
+                    elif stalled_defense and ok:
+                        clear_flee_retry(self.state)
+                        self._relog_escape_failure = None
                     if relog_flee:
                         if ok:
                             self._relog_escape_failure = None
