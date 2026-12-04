@@ -933,7 +933,7 @@ class DiamondTests(unittest.TestCase):
         ex, state = world.session()
         drive(try_craft_spare_stone_pick(ex, state), ex)
         self.assertEqual(ex.acts, ["drop", "craft"] * 3)
-        self.assertEqual((state.count("stone_pickaxe"), state.count("cobblestone")), (1, 125))
+        self.assertEqual((state.count("stone_pickaxe"), state.count("cobblestone")), (1, 253))
         self.assertEqual(tuple(world.st["pos"]), START)
         world.assert_exhausted()
 
@@ -962,8 +962,8 @@ class DiamondTests(unittest.TestCase):
 
     def test_ore_space_uses_emergency_clearance_when_normal_quotas_cannot_free_slots(self):
         world = BagWorld([
-            *(("cobblestone", 64),) * 2, ("dirt", 32), ("raw_copper", 64),
-            ("poppy", 4), ("rotten_flesh", 8), *(("stone", 64),) * 30,
+            *(("cobblestone", 64),) * 4, ("dirt", 64), ("raw_copper", 64),
+            ("poppy", 4), ("rotten_flesh", 8), *(("stone", 64),) * 28,
         ], pos=START)
         ex, state = world.session()
 
@@ -972,10 +972,10 @@ class DiamondTests(unittest.TestCase):
         self.assertGreaterEqual(state.inventory["empty_slots"], 2)
         self.assertEqual([(row["item"], row["count"]) for op, row in world.calls if op == "drop"],
                          [("poppy", 4), ("rotten_flesh", 8)])
-        self.assertEqual(state.count("cobblestone"), 128)
+        self.assertEqual(state.count("cobblestone"), 256)
 
     def test_emergency_clearance_reduces_stone_after_normal_drop_but_respects_repickup(self):
-        world = BagWorld([*(("cobblestone", 64),) * 3, *(("stone", 64),) * 33], pos=START)
+        world = BagWorld([*(("cobblestone", 64),) * 5, *(("stone", 64),) * 31], pos=START)
         full_bag = deepcopy(world.stacks)
         ex, state = world.session()
         clock = _Clock()
@@ -988,7 +988,7 @@ class DiamondTests(unittest.TestCase):
         drive(_ensure_ore_space(ex, state, "diamond"), ex, state)
 
         self.assertEqual([(row["item"], row["count"]) for op, row in world.calls if op == "drop"],
-                         [("cobblestone", 64), ("cobblestone", 64)])
+                         [("cobblestone", 64), ("cobblestone", 192)])
         self.assertEqual(state.count("cobblestone"), 64)
         self.assertGreaterEqual(state.inventory["empty_slots"], 2)
 
