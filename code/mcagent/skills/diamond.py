@@ -132,6 +132,8 @@ _KNOWN_DIAMOND = "diamond_ore_known"
 _DIAMOND_WEAR_TAG = "pick_uses:"
 _CUT_SCAN_RADIUS = 5
 _DIAMOND_MAX_GEN_Y = 16  # Vanilla Overworld, Minecraft 1.21.
+_UPPER_FISHBONE_MIN_STAIRS = 25
+_NON_SHAFT_VETOES = ("roof", "visited", "cut_fluid", "face_fluid")
 _DESCENT_OBSERVATION_MAX_AGE_S = 1.0
 _DESCENT_DIRECTIONS = dict(zip(CARDINALS, ("east", "south", "west", "north")))
 _MAX_STAIR_PATCH = 6
@@ -1085,9 +1087,8 @@ _STANCE_COOLDOWN_S = 120.0
 _NIGHT_HOSTILE_COOLDOWN_S = 45.0
 _LAST_STANCE_MISS: WeakKeyDictionary[State, _StanceKey] = WeakKeyDictionary()
 _STANCE_COOLDOWNS: WeakKeyDictionary[State, dict[_StanceKey, float]] = WeakKeyDictionary()
-# Keep unresolved stalls across skill switches, scoped to the same shaft depth and world.
-_ShallowStallKey = tuple[tuple[str, int, int], Cell, int]
-_SHALLOW_STALL_COUNTS: WeakKeyDictionary[VoxelCache, dict[_ShallowStallKey, int]] = WeakKeyDictionary()
+# Keep unresolved stalls across skill switches, scoped to the world and shaft entrance.
+_SHALLOW_STALLS: WeakKeyDictionary[VoxelCache, dict[_StanceKey, tuple[int, int]]] = WeakKeyDictionary()
 
 
 def _stance_key(state) -> _StanceKey | None:
@@ -1538,7 +1539,7 @@ class MineDiamond(Skill):
         if state.count("diamond") >= goal_qty:
             return
         prospect_epoch = ex._preempt_epoch
-        approached_shaft_tip = False
+        approached_shaft_tip = None
 
         try:
             # _safe_status settles dry airborne samples before accepting the stance.
@@ -1706,8 +1707,8 @@ class MineDiamond(Skill):
                         start = _safe_status(ex, state, "overworld")
                         check_worksite(start)
                         here = _cell(start["pos"])
-                        approached_shaft_tip = (existing_shaft is not None and here != start_cell
-                                                and here == _cell(existing_shaft["lowest_pos"]))
+                        if existing_shaft is not None and here != start_cell and here == _cell(existing_shaft["lowest_pos"]):
+                            approached_shaft_tip = here
                         resume_shallow = (not night_work and existing_shaft is not None and here[1] > _MIN_Y
                                           and here == _cell(existing_shaft["lowest_pos"]))
                         if resume_shallow or (here[1] <= _MIN_Y and here in shaft_anchors):
@@ -1717,9 +1718,7 @@ class MineDiamond(Skill):
             if initial < collected < goal_qty:
                 yield self._partial(initial, collected, goal_qty)
             raise
-        shaft_start = (_cell(existing_shaft["entry"]), existing_shaft["lowest_y"]) if existing_shaft else None
-        stall_key = (trail_scope, *shaft_start) if shaft_start is not None else None
-        stall_counts = _SHALLOW_STALL_COUNTS.get(vc) if vc is not None else None
+        shallow_stalls = _SHALLOW_STALLS.get(vc) if vc is not None else None
         path = [_cell(start["pos"])]
         night_shaft = night_work and shelter is None
         verified_air = (
@@ -1752,6 +1751,7 @@ class MineDiamond(Skill):
         branch_intermediate: list[Cell] = []
         branches_done = 0
         branch_level = branch_heading = None
+        tried_upper_fishbone = False
         branched = False
         marked_group = 0
         mark_extended_branch = False
@@ -2947,15 +2947,24 @@ class MineDiamond(Skill):
                             card_hit("C-589", f"鱼骨续挖后确认钻石达标 {state.count('diamond')}/{goal_qty}")
                         if deep_spine:
                             card_hit("C-968", f"主井鱼骨确认钻石库存达标 {state.count('diamond')}/{goal_qty}")
-                            return
-                        stable = yield from sweep_vein(ore, after_mine)
-                        if (stable and landed[1] <= 0
-                                and not (night_work or local_only or stairs or branched or branches_done)):
-                            yield from within_budget(collect_bonus_ores(
-                                ex, state, protected=path, lapis_quota=not mined_lapis,
-                                redstone_limit=_REDSTONE_QUOTA_BLOCKS - mined_redstone,
-                                optional_space=True,
-                            ), optional=True, preserve_prospect=True)
+                            stable = True
+                        else:
+                            stable = yield from sweep_vein(ore, after_mine)
+                        if stable and landed[1] <= 0 and not (night_work or local_only):
+                            if not (deep_spine or stairs or branched or branches_done):
+                                yield from within_budget(collect_bonus_ores(
+                                    ex, state, protected=path, lapis_quota=not mined_lapis,
+                                    redstone_limit=_REDSTONE_QUOTA_BLOCKS - mined_redstone,
+                                    optional_space=True,
+                                ), optional=True, preserve_prospect=True)
+                            elif (state.count("lapis_lazuli") < 1
+                                  and _terrain_pick_stock(state)[1] > max(_PROSPECT_PICK_USES, exit_reserve + 1)
+                                  and check_budget(optional=True)):
+                                card_hit("C-1235", "钻石达标后在深层站位顺扫一次 6 格青金石")
+                                yield from within_budget(collect_bonus_ores(
+                                    ex, state, protected=path, max_blocks=0, radius=6, lapis_quota=True,
+                                    keep_last_pick=True, optional_space=True,
+                                ), optional=True, preserve_prospect=True)
                         return
                     break
                 else:
@@ -3151,7 +3160,7 @@ class MineDiamond(Skill):
                                       ore_hint=downhill_ore if directions is None else None, directions=directions),
                             descending=True,
                         )
-                    normal_branch = at_branch_level or deep or partial_recovery
+                    normal_branch = (at_branch_level and not tried_upper_fishbone) or deep or partial_recovery
                     redirected_branch = entered_redirected and origin[1] <= 0 and not normal_branch
                     if (step is None and branch_room and (normal_branch or redirected_branch)
                             and _cell(_safe_status(ex, state, "overworld")["pos"]) == path[-1] == origin):
@@ -3190,25 +3199,39 @@ class MineDiamond(Skill):
                                     tip, original_heading, prospect_lava,
                                 ), preserve_prospect=True)
                             origin = path[-1]
-                            if (step is None and deferred_branch
-                                    and _cell(_safe_status(ex, state, "overworld")["pos"]) == origin):
-                                if origin[1] > _PARTIAL_BRANCH_Y:
-                                    card_hit("C-841", f"Y={origin[1]} 绕洞和分叉不可用，浅于 {_PARTIAL_BRANCH_Y} 不开鱼骨")
-                                else:
-                                    card_hit("C-841", f"Y={origin[1]} 绕洞和分叉不可用，兜底开鱼骨")
-                                    if (yield from prospect_branch(origin, partial_recovery=False)):
-                                        continue
+                    if (step is None and not stop_descent and deferred_branch
+                            and _cell(_safe_status(ex, state, "overworld")["pos"]) == path[-1] == origin):
+                        if (0 < origin[1] <= _DIAMOND_MAX_GEN_Y and stairs >= _UPPER_FISHBONE_MIN_STAIRS
+                                and not tried_upper_fishbone):
+                            tried_upper_fishbone = True
+                            card_hit("C-1235", f"Y={origin[1]} 下探 {stairs} 级后受阻，尝试一次同层鱼骨")
+                            if (yield from prospect_branch(origin, partial_recovery=False)):
+                                continue
+                        elif shelter is None:
+                            if origin[1] > _PARTIAL_BRANCH_Y:
+                                card_hit("C-841", f"Y={origin[1]} 绕洞和分叉不可用，浅于 {_PARTIAL_BRANCH_Y} 不开鱼骨")
+                            else:
+                                card_hit("C-841", f"Y={origin[1]} 绕洞和分叉不可用，兜底开鱼骨")
+                                if (yield from prospect_branch(origin, partial_recovery=False)):
+                                    continue
                     if step is None:
                         # Cuts or branch traversal may have exposed a new diamond at this stance.
                         descent_stopped = True
                         shallow_stopped = (bool(descent_reasons) and not stop_descent and shelter is None
-                                           and origin[1] > 0)
-                        if (shallow_stopped and stairs == 0 and all(
-                            reason in ("roof", "visited", "cut_fluid", "face_fluid")
-                            for reason in descent_reasons.values()
-                        )):
-                            shallow_stopped = False
-                            card_hit("C-924", "零级下探仅遇顶板、已访问列或流体，改为换区块唤醒")
+                                           and origin[1] > _DIAMOND_MAX_GEN_Y)
+                        if shallow_stopped and stairs == 0 and len(descent_reasons) == len(CARDINALS):
+                            if all(reason in _NON_SHAFT_VETOES for reason in descent_reasons.values()):
+                                shallow_stopped = False
+                                card_hit("C-924", "零级下探仅遇顶板、已访问列或流体，改为换区块唤醒")
+                            elif surface_entry and all(
+                                reason in (*_NON_SHAFT_VETOES, "support", "landing_air")
+                                or reason.startswith("cut_not_solid:") for reason in descent_reasons.values()
+                            ):
+                                shallow_stopped = False
+                                card_hit("C-1235", "地表下探零级且四向均非井口，改为换区块唤醒")
+                        if (descent_reasons and not stop_descent and shelter is None
+                                and 0 < origin[1] <= _DIAMOND_MAX_GEN_Y and not tried_upper_fishbone):
+                            card_hit("C-1235", "正 Y 钻石层下阶受阻，不按浅井保留重试")
                         continue
                     if step is False:
                         continue  # A fresh scan found a new reachable diamond face during the cut.
@@ -3257,9 +3280,6 @@ class MineDiamond(Skill):
                 yield self._partial(initial, collected, goal_qty)
             raise
         finally:
-            if (stall_counts is not None and stall_key is not None and track_primary
-                    and not bypass_shaft and lowest_y < stall_key[2]):
-                stall_counts.pop(stall_key, None)
             if deep_spine and state.world_scope() == trail_scope and deep_spine[-1] in path:
                 face = path[path.index(deep_spine[-1]):]
                 if len(face) > 1:
@@ -3275,25 +3295,38 @@ class MineDiamond(Skill):
             remember_trail()
             if shelter is None and shallow_stopped:
                 remember_shallow_tip()
+            stall_key = (
+                (trail_scope, _cell(existing_shaft["entry"]))
+                if vc is not None and track_primary and not bypass_shaft
+                and existing_shaft is not None and same_prospect()
+                else None
+            )
+            if (shallow_stalls is not None and stall_key is not None
+                    and (lowest_y <= _DIAMOND_MAX_GEN_Y or state.count("diamond") >= goal_qty)):
+                shallow_stalls.pop(stall_key, None)
 
         shallow_entry_cooled = False
-        if (shallow_stopped and track_primary and not bypass_shaft and shaft_start is not None
-                and origin == path[-1] and origin[1] == shaft_start[1] == lowest_y > _DIAMOND_MAX_GEN_Y
-                and vc is not None and stall_key is not None and same_prospect()):
-            if stall_counts is None:
-                stall_counts = _SHALLOW_STALL_COUNTS[vc] = {}
-            stall_count = stall_counts.get(stall_key, 0) + 1
-            if approached_shaft_tip or start_y - origin[1] >= 8 or stall_count >= 2:
-                cool_shaft_entry(state, shaft_start[0], dimension="overworld", ttl_s=300.0)
-                stall_counts.pop(stall_key, None)
+        if shallow_stopped and stall_key is not None and origin == path[-1] and lowest_y > _DIAMOND_MAX_GEN_Y:
+            if shallow_stalls is None:
+                shallow_stalls = _SHALLOW_STALLS[vc] = {}
+            stall_count, previous_y = shallow_stalls.get(stall_key, (0, origin[1]))
+            stall_count += 1
+            if stall_count >= 2 or (origin == approached_shaft_tip and origin[1] == lowest_y):
+                cool_shaft_entry(state, stall_key[1], dimension="overworld", ttl_s=300.0)
+                shallow_stalls.pop(stall_key, None)
                 shallow_entry_cooled = True
                 if stall_count >= 2:
-                    card_hit("C-896", f"Y={lowest_y} 浅井连续两次下探无进展，冷却入口 300 秒")
-                    card_hit("C-962", f"Y={lowest_y} 同井深累计两次浅停，冷却井口")
+                    if previous_y != origin[1]:
+                        card_hit("C-1235", f"同一浅井从 Y={previous_y} 到 Y={origin[1]} 仍受阻，冷却井口 300 秒")
+                    else:
+                        card_hit("C-896", f"Y={origin[1]} 浅井连续两次下探无进展，冷却入口 300 秒")
+                        card_hit("C-962", f"Y={origin[1]} 同井深累计两次浅停，冷却井口")
                 else:
-                    card_hit("C-962", f"Y={lowest_y} 沿井抵达浅端后首趟受阻，直接冷却井口 300 秒")
+                    card_hit("C-962", f"Y={origin[1]} 沿井抵达浅端后首趟受阻，直接冷却井口 300 秒")
             else:
-                stall_counts[stall_key] = stall_count
+                shallow_stalls[stall_key] = (stall_count, origin[1])
+                if stairs:
+                    card_hit("C-1235", f"本趟新增阶梯仍停在 Y={origin[1]}，累计同一浅井的停顿")
 
         collected = state.count("diamond")
         if collected:

@@ -1988,6 +1988,33 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(blocked.exception.wake_on, "cooldown")
         self.assertEqual(ex.acts, [])
 
+    def test_surface_stall_on_farmland_and_missing_support_requests_relocation(self):
+        y = 60
+        world = self._blocked_stair_world(y=y, hazard="stone")
+        world.blocks.pop((0, y + 2, 0))
+        world.blocks.pop((0, y + 3, 0))
+        world.blocks.update({
+            (1, y - 1, 0): "farmland",
+            (0, y - 2, 1): "lava",
+            (-1, y - 1, 0): "lava",
+            (0, y - 2, -1): "air",
+        })
+        ex, state = world.session()
+
+        def no_dry_detour(*args, **kwargs):
+            yield from ()
+
+        with (patch.object(MineDiamond, "_detour_around_hollow", no_dry_detour),
+              self.assertRaises(EnvBlocked) as blocked):
+            drive(MineDiamond(count=1), ex, state)
+
+        for veto in ("east=cut_not_solid:farmland", "south=support",
+                     "west=cut_fluid", "north=landing_air"):
+            self.assertIn(veto, blocked.exception.searched_volume)
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertIsNone(memo_for(state).get_mine_shaft())
+        self.assertEqual(ex.acts, [])
+
     def test_repeated_shallow_shaft_stall_cools_entry_and_starts_a_local_stair(self):
         entry, tip = (-3, 58, 0), (0, 55, 0)
         local, landing = (18, 60, 0), (19, 59, 0)
@@ -2075,7 +2102,7 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(second.exception.wake_on, "chunk_moved")
         self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
 
-    def test_stalled_tip_does_not_cool_shaft_after_a_lower_tread_is_reached(self):
+    def test_shallow_stall_cools_same_shaft_even_after_another_lower_tread(self):
         entry, tip, lower = (-3, 58, 0), (0, 55, 0), (1, 54, 0)
         world = self._blocked_stair_world(y=tip[1])
         ex, state = world.session()
@@ -2095,8 +2122,29 @@ class DiamondTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked) as blocked:
             drive(MineDiamond(count=1), ex, state)
         self.assertEqual(memo.get_mine_shaft()["lowest_y"], lower[1])
-        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+        self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
+
+    def test_first_stall_is_counted_when_this_attempt_opens_the_shaft(self):
+        entry, landing = (0, 55, 0), (1, 54, 0)
+        world = self._blocked_stair_world(y=entry[1])
+        world.blocks.update({
+            (2, 56, 0): "stone", (1, 56, 0): "stone",
+            (2, 53, 0): "bedrock", (1, 53, 1): "bedrock", (1, 53, -1): "bedrock",
+        })
+        ex, state = world.session()
+        memo = memo_for(state)
+
+        with self.assertRaises(EnvBlocked) as first:
+            drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(first.exception.wake_on, "cooldown")
+        self.assertEqual(saved_shaft_route(memo.get_mine_shaft()), [entry, landing])
         self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
+
+        with self.assertRaises(EnvBlocked) as second:
+            drive(MineDiamond(count=1), ex, state)
+        self.assertEqual(second.exception.wake_on, "chunk_moved")
+        self.assertTrue(shaft_entry_cooling(state, entry, dimension="overworld"))
 
     def test_shallow_shaft_crosses_two_open_treads_and_resumes_from_recorded_tip(self):
         entry = (0, 40, 0)
@@ -4143,7 +4191,7 @@ class DiamondTests(unittest.TestCase):
                 with self.assertRaises(EnvBlocked) as blocked:
                     drive(MineDiamond(count=1), ex, state)
 
-                self.assertEqual(blocked.exception.wake_on, "cooldown")
+                self.assertEqual(blocked.exception.wake_on, "chunk_moved")
                 self.assertEqual(ex.acts, ["dig", "dig", "move_to"])
                 self.assertEqual(world.st["pos"], [1.5, 9, 0.5])
                 self.assertEqual(world.blocks[(2, 8, 0)], floor_block)
@@ -4707,6 +4755,33 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(moves, landings if y == -15 else [*landings, branch])
                 self.assertEqual(state.count("diamond"), int(y == -16))
 
+    def test_upper_diamond_layer_tries_one_fishbone_after_a_long_blocked_descent(self):
+        def no_bypass(*args, **kwargs):
+            yield from ()
+
+        for y, stairs, expected_landing in ((4, 25, True), (16, 25, True), (17, 25, False), (4, 24, False)):
+            with self.subTest(y=y, stairs=stairs):
+                landings = [(x, y + stairs - x, 0) for x in range(1, stairs + 1)]
+                branch, ore = (stairs, y, 1), (stairs, y, 2)
+                blocks = {(x, by + dy, 0): "stone" for x, by, _ in landings for dy in (-1, 0, 1, 2)}
+                blocks.update({(x, by, z): "stone" for x in range(stairs - 1, stairs + 2)
+                               for by in range(y - 1, y + 3) for z in (1, 2, 3)})
+                blocks.update({(0, y + stairs - 1, 0): "stone", ore: "diamond_ore"})
+                world = ProspectWorld(start=(0.5, y + stairs, 0.5), blocks=blocks,
+                                      exposures={branch: (ore,)}, side_drops={ore: "diamond"})
+                ex, state = world.session()
+
+                # Keep real stairs and fishbone cuts; force local bypasses to fail at the dead end.
+                with (patch.object(MineDiamond, "_detour_around_hollow", no_bypass),
+                      patch.object(MineDiamond, "_fork_after_hollow", no_bypass),
+                      self.assertRaises(EnvBlocked) as blocked):
+                    drive(MineDiamond(count=2), ex, state)
+
+                moves = [tuple(map(floor, args["pos"])) for op, args in world.calls if op == "move_to"]
+                self.assertEqual(moves, [*landings, branch, landings[-1]] if expected_landing else landings)
+                self.assertEqual(state.count("diamond"), int(expected_landing))
+                self.assertEqual(blocked.exception.wake_on, "cooldown" if y > 16 else "chunk_moved")
+
     def test_prospect_budget_stops_before_second_cut(self):
         for branch in (False, True):
             with self.subTest(branch=branch):
@@ -5151,6 +5226,36 @@ class DiamondTests(unittest.TestCase):
                              exposed=(ORE, LAPIS, REDSTONE))
         world.queue("dig", _dig("diamond"))
         return world
+
+    def test_finishing_after_stairs_sweeps_lapis_only_if_missing_and_has_spare_wear(self):
+        start_y = -2
+        landing, ore, lapis = (1, -3, 0), (1, -2, 1), (2, -2, 0)
+        for held_lapis, wear, collects in ((0, 250, True), (1, 250, False), (0, 18, False)):
+            with self.subTest(held_lapis=held_lapis, wear=wear):
+                world = ProspectWorld(
+                    start=(0.5, start_y, 0.5),
+                    blocks={(0, -3, 0): "stone", (1, -4, 0): "stone", (1, -1, 0): "stone",
+                            (1, -2, 0): "stone", landing: "stone", ore: "diamond_ore", lapis: "lapis_ore"},
+                    exposures={landing: (ore,)}, side_drops={ore: "diamond", lapis: "lapis_lazuli"},
+                )
+                world.items["lapis_lazuli"] = held_lapis
+                world.picks[IRON] = wear
+                dig = world.dig
+
+                def reveal_lapis(pos, **kwargs):
+                    result = dig(pos, **kwargs)
+                    if tuple(pos) == ore:
+                        world.exposed.append(lapis)
+                    return result
+
+                ex, state = world.session()
+                with patch.object(world, "dig", side_effect=reveal_lapis):
+                    drive(MineDiamond(count=1), ex, state)
+
+                self.assertEqual(tuple(map(floor, state.pos)), landing)
+                self.assertEqual(state.count("diamond"), 1)
+                self.assertEqual(state.count("lapis_lazuli"), held_lapis + collects)
+                self.assertEqual(world.blocks.get(lapis, "air"), "air" if collects else "lapis_ore")
 
     def test_missing_bonus_drop_preserves_diamond_and_retries_lapis_at_same_stance(self):
         world = self._world_with_bonus_after_diamond()
