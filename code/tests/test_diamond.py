@@ -3322,8 +3322,8 @@ class DiamondTests(unittest.TestCase):
                     blocks[x, y, z] = blocks[x, y + 1, z] = "air"
                 world = ProspectWorld(start=(0.5, 3, 0.5), blocks=blocks, exposures={})
                 world.items["cobblestone"] = 8
-                # Low health permits sealing the recorded tread; food 7 still bars excavation.
-                world.st.update(is_day=True, time_of_day=12599, health=13.8, food=7)
+                # Enough food to seal, but below the deep sealed-work threshold.
+                world.st.update(is_day=True, time_of_day=12599, health=13.8, food=13)
                 ex, state = world.session()
                 memo_for(state).set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
 

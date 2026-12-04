@@ -576,8 +576,6 @@ class UndergroundNightTests(unittest.TestCase):
         world.st.update(health=10, food=13)
         state.refresh_status(world, max_age_s=0)
         self.assertEqual(planner.choose(state).skill.name, 'eat_food')
-        world.st.update(food=7)
-        state.refresh_status(world, max_age_s=0)
         world.items.pop('bread')
         state.set_inventory(world.inventory())
         self.assertEqual(planner.choose(state).skill.name, 'night_shelter')

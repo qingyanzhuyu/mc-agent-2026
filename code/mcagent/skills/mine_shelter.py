@@ -18,13 +18,13 @@ from .mining import (
 )
 from .nav import overlaps_player_aabb
 from .night_shelter import (
-    DEEP_MINE_NO_FOOD_MINE_FLOOR, DEEP_MINE_WORK_CLEARANCE, DEEP_MINE_WORK_MAX_Y, DEEP_MINE_WORK_MIN_FOOD,
+    DEEP_MINE_WORK_CLEARANCE, DEEP_MINE_WORK_MAX_Y, DEEP_MINE_WORK_MIN_FOOD,
     _box_solid, _is_solid_stable, deep_sealed_mine, hostile_clear, is_night_shelter_window,
     safe_for_night_work, shelter_at_stance, shelter_hazard,
 )
 from .ore_ledger import IRON_OR_BETTER_PICK_ORDER, mine_reachable_ores_and_record
 from .shelter_terrain import needs_dry_state, shelter_blocks
-from .sightline import STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist
+from .sightline import block_cell, can_reach_block
 from .surface_return import confirmed_surface, has_surface_exemption
 from .voxel_cache import track_local_mutation
 from .world_memo import memo_for
@@ -169,12 +169,12 @@ def check_mine_seals(ex, state, info):
     return True
 
 
-def mine_work_safe(state, st, info, *, in_place=False):
+def mine_work_safe(state, st, info):
     return (not any(info.get(k) for k in ('opening', 'building', 'pending_cut', 'retreat'))
             and state.is_in_sealed_shelter() and is_mine_night_window(st)
             and st.get('on_ground') is True
             and (st.get('food', 0) >= MINE_WORK_MIN_FOOD or deep_sealed_mine(state, st))
-            and safe_for_night_work(state, st, clear_dist=12.0, in_place=in_place))
+            and safe_for_night_work(state, st, clear_dist=12.0))
 
 
 def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS):
@@ -195,19 +195,14 @@ def _descent_target(state, info, y):
 
 
 def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8):
-    stations = info.get('work_stations') or {}
-    static_safe = mine_work_safe(state, st, info, in_place=True)
-    bucket = False
-    if static_safe:
+    if mine_work_safe(state, st, info):
         from .iron_gear import _can_craft
         from .pick_budget import bucket_kit_priority
-        from .shelter_work import SmeltShelterIron, _gear_candidates
+        from .shelter_work import SmeltShelterIron
 
-        if state.count('raw_iron') or stations:
+        if state.count('raw_iron') or info.get('work_stations'):
             yield SmeltShelterIron.name, {}
-        bucket = (st['food'] >= DEEP_MINE_NO_FOOD_MINE_FLOOR
-                  and bucket_kit_priority(state) and _can_craft("bucket", state, info))
-        if bucket:
+        if bucket_kit_priority(state) and _can_craft("bucket", state, info):
             yield "craft_iron_gear", {"item": "bucket"}
     if mine_work_ready(state, st, info):
         y = block_cell(st['pos'])[1]
@@ -216,12 +211,6 @@ def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8):
             yield 'mine_diamond', {'count': diamond_count}
         if state.count('raw_iron') < iron_count:
             yield 'smelt_iron', {} if iron_count == 8 else {'count': iron_count}
-    if (static_safe and st['food'] < DEEP_MINE_WORK_MIN_FOOD and not info.get('craft_worksite_blocked')
-            and (table := stations.get('crafting_table')) is not None
-            and eye_to_block_dist(st, table) <= STATION_EYE_REACH):
-        for skill, args in _gear_candidates(state, has_table=True):
-            if not bucket or args['item'] != 'bucket':
-                yield skill, args
 
 
 def _can_place_from(ex, st, cell, *, cache=None):
