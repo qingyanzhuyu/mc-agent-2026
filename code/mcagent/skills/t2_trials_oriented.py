@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Generator, Mapping, Sequence
 from functools import partial
+from time import monotonic, sleep
 
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Executor, Replan, State
@@ -16,13 +17,14 @@ from .field import DropPickupUnconfirmed, collect_drops, equip_item, place_block
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, STONE_OR_BETTER_PICKS, SkillTerrain, bare, stack_remaining_durability, standing_cells
 from .landmark_nav import (
-    LandmarkRouteBlocked, goto_known_landmark_or_biome, pending_landmark_route,
+    LandmarkRouteBlocked, LandmarkTravelPaused, goto_known_landmark_or_biome, landmark_travel_ready,
+    pending_landmark_route,
     select_landmark_anchor, walk_to_landmark_anchor,
 )
-from .night_shelter import is_night_shelter_window
+from .night_shelter import _hostile_dist, is_night_shelter_window
 from .observations import observe_block, refresh_inventory
 from .reach_check import move_or_fallback
-from .recipes import RECIPES, WOODEN_SLAB_PLANKS, _ingredient_items, craft_item_verified, craft_recipe
+from .recipes import RECIPES, WOODEN_SLAB_PLANKS, _ingredient_items, _table_position, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     DIG_EYE_REACH,
@@ -47,7 +49,7 @@ from .t_common import (
     require_scan_ready as _ready_scan,
 )
 from .voxel_cache import voxel_cache_for
-from .workstations import temp_station
+from .workstations import TempStationUnavailable, temp_station
 from .world_memo import memo_for
 
 _place_cell = partial(place_station_cell, dimension_of=_dim, record_station=False)
@@ -716,18 +718,61 @@ def _require_pale_garden_day(st: dict) -> None:
         )
 
 
+def _settle_pale_garden_travel(
+    ex: Executor, state: State, travel_context: tuple, anchor: tuple[int, int, int],
+) -> bool:
+    # Keep the shared travel gate, including its three-second recent-hurt window.
+    deadline = monotonic() + 3.25
+    while True:
+        st = state.refresh_status(ex.client, max_age_s=0)
+        hostile = st.get("nearest_hostile")
+        distance = _hostile_dist(hostile, st.get("pos")) if isinstance(hostile, Mapping) else None
+        with state._lock:
+            intent = state.safety_intent
+            if ((state.world_scope(), state.connection_epoch, ex._preempt_epoch) != travel_context
+                    or not st.get("alive", True) or st.get("ready") is False or state.hp < 12
+                    or state.get_active_escape() or state.get_in_wall() is not None or state.has_contact_fire(st)
+                    or (hostile and (distance is None or distance <= 5))
+                    or (intent and (intent.get("severity"), intent.get("kind")) != ("soft", "flee"))
+                    or eye_to_block_dist(st, anchor) > 64):
+                return False
+            _require_pale_garden_day(st)
+            if landmark_travel_ready(state, st, night=False):
+                # A distant flee hint no longer blocks travel; never erase a newer urgent intent.
+                if intent:
+                    state.set_safety_intent(None)
+                return True
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return False
+        sleep(min(0.25, remaining))
+
+
 def _scan_pale_garden_anchors(
     ex: Executor, state: State, nearby: Callable[[], list[dict]], *, resume_key: str | None,
 ) -> Generator[dict, None, list[dict]]:
+    retries = 2
+
     def visit(anchor: tuple[str, tuple[int, int, int]] | None = None) -> Generator[dict, None, bool]:
-        st = state.refresh_status(ex.client, max_age_s=0)
-        _require_pale_garden_day(st)
-        if anchor is None:
-            return (yield from goto_known_landmark_or_biome(
-                ex, state, _PALE_GARDEN, try_alternate_anchors=True, resume_key=resume_key,
-            ))
-        yield from walk_to_landmark_anchor(ex, state, st, anchor[1], label=_PALE_GARDEN, resume_key=resume_key)
-        return True
+        nonlocal retries
+        while True:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            _require_pale_garden_day(st)
+            context = state.world_scope(), state.connection_epoch, ex._preempt_epoch
+            try:
+                if anchor is None:
+                    return (yield from goto_known_landmark_or_biome(
+                        ex, state, _PALE_GARDEN, try_alternate_anchors=True, resume_key=resume_key,
+                    ))
+                yield from walk_to_landmark_anchor(ex, state, st, anchor[1], label=_PALE_GARDEN, resume_key=resume_key)
+                return True
+            except LandmarkTravelPaused:
+                saved = pending_landmark_route(state, resume_key, _PALE_GARDEN)
+                if (not retries or saved is None or eye_to_block_dist(st, saved.anchor) > 64
+                        or not _settle_pale_garden_travel(ex, state, context, saved.anchor)):
+                    raise
+                retries -= 1
+                card_hit("C-702", "苍白之园近距地标导航轻险后恢复，续走已保存的航段")
 
     if (yield from visit()) and (blocks := nearby()):
         return blocks
@@ -791,20 +836,32 @@ class TransplantCreakingHeart(_TrialSkill):
             if state.count("pale_oak_log") <= before:
                 raise Replan("砍伐苍白橡木原木后背包未确认增加 pale_oak_log")
 
-    def _craft_heart_component(self, ex: Executor, state: State, item: str, radius: int) -> Generator[dict, None, None]:
+    def _craft_heart(self, ex: Executor, state: State, radius: int) -> Generator[dict, None, None]:
+        def craft_at(table):
+            for item in ("resin_block", "creaking_heart"):
+                result = yield from craft_recipe(ex, state, item, table_pos=table)
+                if result["gained"] > 0:
+                    card_hit("C-702", f"嘎枝之心配方链合成并入包 {item}")
+
+        # Reserve two logs for the recipe and two for placement, not for making the table.
+        reserve = (("pale_oak_log", 4),)
+        st = state.refresh_status(ex.client, max_age_s=0)
         try:
-            result = yield from craft_recipe(ex, state, item)
-        except EnvBlocked as err:
-            if err.missing_predicate != "station_ready:crafting_table" or state.count("crafting_table"):
+            yield from temp_station(ex, state, st, work=craft_at, reserve_inputs=reserve)
+        except TempStationUnavailable as err:
+            if err.nearby_hostile:
                 raise
-            # Keep two heart ingredients and two installation logs after making planks.
-            need = 5 if item == "creaking_heart" else 1
-            if state.count("pale_oak_log") < need:
-                yield from self._harvest_pale_oak_logs(ex, state, need, radius)
-            yield from craft_recipe(ex, state, "pale_oak_planks", goal_qty=4)
-            result = yield from craft_recipe(ex, state, item)
-        if result["gained"] > 0:
-            card_hit("C-702", f"嘎枝之心配方链合成并入包 {item}")
+            try:
+                table = yield from _table_position(ex, state)
+            except EnvBlocked:
+                if not err.missing_supplies or state.count("pale_oak_log") >= 5:
+                    raise err from None
+                yield from self._harvest_pale_oak_logs(ex, state, 5, radius)
+                card_hit("C-702", "无工作台时多采一根苍白原木，保留夹心所需四根")
+                st = state.refresh_status(ex.client, max_age_s=0)
+                yield from temp_station(ex, state, st, work=craft_at, reserve_inputs=reserve)
+            else:
+                yield from craft_at(table)
 
     def _ensure_creaking_heart(self, ex: Executor, state: State, radius: int) -> Generator[dict, None, None]:
         if state.count("creaking_heart") >= 1:
@@ -835,9 +892,8 @@ class TransplantCreakingHeart(_TrialSkill):
                     return
                 if not gained and drop == "resin_clump":
                     raise Replan("采集苍白之园树脂团后背包未确认增加 resin_clump")
-            yield from self._craft_heart_component(ex, state, "resin_block", radius)
         yield from self._harvest_pale_oak_logs(ex, state, 4, radius)
-        yield from self._craft_heart_component(ex, state, "creaking_heart", radius)
+        yield from self._craft_heart(ex, state, radius)
     def _find_column(self, ex: Executor, st: dict, radius: int) -> tuple[int, int, int] | None:
         ox, oy, oz = block_cell(st["pos"])
         lim = min(radius, 4)
