@@ -1,10 +1,11 @@
 """Explicit observations for P3. No simulated advancement is inferred from an action."""
+import time
 import unittest
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import EnvBlocked, Replan, Safety, safety_proximity_hostile
 from mcagent.skills import make, surface_return
 from mcagent.skills.field import scan_entities
 from mcagent.skills.observations import observe_block
@@ -120,6 +121,65 @@ def sleep(world, **_):
 def catch(world, **_):
     world.items["salmon"] = world.items.get("salmon", 0) + 1
     return {"caught": {"name": "minecraft:salmon"}, "wait_ms": 30000}
+
+
+class NeutralHostileSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.piglin = {"id": 73, "name": "minecraft:zombified_piglin", "dist": 7.0}
+        self.world = SurvivalWorld(is_day=True, nearest_hostile=self.piglin)
+        _, self.state = self.world.session()
+        self.safety = Safety(self.state.config)
+
+    def proximity(self, **kwargs):
+        return safety_proximity_hostile(self.state, self.state.st, **kwargs)
+
+    def flees(self):
+        return [h for h in self.safety.hazards(self.state) if h["kind"] == "flee"]
+
+    def hurt(self, source, **details):
+        self.state.drain(self.world)
+        self.world.queue("events", {"last_seq": 1, "events": [
+            {"seq": 1, "type": "hurt", "source": source, "health": 18, "damage": 2, **details},
+        ]})
+        self.state.drain(self.world)
+        self.state.set_status({**self.state.st, "health": 18})
+
+    def test_unhurt_piglin_at_seven_blocks_does_not_trigger_flee(self):
+        self.assertEqual(self.proximity(filter_neutral=True), {})
+        self.assertEqual(self.flees(), [])
+        self.assertEqual(self.proximity(filter_neutral=False), self.piglin)
+
+    def test_confirmed_attacking_piglin_still_triggers_distance_flee(self):
+        self.hurt("mob_attack", source_entity={"id": 73, "name": "zombified_piglin"})
+        self.assertEqual(self.proximity(filter_neutral=True), self.piglin)
+        self.assertEqual([(h["hostile"], h["dist"]) for h in self.flees()],
+                         [("minecraft:zombified_piglin", 7.0)])
+
+    def test_cached_creeper_is_not_masked_by_neutral_piglin(self):
+        self.state.record_entity_observation(self.state.world_scope(), time.monotonic(),
+                                             self.state.pos, 14, ("hostile",), [
+            {**self.piglin, "type": "hostile", "pos": [7.5, 64.0, 0.5]},
+            {"id": 74, "name": "creeper", "type": "hostile", "pos": [8.5, 64.0, 0.5]},
+        ])
+        self.assertEqual([(h["hostile"], h["dist"]) for h in self.flees()], [("creeper", 8.0)])
+
+    def test_nearest_spider_uses_day_flag_or_time_of_day(self):
+        spider = {"id": 75, "name": "spider", "dist": 7.0}
+        for is_day, tod, neutral in ((True, 15000, True), (False, 1000, False),
+                                     (None, 1000, True), (None, 15000, False)):
+            with self.subTest(is_day=is_day, tod=tod):
+                self.state.set_status({**self.state.st, "nearest_hostile": spider,
+                                       "is_day": is_day, "time_of_day": tod})
+                self.assertEqual(self.proximity(), {} if neutral else spider)
+
+    def test_fall_does_not_turn_likely_piglin_into_attacker(self):
+        self.hurt("fall", likely_attacker=self.piglin)
+        self.assertEqual(self.flees(), [])
+
+    def test_unattributed_mob_hit_still_triggers_generic_flee(self):
+        self.hurt("mob_attack", likely_attacker=self.piglin)
+        self.assertEqual([(h["hostile"], h.get("hurt_triggered")) for h in self.flees()],
+                         [("hostile", True)])
 
 
 class SurvivalTests(unittest.TestCase):

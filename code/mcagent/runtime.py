@@ -1736,6 +1736,16 @@ def _current_melee_scan(s: State, st: dict, dist: float) -> EntityObservation | 
     return None
 
 
+def _potentially_neutral(name: str, st: dict, cfg: RuntimeConfig) -> bool:
+    if name != "spider":
+        return name in ("enderman", "zombified_piglin")
+    day = st.get("is_day")
+    tod = st.get("time_of_day")
+    if not isinstance(day, bool) and _move_coordinate(tod):
+        day = not (cfg.night_start <= tod % 24000 < cfg.night_end)
+    return day is not False
+
+
 def safety_proximity_hostile(
     s: State, st: dict, *, config: RuntimeConfig | None = None, filter_neutral: bool = True,
 ) -> dict:
@@ -1745,15 +1755,18 @@ def safety_proximity_hostile(
         return {}
     raw_name = _mob_name(raw)
     pos = st.get("pos")
-    if raw_name == "enderman":
-        if not filter_neutral:
-            return raw  # An already dispatched escape keeps its usual response to endermen.
+    cfg = config or s.config
+    if filter_neutral and _potentially_neutral(raw_name, st, cfg):
         # §3.1 / §3.5 不提供攻击目标；hostile 类别与 likely_attacker 均不足以确认激怒。
         attacker = s.confirmed_hurt_entity()
         if attacker and _same_hostile(raw, attacker):
             return raw
-        if _move_coordinate(raw.get("dist")) and raw["dist"] < max(6.0, effective_hostile_flee_dist(s, "enderman")):
-            card_hit("C-203", "近距末影人无对本玩家攻击证据，不按距离派发逃生")
+        dist = raw.get("dist")
+        if _move_coordinate(dist) and dist < max(6.0, effective_hostile_flee_dist(s, raw_name)):
+            if raw_name == "enderman":
+                card_hit("C-203", "近距末影人无对本玩家攻击证据，不按距离派发逃生")
+            else:
+                card_hit("C-1128", f"近距 {raw_name} 未确认致伤，改查已有实体观测")
         with s._lock:
             scans = s.recent_entity_observations(after=max(
                 s._entity_evidence_since, time.monotonic() - _SAFETY_ENTITY_TTL_S,
@@ -1774,10 +1787,6 @@ def safety_proximity_hostile(
         attacker = s.confirmed_hurt_entity()
     if not _move_position(pos):
         return {}
-    cfg = config or s.config
-    day = st.get("is_day")
-    if not isinstance(day, bool) and _move_coordinate(st.get("time_of_day")):
-        day = not (cfg.night_start <= st["time_of_day"] % 24000 < cfg.night_end)
     best, best_rank = None, (True, True, 24.0)
     seen = set()
     for scan in sorted(scans, key=lambda scan: scan.observed_at, reverse=True):
@@ -1789,9 +1798,7 @@ def safety_proximity_hostile(
             if row.get("type") != "hostile" or (_move_coordinate(health) and health <= 0):
                 continue
             name = _mob_name(row)
-            if (name in ("enderman", "zombified_piglin") or (name == "spider" and day is not False)) and not (
-                attacker and _same_hostile(row, attacker)
-            ):
+            if _potentially_neutral(name, st, cfg) and not (attacker and _same_hostile(row, attacker)):
                 continue
             if lower_melee_out_of_reach(s, st, row):
                 continue
@@ -1935,10 +1942,16 @@ class Safety:
             src_ent = recent_hurt.get("source_entity")
             att_ent = recent_hurt.get("likely_attacker")
             src_name = _mob_name(src_ent) if isinstance(src_ent, dict) else ""
-            if src_name == "enderman" and not s.confirmed_hurt_entity():
+            if _potentially_neutral(src_name, st, self.config) and not s.confirmed_hurt_entity():
+                if src_name != "enderman":
+                    card_hit("C-1128", f"不采信未经确认的 {src_name} 受击来源")
                 src_name = ""
-            if not src_name and isinstance(att_ent, dict) and _mob_name(att_ent) != "enderman":
-                src_name = _mob_name(att_ent)
+            if not src_name and isinstance(att_ent, dict):
+                att_name = _mob_name(att_ent)
+                if not _potentially_neutral(att_name, st, self.config):
+                    src_name = att_name
+                elif att_name != "enderman":
+                    card_hit("C-1128", f"不把附近的 {att_name} 推定为攻击者")
             is_arrow_or_ranged = hurt_src in ("arrow", "trident") or src_name in (
                 "skeleton", "stray", "bogged", "pillager", "parched", "witch", "blaze", "ghast", "drowned",
             )
