@@ -80,8 +80,8 @@ class DeathLedgerTests(unittest.TestCase):
 
     def test_nearby_night_respawn_prioritizes_recovery_without_bypassing_safety(self):
         for distance, health, hostile, safe_mode, expected in (
-            (37, 20, None, False, "recover_corpse"),
-            (41, 20, None, False, "night_shelter"),
+            (64, 20, None, False, "recover_corpse"),
+            (65, 20, None, False, "night_shelter"),
             (37, 13, None, False, "night_shelter"),
             (37, 20, {"name": "zombie", "dist": 9}, False, "night_shelter"),
             (37, 20, None, True, "night_shelter"),

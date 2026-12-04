@@ -110,7 +110,7 @@ from ..skills.spawn_shelter import (
 )
 from ..skills.surface_return import (
     ReturnToSurface, can_make_local_pick, has_usable_pick, is_underground, remember_underground, return_pending,
-    defer_pending_return, landing_retry_remaining, return_deferred,
+    defer_pending_return, landing_retry_remaining, return_deferred, route_retry_remaining,
 )
 from ..skills.survival_camp import SleepInBed, bed_reclaim_ready, has_existing_bed
 from ..skills.string_gather import GatherString
@@ -141,6 +141,7 @@ from ..skills.t4_quick_exploits import DecoratedPotSherds
 from ..skills.village_run import VillageDeparturePaused, village_departure_hold
 from ..skills.wool_hunt import bed_shears_funded, nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
+from ..skills.canopy_escape import can_rework_canopy
 from . import subgoals as subgoals_mod
 from . import brake_ledger
 from .canopy_recovery import choose_night_canopy_descent, reopen_shelter_after_canopy_descent
@@ -1985,13 +1986,18 @@ class RulePlanner:
             remaining = brake_ledger.area_ban_remaining(
                 ReturnToSurface.name, state, now=self._clock(), safety_return=safety_return,
             )
+            retry_after = remaining or route_retry_remaining(state)
+            if not safety_return and retry_after is None and has_usable_pick(state):
+                card_hit("C-1344", "返表缺少唤醒期限，标为环境受阻（C-886）")
+                return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}",
+                                    objective_deferred=True, env_stalled=True)
             card_hit("C-1049", "返表暂缓时等待区域禁用到期或矿道证据变化")
-            retry_after = remaining or None
-            if not safety_return and (remaining <= 0 or recheck_mine_work):
-                retry_after = min(15.0, max(5.0, remaining))
+            cooldown_blocked = retry_after is not None
+            if not safety_return and (retry_after is None or recheck_mine_work):
+                retry_after = min(15.0, max(5.0, retry_after or 0.0))
                 card_hit("C-1340", "常规返表暂缓，限时复检区域禁用和矿道作业")
             return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}", objective_deferred=True,
-                                idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=remaining > 0,
+                                idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=cooldown_blocked,
                                 cooldown_remaining_s=retry_after, brake_safety_return=safety_return)
         self._last_selected_goal_id = self._wood_stock_pending = None
         skill, _, remaining = self._diagnose_skill(ReturnToSurface.name, {}, state, safety_return=safety_return)
@@ -2002,12 +2008,16 @@ class RulePlanner:
             return PlanDecision(skill, "rule", f"地下矿道先返表：{reason}", objective_deferred=True,
                                 brake_safety_return=safety_return)
         if remaining is None:
-            remaining = landing_retry_remaining(state)
+            remaining = landing_retry_remaining(state) or route_retry_remaining(state)
         if remaining is not None and remaining > 0:
             card_hit("C-539", "返表按冷却或落点重查期限恢复，不必等矿道变化")
             return PlanDecision(None, "idle", f"地下返表短暂退避：{reason}", objective_deferred=True,
                                 idle_wake_on=MINE_RETURN_WAKE, cooldown_blocked=True, cooldown_remaining_s=remaining,
                                 brake_safety_return=safety_return)
+        if not safety_return and has_usable_pick(state):
+            card_hit("C-1344", "返表无定时重试，释放常规派工（C-886）")
+            return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}",
+                                objective_deferred=True, env_stalled=True)
         if not safety_return:
             card_hit("C-1340", "返表暂不可派且无冷却期限，短等后复检")
         return PlanDecision(None, "idle", f"地下矿道等待返表条件：{reason}", objective_deferred=True,
@@ -2021,9 +2031,13 @@ class RulePlanner:
                                  or critical_food_shortage(state))
                 if not safety_return and self.brake_blocks(ReturnToSurface.name, state):
                     defer_pending_return(state)
+                    card_hit("C-1344", "同因连撞封禁返表，放行地下作业（C-886）")
                     card_hit("C-1002", "返表区域禁用，解除挂起优先级并放行地下作业")
                     return None
-                return self._choose_surface_return(state, "继续已开始的返表任务", safety_return=safety_return)
+                choice = self._choose_surface_return(state, "继续已开始的返表任务", safety_return=safety_return)
+                if not safety_return and choice.env_stalled and has_usable_pick(state):
+                    return None
+                return choice
             if not has_usable_pick(state) and not can_make_local_pick(state):
                 if (replacement := self._choose_brake_response(state, pick_only=True)) is not None:
                     return replacement
@@ -3580,7 +3594,9 @@ class RulePlanner:
                     if not retreat:
                         # Breadcrumb-only sites retain their existing night work and furnace pickup options.
                         card_hit("C-646", "已验证矿井不能就地封口，沿原返表流程撤离")
-                    return self._choose_surface_return(state, reason)
+                    choice = self._choose_surface_return(state, reason)
+                    if not choice.env_stalled or not has_usable_pick(state):
+                        return choice
         elif not respawn_refuge and mine_exit_recovery_active(state):
             recovery = (self._choose_safety_escape(state, read_block=read_block, hostile_isolated=hostile_isolated)
                         or self._choose_mine_exit_pick_recovery(state))
@@ -3593,6 +3609,8 @@ class RulePlanner:
                     state, read_block=read_block, hostile_isolated=hostile_isolated,
                 )) is not None:
                     return escape
+                if respawn_recovery.corpse_plan.rush:
+                    card_hit("C-1344", "安全重生后优先抢回时限内的关键装备（C-1323）")
                 card_hit("C-1305", "安全重生后先派五分钟内的失装回收，再做普通作业")
                 card_hit("C-1155", f"重生后先派失装回收#{respawn[2]}，{respawn_recovery.corpse_plan.dist:.0f}格")
                 return self._corpse_recovery_decision(state, respawn_recovery)
@@ -4036,6 +4054,17 @@ class RulePlanner:
         safe_12 = hdist >= 12.0
         safe_gt_12 = hdist > 12.0
 
+        wood_block = self.environment_block(GatherWood.goal)
+        if (isinstance(wood_block, CanopyLogRouteBlocked) and wood_block.local_exit
+                and not wood_block.local_exit_attempted and can_rework_canopy(state, st)):
+            scout = self._try_make("scout_island", {"radius": 12}, state, ignore_cooldown=True,
+                                   ignore_environment=True)
+            if isinstance(scout, ScoutIsland):
+                scout.goal = "survive:wood_canopy_exit"
+                scout.wood_descent = wood_block
+                card_hit("C-1344", "补木确认树叶围困或悬空，先派短降而非冶炼（C-1188）")
+                return PlanDecision(scout, "rule", "补木受阻，先清叶短降", environment_recovery=True)
+
         lease_hp_ok = hp >= 10.0 or has_equipped_armor(state)
         # The shared readiness gate excludes leases in pickup backoff or already released.
         if safe_12 and lease_hp_ok and not state.in_safe_mode and has_ready_iron_lease(state):
@@ -4067,8 +4096,7 @@ class RulePlanner:
             if (return_skill := self._try_make(ReturnToOverworld.name, {}, state)) is not None:
                 card_hit("C-609", "下界缺补给且主世界营地有存货，先派发返门")
                 return PlanDecision(return_skill, "rule", "先经下界门返回主世界营地补给")
-        wood_block = self.environment_block(GatherWood.goal)
-        if (not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked):
+        if (not night or night_safe) and isinstance(wood_block, CanopyLogRouteBlocked) and not wood_block.local_exit:
             scout = self._try_make("scout_island", {"radius": 12}, state)
             if isinstance(scout, ScoutIsland):
                 scout.wood_descent = wood_block
@@ -4475,8 +4503,9 @@ class RulePlanner:
             return None
         gated = self._gate_surface_dispatch(state, choice)
         # A deferred exit must not let a proactive surface proposal mask local objectives.
-        if (gated is not choice and gated.skill is None and gated.idle_wake_on == MINE_RETURN_WAKE
-                and self._surface_dispatch_deferred(state, safety_return=gated.brake_safety_return)):
+        if (gated is not choice and gated.skill is None and not gated.brake_safety_return
+                and (gated.env_stalled or (gated.idle_wake_on == MINE_RETURN_WAKE
+                     and self._surface_dispatch_deferred(state)))):
             return None
         return gated
 

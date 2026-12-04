@@ -1755,8 +1755,8 @@ class SurfaceReturnTest(unittest.TestCase):
             drive(rules.choose(state).skill, ex, state)
         idle = rules.choose(state)
         self.assertIsNone(idle.skill)
-        self.assertFalse(idle.env_stalled)
-        self.assertEqual(idle.idle_wake_on, MINE_RETURN_WAKE)
+        self.assertTrue(idle.env_stalled)
+        self.assertIsNone(idle.idle_wake_on)
 
         local = type("LocalTask", (base.Skill,), {"name": "drop_junk", "goal": "local"})()
         with (patch.object(rules, "choose_proactive_survival", return_value=PlanDecision(GatherWood(), "rule", "wood")),
@@ -1770,6 +1770,12 @@ class SurfaceReturnTest(unittest.TestCase):
         self.assertTrue(surface_return.is_underground(state))
         self.assertFalse(world.cuts)
         world.items["crafting_table"] = 1
+        self.clock.return_value += 15
+        surface_return.observe_surface_return(ex, state)
+        # A table in the bag alone is useless in this rock pocket at one use.
+        self.assertIsNone(rules.choose(state).skill)
+        world.blocks[0, 59, 1] = "crafting_table"
+        memo_for(state).record_station("crafting_table", (0, 59, 1))
         self.clock.return_value += 15
         surface_return.observe_surface_return(ex, state)
         self.assertIsInstance(rules.choose(state).skill, ReturnToSurface)

@@ -619,7 +619,7 @@ def _parse_death_entry(row: Any) -> dict[str, Any] | None:
     if (cell is None or not isinstance(cause, str) or items is None or recorded_at is None
             or type(death_id) is not int or death_id < 1 or recovered is None
             or loaded_s is None or not 0 <= loaded_s <= CORPSE_DESPAWN_S
-            or status not in ("pending", "recovered", "expired")
+            or status not in ("pending", "recovered", "expired", "abandoned")
             or (status == "expired") != (loaded_s == CORPSE_DESPAWN_S)):
         return None
     lost_items = {name: count for name, count in items.items() if _is_valuable_lost_item(name)}
@@ -3317,6 +3317,20 @@ class WorldResourceMemo:
 
     def _death(self, dim, death_id):
         return next((d for d in self._death_ledger.get(_norm_dim(dim), ()) if d["id"] == death_id), None)
+
+    def abandon_corpse_approach(self, dimension, death_id, *, cutoff, deadline_reached=False):
+        """Record a stop-loss separately from actual item despawn."""
+        with self._lock:
+            death = self._death(dimension, death_id)
+            if death is None or death["status"] != "pending":
+                return False
+            if not deadline_reached and CORPSE_DESPAWN_S - death["loaded_s"] >= cutoff:
+                return False
+            death["status"] = "abandoned"
+            death["deferred_reason"] = f"距掉落过期不足{cutoff}秒仍未到达，放弃回收"
+            self.checkpoint_revision += 1
+            card_hit("C-1344", death["deferred_reason"] + "（C-1323）")
+            return True
 
     def defer_corpse_recovery(self, dimension, death_id, reason, *, now, cooldown_s=0) -> None:
         with self._lock:

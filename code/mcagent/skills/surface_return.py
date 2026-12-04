@@ -75,7 +75,8 @@ class _Hold:
     cell: Cell | None
     reason: str
     blocks: dict = field(default_factory=dict)
-    inventory: dict = field(default_factory=dict)
+    stock: tuple = ()
+    placeable: int = 0
     hard: tuple[str, ...] = ()
     worksites: dict = field(default_factory=dict)
     failed_open: set[tuple[Cell, Cell]] = field(default_factory=set)
@@ -88,6 +89,7 @@ class _Hold:
     cell_retry_at: float | None = None
     for_bypass: bool = False
     safety_return: bool = False
+    inventory: dict = field(default_factory=dict)
 
     @property
     def retry_while_released(self) -> bool:
@@ -398,6 +400,17 @@ def landing_retry_remaining(state) -> float | None:
     return _safety_retry_remaining(state, mine, state.st)
 
 
+def route_retry_remaining(state) -> float | None:
+    mine = _mine(state)
+    if mine and (hold := mine.hold) is not None and not hold.landing and (
+        not hold.released or hold.retry_while_released or hold.stalled_band is not None
+    ):
+        remaining = hold.retry_at - monotonic()
+        if remaining > 0:
+            return remaining
+    return None
+
+
 def _safety_retry_remaining(state, mine, st):
     if mine is None or (stop := mine.safety_stop) is None:
         return None
@@ -691,16 +704,43 @@ def _near_shaft(state, cell):
 def _hold_changed(ex, state, st, cell, mine, hold):
     if hold.cell != cell:
         return True
-    observed = steps.read(ex, tuple(hold.blocks))
-    if steps.complete(hold.blocks, observed) and any(
-        steps.fingerprint(observed[p]) != old for p, old in hold.blocks.items()
-    ):
+    if hold.blocks:
+        observed = steps.read(ex, tuple(hold.blocks))
+        if steps.complete(hold.blocks, observed):
+            def affords(pos, name, dry, no_dig):
+                block = {"name": name, "diggable": not no_dig}
+                return (dry and steps.clear(block),
+                        dry and steps.floor(block) and name not in steps.MINE_WORKSTATION_FLOORS,
+                        dry and steps._can_cut(pos, block) and
+                        (name in steps._SOFT or steps.has_exit_pick(hold.stock, (name,))))
+
+            for pos, old in hold.blocks.items():
+                current = steps.fingerprint(observed[pos])
+                if current != old and any(
+                    a and not b for a, b in zip(affords(pos, *current), affords(pos, *old))
+                ):
+                    return True
+    stock = steps.pick_stock(state)
+    enough = (steps.has_bypass_pick_budget if hold.for_bypass else
+              lambda picks: steps.has_exit_pick(picks, hold.hard))
+    if enough(stock) and not enough(hold.stock):
         return True
-    if hold.inventory != state.inventory:
-        return True
+    if (placeable := total_placeable(state)) > hold.placeable:
+        known = mine.known | mine.walked
+        landing = _pillar_exit(ex, state, st, cell, _sky_obstruction(ex, cell), known)
+        if landing is not None and landing[1] - cell[1] > hold.placeable - steps.PILLAR_RESERVE:
+            return True
+    limit = steps.cut_pillar_limit(state, cell, stock)
+    old_limit = min(hold.placeable - steps.CUT_PILLAR_RESERVE,
+                    steps._pillar_pick_uses(hold.stock) - steps.PICK_RESERVE, 316 - cell[1])
+    if limit > old_limit and limit >= steps.MIN_PILLAR_RISE:
+        cut = _cut_pillar_exit(ex, state, cell, limit, stock, mine.known | mine.walked)
+        if cut is not None and cut[0][1] - cell[1] > old_limit:
+            return True
     if hold.worksites:
         station = _worksites(ex, state, st, hold.hard, mine, for_bypass=hold.for_bypass)
-        work_changed = any(station.at(p, actual=p == cell) != job for p, job in hold.worksites.items())
+        work_changed = any((job := station.at(p, actual=p == cell)) is not None and job != old
+                           for p, old in hold.worksites.items())
         return work_changed and station.complete
     return False
 
@@ -794,6 +834,8 @@ def observe_surface_return(ex, state) -> None:
         if not ready_inventory:
             return
         changed = _hold_changed(ex, state, st, cell, mine, hold)
+        if not changed and hold.retry_count and hold.inventory != inv:
+            card_hit("C-1344", "返表挂起未新增可用退路，保留失败次数（C-886）")
         retry = (timed_retry and now >= hold.retry_at
                  and (pillar_retry or hold.no_resupply or has_usable_pick(state)))
     except _MissingVoxels:
@@ -1475,7 +1517,8 @@ class ReturnToSurface(Skill):
                 if stalled_band is not None:
                     reason += "；同片短阶往返未净升，暂缓返表"
             _park(mine, _Hold(cell, reason, {p: steps.fingerprint(b) for p, b in search.blocks.items()},
-                              state.inventory, hard, station.checked if station else {},
+                              stock=tuple(steps.pick_stock(state)), placeable=total_placeable(state), hard=hard,
+                              worksites=station.checked if station else {}, inventory=state.inventory,
                               failed_open=search.failed_open, no_resupply=no_resupply,
                               no_route_with_pick=observed and not need_pick, stalled_band=stalled_band,
                               cell_retry_at=next_cell_retry(state, search.blocks), for_bypass=for_bypass,
