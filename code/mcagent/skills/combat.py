@@ -254,7 +254,7 @@ class HuntMob(Skill):
     params = {
         "target": _HuntTargetParam(str, default="any"),
         "drop": Param(str, "需要的掉落物类型，none 为只击杀", default="none", choices=("none", *_DROPS)),
-        "solo_only": Param(bool, "仅核对首次进度的安全开阔地机会", default=False),
+        "solo_only": Param(bool, "仅核对首次进度的安全开阔地机会", default=False, internal=True),
         "count": Param(int, "掉落物最终持有量下限", default=1, min=1, max=16),
     }
 

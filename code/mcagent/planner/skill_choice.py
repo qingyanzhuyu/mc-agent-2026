@@ -70,7 +70,7 @@ SKILL_SYSTEM_PROMPT = """你是 Minecraft 生存 Agent 的目标选择器。每�
 - why：一句话简短原因（20 字以内）
 - 你不需要也不能提供坐标或实体编号，找目标是技能自己的事
 - 生存优先：血量低、饥饿、天黑、附近有敌对生物时先选处理危险的技能
-- 食物节制原则：有效食物底仓（含生肉熟化与在烤租约）低于 14 点才考虑专程补粮，平时推进主线。近场已观测到干草时可用 gather_food(hay_only=true) 顺收；常规补粮目标是 32 点，但安全近场的干草、成熟浆果和畜群可以多收
+- 食物节制原则：有效食物底仓（含生肉熟化与在烤租约）低于 14 点才考虑专程补粮，平时推进主线。常规补粮目标是 32 点，但安全近场的干草、成熟浆果和畜群可以多收
 - hunt_mob 只用于菜单所列敌怪及战斗掉落，不用于猪羊牛（pig/sheep/cow）或肉类掉落。需要采食时，仅当 gather_food 可选且有安全食物来源才选它（args: {"hunt": true}）；无来源或不可选时换其他技能
 - 避开刚失败的目标：参考「最近失败」，不要原样重复刚失败的同一技能与参数；若某目标因缺原料、无裸露方块或路径不通失败，优先换前置采集/探索技能或换参数
 - 科技推进顺序：空手先采木 -> 合成木镐 -> 已有木镐后选 mine_stone 挖圆石（勿重复合成已拥有的同级工具）-> 圆石够后再升级石镐/石剑/熔炉；选合成类技能前先核对背包原料是否够配方"""
@@ -173,7 +173,16 @@ def menu(state: "State", registry: Optional[dict] = None, min_verified: str = "l
             signature = []
             for param_name, param in params.items():
                 if param.internal:
-                    card_hit("C-820", f"战术菜单隐藏 {name}.{param_name} 内部参数")
+                    if (name, param_name) == ("smelt_iron", "collect_only"):
+                        card_hit("C-820", f"战术菜单隐藏 {name}.{param_name} 内部参数")
+                    elif (name, param_name) in {
+                        ("smelt_copper", "local_pickup_only"),
+                        ("gather_food", "shelter_only"),
+                        ("gather_food", "hay_only"),
+                        ("night_shelter", "mine_refuge_only"),
+                        ("hunt_mob", "solo_only"),
+                    }:
+                        card_hit("C-839", f"战术菜单隐藏 {name}.{param_name} 内部参数")
                 else:
                     signature.append(param.describe(param_name))
             ready.append(f"- {name}({', '.join(signature)}) — {cls.description}")

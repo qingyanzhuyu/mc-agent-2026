@@ -544,7 +544,7 @@ class SmeltCopper(Skill):
     name = COPPER_BATCH
     description = "就地用临时炉熔炼粗铜，或复用已有炉异步装料和取铜；优先让位给铁矿"
     params = {
-        "local_pickup_only": Param(bool, "只在原站位领取已到期的铜锭", default=False),
+        "local_pickup_only": Param(bool, "只在原站位领取已到期的铜锭", default=False, internal=True),
         "target_ingots": Param(int, "铜锭目标：0 为默认铜器需求，2 为望远镜补料",
                                default=0, choices=(0, _SPYGLASS_INGOTS)),
     }
