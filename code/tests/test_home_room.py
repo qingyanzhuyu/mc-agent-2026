@@ -1,15 +1,19 @@
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from math import dist
 from pathlib import Path
+from time import monotonic
 from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.starter_skills import CraftGear, reset_world_memo
 from mcagent.runtime import Replan
 from mcagent.skills.furnace_lease import lease_book_for
-from mcagent.skills.home_room import HomeRoom, active_home, ensure_home_fixture, enter_home, open_home, seal_home
+from mcagent.skills.home_room import (
+    HomeRoom, active_home, check_home_work, ensure_home_fixture, enter_home, open_home, seal_home,
+)
 from mcagent.skills.home_room_build import BuildHomeRoom, excavate_home
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.mine_return import record_mine_trail
@@ -17,10 +21,13 @@ from mcagent.skills.nav import NoObservedWaypoint
 from mcagent.skills.sightline import foot_center
 from mcagent.skills.spawn_bed import BindSpawnBed
 from mcagent.skills.survival_camp import SleepInBed
+from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
+from test_bed_spawn import SpawnBedWorld
 from test_hybrid_furnace_lease import FurnaceWorld
 from test_loop_soak import RichGridWorld
+from test_sprint1_survival_food import FoodWorld
 from test_stage2_alt_routes import _station_view
 
 
@@ -256,6 +263,169 @@ class HomeRoomTests(unittest.TestCase):
             self.assertIsNone(active_home(state))
             clock.return_value = 1900.0
             self.assertEqual(active_home(state), room)
+
+
+class HomeFieldWorkTests(unittest.TestCase):
+    room = HomeRoom((0, 65, -2), (0, 64, 0), (0, 1))
+
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    @staticmethod
+    def field_floor(world):
+        x = int(world.st['pos'][0])
+        for dx in range(-4, 5):
+            for z in range(-4, 5):
+                world.blocks.setdefault((x + dx, 63, z), 'stone')
+
+    def session(self, world, *, furnace=None):
+        world.st.update(dimension='overworld', is_day=True, time_of_day=6000)
+        self.field_floor(world)
+        ex, state = world.session()
+        room = self.room
+        memo = memo_for(state)
+        memo.set_home_room(room.entry, room.door, room.forward)
+        if furnace is not None:
+            memo.set_camp(room.entry, furnace=room.furnace)
+            memo.record_station('furnace', furnace)
+        return ex, state
+
+    def test_iron_uses_daytime_field_furnace_without_an_indoor_check(self):
+        for x in (100, 201):
+            with self.subTest(x=x):
+                field = (x + 2, 64, 0)
+                world = FurnaceWorld([_station_view(), _station_view(input_count=5)], completed=True,
+                                     items={'raw_iron': 5, 'coal': 1, 'iron_pickaxe': 1},
+                                     pos=(x + .5, 64, .5))
+                world.blocks = {field: 'furnace', self.room.furnace: 'furnace'}
+                ex, state = self.session(world, furnace=field)
+                with patch('mcagent.skills.home_room.check_home_work',
+                           side_effect=AssertionError('outdoor iron ran the indoor check')):
+                    drive(SmeltIron(count=5), ex, state)
+                lease, = lease_book_for(state).active_leases()
+                self.assertEqual(lease.pos, field)
+                self.assertNotIn('move_to', ex.acts)
+
+    def test_iron_falls_back_to_field_furnace_after_indoor_health_check(self):
+        field = (2, 64, 1)
+        world = FurnaceWorld([_station_view(), _station_view(input_count=5)], completed=True,
+                             items={'raw_iron': 5, 'coal': 1, 'iron_pickaxe': 1},
+                             pos=foot_center(self.room.stand))
+        world.blocks = {field: 'furnace', self.room.furnace: 'furnace'}
+        world.st['health'] = 13
+        ex, state = self.session(world, furnace=field)
+        with self.assertRaisesRegex(Replan, 'night_work_safety.*health'):
+            check_home_work(state, state.snapshot())
+        drive(SmeltIron(count=5), ex, state)
+        lease, = lease_book_for(state).active_leases()
+        self.assertEqual(lease.pos, field)
+        self.assertNotIn('move_to', ex.acts)
+
+    def test_optional_home_lease_refusal_does_not_discard_the_batch_or_block_field_iron(self):
+        field = (22, 64, 0)
+        world = FurnaceWorld([_station_view(), _station_view(input_count=5)], completed=True,
+                             items={'raw_iron': 5, 'coal': 1, 'iron_pickaxe': 1}, pos=(20.5, 64, .5))
+        world.blocks = {field: 'furnace', self.room.furnace: 'furnace'}
+        world.st['health'] = 13
+        ex, state = self.session(world, furnace=field)
+        book = lease_book_for(state)
+        home_lease = book.register_lease(self.room.furnace, input_item='raw_iron', count=2, consumer='smelt_iron',
+                                         ready_at=0)
+        drive(SmeltIron(count=5), ex, state)
+        self.assertIs(book.get_lease(self.room.furnace), home_lease)
+        self.assertIsNotNone(book.get_lease(field))
+        self.assertNotIn('move_to', ex.acts)
+
+    def test_food_uses_field_furnace_outdoors_and_after_indoor_check_failure(self):
+        for start, hp in (((100.5, 64, .5), 20), (foot_center(self.room.stand), 13)):
+            with self.subTest(start=start):
+                field = (int(start[0]) + 2, 64, int(start[2]))
+                world = FoodWorld(pos=start, items={'mutton': 1, 'coal': 1},
+                                  blocks={field: 'furnace', self.room.furnace: 'furnace'}, health=hp)
+                ex, state = self.session(world, furnace=field)
+                no_home_check = patch('mcagent.skills.home_room.check_home_work',
+                                      side_effect=AssertionError('outdoor food ran the indoor check'))
+                with no_home_check if hp == 20 else nullcontext():
+                    drive(GatherFood(hunt=False, target_cooked=1), ex, state)
+                self.assertEqual(state.count('cooked_mutton'), 1)
+                targets = {tuple(req['target']['pos']) for op, req in world.calls if op == 'window_act'}
+                self.assertEqual(targets, {field})
+                self.assertNotIn('move_to', ex.acts)
+
+    def test_bread_uses_temporary_table_after_indoor_check_failure(self):
+        world = FoodWorld(pos=foot_center(self.room.stand), health=13,
+                          blocks={self.room.crafting_table: 'crafting_table'},
+                          items={'wheat': 3, 'crafting_table': 1, 'stone_pickaxe': 1})
+        ex, state = self.session(world)
+        memo_for(state).set_camp(self.room.entry, crafting_table=self.room.crafting_table)
+        steps = drive(GatherFood(cook=False, target_restore=4)._craft_hay(ex, state, monotonic() + 20), ex)
+        temporary, = (tuple(step['pos']) for step in steps if step['op'] == 'place')
+        self.assertNotEqual(temporary, self.room.crafting_table)
+        self.assertEqual(world.blocks[self.room.crafting_table], 'crafting_table')
+        self.assertEqual(state.count('bread'), 1)
+
+    def test_daylight_bind_uses_local_site_outdoors_and_after_unusable_room_stance(self):
+        for start, bed in (((100.5, 64, .5), (102, 64, 0)), ((-.5, 64, 1.5), (-2, 64, 1))):
+            with self.subTest(start=start):
+                world = SpawnBedWorld(pos=start, blocks={self.room.stand: 'stone'})
+                head = (bed[0], bed[1], bed[2] + 1)
+                world.install_bed(bed, head)
+                ex, state = self.session(world)
+                memo_for(state).record_station('white_bed', bed)
+                if self.room.contains(start):
+                    memo_for(state).set_camp(self.room.entry, bed=self.room.bed_foot)
+                    self.assertEqual(BindSpawnBed.blocked(state), '')
+                    drive(BindSpawnBed(), ex, state)
+                else:
+                    with patch('mcagent.skills.spawn_bed.check_home_work',
+                               side_effect=AssertionError('outdoor bind ran the indoor check')):
+                        self.assertEqual(BindSpawnBed.blocked(state), '')
+                        drive(BindSpawnBed(), ex, state)
+                self.assertEqual(memo_for(state).get_respawn_bed()['pos'], head)
+                self.assertNotIn('place', ex.acts)
+
+    def test_daylight_field_bind_can_craft_a_bed_inside_the_home_catchment(self):
+        world = SpawnBedWorld(pos=(100.5, 64, .5),
+                              items={'white_wool': 3, 'oak_planks': 3, 'crafting_table': 1, 'stone_pickaxe': 1})
+        ex, state = self.session(world)
+        self.assertEqual(BindSpawnBed.blocked(state), '')
+        with patch('mcagent.skills.home_room.check_home_work',
+                   side_effect=AssertionError('outdoor bed crafting ran the indoor check')):
+            drive(BindSpawnBed(), ex, state)
+        bound = memo_for(state).get_respawn_bed()
+        self.assertLessEqual(dist((100, 64, 0), bound['foot']), 6)
+        self.assertNotEqual(bound['foot'], self.room.bed_foot)
+
+    def test_iron_does_not_fall_back_through_a_sealed_home(self):
+        world = FurnaceWorld([], completed=True, items={'raw_iron': 5, 'coal': 1, 'iron_pickaxe': 1},
+                             pos=foot_center(self.room.stand))
+        world.blocks = {self.room.furnace: 'furnace', self.room.door: 'cobblestone',
+                        self.room.cell(0, dy=1): 'cobblestone'}
+        world.st['health'] = 13
+        ex, state = self.session(world)
+        with self.assertRaises(Replan):
+            drive(SmeltIron(count=5), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_bind_does_not_fall_back_through_a_sealed_home(self):
+        world = SpawnBedWorld(pos=(-.5, 64, 1.5), items={'white_bed': 1},
+                              blocks={self.room.stand: 'stone', self.room.door: 'cobblestone',
+                                      self.room.cell(0, dy=1): 'cobblestone'})
+        ex, state = self.session(world)
+        with self.assertRaisesRegex(Replan, '踏格'):
+            drive(BindSpawnBed(), ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_bind_does_not_swallow_an_interrupted_move_inside_home(self):
+        start = (-.5, 64, 1.5)
+        world = SpawnBedWorld(pos=start, items={'white_bed': 1})
+        ex, state = self.session(world)
+        interrupted = ApiError('interrupted', 'movement stopped', {'interrupted_by': 'hurt'})
+        with patch.object(world, 'move_to', side_effect=interrupted), self.assertRaises(Replan):
+            drive(BindSpawnBed(), ex, state)
+        self.assertEqual(ex.acts, ['move_to'])
+        self.assertIsNone(memo_for(state).get_respawn_bed())
 
 
 class HomeApproachWorld(RichGridWorld):

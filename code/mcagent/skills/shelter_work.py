@@ -598,7 +598,7 @@ def _can_place_station(st, info, kind, *, carried):
     return info.get("kind") != "surface_box" or bool(info.get("work_air"))
 
 
-def _station_recess(ex, state, st, info, *, only=None, expected_air=None, occupied=None, foot_only=False):
+def _station_recess(ex, state, st, info, *, only=None, expected_air=None, occupied=None, foot_only=False, available=None):
     from .nav import overlaps_player_aabb
 
     if st.get("on_ground") is not True:
@@ -615,7 +615,7 @@ def _station_recess(ex, state, st, info, *, only=None, expected_air=None, occupi
         cells.intersection_update((only,))
     dim, memo = info["dim"], memo_for(state)
     cells = {p for p in cells - reserved if not is_protected_cell(p) and not memo.is_blocked(p, dimension=dim)
-             and not overlaps_player_aabb(st["pos"], p)}
+             and not overlaps_player_aabb(st["pos"], p) and (available is None or available(p))}
     if not cells:
         return None
     observed = _face_observation_cells(cells)
@@ -716,34 +716,42 @@ def _can_make_mine_furnace_recess(state, st, info):
     ))
 
 
-def _make_mine_furnace_recess(ex, state, st, info):
+def _make_mine_station_recess(ex, state, st, info, *, kind, available=None):
     """Open at most one fully walled foot-level cell without changing the retreat route."""
     origin, epoch = block_cell(st["pos"]), ex._preempt_epoch
 
-    if (cell := _station_recess(ex, state, st, info, expected_air=False, foot_only=True)) is not None:
+    cell = _station_recess(ex, state, st, info, expected_air=False, foot_only=True, available=available)
+    if cell is not None:
         allowed = _picks(state, info["exit_pick_uses"] + 1)
         pick = yield from prepare_mining_pick(ex, state, allowed=allowed, stop_on=lambda: ("hurt", "death"))
         st, live = require_shelter_worksite(ex, state)
         if block_cell(st["pos"]) != origin or ex._preempt_epoch != epoch or live["scope"] != info["scope"]:
-            raise Replan("开凿炉龛前站位或安全条件变化")
-        if (mine_work_ready(state, st, live, frozenset((pick,)))
-                and _station_recess(ex, state, st, live, only=cell, expected_air=False, foot_only=True) == cell):
+            raise Replan("开凿矿道工位前站位或安全条件变化")
+        if (mine_work_ready(state, st, live, frozenset((pick,)), client=ex.client,
+                            table_recess=kind == "crafting_table")
+                and _station_recess(ex, state, st, live, only=cell, expected_air=False, foot_only=True,
+                                    available=available) == cell):
             live["pending_cut"] = cell
             state.set_sealed_shelter(live)
             with track_local_mutation(ex, state, cell, kind="dig"):
                 result = ex.dig(list(cell), collect=False, tool=pick, stop_on=("hurt", "death"), retries=0)
-            yield rec("dig", result, pos=list(cell), reason="night_mine_furnace_recess")
+            reason = "night_mine_furnace_recess" if kind == "furnace" else "night_mine_table_recess"
+            yield rec("dig", result, pos=list(cell), reason=reason, collect=False)
             check_interrupted(result)
             if ex._preempt_epoch != epoch:
-                raise Replan("开凿炉龛被安全调度抢占，先复核开凿格")
+                raise Replan("开凿矿道工位被安全调度抢占，先复核开凿格")
             if (yield from repair_mine_cut(ex, state, live)):
                 return live
             if cell in live["work_air"]:
-                card_hit("C-1229", "保留原封口和撤离耐久，确认矿内单格炉龛")
+                if kind == "crafting_table":
+                    card_hit("C-1337", "没有离路台位，保留封口和撤离耐久开凿单格台龛")
+                else:
+                    card_hit("C-1229", "保留原封口和撤离耐久，确认矿内单格炉龛")
                 return live
-    voxel_cache_for(state).mark_unreachable(
-        _MINE_FURNACE_RECESS_KEY, origin, dimension=info["dim"], ttl_s=_SHELTER_FURNACE_LOAD_RETRY_S,
-    )
+    if kind == "furnace":
+        voxel_cache_for(state).mark_unreachable(
+            _MINE_FURNACE_RECESS_KEY, origin, dimension=info["dim"], ttl_s=_SHELTER_FURNACE_LOAD_RETRY_S,
+        )
     return info
 
 
@@ -1170,7 +1178,7 @@ def load_in_shelter(ex, state, *, input_item, output_item, kinds, consumer):
                  and _can_place_station(st, info, kind, carried=True)), None)
     slots = _mine_station_slots(state, st, info) if mine else None
     if mine and kind == "furnace" and not slots and _can_make_mine_furnace_recess(state, st, info):
-        info = yield from _make_mine_furnace_recess(ex, state, st, info)
+        info = yield from _make_mine_station_recess(ex, state, st, info, kind=kind)
         slots = _mine_station_slots(state, st, info)
     if (not _can_place_station(st, info, kind or "furnace", carried=kind is not None)
             or (mine and (kind is None or not slots))

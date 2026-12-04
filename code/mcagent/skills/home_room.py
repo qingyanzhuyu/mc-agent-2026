@@ -5,13 +5,14 @@ from math import dist, hypot
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
+from ..client import ApiError
 from ..runtime import Replan
 from .base import rec
 from .field import place_block, settle_local_status
 from .items import AIR, bare
 from .mining import SOLID_SUPPORT, dry_footing
 from .nav import NavRouteBlocked, move_segmented
-from .night_shelter import safe_for_night_work, shelter_hazard
+from .night_shelter import night_work_safety, shelter_at_stance, shelter_hazard
 from .observations import observe_block
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, foot_center
 from .voxel_cache import track_local_mutation
@@ -74,6 +75,7 @@ class HomeRoom:
 def active_home(state, status=None):
     from .mine_shaft import shaft_entry_cooling
 
+    """Return the remembered home within its horizontal catchment, not proof of being inside."""
     st = state.snapshot() if status is None else status
     if bare(st.get('dimension')) != 'overworld' or st.get('pos') is None:
         return None
@@ -93,27 +95,58 @@ def active_home(state, status=None):
     return HomeRoom(entry, tuple(raw['door']), tuple(raw['forward']), tuple(map(tuple, raw.get('route', ()))))
 
 
+class HomeWorkUnavailable(Replan):
+    """An optional indoor job failed a local check, not an action interruption."""
+
+
 def check_home_work(state, st):
-    if (bare(st.get('dimension')) != 'overworld' or st.get('ready') is not True
-            or st.get('alive') is not True or st.get('on_ground') is not True or not st.get('pos')
-            or st.get('is_sleeping') or shelter_hazard(state, st)
-            or st.get('dimension_changing') or (state.safety_intent or {}).get('severity') == 'urgent'
-            or not safe_for_night_work(state, st, clear_dist=8.5)):
-        raise Replan('室内据点作业须确认主世界干燥安全站位')
+    prefix = '室内据点作业须确认主世界干燥安全站位'
+    if bare(st.get('dimension')) != 'overworld' or st.get('dimension_changing'):
+        raise Replan(f'{prefix}：dimension')
+    if st.get('ready') is not True or st.get('alive') is not True:
+        raise Replan(f'{prefix}：{"not_ready" if st.get("ready") is not True else "not_alive"}')
+    if (state.safety_intent or {}).get('severity') == 'urgent':
+        raise Replan(f'{prefix}：urgent_safety_intent')
+    for reason, blocked in (
+        ('missing_position', not st.get('pos')),
+        ('not_on_ground', st.get('on_ground') is not True),
+        ('is_sleeping', st.get('is_sleeping')),
+    ):
+        if blocked:
+            raise HomeWorkUnavailable(f'{prefix}：{reason}')
+    reason, waived = night_work_safety(state, st, clear_dist=8.5, min_hp=14.0)
+    if reason:
+        if reason in ('recent_hurt', 'safe_mode'):
+            raise Replan(f'{prefix}：night_work_safety={reason}')
+        raise HomeWorkUnavailable(f'{prefix}：night_work_safety={reason}')
+    if shelter_hazard(state, st):
+        raise Replan(f'{prefix}：shelter_hazard')
+    if waived:
+        card_hit('C-588', '已知覆盖站位的夜间作业放行高差至少四格的近敌')
     return st
 
 
 def _guard(ex, state):
     scope, epoch = state.world_scope(), ex._preempt_epoch
+    hp, hurt_at = state.hp, state.last_hurt_at
 
     def check(st=None):
         if st is None:
             st = state.refresh_status(ex.client, max_age_s=0)
         if state.world_scope() != scope or ex._preempt_epoch != epoch:
             raise Replan('室内据点作业被抢占或会话已变化')
+        if state.hp < hp or state.last_hurt_at > hurt_at:
+            raise Replan('室内据点作业中断：hurt')
         return check_home_work(state, st)
 
     return check
+
+
+def _check_home_receipt(receipt):
+    if receipt.get('dimension_changed'):
+        raise Replan('室内据点作业中断：dimension_changed') from ApiError('dimension_changed', extra=receipt)
+    if cause := receipt.get('interrupted_by') or ('stop' if receipt.get('stop_reason') == 'interrupted' else None):
+        raise Replan(f'室内据点作业中断：{cause}') from ApiError('interrupted', str(cause), {'cause': cause})
 
 
 def walk_home_cell(ex, state, cell, check, *, stair=False):
@@ -126,15 +159,15 @@ def walk_home_cell(ex, state, cell, check, *, stair=False):
     if stair:
         upper, lower = (here, cell) if here[1] >= cell[1] else (cell, here)
         if not _dry_reentry_cells(ex, upper, (lower,)):
-            raise Replan('据点矿梯实底或返程净空已变化')
+            raise HomeWorkUnavailable('据点矿梯实底或返程净空已变化')
     elif not dry_footing(ex, cell, SOLID_SUPPORT):
-        raise Replan('据点踏格实底或净空未确认')
+        raise HomeWorkUnavailable('据点踏格实底或净空未确认')
     result = ex.move_to(pos=list(foot_center(cell)), rng=0, timeout=4, retries=0, stop_on=STOP)
     yield rec('move_to', result, pos=cell, reason='home_room')
+    _check_home_receipt(result)
     st = settle_local_status(ex, state)
     check(st)
-    if (block_cell(st['pos']) != cell or result.get('interrupted_by') or result.get('dimension_changed')
-            or not dry_footing(ex, cell, SOLID_SUPPORT, allow_cover=stair)):
+    if block_cell(st['pos']) != cell or not dry_footing(ex, cell, SOLID_SUPPORT, allow_cover=stair):
         raise Replan('未抵达已确认的据点踏格')
     return st
 
@@ -145,9 +178,9 @@ def dig_home_cell(ex, state, cell, check, *, tool):
     with track_local_mutation(ex, state, cell, dimension='overworld'):
         result = ex.dig(list(cell), tool=tool, collect=False, retries=0, stop_on=STOP)
     yield rec('dig', result, pos=cell, reason='home_room')
+    _check_home_receipt(result)
     check()
-    if (result.get('interrupted_by') or result.get('dimension_changed')
-            or bare(observe_block(ex, cell, force=True).get('name')) not in _OPEN):
+    if bare(observe_block(ex, cell, force=True).get('name')) not in _OPEN:
         raise Replan('据点开凿格未确认腾空')
 
 
@@ -183,6 +216,23 @@ def pending_home_open(state, room, *, read_block=None):
         _SEALED[state] = key
         return True
     return False
+
+
+def sealed_home_at_stance(ex, state, room, st):
+    return room is not None and room.contains(st.get('pos')) and pending_home_open(
+        state, room, read_block=lambda cell: observe_block(ex, cell, force=True),
+    )
+
+
+def allow_home_work_fallback(ex, state, room, exc):
+    st = state.snapshot()
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    if (state.is_in_sealed_shelter() or shelter_at_stance(state, st) is not None
+            or sealed_home_at_stance(ex, state, room, st)):
+        raise exc
+    if state.world_scope() != scope or ex._preempt_epoch != epoch or (state.safety_intent or {}).get('severity') == 'urgent':
+        raise Replan('室内据点切换现场作业期间被抢占或会话已变化') from exc
+    card_hit('C-1337', f'放弃可选室内作业，交给原有现场检查：{exc}')
 
 
 def seal_home(ex, state, room):
@@ -319,7 +369,7 @@ def ensure_home_fixture(ex, state, room, kind, *, existing_only=False, reserve_p
         if existing_only:
             return None
         if name not in _OPEN:
-            raise Replan('室内工作站预留格已被占用，不另找临时摆放点')
+            raise HomeWorkUnavailable('室内工作站预留格已被占用，不另找临时摆放点')
         state.refresh_inventory(ex.client)
         if not state.count(kind):
             wood = 4 if kind == 'crafting_table' else 8 if kind == 'chest' else 0
@@ -344,11 +394,11 @@ def ensure_home_fixture(ex, state, room, kind, *, existing_only=False, reserve_p
             if (block_cell(check(stance)['pos']) != room.stand
                     or not dry_footing(ex, cell, SOLID_SUPPORT)
                     or not can_reach_block(ex, stance, cell, reach=STATION_EYE_REACH)):
-                raise Replan('室内预留工作站落点失去干燥实底、净空或视线')
+                raise HomeWorkUnavailable('室内预留工作站落点失去干燥实底、净空或视线')
 
         yield from place_block(ex, state, kind, cell, check_status=check_site)
     if not can_reach_block(ex, check(st if name == kind else None), cell, reach=STATION_EYE_REACH):
-        raise Replan('室内预留工作站失去交互视线')
+        raise HomeWorkUnavailable('室内预留工作站失去交互视线')
     memo_for(state).set_camp(room.entry, **{kind: cell}, chest_role='kit' if kind == 'chest' else None)
     card_hit('C-1241', f'使用室内据点固定{kind}格，不寻找野外落点')
     return cell

@@ -2745,7 +2745,10 @@ class RulePlanner:
     def brake_blocks(self, name: str, state: State, *, safety_return: bool = False) -> bool:
         now = self._clock()
         if brake_ledger.skill_cooling(name, state, now=now):
-            card_hit("C-1314", f"{name} 同因冷却生效，不因换区块或短时复查重派")
+            if name == CraftIronGear.name:
+                card_hit("C-1337", "矿道工位冷却中，跳过所有铁器配方，继续选择其他作业")
+            else:
+                card_hit("C-1314", f"{name} 同因冷却生效，不因换区块或短时复查重派")
             return True
         if brake_ledger.area_banned(name, state, now=now, safety_return=safety_return):
             card_hit("C-782", "区域禁用期内拦下同技能")

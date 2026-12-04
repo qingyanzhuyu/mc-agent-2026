@@ -17,7 +17,9 @@ from .declutter import select_junk
 from .diamond import _already_has_gear
 from .field import _slot_item, equip_item
 from .items import AIR, PLACEABLE_BLOCKS, bare
-from .mine_return import ensure_crafting_table_ready, is_in_known_mine
+from .mine_return import (
+    ensure_crafting_table_ready, is_in_known_mine, is_underground_in_mine, return_to_surface_from_mine,
+)
 from .mining_terrain import mining_name
 from .night_shelter import (
     hostile_clear, is_night_shelter_window, safe_for_night_work, safe_for_shelter_work, shelter_at_stance,
@@ -44,7 +46,7 @@ from .recipes import (
 from .registry import register
 from .shelter_work import mark_shelter_craft_path_blocked, require_shelter_worksite, shelter_crafting_table
 from .sightline import TEMP_STATION_REACH, block_cell, can_reach_block, eye_to_block_dist
-from .workstations import TEMP_STATION_PASSABLE, TempStationUnavailable, temp_station
+from .workstations import MineTableUnavailable, TEMP_STATION_PASSABLE, TempStationUnavailable, temp_station
 from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 
@@ -457,25 +459,39 @@ class CraftIronGear(_ExactGear):
                 def check_field_setup():
                     check_setup(state.refresh_status(ex.client, max_age_s=0))
 
+                reserve_planks = 6 if item == "shield" else 0
                 try:
                     crafted = yield from temp_station(
-                        ex, state, state.st, work=craft_at, reserve_planks=6 if item == "shield" else 0,
+                        ex, state, state.st, work=craft_at, reserve_planks=reserve_planks,
                         check=check_field_setup if reinforce else None,
                     )
                 except TempStationUnavailable as exc:
-                    if exc.nearby_hostile:
+                    if exc.nearby_hostile or isinstance(exc, MineTableUnavailable):
                         raise
-                    table = yield from ensure_crafting_table_ready(
-                        ex, state, existing_only=True, local_only=reinforce,
-                        check_local_setup=check_setup if reinforce else None,
-                    )
-                    if table is None:
-                        if exc.missing_supplies:
-                            if item != "iron_pickaxe":
-                                card_hit("C-1196", f"{item} 缺造台材料，挂起但允许原地补木解封")
-                            raise crafting_table_unavailable(supplies_can_wake=True) from exc
-                        raise
-                    crafted = yield from craft_at(table)
+                    # An intact night seal exits via NightShelter. Once unsealed, a
+                    # portable table with no safe local site can be used at the verified exit.
+                    if not reinforce and not exc.missing_supplies and is_underground_in_mine(ex, state):
+                        if not (yield from return_to_surface_from_mine(ex, state)):
+                            raise MineTableUnavailable("矿道内无法放台，也未确认安全返表") from exc
+                        st = state.refresh_status(ex.client, max_age_s=0)
+                        if state.world_scope() != scope or state.connection_epoch != connection or ex._preempt_epoch != epoch:
+                            raise Replan("铁器返表途中被抢占或会话变化")
+                        card_hit("C-1337", "矿道无法就地放台，沿已核验退路返表后重新准备工作台")
+                        crafted = yield from temp_station(
+                            ex, state, st, work=craft_at, reserve_planks=reserve_planks, extend=True,
+                        )
+                    else:
+                        table = yield from ensure_crafting_table_ready(
+                            ex, state, existing_only=True, local_only=reinforce,
+                            check_local_setup=check_setup if reinforce else None,
+                        )
+                        if table is None:
+                            if exc.missing_supplies:
+                                if item != "iron_pickaxe":
+                                    card_hit("C-1196", f"{item} 缺造台材料，挂起但允许原地补木解封")
+                                raise crafting_table_unavailable(supplies_can_wake=True) from exc
+                            raise
+                        crafted = yield from craft_at(table)
             else:
                 crafted = yield from craft_at()
             if reinforce:
