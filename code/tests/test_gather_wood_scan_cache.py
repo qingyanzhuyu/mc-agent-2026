@@ -7,6 +7,7 @@ from mcagent.client import ApiError
 from mcagent.loop import starter_skills
 from mcagent.loop.policy import RulePlanner
 from mcagent.loop.starter_skills import GatherWood, reset_world_memo
+from mcagent.loop.wood_canopy import CanopyLogRouteBlocked
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import base
 from mcagent.skills.base import failure
@@ -109,6 +110,47 @@ class GatherWoodScanCacheTests(unittest.TestCase):
             ("find_blocks", 32), ("move_to", a), ("move_to", b),
             ("find_blocks", 64), ("move_to", c), ("move_to", d), ("move_to", e),
         ])
+
+    def test_two_path_misses_stop_wood_on_canopy_or_high_perch(self):
+        near, first, second, third = [(x, 73, 0) for x in (2, 6, 9, 12)]
+        for support, terrain, blocked in (
+            ("jungle_log", {}, CanopyLogRouteBlocked),
+            ("grass_block", {(0, 71, 0): "dirt", (0, 73, 1): "jungle_leaves",
+                             (0, 74, 1): "jungle_leaves", (-1, 73, 0): "jungle_leaves",
+                             (0, 73, -1): "grass_block"}, EnvBlocked),
+            ("stone", {(0, 69, 0): "grass_block"}, EnvBlocked),
+        ):
+            with self.subTest(support=support):
+                world = WoodWorld([near, first, second, third], failed_moves=[first, second, third])
+                world.st["pos"][1] = 73
+                world.blocks.update({(0, 72, 0): support, **terrain})
+                ex, state = world.session()
+
+                with self.assertRaises(blocked) as caught:
+                    drive(GatherWood(count=2), ex, state)
+
+                self.assertEqual(failure(caught.exception.__cause__)[0], "path_not_found")
+                self.assertEqual(state.count("oak_log"), 1)
+                self.assertEqual([(op, tuple(args["pos"])) for op, args in world.calls
+                                  if op in {"dig", "move_to"}],
+                                 [("dig", near), ("move_to", first), ("move_to", second)])
+                self.assertIn(third, world.blocks)
+
+    def test_dry_open_exit_at_the_same_altitude_keeps_third_wood_route(self):
+        first, second, third = [(x, 73, 0) for x in (6, 9, 12)]
+        world = WoodWorld([first, second, third], failed_moves=[first, second])
+        world.st["pos"][1] = 73
+        world.blocks.update({
+            (0, 71, 0): "dirt", (0, 72, 0): "grass_block", (1, 72, 0): "grass_block",
+            (0, 73, 1): "jungle_leaves", (-1, 73, 0): "jungle_leaves",
+        })
+        ex, state = world.session()
+
+        drive(GatherWood(count=1), ex, state)
+
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"],
+                         [first, second, third])
+        self.assertEqual(state.count("oak_log"), 1)
 
     def test_stationary_path_misses_climb_supported_step_before_retrying_tree(self):
         first, second = (-5, 108, 0), (-9, 108, 0)

@@ -8,6 +8,12 @@ import time
 from weakref import WeakKeyDictionary
 
 from ..runtime import EnvBlocked, State
+from ..skills.canopy_escape import canopy_candidate
+from ..skills.items import bare, is_safe_solid_floor
+from ..skills.nav_control import _full
+from ..skills.sightline import block_cell
+from ..skills.terrain_scan import terrain_blocks
+from ..skills.world_memo import is_tree_support
 
 _RETRY_S = 120.0
 Point = tuple[float, float, float]
@@ -64,8 +70,8 @@ def remember_stall(state: State, origin: Point, target: Cell, landing: Point) ->
 class CanopyLogRouteBlocked(EnvBlocked):
     def __init__(self, state: State, origin: Point) -> None:
         super().__init__(
-            "同一树冠内两个树簇寻路卡停或超时，交给 scout_island 安全下树",
-            missing_predicate="reachable_log_route", searched_volume="同冠两个原木簇与近场恢复路线",
+            "同一树冠内两次原木寻路受阻，交给 scout_island 安全下树",
+            missing_predicate="reachable_log_route", searched_volume="同冠原木候选与近场恢复路线",
             wake_on="cooldown", retry_after_s=_RETRY_S,
         )
         self.scope = state.world_scope()
@@ -73,3 +79,31 @@ class CanopyLogRouteBlocked(EnvBlocked):
 
     def landed_outside(self, state: State, status: dict) -> bool:
         return state.world_scope() == self.scope and dry_landed(status) and not same_canopy(self.origin, status["pos"])
+
+
+def block_after_path_misses(ex, state: State, status: dict) -> EnvBlocked | None:
+    """Keep disconnected tree stances out of the remaining wood route search."""
+    if state.world_scope()[0] != "overworld":
+        return None
+    high_perch = False
+    if dry_landed(status):
+        x, y, z = block_cell(status["pos"])
+        column = [(x, y - d, z) for d in range(1, 7)]
+        blocks = terrain_blocks(ex.client, column, dimension="overworld", force=True, opaque=False,
+                                reason="补木连续无路后核对脚下树冠与高度")
+        floor, below, deeper, *lower = (bare(blocks.get(p, {}).get("name")) for p in column)
+        if is_tree_support(floor):
+            return CanopyLogRouteBlocked(state, tuple(status["pos"]))
+        air = ("air", "cave_air")
+        if _full(floor) and is_safe_solid_floor(floor) and below in air and deeper in air:
+            # Require an observed lower surface, not just missing/empty voxels below the tread.
+            ground = next((name for name in lower if name not in air), "")
+            high_perch = _full(ground) and is_safe_solid_floor(ground)
+    # The incident was on grass, but adjacent leaves closed off the local exits.
+    if high_perch or canopy_candidate(ex, state, status):
+        return EnvBlocked(
+            "树冠围困或高离地站位连续两次找不到原木路线，停止远端寻路",
+            missing_predicate="reachable_log_route", searched_volume="同格两次寻路及邻近地形",
+            wake_on="cell_or_inventory_changed",
+        )
+    return None
