@@ -892,6 +892,8 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
                  excavate=True, check=None, reserve_planks=0, ensure_space=None, hand_stone=False,
                  excavation_tool=None, reserve_inputs=()):
     """Run ``work(cell)`` in reach, reclaiming only blocks owned by this invocation."""
+    from .night_shelter import DEEP_MINE_NO_FOOD_MINE_FLOOR, deep_sealed_mine
+
     if kind != "crafting_table" and kind not in _SMELTING_STATIONS:
         raise ValueError(f"不支持的临时工位：{kind}")
     allowed = available or (lambda _: True)
@@ -906,6 +908,9 @@ def temp_station(ex, state, st, kind="crafting_table", *, work, reuse=True, avai
             raise Replan("临时工位被安全调度抢占或会话变化")
         if state.hp < health or state.last_hurt_at > hurt_at:
             raise Replan("临时工位受到伤害，交还安全调度") from ApiError("interrupted", "hurt", {"cause": "hurt"})
+        food = now.get("food", 20)
+        if type(food) in (int, float) and food < DEEP_MINE_NO_FOOD_MINE_FLOOR and deep_sealed_mine(state, now):
+            raise Replan("封口矿道饱食不足八，只可使用现有工位，不设置或回收临时工位")
         require_temp_station_clear(now)
         if check is not None:
             check()

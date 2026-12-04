@@ -15,6 +15,7 @@ from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
 from .mine_shelter import KIND as MINE_SHELTER, check_mine_seals, mine_work_safe, mine_work_scope
 from .night_furnace import local_iron_furnaces
 from .night_shelter import (
+    DEEP_MINE_NO_FOOD_MINE_FLOOR, DEEP_MINE_WORK_MIN_FOOD,
     _HARD_DIG_BLOCKS, _SOFT_DIG_BLOCKS, _WORK_CREEPER_RADIUS, _box_shell, _box_solid,
     _can_dig_cell, _is_solid_stable, hostile_clear, is_night_shelter_window, safe_for_shelter_work,
     shelter_at_stance, shelter_hazard, shelter_static_allowed, shelter_work_blocker, should_open_shelter,
@@ -458,9 +459,11 @@ def require_shelter_worksite(ex, state, *, mining_site=None, excavating=False):
             raise Replan("避难所出现需立即撤离的险情")
         raise Replan("避难所已到黎明出洞时段")
     if info.get("kind") == MINE_SHELTER:
-        if (mining_site is not None or excavating or not mine_work_safe(state, st, info)
+        if (mining_site is not None or excavating or not mine_work_safe(state, st, info, in_place=True)
                 or not check_mine_seals(ex, state, info)):
             raise Replan("矿道的就地工位或封口未通过复核")
+        if st["food"] < DEEP_MINE_WORK_MIN_FOOD:
+            card_hit("C-1023", "深层矿道无粮，复核封口后放行原地炉台作业")
         return st, info
     if not is_night_shelter_window(st):
         raise Replan("避难所已到黎明出洞时段")
@@ -1051,7 +1054,7 @@ class SmeltShelterIron(Skill):
         st = state.snapshot()
         info = shelter_at_stance(state, st)
         if not info or not (
-            mine_work_safe(state, st, info)
+            mine_work_safe(state, st, info, in_place=True)
             if info.get("kind") == MINE_SHELTER else shelter_static_allowed(state, st, info)
         ):
             return "仅在安全的封闭避难所内冶炼"
@@ -1059,7 +1062,9 @@ class SmeltShelterIron(Skill):
             return ""
         mine = info.get("kind") == MINE_SHELTER
         if state.count("raw_iron") and (
-            _can_load(state, info, _IRON_STATIONS, can_place=_can_place_station(info))
+            _can_load(state, info, _IRON_STATIONS, can_place=(
+                _can_place_station(info) and (not mine or st["food"] >= DEEP_MINE_NO_FOOD_MINE_FLOOR)
+            ))
             or (mine and _known_mine_furnaces(state, st, info))
         ):
             return ""
