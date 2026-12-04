@@ -22,6 +22,67 @@ class Tier1StructuralRetryTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]))
 
+    def test_window_error_is_a_single_failed_placement_step(self):
+        cell = (2, 64, 0)
+        world = GridWorld(blocks=_floor(0), items={"cobblestone": 1})
+        ex, state = world.session()
+        results = []
+
+        def flow():
+            results.append((yield from _place_structural(
+                ex, state, cell, "cobblestone", memo=memo_for(state), dim="overworld",
+            )))
+
+        with patch.object(world, "place", side_effect=ApiError("use_window_api")):
+            steps = drive(flow(), ex)
+        self.assertEqual(results, [False])
+        self.assertEqual(ex.acts, ["place"])
+        self.assertEqual([(step["op"], step["error_code"]) for step in steps], [("place", "use_window_api")])
+        self.assertNotIn(cell, world.blocks)
+
+    def test_window_error_on_first_trial_uses_another_cell_and_finishes(self):
+        world = _ExitWorld()
+        ex, state = world.session()
+        place = world.place
+        rejected = []
+
+        def open_window_once(item, pos=None, *, stop_on=None):
+            if not rejected:
+                rejected.append(pos)
+                raise ApiError("use_window_api")
+            return place(item, pos, stop_on=stop_on)
+
+        skill = BuildSpawnShelter()
+        with patch.object(world, "place", side_effect=open_window_once):
+            steps = drive(skill, ex, state)
+        placements = [step for step in steps if step["op"] == "place"]
+        self.assertEqual([step["pos"] for step in placements if step.get("error_code") == "use_window_api"], rejected)
+        self.assertEqual(placements[0]["pos"], rejected[0])
+        self.assertNotEqual(placements[1]["pos"], rejected[0])
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_persistent_window_error_in_shell_preserves_work_and_pauses_resume(self):
+        cell = (2, 64, 1)
+        world = _ExitWorld()
+        ex, state = world.session()
+        place = world.place
+
+        def open_window_at_gap(item, pos=None, *, stop_on=None):
+            if tuple(pos) == cell:
+                raise ApiError("use_window_api")
+            return place(item, pos, stop_on=stop_on)
+
+        with patch.object(world, "place", side_effect=open_window_at_gap):
+            with self.assertRaises(EnvBlocked) as raised:
+                drive(BuildSpawnShelter(), ex, state)
+        self.assertEqual(raised.exception.missing_predicate, "shelter_resume_route")
+        memo = memo_for(state)
+        work, = memo.shelter_works(dimension="overworld", server=None)
+        self.assertNotIn(cell, work.confirmed)
+        self.assertEqual(len(work.confirmed), 54)
+        self.assertIsNone(memo.get_camp(dimension="overworld"))
+        self.assertFalse(BuildSpawnShelter().can_start(state))
+
     def test_new_build_keeps_partial_wall_and_trims_actual_terrain(self):
         wall = {(0, 64, 2): "cobblestone", (1, 64, 2): "cobbled_deepslate"}
         interior_bump = (0, 64, -1)
@@ -220,6 +281,28 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
         with self.assertRaises(Replan) as raised:
             drive(BuildSpawnShelter(), ex, state)
         self.assertNotIsInstance(raised.exception, EnvBlocked)
+
+    def test_window_errors_reject_unusable_trial_site_until_cooldown_expires(self):
+        world = GridWorld(pos=(10.5, 64, 0.5), blocks=_floor(10), items={"cobblestone": 64})
+        ex, state = self.session(world, daytime=True)
+        with patch.object(world, "place", side_effect=ApiError("use_window_api")) as place:
+            with self.assertRaisesRegex(EnvBlocked, "多个避难所地基") as raised:
+                drive(BuildSpawnShelter(), ex, state)
+            self.assertEqual(raised.exception.wake_on, "cooldown")
+            self.assertGreater(place.call_count, 1)
+        self.assertIsNone(memo_for(state).get_camp(dimension="overworld"))
+        self.assertFalse(BuildSpawnShelter().can_start(state))
+
+        # The search pause has expired, but a fresh scan must still exclude this trial site.
+        self.now += 60
+        with self.assertRaisesRegex(EnvBlocked, "多个避难所地基"):
+            drive(BuildSpawnShelter(), ex, state)
+        self.assertEqual(world.calls, [])
+
+        self.now += 60
+        skill = BuildSpawnShelter()
+        drive(skill, ex, state)
+        self.assertEqual(skill.verify_done(state), "")
 
     def test_exhausted_scan_holds_dispatch_and_direct_run_until_sixty_seconds(self):
         world = _ShelterRouteWorld(blocks=_floor(10), items={"cobblestone": 64})

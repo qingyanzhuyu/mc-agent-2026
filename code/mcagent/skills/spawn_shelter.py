@@ -70,7 +70,9 @@ _RETURN_RADIUS, _RETURN_MAX_RISE, _RETURN_HURT_S = 16.0, 3, 15.0
 _WORK_PAUSE_S, _ROUTE_RECHECK_S = 60.0, 10.0
 _MIN_SHELTER_Y = 55
 _UNREACHABLE_MOVES = {"timeout", "read_timeout", "stalled", "path_not_found"}
-_LOCAL_CELL_FAILURES = _UNREACHABLE_MOVES | {"place_failed", "blocked_by_self", "occupied", "no_support"}
+_LOCAL_CELL_FAILURES = _UNREACHABLE_MOVES | {
+    "place_failed", "blocked_by_self", "occupied", "no_support", "use_window_api",
+}
 _SITE_MOVE_FAILURES = MOVE_FAILURES
 _SITE_MOVE_TIMEOUT_S = 12.0
 _SITE_RETRY_S = 120.0
@@ -87,7 +89,14 @@ _NO_COLLECT_COVER = frozenset({
     "leaf_litter", "short_grass", "tall_grass", "short_dry_grass", "tall_dry_grass",
     "fern", "large_fern",
 })
-_SiteFailure = tuple[float, Cell, Point3]
+
+
+@dataclass(frozen=True)
+class _SiteFailure:
+    retry_at: float
+    center: Cell
+    origin: Point3
+    window_opened: bool = False
 
 
 class _ShelterSiteUnreachable(Replan):
@@ -95,7 +104,7 @@ class _ShelterSiteUnreachable(Replan):
 
 
 class _ShelterSiteApproachBlocked(_ShelterSiteUnreachable):
-    """The site could not be reached for its first trial placement."""
+    """The site could not be reached or used for a first trial placement."""
 
 
 @dataclass(frozen=True)
@@ -108,6 +117,7 @@ class _SiteSearchPause:
 @dataclass
 class _SiteMoves:
     consecutive_failures: int = 0
+    window_place_failed: bool = False
 
 
 def _cell_failure_code(exc: Replan) -> str:
@@ -144,10 +154,23 @@ def _pause_site_search(state: "State", scope: tuple, departure: Point3, failed_s
     now = monotonic()
     # An expiring center provides new evidence; wake once rather than waiting out a longer pause.
     expires_at = min(
-        (until for until, _, start in failed_sites if until > now and math.dist(start, departure) < _SITE_RETRY_DIST),
+        (site.retry_at for site in failed_sites
+         if site.retry_at > now and math.dist(site.origin, departure) < _SITE_RETRY_DIST),
         default=math.inf,
     )
     state._shelter_site_search_pause = _SiteSearchPause(scope, departure, min(now + _SITE_SEARCH_PAUSE_S, expires_at))
+
+
+def _trial_site_blocked(failed_sites: list[_SiteFailure], excluded: set[Cell]) -> EnvBlocked | None:
+    now = monotonic()
+    delay = min((site.retry_at - now for site in failed_sites
+                 if site.window_opened and site.center in excluded and site.retry_at > now), default=None)
+    if delay is None:
+        return None
+    return EnvBlocked(
+        _SITE_SEARCH_FAILED, missing_predicate="shelter_trial_placement",
+        searched_volume="出生点外缘环带", wake_on="cooldown", retry_after_s=min(delay, _SITE_SEARCH_PAUSE_S),
+    )
 
 
 def _terrain_scan_paused(state: "State", st: Mapping[str, Any]) -> bool:
@@ -371,7 +394,7 @@ def _approach_site(ex: "Executor", state: "State", st: dict, scope: tuple, cente
         if _dry_grounded(after) and block_cell(after.get("pos")) == stand and confirm_shelter_stance(ex, stand):
             return after
         code = "no_safe_landing"
-    _site_failure_log(state, scope).append((monotonic() + _SITE_RETRY_S, center, origin))
+    _site_failure_log(state, scope).append(_SiteFailure(monotonic() + _SITE_RETRY_S, center, origin))
     yield rec("shelter_approach_blocked", pos=dest, center=list(center), error_code=code)
     raise _ShelterSiteApproachBlocked("未能到达已观察到的避难所施工站位")
 
@@ -611,6 +634,12 @@ def _place_structural(
             raise
         if code == "blocked_by_self":
             card_hit("C-248", "放置阶段再次重叠，保留已放块，仅记当前施工格失败")
+        elif code == "use_window_api":
+            if moves is not None:
+                moves.window_place_failed = True
+            card_hit("C-1056", "施工格放置误开界面，交回建造流程跳过该格")
+            if check is not None:
+                return False  # Guarded place_block already yielded the failed action.
         yield rec("place", item=item, pos=list(cell), error_code=code)
         return False
 
@@ -855,7 +884,11 @@ def _repair_shell_cell(moves, st, cell, before, remember):
     except Replan as exc:
         if not local_failure(exc, _LOCAL_CELL_FAILURES | {"out_of_reach", "dig_unconfirmed"}):
             raise
-        yield rec("shelter_repair_blocked", pos=list(cell), error_code=failure(exc)[0])
+        code = failure(exc)[0]
+        if code == "use_window_api":
+            card_hit("C-1056", "续建放置误开界面，按原有逻辑尝试其它站位")
+        else:
+            yield rec("shelter_repair_blocked", pos=list(cell), error_code=code)
         yield from moves.ground()
         return False
     remember(cell, observed)  # Also record an already-filled cell discovered by the precheck.
@@ -1040,19 +1073,24 @@ class BuildSpawnShelter(Skill):
             st = state.snapshot()
             check(st)
             now, origin = monotonic(), feet_pos(st)
-            failed_sites[:] = [row for row in failed_sites if row[0] > now]
-            blocked = {center for _, center, start in failed_sites if math.dist(start, origin) < _SITE_RETRY_DIST}
+            failed_sites[:] = [row for row in failed_sites if row.retry_at > now]
+            blocked = {row.center for row in failed_sites if math.dist(row.origin, origin) < _SITE_RETRY_DIST}
+            unavailable = excluded | blocked
             try:
                 if self.near_complete_only:
                     raise Replan("近完工续建不允许重新选址")
                 self.started_new_tier1 = True
-                site = select_shelter_site(ex, state, dim, excluded=excluded | blocked)
+                site = select_shelter_site(ex, state, dim, excluded=unavailable)
             except EnvBlocked as exc:
                 flat_site_miss = exc.missing_predicate == "shelter_flat_site" and str(exc) == _NO_SITE
                 if isinstance(exc, ShelterTerrainBlocked):
                     check(state.snapshot())
                     state._shelter_terrain_pause = _SiteSearchPause(scope, exc.origin, monotonic() + exc.retry_after_s)
                     card_hit("C-499", "已加载地形无可用地基，暂缓同区重扫")
+                elif flat_site_miss and (trial_block := _trial_site_blocked(failed_sites, unavailable)):
+                    check(state.refresh_status(ex.client, max_age_s=0))
+                    _pause_site_search(state, scope, departure, failed_sites)
+                    raise trial_block from exc
                 elif blocked or pause is not None:
                     check(state.refresh_status(ex.client, max_age_s=0))
                     _pause_site_search(state, scope, departure, failed_sites)
@@ -1092,10 +1130,13 @@ class BuildSpawnShelter(Skill):
                 if result is not None:
                     return result
             excluded.add(center)
-        if approach_failures == attempts:
+        trial_block = _trial_site_blocked(failed_sites, excluded | blocked)
+        if approach_failures == attempts or trial_block is not None:
             check(state.snapshot())
             _pause_site_search(state, scope, departure, failed_sites)
             card_hit("C-264", "本轮地基均无法接近试放，同接近区域暂挂")
+        if trial_block is not None:
+            raise trial_block
         if pause is not None or failed_sites:
             raise Replan(_SITE_SEARCH_FAILED)
         raise EnvBlocked(
@@ -1166,12 +1207,20 @@ class BuildSpawnShelter(Skill):
             if (yield from place(ex, state, probe_cell, blk, memo=memo, dim=dim, probe=True, confirm=register_trial)):
                 break
         else:
+            if moves.window_place_failed:
+                _site_failure_log(state, scope).append(
+                    _SiteFailure(monotonic() + _SITE_RETRY_S, center, feet_pos(st), window_opened=True),
+                )
+                card_hit("C-1056", "试放误开界面且无其它试放成功，该地基短期避让")
+                raise _ShelterSiteApproachBlocked("此地基无可用试放格")
             return None
 
         try:
             yield from self._level_foundation(ex, state, memo, dim, scope, work, repair, site, clear, place)
-            return (yield from self._build_shell(ex, state, memo, dim, scope, bp, work, repair, passage,
-                                                 door, bypass_passage, clear, place))
+            return (yield from self._build_shell(
+                ex, state, memo, dim, scope, bp, work, repair, passage, door, bypass_passage,
+                clear, place, placement_moves=moves,
+            ))
         except Replan as exc:
             if not self._local_work_block(exc):
                 raise
@@ -1255,7 +1304,8 @@ class BuildSpawnShelter(Skill):
 
         return remember
 
-    def _build_shell(self, ex, state, memo, dim, scope, bp, work, moves, passage, door, bypass_passage, clear, place):
+    def _build_shell(self, ex, state, memo, dim, scope, bp, work, moves, passage, door, bypass_passage,
+                     clear, place, *, placement_moves):
         inner, threshold, _ = passage
         check = moves.check
         walk = partial(_walk_exit_cell, ex, state, check=check)
@@ -1280,10 +1330,14 @@ class BuildSpawnShelter(Skill):
             yield from _cross_open_door(ex, state, passage[::-1], installed_door, check=check)
 
         remember = self._shell_recorder(state, memo, dim, scope, work, check)
+        placement_moves.window_place_failed = False
         for cell in shell_order(bp):
             if cell not in work.confirmed and (blk := _pick_blast_block(ex, state)) is not None:
                 yield from place(ex, state, cell, blk, memo=memo, dim=dim, confirm=remember)
         if len(work.confirmed) != _SHELL_SIZE:
+            if placement_moves.window_place_failed:
+                card_hit("C-1056", "墙顶其余格已尝试，保留进度并暂挂未完成原址")
+                raise ShelterWorkBlocked("shell_placement_opened_window")
             raise Replan(f"避难所未完成：仅确认 {len(work.confirmed)}/{_SHELL_SIZE} 个墙体与屋顶格")
         return (yield from self._finish_tier1_site(
             ex, state, memo, dim, scope, work, moves, passage, installed_door, clear, place, resumed=False,
