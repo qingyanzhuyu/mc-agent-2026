@@ -192,7 +192,6 @@ from .objective_opportunities import (
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
 from .pick_restore import iron_pick_restore_needed
 from .post_diamond import choose_post_diamond_preparation, obsidian_work_evidence, post_diamond_field_ready
-from .side_goal_prep import DYNAMIC_SUPPLY_SKILLS
 from .reserve import ReservationBook, bind_reservation_book
 from .routine_explore import ROUTINE_EXPLORE_WAKE, RoutineExploreBudget
 from .shelter_yield import DayShelterYield, record_shelter_yield
@@ -712,7 +711,6 @@ def _goal_uses_skill(goal: GoalSpec, skill_name: str) -> bool:
     return (
         goal.skill == skill_name
         or (goal.id == "form_obsidian" and skill_name == SmeltIron.name)  # Cast-kit iron supply.
-        or (skill_name in DYNAMIC_SUPPLY_SKILLS.get(goal.id, ()) and bool(goal.prereq_items))
         or any(fallback == skill_name for _, fallback, _ in goal.gather_fallbacks)
     )
 
@@ -3125,7 +3123,7 @@ class RulePlanner:
 
         return None, "", eff_args
 
-    def expand_objective_skill(self, state: State, *,
+    def expand_objective_skill(self, state: State, *, record_env_miss: bool = False,
                                rebuild_goal: Optional[str] = None) -> tuple[Optional[Skill], str]:
         """针对 `target_goal` 展开下一个可启动技能；无法展开时返回 `(None, 明确原因)`。"""
         self._last_selected_goal_id = None
@@ -3155,7 +3153,8 @@ class RulePlanner:
                     self._last_selected_goal_id = goal.id
                     return stored, f"从附近箱子补齐 {goal.id} 的前置物资"
         opportunity_reasons: list[tuple[str, str]] = []
-        ranked = self._rank(state, opportunity_reasons=opportunity_reasons, rebuild_goal=rebuild_goal)
+        ranked = self._rank(state, opportunity_reasons=opportunity_reasons, record_env_miss=record_env_miss,
+                            rebuild_goal=rebuild_goal)
         if not ranked:
             if opportunity_reasons:
                 return None, "；".join(reason for _, reason in opportunity_reasons[:3])
@@ -4354,7 +4353,7 @@ class RulePlanner:
                   )
         if urgent is not None:
             return replace(urgent, objective_deferred=True) if urgent.skill is None else urgent
-        inst, reason = self.expand_objective_skill(state)
+        inst, reason = self.expand_objective_skill(state, record_env_miss=True)
         if inst is not None:
             if side_trip and self._last_selected_goal_id and (shelter := shelter_at_stance(state, state.st)) is not None:
                 step = self.ledger_map[self._last_selected_goal_id]
@@ -4456,6 +4455,7 @@ class RulePlanner:
         self, state: State, *, ignore_mainline_suspensions: bool = False,
         opportunity_reasons: Optional[list[tuple[str, str]]] = None,
         probe_first_iron: bool = False,
+        record_env_miss: bool = False,
         rebuild_goal: Optional[str] = None,
     ) -> list[GoalPlanStep]:
         self._extract_pos(state)
@@ -4501,6 +4501,7 @@ class RulePlanner:
                     return True
                 if miss := chain_opportunity_reason(
                     chain, state, status, memo, completed_advs=self.completed_advancements,
+                    record_env_miss=record_env_miss,
                 ):
                     card_hit("C-314", f"规则战术跳过 {miss[1]}")
                     opportunity_reasons.append(miss)
@@ -5725,8 +5726,6 @@ class RulePlanner:
         if self._last_selected_goal_id == FULL_DIAMOND_ARMOR:
             card_hit("C-475", f"全套钻甲阶段派发 {skill.name} {skill.args}")
         goal_id = for_goal_id or self._last_selected_goal_id
-        if for_goal_id and skill.name in DYNAMIC_SUPPLY_SKILLS.get(for_goal_id, ()):
-            card_hit("C-1254", f"{for_goal_id} 派发备料步骤 {skill.name}")
         if goal_id == "iron_tools" and skill.name == "craft_gear" and skill.args.get("item") == "crafting_table":
             card_hit("C-789", "铁镐缺可达工作台，派 craft_gear 就地合台")
         if reason.startswith(("定向目标 ", "重建核心装备：")):
@@ -5741,7 +5740,7 @@ class RulePlanner:
         iron_rush = self.first_iron_rush(state)
         iron_cooling = not iron_rush and self._first_iron_phase(state) and self._first_iron_cooldown(state) is not None
         opportunity_reasons: list[tuple[str, str]] = []
-        ranked = self._rank(state, opportunity_reasons=opportunity_reasons)
+        ranked = self._rank(state, opportunity_reasons=opportunity_reasons, record_env_miss=True)
         explore_reason = ""
         sleep_wait_reason = ""
         if not ranked:

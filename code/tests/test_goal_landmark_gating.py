@@ -280,11 +280,12 @@ class OminousBottleOpportunityTests(unittest.TestCase):
             with self.subTest(goal=goal.id):
                 objective, errors = resolve_objective(
                     {"goal_id": goal.id}, self.state, ledger=self.ledger, completed_advs=self.completed,
+                    record_env_miss=True,
                 )
                 self.assertEqual(objective is not None, available, errors)
                 planner = RulePlanner(ledger=self.ledger, target_goal=goal.id)
                 planner.completed_advancements.update(self.completed)
-                skill, reason = planner.expand_objective_skill(self.state)
+                skill, reason = planner.expand_objective_skill(self.state, record_env_miss=True)
                 self.assertEqual(skill.name if skill else None, "sweep_outpost_captain" if available else None, reason)
                 self.assertEqual(planner.blocked_targets(self.state, goal.id), {})
                 if not available:

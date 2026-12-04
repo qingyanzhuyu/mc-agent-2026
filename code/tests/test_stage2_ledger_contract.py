@@ -154,8 +154,7 @@ class Stage2LedgerContractTests(unittest.TestCase):
     def test_ghast_prepares_before_nether_when_geode_is_near_the_mine(self):
         prep, nether, ghast = (GOAL_MAP[gid] for gid in ("prep_spyglass", "enter_the_nether", "spyglass_at_ghast"))
         state = State()
-        state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1},
-                                       {"name": "copper_ingot", "count": 2}]})
+        state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1}]})
         memo_for(state).record_landmark("amethyst_geode", (64, -4, 0))
 
         def next_step(x, y):

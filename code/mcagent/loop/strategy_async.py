@@ -453,6 +453,7 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
                 side_trip_timeouts=orch.side_trip_timeouts,
                 source="llm", now=now,
                 check_night_risk=bool(revalidated_for),
+                record_env_miss=True,
             )
         if validated is None:
             orch.emit_objective_telemetry(

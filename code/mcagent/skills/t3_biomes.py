@@ -938,8 +938,6 @@ class SpyglassObserve(_BiomeSkill):
                 raise crafting_table_unavailable(supplies_can_wake=True)
             yield from craft_recipe(ex, state, "spyglass", table_pos=table)
             card_hit("C-670", "制成望远镜并确认入包")
-            if target == "prepare":
-                card_hit("C-1254", "完成铜锭和紫水晶备料并制成望远镜")
             st = state.refresh_status(ex.client, max_age_s=0)
         if target == "prepare":
             self._done = True

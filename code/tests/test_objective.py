@@ -48,10 +48,11 @@ class ObjectiveRankingTests(unittest.TestCase):
                     self.assertEqual(candidate.est_remaining_cost_s, cost)
                     self.assertAlmostEqual(candidate.marginal_roi, goal.score * exp(-cost / 600) / cost)
 
-    def test_enchant_reports_missing_tech_steps(self):
+    def test_enchant_and_bookshelf_report_missing_tech_steps(self):
         state = _state(lapis_lazuli=1)
         for goal_id, parents in (
             ("enchant_item", ("mine_diamond",)),
+            ("read_power_of_chiseled_bookshelf", ("enter_the_nether",)),
         ):
             goal = GOAL_MAP[goal_id]
             ledger = {gid: GOAL_MAP[gid] for gid in (goal_id, *parents)}

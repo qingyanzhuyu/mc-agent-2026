@@ -187,7 +187,6 @@ _ROADSIDE_OPPORTUNITY_ENTITIES: tuple[str, ...] = (
     "zombie_villager",
     "villager",
     "sheep",
-    "cow",
     "pillager",
     "allay",
     "breeze",
