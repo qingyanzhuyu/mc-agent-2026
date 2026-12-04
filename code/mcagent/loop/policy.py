@@ -142,7 +142,7 @@ from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_go
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, REINFORCE_IRON_ARMOR, SMALL_GOALS,
     POST_IRON_CORE_GOALS, diamond_milestone_reached, underground_side_work,
-    diamond_departure_supply,
+    diamond_departure_supply, golem_opportunity_ready,
     diamond_push_ready, diamond_survival_ready, iron_armor_earned, iron_armor_upgrade, is_protection_upgrade,
     next_core_gear_upgrade,
 )
@@ -3412,6 +3412,9 @@ class RulePlanner:
             deferred.discard("sleep_in_bed")
         if portal_frame_supplied(state):
             deferred.discard("enter_the_nether")  # A looted frame and igniter do not require a first pick.
+        if "summon_iron_golem" in deferred and golem_opportunity_ready(state, self.completed_advancements):
+            deferred.remove("summon_iron_golem")
+            card_hit("C-644", "已有钻石证据且材料齐备，首镐门不拦铁傀儡")
         return deferred
 
     def _has_first_iron(self, state: State) -> bool:

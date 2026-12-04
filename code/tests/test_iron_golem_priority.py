@@ -4,6 +4,7 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.engine import _roadside_structure_blocks
 from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
+from mcagent.loop.night_mine_work import mine_supply_candidates
 from mcagent.loop.policy import RulePlanner
 from mcagent.planner.objective import collect_objective_candidates, validate_objective
 from mcagent.runtime import Replan
@@ -32,11 +33,11 @@ class IronGolemPriorityTests(unittest.TestCase):
         world.st['is_day'] = True
         return world
 
-    def _check_before_nether(self, state, completed):
-        ranked = rank_actionable_goals(state, _LEDGER, completed_advs=completed)
+    def _check_before_nether(self, state, completed, *, ledger=_LEDGER):
+        ranked = rank_actionable_goals(state, ledger, completed_advs=completed)
         self.assertEqual([step.root_goal.id for step in ranked[:2]], [_GOLEM, _NETHER])
         self.assertEqual([step.id for step in ranked[0].chain], [_GOLEM])
-        candidates, suspended = collect_objective_candidates(state, ledger=_LEDGER, completed_advs=completed)
+        candidates, suspended = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
         self.assertEqual(candidates[0].goal_id, _GOLEM)
         self.assertTrue(candidates[0].prereqs_met)
         self.assertIn(_NETHER, {candidate.goal_id for candidate in suspended})
@@ -49,6 +50,33 @@ class IronGolemPriorityTests(unittest.TestCase):
             with self.subTest(gear=gear):
                 _, state = self._world(carved_pumpkin=1, **gear).session()
                 self._check_before_nether(state, _DONE | advancement)
+
+    def test_runtime_diamond_advancement_is_enough_without_a_diamond_in_bag(self):
+        _, state = self._world(iron_ingot=36, carved_pumpkin=1).session()
+        state.completed_advancements.add(_DIAMOND)
+        self._check_before_nether(state, _DONE, ledger=(GOAL_MAP[_GOLEM], GOAL_MAP[_NETHER]))
+
+    def test_funded_golem_still_precedes_ready_portal_cast(self):
+        _, state = self._world(iron_ingot=36, carved_pumpkin=1, obsidian=0,
+                               water_bucket=1, lava_bucket=1).session()
+        completed = _DONE | {_DIAMOND}
+        ranked = rank_actionable_goals(state, _LEDGER, completed_advs=completed)
+        self.assertEqual([step.step_goal.id for step in ranked[:2]], [_GOLEM, _NETHER])
+
+    def test_diamond_gear_allows_funded_golem_through_first_iron_gate(self):
+        _, state = self._world(iron_block=4, carved_pumpkin=1, diamond_sword=1,
+                               iron_pickaxe=0, stone_pickaxe=1).session()
+        rules = RulePlanner(gate_first_iron=True, gate_campaign_tiers=True)
+        self.assertTrue(rules.first_iron_rush(state))
+        self.assertNotIn(_GOLEM, rules.first_iron_exclusions(state))
+        self.assertIn(_GOLEM, {step.step_goal.id for step in rules._rank(state)})
+
+    def test_night_mine_does_not_request_iron_for_unfunded_golem(self):
+        _, state = self._world(iron_ingot=20, pumpkin=1, shears=1).session()
+        rules = RulePlanner(ledger=_LEDGER)
+        rules.completed_advancements.update(_DONE | {_DIAMOND})
+        jobs = list(mine_supply_candidates(rules, state, {'kind': 'mine_shelter'}))
+        self.assertNotIn(_GOLEM, {goal for goal, _, _ in jobs})
 
     def test_known_pumpkin_discovered_on_radar_then_harvested(self):
         world = self._world(iron_block=4, shears=1)
@@ -105,6 +133,23 @@ class IronGolemBuildTests(unittest.TestCase):
         arms = {tuple(args['pos']) for _, args in actions[6:8]}
         self.assertIn(arms, ({(x - 1, y + 1, z), (x + 1, y + 1, z)},
                              {(x, y + 1, z - 1), (x, y + 1, z + 1)}))
+
+    def test_interrupted_pumpkin_placement_does_not_start_carving(self):
+        class InterruptedPlacement(OverworldTestWorld):
+            def place(self, item, pos=None, *, stop_on=None):
+                if item == 'pumpkin' and stop_on == ('hurt', 'death'):
+                    return {'interrupted_by': 'hurt'}
+                return super().place(item, pos=pos, stop_on=stop_on)
+
+        world = InterruptedPlacement(blocks=_flat_floor(), items={
+            'iron_block': 4, 'pumpkin': 1, 'shears': 1, 'stone_pickaxe': 1,
+        })
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, '放置中断'):
+            drive(SummonIronGolem(), ex, state)
+        self.assertNotIn('interact', ex.acts)
+        self.assertEqual(state.count('iron_block'), 4)
+        self.assertEqual(state.count('pumpkin'), 1)
 
     def test_reclaims_only_own_blocks_after_failed_arm_or_head(self):
         for fail_on in (3, 5):

@@ -1056,11 +1056,20 @@ class SummonIronGolem(_OverworldSkill):
         self._begin(ex, state)
         if not state.count("carved_pumpkin") and not (state.count("pumpkin") and self._can_carve(state)):
             yield from self._collect_known_pumpkin(ex, state)
+        scope, hurt_at = state.world_scope(), state.last_hurt_at
+
+        def check_status(st):
+            if (state.world_scope() != scope or state.last_hurt_at > hurt_at or st.get("alive") is False
+                    or st.get("on_ground") is not True or state.safety_intent
+                    or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):
+                raise Replan("铁傀儡施工站位或安全条件已变化")
+
         carve = state.count("carved_pumpkin") < 1
         if state.count("iron_block") < 4:
             yield from _ready_crafting_table(ex, state, "iron_block")
         if (shape := self._find_t_shape(ex, state)) is None:
             raise _blocked("附近缺少有承重和净空的 3×3 铁傀儡工位", "clear_t_shape:iron_golem", "半径 3 格")
+        check_status(state.st)
         if carve and state.count("shears") < 1:
             yield from _craft_with_table(ex, state, "shears", "合成剪刀未增加数量", require_table=False)
         while state.count("iron_block") < 4:
@@ -1068,15 +1077,20 @@ class SummonIronGolem(_OverworldSkill):
         if carve:
             base = shape[0]
             before_carve = state.st["pos"]
-            yield from place_block(ex, state, "pumpkin", base)
+            yield from place_block(ex, state, "pumpkin", base, check_status=check_status)
             st = state.refresh_status(ex.client, max_age_s=0)
+            check_status(st)
             if not can_reach_block(ex, st, base, reach=STATION_EYE_REACH):
                 raise Replan("南瓜放置后不在可见、可雕刻的范围内")
-            yield from use_item_on(ex, state, base, "shears", verify=lambda ev: (
+            carved = yield from use_item_on(ex, state, base, "shears", stop_on=_GOLEM_STOP_ON, verify=lambda ev: (
                 bare(ev["before"]["block"].get("name")) == "pumpkin"
                 and bare(ev["after"]["block"].get("name")) == "carved_pumpkin"
             ))
+            if carved["receipt"].get("interrupted_by") or carved["receipt"].get("dimension_changed"):
+                raise Replan("雕刻南瓜中断")
+            card_hit("C-644", "剪刀雕刻后验确认，准备拾取南瓜作为 T 字结构的头")
             st = state.refresh_status(ex.client, max_age_s=0)
+            check_status(st)
             if not self._can_dig(ex, st, base):
                 raise Replan("雕刻南瓜不在可见、可挖掘的范围内")
             before = state.count("carved_pumpkin")
@@ -1088,14 +1102,6 @@ class SummonIronGolem(_OverworldSkill):
             st = state.refresh_status(ex.client, max_age_s=0)
             if st["pos"] != before_carve and (shape := self._find_t_shape(ex, state)) is None:
                 raise _blocked("拾取南瓜后缺少 3×3 铁傀儡工位", "clear_t_shape:iron_golem", "半径 3 格")
-
-        scope, hurt_at = state.world_scope(), state.last_hurt_at
-
-        def check_status(st):
-            if (state.world_scope() != scope or state.last_hurt_at > hurt_at or st.get("alive") is False
-                    or st.get("on_ground") is not True or state.safety_intent
-                    or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):
-                raise Replan("铁傀儡施工站位或安全条件已变化")
 
         placed = []
 
