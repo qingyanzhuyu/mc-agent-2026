@@ -1142,7 +1142,7 @@ def _craft_with_space(
                 raise Replan(f"合成 {item} 后背包数量未增加") from e
             if cleared_before_craft:
                 raise
-            has_space = yield from ensure_craft_slot(ex, state, inv, check_safety)
+            has_space = yield from ensure_craft_slot(ex, state, inv, check_safety, item=item)
             if state.count(item) > before:
                 return
             if not has_space:
@@ -1181,7 +1181,7 @@ def _craft_with_space(
             if can_retry and type(slots) is int and slots == 0:
                 if cleared_before_craft:
                     raise Replan(f"合成 {item} 后背包仍满，未确认产出（gained=0）")
-                has_space = yield from ensure_craft_slot(ex, state, inventory, check_safety)
+                has_space = yield from ensure_craft_slot(ex, state, inventory, check_safety, item=item)
                 if state.count(item) > before:
                     return
                 if has_space:

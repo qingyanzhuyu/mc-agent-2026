@@ -8,8 +8,9 @@ JAR SHA-1 64bb6d763bed0a9f1d632ec347938594144943ed。内嵌
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 from dataclasses import dataclass, field
+import math
 import time
 from weakref import WeakKeyDictionary
 
@@ -285,11 +286,27 @@ def _craft_drop_stack(rows: list[dict], recent_pickups: set[str]) -> tuple[str, 
     return fallback
 
 
+def _craft_declutter_stack(
+    state: State, rows: list[dict], recent_pickups: set[str], protected: set[str],
+) -> tuple[str, int] | None:
+    from .declutter import select_junk
+
+    for name, surplus in select_junk(state, aggressive=True):
+        if name in recent_pickups or name in protected:
+            continue
+        # Drop at most one stack's worth, and only if it can clear a slot
+        # regardless of which same-name stack the gateway takes from first.
+        largest = max((row["count"] for row in rows if bare(row.get("name")) == name), default=0)
+        if 0 < largest <= surplus:
+            return name, largest
+    return None
+
+
 def _craft_junk_pickups(inv: dict, counts_before: dict) -> set[str]:
     """Defer junk whose observed count grew since the last action's baseline."""
     counts: dict[str, int] = {}
     for row in inv.get("items") or ():
-        if (isinstance(row, dict) and (name := bare(row.get("name"))) in _CRAFT_DROP_RESERVES
+        if (isinstance(row, dict) and (name := bare(row.get("name")))
                 and type(count := row.get("count")) is int and count > 0):
             counts[name] = counts.get(name, 0) + count
     return {name for name, count in counts.items()
@@ -298,7 +315,7 @@ def _craft_junk_pickups(inv: dict, counts_before: dict) -> set[str]:
 
 def ensure_craft_slot(
     ex: Executor, state: State, inv: dict, check_safety: Callable[[], None] | None, *,
-    target_slots: int = 1, recent_pickups: set[str] | None = None,
+    item: str, target_slots: int = 1, recent_pickups: set[str] | None = None, protected: Collection[str] = (),
 ) -> Generator[dict, None, dict | None]:
     """Best-effort buffer; stop at the first action that produces no net slot."""
     slots = inv.get("empty_slots")
@@ -306,6 +323,13 @@ def ensure_craft_slot(
         return None
     if slots >= target_slots:
         return inv
+
+    item = bare(item)
+    recipe = RECIPES.get(item)
+    keep = {item, *protected}
+    if recipe is not None:
+        keep.update(name for variant in _recipe_variants(item, recipe)
+                    for ingredient, _ in variant.ingredients for name in _ingredient_items(ingredient))
 
     recent = set(recent_pickups or ())
     scope = state.world_scope()
@@ -317,7 +341,7 @@ def ensure_craft_slot(
                 if (name := bare(row.get("name"))) in EDIBLE_FOODS
                 # Stews and honey leave a container in the slot; raw chicken risks hunger.
                 and name not in {"chicken", "rabbit_stew", "mushroom_stew", "beetroot_soup", "honey_bottle"}
-                and row.get("count") == 1 and state.count(row["name"]) == 1
+                and name not in keep and row.get("count") == 1 and state.count(row["name"]) == 1
                 and not row.get("custom_name") and not row.get("enchantments")
             ),
             None,
@@ -327,8 +351,14 @@ def ensure_craft_slot(
             if type(hunger) not in (int, float) or not 0 <= hunger < 20:
                 food = None
 
-        if food is None and (stack := _craft_drop_stack(rows, recent)) is None:
-            break
+        aggressive = False
+        if food is None:
+            stack = _craft_drop_stack(rows, recent)
+            if stack is None and (recipe is not None or protected):
+                stack = _craft_declutter_stack(state, rows, recent, keep)
+                aggressive = stack is not None
+            if stack is None:
+                break
         if check_safety is not None:
             check_safety()
         if food is not None:
@@ -337,8 +367,11 @@ def ensure_craft_slot(
         else:
             name, count = stack
             result = ex.drop(name, count)
-            card_hit("C-309", "满包合成时丢弃一格低价值物品")
-            if name in _CRAFT_EXTRA_DROP_RESERVES:
+            if aggressive:
+                card_hit("C-961", f"合成 {item} 紧急腾格，丢弃富余 {name} {count} 个")
+            else:
+                card_hit("C-309", "满包合成时丢弃一格低价值物品")
+            if not aggressive and name in _CRAFT_EXTRA_DROP_RESERVES:
                 card_hit("C-360", f"腾格丢弃新增允许项 {name}")
             if slots > 0:
                 card_hit("C-754", "已有一格后再丢一组低价值物品，预留拾取余量")
@@ -365,6 +398,7 @@ def clear_craft_slot_before_request(
     ex: Executor, state: State, item: str, inv: dict, *, can_clear: bool,
     check_safety: Callable[[], None] | None = None,
     target_slots: int | None = None, recent_pickups: set[str] | None = None,
+    protected: Collection[str] = (),
 ) -> Generator[dict, None, dict]:
     if can_clear:
         if target_slots is None:
@@ -372,7 +406,8 @@ def clear_craft_slot_before_request(
 
             target_slots = 2 if state.world_scope()[0] == "overworld" and is_in_known_mine(state, state.pos) else 1
         inventory = yield from ensure_craft_slot(
-            ex, state, inv, check_safety, target_slots=target_slots, recent_pickups=recent_pickups,
+            ex, state, inv, check_safety, item=item, target_slots=target_slots, recent_pickups=recent_pickups,
+            protected=protected,
         )
         if inventory is not None:
             card_hit("C-360", f"合成 {item} 前确认已腾出空槽")
@@ -634,11 +669,17 @@ def _poll_craft_inventory(
 
 def craft_item_verified(
     ex: Executor, state: State, item: str, *, table_pos: Sequence[int] | None = None, count: int = 1,
+    slot_clear_protected: Collection[str] | None = None,
 ) -> Generator[dict, None, int]:
-    """材料与站位由调用方准备；逐批确认背包净增，未确认则停止，不补发。"""
+    """逐批确认实收，不补发；调用方可声明需保留的材料以启用合成前腾格。"""
     inventory = state.refresh_inventory(ex.client)
     gained = 0
     for _ in range(count):
+        if slot_clear_protected is not None and _craft_needs_empty_slot(item, inventory):
+            check_craft_window_backoff(state, item)
+            inventory = yield from clear_craft_slot_before_request(
+                ex, state, item, inventory, can_clear=True, protected=slot_clear_protected,
+            )
         before = state.count(item)
         receipt = craft_once(ex, state, item, before, craft_bag_counts(state, inventory), table_pos=table_pos)
         if receipt.get("recovered") and receipt.get("crafted") == item:
@@ -714,7 +755,8 @@ def crafting_table_unavailable(*, supplies_can_wake: bool = False) -> EnvBlocked
 
 
 def _table_position(ex: Executor, state: State, *, local_only: bool = False) -> Generator[dict, None, list[int]]:
-    from .reach_check import move_or_fallback
+    from .nav import _wet
+    from .reach_check import DIRECT_SEGMENT_RETRY_RANGE, move_or_fallback
 
     observed = ex.client.find_blocks(types=["crafting_table"], radius=_TABLE_RADIUS, limit=_TABLE_LIMIT)
     candidates = [
@@ -731,8 +773,15 @@ def _table_position(ex: Executor, state: State, *, local_only: bool = False) -> 
             continue
         if eye_to_block_dist(state.st, pos) <= _TABLE_REACH and not _is_table_block(ex, pos):
             continue
-        dimension = state.snapshot().get("dimension")
-        yield from move_or_fallback(ex, state, pos, purpose="craft_table", rng=2)
+        status = state.snapshot()
+        dimension = status.get("dimension")
+        origin = status["pos"]
+        direct_retry = (status.get("on_ground") is True and not _wet(status)
+                        and abs(pos[1] - origin[1]) <= 6 and math.dist(origin, pos) <= DIRECT_SEGMENT_RETRY_RANGE)
+        yield from move_or_fallback(
+            ex, state, pos, purpose="craft_table", rng=2, allow_direct_after_segments=direct_retry,
+            on_near_retry=lambda: card_hit("C-961", "工作台干地近距分段受阻，尝试有界直达"),
+        )
         current = state.refresh_status(ex.client, max_age_s=0)
         if current.get("dimension") != dimension or current.get("alive") is False:
             raise Replan("接近工作台时角色死亡或切换维度，需重新核实")

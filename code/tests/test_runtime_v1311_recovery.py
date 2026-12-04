@@ -972,7 +972,8 @@ class CraftSpaceAndNoWindowTests(unittest.TestCase):
     def test_full_craft_drops_only_surplus_building_materials(self) -> None:
         for name, stock, dropped in (
             ("dirt", 134, 64), ("dirt", 64, 0),
-            ("cobblestone", 5 * 64, 64), ("cobblestone", 4 * 64, 0),
+            ("cobblestone", 5 * 64, 64), ("cobblestone", 4 * 64, 64),
+            ("cobblestone", 2 * 64, 64), ("cobblestone", 64, 0),
             ("mud", 128, 64), ("mud", 64, 0),
             ("sand", 128, 64), ("sand", 64, 0),
         ):

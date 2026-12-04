@@ -490,12 +490,12 @@ def plan_wool_dyeing(state) -> _WoolDyePlan | None:
     return best_plan
 
 
-def _craft_until(ex, state, item: str, target_qty: int, max_steps: int, fail_label: str):
+def _craft_until(ex, state, item: str, target_qty: int, max_steps: int, fail_label: str, *, protected=None):
     """逐次手搓合成直到持有量达到 target_qty，严格遵守 1 阻塞动作 = 1 yield。"""
     for _ in range(max_steps):
         if state.count(item) >= target_qty:
             break
-        if not (yield from craft_item_verified(ex, state, item)):
+        if not (yield from craft_item_verified(ex, state, item, slot_clear_protected=protected)):
             raise Replan(f"{fail_label} {item} 后背包未确认增加")
 
 
@@ -504,8 +504,13 @@ def _dye_mixed_wool_for_bed(ex, state):
     plan = plan_wool_dyeing(state)
     if plan is None:
         return None
-    yield from _craft_until(ex, state, plan.dye_item, plan.dyes_needed, plan.dyes_needed, "合成染料")
-    yield from _craft_until(ex, state, plan.target_wool, 3, plan.dyes_needed, "染色羊毛")
+    yield from _craft_until(
+        ex, state, plan.dye_item, plan.dyes_needed, plan.dyes_needed, "合成染料",
+        protected=tuple(source for source, _ in _DYE_SOURCES.get(plan.dye_item, ())),
+    )
+    yield from _craft_until(
+        ex, state, plan.target_wool, 3, plan.dyes_needed, "染色羊毛", protected=(*_WOOLS, plan.dye_item),
+    )
     if state.count(plan.target_wool) < 3:
         raise Replan(f"染色后仍未凑齐 3 块 {plan.target_wool}")
     return plan.target_bed

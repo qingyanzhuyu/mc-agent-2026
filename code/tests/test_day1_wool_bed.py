@@ -10,7 +10,9 @@ from mcagent.loop.goals import day_bed_prep_ready
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Executor, Replan, State
 from mcagent.skills import make
-from mcagent.skills.survival_camp import SleepInBed, _bed_placement, _shear_for_wool, needs_wool_for_bed
+from mcagent.skills.survival_camp import (
+    SleepInBed, _bed_placement, _dye_mixed_wool_for_bed, _shear_for_wool, needs_wool_for_bed,
+)
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
@@ -18,6 +20,7 @@ from mcagent.skills.wool_surface import nearest_wool_landmark
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_survival_food import FoodWorld, _animal, _hostile
 from test_survival import SLEEP, progress
+from test_t1_recipes import FullCraftWorld
 from test_terrain_view import _Gateway
 
 
@@ -373,6 +376,33 @@ class Day1WoolBedTests(unittest.TestCase):
         steps = drive(sleep, ex, state)
         self.assertEqual([state.count(w) for w in ("white_wool", "red_wool", "blue_wool")], [0, 1, 1])
         self.assertTrue(any(s["op"] == "verify_sleep" and s["result"]["advancement_confirmed"] for s in steps))
+
+    def test_full_bag_clears_surplus_to_prepare_blue_wool_for_bed(self):
+        for needs_dye in (False, True):
+            with self.subTest(needs_dye=needs_dye):
+                world = FullCraftWorld({
+                    "cobblestone": 256, "raw_copper": 64, "poppy": 4,
+                    "white_wool": 2, "blue_wool": 1, "blue_dye": 1 if needs_dye else 2,
+                    "oak_planks": 3, **({"cornflower": 2} if needs_dye else {}),
+                })
+                wool = ({"gained": 1}, {"white_wool": -1, "blue_dye": -1, "blue_wool": 1})
+                world.crafts.clear()
+                if needs_dye:
+                    world.crafts.append(({"gained": 1}, {"cornflower": -1, "blue_dye": 1}))
+                world.crafts.extend((wool, wool))
+                ex, state = world.session()
+                self.assertEqual(world.inventory()["empty_slots"], 0)
+
+                steps = drive(_dye_mixed_wool_for_bed(ex, state), ex)
+
+                self.assertEqual([(step["op"], step["item"]) for step in steps], [
+                    ("drop", "poppy"), *([("craft", "blue_dye")] if needs_dye else []),
+                    ("craft", "blue_wool"), ("craft", "blue_wool"),
+                ])
+                self.assertEqual(state.count("blue_wool"), 3)
+                self.assertEqual(state.count("oak_planks"), 3)
+                self.assertEqual(state.count("raw_copper"), 64)
+                self.assertEqual(state.count("cornflower"), int(needs_dye))
 
     def test_shears_only_dispatches_daylight_wool_and_funds_dusk_sleep(self):
         world = ShearDropWorld(items={"stone_sword": 0, "shears": 1, "oak_planks": 3, "crafting_table": 1},

@@ -6,14 +6,15 @@ from mcagent.client import ApiError
 from mcagent.loop.starter_skills import CraftGear, _craft_with_space
 from mcagent.runtime import Replan
 from mcagent.skills.camp_base import ManageCampChest
-from mcagent.skills.recipes import craft_once, craft_recipe, craft_window_backoff_reason
+from mcagent.skills.nav import SegmentedRouteLimit
+from mcagent.skills.recipes import _table_position, craft_once, craft_recipe, craft_window_backoff_reason
 from mcagent.skills.survival_camp import _craft_until
 from mcagent.skills.survival_farm import _craft_wooden_hoe
 from mcagent.skills.survival_food import GatherFood
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from test_camp_chest_mixed_planks import camp_setup_fixture
-from test_t1_recipes import CraftWorld
+from test_t1_recipes import CraftWorld, FullCraftWorld
 
 
 _SLOT_TIMEOUT = "Event updateSlot:0 did not fire within timeout of 20000ms"
@@ -46,6 +47,48 @@ class CraftWindowBackoffTests(TestCase):
                 self.assertEqual(state.count(item), 1)
                 self.assertEqual([(step["op"], step["result"]["gained"]) for step in steps], [("craft", 1)])
                 self.assertEqual(ex.acts, ["craft"])
+
+    def test_full_craft_preserves_recent_pickups_and_recipe_materials(self):
+        world = FullCraftWorld(
+            {"cobblestone": 256, "raw_copper": 64, "flint": 128, "iron_ingot": 2},
+            craft_pickups=[{"poppy": 4}],
+        )
+        world.items["moss_block"] -= 64
+        world.crafts.clear()
+        world.crafts.append(({"gained": 1}, {"flint": -1, "iron_ingot": -1, "flint_and_steel": 1}))
+        ex, state = world.session()
+
+        steps = drive(craft_recipe(ex, state, "flint_and_steel"), ex)
+
+        self.assertEqual(steps[0]["error_code"], "inventory_full")
+        self.assertEqual([(s["item"], s["count"]) for s in steps if s["op"] == "drop"],
+                         [("cobblestone", 64), ("cobblestone", 64)])
+        self.assertEqual(state.count("poppy"), 4)
+        self.assertEqual(state.count("raw_copper"), 64)
+        self.assertEqual(state.count("flint"), 127)
+        self.assertEqual(state.count("flint_and_steel"), 1)
+
+    def test_bounded_direct_approach_reaches_dry_table_after_segment_limit(self):
+        table = (8, 67, 0)
+        world = CraftWorld(items={}, tables=[table])
+        world.blocks[(0, 63, 0)] = world.blocks[(7, 66, 0)] = world.blocks[(8, 66, 0)] = "stone"
+        ex, state = world.session()
+
+        def land_next_to_table(*_, pos, rng, **__):
+            self.assertEqual((pos, rng), (list(table), 2))
+            world.st["pos"] = [7.5, 67, 0.5]
+            return {"pos": world.st["pos"]}
+
+        def approach():
+            chosen = yield from _table_position(ex, state)
+            self.assertEqual(chosen, list(table))
+
+        with (patch("mcagent.skills.nav.move_segmented", side_effect=SegmentedRouteLimit("no dry waypoints")),
+              patch.object(world, "move_to", side_effect=land_next_to_table)):
+            drive(approach(), ex)
+
+        self.assertEqual(ex.acts, ["move_to"])
+        self.assertEqual(state.pos, [7.5, 67, 0.5])
 
     def test_hay_to_bread_confirms_delayed_three_by_three_output_without_resubmitting(self):
         table = (2, 64, 0)
