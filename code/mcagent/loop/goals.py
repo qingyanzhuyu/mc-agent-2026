@@ -45,8 +45,8 @@ from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
 from .diamond_push import (
-    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, QUICK_OPPORTUNITY_GOALS,
-    QUICK_OPPORTUNITY_PRIORITY,
+    DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, NATURAL_OPPORTUNITY_GOALS,
+    QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY,
     diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
     post_iron_core_active, post_iron_core_priority, side_target_confirmed_reachable,
@@ -3675,6 +3675,8 @@ def rank_actionable_goals(
                 diamond_priority = QUICK_OPPORTUNITY_PRIORITY
                 if root_id == "breed_an_animal":
                     card_hit("C-824", "白天地表近场繁殖已就绪，战术排序提前兑现")
+                elif root_id in NATURAL_OPPORTUNITY_GOALS:
+                    card_hit("C-937", f"{root_id} 白天地表近场已就绪，战术排序提前兑现")
             return (step.root_goal is restore, prio[0], sleep_now,
                     diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 

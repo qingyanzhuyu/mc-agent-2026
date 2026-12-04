@@ -5,7 +5,7 @@ import math
 from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 
 from ..cardhit import card_hit
-from ..runtime import Replan
+from ..runtime import Replan, is_night_shelter_window
 from ..skills.archaeology_sniffer import _sherd_count
 from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
 from ..skills.combat_scene import (
@@ -21,11 +21,14 @@ from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_b
 from ..skills.survival_farm import (
     BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _available_feed, _baby, _live_parent, breeding_flock_anchor, can_feed_species,
 )
-from ..skills.t2_overworld import TACTICAL_FISHING_RADIUS, CatchAquaticMob, _FISH_SPECIES
+from ..skills.t2_overworld import (
+    TACTICAL_FISHING_RADIUS, CatchAquaticMob, _FISH_SPECIES, _can_craft_campfire, _can_craft_sticks,
+    _count_logs, _count_planks, _has_campfire,
+)
 from ..skills.t4_quick_exploits import CrafterChain
 from .diamond_push import (
-    HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, hive_opportunity_reason, side_target_confirmed_reachable,
-    _surface_blocked, tactical_fishing_opportunity_reason,
+    HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, NATURAL_OPPORTUNITY_GOALS, _surface_blocked,
+    hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
 )
 from .goal_environment import record_goal_env_failure
 
@@ -128,6 +131,75 @@ def _breeding_opportunity_ready(state, status, memo, animal):
     )
 
 
+def _local_table_supply(state, memo, site, *, reserve_logs=0, sticks=0):
+    dim = "overworld"
+    if state.count("crafting_table") or any(
+        math.dist(site, block_center(pos)) <= 16
+        and not memo.is_blocked(pos, dimension=dim, category="station")
+        for pos in memo.stations("crafting_table", dimension=dim)
+    ):
+        return True
+    # Campfire setup asks the field-table builder to leave 12 planks. Budget
+    # those planks separately: the builder may convert logs to reach that stock.
+    table_planks = 4 + 4 * reserve_logs
+    return (
+        _count_planks(state) + 4 * (_count_logs(state) - reserve_logs) >= table_planks
+        and _can_craft_sticks(state, sticks, reserve_logs=reserve_logs, reserve_planks=table_planks)
+    )
+
+
+def _natural_opportunity_ready(goal_id, state, status, memo):
+    from .context import is_daytime
+
+    scope = state.world_scope()
+    dim = scope[0]
+    if (
+        dim != "overworld" or is_daytime(state) is not True or is_night_shelter_window(status)
+        or status.get("ready") is not True or status.get("on_ground") is not True or status.get("is_sleeping")
+        or type(status.get("health")) not in (int, float) or state.safety_intent or state.inventory_dirty
+        or f"minecraft:husbandry/{goal_id}" in state.completed_advancements
+        or not safe_for_night_work(state, status, clear_dist=8, min_hp=12)
+    ):
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    if _surface_blocked(state, dim, origin):
+        return False
+
+    if goal_id == "wax_on":
+        return bool(state.count("honeycomb") and (
+            state.count("copper_block")
+            or (state.count("copper_ingot") >= 9 and _local_table_supply(state, memo, origin))
+        ))
+    if goal_id == "safely_harvest_honey":
+        if not state.count("glass_bottle") or not _can_craft_campfire(state):
+            return False
+        has_fire = _has_campfire(state)
+        return any(
+            abs(pos[1] - origin[1]) <= 8 and math.dist(origin, center := block_center(pos)) <= 32
+            and not memo.is_blocked(pos, dimension=dim)
+            and not memo.is_region_blocked(f"nest_campfire:{dim}", pos)
+            # The skill crafts the campfire at the nest, not before approaching it.
+            and (has_fire or _local_table_supply(state, memo, center, reserve_logs=3, sticks=3))
+            for pos in memo.landmarks("bee_nest", dimension=dim)
+        )
+    if not (state.count("water_bucket") or state.count("bucket")):
+        return False
+    for row in memo.recent_objective_entities(scope, max_age_s=12):
+        hp = row.get("health")
+        if (
+            bare(row.get("name")) == "tadpole" and row.get("alive") is not False
+            # §3.5 entity samples can omit health; reject any reported dead entity.
+            and (hp is None or (type(hp) in (int, float) and hp > 0))
+            and math.dist(origin, row["pos"]) <= 24
+            and not memo.is_blocked(row["pos"], dimension=dim)
+        ):
+            return True
+    return False
+
+
 def immediate_opportunity_ready(
     goal_id: str, state: State, status: Mapping[str, Any], memo: WorldResourceMemo, *, animal: str = "auto",
 ) -> bool:
@@ -149,6 +221,8 @@ def immediate_opportunity_ready(
         return not tactical_fishing_opportunity_reason(state, status, memo)
     if goal_id == "breed_an_animal":
         return _breeding_opportunity_ready(state, status, memo, animal)
+    if goal_id in NATURAL_OPPORTUNITY_GOALS:
+        return _natural_opportunity_ready(goal_id, state, status, memo)
     if goal_id == "deflect_arrow":
         return bool(state.count("shield") and nearby_hostile_observed(
             state, status, memo, names=_ARROW_OPPORTUNITY_MOBS, radius=_DEFLECT_RADIUS,

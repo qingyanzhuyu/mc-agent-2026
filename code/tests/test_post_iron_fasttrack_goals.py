@@ -14,6 +14,13 @@ _SMELTED = "minecraft:story/smelt_iron"
 _IRON_TOOLS = "minecraft:story/iron_tools"
 _SPARE_PICKS = {"iron_pickaxe": 1, "diamond_pickaxe": 1}
 _ARMOR = GOAL_MAP["obtain_armor"]
+_DIAMOND_PREP = "prep_diamond_pickaxe"
+_NATURAL_SUPPLIES = {
+    "wax_on": {"honeycomb": 1, "copper_block": 1},
+    "safely_harvest_honey": {"glass_bottle": 1, "campfire": 1},
+    "tadpole_in_a_bucket": {"bucket": 1},
+}
+_NATURAL_COMPLETED = (_SMELTED, _IRON_TOOLS, "minecraft:story/mine_diamond", "minecraft:story/shiny_gear")
 
 
 class PostIronFastTrackTests(unittest.TestCase):
@@ -186,6 +193,122 @@ class PostIronFastTrackTests(unittest.TestCase):
                 self.assertEqual(step.path_cost, 50.0)
         _, state = self.world({"iron_ingot": 3, "stick": 2}).session()
         self.assertAlmostEqual(survival_readiness_multiplier(goal, goal, state, ()), 1.0)
+
+    def natural_world(self, goal, *, supplies=None, nest=(20, 64, 0), tadpole_pos=(16.5, 64, 0.5),
+                      tadpole_health=None, **status):
+        _, state = self.world({
+            "iron_pickaxe": 1, "diamond": 3, "stick": 2, "shield": 1, "cooked_beef": 6,
+            **(_NATURAL_SUPPLIES[goal] if supplies is None else supplies),
+        }, **status).session()
+        memo = memo_for(state)
+        if goal == "safely_harvest_honey" and nest is not None:
+            memo.record_landmark("bee_nest", nest)
+        if goal == "tadpole_in_a_bucket" and tadpole_pos is not None:
+            memo.record_objective_entities(state.world_scope(), [
+                dict(name="tadpole", id=1, pos=tadpole_pos, health=tadpole_health),
+            ])
+        return state, memo
+
+    def natural_ledger(self, goal):
+        return tuple(GOAL_MAP[gid] for gid in
+                     ("prep_wood", "smelt_iron", "iron_tools", "mine_diamond", "shiny_gear", _DIAMOND_PREP, goal))
+
+    def assert_natural_rank(self, goal, state, *, first=None, completed=_NATURAL_COMPLETED):
+        ranked = rank_actionable_goals(state, self.natural_ledger(goal), completed_advs=completed)
+        self.assertEqual(ranked[0].root_goal.id, first or goal)
+        self.assertEqual(ranked[0].step_goal.id, first or goal)
+        return ranked
+
+    def test_ready_natural_opportunities_outrank_diamond_prep(self):
+        for goal in _NATURAL_SUPPLIES:
+            with self.subTest(goal=goal):
+                state, memo = self.natural_world(goal)
+                memo.record_station("crafting_table", (1, 64, 0))
+                self.assert_natural_rank(goal, state)
+                candidates, _ = collect_objective_candidates(
+                    state, ledger=self.natural_ledger(goal), completed_advs=_NATURAL_COMPLETED, min_verified="live",
+                )
+                self.assertEqual(candidates[0].goal_id, goal)
+                self.assertIn(_DIAMOND_PREP, {c.goal_id for c in candidates})
+                ranked = self.assert_natural_rank(
+                    goal, state, first=_DIAMOND_PREP, completed=(*_NATURAL_COMPLETED, f"minecraft:husbandry/{goal}"),
+                )
+                self.assertNotIn(goal, {step.root_goal.id for step in ranked})
+
+    def test_natural_opportunities_require_safe_daylight_surface(self):
+        for goal in _NATURAL_SUPPLIES:
+            for status in (
+                {"is_day": False}, {"is_day": True, "time_of_day": 12600},
+                {"health": 11.9}, {"nearest_hostile": {"name": "zombie", "dist": 7}},
+                {"in_water": True}, {"dimension": "the_nether"},
+            ):
+                with self.subTest(goal=goal, status=status):
+                    state, _ = self.natural_world(goal, **status)
+                    self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+            with self.subTest(goal=goal, site="mine"):
+                state, memo = self.natural_world(goal)
+                memo.set_mine_shaft((-4, 68, 0), lowest_y=64, lowest_pos=(0, 64, 0))
+                self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+            with self.subTest(goal=goal, site="sealed"):
+                state, _ = self.natural_world(goal)
+                state.set_sealed_shelter({"pos": [0, 64, 0], "dim": "overworld"})
+                self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+
+    def test_natural_opportunities_do_not_preempt_for_missing_materials(self):
+        for goal, supplies in (
+            ("wax_on", {"honeycomb": 1, "raw_copper": 9}),
+            ("wax_on", {"copper_block": 1, "shears": 1}),
+            ("wax_on", {"honeycomb": 1, "copper_ingot": 9}),
+            ("safely_harvest_honey", {"glass": 3, "campfire": 1}),
+            ("safely_harvest_honey", {"glass_bottle": 1, "coal": 1, "oak_log": 3, "stick": 3}),
+            ("safely_harvest_honey", {"glass_bottle": 1, "coal": 1, "oak_log": 4, "stick": 3}),
+            ("tadpole_in_a_bucket", {"iron_ingot": 3}),
+        ):
+            with self.subTest(goal=goal, supplies=supplies):
+                state, _ = self.natural_world(goal, supplies=supplies)
+                self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+        for goal, supplies in (
+            ("wax_on", {"honeycomb": 1, "copper_ingot": 9, "oak_planks": 4}),
+            ("safely_harvest_honey", {"glass_bottle": 1, "charcoal": 1, "oak_log": 3, "stick": 3, "crafting_table": 1}),
+            ("safely_harvest_honey", {"glass_bottle": 1, "charcoal": 1, "oak_log": 3, "stick": 3, "oak_planks": 16}),
+            ("tadpole_in_a_bucket", {"water_bucket": 1}),
+        ):
+            with self.subTest(goal=goal, supplies=supplies):
+                state, _ = self.natural_world(goal, supplies=supplies)
+                self.assert_natural_rank(goal, state)
+
+    def test_honey_requires_nearby_nest_outside_both_cooldowns(self):
+        goal = "safely_harvest_honey"
+        for nest in (None, (33, 64, 0), (20, 73, 0)):
+            with self.subTest(nest=nest):
+                state, _ = self.natural_world(goal, nest=nest)
+                self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+        state, memo = self.natural_world(goal)
+        with patch.object(memo, "_clock", return_value=100.0) as clock:
+            nest = (20, 64, 0)
+            memo.mark_unreachable(nest, category="landmark", cooldown_s=10)
+            memo.record_blocked_region("nest_campfire:overworld", nest, ttl_s=20)
+            self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+            clock.return_value += 11
+            self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+            clock.return_value += 10
+            self.assert_natural_rank(goal, state)
+
+    def test_tadpole_requires_recent_live_entity_not_a_swamp_or_old_sighting(self):
+        goal = "tadpole_in_a_bucket"
+        for pos, health in ((None, None), ((16.5, 64, 0.5), 0), ((20.5, 78, 0.5), 6)):
+            with self.subTest(pos=pos, health=health):
+                state, memo = self.natural_world(goal, tadpole_pos=pos, tadpole_health=health)
+                memo.record_landmark("swamp", (6, 64, 0))
+                self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
+        state, memo = self.natural_world(goal)
+        with patch.object(memo, "_clock", return_value=100.0) as clock:
+            memo.record_objective_entities(state.world_scope(), [
+                dict(name="tadpole", id=2, pos=(16.5, 64, 0.5), health=6),
+            ])
+            self.assert_natural_rank(goal, state)
+            clock.return_value += 30
+            self.assert_natural_rank(goal, state, first=_DIAMOND_PREP)
 
     def test_affordable_shield_readiness_without_iron_pickaxe(self):
         goal = GOAL_MAP["deflect_arrow"]

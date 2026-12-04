@@ -258,7 +258,7 @@ def _side_target_suspension(goal, chain, state, status, memo, *, completed_advs)
 
 
 def _defer_until_core_stage(candidate, state, status, memo, priority, core_priority, diamond_active) -> tuple[str, str] | None:
-    from ..loop.diamond_push import QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY
+    from ..loop.diamond_push import NATURAL_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY
     from ..loop.objective_opportunities import immediate_opportunity_ready
 
     if candidate.sleep_now or priority == core_priority:
@@ -268,6 +268,8 @@ def _defer_until_core_stage(candidate, state, status, memo, priority, core_prior
             card_hit("C-824", "铁后核心线可推进时，战略菜单仍保留已就绪的近场繁殖")
         elif candidate.goal_id == "tactical_fishing":
             card_hit("C-780", "钻石或铁后主线可推进时，仍保留已就绪的近岸捞鱼")
+        elif candidate.goal_id in NATURAL_OPPORTUNITY_GOALS:
+            card_hit("C-937", f"铁后核心可推进，战略菜单仍保留近场已就绪的 {candidate.goal_id}")
         return None
     if diamond_active:
         return "diamond_stage_blocked_or_done", "有可推进的钻石阶段，暂缓其他目标"
