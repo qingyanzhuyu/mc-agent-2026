@@ -90,7 +90,6 @@ _IRON_BOOTS_INPUT = f"iron_ingot>={_IRON_BOOTS_INGOTS}"
 _STONE_PICK_INPUT = "cobblestone|cobbled_deepslate>=3"
 _WAX_ON_READY = "@wax_on_ready"
 PORTAL_CHAIN_GOALS = frozenset(("form_obsidian", "enter_the_nether"))
-PORTAL_ARMOR_RETRY_S = 60.0
 PORTAL_OBSIDIAN_COUNT = 10
 _PORTAL_OBSIDIAN_STOCK = f"obsidian>={PORTAL_OBSIDIAN_COUNT}"
 _OBSIDIAN_BUCKET_SUPPLY = ("bucket|water_bucket>=1", "craft_iron_gear", (("item", "bucket"),))
@@ -3661,7 +3660,6 @@ def rank_actionable_goals(
     allow_diamond_prereqs: bool = False,
     chain_available: Optional[Callable[[Sequence[GoalSpec]], bool]] = None,
     first_iron_only: bool = False,
-    portal_step_cooling: Optional[Callable[[GoalSpec], bool]] = None,
 ) -> list[GoalPlanStep]:
     """对所有尚未达成且未触发止损的目标计算未满足前置链，按共享子图边际性价比降序返回可执行步列表。"""
     resolved_memo = memo if memo is not None else memo_for(state)
@@ -3858,20 +3856,12 @@ def rank_actionable_goals(
         and any(step.root_goal.score > 0 and step.step_goal.id != FULL_DIAMOND_ARMOR
                 for _, step in raw_candidates)
     )
-    portal_before_armor = False
-    if (not target_ids and state.world_scope()[0] == "overworld" and obsidian_pick_ready(state)
-            and any(step.step_goal.id == FULL_DIAMOND_ARMOR for _, step in raw_candidates)):
-        portal_steps = {step.step_goal.id: step.step_goal for _, step in raw_candidates
-                        if step.step_goal.id in PORTAL_CHAIN_GOALS}
-        if portal_step_cooling is not None and any(map(portal_step_cooling, portal_steps.values())):
-            card_hit("C-1077", "下界链仅短冷却，本拍不以零分全套钻甲兜底")
-            raw_candidates = [(prio, step) for prio, step in raw_candidates
-                              if step.step_goal.id != FULL_DIAMOND_ARMOR]
-        else:
-            portal_before_armor = any(prio[0] and step.step_goal.id in PORTAL_CHAIN_GOALS
-                                      for prio, step in raw_candidates)
-            if portal_before_armor:
-                card_hit("C-1077", "有可用钻石镐，黑曜石与下界门优先于零分全套钻甲")
+    portal_before_armor = (
+        not target_ids and obsidian_pick_ready(state)
+        and any(step.step_goal.id in PORTAL_CHAIN_GOALS and prio[0] for prio, step in raw_candidates)
+    )
+    if portal_before_armor and any(step.step_goal.id == FULL_DIAMOND_ARMOR for _, step in raw_candidates):
+        card_hit("C-1077", "有可用钻石镐，黑曜石与下界门优先于零分全套钻甲")
 
     def defer_armor(step: GoalPlanStep) -> bool:
         return ((armor_fallback and step.root_goal.id == FULL_DIAMOND_ARMOR)

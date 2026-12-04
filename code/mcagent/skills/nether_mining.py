@@ -341,31 +341,16 @@ def _require_cast_water(ex, state):
             card_hit("C-1067", "地下浇铸前就地舀水并确认水桶入包")
         return
     status = state.st
-    underground = _obsidian_underground(ex, state)
     memo = memo_for(state)
     water = dict.fromkeys(chain((e.pos for e in memo.query("water", origin=status)),
                                 memo.landmarks("water_source")))
-    exited = False
-    for cell in sorted(water, key=lambda p: (underground and p[1] >= SURFACE_LAVA_MIN_Y,
-                                            eye_to_block_dist(status, p))):
-        buried = cell[1] < SURFACE_LAVA_MIN_Y
-        if state.st["pos"] == status["pos"] and _near(status, cell, radius=_WATER_PREP_RADIUS) and (
-            buried or not underground
-        ):
-            continue  # Already tried from this stance and level through the near-field collector.
-        if buried:
+    for cell in sorted(water, key=lambda p: eye_to_block_dist(status, p)):
+        if _near(state.st, cell, radius=_WATER_PREP_RADIUS):
+            continue  # Already tried through the near-field collector.
+        if cell[1] < SURFACE_LAVA_MIN_Y or _obsidian_underground(ex, state):
             if not (yield from walk_recorded_lava_route(ex, state, cell)):
                 continue
         else:
-            if memo.is_blocked(cell, category="landmark", dimension="overworld"):
-                continue
-            if not exited and _obsidian_underground(ex, state):
-                if not (yield from walk_recorded_lava_route(ex, state, None)):
-                    break  # All remaining surface leads share the same exit.
-                exited = True
-                card_hit("C-1077", "井下缺水，沿主井踏格出井后走地表水源")
-                if (yield from _fetch_water(ex, state, "overworld", allow_no_gain=True, approach=True)):
-                    return
             try:
                 yield from walk_to_landmark_anchor(ex, state, state.st, cell, label="water_source", surface=True)
             except (LandmarkRouteBlocked, NavRouteBlocked):
@@ -711,15 +696,9 @@ def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried
     if not positions:
         return
     yield from _ensure_cast_kit(ex, state)
-    here = _cell(_pos(state.st))
-    lead = source if source in positions else positions[0]
-    if (here != _cell(_pos(status))
-            and (not _obsidian_underground(ex, state) or not lava_tunnel_range(here, lead))):
-        if not (yield from walk_recorded_lava_route(
-            ex, state, lead, on_waypoint=lambda pose: sweep.collect(ex, state, pose, excluded=(lead,)),
-        )):
+    if source is not None and not lava_tunnel_range(_cell(_pos(state.st)), source):
+        if not (yield from walk_recorded_lava_route(ex, state, source)):
             return
-        card_hit("C-1077", "装好水后沿旧矿道返回地下浇铸区")
     tunnel = LavaTunnel(ex, state, state.st)
     for pos in positions:
         status = state.refresh_status(ex.client, max_age_s=0)

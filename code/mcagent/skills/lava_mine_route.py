@@ -13,12 +13,10 @@ from . import nav_control
 from .base import failure
 from .field import settle_local_status
 from .items import NAV_FAIL_CODES
-from .landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
-from .lava_tunnel import lava_tunnel_range, lava_underground
+from .lava_tunnel import lava_tunnel_range
 from .mine_return import iron_reentry_stance_safe, recorded_mine_waypoints
 from .mine_shaft import saved_shaft_route, shaft_waypoints
 from .mining import CARDINALS
-from .nav import NavRouteBlocked
 from .ore_ledger import _dry_edge, _interrupted
 from .sightline import block_cell, eye_to_block_dist, feet_pos
 from .world_memo import memo_for
@@ -31,7 +29,7 @@ if TYPE_CHECKING:
 Cell = tuple[int, int, int]
 _STOP_ON = ("hurt", "death")
 _MOVE_MISS = frozenset(NAV_FAIL_CODES) | {"timeout", "read_timeout"}
-_JOIN_STEPS = 24
+_JOIN_STEPS = 6
 _JOIN_EXPANSIONS = 96
 _ROUTE_STEPS = 384
 
@@ -124,7 +122,7 @@ def _join_path(ex, pos, goals, check_context):
 
 
 def walk_recorded_lava_route(
-    ex: Executor, state: State, source: Sequence[float] | None, *,
+    ex: Executor, state: State, source: Sequence[float], *,
     on_waypoint: Callable[[dict], Generator[dict, None, object]] | None = None,
 ) -> Generator[dict, None, bool]:
     """Reach the closest usable recorded tread in the local work envelope.
@@ -132,29 +130,21 @@ def walk_recorded_lava_route(
     The caller supplies an observed lava or water source and rechecks it before
     local work. A route miss returns False; unsafe displacement or interruption
     replans. The callback gets a fresh landing, and must leave us on that tread.
-    With no source, reverse the shaft to its recorded entrance without digging.
     """
     scope, epoch = state.world_scope(), ex._preempt_epoch
     if scope[0] != "overworld" or not nav_control.available(ex):
         return False
     shaft = memo_for(state).get_mine_shaft(dimension=scope[0])
-    source = block_cell(source) if source is not None else None
+    source = block_cell(source)
     entry, graph = _shaft_graph(state, shaft)
     if len(graph) < 2:
         return False
     current = block_cell(feet_pos(state.st))
-    root = (entry if entry is not None else current if current in graph
+    root = (current if current in graph else entry if entry is not None
             else min(graph, key=lambda cell: _steps_lower_bound(current, cell)))
     component = _reachable(graph, root)
-    if source is None:
-        endpoints = {entry: 0.0} if entry in component else {}
-    else:
-        endpoints = {cell: eye_to_block_dist(_center(cell), source)
-                     for cell in component if lava_tunnel_range(cell, source)}
-        if not endpoints and current in graph and current not in component:
-            component = _reachable(graph, current)
-            endpoints = {cell: eye_to_block_dist(_center(cell), source)
-                         for cell in component if lava_tunnel_range(cell, source)}
+    endpoints = {cell: eye_to_block_dist(_center(cell), source)
+                 for cell in component if lava_tunnel_range(cell, source)}
     if not endpoints:
         return False
 
@@ -227,32 +217,14 @@ def walk_recorded_lava_route(
         # rejoin the same shaft network at a nearby, verified side tread.
         goals = (entry,) if entry is not None and here[1] >= entry[1] else component
         join = _join_path(ex, feet_pos(status), goals, check_context)
-        if (join is None and source is not None and entry is not None
-                and _steps_lower_bound(here, entry) > _JOIN_STEPS
-                and not lava_underground(state, ex)
-                and not memo_for(state).is_blocked(entry, category="landmark", dimension=scope[0])):
-            try:
-                yield from checked_actions(walk_to_landmark_anchor(
-                    ex, state, status, entry, label="primary_mine_shaft", surface=True,
-                    follow_surface_grade=True,
-                ))
-            except (LandmarkRouteBlocked, NavRouteBlocked):
-                return False
-            status, here = standing()
-            join = [] if here == entry else _join_path(ex, feet_pos(status), (entry,), check_context)
-            if join is None:
-                return False
-            card_hit("C-1077", "从地表接近主井入口后复走旧矿道")
         check_context()
-        if join is None:
+        if not join:
             return False
         for step in join:
             status = yield from walk_edge(here, step)
             if status is None:
                 return False
             here = step
-        if len(join) > 6:
-            card_hit("C-1077", f"复核并走过 {len(join)} 个干燥踏格后接回主井")
         yield from waypoint(status, here)
 
     remaining = _ROUTE_STEPS
@@ -275,7 +247,7 @@ def walk_recorded_lava_route(
                 del graph[step][here]
                 break
             here = step
-            if source is not None and not hit:
+            if not hit:
                 card_hit("C-1077", "沿鲜查的主井及旧矿道踏格接近已记忆水源或岩浆")
                 hit = True
             yield from waypoint(status, here)
