@@ -31,9 +31,9 @@ def state_with(*picks, hp=20, cooked=4, day=True, armor=None, **items):
     return state
 
 
-def see_lava(state, level=0, dimension="overworld"):
+def see_lava(state, level=0, dimension="overworld", *, pos=(3, 64, 1)):
     memo_for(state).ingest_find_blocks({"blocks": [
-        {"name": "lava", "pos": [3, 64, 1], "properties": {"level": level}},
+        {"name": "lava", "pos": pos, "properties": {"level": level}},
     ]}, dimension=dimension)
 
 
@@ -171,7 +171,7 @@ class DiamondPushTests(unittest.TestCase):
                 state.set_status({**state.st, "food": food})
                 self.assertIs(diamond_survival_ready(state, hp), expected)
 
-    def test_mining_precedes_lava_by_day_or_at_a_known_night_site(self):
+    def test_ready_lava_outranks_mining_without_bypassing_night_route_checks(self):
         ids = ("iron_tools", "smelt_iron", "mine_diamond", "lava_bucket", "wax_on")
         ledger = tuple(GOAL_MAP[gid] for gid in ids)
         completed = {SMELTED, IRON_TOOLS}
@@ -191,14 +191,14 @@ class DiamondPushTests(unittest.TestCase):
                     memo.set_mine_shaft((0, 76, 0), lowest_y=55, lowest_pos=(0, 55, 0))
                     state.set_status({**state.st, "pos": [0.5, 55, 0.5], "time_of_day": 16000})
                 ranked = rank_actionable_goals(state, ledger, completed_advs=completed, telemetry=telemetry)
-                self.assertEqual(ranked[0].step_goal.id, "mine_diamond")
+                self.assertEqual(ranked[0].step_goal.id, "lava_bucket")
                 planner = CampaignPlanner(strategy="rule", ledger=ledger, telemetry=telemetry)
                 planner.rules.completed_advancements.update(completed)
-                self.assertEqual(planner.rule_objective(state).goal_id, "mine_diamond" if day or in_shaft else "lava_bucket")
+                self.assertEqual(planner.rule_objective(state).goal_id, "mine_diamond" if in_shaft else "lava_bucket")
                 if day:
                     decision = planner.select(state, [])
-                    self.assertEqual(decision.objective.goal_id, "mine_diamond")
-                    self.assertEqual(decision.skill.name, "mine_diamond")
+                    self.assertEqual(decision.objective.goal_id, "lava_bucket")
+                    self.assertEqual(decision.skill.name, "fill_lava_bucket")
 
     def test_local_quick_craft_prioritizes_boots_over_first_diamond_pickaxe(self):
         state = state_with(("iron_pickaxe", 200), cooked=0, diamond=4, stick=2,
@@ -381,7 +381,7 @@ class DiamondPushTests(unittest.TestCase):
                 with self.subTest(gear=gear, strategy=strategy):
                     state = state_with(*picks, **gear)
                     see_fish(state)
-                    see_lava(state)
+                    see_lava(state, pos=(24, 64, 1))  # Known lava, outside the immediate-opportunity radius.
                     eligible, _ = collect_objective_candidates(state, ledger=ledger, completed_advs=completed)
                     self.assertEqual({c.goal_id: c.prereqs_met for c in eligible}, {
                         "tactical_fishing": True, "mine_diamond": True,

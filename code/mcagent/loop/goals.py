@@ -66,11 +66,11 @@ from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
 from .diamond_push import (
     DIAMOND_READINESS_GOALS, EXACT_SIDE_TARGET_GOALS, FULL_DIAMOND_ARMOR, NATURAL_OPPORTUNITY_GOALS,
-    QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
+    QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, REINFORCE_IRON_ARMOR,
     diamond_armor_is_optional, diamond_cost, diamond_goal_needs_pick,
     diamond_goal_priority, diamond_push_ready, diamond_survival_ready, golem_opportunity_ready, next_diamond_armor,
     diamond_milestone_reached, diamond_pick_available, diamond_pick_earned, iron_armor_earned,
-    post_iron_core_active, post_iron_core_priority,
+    post_iron_core_active, post_iron_core_priority, quick_opportunity_goal,
     side_target_confirmed_reachable,
     tactical_fishing_opportunity_reason,
 )
@@ -4132,7 +4132,7 @@ def rank_actionable_goals(
                     diamond_priority = QUICK_OPPORTUNITY_PRIORITY
                     card_hit("C-908", "铸门与行前物资齐备，优先于再挖钻石")
             if (
-                root_id == step_id and root_id in QUICK_OPPORTUNITY_GOALS
+                root_id == step_id and quick_opportunity_goal(root_id, state)
                 and all(check_item_expr(state, expr) for expr in step.step_goal.prereq_items)
                 and immediate_opportunity_ready(
                     root_id, state, status, resolved_memo, animal=step.root_goal.args_dict.get("animal", "auto"),
@@ -4145,6 +4145,8 @@ def rank_actionable_goals(
                     card_hit("C-937", f"{root_id} 白天地表近场已就绪，战术排序提前兑现")
                 elif root_id in READY_SCORE_OPPORTUNITY_GOALS:
                     card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
+                elif root_id == "lava_bucket":
+                    card_hit("C-1359", "有空桶和近场可用岩浆源，战术排序提前兑现岩浆桶")
             opening_score = opening_score_ready(step.root_goal, step.step_goal, state, status,
                                                 resolved_memo, completed_advs)
             return (direct_end_entry and prio[0] and root_id == step_id == "enter_the_end",

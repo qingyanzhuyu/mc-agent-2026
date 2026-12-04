@@ -72,9 +72,11 @@ QUICK_OPPORTUNITY_PRIORITY = _FUNDED_BOOTS_PRIORITY + 1
 HIVE_GOALS = frozenset({"wax_on", "safely_harvest_honey"})
 NATURAL_OPPORTUNITY_GOALS = HIVE_GOALS | {"tadpole_in_a_bucket"}
 READY_SCORE_OPPORTUNITY_GOALS = frozenset({"use_lodestone", "crafters_crafting_crafters", "enchant_item"})
-QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GOALS | {"tactical_fishing", "breed_an_animal"}
+QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GOALS | {
+    "tactical_fishing", "breed_an_animal", "lava_bucket",
+}
 # Sleep has its own timed opportunity.
-IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "lava_bucket", "tame_an_animal"}
+IMMEDIATE_OPPORTUNITY_GOALS = QUICK_OPPORTUNITY_GOALS | {"deflect_arrow", "tame_an_animal"}
 _ANIMAL_TARGETS = {
     "brush_armadillo": ("armadillo",),
     "tadpole_in_a_bucket": ("tadpole",),
@@ -100,6 +102,13 @@ _UNDERGROUND_LANDMARKS = frozenset({
 _OCEAN_SURFACE_Y = 63
 SIDE_TRIP_MAX_S = 600.0
 SIDE_TRIP_COOLDOWN_S = 1800.0
+
+
+def quick_opportunity_goal(goal_id, state):
+    # An empty bucket can bypass lava's prerequisites without preempting the first iron pick.
+    return goal_id in QUICK_OPPORTUNITY_GOALS and (
+        goal_id != "lava_bucket" or (not state.inventory_dirty and iron_pick_count(state) > 0)
+    )
 
 
 def diamond_milestone_reached(state, completed_advs):
