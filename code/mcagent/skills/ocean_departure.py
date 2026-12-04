@@ -210,6 +210,16 @@ def _open_water(view, cols):
                     or is_water_block(names.get((x, SEA_SURFACE_Y, z)))) for x, z in cols)
 
 
+def _isolated_waterline_log(view, x, z):
+    # A trunk through the waterline with a verified open-water collar can be a
+    # wreck mast, not evidence of land. Leave unobserved columns undecided.
+    stem = ((x, SEA_SURFACE_Y - 1, z), (x, SEA_SURFACE_Y, z))
+    names = view.prefetch_names(stem)
+    return all(names.get(cell) in _LOGS for cell in stem) and _open_water(
+        view, tuple((x + dx, z + dz) for dx in range(-2, 3) for dz in range(-2, 3) if dx or dz),
+    )
+
+
 def _drifted_islet(view, pos, spawn):
     x, _, z = block_cell(pos)
     if not _open_water(view, ((x + dx * _RECOVERY_COLLAR_RADIUS, z + dz * _RECOVERY_COLLAR_RADIUS)
@@ -272,6 +282,16 @@ def _cues(client, view, st, pos, excluded, *, sections, sandbar=None):
     if sandbar is not None and 2 < math.hypot(sandbar[0] - pos[0], sandbar[2] - pos[2]) <= 128:
         sandbar_sector = _sector(pos, sandbar)
     skipped_sand = False
+    isolated_logs = {}
+
+    def afloat(p):
+        x, _, z = block_cell(p)
+        column = x, z
+        if column not in isolated_logs:
+            isolated_logs[column] = _isolated_waterline_log(view, x, z)
+            if isolated_logs[column]:
+                card_hit("C-1090", "水线原木柱四周实测为开水，排除伪林岸航向")
+        return isolated_logs[column]
 
     def eligible(p, *, sand):
         nonlocal skipped_sand
@@ -303,7 +323,13 @@ def _cues(client, view, st, pos, excluded, *, sections, sandbar=None):
         if sections and seabed_soil:
             card_hit("C-515", "忽略海平面下的泥土，不再误判有岸并取消远游")
         if candidates:
-            best = min(candidates, key=lambda p: eye_to_block_dist(st, p))
+            if types == _TREES:
+                candidates.sort(key=lambda p: eye_to_block_dist(st, p))
+                best = next((p for p in candidates if not afloat(p)), None)
+                if best is None:
+                    continue
+            else:
+                best = min(candidates, key=lambda p: eye_to_block_dist(st, p))
             card_hit("C-521", "分级定向：" + ("林木" if types == _TREES else "草土" if types == _SOIL else "远沙"))
             return best, "近处陆地" if math.dist(pos, best) <= 64 else "远距方块"
     if sections:
@@ -313,7 +339,8 @@ def _cues(client, view, st, pos, excluded, *, sections, sandbar=None):
                  for x in range(bx, bx + 16) for z in range(bz, bz + 16))
         names = view.prefetch_names(cells)
         candidate = min((p for p, name in names.items() if _floor(name)
-                         and eligible(p, sand=name in ("sand", "red_sand"))),
+                         and eligible(p, sand=name in ("sand", "red_sand"))
+                         and (name not in _LOGS or not afloat(p))),
                         key=lambda p: eye_to_block_dist(st, p), default=None)
         if candidate is not None:
             return candidate, "远处区块段"
