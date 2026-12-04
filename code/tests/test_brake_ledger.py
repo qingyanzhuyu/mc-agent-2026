@@ -244,6 +244,74 @@ class BrakeLedgerTests(unittest.TestCase):
                 self.assertIsNone(brake_ledger.take_response(self.state, now=self.clock()))
                 self.assertEqual(self.record(name, reason, error=error, outcome="env_blocked").action, "area_ban")
 
+    def test_failed_local_site_search_skips_remedy_even_with_supplies(self):
+        cases = (
+            ("idle_gear", "无可达工作台或安全工位", ""),
+            ("smelt_copper", "附近没有可达空炉或安全放炉位", "station_ready:furnace"),
+            ("craft_gear", "当前站位没有可达工作台或可安全放台的空位", ""),
+            ("craft_gear", "井下有就地放台材料，但当前站位没有安全工位", "station_ready:crafting_table"),
+            ("craft_gear", "当前站位无法安全就地补造 iron_pickaxe", "station_ready:crafting_table"),
+            ("build_spawn_shelter", "多个避难所地基不可达或无法试放", "shelter_site_access"),
+            ("build_spawn_shelter", "避难所地基不可达，落点不稳", "shelter_site_access"),
+        )
+        self.inventory(crafting_table=1, furnace=1)
+        for name, reason, predicate in cases:
+            with self.subTest(name=name, reason=reason):
+                error = {"missing_predicate": predicate} if predicate else None
+                self.assertIsNone(brake_ledger.remedy_for(name, reason, error, state=self.state, is_night=True))
+
+    def test_repeated_station_failure_does_not_queue_remedy_from_truncated_reason(self):
+        self.inventory(crafting_table=1)
+        reason = "工作台不可用：" + "近处同高度没有可达站位，" * 6 + "当前站位没有可安全放台的空位"
+        for _ in range(2):
+            self.assertIsNone(self.record("craft_gear", reason))
+        self.assertIsNone(brake_ledger.take_response(self.state, now=self.clock()))
+
+    def test_sealed_shelter_blocks_local_remedies_even_with_supplies(self):
+        self.inventory(crafting_table=1, furnace=1, dirt=1)
+        cases = (
+            ("smelt_copper", "铜炉装料没有找到已核实可达的工作台", "crafting_table"),
+            ("smelt_copper", "附近没有可达空炉", "furnace"),
+            ("return_to_surface", "返表落点不稳", "footing"),
+            ("descend_canopy", "没有可确认的树冠脱困短阶或安全落点", "leaves"),
+        )
+        for name, reason, condition in cases:
+            with self.subTest(condition=condition):
+                self.state.set_sealed_shelter({"pos": self.state.pos, "dim": "overworld"})
+                for _ in range(2):
+                    self.assertIsNone(self.record(name, reason))
+                self.assertIsNone(brake_ledger.take_response(self.state, now=self.clock()))
+                self.state.set_sealed_shelter(None)
+                self.assertEqual(brake_ledger.remedy_for(name, reason, None, state=self.state),
+                                 ("remedy_condition", {"condition": condition}))
+
+    def test_station_remedy_requires_the_station_or_enough_recipe_materials(self):
+        for condition, reason, stocks in (
+            ("crafting_table", "铜炉装料没有找到已核实可达的工作台",
+             ({"oak_planks": 3}, {"birch_planks": 4}, {"crafting_table": 1})),
+            ("furnace", "附近没有可达空炉",
+             ({"cobblestone": 7}, {"cobbled_deepslate": 8}, {"furnace": 1})),
+        ):
+            for stock, expected in zip(stocks, (None, condition, condition)):
+                with self.subTest(condition=condition, stock=stock):
+                    self.state = State()
+                    self.move(0)
+                    self.inventory(**stock)
+                    self.assertIsNone(self.record("smelt_copper", reason))
+                    self.record("smelt_copper", reason)
+                    response = brake_ledger.take_response(self.state, now=self.clock())
+                    if expected is None:
+                        self.assertIsNone(response)
+                    else:
+                        self.assertEqual(response.remedy, ("remedy_condition", {"condition": expected}))
+
+    def test_canopy_failure_without_pads_does_not_queue_leaf_descent(self):
+        self.inventory(oak_planks=64)
+        reason = "没有可确认的树冠脱困短阶或安全落点"
+        for _ in range(2):
+            self.assertIsNone(self.record("descend_canopy", reason))
+        self.assertIsNone(brake_ledger.take_response(self.state, now=self.clock()))
+
     def test_third_failure_bans_from_first_site_not_last_and_expires(self):
         self.record()
         self.move(6)

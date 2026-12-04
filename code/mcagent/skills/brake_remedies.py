@@ -8,7 +8,7 @@ from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import Replan, State
 from .action_cell_backoff import attempt_cell_action, cell_action_blocked
 from .base import Param, Skill, failure, rec
 from .camp_plan import is_protected_cell
@@ -38,6 +38,29 @@ _LOCAL_ERRORS = {
     "err_assertion", "place_failed", "no_support", "blocked_by_self", "out_of_reach", "protected_region",
     "unreachable_recent", "path_not_found", "stalled", "stalled_early", "target_solid", "no_window", "window_timeout",
 }
+
+
+def canopy_landing_failed(reason: str) -> bool:
+    return "树冠脱困短阶" in reason or "安全落点" in reason
+
+
+def can_remedy_locally(state: State, condition: str, *, reason: str = "") -> bool:
+    """Reject known blockers from cached state; the remedy still verifies terrain at execution."""
+    if condition not in ("crafting_table", "furnace", "leaves", "footing"):
+        return True
+    if state.is_in_sealed_shelter():
+        card_hit("C-904", f"封口避难洞内不派 {condition} 补救")
+        return False
+    if condition in ("crafting_table", "furnace"):
+        if not state.count(condition) and not has_craft_materials(
+            condition, craft_bag_counts(state, state.inventory or {}),
+        ):
+            card_hit("C-904", f"缺少 {condition} 及其合成原料，不派工位补救")
+            return False
+    elif condition == "leaves" and canopy_landing_failed(reason) and not any(state.count(item) for item in _PADS):
+        card_hit("C-904", "树冠短降未确认且缺垫块，不派挖叶补救")
+        return False
+    return True
 
 
 def _above(cell, dy):

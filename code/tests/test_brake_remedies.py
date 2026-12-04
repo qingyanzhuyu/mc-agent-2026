@@ -375,7 +375,7 @@ class DispatchRemedyTests(unittest.TestCase):
             ("return_to_surface", "返表落点不稳：未确认干燥承重脚格", None, "footing"),
             ("descend_canopy", "没有可确认的树冠脱困短阶或安全落点", None, "leaves"),
             ("smelt_copper", "缺少可验证工位", {"missing_predicate": "station_ready:crafting_table"}, "crafting_table"),
-            ("smelt_copper", "附近没有可达空炉或安全放炉位", None, "furnace"),
+            ("smelt_copper", "附近没有可达空炉", None, "furnace"),
             ("smelt_iron", "背包缺熔炉，附近及台账没有可用的熔炉",
              {"missing_predicate": "station_ready:furnace"}, "furnace"),
         )

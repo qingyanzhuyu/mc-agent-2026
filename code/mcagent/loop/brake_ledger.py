@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked
+from ..skills.brake_remedies import can_remedy_locally, canopy_landing_failed
 from ..skills.declutter import select_junk
 from ..skills.iron import iron_shaft_exhausted
 from ..skills.mine_return import recorded_workings
@@ -41,7 +42,8 @@ Remedy = tuple[str, dict[str, Any]]
 
 
 def remedy_for(
-    skill_name: str, reason: str, error: BaseException | Mapping | None, *, is_night: bool = False,
+    skill_name: str, reason: str, error: BaseException | Mapping | None, *,
+    state: State | None = None, is_night: bool = False,
 ) -> Remedy | None:
     """Return a semantic dispatch offer, not a guarantee that terrain permits it."""
     detail = error if isinstance(error, Mapping) else {}
@@ -63,7 +65,7 @@ def remedy_for(
         else:
             card_hit("C-835", "白天避难所无平坦地基，不派夜间挖坑")
         return None
-    if skill_name == "descend_canopy" and ("树冠脱困短阶" in reason or "安全落点" in reason):
+    if skill_name == "descend_canopy" and canopy_landing_failed(reason):
         condition = "leaves"
     elif (any(text in reason for text in ("落点不稳", "干燥实底", "站立承重"))
           or "未确认" in reason and "承重" in reason):
@@ -75,6 +77,17 @@ def remedy_for(
     elif "空炉" in reason or "放炉位" in reason:
         condition = "furnace"
     else:
+        return None
+    # Only log vetoes when the old classifier would actually have offered a remedy.
+    if (skill_name == "build_spawn_shelter" and ("地基" in reason or "选址" in reason)
+            and any(text in reason for text in ("不可达", "无法试放", "无法安全接近"))):
+        card_hit("C-904", "避难所选址或地基不可达，不派就地补救")
+        return None
+    if any(text in reason for text in ("无可达工作台", "安全工位", "安全放炉位",
+                                       "可安全放台的空位", "无法安全就地补造")):
+        card_hit("C-904", "技能已确认无安全工位或放置位，不派就地补救")
+        return None
+    if state is not None and not can_remedy_locally(state, condition, reason=reason):
         return None
     return "remedy_condition", {"condition": condition}
 
@@ -243,7 +256,7 @@ def record_failure(
         remedy = ("drop_junk", {})
         card_hit("C-835", "背包满且有可丢杂物，就地清包而不外迁")
     elif n == 2:
-        remedy = remedy_for(name, reason, error, is_night=is_night_shelter_window(status))
+        remedy = remedy_for(name, message, error, state=state, is_night=is_night_shelter_window(status))
     if remedy is not None:
         response = Response(name, reason, n, "remedy", now + _WINDOW_S, pos, remedy)
         ledger.pending["remedy"] = response
