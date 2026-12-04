@@ -1,10 +1,11 @@
 """Offline regression for local bag relief and per-container deposit fuses."""
 from copy import deepcopy
 import time
+from math import pi
 import unittest
 from unittest.mock import patch
 
-from mcagent.client import ApiError
+from mcagent.client import ApiError, Client, Config
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.runtime import Replan
@@ -13,9 +14,10 @@ from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.declutter import DropJunk, drop_junk_in_place, select_junk
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron
-from mcagent.skills.testing import drive
+from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import memo_for
 from test_sprint1_camp_base import CampGridWorld, ControlCampGridWorld
+from test_terrain_view import _Gateway
 
 
 class BagWorld(CampGridWorld):
@@ -28,6 +30,11 @@ class BagWorld(CampGridWorld):
 
     def inventory(self):
         return {"items": deepcopy(self.stacks), "empty_slots": 36 - len(self.stacks)}
+
+    def look(self, yaw=None, pitch=None, *, pos=None, entity_id=None):
+        self.calls.append(("look", {"yaw": yaw, "pitch": pitch}))
+        self.st.update(yaw=yaw, pitch=pitch)
+        return {"yaw": yaw, "pitch": pitch}
 
     def drop(self, item, count, *, stop_on=None):
         self.calls.append(("drop", {"item": item, "count": count}))
@@ -114,6 +121,63 @@ class DeclutterTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["drop"] * 4)
         self.assertEqual(state.inventory["empty_slots"], 4)
         self.assertEqual(state.count("stone"), 31 * 64)
+
+    def test_turns_away_from_wall_before_first_drop(self):
+        world = BagWorld(
+            [("diorite", 1), ("granite", 1), *(("stone", 64),) * 34],
+            blocks={(0, 65, -1): "stone"},
+        )
+        world.st.update(yaw=0.0, pitch=-0.3)
+        ex, state = world.session()
+
+        drive(DropJunk(), ex, state)
+
+        self.assertEqual(world.calls, [
+            ("look", {"yaw": pi, "pitch": 0.0}),
+            ("drop", {"item": "diorite", "count": 1}),
+            ("drop", {"item": "granite", "count": 1}),
+        ])
+
+    def test_uses_section_snapshot_to_throw_along_a_side_corridor(self):
+        world = BagWorld([("diorite", 1), *(("stone", 64),) * 35], pos=(5.5, 64, 5.5))
+        world.st["yaw"] = 0.0
+        terrain = _Gateway()
+        terrain.blocks.update({(5, 65, 4): "stone", (5, 65, 6): "stone", (4, 65, 5): "stone"})
+
+        def request(path, body=None, method="POST", timeout=30):
+            if path == "look":
+                return world.look(**body)
+            if path == "drop":
+                return world.drop(**body)
+            if path == "inventory":
+                return world.inventory()
+            if path == "status":
+                return world.status()
+            return terrain(path, body, method, timeout)
+
+        client = Client(Config("http://example.invalid", "", ""), log=lambda _: None)
+        self.addCleanup(client.session.close)
+        client._call = request
+        _, state = world.session()
+        drive(DropJunk(), CountingExecutor(client, state), state)
+
+        self.assertEqual(world.calls, [
+            ("look", {"yaw": -pi / 2, "pitch": 0.0}),
+            ("drop", {"item": "diorite", "count": 1}),
+        ])
+
+    def test_does_not_turn_into_a_one_cell_recess(self):
+        world = BagWorld(
+            [("diorite", 1), *(("stone", 64),) * 35],
+            blocks={(0, 65, -1): "stone", (0, 64, 2): "stone",
+                    (-1, 64, 0): "stone", (1, 64, 0): "stone"},
+        )
+        world.st["yaw"] = 0.0
+        ex, state = world.session()
+
+        drive(DropJunk(), ex, state)
+
+        self.assertEqual(world.calls, [("drop", {"item": "diorite", "count": 1})])
 
     def test_drop_exhausts_only_allowlisted_surplus_when_four_slots_are_impossible(self):
         world = BagWorld([("tuff", 3), ("rotten_flesh", 12), ("raw_iron", 9),
@@ -247,25 +311,37 @@ class PickupBackoffTests(unittest.TestCase):
         drive(decision.skill, self.ex, self.state)
         self.assertEqual(self.ex.acts, ["drop", "drop"])
 
-    def test_mixed_junk_drops_only_new_types_and_restarts_backoff(self):
-        self.refill()
-        self.assertTrue(DropJunk.blocked(self.state))
-        self.now += 50
-        drive(DropJunk(), self.ex, self.state)
-        self.now += 2
-        self.refill()
+    def test_pickup_locks_site_even_with_new_junk_and_survives_changing_item(self):
+        self.refill("diorite", "granite")
         self.assertTrue(DropJunk.blocked(self.state))
 
-        self.now += 2
-        self.refill("diorite", "granite")
+        self.refill("granite")  # The original pickup is gone, but the site is still locked.
+        self.now += 24
+        self.assertTrue(DropJunk.blocked(self.state))
+        drive(drop_junk_in_place(self.ex, self.state, target_slots=4, aggressive=True), self.ex)
+        self.assertEqual(self.ex.acts, ["drop"])
+
+        self.now += 1
         self.assertFalse(DropJunk.blocked(self.state))
         drive(DropJunk(), self.ex, self.state)
         self.assertEqual([args["item"] for op, args in self.world.calls if op == "drop"],
-                         ["diorite", "diorite", "granite"])
-        self.refill("diorite", "granite")
+                         ["diorite", "granite"])
+
+        self.now += 2
+        self.refill("granite")
+        self.assertTrue(DropJunk.blocked(self.state))
         self.now += 49
         self.assertTrue(DropJunk.blocked(self.state))
         self.now += 1
+        self.assertFalse(DropJunk.blocked(self.state))
+
+    def test_new_drop_does_not_refresh_an_old_items_pickup_window(self):
+        self.now += 38
+        self.refill("granite")
+        drive(DropJunk(), self.ex, self.state)
+
+        self.now += 5  # 45 s since diorite was dropped, but only 5 s since granite.
+        self.refill()
         self.assertFalse(DropJunk.blocked(self.state))
 
     def test_pending_skill_rechecks_live_bag(self):
@@ -277,9 +353,22 @@ class PickupBackoffTests(unittest.TestCase):
         self.assertEqual(self.ex.acts, ["drop"])
         self.assertTrue(DropJunk.blocked(self.state))
 
+    def test_pickup_during_turn_stops_the_next_drop(self):
+        self.refill("granite")
+        self.world.st["yaw"] = 0.0
+        self.world.blocks[(0, 65, -1)] = "stone"
+        flow = drop_junk_in_place(self.ex, self.state, target_slots=4)
+        self.assertEqual(next(flow)["op"], "look")
+
+        self.world.stacks[1]["name"] = "diorite"  # Live pickup, not yet reflected in State.
+        drive(flow, self.ex)
+
+        self.assertEqual(self.ex.acts, ["drop"])
+        self.assertTrue(DropJunk.blocked(self.state))
+
     def test_same_cell_pickups_back_off_exponentially_without_sliding(self):
-        self.now += 24  # First same-cell observation at t+26, after the old timeout.
-        for attempt, delay in enumerate((50, 100, 200, 300, 300), start=1):
+        self.now += 24  # The first observed pickup need not arrive on the first planner check.
+        for attempt, delay in enumerate((25, 50, 100, 200, 300, 300), start=1):
             with self.subTest(delay=delay, attempt=attempt):
                 self.refill()
                 start = self.now
@@ -303,7 +392,7 @@ class PickupBackoffTests(unittest.TestCase):
         self.now += 2
         self.refill()
         self.assertTrue(DropJunk.blocked(self.state))
-        self.now += 50
+        self.now += 25
         self.assertFalse(DropJunk.blocked(self.state))
 
     def test_same_junk_after_despawn_window_without_prior_pickup_can_be_dropped(self):

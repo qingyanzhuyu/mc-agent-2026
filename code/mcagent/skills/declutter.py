@@ -2,19 +2,23 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from math import dist
+from math import cos, dist, inf, isfinite, pi, sin, tau
 from time import monotonic
 from typing import NamedTuple, TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
+from ..client import ApiError
 from ..runtime import Replan
 from .base import Skill, rec
+from .block_table import BLOCK_TABLE
 from .camp_plan import empty_slot_count
 from .items import bare
 from .observations import refresh_inventory
 from .registry import register
-from .sightline import Point3, feet_pos
+from .sightline import Cell, Point3, block_cell, feet_pos
+from .terrain_scan import OCCLUDED, section_names
+from .voxel_cache import get_cached_blocks
 
 if TYPE_CHECKING:
     from ..loop.reserve import ReservationBook
@@ -48,7 +52,8 @@ PRESSURE_SLOTS = 2
 _TARGET_SLOTS = 4
 _PICKUP_BACKOFF_S = 25.0
 _PICKUP_BACKOFF_CAP_S = 300.0
-_PICKUP_BACKOFF_MAX_HITS = 4  # 25s * 2**4 reaches the cap.
+_PICKUP_BACKOFF_MAX_HITS = 5  # The fifth hit reaches the 300s cap.
+_PICKUP_WINDOW_S = 45.0
 _PICKUP_BACKOFF_RADIUS = 3.0
 
 
@@ -58,9 +63,8 @@ _WorldScope = tuple[str, int, int]
 class _RecentDrop(NamedTuple):
     scope: _WorldScope
     pos: Point3
-    remaining: dict[str, int]  # Expected inventory counts after each drop.
+    drops: dict[str, tuple[int, float]]  # item -> (expected remaining count, drop time)
     hits: int
-    dropped_at: float
     until: float | None  # None until the current drop's first suspected pickup.
 
 
@@ -88,43 +92,34 @@ def _remember_drop(state: State, scope: _WorldScope, pos: Point3, item: str, rem
     recent = _nearby_drop(state, scope, pos)
     now = monotonic()
     if recent is None:
-        _RECENT_DROPS[state] = _RecentDrop(scope, pos, {item: remaining}, 0, now, None)
-        return
-    # Keep the original location as the anchor; shuffling within 3m cannot reset it.
-    hits = recent.hits if item in recent.remaining else 0
-    if hits < recent.hits:
-        card_hit("C-580", "丢弃本站位的新杂物，重置吸回退避级别")
-    recent.remaining[item] = remaining
-    _RECENT_DROPS[state] = recent._replace(hits=hits, dropped_at=now, until=None)
+        _RECENT_DROPS[state] = _RecentDrop(scope, pos, {item: (remaining, now)}, 0, None)
+    elif recent.until is None:
+        recent.drops[item] = (remaining, now)
+    elif now >= recent.until:
+        # Start a new round without old pickup evidence, retaining the site anchor and hits.
+        _RECENT_DROPS[state] = recent._replace(drops={item: (remaining, now)}, until=None)
 
 
-def _pickup_backoff(state: State, plan: list[tuple[str, int]], *, aggressive: bool = False) -> list[tuple[str, int]]:
-    """Filter same-site repeat drops; new junk can still free slots during backoff."""
+def _pickup_backoff(state: State, plan: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    """Suspend all drops at a site once any recently dropped item reappears."""
     if not plan or state not in _RECENT_DROPS or (pos := _observed_pos(state)) is None:
         return plan
     recent = _nearby_drop(state, state.world_scope(), pos)
     if recent is None:
         return plan
-    # A lower quota can spend retained stock, but not stock that reappeared after a drop.
-    fresh = [row for row in plan if row[0] not in recent.remaining
-             or (aggressive and state.count(row[0]) <= recent.remaining[row[0]])]
-    if fresh:
-        return fresh
 
     now = monotonic()
-    until = recent.until
-    if until is None:
-        if now - recent.dropped_at >= _PICKUP_BACKOFF_CAP_S:
-            return plan  # Too late to infer pickup from this drop.
-        # One hit per actual drop round, not per planner/menu check.
-        hits = min(recent.hits + 1, _PICKUP_BACKOFF_MAX_HITS)
-        delay = min(_PICKUP_BACKOFF_CAP_S, _PICKUP_BACKOFF_S * 2**hits)
-        until = now + delay
-        _RECENT_DROPS[state] = recent._replace(hits=hits, until=until)
-        card_hit("C-580", f"同位再次满包且仅有已丢杂物，退避 {delay:g} 秒")
-    if now < until:
-        card_hit("C-402", "近站位满包且疑似吸回刚丢的杂物，暂缓再次清包")
-        return []
+    if recent.until is not None:
+        return [] if now < recent.until else plan
+
+    for item, (remaining, dropped_at) in recent.drops.items():
+        if now - dropped_at < _PICKUP_WINDOW_S and state.count(item) > remaining:
+            hits = min(recent.hits + 1, _PICKUP_BACKOFF_MAX_HITS)
+            delay = min(_PICKUP_BACKOFF_CAP_S, _PICKUP_BACKOFF_S * 2**(hits - 1))
+            _RECENT_DROPS[state] = recent._replace(hits=hits, until=now + delay)
+            card_hit("C-942", f"检测到 {item} 回吸，整站清包冷却 {delay:g} 秒")
+            card_hit("C-402", "近站位满包且疑似吸回刚丢的杂物，暂缓再次清包")
+            return []
     return plan
 
 
@@ -181,6 +176,58 @@ def select_junk(
     return plan
 
 
+def _open_throw_yaw(ex: Executor, state: State, pos: Point3, yaw: object) -> float | None:
+    if type(yaw) not in (float, int) or not isfinite(yaw):
+        return None
+
+    def body(columns: Collection[Cell]) -> tuple[Cell, ...]:
+        return tuple((x, y + dy, z) for x, y, z in columns for dy in (0, 1))
+
+    x, _, z = pos
+    fx, fy, fz = block_cell(pos)
+    dx, dz = -sin(yaw), -cos(yaw)
+    sx, sz = 1 if dx > 0 else -1, 1 if dz > 0 else -1
+    tx = (fx + (sx > 0) - x) / dx if abs(dx) > 1e-9 else inf
+    tz = (fz + (sz > 0) - z) / dz if abs(dz) > 1e-9 else inf
+    ahead = []
+    for _ in range(2):  # First two grid crossings within throw distance; no ray past the budget.
+        if min(tx, tz) > 2:
+            break
+        if tx <= tz:
+            fx += sx
+            tx += 1 / abs(dx)
+        else:
+            fz += sz
+            tz += 1 / abs(dz)
+        ahead.append((fx, fy, fz))
+    front = body(ahead)
+    bx, by, bz = block_cell(pos)
+    facing = round((yaw % tau) / (pi / 2))
+    axes = ((0, -1, 0.0), (-1, 0, pi / 2), (0, 1, pi), (1, 0, -pi / 2))
+    lanes = []
+    for offset in (2, 1, 3, 0):  # Prefer the rear of the corridor, then try the sides.
+        dx, dz, angle = axes[(facing + offset) % 4]
+        lanes.append((angle, body(((bx + dx, by, bz + dz), (bx + 2 * dx, by, bz + 2 * dz)))))
+
+    names = section_names(ex.client, (*front, *(cell for _, lane in lanes for cell in lane)),
+                          reason="清包抛投走廊快照", dimension=state.world_scope()[0])
+    # On a section miss, bound point reads to two columns ahead and two behind.
+    missing = tuple(cell for cell in dict.fromkeys((*front, *lanes[0][1])) if cell not in names)
+    if missing:
+        for cell, block in get_cached_blocks(ex, missing, state=state).items():
+            names[cell] = bare(block.get("name"))
+
+    if not any((name := names.get(cell)) == OCCLUDED
+               or ((info := BLOCK_TABLE.get(name)) is not None and info.collision == "block")
+               for cell in front):
+        return None
+    for angle, lane in lanes:
+        if all((info := BLOCK_TABLE.get(names.get(cell))) is not None
+               and info.collision == "empty" and not info.fluid and not info.danger for cell in lane):
+            return angle
+    return None
+
+
 class DropUnconfirmed(Replan):
     """A drop returned, but the bag did not confirm losing the requested items."""
 
@@ -195,16 +242,38 @@ def drop_junk_in_place(
     if slots is None or slots > PRESSURE_SLOTS:
         return
     attempted = set()
+    aimed = False
     while slots is not None and slots < target_slots:
         if state.world_scope() != scope or ex._preempt_epoch != epoch:
             raise Replan("就地清包被安全状态或世界变更中断")
+        if not aimed:
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if state.world_scope() != scope or ex._preempt_epoch != epoch:
+                raise Replan("就地清包被安全状态或世界变更中断")
         plan = _pickup_backoff(
             state, [row for row in select_junk(state, aggressive=aggressive)
                     if row[0] not in attempted and row[0] not in protected],
-            aggressive=aggressive,
         )
         if not plan:
             return
+        if not aimed:
+            aimed = True
+            pos = _observed_pos(state)
+            yaw = _open_throw_yaw(ex, state, pos, st.get("yaw")) if pos is not None else None
+            if state.world_scope() != scope or ex._preempt_epoch != epoch:
+                raise Replan("就地清包被安全状态或世界变更中断")
+            if yaw is not None:
+                try:
+                    turn = ex.look(yaw=yaw, pitch=0.0)
+                except ApiError as err:
+                    if err.code != "unsupported_api":
+                        raise
+                else:
+                    card_hit("C-942", "抛投前避开矿壁，转向两格通畅走廊")
+                    yield rec("look", turn, yaw=yaw, pitch=0.0)
+                    refresh_inventory(ex, state)
+                    slots = empty_slot_count(state)
+                    continue
         item, count = plan[0]
         attempted.add(item)
         before = state.count(item)
