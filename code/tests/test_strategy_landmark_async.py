@@ -275,7 +275,7 @@ class LandmarkRouteRecoveryTests(unittest.TestCase):
         with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")) as move:
             with self.assertRaises(LandmarkRouteBlocked) as blocked:
                 drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
-            self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+            self.assertEqual((blocked.exception.wake_on, blocked.exception.retry_after_s), ("cooldown", 120))
             self.assertEqual([tuple(call.kwargs["pos"]) for call in move.call_args_list],
                              [self.first_hop, self.offset_hop])
 
@@ -283,8 +283,9 @@ class LandmarkRouteRecoveryTests(unittest.TestCase):
         memo.record_landmark(self.kind, (18, 64, 0))
         clock.advance(119.99)
         self.assertTrue(memo.is_blocked(self.target, category="landmark"))
-        with self.assertRaisesRegex(LandmarkRouteBlocked, "冷却"):
+        with self.assertRaisesRegex(LandmarkRouteBlocked, "冷却") as regional:
             drive(goto_known_landmark_or_biome(ex, state, self.kind), ex)
+        self.assertEqual(regional.exception.wake_on, "chunk_moved")
         self.assertEqual(ex.acts, ["move_to", "move_to"])
         clock.advance(0.01)
         self.assertFalse(memo.is_blocked(self.target, category="landmark"))

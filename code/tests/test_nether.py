@@ -1373,7 +1373,9 @@ class ObsidianLandmarkTravelTests(unittest.TestCase):
             self.assertEqual(move.call_args.kwargs["pos"], [15.5, 63.0, 0.5])
 
             world.st["pos"] = [27.5, 64.0, 0.5]
-            drive(goto_known_landmark_or_biome(ex, state, kinds, try_alternate_anchors=True), ex)
+            with self.assertRaises(LandmarkRouteBlocked) as blocked:
+                drive(goto_known_landmark_or_biome(ex, state, kinds, try_alternate_anchors=True), ex)
+            self.assertEqual((blocked.exception.wake_on, blocked.exception.retry_after_s), ("cooldown", 120))
             move.assert_called_once()
 
     def test_alternate_lava_travel_stops_after_three_distinct_failed_clusters(self):

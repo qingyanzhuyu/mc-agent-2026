@@ -31,6 +31,7 @@ from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
 
 ARCHAEOLOGY_LANDMARKS = "archaeology|warm_ocean_ruins"
+_ARCHAEOLOGY_ANCHOR_COOLDOWN_S = 300.0
 _SUSPICIOUS = ("suspicious_sand", "suspicious_gravel")
 _WATER_BLOCKS = frozenset({"water", "flowing_water", "bubble_column", "seagrass", "tall_seagrass", "kelp", "kelp_plant"})
 _BRUSH_PASSABLE = AIR | _WATER_BLOCKS
@@ -131,7 +132,10 @@ def brush_for_loot(ex: Executor, state: State, skill_name: str, *, target: str, 
     yield from _ensure_brush(ex, state)
     blks = _ready(scan_blocks(ex, state, _SUSPICIOUS, radius=radius, limit=12, skill_name=skill_name))["blocks"]
     if not blks:
-        moved = yield from goto_known_landmark_or_biome(ex, state, ARCHAEOLOGY_LANDMARKS)
+        moved = yield from goto_known_landmark_or_biome(
+            ex, state, ARCHAEOLOGY_LANDMARKS, try_alternate_anchors=True,
+            anchor_cooldown_s=_ARCHAEOLOGY_ANCHOR_COOLDOWN_S,
+        )
         if not moved and is_egg: moved = yield from goto_known_landmark_or_biome(ex, state, "warm_ocean")
         if moved: blks = _ready(scan_blocks(ex, state, _SUSPICIOUS, radius=radius, limit=12, skill_name=skill_name))["blocks"]
     if not blks: raise _env_blocked(f"半径 {radius} 格内未发现可疑沙子或沙砾", "visible_block:suspicious_sand", f"半径 {radius} 格")
