@@ -4510,6 +4510,19 @@ class SmeltIron(Skill):
                 frontier.extend(neighbors)
                 blocked.update(neighbors)
                 observed.difference_update(neighbors)
+            if blocked and _first_pick_batch(state):
+                # A drop lost over a cavity is not evidence against ore above a solid floor.
+                floors = {p: (p[0], p[1] - 1, p[2]) for p in map(tuple, nearby) if p in blocked}
+                if floors:
+                    blocks = mining_blocks(ex, floors.values(), state=state, max_age_s=MINING_PROBE_MAX_AGE_S)
+                    supported = {
+                        p for p, floor in floors.items()
+                        if (block := blocks.get(floor)) and bare(block.get("name")) in SOLID_SUPPORT
+                        and not matches_fluid(block)
+                    }
+                    if supported:
+                        blocked.difference_update(supported)
+                        card_hit("C-1256", "补铁镐时同脉失收不拉黑已核验干燥实底的余矿")
             excluded.points.update(blocked)
             excluded.walk_failed.difference_update(blocked)
         yield rec("ore_route_skip", pos=pos, error_code="drop_uncollected", vein_blacklisted=len(blocked))
