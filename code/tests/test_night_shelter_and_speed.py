@@ -3311,6 +3311,7 @@ class NightShelterSkillTests(unittest.TestCase):
         planner = CampaignPlanner(ledger=(), registry={})
         observer = Mock(server_advancements=(), target_goals=())
         logs = []
+        sleeps = []
         now = 1000.0
 
         def clock():
@@ -3318,6 +3319,7 @@ class NightShelterSkillTests(unittest.TestCase):
 
         def sleep(seconds):
             nonlocal now
+            sleeps.append(seconds)
             now += seconds
             if now >= 1060.0:
                 world.set_dawn(23600)
@@ -3346,10 +3348,17 @@ class NightShelterSkillTests(unittest.TestCase):
         self.assertFalse(any("goal_abandoned" in msg for msg in logs), logs)
         self.assertEqual(loop.failure_tier_state, "normal")
         waits = [call.kwargs for call in observer.on_dispatch_idle.call_args_list]
-        self.assertEqual(len(waits), 6)
+        self.assertGreater(len(waits), 1)
+        if expected_day_wait:
+            self.assertEqual(sleeps, [10.0] * 6)
+        else:
+            self.assertTrue(all(0 < seconds <= 4.0 for seconds in sleeps[1:]), sleeps)
+            observer.on_skill_start.assert_not_called()
         for wait in waits[1:]:
-            self.assertEqual(wait["wake_on"] == "day", expected_day_wait, waits)
+            self.assertEqual(wait["wake_on"], "day" if expected_day_wait else "night_safety_recheck", waits)
             self.assertEqual(wait["deadline_tod"], SHELTER_DAWN_TICK if expected_day_wait else None, waits)
+            if not expected_day_wait:
+                self.assertIsNotNone(wait["deadline_mono"], wait)
 
     def test_canopy_shelter_preflight_reopens_after_daybreak(self) -> None:
         world = _ShelterGridWorld(blocks={(0, 63, 0): "oak_leaves"}, tod_seq=[18000])
