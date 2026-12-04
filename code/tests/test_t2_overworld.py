@@ -167,7 +167,7 @@ class TacticalFishingLandmarkTests(unittest.TestCase):
                     blocks=_flat_floor() | {(x, 64, 0): "water" for x in range(4)},
                     items={"water_bucket": 1, "iron_pickaxe": 1}, entities=[cod],
                 )
-                world.st.update(is_day=True, time_of_day=11950, health=8, on_ground=False,
+                world.st.update(is_day=True, time_of_day=6000, on_ground=False,
                                 in_water=True, submerged=submerged)
                 ex, state = world.session()
                 memo_for(state).record_landmark("river", (3, 64, 0))
@@ -252,31 +252,6 @@ class TacticalFishingLandmarkTests(unittest.TestCase):
                 memo.record_landmark("river", (x, 65, 0))
                 self.assertEqual(not tactical_fishing_opportunity_reason(state, state.st, memo), eligible)
 
-    def test_daylight_fishing_at_dusk_respects_health_and_hostile_distance(self):
-        for day, tod, hp, hostile_dist, eligible in (
-            (True, 11950, 20, None, True),
-            (True, 6000, 8, 6, True),
-            (True, 6000, 7, None, False),
-            (True, 6000, 20, 5.9, False),
-            (False, 13000, 20, None, False),
-        ):
-            with self.subTest(day=day, tod=tod, hp=hp, hostile_dist=hostile_dist):
-                world = GridWorld(items={"bucket": 1, "iron_pickaxe": 1})
-                hostile = None if hostile_dist is None else {"name": "zombie", "dist": hostile_dist}
-                world.st.update(is_day=day, time_of_day=tod, health=hp, nearest_hostile=hostile)
-                _, state = world.session()
-                memo = memo_for(state)
-                memo.record_landmark("river", (24, 64, 0))
-                self.assertEqual(not tactical_fishing_opportunity_reason(state, state.st, memo), eligible)
-
-    def test_surface_water_at_y55_opens_fishing(self):
-        world = GridWorld(items={"bucket": 1, "iron_pickaxe": 1})
-        world.st.update(is_day=True, time_of_day=6000)
-        _, state = world.session()
-        memo = memo_for(state)
-        memo.record_landmark("river", (24, 55, 0))
-        self.assertEqual(tactical_fishing_opportunity_reason(state, state.st, memo), "")
-
     def test_empty_river_cools_other_hints_in_its_chunk_but_not_the_next_chunk(self):
         world = OverworldTestWorld(blocks={(x, 63, 0): "stone" for x in range(50)},
                                    items={"bucket": 1, "iron_pickaxe": 1})
@@ -329,15 +304,15 @@ class TacticalFishingLandmarkTests(unittest.TestCase):
         self.assertEqual(state.count("salmon_bucket"), 1)
 
     def test_underground_water_neither_wakes_nor_routes_surface_fishing(self):
-        for kind in ("low_landmark", "low_source", "aquifer", "groundwater", "mine_source", "mine_route"):
+        for kind in ("low_landmark", "low_source", "mine_source", "mine_route"):
             with self.subTest(kind=kind):
                 world = OverworldTestWorld(items={"water_bucket": 1})
                 world.st.update(is_day=True, time_of_day=6000)
                 ex, state = world.session()
                 memo = memo_for(state)
-                cell = (9, 54 if kind.startswith("low_") else 61, 0)
-                if kind in ("low_source", "aquifer", "groundwater"):
-                    memo.record_seen("water", "water", cell, tag=None if kind == "low_source" else kind)
+                cell = (9, 48 if kind.startswith("low_") else 61, 0)
+                if kind == "low_source":
+                    memo.record_seen("water", "water", cell)
                 else:
                     memo.record_landmark("water", cell)
                     if kind == "mine_source":

@@ -39,7 +39,7 @@ from .landmark_nav import (
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .mining import CARDINALS
 from .nav import PLACE_REACH, overlaps_player_aabb
-from .night_shelter import hostile_clear, is_night_pickaxe_window, safe_for_night_work
+from .night_shelter import is_night_pickaxe_window, safe_for_night_work
 from .observations import completed_advancements, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_status, iron_pick_stock_covered
 from .reach_check import move_or_fallback
@@ -93,7 +93,7 @@ TACTICAL_FISHING_RADIUS = 20
 FISHING_TARGET_MISSING = "fish_at_water"
 _FISH_LANDMARK_RADIUS = 96
 _FISH_WATER_LANDMARKS = "water|river|ocean"
-_FISH_WATER_MIN_Y = 55
+_FISH_WATER_MIN_Y = 58
 _BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
 _WATER_PASSABLE = AIR | {"water", "flowing_water"}
 _FISH_BUCKET_EYE_REACH = 4.5
@@ -624,8 +624,6 @@ def _fishing_anchors(state, memo, dim):
                                             or source.tag in ("aquifer", "groundwater")))):
             card_hit("C-1285", "地表捞鱼候选排除低层或已登记的地下水域")
             continue
-        if cell[1] < 58:
-            card_hit("C-1298", "捞鱼纳入 Y55–57 的非含水层地表水点")
         yield kind, cell, stale
 
 
@@ -646,7 +644,7 @@ def fishing_stance_safe(state, st):
     wading = st.get("in_water") is True and not st.get("submerged")
     if (bare(st.get("dimension") or "overworld") != "overworld"
             or st.get("ready") is not True or st.get("alive") is False
-            or st.get("is_day") is not True
+            or st.get("is_day") is not True or is_night_pickaxe_window(st)
             or st.get("submerged") or (st.get("on_ground") is not True and not wading)
             or type(st.get("health")) not in (int, float)
             or state.is_in_sealed_shelter() or state.safety_intent):
@@ -657,12 +655,8 @@ def fishing_stance_safe(state, st):
         return False
     if is_in_known_mine(state, origin):
         return False
-    # Keep the worksite hazards check, allowing surface wading without submersion.
-    if not safe_for_night_work(state, {**st, "in_water": False} if wading else st, clear_dist=6, min_hp=8):
-        return False
-    if st["health"] < 12 or not hostile_clear(st, 12) or is_night_pickaxe_window(st):
-        card_hit("C-1298", "白天地表捞鱼通过六格清场与八点生命门槛，不受夜间补镐窗口限制")
-    return True
+    # Night work normally prohibits water contact. Exempt only surface wading here.
+    return safe_for_night_work(state, {**st, "in_water": False} if wading else st, clear_dist=12, min_hp=12)
 
 
 def _require_fishing_stance(state, st):

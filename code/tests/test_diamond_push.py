@@ -68,7 +68,6 @@ class DiamondPushTests(unittest.TestCase):
 
     def test_core_iron_reserve_and_per_slot_replacement(self):
         state = state_with(iron_ingot=5, oak_planks=6, shield=1)
-        state.completed_advancements.add(IRON_TOOLS)
         self.assertIsNone(next_core_gear_upgrade(state, set()))
         state = state_with(("iron_pickaxe", 200), iron_ingot=10, shield=1, bucket=2,
                            armor={"chest": "diamond_chestplate", "head": "iron_helmet", "feet": "iron_boots"})
@@ -413,7 +412,7 @@ class DiamondPushTests(unittest.TestCase):
             ("spare reserved", state_with(("iron_pickaxe", 250), iron_ingot=5, crafting_table=1), {}),
             ("no table", state_with(("iron_pickaxe", 250), iron_ingot=6), {}),
             ("night", state_with(("iron_pickaxe", 250), day=False, bucket=1), {}),
-            ("wounded", state_with(("iron_pickaxe", 250), hp=7.9, bucket=1), {}),
+            ("wounded", state_with(("iron_pickaxe", 250), hp=11.9, bucket=1), {}),
             ("submerged", state_with(("iron_pickaxe", 250), bucket=1), {}),
             ("mine", state_with(("iron_pickaxe", 250), bucket=1), {}),
         ):

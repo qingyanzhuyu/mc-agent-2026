@@ -117,9 +117,7 @@ class AsyncSkillFallbackTests(unittest.TestCase):
         decision = self._select(planner)
         self.assertEqual(decision.source, "llm", self.calls)
         self.assertIsInstance(decision.skill, SmeltIron)
-        self.assertEqual(decision.skill.args["count"], 2)
-        self.assertFalse(decision.skill.args["async_lease"])
-        self.assertFalse(decision.skill.args["collect_only"])
+        self.assertEqual(decision.skill.args, {"count": 2, "async_lease": False, "collect_only": False})
 
     def test_rule_only_switches_are_hidden_and_rejected_by_tactical_choice(self) -> None:
         for cls, param in (

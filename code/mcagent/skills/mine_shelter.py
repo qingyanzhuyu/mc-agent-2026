@@ -241,14 +241,13 @@ def _descent_target(state, info, y):
 def mine_work_candidates(
     state, st, info, *, diamond_count=4, iron_count=8, bucket_prep_only=False, first_iron=False, armor_iron_count=None,
     client=None,
-    armor_item="iron_helmet",
 ):
     stations = info.get('work_stations') or {}
     static_safe = mine_work_safe(state, st, info, in_place=True, client=client)
     bucket = False
     if static_safe:
-        from .iron_gear import FIRST_IRON_BOOTS_INGOTS, FIRST_IRON_HELMET_INGOTS, _can_craft
-        from .pick_budget import IRON_PICK_INGOTS, bucket_kit_priority, iron_pick_count
+        from .iron_gear import _can_craft
+        from .pick_budget import bucket_kit_priority
         from .shelter_work import (
             SmeltShelterIron, _could_craft_furnace, _gear_candidates, _mine_station_slots,
             _shelter_iron_load_deferred, _smelt_inputs, shelter_food_ready,
@@ -256,17 +255,13 @@ def mine_work_candidates(
 
         table = stations.get('crafting_table')
         table_ready = table is not None and eye_to_block_dist(st, table) <= STATION_EYE_REACH
-        armor_cost = FIRST_IRON_BOOTS_INGOTS if armor_item == "iron_boots" else FIRST_IRON_HELMET_INGOTS
-        armor_first = (not bucket_prep_only and armor_iron_count == 0
-                       and state.count("iron_ingot") < IRON_PICK_INGOTS + armor_cost)
         if (first_iron and not info.get('craft_worksite_blocked')
-                and not armor_first
                 and _can_craft('iron_pickaxe', state, info)
                 and (table_ready or (st['food'] >= DEEP_MINE_NO_FOOD_MINE_FLOOR
                                      and _mine_station_slots(state, st, info)))):
             yield 'craft_iron_gear', {'item': 'iron_pickaxe'}
-        if armor_iron_count == 0 and not bucket_prep_only and _can_craft(armor_item, state, info):
-            yield "craft_iron_gear", {"item": armor_item}
+        if armor_iron_count == 0 and not bucket_prep_only and _can_craft("iron_helmet", state, info):
+            yield "craft_iron_gear", {"item": "iron_helmet"}
         need_bucket = bucket_kit_priority(state)
         bucket = (st['food'] >= DEEP_MINE_NO_FOOD_MINE_FLOOR
                   and need_bucket and _can_craft("bucket", state, info))
@@ -292,10 +287,8 @@ def mine_work_candidates(
                     yield skill, args
     if info.get('surface_shelter'):
         yield 'night_shelter_descent', {}
-    # Excavation is stricter than in-place work; don't re-probe a failed enclosure check.
-    if static_safe and mine_work_ready(state, st, info, client=client):
-        if (not bucket_prep_only and armor_iron_count is not None
-                and armor_iron_count > state.count("raw_iron") and iron_pick_count(state)):
+    if mine_work_ready(state, st, info):
+        if not bucket_prep_only and armor_iron_count is not None and armor_iron_count > state.count("raw_iron"):
             yield "smelt_iron", {"count": armor_iron_count}
         y = block_cell(st['pos'])[1]
         if state.count('diamond') < diamond_count and (

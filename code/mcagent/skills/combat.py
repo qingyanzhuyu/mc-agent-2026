@@ -25,7 +25,6 @@ from .combat_scene import (
 from .day_hunt import STRONG_SWORDS, SpiderApproachMiss, day_hunt_clear, living, overworld_day
 from .encounter import combat_melee, dump_water_crowd_control, pillar_up, shoot_projectile
 from .field import SOLID_SURFACE_STANCE, _cell, _position, collect_drops, equip_item, scan_blocks
-from .first_hunt import first_hunt, first_hunt_hint, first_hunt_weapon
 from .items import bare, total_placeable
 from .observations import refresh_inventory as _fresh_inventory
 from .registry import register
@@ -264,38 +263,30 @@ class HuntMob(Skill):
         "target": _HuntTargetParam(str, default="any"),
         "drop": Param(str, "需要的掉落物类型，none 为只击杀", default="none", choices=("none", *_DROPS)),
         "solo_only": Param(bool, "仅核对首次进度的安全开阔地机会", default=False, internal=True),
-        "guarded_only": Param(bool, "只尝试原地短距首杀", default=False, internal=True),
         "count": Param(int, "掉落物最终持有量下限", default=1, min=1, max=16),
     }
 
     @classmethod
     def blocked(cls, state):
         st = state.snapshot()
-        if not first_hunt_hint(state, st):
-            reason = gate_reason(state, st, min_health=_hunt_start_health(state, st))
-            if reason or not carried_sword(state):
-                return reason or "背包没有近战剑"
+        reason = gate_reason(state, st, min_health=_hunt_start_health(state, st)) or (
+            "" if carried_sword(state) else "背包没有近战剑"
+        )
+        if reason:
+            return reason
         try:
             _allowed_vanilla_hostiles()
         except Replan as exc:
             return str(exc)
         return ""
 
-    def can_start(self, state):
-        st = state.snapshot()
-        if self.args["drop"] == "none" and not self.args["solo_only"]:
-            if first_hunt_hint(state, st, bare(self.args["target"])):
-                return True
-        return (not self.args["guarded_only"] and bool(carried_sword(state))
-                and not gate_reason(state, st, min_health=_hunt_start_health(state, st)))
-
     @classmethod
     def material_plan(cls, args: dict, state) -> MaterialPlan:
         drop = args.get("drop", "none")
         if drop != "none" and state.count(drop) >= args.get("count", 1):
             return ()
-        weapon = first_hunt_weapon(state) if drop == "none" and not args.get("solo_only") else carried_sword(state)
-        return ((weapon, 1, "borrow"),) if weapon is not None else ()
+        sword = carried_sword(state)
+        return ((sword, 1, "borrow"),) if sword is not None else ()
 
     def run(self, ex, state):
         drop, quantity = self.args["drop"], self.args["count"]
@@ -305,18 +296,13 @@ class HuntMob(Skill):
         _fresh_inventory(ex, state)
         if drop != "none" and state.count(drop) >= quantity:
             return
+        sword = carried_sword(state)
+        if sword is None:
+            raise Replan("击杀前需要背包有一把近战剑")
         allowed = _allowed_vanilla_hostiles()
         requested = bare(self.args["target"])
         if requested != "any" and requested not in allowed:
             raise Replan(f"{requested} 不属于 1.21.11 击杀判据")
-        if drop == "none" and not self.args["solo_only"] and (yield from first_hunt(ex, state, requested)):
-            yield from confirm_progress(ex, (KILL_MOB,), KILL_MOB, initial=initial)
-            return
-        if self.args["guarded_only"]:
-            raise Replan("未确认可安全原地接战的单只敌怪")
-        sword = carried_sword(state)
-        if sword is None:
-            raise Replan("击杀前需要背包有一把近战剑")
         options = _hunt_scene_options(state, requested, allowed, first_kill=drop == "none")
         if self.args["solo_only"]:
             options["solo_only"] = True

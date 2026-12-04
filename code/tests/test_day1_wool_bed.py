@@ -1,5 +1,4 @@
 """Offline Day-1 wool and dusk bed regressions."""
-import math
 import time
 import unittest
 from unittest.mock import patch
@@ -53,11 +52,6 @@ class WoolWorld(FoodWorld):
         return [args["entity_id"] for op, args in self.calls if op == "attack"]
 
     def craft(self, item, count=1, **kwargs):
-        if item == "white_wool" and self.items.get("string", 0) >= 4 * count:
-            self.calls.append(("craft", {"item": item, "count": count}))
-            self.items["string"] -= 4 * count
-            self.items[item] = self.items.get(item, 0) + count
-            return {"crafted": item, "gained": count}
         if item != "white_bed":
             return super().craft(item, count, **kwargs)
         assert "crafting_table" in self.blocks.values()
@@ -199,227 +193,6 @@ class Day1WoolBedTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict("mcagent.skills.base._COOLDOWN", clear=True))
 
-    def test_string_without_sheep_only_dispatches_verified_wool_batches(self):
-        for string, batches, focused in ((4, 1, True), (8, 2, False), (14, 3, True)):
-            with self.subTest(string=string, focused=focused):
-                table = (0, 64, -2)
-                world = WoolWorld(items={"string": string, "oak_planks": 3},
-                                  blocks={table: "crafting_table"} if batches == 3 else {},
-                                  time_of_day=8000, armor_points=4)
-                ex, state = world.session()
-                sight(world, state)
-                if batches == 3:
-                    memo_for(state).record_station("crafting_table", table)
-                rules = RulePlanner(target_goal="sleep_in_bed" if focused else None, min_verified="live")
-                if focused:
-                    decision = rules.choose_for_objective(state)
-                else:
-                    decision = choose_bed_priority(rules, state, state.snapshot(), collect_food_first=False,
-                                                   first_iron=True)
-                self.assertTrue(dispatch_wool(decision.skill))
-                self.assertEqual(decision.skill.args["bed_source"], "string")
-                drive(decision.skill, ex, state)
-                self.assertEqual(ex.acts, ["craft"] * batches)
-                self.assertEqual(state.count("string"), string - 4 * batches)
-                self.assertEqual(state.count("white_wool"), batches)
-                self.assertEqual(needs_wool_for_bed(state), batches < 3)
-                self.assertEqual(decision.skill.verify_done(state), "")
-                self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
-
-                world.st.update(is_day=False, time_of_day=15000)
-                state.set_status(world.status())
-                sleep = choose_sleep_priority(rules, state, state.snapshot(), first_iron=True)
-                if batches < 3:
-                    self.assertIsNone(sleep)
-                    self.assertIsNone(rules.choose_for_objective(state).skill if focused else
-                                      choose_bed_priority(rules, state, state.snapshot(), collect_food_first=False))
-                    self.assertFalse(world.slept)
-                else:
-                    drive(sleep.skill, ex, state)
-                    self.assertTrue(world.slept)
-                    self.assertEqual([args["item"] for op, args in world.calls if op == "craft"],
-                                     ["white_wool"] * 3 + ["white_bed"])
-
-    def test_string_wool_can_enable_a_verified_dye_recipe_without_counting_as_three(self):
-        class DyeWorld(WoolWorld):
-            def craft(self, item, count=1, **kwargs):
-                if item == "white_wool" and self.items["string"] == 0:
-                    for material in ("black_wool", "white_dye"):
-                        assert self.items[material] >= count
-                        self.items[material] -= count
-                    self.items[item] += count
-                    self.calls.append(("craft", {"item": item}))
-                    return {"crafted": item, "gained": count}
-                return super().craft(item, count, **kwargs)
-
-        table = (-2, 64, 0)
-        world = DyeWorld(items={"black_wool": 2, "white_dye": 2, "string": 4, "oak_planks": 3},
-                         blocks={table: "crafting_table"}, time_of_day=8000, armor_points=4)
-        ex, state = world.session()
-        memo_for(state).record_station("crafting_table", table)
-        rules = RulePlanner(target_goal="sleep_in_bed")
-        self.assertTrue(needs_wool_for_bed(state))
-        prep = rules.choose_for_objective(state).skill
-        self.assertEqual(prep.args["bed_source"], "string")
-        drive(prep, ex, state)
-        self.assertEqual(state.count("white_wool"), 1)
-        self.assertEqual(state.count("black_wool"), 2)
-        self.assertFalse(needs_wool_for_bed(state))  # Confirmed stock can now be dyed.
-        self.assertFalse(world.slept)
-
-        world.st.update(is_day=False, time_of_day=15000)
-        state.set_status(world.status())
-        sleep = choose_sleep_priority(rules, state, state.snapshot(), first_iron=True).skill
-        sleep.ready_materials_only = True
-        drive(sleep, ex, state)
-        self.assertTrue(world.slept)
-        self.assertEqual([args["item"] for op, args in world.calls if op == "craft"],
-                         ["white_wool"] * 3 + ["white_bed"])
-        self.assertEqual(state.count("black_wool"), 0)
-
-    def test_string_wool_does_not_replay_acknowledgment_without_inventory_gain(self):
-        world = WoolWorld(items={"string": 4, "stone_sword": 0})
-        ex, state = world.session()
-        rules = RulePlanner(target_goal="sleep_in_bed")
-        prep = rules.choose_for_objective(state).skill
-        self.assertEqual(prep.args["bed_source"], "string")
-        with patch.object(world, "craft", return_value={"crafted": "white_wool", "gained": 1}):
-            with self.assertRaises(Replan):
-                drive(prep, ex, state)
-        self.assertEqual(ex.acts, ["craft"])
-        self.assertEqual(state.count("string"), 4)
-        self.assertEqual(state.count("white_wool"), 0)
-
-    def test_sealed_night_dispatches_string_wool_in_place(self):
-        world = SealedBedWorld(items={"string": 4}, distance=30)
-        ex, state = world.session()
-        rules = RulePlanner(read_block=world.get_block, target_goal="sleep_in_bed")
-        shelter = state.get_sealed_shelter()
-        self.assertEqual(rules._shelter_work_ready(state, shelter, time.monotonic()), "gather_food")
-        decision = rules._choose_shelter_work(state, state.snapshot(), shelter)
-        self.assertEqual(decision.skill.args["bed_source"], "string")
-        drive(decision.skill, ex, state)
-        self.assertEqual(ex.acts, ["craft"])
-        self.assertEqual(state.count("white_wool"), 1)
-        self.assertIsNone(choose_sleep_priority(rules, state, state.snapshot(), sealed_stance=True))
-
-    def test_focused_daylight_can_collect_a_remembered_or_newly_discovered_village_bed(self):
-        foot, head, bell = (8, 64, 0), (9, 64, 0), (7, 64, 2)
-
-        class BedVillageWorld(WoolWorld):
-            def find_blocks(self, types=None, radius=16, limit=20, **_):
-                rows = [{"pos": pos, "name": name} for pos, name in self.blocks.items()
-                        if name in types and math.dist(pos, self.st["pos"]) <= radius]
-                return {"blocks": rows[:limit]}
-
-            def dig(self, pos, collect=True, *, tool=None, stop_on=None):
-                result = super().dig(pos, collect, stop_on=stop_on)
-                if tuple(pos) in (foot, head):
-                    self.blocks.pop(head if tuple(pos) == foot else foot, None)
-                return result
-
-        for scenario in ("unremembered", "remembered", "bound"):
-            with self.subTest(scenario=scenario):
-                world = BedVillageWorld(blocks={foot: "white_bed", head: "white_bed", bell: "bell"})
-                ex, state = world.session()
-                memo = memo_for(state)
-                memo.record_landmark("village", bell, meta={"block": "bell"})
-                if scenario == "remembered":
-                    memo.record_station("white_bed", foot, scope="field")
-                    memo.record_seen("station", "white_bed", foot, tag="village_bed", status="reachable")
-                else:
-                    self.assertEqual(memo.stations("bed"), [])
-                if scenario == "bound":
-                    memo.set_respawn_bed((110, 64, 0), (109, 64, 0), "white_bed")
-                before = memo.get_respawn_bed()
-                rules = RulePlanner(target_goal="sleep_in_bed", min_verified="live")
-                prep = rules.choose_for_objective(state).skill
-                if scenario == "bound":
-                    self.assertIsNone(prep)
-                    self.assertEqual(ex.acts, [])
-                else:
-                    self.assertTrue(dispatch_wool(prep))
-                    self.assertEqual(prep.args["bed_source"], "village")
-                    drive(prep, ex, state)
-                    self.assertEqual(ex.acts, ["move_to", "dig"])
-                    self.assertEqual(state.count("white_bed"), 1)
-                    self.assertEqual(memo.stations("bed"), [])
-                    self.assertFalse(world.slept)
-                self.assertEqual(memo.get_respawn_bed(), before)
-
-    def test_known_village_bed_is_used_directly_at_night_without_wool(self):
-        foot, head = (8, 64, 0), (9, 64, 0)
-        world = WoolWorld(blocks={foot: "white_bed", head: "white_bed"}, time_of_day=15000, is_day=False)
-        ex, state = world.session()
-        memo = memo_for(state)
-        memo.record_station("white_bed", foot, scope="field")
-        memo.record_seen("station", "white_bed", foot, tag="village_bed", status="reachable")
-        rules = RulePlanner(target_goal="sleep_in_bed", min_verified="live")
-        decision = choose_sleep_priority(rules, state, state.snapshot(), first_iron=True)
-        self.assertEqual(decision.skill.name, "sleep_in_bed")
-        drive(decision.skill, ex, state)
-        self.assertEqual(ex.acts, ["move_to", "interact"])
-        self.assertTrue(world.slept)
-
-    def test_daylight_flock_beyond_64_uses_bounded_legs_and_rescans(self):
-        flock = (76, 64, 0)
-        floor = {(x, 63, z): "stone" for x in range(80) for z in range(-4, 5)}
-        for live in (True, False):
-            with self.subTest(live=live):
-                world = WoolWorld(blocks=floor, time_of_day=800,
-                                  entities=[sheep(eid, x) for eid, x in ((5, 74.5), (6, 76.5), (7, 77.5))]
-                                  if live else [])
-                ex, state = world.session()
-                memo = memo_for(state)
-                memo.record_landmark("sheep_flock", flock)
-                self.assertFalse(world.attacked)
-                rules = RulePlanner(target_goal="sleep_in_bed", min_verified="live")
-                skill = choose_bed_priority(rules, state, state.snapshot(), collect_food_first=False,
-                                            first_iron=True).skill
-                self.assertTrue(dispatch_wool(skill), skill)
-                if live:
-                    drive(skill, ex, state)
-                    self.assertCountEqual(world.attacked, [5, 6, 7])
-                    self.assertEqual(state.count("white_wool"), 3)
-                else:
-                    with self.assertRaises(EnvBlocked):
-                        drive(skill, ex, state)
-                    self.assertFalse(world.attacked)
-                    self.assertFalse(memo.has_landmark("sheep_flock"))
-                    self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
-                    self.assertFalse(make("gather_food", {"for_wool": True}).can_start(state))
-                here = (0.5, 64, 0.5)
-                moves = [tuple(args["pos"]) for op, args in world.calls if op == "move_to"]
-                self.assertGreaterEqual(len(moves), 3)
-                for stance in moves:
-                    self.assertLessEqual(math.dist(here, stance), 28)
-                    here = stance
-                last_landmark_move = next(i for i, (op, args) in enumerate(world.calls)
-                                          if op == "move_to" and args["pos"][0] >= 64)
-                self.assertTrue(any(op == "get_entities" and "sheep" in (args["types"] or ())
-                                    for op, args in world.calls[last_landmark_move + 1:]))
-
-    def test_far_flock_stops_after_daylight_ends_without_consuming_the_pin(self):
-        flock = (76, 64, 0)
-        floor = {(x, 63, z): "stone" for x in range(80) for z in range(-4, 5)}
-        world = WoolWorld(blocks=floor, time_of_day=800, entities=[sheep(7, 76.5)])
-        ex, state = world.session()
-        memo = memo_for(state)
-        memo.record_landmark("sheep_flock", flock)
-        move = world.move_to
-
-        def night_after_leg(*args, **kwargs):
-            receipt = move(*args, **kwargs)
-            world.st.update(is_day=False, time_of_day=15000)
-            return receipt
-
-        with patch.object(world, "move_to", side_effect=night_after_leg):
-            with self.assertRaises(Replan):
-                drive(make("gather_food", {"for_wool": True}), ex, state)
-        self.assertEqual(ex.acts, ["move_to"])
-        self.assertFalse(world.attacked)
-        self.assertEqual(memo.landmarks("sheep_flock"), [flock])
-
     def test_afternoon_empty_flock_rescan_cools_all_landmarks_in_scan(self):
         flock = (35, 64, 0)
         world = WoolWorld(items={"stone_pickaxe": 0, "oak_planks": 3, "crafting_table": 1},
@@ -432,7 +205,7 @@ class Day1WoolBedTests(unittest.TestCase):
         memo.record_landmark("sheep_flock", (71, 64, 0))  # exactly 36 blocks from the rescan
         memo.record_landmark("sheep_flock", (26, 64, 0))
         memo.mark_unreachable((26, 64, 0))
-        memo.record_landmark("sheep", (132, 64, 0))
+        memo.record_landmark("sheep", (100, 64, 0))
         memo.record_landmark("sheep", (27, 64, 0), dimension="the_nether")
         sight(world, state)
         self.assertTrue(day_bed_prep_ready(state, state.snapshot(), ()))
@@ -447,12 +220,12 @@ class Day1WoolBedTests(unittest.TestCase):
             self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
             self.assertFalse(make("gather_food", {"for_wool": True}).can_start(state))
             self.assertIsNone(nearest_wool_landmark(state, state.pos))
-            self.assertEqual(memo.landmarks("sheep"), [(132, 64, 0)])
+            self.assertEqual(memo.landmarks("sheep"), [(100, 64, 0)])
             self.assertEqual(memo.landmarks("sheep_flock"), [])
             self.assertEqual(memo.landmarks("sheep", dimension="the_nether"), [(27, 64, 0)])
             clock.return_value = 280.0
             self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
-            self.assertEqual(nearest_wool_landmark(state, (36.5, 64, 0.5)), (132, 64, 0))
+            self.assertEqual(nearest_wool_landmark(state, (36.5, 64, 0.5)), (100, 64, 0))
             clock.return_value = 699.0
             memo.record_landmark("sheep", flock)  # The same cell can be observed again after cleanup.
             self.assertIsNone(nearest_wool_landmark(state, state.pos))
