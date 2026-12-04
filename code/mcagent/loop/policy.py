@@ -2159,6 +2159,9 @@ class RulePlanner:
                     return _wait_for_physical_escape(why)
                 return PlanDecision(None, "idle", f"窒息未解除，暂停其他作业 ({why})")
             return PlanDecision(esc, "rule", f"方块窒息应急脱险 ({why})", safety_escape=True)
+        if state.st.get("is_sleeping") is True and not physical_hazard and not state.has_contact_fire():
+            card_hit("C-1024", "卧床期间暂停普通脱险，先由安全监控唤醒")
+            return PlanDecision(None, "idle", "卧床遇险，等待安全监控唤醒")
         # Preserve mine-exit handling for physical hazards, not unlimited retries against a close hostile.
         confirmed = relog_reason is not None or (urgent and (fight is None or intent != "flee"))
         floating = intent == "surface" and not physical_hazard and (

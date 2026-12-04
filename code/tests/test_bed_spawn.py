@@ -165,6 +165,83 @@ class SleepSafetyTests(unittest.TestCase):
                 self.assertFalse(world.st["is_sleeping"])
                 self.assertEqual("interact" in ex.acts, not naturally_wakes)
 
+    def test_close_zombie_does_not_dispatch_ordinary_escape_until_awake(self):
+        world = SleepingBedWorld()
+        world.entities = [self.hostile("zombie", 5.97)]
+        world.st["nearest_hostile"] = {"id": 10, "name": "zombie", "dist": 5.97}
+        _, state = world.session()
+        planner = RulePlanner(station_client=world)
+
+        decision = planner.choose(state)
+        self.assertIsNone(decision.skill, decision.reason)
+
+        world.st["is_sleeping"] = False
+        state.set_status(world.status())
+        decision = planner.choose(state)
+        self.assertTrue(decision.safety_escape, decision.reason)
+        self.assertEqual(decision.skill.name, "emergency_escape")
+
+    def test_wake_timeout_retries_and_retreats_in_the_same_emergency(self):
+        world = SleepingBedWorld()
+        world.entities = [self.hostile("zombie", 5.97)]
+        world.st["nearest_hostile"] = {"id": 10, "name": "zombie", "dist": 5.97}
+        ex, state = world.session()
+        original_interact = world.interact
+        attempts = 0
+
+        def interact(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                world.calls.append(("interact", {"pos": tuple(args[0])}))
+                raise ApiError("cannot_sleep", "server did not let the bot leave the bed within 2 s")
+            return original_interact(*args, **kwargs)
+
+        with patch.object(world, "interact", side_effect=interact):
+            SafetyMonitor(world, state, ex).tick(force_status=True)
+
+        actions = [op for op, _ in world.calls if op in ("stop", "interact", "move_to")]
+        self.assertEqual(actions, ["stop", "interact", "interact", "move_to"])
+        self.assertFalse(state.snapshot()["is_sleeping"])
+        self.assertLess(world.st["pos"][0], 0.5)
+
+    def test_wake_timeout_after_leaving_bed_retreats_without_clicking_again(self):
+        from mcagent.skills.sleep_safety import wake_and_retreat
+
+        world = SleepingBedWorld()
+        ex, state = world.session()
+        original_interact = world.interact
+        sleeper = tuple(world.st["pos"])
+        scope = state.world_scope(), state.connection_epoch
+
+        def interact(*args, **kwargs):
+            original_interact(*args, **kwargs)
+            raise ApiError("cannot_sleep", "wake confirmation timed out")
+
+        with patch.object(world, "interact", side_effect=interact):
+            drive(wake_and_retreat(ex, state, sleeper, scope, world.head, (6.47, 64, -0.6)), ex)
+
+        self.assertEqual(ex.acts, ["interact", "move_to"])
+        self.assertFalse(state.snapshot()["is_sleeping"])
+        self.assertLess(world.st["pos"][0], 0.5)
+
+    def test_two_wake_timeouts_leave_the_next_monitor_tick_eligible(self):
+        world = SleepingBedWorld()
+        world.entities = [self.hostile("zombie", 5.97)]
+        ex, state = world.session()
+        monitor = SafetyMonitor(world, state, ex)
+
+        with patch("mcagent.runtime.time.monotonic", return_value=100.0):
+            with patch.object(world, "interact", side_effect=ApiError("cannot_sleep")) as interact:
+                monitor.tick(force_status=True)
+                self.assertEqual(interact.call_count, 2)
+                self.assertTrue(state.snapshot()["is_sleeping"])
+                self.assertNotIn("move_to", ex.acts)
+            monitor.tick(force_status=True)
+
+        self.assertFalse(state.snapshot()["is_sleeping"])
+        self.assertIn("move_to", ex.acts)
+
 
 class SpawnBedTests(unittest.TestCase):
     def setUp(self):

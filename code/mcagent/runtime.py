@@ -3112,9 +3112,17 @@ class SafetyMonitor:
         reason = f"卧床期间 {name} 逼近至 {dist:g} 格"
 
         def after_stop(ex):
-            self._bed_wake_at = time.monotonic()
-            for _ in wake_and_retreat(ex, s, sleeping_pos, scope, bed, pos):
-                pass  # Executor records each emergency action.
+            try:
+                for _ in wake_and_retreat(ex, s, sleeping_pos, scope, bed, pos):
+                    pass  # Executor records each emergency action.
+            finally:
+                end = s.st
+                if ((s.world_scope(), s.connection_epoch) == scope
+                        and end.get("ready") is True and end.get("alive") is not False):
+                    if end.get("is_sleeping") is False:
+                        self._bed_wake_at = time.monotonic()
+                    elif end.get("is_sleeping") is True:
+                        card_hit("C-1024", "尚未确认下床，下一安全轮询可继续唤醒")
 
         self.executor.emergency(reason, after_stop)
         return {"kind": "flee", "severity": "urgent", "why": reason, "hostile": name, "dist": dist}

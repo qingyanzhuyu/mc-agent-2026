@@ -4,8 +4,8 @@ from __future__ import annotations
 import math
 
 from ..cardhit import card_hit
-from ..runtime import _accepts_keyword, _mob_name, _move_coordinate, _move_position
-from .base import rec
+from ..runtime import Replan, _accepts_keyword, _mob_name, _move_coordinate, _move_position
+from .base import failure, rec
 from .escape import _adjacent_dry_retreat
 from .nav_control import control_flee_burst
 from .sightline import block_center
@@ -54,24 +54,47 @@ def find_occupied_bed(client, pos):
     return None
 
 
+def _same_live_session(state, st, scope):
+    return ((state.world_scope(), state.connection_epoch) == scope
+            and st.get("ready") is True and st.get("alive") is not False)
+
+
 def wake_and_retreat(ex, state, sleeping_pos, scope, bed, threat):
     """§4.4: clicking the bed toggles sleep, so re-read after /stop and never retry blindly."""
     st = state.refresh_status(ex.client, force_network=True)
     pos = st.get("pos")
-    if ((state.world_scope(), state.connection_epoch) != scope or st.get("ready") is not True
-            or st.get("alive") is False or st.get("is_sleeping") is not True
+    if (not _same_live_session(state, st, scope) or st.get("is_sleeping") is not True
             or not _move_position(pos) or tuple(pos) != sleeping_pos):
         return
     card_hit("C-862", "卧床期间近敌逼近，抢占点床唤醒并撤离")
-    receipt = ex.interact(pos=bed, stop_on=("death",), retries=0)
-    yield rec("interact", receipt, pos=bed, purpose="bed_threat_wake")
-    if receipt.get("woke") is not True or receipt.get("interrupted_by") or receipt.get("dimension_changed"):
-        return
+    for attempt in range(2):
+        try:
+            receipt = ex.interact(pos=bed, stop_on=("death",), retries=0)
+        except Replan as exc:
+            code, extra = failure(exc)
+            if (code != "cannot_sleep" and not (code == "replan" and str(exc) == "cannot_sleep")
+                    or extra.get("cause") == "death" or extra.get("dimension_changed")):
+                return
+            woke = False
+            yield rec("interact", pos=bed, purpose="bed_threat_wake", error="cannot_sleep")
+        else:
+            yield rec("interact", receipt, pos=bed, purpose="bed_threat_wake")
+            if receipt.get("woke") is not True or receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                return
+            woke = True
 
-    st = state.refresh_status(ex.client, force_network=True)
-    if ((state.world_scope(), state.connection_epoch) != scope or st.get("is_sleeping") is not False
-            or st.get("ready") is not True or st.get("alive") is False):
-        return
+        st = state.refresh_status(ex.client, force_network=True)
+        if not _same_live_session(state, st, scope):
+            return
+        if st.get("is_sleeping") is False:
+            if not woke:
+                card_hit("C-1024", "点床超时但状态已确认下床，直接撤离")
+            break
+        pos = st.get("pos")
+        if (attempt or woke or st.get("is_sleeping") is not True
+                or not _move_position(pos) or tuple(pos) != sleeping_pos):
+            return
+        card_hit("C-1024", "点床超时后确认仍在原床，紧急抢占内补试一次")
     if (yield from control_flee_burst(ex, state, threat)):
         return
     # A short, dry fallback when there is no verified sprint-jump runway.
