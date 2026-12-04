@@ -6,10 +6,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import pairwise
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan, _inv_fingerprint, is_mine_night_window, is_night_shelter_window
+from ..runtime import Replan, State, _inv_fingerprint, is_mine_night_window, is_night_shelter_window
 from .base import rec
 from .camp_plan import ARMOR_BY_SLOT, SWORD_ORDER, armor_equip_slot_for
 from .corpse_descent import descent_budget_ready, descent_in_range, excavate_to_corpse
@@ -17,7 +18,10 @@ from .field import LocalMoveMiss, _drop_name, collect_drops, move_local, scan_en
 from .items import AIR, PICKAXE_ORDER, bare, best_pickaxe
 from .mine_return import _blocks_open_ceiling, _dry_reentry_cells, _iron_stair_runs, _stair_edge, recorded_mine_waypoints
 from .mine_shaft import saved_shaft_route
-from .nav import NavRouteBlocked, _dry_stance, _hop_stance, _stand_waypoint, _wet_block, move_segmented
+from .nav import (
+    NavRouteBlocked, SegmentedRouteLimit, UnsafeSegmentedRoute, _dry_stance, _hop_stance, _stand_waypoint,
+    _wet_block, move_segmented,
+)
 from .night_shelter import hostile_clear
 from .observations import refresh_inventory
 from .sightline import Cell, Point3, block_cell, feet_pos, point3
@@ -30,12 +34,19 @@ _MAX_IMMEDIATE_DIST = 160.0
 _MAX_LEDGER_DIST = 400.0
 _HOSTILE_RETRY_S = 30.0
 _ROUTE_RETRY_S = 60.0
+_AFTER_FIRST_FAILURE_S = 181.0  # The auditor counts failures through 180 seconds inclusive.
 _NEAR_RNG = 2
 _NIGHT_DIST = 40.0
 _HOSTILE_DIST = 10.0
 _SURFACE_SPEED = 4.0
 _STAIR_SPEED = 2.5
 _CUT_S_PER_TREAD = 8.0
+
+_APPROACH_FAILURES: WeakKeyDictionary[State, tuple[tuple[str, int, int], dict[int, float]]] = WeakKeyDictionary()
+
+
+class _CorpseApproachHostile(Replan):
+    """A fresh hostile observation stopped the approach."""
 
 
 def _foot_center(cell: Cell) -> Point3:
@@ -313,15 +324,26 @@ def _equip_recovered(ex, state, inv, gained, equipped):
 
 
 def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
+    scope = state.world_scope()
+    history = _APPROACH_FAILURES.get(state)
+    if history is None or history[0] != scope:
+        history = scope, {}
+        _APPROACH_FAILURES[state] = history
+    failures = history[1]
+    # A dispatched attempt breaks the streak even if fresh observations veto the route.
+    previous_failure = failures.pop(death_id, None) if death_id is not None else None
     plan = plan_corpse_recovery(state, status, client=ex.client, death_id=death_id)
-    if plan is None or state.world_scope()[0] != dim:
+    if plan is None or scope[0] != dim or state.world_scope() != scope:
         raise Replan("死亡点距离、时限或安全路线不满足回收条件")
+    if death_id is None:
+        previous_failure = failures.pop(plan.death_id, None)
     if 80 < plan.dist <= _MAX_IMMEDIATE_DIST:
         card_hit("C-987", "160格内按路程估时回收")
     started = monotonic()
     # Bound the attempt independently of the ledger timer (which stops outside loaded chunks).
     deadline = started + plan.remaining_s + plan.unloaded_eta
-    scope, epoch = state.world_scope(), ex._preempt_epoch
+    epoch = ex._preempt_epoch
+    approaching = True
     safe_pos, retreat = feet_pos(status), None
     initial = _inv_fingerprint(refresh_inventory(ex, state)) or {}
     inventory = initial
@@ -346,7 +368,7 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
         check(st)
         if not hostile_clear(st, _HOSTILE_DIST):
             cooldown = _HOSTILE_RETRY_S
-            raise Replan("下阶回收途中遇近敌，停止开凿")
+            raise _CorpseApproachHostile("下阶回收途中遇近敌，停止开凿")
 
     def guard():
         nonlocal safe_pos, retreat, cooldown, probe_column
@@ -368,8 +390,8 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
 
                     yield from escape_hazard_step(ex, state, "flee")
             finally:
-                card_hit("C-1036", "途中遇近敌，死亡点退避30秒")
-            raise Replan("回收装备途中遇近敌，停止拾取")
+                card_hit("C-1036", "途中遇近敌，停止接近死亡点")
+            raise _CorpseApproachHostile("回收装备途中遇近敌，停止拾取")
         pos = feet_pos(st)
         if probe_column and math.hypot(pos[0] - plan.target[0], pos[2] - plan.target[2]) <= 48:
             probe_column = False
@@ -455,6 +477,7 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
             yield from guarded(travel(plan.landing, near=plan.target, surface=True))
 
         yield from guard()
+        approaching = False
         # Walking onto the death cell can collect items before the scan.
         yield from confirm_pickup(refresh_inventory(ex, state))
         scan = scan_entities(ex, state, "item", radius=12, limit=40)
@@ -481,7 +504,18 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
                                        now=monotonic(), cooldown_s=_ROUTE_RETRY_S)
     except (Replan, ApiError) as err:
         if state.world_scope() == scope:
-            memo.defer_corpse_recovery(dim, plan.death_id, str(err), now=monotonic(), cooldown_s=cooldown)
+            now = monotonic()
+            route_blocked = isinstance(err, NavRouteBlocked) and not isinstance(
+                err, (SegmentedRouteLimit, UnsafeSegmentedRoute),
+            )
+            if (approaching and ex._preempt_epoch == epoch
+                    and (route_blocked or isinstance(err, _CorpseApproachHostile))
+                    and memo.corpse_status(dim, plan.death_id) == "pending"):
+                failures[plan.death_id] = now
+                if previous_failure is not None and previous_failure + _AFTER_FIRST_FAILURE_S > now + cooldown:
+                    cooldown = previous_failure + _AFTER_FIRST_FAILURE_S - now
+                    card_hit("C-1041", "同一尸点连续接近失败，退避至首次失败移出180秒窗口")
+            memo.defer_corpse_recovery(dim, plan.death_id, str(err), now=now, cooldown_s=cooldown)
         raise
 
     recovered = sorted(name for name, count in inventory.items() if count > initial.get(name, 0))

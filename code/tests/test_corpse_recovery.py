@@ -288,6 +288,127 @@ class CorpseRecoveryTests(unittest.TestCase):
         with patch("mcagent.skills.corpse_recovery.monotonic", return_value=failed_at + 5):
             self.assertIsNotNone(plan_corpse_recovery(state, state.snapshot()))
 
+    def test_two_unsafe_approaches_defer_dispatch_past_oscillation_window(self):
+        death, bank = (24, 64, 0), (23.5, 64, 0.5)
+        for failures in ((False, True), (True, False), (True, True), (False, False)):
+            with self.subTest(hostile_on_each_attempt=failures):
+                world = CorpseWorld(floor=[(0, 64, 0), (17, 64, 0), (23, 64, 0)], items={"apple": 1})
+                world.blocks[death] = "water"
+                ex, state = world.session()
+                record_loss(state, death)
+                cache = voxel_cache_for(state)
+                for cell in (death, (23, 63, 0), (23, 64, 0), (23, 65, 0)):
+                    cache.get_block(world, cell)
+                first_failure = time.monotonic()
+                with patch("mcagent.skills.corpse_recovery.monotonic") as now:
+                    now.return_value = first_failure
+                    for hostile in failures:
+                        world.st["pos"] = [17.5 if hostile else 0.5, 64, 0.5]
+                        world.hostile_on_arrival = bank if hostile else None
+                        state.set_status(world.status())
+                        decision = recovery_chosen(state)
+                        self.assert_recovers(decision)
+                        reason = "回收装备途中遇近敌" if hostile else "无已观察到的安全短跳落点"
+                        with self.assertRaisesRegex(Replan, reason):
+                            drive(decision.skill, ex, state)
+                        world.st.pop("nearest_hostile", None)
+                        state.set_status(world.status())
+                        self.assert_skips(recovery_chosen(state))
+                        now.return_value += 30 if hostile else 60
+
+                    self.assert_skips(recovery_chosen(state))
+                    now.return_value = first_failure + 180
+                    self.assert_skips(recovery_chosen(state))
+                    now.return_value = first_failure + 181
+                    self.assert_recovers(recovery_chosen(state))
+
+    def test_interleaved_deaths_keep_separate_approach_failures(self):
+        world = CorpseWorld(floor=[(24, 64, 0), (28, 64, 0)], items={"apple": 1})
+        ex, state = world.session()
+        old = record_loss(state, (24, 64, 0))
+        first_failure = time.monotonic()
+        with patch("mcagent.skills.corpse_recovery.monotonic") as now:
+            for elapsed, death in ((0, old), (1, None), (60, old)):
+                now.return_value = first_failure + elapsed
+                if death is None:
+                    new = memo_for(state).record_death((28, 64, 0), now=now.return_value,
+                                                       lost_items={"iron_pickaxe": 1})
+                    death = new
+                decision = recovery_chosen(state)
+                self.assert_recovers(decision)
+                self.assertEqual(decision.skill.corpse_plan.death_id, death["id"])
+                with self.assertRaisesRegex(Replan, "无已观察到的安全短跳落点"):
+                    drive(decision.skill, ex, state)
+
+            self.assert_skips(recovery_chosen(state))
+            now.return_value = first_failure + 61
+            decision = recovery_chosen(state)
+            self.assert_recovers(decision)
+            self.assertEqual(decision.skill.corpse_plan.death_id, new["id"])
+
+    def test_missing_pickup_breaks_the_approach_failure_streak(self):
+        world = CorpseWorld(floor=[(24, 64, 0)], items={"apple": 1})
+        ex, state = world.session()
+        record_loss(state, (24, 64, 0))
+        first_failure = time.monotonic()
+        with patch("mcagent.skills.corpse_recovery.monotonic") as now:
+            for elapsed, x, reason in (
+                (0, 0.5, "无已观察到的安全短跳落点"),
+                (60, 24.5, "未确认拾取本条台账的贵重掉落"),
+                (120, 0.5, "无已观察到的安全短跳落点"),
+            ):
+                now.return_value = first_failure + elapsed
+                world.st["pos"] = [x, 64, 0.5]
+                state.set_status(world.status())
+                decision = recovery_chosen(state)
+                self.assert_recovers(decision)
+                with self.assertRaisesRegex(Replan, reason):
+                    drive(decision.skill, ex, state)
+
+            now.return_value = first_failure + 180
+            self.assert_recovers(recovery_chosen(state))
+
+    def test_failed_route_recheck_breaks_the_approach_failure_streak(self):
+        world = CorpseWorld(floor=[(24, 64, 0)], items={"apple": 1})
+        ex, state = world.session()
+        record_loss(state, (24, 64, 0))
+        first_failure = time.monotonic()
+        with patch("mcagent.skills.corpse_recovery.monotonic") as now:
+            now.return_value = first_failure
+            with self.assertRaisesRegex(Replan, "无已观察到的安全短跳落点"):
+                drive(recovery_chosen(state).skill, ex, state)
+
+            now.return_value = first_failure + 60
+            decision = recovery_chosen(state)
+            self.assert_recovers(decision)
+            world.st["on_ground"] = False
+            state.set_status(world.status())
+            with self.assertRaisesRegex(Replan, "安全路线不满足回收条件"):
+                drive(decision.skill, ex, state)
+
+            world.st["on_ground"] = True
+            state.set_status(world.status())
+            with self.assertRaisesRegex(Replan, "无已观察到的安全短跳落点"):
+                drive(recovery_chosen(state).skill, ex, state)
+            now.return_value = first_failure + 120
+            self.assert_recovers(recovery_chosen(state))
+
+    def test_same_death_does_not_inherit_approach_failure_after_dimension_round_trip(self):
+        world = CorpseWorld(floor=[(24, 64, 0)], items={"apple": 1})
+        ex, state = world.session()
+        record_loss(state, (24, 64, 0))
+        first_failure = time.monotonic()
+        with patch("mcagent.skills.corpse_recovery.monotonic") as now:
+            for elapsed in (0, 60):
+                now.return_value = first_failure + elapsed
+                with self.assertRaisesRegex(Replan, "无已观察到的安全短跳落点"):
+                    drive(ManageCampChest(mode="recover_corpse"), ex, state)
+                if not elapsed:
+                    state.set_status({**world.status(), "dimension": "the_nether"})
+                    state.set_status(world.status())
+            now.return_value = first_failure + 120
+            self.assert_recovers(recovery_chosen(state))
+
     def test_blocked_mine_route_retries_after_each_60_second_cooldown(self):
         route = ((0, 64, 0), (1, 63, 0))
         world = CorpseWorld(floor=route, items={"stone_pickaxe": 1})
