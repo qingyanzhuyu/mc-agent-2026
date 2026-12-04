@@ -133,6 +133,7 @@ class DeepDarkTests(unittest.TestCase):
         sensor = (-4, -38, 0)
         world = MiningWorld(y=-34, blocks={
             (-1, -33, 0): "stone", (-1, -34, 0): "stone", (-1, -36, 0): "stone",
+            (0, -35, -1): "air", (0, -35, 1): "air",  # No supported lateral exit.
             sensor: "sculk_sensor",
         })
         ex, state = world.session()
@@ -185,6 +186,7 @@ class DeepDarkTests(unittest.TestCase):
         ):
             with self.subTest(extra=extra, protected=protected, cut_allowed=cut_allowed):
                 world = MiningWorld(blocks={arch: "stone", uphill: "stone", head: "stone",
+                                            (0, Y - 1, -1): "air", (0, Y - 1, 1): "air",
                                             (1, Y, 0): "stone", (1, Y - 1, 0): "air", **extra})
                 ex, state = world.session()
                 trip = _Trip(ex, state, mode=AVOID_GOAL, protected=protected,

@@ -11,7 +11,7 @@ from mcagent.client import ApiError
 from mcagent.loop.diamond_push import side_target_confirmed_reachable
 from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
 from mcagent.runtime import EnvBlocked, Replan, State, _EarlyMoveStall
-from mcagent.skills import landmark_nav, t3_biomes, t4_quick_exploits
+from mcagent.skills import deep_dark, landmark_nav, t3_biomes, t4_quick_exploits
 from mcagent.skills.axolotl_hunt import axolotl_hunt_blocked
 from mcagent.skills.buried_landmark import BuriedRouteBlocked, BuriedTravel, filter_buried_hits, is_buried
 from mcagent.skills.field import scan_blocks
@@ -19,7 +19,7 @@ from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
 from mcagent.skills.recipes import RECIPES
 from mcagent.skills.registry import REGISTRY, contract_errors
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.surface_return import is_underground
+from mcagent.skills.surface_return import is_underground, remember_underground
 from mcagent.skills.t2_overworld import BiomeQuickAction, CatchAquaticMob
 from mcagent.skills.t3_biomes import (
     AllayDeliverItem,
@@ -729,6 +729,89 @@ class BuriedBiomeNavigationTests(unittest.TestCase):
             drive(skill, ex, state)
         self.assertEqual(caught.exception.missing_predicate, "deep_dark_near_mine")
         self.assertEqual(ex.acts, [])
+
+    def test_underground_avoid_vibration_reaches_70_block_anchor_and_rescans(self):
+        y = -20
+        anchor = (70, y, 0)
+        route = tuple((x, y, 0) for x in range(66))
+        world = BiomeWorld(
+            pos=(0.5, y, 0.5),
+            blocks={**_flat_floor(x0=0, x1=70, z0=0, z1=0, y=y - 1), anchor: "sculk_sensor"},
+        )
+        ex, state = world.session()
+        remember_underground(state)
+        memo = memo_for(state)
+        memo.record_landmark("deep_dark", anchor, meta={"access_route": route, "access_complete": True})
+        for cooled in ((35, y, 0), (55, y, 0)):
+            memo.record_landmark("deep_dark", cooled)
+            BuriedTravel(ex, state, "deep_dark", state.st, target=cooled, check_now=False).blocked(
+                "入口暂不可用", route_failed=False,
+            )
+        blocked = (25, y, 0)
+        memo.record_landmark("deep_dark", blocked)
+        memo.mark_unreachable(blocked, category="landmark", error_code="route_blocked", cooldown_s=90)
+
+        with patch.object(deep_dark, "goto_known_landmark_or_biome", wraps=goto_known_landmark_or_biome) as nav:
+            steps = drive(deep_dark.underground_trip(ex, state, deep_dark.AVOID_GOAL, radius=48), ex)
+
+        self.assertEqual(nav.call_args.kwargs["max_distance"], 96)
+        self.assertIn(anchor, memo.landmarks("sculk_sensor"))
+        self.assertEqual([s["sneak"] for s in steps if "sneak" in s], [True])
+        self.assertEqual(tuple(state.pos), (65.5, y, 0.5))
+        self.assertFalse(world.st["sneaking"])
+
+    def test_underground_avoid_vibration_skips_cooling_or_out_of_range_remote_anchor(self):
+        for x, cooling in ((70, True), (97, False)):
+            with self.subTest(x=x, cooling=cooling):
+                y = -20
+                ex, state = BiomeWorld(pos=(0.5, y, 0.5)).session()
+                remember_underground(state)
+                anchor = (x, y, 0)
+                memo = memo_for(state)
+                memo.record_landmark("deep_dark", anchor)
+                if cooling:
+                    BuriedTravel(ex, state, "deep_dark", state.st, target=anchor, check_now=False).blocked(
+                        "入口暂不可用", route_failed=False,
+                    )
+                with self.assertRaises(EnvBlocked) as caught:
+                    drive(deep_dark.underground_trip(ex, state, deep_dark.AVOID_GOAL, radius=48), ex)
+                self.assertEqual(caught.exception.missing_predicate, "deep_dark_near_mine")
+                self.assertEqual(ex.acts, [])
+
+    def test_deep_dark_advance_sneaks_around_obstacle_and_retraces(self):
+        y = -20
+        target = (9, y, 0)
+        for width in (1, 2, 3):
+            with self.subTest(width=width):
+                world = BiomeWorld(
+                    pos=(0.5, y, 0.5),
+                    blocks={
+                        **_flat_floor(x0=0, x1=1, z0=0, z1=width, y=y - 1),
+                        (0, y - 1, -1): "stone",  # Dry dead end on the other side.
+                        (1, y, 0): "stone", (1, y + 1, 0): "stone",
+                        **{(1, y, z): "water" for z in range(1, width)},
+                        target: "sculk_sensor",
+                    },
+                )
+                ex, state = world.session()
+                trip = deep_dark._Trip(ex, state, mode=deep_dark.AVOID_GOAL, protected=(),
+                                       cut_allowed=lambda: False, deadline=math.inf)
+                postures = []
+                world.on_move = lambda w, _: postures.append(w.st["sneaking"])
+                if width == 3:
+                    with self.assertRaises(deep_dark._NoRoute):
+                        drive(trip.advance(trip.status(), target), ex)
+                    self.assertEqual(ex.acts, [])
+                    continue
+                for _ in range(width + 1):
+                    st, _, _ = trip.poll()
+                    drive(trip.advance(st, target), ex)
+                self.assertEqual(tuple(state.pos), (1.5, y, width + 0.5))
+                drive(trip.retreat(), ex)
+                outbound = [(0.5, y, z + 0.5) for z in range(1, width + 1)] + [(1.5, y, width + 0.5)]
+                moves = [tuple(req["pos"]) for op, req in world.calls if op == "move_to"]
+                self.assertEqual(moves, outbound + outbound[-2::-1] + [(0.5, y, 0.5)])
+                self.assertEqual(postures, [True] * len(moves))
 
     def test_capture_at_eleven_hp_uses_fresh_live_axolotl_instead_of_cave_entry(self):
         world = BiomeWorld(hp=11, items={"water_bucket": 1}, entities=[
