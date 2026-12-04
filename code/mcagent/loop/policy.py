@@ -221,6 +221,7 @@ _PICKUP_STACK_ITEMS = {
     "gather_wood": ALL_LOG_BLOCKS,
 }
 _ORE_PICKUP_SPACE_PREDICATES = frozenset({"iron_pickup_space", "inventory:space", "inventory_full"})
+_GATHER_FOOD_SPACE_SCOPE = "survival:gather_food:inventory_space"
 _PRE_MINE_WOOD_MAX_BACKOFF_S = 30.0
 _LOW_HP_SHIELD_THRESHOLD = 12.0
 _FIRST_IRON_SURVEY_AFTER = 2
@@ -1627,6 +1628,11 @@ class RulePlanner:
         elif (getattr(skill, "covered_mining", False)
               and error.missing_predicate in (COVERED_MINING_STAIR, "shelter_pick_durability")):
             record(f"covered:{skill.name}")
+        elif (isinstance(skill, GatherFood) and error.missing_predicate == "inventory:space"
+              and error.wake_on == "inventory_changed"):
+            # Preserve each mode's other holds; this one depends only on the shared bag.
+            record(_GATHER_FOOD_SPACE_SCOPE)
+            record(key)
         else:
             record(skill.attempted_scope)
         self._finish_wood_stock_attempt(skill.name, ok=False, skill=skill)
@@ -1706,7 +1712,14 @@ class RulePlanner:
                 card_hit("C-206", "未离开坏站位也无新承重证据，跳过猎怪")
                 return error
         block = self._environment_blocks.get(goal_key)
-        return block.error if block else None
+        if block is not None and (error := block.error) is not None:
+            return error
+        if goal_key in (GatherFood.goal, GatherFood.hay_scope):
+            shared = self._environment_blocks.get(_GATHER_FOOD_SPACE_SCOPE)
+            if shared is not None and (error := shared.error) is not None:
+                card_hit("C-1153", f"{goal_key} 继承同一背包的补粮满包挂起")
+                return error
+        return None
 
     def _choose_mine_exit_pick_recovery(self, state: State) -> Optional[PlanDecision]:
         if state.in_safe_mode:
