@@ -160,6 +160,40 @@ class LavaWorksiteTests(unittest.TestCase):
         pool, = memo.lava_pools(include_unavailable=True)
         self.assertEqual((pool.successes, pool.status), (2, "depleted"))
 
+    def test_scoops_nearby_unverified_pool_before_departing_for_a_known_bank(self):
+        start, source = (0, 64, 0), (0, 64, 3)
+        far_bank, far_source = (48, 64, 0), (50, 64, 0)
+        world = ExpeditionWorld(start, source, rock=False, bucket=1)
+        for x, z in ((-1, 0), (1, 0), (0, -1)):
+            world.blocks[x, 64, z] = world.blocks[x, 65, z] = "bedrock"
+        world.blocks[0, 61, 1] = "stone"
+        world.open_stance(far_bank)
+        world.blocks[far_source] = "lava"
+        ex, state = world.session()
+        memo = memo_for(state)
+        for cell in (source, far_source):
+            memo.observe_lava(cell, {"name": "lava", "properties": {"level": 0}}, fresh=True)
+        memo.record_lava_stance(far_source, far_bank, route_kind="surface", sky=True)
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(world.calls[-1][1]["pos"], list(source))
+        self.assertEqual(state.count("lava_bucket"), 1)
+
+    def test_repairs_bank_from_memo_source_outside_standing_reach(self):
+        start, source = (0, 64, 0), (4, 63, 0)
+        world = ExpeditionWorld(start, source, rock=False, bucket=1)
+        world.move_to = lambda *a, **kw: GridWorld.move_to(world, *a, **kw)
+        ex, state = world.session()
+        memo_for(state).observe_lava(source, {"name": "lava", "properties": {"level": 0}}, fresh=True)
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(ex.acts, ["place", "move_to", "interact"])
+        self.assertEqual(world.calls[-1][1]["pos"], list(source))
+        self.assertEqual(state.count("lava_bucket"), 1)
+
     def test_refills_dam_stock_and_plugs_flow_before_using_bucket(self):
         start, source, flow = (0, -54, 0), (2, -54, 0), (1, -54, 0)
         world = ExpeditionWorld(start, source, rock=False, bucket=1, cobblestone=0, iron_pickaxe=1)
