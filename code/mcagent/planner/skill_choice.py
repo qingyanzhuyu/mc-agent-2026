@@ -26,6 +26,38 @@ if TYPE_CHECKING:
     from ..runtime import State
     from .llm import LLMClient
 
+# 仅限模型兜底中的计分技能；不按台账推导，避免误拦可重复补给。
+_SKILL_DONE_ADVANCEMENTS: dict[str, tuple[str, ...]] = {
+    "allay_deliver_item": ("minecraft:husbandry/allay_deliver_item_to_player",),
+    "arbalistic_trench_shot": ("minecraft:adventure/arbalistic",),
+    "assist_axolotl_hunt": ("minecraft:husbandry/kill_axolotl_target",),
+    "boat_with_goat": ("minecraft:husbandry/ride_a_boat_with_a_goat",),
+    "catch_tadpole": ("minecraft:husbandry/tadpole_in_a_bucket", "minecraft:husbandry/froglights"),
+    "crafter_chain": ("minecraft:adventure/crafters_crafting_crafters",),
+    "cure_zombie_villager": ("minecraft:story/cure_zombie_villager",),
+    "enter_end_gateway": ("minecraft:end/enter_end_gateway",),
+    "find_end_city": ("minecraft:end/find_end_city", "minecraft:end/elytra"),
+    "hit_bullseye": ("minecraft:adventure/bullseye",),
+    "kill_near_sculk_catalyst": ("minecraft:adventure/kill_mob_near_sculk_catalyst",),
+    "levitate_fifty": ("minecraft:end/levitate",),
+    "make_sign_glow": ("minecraft:husbandry/make_a_sign_glow",),
+    "manage_wolf_armor": ("minecraft:husbandry/remove_wolf_armor", "minecraft:husbandry/repair_wolf_armor"),
+    "read_chiseled_bookshelf": ("minecraft:adventure/read_power_of_chiseled_bookshelf",),
+    "scrape_lit_copper_bulb": ("minecraft:adventure/lighten_up",),
+    "silk_touch_bee_nest": ("minecraft:husbandry/silk_touch_nest",),
+    "smith_netherite_hoe": ("minecraft:husbandry/obtain_netherite_hoe",),
+    "sniper_duel": ("minecraft:adventure/sniper_duel",),
+    "spyglass_observe": ("minecraft:adventure/spyglass_at_parrot", "minecraft:adventure/spyglass_at_ghast"),
+    "summon_iron_golem": ("minecraft:adventure/summon_iron_golem",),
+    "tame_animal": ("minecraft:husbandry/tame_an_animal",),
+    "trade_world_height": ("minecraft:adventure/trade_at_world_height",),
+    "transplant_creaking_heart": ("minecraft:adventure/heart_transplanter",),
+    "trim_armor": ("minecraft:adventure/trim_with_any_armor_pattern",),
+    "unlock_trial_vault": ("minecraft:adventure/under_lock_and_key",),
+    "wind_charge_bounce": ("minecraft:adventure/who_needs_rockets",),
+}
+
+
 # 经 local-target 真模型（Qwen3.6-Flash）20 步压测抽测调优（见 docs/06）
 SKILL_SYSTEM_PROMPT = """你是 Minecraft 生存 Agent 的目标选择器。每次只输出一个单行 JSON 对象，不要输出任何其他文字、不要用 Markdown 代码块。
 
@@ -53,7 +85,19 @@ def _usable(registry: dict, min_verified: str) -> dict[str, type[Skill]]:
     return {n: c for n, c in sorted(registry.items()) if meets_verification(c, min_verified)}
 
 
+def _adv_done_reason(cls: type[Skill], state: "State") -> str:
+    required = _SKILL_DONE_ADVANCEMENTS.get(cls.name)
+    if required:
+        completed = state.completed_advancements
+        if all(adv in completed for adv in required):
+            return "对应成就已达成"
+    return ""
+
+
 def _menu_entry(cls: type[Skill], state: "State", now: float) -> tuple[str, dict[str, Param]]:
+    if reason := _adv_done_reason(cls, state):
+        card_hit("C-928", "从可启动技能菜单剔除已达成的一次性成就")
+        return reason, cls.params
     reason, params = cls.menu_entry(state)
     goal = cls.goal
     if reason or not goal or not _COOLDOWN:
@@ -113,6 +157,7 @@ def cooling_menu_goals(state: "State", registry: dict[str, type[Skill]], min_ver
         key for cls in registry.values()
         if meets_verification(cls, min_verified) and not cls.blocked(state)
         and _COOLDOWN.get(key := cls.failure_scope(cls.goal, state), 0.0) > now
+        and not _adv_done_reason(cls, state)
     )
 
 
@@ -156,6 +201,9 @@ def resolve_choice(obj: Any, state: Optional["State"], registry: Optional[dict],
     if errs:
         return None, errs, None
     if state is not None:
+        if reason := _adv_done_reason(cls, state):
+            card_hit("C-928", "拒绝模型选择已达成的一次性成就技能")
+            return None, [f"{name} 现在不可启动：{reason}"], None
         reason = cls.blocked(state)
         if reason:
             return None, [f"{name} 现在不可启动：{reason}"], None
