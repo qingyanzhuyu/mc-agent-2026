@@ -756,15 +756,36 @@ def _shallow_cast_bank(ex, status, start, pos, waters):
     return None
 
 
+def _higher_cast_bank(ex, status, start, pos, waters):
+    from .nether_cast import dry_bank_routes
+
+    x, y, z = pos
+    stands = ((x + dx, sy, z + dz) for sy in (y, y + 1)
+              for dx in range(-3, 4) for dz in range(-3, 4)
+              if abs(x + dx - start[0]) + abs(z + dz - start[2]) <= _LOCAL_OBSIDIAN_ROUTE)
+    pours = {}
+    for stand in stands:
+        view = {**status, "pos": _center(stand)}
+        if (water := next((p for p in waters if _can_pour(ex, view, pos, p)), None)) is not None:
+            pours[stand] = water
+    for stand, route in dry_bank_routes(ex, start, pours, min_y=start[1], max_y=y + 1,
+                                       max_steps=_LOCAL_OBSIDIAN_ROUTE, reserved={pos, _above(pos), *waters}):
+        if not any(lava_at_stance_edge(ex, {**status, "pos": _center(step)}) for step in route):
+            return route, pours[stand]
+    return None
+
+
 def _cast_site(ex, status, pos):
     start = _cell(_pos(status))
     x, y, z = pos
     height = start[1] - y
-    if not -1 <= height <= 3:
+    if not -2 <= height <= 3:
         return None
     rim = _neighbors(pos)
     if not (waters := _cast_water_cells(ex, pos, (*rim, *map(_above, rim)), allow_deep=True)):
         return None
+    if height == -2:
+        return _higher_cast_bank(ex, status, start, pos, waters)
     deep_high_bank = height == 2 and mining_name(ex, _ground(pos)) in _LAVA
     if deep_high_bank and (lower_bank := _shallow_cast_bank(ex, status, start, pos, waters)) is not None:
         card_hit("C-1289", "深池优先选低岸，保留排水后拾取的可逆高差")
@@ -835,7 +856,9 @@ def _walk_to_cast_site(ex, state, status, route, *, lava_y):
                 or lava_at_stance_edge(ex, {**fresh, "pos": _center(ledge)})):
             raise Replan("浇铸换层前未确认邻格承重、净空和无近身岩浆")
         if ledge[1] != here[1] and here[1] == start[1]:
-            if start[1] == lava_y + 2:
+            if start[1] == lava_y - 2:
+                card_hit("C-1397", "沿已核验干燥阶梯从低处登上可浇铸岸")
+            elif start[1] == lava_y + 2:
                 card_hit("C-1245", "从高两格的地表下已核验短阶进入干燥浇铸岸")
             else:
                 card_hit("C-898", "从原先高差门槛外经干燥单阶进入可浇铸站位")
@@ -1398,15 +1421,36 @@ def _obsidian_underground(ex, state):
     )
 
 
-def _goto_obsidian_landmark(ex, state, kinds, **kwargs):
+def _approach_surface_cast_lead(ex, state, pos):
+    before = state.st
+    scope, epoch, hurt = state.world_scope(), ex._preempt_epoch, state.last_hurt_at
     try:
-        return (yield from goto_known_landmark_or_biome(ex, state, kinds, allow_excavate=False, **kwargs))
+        if (yield from goto_known_landmark_or_biome(
+            ex, state, ("lava_source", "surface_lava"), only_anchor=pos, allow_excavate=False,
+        )):
+            card_hit("C-870", "近场黑曜石不足，抵达台账岩浆锚点后复扫浇铸")
+            return True
+        return False
     except (LandmarkRouteBlocked, NavRouteBlocked):
-        return False
+        pass
     except Replan as err:
-        if failure(err)[0] not in NAV_FAIL_CODES + ("timeout", "read_timeout"):
+        code, detail = failure(err)
+        if (code not in NAV_FAIL_CODES + ("timeout", "read_timeout")
+                or detail.get("dimension_changed") or detail.get("interrupted_by") or detail.get("cause")):
             raise
-        return False
+    # A failed final walk to the mapped cell can still land on dry ground within scan range.
+    after = state.refresh_status(ex.client, max_age_s=0)
+    if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.last_hurt_at > hurt
+            or after.get("health", 20) < before.get("health", 20)
+            or state.safety_intent or state.get_active_escape()):
+        raise Replan("前往台账岩浆途中受伤、切换世界或被抢占")
+    if (_pos(after) and _cell(_pos(after)) != _cell(_pos(before))
+            and eye_to_block_dist(after, pos) <= min(_LAVA_RADIUS, eye_to_block_dist(before, pos) - 1)
+            and stationary_lava_footing(ex, after)
+            and safe_for_night_work(state, after, clear_dist=8.0, min_hp=8.0)):
+        card_hit("C-1397", "岩浆锚点未走到，但已抵达干燥近岸，复扫当前可用源格")
+        return True
+    return False
 
 
 def _harvest_ruined_portal(ex, state, goal_qty):
@@ -1541,9 +1585,8 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
             if (pos not in tried and not _obsidian_underground(ex, state) and not _near(state.st, pos, radius=8)
                     and not memo.is_blocked(pos, category="landmark", dimension=dimension)):
                 yield from _ensure_cast_kit(ex, state)
-                if not (yield from _goto_obsidian_landmark(ex, state, ("lava_source", "surface_lava"), only_anchor=pos)):
+                if not (yield from _approach_surface_cast_lead(ex, state, pos)):
                     continue
-                card_hit("C-870", "近场黑曜石不足，抵达台账岩浆锚点后复扫浇铸")
                 if _obsidian_underground(ex, state):
                     yield from _cast_underground_obsidian(ex, state, goal_qty, sweep, tried=tried)
                 else:
