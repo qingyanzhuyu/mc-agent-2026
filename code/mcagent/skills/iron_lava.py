@@ -1248,10 +1248,11 @@ def try_fill_mine_lava(ex, state, status, *, sources=None, reserve_for_water=Fal
                 or not _observed_mine_source(ex, source)):
             continue
         if not safe_for_night_work(state, fresh, clear_dist=8.0, min_hp=8.0):
-            checked = lava_work_threat_status(state, fresh)
+            checked = lava_work_threat_status(ex, state, fresh)
             if checked is fresh or not safe_for_night_work(state, checked, clear_dist=8.0, min_hp=8.0):
                 return
-            card_hit("C-1156", "实见可达岩浆源，排除未激怒末影人误报后放行装桶")
+            if bare(fresh["nearest_hostile"].get("name")) == "enderman":
+                card_hit("C-1156", "实见可达岩浆源，排除未激怒末影人误报后放行装桶")
         if state.count("bucket") > 1 and empty_slot_count(state) == 0:
             yield from drop_junk_in_place(ex, state, target_slots=1)
             fresh = state.refresh_status(ex.client, max_age_s=0)
@@ -1514,7 +1515,7 @@ class FillLavaBucket(Skill):
         status = state.refresh_status(ex.client, max_age_s=0)
         if status.get("dimension") != dimension or _grounded_cell(ex, status) != stance:
             raise Replan("未到达预先核对的岩浆装桶站位")
-        if not safe_for_night_work(state, lava_work_threat_status(state, status), clear_dist=8.0, min_hp=8.0):
+        if not safe_for_night_work(state, lava_work_threat_status(ex, state, status), clear_dist=8.0, min_hp=8.0):
             raise _blocked("safe_lava_access")
         # Fluid can change while moving even though the client generation did not advance.
         if not observe_lava_source(ex, state, source):
