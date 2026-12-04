@@ -2506,6 +2506,91 @@ class DiamondTests(unittest.TestCase):
         })
         return world, ex, state
 
+    def _deep_sealed_branch(self, *, iron_uses=10, stone_uses=131, stone_count=2):
+        world, ex, state = self._sealed_diamond_pit(pick_uses=iron_uses)
+        world.blocks.update({(x, y, z): "deepslate" for x in range(-3, 4)
+                             for y in range(-59, -52) for z in range(-1, 8)})
+        route = [START]
+        for dz in range(1, 4):
+            y = -53 - dz
+            route.append((0.5, float(y), dz + 0.5))
+            for dy in (0, 1, 2):
+                world.blocks[0, y + dy, dz] = "air"
+        for dx, dz in ((0, 1), (1, 0), (-1, 0)):
+            world.blocks[dx, -58, 3 + dz] = "air"  # Flat rib may proceed, not a lower stair.
+        ore = (0, -55, 5)
+        world.blocks[ore] = "deepslate_diamond_ore"
+        world.exposures[0, -56, 4] = (ore,)
+        world.st["pos"] = list(route[-1])
+        state.set_status(world.status())
+        state.set_sealed_shelter({**state.get_sealed_shelter(), "exit_pick_uses": 12})
+        record_mine_trail(state, route, scope=state.world_scope(), extend=True, shelter=True)
+        world.items["stone_pickaxe"] = stone_count
+        world.picks["stone_pickaxe"] = stone_uses
+        return world, ex, state, ore
+
+    def test_sealed_branch_spends_stone_for_exit_budget_and_saves_iron_for_ore(self):
+        world, ex, state, ore = self._deep_sealed_branch()
+        world.queue("equip", _equip)
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([tuple(row["pos"]) for row in steps if row["op"] == "move_to"], [(0.5, -56, 4.5)])
+        self.assertEqual([(tuple(args["pos"]), args["tool"]) for op, args in world.calls if op == "dig"],
+                         [((0, -55, 4), "stone_pickaxe"), ((0, -56, 4), "stone_pickaxe"), (ore, None)])
+        self.assertEqual(world.picks[IRON], 9)
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertEqual(world.blocks[(0, -51, 0)], "cobblestone")
+        world.assert_exhausted()
+
+    def test_sealed_branch_restocks_worn_stone_pick_at_safe_worksite(self):
+        world, ex, state, _ = self._deep_sealed_branch(iron_uses=12, stone_uses=2, stone_count=1)
+        world.items.update(cobblestone=3, oak_log=1)
+        table = (-1, -55, 3)
+        world.blocks[table] = "crafting_table"
+        world.exposed.append(table)
+
+        def craft(world, *, item, count, **kwargs):
+            self.assertEqual(tuple(world.st["pos"]), (0.5, -56, 3.5))
+            self.assertEqual(count, 1)
+            needs, made = {
+                "oak_planks": ({"oak_log": 1}, 4),
+                "stick": ({"oak_planks": 2}, 4),
+                "stone_pickaxe": ({"cobblestone": 3, "stick": 2}, 1),
+            }[item]
+            for material, qty in needs.items():
+                self.assertGreaterEqual(world.items[material], qty)
+                world.items[material] -= qty
+            world.items[item] = world.items.get(item, 0) + made
+            if item == "stone_pickaxe":
+                world.picks[item] = 131
+            return {"crafted": item, "gained": made}
+
+        world.queue("craft", craft, craft, craft)
+        world.queue("equip", _equip)
+
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        self.assertEqual([row["item"] for row in steps if row["op"] == "craft"],
+                         ["oak_planks", "stick", "stone_pickaxe"])
+        self.assertEqual([args["tool"] for op, args in world.calls if op == "dig"],
+                         ["stone_pickaxe", "stone_pickaxe", None])
+        self.assertEqual(world.picks[IRON], 11)
+        self.assertEqual(state.count("diamond"), 1)
+        world.assert_exhausted()
+
+    def test_sealed_branch_stops_if_either_diamond_or_exit_budget_is_missing(self):
+        for iron_uses, stone_uses in ((1, 131), (10, 2)):
+            with self.subTest(iron_uses=iron_uses, stone_uses=stone_uses):
+                world, ex, state, _ = self._deep_sealed_branch(
+                    iron_uses=iron_uses, stone_uses=stone_uses, stone_count=1,
+                )
+                world.held = "stone_pickaxe"  # The held mirror must not inflate exit stock.
+                world.items.update(cobblestone=3, oak_log=1)
+                with self.assertRaisesRegex(MiningToolUnavailable, "出口"):
+                    drive(MineDiamond(count=1), ex, state)
+                self.assertEqual(ex.acts, [])
+
     def _daytime_shelter_trail(self):
         world, ex, state = self._sealed_diamond_pit()
         landing = (0.5, -54.0, 1.5)

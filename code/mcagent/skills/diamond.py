@@ -27,7 +27,10 @@ from .field import (
 )
 from .food_forage import collect_visible_drops, forage_move
 from .iron_lava import mine_lava_sources, try_fill_mine_lava
-from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare
+from .items import (
+    AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, bare,
+    stack_remaining_durability,
+)
 from .mine_return import (
     _dry_reentry_cells, _natural_mine_roof, _stair_edge, carve_crafting_table_recess,
     continuing_dry_descent, has_open_mine_ceiling,
@@ -363,6 +366,23 @@ def _terrain_pick_stock(state, *, names=_IRON_PICKS, assume_full=False) -> tuple
     return frozenset(picks), total
 
 
+def _exit_pick_stock(state) -> int:
+    """Confirmed uses on main-inventory picks; held mirrors a slot, offhand is not dig stock."""
+    inv = state.inventory
+    offhand_slot = (inv.get("offhand") or {}).get("slot")
+    total = 0
+    for row in inv.get("items") or ():
+        if (not isinstance(row, Mapping) or bare(row.get("name")) not in STONE_OR_BETTER_PICKS
+                or (offhand_slot is not None and row.get("slot") == offhand_slot)
+                or "durability" not in row):
+            continue
+        count = row.get("count")
+        left = stack_remaining_durability(row)
+        if type(count) is int and count > 0 and left is not None and left > 0:
+            total += count * left
+    return total
+
+
 def _terrain_picks(ex, state, names, *, path, cuts=(), water_detour=False, exit_reserve=None):
     """Check worst-case wear for this cut and restock without leaving the shaft."""
     remaining = _MAX_TERRAIN_CUT_USES if water_detour else sum(name not in AIR for name in names)
@@ -371,18 +391,28 @@ def _terrain_picks(ex, state, names, *, path, cuts=(), water_detour=False, exit_
     _fresh_inventory(ex, state)
     picks, wear = _terrain_pick_stock(state)
     cheaper = not water_detour and any(name in CONSERVATION_BLOCKS for name in names)
-    if (cheaper and all(name in AIR or name in CONSERVATION_BLOCKS for name in names)
-            and (exit_reserve is None or wear > exit_reserve)
-            and any(left is not None and left >= max(8, exit_reserve or 0)
-                    for _, _, left in iron_pick_entries(state, include_offhand=False))):
+    reserve = exit_reserve or 0
+    if cheaper and wear >= 4 and all(name in AIR or name in CONSERVATION_BLOCKS for name in names):
         target = next(name for name in names if name in CONSERVATION_BLOCKS)
-        if exit_reserve is None and low_conservation_pick_budget(state, CONSERVATION_PICKS):
+        exit_stock = _exit_pick_stock(state)
+        # Allow top-up before budgeting the cut, but keep room for worksite preparation and cleanup.
+        if ((exit_reserve is None or exit_stock > reserve + 1)
+                and low_conservation_pick_budget(state, CONSERVATION_PICKS)):
             reserved = {(x, z) for x, _, z in chain(path, cuts)}
-            yield from restock_conservation_pick(ex, state, reserved_columns=reserved)
+            if exit_reserve is not None and (shelter := state.get_sealed_shelter()) and _excavatable_shelter(shelter):
+                reserved.update(_shelter_columns(shelter))
+            restocked = yield from restock_conservation_pick(ex, state, reserved_columns=reserved)
             _fresh_inventory(ex, state)  # A worksite may have spent a dig.
             picks, wear = _terrain_pick_stock(state)
-        if tool := select_conservation_pick(state, target, CONSERVATION_PICKS,
-                                            minimum=1, guarded=exit_reserve is not None):
+            exit_stock = _exit_pick_stock(state)
+            if restocked and exit_reserve is not None:
+                card_hit("C-802", "夜间干燥矿道就地补成石镐")
+        if (wear >= 4 and exit_stock > remaining + reserve
+                and (tool := select_conservation_pick(
+                    state, target, CONSERVATION_PICKS, minimum=1, guarded=exit_reserve is not None,
+                ))):
+            if wear < max(8, reserve) or (exit_reserve is not None and wear <= remaining + reserve):
+                card_hit("C-802", "常规岩层使用石或铜镐承担开凿和出口预算")
             card_hit("C-491", f"常规开凿按 {tool} 预算，保留铁级镐及出口耐久")
             return picks.union(CONSERVATION_PICKS)
     if exit_reserve is not None:
@@ -1747,8 +1777,11 @@ class MineDiamond(Skill):
             if (cell[0], cell[2]) in shelter_columns:
                 raise Replan("禁止开凿避难坑封口、工作站或原出口")
             _fresh_inventory(ex, state)
-            if _terrain_pick_stock(state)[1] <= exit_reserve:
-                raise MiningToolUnavailable("开凿须保留原出口的镐耐久")
+            _, wear = _terrain_pick_stock(state)
+            if wear < 2 or _exit_pick_stock(state) <= exit_reserve:
+                raise MiningToolUnavailable("开凿须保留采钻和原出口的镐耐久")
+            if wear <= exit_reserve:
+                card_hit("C-802", "单格开凿按石级以上总耐久保留出口")
             yield from ()
 
         def guard_enclosed_cut(cell):
@@ -2014,9 +2047,11 @@ class MineDiamond(Skill):
             nonlocal branch_heading, branch_hits, branch_level, branches_done, mark_extended_branch
             check_budget()
             _fresh_inventory(ex, state)
-            # §4.2: a held stone pick does not guarantee the gateway spares the iron pick.
-            if _terrain_pick_stock(state)[1] <= exit_reserve + 1:
+            _, wear = _terrain_pick_stock(state)
+            if wear < 2 or _exit_pick_stock(state) <= exit_reserve + 1:
                 raise MiningToolUnavailable("支道开凿须保留采钻和原出口的镐耐久")
+            if wear <= exit_reserve + 1:
+                card_hit("C-802", "鱼骨支道按石级以上总耐久保留出口")
             mark_extended_branch = branches_done >= 2 or origin[1] > -54
             if branch_level != origin[1]:
                 branch_heading = heading
@@ -2488,12 +2523,16 @@ class MineDiamond(Skill):
                         yield from within_budget(_ensure_ore_space(ex, state, "diamond"), preserve_prospect=True)
                         stand = _safe_status(ex, state, "overworld")
                         check_worksite(stand)
-                    if night_work and _terrain_pick_stock(state)[1] <= exit_reserve:
-                        raise MiningToolUnavailable("采钻须保留原出口的镐耐久")
                     if (not _in_reach(ex, stand, ore, reach=5)
                             or ore_preserved(ore, _cell(stand["pos"]))
                             or not _safe_excavation(ex, _cell(stand["pos"]), (ore,), path)):
                         raise Replan("换镐后钻矿的安全站位或可采性已经变化，请重新观察")
+                    if night_work:
+                        _, wear = _terrain_pick_stock(state)
+                        if not wear or (exit_reserve and _exit_pick_stock(state) <= exit_reserve):
+                            raise MiningToolUnavailable("采钻须保留原出口的镐耐久")
+                        if wear <= exit_reserve:
+                            card_hit("C-802", "保留石级镐出洞耐久后开采已暴露钻矿")
                     before = state.count("diamond")
                     scope, epoch = state.world_scope(), ex._preempt_epoch
                     hp, last_hurt = state.hp, state.last_hurt_at
