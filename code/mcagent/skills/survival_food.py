@@ -82,8 +82,11 @@ _FOOD_STATIONS = ("smoker", "furnace")
 _ATTACK_FAILURES = FOOD_MOVE_FAILURES | {"not_found", "no_such_entity", "blocked_by_wall"}
 _HARVEST_FAILURES = FOOD_MOVE_FAILURES | {"cannot_interact", "nothing_to_dig", "dig_unconfirmed", "protected_region"}
 _FOOD_BUDGET_S = 20.0
-_WIDE_FOOD_BUDGET_S = 40.0
+_WIDE_FOOD_BUDGET_S = 60.0
 _WIDE_FOOD_RINGS = (64, 96, 128)
+_WIDE_FOOD_FALLBACK_RESERVE_S = 12.0
+_WIDE_FOOD_LEG_S = 24.0
+_WIDE_FOOD_HUNT_HANDOFF = 36.0
 _WOOL_BUDGET_S = 28.0
 _STRIDE_RESERVE_S = 4.0
 _STATIC_FOOD_RADIUS = 24
@@ -1663,9 +1666,10 @@ class GatherFood(Skill):
         if not food_source_cooling(state, "wheat", inputs=seeds) and monotonic() < deadline:
             bread = state.count("bread")
             epoch, scope = ex._preempt_epoch, state.world_scope()
-            wheat_failed = False
+            wheat_failed = field_seen = False
             try:
-                self._planted_wheat |= (yield from farm_food_wheat(ex, state, deadline=deadline))
+                planted, field_seen = yield from farm_food_wheat(ex, state, deadline=deadline)
+                self._planted_wheat |= planted
             except Replan as exc:
                 code, extra = failure(exc)
                 status = state.snapshot()
@@ -1691,9 +1695,10 @@ class GatherFood(Skill):
             if state.count("bread") > bread:
                 card_hit("C-701", "收麦合成面包入包")
                 return
-            if wheat_failed or not self._planted_wheat or self.wide_search:
+            wheat_available = field_seen or seeds or self._planted_wheat
+            if (self.wide_search and wheat_available) or (not self.wide_search and (wheat_failed or not self._planted_wheat)):
                 cool_food_source(state, "wheat", inputs=state.count("wheat_seeds") > 0)
-                if self.wide_search:
+                if self.wide_search and wheat_available:
                     card_hit("C-969", "小麦未增加面包，冷却本地麦源并切换")
         if (self.args["cook"] and monotonic() < deadline and not food_source_cooling(state, "kelp")
                 and not state.count("kelp") and _has_cooking_fuel(state)):
@@ -1725,7 +1730,10 @@ class GatherFood(Skill):
         for radius in _WIDE_FOOD_RINGS:
             if monotonic() >= deadline:
                 return
-            card_hit("C-969", f"近场无可用食物，扫描 {radius} 格环带")
+            current = feet_pos(state.snapshot())
+            if block_cell(current) != block_cell(origin):
+                # The server centers each query on current feet, not the previous ring's origin.
+                origin, inner = current, -1
             entities = ex.client.get_entities(radius=radius, types=list(PASSIVE_FOOD_MOBS)).get("entities") or ()
             blocks = ex.client.find_blocks(types=["hay_block", "sweet_berry_bush"], radius=radius, limit=64,
                                            properties=None, mature=None).get("blocks") or ()
@@ -1733,43 +1741,48 @@ class GatherFood(Skill):
             self._validate_hunt_stance(ex, state, latest, st, epoch)
             if is_night_shelter_window(latest):
                 raise Replan("宽域补粮期间进入夜间避险窗口")
+            card_hit("C-969", f"近场无可用食物，完成 {radius} 格环带扫描")
             targets = [
                 (row["pos"], bare(row["name"])) for row in entities
                 if _is_food_prey(row) and bare(row["name"]) != "rabbit" and row["id"] not in cooled
                 and inner < math.dist(origin, row["pos"]) <= radius
             ]
-            static_inner = _HAY_RADIUS if inner == FOOD_SOURCE_SCAN_RADIUS else inner
             targets.extend(
                 (row["pos"], bare(row["name"])) for row in blocks
                 if row.get("pos") and (bare(row["name"]) == "hay_block" or row.get("mature") is not False)
-                and math.dist(origin, row["pos"]) > static_inner
+                and (
+                    (_HAY_RADIUS if bare(row["name"]) == "hay_block" else _STATIC_FOOD_RADIUS)
+                    if inner == FOOD_SOURCE_SCAN_RADIUS else inner
+                ) < math.dist(origin, row["pos"]) <= radius
             )
-            yield targets
+            yield radius, targets
             inner = radius
 
-    def _follow_food_landmark(self, ex, state, st, deadline: float, *, epoch):
-        """Approach an observed anchor, then rescan from the live foot position."""
+    def _follow_food_landmark(self, ex, state, st, deadline: float, *, epoch, rings=False):
+        """Try memory or live rings; a memory move never consumes the live search."""
         dim = _state_dim(st)
         if (dim != "overworld" or is_night_shelter_window(st) or not food_hunt_stance_ready(st)
                 or deadline - monotonic() <= _STRIDE_RESERVE_S):
             return None
-        origin = feet_pos(st)
+        origin_status = st
         memo, cache = memo_for(state), voxel_cache_for(state)
         wide = self.wide_search
 
-        def groups():
+        if rings:
+            move_deadline = deadline - _WIDE_FOOD_FALLBACK_RESERVE_S
+            groups = self._wide_food_rings(ex, state, st, move_deadline, epoch=epoch)
+        else:
             if memo.landmarks("rabbit", dimension=dim):
                 card_hit("C-724", "不向台账中的兔子旧坐标赶路")
-            yield [(cell, kind) for kind in _FOOD_LANDMARK_KINDS if kind != "rabbit"
-                   for cell in memo.landmarks(kind, dimension=dim)]
-            if wide:
-                yield from self._wide_food_rings(ex, state, st, move_deadline, epoch=epoch)
-
-        move_deadline = min(
-            deadline - (8 if wide else _STRIDE_RESERVE_S),
-            monotonic() + (24 if wide else _FOOD_LANDMARK_MOVE_BUDGET_S),
-        )
-        for sources in groups():
+            groups = ((None, [(cell, kind) for kind in _FOOD_LANDMARK_KINDS if kind != "rabbit"
+                              for cell in memo.landmarks(kind, dimension=dim)]),)
+            move_deadline = min(
+                deadline - (_WIDE_FOOD_FALLBACK_RESERVE_S if wide else _STRIDE_RESERVE_S),
+                monotonic() + _FOOD_LANDMARK_MOVE_BUDGET_S,
+            )
+        last_radius = None
+        for last_radius, sources in groups:
+            origin = feet_pos(st)
             candidates = {}
             for pos, kind in sources:
                 cell = block_cell(pos)
@@ -1779,43 +1792,94 @@ class GatherFood(Skill):
                         and cache.is_unreachable(_STATIC_FOOD_KEY, cell, dimension=dim, stance_cell=block_cell(origin))):
                     continue
                 x, y, z = cell
-                dest = (x + 0.5, y, z + 0.5)
-                distance = math.dist(origin, dest)
+                target = (x + 0.5, y, z + 0.5)
+                distance = math.dist(origin, target)
                 if distance <= _FOOD_LANDMARK_RADIUS and (not wide or abs(y - origin[1]) <= _HUNT_MAX_HEIGHT_DELTA):
-                    candidates[cell] = distance, dest, kind
+                    candidates[cell] = distance, target, kind
             nearest = sorted(candidates, key=lambda cell: (wide and candidates[cell][2] == "village", candidates[cell][0]))
             for anchor in nearest[:_FOOD_LANDMARK_MAX_TRIES]:
-                timeout = move_deadline - monotonic()
-                if timeout <= 0 or not food_hunt_stance_ready(st):
+                if monotonic() >= move_deadline or not food_hunt_stance_ready(st):
                     return None
-                self._validate_hunt_stance(ex, state, st, st, epoch)
-                distance, target, kind = candidates[anchor]
+                self._validate_hunt_stance(ex, state, st, origin_status, epoch)
+                _, target, kind = candidates[anchor]
+                origin = feet_pos(st)
+                distance = math.dist(origin, target)
+                if rings and distance <= 3:
+                    return dim, anchor, kind
                 if distance > (3.0 if wide else 2.0):
                     if not wide and distance > _FOOD_LANDMARK_LEG:
                         fraction = _FOOD_LANDMARK_LEG / distance
                         target = tuple(a + (b - a) * fraction for a, b in zip(origin, target))
-                    allow_direct = (distance <= DIRECT_SEGMENT_RETRY_RANGE
-                                    and abs(target[1] - st["pos"][1]) <= 6)
-                    if allow_direct:
-                        card_hit("C-902", "干地短段允许分段受阻后尝试一次直达")
-                    if wide:
-                        card_hit("C-969", f"复用干地分段向食源 {kind} 推进 {distance:.0f} 格")
-                    else:
-                        card_hit("C-456", f"近场无食源，朝台账食物地标 {anchor} 推进一段")
-                    yield from move_or_fallback(ex, state, target, purpose="food_landmark", rng=3 if wide else 2,
-                                                timeout=timeout, allow_edits=False,
-                                                allow_direct_after_segments=allow_direct,
-                                                move_fields={"reason": "food_landmark"})
-                    after = state.refresh_status(ex.client, max_age_s=0)
-                    self._validate_hunt_stance(ex, state, after, st, epoch)
-                    if is_night_shelter_window(after):
-                        raise Replan("地标补粮期间进入夜间避险窗口")
-                    if block_cell(after["pos"]) != block_cell(st["pos"]):
-                        return dim, anchor, kind
-                    st = after
+                    for leg in range(2 if rings else 1):
+                        timeout = move_deadline - monotonic()
+                        if timeout <= 0:
+                            break
+                        allow_direct = (distance <= DIRECT_SEGMENT_RETRY_RANGE
+                                        and abs(target[1] - st["pos"][1]) <= 6)
+                        if allow_direct:
+                            card_hit("C-902", "干地短段允许分段受阻后尝试一次直达")
+                        if leg:
+                            card_hit("C-969", f"复核为干地且仍在近场外，接力推进到 {kind}")
+                        elif wide:
+                            source = "实测环带" if rings else "食物台账"
+                            card_hit("C-969", f"从{source}选择 {kind}，分段推进 {distance:.0f} 格")
+                        else:
+                            card_hit("C-456", f"近场无食源，朝台账食物地标 {anchor} 推进一段")
+                        approach_deadline = move_deadline if wide else None
+                        yield from move_or_fallback(
+                            ex, state, target, purpose="food_landmark", rng=3 if wide else 2,
+                            timeout=min(timeout, _WIDE_FOOD_LEG_S) if rings else timeout,
+                            allow_edits=False, allow_direct_after_segments=allow_direct,
+                            move_fields={"reason": "food_landmark"}, deadline=approach_deadline,
+                        )
+                        after = state.refresh_status(ex.client, max_age_s=0)
+                        self._validate_hunt_stance(ex, state, after, origin_status, epoch)
+                        if is_night_shelter_window(after):
+                            raise Replan("地标补粮期间进入夜间避险窗口")
+                        moved = block_cell(after["pos"]) != block_cell(st["pos"])
+                        st = after
+                        if not rings:
+                            if moved:
+                                return dim, anchor, kind
+                            break
+                        remaining = math.dist(feet_pos(st), target)
+                        handoff = (_HAY_RADIUS - 1 if kind == "hay_block" else
+                                   _STATIC_FOOD_RADIUS - 1 if kind == "sweet_berry_bush" else
+                                   _WIDE_FOOD_HUNT_HANDOFF)
+                        if remaining <= handoff:
+                            return dim, anchor, kind
+                        if not moved or distance - remaining < _HUNT_MIN_HOP_GAIN:
+                            break
+                        distance = remaining
                 cache.mark_unreachable(_FOOD_LANDMARK_KEY, anchor, dimension=dim, ttl_s=_FOOD_LANDMARK_RETRY_S)
-                card_hit("C-902", f"食物地标 {anchor} 未带来换格，立即冷却并换目标或外迁")
+                if rings:
+                    card_hit("C-969", f"环带食源 {anchor} 未进入近场复扫范围，冷却并换目标")
+                else:
+                    card_hit("C-902", f"食物地标 {anchor} 未带来换格，立即冷却并换目标或外迁")
+        if last_radius == _WIDE_FOOD_RINGS[-1]:
+            card_hit("C-969", "无可用宽域目标，切换小麦、海带或钓鱼")
         return None
+
+    @staticmethod
+    def _cool_food_landmark(state, landmark, landmark_stop, confirmed_empty_origin):
+        dim, anchor, kind = landmark
+        x, y, z = anchor
+        anchor_stance = (x + 0.5, y, z + 0.5)
+        retry_s = _FOOD_LANDMARK_RETRY_S
+        if math.dist(landmark_stop, anchor_stance) <= _FOOD_LANDMARK_CONFIRM_DIST:
+            if kind == "village":
+                retry_s = _FOOD_VILLAGE_RETRY_S
+                card_hit("C-914", "接近村庄后未获食，保留建筑地标并冷却 300 秒")
+            elif (kind in _FOOD_ANIMAL_LANDMARKS and confirmed_empty_origin is not None
+                  and math.dist(confirmed_empty_origin, anchor_stance)
+                  <= FOOD_SOURCE_SCAN_RADIUS - _FOOD_LANDMARK_PRUNE_RADIUS):
+                memo_for(state).remove_landmarks(
+                    _FOOD_ANIMAL_LANDMARKS, anchor, dimension=dim, radius=_FOOD_LANDMARK_PRUNE_RADIUS,
+                )
+                retry_s = _FOOD_EMPTY_ANIMAL_RETRY_S
+                card_hit("C-914", f"复扫确认 {anchor} 附近无动物，清理台账并冷却 600 秒")
+        voxel_cache_for(state).mark_unreachable(_FOOD_LANDMARK_KEY, anchor, dimension=dim, ttl_s=retry_s)
+        card_hit("C-456", f"食物地标 {anchor} 接近后未获食，退避 {retry_s:g} 秒")
 
     def run(self, ex, state):
         dedicated = self.args["for_wool"]
@@ -1912,7 +1976,8 @@ class GatherFood(Skill):
             tried_fishing = False
             hunted, stuck = 0, False
             raw_only_blocked = False
-            for attempt in range(2):
+            wide_rings_tried = False
+            for attempt in range(3 if wide else 2):
                 if monotonic() >= deadline:
                     break
                 hunt_deadline = deadline - _STRIDE_RESERVE_S if attempt == 0 else deadline
@@ -1971,7 +2036,7 @@ class GatherFood(Skill):
                     )
                     if scan_empty is not None:
                         empty_scan = scan_empty and empty_scan is not False
-                    if attempt == 1:
+                    if food_landmark is not None:
                         confirmed_empty_origin = empty_food_scan
                     if not portion_target and not stuck and self._target_reached(state):
                         yield from self._top_up_wool(ex, state, hunt_deadline, attempted=attempted, hunted=hunted)
@@ -1984,7 +2049,18 @@ class GatherFood(Skill):
                             if food_landmark is not None:
                                 landmark_stop = state.pos
                                 continue
-                        card_hit("C-969", "无可用宽域目标，切换小麦、海带或钓鱼")
+                        if not wide_rings_tried:
+                            if food_landmark is not None:
+                                self._cool_food_landmark(state, food_landmark, landmark_stop, confirmed_empty_origin)
+                            food_landmark = yield from self._follow_food_landmark(
+                                ex, state, state.snapshot(), deadline, epoch=epoch, rings=True,
+                            )
+                            wide_rings_tried = True
+                            if food_landmark is not None:
+                                landmark_stop = state.pos
+                                confirmed_empty_origin = None
+                                continue
+                        before_forage = state.snapshot()  # A failed approach may still have moved us.
                         yield from self._gather_stable_food(ex, state, hunt_deadline)
                         if self._made_progress(state):
                             return
@@ -2030,7 +2106,7 @@ class GatherFood(Skill):
                             break
                     return
                 if underground:
-                    if attempt == 1 and not underground0 and food_landmark is not None:
+                    if attempt > 0 and not underground0 and food_landmark is not None:
                         card_hit("C-649", "追食物地标进入遮蔽站位，冷却地标并改按区域挂起")
                         break  # Use the normal landmark backoff and FoodSourceBlocked below.
                     raise EnvBlocked("矿道内无可就地获取的食物，暂不追击地表猎物",
@@ -2064,29 +2140,12 @@ class GatherFood(Skill):
                 if not (yield from forage_surface_stride(ex, state, deadline=deadline, recovery=stuck)):
                     break
             if food_landmark is not None:
-                dim, anchor, kind = food_landmark
-                x, y, z = anchor
-                anchor_stance = (x + 0.5, y, z + 0.5)
-                retry_s = _FOOD_LANDMARK_RETRY_S
-                if math.dist(landmark_stop, anchor_stance) <= _FOOD_LANDMARK_CONFIRM_DIST:
-                    if kind == "village":
-                        retry_s = _FOOD_VILLAGE_RETRY_S
-                        card_hit("C-914", "接近村庄后未获食，保留建筑地标并冷却 300 秒")
-                    elif (kind in _FOOD_ANIMAL_LANDMARKS and not raw_only_blocked
-                          and confirmed_empty_origin is not None
-                          and math.dist(confirmed_empty_origin, anchor_stance)
-                          <= FOOD_SOURCE_SCAN_RADIUS - _FOOD_LANDMARK_PRUNE_RADIUS):
-                        memo_for(state).remove_landmarks(
-                            _FOOD_ANIMAL_LANDMARKS, anchor, dimension=dim, radius=_FOOD_LANDMARK_PRUNE_RADIUS,
-                        )
-                        retry_s = _FOOD_EMPTY_ANIMAL_RETRY_S
-                        card_hit("C-914", f"复扫确认 {anchor} 附近无动物，清理台账并冷却 600 秒")
-                voxel_cache_for(state).mark_unreachable(_FOOD_LANDMARK_KEY, anchor, dimension=dim, ttl_s=retry_s)
-                card_hit("C-456", f"台账食物地标 {anchor} 接近后未获食，退避 {retry_s:g} 秒")
+                self._cool_food_landmark(state, food_landmark, landmark_stop,
+                                         None if raw_only_blocked else confirmed_empty_origin)
             reason = ("生肉未能烹煮且即食食物未增加，暂缓原地补粮" if raw_only_blocked else
                       "连续两次追击失败且水平位移不足 1.5 格，未能继续补粮" if stuck else
                       "补粮已到本轮时间上限" if monotonic() >= deadline else
-                      f"台账食物地标 {anchor} 方向复扫仍未获食" if food_landmark is not None else
+                      f"食物地标 {food_landmark[1]} 方向复扫仍未获食" if food_landmark is not None else
                       "附近未找到可获取的动物、干草、掉落食物或可用的小麦、海带、钓点、浆果与苹果")
             if self._planted_wheat and not raw_only_blocked:
                 card_hit("C-873", "仅播种小麦未获食，挂起补粮而非报完成")
