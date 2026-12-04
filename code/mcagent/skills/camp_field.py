@@ -6,7 +6,7 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import Replan
+from ..runtime import EnvBlocked, Replan
 from .camp_access import camp_chests, withdraw_on_backoff, withdraw_route_allowed
 from .camp_plan import (
     INTERACT_EYE_REACH, PLANK_ITEMS, _reserved_item_counts, compute_field_deposit_plan,
@@ -19,10 +19,12 @@ from .nav import overlaps_player_aabb
 from .night_shelter import hostile_clear, is_night_shelter_window, safe_for_night_work
 from .recipes import RECIPES, _ingredient_items, craft_recipe
 from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .voxel_cache import voxel_cache_for
 from .world_memo import is_tree_support, memo_for
 
 FIELD_STASH_MODE = "field_stash"
 FIELD_RADIUS = 32.0
+_FIELD_STASH_MISS_KEY = "field_stash_site"
 _CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _DIAGONAL = ((1, 1), (1, -1), (-1, 1), (-1, -1))
 _SLOT_FIXTURES = ("crafting_table", "dirt", "cobblestone", "furnace")
@@ -117,11 +119,17 @@ def field_stash_blocker(state, status=None, *, full=()):
     if not inventory_pressure(state):
         return ""
     status = state_snap(state) if status is None else status
-    return (field_work_blocker(state, status)
-            or ("缺箱子或 8 份木板等价木料" if not has_chest_or_materials(state) else "")
+    if reason := field_work_blocker(state, status):
+        return reason
+    dim, origin = state.world_scope()[0], feet_pos(status)
+    foot = block_cell(origin)
+    if voxel_cache_for(state).is_unreachable(_FIELD_STASH_MISS_KEY, foot, dimension=dim, stance_cell=foot):
+        card_hit("C-1203", "跳过刚确认无野外放箱格的站位")
+        return "当前站位附近无安全野外箱落点，暂缓重试"
+    return (("缺箱子或 8 份木板等价木料" if not has_chest_or_materials(state) else "")
             or ("附近 32 格有已登记可用箱子" if pressure_chests(state, status, full=full) else "")
             or ("同一地点 10 分钟内已经放过野外箱" if memo_for(state).recent_field_chest(
-                feet_pos(status), dimension=state.world_scope()[0], radius=FIELD_RADIUS) else "")
+                origin, dimension=dim, radius=FIELD_RADIUS) else "")
             or ("满包且没有可合并的原木或可放下的单件工位/垫块" if not _can_open_craft_slot(state) else "")
             or ("无可存的未预留富余物资" if not compute_field_deposit_plan(state) else ""))
 
@@ -145,11 +153,12 @@ def place_field_fixture(ex, state, item, *, on_confirmed=None):
         raise Replan(reason)
     origin = feet_pos(status)
     x, y, z = foot = block_cell(origin)
+    dim = state.world_scope()[0]
     route = _shelter_route(state)
     directions = [(x + dx, y, z + dz) for dx, dz in (*_DIAGONAL, *_CARDINAL)]
     exits = {cell for cell in directions[len(_DIAGONAL):] if _standable_cell(
         ex, (cell[0] + .5, cell[1], cell[2] + .5))}
-    known = memo_for(state).stations("chest", dimension=state.world_scope()[0]) if item == "chest" else ()
+    known = memo_for(state).stations("chest", dimension=dim) if item == "chest" else ()
     for cell in directions:
         bx, by, bz = cell
         above, below = (bx, by + 1, bz), (bx, by - 1, bz)
@@ -170,7 +179,15 @@ def place_field_fixture(ex, state, item, *, on_confirmed=None):
 
         yield from place_block(ex, state, item, cell, check_status=check_stance, on_confirmed=on_confirmed)
         return cell
-    raise Replan("附近无保留出口且有干燥实底的野外箱落点")
+    voxel_cache_for(state).mark_unreachable(
+        _FIELD_STASH_MISS_KEY, foot, dimension=dim, stance_cell=foot, ttl_s=90.0,
+    )
+    card_hit("C-1203", "野外箱及其准备工位无安全邻格，当前站位退避 90 秒")
+    raise EnvBlocked(
+        "附近无保留出口且有干燥实底的野外箱落点",
+        missing_predicate="field_stash_spot", searched_volume="站位周边 8 邻格",
+        wake_on="cell_or_inventory_changed",
+    )
 
 
 def _mergeable_planks(state, reserved):

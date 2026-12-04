@@ -47,6 +47,7 @@ Remedy = tuple[str, dict[str, Any]]
 _TEMP_WORKSITE_PREDICATES = frozenset({
     "covered_station:crafting_table", "covered_station:furnace",
     "safe_placement_site:crafting_table", "clear_site:crafting_table",
+    "field_stash_spot",  # camp_field owns the per-stance retry window.
 })
 _TEMP_WORKSITE_REASONS = (
     "铜炉装料没有找到已核实可达的工作台", "可安全放台的空位", "可保留退路的放台位",
