@@ -11,13 +11,13 @@ from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills import make
+from mcagent.skills import make, nav
 from mcagent.skills.base import rec
 from mcagent.skills.combat_control import ChaseResult
 from mcagent.skills.field import place_block
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.survival_food import (
-    FoodSourceBlocked, FoodSourceWait, GatherFood, cooked_food_restore, effective_food_restore,
+    _FOOD_LANDMARK_KEY, FoodSourceBlocked, FoodSourceWait, GatherFood, cooked_food_restore, effective_food_restore,
 )
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
@@ -825,6 +825,60 @@ class TestFoodLandmarkForage(unittest.TestCase):
         first_move = next(req["pos"] for op, req in world.calls if op == "move_to")
         self.assertLess(first_move[0], from_x)  # The cooled flock was closer than the village.
         self.assertEqual(state.count("sweet_berries"), 3)
+
+    def test_unmoved_landmark_cools_before_trying_the_next_dry_short_leg(self):
+        first, second = (-13, 71, 0), (14, 70, 0)
+        world = FoodWorld(blocks={(14, 69, 0): "stone"}, food=16)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("sheep_flock", first)
+        memo.record_landmark("village", second)
+        cache = voxel_cache_for(state)
+        attempted = []
+
+        def no_waypoint(ex, state, target, **kwargs):
+            attempted.append(target)
+            if target[0] > 0:
+                self.assertTrue(cache.is_unreachable(_FOOD_LANDMARK_KEY, first))
+            raise nav.NoObservedWaypoint("分段无路点")
+
+        def follow():
+            selected = yield from GatherFood(cook=False)._follow_food_landmark(
+                ex, state, state.snapshot(), time.monotonic() + 20, epoch=ex._preempt_epoch,
+            )
+            self.assertEqual(selected, ("overworld", second))
+
+        with patch.object(nav, "move_segmented", side_effect=no_waypoint):
+            drive(follow(), ex)
+
+        self.assertEqual(attempted, [(-12.5, 71, 0.5), (14.5, 70, 0.5)])
+        self.assertEqual([req["pos"] for op, req in world.calls if op == "move_to"], [[14.5, 70, 0.5]])
+        self.assertEqual(state.pos, [14.5, 70, 0.5])
+        self.assertFalse(cache.is_unreachable(_FOOD_LANDMARK_KEY, second))
+
+    def test_zero_progress_landmarks_fall_back_to_surface_stride(self):
+        anchors = [(x, 77, 0) for x in (18, 30, 42, 54)]
+        world = FoodWorld(blocks={(28, 63, 0): "grass_block"}, food=16)
+        ex, state = world.session()
+        memo = memo_for(state)
+        for pos in anchors:
+            memo.record_landmark("village", pos)
+        memo.record_landmark("sheep_flock", anchors[0])
+
+        def no_waypoint(*args, **kwargs):
+            raise nav.NoObservedWaypoint("分段无路点")
+
+        with patch.object(nav, "move_segmented", side_effect=no_waypoint):
+            with self.assertRaises(FoodSourceBlocked) as raised:
+                drive(make("gather_food", {"cook": False}), ex, state)
+
+        self.assertNotIn("方向复扫仍未获食", str(raised.exception))
+        self.assertEqual([req["pos"] for op, req in world.calls if op == "move_to"], [[28.5, 64.0, 0.5]])
+        self.assertEqual(state.pos, [28.5, 64.0, 0.5])
+        cache = voxel_cache_for(state)
+        for anchor in anchors[:3]:
+            self.assertTrue(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchor))
+        self.assertFalse(cache.is_unreachable(_FOOD_LANDMARK_KEY, anchors[3]))
 
 
 class TestCachedFoodRoutes(unittest.TestCase):
