@@ -179,10 +179,10 @@ def _guard(ex: Executor, pos: Pos, dx: float, dz: float, reach: float, *,
            landing: Cell | None = None, swim: bool = False, jump: bool = False,
            unstick: bool = False, protected_fn: Protect = None, seen: dict[Cell, str] | None = None,
            leaving_fire: frozenset[Cell] = frozenset(), dry_runout: bool = False,
-           snapshot: dict[Cell, str] | None = None, descent_from: Cell | None = None) -> bool:
+           snapshot: dict[Cell, str] | None = None) -> bool:
     ix, y, iz = block_cell(pos)
     tx, ty, tz = landing if landing is not None else (ix, y, iz)
-    sx, sz = (tx - descent_from[0], tz - descent_from[2]) if descent_from is not None else (tx - ix, tz - iz)
+    sx, sz = tx - ix, tz - iz
     swept = _sweep(pos, dx, dz, reach)
     names = {} if seen is None else seen
     shallow_side_floors: list[Cell] = []
@@ -507,8 +507,7 @@ def control_unstick(ex: Executor, state: State, dest: Pos | None = None, *, prot
 
 
 def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool = False,
-                    max_steps: int = 4, protected_fn: Protect = None, stop_on: StopOn = None,
-                    descent_from: Cell | None = None) -> Flow:
+                    max_steps: int = 4, protected_fn: Protect = None, stop_on: StopOn = None) -> Flow:
     if not available(ex):
         return False
     st, pos = _observe(ex, state)
@@ -520,14 +519,6 @@ def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool 
         current = block_cell(pos)
         height = target[1] - current[1]
         dx, dz, dist = _unit(pos, target_pos)
-        perched = descent_from is not None and height == -1 and current[::2] == target[::2]
-        if perched:
-            # The center has crossed the lip but the body still overlaps the upper support.
-            # Complete the press along the verified stair axis with a checked downhill runout.
-            dx, dz = target[0] - descent_from[0], target[2] - descent_from[2]
-            columns = {descent_from[::2], target[::2]}
-            if descent_from[1] != current[1] or abs(dx) + abs(dz) != 1 or _sweep(pos) != columns:
-                break
         if not height and dist <= 0.4:
             break
         if not pressed and height == 1:
@@ -536,23 +527,19 @@ def control_step_to(ex: Executor, state: State, target_pos: Pos, *, sneak: bool 
                                           stop_on=stop_on)))
         if height not in (-1, 0) or dist > 3.05 or dist < 0.05:
             break
-        if height == -1 and not perched and abs(target[0] - current[0]) + abs(target[2] - current[2]) != 1:
+        if height == -1 and abs(target[0] - current[0]) + abs(target[2] - current[2]) != 1:
             break  # No diagonal drop or descent across multiple columns.
         slow = sneak or bool(st.get("sneaking"))
         seen: dict[Cell, str] = {}
         landing = target if height == -1 else None
-        ms = 200 if perched else 300
+        ms = 300
         if height and slow:
             break  # Sneak would stop us at the upper edge.
-        distances = (1.15,) if perched else (0.9, 0.65) if slow else (1.75, 1.15) if height else (1.75, 0.9, 0.65)
+        distances = (0.9, 0.65) if slow else (1.75, 1.15) if height else (1.75, 0.9, 0.65)
         snapshot = _scan_sweeps(ex, pos, ((dx, dz, max(dist, d)) for d in distances), range(-2, 2),
                                 reason="同一步的快慢脉冲和下层支撑合并扫描", dimension=st.get("dimension"))
-        if perched:
-            if not _guard(ex, pos, dx, dz, 1.15, landing=landing,
-                          protected_fn=protected_fn, seen=seen, snapshot=snapshot, descent_from=descent_from):
-                break
-        elif not slow and not _guard(ex, pos, dx, dz, max(dist, 1.75), landing=landing,
-                                     protected_fn=protected_fn, seen=seen, snapshot=snapshot):
+        if not slow and not _guard(ex, pos, dx, dz, max(dist, 1.75), landing=landing,
+                                   protected_fn=protected_fn, seen=seen, snapshot=snapshot):
             if height:
                 # Shorter press when the verified lower tread has limited runout.
                 ms = 200
