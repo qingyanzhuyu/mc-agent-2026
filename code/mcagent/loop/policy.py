@@ -159,6 +159,8 @@ from .diamond_push import (
     next_core_gear_upgrade,
     observe_diamond_pick,
 )
+from .breakout_control import BreakoutControl, chunk_of
+from .breakout_dispatch import choose_breakout, choose_breakout_defense, choose_breakout_pit_work, isolated_breakout_hostile
 from .flee_retry import (
     flee_hostile_isolated, flee_stall_active, stalled_counter_target, stalled_flee_ready, take_flee_fallback_reason,
 )
@@ -1321,6 +1323,7 @@ class RulePlanner:
         self.ep_goal_fails: dict[str, int] = {}
         self._side_stopped_meta: dict[str, tuple[float, _ChunkPosition | None]] = {}
         self._side_trip_holds: dict[str, float] = {}
+        self.breakout: BreakoutControl | None = None
         self._strategic_landmark_work = False
         self.ep_goal_elapsed: dict[str, float] = {}
         self._last_selected_goal_id: Optional[str] = None
@@ -2329,6 +2332,7 @@ class RulePlanner:
         """派发应急或地形脱困；近敌或致命物理险情未解除时不派普通作业。"""
         if hostile_isolated is None:
             hostile_isolated = flee_hostile_isolated(state, state.st, self.station_client)
+            hostile_isolated = hostile_isolated or isolated_breakout_hostile(self, state, state.st)
         if hostile_isolated:
             self._close_fight = None
         fight = None if hostile_isolated else self._observe_close_fight(state)
@@ -2339,6 +2343,13 @@ class RulePlanner:
             state, state.st, read_block=read_block,
         )
         stall_backoff = not physical_hazard and (shore_flee_deferred(state) or flee_stall_active(state))
+        if (not physical_hazard and state.st.get("in_water") and not state.st.get("submerged")
+                and (unstick := choose_breakout(self, state, wet_escape=True)) is not None):
+            return unstick
+        if not (physical_hazard or hostile_isolated or relog_reason or state.get_in_wall()
+                or state.st.get("is_sleeping")):
+            if (defense := choose_breakout_defense(self, state)) is not None:
+                return defense
         counter_target = None if physical_hazard or hostile_isolated else stalled_counter_target(state)
         defend = counter_target is not None or (
             not (physical_hazard or hostile_isolated) and stalled_flee_ready(state)
@@ -2698,6 +2709,11 @@ class RulePlanner:
         ignore_environment: bool = False,
         on_blocked: Callable[..., None] | None = None,
     ) -> Optional[Skill]:
+        if (self.breakout is not None and name != "emergency_escape"
+                and self.breakout.skill_held(name, chunk_of(state), self._clock())):
+            if on_blocked is not None:
+                on_blocked("skill_cooldown")
+            return None
         if self._requires_surface_skill(name, state, args) and self._surface_dispatch_deferred(state):
             if on_blocked is not None:
                 on_blocked("surface_deferred")
@@ -3192,6 +3208,8 @@ class RulePlanner:
         self._last_expand_supply_goal_id = None
         target_ids = normalize_goal_ids(self.target_goal)
         if len(target_ids) == 1 and (goal := self.ledger_map.get(target_ids[0])) is not None:
+            if self.breakout is not None and goal.id in self.breakout.held_goals(self._clock()):
+                return None, f"目标 {goal.id} 同因回环挂起"
             restoring_pick = goal.id == "iron_tools" and iron_pick_restore_needed(
                 state, (), self.completed_advancements, target_ids=target_ids,
             )
@@ -3408,6 +3426,8 @@ class RulePlanner:
         underground = shelter is None and is_underground(state)
         # 真实近敌（含受击回执）与致命物理险情先于进食及 safe_mode 普通作业。
         hostile_isolated = flee_hostile_isolated(state, st, self.station_client) if shelter is None else False
+        if not hostile_isolated and shelter is None:
+            hostile_isolated = isolated_breakout_hostile(self, state, st)
         respawn = state.respawn_corpse
         respawn_recovery = None
         if shelter is None:
@@ -4497,6 +4517,7 @@ class RulePlanner:
         tactical._abandoned_goals = self._abandoned_goals
         tactical._stopped_focus_goals = self._stopped_focus_goals
         tactical._side_trip_holds = self._side_trip_holds
+        tactical.breakout = self.breakout
         tactical._hub_suspensions = self._hub_suspensions
         tactical._hub_restart_counts = self._hub_restart_counts
         tactical._on_goal_unavailable = self._on_goal_unavailable
@@ -4550,6 +4571,8 @@ class RulePlanner:
         if ignore_mainline_suspensions:
             held_hubs.difference_update(CORE_MAINLINE_GOALS)
         suspended = self._abandoned_goals | held_hubs | self._side_trip_holds.keys()
+        if self.breakout is not None:
+            suspended.update(self.breakout.held_goals(self._clock()))
         if self.target_goal and self._post_diamond_quota(state) is not None:
             suspended.add(FULL_DIAMOND_ARMOR)
         if self._environment_blocks:
@@ -4821,6 +4844,8 @@ class RulePlanner:
                 card_hit("C-1261", "硬块出口仍无可用镐或安全补镐条件，驻留等待")
                 return PlanDecision(None, "idle", "避难所硬块出口缺镐，等待补镐条件", idle_wake_on="inventory_changed")
         elif info.get("kind") == BURY_MODE:
+            if not shelter_hazard(state, st) and (work := choose_breakout_pit_work(self, state, info)) is not None:
+                return work
             if (wait := self._try_make("night_shelter", {}, state)) is not None:
                 return PlanDecision(wait, "rule", "速埋坑保留垫脚块，封口等天亮")
         else:
@@ -6218,6 +6243,7 @@ class CampaignPlanner:
         self.registry = REGISTRY if registry is None else registry
         self.reservations = ReservationBook()
         self._active_material_consumer: Optional[str] = None
+        self._void_resume: tuple[PlanDecision, str | None] | None = None
         self.rules = RulePlanner(
             self.registry, ledger=ledger, include_stages=include_stages,
             target_goal=target_goal, telemetry=telemetry, min_verified=min_verified,
@@ -6754,6 +6780,13 @@ class CampaignPlanner:
         choice = self.rules._gate_surface_dispatch(state, self._select_skill(state, recent_failures))
         choice = self._apply_pre_mine_food_gate(state, choice)
         choice = self._apply_pre_mine_wood_gate(state, choice)
+        if (choice.skill is not None and not (choice.safety_escape or choice.objective_deferred)
+                and self.rules.breakout is not None):
+            held = self.rules.breakout.held_goals(self._clock())
+            objective = choice.objective
+            if held.intersection((choice.goal_work_for, self._last_selected_goal_id,
+                                  getattr(objective, "goal_id", None), choice.skill.goal)):
+                return PlanDecision(None, "idle", "同因回环目标暂挂起")
         if choice.mine_recovery:
             self._pre_mine_wood = None
             self._last_selected_goal_id = self.rules._last_selected_goal_id = None
@@ -6790,7 +6823,19 @@ class CampaignPlanner:
         self._active_material_consumer = consumer
         return choice
 
+    def retry_void_interruption(self, decision: PlanDecision) -> None:
+        if not (decision.safety_escape or decision.filler):
+            self._void_resume = decision, self._last_selected_goal_id
+
     def _select_skill(self, state: State, recent_failures: list[str]) -> PlanDecision:
+        if self.rules.breakout is not None and self.rules.breakout.pending_level(self._clock()) is not None:
+            urgent = self.rules.choose_urgent_survival_or_safe_mode(state)
+            if urgent is not None:
+                self._last_selected_goal_id = None
+                return urgent
+            if (remedy := choose_breakout(self.rules, state)) is not None:
+                self._last_selected_goal_id = None
+                return remedy
         if state.get_in_wall() is not None:
             if (escape := self.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
                 return escape
@@ -6810,6 +6855,17 @@ class CampaignPlanner:
                 if self.focus_skill in _SURFACE_TRIP_SKILLS:
                     card_hit("C-1161", f"地下定向任务 {self.focus_skill} 先返表")
                 return self.rules._choose_surface_return(state, f"{self.focus_skill} 需要地表站位")
+        if self._void_resume is not None:
+            if (urgent := self.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
+                return urgent
+            decision, goal = self._void_resume
+            self._void_resume = None
+            old = decision.skill
+            if self.registry.get(old.name) is type(old):
+                skill = self.rules._try_make(old.name, old.args, state)
+                if skill is not None:
+                    self._last_selected_goal_id = self.rules._last_selected_goal_id = goal
+                    return replace(decision, skill=skill, reason="低伤落地后从新观察重新开始")
         if self.mode == "focus":
             return self._select_focus(state)
         if self.strategy == "legacy":

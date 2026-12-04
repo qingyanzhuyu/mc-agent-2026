@@ -5487,6 +5487,7 @@ class SmeltIron(Skill):
                 break
             if time.monotonic() >= deadline:
                 break
+            yield rec("furnace_wait", {"pos": list(pos), "batch": batch})
         else:
             raise Replan(f"观察熔炉 {pos} 超过轮询上限，冶炼 {batch} 个铁超时：{view}")
         if not ready():

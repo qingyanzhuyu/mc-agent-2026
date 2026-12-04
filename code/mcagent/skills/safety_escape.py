@@ -258,6 +258,7 @@ class EmergencyEscape(Skill):
     verified = "live"
     stalled_flee = False  # Internal dispatch flag, not a model or replay argument.
     counter_target: tuple[str, int] | None = None
+    breakout_defense: tuple[str | None, float, float] | None = None
     _stalled_defense: StalledDefense | None = None
     _hostiles_cleared = False
 
@@ -286,7 +287,7 @@ class EmergencyEscape(Skill):
     def _defend_stall(self, ex, state):
         from .stalled_defense import StalledDefense
 
-        self._stalled_defense = StalledDefense(self.counter_target)
+        self._stalled_defense = StalledDefense(self.counter_target, breakout=self.breakout_defense)
         defense = yield from self._stalled_defense.run(ex, state)
         if defense is None:
             return False
@@ -448,6 +449,8 @@ class EmergencyEscape(Skill):
                     setter(STALLED_COUNTER_ESCAPE)
                 if (yield from self._defend_stall(ex, state)):
                     return True
+                if self.breakout_defense is not None:
+                    raise Replan("破局 L5 无法核验原地防守，不重发寻路")
                 if self.counter_target is not None and callable(setter):
                     setter(intent)
             cooling_resurfaces = 0

@@ -226,15 +226,16 @@ def _backstep(ex, st, target_pos):
 class StalledDefense:
     """Defense progress survives a preemption between actions, including during cover."""
 
-    def __init__(self, counter_target=None):
+    def __init__(self, counter_target=None, *, breakout=None):
         self.counter_target = counter_target
+        self.breakout = breakout
         self.acted = False
         self.struck = False
         self.killed = False
 
     def run(self, ex, state):
         steps = (_defend(ex, state) if self.counter_target is None
-                 else _locked_counterattack(ex, state, self.counter_target))
+                 else _locked_counterattack(ex, state, self.counter_target, breakout=self.breakout))
         with closing(steps) as gen:
             while True:
                 try:
@@ -254,13 +255,14 @@ class StalledDefense:
                 yield step
 
 
-def _locked_counterattack(ex, state, identity):
+def _locked_counterattack(ex, state, identity, *, breakout=None):
     """Hold this target through knockback and cooldown; physical hazards can still preempt."""
     from .stalled_cover import emergency_stalled_cover
 
     scope = (state.world_scope(), state.connection_epoch)
     name, target_id = identity
     last_hit = None
+    weapon, retreat_hp, strike_range = breakout or (None, _COUNTER_COVER_HP, STALLED_FLEE_STRIKE_RANGE)
     cooldown = 0.0
     out_since = None
     while True:
@@ -271,12 +273,24 @@ def _locked_counterattack(ex, state, identity):
         target = next((mob for mob in seen if mob["id"] == target_id and bare(mob["name"]) == name), None)
         if target is None:
             return "clear"
-        close = [mob for mob in seen if mob["dist"] <= STALLED_FLEE_STRIKE_RANGE]
+        if breakout is not None and state.inventory_dirty:
+            state.refresh_inventory(ex.client)
+        if breakout is not None and (not weapon or state.count(weapon) < 1 or state.hp < retreat_hp):
+            base = block_cell(st["pos"])
+            if (yield from emergency_stalled_cover(
+                ex, state, st, target,
+                lambda fresh: _safe_stance(state, fresh, scope) and block_cell(fresh["pos"]) == base,
+                cobblestone_only=True,
+            )):
+                card_hit("C-1342", "L5 已围成可验收且能出洞的四壁封顶")
+                return "sealed"
+            break  # Do not chase or swing with a missing sword after a failed seal.
+        close = [mob for mob in seen if mob["dist"] <= strike_range]
         if evaluate_combat_power(state, close).force_flee:
             return None  # A new hard-veto threat takes precedence over the locked melee target.
         if state.inventory_dirty:
             state.refresh_inventory(ex.client)
-        if state.hp <= _COUNTER_COVER_HP or state.in_safe_mode:
+        if (breakout is None and state.hp <= retreat_hp) or state.in_safe_mode:
             base = block_cell(st["pos"])
 
             def check_stance(fresh):
@@ -299,7 +313,7 @@ def _locked_counterattack(ex, state, identity):
             wait_attack_cooldown(last_hit, cooldown)
             last_hit = None
             continue  # Recheck stance, HP and the same target after the cooldown.
-        if target["dist"] > STALLED_FLEE_STRIKE_RANGE:
+        if target["dist"] > strike_range:
             now = time.monotonic()
             if out_since is None:
                 out_since = now
@@ -313,7 +327,7 @@ def _locked_counterattack(ex, state, identity):
         aim = _target_aim_point(target)
         if eye_to_point_dist(st, aim) > ENTITY_EYE_REACH or not ray_clear_to_point(ex, eye_pos(st), aim):
             break
-        weapon = best_melee_weapon(state, st) or best_pickaxe(state) or "hand"
+        weapon = weapon if breakout is not None else best_melee_weapon(state, st) or best_pickaxe(state) or "hand"
         # §4.6: chase=false faces the target automatically, without chasing or auto-pickup.
         card_hit("C-1328", f"三次撤退无位移后锁定 {name}，原地用 {weapon} 反击")
         try:

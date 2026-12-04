@@ -1,0 +1,545 @@
+"""Internal breakout routes: dry relocation, landmark approach, and physical unstick."""
+from __future__ import annotations
+
+import math
+from time import monotonic
+
+from ..cardhit import card_hit
+from ..runtime import EnvBlocked, Replan, is_night_shelter_window
+from . import nav, nav_control
+from .action_cell_backoff import cell_action_blocked
+from .base import Skill, rec
+from .camp_plan import is_protected_cell
+from .items import AIR, pick_placeable, standing_cells, total_placeable
+from .night_shelter import (
+    BURY_MODE, NightShelter, _box_wall_matches, _bury_cells, _bury_full, _bury_stock, _plan_emergency_barehand_bury,
+    hostile_clear, shelter_at_stance, shelter_hazard, should_open_shelter,
+)
+from .observations import fire_landing_blocked
+from .recipes import _craft_needs_empty_slot, _ingredient_items, RECIPES, craft_bag_counts, craft_once
+from .sightline import block_cell, can_reach_block, feet_pos
+from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS, has_terrain_view, section_names, terrain_blocks
+from .voxel_cache import voxel_cache_for
+from .world_memo import memo_for
+
+_CELL_BUFFER = 3  # Segmented navigation may offset an intermediate waypoint by a block.
+_GROUND = nav._HOP_SUPPORT
+_GROUND_TYPES = sorted(_GROUND)
+_DRY_AIR = AIR - {"void_air"}
+_DIRECTIONS = tuple((math.cos(i * math.tau / 12), math.sin(i * math.tau / 12)) for i in range(12))
+_HEIGHTS = (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 8, -8, 10, -10, 12, -12)
+_LANDMARK_KINDS = (
+    "village", "mine", "mine_shaft", "mine_entrance", "structure", "ruined_portal", "stronghold",
+    "pillager_outpost", "trial_chambers", "archaeology", "bee_nest",
+)
+_LANDMARK_RADIUS = 8
+_STOP = ("hurt", "death")
+
+
+def _center(cell):
+    x, y, z = cell
+    return x + 0.5, y, z + 0.5
+
+
+def _horizontal(a, b):
+    return math.hypot(a[0] - b[0], a[2] - b[2])
+
+
+def _check_status(state, st, scope):
+    current = state.world_scope()
+    if ((scope is not None and current != scope) or current[0] != "overworld"
+            or not st.get("pos") or not st.get("ready") or not st.get("alive")
+            or any(st.get(flag) for flag in ("dimension_changing", "in_lava", "on_fire", "in_vehicle", "is_sleeping"))
+            or state.in_safe_mode or state.safety_intent or state.active_escape_intent or state.get_in_wall()):
+        raise Replan("突围期间站位或安全状态已变化")
+    return st
+
+
+def _fresh(ex, state, scope=None):
+    return _check_status(state, state.refresh_status(ex.client, max_age_s=0), scope)
+
+
+def _dry_landed(st):
+    return st.get("on_ground") is True and not (st.get("in_water") or st.get("submerged"))
+
+
+def _observed_blocks(ex, state, cells, *, reason, **kwargs):
+    return terrain_blocks(ex.client, cells, dimension="overworld", cache=voxel_cache_for(state),
+                          reason=reason, need_props=WATERLOGGABLE_OR_SNOW_PROPS, opaque=False, **kwargs)
+
+
+def _dry_at(ex, state, cell):
+    blocks = _observed_blocks(ex, state, standing_cells((cell,)), reason="突围复核脚头净空和干燥承重", force=True)
+    return nav._dry_stance(blocks, cell, shore=True)
+
+
+def _clear_bearing(start, dest, points, margin):
+    """An origin already inside a buffer may leave it, but not move closer to its center."""
+    dx, dz = dest[0] - start[0], dest[2] - start[2]
+    length_sq = dx * dx + dz * dz
+    if not length_sq:
+        return False
+    for x, z in points:
+        rx, rz = x - start[0], z - start[2]
+        projected = max(0, min(1, (rx * dx + rz * dz) / length_sq))
+        if (rx - dx) ** 2 + (rz - dz) ** 2 < margin ** 2:
+            return False
+        if (rx - projected * dx) ** 2 + (rz - projected * dz) ** 2 < min(margin ** 2, rx * rx + rz * rz):
+            return False
+    return True
+
+
+def _site_blocked(state, memo, cell):
+    return (is_protected_cell(cell) or memo.is_blocked(cell) or
+            memo.is_blocked((cell[0], cell[1] - 1, cell[2])) or
+            nav.is_hop_cluster_blocked(state, cell, dimension="overworld") or
+            cell_action_blocked(state, "move_to", cell))
+
+
+def _scan_ground(ex, state, origin, radius):
+    found = ex.client.find_blocks(types=_GROUND_TYPES, radius=radius, limit=500)
+    cache = voxel_cache_for(state)
+    cache.ingest_find_blocks(found, client=ex.client)
+    return cache.observed_positions(_GROUND, dimension="overworld", origin=origin, radius=radius,
+                                    after=monotonic() - 15)
+
+
+def _section_stances(ex, columns):
+    """Probe only sparse columns inside the observed/loaded window; missing names aren't footing."""
+    if not columns or not has_terrain_view(ex.client):
+        return ()
+    # Try the current height band at every bearing before spending tokens above or below it.
+    candidates = tuple((x, y + dy, z) for dy in _HEIGHTS for x, y, z in columns)
+    names = section_names(ex.client, standing_cells(candidates), dimension="overworld", max_age_s=15,
+                          reason="突围近观测区段内选干燥目标")
+    return (cell for cell in candidates if names.get(cell) in _DRY_AIR
+            and names.get((cell[0], cell[1] + 1, cell[2])) in _DRY_AIR
+            and names.get((cell[0], cell[1] - 1, cell[2])) in _GROUND)
+
+
+def _pick_stance(ex, state, candidates):
+    seen = set()
+    probed = 0
+    for cell in candidates:
+        if cell in seen:
+            continue
+        seen.add(cell)
+        blocks = _observed_blocks(ex, state, standing_cells((cell,)), reason="突围核验计划落点",
+                                  max_age_s=15)
+        if nav._dry_stance(blocks, cell, shore=True):
+            return cell
+        probed += 1
+        if probed == 32:
+            break
+    return None
+
+
+def _landmarks(memo, origin):
+    by_kind = {kind: set(memo.landmarks(kind)) for kind in _LANDMARK_KINDS}
+    by_kind["lava"] = set(memo.lava_candidates(origin=origin))
+    for entry in memo.query("structure"):
+        by_kind.setdefault(entry.tag or "structure", set()).add(entry.pos)
+    if shaft := memo.get_mine_shaft():
+        by_kind["mine"].add(tuple(shaft["entry"]))
+    by_kind["mine"].update(by_kind.pop("mine_entrance") | by_kind.pop("mine_shaft"))
+    candidates = []
+    for kind, anchors in by_kind.items():
+        if not anchors:
+            continue
+        developed = memo.landmarks(f"breakout_developed_{kind}")
+        cluster = 24 if kind == "village" else 8
+        for anchor in anchors:
+            dist = math.dist(origin, _center(anchor))
+            if (not memo.is_blocked(anchor) and not memo.is_blocked(anchor, category="landmark")
+                    and not is_protected_cell(anchor)
+                    and not any(math.dist(anchor, old) <= cluster for old in developed)):
+                candidates.append((dist, kind, anchor))
+    return sorted(candidates)
+
+
+class BreakoutTravel(Skill):
+    """A single observed dry destination. Only exact arrival authorizes releasing old failures."""
+
+    name = "breakout_travel"
+    goal = "recovery:breakout_travel"
+
+    def __init__(self, *, minimum=64, maximum=128, edge_margin=16, landmark=False, route_budget_s=90):
+        super().__init__()
+        self.minimum = minimum
+        self.maximum = maximum
+        self.edge_margin = edge_margin
+        self.landmark = landmark
+        self.route_budget_s = route_budget_s
+        self.arrived = False
+        self.traveled = 0.0
+        self.target = None
+        self.landmark_target = None
+        if landmark:
+            self.goal = "recovery:breakout_landmark"
+
+    def _waypoint_filter(self, ex, state, origin):
+        # The game only exposes loaded blocks and typed scans are capped at 128 blocks.
+        from ..loop.starter_skills import PROTECTED_ZONES
+
+        memo = memo_for(state)
+        # Capture known edges at each selection; roadside radar can add evidence between hops.
+        edges = [(x + 0.5, z + 0.5) for x, z in memo.void_edges()]
+        zones = tuple(PROTECTED_ZONES)
+
+        def allowed(cell):
+            dest = _center(cell)
+            if _site_blocked(state, memo, cell):
+                return False
+            return (not fire_landing_blocked(ex, state, cell, "overworld")
+                    and _clear_bearing(origin, dest, edges, self.edge_margin + _CELL_BUFFER)
+                    and _clear_bearing(origin, dest, zones, 6 + _CELL_BUFFER))
+
+        return allowed
+
+    def _plan(self, ex, state, origin, *, anchor=None):
+        memo = memo_for(state)
+        visited = memo.visited_grid_cells() if anchor is None else ()
+        allowed = self._waypoint_filter(ex, state, origin)
+        distance_limit = min(self.maximum, 128)
+        base = block_cell(origin)
+
+        def local(cell):
+            return 0 < _horizontal(origin, _center(cell)) <= distance_limit and allowed(cell)
+
+        def in_annulus(cell):
+            grid = (cell[0] // 32, cell[2] // 32)
+            return (_horizontal(origin, _center(cell)) >= self.minimum and grid not in visited
+                    and grid != (base[0] // 32, base[2] // 32))
+
+        floors = _scan_ground(ex, state, origin, max(1, math.ceil(distance_limit)))
+        observed = {(x, y + 1, z) for x, y, z in floors if abs(y + 1 - base[1]) <= 12}
+
+        if anchor is not None:
+            # The fingerprint can be on a roof, underground, or in lava. Never move onto it blindly.
+            ax, ay, az = anchor
+            columns = ((ax, ay, az), (ax - 2, ay, az), (ax + 2, ay, az),
+                       (ax, ay, az - 2), (ax, ay, az + 2), (ax, base[1], az))
+            cells = observed.union(_section_stances(ex, columns))
+            options = sorted((cell for cell in cells if math.dist(cell, anchor) <= _LANDMARK_RADIUS),
+                             key=lambda p: (math.dist(p, anchor), math.dist(_center(p), origin), p))
+            return _pick_stance(ex, state, (p for p in options if local(p)))
+
+        # A dense typed scan returns nearest matches first and can saturate well before the annulus.
+        # Only then sparsely probe bearings in the loaded window; never turn a blind bearing into a move.
+        def pick(stances):
+            options = sorted((p for p in stances if in_annulus(p)),
+                             key=lambda p: (_horizontal(origin, _center(p)), abs(p[1] - base[1]), p))
+            return _pick_stance(ex, state, (p for p in options if local(p)))
+
+        if (dest := pick(observed)) is not None:
+            return dest
+        radius = min(self.minimum + 4, distance_limit)
+        columns = set()
+        for ux, uz in _DIRECTIONS:
+            for distance in dict.fromkeys((radius, min(radius + 24, distance_limit), distance_limit)):
+                cell = block_cell((origin[0] + ux * distance, base[1], origin[2] + uz * distance))
+                if in_annulus(cell) and local(cell):
+                    columns.add(cell)
+        return pick(_section_stances(ex, sorted(columns, key=lambda p: (_horizontal(origin, _center(p)), p))))
+
+    def run(self, ex, state):
+        self.arrived = False
+        self.traveled = 0.0
+        self.target = self.landmark_target = None
+        st = _fresh(ex, state)
+        if not _dry_landed(st) or st.get("is_day") is False or is_night_shelter_window(st):
+            raise Replan("突围远行只在白天干地出发")
+        scope, origin = state.world_scope(), tuple(st["pos"])
+
+        def check_hop(hop):
+            _check_status(state, hop, scope)
+            if hop.get("is_day") is False or is_night_shelter_window(hop):
+                raise Replan("突围远行遇夜，交还夜间调度")
+            return False  # A successful intermediate hop does not complete the route.
+        deadline = monotonic() + self.route_budget_s
+        memo = memo_for(state)
+        current = origin
+        if self.landmark:
+            for _, kind, anchor in _landmarks(memo, origin):
+                if self._waypoint_filter(ex, state, origin)(anchor):
+                    self.landmark_target = kind, anchor
+                    break
+            if self.landmark_target is None:
+                raise EnvBlocked("未找到可达方向的未开发地标", missing_predicate="breakout:landmark",
+                                 searched_volume="地标台账", wake_on="chunk_moved")
+            anchor = self.landmark_target[1]
+        else:
+            anchor = None
+        try:
+            if anchor is not None and _horizontal(current, anchor) > 48:
+                def near_landmark(hop):
+                    check_hop(hop)
+                    return _horizontal(hop["pos"], anchor) <= 48
+
+                # Intermediate hops require observed footing. Do not let the segmenter walk
+                # onto the raw fingerprint: stop in its observation window and find a dry stance.
+                ax, _, az = _center(anchor)
+                st = yield from nav.move_segmented(
+                    ex, state, (ax, current[1], az), rng=0, max_hops=32, deadline=deadline,
+                    shore_on_wet=False, track_move_cells=True, reached=near_landmark,
+                    waypoint_allowed=self._waypoint_filter(ex, state, current),
+                )
+                current = tuple(st["pos"])
+            target = self.target = self._plan(ex, state, current, anchor=anchor)
+            if target is None:
+                raise EnvBlocked("未观察到可用的突围干燥落点", missing_predicate="breakout:dry_destination",
+                                 searched_volume=f"当前观测范围内 {min(self.maximum, 128)} 格", wake_on="chunk_moved")
+            st = _fresh(ex, state, scope)
+            if not _dry_landed(st) or block_cell(st["pos"]) != block_cell(current):
+                raise Replan("突围目的地核验期间出发站位已变")
+            check_hop(st)
+            yield from nav.move_segmented(
+                ex, state, _center(target), rng=0, max_hops=32, deadline=deadline, shore_on_wet=False,
+                track_move_cells=True, reached=check_hop,
+                waypoint_allowed=self._waypoint_filter(ex, state, current),
+            )
+            st = _fresh(ex, state, scope)
+        finally:
+            if state.world_scope() == scope and (pos := state.st.get("pos")):
+                self.traveled = _horizontal(origin, pos)
+        if not (_dry_landed(st) and block_cell(st["pos"]) == target and _dry_at(ex, state, target)
+                and (self.landmark or self.traveled >= self.minimum)):
+            raise Replan("突围移动未确认抵达干燥目标")
+        memo.mark_grid_visited(st["pos"])
+        if self.landmark_target is not None:
+            kind, anchor = self.landmark_target
+            memo.record_landmark(f"breakout_developed_{kind}", anchor)
+        self.arrived = True
+        card_hit("C-1342", "确认抵达未开发地标干地" if self.landmark else "确认抵达未访问网格干地")
+
+
+class _BreakoutPit(NightShelter):
+    """Use the existing two-block seal/dawn exit but never relocate to build it."""
+
+    def _bury_stand(self, ex, state, cell, dim, scope):
+        st = self._cap_status(ex, state, cell, dim)
+        _check_status(state, st, scope)
+        if (shelter_hazard(state, st) or not hostile_clear(st, 8.0)
+                or state.get_recent_hurt(max_age_s=3.0) or _horizontal(_center(cell), feet_pos(st)) > 0.15):
+            raise Replan("突围封坑站位已不安全或不再居中")
+        return st
+
+    def _box_move(self, ex, state, cell, dim):
+        raise Replan("突围封坑不寻路调整站位")
+
+    def _adjust_cap_stance(self, ex, st, stand_cell, *, retry=False):
+        raise Replan("突围封坑只从已确认站位封顶")
+
+
+def _seal_pit(ex, state, st, scope, *, night_work):
+    cell = block_cell(st["pos"])
+    if (not _dry_landed(st) or shelter_at_stance(state, st) is not None or not hostile_clear(st, 8.0)
+            or _horizontal(_center(cell), feet_pos(st)) > 0.15):
+        return False
+    state.refresh_inventory(ex.client)
+    blocks = _observed_blocks(ex, state, _bury_cells(cell), reason="突围核验两深封闭竖坑",
+                              force=True, require_snapshot=True)
+    plan = _plan_emergency_barehand_bury(blocks, *cell, stock=_bury_stock(state))
+    if plan is None:
+        return False
+    edits = (*plan["dig_cells"], cell)
+    if plan["anchor_cell"] is not None:
+        edits = (*edits, plan["anchor_cell"])
+    memo = memo_for(state)
+    if any(is_protected_cell(p) or memo.is_blocked(p) for p in edits):
+        return False
+    pit = _BreakoutPit(max_wait_s=0)
+    yield from pit._seal_bury(ex, state, cell, "overworld", scope)
+    st = _fresh(ex, state, scope)
+    info = shelter_at_stance(state, st)
+    if not (info and info["kind"] == BURY_MODE and info["cap"] == cell
+            and block_cell(st["pos"]) == plan["dig_cells"][-1]):
+        return False
+    blocks = _observed_blocks(ex, state, (cell,), reason="突围复核竖坑封顶实块", force=True)
+    if not _box_wall_matches(info["exit_plan"]["cap_item"], blocks.get(cell, {}).get("name")):
+        return False
+    if night_work:
+        state.set_sealed_shelter({**info, "breakout_night_work": True})
+    return True
+
+
+class BreakoutPitCraft(Skill):
+    """Useful 2×2 work without taking a wall, floor or exit block from a one-column pit."""
+
+    name = "breakout_pit_craft"
+    goal = "recovery:breakout_pit_craft"
+
+    @staticmethod
+    def next_item(state):
+        if state.inventory_dirty:
+            return None
+        if state.count("torch") < 8 and state.count("stick") and any(
+            state.count(coal) for coal in _ingredient_items("#coals")
+        ):
+            return "torch"
+        planks = _ingredient_items("#planks")
+        n_planks = sum(state.count(item) for item in planks)
+        if state.count("stick") < 4 and n_planks >= 4 and sum(_bury_stock(state).values()) >= 4:
+            return "stick"  # Never debit the last two blocks usable for the dawn exit.
+        if n_planks < 4:
+            return next((item for item in planks
+                         if any(state.count(raw) for raw in _ingredient_items(RECIPES[item].ingredients[0][0]))), None)
+        return None
+
+    def run(self, ex, state):
+        scope = state.world_scope()
+        st = _fresh(ex, state)
+        info = shelter_at_stance(state, st)
+        if not (info and info.get("breakout_night_work") and info["kind"] == BURY_MODE
+                and _dry_landed(st) and not should_open_shelter(state, st)):
+            raise Replan("只能在已封闭的破局竖坑内原地合成")
+        cap = tuple(info["cap"])
+        x, y, z = cap
+        shell = (cap, (x, y - 3, z), *((x + dx, y + dy, z + dz)
+                                      for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)) for dy in (-2, -1)))
+        blocks = _observed_blocks(ex, state, shell, reason="复核破局坑四壁封顶，才做随身合成", force=True)
+        if not all(_bury_full(blocks.get(cell)) for cell in shell):
+            raise Replan("封口或坑壁已变化，暂停室内作业")
+        inv = state.refresh_inventory(ex.client)
+        item = self.next_item(state)
+        if item is None or _craft_needs_empty_slot(item, inv):
+            raise EnvBlocked("封口内缺安全的随身合成条件", missing_predicate="breakout:pit_craft",
+                             searched_volume="随身背包", wake_on="inventory_changed")
+        fresh = _fresh(ex, state, scope)
+        if block_cell(fresh["pos"]) != tuple(info["pos"]) or should_open_shelter(state, fresh):
+            raise Replan("封口站位或昼夜变化，交还避险")
+        before = state.count(item)
+        result = craft_once(ex, state, item, before, craft_bag_counts(state, inv))
+        yield rec("craft", result, item=item)
+        if result.get("interrupted_by"):
+            raise Replan("封口内随身合成被打断")
+        state.refresh_inventory(ex.client)
+        if state.world_scope() != scope or state.count(item) <= before:
+            raise Replan("封口内随身合成未确认产出")
+        card_hit("C-1342", f"L3 封口内完成随身合成 {item}")
+
+
+def _water_exit(ex, state, st, scope, protected):
+    from .escape import _COVERED_CLEAR, _find_soft_bank_dig_cell, _find_step_cell, _water_place_reachable
+
+    if not nav_control.available(ex):
+        return False
+    cache = voxel_cache_for(state)
+    pos = tuple(st["pos"])
+    x, y, z = block_cell(pos)
+    shores = sorted(((x + dx, y + dy, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)
+                     if dx or dz for dy in (0, 1)), key=lambda p: math.dist(pos, _center(p)))
+    blocks = _observed_blocks(ex, state, standing_cells(shores), reason="突围验证邻近的干燥水岸",
+                              max_age_s=1)
+    for shore in shores:
+        if protected(shore) or not nav._dry_stance(blocks, shore, shore=True):
+            continue
+        result = yield from nav_control.control_shore_climb(ex, state, shore, protected_fn=protected)
+        if result is not None:
+            if result:
+                return True
+            break  # Never repeat an unmodified approach.
+    st = _fresh(ex, state, scope)
+    if not st.get("in_water") or st.get("submerged") is not False or math.dist(st["pos"], pos) > 0.75:
+        return False
+    state.refresh_inventory(ex.client)
+    step = _find_step_cell(ex, state, st, cache, "overworld", set()) if total_placeable(state) else None
+    cut = None if step is not None else _find_soft_bank_dig_cell(ex, st, cache, "overworld", set(), set())
+    edit = step if step is not None else cut
+    if (edit is None or protected(edit) or cell_action_blocked(state, "place" if step is not None else "dig", edit)
+            or not (_water_place_reachable(ex, st, st["pos"], edit) if step is not None
+                    else can_reach_block(ex, st, edit, passable=_COVERED_CLEAR, reject_waterlogged=True))):
+        return False
+    if step is not None:
+        item = pick_placeable(state)
+        result = ex.place(item, pos=list(step), stop_on=_STOP, retries=0)
+        shore = (step[0], step[1] + 1, step[2])
+        yield rec("place", result, pos=step, item=item, reason="breakout_shore_step")
+    else:
+        result = ex.dig(list(cut), collect=False, stop_on=_STOP, retries=0)
+        shore = cut
+        yield rec("dig", result, pos=cut, reason="breakout_shore_cut")
+    if result.get("interrupted_by") or result.get("dimension_changed"):
+        raise Replan("突围登岸改造被打断")
+    cache.invalidate(edit, dimension="overworld")
+    _fresh(ex, state, scope)
+    return bool(not protected(shore) and _dry_at(ex, state, shore)
+                and (yield from nav_control.control_shore_climb(ex, state, shore, protected_fn=protected)))
+
+
+def _pillar(ex, state, st, protected):
+    from .mine_exit_steps import MIN_PILLAR_RISE, PILLAR_RESERVE, _build_pillar, pillar_landings
+    from .surface_return import _Guard
+
+    if not nav_control.available(ex) or not hostile_clear(st, 8.0):
+        return False
+    origin = block_cell(st["pos"])
+    if _horizontal(_center(origin), feet_pos(st)) > 0.15:
+        return False
+    state.refresh_inventory(ex.client)
+    limit = min(4, total_placeable(state) - PILLAR_RESERVE)
+    if limit < MIN_PILLAR_RISE:
+        return False
+    for dest in pillar_landings(ex, origin, limit, sky_open=True, state=state):
+        rise = dest[1] - origin[1]
+        if protected(dest) or any(protected((origin[0], y, origin[2])) for y in range(origin[1], dest[1] + 2)):
+            continue
+        guard = _Guard(ex, state)
+        yield from guard.flow(_build_pillar(guard, origin, dest, cut_top=None))
+        _, actual = guard.landing()
+        if actual != (origin[0], origin[1] + rise, origin[2]):
+            return False
+        return (yield from nav_control.control_step_to(ex, state, _center(dest), protected_fn=protected,
+                                                       stop_on=lambda: _STOP))
+    return False
+
+
+class BreakoutTerrain(Skill):
+    """Leave a stalled stance without retrying pathfinding, or build a strictly local night seal."""
+
+    name = "breakout_terrain"
+    goal = "recovery:breakout_terrain"
+
+    def __init__(self, *, shelter_only=False):
+        super().__init__()
+        self.shelter_only = shelter_only
+        self.unstuck = False
+        if shelter_only:
+            self.goal = "recovery:breakout_night_shelter"
+
+    def run(self, ex, state):
+        self.unstuck = False
+        st = _fresh(ex, state)
+        scope, origin = state.world_scope(), tuple(st["pos"])
+        memo = memo_for(state)
+        was_wet = bool(st.get("in_water") or st.get("submerged"))
+
+        def protected(cell):
+            return is_protected_cell(cell) or memo.is_blocked(cell) or memo.is_near_void_edge(cell, margin=3)
+
+        tactic = None
+        if not self.shelter_only:
+            if was_wet:
+                if (yield from _water_exit(ex, state, st, scope, protected)):
+                    tactic = "修岸或短控登上干地"
+            elif _dry_landed(st) and (yield from nav_control.control_unstick(ex, state, protected_fn=protected)):
+                tactic = "短控离开受阻脚格"
+            if tactic is None:
+                st = _fresh(ex, state, scope)
+                if (_dry_landed(st) and block_cell(st["pos"]) == block_cell(origin)
+                        and (yield from _pillar(ex, state, st, protected))):
+                    tactic = "垫柱登上已核验的干燥边沿"
+            if tactic is not None:
+                st = _fresh(ex, state, scope)
+                cell = block_cell(st["pos"])
+                if not (_dry_landed(st) and (was_wet or math.dist(st["pos"], origin) >= 0.30)
+                        and not protected(cell) and _dry_at(ex, state, cell)):
+                    tactic = None
+        if (tactic is None and is_night_shelter_window(st) and not protected(block_cell(st["pos"]))
+                and (yield from _seal_pit(ex, state, st, scope, night_work=self.shelter_only))):
+            tactic = "落位并封好两格竖坑"
+        if tactic is None:
+            raise EnvBlocked("未证实可安全脱困的地形动作", missing_predicate="breakout:terrain",
+                             searched_volume="当前脚列、邻格及局部岸线", wake_on="cell_or_inventory_changed")
+        self.unstuck = True
+        card_hit("C-1342", tactic)

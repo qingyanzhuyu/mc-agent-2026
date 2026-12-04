@@ -55,8 +55,8 @@ class VoidRiskTests(unittest.TestCase):
             self.assertIsNone(monitor.tick(force_status=True))
         self.assertEqual(world.calls, [])
 
-    def test_four_clear_layers_trigger_on_first_fast_sample(self):
-        for y, blocks in ((64, {(0, 59, 0): "stone"}), (4, {})):
+    def test_no_landing_in_sixteen_layers_triggers_on_first_fast_sample(self):
+        for y, blocks in ((64, {(0, 47, 0): "stone"}), (4, {})):
             with self.subTest(y=y):
                 world, _, monitor = self.make_fall(y=y, blocks=blocks)
                 self.assert_void_stop(world, monitor.tick(force_status=True))
