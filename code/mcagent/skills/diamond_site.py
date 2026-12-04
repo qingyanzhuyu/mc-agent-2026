@@ -14,8 +14,7 @@ from .field import SOLID_SURFACE_STANCE, LocalMoveMiss, move_local, scan_blocks
 from .items import AIR, MINE_WORKSTATION_FLOORS, PASSABLE_COVER, PLACEABLE_BLOCKS, bare
 from .mine_shaft import _same_descent_context
 from .mining import (
-    SOLID_SUPPORT, STAIR_GRAVITY_BLOCKS, _mine_column_cells, _thin_snow, cuttable_ground_cover,
-    cuttable_stair_gravity, matches_fluid, safe_mine_column,
+    SOLID_SUPPORT, _mine_column_cells, _thin_snow, cuttable_ground_cover, matches_fluid, safe_mine_column,
 )
 from .mining_terrain import has_mining_view, mining_block, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
@@ -300,9 +299,7 @@ def _descent_obstruction(read, landing: Cell, cuts, protected, *, repair, known_
         if not name:
             return _DescentRejection("cut_fluid" if bare(block.get("name")) else "unobserved")
         if name not in AIR and not (
-            (name in SOLID_SUPPORT and block.get("diggable") is not False)
-            or cuttable_ground_cover(name, block)
-            or (ceiling_name in SOLID_SUPPORT and cuttable_stair_gravity(name, block))
+            (name in SOLID_SUPPORT and block.get("diggable") is not False) or cuttable_ground_cover(name, block)
         ):
             return _DescentRejection(f"cut_not_solid:{name}")
         if name == "void_air":
@@ -423,16 +420,14 @@ def _observe_excavation(
     for cell in stances:
         if not _standing_with(read_blk, cell):
             return reject("support")
-    gravity_cuts = False
     if landing is not None:
         if rejected is not None:
             issue = _descent_obstruction(read_blk, landing, cuts, preserved, repair=repair, known_air=known_air)
             if issue is not None:
                 return reject(issue.reason, issue.repairs)
-        gravity_cuts = any(_dry_name(read_blk(cut)) in STAIR_GRAVITY_BLOCKS for cut in cuts)
         try:
             if not safe_mine_column(ex, landing, blocks=batch if section_backed else None, force=force,
-                                    ground_cover=True, gravity_cuts=gravity_cuts):
+                                    ground_cover=True):
                 return reject("landing_column")
         except ApiError as exc:
             if exc.code != "not_loaded":
@@ -444,10 +439,7 @@ def _observe_excavation(
         roof = read_blk(above)
         roof_name = _dry_name(roof)
         if roof_name not in _STABLE | AIR and not (
-            landing is not None and (
-                cuttable_ground_cover(roof_name, roof)
-                or (gravity_cuts and above in cuts and cuttable_stair_gravity(roof_name, roof))
-            )
+            landing is not None and cuttable_ground_cover(roof_name, roof)
         ):
             return reject("roof")
         if not all(_dry_name(read_blk((x + dx, y + dy, z + dz))) for dx, dy, dz in _FACES):
@@ -456,8 +448,7 @@ def _observe_excavation(
         allowed = AIR | SOLID_SUPPORT if landing is not None else DIAMOND_ORES
         name = _dry_name(block)
         if (name not in allowed or (name not in AIR and block.get("diggable") is False)) and not (
-            landing is not None and (cuttable_ground_cover(name, block)
-                                     or (gravity_cuts and cuttable_stair_gravity(name, block)))
+            landing is not None and cuttable_ground_cover(name, block)
         ):
             return reject(f"cut_not_solid:{name}")
     return batch

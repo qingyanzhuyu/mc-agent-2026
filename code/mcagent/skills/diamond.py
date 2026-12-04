@@ -54,7 +54,7 @@ from .mine_shelter import (
     mine_work_ready, mine_work_scope, seal_mine,
 )
 from .mining import (
-    CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, STAIR_GRAVITY_BLOCKS, MineStepUnsafe, MiningToolUnavailable,
+    CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable,
     cuttable_ground_cover, dry_footing, low_conservation_pick_budget, mine_step, restock_conservation_pick,
     safe_mine_column, select_conservation_pick,
     try_craft_spare_iron_pick,
@@ -3522,7 +3522,6 @@ class MineDiamond(Skill):
             before_action=guard_fork_action if fork_air is not None else before_action,
             recenter_unconfirmed=True,
             ground_cover=roof_cover or any(cuttable_ground_cover(name, observed[cell]) for cell, name in zip(cuts, names)),
-            gravity_cuts=any(name in STAIR_GRAVITY_BLOCKS for name in names),
         )
         if evidence:
             return False
