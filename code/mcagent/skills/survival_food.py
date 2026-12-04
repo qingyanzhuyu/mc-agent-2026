@@ -420,7 +420,7 @@ def _daylight_clear(st) -> bool:
 def _roadside_hay_ready(state, st) -> bool:
     return bool(_state_dim(st) == "overworld" and _daylight_clear(st) and food_hunt_stance_ready(st)
                 and st.get("alive") and st.get("ready") and not state.in_safe_mode
-                and not state.inventory_dirty and (empty_slot_count(state) or 0) > 0
+                and not state.inventory_dirty and empty_slot_count(state) is not None
                 and not state.is_in_sealed_shelter())
 
 
@@ -1770,7 +1770,7 @@ class GatherFood(Skill):
         tried = set()
         portion_target = self.args["target_cooked"]
         types = ("sweet_berry_bush",) if berries_only else ("hay_block",)
-        while monotonic() < deadline and empty_slot_count(state) != 0:
+        while monotonic() < deadline:
             scan = scan_blocks(ex, state, types, radius=_STATIC_FOOD_RADIUS if berries_only else _HAY_RADIUS,
                                limit=32, skill_name=_STATIC_FOOD_KEY, verify=False)
             if scan["ready"] is False:
@@ -1779,7 +1779,7 @@ class GatherFood(Skill):
             candidates = sorted(scan["blocks"], key=lambda b: (b["name"] != "hay_block", eye_to_block_dist(st, b["pos"])))
             prior_hay = hay_gathered
             for blk in candidates:
-                if monotonic() >= deadline or empty_slot_count(state) == 0:
+                if monotonic() >= deadline:
                     return
                 pos, name = blk["pos"], blk["name"]
                 cell = tuple(pos)
@@ -1822,6 +1822,27 @@ class GatherFood(Skill):
                         return
                     check_preempted(ex, state, epoch)
                     item = "hay_block" if is_hay else "sweet_berries"
+                    if state.inventory_dirty:
+                        state.refresh_inventory(ex.client)
+                    if full_without_pickup_stack(state, (item,)):
+                        yield from drop_junk_in_place(ex, state, target_slots=1, stop_on=("hurt", "death"))
+                        check_preempted(ex, state, epoch)
+                        if full_without_pickup_stack(state, (item,)):
+                            card_hit("C-1114", f"发现可采集的 {name} 但背包仍满，挂起而不冷却食源")
+                            raise EnvBlocked(
+                                f"背包已满，无法拾取 {item}", missing_predicate="inventory:space",
+                                searched_volume=f"采集点 {cell} 与当前背包", wake_on="inventory_changed",
+                            ) from ApiError("inventory_full")
+                        card_hit("C-1114", f"采集 {name} 前确认清包已腾出拾取空间")
+                        if monotonic() >= deadline:
+                            return
+                        latest = state.refresh_status(ex.client, max_age_s=0)
+                        self._validate_hunt_stance(ex, state, latest, prior, epoch)
+                        if (not _on_ground(latest) or is_night_shelter_window(latest)
+                                or (hay_only and not _roadside_hay_ready(state, latest))
+                                or block_cell(latest["pos"]) != (x, y, z)
+                                or not can_reach_block(ex, latest, pos, reach=reach)):
+                            raise Replan("清包后已不在安全的近场采食站位")
                     before, ordinary_stock = state.count(item), self._food_stock(state)
                     action = (lambda: ex.dig(pos, collect=True)) if is_hay else (lambda: ex.interact(pos=pos))
                     if (yield from _try_harvest("dig" if is_hay else "interact", action, pos)):
