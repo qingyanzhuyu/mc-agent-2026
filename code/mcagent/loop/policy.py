@@ -2239,6 +2239,9 @@ class RulePlanner:
             radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
             sc = fast_scout or self._try_make("scout_island", {"radius": radius}, state)
             if sc is not None:
+                if intent == "flee" and isinstance(sc, ScoutIsland):
+                    sc.escape_only = True
+                    card_hit("C-1028", "将脱敌兜底探路标为仅执行近场撤离")
                 if fast_scout is not None:
                     card_hit("C-825", "三次快失败后改派一次可用的探路脱险")
                 if stalled_flee:

@@ -362,12 +362,14 @@ class TerrainView:
         token_wait_until: float | None = None,
         on_token_wait: Callable[[], None] | None = None,
         on_token_timeout: Callable[[], None] | None = None,
+        cache_only: bool = False,
     ) -> dict[Cell, str]:
         """Read a name snapshot without reconstructing /get_block fields.
 
         Pass selected geometry-only cells or True for all cells. Failed or
         stale section reads never yield an opaque solid marker.
         A bounded age tightens per-cell TTLs; force still requires a new sample.
+        With cache_only, neither fetch nor wait for an in-flight section.
         token_wait_until uses the view clock and bounds waiting for a local token only.
         on_token_wait, if supplied, records the actual wait outside the view lock.
         on_token_timeout only records expiry; it runs under the view lock.
@@ -382,9 +384,10 @@ class TerrainView:
         out = {}
         for section, group in self._groups(cells).items():
             key = dim, section
-            if not self._load(key, group, since, force=force, record_recent_reuse=not force and max_age_s is not None,
-                              token_wait_until=token_wait_until, on_token_wait=on_token_wait,
-                              on_token_timeout=on_token_timeout):
+            if not cache_only and not self._load(
+                key, group, since, force=force, record_recent_reuse=not force and max_age_s is not None,
+                token_wait_until=token_wait_until, on_token_wait=on_token_wait, on_token_timeout=on_token_timeout,
+            ):
                 continue
             with self._lock:
                 if epoch != self._scope_epoch:

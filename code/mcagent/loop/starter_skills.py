@@ -72,6 +72,7 @@ from ..skills.registry import register
 from ..skills.scout_breakout import (
     ScoutBreakout, forward_waypoint, observe_breakout_timber, projection, waypoint_rank,
 )
+from ..skills.scout_escape import scout_escape_step, scout_has_close_hostile
 from ..skills.scout_recovery import scout_local_exit, scout_trapped
 from ..skills.scout_terrain import sample_outer_land
 from ..skills.shelter_work import (
@@ -1598,6 +1599,7 @@ class ScoutIsland(Skill):
     wood_descent: wood_canopy.CanopyLogRouteBlocked | None = None
     chunk_wake_distance: float = 0.0  # Internal relocation hint, not a model-selectable parameter.
     brake_relocation_distance: float = 0.0
+    escape_only: bool = False  # Internal safety dispatch, never exposed to the model.
 
     _idle_recovery: Optional[tuple[tuple[str, int, int], tuple[int, int, int], Callable[[], None], Optional[EnvBlocked]]] = None
     _confirmed_pit_recovery: bool = False
@@ -1627,6 +1629,16 @@ class ScoutIsland(Skill):
         ))
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
+        active_escape = state.get_active_escape()
+        if self.escape_only or (active_escape == "flee" and scout_has_close_hostile(state.st)):
+            card_hit("C-1028", "脱敌探路跳过资源、水线和地形外环扫描")
+            try:
+                state.set_active_escape("flee")  # Same threat must not preempt its own retreat.
+                yield from scout_escape_step(ex, state)
+            finally:
+                state.set_active_escape(active_escape)
+            return
+
         st, cur = _refresh_stance(ex, state)
         dim, memo = _dim_of(st), memo_for(state)
         attempted_water_escape = False
