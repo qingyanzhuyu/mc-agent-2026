@@ -3,17 +3,26 @@ from __future__ import annotations
 
 from collections import deque
 from heapq import heappop, heappush
-from itertools import pairwise
+from itertools import chain, pairwise
+from math import dist
 from time import sleep
 from typing import TYPE_CHECKING
 
 from ..cardhit import card_hit
-from ..client import ApiError
-from ..runtime import Replan, safety_proximity_hostile
+from ..client import FATAL, ApiError
+from ..runtime import (
+    Replan,
+    _move_coordinate,
+    _move_position,
+    _same_hostile,
+    needs_lower_melee_observation,
+    safety_proximity_hostile,
+)
 from . import nav_control
 from .base import failure, rec
+from .combat_eval import _RELOG_ROCK_COVER, _RELOG_THROUGH_COVER_MOBS
 from .field import settle_local_status
-from .items import AIR, NAV_FAIL_CODES, SOLID_SUPPORT, bare
+from .items import AIR, NAV_FAIL_CODES, SOLID_SUPPORT, SkillTerrain, bare
 from .landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
 from .lava_tunnel import _dry, lava_tunnel_range, lava_underground
 from .mine_return import iron_reentry_stance_safe, recorded_mine_waypoints
@@ -21,8 +30,9 @@ from .mine_shaft import _cut_reachable, _dig_and_record, _horizontal_cells, save
 from .mining import CARDINALS, _cut_allowed_picks, _prepare_cut_pick, _require_mining_pick, dry_footing, matches_fluid
 from .mining_terrain import mining_block, mining_blocks
 from .nav import NavRouteBlocked, overlaps_player_aabb
+from .observations import worksite_hostile_position
 from .ore_ledger import _allowed_lava_source, _dry_edge, _edge_geometry, _interrupted, _neighbors
-from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .sightline import block_cell, can_reach_block, eye_pos, eye_to_block_dist, feet_pos, voxel_line_cells
 from .voxel_cache import get_block_snapshot, track_local_mutation
 from .world_memo import memo_for
 
@@ -266,13 +276,54 @@ def _join_path(ex, pos, goals, check_context):
     return None
 
 
-def lava_work_threat_status(state: State, status: dict) -> dict:
-    """Resolve a raw Enderman sighting using the safety layer's attack evidence."""
+def lava_work_threat_status(ex: Executor, state: State, status: dict) -> dict:
+    """Use local threat evidence without changing the shared status or safety intent."""
     raw = status.get("nearest_hostile")
-    if not isinstance(raw, dict) or bare(raw.get("name")) != "enderman":
+    if not isinstance(raw, dict) or not raw:
         return status
     threat = safety_proximity_hostile(state, status)
-    return status if threat is raw else {**status, "nearest_hostile": threat}
+    distance = threat.get("dist")
+    origin = status.get("pos")
+    if _move_position(origin) and _move_coordinate(distance) and 0 <= distance <= 8:
+        attacker = state.confirmed_hurt_entity()
+        if not (attacker and _same_hostile(threat, attacker)):
+            # §3.1 reports distance rounded to tenths; §3.5 supplies position.
+            pos = worksite_hostile_position(status, threat, state, ex.client, radius=9)
+            if pos is not None and abs(dist(origin, pos) - distance) <= 0.5:
+                if threat is raw and needs_lower_melee_observation(status):
+                    observed = {**raw, "pos": pos}
+                    filtered = safety_proximity_hostile(state, {**status, "nearest_hostile": observed})
+                    if filtered is not observed:
+                        threat = filtered
+                        pos = threat.get("pos")
+                if (pos is not None and threat["dist"] <= 8
+                        and _lava_work_rock_cover(ex, state, status, threat, pos)):
+                    card_hit("C-1276", "岩浆作业近敌的两条视线均被整格岩体隔断")
+                    return {**status, "nearest_hostile": {}}
+    if threat is raw:
+        return status
+    if bare(raw.get("name")) != "enderman" and (not threat or threat["dist"] > 8):
+        card_hit("C-1276", "岩浆作业沿用安全层过滤未致伤中立怪或低层纯近战怪")
+    return {**status, "nearest_hostile": threat}
+
+
+def _lava_work_rock_cover(ex, state, status, threat, pos):
+    name = bare(threat.get("name"))
+    if name in _RELOG_THROUGH_COVER_MOBS or (name == "creeper" and threat["dist"] <= 4.5):
+        return False
+    attacker = state.confirmed_hurt_entity()
+    if attacker and _same_hostile(threat, attacker):
+        return False
+    eye = eye_pos(status)
+    x, y, z = pos
+    rays = [voxel_line_cells(eye, (x, y + offset, z))[1:-1] for offset in (0.5, 1.5)]
+    try:
+        terrain = SkillTerrain(ex, chain.from_iterable(rays))
+        return all(any(terrain.geometry_name(cell) in _RELOG_ROCK_COVER for cell in ray) for ray in rays)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return False
 
 
 def walk_recorded_lava_route(
@@ -340,10 +391,12 @@ def walk_recorded_lava_route(
             status = settle_local_status(ex, state) if settle else state.refresh_status(ex.client, max_age_s=0)
         check_context()
         if not iron_reentry_stance_safe(status):
-            checked = lava_work_threat_status(state, status)
+            checked = lava_work_threat_status(ex, state, status)
+            check_context()
             if checked is status or not iron_reentry_stance_safe(checked):
                 raise Replan("复走矿道未确认安全干燥落脚")
-            card_hit("C-1156", "干燥矿道站位仅被未激怒末影人误挡，复核实际威胁后继续")
+            if bare(status["nearest_hostile"].get("name")) == "enderman":
+                card_hit("C-1156", "干燥矿道站位仅被未激怒末影人误挡，复核实际威胁后继续")
         if check_status is not None:
             check_status(status)
         return status, block_cell(feet_pos(status))
