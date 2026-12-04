@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from math import dist, hypot
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
@@ -32,6 +33,7 @@ _MIN_HP = 14
 _MIN_FOOD = 6
 _SEAL_RESERVE = 2
 _ROUTE_FAILURES = frozenset(NAV_FAIL_CODES) | {"protected_region", "dig_unconfirmed", "out_of_reach"}
+_RECENT_MISSES = WeakKeyDictionary()
 
 
 class _RouteMiss(Replan):
@@ -58,11 +60,15 @@ def has_memo_lava_expedition(state, status):
             and next(_memo_sources(memo_for(state), block_cell(status["pos"])), None) is not None)
 
 
+def _saved_route(state, memo):
+    shaft = memo.get_mine_shaft()
+    return saved_shaft_route(shaft) or (shaft_waypoints(state, shaft, target_y=-64) if shaft else [])
+
+
 def _leads(state, status, excluded):
     here = block_cell(status["pos"])
     memo = memo_for(state)
-    shaft = memo.get_mine_shaft()
-    route = saved_shaft_route(shaft) or (shaft_waypoints(state, shaft, target_y=-64) if shaft else [])
+    route = _saved_route(state, memo)
     tails = [block_cell(trail[-1]) for trail in recorded_mine_waypoints(state) if trail]
     leads = {}
     for pos, tentative in _memo_sources(memo, here):
@@ -99,16 +105,22 @@ def _pause(reason, *, delay=2.0):
                       wake_on="cooldown", retry_after_s=delay)
 
 
-def _miss(memo, source, reason, history):
-    if previous := history.get(source):
-        if previous.error_code == "deep_lava_cooldown":
-            # The previous three attempts have already served their cooldown.
-            memo.forget_seen(_CATEGORY, source)
-            previous = None
-    cooled = previous is not None and previous.attempts >= 2
-    entry = memo.mark_unreachable(source, category=_CATEGORY, block="lava",
-                                  error_code="deep_lava_cooldown" if cooled else "deep_lava_route_miss")
-    card_hit("C-1140", f"放弃岩浆 {source}（{entry.attempts}/3）：{reason}" + ("；冷却 600 秒" if cooled else ""))
+def _miss(memo, source, reason):
+    recent = _RECENT_MISSES.setdefault(memo, {})
+    now = monotonic()
+    times = [t for t in recent.get(source, ()) if now - t < _COOLDOWN]
+    times.append(now)
+    cooled = len(times) >= 3
+    if cooled:
+        recent.pop(source, None)
+        card_hit("C-1218", f"岩浆路线 {source} 在 600 秒内三次失败，冷却并换源")
+    else:
+        recent[source] = times
+    if len(times) == 1:
+        memo.forget_seen(_CATEGORY, source)
+    memo.mark_unreachable(source, category=_CATEGORY, block="lava",
+                          error_code="deep_lava_cooldown" if cooled else "deep_lava_route_miss")
+    card_hit("C-1140", f"放弃岩浆 {source}（{len(times)}/3）：{reason}" + ("；冷却 600 秒" if cooled else ""))
     return cooled
 
 
@@ -134,11 +146,11 @@ class _Expedition:
         if monotonic() >= self.deadline:
             raise _pause("地下岩浆远征达到本趟预算，保留已走通路供续挖")
 
-    def route(self, start, source, saved):
+    def route(self, start, source, saved, *, bypass=None):
         ex, state = self.ex, self.state
         target_y = source[1] + 1
         here = start
-        if saved:
+        if saved and bypass is None:
             endpoint = min(saved, key=lambda p: (abs(p[1] - target_y), dist(p, source)))
             entry = saved[0]
             if (abs(here[1] - target_y) > abs(endpoint[1] - target_y)
@@ -165,6 +177,8 @@ class _Expedition:
         visited = {here}
         supports = {(here[0], here[1] - 1, here[2])}
         supports.update((x, y - 1, z) for x, y, z in saved)
+        if bypass is not None:
+            supports.update((x, y - 1, z) for x, y, z in bypass.retreat)
         surface = not self.underground
         best_gap, detour_steps = abs(here[0] - source[0]) + abs(here[2] - source[2]), 0
         if here[1] > layer:
@@ -188,6 +202,8 @@ class _Expedition:
                 candidates.sort(key=lambda p: (max(0, 3 - hypot(p[0] - source[0], p[2] - source[2])) if descending else 0,
                                                hypot(p[0] - source[0], p[2] - source[2])))
                 candidates = [p for p in candidates if p not in visited and p[::2] != source[::2]]
+                if bypass is not None and here in bypass.edge:
+                    candidates = [p for p in candidates if p not in bypass.edge]
                 surface_cut = surface and len(trail) <= 3
 
                 def safe(p):
@@ -271,6 +287,36 @@ class _Expedition:
                               saved_route=saved, allow_level=True)
 
 
+def _try_route(trip, source, saved, *, bypass=None):
+    state = trip.state
+    start = block_cell(state.st["pos"])
+    memo = memo_for(state)
+    try:
+        yield from trip.route(start, source, saved, bypass=bypass)
+    except Replan as err:
+        code, detail = failure(err)
+        if (not isinstance(err, (_RouteMiss, MineStepUnsafe, NavRouteBlocked)) and code not in _ROUTE_FAILURES
+                or detail.get("interrupted_by") or detail.get("dimension_changed")):
+            raise
+        trip.check(state.st)
+        if _miss(memo, source, str(err)):
+            return False
+        raise _pause(f"记忆岩浆 {source} 暂不可达，将重试") from err
+    memo.forget_seen(_CATEGORY, source)
+    if recent := _RECENT_MISSES.get(memo):
+        recent.pop(source, None)
+    return True
+
+
+def bypass_memo_lava_edge(ex, state, source, stall):
+    """Start the safe cut at the verified landing, without entering the shaft again."""
+    st = state.st
+    if not _ready(state, st, ex):
+        raise Replan("岩浆矿道旁路未确认安全状态")
+    trip = _Expedition(ex, state, st)
+    return (yield from _try_route(trip, source, _saved_route(state, memo_for(state)), bypass=stall))
+
+
 def visit_memo_lava(ex, state, work, *, excluded=()):
     """Try the highest-ranked memo source after near-field work; hand off only after a fresh reach check."""
     st = state.refresh_status(ex.client, max_age_s=0)
@@ -282,8 +328,6 @@ def visit_memo_lava(ex, state, work, *, excluded=()):
     trip = _Expedition(ex, state, st)
     if _night(st) and not trip.underground:
         return False
-    memo = memo_for(state)
-    history = {entry.pos: entry for entry in memo.query(_CATEGORY, include_unreachable=True)}
     cooled = False
     for source in leads[:3]:
         st = state.refresh_status(ex.client, max_age_s=0)
@@ -293,19 +337,9 @@ def visit_memo_lava(ex, state, work, *, excluded=()):
         if source in excluded or distance > _RADIUS:
             continue
         card_hit("C-1140", f"选择记忆岩浆 {source}，水平距 {distance:.1f} 格，Y={source[1]}")
-        try:
-            yield from trip.route(start, source, saved)
-        except Replan as err:
-            code, detail = failure(err)
-            if (not isinstance(err, (_RouteMiss, MineStepUnsafe, NavRouteBlocked)) and code not in _ROUTE_FAILURES
-                    or detail.get("interrupted_by") or detail.get("dimension_changed")):
-                raise
-            trip.check(state.st)
-            if _miss(memo, source, str(err), history):
-                cooled = True
-                continue
-            raise _pause(f"记忆岩浆 {source} 暂不可达，将重试") from err
-        memo.forget_seen(_CATEGORY, source)
+        if not (yield from _try_route(trip, source, saved)):
+            cooled = True
+            continue
         if (yield from work(source)):
             return True
         card_hit("C-1140", f"已到 {source}，现有装桶/浇铸安全检查未产出")
