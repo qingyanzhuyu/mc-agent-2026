@@ -1717,8 +1717,9 @@ class WorldResourceMemo:
 
     def query_unvisited_radar_direction(
         self, origin: Any, *, dimension: str = "overworld", kinds: Collection[str] = _RADAR_EXPLORATION_TAGS,
+        accept: Callable[[Cell], bool] | None = None,
     ) -> Optional[RadarDirection]:
-        """Nearest unvisited radar hint in this dimension, never a confirmed biome or route."""
+        """Nearest unvisited radar hint accepted by a read-only cell filter, not a proven route."""
         ox, oz = _extract_xz(origin)
         dim = _norm_dim(dimension)
         origin_grid = (math.floor(ox) // 32, math.floor(oz) // 32)
@@ -1741,7 +1742,7 @@ class WorldResourceMemo:
                     dx, dz = cell[0] + 0.5 - ox, cell[2] + 0.5 - oz
                     dist_sq = dx * dx + dz * dz
                     # Exclude stale directions left behind by long-distance travel.
-                    if 0 < dist_sq <= 128 * 128 and dist_sq < best_sq:
+                    if 0 < dist_sq <= 128 * 128 and dist_sq < best_sq and (accept is None or accept(cell)):
                         best_sq = dist_sq
                         best = kind, cell, dx, dz
         if best is None:

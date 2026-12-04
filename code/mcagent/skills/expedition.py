@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import math
+from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import EnvBlocked, Replan
+from ..runtime import EnvBlocked, Replan, State
 from .base import Param, Skill, failure, rec
 from .expedition_water import cross_water
 from .field import _is_safe_support, scan_blocks, scan_entities, settle_local_status
@@ -23,6 +25,10 @@ VILLAGE_APPROACH_RADIUS = 96
 _VILLAGE_RADAR_RADIUS = 128
 _VILLAGE_CENTER_BLOCKS = frozenset({"bell", "lectern", "hay_block"})
 _CARDINALS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_CLOCKWISE = ((1, 0), (0, 1), (-1, 0), (0, -1))
+_SECTOR_COOLDOWN_S = 180.0
+_SectorDeadlines = dict[tuple[tuple[int, int], tuple[int, int]], float]
+_SECTOR_COOLDOWNS: WeakKeyDictionary[State, tuple[tuple[str, int, int], _SectorDeadlines]] = WeakKeyDictionary()
 _DISTANCE, _LEG, _HOP = 288, 48, 12
 _MIN_SURFACE_Y = 58
 _MOVE_MISSES = (*NAV_FAIL_CODES, "timeout")
@@ -109,20 +115,64 @@ def _known_bad_support(state, st):
     return view is not None and (name := view.name(cell)) is not None and not _is_safe_support(bare(name))
 
 
-def _compass(memo, pos):
+def _sector_deadlines(state, scope):
+    entry = _SECTOR_COOLDOWNS.get(state)
+    if entry is None or entry[0] != scope:
+        entry = _SECTOR_COOLDOWNS[state] = (scope, {})
+    deadlines = entry[1]
+    now = monotonic()
+    for key in [key for key, until in deadlines.items() if until <= now]:
+        del deadlines[key]
+    return deadlines
+
+
+def _launch_chunk(pos):
+    x, _, z = block_cell(pos)
+    return x // 16, z // 16
+
+
+def _cooled_sectors(deadlines, pos):
+    chunk = _launch_chunk(pos)
+    now = monotonic()
+    return {d for d in _CARDINALS if deadlines.get((chunk, d), -math.inf) > now}
+
+
+def _radar_hint(memo, pos, cooled):
+    def accept(cell):
+        if abs(cell[1] - pos[1]) > 16 or memo.is_blocked(cell):
+            return False
+        dx, dz = cell[0] - pos[0], cell[2] - pos[2]
+        if cooled and max(_CARDINALS, key=lambda d: dx * d[0] + dz * d[1]) in cooled:
+            card_hit("C-1209", "跳过起点区块仍在冷却方位内的远征雷达线索")
+            return False
+        return True
+
+    return memo.query_unvisited_radar_direction(pos, accept=accept)
+
+
+def _compass_target(pos, direction):
+    return pos[0] + direction[0] * _DISTANCE, pos[1], pos[2] + direction[1] * _DISTANCE
+
+
+def _compass(memo, pos, cooled):
     visited = memo.visited_grid_cells()
     spawn = memo.get_spawn() or pos
-    x, y, z = pos
+    x, _, z = pos
 
     def rank(direction):
         dx, dz = direction
         visits = sum((math.floor(x + dx * d) // 32, math.floor(z + dz * d) // 32) in visited
                      for d in range(32, _DISTANCE + 1, 32))
-        end = (x + dx * _DISTANCE, y, z + dz * _DISTANCE)
+        end = _compass_target(pos, direction)
         return visits, -_horizontal(spawn, end)
 
-    dx, dz = min(_CARDINALS, key=rank)
-    return x + dx * _DISTANCE, y, z + dz * _DISTANCE
+    ranked = sorted(_CARDINALS, key=rank)
+    for direction in ranked:
+        if direction not in cooled:
+            if direction != ranked[0]:
+                card_hit("C-1209", "罗盘避开起点区块仍在冷却的首选方位")
+            return _compass_target(pos, direction)
+    return None
 
 
 def _dry_lane(ex, state, origin, direction, length):
@@ -274,10 +324,6 @@ class OverworldExpedition(Skill):
 
         if survey(st, pos, scan=True):
             return
-        hint = memo.query_unvisited_radar_direction(pos)
-        if hint and (abs(hint.pos[1] - pos[1]) > 16 or memo.is_blocked(hint.pos)):
-            hint = None
-        target = village or (hint.pos if hint else _compass(memo, pos))
         traveled = detour = 0.0
         scan_at = _LEG
 
@@ -292,6 +338,22 @@ class OverworldExpedition(Skill):
                                  wake_on="cooldown", retry_after_s=max(45.0, self.cooldown_s))
             raise EnvBlocked(reason, missing_predicate="expedition_route", searched_volume=volume, wake_on="chunk_moved")
 
+        deadlines = _sector_deadlines(state, scope) if destination == "frontier" else {}
+        cooled = _cooled_sectors(deadlines, pos)
+        hint = _radar_hint(memo, pos, cooled) if not village else None
+        target = village or (hint.pos if hint else _compass(memo, pos, cooled))
+        if target is None:
+            card_hit("C-1209", "起点区块所有方位仍在冷却，本趟不重探")
+            return finish_at_blockage(pos, "远征起点各罗盘方位仍在冷却", "当前起点区块")
+
+        def check_origin(hop_start):
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if safe(st) and _dry_stance(state, st) and block_cell(feet_pos(st)) == hop_start:
+                return st
+            if traveled and state.world_scope() == scope and _safe(state, st) and _dry_stance(state, st):
+                return None  # Dusk or low food on dry ground; hand control back immediately.
+            raise Replan("远征落脚或安全条件已变")
+
         def settle_hop():
             st = settle_local_status(ex, state)
             if state.world_scope() != scope or not _safe(state, st):
@@ -305,29 +367,38 @@ class OverworldExpedition(Skill):
                                  retry_after_s=self.cooldown_s)
             return st
 
+        water_tried = set()
         for _ in range(48):
             hop_start = block_cell(pos)
+            launch = destination == "frontier" and not traveled
             remaining = math.ceil(_DISTANCE - traveled)
             dx, dz = target[0] - pos[0], target[2] - pos[2]
             directions = sorted(_CARDINALS, key=lambda d: -(dx * d[0] + dz * d[1]))
             for i, direction in enumerate(directions):
                 forward = dx * direction[0] + dz * direction[1]
-                if forward < -1:
+                if forward < -1 or (launch and direction in cooled):
                     continue
                 length = min(remaining, _HOP, max(1, round(forward)))
                 lane = _dry_lane(ex, state, hop_start, direction, length)
-                st = state.refresh_status(ex.client, max_age_s=0)
-                if not safe(st) or not _dry_stance(state, st) or block_cell(feet_pos(st)) != hop_start:
-                    if traveled and state.world_scope() == scope and _safe(state, st) and _dry_stance(state, st):
-                        return  # Dusk or low food on dry ground; hand control back immediately.
-                    raise Replan("远征落脚或安全条件已变")
+                # A short sideways start is still useful if it opens a tread in
+                # the original heading. Otherwise try it as its own full sector.
+                misses_bypass = (launch and lane is not None and i > 0 and forward < 1
+                                 and _dry_lane(ex, state, lane[0], directions[0], 1) is None)
+                if check_origin(hop_start) is None:
+                    return
                 if lane is None:
-                    if i == 0 and (yield from cross_water(ex, state, direction, safe=safe)):
-                        st = settle_hop()
-                        break
+                    if ((i == 0 or (i == 1 and not village))
+                            and not (launch and direction in water_tried)):
+                        if launch:
+                            water_tried.add(direction)
+                        if (yield from cross_water(ex, state, direction, safe=safe)):
+                            st = settle_hop()
+                            if i == 1:
+                                card_hit("C-1209", "远征第二探测方向确认双岸并完成渡水")
+                            break
                     continue
                 cell, takes_drop = lane
-                if cell in used:
+                if misses_bypass or cell in used:
                     continue
                 dest = (cell[0] + .5, cell[1], cell[2] + .5)
                 try:
@@ -351,6 +422,18 @@ class OverworldExpedition(Skill):
                             card_hit("C-258", "主向受阻，短步侧绕坡坎")
                     break
             else:
+                if launch:
+                    check_origin(hop_start)
+                    primary = directions[0]
+                    deadlines[(_launch_chunk(pos), primary)] = monotonic() + _SECTOR_COOLDOWN_S
+                    cooled.add(primary)
+                    card_hit("C-1209", f"零推进的远征方位 {primary} 冷却 {_SECTOR_COOLDOWN_S:g} 秒")
+                    index = _CLOCKWISE.index(primary)
+                    alternatives = _CLOCKWISE[index + 1:] + _CLOCKWISE[:index]
+                    if (bearing := next((d for d in alternatives if d not in cooled), None)) is not None:
+                        target, hint = _compass_target(pos, bearing), None
+                        card_hit("C-1209", f"首段受阻，从 {primary} 顺时针切换远征方位到 {bearing}")
+                        continue
                 return finish_at_blockage(pos, "远征未找到连续干地或两岸可验证的水道", "沿远征方位短程路探")
 
             after = feet_pos(st)
@@ -372,12 +455,14 @@ class OverworldExpedition(Skill):
                 return
             if traveled >= scan_at:
                 scan_at = traveled + _LEG
-                if not village and (next_hint := memo.query_unvisited_radar_direction(after)):
-                    if next_hint != hint and abs(next_hint.pos[1] - after[1]) <= 16 and not memo.is_blocked(next_hint.pos):
+                if not village and (next_hint := _radar_hint(memo, after, _cooled_sectors(deadlines, after))):
+                    if next_hint != hint:
                         target, hint, detour = next_hint.pos, next_hint, 0.0
                         card_hit("C-258", "远征分段转向新的雷达线索")
             if not village and _horizontal(after, target) <= 3:
-                target, hint, detour = _compass(memo, after), None, 0.0
+                target, hint, detour = _compass(memo, after, _cooled_sectors(deadlines, after)), None, 0.0
+                if target is None:
+                    return finish_at_blockage(after, "远征起点各罗盘方位仍在冷却", "当前起点区块")
             elif _horizontal(after, target) >= _horizontal(pos, target) - .1 * shift:
                 detour += shift
                 if detour >= 24:

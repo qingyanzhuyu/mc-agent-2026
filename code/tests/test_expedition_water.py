@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import math
 import unittest
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP, goal_opportunity_available
 from mcagent.loop.policy import RulePlanner
-from mcagent.runtime import Replan
+from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.expedition import OverworldExpedition, VILLAGE_HANDOFF, village_lead
 from mcagent.skills.expedition_water import cross_water
 from mcagent.skills.iron_lava import FillLavaBucket
@@ -37,7 +38,7 @@ class WaterWorld(GridWorld):
         name = self.blocks.get(cell, floor if y == 63 else "air")
         return {"name": name, "properties": {"level": 0} if name == "water" else {}}
 
-    def find_blocks(self, types=None, radius=16, limit=20):
+    def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):
         return {"blocks": [{"name": name, "pos": list(cell)} for cell, name in self.blocks.items()
                            if name in types and math.dist(cell, self.st["pos"]) <= radius][:limit]}
 
@@ -367,6 +368,94 @@ class ExpeditionWaterTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(records[-1]["op"], "attack")
         self.assertEqual(state.count("oak_boat"), 0)
+
+
+class FrontierExpeditionTests(unittest.TestCase):
+    class Coast(GridWorld):
+        def find_blocks(self, **kwargs):
+            return {"blocks": []}
+
+        def get_block(self, pos):
+            block = super().get_block(pos)
+            if block["name"] == "water":
+                block["properties"] = {"level": 0}
+            return block
+
+        def status(self, timeout=10):
+            st = super().status(timeout)
+            x, _, z = st["pos"]
+            st["biome"] = "savanna" if x > 4 else "taiga" if z < -4 else "meadow" if z > 4 else "plains"
+            return st
+
+    def test_blocked_east_hint_rotates_south_and_only_cools_local_expedition(self):
+        floor = {(0, 63, z): "grass_block" for z in range(13)}
+        floor.update({(x, y, z): "water" for x in range(1, 24) for y in (62, 63) for z in (-1, 0, 1)})
+        world = self.Coast(blocks=floor, items={"iron_pickaxe": 1, "bread": 4, "oak_boat": 1})
+        world.st.update(dimension="overworld", is_day=True)
+        ex, state = world.session()
+        memo = memo_for(state)
+        east, north = (40, 64, 0), (0, 64, -64)
+        memo.record_landmark("birch_forest", east, meta={"radar": True})
+        memo.record_landmark("desert", north, meta={"radar": True})
+
+        with patch("mcagent.skills.expedition.monotonic", return_value=0.0) as clock:
+            steps = drive(OverworldExpedition(), ex, state)
+            self.assertEqual([s["pos"] for s in steps], [(.5, 64, 12.5)])
+            self.assertEqual(memo.query_unvisited_radar_direction((.5, 64, .5)).pos, east)
+
+            # Both directions now have a route. A repeat from the same launch site must
+            # pass over the nearest (cooled) hint, then be able to use it after expiry.
+            world.blocks.update({(x, 63, 0): "grass_block" for x in range(1, 13)})
+            world.blocks.update({(0, 63, z): "grass_block" for z in range(-12, 0)})
+            world.invalidate_block_cache(full=True)
+            for elapsed, landing in ((90.0, (.5, 64, -11.5)), (181.0, (12.5, 64, .5))):
+                with self.subTest(elapsed=elapsed):
+                    clock.return_value = elapsed
+                    world.st["pos"] = [.5, 64, .5]
+                    steps = drive(OverworldExpedition(), ex, state)
+                    self.assertEqual([s["pos"] for s in steps], [landing])
+
+    def test_exhausted_compass_waits_at_same_launch_site_until_sectors_expire(self):
+        world = self.Coast(blocks={(0, 63, 0): "grass_block"}, items={"iron_pickaxe": 1, "bread": 4})
+        world.st.update(dimension="overworld", is_day=True)
+        ex, state = world.session()
+
+        with patch("mcagent.skills.expedition.monotonic", return_value=0.0) as clock:
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(OverworldExpedition(), ex, state)
+            self.assertEqual(blocked.exception.wake_on, "cooldown")
+
+            world.blocks.update({(x, 63, 0): "grass_block" for x in range(1, 13)})
+            world.invalidate_block_cache(full=True)
+            clock.return_value = 90.0
+            with self.assertRaises(EnvBlocked) as cooling:
+                drive(OverworldExpedition(), ex, state)
+            self.assertEqual(cooling.exception.wake_on, "cooldown")
+            self.assertEqual(world.calls, [])
+
+            clock.return_value = 180.0
+            drive(OverworldExpedition(), ex, state)
+            self.assertEqual(state.pos, [12.5, 64, .5])
+
+    def test_second_bearing_can_cross_verified_water(self):
+        class Shore(WaterWorld):
+            def status(self, timeout=10):
+                st = super().status(timeout)
+                if st["pos"][0] >= self.width + 1 and not st["in_vehicle"]:
+                    st["biome"] = "beach"
+                return st
+
+        world = Shore(items={"iron_pickaxe": 1, "bread": 4, "oak_boat": 1})
+        world.st.update(biome="plains", is_day=True)
+        world.overrides[(0, 63, -1)] = {"name": "air"}
+        ex, state = world.session()
+        memo_for(state).record_landmark("taiga", (1, 64, -48), meta={"radar": True})
+
+        steps = drive(OverworldExpedition(), ex, state)
+        self.assertEqual(steps[0]["op"], "use_item")
+        self.assertIn("dismount", [s["op"] for s in steps])
+        self.assertGreater(block_cell(state.pos)[0], world.width)
+        self.assertTrue(state.st["on_ground"])
 
 
 class VillageApproachTests(unittest.TestCase):
