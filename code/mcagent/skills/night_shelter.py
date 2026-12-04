@@ -2845,6 +2845,17 @@ class NightShelter(Skill):
                     raise
                 yield rec("place", item=item, pos=pos, error_code=code)
 
+                if code == "place_failed":
+                    fresh = state.refresh_status(ex.client, force_network=True)
+                    hostile = fresh.get("nearest_hostile")
+                    dist = _hostile_dist(hostile, fresh.get("pos")) if isinstance(hostile, Mapping) else None
+                    if dist is not None and dist <= 2.5:
+                        why = f"封口失败：{bare(hostile.get('name'))} 距离 {dist:.1f}m，交回反击/脱险"
+                        if not state.safety_intent and not shelter_hazard(state, fresh) and state.get_in_wall() is None:
+                            state.set_safety_intent({"kind": "flee", "why": why, "expires_at": time.monotonic() + 3.0})
+                        card_hit("C-844", "封口失败后目标仍空且敌怪贴身，跳过补放并交回安全层")
+                        raise Replan(why) from exc
+
                 state.refresh_inventory(ex.client)
                 backup = (_pick_cap_block(state, exclude=item) if box_items is None else
                           next((other for other in box_items if other != item and state.count(other)), None))
