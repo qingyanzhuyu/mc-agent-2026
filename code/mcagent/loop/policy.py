@@ -71,7 +71,8 @@ from ..skills.nether_portal import (
 )
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
-from ..skills.night_mine_branch import NEARBY_BRANCH_ORE, NightMineBranch
+from ..skills.night_mine_branch import COVERED_MINE_STAIR, NEARBY_BRANCH_ORE, NightMineBranch
+from ..skills.night_mine_entry import SURFACE_MINE_ENTRY_DIRECTION
 from ..skills.barren_migration import RelocateBarrenArea
 from ..skills.night_shelter import (
     BURY_MODE, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
@@ -1587,7 +1588,8 @@ class RulePlanner:
             self._last_selected_goal_id = None
             return
         self.clear_observation_streak(key)
-        if error.wake_on == "food_lease_ready" or isinstance(error, ShelterTerrainBlocked):
+        if (error.wake_on == "food_lease_ready" or isinstance(error, ShelterTerrainBlocked)
+                or error.missing_predicate in (COVERED_MINE_STAIR, SURFACE_MINE_ENTRY_DIRECTION)):
             # The skill owns wake conditions; a generic block would outlive them.
             self._last_selected_goal_id = None
             return
@@ -3146,7 +3148,7 @@ class RulePlanner:
                 reasons.append(f"{g.id}: {why_not}")
                 if remaining is not None and cooling is None:
                     cooling = g.id, remaining
-                mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining)
+                mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining, state=state)
             if not needs_return and (not ready or g.gather_when_blocked):
                 if not ready and (stored := self._chest_prerequisite(state, g.prereq_items)) is not None:
                     self._last_selected_goal_id = g.id
@@ -3167,7 +3169,7 @@ class RulePlanner:
                     if remaining is not None and cooling is None:
                         cooling = owner, remaining
                     if owner == g.id:
-                        mine_retry = earlier_mine_retry(mine_retry, g.id, fb_skill, remaining)
+                        mine_retry = earlier_mine_retry(mine_retry, g.id, fb_skill, remaining, state=state)
                 if not ready and not matched_fb:
                     unmet = [expr for expr in g.prereq_items if not check_item_expr(state, expr)]
                     reasons.append(f"{g.id}: 缺少前置物资 {unmet} 且无补料技能")
@@ -5147,10 +5149,10 @@ class RulePlanner:
         if quota is None or state.count("diamond") < quota:
             args = {} if quota is None else {"count": quota}
             _, _, remaining = self._diagnose_skill(MineDiamond.name, args, state, report_environment_cooldown=False)
-            retry = earlier_mine_retry(retry, MineDiamond.name, MineDiamond.name, remaining)
+            retry = earlier_mine_retry(retry, MineDiamond.name, MineDiamond.name, remaining, state=state)
         for name in (SmeltIron.name, NightMineBranch.name):
             _, _, remaining = self._diagnose_skill(name, {}, state, report_environment_cooldown=False)
-            retry = earlier_mine_retry(retry, name, name, remaining)
+            retry = earlier_mine_retry(retry, name, name, remaining, state=state)
         if retry is None:
             return None
         card_hit("C-817", f"地下等待复核 {retry[0]} 仅短冷却，留井待恢复")
@@ -5707,7 +5709,7 @@ class RulePlanner:
                     if remaining is not None:
                         cooling_goal_id = cooling_goal_id or g.id
                         shortest_cooldown = min(shortest_cooldown or remaining, remaining)
-                        mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining)
+                        mine_retry = earlier_mine_retry(mine_retry, g.id, g.skill, remaining, state=state)
                 if not needs_return and (not ready or g.gather_when_blocked):
                     if not ready and (stored := self._chest_prerequisite(state, g.prereq_items)) is not None:
                         self._last_selected_goal_id = g.id
@@ -5725,7 +5727,7 @@ class RulePlanner:
                             cooling_goal_id = cooling_goal_id or owner
                             shortest_cooldown = min(shortest_cooldown or remaining, remaining)
                             if owner == g.id:
-                                mine_retry = earlier_mine_retry(mine_retry, g.id, fb_skill, remaining)
+                                mine_retry = earlier_mine_retry(mine_retry, g.id, fb_skill, remaining, state=state)
 
             if quota is not None and (prep := choose_post_diamond_preparation(self, state, quota)) is not None:
                 return prep
