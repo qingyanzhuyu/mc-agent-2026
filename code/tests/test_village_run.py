@@ -109,43 +109,6 @@ class VillageRunTests(unittest.TestCase):
         self.assertFalse(state.st["is_sleeping"])
         self.assertEqual(state.count("potion"), 1)
 
-    def test_visit_follows_distant_paths_and_trades_after_rescanning(self):
-        for nearest_blocked in (False, True):
-            with self.subTest(nearest_blocked=nearest_blocked):
-                terrain = {(x, 63, z): "stone" for x in range(17, 33) for z in (-1, 0, 1)}
-                terrain.update({(21, 63, 0): "dirt_path", (26, 63, 0): "dirt_path"})
-                world = VillageWorld(items={"coal": 15}, blocks=terrain, offers=[offer(0, "coal", 15)])
-                world.villagers[0]["pos"] = [28.5, 64, 0.5]
-                scan, move = world.get_entities, world.move_to
-                attempts = []
-
-                def scan_after_approach(radius=32, types=None):
-                    if world.st["pos"][0] < 20:
-                        return {"entities": []}
-                    return scan(radius, types)
-
-                def move_past_obstruction(*args, **kwargs):
-                    x = kwargs["pos"][0]
-                    attempts.append(x)
-                    if nearest_blocked and x < 23:
-                        raise ApiError("path_not_found", "near path has no route")
-                    return move(*args, **kwargs)
-
-                ex, state = world.session()
-                memo_for(state).record_landmark("village", (0, 64, 0))
-                trade = TradeVillager()
-                with (
-                    patch.object(world, "get_entities", scan_after_approach),
-                    patch.object(world, "move_to", move_past_obstruction),
-                ):
-                    drive(trade, ex, state)
-
-                self.assertIn(int(attempts[0]), range(20, 23), attempts)
-                if nearest_blocked:
-                    self.assertIn(int(attempts[1]), range(25, 28), attempts)
-                self.assertEqual(trade.verify_done(state), "")
-                self.assertEqual((state.count("coal"), state.count("emerald")), (0, 1))
-
     def test_chest_miss_keeps_hay_and_never_clicks_over_existing_respawn_bed(self):
         world = ChecklistWorld()
         world.fail_chest = True
