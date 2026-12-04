@@ -1561,11 +1561,11 @@ class ManageCampChestSkillTests(unittest.TestCase):
         ) as move:
             with self.assertRaisesRegex(EnvBlocked, "没有可达开箱站位"):
                 drive(skill, ex, state)
-            self.assertEqual(move.call_count, 2)
+            self.assertEqual(move.call_count, 4)
             for call in move.call_args_list:
                 self.assertEqual(call.kwargs["timeout"], 12.0)
                 self.assertEqual(tuple(call.kwargs["stop_on"]), ("hurt", "death"))
-            self.assertEqual(ex.acts, ["move_to", "move_to"])
+            self.assertEqual(ex.acts, ["move_to"] * 4)
             world.st["pos"] = [1.5, 64.0, 0.5]
             state.set_status(world.status())
             clock.return_value = 1119
@@ -1574,7 +1574,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
             self.assertNotEqual(getattr(getattr(choice, "skill", None), "args", {}).get("mode"), "withdraw")
             with self.assertRaises(Replan):
                 drive(skill, ex, state)
-            self.assertEqual(ex.acts, ["move_to", "move_to"])
+            self.assertEqual(move.call_count, 4)
             world.st["pos"] = [-11.5, 64.0, 0.5]
             state.set_status(world.status())
             self.assertTrue(skill.can_start(state))
@@ -1648,7 +1648,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
         with patch.object(world, "move_to", side_effect=arrive):
             with self.assertRaisesRegex(EnvBlocked, "没有可达开箱站位"):
                 drive(skill, ex, state)
-        self.assertEqual(ex.acts, ["move_to", "move_to"])
+        self.assertNotIn("window/view", ex.acts)
         self.assertFalse(skill.can_start(state))
 
     def test_withdraw_timeout_after_take_does_not_reopen_or_clear_stock(self):
@@ -1682,7 +1682,9 @@ class ManageCampChestSkillTests(unittest.TestCase):
                 with patch.object(world, "move_to", return_value=result):
                     with self.assertRaises(Replan):
                         drive(skill, ex, state)
-                self.assertEqual(ex.acts, ["move_to"] if interrupted else ["move_to", "move_to"])
+                self.assertNotIn("window/view", ex.acts)
+                if interrupted:
+                    self.assertEqual(ex.acts, ["move_to"])
                 self.assertEqual(skill.can_start(state), interrupted)
                 self.assertEqual(memo_for(state).get_camp()["stored_items"], stock)
 
@@ -1696,6 +1698,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
         with patch.object(world, "move_to", side_effect=ApiError("stalled", "stalled_early")):
             with self.assertRaises(Replan):
                 drive(skill, ex, state)
+        moves_before_respawn = ex.acts.count("move_to")
         world.st.update(pos=[4.5, 64.0, 0.5], last_death={"t": 1000})
         state.set_status(world.status())
         self.assertEqual(state.death_epoch, 1)
@@ -1705,8 +1708,8 @@ class ManageCampChestSkillTests(unittest.TestCase):
         with patch.object(world, "wait_ready", create=True, side_effect=world.status):
             loop = MainLoop(world, state, ex, planner, config=config, log=lambda *_: None)
             loop.run()
-        self.assertEqual(ex.acts[2], "window/view")
-        self.assertEqual(ex.acts.count("move_to"), 2)
+        self.assertEqual(ex.acts[moves_before_respawn], "window/view")
+        self.assertEqual(ex.acts.count("move_to"), moves_before_respawn)
         self.assertEqual(state.count("iron_pickaxe"), 1)
 
     def test_covered_chest_yields_to_starter_without_spending_a_move(self):
@@ -1747,7 +1750,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
             drive(decision.skill, ex, state)
             self.assertEqual(state.count("iron_pickaxe"), 1)
 
-    def test_withdraw_tries_distinct_visible_stance_after_early_stall(self):
+    def test_withdraw_reaches_fourth_visible_stance_after_three_early_stalls(self):
         chest = (6, 64, 0)
         stock = {"stone_pickaxe": 1}
         world = CampGridWorld(
@@ -1758,19 +1761,19 @@ class ManageCampChestSkillTests(unittest.TestCase):
         move = world.move_to
         destinations = []
 
-        def stall_first(*args, pos=None, **kwargs):
+        def stall_until_fourth(*args, pos=None, **kwargs):
             destinations.append(tuple(pos))
             self.assertNotEqual(tuple(map(math.floor, pos)), chest)
             self.assertLess(kwargs["rng"], 1)
-            if len(destinations) == 1:
+            if len(destinations) < 4:
                 raise ApiError("stalled", "stalled_early")
             return move(*args, pos=pos, **kwargs)
 
-        with patch.object(world, "move_to", side_effect=stall_first):
+        with patch.object(world, "move_to", side_effect=stall_until_fourth):
             drive(ManageCampChest(mode="withdraw"), ex, state)
 
-        self.assertEqual(len(destinations), 2)
-        self.assertNotEqual(*destinations)
+        self.assertEqual(len(destinations), 4)
+        self.assertEqual(len(set(destinations)), 4)
         self.assertEqual(state.count("stone_pickaxe"), 1)
 
     def test_deposit_defers_without_moving_when_observed_landing_loses_support(self):
@@ -1811,7 +1814,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
                         drive(ManageCampChest(mode="withdraw"), ex, state)
                 if error.code == "stalled":
                     self.assertIsInstance(blocked.exception, EnvBlocked)
-                    self.assertEqual(ex.acts, ["move_to", "move_to"])
+                    self.assertFalse(ManageCampChest(mode="withdraw").can_start(state))
                 else:
                     self.assertNotIsInstance(blocked.exception, EnvBlocked)
                     self.assertEqual(failure(blocked.exception)[0], "interrupted")

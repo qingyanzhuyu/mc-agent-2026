@@ -408,12 +408,16 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
         return geometry
 
     observed_miss = False
+    stand_count = 0
     unconfirmed_landing = False
     row = memo_for(state).chest_record(chest_pos, dimension=dim)
     preferred = tuple(row["stand"]) if row and row["stand"] else None
-    for stand in islice(chest_approach_cells(ex, status, chest_pos, preferred=preferred), 2):
+    stands = chest_approach_cells(ex, status, chest_pos, preferred=preferred)
+    for stand_count, stand in enumerate(islice(stands, 4), start=1):
         check_context()
         dest = list(stand)
+        if stand_count > 2:
+            card_hit("C-1239", "尝试第三或第四个可开箱站位")
         card_hit("C-280", "改走有承重、净空与箱体视线的开箱站位")
         try:
             moved = yield from move_or_fallback(
@@ -449,8 +453,12 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
             if (geometry := check_geometry()) is not None:
                 return geometry
     check_context()
-    if observed_miss:
-        record_withdraw_backoff(state, dim, chest_pos, origin=origin)
+    record_withdraw_backoff(state, dim, chest_pos, origin=origin)
+    if not stand_count:
+        record_withdraw_backoff(state, dim, chest_pos, origin=None)
+        card_hit("C-1239", "没有生成开箱站位，记录起步区和箱级退避")
+    elif not observed_miss:
+        card_hit("C-1239", "全部开箱站位已在寻路冷却，仍记录起步区退避")
     card_hit("C-280", "用尽可开箱站位预算，从当前站位挂起营地操作")
     message = f"营地容器 {chest_pos} 没有可达开箱站位"
     if unconfirmed_landing:

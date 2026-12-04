@@ -31,6 +31,7 @@ CONTAINERS = ("chest", "trapped_chest", "barrel")
 # Only known solid full blocks prove a lid obstruction; glass and slabs do not.
 _LID_BLOCKERS = frozenset(PLACEABLE_BLOCKS) | {"grass_block", "stone_bricks", "deepslate", "bedrock", "obsidian"}
 _BACKOFF_S = 120.0
+_REPEATED_ROUTE_BACKOFF_S = 30.0
 _RECHECK_S = 5.0
 _START_RADIUS_SQ = 12.0 ** 2
 _MAX_TRIP = 64.0
@@ -52,6 +53,7 @@ class ChestGeometry(NamedTuple):
 @dataclass(slots=True)
 class _AccessBackoff:
     routes: dict[Point3, float] = field(default_factory=dict)
+    route_box_until: float = 0.0
     window_until: float = 0.0
     reopen: tuple[tuple[str, int, int], float] | None = None
     geometry: ChestGeometry | None = None
@@ -92,6 +94,8 @@ def withdraw_on_backoff(state: State, dim: str, cell: Cell, origin: Point3) -> b
     now = monotonic()
     if record.window_until > now:
         card_hit("C-228", "同箱开窗退避，跳过再次接近和开窗")
+        return True
+    if record.route_box_until > now:
         return True
     if record.route_blocked(origin, now):
         card_hit("C-228", "同箱同起步区寻路退避，跳过重派")
@@ -515,12 +519,16 @@ def record_withdraw_backoff(state: State, dim: str, cell: Cell, *, origin: Point
         for start, until in tuple(record.routes.items()):
             if until <= now:
                 del record.routes[start]
+        if record.routes:
+            # Another failed start region is evidence against retrying the box from a third one.
+            record.route_box_until = now + _REPEATED_ROUTE_BACKOFF_S
+            card_hit("C-1239", "同箱两次起步区退避重叠，追加短箱级退避")
         record.routes[origin] = now + _BACKOFF_S
         card_hit("C-228", "取箱接近失败，记录箱位与起步区退避")
     else:
         record.geometry = geometry
         record.window_until = now + _BACKOFF_S
-        card_hit("C-228", "箱窗超时或箱体净空受阻，按箱退避")
+        card_hit("C-228", "记录箱级退避，等待到期或近场复核")
     record.check_after = now if origin is not None else now + _RECHECK_S
 
 
@@ -556,8 +564,9 @@ def observe_camp_withdraw_access(ex: Executor, state: State) -> None:
         return
     for (dim, cell), record in tuple(records.items()):
         active_route = any(until > now for until in record.routes.values())
+        active_route_box = record.route_box_until > now
         active_window = record.window_until > now
-        if not (active_route or active_window or (record.reopen and record.reopen[1] > now)):
+        if not (active_route or active_route_box or active_window or (record.reopen and record.reopen[1] > now)):
             del records[dim, cell]
             continue
         if dim != scope[0]:
@@ -566,7 +575,7 @@ def observe_camp_withdraw_access(ex: Executor, state: State) -> None:
             continue
         origin = point3(status["pos"])
         route_wake = record.route_blocked(origin, now)
-        if not (route_wake or active_window):
+        if not (route_wake or active_route_box or active_window):
             continue
         # Recheck immediately on reaching eye range from a route miss, but throttle subsequent reads.
         if now < record.check_after:
@@ -581,12 +590,14 @@ def observe_camp_withdraw_access(ex: Executor, state: State) -> None:
                     record.geometry = geometry  # A later restoration is observable even if it matches the original.
                 continue
             window_wake = active_window and geometry != record.geometry
-            if not (window_wake or route_wake):
+            if not (window_wake or route_wake or active_route_box):
                 continue
             if not fresh_chest_sightline(ex, status, cell) or state.world_scope() != scope:
                 continue
         except ApiError:
             continue  # An observation error is not evidence that the box changed.
+        if active_route_box:
+            record.route_box_until = 0.0
         if route_wake:
             for start in tuple(record.routes):
                 if (origin[0] - start[0]) ** 2 + (origin[2] - start[2]) ** 2 < _START_RADIUS_SQ:
