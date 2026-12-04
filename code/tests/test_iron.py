@@ -987,6 +987,38 @@ class SmeltIronTests(unittest.TestCase):
         self.assertEqual(state.count("iron_ingot"), 2)
         self.assertFalse(any(step in ex.acts for step in ("dig", "place", "craft")))
 
+    def test_collect_only_reclaims_settled_empty_furnace_before_replan(self):
+        furnace = (2, 64, 0)
+        world = IronWorld(items={"stone_pickaxe": 1, "iron_ingot": 3},
+                          blocks={furnace: "furnace"}, views=[view()])
+        ex, state = world.session()
+        memo_for(state).record_station("furnace", furnace, scope="field")
+        book = lease_book_for(state)
+        book.register_lease(furnace, input_item="raw_iron", count=3, ready_at=0.0)
+
+        with self.assertRaisesRegex(Replan, "熔炉租约输出槽为空，未取到铁锭"):
+            drive(SmeltIron(count=3, async_lease=True, collect_only=True), ex, state)
+
+        self.assertIsNone(book.get_lease(furnace))
+        self.assertEqual(world.get_block(furnace)["name"], "air")
+        self.assertEqual(world.items.get("furnace"), 1)
+        self.assertEqual(world.items["iron_ingot"], 3)
+
+    def test_collect_only_replans_without_reclaiming_unfinished_furnace(self):
+        furnace = (2, 64, 0)
+        world = IronWorld(items={"stone_pickaxe": 1}, blocks={furnace: "furnace"},
+                          views=[view(input_count=3)])
+        ex, state = world.session()
+        memo_for(state).record_station("furnace", furnace, scope="field")
+        book = lease_book_for(state)
+        lease = book.register_lease(furnace, input_item="raw_iron", count=3, ready_at=0.0)
+
+        with self.assertRaisesRegex(Replan, "熔炉租约输出槽为空，未取到铁锭"):
+            drive(SmeltIron(count=3, async_lease=True, collect_only=True), ex, state)
+
+        self.assertIs(book.get_lease(furnace), lease)
+        self.assertEqual(world.get_block(furnace)["name"], "furnace")
+
     def test_empty_collection_blocks_prospecting_without_opening_a_furnace(self):
         world = IronWorld(views=[view()])
         ex, state = world.session()

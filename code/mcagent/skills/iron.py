@@ -5356,10 +5356,17 @@ class SmeltIron(Skill):
                 yield from self._handoff_to_copper(
                     ex, state, ready.pos, ready.station_kind, dimension=ready.dimension, burn_fuel=ready.burn_fuel,
                 )
-            if collected or self._picked_up_bucket:
+            empty_pickup = not collected and not self._picked_up_bucket
+            if (not empty_pickup
+                    or lease_book_for(state).get_lease(ready.pos, dimension=ready.dimension) is None):
+                if empty_pickup:
+                    card_hit("C-1093", "铁炉租约取空结清后尝试回收空炉")
                 yield from _reclaim_iron_furnace(
                     ex, state, ready.station_kind, ready.pos, scope=scope, newly_placed=ready.newly_placed,
                 )
+            if self.args["collect_only"] and empty_pickup:
+                card_hit("C-1093", "仅取铁未取到铁锭或空桶，交回调度")
+                raise Replan("熔炉租约输出槽为空，未取到铁锭")
             return
         if self.args["collect_only"]:
             raise Replan("附近没有到期的铁锭熔炉租约")

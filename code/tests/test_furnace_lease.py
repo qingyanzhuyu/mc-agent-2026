@@ -530,7 +530,8 @@ class IronWindowBackoffTests(unittest.TestCase):
             with self.assertRaisesRegex(Replan, "window_timeout"):
                 drive(planner.choose_proactive_survival(state).skill, ex, state)
             acts.assert_called_once()
-            drive(planner.choose_proactive_survival(state).skill, ex, state)
+            with self.assertRaisesRegex(Replan, "熔炉租约输出槽为空，未取到铁锭"):
+                drive(planner.choose_proactive_survival(state).skill, ex, state)
             acts.assert_called_once()
         self.assertEqual(state.count("iron_ingot"), 3)
         self.assertIsNone(book.get_lease(FURNACE))
