@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import math
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..client import FATAL, ApiError
-from ..runtime import EnvBlocked, Replan
+from ..runtime import Replan
 from .base import Skill, failure, rec
 from .block_table import BLOCK_TABLE
 from .escape import bypassed_ocean_bank
@@ -44,40 +43,11 @@ _OPEN = AIR - {"void_air"}
 _SEA_ICE = ("ice", "packed_ice", "blue_ice")
 _ICE_RING = _OPEN | {*_SEA_ICE, "snow"}
 _MAX_S, _MAX_DISTANCE, _LEG_MIN = 360, 600, 160
-_MIN_DISPLACEMENT, _RETRY_RADIUS, _RETRY_S = 3.0, 4.0, 120.0
-_REPEAT_WINDOW_S, _REPEAT_LIMIT = 60.0, 5
 _MISS_CODES = {"path_not_found", "stalled", "timeout", "unreachable", "unreachable_recent"}
 _STOP = ("hurt", "death")
 _SEA_HOSTILES = ("drowned", "skeleton", "zombie", "phantom")
 _THREAT_CLEARANCE = 5.0
 _DODGE_MS, _DODGE_PATH_DELAY = 1200, 16
-
-
-def _horizontal_distance(a, b):
-    return math.hypot(a[0] - b[0], a[2] - b[2])
-
-
-def _search_scope(state):
-    return state.world_scope(), state.st.get("server")
-
-
-class OceanDepartureBlocked(EnvBlocked):
-    def __init__(self, reason, scope, origin, now):
-        super().__init__(reason, missing_predicate="ocean_departure_progress",
-                         searched_volume="离岛起点水平 4 格内", wake_on="cooldown", retry_after_s=_RETRY_S)
-        self.scope = scope
-        self.origin = origin
-        self.retry_at = now + _RETRY_S
-
-    def expired(self):
-        return time.monotonic() >= self.retry_at
-
-    def covers(self, state, status):
-        pos = _position(status)
-        return _search_scope(state) == self.scope and (pos is None or self.near(pos))
-
-    def near(self, pos):
-        return _horizontal_distance(self.origin, pos) <= _RETRY_RADIUS
 
 
 @dataclass
@@ -91,22 +61,6 @@ class _Search:
     probe: tuple | None = None
     sandbar: tuple[float, float, float] | None = None
     failed_leads: dict[int, tuple[float, float, float]] = field(default_factory=dict)
-    attempts: deque[tuple[float, tuple[float, float, float]]] = field(default_factory=deque)
-    pauses: deque[OceanDepartureBlocked] = field(default_factory=deque)
-
-    def pause(self, reason, pos, now):
-        error = OceanDepartureBlocked(reason, self.scope, pos, now)
-        self.pauses.append(error)
-        return error
-
-    def cooling(self, pos):
-        while self.pauses and self.pauses[0].expired():
-            self.pauses.popleft()
-        return any(pause.near(pos) for pause in self.pauses)
-
-    def prune_attempts(self, now):
-        while self.attempts and now - self.attempts[0][0] > _REPEAT_WINDOW_S:
-            self.attempts.popleft()
 
     def excluded(self, pos):
         # Recompute bearings from the current position: a retreat can put the
@@ -124,7 +78,7 @@ _searches = WeakKeyDictionary()
 
 
 def _search(state):
-    scope = _search_scope(state)
+    scope = state.world_scope(), state.st.get("server")
     search = _searches.get(state)
     if search is None or search.scope != scope:
         search = _searches[state] = _Search(scope)
@@ -513,8 +467,6 @@ class DepartOceanSpawn(Skill):
                 or (pos := _position(st)) is None):
             return "不是可出发的主世界站位"
         search = _search(state) if state.terrain_view is not None else None
-        if search is not None and search.cooling(pos):
-            return "离岛水平位移不足，当前落脚点暂缓远游"
         if search is not None and len(search.used) == len(_DIRECTIONS):
             return "本次海上搜索已走完八个方位"
         if _wet(st):
@@ -587,19 +539,6 @@ class DepartOceanSpawn(Skill):
         search.probe = site, now, reason, exits
         return reason
 
-    @staticmethod
-    def repeated_dispatch_block(state):
-        search = _search(state)
-        now, pos = time.monotonic(), point3(state.pos)
-        search.prune_attempts(now)
-        if len(search.attempts) < _REPEAT_LIMIT:
-            return None
-        nearby = [prior for _, prior in search.attempts if _horizontal_distance(prior, pos) <= _RETRY_RADIUS]
-        if len(nearby) >= _REPEAT_LIMIT and _horizontal_distance(nearby[-_REPEAT_LIMIT], pos) < _MIN_DISPLACEMENT:
-            card_hit("C-1147", "60 秒内同点五次离岛后净位移不足，挂起远游")
-            return search.pause("60 秒内同点五次离岛，水平净位移不足 3 格", pos, now)
-        return None
-
     def run(self, ex, state):
         started = time.monotonic()
         start = _position(state.st)
@@ -616,10 +555,6 @@ class DepartOceanSpawn(Skill):
             search, view = _search(state), state.terrain_view
             if (blocked := self.confirmed_block(state)):
                 raise Replan(blocked)
-            if (blocked := self.repeated_dispatch_block(state)) is not None:
-                raise blocked
-            # Count started rounds, not plan probes that may never be executed.
-            search.attempts.append((time.monotonic(), start))
             if not _wet(st):
                 # Preserve a section slot for the departure footing before the eight distant reads.
                 view.prefetch_names(standing_cells((block_cell(pos),)))
@@ -630,13 +565,7 @@ class DepartOceanSpawn(Skill):
                 dry = st.get("on_ground") is True and not _wet(st)
                 if (traveled > 0 and dry and _landed(view, pos)
                         and _rows(ex.client, ALL_LOG_BLOCKS, 32)):
-                    if _horizontal_distance(start, pos) < _MIN_DISPLACEMENT:
-                        card_hit("C-1147", "近距干岸移动不足 3 格，不算离岛完成")
-                        raise search.pause("靠岸但水平净位移不足 3 格", start, time.monotonic())
-                    if search.pauses:
-                        _searches[state] = _Search(search.scope, pauses=search.pauses)
-                    else:
-                        _searches.pop(state, None)
+                    _searches.pop(state, None)
                     card_hit("C-505", "站稳宽岸且 32 格内有原木，交回补木")
                     reason = "有原木的干岸已确认，交回补木"
                     return
