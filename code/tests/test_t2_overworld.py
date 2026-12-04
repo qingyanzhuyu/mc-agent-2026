@@ -85,6 +85,80 @@ class TacticalFishingLandmarkTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["interact", "interact"])
         self.assertEqual(state.count("cod_bucket"), 1)
 
+    def test_bucket_skips_nearer_flowing_and_unverified_water(self):
+        unknown, flowing, source = (1, 64, 0), (0, 64, -1), (2, 64, 1)
+        cod = {"id": 11, "name": "cod", "type": "animal", "pos": [2.5, 64.0, 1.5]}
+        world = OverworldTestWorld(
+            blocks=_flat_floor() | {unknown: "water", flowing: "water", source: "water"},
+            items={"bucket": 1}, entities=[cod],
+        )
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+        find_blocks, get_block = world.find_blocks, world.get_block
+
+        def scan(**kwargs):
+            result = find_blocks(**kwargs)
+            for row in result["blocks"]:
+                if tuple(row["pos"]) == source:
+                    row["properties"] = {"level": 0}
+            return result
+
+        def observe(pos):
+            block = get_block(pos)
+            if tuple(pos) == unknown:
+                block.pop("properties", None)
+            elif tuple(pos) == flowing:
+                block["properties"] = {"level": 1}
+            return block
+
+        with (patch.object(world, "find_blocks", side_effect=scan),
+              patch.object(world, "get_block", side_effect=observe)):
+            drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls
+                          if op == "interact" and args["item"] == "bucket"], [source])
+        self.assertEqual(state.count("cod_bucket"), 1)
+
+    def test_bucket_tries_next_source_when_interaction_does_not_fill_it(self):
+        first, second = (1, 64, 0), (2, 64, 1)
+        cod = {"id": 11, "name": "cod", "type": "animal", "pos": [2.5, 64.0, 1.5]}
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                world = OverworldTestWorld(
+                    blocks=_flat_floor() | {first: "water", second: "water"},
+                    items={"bucket": 1}, entities=[cod],
+                )
+                world.st.update(is_day=True, time_of_day=6000)
+                ex, state = world.session()
+                interact = world.interact
+                fills = []
+
+                def use(pos, entity_id, item, *, stop_on=None):
+                    if item == "bucket":
+                        fills.append(tuple(pos))
+                        if tuple(pos) == first:
+                            return {"changed": changed}
+                    return interact(pos, entity_id, item, stop_on=stop_on)
+
+                with patch.object(world, "interact", side_effect=use):
+                    drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+
+                self.assertEqual(fills, [first, second])
+                self.assertEqual(state.count("cod_bucket"), 1)
+
+    def test_reentering_after_exhausted_bucket_fill_does_not_retry_the_same_source(self):
+        world = OverworldTestWorld(blocks=_flat_floor() | {(1, 64, 0): "water"}, items={"bucket": 1})
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+
+        with patch.object(world, "interact", return_value={"changed": False}):
+            for _ in range(2):
+                with self.assertRaisesRegex(EnvBlocked, "装水后未确认获得水桶"):
+                    drive(CatchAquaticMob(target="fish", radius=20), ex, state)
+
+        self.assertEqual(ex.acts, ["interact"])
+        self.assertEqual(state.count("bucket"), 1)
+
     def test_fishing_from_shallow_water_but_not_submerged(self):
         for submerged in (False, True):
             with self.subTest(submerged=submerged):
