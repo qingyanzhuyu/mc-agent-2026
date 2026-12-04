@@ -946,6 +946,67 @@ class NightShelterSkillTests(unittest.TestCase):
                     self.assertNotIn("dig", ex.acts)
                     self.assertEqual(world.blocks[0, 61, 0], "grass_block")
 
+    def test_isolated_water_platform_builds_sealed_box_and_opens_onto_solid_footing(self) -> None:
+        origin = (0, 63, 0)
+        roof = (0, 65, 0)
+
+        class WaterPlatform(_ShelterGridWorld):
+            def place(self, item, pos=None, *, stop_on=None):
+                cell = tuple(pos)
+                if not any(math.dist(cell, support) == 1 and name == "cobblestone"
+                           for support, name in self.blocks.items()):
+                    raise ApiError("no_support", f"unsupported placement at {cell}")
+                # Script the existing pillar_up primitive's successful jump/landing.
+                if self.st.get("jumping") and cell == origin:
+                    self.st["pos"][1] += 1
+                receipt = super().place(item, pos, stop_on=stop_on)
+                if lose_roof and cell == roof:
+                    del self.blocks[cell]
+                return receipt
+
+        dirs = ((1, 0), (-1, 0), (0, 1), (0, -1))
+        blocks = {(x, y, z): "water" for x in range(-2, 3) for z in range(-2, 3) for y in range(59, 63)}
+        blocks[0, 62, 0] = "cobblestone"
+        shell = {roof, *((dx, 63 + dy, dz) for dx, dz in dirs for dy in (0, 1))}
+        for stock, lose_roof in ((16, False), (12, False), (11, False), (16, True)):
+            with self.subTest(stock=stock, lose_roof=lose_roof):
+                world = WaterPlatform(blocks=blocks.copy(), pos=(0.5, 63.0, 0.5),
+                                      items={"cobblestone": stock}, tod_seq=[18000])
+                ex, state = world.session()
+                shelter = NightShelter(max_wait_s=0, poll_interval_s=0)
+                if stock < 12:
+                    with self.assertRaises(NightShelterSiteBlocked):
+                        drive(shelter, ex, state)
+                    self.assertNotIn("place", ex.acts)
+                    self.assertIsNone(state.get_sealed_shelter())
+                    continue
+                if lose_roof:
+                    with self.assertRaisesRegex(Replan, "未确认围盒四壁与屋顶封闭"):
+                        drive(shelter, ex, state)
+                    self.assertIsNone(state.get_sealed_shelter())
+                    continue
+
+                drive(shelter, ex, state)
+                info = state.get_sealed_shelter()
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertEqual(info["kind"], "surface_box")
+                self.assertEqual(tuple(info["pos"]), origin)
+                self.assertTrue(all(world.blocks.get(cell) == "cobblestone" for cell in shell))
+                self.assertEqual(tuple(world.st["pos"]), (0.5, 63.0, 0.5))
+                self.assertNotIn("move_to", ex.acts)
+                digs = [tuple(req["pos"]) for op, req in world.calls if op == "dig"]
+                self.assertEqual(digs, [origin] if stock == 12 else [])
+                self.assertEqual([world.blocks[0, y, 0] for y in (62, 61, 60, 59)],
+                                 ["cobblestone", "water", "water", "water"])
+                x, y, z = info["exit_cells"][0]
+                self.assertEqual(world.blocks[x, y - 1, z], "cobblestone")
+
+                world.set_dawn(23600)
+                drive(NightShelter(poll_interval_s=0), ex, state)
+                self.assertIsNone(state.get_sealed_shelter())
+                self.assertEqual(tuple(world.st["pos"]), (x + 0.5, float(y), z + 0.5))
+                self.assertEqual(world.blocks[x, y - 1, z], "cobblestone")
+
     def test_coastal_tip_relocates_to_dry_shelter_before_digging(self) -> None:
         for shelter_y, known_spawn in ((65, False), (65, True), (63, False)):
             with self.subTest(shelter_y=shelter_y, known_spawn=known_spawn):

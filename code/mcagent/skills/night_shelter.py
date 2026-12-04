@@ -16,6 +16,7 @@
 缺少封顶块时先短等首格掉落；未入包仅在复核安全后再挖第二格取料，仍不足可原地合一批木板。
 Y≤63 时，只有水线附近的四向邻格均已核验无水才允许垂直下挖。
 低位临水站位不能竖挖时，优先退向预检通过的高处干地；到位后复检再建造。
+脚下实底之下有水且无现成围盒时，可就地补承重、围墙和屋顶，保留一侧干燥出口。
 树冠/悬空站位无可用方案时，有界预检干地后限落差移位（残血至多 3 格，其余至多 4 格）；无可用短路则尝试逐格下树，站稳重探后才开挖。
 
 严格遵守 `AGENTS.md` §9.2：每发一个阻塞动作（`dig` / `place` / `move_to` / `equip` / `use_item`）精确 `yield rec(...)` 一次；
@@ -89,6 +90,8 @@ _ROCK_SITE_RETRY_S = 15.0
 _ROCK_SITE_COOLDOWN_S = 75.0
 _SHELTER_DIG_COOLDOWN_S = 120.0
 _BOX_FALLBACK_MIN_STOCK = 10
+_WATER_BOX_MIN_STOCK = 12
+_WATER_BOX_FOOTING_TARGETS = AIR | {"water", "flowing_water"}
 _SAND_TYPES = frozenset({"sand", "red_sand"})
 _SAND_SUPPORT_DEPTH = 4
 _SAND_PILLAR_HEIGHT = 3
@@ -264,6 +267,13 @@ def _low_coastal_site(snap: Mapping[Cell, dict], origin: Cell) -> bool:
     return y <= 63 and any(
         _is_coastal_water(snap.get((x + dx, y + dy, z + dz)))
         for dx, dz in _CARDINAL_DIRS for dy in (0, -1)
+    )
+
+
+def _water_under_platform(snap, base: Cell) -> bool:
+    x, y, z = base
+    return _is_solid_non_fluid(snap.get((x, y - 1, z))) and any(
+        _is_coastal_water(snap.get((x, y - d, z))) for d in (2, 3, 4)
     )
 
 
@@ -1484,6 +1494,57 @@ def _plan_pickless_box(snap, base, state, items, count, *, spawn, reject=None):
     return plan
 
 
+def _plan_water_platform_box(snap, base: Cell, items, count, *, spawn):
+    """Extend solid supports without cutting the platform or stepping into water."""
+    x, y, z = base
+    if (count < _WATER_BOX_MIN_STOCK or not _water_under_platform(snap, base)
+            or not _known_box_solid(snap.get((x, y - 1, z)))
+            or not all(_block_name(snap.get((x, y + dy, z))) in AIR for dy in range(4))):
+        return None
+
+    def writable(cell):
+        return not (is_protected_cell(cell) or _in_spawn_column(cell, spawn))
+
+    roof, *walls = _box_shell(base)
+    pending = {cell for cell in (roof, *walls) if not _known_box_solid(snap.get(cell))}
+    if any(not writable(cell) or _block_name(snap.get(cell)) not in AIR for cell in pending):
+        return None
+
+    floors = {lower: (lower[0], y - 1, lower[2]) for lower in walls[::2]}
+    fillable = {floor for floor in floors.values() if writable(floor)
+                and _block_name(snap.get(floor)) in _WATER_BOX_FOOTING_TARGETS}
+    support = {"name": items[0]}
+    exits = tuple(
+        cell for cell, _ in _box_exits({**snap, **dict.fromkeys(fillable, support)}, base, pending)
+        if cell[1] == y and (floors[cell] in fillable or _known_box_solid(snap.get(floors[cell])))
+    )
+    if not exits:
+        return None
+    exit_cell = min(exits, key=lambda cell: floors[cell] in fillable)
+    exit_floor = floors[exit_cell]
+    exit_pad = (exit_floor,) if exit_floor in fillable else ()
+    unbraced = tuple(lower for lower, floor in floors.items()
+                     if lower in pending and (lower[0], y + 1, lower[2]) in pending
+                     and not (_surface_footing(snap, floor) or floor == exit_floor))
+
+    def plan_with(pads, raised):
+        projected = {**snap, **dict.fromkeys((*pads, *raised), support)}
+        plan = _plan_surface_box(projected, base, count - len(pads) - len(raised) - bool(raised), None)
+        if plan is None or any(not writable(cell) for cell in plan["order"]):
+            return None
+        return {**plan, "exit": exit_cell, "items": items, "wall_stations": {},
+                "water_box_footings": pads, "water_box_raised": raised}
+
+    if all(floors[lower] in fillable for lower in unbraced):
+        if (plan := plan_with((*exit_pad, *(floors[lower] for lower in unbraced)), ())) is not None:
+            return plan
+    # With only twelve blocks on an isolated platform, one temporary center
+    # block can anchor three lower walls instead of extending all four sides.
+    if unbraced and writable(base):
+        return plan_with(exit_pad, unbraced)
+    return None
+
+
 def _protect_spawn_column(snap: dict[Cell, dict], spawn: Sequence[int] | None) -> None:
     if spawn is not None:
         for cell, blk in snap.items():
@@ -1724,6 +1785,8 @@ def _probe_shelter(
                 if plan is not None:
                     plan["expanded_surface_box"] = True
                     plan["shore_box"] = shore
+                    return plan, snap, False
+                if (plan := _plan_water_platform_box(snap, origin, items, count, spawn=spawn)) is not None:
                     return plan, snap, False
             else:
                 declined("box", "budget")
@@ -2680,6 +2743,7 @@ class NightShelter(Skill):
         box_items: Optional[Sequence[str]] = None, optional_station: bool = False,
         check_status: Optional[Callable[[dict], None]] = None,
         on_placed: Optional[Callable[[str], None]] = None,
+        water_footing: bool = False,
     ):
         stop_on = ("hurt", "death") if box_items is not None else ("death",)
         st = self._cap_status(ex, state, stand_cell, dim)
@@ -2701,7 +2765,9 @@ class NightShelter(Skill):
             # Clearing ground cover requires the actual diggable and waterlogged state.
             blk = point_block(ex.client, cell, force=True)
         name = _block_name(blk)
-        if name not in AIR:
+        if water_footing and (name not in _WATER_BOX_FOOTING_TARGETS or is_protected_cell(cell)):
+            raise Replan(f"水上围盒承重格 {cell} 已不可铺设")
+        if name not in AIR and not water_footing:
             if (
                 not (is_clear_space(blk) or name == "grass")
                 or _is_waterlogged(blk) or blk.get("diggable") is False or is_protected_cell(cell)
@@ -3757,6 +3823,44 @@ class NightShelter(Skill):
             "exit_pick_uses": sum(_block_name(snap.get(cell)) in _HARD_DIG_BLOCKS for cell in exit_digs),
         }
 
+    def _prepare_water_box(self, ex, state, base, dim, plan, materials):
+        pads, raised = plan["water_box_footings"], plan["water_box_raised"]
+        card_hit("C-1042", "水上实底就地围盒：临时中心支撑" if raised else "水上实底就地围盒：补齐侧面承重")
+        for cell in pads:
+            item = next((name for name in materials if state.count(name)), None)
+            if item is None:
+                raise Replan("水上围盒缺少侧面承重块")
+            yield from self._place_cell(
+                ex, state, item, cell, stand_cell=base, dim=dim, box_items=materials, water_footing=True,
+            )
+        placed = {}
+        if raised:
+            # The materials are already ordered by the usual shelter preference.
+            item = next((name for name in materials if state.count(name)), None)
+            if item is None:
+                raise Replan("水上围盒缺少临时支撑块")
+            self._cap_status(ex, state, base, dim)
+            yield from pillar_up(ex, state, height=1, item=item)
+            x, y, z = base
+            high = (x, y + 1, z)
+            self._cap_status(ex, state, high, dim)
+            state.refresh_inventory(ex.client)
+            for cell in raised:
+                wall = next((name for name in materials if state.count(name)), None)
+                if wall is None:
+                    raise Replan("水上围盒缺少侧壁方块")
+                placed[cell] = yield from self._place_cell(
+                    ex, state, wall, cell, stand_cell=high, dim=dim, box_items=materials,
+                )
+            fresh = _terrain(
+                ex.client, (base, (x, y - 1, z)), dimension=dim, force=True, reason="拆水上围盒临时支撑前复核原地承重",
+            )
+            if _block_name(fresh[base]) != item or not _known_box_solid(fresh[x, y - 1, z]):
+                raise Replan("水上围盒临时支撑或原平台已变化")
+            yield from self._dig_at(ex, state, base, target_name=item, collect=False, dim=dim)
+            self._cap_status(ex, state, base, dim)
+        return placed
+
     def _build_box(self, ex: "Executor", state: "State", info, materials):
         dim, base = info["dim"], info["entrance"]
         plan = info["exit_plan"]
@@ -3785,6 +3889,9 @@ class NightShelter(Skill):
             reserve = max(_PLANKS, key=state.count)
 
         placed = {}
+        water_box = "water_box_footings" in plan
+        if water_box:
+            placed = yield from self._prepare_water_box(ex, state, base, dim, plan, materials)
         if prop := plan.get("prop"):
             for cell in plan["before_prop"]:
                 available = tuple(item for item in materials if state.count(item) > int(item == prop))
@@ -3814,15 +3921,15 @@ class NightShelter(Skill):
             yield from self._box_move(ex, state, base, dim)
 
         build_guard = check_bed_build if bed_room else None
-        closing_cell = plan["order"][-1] if bed_room and plan["order"] else None
+        closing_cell = plan["order"][-1] if (bed_room or water_box) and plan["order"] else None
 
-        def finish_bed_box(item):
+        def finish_box(item):
             # Register the confirmed exit before yielding the last placement to Safety.
             placed[closing_cell] = item
             self._record_built_box(ex, state, info, placed, station_cells)
 
         for cell in plan["order"]:
-            on_placed = finish_bed_box if cell == closing_cell else None
+            on_placed = finish_box if cell == closing_cell else None
             if bed_room:
                 if cell in station_cells:
                     if not state.count(station_cells[cell]):
@@ -3858,13 +3965,24 @@ class NightShelter(Skill):
         # The plan already checked these existing pieces as stable full blocks.
         # Here masking can confirm only that they still close the shell.
         natural_shell = set(shell) - placed.keys() - station_cells.keys()
+        water_box = "water_box_footings" in plan
+        floor_cells = ()
+        if water_box:
+            x, y, z = base
+            sx, sy, sz = plan["exit"]
+            floor_cells = ((x, y - 1, z), (sx, sy - 1, sz))
         snap = _terrain(
-            ex.client, shell, dimension=dim, force=True, reason="围盒完工整段验收墙顶",
+            ex.client, (*shell, *floor_cells), dimension=dim, force=True, reason="围盒完工整段验收墙顶",
             solid_only=natural_shell,
         )
         if (not all((_box_solid if cell in natural_shell else _known_box_solid)(snap[cell]) for cell in shell)
                 or any(cell in shell and _block_name(snap.get(cell)) != item for cell, item in placed.items())):
             raise Replan("未确认围盒四壁与屋顶封闭")
+        if water_box:
+            st = self._cap_status(ex, state, base, dim)
+            if shelter_hazard(state, st) or not all(_known_box_solid(snap[cell]) for cell in floor_cells):
+                raise Replan("未确认水上围盒站位干燥、地板与出口承重")
+            shell = (*shell, floor_cells[0])
         st = self._cap_status(ex, state, base, dim) if station_cells else None
         stations = {
             kind: cell for cell, kind in station_cells.items()
@@ -5283,7 +5401,7 @@ class NightShelter(Skill):
             if any(not _block_name(blk) for blk in snap.values()):
                 raise Replan("挖洞避险预检未完成：缺少部分方块观测")
             column = [snap[(fx, fy - depth, fz)] for depth in range(1, 5)]
-            water_underfoot = _is_solid_non_fluid(column[0]) and any(_is_coastal_water(blk) for blk in column[1:])
+            water_underfoot = _water_under_platform(snap, origin)
             retry_after_s = _ROCK_SITE_RETRY_S if rock_floor and searched_rock else 0.0
             if retry_after_s:
                 card_hit("C-355", "无镐岩面首次未确认避险方案，允许同格短暂退避后复检")
