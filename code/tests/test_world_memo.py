@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import gc
+import json
 import re
+import tempfile
 import unittest
 import weakref
+from pathlib import Path
+from unittest.mock import patch
 
 from mcagent.runtime import State
 from mcagent.skills import REGISTRY, Skill, load_all, world_memo
@@ -422,6 +426,157 @@ class WorldMemoIsolationAndSanitizationTests(unittest.TestCase):
         memo.record_seen("lava", "lava", [5, 64, 0], dimension="the_nether")
         nether_summary = format_memo_summary(state)
         self.assertIn("熔岩: lava 约5格(未探测)", nether_summary)
+
+
+class DeathLedgerTests(unittest.TestCase):
+    def test_two_deaths_keep_independent_ids_valuables_and_routes(self):
+        memo = WorldResourceMemo()
+        route = ((3, 64, 0), (4, 63, 0))
+        memo.record_death(route[-1], cause=" Zombie ", now=10, mine_route=route,
+                          lost_items={"minecraft:iron_pickaxe": 1, "dirt": 64})
+        memo.record_death((20, 70, 5), now=20, lost_items={"water_bucket": 1, "cobblestone": 12})
+        memo.record_death((4, 63, 0), dimension="the_nether", now=30, lost_items={"diamond": 2})
+
+        ledger = memo.death_ledger()
+        self.assertIsInstance(ledger, tuple)
+        latest, first = ledger
+        self.assertNotEqual(latest["id"], first["id"])
+        self.assertEqual([row["recorded_at"] for row in ledger], [20, 10])
+        self.assertEqual([tuple(row["pos"]) for row in ledger], [(20, 70, 5), route[-1]])
+        self.assertEqual([row["loaded_s"] for row in ledger], [0, 0])
+        self.assertEqual([row["status"] for row in ledger], ["pending", "pending"])
+        self.assertEqual(first["cause"], "zombie")
+        self.assertEqual(first["lost_items"], {"iron_pickaxe": 1})
+        self.assertEqual(latest["lost_items"], {"water_bucket": 1})
+        self.assertEqual(tuple(map(tuple, first["mine_route"])), route)
+        self.assertEqual(memo.get_last_death(), latest)
+        self.assertEqual([row["lost_items"] for row in memo.death_ledger(dimension="the_nether")],
+                         [{"diamond": 2}])
+
+        latest["lost_items"].clear()
+        latest["pos"][0] = 0
+        first["status"] = "expired"
+        first["mine_route"][0][0] = 0
+        latest_again, first_again = memo.death_ledger()
+        self.assertEqual(latest_again["lost_items"], {"water_bucket": 1})
+        self.assertEqual(tuple(latest_again["pos"]), (20, 70, 5))
+        self.assertEqual(first_again["status"], "pending")
+        self.assertEqual(tuple(map(tuple, first_again["mine_route"])), route)
+
+    def test_ledger_keeps_the_newest_eight_deaths_per_dimension(self):
+        memo = WorldResourceMemo()
+        for i in range(10):
+            memo.record_death((i, 64, 0), now=10 + i, lost_items={"diamond": 1})
+        memo.record_death((0, 64, 0), dimension="the_nether", now=30, lost_items={"shield": 1})
+
+        self.assertEqual([row["pos"][0] for row in memo.death_ledger()], list(range(9, 1, -1)))
+        self.assertEqual(len(memo.death_ledger(dimension="the_nether")), 1)
+
+    def test_expiry_counts_only_intervals_with_both_endpoints_in_horizontal_range(self):
+        memo = WorldResourceMemo()
+        death = (200, 64, 0)
+        memo.record_death(death, now=10, lost_items={"diamond": 1})
+        far = (0, 64, 0)
+        edge = (72, 250, 0)  # Exactly 128 blocks horizontally, well outside 128 in 3D.
+        memo.observe_death_position(far, now=10)
+        memo.observe_death_position(far, now=1210)
+        memo.observe_death_position(edge, now=1220)
+        self.assertEqual(memo.get_last_death()["loaded_s"], 0)
+        self.assertEqual(memo.get_last_death()["status"], "pending")
+
+        memo.observe_death_position(edge, now=1370)
+        memo.observe_death_position(far, now=1470)
+        memo.observe_death_position(edge, now=1570)
+        self.assertEqual(memo.get_last_death()["loaded_s"], 150)
+        memo.observe_death_position(edge, now=1719)
+        self.assertEqual(memo.get_last_death()["loaded_s"], 299)
+        self.assertEqual(memo.get_last_death()["status"], "pending")
+        memo.observe_death_position(edge, now=1720)
+        self.assertEqual(memo.get_last_death()["loaded_s"], 300)
+        self.assertEqual(memo.get_last_death()["status"], "expired")
+
+    def test_missing_position_and_dimension_switch_reset_the_observation_baseline(self):
+        memo = WorldResourceMemo()
+        pos = (0, 64, 0)
+        memo.record_death(pos, now=10, lost_items={"shield": 1})
+        memo.record_death(pos, dimension="the_nether", now=10, lost_items={"shield": 1})
+        memo.observe_death_position(pos, now=10)
+        memo.observe_death_position(pos, now=20)
+        memo.observe_death_position(None, now=30)
+        memo.observe_death_position(pos, now=430)
+        memo.observe_death_position(pos, now=450)
+        memo.observe_death_position(pos, dimension="the_nether", now=470)
+        memo.observe_death_position(pos, dimension="the_nether", now=510)
+        memo.observe_death_position(pos, now=900)
+        memo.observe_death_position(pos, now=905)
+
+        self.assertEqual(memo.get_last_death()["loaded_s"], 35)
+        self.assertEqual(memo.get_last_death()["status"], "pending")
+        self.assertEqual(memo.get_last_death(dimension="the_nether")["loaded_s"], 40)
+
+    def test_fresh_status_samples_charge_loaded_time_but_not_connection_gap(self):
+        state = State()
+        memo = memo_for(state)
+        memo.record_death((200, 64, 0), now=1000, lost_items={"diamond": 1})
+        for tick, x, ready in ((1000, 0, True), (2200, 0, True), (2210, 160, True),
+                               (2310, 160, True), (2320, 160, False), (2720, 160, True),
+                               (2920, 160, True)):
+            with patch("mcagent.runtime.time.monotonic", return_value=tick):
+                state.set_status({"pos": [x, 64, 0], "dimension": "overworld", "ready": ready, "alive": True})
+            if tick == 2720:
+                self.assertEqual(memo.get_last_death()["loaded_s"], 100)
+        self.assertEqual(memo.get_last_death()["status"], "expired")
+
+    def test_checkpoint_roundtrip_preserves_ledger_but_not_the_observation_baseline(self):
+        now = [10]
+        memo = WorldResourceMemo(clock=lambda: now[0])
+        expired_pos = (400, 64, 0)
+        route = ((0, 64, 0), (1, 63, 0))
+        memo.record_death(expired_pos, lost_items={"diamond": 1})
+        memo.observe_death_position(expired_pos, now=10)
+        memo.observe_death_position(expired_pos, now=310)
+        now[0] = 320
+        memo.record_death(route[-1], lost_items={"iron_pickaxe": 1}, mine_route=route)
+        memo.observe_death_position(route[-1], now=320)
+        now[0] = 370
+        memo.observe_death_position(route[-1], now=370)
+        saved = memo.death_ledger()
+        self.assertEqual([row["status"] for row in saved], ["pending", "expired"])
+        self.assertEqual(saved[0]["loaded_s"], 50)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            memo.save_checkpoint(path)
+            now[0] = 1200
+            memo.observe_death_position(route[-1], now=1200)  # Install a stale live baseline before reload.
+            self.assertTrue(memo.load_checkpoint(path))
+            self.assertEqual(memo.death_ledger(), saved)
+
+        memo.observe_death_position(route[-1], now=1500)
+        self.assertEqual(memo.get_last_death()["loaded_s"], 50)
+        memo.observe_death_position(route[-1], now=1520)
+        self.assertEqual(memo.get_last_death()["loaded_s"], 70)
+
+    def test_legacy_checkpoint_migrates_last_death_without_wall_clock_expiry(self):
+        memo = WorldResourceMemo(clock=lambda: 1800)
+        payload = {
+            "schema_version": 1, "landmark_version": 0,
+            "stations": {}, "landmarks": {}, "portals": {}, "resources": [],
+            "last_deaths": {
+                "overworld": {"pos": [200, 64, 0], "cause": "fall", "recorded_at": 10,
+                              "lost_items": {"diamond": 3, "stone_pickaxe": 1, "dirt": 4}},
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertTrue(memo.load_checkpoint(path))
+
+        death = memo.get_last_death()
+        self.assertEqual(death["status"], "pending")
+        self.assertEqual(death["loaded_s"], 0)
+        self.assertEqual(death["lost_items"], {"diamond": 3})
+        self.assertTrue(death["lost_pickaxe"])
 
 
 if __name__ == "__main__":

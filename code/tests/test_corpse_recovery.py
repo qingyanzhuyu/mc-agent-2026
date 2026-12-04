@@ -8,14 +8,15 @@ from mcagent.runtime import Replan
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.corpse_recovery import plan_corpse_recovery
 from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.mine_shelter import can_seal_mine
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
 
 class CorpseWorld(GridWorld):
-    def __init__(self, *, floor=(), drops=(), night=False):
-        super().__init__(blocks={(x, y - 1, z): "stone" for x, y, z in floor})
+    def __init__(self, *, floor=(), drops=(), night=False, items=None):
+        super().__init__(blocks={(x, y - 1, z): "stone" for x, y, z in floor}, items=items)
         self.st.update(dimension="overworld", is_day=not night)
         self.drops = list(drops)
         self.armor = {}
@@ -31,7 +32,6 @@ class CorpseWorld(GridWorld):
         if entity_id is not None:
             _, _, pos = next(drop for drop in self.drops if drop[0] == entity_id)
         receipt = super().move_to(pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
-        self.calls[-1][1]["rng"] = rng
         for drop in self.drops[:]:
             if math.dist(drop[2], pos) <= 0.6:
                 self.items[drop[1]] = self.items.get(drop[1], 0) + 1
@@ -51,9 +51,11 @@ class CorpseWorld(GridWorld):
         return result
 
 
-def record_loss(state, pos, *, age=30, cause="", dimension="overworld"):
-    memo_for(state).record_death(pos, now=time.monotonic() - age, cause=cause, dimension=dimension,
-                                 lost_items={"iron_pickaxe": 1, "iron_chestplate": 1})
+def record_loss(state, pos, *, age=0, cause="", dimension="overworld"):
+    return memo_for(state).record_death(
+        pos, now=time.monotonic() - age, cause=cause, dimension=dimension,
+        lost_items={"iron_pickaxe": 1, "iron_chestplate": 1},
+    )
 
 
 def recovery_chosen(state, *, target=None):
@@ -82,27 +84,111 @@ class CorpseRecoveryTests(unittest.TestCase):
         self.assert_recovers(recovery_chosen(state))
         self.assert_recovers(recovery_chosen(state, target="shiny_gear"))
 
-    def test_range_cause_dimension_and_arrival_budget(self):
-        for x, age, cause, dim, allowed in (
-            (150, 30, "", "overworld", True), (200, 30, "", "overworld", False),
-            (50, 30, "lava", "overworld", False), (50, 30, "fell out of the world", "overworld", False),
-            (50, 30, "bot burned to death", "overworld", False),
-            (50, 30, "", "the_nether", False), (80, 230, "", "overworld", False),
+    def test_immediate_dispatch_range_and_unrecoverable_causes(self):
+        for x, cause, dim, allowed in (
+            (160, "", "overworld", True), (161, "", "overworld", False),
+            (50, "lava", "overworld", False), (50, "fell out of the world", "overworld", False),
+            (50, "bot burned to death", "overworld", False), (50, "", "the_nether", False),
         ):
-            with self.subTest(x=x, age=age, cause=cause, dim=dim):
+            with self.subTest(x=x, cause=cause, dim=dim):
                 _, state = CorpseWorld().session()
-                record_loss(state, (x, 64, 0), age=age, cause=cause, dimension=dim)
+                record_loss(state, (x, 64, 0), cause=cause, dimension=dim)
                 (self.assert_recovers if allowed else self.assert_skips)(recovery_chosen(state))
 
+    def test_delayed_dispatch_uses_tools_or_four_inventory_food_points_up_to_400_blocks(self):
+        for x, items, allowed in (
+            (200, {}, False),
+            (200, {"carrot": 1}, False),
+            (200, {"apple": 1}, True),
+            (200, {"stone_pickaxe": 1}, True),
+            (200, {"stone_sword": 1}, True),
+            (400, {"apple": 1}, True),
+            (401, {"apple": 1}, False),
+        ):
+            with self.subTest(x=x, items=items):
+                _, state = CorpseWorld(items=items).session()
+                record_loss(state, (x, 64, 0), age=1200)
+                (self.assert_recovers if allowed else self.assert_skips)(recovery_chosen(state))
+
+    def test_arrival_budget_uses_loaded_seconds_not_wall_age(self):
+        world = CorpseWorld(items={"apple": 1})
+        _, state = world.session()
+        memo = memo_for(state)
+        death = record_loss(state, (80, 64, 0), age=1200)
+        seen = time.monotonic() - 290
+        memo.observe_death_position(None, now=death["recorded_at"])
+        memo.observe_death_position(state.pos, now=seen)
+        self.assert_recovers(recovery_chosen(state))
+
+        memo.observe_death_position(state.pos, now=seen + 290)
+        self.assertAlmostEqual(memo.get_last_death()["loaded_s"], 290)
+        self.assert_skips(recovery_chosen(state))
+        self.assertEqual(memo.get_last_death()["status"], "pending")
+
     def test_night_near_only_and_active_threat_blocks_dispatch(self):
-        for x, hostile, allowed in ((30, None, True), (60, None, False), (30, {"name": "zombie", "dist": 6}, False)):
+        for x, hostile, allowed in ((40, None, True), (60, None, False), (30, {"name": "zombie", "dist": 6}, False)):
             with self.subTest(x=x, hostile=hostile):
                 world = CorpseWorld(night=True)
                 world.st["nearest_hostile"] = hostile
                 _, state = world.session()
-                state._record_death()
                 record_loss(state, (x, 64, 0))
                 (self.assert_recovers if allowed else self.assert_skips)(recovery_chosen(state))
+
+    def test_distant_night_death_waits_for_daylight_and_retry_kit(self):
+        world = CorpseWorld(night=True)
+        _, state = world.session()
+        memo = memo_for(state)
+        death = record_loss(state, (60, 64, 0), age=1200)
+        with patch("mcagent.skills.corpse_recovery.monotonic", return_value=death["recorded_at"]):
+            self.assert_skips(recovery_chosen(state))
+        self.assertEqual(memo.get_last_death()["status"], "pending")
+
+        world.st["is_day"] = True
+        state.set_status(world.status())
+        self.assert_skips(recovery_chosen(state))
+        world.items["apple"] = 1
+        state.set_inventory(world.inventory())
+        self.assert_recovers(recovery_chosen(state))
+
+    def test_open_hillside_below_high_spawn_is_a_surface_death(self):
+        death = (12, 110, 0)
+        world = CorpseWorld(floor=[death])
+        world.st["pos"] = [0.5, 127, 0.5]
+        _, state = world.session()
+        memo_for(state).set_spawn(state.pos)
+        for y in range(109, 130):
+            voxel_cache_for(state).get_block(world, (death[0], y, death[2]))
+        record_loss(state, death)
+
+        self.assert_recovers(recovery_chosen(state))
+
+    def test_lava_escape_has_priority_over_an_eligible_pending_death(self):
+        world = CorpseWorld()
+        _, state = world.session()
+        record_loss(state, (10, 64, 0))
+        self.assert_recovers(recovery_chosen(state))
+
+        world.st["in_lava"] = True
+        state.set_status(world.status())
+        decision = recovery_chosen(state)
+        self.assertTrue(decision.safety_escape, decision.reason)
+        self.assert_skips(decision)
+        self.assertEqual(memo_for(state).get_last_death()["status"], "pending")
+
+    def test_night_mine_seal_has_priority_over_a_nearby_pending_death(self):
+        route = ((-3, 13, 0), (-2, 12, 0), (-1, 12, 0), (0, 12, 0), (1, 12, 0), (2, 12, 0))
+        world = CorpseWorld(floor=route, night=True, items={"cobblestone": 8, "stone_pickaxe": 1})
+        world.st.update(pos=[0.5, 12, 0.5], time_of_day=12630)
+        _, state = world.session()
+        memo = memo_for(state)
+        memo.set_mine_shaft(route[0], lowest_pos=route[-1], route=route)
+        memo.record_death(route[-1], mine_route=route, lost_items={"iron_pickaxe": 1})
+        self.assertTrue(can_seal_mine(state, state.st))
+
+        decision = recovery_chosen(state)
+
+        self.assertEqual(decision.skill and decision.skill.name, "night_shelter", decision.reason)
+        self.assertEqual(memo.get_last_death()["status"], "pending")
 
     def test_water_at_death_blocks_night_dispatch_even_with_dry_neighbor(self):
         death = (-5, 64, -2)
@@ -149,13 +235,36 @@ class CorpseRecoveryTests(unittest.TestCase):
 
         steps = drive(ManageCampChest(mode="recover_corpse"), ex, state)
 
-        moves = [(tuple(args["pos"]), args["rng"]) for op, args in world.calls if op == "move_to"]
-        landing, rng = moves[0]
-        self.assertEqual(rng, 2)
+        moves = [tuple(args["pos"]) for op, args in world.calls if op == "move_to"]
+        landing = moves[0]
         self.assertLessEqual(math.dist(landing, (6.5, 64, 0.5)), 2)
         self.assertNotEqual(landing, (6.5, 64, 0.5))
-        self.assertEqual(moves[-1][0], drop)
+        x, y, z = map(math.floor, landing)
+        self.assertEqual(world.get_block((x, y - 1, z))["name"], "stone")
+        self.assertEqual(world.get_block((x, y, z))["name"], "air")
+        self.assertEqual(world.get_block((x, y + 1, z))["name"], "air")
+        self.assertEqual(moves[-1], drop)
         self.assertEqual(steps[-1]["result"]["recovered"], ["iron_pickaxe"])
+        death_entry = memo_for(state).get_last_death()
+        self.assertEqual(death_entry["status"], "pending")
+        self.assertEqual(death_entry["recovered_items"], {"iron_pickaxe": 1})
+
+    def test_water_in_short_hop_corridor_uses_observed_dry_side(self):
+        death = (17, 64, 0)
+        drop = (17.5, 64, 0.5)
+        bank = (8, 64, 2)
+        world = CorpseWorld(floor=[(0, 64, 0), bank, death], drops=[(1, "iron_pickaxe", drop)])
+        for x in range(4, 11):
+            for z in (-1, 0, 1):
+                world.blocks[(x, 64, z)] = "water"
+        ex, state = world.session()
+        memo_for(state).record_death(death, lost_items={"iron_pickaxe": 1})
+
+        drive(ManageCampChest(mode="recover_corpse"), ex, state)
+
+        moves = [tuple(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves[0], (8.5, 64, 2.5))
+        self.assertEqual(memo_for(state).get_last_death()["status"], "recovered")
 
     def test_blocked_route_defers_this_death_but_not_a_new_death(self):
         # No dry intermediate stance to a known dry destination beyond the short-hop range.
@@ -167,42 +276,51 @@ class CorpseRecoveryTests(unittest.TestCase):
         with patch("mcagent.skills.corpse_recovery.monotonic", return_value=failed_at):
             with self.assertRaisesRegex(Replan, "无已观察到的安全短跳落点"):
                 drive(ManageCampChest(mode="recover_corpse"), ex, state)
+        with patch("mcagent.skills.corpse_recovery.monotonic", return_value=failed_at + 60):
+            self.assertIsNone(plan_corpse_recovery(state, state.snapshot()))
+        world.items["apple"] = 1
+        state.set_inventory(world.inventory())
         self.assert_recovery_deferred(state, failed_at, 60)
         self.assert_skips(recovery_chosen(state))
+        world.items.clear()
+        state.set_inventory(world.inventory())
         memo.record_death((24, 64, 0), now=failed_at + 5, lost_items={"iron_pickaxe": 1})
         with patch("mcagent.skills.corpse_recovery.monotonic", return_value=failed_at + 5):
             self.assertIsNotNone(plan_corpse_recovery(state, state.snapshot()))
 
-    def test_blocked_mine_route_stops_after_three_attempts_before_death_expires(self):
+    def test_blocked_mine_route_retries_after_each_60_second_cooldown(self):
         route = ((0, 64, 0), (1, 63, 0))
-        world = CorpseWorld(floor=route)
+        world = CorpseWorld(floor=route, items={"stone_pickaxe": 1})
         world.blocks[route[-1]] = "stone"
         ex, state = world.session()
         memo = memo_for(state)
         failed_at = time.monotonic()
         memo.record_death(route[-1], now=failed_at - 30, mine_route=route, lost_items={"iron_pickaxe": 1})
         with patch("mcagent.skills.corpse_recovery.monotonic") as now:
-            for elapsed in (0, 60, 120):
+            for elapsed in (0, 60, 120, 180):
                 now.return_value = failed_at + elapsed
                 self.assertIsNotNone(plan_corpse_recovery(state, state.snapshot()))
                 with self.assertRaisesRegex(Replan, "旧矿道有阻塞"):
                     drive(ManageCampChest(mode="recover_corpse"), ex, state)
                 now.return_value += 59.9
                 self.assertIsNone(plan_corpse_recovery(state, state.snapshot()))
-            now.return_value = failed_at + 180
-            self.assertIsNone(plan_corpse_recovery(state, state.snapshot()))
-            memo.record_death(route[-1], now=now.return_value, mine_route=route, lost_items={"iron_pickaxe": 1})
+            now.return_value = failed_at + 240
             self.assertIsNotNone(plan_corpse_recovery(state, state.snapshot()))
+        self.assertEqual(memo.get_last_death()["status"], "pending")
 
     def test_deep_death_requires_route_and_walks_recorded_steps(self):
         # Turn before heading down: this death cannot be reached using a straight shaft guess.
         route = [(1, 64, 1), (1, 63, 2), *((i, 64 - i, 2) for i in range(2, 105))]
         drop = (104.5, -40, 2.5)
-        world = CorpseWorld(floor=[(0, 64, 0), *route], drops=[(1, "iron_pickaxe", drop)])
+        world = CorpseWorld(floor=[(0, 64, 0), *route], drops=[(1, "iron_pickaxe", drop)], items={"apple": 1})
+        roof = (104, -34, 2)
+        world.blocks[roof] = "stone"
         ex, state = world.session()
-        record_loss(state, drop)
+        memo = memo_for(state)
+        voxel_cache_for(state).get_block(world, roof)
+        memo.record_death(drop, lost_items={"iron_pickaxe": 1})
         self.assert_skips(recovery_chosen(state))
-        memo_for(state).set_mine_shaft(route[0], lowest_y=-40, lowest_pos=route[-1], heading=(1, 0), route=route)
+        memo.set_mine_shaft(route[0], lowest_y=-40, lowest_pos=route[-1], heading=(1, 0), route=route)
         skill = recovery_chosen(state).skill
         self.assertEqual(skill.args, {"mode": "recover_corpse"})
         steps = drive(skill, ex, state)
@@ -211,6 +329,33 @@ class CorpseRecoveryTests(unittest.TestCase):
         self.assertIn((1.5, 63, 2.5), positions)
         self.assertEqual(steps[-1]["result"]["recovered"], ["iron_pickaxe"])
         self.assertEqual(skill.verify_done(state), "")
+        self.assertEqual(memo_for(state).get_last_death()["status"], "recovered")
+
+    def test_recovering_the_latest_death_leaves_older_death_available(self):
+        world = CorpseWorld(floor=[(x, 64, 0) for x in range(31)], drops=[
+            (1, "diamond_sword", (5.5, 64, 0.5)), (2, "iron_pickaxe", (30.5, 64, 0.5)),
+        ])
+        ex, state = world.session()
+        memo = memo_for(state)
+        old = memo.record_death((5, 64, 0), now=time.monotonic() - 5,
+                                lost_items={"diamond_sword": 1})
+        latest = memo.record_death((30, 64, 0), lost_items={"iron_pickaxe": 1})
+
+        first = recovery_chosen(state)
+        self.assert_recovers(first)
+        steps = drive(first.skill, ex, state)
+        self.assertEqual(steps[-1]["result"]["recovered"], ["iron_pickaxe"])
+        self.assertEqual(first.skill.verify_done(state), "")
+        self.assertEqual([(row["id"], row["status"]) for row in memo.death_ledger()],
+                         [(latest["id"], "recovered"), (old["id"], "pending")])
+        self.assertEqual(memo.get_last_death()["id"], latest["id"])
+
+        second = recovery_chosen(state)
+        self.assert_recovers(second)
+        steps = drive(second.skill, ex, state)
+        self.assertEqual(steps[-1]["result"]["recovered"], ["diamond_sword"])
+        self.assertEqual(second.skill.verify_done(state), "")
+        self.assertEqual([row["status"] for row in memo.death_ledger()], ["recovered", "recovered"])
 
     def test_live_mine_route_can_be_saved_at_death_not_reused_as_live_work(self):
         from mcagent.skills.mine_return import death_mine_route, recorded_mine_waypoints
@@ -242,7 +387,7 @@ class CorpseRecoveryTests(unittest.TestCase):
         self.assertEqual(world.armor["torso"]["name"], "iron_chestplate")
 
     def test_threat_on_arrival_prevents_pickup(self):
-        world = CorpseWorld(floor=[(x, 64, 0) for x in range(9)],
+        world = CorpseWorld(floor=[(x, 64, 0) for x in range(9)], items={"apple": 1},
                             drops=[(1, "iron_pickaxe", (8.5, 64, 0.5))])
         world.hostile_on_arrival = (5.5, 64, 0.5)
         ex, state = world.session()

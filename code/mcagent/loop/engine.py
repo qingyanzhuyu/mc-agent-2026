@@ -272,7 +272,7 @@ class MainLoop:
         self.log = log
         self.recent_failures: deque[str] = deque(maxlen=12)
         self._path_failures: dict[str, int] = {}
-        self._seen_deaths_len = 0
+        self._seen_death_epoch = 0
         self._server_advancements: set[str] = set()
         self._custom_sleep = sleep
         self._sleep = self._do_sleep
@@ -1695,7 +1695,7 @@ class MainLoop:
     def _is_dead_now(self) -> bool:
         if _status_dead(self.state.st):
             return True
-        if len(self.state.deaths) > self._seen_deaths_len:
+        if self.state.death_epoch > self._seen_death_epoch:
             return True
         return False
 
@@ -1712,7 +1712,7 @@ class MainLoop:
             self.observer.on_skill_end(skill, "fatal", self.state, error_code=code, error_msg=str(err))
 
     def _remember_session_origin(self) -> None:
-        if len(self.state.deaths) > self._seen_deaths_len:
+        if self.state.death_epoch > self._seen_death_epoch:
             return  # An already-respawned status is not the previous life's dimension.
         st = self.state.st
         pos = st.get("pos")
@@ -1763,7 +1763,7 @@ class MainLoop:
                 self.state.set_status(st)
                 last_st = st
                 alive = not _status_dead(st)
-                observed_death = not alive or len(self.state.deaths) > self._seen_deaths_len
+                observed_death = not alive or self.state.death_epoch > self._seen_death_epoch
                 pending.death_confirmed |= observed_death
                 ready = alive and st.get("ready", False)
                 if pending.awaiting_death_status and not observed_death:
@@ -1847,9 +1847,9 @@ class MainLoop:
 
         recovery_ms = (self._clock() - t0) * 1000.0
         self.state.drain(self.client)
-        deaths_len = len(self.state.deaths)
-        pending.death_confirmed |= deaths_len > self._seen_deaths_len
-        self._seen_deaths_len = deaths_len
+        death_epoch = self.state.death_epoch
+        pending.death_confirmed |= death_epoch > self._seen_death_epoch
+        self._seen_death_epoch = death_epoch
         self._pending_session_recovery = None
         self._canopy_recovery.mark_arrival(self)
         self._last_ready_session_status = last_st
@@ -1894,6 +1894,8 @@ class MainLoop:
                 )
             except Exception:
                 pass
+            else:
+                self._save_checkpoint_if_configured(only_if_leases_changed=True)
         self.log(f"[loop] 重生就绪 ({recovery_ms:.0f}ms) pos={self.state.pos} cause={cause!r}")
 
         if self.observer is not None:
@@ -1928,7 +1930,7 @@ class MainLoop:
             self.state.drain(self.client)
         except Exception:
             pass
-        self._seen_deaths_len = len(self.state.deaths)
+        self._seen_death_epoch = self.state.death_epoch
 
         ld = (last_st.get("last_death") or {}) if isinstance(last_st, dict) else {}
         ev_death = self.state.deaths[-1] if self.state.deaths else {}
@@ -1954,6 +1956,8 @@ class MainLoop:
                     cause=cause,
                     lost_items=dict(pre_death_inv or {}),
                     dimension=dim,
+                    now=self.state.deaths[-1] if self.state.deaths else None,
+                    mine_route=death_mine_route(self.state, death_pos, bare(dim)),
                 )
             except Exception:
                 pass
@@ -2072,7 +2076,7 @@ class MainLoop:
                     raise
                 self.state.invalidate_inventory()  # 留给第一拍的刷新补读
                 self._note_outage(e)
-            self._seen_deaths_len = len(self.state.deaths)
+            self._seen_death_epoch = self.state.death_epoch
             self._canopy_recovery.mark_arrival(self)
             if st.get("ready") and self._pos_tuple(st) is not None:
                 try:

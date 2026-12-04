@@ -455,7 +455,9 @@ class State:
         if _move_coordinate(hp) and _move_coordinate(prev_hp) and hp < prev_hp:
             self.bump_action_epoch()
             self._wake_safety()
-        if was_booted and (st.get("server"), st.get("username")) != (self.st.get("server"), self.st.get("username")):
+        session_changed = was_booted and (st.get("server"), st.get("username")) != (
+            self.st.get("server"), self.st.get("username"))
+        if session_changed:
             self.night_deaths_streak = 0
             self.connection_epoch += 1
             self._night_water_escape = None
@@ -481,12 +483,19 @@ class State:
             self.bump_action_epoch()
         if self.st.get("is_sleeping") is True and st.get("is_sleeping") is False:
             self._sleep_event_scope = None
+        death_changed = st.get("last_death") != self.st.get("last_death")
         self.st = copy.deepcopy(st)
         self._update_support_site()
         self.status_at = time.monotonic()
         self._status_booted = True
 
         now_mono = time.monotonic()
+        from .skills.world_memo import observe_death_status
+
+        observe_death_status(
+            self, pos if st.get("ready") and st.get("alive", True) and _move_position(pos) else None,
+            dimension=self._world_dimension or "overworld", reset=session_changed or death_changed, now=now_mono,
+        )
         ld = st.get("last_death") or {}
         raw_t = ld.get("t")
         ld_t_ms: Optional[int] = int(raw_t) if isinstance(raw_t, (int, float)) and raw_t > 0 else None
@@ -626,6 +635,11 @@ class State:
                         self._coalescible_status = (client, epoch, received_at)
                 # 读取途中有动作完成：丢弃可能过时的快照，下一次补读。
                 return copy.deepcopy(self.st)
+        except (ApiError, TimeoutError):
+            from .skills.world_memo import observe_death_status
+
+            observe_death_status(self, None, dimension="", reset=False, now=time.monotonic())
+            raise
         finally:
             self._status_fetch.release()
 

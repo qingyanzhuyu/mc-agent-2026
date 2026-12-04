@@ -731,7 +731,7 @@ class ManageCampChest(Skill):
         has_camp_chest = (isinstance(camp, Mapping) and bool(camp.get("chest") or camp.get("chests"))) or memo.has_station("chest", dimension=dim)
         if has_camp_chest or _has_chest_or_materials(state):
             return ""
-        if plan_corpse_recovery(state, st) is not None:
+        if any(death["status"] == "pending" and death["lost_items"] for death in memo.death_ledger(dimension=dim)):
             return ""
         return "当前既无营地箱与造箱木材，也无可执行的受控捡尸记录"
 
@@ -782,7 +782,10 @@ class ManageCampChest(Skill):
                 return False
             full = capacity.restart_full if capacity else None
             return not full or full[0] != site.cell or full[1] <= monotonic()
-        if mode not in ("withdraw", "recover_corpse") and self.blocked(state):
+        if mode == "recover_corpse":
+            self.corpse_plan = plan_corpse_recovery(state, _state_snap(state))
+            return self.corpse_plan is not None
+        if mode != "withdraw" and self.blocked(state):
             return False
         return self._can_start_mode(state, mode)
 
@@ -846,7 +849,8 @@ class ManageCampChest(Skill):
         self._op_result = {"mode": "setup", "chest": list(chest_pos), "chests": chests}
 
     def _run_recover_corpse(self, ex: "Executor", state: "State", status: Mapping[str, Any], dim: str, memo: Any):
-        self._op_result = yield from recover_corpse(ex, state, status, dim, memo)
+        plan = getattr(self, "corpse_plan", None)
+        self._op_result = yield from recover_corpse(ex, state, status, dim, memo, death_id=plan.death_id if plan else None)
 
     def _run_restart_deposit(self, ex: Executor, state: State, memo: Any):
         site = restart_deposit_site(state)
@@ -1138,7 +1142,7 @@ class ManageCampChest(Skill):
         if mode == "recover_corpse":
             if not isinstance(res, Mapping) or res.get("mode") != "recover_corpse":
                 return "尚未完成受控捡尸流程"
-            return "捡尸结束后未清除死亡记录" if (hasattr(memo, "get_last_death") and memo.get_last_death(dimension=dim)) else ""
+            return "" if memo.corpse_status(dim, res["death_id"]) in ("pending", "recovered") else "回收记录已失效"
         if not isinstance(camp, Mapping) or not (camp.get("chest") or camp.get("chests")):
             return "未确认营地箱子登记到世界记忆"
         if mode == "setup":

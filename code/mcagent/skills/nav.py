@@ -297,7 +297,8 @@ def escape_water_to_dry_shore(ex: "Executor", state: "State") -> Generator[dict,
     return not _wet(after) and not after.get("in_lava") and block_cell(after["pos"]) == block_cell(target)
 
 
-def _corridor_waypoints(cur: Pos, dest: Pos, limit: float, grade: tuple[int, int] = (-6, 6)) -> list[tuple[int, int, int]]:
+def _corridor_waypoints(cur: Pos, dest: Pos, limit: float, grade: tuple[int, int] = (-6, 6),
+                        *, offsets: tuple[int, ...] = (0, -1, 1)) -> list[tuple[int, int, int]]:
     dx, dy, dz = (b - a for a, b in zip(cur, dest))
     dist = math.dist(cur, dest)
     scale = min(1.0, limit / dist, 6 / abs(dy) if dy else 1.0)
@@ -307,7 +308,7 @@ def _corridor_waypoints(cur: Pos, dest: Pos, limit: float, grade: tuple[int, int
         x, y, z = block_cell((cur[0] + dx * scale * fraction, cur[1] + dy * scale * fraction,
                               cur[2] + dz * scale * fraction))
         for dy_off in (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6):
-            for off in (0, -1, 1):
+            for off in offsets:
                 cell = (x + off * ox, y + dy_off, z + off * oz)
                 point = _hop_center(cell)
                 if (grade[0] <= point[1] - cur[1] <= grade[1] and math.dist(point, cur) <= limit
@@ -323,6 +324,7 @@ def move_segmented(
     shore_on_wet: bool = True,
     reached: Callable[[dict], bool] | None = None,
     track_move_cells: bool = False,
+    widen_dry_corridor: bool = False,
 ) -> Generator[dict, None, dict]:
     """Bound each request, pick observed intermediate stances and recheck arrival (§4.1)."""
     if max_hop <= 0 or hop_timeout <= 0:
@@ -381,6 +383,11 @@ def move_segmented(
                     card_hit("C-783", "分段接近熔炉时跳过退避中的落点")
                 candidates = open_cells
             target = _stand_waypoint(ex, state, dim, candidates)
+            if target is None and widen_dry_corridor:
+                banks = _corridor_waypoints(cur, point, limit, grade, offsets=(-2, 2, -3, 3))
+                target = _stand_waypoint(ex, state, dim, banks, shore=True, reason="捡尸分段绕开非干地中间点")
+                if target is not None:
+                    card_hit("C-1102", "直行中间点无干地，改走旁边已确认的干地")
             if target is None:
                 error = NavRouteBlocked if hops else NoObservedWaypoint
                 raise error(f"向 {cell} 无已观察到的安全短跳落点")

@@ -341,7 +341,7 @@ def restart_withdraw_plan(state: State, stored: Mapping[str, int], kit: Mapping 
         return ()
     death = memo_for(state).get_last_death(dimension="overworld")
     if (not death or death["recorded_at"] <= kit["stocked_at"]
-            or not any(death["lost_items"].get(p) for p in PICKAXE_ORDER)):
+            or not death["lost_pickaxe"]):
         return ()
     package = _restart_contents(kit["items"])
     return package if all(stored.get(p, 0) >= n for p, n in package) else ()

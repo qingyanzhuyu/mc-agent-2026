@@ -883,6 +883,29 @@ class TestEngineDeathPersistence(unittest.TestCase):
             (True, "eligible"),
         )
 
+    def test_already_respawned_death_is_seen_after_recent_deaths_buffer_fills(self) -> None:
+        client = _MockRespawnClient(
+            status_payload={
+                "ready": True, "alive": True, "dimension": "overworld", "pos": [0.5, 64.0, 0.5],
+                "health": 20, "food": 20, "last_death": {"pos": [18, 62, -10]},
+            },
+            inventory_items=[],
+        )
+        state = State()
+        state.set_status(client.status())
+        for _ in range(state.deaths.maxlen):
+            state._record_death()
+        loop = MainLoop(client, state, Executor(client, state), CampaignPlanner(mode="campaign"),
+                        config=LoopConfig(enable_monitor=False), log=lambda *_: None)
+        self.assertTrue(loop._recover_session_or_respawn(pre_death_inv={"iron_pickaxe": 1}))
+        self.assertFalse(loop._is_dead_now())
+
+        state._record_death()
+        self.assertTrue(loop._is_dead_now())  # The bounded history has not grown.
+        self.assertTrue(loop._recover_session_or_respawn(pre_death_inv={"bucket": 1}))
+        self.assertEqual([d["lost_items"] for d in memo_for(state).death_ledger()],
+                         [{"bucket": 1}, {"iron_pickaxe": 1}])
+
     def test_cross_dimension_respawn_keeps_death_and_walked_route_in_original_dimension(self) -> None:
         from mcagent.skills.mine_return import record_mine_trail
 

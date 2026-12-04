@@ -212,6 +212,9 @@ _CORPSE_VALUABLE_ITEMS: frozenset[str] = frozenset({
     "obsidian", "shield", "flint_and_steel", "lava_bucket", "water_bucket",
     "bucket", "enchanting_table", "bow", "crossbow", "ender_pearl", "blaze_rod",
 })
+CORPSE_LOAD_RADIUS = 128.0
+CORPSE_DESPAWN_S = 300.0
+_DEATH_LEDGER_LIMIT = 8
 
 
 def ledger_dimension(state: Any, dimension: str | None) -> str:
@@ -387,17 +390,31 @@ def _copy_camp(camp: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _copy_death(death: Mapping[str, Any]) -> dict[str, Any]:
-    copied = {
-        "pos": list(death["pos"]),
-        "cause": str(death["cause"]),
-        "lost_items": dict(death.get("lost_items", {})),
-        "recorded_at": float(death["recorded_at"]),
-    }
+    copied = {**death, "pos": list(death["pos"]), "lost_items": dict(death["lost_items"]),
+              "recovered_items": dict(death["recovered_items"])}
     if route := death.get("mine_route"):
         copied["mine_route"] = [list(cell) for cell in route]
-    if "recovery_retry_at" in death:
-        copied["recovery_retry_at"] = death["recovery_retry_at"]
     return copied
+
+
+def corpse_loaded(pos: Point3, death_pos: Sequence[float]) -> bool:
+    # Simulation distance is horizontal; height does not unload a chunk.
+    return math.hypot(pos[0] - death_pos[0], pos[2] - death_pos[2]) <= CORPSE_LOAD_RADIUS
+
+
+def corpse_rejection(death, pos, now, max_dist):
+    if death["status"] != "pending":
+        return death["status"]
+    cause = death["cause"]
+    if cause == "fire" or any(kw in cause for kw in _UNRECOVERABLE_DEATH_CAUSE_KEYWORDS):
+        return "unrecoverable_cause"
+    if not death["lost_items"]:
+        return "no_valuable_items"
+    if now < death.get("recovery_retry_at", 0):
+        return "recovery_deferred"
+    if math.dist(pos, death["pos"]) > max_dist:
+        return "too_far"
+    return ""
 
 
 _CARDINAL_HEADINGS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -426,6 +443,48 @@ def _parse_shaft_route(value: Sequence[Any], entry: Cell) -> tuple[Cell, ...] | 
             return None
         cells.append(cell)
     return tuple(cells) if len(cells) > 1 and cells[0] == entry else None
+
+
+def _parse_death_entry(row: Any) -> dict[str, Any] | None:
+    if not isinstance(row, Mapping):
+        return None
+    cell = _parse_cell(row.get("pos"))
+    cause = row.get("cause", "")
+    items = _validate_strict_items(row.get("lost_items", {}))
+    recorded_at = _finite_float(row.get("recorded_at"))
+    loaded_s = _finite_float(row.get("loaded_s", 0))
+    death_id = row.get("id", 1)
+    status = row.get("status", "pending")
+    recovered = _validate_strict_items(row.get("recovered_items", {}))
+    if (cell is None or not isinstance(cause, str) or items is None or recorded_at is None
+            or type(death_id) is not int or death_id < 1 or recovered is None
+            or loaded_s is None or not 0 <= loaded_s <= CORPSE_DESPAWN_S
+            or status not in ("pending", "recovered", "expired")
+            or (status == "expired") != (loaded_s == CORPSE_DESPAWN_S)):
+        return None
+    lost_items = {name: count for name, count in items.items() if _is_valuable_lost_item(name)}
+    lost_pickaxe = row.get("lost_pickaxe", any(name.endswith("_pickaxe") for name in items))
+    if (type(lost_pickaxe) is not bool or any(n > lost_items.get(k, 0) for k, n in recovered.items())
+            or (status == "recovered") != (bool(lost_items) and recovered == lost_items)):
+        return None
+    entry = {"id": death_id, "pos": cell, "cause": cause.strip().lower(), "lost_items": lost_items,
+             "lost_pickaxe": lost_pickaxe, "recorded_at": recorded_at, "loaded_s": loaded_s,
+             "status": status, "recovered_items": recovered}
+    if "mine_route" in row:
+        cells = row["mine_route"]
+        route = _parse_shaft_route(cells, _parse_cell(cells[0])) if isinstance(cells, list) and cells else None
+        if route is None or route[-1] != cell:
+            return None
+        entry["mine_route"] = route
+    if "deferred_reason" in row:
+        if not isinstance(row["deferred_reason"], str):
+            return None
+        entry["deferred_reason"] = row["deferred_reason"]
+    if "recovery_retry_at" in row:
+        if (retry_at := _finite_float(row["recovery_retry_at"])) is None:
+            return None
+        entry["recovery_retry_at"] = retry_at
+    return entry
 
 
 def _parse_diamond_spine(value: Sequence[Any], bottom: Cell) -> tuple[Cell, ...] | None:
@@ -646,7 +705,8 @@ class WorldResourceMemo:
         self._shelter_work: dict[tuple[str, str | None, Cell], ShelterWork] = {}
         self._mine_shafts: dict[str, dict[str, Any]] = {}
         self._mine_shelter_exit: tuple[tuple[str, int, int], Cell, tuple[Cell, ...]] | None = None
-        self._last_deaths: dict[str, dict[str, Any]] = {}
+        self._death_ledger: dict[str, list[dict[str, Any]]] = {}
+        self._death_position: tuple[str, Point3, float] | None = None
         self._spawn_pos: dict[str, Cell] = {}
         self._respawn_beds: dict[str, dict[str, Any]] = {}
         self._visited_grid: dict[str, set[tuple[int, int]]] = {}
@@ -685,7 +745,8 @@ class WorldResourceMemo:
             self._shelter_work.clear()
             self._mine_shafts.clear()
             self._mine_shelter_exit = None
-            self._last_deaths.clear()
+            self._death_ledger.clear()
+            self._death_position = None
             self._spawn_pos.clear()
             self._respawn_beds.clear()
             self._visited_grid.clear()
@@ -2192,87 +2253,129 @@ class WorldResourceMemo:
         now: Optional[float] = None,
         mine_route: Sequence[Cell] = (),
     ) -> dict[str, Any]:
-        """记录指定维度的最近一次死亡位置、死因、掉落物品与时间戳，返回防御性副本。"""
+        """Add a death, preserving the latest eight entries in this dimension."""
         dim = _norm_dim(dimension)
-        cell = list(block_cell(pos))
-        cause_str = str(cause or "").strip().lower()
+        cell = block_cell(pos)
         items = _normalize_stored_items(lost_items or {})
         with self._lock:
             raw_time = self._clock() if now is None else now
             recorded_at = _finite_float(raw_time)
             if recorded_at is None:
                 raise ValueError(f"非法死亡时间戳: {raw_time!r}")
-            death: dict[str, Any] = {
+            ledger = self._death_ledger.setdefault(dim, [])
+            death = {
+                "id": ledger[0]["id"] + 1 if ledger else 1,
                 "pos": cell,
-                "cause": cause_str,
-                "lost_items": items,
+                "cause": str(cause or "").strip().lower(),
+                "lost_items": {name: count for name, count in items.items() if _is_valuable_lost_item(name)},
+                "lost_pickaxe": any(name.endswith("_pickaxe") for name in items),
                 "recorded_at": recorded_at,
+                "loaded_s": 0.0,
+                "status": "pending",
+                "recovered_items": {},
             }
-            if mine_route:
-                death["mine_route"] = tuple(mine_route)
-            self._last_deaths[dim] = death
+            route = tuple(map(tuple, mine_route))
+            if not route and (shaft := self._mine_shafts.get(dim)):
+                route = shaft.get("route", ())
+                spine = shaft.get("diamond_spine", ())
+                if route and spine and route[-1] == spine[0]:
+                    route = (*route, *spine[1:])
+                route = route[:route.index(cell) + 1] if cell in route[1:] else ()
+            if len(route) > 1 and route[-1] == cell:
+                death["mine_route"] = route
+            ledger.insert(0, death)
+            del ledger[_DEATH_LEDGER_LIMIT:]
+            if self._death_position is not None and self._death_position[2] < recorded_at:
+                self._death_position = None
+            self.checkpoint_revision += 1
+            card_hit("C-1102", f"死亡#{death['id']}入账 {dim} {cell}: {death['lost_items']}")
             return _copy_death(death)
 
+    def death_ledger(self, *, dimension: str = "overworld") -> tuple[dict[str, Any], ...]:
+        with self._lock:
+            return tuple(map(_copy_death, self._death_ledger.get(_norm_dim(dimension), ())))
+
     def get_last_death(self, *, dimension: str = "overworld") -> Optional[dict[str, Any]]:
-        """返回指定维度最近一次死亡记录的防御性副本，不存在时返回 `None`。"""
-        dim = _norm_dim(dimension)
         with self._lock:
-            death = self._last_deaths.get(dim)
-            return _copy_death(death) if death is not None else None
+            ledger = self._death_ledger.get(_norm_dim(dimension))
+            return _copy_death(ledger[0]) if ledger else None
 
-    def clear_last_death(self, *, dimension: str = "overworld") -> None:
-        """清除指定维度的最近死亡记录。"""
-        dim = _norm_dim(dimension)
+    def observe_death_position(self, pos, *, dimension="overworld", now=None) -> None:
+        """Count observed loaded intervals, not gaps through unload, logout or world changes."""
         with self._lock:
-            self._last_deaths.pop(dim, None)
+            previous = self._death_position
+            dim = _norm_dim(dimension)
+            if pos is None or dim not in self._death_ledger:
+                self._death_position = None
+                return
+            seen = self._clock() if now is None else now
+            here = point3(pos)
+            self._death_position = dim, here, seen
+            if previous is None or previous[0] != dim:
+                return
+            _, before, since = previous
+            for death in self._death_ledger[dim]:
+                if (death["status"] != "pending" or not corpse_loaded(here, death["pos"])
+                        or not corpse_loaded(before, death["pos"])):
+                    continue
+                elapsed = seen - since
+                if elapsed <= 0:
+                    continue
+                old = death["loaded_s"]
+                death["loaded_s"] = min(CORPSE_DESPAWN_S, old + elapsed)
+                if death["loaded_s"] >= CORPSE_DESPAWN_S:
+                    death["status"] = "expired"
+                    card_hit("C-1102", f"死亡#{death['id']}掉落累计加载300秒，已过期")
+                # Periodic saves and the final checkpoint retain timer progress without saving every sample.
+                if int(old // 10) != int(death["loaded_s"] // 10):
+                    self.checkpoint_revision += 1
 
-    def defer_corpse_recovery(self, *, dimension: str, recorded_at: float, cooldown_s: float) -> bool:
-        """只延后本次尝试对应的死亡记录；新死亡不继承旧退避。"""
-        dim = _norm_dim(dimension)
+    def corpse_status(self, dimension, death_id) -> str | None:
         with self._lock:
-            death = self._last_deaths.get(dim)
-            if death is None or death["recorded_at"] != recorded_at:
+            death = self._death(dimension, death_id)
+            return death["status"] if death else None
+
+    def _death(self, dim, death_id):
+        return next((d for d in self._death_ledger.get(_norm_dim(dim), ()) if d["id"] == death_id), None)
+
+    def defer_corpse_recovery(self, dimension, death_id, reason, *, now, cooldown_s=0) -> None:
+        with self._lock:
+            death = self._death(dimension, death_id)
+            if not death or death["status"] != "pending":
+                return
+            if cooldown_s:
+                death["recovery_retry_at"] = max(death.get("recovery_retry_at", 0), now + cooldown_s)
+            if cooldown_s or "deferred_reason" not in death:
+                death["deferred_reason"] = reason
+                self.checkpoint_revision += 1
+                card_hit("C-1102", f"死亡#{death_id}延后: {reason}")
+
+    def record_corpse_pickup(self, dimension, death_id, gained) -> bool:
+        with self._lock:
+            death = self._death(dimension, death_id)
+            if not death or death["status"] != "pending":
                 return False
-            death["recovery_retry_at"] = max(death.get("recovery_retry_at", recorded_at), self._clock() + cooldown_s)
+            recovered = death["recovered_items"]
+            counts = {name: count for name, total in death["lost_items"].items()
+                      if (count := min(gained.get(name, 0), total - recovered.get(name, 0))) > 0}
+            if not counts:
+                return False
+            for name, count in counts.items():
+                recovered[name] = recovered.get(name, 0) + count
+            if recovered == death["lost_items"]:
+                death["status"] = "recovered"
+            self.checkpoint_revision += 1
+            card_hit("C-1102", f"死亡#{death_id}捡回: {counts}")
             return True
 
     def should_attempt_corpse_recovery(
-        self,
-        cur_pos: Any,
-        *,
-        dimension: str = "overworld",
-        now: Optional[float] = None,
-        max_dist: float = 160.0,
-        max_age_s: float = 240.0,
+        self, cur_pos, *, dimension="overworld", now=None, max_dist=160.0,
     ) -> tuple[bool, str]:
-        """判断是否应当尝试可控捡尸：校验记录、死因、时效、退避、距离与高价值掉落。"""
-        dim = _norm_dim(dimension)
-        with self._lock:
-            death = self._last_deaths.get(dim)
-            if death is None:
-                return (False, "no_death_record")
-            cause = str(death.get("cause", "")).strip().lower()
-            if cause == "fire" or any(kw in cause for kw in _UNRECOVERABLE_DEATH_CAUSE_KEYWORDS):
-                return (False, "unrecoverable_cause")
-            raw_time = self._clock() if now is None else now
-            cur_time = _finite_float(raw_time)
-            if cur_time is None:
-                raise ValueError(f"非法时间戳: {raw_time!r}")
-            if not 0 <= cur_time - float(death["recorded_at"]) < float(max_age_s):
-                return (False, "expired")
-            if cur_time < death.get("recovery_retry_at", death["recorded_at"]):
-                return (False, "recovery_deferred")
-            cur_pt = point3(cur_pos)
-            death_pt = tuple(float(v) for v in death["pos"])
-            if math.dist(cur_pt, death_pt) > float(max_dist):
-                return (False, "too_far")
-            has_valuables = any(
-                count > 0 and _is_valuable_lost_item(name)
-                for name, count in death.get("lost_items", {}).items()
-            )
-            if not has_valuables:
-                return (False, "no_valuable_items")
-            return (True, "eligible")
+        death = self.get_last_death(dimension=dimension)
+        if death is None:
+            return False, "no_death_record"
+        reason = corpse_rejection(death, point3(cur_pos), self._clock() if now is None else now, max_dist)
+        return not reason, reason or "eligible"
 
     def ingest_find_blocks(
         self, response: Any, *, dimension: str = "overworld", origin: Any = None, category: Optional[str] = None,
@@ -2502,7 +2605,8 @@ class WorldResourceMemo:
                 "survey_sectors_done": {dim: sorted(ss) for dim, ss in self.survey_sectors_done.items() if ss},
                 "camps": {dim: _copy_camp(camp) for dim, camp in self._camps.items()},
                 "primary_mine_shafts": {dim: _copy_shaft(s) for dim, s in self._mine_shafts.items()},
-                "last_deaths": {dim: _copy_death(death) for dim, death in self._last_deaths.items()},
+                "death_ledger": {dim: [_copy_death(death) for death in entries]
+                                 for dim, entries in self._death_ledger.items()},
                 "spawn_positions": {dim: list(cell) for dim, cell in self._spawn_pos.items()},
                 "respawn_beds": self._respawn_beds.copy(),
                 "visited_grid": {dim: [list(c) for c in sorted(cells)] for dim, cells in self._visited_grid.items() if cells},
@@ -2835,41 +2939,29 @@ class WorldResourceMemo:
                     return False
                 new_respawn_beds[dim] = record
 
-            new_last_deaths: dict[str, dict[str, Any]] = {}
-            if "last_deaths" in data:
-                deaths_raw = data["last_deaths"]
-                if not isinstance(deaths_raw, Mapping):
+            deaths_raw = data.get("death_ledger")
+            legacy = data.get("last_deaths", {})
+            if not isinstance(legacy, Mapping):
+                return False
+            if deaths_raw is None:
+                deaths_raw = {dim: [entry] for dim, entry in legacy.items()}
+            elif legacy:
+                return False  # A checkpoint has exactly one source of death history.
+            if not isinstance(deaths_raw, Mapping):
+                return False
+            new_death_ledger: dict[str, list[dict[str, Any]]] = {}
+            for raw_dim, rows in deaths_raw.items():
+                if not isinstance(raw_dim, str) or not isinstance(rows, list) or len(rows) > _DEATH_LEDGER_LIMIT:
                     return False
-                for raw_dim, death_raw in deaths_raw.items():
-                    if not isinstance(raw_dim, str) or not isinstance(death_raw, Mapping):
+                dim = _norm_dim(raw_dim)
+                entries = []
+                for row in rows:
+                    entry = _parse_death_entry(row)
+                    if entry is None or (entries and entry["id"] >= entries[-1]["id"]):
                         return False
-                    dim = _norm_dim(raw_dim)
-                    pos_cell = _parse_cell(death_raw.get("pos"))
-                    if pos_cell is None:
-                        return False
-                    cause_raw = death_raw.get("cause", "")
-                    if not isinstance(cause_raw, str):
-                        return False
-                    lost_items = _validate_strict_items(death_raw.get("lost_items", {}))
-                    if lost_items is None:
-                        return False
-                    recorded_at = _finite_float(death_raw.get("recorded_at"))
-                    if recorded_at is None:
-                        return False
-                    new_last_deaths[dim] = {
-                        "pos": list(pos_cell),
-                        "cause": cause_raw.strip().lower(),
-                        "lost_items": lost_items,
-                        "recorded_at": recorded_at,
-                    }
-                    if "mine_route" in death_raw:
-                        raw_route = death_raw["mine_route"]
-                        if not isinstance(raw_route, list) or not raw_route:
-                            return False
-                        route = _parse_shaft_route(raw_route, _parse_cell(raw_route[0]))
-                        if route is None or route[-1] != pos_cell:
-                            return False
-                        new_last_deaths[dim]["mine_route"] = route
+                    entries.append(entry)
+                if entries:
+                    new_death_ledger[dim] = entries
 
             new_mine_shafts: dict[str, dict[str, Any]] = {}
             if "primary_mine_shafts" in data:
@@ -3073,7 +3165,8 @@ class WorldResourceMemo:
                 self._shelter_work.clear()
                 self._mine_shafts = new_mine_shafts
                 self._mine_shelter_exit = None
-                self._last_deaths = new_last_deaths
+                self._death_ledger = new_death_ledger
+                self._death_position = None
                 self._spawn_pos = new_spawn_pos
                 self._respawn_beds = new_respawn_beds
                 self._visited_grid = new_visited_grid
@@ -3095,6 +3188,16 @@ class WorldResourceMemo:
 _STATE_MEMOS: weakref.WeakKeyDictionary[Any, WorldResourceMemo] = weakref.WeakKeyDictionary()
 _DEFAULT_MEMO = WorldResourceMemo()
 _MEMO_LOCK = threading.RLock()
+
+def observe_death_status(state, pos, *, dimension, reset, now) -> None:
+    """Observe live positions without creating a memo for unrelated State users."""
+    with _MEMO_LOCK:
+        memo = _STATE_MEMOS.get(state)
+    if memo is not None:
+        if reset:
+            memo.observe_death_position(None)
+        memo.observe_death_position(pos, dimension=dimension, now=now)
+
 
 
 def memo_for(state: Any) -> WorldResourceMemo:

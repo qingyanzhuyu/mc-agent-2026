@@ -528,20 +528,20 @@ class ControlledCorpseRecoveryPolicyTests(unittest.TestCase):
         self.now = [1000.0]
         self.memo = WorldResourceMemo(clock=lambda: self.now[0])
 
-    def test_no_death_record_and_clear_last_death(self):
+    def test_recovered_death_is_not_eligible_but_remains_in_its_dimension(self):
         ok, reason = self.memo.should_attempt_corpse_recovery([0.0, 64.0, 0.0])
         self.assertFalse(ok)
         self.assertEqual(reason, "no_death_record")
 
-        self.memo.record_death([10, 64, 0], cause="zombie", lost_items={"iron_pickaxe": 1})
+        death = self.memo.record_death([10, 64, 0], cause="zombie", lost_items={"iron_pickaxe": 1})
         self.memo.record_death([10, 64, 0], cause="zombie", lost_items={"iron_pickaxe": 1}, dimension="the_nether")
-        self.memo.clear_last_death(dimension="overworld")
+        self.memo.record_corpse_pickup("overworld", death["id"], {"iron_pickaxe": 1})
 
-        self.assertIsNone(self.memo.get_last_death(dimension="overworld"))
+        self.assertEqual(self.memo.get_last_death(dimension="overworld")["status"], "recovered")
         self.assertIsNotNone(self.memo.get_last_death(dimension="the_nether"))
         ok2, reason2 = self.memo.should_attempt_corpse_recovery([0.0, 64.0, 0.0], dimension="overworld")
         self.assertFalse(ok2)
-        self.assertEqual(reason2, "no_death_record")
+        self.assertEqual(reason2, "recovered")
 
     def test_unrecoverable_causes_rejected(self):
         for cause in ("lava", "void", "out_of_world", "fell_out_of_world", "in_fire", "on_fire", "magma", "fire"):
@@ -551,7 +551,7 @@ class ControlledCorpseRecoveryPolicyTests(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertEqual(reason, "unrecoverable_cause")
 
-    def test_distance_and_age_boundaries(self):
+    def test_immediate_distance_and_loaded_time_boundaries(self):
         self.memo.record_death([160, 64, 0], cause="fall", lost_items={"diamond": 1}, now=1000.0)
         self.assertEqual(
             self.memo.should_attempt_corpse_recovery([-0.1, 64.0, 0.0], now=1010.0), (False, "too_far"),
@@ -559,11 +559,14 @@ class ControlledCorpseRecoveryPolicyTests(unittest.TestCase):
         self.assertEqual(
             self.memo.should_attempt_corpse_recovery([0.0, 64.0, 0.0], now=1010.0), (True, "eligible"),
         )
+        self.memo.observe_death_position([50.0, 64.0, 0.0], now=1000.0)
+        self.memo.observe_death_position([50.0, 64.0, 0.0], now=1299.99)
         self.assertEqual(
-            self.memo.should_attempt_corpse_recovery([50.0, 64.0, 0.0], now=1239.99), (True, "eligible"),
+            self.memo.should_attempt_corpse_recovery([50.0, 64.0, 0.0], now=1299.99), (True, "eligible"),
         )
+        self.memo.observe_death_position([50.0, 64.0, 0.0], now=1300.0)
         self.assertEqual(
-            self.memo.should_attempt_corpse_recovery([50.0, 64.0, 0.0], now=1240.0), (False, "expired"),
+            self.memo.should_attempt_corpse_recovery([50.0, 64.0, 0.0], now=1300.0), (False, "expired"),
         )
 
     def test_low_value_rejected_and_high_value_eligible(self):
@@ -1859,7 +1862,7 @@ class ManageCampChestSkillTests(unittest.TestCase):
         next_skill = planner.select(state, []).skill
         self.assertEqual((next_skill.name, next_skill.args), ("craft_diamond_gear", {"item": "diamond_boots"}))
 
-    def test_recover_corpse_collects_drops_clears_death_and_rejects_lava(self):
+    def test_recover_corpse_collects_drops_closes_entry_and_rejects_lava(self):
         drops = [
             {"id": 101, "type": "item", "name": "item", "item": "iron_pickaxe", "count": 1, "pos": [10.5, 64.0, 0.5]},
             {"id": 102, "type": "item", "name": "item", "item": "diamondx2", "pos": [14.5, 64.0, 0.5]},
@@ -1881,7 +1884,8 @@ class ManageCampChestSkillTests(unittest.TestCase):
         self.assertCountEqual(steps[-1]["result"]["recovered"], ["iron_pickaxe", "diamond"])
         self.assertEqual(state.count("iron_pickaxe"), 1)
         self.assertEqual(state.count("diamond"), 2)
-        self.assertIsNone(memo.get_last_death())
+        self.assertEqual(memo.get_last_death()["status"], "recovered")
+        self.assertEqual(memo.get_last_death()["recovered_items"], {"iron_pickaxe": 1, "diamond": 2})
         self.assertEqual(skill.verify_done(state), "")
 
         # 岩浆死因直接抛 Replan 拒绝捡尸
