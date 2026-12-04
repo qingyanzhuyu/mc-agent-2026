@@ -30,7 +30,7 @@ from mcagent.skills.iron import (
 )
 from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.iron_lava import FillLavaBucket
-from mcagent.skills.iron_trip import MIN_EXIT_USES
+from mcagent.skills.iron_trip import MIN_EXIT_USES, SURFACE_RETRY_Y
 from mcagent.skills.landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
 from mcagent.skills.mine_return import MINE_TRAILS, record_mine_trail, return_to_surface_from_mine
 from mcagent.skills.mine_shaft import (
@@ -598,6 +598,32 @@ class MineStairRetreatTests(unittest.TestCase):
         self.assertEqual(blocked.exception.missing_predicate, "exposed_iron")
         self.assertEqual(retreat_ranges, [0.4])
         self.assertEqual(block_cell(state.pos), (0, 41, 0))
+
+    def test_prospect_backtracks_to_thin_snow_at_surface_threshold(self):
+        y = SURFACE_RETRY_Y
+        start, lower = (0, y, 0), (0, y - 1, 1)
+        world = IronWorld(blocks={
+            start: "snow", (0, y - 1, 0): "stone", (0, y - 2, 1): "stone", lower: "stone",
+        })
+        world.st["pos"] = [0.5, float(y), 0.5]
+        ex, state = world.session()
+        get_block = world.get_block
+
+        def get_snow_layers(pos):
+            block = get_block(pos)
+            if block["name"] == "snow":
+                block["properties"] = {"layers": "1"}
+            return block
+
+        with patch.object(world, "get_block", get_snow_layers):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(SmeltIron()._prospect(ex, state, _OreExclusions(), in_reach_only=False), ex)
+
+        self.assertEqual(blocked.exception.missing_predicate, "exposed_iron")
+        moves = [block_cell(args["pos"]) for op, args in world.calls if op == "move_to"]
+        self.assertEqual(moves, [lower, start])
+        self.assertEqual(block_cell(state.pos), start)
+        self.assertEqual(world.blocks[start], "snow")
 
     def test_long_prospect_rejoins_stair_after_restock_before_mining(self):
         previous, origin, next_step = (0, 42, 0), (1, 41, 0), (2, 40, 0)

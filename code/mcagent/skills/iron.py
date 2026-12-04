@@ -4316,8 +4316,13 @@ class SmeltIron(Skill):
                         remember_trail()
                         # §4.1: range=1 可在邻格停步，这里必须落回上一阶的脚格。
                         card_hit("C-537", "探铁受阻，改用精确移动回退到上一阶")
-                        status = yield from move_local(ex, state, prev, rng=0.4, require_move=True)
                         previous_cell = block_cell(prev)
+                        allow_surface_snow = previous_cell[1] >= SURFACE_RETRY_Y
+                        if allow_surface_snow:
+                            card_hit("C-1034", "探铁回退至地表高度的上一阶时启用薄雪落脚复核")
+                        status = yield from move_local(
+                            ex, state, prev, rng=0.4, require_move=True, allow_surface_snow=allow_surface_snow,
+                        )
                         if block_cell(status.get("pos") or state.pos) != previous_cell:
                             raise Replan("未确认退到上一阶，保留原阶梯轨迹供退出")
                         if has_water and blocked_heading is not None:
