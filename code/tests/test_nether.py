@@ -1314,6 +1314,103 @@ class ObsidianTests(unittest.TestCase):
                 self.assertEqual(world.get_block(lava)["name"], "air")
                 world.assert_exhausted()
 
+    def test_deep_surface_cast_keeps_water_through_dig_and_only_picks_up_on_solid_floor(self):
+        lava, floor_lava, roof, water = (3, 62, 0), (3, 61, 0), (3, 63, 0), (2, 63, 0)
+        for roof_wet, floor_cools in ((True, True), (True, False), (False, False)):
+            with self.subTest(roof_wet=roof_wet, floor_cools=floor_cools):
+                world = NetherWorld(items={_PICK: 1, "bucket": 1, "water_bucket": 1}, observed=(lava,))
+                world.blocks = {
+                    (0, 62, 0): "stone", (1, 62, 0): "stone", (2, 62, 0): "stone",
+                    lava: "lava", floor_lava: "lava",
+                }
+                world.st["pos"] = [0.5, 63, 0.5]
+                world.properties.update({lava: {"level": 0}, floor_lava: {"level": 0}})
+                self.script_cast(world, lava, water=water, side_flow=roof if roof_wet else None)
+
+                def break_above_lava(w, *, pos, collect, **kwargs):
+                    self.assertEqual(tuple(pos), lava)
+                    self.assertFalse(collect, "不许让挖掘端点自动下到尚未验证的池底拾取")
+                    self.assertEqual(w.get_block(water)["name"], "water")
+                    result = _dig(w, pos=pos, collect=collect, **kwargs)
+                    if floor_cools:
+                        w.blocks[floor_lava] = "obsidian"
+                        del w.properties[floor_lava]
+                    return result
+
+                def walk(w, *, pos, **kwargs):
+                    if tuple(map(floor, pos)) == lava:
+                        self.assertEqual(w.get_block(floor_lava)["name"], "obsidian")
+                        self.assertEqual(w.get_block(roof)["name"], "air")
+                        w.items["obsidian"] = 1
+                    return _move(w, pos=pos, **kwargs)
+
+                if roof_wet:
+                    world.queue("equip", _equip)
+                    world.queue("dig", break_above_lava)
+                if floor_cools:
+                    world.queue("get_entities", {"entities": [
+                        {"id": 9, "type": "item", "item": "obsidian", "pos": [3.5, 62.1, 0.5]},
+                    ]})
+                    world.queue("move_to", walk, walk, walk, walk, walk, walk)
+                ex, state = world.session()
+                with patch("mcagent.skills.nether_mining.time.sleep"):
+                    if floor_cools:
+                        drive(MineObsidian(), ex, state)
+                    else:
+                        with self.assertRaises(EnvBlocked):
+                            drive(MineObsidian(), ex, state)
+                        self.assertNotIn("move_to", ex.acts)
+                self.assertEqual(state.count("obsidian"), int(floor_cools))
+                self.assertEqual(state.count("water_bucket"), 1)
+                self.assertEqual(world.get_block(lava)["name"], "air" if roof_wet else "obsidian")
+                world.assert_exhausted()
+
+    def test_solid_floor_cast_has_priority_over_a_nearer_deep_source(self):
+        deep, shallow = (2, 63, 0), (3, 63, 1)
+        world = NetherWorld(
+            items={_PICK: 1, "bucket": 1, "water_bucket": 1}, observed=(deep, shallow),
+            extra={deep: "lava", (2, 62, 0): "lava", shallow: "lava", (3, 62, 1): "stone"},
+        )
+        world.properties.update({p: {"level": 0} for p in (deep, shallow, (2, 62, 0))})
+        self.script_cast(world, shallow)
+        world.queue("equip", _equip)
+        world.queue("dig", _dig)
+        _, _, state = self.run_skill(world)
+        self.assertEqual(state.count("obsidian"), 1)
+        self.assertEqual(world.get_block(deep)["name"], "lava")
+        world.assert_exhausted()
+
+    def test_cast_waits_for_dry_landing_after_the_downhill_step(self):
+        lava, ledge, water = (3, 62, 0), (1, 63, 0), (3, 63, 1)
+        world = NetherWorld(items={_PICK: 1, "bucket": 1, "water_bucket": 1}, observed=(lava,))
+        world.blocks = {
+            (0, 63, 0): "stone", (1, 62, 0): "stone", (3, 61, 0): "stone",
+            (3, 62, 1): "stone", lava: "lava",
+        }
+        world.properties[lava] = {"level": 0}
+
+        pending = []
+        status = world.status
+
+        def read_status():
+            return pending.pop(0) if pending else status()
+
+        def arrive_midair(w, **kwargs):
+            receipt = _move(w, **kwargs)
+            above_ledge = {**w.st, "on_ground": False, "pos": [1.5, 64.01, 0.5]}
+            pending.extend((above_ledge, above_ledge))
+            return receipt
+
+        world.queue("move_to", arrive_midair)
+        self.script_cast(world, lava, water=water)
+        world.queue("equip", _equip)
+        world.queue("dig", _dig)
+        with patch.object(world, "status", side_effect=read_status):
+            steps, _, state = self.run_skill(world)
+        self.assertEqual(tuple(steps[0]["pos"]), ledge)
+        self.assertEqual(state.count("obsidian"), 1)
+        world.assert_exhausted()
+
     def test_cast_reaches_lava_from_three_above_or_one_below_via_a_dry_ledge(self):
         for lava, water, ledge in (
             ((2, 61, 0), (2, 62, 1), (1, 63, 0)),
