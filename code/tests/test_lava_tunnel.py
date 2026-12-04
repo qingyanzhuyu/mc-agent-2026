@@ -14,23 +14,25 @@ from mcagent.skills.world_memo import memo_for
 
 
 class Cave(ScriptedWorld):
-    def __init__(self, blocks, source=None, **items):
+    def __init__(self, blocks, source=None, *, other_sources=(), **items):
         super().__init__(pos=(0.5, -30, 0.5), blocks={**blocks, (0, -28, 0): "stone"}, items=items)
         self.st.update(dimension="overworld", is_day=True)
         self.held = None
         self.source = source
-        if source is not None:
-            self.blocks[source] = "lava"
+        self.sources = (*other_sources, source) if source is not None else other_sources
+        for cell in self.sources:
+            self.blocks[cell] = "lava"
 
     def get_block(self, pos):
         block = super().get_block(pos)
-        if (tuple(pos) == self.source and block["name"] == "lava") or block["name"] == "water":
+        if (tuple(pos) in self.sources and block["name"] == "lava") or block["name"] == "water":
             block["properties"] = {"level": "0"}
         return block
 
     def find_blocks(self, types=None, **_):
-        if self.source is not None and types and "lava" in types and self.blocks.get(self.source) == "lava":
-            return {"blocks": [{"pos": self.source, **self.get_block(self.source)}]}
+        if types and "lava" in types:
+            return {"blocks": [{"pos": cell, **self.get_block(cell)} for cell in self.sources
+                               if self.blocks.get(cell) == "lava"]}
         return {"blocks": []}
 
     def inventory(self, timeout=10):
@@ -159,10 +161,11 @@ class UndergroundLavaTests(unittest.TestCase):
         self.assertEqual(world.blocks[9, 77, 0], "short_grass")
         world.assert_exhausted()
 
-    def test_high_landmark_uses_dry_lower_slope_before_cutting(self):
+    def test_high_landmark_uses_ten_block_fallback_when_no_lower_slope(self):
         source = (14, 84, 0)
         terrain = {(x, max(84, 96 - x) - 1, 0): "stone" for x in range(15)}
         terrain.update({(x, 96 - x, 0): "stone" for x in range(3, 13)})
+        terrain[3, 94, 0] = "stone"  # Block the dry path along the tops of the cut columns.
         terrain[14, 88, 0] = "stone"
         world = Cave(terrain, source, bucket=1, iron_pickaxe=1)
         world.st["pos"] = [0.5, 96, 0.5]
@@ -176,9 +179,53 @@ class UndergroundLavaTests(unittest.TestCase):
 
         self.assertEqual(state.count("lava_bucket"), 1)
         work = [(op, block_cell(q["pos"])) for op, q in world.calls if op in ("dig", "move_to")]
-        self.assertEqual(work[:3], [("move_to", (1, 95, 0)), ("move_to", (2, 94, 0)), ("dig", (3, 93, 0))])
+        self.assertEqual(work[:3], [("move_to", (1, 95, 0)), ("move_to", (2, 94, 0)), ("dig", (3, 94, 0))])
         self.assertEqual(world.blocks[14, 88, 0], "stone")
         self.assertFalse(memo_for(state).is_blocked(source, category="landmark"))
+        world.assert_exhausted()
+
+    def test_low_slope_uses_nearer_observed_source_instead_of_blocked_anchor(self):
+        source, anchor = (14, 84, 0), (14, 84, 3)
+        # The anchor is nearer at the summit, but the dry slope lands on the other side.
+        terrain = {(x, max(84, 93 - x) - 1, 0): "stone" for x in range(13)}
+        terrain.update({(0, 92 + z, z): "stone" for z in range(1, 4)})
+        terrain.update({(14, 88, 0): "stone", (14, 88, 3): "stone", (14, 84, 2): "water"})
+        world = Cave(terrain, source, other_sources=(anchor,), bucket=1, iron_pickaxe=1)
+        world.st["pos"] = [0.5, 96, 3.5]
+        world.expect_fill()
+        ex, state = world.session()
+        memo_for(state).record_landmark("surface_lava", anchor)
+
+        with patch("mcagent.skills.iron_lava.walk_to_landmark_anchor", return_value=iter(())):
+            drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        self.assertEqual(block_cell(state.pos), (12, 84, 0))
+        self.assertEqual(world.blocks[anchor], "lava")
+        self.assertNotIn("dig", ex.acts)
+        world.assert_exhausted()
+
+    def test_walks_from_ten_blocks_above_to_seven_before_cutting(self):
+        source = (9, 84, 3)
+        terrain = {(0, 93 - z, z): "stone" for z in range(4)}
+        # The direct route needs a cut even though the dry side slope reaches a lower start.
+        terrain.update({(1, y, 0): "stone" for y in range(92, 96)})
+        for x in range(1, 8):
+            terrain.update({(x, y, 3): "stone" for y in range(90 - x, 94 - x)})
+        terrain[9, 88, 3] = "stone"
+        world = Cave(terrain, source, bucket=1, iron_pickaxe=1)
+        world.st["pos"] = [0.5, 94, 0.5]
+        world.expect_fill()
+        ex, state = world.session()
+
+        drive(FillLavaBucket(), ex, state)
+
+        self.assertEqual(state.count("lava_bucket"), 1)
+        work = [(op, block_cell(q["pos"])) for op, q in world.calls if op in ("dig", "move_to")]
+        self.assertEqual(work[:4], [
+            ("move_to", (0, 93, 1)), ("move_to", (0, 92, 2)), ("move_to", (0, 91, 3)), ("dig", (1, 92, 3)),
+        ])
+        self.assertEqual(ex.acts.count("dig"), 21)
         world.assert_exhausted()
 
     def test_landmark_with_no_safe_descent_cools_pool_not_observations(self):

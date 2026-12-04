@@ -46,6 +46,7 @@ _MIN_LAVA_ASCENT_Y = 24
 _LIMIT = 32
 _MAX_ROUTE = 8
 _MAX_BANK_DROP = 4
+_PREFERRED_TUNNEL_DROP = 7  # Three digs per descending column leaves room in the 24-dig budget.
 _MAX_SLOPE_STEPS = 12
 _MAX_SLOPE_PROBES = 64
 _ROUTE_COOLDOWN_S = 300.0
@@ -778,19 +779,22 @@ def _covered_lava_source(ex, source):
 
 
 def _covered_lava_slope(ex, start, source):
-    """Find one short dry descent into tunnel range; never dig from the summit."""
+    """Prefer a dry start that leaves dig budget; keep the first in-range fallback."""
     parents = {start: None}
     pending = [(start[1], 0, start)]
+    target = None
     for _ in range(_MAX_SLOPE_PROBES):
         if not pending:
             break
         y, depth, here = heappop(pending)
         if lava_tunnel_range(here, source):
-            route = []
-            while here != start:
-                route.append(here)
-                here = parents[here]
-            return route[::-1]
+            if abs(y - source[1]) <= _PREFERRED_TUNNEL_DROP:
+                if target is not None:
+                    card_hit("C-1200", "找到高差至多 7 格的干燥坡点，跳过高差 8–10 格的开挖点")
+                target = here
+                break
+            if target is None:
+                target = here
         if depth == _MAX_SLOPE_STEPS:
             continue
         x, _, z = here
@@ -804,12 +808,15 @@ def _covered_lava_slope(ex, start, source):
             if _step_clear(ex, here, step, snapshot):
                 parents[step] = here
                 heappush(pending, (step[1], depth + 1, step))
-    return []
+    route = []
+    while target is not None and target != start:
+        route.append(target)
+        target = parents[target]
+    return route[::-1]
 
 
 def _start_covered_lava_from_slope(ex, state, status, start, anchor):
-    x, y, z = anchor
-    if start[1] <= y or lava_tunnel_range((x, start[1], z), anchor) or not _covered_lava_source(ex, anchor):
+    if start[1] - anchor[1] <= _PREFERRED_TUNNEL_DROP or not _covered_lava_source(ex, anchor):
         return False
     scope, epoch, health = state.world_scope(), ex._preempt_epoch, status.get("health", 20)
 
@@ -823,7 +830,7 @@ def _start_covered_lava_from_slope(ex, state, status, start, anchor):
         return False
     yield from _move_down_bank(ex, state, start, route, guard=guard)
     card_hit("C-1131", "到达有顶岩浆下探限额内的干燥低坡")
-    return _covered_lava_source(ex, anchor)
+    return True
 
 
 def _fill_covered_lava(ex, state, status, start, sources, *, anchor=None):
@@ -834,13 +841,22 @@ def _fill_covered_lava(ex, state, status, start, sources, *, anchor=None):
         return False
     covered = [source for source in sources if start[1] - source[1] > _MAX_BANK_DROP
                and lava_tunnel_range(start, source) and _covered_lava_source(ex, source)]
-    if (not covered and anchor is not None
-            and (yield from _start_covered_lava_from_slope(ex, state, status, start, anchor))):
+    covered.sort(key=lambda cell: eye_to_block_dist(status, cell))
+    slope_source = covered[0] if covered else anchor
+    if (slope_source is not None
+            and (yield from _start_covered_lava_from_slope(ex, state, status, start, slope_source))):
         status = state.st
-        covered = [anchor]
+        slope_start = block_cell(status["pos"])
+        covered = [source for source in sources
+                   if lava_tunnel_range(slope_start, source) and _covered_lava_source(ex, source)]
+        covered.sort(key=lambda cell: eye_to_block_dist(status, cell))
+        if covered and covered[0] != slope_source:
+            card_hit("C-1200", "下坡后按新站位复核源格，优先下探更近的岩浆源")
+        if (slope_source not in sources and lava_tunnel_range(slope_start, slope_source)
+                and _covered_lava_source(ex, slope_source)):
+            covered.append(slope_source)
     if not covered:
         return False
-    covered.sort(key=lambda cell: eye_to_block_dist(status, cell))
     card_hit("C-1131", "现场见到浅层有顶岩浆源，复用限额下探巷道而非地表取浆")
     return (yield from _fill_underground(ex, state, covered, covered_only=True))
 
