@@ -411,6 +411,11 @@ def ensure_craft_slot(
             if target_slots > 1:
                 card_hit("C-754", "尝试预留两格时空槽未净增，停止原地清槽")
             return None
+        if food is None and aggressive:
+            from .declutter import SURPLUS_MASONRY
+
+            if name in SURPLUS_MASONRY:
+                card_hit("C-1120", f"合成 {item} 前清理富余砌块 {name} 后确认腾格")
         slots = new_slots
         if slots < target_slots and isinstance(reported := result.get("inventory"), dict):
             recent.update(_craft_junk_pickups(inv, reported))

@@ -48,6 +48,8 @@ _AGGRESSIVE_KEEP = {**_KEEP, **dict.fromkeys(_KEEP_FOUR, 0),
                     "sand": 16, "gravel": 8, "flint": 4}
 _POST_IRON_RAW_COPPER_KEEP = 16
 _BRIDGE_STONE = ("cobblestone", "cobbled_deepslate")
+# Ordinary masonry is replaceable, but not part of the working scaffold stock.
+SURPLUS_MASONRY = ("stone_bricks", "deepslate_bricks")
 _PLAIN_FIELDS = frozenset({"name", "count", "slot"})
 PRESSURE_SLOTS = 2
 _TARGET_SLOTS = 4
@@ -135,13 +137,14 @@ def select_junk(
     reserved = reserved_item_counts(state, reservations)
     quotas = _AGGRESSIVE_KEEP if aggressive else _KEEP
     inv = state.inventory
+    masonry = SURPLUS_MASONRY if aggressive and inv.get("empty_slots") == 0 else ()
     totals: dict[str, int] = {}
     protected = set()
     for stack in inv.get("items") or ():
         if not isinstance(stack, Mapping):
             continue
         item = bare(stack.get("name"))
-        if item not in quotas and item not in _BRIDGE_STONE:
+        if item not in quotas and item not in _BRIDGE_STONE and item not in masonry:
             continue
         count = stack.get("count")
         if stack.keys() <= _PLAIN_FIELDS and type(count) is int and count > 0:
@@ -174,6 +177,10 @@ def select_junk(
         keep -= retained
         if qty > retained:
             plan.append((item, qty - retained))
+    if keep == 0:  # Keep the entire emergency scaffold quota in unreserved working blocks.
+        for item in masonry:
+            if (qty := free.get(item, 0)) > 0:
+                plan.append((item, qty))
     # Prefer clearing whole item names over partial drops which may not free a slot.
     plan.sort(key=lambda row: (row[1] != totals[row[0]], row[1]))
     return plan
@@ -431,13 +438,16 @@ def drop_junk_in_place(
 
             if has_outgrown_copper(state):
                 card_hit("C-832", f"铁后清包确认丢弃富余粗铜 {count} 个，剩余 {remaining} 个")
+        new_slots = empty_slot_count(state)
         if aggressive:
+            if item in SURPLUS_MASONRY and slots == 0 and new_slots is not None and new_slots > 0:
+                card_hit("C-1120", f"满包清理富余砌块 {item} 后确认腾格")
             card_hit("C-837", f"按紧急配额清包，已丢弃 {item}")
             if item in ("sand", "gravel", "flint"):
                 card_hit("C-926", f"按降低后的紧急配额丢弃 {count} 个 {item}")
         elif item in _MINING_BYPRODUCT_KEEP:
             card_hit("C-837", f"按新增矿副产物配额清包，已丢弃多余 {item}")
-        slots = empty_slot_count(state)
+        slots = new_slots
 
 
 @register

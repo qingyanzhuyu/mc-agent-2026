@@ -707,7 +707,12 @@ def _environment_position(status: dict) -> Optional[_ChunkPosition]:
 def _local_environment_observation(error: EnvBlocked, state: State, status: dict) -> Any:
     wake_on = error.wake_on
     if wake_on == "inventory_changed":
-        return None if state.inventory_dirty else _inv_fingerprint(state.inventory)
+        if state.inventory_dirty:
+            return None
+        stock = _inv_fingerprint(state.inventory)
+        if error.missing_predicate == "craft_output_slot":
+            return state.inventory.get("empty_slots"), stock
+        return stock
     if wake_on in (
         "wheat_seed_search_ready", "shelter_hard_face", "dry_ground", "health_or_clear_area", "shelter_resume_ready",
     ):

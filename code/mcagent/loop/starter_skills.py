@@ -24,7 +24,7 @@ from ..client import ApiError, Client
 from ..runtime import EnvBlocked, Replan, has_equipped_armor
 from ..skills import escape, nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, _STONE_DROPS, batch_dig_and_collect
-from ..skills.base import REQUIRED, Param, Skill, failure, rec
+from ..skills.base import REQUIRED, CraftSlotUnavailable, Param, Skill, failure, rec
 from ..skills.camp_plan import empty_slot_count, full_without_pickup_stack
 from ..skills.copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
 from ..skills.declutter import DropUnconfirmed, drop_junk_in_place
@@ -4713,8 +4713,16 @@ class CraftGear(Skill):
             yield from craft_recipe(ex, state, "stick", goal_qty=state.count("stick") + 1)
             return
         if target == "crafting_table":
-            yield from _prepare_recipe_planks(ex, state, _GEAR_NEEDS[target][0], target, check_safety=check_safety)
-            yield from _craft_with_space(ex, state, target, check_safety=check_safety)
+            try:
+                yield from _prepare_recipe_planks(ex, state, _GEAR_NEEDS[target][0], target, check_safety=check_safety)
+                yield from _craft_with_space(ex, state, target, check_safety=check_safety)
+            except CraftSlotUnavailable as exc:
+                card_hit("C-1120", "无安全合成空槽，挂起随身工作台直至背包变化")
+                raise EnvBlocked(
+                    "背包已满，无法安全腾出工作台或备板的产物槽，等待背包变化",
+                    missing_predicate="craft_output_slot", searched_volume="当前背包及安全腾格选项",
+                    wake_on="inventory_changed",
+                ) from exc
             return
         p_need, s_need, c_need = _GEAR_NEEDS[target]
         dim = _dim_of(st)
