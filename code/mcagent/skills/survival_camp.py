@@ -59,6 +59,7 @@ _BED_CRAFT_HURT_UNTIL: WeakKeyDictionary[State, float] = WeakKeyDictionary()
 _BOUND_BED_RETRY_S = 30.0
 _BOUND_BED_RETRY: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
 _BED_TO_RECLAIM: WeakKeyDictionary[State, tuple[tuple[str, int, int], tuple[int, int, int], str]] = WeakKeyDictionary()
+_SLEEP_SKIP_BACKOFF: WeakKeyDictionary[State, str | None] = WeakKeyDictionary()
 _VILLAGE_BED_RADIUS = 16
 _VILLAGE_BED_TAG = "village_bed"
 _BED_FACING = {"east": (1, 0), "west": (-1, 0), "south": (0, 1), "north": (0, -1)}
@@ -196,6 +197,20 @@ def _can_sleep_now(status):
     return (not status["is_day"]) if isinstance(status.get("is_day"), bool) else None
 
 
+def defer_sleep_skip(state, status):
+    _SLEEP_SKIP_BACKOFF[state] = status.get("server")
+
+
+def sleep_skip_deferred(state, status):
+    if (state not in _SLEEP_SKIP_BACKOFF or _SLEEP_SKIP_BACKOFF[state] != status.get("server")
+            or bare(status.get("dimension")) != "overworld"):
+        return False
+    if status.get("ready") is True and _can_sleep_now(status) is False:
+        _SLEEP_SKIP_BACKOFF.pop(state, None)
+        return False
+    return True
+
+
 _DAYTIME_DENIAL = re.compile(r"白天|\b(?:not night|can only sleep at night)\b", re.IGNORECASE)
 
 
@@ -213,6 +228,8 @@ def _sleep_window(status, state=None, *, travelling=False):
         raise Replan("世界加载尚未就绪或角色未存活（not_ready），请等 ready=true 后再睡")
     if bare(status.get("dimension")) != "overworld":
         raise Replan("只有确认在主世界才能点床睡觉，请先返回主世界")
+    if state is not None and sleep_skip_deferred(state, status):
+        raise Replan("本夜跳夜超时，暂缓再次入睡")
     can_sleep = _can_sleep_now(status)
     if can_sleep is False and not travelling:
         if status.get("is_day") is False:
@@ -983,7 +1000,11 @@ class SleepInBed(Skill):
         status = state.snapshot()
         if not (status.get("ready") is True and bare(status.get("dimension")) == "overworld"):
             return "缺少已就绪的主世界状态"
-        if status.get("is_sleeping") is True or bed_reclaim_ready(state, status):
+        if bed_reclaim_ready(state, status):
+            return ""
+        if sleep_skip_deferred(state, status):
+            return "本夜跳夜超时，暂缓再次入睡"
+        if status.get("is_sleeping") is True:
             return ""
         retry = _BOUND_BED_RETRY.get(state)
         if retry is not None and retry[0] == state.world_scope() and monotonic() < retry[1]:
@@ -1006,8 +1027,9 @@ class SleepInBed(Skill):
         st = state.snapshot()
         if self.args["reclaim"]:
             return bed_reclaim_ready(state, st)
-        return (st.get("is_sleeping") is True or _can_sleep_now(st) is True
-                or dusk_bed_target(state, st) is not None)
+        return not sleep_skip_deferred(state, st) and (
+            st.get("is_sleeping") is True or _can_sleep_now(st) is True or dusk_bed_target(state, st) is not None
+        )
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:

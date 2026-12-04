@@ -9,11 +9,12 @@ from ..runtime import EnvBlocked, Replan, State
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.observations import CachedTerrain, observe_block
 from ..skills.sightline import STATION_EYE_REACH, Point3, block_center, can_reach_block, feet_pos
+from ..skills.sleep_safety import WakeTimedOutSleeper
 from ..skills.spawn_bed import BindSpawnBed
 from ..skills.survival_camp import (
     BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BEDS, _can_sleep_now, _held_bed, _nearby_known_bed, _sleep_window,
-    bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, dusk_bed_target, has_existing_bed,
-    nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance,
+    bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, defer_sleep_skip, dusk_bed_target, has_existing_bed,
+    nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance, sleep_skip_deferred,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
 from ..skills.voxel_cache import voxel_cache_for
@@ -36,6 +37,8 @@ class _SleepEpisode:
     bed: Point3 | None = None
     confirmed: bool = False
     rejected: str = ""
+    timed_out: bool = False
+    wake_pending: bool = False
 
 
 class SleepWait:
@@ -50,6 +53,7 @@ class SleepWait:
         return state, state.world_scope(), state.connection_epoch
 
     def observe(self, state, st):
+        sleep_skip_deferred(state, st)  # Clear the same-night backoff on a confirmed closed window.
         if st.get("is_sleeping") is not True:
             self._episode = None
             return
@@ -62,8 +66,6 @@ class SleepWait:
             return
         if scope[1][0] != "overworld" or _can_sleep_now(st) is not True:
             episode.rejected = "不在主世界睡眠时段"
-        elif now - episode.started_at >= _MAX_SLEEP_WAIT_S:
-            episode.rejected = "连续睡眠标志已达 20 秒"
         else:
             try:
                 pos = feet_pos(st)
@@ -110,22 +112,39 @@ class SleepWait:
         episode = self._episode
         if episode is None or st.get("is_sleeping") is not True:
             return False
+        state = episode.scope[0]
+        if self._clock() - episode.started_at >= _MAX_SLEEP_WAIT_S:
+            if not episode.timed_out:
+                episode.timed_out = True
+                if (self._live_sleep_window(st, episode)
+                        and (episode.confirmed or state.has_live_sleep_event())):
+                    defer_sleep_skip(state, st)
+                    episode.wake_pending = True
+                    card_hit("C-1061", "确认入睡满 20 秒未跳夜，结束等待并暂停本夜重睡")
+            return False
         if not episode.rejected and not episode.confirmed:
             if episode.bed is None:
                 episode.bed = self._find_bed(client)
             if episode.bed is None or math.dist(st["pos"], episode.bed) > _SLEEP_BED_RADIUS:
                 episode.rejected = "4 格内未确认有床"
         if episode.rejected:
-            # The 20 s and position checks only discredit an uncorroborated status flag.
-            # A live sleep event can precede the receipt or occur during a spawn-bed click.
-            state = episode.scope[0]
-            if (st.get("ready") is True and st.get("alive") is True and episode.scope[1][0] == "overworld"
-                    and _can_sleep_now(st) is True and state.has_live_sleep_event()):
-                card_hit("C-985", "同会话 sleep 事件仍有效，不因超时或位置漂移派发挖洞")
+            # Within the deadline, a live event can still corroborate a disputed status flag.
+            if self._live_sleep_window(st, episode) and state.has_live_sleep_event():
+                card_hit("C-985", "等待上限内，同会话 sleep 事件可覆盖位置漂移")
                 return True
             card_hit("C-772", f"忽略残留 is_sleeping，恢复派发：{episode.rejected}")
             return False
         return True
+
+    @staticmethod
+    def _live_sleep_window(st, episode):
+        return (st.get("ready") is True and st.get("alive") is True
+                and episode.scope[1][0] == "overworld" and _can_sleep_now(st) is True)
+
+    def take_timeout_wake(self):
+        if (episode := self._episode) is not None and episode.wake_pending:
+            episode.wake_pending = False
+            return WakeTimedOutSleeper(episode.scope[1:])
 
 
 class BedWindowPause(EnvBlocked):

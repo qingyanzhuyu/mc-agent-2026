@@ -23,7 +23,7 @@ from .survival import _SUPPORT, _above, _center, _fresh_inventory, _neighbors, _
 from .survival_camp import (
     _BEDS, _BED_FACING, _BED_SITE_RETRY_S, _bed_craft_blocker, _bed_head, _bed_placement, _can_sleep_now, _craft_bed,
     _craft_planks_from_log, _forget_missing_bed, _held_bed, _place_bed, _record_bed_memo, _remembered_bed_cells,
-    _village_bed_pair, _village_bed_rows, _wool_bed, bed_planks_available,
+    _village_bed_pair, _village_bed_rows, _wool_bed, bed_planks_available, sleep_skip_deferred,
 )
 from .voxel_cache import track_local_mutation
 from .world_memo import memo_for
@@ -41,6 +41,7 @@ _RELOCATING = WeakKeyDictionary()
 def _safe(state, status):
     return (bare(status.get("dimension")) == "overworld" and _on_ground(status)
             and not status.get("is_sleeping") and _can_sleep_now(status) is not None
+            and not sleep_skip_deferred(state, status)
             and safe_for_night_work(state, status, clear_dist=12.0) and not _bed_craft_blocker(state, status))
 
 

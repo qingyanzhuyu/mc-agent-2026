@@ -4,8 +4,8 @@ from __future__ import annotations
 import math
 
 from ..cardhit import card_hit
-from ..runtime import Replan, _accepts_keyword, _mob_name, _move_coordinate, _move_position
-from .base import failure, rec
+from ..runtime import Replan, _accepts_keyword, _mob_name, _move_coordinate, _move_position, _sleeping_overworld
+from .base import Skill, failure, rec
 from .escape import _adjacent_dry_retreat
 from .nav_control import control_flee_burst
 from .sightline import block_center
@@ -57,6 +57,35 @@ def find_occupied_bed(client, pos):
 def _same_live_session(state, st, scope):
     return ((state.world_scope(), state.connection_epoch) == scope
             and st.get("ready") is True and st.get("alive") is not False)
+
+
+class WakeTimedOutSleeper(Skill):
+    """Rule-only cleanup after deciding to stop waiting for a night skip."""
+
+    name = "wake_timed_out_sleeper"
+    goal = "survival:wake_timed_out_sleeper"
+
+    def __init__(self, scope):
+        super().__init__()
+        self.scope = scope
+
+    def run(self, ex, state):
+        st = state.refresh_status(ex.client, force_network=True)
+        if not _same_live_session(state, st, self.scope) or not _sleeping_overworld(st):
+            return
+        if (bed := find_occupied_bed(ex.client, st["pos"])) is None:
+            return
+        fresh = state.refresh_status(ex.client, force_network=True)
+        if (not _same_live_session(state, fresh, self.scope) or not _sleeping_overworld(fresh)
+                or fresh["pos"] != st["pos"]):
+            return
+        # §4.4: clicking toggles sleep. Never retry if the first click may have woken us.
+        card_hit("C-1061", "超时后复核仍卧床，点床唤醒一次")
+        receipt = ex.interact(pos=bed, stop_on=("death",), retries=0)
+        yield rec("interact", receipt, pos=bed, purpose="sleep_timeout_wake")
+        after = state.refresh_status(ex.client, force_network=True)
+        if _same_live_session(state, after, self.scope) and after.get("is_sleeping") is not False:
+            raise Replan("跳夜超时后点床，未确认已结束睡眠")
 
 
 def wake_and_retreat(ex, state, sleeping_pos, scope, bed, threat):

@@ -2963,6 +2963,8 @@ class RulePlanner:
 
         if self._sleep_wait.waiting(st, self.station_client):
             return PlanDecision(None, "idle", "已入睡，等服务端唤醒")
+        if (wake := self._sleep_wait.take_timeout_wake()) is not None:
+            return PlanDecision(wake, "rule", "跳夜超时，原地点床下床")
         mine = shelter is not None and shelter.get("kind") == MINE_SHELTER
         if shelter is not None and (not mine or shelter.get("opening") or shelter.get("pending_cut")
                                     or should_open_shelter(state, st)):

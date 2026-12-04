@@ -3,6 +3,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.bed_dispatch import SleepWait, _MAX_SLEEP_WAIT_S
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import FIRST_IRON_GOALS, GOALS, GOAL_MAP, GOAL_STAGES
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
@@ -103,7 +104,7 @@ class FoodAndNightIronTests(unittest.TestCase):
         state.set_status(world.status())
         with patch.object(world, "events", return_value={"events": [{"type": "sleep", "seq": 1}], "last_seq": 1}):
             state.drain(world)
-        for self.now in (0, 20, 150):
+        for self.now in (0, _MAX_SLEEP_WAIT_S - 0.1):
             decision = rules.choose(state)
             self.assertIsNone(decision.skill, decision.reason)
             self.assertEqual(decision.reason, "已入睡，等服务端唤醒")
@@ -112,6 +113,20 @@ class FoodAndNightIronTests(unittest.TestCase):
         with patch.object(world, "events", return_value={"events": [{"type": "wake", "seq": 2}], "last_seq": 2}):
             state.drain(world)
         self.assert_dispatch(rules.choose(state), "night_shelter")
+
+    def test_live_sleep_event_cannot_extend_wait_past_deadline(self):
+        world = FoodWorld(is_day=False, time_of_day=16000, is_sleeping=True, health=13)
+        _, state = world.session()
+        state.drain(world)
+        with patch.object(world, "events", return_value={"events": [{"type": "sleep", "seq": 1}], "last_seq": 1}):
+            state.drain(world)
+        wait = SleepWait(lambda: self.now)
+        wait.observe(state, state.st)
+        self.assertTrue(wait.waiting(state.st, world))
+        for self.now in (_MAX_SLEEP_WAIT_S, 310.0):
+            wait.observe(state, state.st)
+            self.assertTrue(state.has_live_sleep_event())
+            self.assertFalse(wait.waiting(state.st, world))
 
     def test_prior_session_sleep_event_does_not_suspend_new_session(self):
         world = FoodWorld(is_day=False, time_of_day=16000, is_sleeping=True, health=13)
