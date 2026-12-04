@@ -296,6 +296,30 @@ class NightMiningTests(unittest.TestCase):
                 else:
                     self.assertIn(tuple(state.get_sealed_shelter()['pos']), route[1:])
 
+    def test_dusk_entry_rejects_bad_surface_until_reaching_dry_ground(self):
+        world = _SurfaceWorld(tick=12300)
+        world.blocks.update({
+            (0, 63, 0): 'ice', (0, 62, 0): 'water',
+            (1, 63, 0): 'water',
+            (2, 63, 0): 'oak_leaves',
+            (3, 64, 0): 'water',
+            (4, 65, 0): 'stone',
+            (5, 66, 0): 'stone',
+            (6, 64, 0): 'short_grass', (6, 66, 0): 'oak_leaves',
+        })
+        _, state = world.session()
+        self.observe_from_sections(world, state)
+        rules = RulePlanner(ledger=())
+        for x in range(6):
+            with self.subTest(x=x):
+                state.set_status({**state.st, 'pos': [x + 0.5, 64, 0.5]})
+                self.assertIsNone(rules._choose_dusk_mine_entry(state))
+
+        state.set_status({**state.st, 'pos': [6.5, 64, 0.5]})
+        decision = rules._choose_dusk_mine_entry(state)
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision.skill.name, 'night_mine_entry')
+
     def test_early_dusk_preserves_nearby_trade(self):
         world = _SurfaceWorld(tick=11000)
         world.items.update(iron_pickaxe=1, emerald=5, bread=12)

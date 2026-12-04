@@ -10,13 +10,14 @@ from .camp_plan import is_protected_cell
 from .field import settle_local_status
 from .items import AIR, bare
 from .mine_return import (
-    _dry_reentry_cells, _stair_edge, has_open_mine_ceiling, is_in_known_mine,
+    _blocks_open_ceiling, _ceiling_cells, _dry_reentry_cells, _stair_edge, has_open_mine_ceiling, is_in_known_mine,
     record_mine_trail, recorded_mine_waypoints,
 )
 from .mine_shaft import saved_shaft_route, shaft_entry_cooling
 from .mine_shelter import _picks, _seal_plan, can_seal_mine, mine_shelter_retreat, seal_mine
 from .mining import (
-    CARDINALS, SOLID_SUPPORT, MineStepUnsafe, cuttable_ground_cover, dry_footing, matches_fluid, mine_step,
+    CARDINALS, SOLID_SUPPORT, MineStepUnsafe, _CLEAR_WITH_COVER, cuttable_ground_cover, dry_footing,
+    matches_fluid, mine_step,
 )
 from .mining_terrain import mining_blocks
 from .nav import move_segmented
@@ -32,6 +33,7 @@ _MAX_DROP = 8
 _NEW_MINE_PLUGS = 2
 _AIR = AIR - {'void_air'}
 _FACES = (*((dx, 0, dz) for dx, dz in CARDINALS), (0, 1, 0), (0, -1, 0))
+_UNSAFE_SURFACE = '下井前未确认当前位置是干燥的地表落脚格'
 
 
 def _up(cell, dy=1):
@@ -49,6 +51,19 @@ def _safe(state, st):
             and is_mine_night_window(st) and not shelter_hazard(state, st)
             and st.get('food', 0) >= 18
             and safe_for_night_work(state, st, clear_dist=12.0))
+
+
+def _observed_unsafe_surface(state, cell):
+    """Veto known bad terrain using sections only; run() still verifies safety."""
+    if (view := state.terrain_view) is None:
+        return False
+    floor, head = _up(cell, -1), _up(cell)
+    names = view.prefetch_names((floor, cell, head), dimension='overworld')
+    for pos, allowed in ((floor, SOLID_SUPPORT), (cell, _CLEAR_WITH_COVER), (head, _CLEAR_WITH_COVER)):
+        if (name := names.get(pos)) is not None and name not in allowed:
+            return True
+    names = view.prefetch_names(_ceiling_cells(*cell), dimension='overworld')
+    return any(map(_blocks_open_ceiling, names.values()))
 
 
 def _known_routes(state, st):
@@ -251,9 +266,8 @@ class NightMineEntry(Skill):
     goal = 'survive:night_mine_entry'
     description = '黄昏沿自家干燥矿梯下井封口，无旧路则开挖短矿梯'
 
-    @classmethod
-    def blocked(cls, state):
-        st = state.st
+    @staticmethod
+    def _block_reason(state, st):
         if state.world_scope()[0] != 'overworld' or not _safe(state, st) or state.is_in_sealed_shelter():
             return '仅限黄昏或夜间安全站稳的主世界地表'
         if confirmed_surface(state) != block_cell(st['pos']) and is_in_known_mine(state, st['pos'], recorded_only=True):
@@ -262,14 +276,24 @@ class NightMineEntry(Skill):
             return '缺少圆石封口或可拆封的镐'
         return ''
 
+    @classmethod
+    def blocked(cls, state):
+        st = state.st
+        if reason := cls._block_reason(state, st):
+            return reason
+        if _observed_unsafe_surface(state, block_cell(st['pos'])):
+            card_hit('C-1141', '区块段确认脚下承重或头顶净空不合格，拒绝派发下井')
+            return _UNSAFE_SURFACE
+        return ''
+
     def run(self, ex, state):
         st = state.refresh_status(ex.client, max_age_s=0)
         state.refresh_inventory(ex.client)
-        if reason := self.blocked(state):
+        if reason := self._block_reason(state, st):
             raise Replan(reason)
         entry = block_cell(st['pos'])
         if not has_open_mine_ceiling(ex, entry) or not dry_footing(ex, entry, SOLID_SUPPORT, allow_cover=True):
-            raise Replan('下井前未确认当前位置是干燥的地表落脚格')
+            raise Replan(_UNSAFE_SURFACE)
         trip = _Descent(ex, state, st)
         for route in _known_routes(state, st):
             if prefix := _seal_prefix(ex, state, st, route):
