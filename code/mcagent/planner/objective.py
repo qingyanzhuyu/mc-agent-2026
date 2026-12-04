@@ -277,7 +277,8 @@ def _defer_until_core_stage(
     candidate, state, status, memo, priority, core_priority, diamond_active, *, core_roi: float,
 ) -> tuple[str, str] | None:
     from ..loop.diamond_push import (
-        NATURAL_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, quick_opportunity_goal,
+        LAVA_FOLLOWUP_GOALS, NATURAL_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY,
+        READY_SCORE_OPPORTUNITY_GOALS, quick_opportunity_goal,
     )
     from ..loop.objective_opportunities import immediate_opportunity_ready
 
@@ -299,6 +300,8 @@ def _defer_until_core_stage(
             card_hit("C-907", f"铁后核心线可推进时，战略保留齐料且安全的 {candidate.goal_id}")
         elif candidate.goal_id == "lava_bucket":
             card_hit("C-1359", "铁后核心线可推进，战略仍优先保留已就绪的岩浆桶")
+        elif candidate.goal_id in LAVA_FOLLOWUP_GOALS:
+            card_hit("C-1366", f"装桶后铸造物资和岩浆线索就绪，战略提前 {candidate.goal_id}")
         return None
     if diamond_active:
         return "diamond_stage_blocked_or_done", "有可推进的钻石阶段，暂缓其他目标"
@@ -590,7 +593,7 @@ def collect_objective_candidates(
         if restoring and focused == {"lava_bucket"}:
             card_hit("C-1085", "定向取岩浆缺桶且已丢铁镐，将补镐纳入可执行目标")
         if prereqs_met and quick_opportunity_goal(g.id, state) and immediate_opportunity_ready(
-            g.id, state, status, memo, animal=g.args_dict.get("animal", "auto"),
+            g.id, state, status, memo, animal=g.args_dict.get("animal", "auto"), completed_advs=completed_advs,
         ):
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
         if focus_ids is None and opening_score_ready(g, chain[0], state, status, memo, completed_advs):
@@ -637,6 +640,13 @@ def collect_objective_candidates(
                     armor.goal_id, armor.title, armor.score, "portal_chain_changed", "portal_before_armor", why,
                 ))
                 card_hit("C-1077", why)
+    if any(c.goal_id == c.step_id == "summon_iron_golem" and c.prereqs_met and not c.env_retry for c in eligible):
+        # Keep C-644's funded golem ahead of a portal cast, without suppressing other opportunities.
+        eligible = [
+            replace(c, progression_priority=0)
+            if c.goal_id == "enter_the_nether" and c.progression_priority == QUICK_OPPORTUNITY_PRIORITY else c
+            for c in eligible
+        ]
     core_candidates = [
         c for c in eligible if c.progression_priority != QUICK_OPPORTUNITY_PRIORITY and not c.env_retry
         and not (direct_end_entry and c.goal_id == "enter_the_end")
