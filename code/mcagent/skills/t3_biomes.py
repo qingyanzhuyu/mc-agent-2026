@@ -13,6 +13,7 @@ from .base import Param, Skill, rec
 from .buried_landmark import BuriedTravel, filter_buried_hits
 from .camp_plan import empty_slot_count
 from .declutter import drop_junk_in_place
+from .deep_dark import KILL_GOAL, entry_block as deep_dark_entry_block, underground_catalyst_ready, underground_trip
 from .encounter import _ARROWS, combat_melee, shoot_projectile
 from .field import (DropNotCollected, _grounded, collect_drops, equip_item, mine_block_batch,
                     move_local, place_block, scan_blocks, scan_entities)
@@ -26,6 +27,7 @@ from .recipes import RECIPES, craft_item_verified, craft_recipe, crafting_table_
 from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
                         block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
+from .surface_return import is_underground
 from .t2_overworld import _find_level_retreat
 from .t_common import (
     _block_approach_cells,
@@ -356,9 +358,21 @@ class KillNearSculkCatalyst(_BiomeSkill):
     params = {"radius": Param(int, "搜索幽匿催发体半径", default=24, min=8, max=64)}
     _done_msg = "未确认在幽匿催发体 8 格内完成击杀"
     @classmethod
-    def blocked(cls, state: State) -> str: return _gate(state, state.hp >= 10 and (_pick_melee(state) is not None or _has_bow(state)), "生命值不足 10 或缺少近战武器/弓箭")
+    def blocked(cls, state: State) -> str:
+        if reason := deep_dark_entry_block(state):
+            return reason
+        return _gate(state, _pick_melee(state) is not None or (not is_underground(state) and _has_bow(state)),
+                     "缺少近战武器，或地表可用的弓箭")
+
+    def can_start(self, state: State) -> bool:
+        return not is_underground(state) or underground_catalyst_ready(state, self.args["radius"])
+
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
+        if is_underground(state):
+            yield from underground_trip(ex, state, KILL_GOAL, radius=radius)
+            self._done = True
+            return
         cats = yield from _req_blks_or_landmark(
             ex, state, "sculk_catalyst", radius, f"半径 {radius} 格内未发现幽匿催发体",
             "visible_block:sculk_catalyst", "deep_dark", self.name, allow_excavate=True,

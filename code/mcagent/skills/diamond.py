@@ -14,6 +14,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, State, has_equipped_armor
 from .base import Param, Skill, failure, rec
 from .camp_plan import _PLAIN_STACK_FIELDS, armor_equip_slot_for, empty_slot_count
+from .deep_dark import diamond_opportunity
 from .declutter import drop_junk_in_place
 from .diamond_branch import nearby_shaft_tread, primary_diamond_spine, spine_rejoin, walk_spine_rejoin
 from .diamond_site import (
@@ -1082,6 +1083,7 @@ class MineDiamond(Skill):
     covered_mining = False
     start_from_shelter = False
     _mine_scope: str | None = None
+    deep_dark_goals: frozenset[str] = frozenset()
 
     @classmethod
     def failure_scope(cls, goal, state):
@@ -2224,6 +2226,28 @@ class MineDiamond(Skill):
                     ))
                     or not _safe_excavation(ex, current, (ore,), path))
 
+        last_sculk_scan = None
+
+        def try_deep_dark():
+            nonlocal last_sculk_scan
+            if not self.deep_dark_goals:
+                return
+            here = _cell(state.pos)
+            if here[1] > -24 or (last_sculk_scan is not None and math.dist(here, last_sculk_scan) < 8):
+                return
+            last_sculk_scan = here
+            yield from diamond_opportunity(
+                ex, state, self.deep_dark_goals, observe_only=night_work or shelter is not None, deadline=deadline,
+                protected=(cell for tread in chain(path, primary_route, map(_cell, dry_waypoints))
+                           for cell in (_above(tread, dy) for dy in (-1, 0, 1, 2))),
+                cut_allowed=lambda: not local_only and _exit_pick_stock(state) > exit_reserve + 16,
+            )
+            check_ore_action(_safe_status(ex, state, "overworld"), here)
+
+        def branch_scan():
+            yield from try_deep_dark()
+            yield from fill_prospect_lava()
+
         def prospect_branch(origin, *, partial_recovery):
             nonlocal branch_heading, branch_hits, branch_level, branches_done, mark_extended_branch
             nonlocal deep_prospect
@@ -2259,7 +2283,7 @@ class MineDiamond(Skill):
                 observe_stance=observe_branch_stance,
                 prepare_picks=prepare_branch_picks,
                 before_dig=guard_enclosed_cut if night_work else None,
-                on_scan=fill_prospect_lava,
+                on_scan=branch_scan,
                 side_sweep=sweep_side,
                 track_primary_shaft=(
                     shelter is None and (resume_workings or (track_primary and origin == _cell(dry_waypoints[-1])))
@@ -2531,6 +2555,8 @@ class MineDiamond(Skill):
                 origin = _cell(status["pos"])
                 if not dry_waypoints:
                     align_descent(status["pos"], origin)
+                yield from try_deep_dark()
+                status = state.st
                 yield from fill_prospect_lava(status)
                 if shelter is None and not night_work:
                     yield from within_budget(gravel.collect(ex, state, status), optional=True)

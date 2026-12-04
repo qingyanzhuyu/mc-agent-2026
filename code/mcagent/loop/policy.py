@@ -31,6 +31,7 @@ from ..skills.combat import HuntMob, HuntStanceBlocked
 from ..skills.combat_scene import gate_reason as combat_gate_reason, has_new_ground_support
 from ..skills.copper_smelt import CopperLoadSiteBlocked, copper_work_candidates
 from ..skills.declutter import PRESSURE_SLOTS
+from ..skills.deep_dark import GOALS as DEEP_DARK_GOALS
 from ..skills.diamond_branch import can_resume_primary_diamond_branch
 from ..skills.diamond import (
     MineDiamond, diamond_craft_hold_released, diamond_stance_retry_remaining, nearby_deep_diamond_shaft,
@@ -1865,6 +1866,10 @@ class RulePlanner:
         skill = choice.skill
         if skill is None or choice.mine_recovery:
             return choice
+        if isinstance(skill, MineDiamond):
+            skill.deep_dark_goals = frozenset(
+                goal.id for goal in self.active_goals if goal.id in DEEP_DARK_GOALS
+            )
         if (not choice.safety_escape and skill.name in _NIGHT_RESPAWN_EXPOSED_SKILLS
                 and night_respawn_eligible(state) and shelter_at_stance(state, state.st) is None):
             card_hit("C-664", f"夜死重生拦截已生成的露天任务 {skill.name}")

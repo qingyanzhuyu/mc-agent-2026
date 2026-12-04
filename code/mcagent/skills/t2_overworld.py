@@ -11,6 +11,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .buried_landmark import filter_buried_hits
 from .combat_control import entity_dead, world_stamp
+from .deep_dark import AVOID_GOAL, SENSORS, entry_block as deep_dark_entry_block, underground_trip
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .field import (
     LocalMoveMiss, _NEW_MINE_SUPPORT, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell,
@@ -34,6 +35,7 @@ from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
     block_center, can_reach_block, eye_pos, eye_to_block_dist, eye_to_point_dist, feet_pos, ray_clear_to_point,
 )
+from .surface_return import is_underground
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
 from .world_memo import PUMPKIN_BLOCKS, SIGN_BLOCKS, memo_for
@@ -66,7 +68,6 @@ _FISH_SPECIES = ("cod", "salmon", "pufferfish", "tropical_fish")
 _FISH_BUCKETS = tuple(f"{s}_bucket" for s in _FISH_SPECIES)
 TACTICAL_FISHING_RADIUS = 20
 _BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
-_SCULK_BLOCKS = ("sculk_sensor", "sculk_shrieker", "calibrated_sculk_sensor")
 _WATER_PASSABLE = AIR | {"water", "flowing_water"}
 _BURNABLE_PLANK_ITEMS = tuple(f"{w}_planks" for w in _OVERWORLD_WOODS) + ("bamboo_planks",)
 _BURNABLE_LOG_ITEMS = tuple(
@@ -1525,7 +1526,7 @@ class BiomeQuickAction(_OverworldSkill):
     def can_start(self, state) -> bool:
         a = self.args["action"]
         if a == "avoid_vibration":
-            return True
+            return not deep_dark_entry_block(state)
         if a == "powder_snow":
             return _can_get_leather_boots(state)
         if a == "brush_armadillo":
@@ -1545,30 +1546,16 @@ class BiomeQuickAction(_OverworldSkill):
         return False
 
     def _avoid_vibration(self, ex, state, radius: int):
-        hits = yield from _scan_req_or_landmark(
-            ex, state, _SCULK_BLOCKS, radius, "未找到幽匿传感器或尖啸体", "visible_block:sculk_sensor",
+        if reason := deep_dark_entry_block(state):
+            raise Replan(reason)
+        if is_underground(state):
+            yield from underground_trip(ex, state, AVOID_GOAL, radius=48)
+            return
+        yield from _scan_req_or_landmark(
+            ex, state, SENSORS, radius, "未找到幽匿感测体", "visible_block:sculk_sensor",
             landmark="deep_dark", buried_kind="deep_dark", allow_excavate=True,
         )
-        sensor_pos = tuple(hits[0]["pos"])
-        memo_for(state).record_landmark("sculk_sensor", sensor_pos, dimension=_dim(state))
-        st = state.refresh_status(ex.client, max_age_s=0)
-        if eye_to_block_dist(st, sensor_pos) > 7.5:
-            yield from _approach(ex, state, block_center(sensor_pos), reach=6.5, max_distance=radius, is_block=False)
-        ox, oy, oz = _cell(state.refresh_status(ex.client, max_age_s=0)["pos"])
-        paths = [((ox + dx, oy, oz + dz), (ox + 2 * dx, oy, oz + 2 * dz)) for dx, dz in _CARDINAL]
-        terrain = SkillTerrain(ex, standing_cells(c for path in paths for c in path))
-        steps = next((tuple(_centered_stance(c) for c in path) for path in paths
-                      if all(_section_standable_cell(ex, terrain, c) for c in path)), None)
-        if terrain.used_section:
-            card_hit("C-489", "潜行避震使用分节地形复核两格连续站位")
-        if steps is None: raise _blocked("附近缺少两格连续安全潜行地面", "standable_path:2", "四邻 2 格")
-        try:
-            yield rec("posture", ex.posture(sneak=True), sneak=True)
-            yield from move_local(ex, state, steps[0], rng=1, max_distance=8, require_move=True)
-            yield from move_local(ex, state, steps[1], rng=1, max_distance=8, require_move=True)
-        finally:
-            cleared = _clear_posture(ex, state, sneak=False)
-        yield rec("posture", cleared, sneak=False)
+        yield from underground_trip(ex, state, AVOID_GOAL, radius=radius, cut_allowed=lambda: False)
 
     def _powder_snow(self, ex, state, radius: int):
         if not _has_leather_boots(state):

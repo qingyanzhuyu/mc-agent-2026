@@ -149,6 +149,13 @@ ENTITY_LANDMARK_TAGS: dict[str, tuple[str, ...]] = {
     "frog": ("swamp",),
     "sheep": ("sheep_flock",),
 }
+SCULK_LANDMARKS = {
+    "sculk_sensor": "sculk_sensor",
+    "calibrated_sculk_sensor": "sculk_sensor",
+    "sculk_catalyst": "sculk_catalyst",
+    "sculk_shrieker": "sculk_shrieker",
+}
+_EXACT_SCULK_LANDMARKS = frozenset(SCULK_LANDMARKS.values())
 _PASSIVE_BLOCK_LANDMARKS = {
     "bee_nest": "bee_nest",
     "beehive": "bee_nest",
@@ -156,6 +163,7 @@ _PASSIVE_BLOCK_LANDMARKS = {
     "cobweb": "mineshaft",
     "rail": "mineshaft",
     "lava": "surface_lava",
+    **SCULK_LANDMARKS,
 }
 _PASSIVE_ENTITY_LANDMARKS = {"armadillo": ENTITY_LANDMARK_TAGS["armadillo"][0], "bee": "bee_sighting"}
 _PASSIVE_BIOMES = frozenset({
@@ -1008,8 +1016,10 @@ class WorldResourceMemo:
         if not k:
             raise ValueError(f"非法地标类型: {kind!r}")
         items = self._landmarks.setdefault((dim, k), [])
+        # Each block has its own vibration exclusion radius, unlike coarse biome anchors.
+        merge_radius = 0 if k in _EXACT_SCULK_LANDMARKS else 8
         for existing_cell, existing_meta in items:
-            if math.dist(cell, existing_cell) <= 8.0:
+            if math.dist(cell, existing_cell) <= merge_radius:
                 if isinstance(meta, Mapping):
                     existing_meta.update(meta)
                 return False
@@ -1187,7 +1197,7 @@ class WorldResourceMemo:
             return False
 
     def record_landmark(self, kind: str, pos: Any, *, dimension: str = "overworld", meta: Optional[dict] = None) -> bool:
-        """记录结构/地标位置，同维度同类型 8.0 格内去重；新增时递增 `landmark_version`。"""
+        """记录地标，通常按同类 8 格去重；幽匿按精确方块格登记。"""
         k = bare(kind).strip().lower()
         if not k:
             raise ValueError(f"非法地标类型: {kind!r}")
@@ -3085,6 +3095,8 @@ def harvest_passive_landmarks(
             name = bare(row.get("name"))
             if (tag := tags.get(name)) is None:
                 continue
+            if tag in _EXACT_SCULK_LANDMARKS and _norm_dim(dim) != "overworld":
+                continue
             if source == "block" and tag in STRUCTURE_FINGERPRINTS and tag not in fingerprints:
                 continue
             pos = row.get("pos")
@@ -3096,7 +3108,10 @@ def harvest_passive_landmarks(
             if memo is None:
                 memo = memo_for(state)
             try:
-                memo.record_landmark(tag, pos, dimension=dim, meta={source: name, "source": "passive_scan"})
+                meta = {source: name, "source": "passive_scan"}
+                memo.record_landmark(tag, pos, dimension=dim, meta=meta)
+                if tag in _EXACT_SCULK_LANDMARKS:
+                    memo.record_landmark("deep_dark", pos, dimension=dim, meta=meta)
             except Replan:
                 continue  # Invalid coordinates must not interrupt the scan caller.
 
