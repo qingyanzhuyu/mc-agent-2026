@@ -1207,6 +1207,26 @@ class TestEscapeWater(unittest.TestCase):
         self.assertFalse(_drive_result(escape_water_to_shore(ex, state, max_steps=1), ex)[0])
         self.assertEqual([r["timeout"] for r in world.move_requests], [2.2])
 
+    def test_night_shore_move_keeps_recent_drowning_risk_until_afloat(self) -> None:
+        for submerged, expected_timeout in ((True, 2.2), (False, 7.5)):
+            with self.subTest(submerged=submerged):
+                blocks = {(0, 62, 0): "water", (3, 62, 0): "stone"}
+                if submerged:
+                    blocks[(0, 63, 0)] = "water"
+                world = EscapeWorld(
+                    pos=(0.5, 62.1, 0.5), blocks=blocks, in_water=True, submerged=submerged,
+                )
+                world.st.update(is_day=False, on_ground=False)
+                world.on_move = lambda _: world.st.update(in_water=False, submerged=False, on_ground=True)
+                ex, state = world.session()
+                state.last_hurt_at = time.monotonic()
+                state.last_hurt_info = {"source": "drown"}
+
+                ok, _ = _drive_result(escape_water_to_shore(ex, state, max_steps=1, night_surface=True), ex)
+
+                self.assertTrue(ok)
+                self.assertEqual([r["timeout"] for r in world.move_requests], [expected_timeout])
+
     def test_shore_move_survives_drowning_ticks_but_still_stops_on_other_hurt(self) -> None:
         class HurtDuringMove(EscapeWorld):
             def move_to(self, *args, stop_on=None, **kwargs):
