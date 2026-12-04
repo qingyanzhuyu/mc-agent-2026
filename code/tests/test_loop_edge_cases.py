@@ -1034,6 +1034,33 @@ class TestActionZeroRttChecks(unittest.TestCase):
                 }, self.state)
                 self.assertFalse(self.obs._incidents)
 
+    def test_only_confirmed_box_teardown_ignores_discarded_cobblestone_warning(self):
+        shelter = make("night_shelter", {})
+        self.obs.on_skill_start(shelter, "focus", "testing", self.state)
+        cell = (1, 65, 0)
+        box = {"kind": "surface_box", "opening": True, "exit_plan": {"placed": {cell: "cobblestone"}}}
+        warn = "no proper tool: block drops nothing"
+        record = {"op": "dig", "pos": list(cell), "collect": False,
+                  "result": {"dug": "minecraft:cobblestone", "warning": warn}}
+        self.state.set_sealed_shelter(box)
+        self.obs.on_step(shelter, record, self.state)
+        self.assertFalse(self.obs._incidents)
+
+        cases = (
+            (box, {**record, "pos": [1, 64, 0]}),
+            (box, {**record, "collect": True}),
+            (box, {**record, "result": {"dug": "stone", "warning": warn}}),
+            ({**box, "opening": False}, record),
+            (None, record),
+        )
+        for count, (info, step) in enumerate(cases, 1):
+            with self.subTest(info=info, step=step):
+                self.state.set_sealed_shelter(info)
+                self.obs.on_step(shelter, step, self.state)
+                (incident,) = self.obs._incidents.values()
+                self.assertEqual(incident["code"], "DIG_TOOL_WARNING")
+                self.assertEqual(incident["count"], count)
+
     def test_other_digs_keep_tool_warning(self):
         warning = "no proper tool: block drops nothing"
         cases = (

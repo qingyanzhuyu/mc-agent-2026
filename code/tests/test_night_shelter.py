@@ -95,6 +95,31 @@ class NightShelterPitTests(unittest.TestCase):
                 self.assertFalse(gateway.reads, "section-covered walls must not trigger /get_block")
 
 
+class NightShelterBoxMaterialTests(unittest.TestCase):
+    def test_pickless_box_saves_one_soft_block_for_dawn_exit(self):
+        x, y, z = _ORIGIN
+        roof, east_wall = (x, y + 2, z), (x + 1, y, z)
+        for soft in ("oak_planks", "dirt"):
+            with self.subTest(soft=soft):
+                blocks = _flat_ground("stone")
+                blocks[roof] = blocks[east_wall] = "stone"
+                world = shelter_fixtures._ShelterGridWorld(
+                    blocks=blocks, pos=(x + 0.5, y, z + 0.5),
+                    items={soft: 1, "cobblestone": 9}, tod_seq=[18000],
+                )
+                ex, state = world.session()
+                drive(NightShelter(max_wait_s=0), ex, state)
+                info = state.get_sealed_shelter()
+                self.assertEqual(info["kind"], "surface_box")
+                (soft_cell,) = [cell for cell, name in info["exit_plan"]["placed"].items() if name == soft]
+                self.assertEqual(soft_cell[::2], info["exit_plan"]["exit"][::2])
+
+                world.set_dawn(23600)
+                steps = drive(NightShelter(poll_interval_s=0), ex, state)
+                digs = [(step["result"]["dug"], step["collect"]) for step in steps if step["op"] == "dig"]
+                self.assertCountEqual(digs, [(soft, False), ("cobblestone", False)])
+
+
 class NightShelterIceBoxTests(unittest.TestCase):
     origin = (16, 63, 24)
 

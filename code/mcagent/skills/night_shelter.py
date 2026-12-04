@@ -3949,11 +3949,11 @@ class NightShelter(Skill):
             "exit_pick_uses": sum(_block_name(snap.get(cell)) in _HARD_DIG_BLOCKS for cell in exit_digs),
         }
 
-    def _prepare_water_box(self, ex, state, base, dim, plan, materials):
+    def _prepare_water_box(self, ex, state, base, dim, plan, pick_box_stock):
         pads, raised = plan["water_box_footings"], plan["water_box_raised"]
         card_hit("C-1042", "水上实底就地围盒：临时中心支撑" if raised else "水上实底就地围盒：补齐侧面承重")
         for cell in pads:
-            item = next((name for name in materials if state.count(name)), None)
+            item, materials = pick_box_stock()
             if item is None:
                 raise Replan("水上围盒缺少侧面承重块")
             yield from self._place_cell(
@@ -3961,8 +3961,7 @@ class NightShelter(Skill):
             )
         placed = {}
         if raised:
-            # The materials are already ordered by the usual shelter preference.
-            item = next((name for name in materials if state.count(name)), None)
+            item, _ = pick_box_stock()
             if item is None:
                 raise Replan("水上围盒缺少临时支撑块")
             self._cap_status(ex, state, base, dim)
@@ -3972,7 +3971,7 @@ class NightShelter(Skill):
             self._cap_status(ex, state, high, dim)
             state.refresh_inventory(ex.client)
             for cell in raised:
-                wall = next((name for name in materials if state.count(name)), None)
+                wall, materials = pick_box_stock()
                 if wall is None:
                     raise Replan("水上围盒缺少侧壁方块")
                 placed[cell] = yield from self._place_cell(
@@ -4014,28 +4013,60 @@ class NightShelter(Skill):
 
             reserve = max(_PLANKS, key=state.count)
 
+        soft_items = (frozenset(item for item in materials if _is_usable_cap(item, has_pick=False))
+                      if best_pickaxe(state) is None else frozenset())
+        exit_cell = plan["exit"]
+        exit_y = exit_cell[1]
+        # A roof brace above the opening is not part of the exit cut.
+        exit_slots = {cell for cell in plan["order"] if cell[::2] == exit_cell[::2]
+                      and min(y, exit_y) <= cell[1] <= max(y, exit_y) + 1}
+
+        def pick_box_stock(candidates=materials, *, cell=None, keep_prop=None):
+            def stock(item):
+                return state.count(item) - 3 * (item == reserve) - (item == keep_prop)
+
+            item = next((name for name in candidates if stock(name) > 0), None)
+            if not exit_slots or not soft_items or item is None:
+                return item, candidates
+            soft = tuple(name for name in candidates if name in soft_items)
+            hard = tuple(name for name in candidates if name not in soft_items)
+            if not soft or not hard:
+                return item, candidates
+            if cell in exit_slots:
+                candidates = soft + hard
+            elif sum(max(0, stock(name)) for name in soft) <= len(exit_slots) and any(stock(name) > 0 for name in hard):
+                # Keep scarce soft stock out of wall/roof/pad placements, including retries.
+                candidates = hard
+            else:
+                return item, candidates
+            preferred = next((name for name in candidates if stock(name) > 0), None)
+            if preferred != item:
+                card_hit("C-1171", "无镐围盒优先用软块封出口" if cell in exit_slots else "硬块补围盒，软块留给出口")
+            return preferred, candidates
+
         placed = {}
         water_box = "water_box_footings" in plan
         if water_box:
-            placed = yield from self._prepare_water_box(ex, state, base, dim, plan, materials)
+            placed = yield from self._prepare_water_box(ex, state, base, dim, plan, pick_box_stock)
         if prop := plan.get("prop"):
             for cell in plan["before_prop"]:
                 available = tuple(item for item in materials if state.count(item) > int(item == prop))
-                if not available:
+                wall, available = pick_box_stock(available, keep_prop=prop)
+                if wall is None:
                     raise Replan("围盒缺少临时支柱的侧面支撑")
                 placed[cell] = yield from self._place_cell(
-                    ex, state, available[0], cell, stand_cell=base, dim=dim, box_items=available,
+                    ex, state, wall, cell, stand_cell=base, dim=dim, box_items=available,
                 )
             outside = plan["exit"]
             prop_cell = (x, y + 1, z)
             yield from self._box_move(ex, state, outside, dim)
             yield from self._place_cell(ex, state, prop, prop_cell, stand_cell=outside, dim=dim, box_items=())
-            roof_item = next((item for item in materials if state.count(item)), None)
+            roof_item, roof_items = pick_box_stock()
             if roof_item is None:
                 raise Replan("围盒缺少封顶方块")
             roof = plan["cap_cell"]
             placed[roof] = yield from self._place_cell(
-                ex, state, roof_item, roof, stand_cell=outside, dim=dim, box_items=materials,
+                ex, state, roof_item, roof, stand_cell=outside, dim=dim, box_items=roof_items,
             )
             st = self._cap_status(ex, state, outside, dim)
             before = state.count(prop)
@@ -4068,7 +4099,8 @@ class NightShelter(Skill):
                 materials_now = tuple(item for item in materials if item != reserve or state.count(item) > 3)
             else:
                 materials_now = materials
-            item = next((item for item in materials_now if state.count(item)), None)
+            item, materials_now = pick_box_stock(materials_now, cell=cell)
+            exit_slots.discard(cell)
             if item is None:
                 raise Replan("围盒剩余建材不足")
             station = station_cells.get(cell)
