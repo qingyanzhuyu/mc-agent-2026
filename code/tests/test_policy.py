@@ -416,7 +416,7 @@ class PostDiamondPreparationTests(unittest.TestCase):
         from tests.test_diamond_push import see_lava
 
         state, rules = self.setup_plan("form_obsidian", "enchant_item", "enter_the_nether",
-                                       diamond=5, water_bucket=1, lava_bucket=1)
+                                       diamond=5, lapis_lazuli=1, water_bucket=1, lava_bucket=1)
         see_lava(state)
         work = rules._choose_goal_or_fallback(state, None)
         self.assertEqual((work.skill.name, work.skill.args["fill_bucket"], work.skill.args["count"]),

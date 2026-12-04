@@ -146,7 +146,7 @@ from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_go
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, REINFORCE_IRON_ARMOR, SMALL_GOALS,
     POST_IRON_CORE_GOALS, diamond_milestone_reached, underground_side_work,
-    diamond_departure_supply, golem_opportunity_ready,
+    diamond_departure_supply, diamond_pick_earned, golem_opportunity_ready,
     diamond_push_ready, diamond_stock_quota, diamond_survival_ready, iron_armor_earned, iron_armor_upgrade,
     is_protection_upgrade,
     next_core_gear_upgrade,
@@ -179,7 +179,7 @@ from .night_prep import (
     choose_food_scout, choose_food_survey, choose_hungry_pit_handoff, critical_food_shortage, day_food_handoff_due,
     daytime_food_shortage, food_sensitive_departure, try_relocation_skill,
 )
-from .objective_opportunities import BREED_PAIR_MISSING, chain_opportunity_reason
+from .objective_opportunities import BREED_PAIR_MISSING, chain_opportunity_reason, enchant_inputs_ready
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
 from .pick_restore import iron_pick_restore_needed
 from .post_diamond import choose_post_diamond_preparation, obsidian_work_evidence, post_diamond_field_ready
@@ -3636,6 +3636,13 @@ class RulePlanner:
         card_hit("C-475", f"{site}派发钻石阶段 {skill.name} {skill.args}")
         return PlanDecision(skill, "rule", f"在{site}推进当前钻石阶段", goal_work_for=self._last_selected_goal_id)
 
+    def _enchant_before_pick_upgrade(self, state: State) -> bool:
+        if (self.ledger_map.get("enchant_item") not in self.active_goals
+                or not enchant_inputs_ready(state, state.st)):
+            return False
+        skill, _ = self.for_objective("enchant_item").expand_objective_skill(state)
+        return skill is not None and skill.name == "enchant_item"
+
     def _choose_ready_score_craft(
         self, state: State, *, local_table: bool, night_mining: bool = False, diamond: Optional[Skill] = None,
         restore_pick: bool = False, armor_only: bool = False,
@@ -3669,6 +3676,10 @@ class RulePlanner:
                 and (upgrade[0], upgrade[1]) != (diamond.name, diamond.args)
                 and upgrade[1].get("item") not in EARLY_IRON_GEAR):
             card_hit("C-475", f"钻石阶段可推进，暂不合成 {upgrade[1]['item']}")
+            upgrade = None
+        if (upgrade is not None and upgrade[3] == "prep_diamond_pickaxe" and not pick_first
+                and self._enchant_before_pick_upgrade(state)):
+            card_hit("C-1195", "附魔可立即派发，零分钻镐升级交还目标排序")
             upgrade = None
         if upgrade is not None:
             candidates = (upgrade,)
@@ -3880,6 +3891,10 @@ class RulePlanner:
         )) is not None:
             return bed_work
         rebuild = None if iron_rush else campaign_rebuild_goal(state, memo, self.completed_advancements, day)
+        if (rebuild == "prep_diamond_pickaxe" and not diamond_pick_earned(self.completed_advancements, memo)
+                and not iron_pick_replacement_urgent(state) and self._enchant_before_pick_upgrade(state)):
+            card_hit("C-1195", "可立即附魔，首次钻镐不走装备重建直派")
+            rebuild = None
         if (rebuild in self.ledger_map and self.ledger_map[rebuild] in self.active_goals
                 and safe_12 and hp >= 12.0 and not state.in_safe_mode and not state.get_recent_hurt(max_age_s=2.0)
                 and not any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):

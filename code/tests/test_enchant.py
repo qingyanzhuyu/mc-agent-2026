@@ -6,7 +6,8 @@ from math import dist
 from time import monotonic
 
 from mcagent.client import ApiError
-from mcagent.loop.policy import CampaignPlanner
+from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
+from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.enchant import EnchantItem, GatherEnchantBookMaterial, _option, enchant_book_material_evidence
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -60,6 +61,7 @@ class EnchantWorld(ScriptedWorld):
             ground[_STATION] = "enchanting_table"
         super().__init__(blocks=ground, items={_ITEM: 1, "lapis_lazuli": 2} if items is None else items)
         self.st.update(dimension="overworld", xp_level=xp)
+        self.pick_uses = {}
         self.enchanted = set()
         self.empty_slots = empty_slots
 
@@ -75,6 +77,8 @@ class EnchantWorld(ScriptedWorld):
         if self.empty_slots is not None:
             inv["empty_slots"] = self.empty_slots
         for row in inv["items"]:
+            if (uses := self.pick_uses.get(row["name"])) is not None:
+                row["durability"] = [uses, 1561]
             if row["name"] in self.enchanted:
                 row["enchantments"] = _ENCHANTMENTS
         return inv
@@ -151,6 +155,58 @@ def _arrange_table_crafts(test, world, *products):
         return craft
 
     world.queue("craft", *(for_product(product) for product in products))
+
+
+class EnchantPlanningTests(unittest.TestCase):
+    def test_enchant_dispatches_four_obsidian_without_portal_progress(self):
+        world = EnchantWorld(items={"diamond": 2, "diamond_pickaxe": 1, "lapis_lazuli": 1}, at_table=False, xp=2)
+        world.pick_uses["diamond_pickaxe"] = 600
+        _, state = world.session()
+        goal = GOAL_MAP["enchant_item"]
+        self.assertEqual(goal.active_prereqs(state), ())
+        rules = RulePlanner(target_goal=goal.id)
+
+        skill, reason = rules.expand_objective_skill(state)
+
+        self.assertIsNotNone(skill, reason)
+        self.assertEqual((skill.name, skill.args["count"]), ("mine_obsidian", 4))
+
+    def test_funded_enchant_outranks_preparing_a_diamond_pickaxe(self):
+        world = EnchantWorld(items={
+            "diamond": 3, "obsidian": 4, "book": 1, "lapis_lazuli": 1,
+            "iron_pickaxe": 1, "stick": 2, "crafting_table": 1,
+            "shield": 1, "bread": 8, "bucket": 1, "water_bucket": 1,
+        }, at_table=False, xp=2)
+        world.pick_uses["iron_pickaxe"] = 200
+        world.st.update(is_day=True, time_of_day=6000)
+        _, state = world.session()
+        completed = {"minecraft:story/mine_diamond", "minecraft:story/shiny_gear"}
+        ledger = tuple(GOAL_MAP[gid] for gid in ("mine_diamond", "prep_diamond_pickaxe", "enchant_item"))
+
+        for armor in (0, 6):
+            with self.subTest(armor=armor):
+                state.set_status({**state.st, "armor_points": armor})
+                ranked = rank_actionable_goals(state, ledger, completed_advs=completed)
+                self.assertEqual([step.step_goal.id for step in ranked], ["enchant_item", "prep_diamond_pickaxe"])
+                rules = RulePlanner(ledger=ledger)
+                rules.completed_advancements.update(completed)
+                decision = rules.choose(state)
+                self.assertIsInstance(decision.skill, EnchantItem, decision.reason)
+
+    def test_table_supply_does_not_rank_without_lapis_or_a_way_to_gain_xp(self):
+        for lapis, xp, ore, expected in (
+            (0, 2, None, False), (1, 0, None, False), (1, 0, "iron_ore", False),
+            (1, 0, "deepslate_lapis_ore", True),
+        ):
+            with self.subTest(lapis=lapis, xp=xp, ore=ore):
+                world = EnchantWorld(items={"diamond": 2, "diamond_pickaxe": 1, "lapis_lazuli": lapis},
+                                     at_table=False, xp=xp)
+                world.pick_uses["diamond_pickaxe"] = 600
+                _, state = world.session()
+                if ore:
+                    memo_for(state).record_seen(ore.removeprefix("deepslate_"), ore, (2, 64, 0))
+                goal = GOAL_MAP["enchant_item"]
+                self.assertEqual(bool(rank_actionable_goals(state, (goal,))), expected)
 
 
 class EnchantTests(unittest.TestCase):
@@ -231,6 +287,40 @@ class EnchantTests(unittest.TestCase):
         ])
         self.assertTrue(steps[-1]["advancement_confirmed"])
         self.assertEqual(state.count(_ITEM), 1)
+        world.assert_exhausted()
+
+    def test_fetches_only_enchantment_book_when_a_known_table_is_placed(self):
+        world = EnchantWorld(items={"lapis_lazuli": 1}, xp=2)
+        shelf = (0, 64, 5)
+        world.blocks[shelf] = "bookshelf"
+        world.blocks.update({(x, 63, z): "stone" for x in (0, 1) for z in (4, 5, 6)})
+        world.queue("advancements", _progress())
+        world.queue("find_blocks", _find(), _find(("bookshelf", shelf)))
+
+        def cut(w, *, pos, collect, **_):
+            self.assertEqual(tuple(pos), shelf)
+            self.assertTrue(collect)
+            w.items["book"] = 1
+            return {"dug": w.blocks.pop(shelf), "gained": {"book": 1}}
+
+        world.queue("dig", cut)
+        _arrange_exchange(world, item="book")
+        ex, state = world.session()
+        memo_for(state).record_station("enchanting_table", _STATION)
+        goal = GOAL_MAP["enchant_item"]
+        self.assertEqual(goal.active_prereqs(state), ())
+        skill, reason = RulePlanner(target_goal=goal.id).expand_objective_skill(state)
+        self.assertIsInstance(skill, EnchantItem, reason)
+
+        steps = drive(skill, ex, state)
+
+        self.assertTrue(steps[-1]["advancement_confirmed"])
+        self.assertEqual(state.count("enchanted_book"), 1)
+        self.assertNotIn("craft", ex.acts)
+        self.assertNotIn("place", ex.acts)
+        self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
+        self.assertTrue(all(call["target"] == {"pos": list(_STATION)} for method, call in world.calls
+                            if method in ("window_view", "window_act")))
         world.assert_exhausted()
 
     def test_crafts_and_places_table_and_can_return_enchanted_book(self):

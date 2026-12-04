@@ -7,12 +7,13 @@ from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 from ..cardhit import card_hit
 from ..runtime import Replan, is_night_shelter_window
 from ..skills.archaeology_sniffer import _sherd_count
+from ..skills.camp_access import withdraw_requests
 from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
 from ..skills.combat_scene import (
     MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
     _open_retreat, gate_reason, has_open_field_kit,
 )
-from ..skills.enchant import _enchant_crafts, _enchant_input
+from ..skills.enchant import _enchant_crafts, _enchant_input, known_enchanting_table
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import AIR, bare
 from ..skills.lodestone import AttuneLodestone
@@ -267,13 +268,37 @@ def _natural_opportunity_ready(goal_id, state, status, memo):
     return False
 
 
+_XP_ORES = ("coal_ore", "lapis_ore", "redstone_ore", "diamond_ore", "emerald_ore", "quartz_ore")
+
+
+def enchant_preparation_ready(state: State, status: Mapping[str, Any]) -> bool:
+    return not state.inventory_dirty and state.count("lapis_lazuli") >= 1 and (
+        (status.get("xp_level") or 0) >= 1 or bool(status.get("pos") and query_harvestable_memo_ores(
+            state, _XP_ORES, origin=status,
+        ))
+    )
+
+
+def enchant_goal_blocker(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> str:
+    if not enchant_preparation_ready(state, status):
+        if state.inventory_dirty:
+            return "附魔前需核对背包"
+        if state.count("lapis_lazuli"):
+            return "没有附魔经验且附近未观察到可采的经验矿"
+        # Stock retrieval remains a valid preparation step, not permission to mine table inputs.
+        if not (memo.has_chest_stock(dimension=state.world_scope()[0])
+                and next(withdraw_requests(state, {"lapis_lazuli": 1}), None)):
+            return "没有青金石或可取用的已知青金石库存"
+    return ""
+
+
 def enchant_inputs_ready(state: State, status: Mapping[str, Any]) -> bool:
-    """Enough in-bag supplies for both the station and the enchantment."""
+    """Enough supplies to enchant using a nearby or newly crafted station."""
     if state.inventory_dirty or not state.count("lapis_lazuli") or (status.get("xp_level") or 0) < 1:
         return False
     item = _enchant_input(state)
     # If a book is the target, it must be available after any table recipe consumes one.
-    return item is not None and not _enchant_crafts(state, item).missing
+    return item is not None and not _enchant_crafts(state, item, make_station=not known_enchanting_table(state)).missing
 
 
 def immediate_opportunity_ready(
@@ -403,6 +428,9 @@ def local_opportunity_reason(
             card_hit("C-512", "四陶片仅有试炼密室线索，缺少走通的入口，暂缓派发")
             return "尚未登记走通的试炼密室入口；待确认入口、发现考古点或备齐四片陶片后再做"
         return ""
+
+    if goal.id == "enchant_item":
+        return enchant_goal_blocker(state, status, memo)
 
     if goal.id == "use_lodestone" and goal.skill == AttuneLodestone.name:
         if state.count("compass") or state.count("lodestone") or state.count("redstone"):

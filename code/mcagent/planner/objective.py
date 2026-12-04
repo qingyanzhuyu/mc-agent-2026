@@ -308,12 +308,11 @@ def _defer_until_core_stage(
     return "core_blocked_or_nether_done", "铁后核心线仍可推进，暂缓支线"
 
 
-def _unscouted_lava_suspension(
+def _unavailable_opportunity_suspension(
     goal: "GoalSpec", state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
 ) -> Optional[SuspendedGoalInfo]:
-    # C-330 still requires a confirmed source and either an empty bucket or the first pick.
-    # Its early rejection would otherwise hide the no-observation wake hint.
-    if goal.id == "lava_bucket":
+    # These readiness checks run before the normal chain suspension pass.
+    if goal.id in ("lava_bucket", "enchant_item"):
         return _local_opportunity_suspension(goal, goal, state, status, memo)
     return None
 
@@ -386,6 +385,7 @@ def campaign_tier_exclusions(
 ) -> dict[str, str]:
     """返回本拍战役不可选的战略根及原因；定向测试与战术展开不调用。"""
     from ..loop.goals import IRON_OR_BETTER_PICKS, end_goal_bypasses_iron, goal_landmarks_satisfied, goal_opportunity_available
+    from ..skills.enchant import known_enchanting_table
     from ..skills.t2_overworld import MakeSignGlow
 
     pick = best_pickaxe(state)
@@ -441,6 +441,9 @@ def campaign_tier_exclusions(
                 card_hit("C-512", f"石器期屏蔽已有地标的支线 {goal.id} 及其下游")
         elif goal.tier == "T1" and goal.id != "upgrade_tools" and goal.id in after_stone:
             blocked[goal.id] = "石器阶段未解锁（需石及以上镐或石镐进度）"
+    if not state.inventory_dirty and (state.count("enchanting_table") or known_enchanting_table(state)):
+        blocked.pop("enchant_item")
+        card_hit("C-1195", "可复用附魔台，仅放行附魔目标，不展开铁器阶段")
     return {gid: reason for gid, reason in blocked.items() if not end_goal_bypasses_iron(gid, state)}
 
 
@@ -531,7 +534,7 @@ def collect_objective_candidates(
         if not gear and not goals_mod.goal_opportunity_available(
             g, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
         ):
-            if info := _unscouted_lava_suspension(g, state, status, memo):
+            if info := _unavailable_opportunity_suspension(g, state, status, memo):
                 suspended.append(info)
             continue
         if g.id not in focused and goals_mod.goal_defers_to_smelting(g, state, completed_advs):
@@ -818,7 +821,7 @@ def resolve_objective(
     if not gear and not goals_mod.goal_opportunity_available(
         goal, state, memo=memo, completed_advs=completed_advs, allow_diamond_prereqs=bool(focus_goals),
     ):
-        if info := _unscouted_lava_suspension(goal, state, status, memo):
+        if info := _unavailable_opportunity_suspension(goal, state, status, memo):
             return None, [f"目标 {goal_id} 当前被挂起：{info.message}（唤醒条件={info.wake_on}）"]
         missing = f"触发物资 {list(goal.prereq_items)}" if goal.requires_prereq_items_to_plan else "启动机会或物资"
         return None, [f"目标 {goal_id} 尚缺{missing}，请改选其他目标"]

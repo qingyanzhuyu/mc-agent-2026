@@ -155,6 +155,7 @@ class NetherReturnTests(unittest.TestCase):
 
     def test_enchanting_goal_returns_before_checking_nether_worksite(self):
         world = PortalWorld(items={"iron_pickaxe": 1, "oak_log": 7, "diamond": 1, "obsidian": 1, "lapis_lazuli": 1})
+        world.st["xp_level"] = 2
         _, state = world.session()
         memo_for(state).record_active_portal(world.door, dimension="the_nether")
         planner = RulePlanner(target_goal="enchant_item")

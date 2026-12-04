@@ -320,10 +320,10 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                     self.assertEqual(skill.args["count"], 4)
                     self.assertIn("为目标 enchant_item 补齐", why)
 
-    def test_enchant_readiness_requires_lapis_experience_and_obsidian_progress(self):
+    def test_enchant_readiness_requires_lapis_experience_and_actual_table_supplies(self):
         goal = GOAL_MAP["enchant_item"]
         for xp, lapis, obsidian, table, formed, multiplier in (
-            (1, 1, 0, 0, True, 2.5),
+            (1, 1, 0, 0, True, 1.0),
             (1, 1, 4, 0, False, 2.5),
             (1, 1, 0, 1, False, 2.5),
             (1, 1, 3, 0, False, 1.0),
@@ -335,7 +335,8 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 state.set_status({**state.st, "xp_level": xp})
                 state.set_inventory({"items": [
                     {"name": name, "count": count}
-                    for name, count in (("lapis_lazuli", lapis), ("obsidian", obsidian), ("enchanting_table", table))
+                    for name, count in (("lapis_lazuli", lapis), ("obsidian", obsidian), ("enchanting_table", table),
+                                        ("diamond", 2), ("book", 1), ("iron_pickaxe", 1))
                     if count
                 ]})
                 completed = {"minecraft:story/form_obsidian"} if formed else set()
