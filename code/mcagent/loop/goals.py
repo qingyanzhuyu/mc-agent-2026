@@ -29,6 +29,7 @@ from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protect
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.nether_cast import cast_supplied
+from ..skills.nether_mining import obsidian_water_prep_needed
 from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
@@ -178,6 +179,11 @@ class GoalSpec:
             return replace(self, skill_args=(("item", piece), ("reinforce", True)))
         if self.id == "spyglass_at_ghast" and state.count("spyglass"):
             return replace(self, gather_fallbacks=())  # Observation failures do not call for more copper.
+        if self.id == "form_obsidian" and not self.prereq_items and obsidian_water_prep_needed(state):
+            return replace(self, prereq_items=("water_bucket>=1",), gather_fallbacks=(
+                *self.gather_fallbacks,
+                ("water_bucket>=1", self.skill, (("fill_bucket", True),)),
+            ))
         if (self.id == "enter_the_nether" and state.count("obsidian") < 10
                 and not memo_for(state).has_active_portal(dimension="overworld")
                 and not cast_supplied(state) and ruined_portal_site(state) is not None):

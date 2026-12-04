@@ -680,11 +680,65 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(state.count("water_bucket"), 1)
         self.assertEqual(state.count("obsidian"), 0)
 
+    def test_form_obsidian_fetches_water_on_land_then_casts_underground(self):
+        source, flow = (7, 63, 0), (1, 63, -1)
+        world = NetherWorld(items={_PICK: 1, "bucket": 1}, extra={source: "water", flow: "water"},
+                            observed=(flow,))
+        world.properties.update({source: {"level": 0}, flow: {"level": 1}})
+        world.st.update(is_day=True, time_of_day=6000)
+        ex, state = world.session()
+        memo_for(state).record_landmark("water_source", source)
+        planner = RulePlanner(ledger=(GOAL_MAP["form_obsidian"],)).for_objective("form_obsidian")
+
+        def scoop(w, *, pos, item, **kwargs):
+            self.assertEqual((pos, item), (list(source), "bucket"))
+            self.assertEqual(w.st["pos"][1], 64)
+            self.assertNotEqual(floor(w.st["pos"][0]), source[0])
+            w.blocks.pop(source)
+            w.items.update(bucket=0, water_bucket=1)
+            return {"target": pos, "changed": True}
+
+        world.queue("interact", scoop)
+        supply, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(supply, reason)
+        steps = drive(supply, ex, state)
+        self.assertEqual(steps[0]["op"], "move_to")
+        self.assertEqual(steps[-1]["op"], "interact")
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(state.count("obsidian"), 0)
+
+        lava = (3, -56, 0)
+        mine = self.mine_cast_world(lava)
+        world.blocks, world.properties, world.observed = mine.blocks, mine.properties, mine.observed
+        world.st.update(mine.st)
+        state.set_status(world.status())
+        self.script_cast(world, lava)
+        world.queue("equip", _equip)
+        world.queue("dig", _dig)
+        harvest, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(harvest, reason)
+        steps = drive(harvest, ex, state)
+        self.assertEqual([s["item"] for s in steps if s["op"] == "interact"], ["water_bucket", "bucket"])
+        self.assertEqual(state.count("obsidian"), 1)
+        self.assertEqual(state.count("water_bucket"), 1)
+        world.assert_exhausted()
+
+    def test_empty_bucket_does_not_start_a_distant_lava_trip(self):
+        world = NetherWorld(items={_PICK: 1, "bucket": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("lava_source", (30, 63, 0))
+
+        with self.assertRaises(EnvBlocked) as caught:
+            drive(MineObsidian(), ex, state)
+
+        self.assertEqual(caught.exception.missing_predicate, "water_bucket")
+        self.assertEqual(ex.acts, [])
+
     def test_underground_cast_without_water_waits_across_objective_switches(self):
         for wake in ("water_bucket", "move"):
             with self.subTest(wake=wake):
                 world = self.mine_cast_world((10, -56, 0))
-                world.items.update(bucket=1, water_bucket=0)
+                world.items["water_bucket"] = 0
                 ex, state = world.session()
                 planner = RulePlanner(ledger=(GOAL_MAP["form_obsidian"],))
                 tactical = planner.for_objective("form_obsidian")

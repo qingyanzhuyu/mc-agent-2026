@@ -12,7 +12,7 @@ from .nether_cast_access import approach_lava_pool
 from .nether_core import ensure_gold_armor
 from .nether_mining import (
     _durable_pick, _fetch_water, _gather_flint, _harvest_obsidian, _harvest_ruined_portal, _recover_work_standing,
-    _take_available, _work_standing,
+    _require_cast_water, _take_available, _work_standing,
 )
 from .nether_portal import (
     Entry, _cast_portal_frame_from_lava, _choose_build_plan, _find_activated_portal, _material_scaffold,
@@ -41,9 +41,22 @@ def _ignite_with_lava(ex, state, pos):
 class MineObsidian(Skill):
     name = "mine_obsidian"
     description = "优先采收现成黑曜石，主世界不足时可从静止岩浆源浇铸"
-    params = {"count": Param(int, "本轮目标持有的普通黑曜石数量", default=1, min=1, max=16)}
+    params = {
+        "count": Param(int, "本轮目标持有的普通黑曜石数量", default=1, min=1, max=16),
+        "fill_bucket": Param(bool, "只从近场干燥岸边装水，不采挖或追踪岩浆", default=False, internal=True),
+    }
     goal = "acq:obsidian"
     verified = "live"
+
+    def __init__(self, **args):
+        super().__init__(**args)
+        if self.args["fill_bucket"]:
+            self.goal = "acq:obsidian_water"
+
+    def can_start(self, state):
+        if self.args["fill_bucket"]:
+            return state.ready and _dimension(state.st) == "overworld" and bool(state.count("bucket"))
+        return super().can_start(state)
 
     @classmethod
     def blocked(cls, state):
@@ -61,6 +74,8 @@ class MineObsidian(Skill):
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
+        if args.get("fill_bucket"):
+            return (("bucket", 1, "borrow"),)
         if state.count(OBSIDIAN) >= args.get("count", 1) or not (pick := _durable_pick(state)):
             return ()
         water = next((item for item in ("water_bucket", "bucket") if state.count(item)), None)
@@ -70,6 +85,11 @@ class MineObsidian(Skill):
 
     def run(self, ex, state):
         _inventory(ex, state)
+        if self.args["fill_bucket"]:
+            if not state.count("water_bucket"):
+                card_hit("C-1068", "黑曜石目标先从近场干岸补水，不追岩浆")
+                yield from _require_cast_water(ex, state)
+            return
         count = self.args["count"]
         if state.count(OBSIDIAN) >= count:
             return

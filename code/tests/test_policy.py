@@ -2,8 +2,9 @@ import unittest
 from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, brake_ledger
-from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision
-from mcagent.runtime import Replan
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision, RulePlanner
+from mcagent.runtime import Replan, State
 from mcagent.skills import surface_return
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.iron import SmeltIron
@@ -112,3 +113,38 @@ class DeferredMinePolicyTests(unittest.TestCase):
         self.assertEqual(second.skill.name, "idle_ore")
         drive(second.skill, ex, state)
         self.assertEqual(state.count("coal_ore"), 1)
+
+
+class ObsidianSupplyPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def select(self, *, evidence=None, **items):
+        state = State()
+        state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,
+                          "alive": True, "health": 20, "food": 20, "dimension": "overworld"})
+        state.set_inventory({"items": [
+            {"name": "diamond_pickaxe", "count": 1, "durability": [100, 1561]},
+            *({"name": name, "count": count} for name, count in items.items()),
+        ]})
+        if evidence == "ruined_portal":
+            memo_for(state).record_landmark(evidence, (6, 64, 0))
+        elif evidence:
+            memo_for(state).record_seen("obsidian", evidence, (6, 64, 0))
+        planner = RulePlanner(ledger=(GOAL_MAP["form_obsidian"],), min_verified="live")
+        skill, reason = planner.for_objective("form_obsidian").expand_objective_skill(state)
+        self.assertIsNotNone(skill, reason)
+        return skill
+
+    def test_form_obsidian_dispatches_bucket_craft_or_fill_before_mining(self):
+        craft = self.select(iron_ingot=3)
+        self.assertEqual((craft.name, craft.args["item"]), ("craft_iron_gear", "bucket"))
+        fill = self.select(bucket=1)
+        self.assertEqual((fill.name, fill.args.get("fill_bucket")), ("mine_obsidian", True))
+
+    def test_form_obsidian_can_mine_existing_sources_without_a_water_bucket(self):
+        for evidence in ("obsidian", "ruined_portal"):
+            with self.subTest(evidence=evidence):
+                mine = self.select(bucket=1, evidence=evidence)
+                self.assertEqual(mine.name, "mine_obsidian")
+                self.assertFalse(mine.args["fill_bucket"])
