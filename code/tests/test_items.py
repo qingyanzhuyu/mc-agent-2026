@@ -1,27 +1,6 @@
 import unittest
 
-from mcagent.skills.items import SOLID_SUPPORT, is_open_air_block, is_standable_top
-from mcagent.skills.mining import matches_fluid
-
-
-class OpenAirTests(unittest.TestCase):
-    def test_only_air_names_pass_with_void_air_opt_in(self):
-        for name in ("air", "minecraft:cave_air"):
-            with self.subTest(name=name):
-                self.assertTrue(is_open_air_block({"name": name}))
-        void = {"name": "minecraft:void_air"}
-        self.assertFalse(is_open_air_block(void))
-        self.assertTrue(is_open_air_block(void, allow_void_air=True))
-        for block in ({}, {"name": "occluded"}, {"name": "short_grass"}, {"name": "water"}):
-            with self.subTest(block=block):
-                self.assertFalse(is_open_air_block(block, allow_void_air=True))
-
-    def test_wet_check_is_opt_in(self):
-        dry = {"name": "cave_air", "properties": {"waterlogged": "false"}}
-        wet = {"name": "cave_air", "properties": {"waterlogged": "true"}}
-        self.assertTrue(is_open_air_block(dry, is_wet=matches_fluid))
-        self.assertFalse(is_open_air_block(wet, is_wet=matches_fluid))
-        self.assertTrue(is_open_air_block(wet))
+from mcagent.skills.items import SOLID_SUPPORT, is_standable_top
 
 
 class StandableTopTests(unittest.TestCase):

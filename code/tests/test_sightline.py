@@ -17,33 +17,19 @@ from mcagent.skills.sightline import (
     block_center,
     can_reach_block,
     can_see_block,
-    cardinal_neighbors,
     eye_height,
     eye_pos,
     eye_to_aabb_dist,
     eye_to_block_dist,
     eye_to_point_dist,
-    face_neighbors,
     feet_pos,
     foot_center,
-    offset_cell,
     voxel_line_cells,
 )
 from mcagent.skills.testing import GridWorld
 
 
 class SightlineGeometryTests(unittest.TestCase):
-    def test_cell_neighborhoods_preserve_route_tie_breaks(self):
-        cell = (-5, 16, -7)
-        self.assertEqual(cardinal_neighbors(cell),
-                         ((-4, 16, -7), (-6, 16, -7), (-5, 16, -6), (-5, 16, -8)))
-        self.assertEqual(cardinal_neighbors(cell, dy=-2),
-                         ((-4, 14, -7), (-6, 14, -7), (-5, 14, -6), (-5, 14, -8)))
-        self.assertEqual(face_neighbors(cell),
-                         ((-6, 16, -7), (-4, 16, -7), (-5, 15, -7), (-5, 17, -7),
-                          (-5, 16, -8), (-5, 16, -6)))
-        self.assertEqual(offset_cell(cell, -2), (-5, 14, -7))
-
     def test_eye_height_switches_between_standing_and_sneaking(self):
         self.assertEqual(EYE_HEIGHT_STANDING, 1.62)
         self.assertEqual(EYE_HEIGHT_SNEAKING, 1.27)

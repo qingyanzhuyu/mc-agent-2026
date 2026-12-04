@@ -20,7 +20,7 @@ from .shelter_site import (
     Cell, MAX_PAD_CELLS, MAX_TOTAL_EDITS, _EXIT_SUPPORT, is_clearable_cover,
     shelter_door_open, shelter_exit_cell_is_dry,
 )
-from .sightline import STATION_EYE_REACH, block_cell, can_see_block, cardinal_neighbors, eye_pos, eye_to_block_dist, feet_pos
+from .sightline import STATION_EYE_REACH, block_cell, can_see_block, eye_pos, eye_to_block_dist, feet_pos
 from .voxel_cache import get_cached_blocks
 
 BLAST_BLOCKS = ("cobblestone", "cobbled_deepslate", "stone_bricks", "blackstone")
@@ -191,6 +191,11 @@ def repair_target(ex, source, cell, *, blocks=None):
     return None
 
 
+def _neighbors(cell):
+    x, y, z = cell
+    return ((x + 1, y, z), (x - 1, y, z), (x, y, z + 1), (x, y, z - 1))
+
+
 def _columns(ex, cells):
     blocks = get_cached_blocks(ex, [(x, y + dy, z) for x, y, z in cells for dy in (-1, 0, 1)], force=True)
     return lambda p: blocks.get(p, {})
@@ -278,7 +283,7 @@ class RepairMoves:
         while frontier:
             parents = {}
             for here in frontier:
-                for cell in cardinal_neighbors(here):
+                for cell in _neighbors(here):
                     if cell not in seen and approach_radius(center, cell) <= APPROACH_RADIUS:
                         seen.add(cell)
                         parents[cell] = here
@@ -329,13 +334,13 @@ class RepairMoves:
         for i in range(steps + 1):
             cell = block_cell(tuple(a + (b - a) * i / steps for a, b in zip(origin, stand)))
             self.watched.add(cell)
-            self.watched.update(cardinal_neighbors(cell))
+            self.watched.update(_neighbors(cell))
         return (yield from self._move(origin, stand, remote=True))
 
     def walk(self, st, path):
         for stand in path:
             here = block_cell(st["pos"])
-            if len(self.failed) >= MAX_FAILED_STANDS or stand in self.failed or stand not in cardinal_neighbors(here):
+            if len(self.failed) >= MAX_FAILED_STANDS or stand in self.failed or stand not in _neighbors(here):
                 return None
             st = yield from self._move(here, stand)
             if st is None:

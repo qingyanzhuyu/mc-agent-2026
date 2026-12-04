@@ -15,13 +15,13 @@ from .camp_plan import is_protected_cell
 from .diamond_site import _standing_with
 from .field import _fresh_block, _is_safe_support
 from .items import AIR, PASSABLE_COVER, bare, best_pickaxe
-from .mining import _thin_snow, matches_fluid
+from .mining import CARDINALS, _thin_snow, matches_fluid
 from .nav import overlaps_player_aabb
 from .night_shelter import hostile_clear
 from .reach import settle_dry_landing
 from .recipes import RECIPES, craft_bag_counts, craft_recipe, has_craft_materials
 from .registry import register
-from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, cardinal_neighbors
+from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block
 from .t_common import cell_point, place_station_cell
 from .workstations import reclaim_field_station
 from .world_memo import memo_for
@@ -68,6 +68,10 @@ def _above(cell, dy):
     return cell[0], cell[1] + dy, cell[2]
 
 
+def _neighbors(cell):
+    x, y, z = cell
+    return ((x + dx, y, z + dz) for dx, dz in CARDINALS)
+
 def _name(block):
     return "" if matches_fluid(block) else bare(block.get("name"))
 
@@ -112,7 +116,7 @@ def _standing(read, cell):
 def _can_place(ex, st, cell, read, *, reach=DIG_EYE_REACH):
     return (_name(read(cell)) in _AIR and not is_protected_cell(cell)
             and not overlaps_player_aabb(st["pos"], cell)
-            and any(_is_safe_support(_name(read(p))) for p in (_above(cell, -1), *cardinal_neighbors(cell)))
+            and any(_is_safe_support(_name(read(p))) for p in (_above(cell, -1), *_neighbors(cell)))
             and can_reach_block(ex, st, cell, reach=reach, reject_waterlogged=True, read_block=read))
 
 
@@ -160,7 +164,7 @@ def _station_cell(ex, state, st, kind, available):
     here = block_cell(st["pos"])
     read = _observe(ex)
     # A dry face also permits a supported placement if there is no floor below.
-    cells = (p for dy in (0, 1, -1) for p in cardinal_neighbors(here, dy=dy))
+    cells = (p for dy in (0, 1, -1) for p in _neighbors(_above(here, dy)))
     dim = state.world_scope()[0]
     memo = memo_for(state)
     return next((p for p in cells if not cell_action_blocked(state, "place", p)
@@ -322,7 +326,7 @@ def _walkable(read, cell, *, is_canopy=_leaf):
 
 def _walkable_step(read, origin, dest, *, is_canopy=_leaf):
     dy = dest[1] - origin[1]
-    if dy not in (0, 1) or _above(dest, -dy) not in cardinal_neighbors(origin):
+    if dy not in (0, 1) or _above(dest, -dy) not in _neighbors(origin):
         return False
     if dy == 0:
         return _walkable(read, dest, is_canopy=is_canopy)
@@ -363,7 +367,7 @@ def _footing_path(state, read, here):
             return path
         if len(path) == 4:
             continue
-        for dest in cardinal_neighbors(cell):
+        for dest in _neighbors(cell):
             if dest not in seen and not cell_action_blocked(state, "move_to", dest) and _walkable(read, dest):
                 seen.add(dest)
                 queue.append((dest, (*path, dest)))
@@ -413,7 +417,8 @@ def _drop_floor(read, here):
 def _leaf_perch_paths(state, read, here, *, allow_cell, is_canopy):
     def steps(origin):
         for dy in (0, 1):
-            for dest in cardinal_neighbors(origin, dy=dy):
+            for neighbor in _neighbors(origin):
+                dest = _above(neighbor, dy)
                 if ((allow_cell is None or allow_cell(dest)) and not cell_action_blocked(state, "move_to", dest)
                         and _walkable_step(read, origin, dest, is_canopy=is_canopy)):
                     yield dest

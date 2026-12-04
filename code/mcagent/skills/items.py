@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from itertools import chain
 from math import floor
 from typing import TYPE_CHECKING, Any, Optional
@@ -17,7 +17,6 @@ if TYPE_CHECKING:
     from ..runtime import Executor, State
 
 AIR = frozenset({"air", "cave_air", "void_air"})
-OPEN_AIR = AIR - {"void_air"}
 
 #: 局部移动与矿梯共用的整块承重岩土和矿石；也用于开挖白名单，不收仅能站的方块。
 SOLID_SUPPORT = frozenset({
@@ -107,14 +106,6 @@ _MAX_DURABILITY = {
 def bare(name: object) -> str:
     """去掉 `minecraft:` 前缀。"""
     return str(name or "").removeprefix("minecraft:")
-
-
-def is_open_air_block(
-    block: dict, *, allow_void_air: bool = False, is_wet: Callable[[dict], bool] | None = None,
-) -> bool:
-    """Check the air name; callers may also apply their existing wet-block rule."""
-    names = AIR if allow_void_air else OPEN_AIR
-    return bare(block.get("name")) in names and (is_wet is None or not is_wet(block))  # card_hit: 无（C-1210 仅收拢等价空气判定）
 
 
 _STANDABLE_TOPS = SOLID_SUPPORT | MINE_WORKSTATION_FLOORS | {
