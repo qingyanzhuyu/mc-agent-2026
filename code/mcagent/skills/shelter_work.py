@@ -16,7 +16,7 @@ from .mine_shelter import KIND as MINE_SHELTER, check_mine_seals, mine_work_safe
 from .night_furnace import local_iron_furnaces
 from .night_shelter import (
     _HARD_DIG_BLOCKS, _SOFT_DIG_BLOCKS, _WORK_CREEPER_RADIUS, _box_shell, _box_solid,
-    _can_dig_cell, _is_solid_stable, _known_box_solid, hostile_clear, is_night_shelter_window, safe_for_shelter_work,
+    _can_dig_cell, _is_solid_stable, hostile_clear, is_night_shelter_window, safe_for_shelter_work,
     shelter_at_stance, shelter_hazard, shelter_static_allowed, shelter_work_blocker, should_open_shelter,
 )
 from .pick_budget import bucket_kit_priority, iron_pick_replacement_urgent, permits_iron_pick_replacement, stone_budget_limited
@@ -401,15 +401,13 @@ def shelter_seals_intact(ex, state, info):
         from .spawn_shelter import spawn_shelter_seals_intact
 
         return spawn_shelter_seals_intact(ex, info)
-    bed_air, bed_shell = info.get("bed_recess_air", ()), info.get("bed_recess_shell", ())
-    seals = tuple(cell for cell in _seal_cells(info) if cell not in bed_air)
+    seals = _seal_cells(info)
     surface_box = info.get("kind") == "surface_box"
-    blocks = shelter_blocks(ex.client, (*seals, *bed_shell), dimension=info["dim"], force=True,
-                            needs_state=needs_dry_state, solid_only=set(seals).difference(bed_shell) if surface_box else (),
+    blocks = shelter_blocks(ex.client, seals, dimension=info["dim"], force=True,
+                            needs_state=needs_dry_state, solid_only=set(seals) if surface_box else (),
                             reason="work-seals")
     solid = _box_solid if surface_box else _is_solid_stable
-    return (all(solid(blocks.get(p)) for p in seals)
-            and all(_known_box_solid(blocks.get(p)) for p in bed_shell))
+    return all(solid(blocks.get(p)) for p in seals)
 
 
 def shelter_surroundings_clear(ex, state, info):
@@ -505,8 +503,6 @@ def _room(info):
         reserved.update((x, y + dy, z) for x, y, z in info["mine_cells"] for dy in (0, 1, 2))
     reserved.update((x, y + dy, z) for x, y, z in info.get("exit_cells", ()) for dy in (-1, 0, 1, 2))
     reserved.update(info.get("work_stations", {}).values())
-    reserved.update(info.get("bed_recess_air", ()))
-    reserved.update(info.get("bed_recess_shell", ()))
     return air, reserved
 
 
