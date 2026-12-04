@@ -20,7 +20,7 @@ from .declutter import drop_junk_in_place
 from .deep_dark import KILL_GOAL, entry_block as deep_dark_entry_block, underground_catalyst_ready, underground_trip
 from .encounter import _ARROWS, combat_melee, shoot_projectile
 from .entity_search import search_entities
-from .field import (DropNotCollected, _grounded, collect_drops, equip_item, mine_block_batch,
+from .field import (DropNotCollected, LocalMoveMiss, _grounded, collect_drops, equip_item, mine_block_batch,
                     move_local, place_block, scan_blocks, scan_entities)
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, SkillTerrain, bare, is_clear_space
@@ -88,8 +88,12 @@ _ALLAY_PREF = ("cobblestone", "dirt", "oak_planks", "stick", "apple", "cookie")
 _NON_KILLABLE = frozenset({"player", "item", "experience_orb", "boat", "chest_boat", "minecart", "armor_stand", "allay", "villager", "iron_golem", "wolf", "cat", "axolotl"})
 _GEODE = "amethyst_geode"
 _CLUSTER = "amethyst_cluster"
+_SPYGLASS = "spyglass_observe"
 _CLUSTER_RADIUS = 16
 _CLUSTER_MAX_DY = 6
+_CLUSTER_LOCAL_MOVE_DY = 2
+_GEODE_APPROACH_RETRY_S = 30.0
+_GEODE_ANCHOR_RADIUS = 8  # WorldResourceMemo merges geode fingerprints within 8 blocks.
 _GEODE_PREP_MAX_Y = 62
 _GEODE_PREP_MAX_PATH = 40
 
@@ -168,7 +172,9 @@ def _near_cluster_candidate(state: State, cell: Cell) -> bool:
 
 def _geode_route(state: State, memo: WorldResourceMemo) -> tuple[Cell | None, float | None]:
     st = state.st
-    x, y, z = block_cell(st["pos"])
+    stance = block_cell(st["pos"])
+    x, y, z = stance
+    cache = voxel_cache_for(state)
     target, nearest, retry = None, math.inf, None
     for cell in memo.landmarks(_GEODE, dimension="overworld"):
         ax, ay, az = cell
@@ -178,6 +184,11 @@ def _geode_route(state: State, memo: WorldResourceMemo) -> tuple[Cell | None, fl
             continue
         remaining = buried_access_retry_remaining(state, "overworld", _GEODE, cell)
         if remaining > 0:
+            card_hit("C-947", "跳过仍在入口退避期的晶洞锚点")
+            retry = remaining if retry is None else min(retry, remaining)
+            continue
+        if cache.is_unreachable(_SPYGLASS, cell, stance_cell=stance):
+            remaining = _GEODE_APPROACH_RETRY_S
             retry = remaining if retry is None else min(retry, remaining)
             continue
         if not memo.is_blocked(cell, dimension="overworld", category="landmark"):
@@ -195,26 +206,43 @@ def _geode_prep_blocked(state: State, memo: WorldResourceMemo | None = None) -> 
     if not buried_work_ready(state, st, min_hp=PASSIVE_GEODE_MIN_HP):
         card_hit("C-947", "晶洞备料前拦截不安全站位、血量或敌情")
         return "晶洞备料站位、血量或敌情不安全"
-    if any(_near_cluster_candidate(state, cell) for cell in voxel_cache_for(state).observed_positions(
+    cache = voxel_cache_for(state)
+    stance = block_cell(pos)
+    cooling_cluster = False
+    for cell in cache.observed_positions(
         {_CLUSTER}, dimension="overworld", origin=pos, radius=_CLUSTER_RADIUS, after=monotonic() - 15.0,
-    )):
-        return ""
+    ):
+        if _near_cluster_candidate(state, cell):
+            if not cache.is_unreachable(_SPYGLASS, cell, stance_cell=stance):
+                return ""
+            cooling_cluster = True
     target, retry = _geode_route(state, memo_for(state) if memo is None else memo)
     if target is not None:
         return ""
-    if retry is not None:
-        card_hit("C-947", "派发前拦截仍在入口退避期的晶洞")
+    if retry is not None or cooling_cluster:
         return "晶洞入口仍在冷却"
     return "附近没有可短程尝试的晶洞或成熟紫水晶簇"
 
 
 def _scan_spyglass_clusters(ex: Executor, state: State) -> list[Cell]:
     hits = _ready(scan_blocks(ex, state, _CLUSTER, radius=_CLUSTER_RADIUS, limit=8,
-                              skill_name="spyglass_observe"))["blocks"]
+                              skill_name=_SPYGLASS))["blocks"]
     return sorted(
         (cell for hit in hits if _near_cluster_candidate(state, cell := block_cell(hit["pos"]))),
         key=lambda cell: eye_to_block_dist(state.st, cell),
     )
+
+
+def _defer_spyglass_approach(state: State, cells: Sequence[Cell], reason: str) -> EnvBlocked:
+    cache = voxel_cache_for(state)
+    dim, stance = normalized_skill_dim(state), block_cell(state.pos)
+    for cell in cells:
+        cache.mark_unreachable(_SPYGLASS, cell, dimension=dim, stance_cell=stance, ttl_s=_GEODE_APPROACH_RETRY_S)
+    for anchor in memo_for(state).landmarks(_GEODE, dimension=dim):
+        if anchor not in cells and any(math.dist(anchor, cell) <= _GEODE_ANCHOR_RADIUS for cell in cells):
+            cache.mark_unreachable(_SPYGLASS, anchor, dimension=dim, stance_cell=stance, ttl_s=_GEODE_APPROACH_RETRY_S)
+    card_hit("C-1098", f"{reason}；当前站位冷却晶簇及对应晶洞锚点")
+    return blocked_access(_GEODE, reason, route_failed=False, target=cells[0], delay=_GEODE_APPROACH_RETRY_S)
 
 
 def _gather_spyglass_shard(ex: Executor, state: State) -> Generator[dict, None, None]:
@@ -248,16 +276,28 @@ def _gather_spyglass_shard(ex: Executor, state: State) -> Generator[dict, None, 
     if cell is not None and near:
         card_hit("C-947", "原站位可达成熟紫水晶簇，跳过晶洞导航")
     if cell is None:
+        high_only = []
         for cell in cells:
-            stands = _block_approach_cells(ex, cell, reach=DIG_EYE_REACH, section_hit="区块段筛选紫水晶簇接近站位")
-            stand = min((c for c in stands if not (c[::2] == cell[::2] and c[1] > cell[1])),
+            stands = [c for c in _block_approach_cells(
+                ex, cell, reach=DIG_EYE_REACH, section_hit="区块段筛选紫水晶簇接近站位",
+            ) if not (c[::2] == cell[::2] and c[1] > cell[1])]
+            stand = min((c for c in stands if abs(c[1] - st["pos"][1]) <= _CLUSTER_LOCAL_MOVE_DY),
                         key=lambda c: math.dist(_pt(c), st["pos"]), default=None)
             if stand is not None:
                 break
+            if stands:
+                high_only.append(cell)
+                card_hit("C-1098", "跳过仅有跨层站位的成熟紫水晶簇，继续找同层站位")
         else:
+            if high_only:
+                raise _defer_spyglass_approach(state, high_only, "晶簇站位高差超过两格")
             raise _env_blocked("成熟紫水晶簇旁没有安全落脚格", "standable_approach", "成熟簇附近 3 格")
-        st = yield from move_local(ex, state, _pt(stand), rng=0, max_distance=_CLUSTER_RADIUS + 4,
-                                   retries=0, stop_on=("hurt", "death"), check_start=travel.check)
+        try:
+            st = yield from move_local(ex, state, _pt(stand), rng=0, max_distance=_CLUSTER_RADIUS + 4,
+                                       retries=0, stop_on=("hurt", "death"), check_start=travel.check)
+        except LocalMoveMiss as exc:
+            travel.require_dry_entry(travel.check(state.st))
+            raise _defer_spyglass_approach(state, (*high_only, cell), "晶簇局部寻路未确认到达") from exc
         travel.require_dry_entry(travel.check(st))
         if not reachable(cell):
             raise Replan("接近后仍不能安全触达紫水晶簇")
@@ -848,7 +888,7 @@ class CatchTadpole(_BiomeSkill):
 
 @register
 class SpyglassObserve(_BiomeSkill):
-    name, goal, description = "spyglass_observe", "t3:spyglass_{target}", "采料制望远镜，或用它观察恶魂或鹦鹉"
+    name, goal, description = _SPYGLASS, "t3:spyglass_{target}", "采料制望远镜，或用它观察恶魂或鹦鹉"
     verified = "live"
     params = {
         "target": Param(str, "观察恶魂或鹦鹉；prepare 只备望远镜", default="parrot", choices=("ghast", "parrot", "prepare")),

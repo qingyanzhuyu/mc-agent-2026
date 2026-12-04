@@ -1677,6 +1677,63 @@ class SpyglassObserveTests(unittest.TestCase):
         self.assertLess([s["op"] for s in steps].index("move_to"), [s["op"] for s in steps].index("dig"))
         self.assertEqual(state.count("spyglass"), 1)
 
+    def _mine_bottom(self, *, lower_cluster=False):
+        high_cluster, upper_support = (5, -52, 0), (6, -52, 0)
+        blocks = {**_flat_floor(y=-59), high_cluster: "amethyst_cluster", upper_support: "stone"}
+        if lower_cluster:
+            blocks.update({(9, -57, 0): "amethyst_cluster", (9, -58, 2): "crafting_table"})
+        world = BiomeWorld(pos=(0.5, -58, 0.5), blocks=blocks,
+                           items={"copper_ingot": 2, "stone_pickaxe": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", upper_support)
+        return world, ex, state
+
+    def test_prefers_lower_cluster_over_nearer_cluster_with_seven_block_ascent(self):
+        world, ex, state = self._mine_bottom(lower_cluster=True)
+
+        steps = drive(SpyglassObserve(target="prepare"), ex, state)
+
+        self.assertEqual([s["pos"] for s in steps if s["op"] == "dig"], [[9, -57, 0]])
+        self.assertTrue(all(abs(s["pos"][1] + 58) <= 2 for s in steps if s["op"] == "move_to"))
+        self.assertEqual(world.blocks[(5, -52, 0)], "amethyst_cluster")
+        self.assertEqual(state.count("spyglass"), 1)
+
+    def test_only_high_cluster_defers_geode_without_sending_a_move(self):
+        world, ex, state = self._mine_bottom()
+        cache = t3_biomes.voxel_cache_for(state)
+        now = cache._clock()
+        with patch.object(cache, "_clock", return_value=now) as clock:
+            self.assertTrue(SpyglassObserve.preparation_opportunity(state))
+            with self.assertRaises(EnvBlocked) as ctx:
+                drive(SpyglassObserve(target="prepare"), ex, state)
+            self.assertEqual(ctx.exception.wake_on, "cooldown")
+            self.assertEqual(ex.acts, [])
+            self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+            self.assertIn("冷却", SpyglassObserve.blocked(state))
+            with self.assertRaisesRegex(Replan, "冷却"):
+                drive(SpyglassObserve(target="prepare"), ex, state)
+            self.assertEqual(ex.acts, [])
+            clock.return_value += ctx.exception.retry_after_s
+            self.assertTrue(SpyglassObserve.preparation_opportunity(state))
+        self.assertEqual(world.blocks[(5, -52, 0)], "amethyst_cluster")
+
+    def test_local_path_failure_defers_repeat_attempt_at_same_geode(self):
+        cluster = (8, 21, 0)
+        world = BiomeWorld(pos=(0.5, 20, 0.5), blocks={**_flat_floor(y=19), cluster: "amethyst_cluster"},
+                           items={"copper_ingot": 2, "stone_pickaxe": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", cluster)
+
+        with patch.object(world, "move_to", side_effect=ApiError("path_not_found", "No path")) as move:
+            with self.assertRaises(EnvBlocked) as ctx:
+                drive(SpyglassObserve(target="prepare"), ex, state)
+            self.assertEqual(ctx.exception.wake_on, "cooldown")
+            self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+            with self.assertRaisesRegex(Replan, "冷却"):
+                drive(SpyglassObserve(target="prepare"), ex, state)
+            move.assert_called_once()
+        self.assertEqual(world.blocks[cluster], "amethyst_cluster")
+
     def test_fresh_nearby_cluster_alone_opens_preparation_only_in_overworld(self):
         world = BiomeWorld(
             pos=(0.5, 20, 0.5), blocks={(1, 21, 0): "amethyst_cluster"},
