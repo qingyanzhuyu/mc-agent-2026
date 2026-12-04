@@ -28,9 +28,10 @@ from .reach_check import DIRECT_SEGMENT_RETRY_RANGE
 from .registry import register
 from .shelter_repair import (
     APPROACH_RADIUS, BLAST_BLOCKS as _BLAST_BLOCKS, MAX_FAILED_STANDS, MOVE_FAILURES, STOP_ON,
-    RepairMoves, ShelterWorkBlocked, check_receipt, clearable_gap, confirmed_shell_block, dry_block,
-    dry_grounded as _dry_grounded, floor_is_dry, local_failure, observe_landing, observe_shell,
-    repair_target, route_signature, shell_order, stand_is_dry, stand_position,
+    RepairMoves, ShelterWorkBlocked, approach_radius, can_repair_shell_terrain, check_receipt, clearable_gap,
+    confirmed_shell_block, dry_block, dry_grounded as _dry_grounded, floor_is_dry, local_failure, observe_landing,
+    observe_shell, pad_support, repair_target, repairable_terrain_cell, route_signature, shell_order, stand_is_dry,
+    stand_position,
 )
 from .shelter_site import (
     Cell,
@@ -38,6 +39,7 @@ from .shelter_site import (
     ShelterTerrainBlocked,
     _DOOR_DIRECTIONS,
     _NO_SITE,
+    _pick_pad_block,
     confirm_shelter_stance,
     evaluate_shelter_site,
     is_clearable_cover,
@@ -535,9 +537,12 @@ def _approach_cell(
 def _clear_if_needed(
     ex: "Executor", state: "State", cell: tuple[int, int, int], *,
     skip_names: frozenset[str] = frozenset(), moves: Optional[_SiteMoves] = None,
-    in_place: bool = False, check=None,
+    in_place: bool = False, check=None, cover_only: bool = False,
 ):
-    bname = bare(_shelter_block(ex, cell, reason="shelter_clear_target", force=check is not None).get("name"))
+    before = _shelter_block(ex, cell, reason="shelter_clear_target", force=check is not None)
+    if cover_only and not repairable_terrain_cell(cell, before):
+        return False
+    bname = bare(before.get("name"))
     if not bname or bname in AIR or bname in skip_names:
         return True
     if bname in ("bedrock", "obsidian", "nether_portal", "water", "lava", "flowing_water", "flowing_lava"):
@@ -856,6 +861,75 @@ def _repair_enter(moves, st, passage, door, *, witness=False):
             break
         st = yield from moves.ground()
     raise ShelterWorkBlocked("entry_unreachable")
+
+
+def _terrain_repair_stance(moves, passage, door, cell):
+    """Try the current side first; use the witnessed doorway if the wall hides the repair."""
+    for side in range(2):
+        st = yield from moves.ground()
+        if repair_target(moves.ex, st, cell) is not None:
+            return True
+        path = moves.repair_path(moves.routes(st), cell, ())
+        if path is not None and (st := (yield from moves.walk(st, path))) is not None:
+            if repair_target(moves.ex, st, cell) is not None:
+                return True
+        if side or not _safe_passage(moves.read, passage, door):
+            break
+        # Only enter if the passage is still usable; never breach the completed wall.
+        st = yield from moves.ground()
+        stand = block_cell(st["pos"])
+        if approach_radius(moves.bp["center"], stand) < 2 or stand == passage[1]:
+            break
+        yield from _repair_enter(moves, st, passage, door)
+    return False
+
+
+def _repair_shell_terrain(moves, passage, door, inspection, clear):
+    ex, state, read = moves.ex, moves.state, moves.read
+    for cell in (*inspection.floor, *inspection.airspace):
+        pad = cell in inspection.floor
+        support = pad_support(cell) if pad else None
+        if pad and not floor_is_dry(read(support)):
+            break
+        current = read(cell)
+        if (pad and floor_is_dry(current)) or (not pad and bare(current.get("name")) in AIR):
+            continue
+        if not repairable_terrain_cell(cell, current):
+            break
+        if pad:
+            if state.inventory_dirty:
+                refresh_inventory(ex, state)
+            item = _pick_pad_block(state)
+            if item is None:
+                break
+        if not (yield from _terrain_repair_stance(moves, passage, door, cell)):
+            continue
+        if pad and not floor_is_dry(read(support)):
+            break
+        current = read(cell)
+        if not repairable_terrain_cell(cell, current):
+            break
+        if bare(current.get("name")) not in AIR and not (
+            yield from clear(ex, state, cell, in_place=True, cover_only=True)
+        ):
+            continue
+        if not pad:
+            continue
+
+        def guard(st):
+            moves.check(st)
+            block = read(cell)
+            if (not _placement_reachable(ex, st, cell) or not dry_block(block)
+                    or bare(block.get("name")) not in AIR or is_protected_cell(cell)
+                    or not floor_is_dry(read(support))):
+                raise Replan(f"避难所补垫格 {cell} 或站位已变化") from ApiError("occupied")
+
+        try:
+            yield from place_block(ex, state, item, cell, check_status=guard)
+        except Replan as exc:
+            if not local_failure(exc, _LOCAL_CELL_FAILURES | {"out_of_reach"}):
+                raise
+            break
 
 
 def _repair_shell_cell(moves, st, cell, before, remember):
@@ -1403,15 +1477,19 @@ class BuildSpawnShelter(Skill):
 
     def _repair_site(self, ex, state, memo, dim, scope, work, moves, passage, *, entered=False):
         bp, read, check = moves.bp, moves.read, moves.check
-        confirmed, gaps, safe = observe_shell(ex, bp)
+        inspection = observe_shell(ex, bp)
+        confirmed, gaps = inspection.confirmed, inspection.gaps
         moves.status()
         work.confirmed = confirmed
         memo.record_shelter_work(work, dimension=dim, server=scope[1])
-        if not safe or any(is_protected_cell(cell) for cell in gaps):
+        if gaps and (inspection.floor or inspection.obstructed_gaps
+                     or any(not dry_block(block) for block in inspection.airspace.values())
+                     or any(is_protected_cell(cell) for cell in gaps)):
+            yield rec("shelter_shell_unverified", pos=list(work.center), **inspection.details())
             raise ShelterWorkBlocked("unsafe_shell")
         door = bare(read(passage[1]).get("name"))
         door = door if door in _DOORS else ""
-        if (door and not control_available(ex)) or not _safe_passage(read, passage, door):
+        if (door and not control_available(ex)) or (gaps and not _safe_passage(read, passage, door)):
             raise ShelterWorkBlocked("unsafe_exit")
         early = len(gaps) > _PRIORITY_GAPS
         if _blast_block_count(state) < (_NORMAL_BUILD_STOCK if early else len(gaps)):
@@ -1472,19 +1550,77 @@ class BuildSpawnShelter(Skill):
             raise ShelterWorkBlocked("repair_unreachable")
         return (yield from self._finish_tier1_site(
             ex, state, memo, dim, scope, work, moves, passage, door,
-            partial(_clear_if_needed, check=check), partial(_place_structural, check=check), resumed=True,
+            partial(_clear_if_needed, check=check), partial(_place_structural, check=check),
+            resumed=True, initial_shell=inspection if not gaps else None,
         ))
 
-    def _finish_tier1_site(self, ex, state, memo, dim, scope, work, moves, passage, door, clear, place, *, resumed):
+    def _finish_tier1_site(self, ex, state, memo, dim, scope, work, moves, passage, door, clear, place, *,
+                           resumed, initial_shell=None):
         bp, read, check = moves.bp, moves.read, moves.check
-        inner, threshold, outer = passage
-        walk = partial(_walk_exit_cell, ex, state, check=check)
+        outer = passage[-1]
+        verify_shell = partial(self._verify_tier1_shell, memo, dim, scope, work, moves, passage, door, clear)
+        if (initial_shell is not None and (initial_shell.floor or initial_shell.airspace)
+                or not _safe_passage(read, passage, door)):
+            yield from verify_shell(inspection=initial_shell)
         if resumed:
             st = yield from moves.ground()
             yield from _repair_enter(moves, st, passage, door)
         placed_chests, placed_stations = yield from _place_shelter_facilities(
             ex, state, bp, dim, memo, clear=clear, place=place,
         )
+        yield from self._witness_tier1_exit(ex, state, moves, passage, door, resumed=resumed)
+        confirmed, repaired = yield from verify_shell()
+        if repaired:
+            yield from self._witness_tier1_exit(ex, state, moves, passage, door, resumed=True)
+            confirmed, _ = yield from verify_shell(repair=False)
+        st = _require_dry_settled(ex, state, check)
+        if block_cell(st["pos"]) != outer or not _safe_passage(read, passage, door, opened=False if door else None):
+            raise ShelterWorkBlocked("exit_unreachable")
+        tier = 2 if len(placed_chests) >= 3 else 1
+        memo.set_camp(
+            list(work.center), dimension=dim, chests=placed_chests or None,
+            shelter_tier=tier, mine_entry=list(bp["mine_entry"]), **placed_stations,
+        )
+        retry_at = _refuge_cooldowns(state, scope[0]).pop(work.center, None)
+        if retry_at is not None and monotonic() < retry_at:
+            card_hit("C-869", "营地全壳及出口验收通过，解除原址冷却")
+        memo.clear_shelter_work(work.center, dimension=dim, server=scope[1])
+        if resumed:
+            card_hit("C-245", "原址全壳与实走出口均验收，升为正式营地")
+        return {
+            "mode": "tier1_shelter", "center": list(work.center), "placed": len(confirmed),
+            "shelter_tier": tier, "chests": placed_chests, "mine_entry": list(bp["mine_entry"]),
+        }
+
+    @staticmethod
+    def _verify_tier1_shell(memo, dim, scope, work, moves, passage, door, clear, *, inspection=None, repair=True):
+        ex, bp = moves.ex, moves.bp
+        if inspection is None:
+            inspection = observe_shell(ex, bp)
+        repaired = False
+        if (repair and not inspection.gaps and (inspection.floor or inspection.airspace)
+                and can_repair_shell_terrain(ex, inspection)):
+            card_hit("C-1163", "全壳已齐，先补有实底的低格或清除干燥地被")
+            yield rec("shelter_shell_repair", pos=list(work.center), **inspection.details())
+            yield from _repair_shell_terrain(moves, passage, door, inspection, clear)
+            inspection = observe_shell(ex, bp)
+            repaired = True
+        if inspection.gaps or inspection.floor or inspection.airspace:
+            work.confirmed = inspection.confirmed
+            memo.record_shelter_work(work, dimension=dim, server=scope[1])
+            reason = "shell_not_verified"
+            if not inspection.gaps:
+                reason = "shell_terrain_not_verified"
+                card_hit("C-1163", "全壳已齐但地基或净空仍不安全，记录具体格并保留原址")
+            yield rec("shelter_shell_unverified", pos=list(work.center), reason=reason, **inspection.details())
+            raise ShelterWorkBlocked(reason)
+        return inspection.confirmed, repaired
+
+    @staticmethod
+    def _witness_tier1_exit(ex, state, moves, passage, door, *, resumed):
+        inner, threshold, outer = passage
+        check = moves.check
+        walk = partial(_walk_exit_cell, ex, state, check=check)
         if resumed:
             st = yield from moves.ground()
             st = yield from _repair_enter(moves, st, passage, door)
@@ -1509,30 +1645,6 @@ class BuildSpawnShelter(Skill):
                 yield from walk(threshold)
                 yield from walk(outer)
             yield rec("shelter_exit_verified", door=list(threshold), start=start, end=list(state.pos))
-
-        confirmed, gaps, safe = observe_shell(ex, bp)
-        st = _require_dry_settled(ex, state, check)
-        if gaps or not safe:
-            work.confirmed = confirmed
-            memo.record_shelter_work(work, dimension=dim, server=scope[1])
-            raise ShelterWorkBlocked("shell_not_verified")
-        if block_cell(st["pos"]) != outer or not _safe_passage(read, passage, door, opened=False if door else None):
-            raise ShelterWorkBlocked("exit_unreachable")
-        tier = 2 if len(placed_chests) >= 3 else 1
-        memo.set_camp(
-            list(work.center), dimension=dim, chests=placed_chests or None,
-            shelter_tier=tier, mine_entry=list(bp["mine_entry"]), **placed_stations,
-        )
-        retry_at = _refuge_cooldowns(state, scope[0]).pop(work.center, None)
-        if retry_at is not None and monotonic() < retry_at:
-            card_hit("C-869", "营地全壳及出口验收通过，解除原址冷却")
-        memo.clear_shelter_work(work.center, dimension=dim, server=scope[1])
-        if resumed:
-            card_hit("C-245", "原址全壳与实走出口均验收，升为正式营地")
-        return {
-            "mode": "tier1_shelter", "center": list(work.center), "placed": len(confirmed),
-            "shelter_tier": tier, "chests": placed_chests, "mine_entry": list(bp["mine_entry"]),
-        }
 
     def verify_done(self, state: "State", before_counts: Optional[dict[str, int]] = None) -> str:
         dim = "the_nether" if self.args["mode"] == "nether_bunker" else "overworld"
