@@ -2,8 +2,10 @@ import unittest
 
 from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals, resolve_active_goals
 from mcagent.loop.policy import RulePlanner
+from mcagent.loop.side_goal_prep import dynamic_supplies
 from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import State
+from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 
 
@@ -42,6 +44,9 @@ class SideGoalPrepTests(unittest.TestCase):
 
     def test_honey_sand_glass_bottles_and_remaining_cost(self):
         self.memo.record_landmark("bee_nest", (10, 65, 0))
+        voxel_cache_for(self.state).ingest_find_blocks(
+            {"blocks": [{"name": "red_sand", "pos": [12, 64, 0]}]}, dimension="overworld",
+        )
         base = dict(diamond_pickaxe=1, oak_log=8, stick=3, coal=2, furnace=1, crafting_table=1)
         previous = float("inf")
         for materials, name in (({}, "gather_sand"), ({"sand": 3}, "smelt_glass"),
@@ -53,6 +58,22 @@ class SideGoalPrepTests(unittest.TestCase):
                 candidate = self.menu(HONEY)[HONEY]
                 self.assertLess(candidate.est_remaining_cost_s, previous)
                 previous = candidate.est_remaining_cost_s
+
+    def test_honey_waits_for_sand_evidence_not_just_a_bee_nest(self):
+        self.memo.record_landmark("bee_nest", (10, 65, 0))
+        self.memo.record_landmark("beach", (80, 64, 0))
+        self.memo.record_landmark("ocean", (14, 64, 0))
+        self.memo.mark_unreachable((14, 64, 0), dimension="overworld", category="landmark", cooldown_s=120)
+        self.stock(diamond_pickaxe=1, oak_log=8, stick=3, coal=2, furnace=1, crafting_table=1)
+
+        self.assertEqual(dynamic_supplies(HONEY, self.state), ())
+        planner = RulePlanner(target_goal=HONEY)
+        planner.completed_advancements.update(DIAMOND)
+        skill, reason = planner.expand_objective_skill(self.state)
+        self.assertIsNone(skill, reason)
+
+        self.memo.record_biome("frozen_river", pos=(18, 64, 0))
+        self.assertEqual(self.expand(HONEY).name, "gather_sand")
 
     def test_powder_snow_uses_nearby_cows_not_a_blind_hunt(self):
         self.memo.record_landmark("powder_snow", (9, 64, 0))

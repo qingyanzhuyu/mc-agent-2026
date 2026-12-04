@@ -104,16 +104,57 @@ class GatherSandTests(unittest.TestCase):
         world = _SupplyWorld(pos=(0.95, 64, 0.5), blocks={
             stable: "red_sand", (-1, 63, 0): "stone",
             own: "sand", fringe: "sand", (0, 62, 0): "stone", (1, 62, 0): "stone",
-            flooded: "sand", (0, 63, 2): "stone", (0, 64, 3): "water",
+            flooded: "sand", (0, 63, 2): "stone", (0, 65, 2): "water",
             wet: "sand", (2, 63, 1): "stone", (2, 65, 1): "oak_stairs",
             roof: "sand", (-2, 63, -1): "stone", (-2, 65, -1): "gravel",
             protected: "sand", (2, 63, -1): "stone",
+            (0, 64, -2): "sand", (0, 63, -2): "water",
+            (-2, 64, 0): "sand", (-2, 63, 0): "stone", (-3, 64, 0): "lava",
         })
         world.properties[(2, 65, 1)] = {"waterlogged": True}
         ex, state = world.session()
         memo_for(state).mark_protected(protected, dimension="overworld")
         drive(GatherSand(), ex, state)
         self.assertEqual(world.dig_targets(), [stable])
+        self.assertEqual(sand_stock(state), 1)
+
+    def test_digs_beach_sand_from_dry_ground_with_water_beside_it(self):
+        target = (1, 63, 0)
+        world = _SupplyWorld(blocks={target: "sand", (1, 62, 0): "stone", (2, 63, 0): "water"})
+        ex, state = world.session()
+
+        drive(GatherSand(count=1), ex, state)
+
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(world.dig_targets(), [target])
+        self.assertEqual(sand_stock(state), 1)
+
+    def test_sand_seen_at_twelve_blocks_can_be_reached_from_a_dry_stand(self):
+        target = (12, 64, 0)
+        world = _SupplyWorld(blocks={**{(x, 63, 0): "stone" for x in range(13)}, target: "red_sand"})
+        ex, state = world.session()
+
+        drive(GatherSand(count=1), ex, state)
+
+        self.assertEqual(world.dig_targets(), [target])
+        self.assertEqual(state.count("red_sand"), 1)
+
+    def test_empty_local_scan_approaches_nearest_shore_and_rescans_from_dry_land(self):
+        anchor, target = (19, 64, 0), (20, 64, 0)
+        world = _SupplyWorld(blocks={
+            **{(x, 63, 0): "stone" for x in range(21)}, anchor: "water", target: "sand",
+            (23, 63, 0): "stone",
+        })
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("ocean", (23, 64, 0))
+        memo.record_landmark("river", anchor)
+
+        drive(GatherSand(count=1), ex, state)
+
+        self.assertEqual([fields["pos"] for name, fields in world.calls if name == "move_to"],
+                         [[18.5, 64, 0.5]])
+        self.assertEqual(world.dig_targets(), [target])
         self.assertEqual(sand_stock(state), 1)
 
     def test_dig_receipt_without_a_pickup_does_not_count_as_stock(self):

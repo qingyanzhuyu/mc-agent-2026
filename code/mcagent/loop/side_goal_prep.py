@@ -1,4 +1,5 @@
 """Bounded supply steps for side goals. The ledger still owns selection and dispatch."""
+from ..cardhit import card_hit
 from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import ARROWS, craftable_arrow_ready
 from ..skills.copper_smelt import SmeltCopper
@@ -94,6 +95,9 @@ def _pending_honey(state):
                 elif not any(skill == "gather_wood" for _, skill, _ in steps):
                     steps.append(_wood("@glass_fuel", 3))
             if sand_stock(state) < sand:
+                if reason := GatherSand.blocked(state):
+                    card_hit("C-1292", f"缺沙且无法派发采沙，挂起采蜜备料：{reason}")
+                    return ()
                 steps.append(_step(f"sand|red_sand>={sand}", GatherSand.name, count=sand))
         steps.append(_step("@honey_bottle", SmeltGlass.name, count=3, reserve_campfire=True))
     return tuple(steps)
