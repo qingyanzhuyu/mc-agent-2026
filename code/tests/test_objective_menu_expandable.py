@@ -872,7 +872,7 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
                 menu, _ = collect_objective_candidates(self.state, ledger=ledger, registry=registry)
                 self.assertEqual([entry.goal_id for entry in menu], [core.id])
 
-    def test_immediate_breeding_requires_feed_and_pairs_within_the_scan_radius(self):
+    def test_immediate_breeding_requires_nearby_pairs_or_feedable_unblocked_flocks(self):
         self.state.set_status({**self.status, "is_day": True, "time_of_day": 6000})
         memo = memo_for(self.state)
 
@@ -892,7 +892,10 @@ class ExpandableObjectiveMenuTests(unittest.TestCase):
         memo.record_objective_entities(self.state.world_scope(), [cows[0], {**cows[1], "pos": (40.5, 64, 0.5)}])
         self.assertFalse(ready())
 
-        memo.record_landmark("sheep_flock", (33, 64, 0))
+        midrange = (33, 64, 0)
+        memo.record_landmark("sheep_flock", midrange)
+        self.assertTrue(ready())
+        memo.mark_unreachable(midrange, category="landmark", cooldown_s=30)
         self.assertFalse(ready())
         close = (3, 64, 0)
         memo.record_landmark("sheep", close)

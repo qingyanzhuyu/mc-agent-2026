@@ -4,10 +4,12 @@ import time
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
+from mcagent.loop.objective_opportunities import immediate_opportunity_ready
 from mcagent.runtime import EnvBlocked
 from mcagent.skills import make
 from mcagent.skills.testing import drive
-from mcagent.skills.world_memo import harvest_passive_landmarks, memo_for
+from mcagent.skills.world_memo import WorldResourceMemo, harvest_passive_landmarks, memo_for
 from test_sprint1_survival_food import FoodWorld, _animal
 from test_survival import BREED, SurvivalWorld, progress
 
@@ -23,6 +25,7 @@ class Pasture(SurvivalWorld):
         self.follow = follow
 
     def get_entities(self, radius=32, types=None):
+        self.calls.append(("get_entities", {"radius": radius, "origin": tuple(self.st["pos"])}))
         return {"entities": [p for p in self.parents if self.st["pos"][0] >= self.visible_from
                              and math.dist(self.st["pos"], p["pos"]) <= radius
                              and (not types or p["name"] in types)]}
@@ -102,6 +105,58 @@ class BreedAnimalTests(unittest.TestCase):
         drive(skill, ex, state)
         self.assertEqual(ex.acts[0], "move_to")
         self.assertEqual(world.feeds, [(21, "wheat"), (22, "wheat")])
+
+    def test_immediate_flock_opportunity_requires_matching_carried_feed_beyond_32_blocks(self):
+        for species, distance, items, expected in (
+            ("chicken", 48, {"wheat_seeds": 2}, True),
+            ("chicken", 48, {"wheat_seeds": 1}, False),
+            ("chicken", 48, {"carrot": 2, "wheat_seeds": 1}, False),
+            ("cow", 64, {"hay_block": 1}, True),
+            ("cow", 65, {"hay_block": 1}, False),
+        ):
+            with self.subTest(species=species, distance=distance, items=items):
+                _, state = Pasture([], items).session()
+                memo = memo_for(state)
+                memo.record_landmark(f"{species}_flock", (distance, 64, 0))
+                self.assertEqual(
+                    immediate_opportunity_ready("breed_an_animal", state, state.snapshot(), memo), expected,
+                )
+
+    def test_post_iron_ranking_keeps_breeding_opportunities_beyond_48_blocks(self):
+        _, state = Pasture([], {"iron_pickaxe": 1, "iron_ingot": 4, "wheat_seeds": 2}).session()
+        state.set_status({**state.snapshot(), "health": 12})
+        memo_for(state).record_landmark("chicken_flock", (60, 64, 0))
+        ledger = (GOAL_MAP["obtain_armor"], GOAL_MAP["breed_an_animal"])
+        ranked = rank_actionable_goals(state, ledger)
+        self.assertEqual([step.root_goal.id for step in ranked], ["breed_an_animal", "obtain_armor"])
+
+    def test_recent_pair_between_12_and_30_seconds_opens_breeding_opportunity(self):
+        _, state = Pasture([], {"wheat_seeds": 2}).session()
+        now = 100.0
+        memo = WorldResourceMemo(clock=lambda: now)
+        # Both are near the player but too far apart to create a persisted flock anchor.
+        memo.record_objective_entities(state.world_scope(), [
+            _animal("chicken", 11, (20.5, 64, 0.5)), _animal("chicken", 12, (-19.5, 64, 0.5)),
+        ])
+        for age, expected in ((25, True), (30, True), (31, False)):
+            with self.subTest(age=age):
+                now = 100.0 + age
+                self.assertEqual(
+                    immediate_opportunity_ready("breed_an_animal", state, state.snapshot(), memo), expected,
+                )
+
+    def test_flock_rescan_finds_outer_parent_and_lures_it_to_its_peer(self):
+        parents = [_animal("chicken", 11, (33.5, 64, 0.5)), _animal("chicken", 12, (49.5, 64, 0.5))]
+        world = Pasture(parents, {"wheat_seeds": 2}, visible_from=10)
+        ex, state = world.session()
+        memo_for(state).record_landmark("chicken_flock", (12, 64, 0))
+        with patch("mcagent.skills.survival_farm.sleep"):
+            steps = drive(make("breed_animal", {}), ex, state)
+        scans_at_anchor = [req["radius"] for op, req in world.calls if op == "get_entities"
+                           and req["origin"] == (12.5, 64, 0.5)]
+        self.assertEqual(scans_at_anchor.count(48), 1)
+        self.assertEqual(world.feeds, [(11, "wheat_seeds"), (12, "wheat_seeds")])
+        self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
 
     def test_harvests_remembered_hay_and_unpacks_it_to_feed(self):
         hay = (4, 64, 0)

@@ -192,11 +192,18 @@ def _breeding_opportunity_ready(state, status, memo, animal):
         return False
     if _surface_blocked(state, scope[0], origin):
         return False
-    rows = memo.recent_objective_entities(scope, max_age_s=12)
-    return any(can_feed_species(state, status, species)
-               for species in _observed_breeding_species(rows, origin, animal, _ANIMAL_RADIUS)) or (
-        breeding_flock_anchor(state, status, animal, memo, max_dist=32) is not None
-    )
+    rows = memo.recent_objective_entities(scope, max_age_s=30)
+    if any(can_feed_species(state, status, species)
+           for species in _observed_breeding_species(rows, origin, animal, _ANIMAL_RADIUS)):
+        if not memo.recent_objective_entities(scope, max_age_s=12):
+            card_hit("C-1295", "复用十二至三十秒前实见的可喂双亲")
+        return True
+    if breeding_flock_anchor(state, status, animal, memo, max_dist=_ANIMAL_RADIUS) is not None:
+        return True
+    if breeding_flock_anchor(state, status, animal, memo, max_dist=64, carried_feed_only=True) is not None:
+        card_hit("C-1295", "携带匹配饲料，放行三十二至六十四格内的已知畜群")
+        return True
+    return False
 
 
 def _local_table_supply(state, memo, site, *, reserve_logs=0, sticks=0):
