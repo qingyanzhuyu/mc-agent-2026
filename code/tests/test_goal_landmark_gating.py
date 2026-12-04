@@ -145,6 +145,44 @@ class GoalLandmarkGatingTests(unittest.TestCase):
                 menu, _ = collect_objective_candidates(self.state, ledger=ledger, completed_advs=completed)
                 self.assertEqual({row.goal_id for row in menu}, eligible)
 
+    def test_focused_trial_replaces_lost_iron_pick_before_departing(self):
+        goal = GOAL_MAP["minecraft_trials_edition"]
+        self.state.set_status({**self.state.st, "is_day": True, "time_of_day": 5000,
+                               "food": 20, "on_ground": True, "armor_points": 0})
+        self.state.set_inventory(GridWorld(items={
+            "stone_pickaxe": 1, "furnace": 1, "crafting_table": 1, "stick": 3,
+        }).inventory())
+        # Old checkpoints could have only the tuff facade under the ominous-vault tag.
+        self.memo.record_landmark("trial_vault_ominous", (100, 7, 0),
+                                  meta={"block": "chiseled_tuff_bricks", "radar": True})
+        with TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "memo.json"
+            self.memo.save_checkpoint(checkpoint)
+            self.memo.clear()
+            self.assertTrue(self.memo.load_checkpoint(checkpoint))
+        completed = {"minecraft:story/mine_diamond", "minecraft:story/iron_tools",
+                     "minecraft:story/smelt_iron", "minecraft:story/obtain_armor"}
+        planner = RulePlanner(target_goal=goal.id)
+        planner.completed_advancements.update(completed)
+        menu, _ = collect_objective_candidates(self.state, focus_goals=goal.id, completed_advs=completed)
+        trial = next(candidate for candidate in menu if candidate.goal_id == goal.id)
+        self.assertIn("iron_tools", trial.missing_prereqs)
+        self.assertFalse(planner.targets_exhausted(self.state))
+        skill, reason = planner.expand_objective_skill(self.state)
+        self.assertEqual(getattr(skill, "name", None), "smelt_iron", reason)
+
+        self.state.set_inventory(GridWorld(items={
+            "iron_ingot": 3, "crafting_table": 1, "stick": 3, "stone_pickaxe": 1,
+        }).inventory())
+        skill, reason = planner.expand_objective_skill(self.state)
+        self.assertEqual((getattr(skill, "name", None), getattr(skill, "args", {}).get("item")),
+                         ("craft_iron_gear", "iron_pickaxe"), reason)
+
+        self.state.set_inventory(GridWorld(items={"iron_pickaxe": 1}).inventory())
+        skill, reason = planner.expand_objective_skill(self.state)
+        self.assertEqual((getattr(skill, "name", None), getattr(skill, "args", {}).get("structure")),
+                         ("discover_structure", "trial_chambers"), reason)
+
     def test_dwell_counts_observation_intervals_not_time_away_or_duplicate_sample(self):
         pos = [2, 64, 0]
         for t in (0, 1, 2):

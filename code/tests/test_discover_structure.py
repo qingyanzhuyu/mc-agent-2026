@@ -8,6 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mcagent.client import ApiError
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.loop.policy import RulePlanner
+from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import EnvBlocked
 from mcagent.skills.buried_landmark import BuriedRouteBlocked, BuriedTravel
 from mcagent.skills.landmark_nav import goto_known_landmark_or_biome
@@ -100,6 +103,29 @@ class BuriedStructureTests(unittest.TestCase):
         ex, state = world.session()
         memo_for(state).record_landmark("trial_chambers", world.bulb, meta={"radar": True})
         return ex, state
+
+    def test_unarmored_post_diamond_bot_enters_a_chamber_found_by_tuff(self):
+        world = TrialWorld()
+        world.blocks[world.bulb] = "chiseled_tuff_bricks"
+        world.st.update(armor_points=0, food=20, time_of_day=5000)
+        ex, state = world.session()
+        memo_for(state).ingest_find_blocks(
+            world.find_blocks(types=["chiseled_tuff_bricks"], radius=128),
+            dimension="overworld",
+        )
+        goal = GOAL_MAP["minecraft_trials_edition"]
+        combat = GOAL_MAP["who_needs_rockets"]
+        completed = {"minecraft:story/mine_diamond", "minecraft:story/iron_tools"}
+        menu, _ = collect_objective_candidates(state, ledger=(goal, combat), completed_advs=completed)
+        self.assertEqual([candidate.goal_id for candidate in menu], [goal.id])
+
+        planner = RulePlanner(target_goal=goal.id)
+        planner.completed_advancements.update(completed)
+        skill, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(skill, DiscoverStructure, reason)
+        drive(skill, ex, state, max_steps=400)
+        self.assertIn(world.moves[-1], world.room)
+        self.assertIn(world.advancement, completed_advancements(ex))
 
     def test_descends_into_room_and_reuses_persisted_entry_without_digging(self):
         world = TrialWorld()

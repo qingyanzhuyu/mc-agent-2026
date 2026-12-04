@@ -83,13 +83,14 @@ CATEGORY_BLOCKS: dict[str, tuple[str, ...]] = {
 }
 PALE_GARDEN_DENSE_FINGERPRINTS = ("pale_oak_log", "pale_moss_block")
 _TRIAL_CHAMBER_COPPER_BULB = "waxed_oxidized_copper_bulb"
+_TRIAL_CHAMBER_TUFF = "chiseled_tuff_bricks"
 _BEE_NEST_BLOCKS = ("bee_nest", "beehive")
 STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "village": ("hay_block", "bell", "composter", "lectern", "blast_furnace", "smoker", "smithing_table", "grindstone"),
     "stronghold": PORTAL_SCAN_BLOCKS,
     "ruined_portal": ("crying_obsidian", "gold_block"),
     "bee_nest": _BEE_NEST_BLOCKS,
-    "trial_chambers": ("trial_spawner", "vault", _TRIAL_CHAMBER_COPPER_BULB),
+    "trial_chambers": ("trial_spawner", "vault", _TRIAL_CHAMBER_COPPER_BULB, _TRIAL_CHAMBER_TUFF),
     "deep_dark": ("sculk_catalyst", "sculk_shrieker"),
     "archaeology": ("suspicious_sand", "suspicious_gravel"),
     "powder_snow": ("powder_snow",),
@@ -104,7 +105,7 @@ STRUCTURE_FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "swamp": ("lily_pad", "blue_orchid"),
     "mangrove_swamp": ("mangrove_log", "mangrove_roots", "muddy_mangrove_roots", "mangrove_propagule"),
     "cold_biome": ("packed_ice", "blue_ice", "snow_block"),
-    "trial_vault_ominous": ("vault", "trial_spawner", "chiseled_tuff_bricks"),
+    "trial_vault_ominous": ("vault", "trial_spawner", _TRIAL_CHAMBER_TUFF),
 }
 _STRUCTURE_DIMENSIONS: dict[str, tuple[str, ...]] = {
     "ruined_portal": ("overworld", "the_nether"),
@@ -1214,6 +1215,8 @@ class WorldResourceMemo:
                 return False
         items.append((cell, dict(meta) if isinstance(meta, Mapping) else {}))
         self.landmark_version += 1
+        if k == "trial_chambers" and meta and meta.get("block") == _TRIAL_CHAMBER_TUFF:
+            card_hit("C-1159", "由雕纹凝灰岩砖登记试炼密室锚点")
         return True
 
     def record_station(
@@ -3697,6 +3700,11 @@ class WorldResourceMemo:
                 self._goal_env_misses = new_goal_env_misses
                 self.checkpoint_revision += 1
                 self.landmark_version = lv
+                if ("overworld", "trial_chambers") not in new_landmarks:
+                    # Earlier radars classified this exposed facade only as an ominous-vault clue.
+                    for cell, meta in new_landmarks.get(("overworld", "trial_vault_ominous"), ()):
+                        if meta.get("block") == _TRIAL_CHAMBER_TUFF:
+                            self._record_landmark_locked("trial_chambers", cell, "overworld", {"block": _TRIAL_CHAMBER_TUFF})
             if furnace_leases_out is not None:
                 leases = data.get("furnace_leases")
                 furnace_leases_out[:] = leases if isinstance(leases, list) else []
