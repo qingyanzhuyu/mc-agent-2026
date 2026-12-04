@@ -26,9 +26,12 @@ class _Gateway:
         for name in types:
             if name.startswith("flowing_"):
                 raise ApiError("bad_args", f"unknown block {name}")
+        if not 1 <= limit <= 500:
+            raise ApiError("bad_args", "limit must be between 1 and 500")
         self.find_calls.append((types, radius, limit))
-        return {"blocks": [{"name": name, "pos": list(cell)} for cell, name in self.hits
-                           if name in types or name in ("occluded", "nether_gold_ore")]}
+        blocks = [{"name": name, "pos": list(cell)} for cell, name in self.hits
+                  if name in types or name in ("occluded", "nether_gold_ore")]
+        return {"total": len(blocks), "blocks": blocks[:limit]}
 
     def get_section(self, *, section):
         self.section_calls.append(section)
@@ -123,6 +126,21 @@ class DiamondRadarTests(unittest.TestCase):
         self.assertEqual(select(), same_level)  # 38 steps beats 28 horizontal + 23 down.
         self.assertEqual(select(same_level), cross_level)
         self.assertIsNone(select(same_level, cross_level))
+
+    def test_guidance_keeps_near_dry_ore_and_rejects_ore_beyond_truncated_lava_coverage(self):
+        # The bridge sends the nearest 500 hits and reports the full count.
+        self.gateway.hits = [((x, y, z), "lava") for x in range(-35, -30)
+                             for y in range(35, 45) for z in range(-5, 5)]
+        self.gateway.hits.append(((0, 40, 50), "lava"))
+        status = _status(y=40)
+        near, far = (6, 40, 0), (0, 40, 60)
+        for ore in (near, far):
+            self.memo.record_exposed_ore("diamond_ore", "diamond_ore", ore, dist=ore[0] or ore[2])
+
+        self.assertEqual(self.radar.guided_target(self.ex, self.state, status, excluded=(),
+                                                 eligible=lambda _: True), near)
+        self.assertIsNone(self.radar.guided_target(self.ex, self.state, status, excluded=(near,),
+                                                  eligible=lambda _: True))
 
     def test_relevant_hit_can_use_an_observed_neighbor_across_a_section_edge(self):
         ore, opening = (15, 7, 4), (16, 7, 4)
