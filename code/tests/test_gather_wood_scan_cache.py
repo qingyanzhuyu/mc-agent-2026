@@ -113,12 +113,12 @@ class GatherWoodScanCacheTests(unittest.TestCase):
 
     def test_two_path_misses_stop_wood_on_canopy_or_high_perch(self):
         near, first, second, third = [(x, 73, 0) for x in (2, 6, 9, 12)]
-        for support, terrain in (
-            ("jungle_log", {}),
+        for support, terrain, blocked in (
+            ("jungle_log", {}, CanopyLogRouteBlocked),
             ("grass_block", {(0, 71, 0): "dirt", (0, 73, 1): "jungle_leaves",
                              (0, 74, 1): "jungle_leaves", (-1, 73, 0): "jungle_leaves",
-                             (0, 73, -1): "grass_block"}),
-            ("stone", {(0, 69, 0): "grass_block"}),
+                             (0, 73, -1): "grass_block"}, EnvBlocked),
+            ("stone", {(0, 69, 0): "grass_block"}, EnvBlocked),
         ):
             with self.subTest(support=support):
                 world = WoodWorld([near, first, second, third], failed_moves=[first, second, third])
@@ -126,7 +126,7 @@ class GatherWoodScanCacheTests(unittest.TestCase):
                 world.blocks.update({(0, 72, 0): support, **terrain})
                 ex, state = world.session()
 
-                with self.assertRaises(CanopyLogRouteBlocked) as caught:
+                with self.assertRaises(blocked) as caught:
                     drive(GatherWood(count=2), ex, state)
 
                 self.assertEqual(failure(caught.exception.__cause__)[0], "path_not_found")
@@ -135,56 +135,6 @@ class GatherWoodScanCacheTests(unittest.TestCase):
                                   if op in {"dig", "move_to"}],
                                  [("dig", near), ("move_to", first), ("move_to", second)])
                 self.assertIn(third, world.blocks)
-
-    def test_wood_handoff_preempts_iron_and_clears_only_the_local_exit(self):
-        first, second = (6, 73, 0), (9, 73, 0)
-        for landing_y, loses_floor in ((71, False), (74, False), (71, True)):
-            with self.subTest(landing_y=landing_y, loses_floor=loses_floor), patch.dict(base._COOLDOWN, clear=True):
-                world = WoodWorld([first, second], failed_moves=[first, second])
-                world.st.update(pos=[0.4, 73.0, 0.6], is_day=True)
-                world.items.update(stone_pickaxe=1, oak_planks=16, furnace=1, raw_iron=2, coal=1)
-                leaf = (0, 74, 1)
-                world.blocks.update({
-                    (0, 72, 0): "grass_block", (0, 71, 0): "dirt",
-                    # The incident's escape was a step up onto leaves after clearing its foot cell.
-                    (0, landing_y - 1, 1): "dirt" if landing_y < 73 else "oak_leaves", leaf: "jungle_leaves",
-                    (-1, 73, 0): "jungle_leaves",
-                    (-1, 74, 0): "stone",
-                })
-                if landing_y < 73:
-                    world.blocks[(0, 75, 1)] = "stone"  # Blocks jumping up, not the short drop below.
-                ex, state = world.session()
-                planner = RulePlanner(target_goal="smelt_iron", min_verified="live", clock=lambda: self.now)
-                self.assertEqual(planner.choose_for_objective(state).skill.name, "smelt_iron")
-                wood = GatherWood(count=1)
-                with self.assertRaises(CanopyLogRouteBlocked) as caught:
-                    drive(wood, ex, state)
-                planner.record_environment_block(wood, caught.exception, state)
-                # A cooldown from ordinary exploration must not suppress this local rescue.
-                starter_skills.ScoutIsland().mark_failed()
-                world.calls.clear()
-
-                decision = planner.choose_for_objective(state)
-                self.assertEqual(decision.skill.name, "scout_island")
-                self.assertTrue(decision.environment_recovery)
-                if loses_floor:
-                    self.assertFalse(decision.skill.step(ex, state))  # The leaf was just cut.
-                    del world.blocks[(0, landing_y - 1, 1)]
-                    with self.assertRaisesRegex(Replan, "落脚列已变化"):
-                        decision.skill.step(ex, state)
-                    self.assertEqual(world.wood_trace(), [("dig", leaf)])
-                    self.assertFalse(planner.choose_for_objective(state).environment_recovery)
-                    self.assertIs(planner.environment_block(GatherWood.goal), caught.exception)
-                    continue
-                drive(decision.skill, ex, state)
-                self.assertEqual(world.wood_trace(), [
-                    ("dig", leaf), ("move_to", (0.5, landing_y, 1.5)),
-                ])
-                self.assertEqual(world.st["pos"], [0.5, landing_y, 1.5])
-                self.assertIn((-1, 73, 0), world.blocks)
-                self.assertFalse(any(op == "find_blocks" for op, _ in world.calls))
-                planner.refresh_environment_blocks(state)
-                self.assertIsNone(planner.environment_block(GatherWood.goal))
 
     def test_dry_open_exit_at_the_same_altitude_keeps_third_wood_route(self):
         first, second, third = [(x, 73, 0) for x in (6, 9, 12)]

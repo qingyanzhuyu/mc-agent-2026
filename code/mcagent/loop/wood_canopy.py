@@ -7,7 +7,6 @@ import math
 import time
 from weakref import WeakKeyDictionary
 
-from ..cardhit import card_hit
 from ..runtime import EnvBlocked, State
 from ..skills.canopy_escape import canopy_candidate
 from ..skills.items import bare, is_safe_solid_floor
@@ -69,7 +68,7 @@ def remember_stall(state: State, origin: Point, target: Cell, landing: Point) ->
 
 
 class CanopyLogRouteBlocked(EnvBlocked):
-    def __init__(self, state: State, origin: Point, *, local_exit: bool = False) -> None:
+    def __init__(self, state: State, origin: Point) -> None:
         super().__init__(
             "同一树冠内两次原木寻路受阻，交给 scout_island 安全下树",
             missing_predicate="reachable_log_route", searched_volume="同冠原木候选与近场恢复路线",
@@ -77,37 +76,34 @@ class CanopyLogRouteBlocked(EnvBlocked):
         )
         self.scope = state.world_scope()
         self.origin = origin
-        self.local_exit = local_exit
-        self.local_exit_attempted = False
 
     def landed_outside(self, state: State, status: dict) -> bool:
-        if state.world_scope() != self.scope or not dry_landed(status):
-            return False
-        pos = status["pos"]
-        if self.local_exit:
-            # C-1040 is evidence about the failed foot cell, not the entire crown.
-            return block_cell(pos) != block_cell(self.origin)
-        return not same_canopy(self.origin, pos)
+        return state.world_scope() == self.scope and dry_landed(status) and not same_canopy(self.origin, status["pos"])
 
 
-def block_after_path_misses(ex, state: State, status: dict) -> CanopyLogRouteBlocked | None:
+def block_after_path_misses(ex, state: State, status: dict) -> EnvBlocked | None:
     """Keep disconnected tree stances out of the remaining wood route search."""
-    if state.world_scope()[0] != "overworld" or not dry_landed(status):
+    if state.world_scope()[0] != "overworld":
         return None
-    x, y, z = block_cell(status["pos"])
-    column = [(x, y - d, z) for d in range(1, 7)]
-    blocks = terrain_blocks(ex.client, column, dimension="overworld", force=True, opaque=False,
-                            reason="补木连续无路后核对脚下树冠与高度")
-    floor, below, deeper, *lower = (bare(blocks.get(p, {}).get("name")) for p in column)
-    if is_tree_support(floor):
-        return CanopyLogRouteBlocked(state, tuple(status["pos"]))
-    air = ("air", "cave_air")
-    ground = next((name for name in lower if name not in air), "")
-    # Require observed solid ground below the isolated tread.
-    high_perch = (below in air and deeper in air and _full(floor) and is_safe_solid_floor(floor)
-                  and _full(ground) and is_safe_solid_floor(ground))
+    high_perch = False
+    if dry_landed(status):
+        x, y, z = block_cell(status["pos"])
+        column = [(x, y - d, z) for d in range(1, 7)]
+        blocks = terrain_blocks(ex.client, column, dimension="overworld", force=True, opaque=False,
+                                reason="补木连续无路后核对脚下树冠与高度")
+        floor, below, deeper, *lower = (bare(blocks.get(p, {}).get("name")) for p in column)
+        if is_tree_support(floor):
+            return CanopyLogRouteBlocked(state, tuple(status["pos"]))
+        air = ("air", "cave_air")
+        if _full(floor) and is_safe_solid_floor(floor) and below in air and deeper in air:
+            # Require an observed lower surface, not just missing/empty voxels below the tread.
+            ground = next((name for name in lower if name not in air), "")
+            high_perch = _full(ground) and is_safe_solid_floor(ground)
     # The incident was on grass, but adjacent leaves closed off the local exits.
     if high_perch or canopy_candidate(ex, state, status):
-        card_hit("C-1188", "非树木支撑站位围困或悬高，补木失败转为近场脱困交接")
-        return CanopyLogRouteBlocked(state, tuple(status["pos"]), local_exit=True)
+        return EnvBlocked(
+            "树冠围困或高离地站位连续两次找不到原木路线，停止远端寻路",
+            missing_predicate="reachable_log_route", searched_volume="同格两次寻路及邻近地形",
+            wake_on="cell_or_inventory_changed",
+        )
     return None
