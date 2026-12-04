@@ -93,6 +93,108 @@ class NightShelterPitTests(unittest.TestCase):
                 self.assertFalse(gateway.reads, "section-covered walls must not trigger /get_block")
 
 
+class NightShelterSpawnSoilTests(unittest.TestCase):
+    def _world(self, *, spawn_offset=0, items=None, floor="dirt", step=False):
+        x, y, z = _ORIGIN
+        blocks = {(x + dx, y + dy, z + dz): "dirt"
+                  for dx, dy, dz in product(range(-7, 8), range(-5, 0), range(-7, 8))}
+        for dx, dz in product(range(-7, 8), repeat=2):
+            surface = y - int(step and dx < -2)
+            blocks[x + dx, surface - 1, z + dz] = "grass_block"
+            if surface < y:
+                blocks.pop((x + dx, y - 1, z + dz))
+        blocks[x, y - 4, z] = floor
+        if step:
+            # Same obstruction as G-2326: the west arm steps down after two
+            # cells; the other three arms have no level route out of the ring.
+            for dx, dz in ((1, 0), (0, 1), (0, -1)):
+                for n in (2, 3):
+                    blocks[x + n * dx, y, z + n * dz] = "grass_block"
+        world = shelter_fixtures._ShelterGridWorld(
+            blocks=blocks, pos=(x + 0.5, float(y), z + 0.5),
+            items={"stone_pickaxe": 1, "cobblestone": 960} if items is None else items,
+            tod_seq=[18000],
+        )
+        ex, state = world.session()
+        memo_for(state).set_spawn((x + spawn_offset, y, z))
+        return world, ex, state
+
+    def test_memo_spawn_ring_is_not_a_server_protection_zone(self):
+        for tool in ("stone_pickaxe", "stone_shovel"):
+            with self.subTest(tool=tool):
+                _, ex, state = self._world(
+                    spawn_offset=1, items={tool: 1, "cobblestone": 960 if tool.endswith("pickaxe") else 0,
+                                          "dirt": 2},
+                )
+                steps = drive(NightShelter(max_wait_s=0), ex, state)
+                x, y, z = _ORIGIN
+                self.assertFalse(any(s["op"] == "move_to" for s in steps))
+                self.assertEqual([s["pos"] for s in steps if s["op"] == "dig"],
+                                 [[x, y - 1, z], [x, y - 2, z]])
+                self.assertEqual([s["pos"] for s in steps if s["op"] == "place"][-1], [x, y, z])
+                self.assertEqual(state.get_sealed_shelter()["cap"], [x, y, z])
+
+    def test_natural_cap_support_needs_only_one_placed_block(self):
+        world, ex, state = self._world(spawn_offset=1)
+        x, y, z = _ORIGIN
+        world.blocks[x - 1, y, z] = "grass_block"
+        steps = drive(NightShelter(max_wait_s=0), ex, state)
+        self.assertEqual([s["pos"] for s in steps if s["op"] == "place"], [[x, y, z]])
+        self.assertEqual(state.get_sealed_shelter()["pos"], [x, y - 2, z])
+
+    def test_protected_spawn_relocates_to_a_prechecked_dry_site(self):
+        world, ex, state = self._world()
+        x, y, z = _ORIGIN
+        with patch("mcagent.skills.night_shelter.is_protected_cell",
+                   side_effect=lambda c: max(abs(c[0] - x), abs(c[2] - z)) <= 2):
+            steps = drive(NightShelter(max_wait_s=0), ex, state)
+        dig_cells = [s["pos"] for s in steps if s["op"] == "dig"]
+        self.assertTrue(dig_cells)
+        self.assertEqual(next(s for s in steps if s["op"] == "move_to")["pos"][1], y)
+        self.assertTrue(all(max(abs(px - x), abs(pz - z)) == 3 for px, _, pz in dig_cells))
+        self.assertEqual(world.blocks[x, y - 1, z], "grass_block")
+        self.assertIsNotNone(state.get_sealed_shelter())
+
+    def test_spawn_soil_short_relocation_accepts_step_down_from_g2326(self):
+        world, ex, state = self._world(step=True)
+        x, y, z = _ORIGIN
+        # Keep the only safe near route west, across the one-block drop.
+        for dx, dz in ((1, 0), (0, 1), (0, -1)):
+            for n in (2, 3):
+                world.blocks[x + n * dx, y + 1, z + n * dz] = "spruce_leaves"
+        steps = drive(NightShelter(max_wait_s=0), ex, state)
+        self.assertEqual(next(s for s in steps if s["op"] == "move_to")["pos"], [x - 2.5, y - 1, z + 0.5])
+        self.assertEqual(world.blocks[x, y - 1, z], "grass_block")
+        self.assertIsNotNone(state.get_sealed_shelter())
+
+    def test_water_below_soil_is_not_a_two_deep_fallback(self):
+        for spawn_offset in (1, 4):
+            with self.subTest(spawn_offset=spawn_offset):
+                _, ex, state = self._world(spawn_offset=spawn_offset, floor="water")
+                steps = drive(NightShelter(max_wait_s=0), ex, state)
+                x, y, z = _ORIGIN
+                self.assertFalse(any(s["op"] == "dig" and tuple(s["pos"]) == (x, y - 1, z) for s in steps))
+
+    def test_toolless_soil_keeps_spawn_relocation(self):
+        _, ex, state = self._world(spawn_offset=1, items={"dirt": 2})
+        steps = drive(NightShelter(max_wait_s=0), ex, state)
+        x, _, z = _ORIGIN
+        self.assertFalse(any(s["op"] == "dig" and tuple(s["pos"][::2]) == (x, z) for s in steps))
+
+    def test_rejected_modes_are_audited_before_site_failure(self):
+        world, ex, state = self._world(items={})
+        x, y, z = _ORIGIN
+        world.blocks = {(x, y - d, z): "dirt" for d in range(1, 5)}
+        run = NightShelter(max_wait_s=0).run(ex, state)
+        rejected = set()
+        with self.assertRaises(NightShelterSiteBlocked):
+            for step in run:
+                if step["op"] == "shelter_reject":
+                    self.assertTrue(step["result"]["why"])
+                    rejected.add(step["result"]["mode"])
+        self.assertEqual(rejected, {"pit", "alcove", "stair", "box"})
+
+
 class NightShelterDigCooldownTests(unittest.TestCase):
     def test_unconfirmed_alcove_cut_switches_direction_on_new_dispatch(self):
         terrain = shelter_fixtures._flat_terrain()
