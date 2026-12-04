@@ -133,6 +133,13 @@ class ReservationBook:
                 and iron_pick_reserve(state, item) == 0):
             card_hit("C-611", "已有铁级镐，允许消耗原本留给备用镐的铁锭")
         if available - floor < count:
+            if item == "iron_ingot" and craft_item == "iron_boots":
+                from ..skills.iron_gear import opening_iron_armor
+
+                # Respect explicit allocations, and permit only the first-pick floor exception.
+                if opening_iron_armor(state) == (craft_item, count):
+                    card_hit("C-1343", "原 C-1298：未取得首镐，使用可用铁锭制作首件铁靴")
+                    return True
             if item == "stick" and craft_item in _STICK_RESERVE_PICKS:
                 from ..skills.mine_return import mine_exit_recovery_active
 

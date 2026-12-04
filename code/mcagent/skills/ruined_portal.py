@@ -11,7 +11,7 @@ from . import nav, sightline
 from .base import failure, rec
 from .field import place_block
 from .items import AIR, bare
-from .landmark_nav import LandmarkRouteBlocked, walk_to_landmark_anchor
+from .landmark_nav import LandmarkRouteBlocked, pending_landmark_route, walk_to_landmark_anchor
 from .structure_loot import RUINED_PORTAL_CHEST_LOOTED, _LootTrip, _Site, _adjacent, _local_miss, _portal_loot_sites, _surface
 from .voxel_cache import get_cached_blocks
 from .world_memo import memo_for
@@ -29,10 +29,11 @@ def ruined_portal_site(state, st=None, *, need_chest=True, need_frame=False):
     if not (need_chest or need_frame):
         return None
     st = state.snapshot() if st is None else st
-    if not _surface(state, st):
+    if not _surface(state, st, ruined_portal=True):
         return None
     memo = memo_for(state)
     looted = _portal_loot_sites(memo, include_chests=not need_frame)
+    saved = pending_landmark_route(state, _KIND, _KIND)
     nearest, distance = None, _RANGE
     for cell in memo.landmarks(_KIND):
         # Radar can register a deep cave portal from above the surface.
@@ -41,6 +42,8 @@ def ruined_portal_site(state, st=None, *, need_chest=True, need_frame=False):
         if any(_Site(_KIND, cell).same_area(prior) for prior in looted) or memo.is_blocked(cell, category="landmark"):
             continue
         reach = sightline.eye_to_block_dist(st, cell)
+        if saved is not None and cell == saved.anchor and reach <= _RANGE:
+            return cell
         if reach <= distance:
             nearest, distance = cell, reach
     return nearest
@@ -111,8 +114,13 @@ def visit_ruined_portal(ex, state, *, need_chest=True, need_frame=False):
     if need_chest and not chest_already_searched:
         card_hit("C-989", "去已知废弃门开箱取料")
     try:
-        if sightline.eye_to_block_dist(st, cell) > 4 or not _dry_floor(ex, st):
-            yield from walk_to_landmark_anchor(ex, state, st, cell, label=_KIND, surface=True,
+        saved = pending_landmark_route(state, _KIND, _KIND)
+        resuming = saved is not None and saved.anchor == cell
+        if resuming or sightline.eye_to_block_dist(st, cell) > 4 or not _dry_floor(ex, st):
+            if resuming:
+                card_hit("C-1351", "废弃门避险结束后续走同一锚点")
+            # Let LandmarkTravelPaused reach the loop; None would start fallback work in danger.
+            yield from walk_to_landmark_anchor(ex, state, st, cell, label=_KIND, surface=True, resume_key=_KIND,
                                               surface_support=_SUPPORT,
                                               follow_surface_grade=True,
                                               check_status=partial(trip.check_status, grounded=False))

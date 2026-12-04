@@ -139,6 +139,7 @@ class _Mine:
     scope: tuple
     hint: bool = False
     surface: Cell | None = None
+    surface_confirmed_at: float | None = None
     pending: bool = False
     refuge_entry_y: int | None = None
     known: set[Cell] = field(default_factory=set)
@@ -430,6 +431,13 @@ def confirmed_surface(state) -> Cell | None:
     return None
 
 
+def surface_confirmation(state) -> tuple | None:
+    """Identity of the last verified ascent, even if no planner tick ran underground."""
+    if (mine := _mine(state)) is not None and mine.surface is not None and not (mine.pending or mine.hint):
+        return mine.scope, mine.surface_confirmed_at
+    return None
+
+
 def has_surface_exemption(state, cell: Cell) -> bool:
     """Whether the observed foot cell is covered by the verified exit."""
     mine = _mine(state)
@@ -649,7 +657,7 @@ def _edge_footing(ex, st, cell, blocks):
 
 def _confirm(state, mine, cell, *, gravity=False):
     # Keep one verified anchor for nearby slopes, not the previous ascent's exclusions.
-    _MINES[state] = _Mine(mine.scope, surface=cell, temporary=mine.temporary)
+    _MINES[state] = _Mine(mine.scope, surface=cell, surface_confirmed_at=monotonic(), temporary=mine.temporary)
     mine_return.rebase_mine_trails_at_exit(state, cell)
     mine_return._PICK_WAITS.pop(state, None)
     card_hit("C-105", "实测干燥落脚及露天，解除地下门控")
@@ -1239,6 +1247,8 @@ class ReturnToSurface(Skill):
             card_hit("C-539", "落点等待已到期，重新采样，不依赖换格或路线变化")
             mine.hold = None
         elif mine.hold is not None and mine.hold.released_retry_due(monotonic()):
+            if mine.hold.stalled_band is not None:
+                card_hit("C-1343", "原 C-1315：同一返表区域退避到期且通过派发门控，重新核验出口")
             mine.hold = None
             card_hit("C-1340", "返表退避到期且已通过派发门控，保留失败路证并复检出口")
         _clear_surface(mine)

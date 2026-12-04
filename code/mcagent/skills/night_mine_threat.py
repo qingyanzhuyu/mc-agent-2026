@@ -2,6 +2,7 @@
 from math import dist
 from time import monotonic
 
+from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import _move_coordinate, _move_position, _same_hostile
 from .block_table import BLOCK_TABLE
@@ -66,6 +67,22 @@ def isolated_night_mine_hostiles(client, state, st, *, radius, min_dist, full_bl
     if not mobs:
         return False
     sections = {}
+    shaft_sections = None
+
+    def belongs_to_verified_shaft(section):
+        nonlocal shaft_sections
+        if shaft_sections is None:
+            info = state.get_sealed_shelter()
+            shaft_sections = set()
+            if (info and info.get('remembered_diamond_route') and info.get('scope') == scope
+                    and block_cell(here) in info.get('mine_cells', ())
+                    and not any(info.get(flag) for flag in ('opening', 'building', 'retreat', 'refuge_only'))):
+                # A guarded ore dig records pending_cut BEFORE its final safety probe.
+                # Expand only the read budget; the fresh closed-component proof still has to pass.
+                air = info.get('work_air', ())
+                shaft_sections.update(_section(cell) for cell in air)
+                shaft_sections.update(_section(face) for cell in air for face in face_neighbors(cell))
+        return section in shaft_sections
 
     def is_wall(name):
         # minecraft-data's collision='block' also includes partial shapes (e.g. chests).
@@ -74,7 +91,7 @@ def isolated_night_mine_hostiles(client, state, st, *, radius, min_dist, full_bl
     def name_at(cell):
         section = _section(cell)
         if section not in sections:
-            if len(sections) >= _MAX_SECTIONS:
+            if len(sections) >= _MAX_SECTIONS and not belongs_to_verified_shaft(section):
                 return None
             sections[section] = view.section_snapshot(section, dimension=scope[0], max_age_s=_EVIDENCE_AGE_S,
                                                       cache_only=client is None)
@@ -121,8 +138,11 @@ def isolated_night_mine_hostiles(client, state, st, *, radius, min_dist, full_bl
 
     latest = state.st
     nearest = latest.get('nearest_hostile')
-    return (state.world_scope() == scope and latest.get('pos') == here
-            and latest.get('ready') and latest.get('alive') and latest.get('on_ground')
-            and nearest == st['nearest_hostile'] and not state.get_recent_hurt(max_age_s=4.0)
-            and not state.in_safe_mode and (state.safety_intent or {}).get('severity') != 'urgent'
-            and not any(latest.get(flag) for flag in ('in_water', 'submerged', 'in_lava', 'on_fire', 'in_vehicle')))
+    isolated = (state.world_scope() == scope and latest.get('pos') == here
+                and latest.get('ready') and latest.get('alive') and latest.get('on_ground')
+                and nearest == st['nearest_hostile'] and not state.get_recent_hurt(max_age_s=4.0)
+                and not state.in_safe_mode and (state.safety_intent or {}).get('severity') != 'urgent'
+                and not any(latest.get(flag) for flag in ('in_water', 'submerged', 'in_lava', 'on_fire', 'in_vehicle')))
+    if isolated and len(sections) > _MAX_SECTIONS:
+        card_hit('C-1343', '原 C-1275：已核验的旧井跨区块段仍完整隔绝近敌')
+    return isolated

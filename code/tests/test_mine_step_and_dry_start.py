@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import EnvBlocked, Replan
+from mcagent.skills.base import failure
 from mcagent.skills.iron import IRON_ORES, SmeltIron, _OreExclusions
 from mcagent.skills.mine_return import recorded_mine_waypoints
 from mcagent.skills.mining import mine_step
@@ -279,7 +280,6 @@ class MineStepAndDryStartTests(unittest.TestCase):
             ("unsafe_status", {"ready": False}),
             ("unsafe_status", {"alive": False}),
             ("unsafe_status", {"server": "different"}),
-            ("hurt", {"health": 19, "on_ground": True}),
         ):
             with self.subTest(changes=changes):
                 landings = []
@@ -289,6 +289,28 @@ class MineStepAndDryStartTests(unittest.TestCase):
                 with self.assertRaisesRegex(Replan, rf"未确认到达落脚点.*wait_reason={reason}"):
                     self.replay_landing(world, landings, ex=ex, state=state)
                 self.assertFalse(landings)
+                self.assertEqual(ex.acts, ["dig"] * 3 + ["move_to"])
+                self.assertLess(world.elapsed, 0.66)
+
+    def test_hurt_during_landing_interrupts_without_recenter_and_records_only_grounded_tread(self):
+        attacker = {"id": 1, "name": "skeleton", "dist": 5}
+        for grounded in (True, False):
+            with self.subTest(grounded=grounded):
+                def hurt(world):
+                    if grounded:
+                        world.land()
+                    world.st.update(health=19, nearest_hostile=attacker)
+
+                landings = []
+                world = LandingReplayWorld((0.32, hurt), (0.66, LandingReplayWorld.land))
+                ex, state = world.session()
+                with self.assertRaises(Replan) as caught:
+                    self.replay_landing(world, landings, ex=ex, state=state)
+
+                code, detail = failure(caught.exception)
+                self.assertEqual((code, detail.get("cause"), detail.get("health")), ("interrupted", "hurt", 19))
+                self.assertEqual(detail["nearest_hostile"], attacker)
+                self.assertEqual([s["pos"] for s in landings], [[1.49, 63, 0.5]] if grounded else [])
                 self.assertEqual(ex.acts, ["dig"] * 3 + ["move_to"])
                 self.assertLess(world.elapsed, 0.66)
 

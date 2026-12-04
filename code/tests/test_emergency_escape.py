@@ -105,7 +105,12 @@ class CloseThreatDispatchTests(unittest.TestCase):
                 for now in range(start, start + 5):
                     clock.return_value = now
                     self.assertEqual(self.select().skill.args["intent"], "flee")
-                    record_flee_result(self.state, scope, tuple(self.state.pos), STALLED, fast=True)
+                    # A short sidestep can still fail to clear the mob without being an in-place stall.
+                    origin = tuple(self.state.pos)
+                    self.world.st["pos"][0] = 0.9 if origin[0] == 0.5 else 0.5
+                    self.state.set_status(self.world.status())
+                    record_flee_result(self.state, scope, origin,
+                                       "脱离未完成：敌对生物仍处于近战威胁距离", fast=True)
                 self.assertEqual(self.select().skill.name, "gather_wood")
                 if wake == "damage":
                     self.world.st["health"] -= 1

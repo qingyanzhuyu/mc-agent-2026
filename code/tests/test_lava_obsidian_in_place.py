@@ -351,7 +351,8 @@ class LavaObsidianInPlaceTests(unittest.TestCase):
             wait = running.select(state, [])
             self.assertIs(wait.objective, before.objective)
             self.assertTrue(wait.objective_deferred)
-            self.assertIsNone(wait.skill)
+            self.assertTrue(wait.filler)
+            self.assertNotEqual(wait.skill.name, "craft_diamond_gear")
             self.assertGreater(wait.cooldown_remaining_s, 0)
             del _COOLDOWN[water_key]
             resumed = running.select(state, [])

@@ -5,9 +5,11 @@ from unittest.mock import patch
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.base import rec
-from mcagent.skills.camp_base import ManageCampChest
-from mcagent.skills.camp_field import pressure_chests
+from mcagent.skills.camp_base import ManageCampChest, stash_in_diamond_shaft
+from mcagent.skills.camp_plan import INTERACT_EYE_REACH
+from mcagent.skills.camp_field import _field_sites, pressure_chests
 from mcagent.skills.iron_gear import CraftCopperGear
+from mcagent.skills.sightline import can_reach_block
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.workstations import TempStationUnavailable, temp_station
@@ -62,6 +64,79 @@ class PlacementRetryTests(unittest.TestCase):
         self.assertEqual(ex.acts[0], "move_to")
         self.assertTrue(world.containers[cell])
         self.assertTrue(all((x, 64, 0) not in world.blocks for x in range(5)))
+
+    def test_field_chest_rejects_center_ray_behind_table_in_narrow_tunnel(self):
+        target, table = (0, 64, 2), (0, 64, 1)
+        tunnel = {(x, y, z): "bedrock" for x in (-1, 0, 1) for y in range(63, 67)
+                  for z in range(-2, 4) if x or y in (63, 66) or z in (-2, 3)}
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                blocks = {**tunnel, table: "crafting_table"} if blocked else tunnel
+                world, ex, state = self.field(blocks)
+                self.assertTrue(can_reach_block(ex, state.st, target, reach=INTERACT_EYE_REACH))
+                sites = list(_field_sites(ex, state, state.st, "chest", world.st["pos"], set(), only=target))
+                self.assertEqual(sites, [] if blocked else [(target, None)])
+
+    def test_field_stash_puts_new_table_beyond_the_chest_site(self):
+        near, far = (0, 64, 1), (0, 64, 2)
+        # A dry rear exit stays open; the front has two possible fixture sites.
+        tunnel = {(x, y, z): "bedrock" for x in (-1, 0, 1) for y in range(63, 67)
+                  for z in range(-2, 4) if x or y in (63, 66) or z in (-2, 3)}
+        world, ex, state = self.field(tunnel)
+        del world.items["chest"]
+        state.set_inventory(world.inventory())
+
+        drive(ManageCampChest(mode="field_stash"), ex, state)
+
+        self.assertEqual(world.blocks[far], "crafting_table")
+        self.assertTrue(world.containers[near])
+        self.assertNotIn((0, 64, -1), world.blocks)
+
+    def test_shaft_stash_respects_the_route_and_preserves_the_openable_chest_site(self):
+        near, far = (0, 64, 1), (0, 64, 2)
+        tunnel = {(x, y, z): "bedrock" for x in (-1, 0, 1) for y in range(63, 67)
+                  for z in range(-2, 4) if x or y in (63, 66) or z in (-2, 3)}
+        for protected in ({far}, set()):
+            with self.subTest(protected=protected):
+                world, ex, state = self.field(tunnel)
+                del world.items["chest"]
+                state.set_inventory(world.inventory())
+
+                drive(stash_in_diamond_shaft(ex, state, protected=protected, shaft=(0, 64, 0)), ex)
+
+                if protected:
+                    self.assertEqual(ex.acts, [])
+                else:
+                    self.assertEqual(world.blocks[far], "crafting_table")
+                    self.assertTrue(world.containers[near])
+                    self.assertNotIn("move_to", ex.acts)
+
+    def test_field_stash_leaves_the_only_chest_site_unused_when_a_table_is_needed(self):
+        side = (1, 64, 1)
+        blocks = {(x, y, z): "bedrock" for x in (-1, 0, 1) for y in range(63, 67)
+                  for z in (-1, 0, 1) if y in (63, 66) or (x, z) not in ((0, 0), (1, 1))}
+        # Open the ray from the stance to the alcove without adding a walkable exit.
+        del blocks[(0, 65, 1)], blocks[(1, 65, 0)]
+        for full_bag in (False, True):
+            with self.subTest(full_bag=full_bag):
+                world, ex, state = self.field(blocks)
+                del world.items["chest"]
+                if full_bag:
+                    world.items["crafting_table"] = 1
+                state.set_inventory(world.inventory())
+                state.set_sealed_shelter({"kind": "mine", "dim": "overworld", "scope": state.world_scope(),
+                                          "mine_cells": ((0, 64, 0),)})
+                self.assertEqual(world.inventory()["empty_slots"], 0 if full_bag else 1)
+                self.assertEqual(list(_field_sites(ex, state, state.st, "chest", world.st["pos"], set(), only=side)),
+                                 [(side, None)])
+
+                with self.assertRaises(EnvBlocked) as failed:
+                    drive(ManageCampChest(mode="field_stash"), ex, state)
+
+                self.assertEqual(failed.exception.missing_predicate, "field_stash_spot")
+                self.assertEqual(failed.exception.retry_after_s, 120.0)
+                self.assertEqual(ex.acts, [])
+                self.assertFalse(ManageCampChest(mode="field_stash").can_start(state))
 
     def test_missing_table_wood_falls_back_without_placing_or_crafting(self):
         blocks = {(x, 63, z): "stone" for x in range(-2, 3) for z in range(-2, 3)}

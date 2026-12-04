@@ -260,17 +260,17 @@ class DayShelterYieldTests(unittest.TestCase):
 
         self.assertTrue(planner.rules._day_shelter.active(self.state, ()))
 
-    def test_short_failures_across_states_or_outside_window_do_not_defer(self):
-        for different_state in (False, True):
-            with self.subTest(different_state=different_state):
-                planner = self.planner()
-                self.fail_new_shelter(planner, elapsed=5.0)
-                if different_state:
-                    self.ex, self.state = self.world.session()
-                else:
-                    self.now += 235.5  # The next 5-second attempt ends outside the 240-second window.
-                self.fail_new_shelter(planner, elapsed=5.0)
-                self.assertIsInstance(self.select(planner), BuildSpawnShelter)
+    def test_short_failures_are_scoped_to_the_current_session_and_chunk(self):
+        planner = self.planner()
+        self.fail_new_shelter(planner, elapsed=5.0)
+        self.now += 235.5  # Outside the legacy soft-yield window.
+        self.fail_new_shelter(planner, elapsed=5.0)
+        self.assertFalse(planner.rules._day_shelter.active(self.state, ()))
+        self.assertEqual(self.select(planner).name, "craft_gear")
+
+        self.ex, self.state = self.world.session()
+        self.fail_new_shelter(planner, elapsed=5.0)
+        self.assertIsInstance(self.select(planner), BuildSpawnShelter)
 
     def test_success_breaks_daytime_shelter_failure_streak(self):
         planner = self.planner()
@@ -315,17 +315,19 @@ class DayShelterYieldTests(unittest.TestCase):
         self.set_status(food=13)
         self.assertEqual(self.select(planner).name, "gather_food")
 
-    def test_no_candidate_keeps_construction_and_does_not_extend_original_window(self):
+    def test_same_chunk_second_failure_holds_construction_even_without_a_candidate(self):
         planner = self.planner()
         # The incomplete furnace goal cannot start without its declared table prerequisite.
         self.world.items.pop("crafting_table")
         self.world.items.pop("oak_planks")
         self.state.set_inventory(self.world.inventory())
         start = self.fail_new_shelter(planner)
-        self.fail_new_shelter(planner)
+        second_end = self.fail_new_shelter(planner)
         self.world.items["crafting_table"] = 1
         self.state.set_inventory(self.world.inventory())
         self.now = start + 240.0
+        self.assertEqual(self.select(planner).name, "craft_gear")
+        self.now = second_end + 300.0
         self.assertIsInstance(self.select(planner), BuildSpawnShelter)
 
     def test_dusk_night_explicit_and_nether_paths_do_not_yield(self):

@@ -751,7 +751,7 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
         self.assertFalse(can_seal_mine(state, state.st))
         self.assertEqual(planner.choose(state).skill.name, "return_to_surface")
 
-    def test_optional_armor_sealed_mine_uses_scoring_budget_then_lapis_or_waits(self):
+    def test_optional_armor_sealed_mine_uses_scoring_budget_then_lapis_or_respects_ore_cooldown(self):
         # Enchanting needs two diamonds; a worn pick adds three for its replacement.
         # The old sealed count of four is wrong in both cases.
         for diamonds, pick_uses in ((2, 1561), (5, 250)):
@@ -770,10 +770,23 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                 work = planner._choose_night_mining_skill(state, covered=True, shelter=shelter)
                 self.assertIsNotNone(work)
                 self.assertIsNotNone(work.skill, work.reason)
-                self.assertEqual((work.skill.name, work.skill.args), ("night_mine_branch", {"item": "lapis_lazuli"}))
+                self.assertEqual((work.skill.name, work.skill.args["item"]), ("night_mine_branch", "lapis_lazuli"))
                 with patch.dict(skill_base._COOLDOWN, {work.skill.cooldown_key(state): time.time() + 60}):
                     wait = planner._choose_night_mining_skill(state, covered=True, shelter=shelter)
                 self.assertIsNone(getattr(wait, "skill", None))
+
+    def test_sealed_kit_crafts_one_ready_item_before_continuing_covered_ore_work(self):
+        world = MaterialsMine(diamond=5, bucket=2, shield=1, iron_ingot=4, flint=1)
+        ex, state = world.underground_session()
+        drive(seal_mine(ex, state, state.st), ex)
+        shelter = state.get_sealed_shelter()
+        planner = RulePlanner(ledger=())
+        first = planner._choose_mine_supply(state, shelter, score_chain_only=True)
+        self.assertEqual((first.skill.name, first.skill.args["item"]), ("craft_iron_gear", "flint_and_steel"))
+        with patch.dict(skill_base._COOLDOWN, {first.skill.cooldown_key(state): time.time() + 60}):
+            work = planner._choose_mine_supply(state, shelter, score_chain_only=True)
+        self.assertEqual(work.skill.name, "night_mine_branch")
+        self.assertEqual(work.skill.args, {"item": "prospect", "deepen": True})
 
     def test_score_only_sealed_supply_reserves_last_empty_bucket_and_limits_iron(self):
         lava = ("lava_bucket", "night_mine_materials", {"item": "lava_bucket"})

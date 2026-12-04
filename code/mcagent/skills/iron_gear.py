@@ -28,8 +28,8 @@ from .night_shelter import (
 )
 from .observations import refresh_inventory
 from .pick_budget import (
-    bucket_kit_priority, iron_pick_count, iron_pick_replacement_due, iron_pick_replacement_urgent,
-    iron_pick_reserve, permits_iron_pick_replacement,
+    IRON_PICK_INGOTS, bucket_kit_priority, iron_pick_count, iron_pick_replacement_due,
+    iron_pick_replacement_urgent, iron_pick_reserve, permits_iron_pick_replacement,
 )
 from .recipes import (
     RECIPES,
@@ -52,7 +52,7 @@ from .world_memo import ALL_LOG_BLOCKS, memo_for
 
 _GEAR = (
     "iron_pickaxe", "iron_boots", "iron_helmet", "iron_chestplate", "iron_leggings",
-    "bucket", "shield", "iron_sword", "flint_and_steel", "shears", "compass",
+    "bucket", "shield", "iron_sword", "flint_and_steel", "shears", "compass", "fishing_rod",
 )
 IRON_ARMOR = ("iron_chestplate", "iron_leggings", "iron_helmet", "iron_boots")
 IRON_ARMOR_REINFORCEMENT = ("iron_chestplate", "iron_helmet", "iron_leggings")
@@ -110,24 +110,66 @@ def _has_gear(item, state) -> bool:
     return state.count(item) > 0 and not (item == "bucket" and bucket_kit_priority(state))
 
 
-FIRST_IRON_HELMET_INGOTS = dict(RECIPES["iron_helmet"].ingredients)["iron_ingot"]
+FIRST_IRON_HELMET_INGOTS = _IRON_ARMOR_COST["iron_helmet"]
+FIRST_IRON_BOOTS_INGOTS = dict(RECIPES["iron_boots"].ingredients)["iron_ingot"]
+_OBTAIN_ARMOR = "minecraft:story/obtain_armor"
+_IRON_TOOLS = "minecraft:story/iron_tools"
+
+
+def iron_pick_lost(state, completed_advs=()) -> bool:
+    return (not state.inventory_dirty and not iron_pick_count(state)
+            and (_IRON_TOOLS in completed_advs or _IRON_TOOLS in state.completed_advancements))
+
+
+def _first_armor_missing(state, completed_advs=()):
+    return (not state.inventory_dirty and _OBTAIN_ARMOR not in completed_advs
+            and _OBTAIN_ARMOR not in state.completed_advancements
+            and not any(state.count(piece) for piece in IRON_ARMOR))
 
 
 def first_iron_helmet_due(state, completed_advs=()) -> bool:
-    return (not state.inventory_dirty and state.count("iron_pickaxe") > 0 and bool(iron_pick_count(state))
-            and not state.count("diamond_pickaxe")
-            and "minecraft:story/obtain_armor" not in completed_advs
-            and "minecraft:story/obtain_armor" not in state.completed_advancements
-            and not any(state.count(piece) for piece in IRON_ARMOR))
+    return (state.count("iron_pickaxe") > 0 and bool(iron_pick_count(state))
+            and not state.count("diamond_pickaxe") and _first_armor_missing(state, completed_advs))
+
+
+def opening_iron_armor(state, completed_advs=()) -> tuple[str, int] | None:
+    """Choose the first scoring recipe and the total stock required to fund it."""
+    from .iron import carried_iron_input_count
+
+    if not _first_armor_missing(state, completed_advs):
+        return None
+    held_pick = iron_pick_count(state)
+    if iron_pick_lost(state, completed_advs) or (held_pick and not first_iron_helmet_due(state, completed_advs)):
+        return None
+    if not held_pick:
+        stock = state.count("iron_ingot") + carried_iron_input_count(state)
+        if stock >= FIRST_IRON_BOOTS_INGOTS and not first_pick_and_armor_funded(state, FIRST_IRON_BOOTS_INGOTS):
+            return "iron_boots", FIRST_IRON_BOOTS_INGOTS
+        return None
+    return "iron_helmet", FIRST_IRON_HELMET_INGOTS + iron_pick_reserve(state, "iron_ingot")
+
+
+def first_pick_and_armor_funded(state, armor_ingots: int) -> bool:
+    return (not iron_pick_count(state) and state.count("iron_ingot") >= armor_ingots + IRON_PICK_INGOTS
+            and _affordable("iron_pickaxe", state))
 
 
 def iron_gear_protection_allowed(state, item) -> bool:
     """Protect urgent pick iron and the first scoring armor; buckets precede later upgrades."""
     if item not in IRON_ARMOR and item not in ("shield", "iron_sword"):
         return True
-    if (item == "iron_helmet" and first_iron_helmet_due(state)
-            and state.count("iron_ingot") >= FIRST_IRON_HELMET_INGOTS + iron_pick_reserve(state, "iron_ingot")):
+    if item in IRON_ARMOR and iron_pick_lost(state):
+        return False
+    if (item == "iron_boots" and _first_armor_missing(state)
+            and first_pick_and_armor_funded(state, FIRST_IRON_BOOTS_INGOTS)):
+        return False  # The first pick is immediately craftable without giving up the boots.
+    if (item in ("iron_boots", "iron_helmet") and (plan := opening_iron_armor(state)) is not None
+            and item == plan[0] and state.count("iron_ingot") >= plan[1]):
         return True
+    if item in IRON_ARMOR and iron_pick_reserve(state, "iron_ingot") > 0:
+        cost = FIRST_IRON_BOOTS_INGOTS if item == "iron_boots" else _IRON_ARMOR_COST[item]
+        if state.count("iron_ingot") < cost + IRON_PICK_INGOTS:
+            return False
     if (item == "shield" and state.count("iron_pickaxe") and any(state.count(piece) for piece in IRON_ARMOR)
             and state.count("iron_ingot") > iron_pick_reserve(state, "iron_ingot")
             and "minecraft:story/deflect_arrow" not in state.completed_advancements):
@@ -216,7 +258,8 @@ def next_rebuild_armor(state) -> str | None:
 
 
 def _rebuild_armor_funded(state, item) -> bool:
-    return state.count("iron_ingot") >= _IRON_ARMOR_COST[item] + iron_pick_reserve(state, "iron_ingot")
+    return (not iron_pick_lost(state)
+            and state.count("iron_ingot") >= _IRON_ARMOR_COST[item] + iron_pick_reserve(state, "iron_ingot"))
 
 
 
@@ -401,11 +444,22 @@ class CraftIronGear(_ExactGear):
         needs_gear = not _has_gear(item, state)
         if item == "iron_pickaxe" and not needs_gear:
             return
+
+        def check_pick_recovery():
+            if iron_pick_lost(state):
+                card_hit("C-1343", "原 C-1298：已取得的铁镐丢失，停止制甲并优先补镐")
+                raise Replan("已取得的铁镐丢失，须先补回铁镐再制甲")
+            if not rebuild and not iron_gear_protection_allowed(state, item):
+                raise Replan("现场铁料不再满足制甲及补镐预算")
+
+        if needs_gear and item in IRON_ARMOR:
+            check_pick_recovery()
         if needs_gear and not rebuild and not iron_gear_protection_allowed(state, item):
             raise Replan("铁料先用于桶和盾牌")
         if indoor and needs_gear and not shelter_static_allowed(state, st, shelter):
             raise Replan("避难所当前不适合继续制作铁器")
-        first_helmet = needs_gear and item == "iron_helmet" and first_iron_helmet_due(state)
+        first_armor = needs_gear and item in IRON_ARMOR and _first_armor_missing(state)
+        first_helmet = first_armor and item == "iron_helmet" and first_iron_helmet_due(state)
         if needs_gear and _affordable(item, state):
             yield from _prepare_ingredients(ex, state, item, indoor=indoor)
         goal_qty = 1
@@ -419,7 +473,7 @@ class CraftIronGear(_ExactGear):
         def craft_at(table=None):
             return (yield from craft_recipe(
                 ex, state, item, goal_qty=goal_qty, shelter_only=indoor, table_pos=table,
-                check_request=check_reinforcement if reinforce else None,
+                check_request=check_reinforcement if reinforce else check_pick_recovery if item in IRON_ARMOR else None,
             ))
 
         def check_setup(status):
@@ -505,6 +559,8 @@ class CraftIronGear(_ExactGear):
                 mark_shelter_craft_path_blocked(ex, state, shelter, exc, item=item)
             raise
         if not reinforce and isinstance(crafted, dict) and int(crafted.get("gained", 0) or 0) > 0:
+            if first_armor:
+                card_hit("C-1343", f"原 C-1298：按现有铁料和补镐预算确认首件铁甲 {item}")
             if first_helmet:
                 card_hit("C-1234", "首镐后用下一批铁锭制作首件铁甲，保留紧急补镐预算")
             slot = armor_equip_slot_for(item)

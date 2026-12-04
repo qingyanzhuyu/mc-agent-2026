@@ -364,6 +364,8 @@ class ChargeRespawnAnchor(Skill):
 
 _PIGLIN_PROGRESS = "nether/distract_piglin"
 _BARTER_ITEMS = ("crying_obsidian", "ender_pearl", "obsidian")
+_BARTER_DROP_RADIUS = 12
+_BARTER_THROW_RADIUS = 8
 _BARTER_POLL_S = 0.9
 _BARTER_MIN_S = 6.0
 _BARTER_MAX_S = 9.0
@@ -384,17 +386,22 @@ def _piglin_offering_stance(ex, state, check, radius):
         if (_PIGLIN_MIN_DIST <= dist <= _PIGLIN_MAX_DIST and level_lane_clear(ex, st, piglin["pos"])
                 and ray_clear_to_point(ex, eye_pos(st), aim)):
             return piglin
-        if _cell(piglin["pos"])[1] != _cell(st["pos"])[1]:
-            continue
         sx, sy, sz = st["pos"]
+        piglin_y = _cell(piglin["pos"])[1]
+        if abs(math.floor(sy) - piglin_y) > 1:
+            continue
         dx, dz = sx - px, sz - pz
         norm = math.hypot(dx, dz)
         if not norm:
             continue
-        dest = (px + dx * 4.5 / norm, sy, pz + dz * 4.5 / norm)
-        projected = {**st, "pos": dest}
-        if not (level_lane_clear(ex, st, dest) and level_lane_clear(ex, projected, piglin["pos"])
-                and ray_clear_to_point(ex, eye_pos(projected), aim)):
+        levels = (sy,) if math.floor(sy) == piglin_y else (sy, piglin_y)
+        for y in levels:
+            dest = (px + dx * 4.5 / norm, y, pz + dz * 4.5 / norm)
+            projected = {**st, "pos": dest}
+            if (level_lane_clear(ex, st, dest) and level_lane_clear(ex, projected, piglin["pos"])
+                    and ray_clear_to_point(ex, eye_pos(projected), aim)):
+                break
+        else:
             continue
         # A close piglin may be the one whose loot we just picked up. Only
         # waive its distance limit for this verified move away from it.
@@ -414,7 +421,7 @@ def _piglin_offering_stance(ex, state, check, radius):
                         and ray_clear_to_point(ex, eye_pos(st), (x, y + 1.0, z))):
                     return current
         break
-    raise Replan("没有同层干燥且可安全投金的猪灵站位")
+    raise Replan("没有干燥且可安全投金的猪灵站位")
 
 
 def _barter_safe(ex, state, check, target_id, *, retreating=False):
@@ -456,10 +463,10 @@ def _wait_for_barter(ex, state, check, target, previous, *, barter):
         if not barter and _PIGLIN_PROGRESS in completed_advancements(ex):
             return True
         if barter and time.monotonic() - began >= _BARTER_MIN_S:
-            drops = _ready(scan_entities(ex, state, "item", radius=8))["entities"]
+            drops = _ready(scan_entities(ex, state, "item", radius=_BARTER_DROP_RADIUS))["entities"]
             observed = [e for e in drops if _drop_name(e) in _BARTER_ITEMS
                         and previous.get(e["id"]) != e.get("item")
-                        and math.dist(target["pos"], e["pos"]) <= 4.0
+                        and math.dist(target["pos"], e["pos"]) <= _BARTER_THROW_RADIUS
                         and level_lane_clear(ex, st, e["pos"])]
             if observed:
                 card_hit("C-608", "交付后观察到新的高价值交易掉落物")
@@ -467,7 +474,10 @@ def _wait_for_barter(ex, state, check, target, previous, *, barter):
                     if any(_drop_name(e) == item for e in observed):
                         st = _barter_safe(ex, state, check, target["id"])
                         reachable = [e for e in observed if _drop_name(e) == item and level_lane_clear(ex, st, e["pos"])]
-                        yield from collect_drops(ex, state, item, radius=8, observed=reachable)
+                        if any(math.dist(target["pos"], e["pos"]) > 4.0 or math.dist(st["pos"], e["pos"]) > 8.0
+                               for e in reachable):
+                            card_hit("C-1354", "沿已核验干路拾取原范围外的猪灵交易掉落")
+                        yield from collect_drops(ex, state, item, radius=_BARTER_DROP_RADIUS, observed=reachable)
                 return False
         if time.monotonic() >= deadline:
             return False
@@ -476,7 +486,7 @@ def _wait_for_barter(ex, state, check, target, previous, *, barter):
 @register
 class DistractPiglin(Skill):
     name, goal, verified = "distract_piglin", "nether:piglin_{mode}", "live"
-    description = "补金、穿金甲并向普通猪灵投金，等待交易换取哭泣黑曜石"
+    description = "向普通猪灵投金触发无甲诱饵进度，或准备金甲并交易哭泣黑曜石"
     params = {"mode": Param(str, "猪灵交互模式", default="distract", choices=("distract", "barter_crying_obsidian")), "radius": Param(int, "找猪灵半径", default=24, min=8, max=48)}
 
     @classmethod
@@ -490,7 +500,7 @@ class DistractPiglin(Skill):
         barter = self.args["mode"] == "barter_crying_obsidian"
         self._distracted = False
         _fresh_bag(ex, state)
-        self._crying_before = state.count("crying_obsidian")
+        self._barter_before = {item: state.count(item) for item in _BARTER_ITEMS} if barter else {}
         state.refresh_status(ex.client, max_age_s=0)
         check = nether_work_guard(ex, state)
         already_armored = wearing_gold_armor(state)
@@ -518,8 +528,10 @@ class DistractPiglin(Skill):
             if not state.count("gold_ingot"):
                 break
             target = yield from _piglin_offering_stance(ex, state, check, self.args["radius"])
-            previous = ({e["id"]: e.get("item") for e in _ready(scan_entities(ex, state, "item", radius=8))["entities"]}
-                        if barter else {})
+            previous = {}
+            if barter:
+                drops = _ready(scan_entities(ex, state, "item", radius=_BARTER_DROP_RADIUS))["entities"]
+                previous = {e["id"]: e.get("item") for e in drops}
             _barter_safe(ex, state, check, target["id"])
             yield rec("look", ex.look(entity_id=target["id"]), entity_id=target["id"])
             _barter_safe(ex, state, check, target["id"])
@@ -533,14 +545,18 @@ class DistractPiglin(Skill):
                 yield from ensure_gold_armor(ex, state)
             check()
             _fresh_bag(ex, state)
-            if (barter and state.count("crying_obsidian") > self._crying_before) or (not barter and self._distracted):
+            if (barter and state.count("crying_obsidian") > self._barter_before["crying_obsidian"]) or self._distracted:
                 return
+        if barter and not self.verify_done(state):
+            # The goal ledger still requires crying obsidian; secondary loot is skill progress only.
+            card_hit("C-1354", "交易预算耗尽但已实收末影珍珠或黑曜石，不计交易失败")
+            return
         raise Replan("交易预算内未拾取哭泣黑曜石" if barter else "未确认普通猪灵拾取金锭并触发进度")
 
     def verify_done(self, state: State, before_counts=None) -> str:
         if self.args["mode"] == "barter_crying_obsidian":
-            before = getattr(self, "_crying_before", (before_counts or {}).get("crying_obsidian", 0))
-            return "" if state.count("crying_obsidian") > before else "未确认获得新的哭泣黑曜石"
+            before = getattr(self, "_barter_before", before_counts or {})
+            return "" if any(state.count(item) > before.get(item, 0) for item in _BARTER_ITEMS) else "未确认获得新的交易物品"
         return "" if getattr(self, "_distracted", False) else "未确认「噢，闪亮亮」进度"
 
 @register

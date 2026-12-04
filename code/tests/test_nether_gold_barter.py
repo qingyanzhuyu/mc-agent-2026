@@ -22,9 +22,10 @@ _RECIPES = {"gold_ingot": ("gold_nugget", 9), "golden_boots": ("gold_ingot", 4),
 
 
 class GoldWorld(NetherWorld):
-    def __init__(self, *, rewards=(), hurt_at=None, approaching_brute_at=None, **kwargs):
+    def __init__(self, *, rewards=(), reward_pos=None, hurt_at=None, approaching_brute_at=None, **kwargs):
         super().__init__(**kwargs)
         self.rewards = tuple(rewards)
+        self.reward_pos = reward_pos
         self.hurt_at = hurt_at
         self.approaching_brute_at = approaching_brute_at
         self.now = 0.0
@@ -81,7 +82,7 @@ class GoldWorld(NetherWorld):
             attempt = len(self.offers)
             self.offers.append(self.now)
             loot = self.rewards[attempt] if attempt < len(self.rewards) else None
-            self.pending = (self.now + 7, loot, self.aimed_at["pos"])
+            self.pending = (self.now + 7, loot, self.reward_pos or self.aimed_at["pos"])
         return super().drop(item, count, stop_on=stop_on)
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
@@ -123,6 +124,19 @@ class NetherGoldBarterTests(unittest.TestCase):
                 ex, state = world.session()
                 drive(craft_recipe(ex, state, item), ex)
                 self.assertEqual((state.count(item), state.count(ingredient)), (1, 0))
+
+    def test_distract_preparation_uses_existing_ingot_or_crafts_only_one(self):
+        ore = (0, 64, 2)
+        for gold, ingredients in (("gold_ingot", 1), ("gold_nugget", 9), ("gold_nugget", 18)):
+            with self.subTest(gold=gold, ingredients=ingredients):
+                world = GoldWorld(blocks={(1, 64, 0): "crafting_table", ore: "nether_gold_ore"},
+                                  items={gold: ingredients, "wooden_pickaxe": 1})
+                ex, state = world.session()
+                drive(prepare_nether_gold(ex, state, wear=False), ex)
+                self.assertEqual(state.count("gold_ingot"), 1)
+                self.assertEqual(state.count("gold_nugget"), ingredients - 9 if gold == "gold_nugget" else 0)
+                self.assertEqual(world.blocks[ore], "nether_gold_ore")
+                self.assertFalse(world.armor)
 
     def test_mines_with_wood_pick_skips_lava_and_cliff_then_equips_gold_boots(self):
         safe = {(x, y, 2): "nether_gold_ore" for x in (-2, -1, 0, 1) for y in (64, 65)}
@@ -189,6 +203,45 @@ class NetherGoldBarterTests(unittest.TestCase):
         self.assertTrue(all(t >= offer + 7 for t, offer in zip(world.collected_at, world.offers)))
         self.assertIn(old_drop, world.entities)
 
+    def test_barter_picks_up_a_drop_five_blocks_away_across_a_dry_step(self):
+        for x, y in ((5, 65), (9, 65), (9, 63)):
+            with self.subTest(x=x, y=y):
+                blocks = {(i, y - 1, 0): "netherrack" for i in range(5, x + 1)}
+                if y < 64:
+                    blocks.update({(i, 63, 0): "air" for i in range(5, x + 1)})
+                world = GoldWorld(blocks=blocks, items={"gold_ingot": 1}, entities=[_PIGLIN],
+                                  rewards=("crying_obsidian",), reward_pos=[x + 0.5, y, 0.5])
+                state = self._drive_timed(world)
+                self.assertEqual(state.count("crying_obsidian"), 1)
+
+    def test_barter_does_not_pick_up_across_an_obstructed_or_unsafe_step(self):
+        for y, blocks in (
+            (65, {(5, 64, 0): "netherrack", (4, 66, 0): "netherrack"}),  # No jump headroom.
+            (65, {(5, 64, 0): "netherrack", (5, 65, 1): "lava"}),
+            (65, {}),                                                     # Open gap.
+            (66, {(5, 64, 0): "netherrack", (5, 65, 0): "netherrack"}),  # Two-block rise.
+        ):
+            with self.subTest(y=y, blocks=blocks):
+                world = GoldWorld(blocks=blocks, items={"gold_ingot": 1}, entities=[_PIGLIN],
+                                  rewards=("crying_obsidian",), reward_pos=[5.5, y, 0.5])
+                with self.assertRaisesRegex(Replan, "交易预算"):
+                    self._drive_timed(world)
+                self.assertEqual(world.collected_at, [])
+
+    def test_barter_closes_distance_to_a_piglin_a_step_higher(self):
+        piglin = {**_PIGLIN, "pos": [10.5, 65, 0.5]}
+        blocks = {(i, 64, 0): "netherrack" for i in range(5, 11)}
+        world = GoldWorld(blocks=blocks, items={"gold_ingot": 1}, entities=[piglin], rewards=("crying_obsidian",),
+                          armor={"feet": {"name": "golden_boots", "count": 1}})
+        self.assertEqual(self._drive_timed(world).count("crying_obsidian"), 1)
+
+    def test_barter_accepts_new_secondary_loot_after_spending_the_last_ingot(self):
+        for item in ("ender_pearl", "obsidian"):
+            with self.subTest(item=item):
+                world = GoldWorld(items={"gold_ingot": 1, item: 1}, entities=[_PIGLIN], rewards=(item,))
+                state = self._drive_timed(world)
+                self.assertEqual((len(world.offers), state.count(item), state.count("crying_obsidian")), (1, 2, 0))
+
     def test_hurt_while_waiting_stops_before_spending_next_ingot(self):
         world = GoldWorld(items={"gold_ingot": 2}, entities=[_PIGLIN], rewards=("crying_obsidian",), hurt_at=2.5)
         with self.assertRaisesRegex(Replan, "受伤"):
@@ -211,10 +264,16 @@ class NetherGoldBarterTests(unittest.TestCase):
         self.assertEqual((len(world.offers), world.items["gold_ingot"]), (8, 2))
 
     def test_distract_checks_progress_before_putting_on_gold_boots(self):
-        world = GoldWorld(items={"gold_ingot": 5, "crafting_table": 1}, entities=[_PIGLIN])
+        world = GoldWorld(items={"gold_ingot": 1, "golden_boots": 1}, entities=[_PIGLIN])
         state = self._drive_timed(world, mode="distract")
         self.assertTrue(world.distracted)
         self.assertEqual((state.count("gold_ingot"), world.armor["feet"]["name"]), (0, "golden_boots"))
+
+    def test_distract_does_not_make_boots_even_if_it_can_afford_them(self):
+        world = GoldWorld(items={"gold_ingot": 5, "crafting_table": 1}, entities=[_PIGLIN])
+        state = self._drive_timed(world, mode="distract")
+        self.assertEqual(state.count("gold_ingot"), 4)
+        self.assertEqual(state.count("golden_boots"), 0)
 
     def test_brute_is_not_a_trade_target(self):
         world = GoldWorld(items={"gold_ingot": 1}, entities=[{**_PIGLIN, "name": "piglin_brute"}])

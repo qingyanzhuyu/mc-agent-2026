@@ -11,7 +11,8 @@ from ..runtime import Replan, safety_hostiles_overwhelming, safety_mob_screened
 from .base import failure, rec
 from .combat_control import check_interrupted, dry_combat_stance, level_backstep_clear
 from .combat_eval import (
-    RANGED_MOBS, STALLED_FLEE_STRIKE_RANGE, STALLED_FLEE_TRACK_RANGE, best_melee_weapon,
+    RANGED_MOBS, STALLED_FLEE_CONTACT_RANGE, STALLED_FLEE_COUNTER_DETECT_RANGE,
+    STALLED_FLEE_STRIKE_RANGE, STALLED_FLEE_TRACK_RANGE, best_melee_weapon,
     _counterattack_terrain_blocked, decide_combat_or_flee, evaluate_combat_power, observe_nearby_hostiles,
     stalled_flee_kind,
 )
@@ -26,6 +27,7 @@ from .sightline import (
     ENTITY_EYE_REACH, block_cell, can_reach_block, eye_pos, eye_to_point_dist, feet_pos, point3,
     ray_clear_to_point,
 )
+from .stalled_cover import emergency_stalled_cover
 from .tunnel_seal import tunnel_hostile_isolated
 from .voxel_cache import voxel_cache_for
 
@@ -33,6 +35,7 @@ _OPEN_HEADROOM = AIR - {"void_air"}
 _COUNTER_COVER_HP = 8
 _MAX_STRIKES = 4
 _RETURN_WAIT_S = 1.2
+_EXTENDED_RETURN_WAIT_S = 2.0
 _RETURN_POLL_S = 0.15
 _PILLAR_STRIKE_RANGE = 3.5
 _PILLAR_RANGED_RADIUS = 16  # Same outer threat ring as the tactical evaluator.
@@ -204,6 +207,12 @@ def _take_cover(ex, state, st, target, scope, blocks, *, kind, legacy_cover, all
         st = state.refresh_status(ex.client, max_age_s=0)
         if not _safe_stance(state, st, scope):
             return None
+    if kind == "creeper" and target["dist"] > STALLED_FLEE_CONTACT_RANGE:
+        def check_stance(fresh):
+            return _safe_stance(state, fresh, scope) and block_cell(fresh["pos"]) == (x, y, z)
+
+        if check_stance(st) and (yield from emergency_stalled_cover(ex, state, st, target, check_stance)):
+            return "sealed"
     if allow_pocket and blocks >= 2 and target.get("pos") is not None:
         if (yield from _wall_pocket(ex, state, st, target, scope)):
             return "sealed"
@@ -255,16 +264,31 @@ class StalledDefense:
                 yield step
 
 
+def _counter_cover(ex, state, st, target, scope):
+    base = block_cell(st["pos"])
+
+    def check_stance(fresh):
+        return _safe_stance(state, fresh, scope) and block_cell(fresh["pos"]) == base
+
+    if (yield from emergency_stalled_cover(ex, state, st, target, check_stance)):
+        return "sealed"
+    st = state.refresh_status(ex.client, max_age_s=0)
+    if check_stance(st) and (blocks := total_placeable(state)):
+        return (yield from _take_cover(
+            ex, state, st, target, scope, blocks, kind="melee", legacy_cover=True, allow_pocket=True,
+        )) or None
+    return None
+
+
 def _locked_counterattack(ex, state, identity, *, breakout=None):
     """Hold this target through knockback and cooldown; physical hazards can still preempt."""
-    from .stalled_cover import emergency_stalled_cover
-
     scope = (state.world_scope(), state.connection_epoch)
     name, target_id = identity
     last_hit = None
     weapon, retreat_hp, strike_range = breakout or (None, _COUNTER_COVER_HP, STALLED_FLEE_STRIKE_RANGE)
     cooldown = 0.0
-    out_since = None
+    wait_until = None
+    waiting_for_reach = False
     while True:
         st = state.refresh_status(ex.client, max_age_s=0)
         if not _safe_stance(state, st, scope):
@@ -294,46 +318,40 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
         if state.inventory_dirty:
             state.refresh_inventory(ex.client)
         if (breakout is None and state.hp < retreat_hp) or state.in_safe_mode:
-            base = block_cell(st["pos"])
-
-            def check_stance(fresh):
-                return _safe_stance(state, fresh, scope) and block_cell(fresh["pos"]) == base
-
-            if (yield from emergency_stalled_cover(ex, state, st, target, check_stance)):
-                return "sealed"
-            st = state.refresh_status(ex.client, max_age_s=0)
-            if not check_stance(st):
-                return None
-            blocks = total_placeable(state)
-            if blocks:
-                cover = yield from _take_cover(
-                    ex, state, st, target, scope, blocks, kind="melee", legacy_cover=True, allow_pocket=True,
-                )
-                if cover:
-                    return cover
-            return None  # No verified cover; dispatch must re-evaluate escape, not trade hits at low HP.
+            return (yield from _counter_cover(ex, state, st, target, scope))
         if last_hit is not None:
             wait_attack_cooldown(last_hit, cooldown)
             last_hit = None
             continue  # Recheck stance, HP and the same target after the cooldown.
-        if target["dist"] > strike_range:
+        extended = (breakout is None and strike_range < target["dist"] <= STALLED_FLEE_COUNTER_DETECT_RANGE)
+        aim = _target_aim_point(target) if target.get("pos") is not None else None
+        reachable = aim is not None and eye_to_point_dist(st, aim) <= ENTITY_EYE_REACH
+        if target["dist"] > strike_range and not (extended and reachable):
             now = time.monotonic()
-            if out_since is None:
-                out_since = now
-            remaining = _RETURN_WAIT_S - (now - out_since)
+            if wait_until is None or (extended and not waiting_for_reach):
+                waiting_for_reach = extended
+                wait_until = now + (_EXTENDED_RETURN_WAIT_S if extended else _RETURN_WAIT_S)
+                if extended:
+                    card_hit("C-1347", "锁定近战怪尚未进入眼距，原地有界等近")
+            remaining = wait_until - now
             if remaining <= 0:
+                if waiting_for_reach:
+                    card_hit("C-1347", "等近超时仍挥不到锁定目标，改试原地掩护")
+                    return (yield from _counter_cover(ex, state, st, target, scope)) or "hold"
                 break
             time.sleep(min(_RETURN_POLL_S, remaining))
             continue
-        if (abs(st["pos"][1] - target["pos"][1]) > 2.5
+        if (not reachable or abs(st["pos"][1] - target["pos"][1]) > 2.5
                 or safety_mob_screened(state, st, target, client=ex.client)
-                or _counterattack_terrain_blocked(ex.client, state, st, target, fresh=True)):
-            break
-        aim = _target_aim_point(target)
-        if eye_to_point_dist(st, aim) > ENTITY_EYE_REACH or not ray_clear_to_point(ex, eye_pos(st), aim):
+                or _counterattack_terrain_blocked(ex.client, state, st, target, fresh=True)
+                or not ray_clear_to_point(ex, eye_pos(st), aim)):
+            if extended or waiting_for_reach:
+                return (yield from _counter_cover(ex, state, st, target, scope)) or "hold"
             break
         weapon = weapon if breakout is not None else best_melee_weapon(state, st) or best_pickaxe(state) or "hand"
         # §4.6: chase=false faces the target automatically, without chasing or auto-pickup.
+        if extended:
+            card_hit("C-1347", "锁定目标在旧挥击圈外但眼距和射线通过，原地挥击")
         card_hit("C-1328", f"三次撤退无位移后锁定 {name}，原地用 {weapon} 反击")
         try:
             result = ex.attack(target_id, timeout_ms=600, max_hits=1, chase=False, weapon=weapon, stop_on=("death",))
@@ -342,6 +360,8 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
             if code not in ("no_such_entity", "out_of_reach", "blocked_by_wall"):
                 raise
             yield rec("attack", entity_id=target_id, weapon=weapon, tactical="stalled_counterattack", error_code=code)
+            if code != "no_such_entity" and (extended or waiting_for_reach):
+                return (yield from _counter_cover(ex, state, st, target, scope)) or "hold"
             break
         last_hit = time.monotonic()
         interval = result.get("interval_ms")
@@ -355,7 +375,8 @@ def _locked_counterattack(ex, state, identity, *, breakout=None):
             return "fought"
         if not result.get("hits"):
             break
-        out_since = None
+        wait_until = None
+        waiting_for_reach = False
     # Don't report a kill or seal when the world hasn't confirmed either. Pace rechecks
     # of inaccessible enemies or impossible cover without entering the flee fallback.
     time.sleep(_RETURN_WAIT_S)
@@ -390,6 +411,8 @@ def _defend(ex, state):
         if (blocks and cover_priority > cover_checked
                 and (legacy_cover or (kind == "melee" and blocks >= 2))):
             cover_checked = cover_priority
+            if kind == "creeper" and target["dist"] > STALLED_FLEE_CONTACT_RANGE:
+                card_hit("C-1347", "对旧贴身圈外苦力怕执行原地掩护")
             cover = yield from _take_cover(
                 ex, state, st, target, scope, blocks, kind=kind, legacy_cover=legacy_cover,
                 allow_pocket=kind == "melee" and critical,

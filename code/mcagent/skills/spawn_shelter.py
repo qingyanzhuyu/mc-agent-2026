@@ -1133,6 +1133,13 @@ def near_complete_shelter_offer(state: "State") -> bool:
     return near_complete_shelter_ready(state)
 
 
+def _tier1_home_blocker(camp: Mapping[str, Any] | None) -> str:
+    if camp is not None and camp.get("home_room") is not None:
+        card_hit("C-1360", "已有室内据点，阻止重复建造 Tier 1 避难所")
+        return "主世界已有室内据点，无需另建 Tier 1 避难所"
+    return ""
+
+
 @register
 class BuildSpawnShelter(Skill):
     name = "build_spawn_shelter"
@@ -1171,6 +1178,8 @@ class BuildSpawnShelter(Skill):
             camp = memo.get_camp(dimension=dim)
             if isinstance(camp, Mapping) and int(camp.get("shelter_tier", 0)) >= 1:
                 return "主世界已建成 Tier 1 或更高等级的避难所"
+            if reason := _tier1_home_blocker(camp):
+                return reason
             if shelter_resume_paused(state):
                 return "此接近区域的避难所续建暂挂"
             works = memo.shelter_works(dimension=dim, server=st.get("server"))
@@ -1217,6 +1226,8 @@ class BuildSpawnShelter(Skill):
             raise
 
     def _run_tier1(self, ex, state, memo, dim, scope, st, check):
+        if reason := _tier1_home_blocker(memo.get_camp(dimension=dim)):
+            raise Replan(reason)
         if _night_fallback_paused(state, st):
             raise Replan(_NIGHT_FALLBACK_PAUSE_REASON)
         if shelter_resume_paused(state, observe=True):

@@ -40,7 +40,7 @@ def _dry_above(ex, stand, water, sill):
 
 
 def plan_pool_bottom(ex, state, start, bottom, item):
-    low, high = start[1] - 1, start[1] + 1
+    low, high = start[1] - 2, start[1] + 1
     result = []
     for sill in bottom:
         for lip in _neighbors(sill):
@@ -51,7 +51,7 @@ def plan_pool_bottom(ex, state, start, bottom, item):
             banks = (p for p in (start, *adjacent, *map(_above, adjacent))
                      if max(low, water[1]) <= p[1] <= high)
             for bank, route in dry_bank_routes(ex, start, banks, min_y=low, max_y=high,
-                                               max_steps=6, reserved=()):
+                                               max_steps=8, reserved=()):
                 for pad in (None, *_neighbors(bank)):
                     stand = bank if pad is None else _above(pad)
                     if not _dry_above(ex, stand, water, sill):
@@ -104,6 +104,8 @@ def cast_pool_bottom(ex, state, start, plan, item):
         # Click the air above the verified lip (gateway forces the lip's top face).
         # Water flows sideways, then drops onto the lower existing lava source.
         yield from _cool_at(ex, state, sill, water, water, check, pool=True)
+        if len(route) > 6 or any(p[1] < start[1] - 1 for p in route):
+            card_hit("C-1355", "经新增长度或下降两格的干燥台阶浇成池边门底")
         memo_for(state).record_lava_success(sill)
         card_hit("C-1232", "池边门底源格已凝固，登记岩浆处成功")
         retreat = _reverse_route(start, route)

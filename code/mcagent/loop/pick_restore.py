@@ -1,7 +1,10 @@
 """Inventory recovery for a previously earned iron-pick milestone."""
 from dataclasses import replace
 
-from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
+from ..cardhit import card_hit
+from ..skills.iron import carried_iron_input_count
+from ..skills.iron_gear import iron_pick_lost
+from ..skills.pick_budget import IRON_PICK_INGOTS
 from ..skills.world_memo import memo_for
 from .diamond_push import DIAMOND_READINESS_GOALS, REINFORCE_IRON_ARMOR
 
@@ -11,13 +14,13 @@ _PICK_CONSUMERS = DIAMOND_READINESS_GOALS | {"obtain_armor", "lava_bucket", "def
 
 
 def iron_pick_restore_needed(state, goals, completed_advs, *, target_ids=(), memo=None):
-    if IRON_TOOLS_ADVANCEMENT not in completed_advs or state.inventory_dirty or iron_pick_count(state):
+    if not iron_pick_lost(state, completed_advs):
         return False
     if "iron_tools" in target_ids:
         return True
 
     from .gear_rebuild import campaign_rebuild_goal
-    from .goals import _IRON_BOOTS_INGOTS, _resolve_is_day, check_item_expr, is_goal_achieved
+    from .goals import _resolve_is_day, check_item_expr, is_goal_achieved
 
     for goal in goals:
         gid = goal.id
@@ -33,7 +36,8 @@ def iron_pick_restore_needed(state, goals, completed_advs, *, target_ids=(), mem
             if any(skill == "mine_diamond" and not check_item_expr(state, requirement)
                    for requirement, skill, _ in goal.for_state(state).gather_fallbacks):
                 return True
-        elif gid == "obtain_armor" and state.count("iron_ingot") < IRON_PICK_INGOTS + _IRON_BOOTS_INGOTS:
+        elif gid == "obtain_armor" and goal.skill == "craft_iron_gear":
+            card_hit("C-1343", "原 C-1298：已取得的铁镐损失，先补镐再制甲")
             return True
         elif gid == "deflect_arrow" and not state.count("shield") and state.count("iron_ingot") <= IRON_PICK_INGOTS:
             return True
@@ -49,7 +53,7 @@ def iron_pick_restore_spec(goal, state):
     missing = IRON_PICK_INGOTS - state.count("iron_ingot")
     prereqs = ()
     if missing > 0:
-        raw_ready = state.count("raw_iron") >= missing or state.count("raw_iron_block") > 0
+        raw_ready = carried_iron_input_count(state) >= missing
         prereqs = ("prep_furnace",) if raw_ready else ("upgrade_tools", "prep_furnace")
     return replace(
         goal, score=0, done_advancements=(), done_items=goal.held_items,

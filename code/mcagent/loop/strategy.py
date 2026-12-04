@@ -180,6 +180,10 @@ class StrategyOrchestrator:
         if self.scheduler is not None:
             planner.rules._on_goal_unavailable = self._on_goal_unavailable
 
+    def enable_background_skill_choice(self) -> None:
+        if self.scheduler is None:
+            self.scheduler = DecisionScheduler(lambda _s: None, require_iron=False, clock=self.clock)
+
     def _poll_landmark_version(self, state: State, now: float) -> Optional[_LandmarkChange]:
         """Compare observations at each new version; accumulate discoveries during cooldown."""
         memo = memo_for(state)
@@ -1058,6 +1062,7 @@ class StrategyOrchestrator:
                     if post_diamond else p.rules.choose_urgent_survival_or_safe_mode(state))
         urgent = (survival
                   or p.rules._required_surface_return(state)
+                  or p.rules._choose_diamond_resume(state, sealed=state.is_in_sealed_shelter())
                   or p.rules._choose_brake_response(state))
         if urgent is not None:
             if state.in_safe_mode:
@@ -1125,6 +1130,7 @@ class StrategyOrchestrator:
         shelter_fallback = postponed_shelter[0] if postponed_shelter else None
 
         # Like the regular dispatch path, probe at most two objectives in one tick.
+        missed_goals: set[str] = set()
         for _ in range(2):
             if self.current_objective is None:
                 break
@@ -1132,8 +1138,10 @@ class StrategyOrchestrator:
             if expanded.skill is not None or expanded.objective_deferred:
                 return record_shelter_yield(expanded) if shelter_fallback is not None else expanded
             failed_gid, fired_trigger = self.current_objective.goal_id, "no_tactical_skill"
+            missed_goals.add(failed_gid)
+            card_hit("C-1343", f"原 C-1315：{failed_gid} 无可执行步骤，同拍复核下一个目标")
             self._switch_objective(
-                state, trigger=fired_trigger, old_outcome="no_skill", now=now, exclude_goals={failed_gid},
+                state, trigger=fired_trigger, old_outcome="no_skill", now=now, exclude_goals=missed_goals,
                 failure_kind="none" if expanded.cooldown_blocked else classify_failure_kind("", expanded.reason),
                 failure_detail=expanded.reason,
             )

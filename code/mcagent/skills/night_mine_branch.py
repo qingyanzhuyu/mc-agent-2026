@@ -24,9 +24,10 @@ _IRON_PICKS = frozenset(('iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe')
 _ORES = {item: frozenset((f'{ore}_ore', f'deepslate_{ore}_ore')) for item, ore in (
     ('coal', 'coal'), ('raw_copper', 'copper'), ('raw_iron', 'iron'), ('diamond', 'diamond'),
     ('lapis_lazuli', 'lapis'), ('redstone', 'redstone'),
+    ('raw_gold', 'gold'),
 )}
 _BASIC = ('coal', 'raw_copper', 'raw_iron')
-_ADVANCED = ('lapis_lazuli', 'redstone', 'diamond')
+_ADVANCED = ('lapis_lazuli', 'redstone', 'diamond', 'raw_gold')
 # One fishbone batch is limited to five cells per direction and four ore cuts.
 # Leave 25 s of the 180 s allocation for the in-flight action (up to 20 s for
 # the hop back to the spine) and mandatory breach repair.
@@ -150,7 +151,8 @@ class NightMineBranch(Skill):
     goal = 'night_mine_branch:{item}'
     cooldown_s = 45
     params = {'item': Param(str, '本趟需要的矿产', default='prospect',
-                            choices=('prospect', 'lapis_lazuli', 'redstone', 'raw_iron'))}
+                            choices=('prospect', 'lapis_lazuli', 'redstone', 'raw_iron')),
+              'deepen': Param(bool, '沿已确认封口继续下探', default=False, internal=True)}
 
     @classmethod
     def blocked(cls, state):
@@ -260,7 +262,7 @@ class NightMineBranch(Skill):
             origin = block_cell(st['pos'])
             actions_before = ex.n_actions
             changed = yield from mine_enclosed_branch(
-                ex, state, info, ores=ores, picks=picks, deadline=deadline, level_only=True,
+                ex, state, info, ores=ores, picks=picks, deadline=deadline, level_only=not self.args['deepen'],
             )
             if changed:
                 card_hit('C-1338', '按剩余封口料及镐耐久确认封口同层支道有进展')

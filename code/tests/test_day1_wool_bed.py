@@ -205,7 +205,7 @@ class Day1WoolBedTests(unittest.TestCase):
         memo.record_landmark("sheep_flock", (71, 64, 0))  # exactly 36 blocks from the rescan
         memo.record_landmark("sheep_flock", (26, 64, 0))
         memo.mark_unreachable((26, 64, 0))
-        memo.record_landmark("sheep", (100, 64, 0))
+        memo.record_landmark("sheep", (132, 64, 0))  # Outside even the extended approach radius after the rescan.
         memo.record_landmark("sheep", (27, 64, 0), dimension="the_nether")
         sight(world, state)
         self.assertTrue(day_bed_prep_ready(state, state.snapshot(), ()))
@@ -220,12 +220,12 @@ class Day1WoolBedTests(unittest.TestCase):
             self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
             self.assertFalse(make("gather_food", {"for_wool": True}).can_start(state))
             self.assertIsNone(nearest_wool_landmark(state, state.pos))
-            self.assertEqual(memo.landmarks("sheep"), [(100, 64, 0)])
+            self.assertEqual(memo.landmarks("sheep"), [(132, 64, 0)])
             self.assertEqual(memo.landmarks("sheep_flock"), [])
             self.assertEqual(memo.landmarks("sheep", dimension="the_nether"), [(27, 64, 0)])
             clock.return_value = 280.0
             self.assertFalse(day_bed_prep_ready(state, state.snapshot(), ()))
-            self.assertEqual(nearest_wool_landmark(state, (36.5, 64, 0.5)), (100, 64, 0))
+            self.assertEqual(nearest_wool_landmark(state, (36.5, 64, 0.5)), (132, 64, 0))
             clock.return_value = 699.0
             memo.record_landmark("sheep", flock)  # The same cell can be observed again after cleanup.
             self.assertIsNone(nearest_wool_landmark(state, state.pos))

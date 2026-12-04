@@ -51,6 +51,7 @@ _LEVEL_BOUND_MELEE = (_STALLED_MELEE - {"drowned", "spider", "cave_spider"}) | {
 }
 STALLED_FLEE_CONTACT_RANGE = 3.0
 STALLED_FLEE_STRIKE_RANGE = 3.2
+STALLED_FLEE_COUNTER_DETECT_RANGE = 4.5
 STALLED_FLEE_TRACK_RANGE = 5.5
 _STALLED_WEAPONS = tuple(sorted(
     (*PRIMARY_WEAPONS, ("copper_sword", 4.8), ("copper_axe", 4.7), ("golden_axe", 4.2)),
@@ -486,6 +487,12 @@ def should_relog_clear_hostiles(
 
     trigger = _choose_hostile_relog(ex, state, hostiles, target_goal_id, target_mob, escape_failed,
                                     stalled_flee=stalled_flee)
+    if (trigger is not None and 0 < len(hostiles) <= 2 and state.hp >= 12
+            and all(mob["name"] in _EQUIPPED_COUNTER_MOBS for mob in hostiles)
+            and (state.count("iron_sword") or bare((state.inventory.get("held") or {}).get("name")) == "iron_sword")
+            and has_equipped_armor(state)):
+        card_hit("C-1343", "原 C-1315：铁剑和护甲齐备，1–2 只普通怪留在游戏内处置")
+        return None
     if trigger is not None and not escape_failed and equipped_counterattack(ex.client, state) is not None:
         return None  # The safety dispatcher can handle these hostiles without reconnecting.
     if trigger is not None and not any(
@@ -870,7 +877,8 @@ def decide_combat_or_flee(
         seen = [mob for mob in observe_nearby_hostiles(ex, state, radius=6.0, require_entities=True)
                 if not safety_mob_screened(state, st, mob, client=ex.client)]
         close = [mob for mob in seen if mob["dist"] <= STALLED_FLEE_STRIKE_RANGE]
-        target = next((mob for mob in close if stalled_flee_kind(mob) == "creeper"), None)
+        target = next((mob for mob in seen
+                       if stalled_flee_kind(mob, radius=STALLED_FLEE_TRACK_RANGE) == "creeper"), None)
         if target is None:
             target = next((mob for mob in seen if mob.get("id") == locked_target_id
                            and stalled_flee_kind(mob, radius=radius) == "melee"), None)

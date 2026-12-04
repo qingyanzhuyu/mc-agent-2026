@@ -87,6 +87,7 @@ from ..skills.sightline import (
 )
 from ..skills.spawn_shelter import recorded_spawn_shelter, spawn_shelter_shell_cells
 from ..skills.survival import _on_ground
+from ..skills.supply_route import place_one_cell_bridge
 from ..skills.terrain_scan import OCCLUDED, has_terrain_view, section_block, section_names, terrain_blocks
 from ..skills.voxel_cache import has_batch_get_blocks, track_local_mutation
 from ..skills.workstations import (
@@ -3916,6 +3917,7 @@ class GatherWood(Skill):
         log_types = list(ALL_LOGS)
         waterline = Waterline(ex, state, _dim_of(st))
         skipped_across_water = False
+        bridged_water = False
 
         def buried_log(pos: Sequence[float]) -> bool:
             nonlocal underground, mine_site
@@ -3974,6 +3976,16 @@ class GatherWood(Skill):
                 cached_r64_blocks = None
                 resolved_bases.clear()
                 dug_since_scan = False
+            if (want < 16 and not (wet or underground) and dim == "overworld"
+                    and st.get("is_day") is True and hostile_clear(st, 12)
+                    and len(cached_near_blocks) >= 8):
+                # Two observed stacked trunk columns, not one tree or lone logs.
+                cells = {block_cell(row["pos"]) for row in cached_near_blocks
+                         if isinstance(row, dict) and _is_valid_pos3(row.get("pos")) and bare(row.get("name")) in ALL_LOGS}
+                trunks = {(x, z) for x, y, z in cells if (x, y + 1, z) in cells and abs(y - cur[1]) <= 4}
+                if len(trunks) >= 2:
+                    card_hit("C-1343", "原 C-1316：看到近场林木，将本趟采木目标提高到十六块")
+                    want = 16
             cands, _ = _collect_live_woods(
                 ex, st, cur, dim, memo, vc, cur_cell, bad_positions, cached_near_blocks, resolved_bases,
                 buried_log=buried_log, direct_only=wet,
@@ -4158,7 +4170,15 @@ class GatherWood(Skill):
                         yield from leave_unexpected_water(st, cur, before, t_key)
                 if remote_memo or not _can_dig_wood(ex, st, target):
                     before = cur
-                    if check_water and waterline.toward(cur, block_center(target)) is not None:
+                    water = waterline.toward(cur, block_center(target)) if check_water else None
+                    if water is not None:
+                        if not bridged_water and st.get("is_day") is True and (
+                            yield from place_one_cell_bridge(ex, state, water, gap_kind="water")
+                        ):
+                            bridged_water = True
+                            waterline.origin = None
+                            scan_pos = None
+                            continue  # Re-observe the dry route after the placement.
                         if can_swim(state, st) and dist <= 21:
                             protected = lambda p: _is_protected(p, state=state)
                             bank = log_base_stance(ex, state, target, protected=protected)

@@ -304,13 +304,15 @@ def dispatch_async_objective(
 
 def dispatch_async_skill_fallback(
     orch: "StrategyOrchestrator", state: State, recent_failures: list[str], *, base_dec: "PlanDecision",
+    compatibility_menu: bool = False,
 ) -> bool:
+    # The compatibility menu is preferred over ordinary rule work, not survival or mine recovery.
     from .policy import build_state_summary
 
     p = orch.planner
     if orch.scheduler is None or p.llm is None:
         return False
-    if base_dec.stop_episode or base_dec.skill is not None or orch.scheduler.has_pending():
+    if base_dec.stop_episode or (base_dec.skill is not None and not compatibility_menu) or orch.scheduler.has_pending():
         return False
     remaining = base_dec.cooldown_remaining_s
     if base_dec.cooldown_blocked and remaining is not None and remaining <= _SHORT_RULE_COOLDOWN_S:
@@ -319,7 +321,7 @@ def dispatch_async_skill_fallback(
     now = orch.clock()
     if retry.waiting(p, state, now):
         return False
-    ready_registry = _skill_menu_registry(p, state, async_fallback=True)
+    ready_registry = _skill_menu_registry(p, state, async_fallback=not compatibility_menu)
     if not skill_choice.has_ready_skill(state, ready_registry, p.min_verified):
         return False
     orch.scheduler.config = state.config
@@ -327,9 +329,9 @@ def dispatch_async_skill_fallback(
         state_snap = clone_state_for_worker(state)
         # The worker State has no world memo; capture memo-dependent mode choices here.
         menu_text = skill_choice.menu(state, ready_registry, p.min_verified)
+        summary = build_state_summary(state, goal_hint=p.rules.current_goal_hint(state))
         recovery_context = retry.observe(p, state)
     cooling_goals = skill_choice.cooling_menu_goals(state_snap, ready_registry, p.min_verified)
-    summary = build_state_summary(state_snap, goal_hint=p.rules.current_goal_hint(state_snap))
     fail_str = "\n".join(f"- {x}" for x in recent_failures[-5:])
     timeout_budget = max(0.05, float(state.config.model_timeout_s))
     llm_client = p.llm
@@ -345,7 +347,8 @@ def dispatch_async_skill_fallback(
             chosen, errors, used = skill_choice.choose(
                 llm_client, summary, state_snap, recent_failures=fail_str,
                 registry=ready_registry, min_verified=p.min_verified,
-                attempts=1, thinking=False, total_timeout=timeout_budget, usage_out=usage,
+                attempts=2 if compatibility_menu else 1, thinking=False,
+                total_timeout=timeout_budget, usage_out=usage,
                 rejected_cooldowns=rejected_cooldowns,
                 menu_text=menu_text,
             )
@@ -370,6 +373,7 @@ def dispatch_async_skill_fallback(
         iron_complete=orch.is_iron_complete(state),
         meta={
             "kind": "skill_fallback", "trigger": "no_tactical_skill", "recovery_context": recovery_context,
+            "session": (state.world_scope(), is_daytime(state), state.connection_epoch) if compatibility_menu else None,
             "cooling_goals": cooling_goals,
             "rule_ready_at": now + remaining if base_dec.cooldown_blocked and remaining is not None else math.inf,
         },
@@ -486,6 +490,9 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
         return None
 
     if kind == "skill_fallback" and status == "ready" and isinstance(polled["value"], dict):
+        session = meta.get("session")
+        if session is not None and session != (state.world_scope(), is_daytime(state), state.connection_epoch):
+            return None
         payload = polled["value"]
         usage = payload.get("usage") or {}
         p_tok = int(usage.get("prompt_tokens", 0))
@@ -560,8 +567,46 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
     return None
 
 
+def select_background_skill_menu(
+    orch: "StrategyOrchestrator", state: State, recent_failures: list[str],
+) -> "PlanDecision":
+    """Keep the compatibility menu, but never wait for its network reply in the bot loop."""
+    p = orch.planner
+    p.rules.refresh_environment_blocks(state)
+    if (urgent := p.rules.choose_survival_or_safe_mode(state)) is not None:
+        orch.scheduler.invalidate()
+        p._last_selected_goal_id = p.rules._last_selected_goal_id
+        return urgent
+    base = p.rules.choose(state)
+    p._last_selected_goal_id = p.rules._last_selected_goal_id
+    if state.in_safe_mode or base.safety_escape or base.stop_episode or base.mine_recovery or base.idle_wake_on:
+        orch.scheduler.invalidate()
+        return base
+    if (model := poll_async_scheduler(orch, state, orch.clock())) is not None:
+        ranked = p.rules._rank(state)
+        matched = _menu_goal(p, state, model.skill, ranked)
+        p._last_selected_goal_id = p.rules._last_selected_goal_id = matched
+        return model
+    dispatch_async_skill_fallback(orch, state, recent_failures, base_dec=base, compatibility_menu=True)
+    if orch.scheduler.has_pending() and base.skill is not None:
+        card_hit("C-1343", "原 C-1315：兼容战术菜单后台等待期间先做规则工作")
+        if base.skill.name in ("gather_wood", "mine_stone", "craft_gear", "craft_iron_gear"):
+            return replace(base, work_budget_s=8.0)
+    return base
+
+
+def _menu_goal(planner, state, chosen, ranked):
+    for step in ranked:
+        goal = step.step_goal
+        if ((goal.skill == chosen.name and (not goal.args_dict or goal.args_dict == chosen.args))
+                or any(skill == chosen.name for _, skill, _ in goal.gather_fallbacks)):
+            return goal.id
+    return next((goal.id for goal in planner.rules.active_goals if goal.skill == chosen.name
+                 and not is_goal_achieved(goal, state, planner.rules.completed_advancements)), None)
+
+
 def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_failures: list[str]) -> "PlanDecision":
-    """`--strategy rule --llm` 保留原有同步技能菜单路径。"""
+    """保留不接主循环的同步技能菜单调用。"""
     from .policy import PlanDecision, build_state_summary
 
     if planner.llm is None or state.in_safe_mode:
@@ -636,23 +681,8 @@ def select_legacy_skill_llm(planner: "CampaignPlanner", state: State, recent_fai
         })
 
     if chosen is not None:
-        matched_gid: Optional[str] = None
         ranked = planner.rules._rank(state)
-        for step in ranked:
-            g = step.step_goal
-            if g.skill == chosen.name and (not g.args_dict or g.args_dict == chosen.args):
-                matched_gid = g.id
-                break
-            if any(fb_s == chosen.name for _, fb_s, _ in g.gather_fallbacks):
-                matched_gid = g.id
-                break
-        if matched_gid is None:
-            for g in planner.rules.active_goals:
-                if g.skill == chosen.name and not is_goal_achieved(g, state, planner.rules.completed_advancements):
-                    matched_gid = g.id
-                    break
-        planner._last_selected_goal_id = matched_gid
-        planner.rules._last_selected_goal_id = matched_gid
+        planner._last_selected_goal_id = planner.rules._last_selected_goal_id = _menu_goal(planner, state, chosen, ranked)
         planner.rules.configure_dispatch(chosen, state)
         return PlanDecision(
             chosen, "llm", f"LLM 选择 {chosen}", dt_ms, used, tuple(errors), prompt_tok, comp_tok,

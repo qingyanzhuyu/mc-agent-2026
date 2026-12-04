@@ -3,9 +3,11 @@ from itertools import chain, product
 from unittest.mock import patch
 
 from mcagent.client import Client, Config
-from mcagent.runtime import Executor, State
+from mcagent.runtime import Executor, Replan, State
 from mcagent.skills import shelter_site
-from mcagent.skills.testing import GridWorld
+from mcagent.skills.spawn_shelter import BuildSpawnShelter
+from mcagent.skills.testing import GridWorld, drive
+from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from tests.test_terrain_view import _Gateway
 
 
@@ -85,3 +87,43 @@ class SpawnShelterSelectionTests(unittest.TestCase):
         with self.assertRaises(shelter_site.ShelterTerrainBlocked):
             shelter_site.select_shelter_site(ex, state, "overworld")
         self.assertEqual(sum(gateway.reads.values()), 180)
+
+
+class ExistingHomeShelterTests(unittest.TestCase):
+    def test_home_room_blocks_tier1_dispatch_and_a_preselected_build(self):
+        world = GridWorld(blocks=_foundation(0, 0), items={"cobblestone": 64})
+        ex, state = world.session()
+        skill = BuildSpawnShelter()
+        self.assertTrue(skill.can_start(state))
+
+        memo = memo_for(state)
+        memo.set_home_room((80, 65, -2), (80, 64, 0), (0, 1))
+        self.assertEqual(memo.get_camp()["shelter_tier"], 0)
+        self.assertIn("室内据点", BuildSpawnShelter.blocked(state))
+        self.assertFalse(skill.can_start(state))
+        with self.assertRaisesRegex(Replan, "室内据点"):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts, [])
+
+    def test_remote_shelter_can_raise_tier_without_overwriting_home(self):
+        memo = WorldResourceMemo()
+        entry = (0, 65, -2)
+        remote = (80, 64, 0)
+        memo.set_home_room(entry, (0, 64, 0), (0, 1))
+        home = memo.set_camp(
+            entry, furnace=(0, 64, 1), chests={"kit": (1, 64, 0), "vault": (1, 64, 1), "bulk": (1, 64, 2)},
+            chest_role="kit", stored_items={"iron_ingot": 4},
+        )
+
+        self.assertEqual(memo.set_camp(remote, shelter_tier=1), {**home, "shelter_tier": 1})
+        self.assertEqual(memo.get_camp(), {**home, "shelter_tier": 1})
+
+        expected = {**home, "shelter_tier": 2}
+        updated = memo.set_camp(
+            remote, shelter_tier=2, mine_entry=(80, 63, 1), furnace=(81, 64, 0),
+            chests={"kit": (81, 64, 1), "vault": (81, 64, 2), "bulk": (81, 64, 3)},
+            chest_role="kit", stored_items={"cobblestone": 8},
+        )
+        self.assertEqual(updated, expected)
+        self.assertEqual(memo.set_camp(remote, shelter_tier=1), expected)
+        self.assertEqual(memo.get_camp(), expected)

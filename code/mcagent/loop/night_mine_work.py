@@ -24,7 +24,7 @@ def _pending(rules, state, gid):
             and not is_goal_achieved(goal, state, rules.completed_advancements))
 
 
-def mine_supply_candidates(rules, state, shelter, *, score_chain_only=False):
+def mine_supply_candidates(rules, state, shelter, *, score_chain_only=False, covered_descent=False):
     """Keep work local; after optional armor, only prepare pending scoring chains."""
     sealed = shelter is not None and shelter.get('kind') == MINE_SHELTER
     if score_chain_only and not sealed:
@@ -66,6 +66,8 @@ def mine_supply_candidates(rules, state, shelter, *, score_chain_only=False):
                 yield bucket_goal, _BRANCH, {'item': 'raw_iron'}
         if save_bucket:  # Keep the last empty bucket usable for water while other work can advance.
             yield 'lava_bucket', _MATERIAL, {'item': 'lava_bucket'}
+        if covered_descent:  # Extend a verified sealed branch only if no score prep can start.
+            yield None, _BRANCH, {'item': 'prospect', 'deepen': True}
         return
 
     if _pending(rules, state, 'use_lodestone'):
@@ -77,4 +79,4 @@ def mine_supply_candidates(rules, state, shelter, *, score_chain_only=False):
     if ((lava or obsidian or enchant_needs_obsidian) and sum(state.count(item) for item in _BUCKETS) == 1
             and ingots + raw < 3):
         yield 'lava_bucket' if lava else 'form_obsidian' if obsidian else 'enchant_item', _BRANCH, {'item': 'raw_iron'}
-    yield None, _BRANCH, {'item': 'prospect'}
+    yield None, _BRANCH, {'item': 'prospect', 'deepen': sealed and covered_descent}

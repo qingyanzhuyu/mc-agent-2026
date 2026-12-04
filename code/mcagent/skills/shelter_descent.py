@@ -206,11 +206,13 @@ class CoveredMining:
             yield rec("shelter_mine_handoff", pos=dest)
         return True
 
-    def _mine_ore(self, st, cell, *, ores, allowed_picks):
+    def _mine_ore(self, st, cell, *, ores, allowed_picks, before_pickup=None):
         ex, state = self.ex, self.state
         origin = block_cell(st["pos"])
         if not self.enclosed((cell,), origin) or not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH):
             return
+        if before_pickup is not None:
+            yield from before_pickup()
         yield from prepare_mining_pick(ex, state, allowed=allowed_picks)
         st = self.check_stance()
         if (block_cell(st["pos"]) != origin or not self.enclosed((cell,), origin)
@@ -231,7 +233,7 @@ class CoveredMining:
         self.air.add(cell)
         state.refresh_inventory(ex.client)
 
-    def prospect(self, *, ores, drop, target, allowed_picks, steps, min_y, on_landing=None):
+    def prospect(self, *, ores, drop, target, allowed_picks, steps, min_y, on_landing=None, before_pickup=None):
         ex, state = self.ex, self.state
         ore_types = sorted(ores)
         for step in range(steps + 1):
@@ -243,7 +245,8 @@ class CoveredMining:
                     return
                 observed = ex.client.find_blocks(types=ore_types, radius=6, limit=12).get("blocks") or ()
                 for row in sorted(observed, key=lambda row: eye_to_block_dist(st, row["pos"])):
-                    yield from self._mine_ore(st, block_cell(row["pos"]), ores=ores, allowed_picks=allowed_picks)
+                    yield from self._mine_ore(st, block_cell(row["pos"]), ores=ores, allowed_picks=allowed_picks,
+                                              before_pickup=before_pickup)
                     if state.count(drop) >= target:
                         return
             if (step == steps or origin[1] <= min_y or not (yield from self._step(st, allowed_picks=allowed_picks))):

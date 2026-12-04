@@ -16,6 +16,7 @@ import json
 import re
 import tempfile
 import unittest
+from threading import Event
 from unittest.mock import patch
 
 from mcagent.loop import (
@@ -274,18 +275,16 @@ class WorldMemoPolicyTests(unittest.TestCase):
         raw_coords = _seed_sample_resources(state)
 
         captured_prompts: list[str] = []
-        replies = [
-            _make_llm_reply("gather_wood", {"count": 3}, "先尝试砍树"),
-            _make_llm_reply("scout_island", {"radius": 32}, "外迁至少 24 格找树"),
-            _make_llm_reply("gather_wood", {"count": 3}, "唤醒后砍树"),
-        ]
+        prompt_captured = Event()
+        reply = _make_llm_reply("gather_wood", {"count": 3}, "先尝试砍树")
 
         def fake_poster(url, headers, data, timeout, proxy):
             body = json.loads(data)
             for msg in body.get("messages", []):
                 if msg.get("role") == "user":
                     captured_prompts.append(msg["content"])
-            return replies.pop(0)
+            prompt_captured.set()
+            return reply
 
         registry = {_StubGatherWood.name: _StubGatherWood, ScoutIsland.name: ScoutIsland}
         llm = LLMClient(key="dummy-key", fast_proxy="", poster=fake_poster, log=None)
@@ -324,7 +323,9 @@ class WorldMemoPolicyTests(unittest.TestCase):
         self.assertEqual(result.stop_reason, "goal_reached")
         self.assertEqual(result.skills_replan, 0)
         self.assertEqual(rows[-1]["environment_blocked_goals"], {})
-        self.assertEqual(len(captured_prompts), 3)
+        self.assertTrue(prompt_captured.wait(2))
+        # Rule dispatch completes the whole relocation without requiring a new model call at each boundary.
+        self.assertEqual(len(captured_prompts), 1)
         for prompt in captured_prompts:
             known_lines = [ln for ln in prompt.splitlines() if ln.startswith("已知环境资源：")]
             self.assertEqual(len(known_lines), 1)

@@ -429,6 +429,37 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
         skill, reason = planner.rules.expand_objective_skill(state)
         self.assertEqual(getattr(skill, "name", None), "fill_lava_bucket", reason)
 
+    def test_campaign_prioritizes_one_bucket_and_a_ready_lava_source_over_more_diamonds(self):
+        from mcagent.loop.goals import rank_actionable_goals
+        from tests.test_diamond_push import IRON_TOOLS, SMELTED, state_with
+
+        ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "iron_tools", "mine_diamond", "shiny_gear", "lava_bucket"))
+        completed = {SMELTED, IRON_TOOLS, "minecraft:story/mine_diamond"}
+        for bucket, source_x, cooled, expected in (
+            (1, 3, False, "lava_bucket"),
+            (1, 3, True, "shiny_gear"),
+            (1, 24, False, "shiny_gear"),
+            (0, 3, False, "shiny_gear"),
+        ):
+            with self.subTest(bucket=bucket, source_x=source_x, cooled=cooled):
+                state = state_with(("iron_pickaxe", 220), bucket=bucket, oak_log=10, cobblestone=32)
+                pos = (source_x, 64, 0)
+                memo = memo_for(state)
+                memo.ingest_find_blocks({"blocks": [{"name": "lava", "pos": pos, "properties": {"level": 0}}]})
+                if cooled:
+                    memo.cool_lava_source(pos, cooldown_s=300)
+                planner = CampaignPlanner(ledger=ledger, strategy="rule")
+                planner.rules.completed_advancements.update(completed)
+                self.assertEqual(planner.rule_objective(state).goal_id, expected)
+                ranked = rank_actionable_goals(state, ledger, completed_advs=completed)
+                self.assertEqual(ranked[0].step_goal.id, expected)
+                if expected == "lava_bucket":
+                    decision = planner.select(state, [])
+                    self.assertEqual(decision.objective.goal_id, "lava_bucket")
+                    self.assertEqual(decision.skill.name if decision.skill else None, "fill_lava_bucket", decision.reason)
+                    planner.rules.completed_advancements.add("minecraft:story/lava_bucket")
+                    self.assertEqual(planner.rule_objective(state).goal_id, "shiny_gear")
+
     def test_lava_with_completed_iron_does_not_report_a_skipped_prerequisite(self):
         state = State()
         state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,

@@ -1,5 +1,4 @@
 """Choose a natural pool sill or a dry, bucket-fed portal worksite."""
-from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
@@ -15,31 +14,17 @@ from .nether_portal_site import local_portal_anchors, portal_failure
 from .nether_site import _cell, _pos, _standing
 from .recipes import RECIPES, craft_recipe
 
-_selection_failures = WeakKeyDictionary()
-_SITE_TRIES_BEFORE_PREPARING = 2
-
 
 def _distance_squared(a, b):
     return sum((x - y) ** 2 for x, y in zip(a, b))
-
-
-def _selection_area(state, start):
-    scope = state.world_scope()
-    if (record := _selection_failures.get(state)) is None or record[0] != scope:
-        record = scope, {}
-        _selection_failures[state] = record
-    misses = record[1]
-    anchor = next((p for p in misses if abs(p[1] - start[1]) <= 2
-                   and _distance_squared(p, start) <= 64), start)
-    return misses, anchor
 
 
 def prepare_portal_buckets(ex, state):
     # Keep the local single-bucket reservoir available if iron or a table is missing.
     count = sum(state.count(item) for item in ("bucket", "water_bucket", "lava_bucket"))
     iron_per_bucket = RECIPES["bucket"].ingredients[0][1]
-    craft = min(2, state.count("iron_ingot") // iron_per_bucket)
-    if count != 1 or not craft:
+    craft = min(2, 4 - count, state.count("iron_ingot") // iron_per_bucket)
+    if count < 1 or craft <= 0:
         return
     table = yield from ensure_crafting_table_ready(ex, state, local_only=True)
     if table is None:
@@ -49,6 +34,8 @@ def prepare_portal_buckets(ex, state):
     if state.count("bucket") < goal:
         raise Replan("铸门补做的空桶未确认入包")
     card_hit("C-1322", f"铸门前用 {iron_per_bucket * craft} 铁锭补做 {craft} 个桶")
+    if count > 1:
+        card_hit("C-1350", f"已有 {count} 个桶，铸门前再补 {craft} 个空桶")
 
 
 def _nearby_sources(ex, state, start):
@@ -69,33 +56,35 @@ def _natural_cast(ex, state, start, **kwargs):
 
 
 def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
-    misses, anchor = _selection_area(state, start)
     result = yield from _natural_cast(ex, state, start, ruins_only=True)
     if result is not None:
-        misses.pop(anchor, None)
         return result
     start = _cell(_pos(state.st))
-    reshape = misses.get(anchor, 0) >= _SITE_TRIES_BEFORE_PREPARING
     hauling = bool((state.count("lava_bucket") or state.count("bucket")) and best_pickaxe(state))
-    camps = local_portal_anchors(state, start)
+    camp_near = bool(local_portal_anchors(state, start))
     pool_near = any(_distance_squared(start, p) <= 64 for p in lava_anchors(state))
 
-    if reshape and hauling and (sources := _nearby_sources(ex, state, start)):
-        result = yield from build_shaped_portal(ex, state, start, cast=True, open_rear=True, sources=sources)
-        if result is not None:
-            misses.pop(anchor, None)
-            return result
-    open_rear = bool(hauling and (unstable_start or reshape or (camps and not pool_near)))
+    open_rear = hauling and (unstable_start or (camp_near and not pool_near))
     if not open_rear:
         result = yield from _natural_cast(ex, state, start, pool_only=True)
         if result is not None:
-            misses.pop(anchor, None)
             return result
         start = _cell(_pos(state.st))
     result = yield from build_shaped_portal(ex, state, start, cast=True, open_rear=open_rear)
     if result is not None:
-        misses.pop(anchor, None)
         return result
+
+    tried_open = open_rear
+    if hauling and not tried_open:
+        sources = _nearby_sources(ex, state, start)
+        # If only a remote pool is known, go there before choosing an open site.
+        if sources or state.count("lava_bucket"):
+            tried_open = True
+            card_hit("C-1350", "原地背墙门位未找到，首轮转试露背门位")
+            result = yield from build_shaped_portal(ex, state, start, cast=True, open_rear=True,
+                                                    sources=sources or None)
+            if result is not None:
+                return result
 
     departure = start
     scope, epoch = state.world_scope(), ex._preempt_epoch
@@ -124,7 +113,6 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
                 start = _cell(_pos(status))
                 result = yield from build_shaped_portal(ex, state, start, cast=True, open_rear=True)
                 if result is not None:
-                    misses.pop(anchor, None)
                     return result
         if unstable_bank is not None:
             raise unstable_bank
@@ -132,15 +120,17 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
     if route_blocked is not None:
         card_hit("C-1204", "岩浆池路线受阻，在鲜查干地尝试用携带桶和近场源铸门")
     try:
-        result = yield from _cast_portal_frame_from_lava(ex, state, start)
+        return (yield from _cast_portal_frame_from_lava(ex, state, start))
     except EnvBlocked as err:
         if err.missing_predicate == "safe_portal_site":
-            # When the search moved to a different bank, retry around that bank next time.
-            new_anchor = _selection_area(state, start)[1]
-            misses[new_anchor] = max(misses.get(new_anchor, 0), misses.pop(anchor, 0)) + 1
-            if misses[new_anchor] <= _SITE_TRIES_BEFORE_PREPARING:
-                raise EnvBlocked(str(portal_failure("没找到平地", err)), missing_predicate=err.missing_predicate,
-                                 searched_volume=err.searched_volume, wake_on="cooldown", retry_after_s=30) from err
+            if hauling and (start != departure or not tried_open):
+                sources = _nearby_sources(ex, state, start)
+                card_hit("C-1350", "池岸天然门位未找到，首轮在已核验干地试露背门位"
+                         if sources else "无近场岩浆源，首轮在已核验干地试露背桶运门位")
+                result = yield from build_shaped_portal(ex, state, start, cast=True, open_rear=True,
+                                                        sources=sources or None)
+                if result is not None:
+                    return result
             raise portal_failure("没找到平地", err) from err
         if route_blocked is not None and err.missing_predicate == "portal_lava_sources":
             card_hit("C-1204", "无可达岩浆池且近场缺岩浆，提示采黑曜石补门框")
@@ -148,6 +138,3 @@ def cast_portal(ex, state, start, *, recover_standing, unstable_start=False):
                              missing_predicate=err.missing_predicate, searched_volume=err.searched_volume,
                              wake_on="cell_or_inventory_changed") from err
         raise
-    else:
-        misses.pop(anchor, None)
-        return result

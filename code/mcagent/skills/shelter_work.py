@@ -26,7 +26,9 @@ from .night_shelter import (
     shelter_exit_needs_pick, shelter_exit_pick_work_safe,
     should_open_shelter,
 )
-from .pick_budget import bucket_kit_priority, iron_pick_replacement_urgent, permits_iron_pick_replacement, stone_budget_limited
+from .pick_budget import bucket_kit_count, bucket_kit_priority, iron_pick_replacement_urgent, iron_pick_reserve
+from .pick_budget import permits_iron_pick_replacement, stone_budget_limited
+from .recipes import RECIPES
 from .registry import register
 from .shelter_terrain import needs_dry_state, point_block_or_empty, point_blocks, section_blocks, shelter_blocks
 from .sightline import (
@@ -320,6 +322,27 @@ def shelter_station_needs(state, info, *, now):
     return kinds
 
 
+def shelter_score_craft_candidates(state, info):
+    if (state.inventory_dirty or state.st.get("food", 20) < 8
+            or not shelter_static_allowed(state, state.st, info)):
+        return
+    iron = state.count("iron_ingot") - iron_pick_reserve(state, "iron_ingot")
+    for item in ("flint_and_steel", "shears", "bucket", "fishing_rod", "compass"):
+        if item == "bucket":
+            if bucket_kit_count(state) != 1 or not bucket_kit_priority(state):
+                continue
+        elif item == "shears" and not (
+            memo_for(state).landmarks("sheep_flock") or memo_for(state).landmarks("bee_nest")
+            or state.count("pumpkin")
+        ):
+            continue
+        elif state.count(item):
+            continue
+        if all((iron if material == "iron_ingot" else state.count(material)) >= count
+               for material, count in RECIPES[item].ingredients):
+            yield "craft_iron_gear", {"item": item}
+
+
 def shelter_work_candidates(
     state, info, *, now=None, extra_work=(), protection_work=(), first_iron=False, defer_food=False,
     armor_earned=False, client=None,
@@ -380,6 +403,7 @@ def shelter_work_candidates(
             yield from _gear_candidates(state, has_table=has_table, first_iron=first_iron, armor_earned=armor_earned)
     if table_work_possible and _could_craft_furnace(state, info, food, iron, has_table=has_table):
         yield "craft_gear", {"item": "furnace"}
+    yield from shelter_score_craft_candidates(state, info)
     # A mining batch must not keep the bot away from the first local output check.
     if not can_mine or local_leases:
         return

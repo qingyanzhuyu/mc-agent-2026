@@ -2822,6 +2822,29 @@ class NightShelter(Skill):
     work_ready: Optional[Callable[["State", dict, float], Optional[str]]] = None
     prefer_pit = False  # Internal dispatch preference, not a model parameter.
     relocate_shallow_mine = False
+    local_cover = False
+    relog_cover = False
+
+    @classmethod
+    def for_local_cover(cls, *, before_relog=False):
+        skill = cls(max_wait_s=0)
+        skill.local_cover = True
+        skill.relog_cover = before_relog
+        skill.goal = "safety:local_cover"
+        return skill
+
+    def _local_cover_ready(self, state, st):
+        if (st.get("ready") is not True or st.get("alive") is not True or st.get("on_ground") is not True
+                or state.world_scope()[0] != "overworld" or state.in_safe_mode or state.get_in_wall()
+                or state.is_in_sealed_shelter() or shelter_hazard(state, st) or st.get("in_vehicle")
+                or st.get("in_water") or st.get("is_sleeping") or state.get_support().get("risk")):
+            return False
+        if self.relog_cover and state.pos[1] < 58:
+            from .items import total_placeable
+
+            return total_placeable(state) >= 2 and not hostile_clear(st, 10)
+        return (not _shelter_precondition_reason(state)
+                and hostile_clear(st, _ROCK_HOSTILE_CLEARANCE))
 
     def __init__(self, **args):
         super().__init__(**args)
@@ -2837,6 +2860,8 @@ class NightShelter(Skill):
     @classmethod
     def failure_scope(cls, goal: str, state: "State") -> str:
         if goal == cls.goal and (info := shelter_at_stance(state, state_snap(state))) is not None:
+            if info.get("hunt_window"):
+                return f"{goal}:hunt_window"
             if info.get("kind") == "spawn_shelter":
                 return _spawn_shelter_exit_scope(goal, state, info)
             if info.get("exit_pick_blocked"):
@@ -2844,6 +2869,8 @@ class NightShelter(Skill):
         return goal
 
     def can_start(self, state: "State") -> bool:
+        if self.local_cover:
+            return self._local_cover_ready(state, state.st)
         if self.args["emergency_bury"]:
             return not self.args["mine_refuge_only"] and self._respawn_ready(state, state.st)
         if not self.args["mine_refuge_only"]:
@@ -2870,6 +2897,8 @@ class NightShelter(Skill):
     def _normal_blocked(state: "State") -> str:
         st = state_snap(state)
         if (info := shelter_at_stance(state, st)) is not None:
+            if info.get("hunt_window") and not shelter_hazard(state, st):
+                return ""
             if shelter_exit_needs_pick(state, info) and (info.get("opening") or should_open_shelter(state, st)):
                 card_hit("C-1261", "启动检查拦下无镐的硬块出口")
                 return "避难所出口需先补镐"
@@ -5318,9 +5347,9 @@ class NightShelter(Skill):
 
     def _bury_stand(self, ex, state, cell, dim, scope):
         st = self._cap_status(ex, state, cell, dim)
-        if (state.world_scope() != scope or not self._respawn_ready(state, st)
-                or shelter_hazard(state, st)):
-            raise Replan("速埋前重生资格、站位或水火险情已变化")
+        ready = self._local_cover_ready(state, st) if self.local_cover else self._respawn_ready(state, st)
+        if state.world_scope() != scope or not ready or shelter_hazard(state, st):
+            raise Replan("速埋前资格、站位或水火险情已变化")
         _guard_shelter_excavation(state, st)
         if not hostile_clear(st, _ROCK_HOSTILE_CLEARANCE):
             raise Replan("速埋前出现近敌")
@@ -5347,6 +5376,8 @@ class NightShelter(Skill):
         d1, d2 = plan["dig_cells"]
         support, anchor = plan["support"], plan["anchor_cell"]
         card_hit("C-664", "竖向预检通过，不查水平阶梯，开始两格速埋")
+        if self.local_cover:
+            card_hit("C-1343", "原 C-1315：外迁或重连前预检通过，原地速埋两格")
         yield from self._bury_dig(ex, state, snap, d1, st, dim)
 
         st = self._bury_stand(ex, state, d1, dim, scope)
@@ -5660,11 +5691,37 @@ class NightShelter(Skill):
 
         self._completed_safely = False
         st = state.refresh_status(ex.client, max_age_s=0)
+        if self.local_cover:
+            refresh_inventory(ex, state)
+            if not self._local_cover_ready(state, st):
+                raise Replan("原地封口的落脚或敌情已变化")
+            dim, scope = state_dim(state), state.world_scope()
+            if self.relog_cover and state.pos[1] < 58:
+                from .escape import _try_seal_underground_tunnel
+                from .safety_escape import _observed_threat
+
+                threat = _observed_threat(ex, st.get("nearest_hostile") or {})
+                if (yield from _try_seal_underground_tunnel(ex, state, st, threat, voxel_cache_for(state), dim)):
+                    card_hit("C-1343", "原 C-1315：已封矿道两格，再复核是否仍须清怪重连")
+                    self._completed_safely = True
+                    return
+                raise Replan("无可确认的狭窄矿道，交回逃生或重连复核")
+            cap = self._ground_cell(ex, st)
+            if cap is None or not _landing_outside_protection(cap, memo_for(state).get_spawn(dimension=dim)):
+                raise Replan("未确认保护区外的干地封口站位")
+            yield from self._seal_bury(ex, state, cap, dim, scope)
+            return
         if self.args["emergency_bury"]:
             refresh_inventory(ex, state)
             if not self.can_start(state):
                 raise Replan("紧急速埋仅限本夜确认死亡后、无甲无可用镐且可安全起步")
         if (info := shelter_at_stance(state, st)) is not None:
+            if info.get("hunt_window") and not shelter_hazard(state, st):
+                from .first_hunt import reclose_hunt_window
+
+                yield from reclose_hunt_window(ex, state, info)
+                self._completed_safely = True
+                return
             if not info.get("exit_plan"):
                 raise Replan("缺少当前避难所的安全出口")
             if info.get("kind") == "mine":

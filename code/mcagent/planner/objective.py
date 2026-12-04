@@ -173,7 +173,7 @@ def _remaining_chain(
         seen.add(node.id)
         if not is_root and goals_mod.is_prereq_satisfied(node, state, completed_advs, memo=memo):
             return
-        for pid in node.active_prereqs(state):
+        for pid in node.active_prereqs(state, completed_advs):
             if (parent := ledger_map.get(pid)) is not None:
                 _walk(parent)
         chain.append(node.for_state(state))
@@ -277,7 +277,7 @@ def _defer_until_core_stage(
     candidate, state, status, memo, priority, core_priority, diamond_active, *, core_roi: float,
 ) -> tuple[str, str] | None:
     from ..loop.diamond_push import (
-        NATURAL_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS,
+        NATURAL_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS, quick_opportunity_goal,
     )
     from ..loop.objective_opportunities import immediate_opportunity_ready
 
@@ -297,12 +297,14 @@ def _defer_until_core_stage(
             card_hit("C-937", f"铁后核心可推进，战略菜单仍保留近场已就绪的 {candidate.goal_id}")
         elif candidate.goal_id in READY_SCORE_OPPORTUNITY_GOALS:
             card_hit("C-907", f"铁后核心线可推进时，战略保留齐料且安全的 {candidate.goal_id}")
+        elif candidate.goal_id == "lava_bucket":
+            card_hit("C-1359", "铁后核心线可推进，战略仍优先保留已就绪的岩浆桶")
         return None
     if diamond_active:
         return "diamond_stage_blocked_or_done", "有可推进的钻石阶段，暂缓其他目标"
     if priority:
         return "earlier_core_blocked_or_done", "更早的铁后核心线阶段仍可推进"
-    if (candidate.goal_id not in QUICK_OPPORTUNITY_GOALS and candidate.prereqs_met
+    if (not quick_opportunity_goal(candidate.goal_id, state) and candidate.prereqs_met
             and immediate_opportunity_ready(candidate.goal_id, state, status, memo)):
         return None
     return "core_blocked_or_nether_done", "铁后核心线仍可推进，暂缓支线"
@@ -474,9 +476,10 @@ def collect_objective_candidates(
     """收集可展开的目标，按当前可行动的核心阶段挂起支线。"""
     from ..loop.context import is_daytime
     from ..loop.diamond_push import (
-        FULL_DIAMOND_ARMOR, POST_IRON_CORE_GOALS, QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY,
+        FULL_DIAMOND_ARMOR, POST_IRON_CORE_GOALS, QUICK_OPPORTUNITY_PRIORITY,
         SIDE_TRIP_MAX_S, diamond_armor_is_optional, diamond_goal_priority, diamond_milestone_reached,
-        diamond_push_ready, post_iron_core_active, post_iron_core_priority, side_trip_estimate, underground_side_work,
+        diamond_push_ready, post_iron_core_active, post_iron_core_priority, quick_opportunity_goal,
+        side_trip_estimate, underground_side_work,
     )
     from ..loop.gear_rebuild import focus_gear_prerequisite
     from ..loop.goal_environment import goal_env_scope
@@ -586,7 +589,7 @@ def collect_objective_candidates(
                                 diamond_goal_priority(g.id, chain[0].id, state) if diamond_ready else 0)
         if restoring and focused == {"lava_bucket"}:
             card_hit("C-1085", "定向取岩浆缺桶且已丢铁镐，将补镐纳入可执行目标")
-        if g.id in QUICK_OPPORTUNITY_GOALS and prereqs_met and immediate_opportunity_ready(
+        if prereqs_met and quick_opportunity_goal(g.id, state) and immediate_opportunity_ready(
             g.id, state, status, memo, animal=g.args_dict.get("animal", "auto"),
         ):
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
