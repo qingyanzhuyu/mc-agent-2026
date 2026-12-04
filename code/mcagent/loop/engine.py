@@ -35,6 +35,7 @@ from ..skills.combat_eval import (
 from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
+from ..skills.landmark_nav import LandmarkTravelPaused, pending_landmark_route
 from ..skills.mine_return import _natural_mine_roof, death_mine_route, is_in_known_mine, observe_mine_exit_recovery
 from ..skills.mine_shelter import mine_transition_relog_protected
 from ..skills.mining_terrain import mining_blocks
@@ -2580,8 +2581,11 @@ class MainLoop:
                                     self._note_outage(refresh_err)
                             is_real_death |= self._is_dead_now()
                             needs_session_recovery |= is_real_death
+                        safety_paused = isinstance(e, (SmeltSafetyInterrupted, LandmarkTravelPaused)) or (
+                            safety_preempted and pending_landmark_route(self.state, active_skill.goal) is not None
+                        )
                         if (needs_session_recovery or decision.safety_escape or failed_name == "emergency_escape"
-                                or isinstance(active_skill, DescendCanopy) or isinstance(e, SmeltSafetyInterrupted)
+                                or isinstance(active_skill, DescendCanopy) or safety_paused
                                 or ("抢占" in str(e) or (extra.get("cause") in ("hurt", "death", "stop")
                                                         and str(e) != "stalled_early"))):
                             self._canopy_recovery.reset()
@@ -2589,7 +2593,7 @@ class MainLoop:
                             if canopy_start is not None:
                                 canopy_start = self._canopy_recovery.sample(self, canopy_start, extra)
                             self._canopy_recovery.record_failure(self, canopy_context, canopy_start, code, str(e))
-                        if isinstance(e, SmeltSafetyInterrupted) and not needs_session_recovery:
+                        if safety_paused and not needs_session_recovery:
                             self._unreleased_busy_streak = 0
                             self._fast_fail_streak = None
                             self.planner.release_skill_materials()

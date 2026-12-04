@@ -22,7 +22,7 @@ from .furnace import collect_furnace, load_furnace
 from .furnace_lease import ensure_plank_fuel, lease_book_for
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
-from .landmark_nav import goto_known_landmark_or_biome
+from .landmark_nav import goto_known_landmark_or_biome, pending_landmark_route
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .nav import overlaps_player_aabb
 from .night_shelter import is_night_pickaxe_window, safe_for_night_work
@@ -334,17 +334,22 @@ def _scan_req(ex, state, types, radius: int, msg: str, pred: str, *, entity: boo
 def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
                           landmark: str | Sequence[str] | None = None, entity: bool = False,
                           reach: float = ENTITY_EYE_REACH, filt=None, buried_kind: str | None = None,
-                          allow_excavate: bool = False):
-    try:
+                          allow_excavate: bool = False, resume_key: str | None = None):
+    def nearby():
         return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
                          buried_kind=buried_kind)
+
+    if landmark and pending_landmark_route(state, resume_key, landmark):
+        yield from goto_known_landmark_or_biome(ex, state, landmark, resume_key=resume_key)
+        return nearby()
+    try:
+        return nearby()
     except EnvBlocked:
         if not landmark or not (yield from goto_known_landmark_or_biome(
-            ex, state, landmark, allow_excavate=allow_excavate,
+            ex, state, landmark, allow_excavate=allow_excavate, resume_key=resume_key,
         )):
             raise
-        return _scan_req(ex, state, types, radius, msg, pred, entity=entity, reach=reach, filt=filt,
-                         buried_kind=buried_kind)
+        return nearby()
 
 
 def _find_level_retreat(ex, start, away_from):
@@ -1415,7 +1420,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
     def _find_full_nest(self, ex, state, radius: int):
         scanned = yield from _scan_req_or_landmark(
             ex, state, ("bee_nest", "beehive"), radius, "未找到蜂巢或蜂箱",
-            "visible_block:bee_nest", landmark="bee_nest",
+            "visible_block:bee_nest", landmark="bee_nest", resume_key=self.goal,
         )
         memo, dimension = memo_for(state), _dim(state)
         hits = []
@@ -1487,6 +1492,9 @@ class HarvestHoneyAndWax(_OverworldSkill):
             raise Replan("剪取蜂巢后背包仍无蜜脾")
 
     def _obtain_unwaxed_copper(self, ex, state, radius: int) -> tuple[int, int, int]:
+        landmarks = ("trial_chambers", "bee_nest")
+        if pending_landmark_route(state, self.goal, landmarks):
+            yield from goto_known_landmark_or_biome(ex, state, landmarks, resume_key=self.goal)
         scan = scan_blocks(ex, state, _UNWAXED_COPPER, radius=radius, limit=12)
         if scan.get("ready") is False:
             raise Replan("世界加载尚未就绪")
@@ -1509,7 +1517,7 @@ class HarvestHoneyAndWax(_OverworldSkill):
                 raise _blocked("附近缺少放置铜方块的空地", "clear_site:copper_block", "半径 3 格平面")
             yield from place_block(ex, state, bag_copper, cpos)
             return cpos
-        if (yield from goto_known_landmark_or_biome(ex, state, ("trial_chambers", "bee_nest"))):
+        if (yield from goto_known_landmark_or_biome(ex, state, landmarks, resume_key=self.goal)):
             hits = _scan_req(ex, state, _UNWAXED_COPPER, radius, "附近未找到可涂蜡的铜方块", "visible_block:copper_block")
             cpos = tuple(hits[0]["pos"])
             yield from _approach(ex, state, cpos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
@@ -1560,11 +1568,13 @@ class HarvestHoneyAndWax(_OverworldSkill):
             try:
                 hits = yield from _scan_req_or_landmark(
                     ex, state, _WAXED_COPPER, radius, "未找到已涂蜡铜方块", "visible_block:waxed_copper",
-                    landmark=("waxed_copper", "bee_nest", "trial_chambers"),
+                    landmark=("waxed_copper", "bee_nest", "trial_chambers"), resume_key=self.goal,
                 )
                 wpos = tuple(hits[0]["pos"])
                 yield from _approach(ex, state, wpos, reach=STATION_EYE_REACH, max_distance=radius, is_block=True)
             except EnvBlocked:
+                if pending_landmark_route(state, self.goal, ("waxed_copper", "bee_nest", "trial_chambers")):
+                    raise
                 bag_waxed = next((c for c in _WAXED_COPPER if state.count(c) >= 1), None)
                 if bag_waxed is None or (wpos := _clear_floor_site(ex, state, 3)) is None:
                     raise

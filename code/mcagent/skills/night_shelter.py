@@ -555,7 +555,10 @@ def _guard_shelter_excavation(state: "State", st: Mapping[str, Any]) -> None:
         raise Replan(why)
 
 
-def _night_work_blocker(state: "State", st: Mapping[str, Any], *, clear_dist: float | None, min_hp: float) -> str:
+def _night_work_blocker(
+    state: "State", st: Mapping[str, Any], *, clear_dist: float | None, min_hp: float,
+    ignore_recent_hurt: bool = False,
+) -> str:
     if st.get("ready") is False:
         return "not_ready"
     if st.get("alive") is False:
@@ -570,7 +573,7 @@ def _night_work_blocker(state: "State", st: Mapping[str, Any], *, clear_dist: fl
     for field in ("in_water", "submerged", "on_fire", "in_lava", "in_vehicle"):
         if st.get(field):
             return field
-    if state.get_recent_hurt(max_age_s=3.0):
+    if not ignore_recent_hurt and state.get_recent_hurt(max_age_s=3.0):
         return "recent_hurt"
     return ""
 
@@ -634,18 +637,20 @@ def deep_sealed_mine(state: "State", st: Mapping[str, Any]) -> bool:
 
 
 def night_work_safety(
-    state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0, client=None,
+    state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float, client=None,
+    ignore_recent_hurt: bool = False,
 ) -> tuple[str, bool]:
     """Return the blocker (if any) and whether the vertical hostile exemption was used."""
     if deep_sealed_mine(state, st):
         food = st.get("food")
         if not _is_finite_num(food) or food < DEEP_MINE_WORK_MIN_FOOD:
             return "food", False
-        reason = _night_work_blocker(state, st, clear_dist=DEEP_MINE_WORK_CLEARANCE, min_hp=DEEP_MINE_WORK_MIN_HP)
+        reason = _night_work_blocker(state, st, clear_dist=DEEP_MINE_WORK_CLEARANCE, min_hp=DEEP_MINE_WORK_MIN_HP,
+                                     ignore_recent_hurt=ignore_recent_hurt)
         if not reason and (st.get("health", 20.0) < min_hp or not hostile_clear(st, clear_dist)):
             card_hit("C-967", "深层封口矿道饱食达标，按八血和三格敌情继续作业")
         return reason, False
-    reason = _night_work_blocker(state, st, clear_dist=None, min_hp=min_hp)
+    reason = _night_work_blocker(state, st, clear_dist=None, min_hp=min_hp, ignore_recent_hurt=ignore_recent_hurt)
     if reason:
         return reason, False
     hostile = st.get("nearest_hostile")
@@ -663,8 +668,10 @@ def night_work_safety(
 
 def safe_for_night_work(
     state: "State", st: Mapping[str, Any], *, clear_dist: float, min_hp: float = 14.0, client=None,
+    ignore_recent_hurt: bool = False,
 ) -> bool:
-    reason, waived = night_work_safety(state, st, clear_dist=clear_dist, min_hp=min_hp, client=client)
+    reason, waived = night_work_safety(state, st, clear_dist=clear_dist, min_hp=min_hp, client=client,
+                                       ignore_recent_hurt=ignore_recent_hurt)
     if waived:
         card_hit("C-588", "已知覆盖站位的夜间作业放行高差至少四格的近敌")
     return not reason

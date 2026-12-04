@@ -4,7 +4,6 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Generator, Mapping, Sequence
 from functools import partial
-from time import monotonic, sleep
 
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, EnvBlocked, Executor, Replan, State
@@ -15,10 +14,10 @@ from .field import DropPickupUnconfirmed, collect_drops, equip_item, place_block
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, STONE_OR_BETTER_PICKS, SkillTerrain, bare, stack_remaining_durability, standing_cells
 from .landmark_nav import (
-    LandmarkRouteBlocked, goto_known_landmark_or_biome, landmark_travel_ready,
+    LandmarkRouteBlocked, goto_known_landmark_or_biome, pending_landmark_route,
     select_landmark_anchor, walk_to_landmark_anchor,
 )
-from .night_shelter import _hostile_dist, is_night_shelter_window
+from .night_shelter import is_night_shelter_window
 from .observations import observe_block, refresh_inventory
 from .reach_check import move_or_fallback
 from .recipes import RECIPES, WOODEN_SLAB_PLANKS, craft_item_verified, craft_recipe
@@ -60,7 +59,6 @@ _ALL_OX_BULBS = _UNWAXED_OX_BULBS + tuple(f"waxed_{b}" for b in _UNWAXED_OX_BULB
 _OX_STAGE = {"copper_bulb": 0, "exposed_copper_bulb": 1, "weathered_copper_bulb": 2, "oxidized_copper_bulb": 3}
 _TRIAL_CHAMBERS = "trial_chambers"
 _PALE_GARDEN = "pale_garden"
-_HEART_TRAVEL_INTERRUPTED = "地标分段导航遇险或受伤，交由避险"
 
 def _is_lit(blk: dict) -> bool: return (blk.get("properties") or {}).get("lit") in (True, "true")
 def _inv_entries(state: State) -> list[dict]:
@@ -131,6 +129,7 @@ def _allow_trial_excavation(state: State, landmark: str) -> bool:
 def _req_blks_or_landmark(
     ex: Executor, state: State, types, radius: int, msg: str, pred: str, landmark: str, *,
     skill_name: str = "", try_alternate_anchors: bool = False, limit: int = 12,
+    resume_key: str | None = None,
 ) -> Generator[dict, None, list[dict]]:
     def nearby():
         hits = _ready_scan(scan_blocks(ex, state, types, radius=radius, limit=limit, skill_name=skill_name))["blocks"]
@@ -138,10 +137,12 @@ def _req_blks_or_landmark(
             _require_pale_garden_day(state.st)
         return filter_buried_hits(state.st, landmark, hits)
 
-    if blocks := nearby():
-        return blocks
-    if landmark == _PALE_GARDEN and try_alternate_anchors:
-        if blocks := (yield from _scan_pale_garden_anchors(ex, state, nearby)):
+    pale_travel = landmark == _PALE_GARDEN and try_alternate_anchors
+    if not (pale_travel and pending_landmark_route(state, resume_key, landmark)):
+        if blocks := nearby():
+            return blocks
+    if pale_travel:
+        if blocks := (yield from _scan_pale_garden_anchors(ex, state, nearby, resume_key=resume_key)):
             return blocks
     elif (yield from goto_known_landmark_or_biome(
         ex, state, landmark, try_alternate_anchors=try_alternate_anchors,
@@ -686,68 +687,18 @@ def _require_pale_garden_day(st: dict) -> None:
         )
 
 
-def _settle_pale_garden_travel(ex: Executor, state: State, scope: tuple, epoch: int) -> bool:
-    # Keep C-417's recent-hurt/departure gate: a fall can take 3s to age out.
-    deadline = monotonic() + 3.25
-    while True:
-        st = state.refresh_status(ex.client, max_age_s=0)
-        if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.get_active_escape()
-                or not st.get("alive", True) or state.hp < 12):
-            return False
-        hostile = st.get("nearest_hostile")
-        if hostile and ((dist := _hostile_dist(hostile, st.get("pos"))) is None or dist <= 5):
-            return False
-        _require_pale_garden_day(st)
-        with state._lock:
-            intent = state.safety_intent or {}
-            if intent.get("severity") == "urgent":
-                return False
-            if landmark_travel_ready(state, st, night=False):
-                # Only retire the stale flee hint, never clear a concurrently published urgent intent.
-                if intent.get("severity") == "soft" and intent.get("kind") == "flee":
-                    state.set_safety_intent(None)
-                    return True
-                if not intent:
-                    return True
-        if (remaining := deadline - monotonic()) <= 0:
-            raise EnvBlocked(
-                "苍白之园轻险后尚未恢复安全出行条件",
-                missing_predicate="safe_landmark_travel", searched_volume="苍白之园地标路线",
-                wake_on="health_or_clear_area",
-            )
-        sleep(min(0.25, remaining))
-
-
 def _scan_pale_garden_anchors(
-    ex: Executor, state: State, nearby: Callable[[], list[dict]],
+    ex: Executor, state: State, nearby: Callable[[], list[dict]], *, resume_key: str | None,
 ) -> Generator[dict, None, list[dict]]:
-    retries = 2
-
     def visit(anchor: tuple[str, tuple[int, int, int]] | None = None) -> Generator[dict, None, bool]:
-        nonlocal retries
-        while True:
-            st = state.refresh_status(ex.client, max_age_s=0)
-            _require_pale_garden_day(st)
-            scope, epoch = state.world_scope(), ex._preempt_epoch
-            try:
-                if anchor is None:
-                    return (yield from goto_known_landmark_or_biome(
-                        ex, state, _PALE_GARDEN, try_alternate_anchors=True,
-                    ))
-                yield from walk_to_landmark_anchor(ex, state, st, anchor[1], label=_PALE_GARDEN)
-                return True
-            except Replan as err:
-                if not retries or str(err) != _HEART_TRAVEL_INTERRUPTED:
-                    raise
-                target = anchor or select_landmark_anchor(state, state.st, _PALE_GARDEN, min_dist=-1)
-                if target is None or eye_to_block_dist(state.st, target[1]) > 64:
-                    raise
-                if not _settle_pale_garden_travel(ex, state, scope, epoch):
-                    raise
-                retries -= 1
-                card_hit("C-702", "苍白之园近距地标导航轻险后恢复，重选剩余航段")
-                if eye_to_block_dist(state.st, target[1]) <= 8:
-                    return True  # The interrupted leg may already have reached scan range.
+        st = state.refresh_status(ex.client, max_age_s=0)
+        _require_pale_garden_day(st)
+        if anchor is None:
+            return (yield from goto_known_landmark_or_biome(
+                ex, state, _PALE_GARDEN, try_alternate_anchors=True, resume_key=resume_key,
+            ))
+        yield from walk_to_landmark_anchor(ex, state, st, anchor[1], label=_PALE_GARDEN, resume_key=resume_key)
+        return True
 
     if (yield from visit()) and (blocks := nearby()):
         return blocks
@@ -802,6 +753,7 @@ class TransplantCreakingHeart(_TrialSkill):
             logs = yield from _req_blks_or_landmark(
                 ex, state, "pale_oak_log", radius, f"半径 {radius} 格内未发现苍白橡木原木（还需 {need} 块）",
                 "visible_block:pale_oak_log", _PALE_GARDEN, skill_name=self.name, try_alternate_anchors=True,
+                resume_key=self.goal,
             )
             st = state.refresh_status(ex.client, max_age_s=0)
             target = block_cell(min(logs, key=lambda b: eye_to_block_dist(st, b["pos"]))["pos"])
@@ -836,7 +788,7 @@ class TransplantCreakingHeart(_TrialSkill):
                     ex, state, ("resin_clump", "creaking_heart"), search_radius,
                     f"半径 {search_radius} 格内未发现树脂团或自然嘎枝之心",
                     "visible_block:resin_clump", _PALE_GARDEN, limit=24, skill_name=self.name,
-                    try_alternate_anchors=True,
+                    try_alternate_anchors=True, resume_key=self.goal,
                 )
                 st = state.refresh_status(ex.client, max_age_s=0)
                 _require_pale_garden_day(st)

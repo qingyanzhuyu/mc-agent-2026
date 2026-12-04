@@ -329,13 +329,13 @@ class LandmarkRouteRecoveryTests(unittest.TestCase):
         self.assertEqual(state.pos, [16.5, 64.0, -0.5])
         self.assertFalse(memo.is_blocked(target, category="landmark"))
 
-    def test_stalled_middle_leg_that_costs_health_does_not_retry_or_cool(self):
+    def test_stalled_middle_leg_with_heavy_damage_does_not_retry_or_cool(self):
         world, ex, state, memo, _ = self.session(
             self.target, blocks={(27, 63, 0): "stone", (27, 63, -1): "stone"},
         )
 
         def stall_and_take_damage(*args, **kwargs):
-            world.st["health"] -= 1
+            world.st["health"] -= 4
             raise ApiError("stalled", "stalled_early")
 
         with patch.object(world, "move_to", side_effect=stall_and_take_damage) as move:

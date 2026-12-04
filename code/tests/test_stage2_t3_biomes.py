@@ -356,7 +356,7 @@ class LandmarkNavigationTests(unittest.TestCase):
 
     def test_route_hands_back_control_before_next_move_on_new_danger(self):
         for change in (
-            {"health": 19},
+            {"health": 16},
             {"health": 8},
             {"nearest_hostile": {"name": "creeper", "dist": 5}},
             {"dimension": "the_nether"},
@@ -373,7 +373,7 @@ class LandmarkNavigationTests(unittest.TestCase):
                 self.assertEqual(ex.acts, ["move_to"])
 
     def test_critical_hp_or_no_observed_dry_hop_prevents_departure(self):
-        for kwargs in ({"hp": 8}, {"blocks": _flat_floor(x1=19)}):
+        for kwargs in ({"hp": 6}, {"blocks": _flat_floor(x1=19)}):
             with self.subTest(kwargs=kwargs.keys()):
                 _, ex, _, route = self._route(**kwargs)
                 with self.assertRaises(Replan):

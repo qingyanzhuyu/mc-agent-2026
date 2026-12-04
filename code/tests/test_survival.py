@@ -574,7 +574,7 @@ class SurvivalTests(unittest.TestCase):
             ("mine", {"pos": [0.5, 61, 0.5]}),
             ("sealed shelter", {}),
             ("safety intent", {}),
-            ("weak at night", {"time_of_day": 15000, "is_day": False, "health": 13}),
+            ("weak at night", {"time_of_day": 15000, "is_day": False, "health": 9}),
         ):
             with self.subTest(case=case):
                 day = {"is_day": True, "time_of_day": 6000}

@@ -1157,10 +1157,9 @@ class TransplantCreakingHeartTests(unittest.TestCase):
             self.assertEqual(world.get_block(cell), {"name": name, "properties": {"axis": "y"}})
         self.assertEqual(skill.verify_done(state), "")
 
-    def test_landmark_hurt_resumes_only_without_immediate_danger(self):
-        for hp, distance, severity in ((16, None, None), (16, 10, "soft"), (8, None, None),
-                                       (16, 5, None), (16, None, "urgent")):
-            with self.subTest(hp=hp, distance=distance, severity=severity):
+    def test_landmark_real_hazard_hands_off_then_new_skill_continues(self):
+        for hp, severity in ((19, None), (16, None), (19, "soft"), (19, "urgent")):
+            with self.subTest(hp=hp, severity=severity):
                 blocks = _flat_floor(x0=0, x1=66)
                 blocks.update({(59, 64, 0): "creaking_heart", (60, 64, 1): "pale_oak_log",
                                (61, 64, 1): "pale_oak_log"})
@@ -1175,22 +1174,22 @@ class TransplantCreakingHeartTests(unittest.TestCase):
                     result = move(*args, **kwargs)
                     if world.st["health"] == 20:
                         world.st["health"] = hp
-                        if distance is not None:
-                            world.st["nearest_hostile"] = {"name": "zombie", "dist": distance}
                         if severity:
-                            state.set_safety_intent({"kind": "flee", "severity": severity, "dist": distance})
+                            state.set_safety_intent({"kind": "flee", "severity": severity})
                     return result
 
                 skill = TransplantCreakingHeart(radius=16)
                 with patch.object(world, "move_to", side_effect=trip):
-                    if hp < 12 or distance == 5 or severity == "urgent":
+                    if hp <= 16 or severity:
                         with self.assertRaisesRegex(Replan, "地标分段导航遇险或受伤"):
                             drive(skill, ex, state)
                         self.assertEqual(ex.acts, ["move_to"])
-                    else:
-                        drive(skill, ex, state)
-                        self.assertEqual(ex.acts.count("place"), 3)
-                        self.assertNotIn((59, 64, 0), world.blocks)
+                        self.assertFalse(memo_for(state).is_blocked((54, 64, 0), category="landmark"))
+                        state.set_safety_intent(None)
+                        skill = TransplantCreakingHeart(radius=16)
+                    drive(skill, ex, state)
+                    self.assertEqual(ex.acts.count("place"), 3)
+                    self.assertNotIn((59, 64, 0), world.blocks)
 
     def test_landmark_stays_bounded_when_mild_hurt_repeats(self):
         world = TrialsWorld(blocks=_flat_floor(x0=0, x1=60))
@@ -1202,9 +1201,9 @@ class TransplantCreakingHeartTests(unittest.TestCase):
             return {"pos": world.st["pos"]}
 
         with patch.object(world, "move_to", side_effect=hurt_without_progress):
-            with self.assertRaisesRegex(Replan, "地标分段导航遇险或受伤"):
+            with self.assertRaisesRegex(Replan, "连续两段无进展"):
                 drive(TransplantCreakingHeart(), ex, state)
-        self.assertEqual(ex.acts, ["move_to"] * 3)
+        self.assertEqual(ex.acts, ["move_to"] * 2)
 
     def test_places_vertical_pale_oak_and_creaking_heart_axis_y(self):
         world = TrialsWorld(items={"pale_oak_log": 2, "creaking_heart": 1})

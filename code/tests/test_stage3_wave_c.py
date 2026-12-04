@@ -1413,7 +1413,7 @@ class WinMicroVillageRaidTests(_WaveCTestBase):
             pos=(0.5, 64.0, 0.5),
             blocks=blocks,
             items={"iron_sword": 1, "ominous_bottle": 1},
-            hp=7.5,
+            hp=6,
         )
         ex2, st2 = w_ret.session()
         memo_for(st2).record_landmark("micro_village_bunker", (90, 64, 0), dimension="overworld")

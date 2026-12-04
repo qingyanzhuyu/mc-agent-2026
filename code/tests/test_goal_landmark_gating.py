@@ -366,8 +366,8 @@ class LandmarkTravelSafetyTests(unittest.TestCase):
 
     def test_unsafe_departures_suspend_short_and_segmented_travel(self):
         for distance in (16, 96):
-            for hp, night, wake in ((7.0, False, "health_or_clear_area"),
-                                    (8.0, False, "health_or_clear_area"), (11.0, True, "day")):
+            for hp, night, wake in ((6.0, False, "health_or_clear_area"),
+                                    (9.0, True, "day")):
                 with self.subTest(distance=distance, hp=hp, night=night):
                     _, ex, _, route = self._route(distance, health=hp, is_day=not night)
                     with self.assertRaises(EnvBlocked) as blocked:
@@ -376,12 +376,12 @@ class LandmarkTravelSafetyTests(unittest.TestCase):
                     self.assertEqual(blocked.exception.wake_on, wake)
                     self.assertEqual(ex.acts, [])
 
-    def test_damage_during_short_and_segmented_travel_still_replans(self):
+    def test_heavy_damage_during_short_and_segmented_travel_still_replans(self):
         for distance in (16, 96):
             with self.subTest(distance=distance):
                 world, ex, _, route = self._route(distance, health=16)
                 next(route)
-                world.st["health"] = 14
+                world.st["health"] = 12
                 with self.assertRaisesRegex(Replan, "遇险或受伤，交由避险") as caught:
                     drive(route, ex)
                 self.assertIs(type(caught.exception), Replan)
@@ -429,7 +429,7 @@ class LandmarkTravelSafetyTests(unittest.TestCase):
         with self.assertRaises(EnvBlocked) as blocked:
             drive(route, ex)
         planner.record_environment_block(skill, blocked.exception, state)
-        for health, distance in ((7, 6), (7, 12), (8, 12), (9, 6)):
+        for health, distance in ((7, 6), (6, 12), (9, 6)):
             world.st.update(health=health, nearest_hostile={"name": "zombie", "dist": distance})
             state.set_status(world.status())
             planner.refresh_environment_blocks(state)
@@ -442,7 +442,7 @@ class LandmarkTravelSafetyTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["move_to"])
 
     def test_planner_holds_night_suspension_until_shelter_window_ends(self):
-        world, ex, state, route = self._route(health=11, time_of_day=12600)
+        world, ex, state, route = self._route(health=9, time_of_day=12600)
         planner = RulePlanner()
         skill = make("transplant_creaking_heart")
         with self.assertRaises(EnvBlocked) as blocked:
@@ -557,7 +557,7 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
 
     def test_no_dry_waypoint_does_not_cool_after_travel_state_changes(self):
         for status, error, reason in (
-            ({"health": 19}, Replan, "遇险或受伤"),
+            ({"health": 16}, Replan, "遇险或受伤"),
             ({"on_ground": False}, EnvBlocked, "安全出行条件不足"),
             ({"dimension": "the_nether"}, Replan, "世界已变化"),
         ):
@@ -683,7 +683,7 @@ class TrialLandmarkCooldownTests(unittest.TestCase):
         world, ex, state, memo = self._session()
 
         def move(*args, **kwargs):
-            world.st["health"] = 19
+            world.st["health"] = 16
             raise ApiError("timeout")
 
         with patch.object(world, "move_to", side_effect=move):
