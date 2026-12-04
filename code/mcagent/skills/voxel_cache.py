@@ -164,14 +164,17 @@ class VoxelCache:
                 self._evict_if_needed_locked(now)
         return count
 
-    def peek_block(self, pos, *, dimension: str, require_snapshot: bool = False) -> dict:
-        """Inspect live cache evidence only. Unknown cells never trigger an API read."""
+    def peek_block(self, pos, *, dimension: str, require_snapshot: bool = False,
+                   max_age_s: float | None = None) -> dict:
+        """Inspect live cache evidence only; max_age_s can further limit its age."""
         cell = _norm_cell(pos)
         if cell is None:
             return {}
         with self._lock:
             entry = self._blocks.get((_norm_dim(dimension), *cell))
-            if entry is not None and self._clock() < entry[0] and (entry[3] or not require_snapshot):
+            now = self._clock()
+            if (entry is not None and now < entry[0] and (entry[3] or not require_snapshot)
+                    and (max_age_s is None or now - entry[4] <= max_age_s)):
                 return copy.deepcopy(entry[2])
         return {}
 
