@@ -25,6 +25,7 @@ from .night_shelter import (
 from .ore_ledger import mine_reachable_ores_and_record
 from .shelter_terrain import needs_dry_state, shelter_blocks
 from .sightline import block_cell, can_reach_block
+from .surface_return import confirmed_surface, has_surface_exemption
 from .voxel_cache import track_local_mutation
 from .world_memo import memo_for
 
@@ -57,10 +58,14 @@ def _air(block):
 def mine_night_site(state, st, *, shaft_only=False):
     """Return the uphill neighbor on an actual recorded route, not a depth-only hint."""
     if (not isinstance(st, Mapping) or not is_night_shelter_window(st) or st.get('on_ground') is not True
-            or not st.get('pos') or state.world_scope()[0] != 'overworld'
-            or not is_in_known_mine(state, st['pos'], recorded_only=True)):
+            or not st.get('pos') or state.world_scope()[0] != 'overworld'):
         return None
     here = block_cell(st['pos'])
+    if confirmed_surface(state) == here or has_surface_exemption(state, here):
+        card_hit("C-1031", "已确认返表落点或其露天邻域，跳过矿道封口")
+        return None
+    if not is_in_known_mine(state, st['pos'], recorded_only=True):
+        return None
     routes = () if shaft_only else recorded_mine_waypoints(state)
     if shaft := saved_shaft_route(memo_for(state).get_mine_shaft()):
         routes = chain((shaft,), routes)

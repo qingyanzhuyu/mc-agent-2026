@@ -23,11 +23,13 @@ from mcagent.skills.mine_shaft import (
     navigate_to_shaft,
     plug_cave_breach,
 )
+from mcagent.skills.mine_shelter import can_seal_mine, mine_night_site, seal_mine
 from mcagent.skills.mining import MineStepUnsafe, mine_step
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.shelter_work import shelter_work_candidates
 from mcagent.skills.sightline import block_cell
+from mcagent.skills.surface_return import ReturnToSurface, confirmed_surface
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 
@@ -316,6 +318,35 @@ class OpenShaftEntranceTests(unittest.TestCase):
         self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
         self.assertNotIn("dig", ex.acts)
         self.assertNotIn("place", ex.acts)
+
+    def test_confirmed_surface_on_saved_route_does_not_offer_mine_seal(self):
+        route = tuple((x, 65 - x, 0) for x in range(6)) + ((6, 60, 0),)
+        exit_cell, slope, deep = route[1], route[2], route[-1]
+        world = _TunnelWorld(
+            pos=(1.5, 64, 0.5),
+            overrides={(x, y + dy, z): "air" for x, y, z in route for dy in (0, 1)},
+        )
+        world.st.update(is_day=False, time_of_day=15000)
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(route[0], lowest_pos=deep, heading=(1, 0), route=route)
+
+        drive(ReturnToSurface(), ex, state)
+        self.assertEqual(confirmed_surface(state), exit_cell)
+        for cell in (exit_cell, slope):
+            with self.subTest(cell=cell):
+                x, y, z = cell
+                world.st["pos"] = [x + 0.5, y, z + 0.5]
+                state.set_status(world.status())
+                self.assertTrue(is_in_known_mine(state, state.pos, recorded_only=True))
+                self.assertIsNone(mine_night_site(state, state.st))
+                self.assertFalse(can_seal_mine(state, state.st))
+
+        world.st["pos"] = [6.5, 60, 0.5]
+        state.set_status(world.status())
+        self.assertEqual(mine_night_site(state, state.st), route[-2])
+        self.assertTrue(can_seal_mine(state, state.st))
+        drive(seal_mine(ex, state, state.st), ex)
+        self.assertEqual(world.placed, [("cobblestone", (5, 60, 0)), ("cobblestone", (5, 61, 0))])
 
 
 class NightCheckMiningPolicyTests(unittest.TestCase):
