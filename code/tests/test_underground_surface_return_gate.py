@@ -1341,6 +1341,9 @@ class SurfaceReturnTest(unittest.TestCase):
         blocks.pop((0, 59, 0))
         blocks.update({(4, y, z): "sandstone" for z in (1, 2) for y in (57, 58, 59, 60)})
         blocks.update({(4, 61, 1): "sand", (4, 58, 3): "sandstone"})
+        # Keep the lateral-bypass fixture underground; a genuine exposed cap now has its own exit.
+        blocks.update({(x, 70, 0): "stone" for x in range(6)})
+        blocks[4, 70, 1] = "stone"
         for pick_left, obstruction, works in (
             (16, {}, True),
             (15, {}, False),

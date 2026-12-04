@@ -126,6 +126,7 @@ class _Mine:
     local_pick: tuple | None = None
     return_trip: tuple[Cell, tuple[steps.Step, ...], tuple[str, ...]] | None = None
     last_link_used: bool = False
+    breach_rims: dict[tuple[int, int], int] = field(default_factory=dict)
 
 
 _MINES = WeakKeyDictionary()
@@ -309,7 +310,7 @@ class _MissingVoxels(Replan):
     pass
 
 
-def _sky_obstruction(ex, cell, *, force=True, max_rise=None, leaves_block=False):
+def _sky_obstruction(ex, cell, *, force=True, max_rise=None, leaves_block=False, air_only=False):
     # §3.4.1 provides geometry, not a sky flag. Scan upward and stop at the first roof.
     x, y, z = cell
     lo = low = y + 2
@@ -376,12 +377,30 @@ def _sky_obstruction(ex, cell, *, force=True, max_rise=None, leaves_block=False)
         for p, block in zip(cells, blocks):
             if not steps.name(block):
                 raise _MissingVoxels("返表天空列观测未完成")
-            if not (steps.clear(block) or (
+            transparent = steps._pillar_air(block) if air_only else (steps.clear(block) or (
                 not leaves_block and steps.dry(block) and steps.name(block).endswith("_leaves")
-            )):
+            ))
+            if not transparent:
                 return p
         lo = hi
     return None
+
+
+def _open_cap_sky(ex, air, *, force=True):
+    # The general scan starts above a player's head; start it at the cap's first air cell.
+    try:
+        return _sky_obstruction(ex, steps.above(air, -2), force=force, air_only=True) is None
+    except _MissingVoxels:
+        return False
+
+
+def _surface_footing(ex, cell, blocks, *, require_sky=False):
+    if steps._dry_gravity(blocks.get(steps.above(cell, -1), {})):
+        gravity = steps._surface_gravity_floor(
+            lambda cells: steps.read(ex, cells, force=True), cell, lambda air: _open_cap_sky(ex, air))
+        return steps.footing(cell, blocks, surface=True, gravity_cap=gravity)
+    return (steps.footing(cell, blocks, surface=True)
+            and (not require_sky or _sky_obstruction(ex, cell) is None))
 
 
 def _outside_night_refuge(ex, state, mine, st, pos):
@@ -434,7 +453,8 @@ def _pillar_exit(ex, state, st, cell, obstruction, known=()):
 
 
 def _cut_pillar_exit(ex, state, cell, limit, stock, known):
-    for dest, cut_top in steps.cut_pillar_landings(ex, cell, limit, stock, state=state):
+    for dest, cut_top in steps.cut_pillar_landings(
+            ex, cell, limit, stock, state=state, sky_open=lambda air: _open_cap_sky(ex, air, force=False)):
         if dest in known:
             return dest, cut_top
         try:
@@ -465,12 +485,14 @@ def _edge_footing(ex, st, cell, blocks):
             and all(steps.clear(adjacent.get(p) or {}) for col in neighbors for p in (col, steps.above(col, 1))))
 
 
-def _confirm(state, mine, cell):
+def _confirm(state, mine, cell, *, gravity=False):
     # Keep one verified anchor for nearby slopes, not the previous ascent's exclusions.
     _MINES[state] = _Mine(mine.scope, surface=cell, temporary=mine.temporary)
     mine_return.rebase_mine_trails_at_exit(state, cell)
     mine_return._PICK_WAITS.pop(state, None)
     card_hit("C-105", "实测干燥落脚及露天，解除地下门控")
+    if gravity:
+        card_hit("C-769", "落地并复核露天，允许以干燥有底的砂砾为返表落点")
 
 
 def _remember_route(state, mine):
@@ -573,9 +595,10 @@ def observe_surface_return(ex, state) -> None:
         if not steps.complete(stance, blocks):
             return
         footing = steps.footing(cell, blocks)
-        surface_footing = steps.footing(cell, blocks, surface=True)
+        surface_footing = _surface_footing(ex, cell, blocks)
         edge = not surface_footing and _edge_footing(ex, st, cell, blocks)
-        if (surface_footing or edge) and _sky_obstruction(ex, cell) is None:
+        under_rim = cell[::2] in mine.breach_rims and cell[1] < mine.breach_rims[cell[::2]]
+        if not under_rim and (surface_footing or edge) and _sky_obstruction(ex, cell) is None:
             fresh = state.refresh_status(ex.client, max_age_s=0)
             if (_rest_cell(fresh) != cell or mine.scope != _scope(state) or _danger(state, fresh)
                     or (edge and feet_pos(fresh) != feet_pos(st))):
@@ -583,7 +606,7 @@ def observe_surface_return(ex, state) -> None:
             if not edge:
                 state.refresh_inventory(ex.client)
             if edge or _pillar_exit(ex, state, fresh, cell, None) is None:
-                _confirm(state, mine, cell)
+                _confirm(state, mine, cell, gravity=surface_footing and steps._dry_gravity(blocks[stance[0]]))
                 if edge:
                     card_hit("C-517", "挂起探测核验边缘邻格承重和露天，解除地下门控")
                 return
@@ -648,12 +671,17 @@ class _LandingUnavailable(Replan):
 
 
 class _Guard:
-    def __init__(self, ex, state):
+    def __init__(self, ex, state, *, breach_rims=None):
         self.ex, self.state = ex, state
         self.scope, self.hp, self.preempt = _scope(state), state.hp, ex._preempt_epoch
         self.low_y: int | None = None
         self.high_y: int | None = None
         self.cut_tread = False
+        self.breach_rims = {} if breach_rims is None else breach_rims
+        self.landed_on_cap = False
+
+    def sky_open(self, air):
+        return _open_cap_sky(self.ex, air)
 
     def check(self):
         st = self.state.refresh_status(self.ex.client, max_age_s=0)
@@ -677,8 +705,9 @@ class _Guard:
             if not steps.footing(cell, blocks):
                 if _edge_footing(self.ex, st, cell, blocks):
                     card_hit("C-539", "落点中心悬空，已确认落地和干燥邻格承重，无需露天")
-                elif not (steps.footing(cell, blocks, surface=True) and _sky_obstruction(self.ex, cell) is None):
+                elif not _surface_footing(self.ex, cell, blocks, require_sky=True):
                     continue
+            self.landed_on_cap = steps._dry_gravity(blocks.get(steps.above(cell, -1), {}))
             if delay == extended_delay:
                 card_hit("C-452", "原采样窗后确认干燥承重落脚，继续返表")
             if self.low_y is None or cell[1] < self.low_y:
@@ -898,7 +927,7 @@ class ReturnToSurface(Skill):
             mine.hold = None
         _clear_surface(mine)
         mine.pending = True
-        guard = _Guard(ex, state)
+        guard = _Guard(ex, state, breach_rims=mine.breach_rims)
         try:
             try:
                 yield from self._ascend(guard, mine, resuming=resuming)
@@ -968,7 +997,8 @@ class ReturnToSurface(Skill):
                     cell = actual
                     count_treads(cell)
                     continue
-            if obstruction is None and column not in tried_pillars:
+            under_rim = column in mine.breach_rims and cell[1] < mine.breach_rims[column]
+            if obstruction is None and column not in tried_pillars and not under_rim:
                 st, landed = guard.landing()
                 if landed != cell:
                     cell = landed
@@ -976,13 +1006,14 @@ class ReturnToSurface(Skill):
                         break
                     count_treads(cell)
                     continue
-                _confirm(state, mine, cell)
+                _confirm(state, mine, cell, gravity=guard.landed_on_cap)
                 yield rec("surface_confirmed", pos=list(cell))
                 return
             if not steps_left():
                 break
             search = steps.StepSearch(
                 ex, mine.known, mine.walked, mine.failed_steps, mine.reserved, total_placeable(state), state=state,
+                sky_open=lambda air: _open_cap_sky(ex, air, force=False),
             )
             if obstruction is not None:
                 search.read((obstruction,))
@@ -999,11 +1030,13 @@ class ReturnToSurface(Skill):
                 tried_cut_pillars.add(column)
                 stock = steps.pick_stock(state)
                 limit = steps.cut_pillar_limit(state, cell, stock)
-                if (limit >= steps.CUT_PILLAR_MIN_RISE and not state.inventory_dirty
+                if (limit >= steps.MIN_PILLAR_RISE and not state.inventory_dirty
                         and steps.pillar_threat_clear(st)
                         and not (mine.known and search.open_route(cell, reconnect=True)[0])
                         and (pillar := _cut_pillar_exit(ex, state, cell, limit, stock, mine.known))):
                     dest, cut_top = pillar
+                    if dest[1] - cell[1] < steps.CUT_PILLAR_MIN_RISE:
+                        card_hit("C-769", "已验证浅表砂砾台沿，允许较短破顶垫柱")
                     tried_pillars.add(column)
                     st, cell = yield from steps.execute_pillar(guard, cell, dest, cut_top=cut_top)
                     # Rebuild StepSearch even on a same-cell failure: the roof may have changed.
@@ -1046,16 +1079,21 @@ class ReturnToSurface(Skill):
                         elif not need_pick or steps.has_exit_pick(stock, ()):
                             route = search.bypass_for_stairs(cell, stock, relocated, entries=mine.entries)
                             if route and route[0].level_escape:
-                                card_hit("C-616", "八格内无可登阶，沿已验干燥平巷换柱脱顶")
+                                if breach := search.surface_breach(cell, stock):
+                                    route = breach
+                                else:
+                                    card_hit("C-616", "八格内无可登阶，沿已验干燥平巷换柱脱顶")
                             elif route:
                                 card_hit("C-552", "无干燥回连，平挖换到可登阶的干燥柱")
                                 if len(route) > 4:
                                     card_hit("C-616", "平绕超过原三格探测范围后接上新阶")
-                        if route:
+                        if len(route) > 1:
                             endpoint = route[-1] if route[0].level_escape else route[-2]
                             relocated.add(endpoint.dest)
                             if len(relocated) == 4:
                                 card_hit("C-616", "继续第四次干燥换柱")
+                if not route and job is None:
+                    route = search.surface_breach(cell, stock)
                 if (not route and job is None and not need_pick and not hard
                         and len(relocated) < _RELOCATION_LIMIT and not steps.has_bypass_pick_budget(stock)):
                     # A pick that covers one tread can still be too worn to cut a whole bypass.

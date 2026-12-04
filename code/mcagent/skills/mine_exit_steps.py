@@ -31,6 +31,9 @@ STOP_ON = ("hurt", "death")
 MOVE_ERRORS = mine_return._ROUTE_ERRS | {"target_solid", "target_unloaded"}
 _STEP_ERRORS = MOVE_ERRORS | mine_return._STEP_DIG_ERRORS | mine_return._STEP_PLACE_ERRORS
 _SOFT = mine_return._SOFT_HAND_DIG - mine_return._FALLING_ROOF
+_GRAVITY_CAP = mine_return._FALLING_ROOF
+_NO_PICK = _SOFT | _GRAVITY_CAP
+_MAX_CAP_LAYERS = 2
 _STATIC_HARVESTABLE = _SOFT | mine_return._TABLE_RECESS_ROCK | {
     "cobblestone", "deepslate", "cobbled_deepslate", "calcite", "dripstone_block",
     "sandstone", "red_sandstone", "terracotta", "netherrack", "basalt", "smooth_basalt",
@@ -130,8 +133,8 @@ def clear(block):
     return dry(block) and is_clear_space(block)
 
 
-def _stable_roof(block):
-    return clear(block) or floor(block)
+def _stable_roof(block, *, cap=False):
+    return clear(block) or floor(block) or (cap and _dry_gravity(block))
 
 
 def above(cell, dy):
@@ -146,10 +149,11 @@ def stance_cells(cell):
     return above(cell, -1), cell, above(cell, 1)
 
 
-def footing(cell, blocks, *, surface=False):
+def footing(cell, blocks, *, surface=False, gravity_cap=False):
     support, feet, head = stance_cells(cell)
     base = blocks.get(support) or {}
-    stable = floor(base) or (surface and dry(base) and is_safe_solid_floor(base))
+    stable = floor(base) or (surface and (
+        (dry(base) and is_safe_solid_floor(base)) or (gravity_cap and _dry_gravity(base))))
     if not (stable and clear(blocks.get(feet) or {}) and clear(blocks.get(head) or {})):
         return False
     if not surface and name(base) in MINE_WORKSTATION_FLOORS:
@@ -206,8 +210,67 @@ def faces(cell):
     return (cell, *((x + dx, y + dy, z + dz) for dx, dy, dz in mine_return._BLOCK_FACES))
 
 
-def _can_cut(cell, block):
-    return not is_protected_cell(cell) and name(block) in _MINEABLE and block.get("diggable") is not False
+def _dry_gravity(block):
+    return name(block) in _GRAVITY_CAP and not matches_fluid(block)
+
+
+def _surface_gravity_cap(read, cell, sky_open):
+    """Return the first air Y of a dry one- or two-block cap, not a buried seam."""
+    if sky_open is None:
+        return None
+    column = tuple(above(cell, dy) for dy in range(_MAX_CAP_LAYERS + 2))
+    blocks = read(column)
+    if not _dry_gravity(blocks[cell]):
+        return None
+    for layers in range(1, _MAX_CAP_LAYERS + 1):
+        if _dry_gravity(blocks[column[layers]]):
+            continue
+        air = column[layers]
+        if not all(_pillar_air(blocks[p]) for p in column[layers:layers + 2]):
+            return None
+        sides = {p for core in column[:layers + 2] for p in faces(core)[1:]
+                 if p[1] == core[1]}
+        shell = read(sides)
+        if all(_pillar_dry(shell[p]) or _dry_gravity(shell[p]) for p in sides) and sky_open(air):
+            return air[1]
+        return None
+    return None
+
+
+def _surface_gravity_floor(read, cell, sky_open, *, rim_y=None):
+    if sky_open is None:
+        return False
+    rim_y = cell[1] if rim_y is None else rim_y
+    base = above(cell, -1)
+    under = read(above(base, -dy) for dy in range(_MAX_CAP_LAYERS + 1))
+    for dy in range(1, _MAX_CAP_LAYERS + 1):
+        backing = above(base, -dy)
+        if not _dry_gravity(under[backing]):
+            return (floor(under[backing])
+                    and _surface_gravity_cap(read, above(backing, 1), sky_open) == rim_y)
+    return False
+
+
+def _cut_rim(read, cell, sky_open, *, blocks=None):
+    """None for an ordinary cut, False for unproven gravity, otherwise original rim Y."""
+    roof = above(cell, 1)
+    if blocks is None:
+        blocks = read((cell, roof))
+    for p in (cell, roof):
+        if name(blocks[p]) in _GRAVITY_CAP:
+            rim = _surface_gravity_cap(read, p, sky_open)
+            return False if rim is None else rim
+    return None
+
+
+def _cut_faces_dry(blocks, cell, rim):
+    return all(dry(blocks[p]) or (rim is not None and _dry_gravity(blocks[p]))
+               for p in faces(cell))
+
+
+def _can_cut(cell, block, *, cap=False):
+    return (not is_protected_cell(cell) and block.get("diggable") is not False
+            and (name(block) in _MINEABLE or (cap and _dry_gravity(block))))
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,8 +301,8 @@ def _transition(origin, dest):
     return stance_cells(dest)
 
 
-def _open_transition(origin, dest, blocks):
-    if not footing(dest, blocks):
+def _open_transition(origin, dest, blocks, *, gravity_floor=False):
+    if not footing(dest, blocks, surface=gravity_floor, gravity_cap=gravity_floor):
         return False
     if dest[1] > origin[1]:
         return (clear(blocks[above(origin, 2)]) and dry(blocks[above(origin, 3)])
@@ -297,8 +360,10 @@ def pillar_landings(ex, origin, limit, *, sky_open, state=None):
                 yield dest
 
 
-def _pillar_dry(block):
+def _pillar_dry(block, *, cap=False):
     n = name(block)
+    if cap and n in _GRAVITY_CAP:
+        return _dry_gravity(block)
     return (dry(block) and n not in {"occluded", "unknown", "anvil", "dragon_egg", "scaffolding",
                                     "kelp", "kelp_plant", "seagrass", "tall_seagrass"}
             and not n.endswith(("_concrete_powder", "_anvil")))
@@ -313,26 +378,27 @@ def cut_pillar_limit(state, origin, stock):
                _pillar_pick_uses(stock) - PICK_RESERVE, 316 - origin[1])
 
 
-def _pillar_cut_blocked(cell, height, block):
+def _pillar_cut_blocked(cell, height, block, *, cap=False):
     if name(block) in AIR:  # The caller has already established dryness.
         return is_protected_cell(cell)
-    return height < 2 or not _can_cut(cell, block)
+    return height < 2 or not _can_cut(cell, block, cap=cap)
 
 
-def _pillar_band_stop(origin, columns, band, snapshot):
+def _pillar_band_stop(origin, columns, band, snapshot, *, check_caps):
     """Cut off the unsafe suffix without discarding lower verified landings."""
+    # A gravity name alone cannot rule out a shallow cap; prove it in the exact pass.
     for h in band:
-        if any(not _pillar_dry(block) for column in columns
+        if any(not _pillar_dry(block, cap=check_caps) for column in columns
                if (block := snapshot.get(above(column, h))) is not None):
             return h
         cell = above(origin, h)
-        if (block := snapshot.get(cell)) is not None and _pillar_cut_blocked(cell, h, block):
+        if (block := snapshot.get(cell)) is not None and _pillar_cut_blocked(cell, h, block, cap=check_caps):
             # The dry roof cell at h need not be cut for a landing at h-3.
             return h + 1
     return None
 
 
-def cut_pillar_landings(ex, origin, limit, stock, *, state=None):
+def cut_pillar_landings(ex, origin, limit, stock, *, state=None, sky_open=None):
     """Inspect the column and four walls up to the first viable rim or old tread."""
     x, y, z = origin
     sides = tuple((x + dx, y, z + dz) for dx, dz in CARDINALS)
@@ -348,9 +414,18 @@ def cut_pillar_landings(ex, origin, limit, stock, *, state=None):
         if _blocked(state, "place", above(origin, h)):
             limit = h
             break
-    if limit < CUT_PILLAR_MIN_RISE:
+    check_caps = sky_open is not None
+    min_rise = MIN_PILLAR_RISE if check_caps else CUT_PILLAR_MIN_RISE
+    if limit < min_rise:
         return
-    first_landing_h = CUT_PILLAR_MIN_RISE + 3
+    first_landing_h = min_rise + 3
+
+    def observe(cells):
+        missing = set(cells) - blocks.keys()
+        if missing:
+            blocks.update(mining_blocks(ex, missing, snapshot=snapshot))
+        return blocks
+
     for lo in range(y // 16 * 16, y + limit + 4, 16):
         band = range(max(y, lo) - y, min(lo + 16, y + limit + 4) - y)
         # Include stateful names such as water, but keep static diggability metadata.
@@ -358,7 +433,7 @@ def cut_pillar_landings(ex, origin, limit, stock, *, state=None):
             ex, (above(column, h) for h in band for column in columns),
             force=False, need_props=lambda _: False,
         )
-        stop = _pillar_band_stop(origin, columns, band, snapshot) if snapshot else None
+        stop = _pillar_band_stop(origin, columns, band, snapshot, check_caps=check_caps) if snapshot else None
         if stop is not None and (stop < band.stop or stop <= first_landing_h):
             card_hit("C-749", "区块段已发现搭柱阻断格，跳过其后的逐格读取")
         if stop is not None and stop <= first_landing_h:
@@ -377,16 +452,25 @@ def cut_pillar_landings(ex, origin, limit, stock, *, state=None):
             for h in range(start, hi):
                 p = above(origin, h)
                 block = blocks.get(p, {})
-                if not all(_pillar_dry(blocks.get(above(column, h), {})) for column in columns):
+                if not _pillar_dry(block, cap=check_caps) or not all(
+                        _pillar_dry(blocks[wall]) or (check_caps and _dry_gravity(blocks[wall])
+                            and _surface_gravity_cap(observe, wall, sky_open) is not None)
+                        for wall in (above(side, h) for side in sides)):
                     return
                 rise = h - 3  # Last takeoff needs y+rise+2 clear; inspect one roof cell higher.
                 if h >= first_landing_h and cut_top is not None:
                     if _pillar_pick_uses(stock, allowed) < max(rise, cuts) + PICK_RESERVE:
                         return
                     for side in sides:
-                        if footing(dest := above(side, rise), blocks) and not _blocked(state, "move_to", dest):
+                        dest = above(side, rise)
+                        gravity = (check_caps and _dry_gravity(blocks[above(dest, -1)])
+                                   and _surface_gravity_floor(observe, dest, sky_open))
+                        if (rise >= CUT_PILLAR_MIN_RISE or gravity) and footing(
+                                dest, blocks, surface=gravity, gravity_cap=gravity) and not _blocked(state, "move_to", dest):
                             yield dest, cut_top
-                if _pillar_cut_blocked(p, h, block):
+                rim = _cut_rim(observe, p, sky_open) if check_caps and name(block) not in AIR else None
+                if (rim is False or (rim is not None and rim != p[1] + 1)
+                        or _pillar_cut_blocked(p, h, block, cap=rim is not None)):
                     return
                 if name(block) not in AIR:
                     if _blocked(state, "dig", p):
@@ -448,7 +532,7 @@ def execute_pillar(guard, origin, dest, *, cut_top=None):
     return st, actual
 
 
-def _pillar_space(ex, cell, *, cut_column):
+def _pillar_space(ex, cell, *, cut_column, sky_open=None):
     support = above(cell, -1)
     body = tuple(above(cell, dy) for dy in range(4))
     shell = ()
@@ -457,7 +541,9 @@ def _pillar_space(ex, cell, *, cut_column):
         shell = (above(cell, 4), *((x + dx, y + dy, z + dz) for dy in range(4) for dx, dz in CARDINALS))
     blocks = read(ex, (support, *body, *shell))
     if (is_protected_cell(cell) or not floor(blocks[support])
-            or not all(_pillar_dry(blocks.get(p, {})) for p in shell)):
+            or not all(_pillar_dry(blocks[p]) or (_dry_gravity(blocks[p])
+                           and _surface_gravity_cap(lambda cells: read(ex, cells), p, sky_open) is not None)
+                       for p in shell)):
         return None
     return blocks
 
@@ -480,15 +566,21 @@ def _cut_pillar_takeoff(guard, cell, blocks, cut_top, *, bootstrap):
         if state.inventory_dirty or _pillar_pick_uses(pick_stock(state), allowed) <= PICK_RESERVE:
             return None
         st = guard.check()
+        rim = _cut_rim(lambda cells: read(ex, cells), roof, guard.sky_open, blocks=blocks)
         pos = feet_pos(st)
         if (not pillar_threat_clear(st) or not st.get("on_ground") or block_cell(pos) != cell
-                or not _pillar_centered(pos, cell) or not _safe_cut(ex, st, roof, blocks)):
+                or not _pillar_centered(pos, cell) or rim is False
+                or (rim is not None and rim != roof[1] + 1) or not _safe_cut(ex, st, roof, blocks, rim=rim)):
             return None
         card_hit("C-577", "水砂与耐久复核通过，单列破顶后垫脚")
-        if not (yield from action("dig", lambda: ex.dig(
-                list(roof), collect=False, stop_on=STOP_ON, retries=0), roof, state=state, reason="mine_pillar_cut")):
+        if rim is not None:
+            dug = yield from _clear_surface_cut(guard, cell, roof, name(blocks[roof]), reason="mine_pillar_cut")
+        else:
+            dug = yield from action("dig", lambda: ex.dig(
+                list(roof), collect=False, stop_on=STOP_ON, retries=0), roof, state=state, reason="mine_pillar_cut")
+        if not dug:
             return None
-        blocks = _pillar_space(ex, cell, cut_column=True)
+        blocks = _pillar_space(ex, cell, cut_column=True, sky_open=guard.sky_open)
         if blocks is None or not _pillar_air(blocks[roof]):
             return None
     return blocks
@@ -509,7 +601,7 @@ def _build_pillar(guard, origin, dest, *, cut_top):
                 break
             if y <= last_cut_takeoff and guard.landing()[1] != cell:
                 break
-            blocks = _pillar_space(ex, cell, cut_column=cut_top is not None)
+            blocks = _pillar_space(ex, cell, cut_column=cut_top is not None, sky_open=guard.sky_open)
             if blocks is None or not all(_pillar_air(blocks[above(cell, h)]) for h in (0, 1)):
                 break
             if y <= last_cut_takeoff:
@@ -557,13 +649,21 @@ def _step_blocked(state, step):
 class StepSearch:
     """One read snapshot for planning; movement revalidates each individual edge."""
 
-    def __init__(self, ex, known, walked, failed, reserved, pad_count, *, state=None):
+    def __init__(self, ex, known, walked, failed, reserved, pad_count, *, state=None, sky_open=None):
         self.state = state
         self.ex, self.known, self.walked = ex, known, walked
         self.failed, self.reserved, self.pad_count = failed, reserved, pad_count
         self.blocks = {}
         self._bypass_snapshot = None
         self.failed_open: set[tuple[Cell, Cell]] = set()
+        sky = {}
+
+        def open_once(cell):
+            if cell not in sky:
+                sky[cell] = sky_open(cell)
+            return sky[cell]
+
+        self.sky_open = open_once if sky_open is not None else None
 
     def read(self, cells, *, snapshot=None):
         missing = sorted(set(cells) - self.blocks.keys())
@@ -586,6 +686,19 @@ class StepSearch:
         del self.failed[edge]
         return True
 
+    def _gravity_floor(self, cell, blocks):
+        return (_dry_gravity(blocks[above(cell, -1)])
+                and _surface_gravity_floor(self.read, cell, self.sky_open))
+
+    def _cuttable(self, origin, p, *, snapshot=None):
+        if not _can_cut(p, self.blocks[p], cap=self.sky_open is not None):
+            return False
+        blocks = self.read(faces(p), snapshot=snapshot)
+        rim = _cut_rim(self.read, p, self.sky_open)
+        return (rim is not False and _can_cut(p, blocks[p], cap=rim is not None)
+                and (rim is None or p[::2] != origin[::2] or rim == p[1] + 1)
+                and _cut_faces_dry(blocks, p, rim))
+
     def _open_paths(self, start, *, max_hops, min_y, new_descents=False, avoid=None):
         pending = deque([(start, ())])
         seen = {start}
@@ -607,7 +720,7 @@ class StepSearch:
             for dest in candidates:
                 if len(seen) >= 32:
                     break
-                if not _open_transition(cell, dest, blocks):
+                if not _open_transition(cell, dest, blocks, gravity_floor=self._gravity_floor(dest, blocks)):
                     continue
                 step = Step(dest)
                 if not self.allows(cell, step):
@@ -730,20 +843,32 @@ class StepSearch:
                 return tuple(Step(hop.dest, hop.cuts, hard=hop.hard, level_escape=True) for hop in segment)
         return ()
 
-    def _level_step(self, origin, dest):
+    def surface_breach(self, origin, stock):
+        # Open the next takeoff column from the side, never drop the cap onto the miner.
+        x, y, z = origin
+        for dx, dz in CARDINALS:
+            step = self._level_step(origin, (x + dx, y, z + dz), breach=True)
+            if step and capable_picks(stock, step.hard):
+                return (step,)
+        return ()
+
+    def _level_step(self, origin, dest, *, breach=False):
         base, feet, head = stance_cells(dest)
         blocks = self.read((base, feet, head))
         if not floor(blocks[base]):
             return None
         cuts = tuple(p for p in (feet, head) if not clear(blocks[p]))
-        if any(not _can_cut(p, blocks[p]) for p in cuts):
+        if breach:
+            roof = above(head, 1)
+            self.read((roof,))
+            rim = _cut_rim(self.read, roof, self.sky_open)
+            if clear(blocks[roof]) or rim is None or rim is False:
+                return None
+            cuts += (roof,)
+        if any(not self._cuttable(origin, p) or not _stable_roof(
+                blocks[above(p, 1)], cap=True) for p in cuts):
             return None
-        checks = {p for cut in cuts for p in faces(cut)}
-        if checks:
-            self.read(checks)
-        if not all(dry(blocks[p]) for p in checks) or not all(_stable_roof(blocks[above(p, 1)]) for p in cuts):
-            return None
-        hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _SOFT)
+        hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _NO_PICK)
         step = Step(dest, cuts, hard=hard)
         return step if self.allows(origin, step) else None
 
@@ -781,23 +906,27 @@ class StepSearch:
             pad, feet, head = stance_cells(dest)
             takeoff = above(origin, 2)
             blocks = self.read((*_transition(origin, dest), above(pad, -1)), snapshot=snapshot)
-            if not all(dry(blocks[p]) for p in (above(origin, 3), above(dest, 2), pad, takeoff, feet, head)):
+            if not dry(blocks[above(origin, 3)]):
+                continue
+            if not dry(blocks[above(dest, 2)]) and not (
+                    not clear(blocks[head]) and _dry_gravity(blocks[above(dest, 2)])):
                 continue
             cuts = tuple(p for p in (takeoff, feet, head) if not clear(blocks[p]))
-            if floor(blocks[pad]):
+            # Trimming the top of a proven two-layer cap can expose its lower layer as a tread.
+            if floor(blocks[pad]) or self._gravity_floor(dest, blocks) or (
+                    _dry_gravity(blocks[pad]) and _dry_gravity(blocks[feet])
+                    and _surface_gravity_floor(self.read, dest, self.sky_open, rim_y=dest[1] + 1)):
                 pad = None
             elif (not self.pad_count or (pad[0], pad[2]) in self.reserved or is_protected_cell(pad)
                   or name(blocks[pad]) not in AIR or not floor(blocks[above(pad, -1)])):
-                continue
-            if any(not _can_cut(p, blocks[p]) for p in cuts):
                 continue
             faces_snapshot = None
             if cuts and self._bypass_snapshot is None and has_mining_view(self.ex):
                 probes = {face for p in cuts for face in faces(p)}
                 faces_snapshot = _section_blocks(self.ex, sorted(probes - self.blocks.keys()))
-            if any(not dry(self.read(faces(p), snapshot=faces_snapshot)[face]) for p in cuts for face in faces(p)):
+            if any(not self._cuttable(origin, p, snapshot=faces_snapshot) for p in cuts):
                 continue
-            hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _SOFT)
+            hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _NO_PICK)
             step = self.with_takeoff_roof(origin, Step(dest, cuts, pad, hard), stock)
             if (step.cuts or step.pad) and self.allows(origin, step):
                 candidates.append(step)
@@ -852,9 +981,84 @@ def _inward_recenter(ex, pos, origin, dest):
     return point
 
 
-def _safe_cut(ex, st, cell, blocks):
-    return (_can_cut(cell, blocks[cell]) and all(dry(blocks[p]) for p in faces(cell))
+def _safe_cut(ex, st, cell, blocks, *, rim=None):
+    return (_can_cut(cell, blocks[cell], cap=rim is not None) and _cut_faces_dry(blocks, cell, rim)
             and can_reach_block(ex, st, cell, reach=DIG_EYE_REACH, reject_waterlogged=True, cache=blocks))
+
+
+def _falling_in_column(ex, cell):
+    entities = ex.client.get_entities(radius=8, types=["falling_block"]).get("entities") or ()
+    return any(e.get("pos") is None or block_cell(e["pos"])[::2] == cell[::2] for e in entities)
+
+
+def _clear_surface_cut(guard, origin, p, expected, *, reason):
+    ex, state = guard.ex, guard.state
+
+    def observe(cells):
+        return read(ex, cells, force=True)
+
+    def cut(target):
+        return action("dig", lambda: ex.dig(list(target), collect=False, stop_on=STOP_ON, retries=0),
+                      target, state=state, reason=reason)
+
+    st, current = guard.landing()
+    rim = _cut_rim(observe, p, guard.sky_open)
+    if current != origin or rim is None or rim is False or _blocked(state, "dig", p):
+        return False
+    remaining = rim - p[1] - 1
+    if remaining and p[::2] in nav_control._sweep(feet_pos(st)):
+        return False
+    cap = tuple(above(p, dy) for dy in range(rim - p[1]))
+    if any(is_protected_cell(cell) for cell in cap):
+        return False
+    column = tuple(above(p, y - p[1]) for y in range(min(origin[1], p[1]) - 1, rim))
+    blocks = observe({*column, *faces(p)})
+    if name(blocks[p]) != expected or not _safe_cut(ex, st, p, blocks, rim=rim):
+        return False
+    # Only let the cap fall into a bounded side pocket with a real floor.
+    for i in range(column.index(p) - 1, -1, -1):
+        if not _pillar_air(blocks[column[i]]):
+            break
+    if not floor(blocks[column[i]]) and not (
+            not remaining and column[i] == above(p, -1) and _dry_gravity(blocks[column[i]])
+            and _surface_gravity_floor(observe, p, guard.sky_open, rim_y=rim)):
+        return False
+    shaft = column[i + 1:]
+    if remaining:
+        envelope = observe({face for cell in shaft for face in faces(cell)})
+        if not all(_cut_faces_dry(envelope, cell, rim) for cell in shaft):
+            return False
+    guard.breach_rims[p[::2]] = max(rim, guard.breach_rims.get(p[::2], rim))
+    card_hit("C-769", "干燥浅表砂砾已复核，从安全站位破顶")
+    dug = yield from cut(p)
+    if remaining:
+        # A dig receipt only confirms the broken cell (§4.2), not the settling column.
+        for delay in (0.1, 0.15, 0.2, 0.25, 0.4):
+            time.sleep(delay)
+            guard.check()
+            if _falling_in_column(ex, p):
+                continue
+            blocks = observe(shaft)
+            if (all(_dry_gravity(blocks.get(cell, {})) for cell in shaft[:remaining])
+                    and all(_pillar_air(blocks.get(cell, {})) for cell in shaft[remaining:])):
+                break
+        else:
+            raise Replan("浅表砂砾尚未确认落稳，不进入落砂列")
+        for cell in reversed(shaft[:remaining]):
+            st, current = guard.landing()
+            blocks = observe(faces(cell))
+            if (current != origin or _blocked(state, "dig", cell) or not _dry_gravity(blocks[cell])
+                    or not _pillar_air(blocks[above(cell, 1)]) or not _safe_cut(ex, st, cell, blocks, rim=rim)):
+                return False
+            card_hit("C-769", "从侧面自上而下清除已落稳的砂砾")
+            if not (yield from cut(cell)):
+                return False
+    blocks = observe(shaft)
+    if all(_pillar_air(blocks.get(cell, {})) for cell in shaft):
+        return True
+    if not dug:
+        raise Replan("浅表砂砾开挖未确认，重新核验落砂")
+    return False
 
 
 def _clear_takeoff_roof(guard, st, origin, reserve):
@@ -895,8 +1099,15 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
         # Overshoot and lateral drift both matter; the origin is not an exposed edge.
         margins = tuple(stance_cells((dest[0] + dx, dest[1], dest[2] + dz))
                         for dx, dz in CARDINALS if (dx, dz) != (-direction[0], -direction[1]))
+
+    def transition_open(blocks):
+        gravity = (_dry_gravity(blocks[above(dest, -1)]) and _surface_gravity_floor(
+            lambda cells: read(ex, cells, force=True), dest, guard.sky_open))
+        return (_open_transition(origin, dest, blocks, gravity_floor=gravity)
+                and (dest[::2] not in guard.breach_rims or not _falling_in_column(ex, dest)))
+
     blocks = read(ex, (*checks, *(p for margin in margins for p in margin)))
-    if not _open_transition(origin, dest, blocks):
+    if not transition_open(blocks):
         return None
     if drifting or any(not floor(blocks[base]) and is_clear_space(blocks[feet]) and is_clear_space(blocks[head])
                        for base, feet, head in margins):
@@ -932,13 +1143,13 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
                     return actual
                 if math.dist(feet_pos(st), takeoff) > 0.15:
                     return origin
-                if _open_transition(origin, dest, read(ex, checks)):
+                if transition_open(read(ex, checks)):
                     yield from pulse()
                     st, actual = guard.landing()
                     if actual != origin:
                         return actual
             if clear_roof and (yield from _clear_takeoff_roof(guard, st, origin, reserve)):
-                if _open_transition(origin, dest, read(ex, checks)):
+                if transition_open(read(ex, checks)):
                     yield from pulse()
                 st, actual = guard.landing()
                 if actual != origin:
@@ -946,7 +1157,7 @@ def _move_step(guard, origin, dest, reserve, *, clear_roof=True):
             # Don't let precision pathfinding jump from an off-center, rejected takeoff.
             if math.dist(feet_pos(st), center(origin)) > 0.15 and nav_control._rise_direction(ex, feet_pos(st), dest) is None:
                 return origin
-        if not _open_transition(origin, dest, read(ex, checks)):
+        if not transition_open(read(ex, checks)):
             return origin
         card_hit("C-105", "短控后仍在起步格，改用精确短程寻路")
     yield from guard.flow(action("move_to", lambda: ex.move_to(
@@ -1042,16 +1253,17 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
         support = (above(dest, -1),) if last_link or dest[1] == origin[1] else ()
         blocks = read(ex, sorted({*support, *(face for cut in step.cuts[index:] for face in faces(cut))}))
         if support and (not floor(blocks[support[0]]) or any(
-                not _stable_roof(blocks[above(cut, 1)]) for cut in step.cuts[index:])):
+                not _stable_roof(blocks[above(cut, 1)], cap=not last_link) for cut in step.cuts[index:])):
             return origin, "回连落脚或顶板不稳定"
         if clear(blocks[p]):
             continue
         n = name(blocks[p])
-        if not _safe_cut(ex, st, p, blocks):
+        rim = _cut_rim(lambda cells: read(ex, cells), p, None if last_link else guard.sky_open, blocks=blocks)
+        if rim is False or not _safe_cut(ex, st, p, blocks, rim=rim):
             return origin, "凿阶净空不安全"
-        if n not in _SOFT:
+        if n not in _NO_PICK:
             hard = tuple(name(blocks[c]) for c in step.cuts[index:]
-                         if not clear(blocks[c]) and name(blocks[c]) not in _SOFT)
+                         if not clear(blocks[c]) and name(blocks[c]) not in _NO_PICK)
             if last_link:
                 if len(hard) > rock_left or any(kind not in LAST_LINK_ROCK for kind in hard):
                     return origin, "紧急回连的硬岩已超出核验预算"
@@ -1070,6 +1282,12 @@ def execute_step(guard, origin, step, reserved, *, reserve=PICK_RESERVE, last_li
         if not last_link and dest[1] > origin[1] and p == above(origin, 3):
             card_hit("C-453", "起跳前预清已核验干燥且余镐足够的顶板")
         reason = "mine_exit_last_link" if last_link else "mine_surface_tread"
+        if rim is not None:
+            dug = yield from guard.flow(_clear_surface_cut(guard, origin, p, n, reason=reason))
+            state.refresh_inventory(ex.client)
+            if not dug:
+                return guard.landing()[1], "浅表砂砾未确认净空"
+            continue
 
         def retry():
             return action("dig", lambda: ex.dig(list(p), collect=False, stop_on=STOP_ON, retries=0),
