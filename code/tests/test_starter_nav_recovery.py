@@ -28,7 +28,7 @@ from mcagent.loop.starter_skills import (
 )
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make
-from mcagent.skills import nav
+from mcagent.skills import nav, spawn_shelter
 from mcagent.skills.base import _COOLDOWN, failure, rec
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.items import AIR, NAV_FAIL_CODES, is_clear_space
@@ -38,6 +38,7 @@ from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
+from tests.test_spawn_shelter_exit import _ExitWorld
 
 
 class NavRecoverySkillWorld(RichGridWorld):
@@ -551,6 +552,161 @@ class WoodSegmentFallbackTests(unittest.TestCase):
                     if outcome != "across_water":
                         self.assertTrue(memo_for(state).is_blocked(first, category="wood"))
                         self.assertTrue(voxel_cache_for(state).is_unreachable("gather_wood", sibling))
+
+
+class _NearRetryExitWorld(_ExitWorld, RichGridWorld):
+    """Door and passage fixture with the existing find_blocks implementation."""
+
+
+class StarterNearRetryTests(unittest.TestCase):
+    def setUp(self):
+        for reset in (reset_world_memo, _COOLDOWN.clear, KNOWN_TABLES.clear,
+                      PROTECTED_ZONES.clear, VISITED_ANCHORS.clear):
+            reset()
+            self.addCleanup(reset)
+
+    def _refuge(self):
+        world = _NearRetryExitWorld()
+        bp = spawn_shelter.shelter_blueprint(0, 64, 0, direction=(-1, 0))
+        world.blocks.update(dict.fromkeys((*bp["wall_cells"], *bp["roof_cells"]), "cobblestone"))
+        world.blocks.update({(x, 63, 0): "grass_block" for x in range(-19, -3)})
+        world.door = bp["door_cells"][0]
+        world.blocks.update(dict.fromkeys(bp["door_cells"], "oak_door"))
+        world.st.update(pos=[-18.5, 64.0, 0.5], is_day=False, time_of_day=18000)
+        ex, state = world.session()
+        memo_for(state).set_camp(bp["center"], shelter_tier=1)
+        return world, ex, state
+
+    def test_shelter_retries_once_and_closes_the_door_from_inside(self):
+        for error in (nav.NoObservedWaypoint, nav.SegmentedRouteLimit):
+            with self.subTest(error=error):
+                world, ex, state = self._refuge()
+                with (patch.object(spawn_shelter, "move_segmented", side_effect=error("blocked")),
+                      patch.object(world, "move_to", wraps=world.move_to) as move):
+                    drive(make("enter_spawn_shelter"), ex, state)
+                outer = [c.kwargs for c in move.call_args_list
+                         if tuple(c.kwargs["pos"]) == (-2.5, 64, 0.5)]
+                self.assertEqual(len(outer), 1)
+                self.assertEqual((outer[0]["rng"], outer[0]["timeout"], outer[0]["stop_on"]),
+                                 (0, 8.0, ("hurt", "death")))
+                self.assertEqual(world.switches, [((-3, 64, 0), True), ((-1, 64, 0), False)])
+                self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_shelter_rechecks_range_height_dry_ground_and_landing_after_segments(self):
+        for case in ("far", "steep", "wet", "airborne", "wet landing", "water crossing"):
+            with self.subTest(case=case):
+                world, ex, state = self._refuge()
+
+                def failed_segments(*args, **kwargs):
+                    if case == "far":
+                        world.st["pos"][0] -= 1
+                    elif case == "steep":
+                        world.st["pos"] = [-10.5, 71, 0.5]
+                    elif case == "wet":
+                        world.st["in_water"] = True
+                    elif case == "airborne":
+                        world.st["on_ground"] = False
+                    elif case == "wet landing":
+                        world.blocks[(-3, 63, 0)] = "water"
+                    else:
+                        world.blocks[(-9, 63, 0)] = "water"
+                    raise nav.NoObservedWaypoint("blocked")
+
+                with (patch.object(spawn_shelter, "move_segmented", side_effect=failed_segments) as segmented,
+                      self.assertRaises(Replan)):
+                    drive(make("enter_spawn_shelter"), ex, state)
+                segmented.assert_called_once()
+                self.assertEqual(ex.acts, [])
+                self.assertFalse(state.is_in_sealed_shelter())
+
+    def test_shelter_does_not_open_door_after_failed_or_unconfirmed_direct_move(self):
+        for result in (ApiError("path_not_found", "blocked"), {"pos": [-2.5, 64, 0.5]},
+                       {"pos": [-2.5, 64, 0.5], "interrupted_by": "hurt"}):
+            with self.subTest(result=result):
+                world, ex, state = self._refuge()
+                with (patch.object(spawn_shelter, "move_segmented", side_effect=nav.NoObservedWaypoint("blocked")),
+                      patch.object(world, "move_to", side_effect=[result]) as move,
+                      self.assertRaises(Replan)):
+                    drive(make("enter_spawn_shelter"), ex, state)
+                move.assert_called_once()
+                self.assertEqual(world.switches, [])
+                self.assertFalse(state.is_in_sealed_shelter())
+
+    def test_craft_gear_retries_near_table_and_crafts_but_does_not_opt_in_across_water_or_high_drop(self):
+        for dy, across_water in ((-4, False), (-4, True), (-7, False)):
+            with self.subTest(dy=dy, across_water=across_water):
+                y = 64 + dy
+                table = (10, y, 0)
+                blocks = {(0, 63, 0): "grass_block", table: "crafting_table",
+                          (10, y - 1, 0): "stone", (9, y - 1, 0): "stone"}
+                if across_water:
+                    blocks[(5, 63, 0)] = "water"
+                arrived = [9.5, y, 0.5]
+
+                def land_at_table(dest, **_):
+                    self.assertEqual(tuple(dest), table)
+                    world.st["pos"] = arrived
+                    return {"pos": arrived}
+
+                world = NavRecoverySkillWorld(blocks=blocks, items={"cobblestone": 3, "stick": 2},
+                                              move_handler=land_at_table)
+                ex, state = world.session()
+                with (patch("mcagent.loop.starter_skills.move_or_fallback", wraps=move_or_fallback) as approach,
+                      patch.object(nav, "move_segmented", side_effect=nav.NoObservedWaypoint("blocked"))):
+                    skill = make("craft_gear", {"item": "stone_pickaxe"})
+                    if dy == -4 and not across_water:
+                        drive(skill, ex, state)
+                        self.assertEqual(state.count("stone_pickaxe"), 1)
+                        self.assertEqual(world.move_count, 1)
+                    else:
+                        with self.assertRaises(Replan):
+                            drive(skill, ex, state)
+                        self.assertEqual(world.move_count, 0)
+                approach.assert_called_once()
+                self.assertIs(approach.call_args.kwargs.get("allow_direct_after_segments", False),
+                              dy == -4 and not across_water)
+
+    def test_scout_retries_near_dry_land_without_bypassing_water_height_or_brake(self):
+        for dy, across_water, brake in ((-4, False, 0), (-4, True, 0), (-7, False, 0), (-4, False, 8)):
+            with self.subTest(dy=dy, across_water=across_water, brake=brake):
+                VISITED_ANCHORS.clear()
+                land = [10.5, 64 + dy, 0.5]
+                blocks = {(0, 63, 0): "grass_block", (10, 63 + dy, 0): "grass_block"}
+                if across_water:
+                    blocks[(5, 63, 0)] = "water"
+                world = NavRecoverySkillWorld(blocks=blocks)
+                ex, state = world.session()
+                scout = make("scout_island")
+                scout.brake_relocation_distance = brake
+                with (patch("mcagent.loop.starter_skills.move_or_fallback", wraps=move_or_fallback) as approach,
+                      patch.object(nav, "move_segmented", side_effect=nav.NoObservedWaypoint("blocked")),
+                      patch.object(world, "move_to", wraps=world.move_to) as move):
+                    if dy == -4 and not across_water and not brake:
+                        drive(scout, ex, state)
+                        self.assertEqual(state.pos, land)
+                        move.assert_called_once()
+                        self.assertEqual(move.call_args.kwargs["pos"], land)
+                    else:
+                        with self.assertRaises(Replan):
+                            drive(scout, ex, state)
+                        self.assertNotIn(land, [c.kwargs["pos"] for c in move.call_args_list])
+                land_calls = [c for c in approach.call_args_list if c.args[2] == land]
+                self.assertEqual(len(land_calls), int(not across_water))
+                if land_calls:
+                    self.assertIs(land_calls[0].kwargs.get("allow_direct_after_segments", False),
+                                  dy == -4 and not brake)
+
+    def test_scout_retries_known_surface_target_outside_ordinary_candidate_list(self):
+        land = [2.5, 70, 0.5]
+        world = NavRecoverySkillWorld(blocks={(0, 63, 0): "grass_block", (2, 69, 0): "grass_block"})
+        ex, state = world.session()
+        with (patch.object(nav, "move_segmented", side_effect=nav.NoObservedWaypoint("blocked")) as segmented,
+              patch.object(world, "move_to", wraps=world.move_to) as move):
+            drive(make("scout_island"), ex, state)
+        segmented.assert_called_once()
+        move.assert_called_once()
+        self.assertEqual(move.call_args.kwargs["pos"], land)
+        self.assertEqual(state.pos, land)
 
 
 class GatherWoodDepthTests(unittest.TestCase):

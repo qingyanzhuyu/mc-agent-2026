@@ -345,6 +345,11 @@ def _refresh_stance(
     return (st if st.get("pos") else {**st, "pos": cur}), cur
 
 
+def _near_segment_retry(st, cur, dest) -> bool:
+    return (not nav._wet(st) and abs(dest[1] - cur[1]) <= 6
+            and math.dist(cur, dest) <= DIRECT_SEGMENT_RETRY_RANGE)
+
+
 def _dim_of(st: dict) -> str:
     return str(st.get("dimension") or "overworld")
 
@@ -1998,6 +2003,11 @@ class ScoutIsland(Skill):
                 card_hit("C-435", "夜间或返岸冷却期跳过跨水探陆落点")
             return True
 
+        def _near_dry_retry(dest) -> bool:
+            # Above ground the caller has already excluded observed crossings.
+            return (_near_segment_retry(st, cur, dest)
+                    and (not underground or waterline.toward(cur, dest) is None))
+
         def _try_coast_migration() -> Generator[dict, None, bool]:
             nonlocal st, cur
             if not across_banks or underground:
@@ -2933,6 +2943,8 @@ class ScoutIsland(Skill):
                     moved_s = yield from move_or_fallback(
                         ex, state, dest, purpose=self.name, rng=2, timeout=_STARTER_HOP_S,
                         move_fields={"fingerprints": hits}, shore_on_wet=False,
+                        allow_direct_after_segments=_near_dry_retry(dest),
+                        on_near_retry=lambda: card_hit("C-905", "ScoutIsland 已知地表路线改走干地近距有界直达"),
                     )
                     if not moved_s["ok"]:
                         raise moved_s["error"]
@@ -3185,6 +3197,8 @@ class ScoutIsland(Skill):
                 moved = yield from move_or_fallback(
                     ex, state, dest, purpose=self.name, rng=rng,
                     timeout=_STARTER_HOP_S, move_fields={"fingerprints": hits}, shore_on_wet=False,
+                    allow_direct_after_segments=brake_distance == 0 and _near_dry_retry(dest),
+                    on_near_retry=lambda: card_hit("C-905", "ScoutIsland 探陆落点改走干地近距有界直达"),
                 )
                 if not moved["ok"]:
                     raise moved["error"]
@@ -5434,6 +5448,7 @@ class CraftGear(Skill):
         legacy_stalls = True
         place_after_cutoff = False
         table_names = None
+        table_waterline = None
         for tb in valid_tables:
             tpos, from_memo = tb["pos"], bool(tb.get("from_memo"))
             if skip_cooled_table(tpos):
@@ -5462,9 +5477,16 @@ class CraftGear(Skill):
                     continue
                 table_names = None
                 try:
+                    direct_retry = _near_segment_retry(st, st["pos"], tpos)
+                    if direct_retry:
+                        if table_waterline is None:
+                            table_waterline = Waterline(ex, state, dim, radius=math.ceil(DIRECT_SEGMENT_RETRY_RANGE) + 1)
+                        direct_retry = table_waterline.toward(st["pos"], tpos) is None
                     moved = yield from move_or_fallback(
                         ex, state, tpos, purpose=self.name, rng=2, timeout=30.0,
                         reached=lambda st: can_reach_block(ex, st, tpos, reach=STATION_EYE_REACH),
+                        allow_direct_after_segments=direct_retry,
+                        on_near_retry=lambda: card_hit("C-905", "CraftGear 现有工作台改走干地近距有界直达"),
                     )
                     if not moved["ok"]:
                         raise moved["error"]

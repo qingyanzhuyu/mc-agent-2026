@@ -799,8 +799,12 @@ def move_or_fallback(
     ex, state, target, *, purpose, rng=1, timeout=None, allow_edits=True, reached=None, move_fields=None,
     allow_direct_after_segments=False, prefer_segmented_ascent=False, shore_on_wet=True, track_move_cells=False,
     deadline: float | None = None, max_direct_dy: float | None = None,
+    on_near_retry=None,
 ):
-    """One bounded approach; an explicit deadline is shared by all recovery stages."""
+    """One bounded approach; an explicit deadline is shared by all recovery stages.
+
+    on_near_retry reports an attempted bounded direct move, not eligibility for one.
+    """
     cell = block_cell(target)
     move_fields = move_fields or {}
     segmented_options = {"track_move_cells": True} if track_move_cells else {}
@@ -999,11 +1003,15 @@ def move_or_fallback(
                 card_hit("C-404", "已冷却寻路未发请求，继续检查近场恢复")
             if bounded_retry and code != "unreachable_recent":
                 card_hit("C-807", "干地近距分段受阻，已尝试一次有界网关直达")
+                if on_near_retry is not None:
+                    on_near_retry()
             if not isinstance(exc, nav.NavRouteBlocked):
                 yield rec("move_to", pos=list(target), error_code=code, error_msg=str(exc), **move_fields)
         else:
             if bounded_retry:
                 card_hit("C-807", "干地近距分段受阻，已尝试一次有界网关直达")
+                if on_near_retry is not None:
+                    on_near_retry()
         st = settled(check())
         ok = (err is None and st.get("on_ground") is not False and not nav._wet(st)
               and (_fits(st["pos"], dest, rng) or (reached is not None and reached(st))))

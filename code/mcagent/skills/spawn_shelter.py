@@ -16,10 +16,14 @@ from .camp_plan import is_protected_cell, record_protected_cell, state_dim, stat
 from .field import place_block, scan_blocks, settle_local_status
 from .items import AIR, PASSABLE_COVER, bare, is_safe_solid_floor
 from .mining import matches_fluid
-from .nav import NavRouteBlocked, escape_water_to_dry_shore, move_segmented, overlaps_player_aabb
+from .nav import (
+    NavRouteBlocked, NoObservedWaypoint, SegmentedRouteLimit, escape_water_to_dry_shore,
+    is_hop_cluster_blocked, move_segmented, overlaps_player_aabb,
+)
 from .nav_control import available as control_available
 from .night_shelter import _CAP_BLOCK_ORDER, _box_solid, is_night_shelter_window, safe_for_night_work
 from .observations import observe_block, refresh_inventory
+from .reach_check import DIRECT_SEGMENT_RETRY_RANGE
 from .registry import register
 from .shelter_repair import (
     APPROACH_RADIUS, BLAST_BLOCKS as _BLAST_BLOCKS, MAX_FAILED_STANDS, MOVE_FAILURES, STOP_ON,
@@ -1649,9 +1653,34 @@ class EnterSpawnShelter(Skill):
         inside = here[1] == cy and max(abs(here[0] - cx), abs(here[2] - cz)) <= 1
         if not inside and here != entry:
             # Segment toward a known safe landing, without detouring into water recovery.
-            yield from move_segmented(ex, state, _foot_center(outer), max_hops=7, deadline=monotonic() + 22,
-                                      rng=0, shore_on_wet=False, reached=check)
-            check(state.snapshot())
+            target = _foot_center(outer)
+            try:
+                yield from move_segmented(ex, state, target, max_hops=7, deadline=monotonic() + 22,
+                                          rng=0, shore_on_wet=False, reached=check)
+            except (NoObservedWaypoint, SegmentedRouteLimit):
+                st = state.refresh_status(ex.client, max_age_s=0)
+                check(st)
+                current = feet_pos(st)
+                if (abs(target[1] - current[1]) > 6 or math.dist(current, target) > DIRECT_SEGMENT_RETRY_RANGE
+                        or is_hop_cluster_blocked(state, outer, dimension="overworld")
+                        or not _exit_cell_is_dry(ex, outer, reason="camp_refuge_direct_retry")):
+                    raise
+                from ..loop.wood_migration import Waterline
+
+                waterline = Waterline(ex, state, "overworld", radius=math.ceil(DIRECT_SEGMENT_RETRY_RANGE) + 1)
+                if waterline.toward(current, target) is not None:
+                    raise
+                card_hit("C-905", "营地门外分段受阻，尝试一次干地近距有界直达")
+                result = ex.move_to(pos=target, rng=0, timeout=8.0, retries=0, stop_on=STOP_ON,
+                                    avoid_recent_stalls=True)
+                yield rec("move_to", result, pos=target, reason="camp_refuge_direct_retry")
+                check_receipt(result)
+                st = state.refresh_status(ex.client, max_age_s=0)
+                check(st)
+                if math.dist(feet_pos(st), target) > 0.18:
+                    raise Replan("未确认有界直达已到营地门外")
+            else:
+                check(state.snapshot())
         if existing_plug and not inside:
             for cell, material in zip(reversed(threshold), reversed(existing_plug)):
                 st = _require_dry_settled(ex, state, check)
