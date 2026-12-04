@@ -40,7 +40,7 @@ class T1CombatChainTests(CombatTestCase):
         self.assertEqual((request["weapon"], request["entity_id"]), ("crossbow", target["id"]))
 
     def test_shoot_arrow_replenishes_missing_ammo_before_dispatching_the_shot(self):
-        world = CombatWorld({"bow": 1, "stone_sword": 1}, entities=[mob()])
+        world = CombatWorld({"bow": 1, "stone_sword": 1, "firework_rocket": 1}, entities=[mob()])
         world.st["is_day"] = True
         _, state = world.session()
         goal = GOAL_MAP["shoot_arrow"]
@@ -56,6 +56,44 @@ class T1CombatChainTests(CombatTestCase):
         skill, reason = planner.expand_objective_skill(state)
         self.assertIsNotNone(skill, reason)
         self.assertEqual(skill.name, "shoot_mob")
+
+    def test_local_arrow_batch_funds_shoot_arrow_and_bullseye_without_hunting(self):
+        world = CombatWorld({"bow": 1, "firework_rocket": 1, "flint": 1, "feather": 1,
+                             "oak_planks": 2, "target": 1, "iron_pickaxe": 1}, entities=[mob()])
+        world.st["is_day"] = True
+        world.blocks.update({(x, 63, z): "stone" for x in range(-34, 35) for z in range(-2, 3)})
+        world.workbench()
+        world.craft_batch("stick", {"oak_planks": 2}, output=4)
+        world.craft_batch("arrow", {"flint": 1, "stick": 1, "feather": 1}, output=4)
+        bullseye_adv = "minecraft:adventure/bullseye"
+        world.shot(progress=(SHOOT_ARROW,))
+        world.shot(progress=(bullseye_adv,))
+        executor, state = world.session()
+        shoot, bullseye = (GOAL_MAP[key] for key in ("shoot_arrow", "bullseye"))
+        planner = RulePlanner(ledger=(shoot, bullseye), target_goal=shoot.id, min_verified="live")
+
+        supply, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(supply, reason)
+        drive(supply, executor, state)
+        self.assertEqual(executor.acts, ["craft", "craft"])
+        self.assertEqual(state.count("arrow"), 4)
+
+        shot, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(shot, reason)
+        drive(shot, executor, state)
+        planner.record_skill_outcome(shot.name, ok=True, completed_advs={SHOOT_ARROW})
+        planner.release_target_goal(state, stopped_out=False)
+        target_shot, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(target_shot, reason)
+        drive(target_shot, executor, state)
+
+        entity_shot, block_shot = (request for op, request in world.calls if op == "shoot")
+        self.assertEqual((entity_shot["weapon"], entity_shot["entity_id"]), ("bow", world.entities[0]["id"]))
+        self.assertEqual(block_shot["weapon"], "bow")
+        self.assertIsNotNone(block_shot["pos"])
+        self.assertEqual((state.count("arrow"), state.count("firework_rocket")), (2, 1))
+        self.assert_observed_goals(world, state, {"shoot_arrow": True, "bullseye": True})
+        world.assert_exhausted()
 
     def test_ol_betsy_dispatches_with_craftable_arrows_and_no_skeleton(self):
         world = CombatWorld({"iron_pickaxe": 1, "string": 2, "iron_ingot": 1, "tripwire_hook": 1,

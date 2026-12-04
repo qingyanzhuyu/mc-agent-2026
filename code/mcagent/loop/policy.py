@@ -2953,6 +2953,8 @@ class RulePlanner:
                 return None, "补铁前未确认可用熔炉，且无法就地合炉", None, goal.id
         if goal.id == "shoot_arrow" and name == "hunt_mob" and args.get("drop") == "arrow":
             card_hit("C-949", "瞄准目标缺弹药，派发骷髅补箭")
+            if state.count("firework_rocket"):
+                card_hit("C-1227", "射箭缺真箭，背包虽有烟花仍派发补箭")
         return inst, f"为目标 {goal.id} 补齐前置材料（{requirement}）", None, goal.id
 
     def _recover_blocked_skill_prereq(

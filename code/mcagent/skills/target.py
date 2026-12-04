@@ -12,8 +12,9 @@ from .base import Skill, failure, rec
 from .camp_access import camp_chests, chest_in_opening_reach, observe_chest_geometry, withdraw_safe
 from .chest_observation import record_opened_chest, save_chest_view
 from .combat_control import world_stamp
+from .combat_materials import AMMO, ARROWS, ROCKET
 from .enchant import _ADJACENT, _craft_plan, _placement_sites, _place_checked, _site_state
-from .encounter import _AMMO, _ARROWS, _completed, _hp_critical, _retreat_clear, verify_shot_lane
+from .encounter import _completed, _hp_critical, _retreat_clear, verify_shot_lane
 from .field import _cell, _observed_block, _standable_cell, move_local, scan_blocks
 from .items import AIR, bare
 from .observations import refresh_inventory
@@ -26,7 +27,8 @@ from .world_memo import memo_for
 
 _ADVANCEMENT = "minecraft:adventure/bullseye"
 _TARGET = "target"
-_CRAFTABLE = {_TARGET, "hay_block", "bow", "arrow"}
+_TARGET_CRAFTS = {_TARGET, "hay_block"}
+_WEAPON_CRAFTS = {"bow", "crossbow", "tripwire_hook", "arrow"}
 _MIN_RANGE = 31  # 判据为 30，留 1 格给触面位置和读数舍入。
 _MAX_RANGE = 38
 _MAX_LANE_HEIGHT_DELTA = 6
@@ -36,24 +38,29 @@ _STRIDE = 5
 _ENABLE_TRAPDOOR_DROP = False
 
 
-def _weapon(state):
-    return "crossbow" if state.count("crossbow") and not state.count("bow") else "bow"
-
-
-def _arrow_kind(state):
-    return next((name for name in _ARROWS if state.count(name)), "arrow")
-
-
 def _crossbow_has_rockets(state, weapon):
-    return weapon == "crossbow" and state.count("firework_rocket") > 0
+    return weapon == "crossbow" and state.count(ROCKET) > 0
 
 
-def _requirements(state, *, target):
-    arrow = _arrow_kind(state)
-    req = {_weapon(state): 1, arrow: 1}
-    if target:
-        req[_TARGET] = 1
-    return req
+def _shooting_plan(state):
+    arrow = next((name for name in ARROWS if state.count(name)), "arrow")
+    rockets = _crossbow_has_rockets(state, "crossbow")
+    if state.count("bow"):
+        weapons = ("bow",)
+    elif not rockets and state.count("crossbow"):
+        weapons = ("crossbow",)
+    else:
+        weapons = ("bow",) if rockets else ("bow", "crossbow")
+    for weapon in weapons:
+        plan = _craft_plan(state, {weapon: 1, arrow: 1}, _WEAPON_CRAFTS, prepare_wood=True)
+        if not plan.missing:
+            return weapon, plan
+    return None
+
+
+def _target_plan(state):
+    # 靶材与弓弩、箭矢的物料独立；只有找不到现成射道时才消耗靶材。
+    return _craft_plan(state, {_TARGET: 1}, _TARGET_CRAFTS)
 
 
 def _stored_targets(state, status, memo):
@@ -91,11 +98,22 @@ def _reusable_target(state, status, memo):
     ))
 
 
-def bullseye_target_ready(state, status, memo) -> bool:
-    if state.count(_TARGET):
-        return True
-    return (not _craft_plan(state, {_TARGET: 1}, _CRAFTABLE).missing
-            or _reusable_target(state, status, memo))
+def bullseye_kit_ready(state, status, memo) -> bool:
+    return (not state.inventory_dirty and _shooting_plan(state) is not None
+            and (state.count(_TARGET) > 0 or not _target_plan(state).missing or _reusable_target(state, status, memo)))
+
+
+def _missing_weapon(state):
+    if state.count("crossbow") and state.count(ROCKET):
+        return "无法确认弓弩和箭矢的唯一扣减，请移除弩的烟花或备弓"
+    return "缺可用弓弩和箭矢，或缺制作它们的材料"
+
+
+def _missing_target(state):
+    if not _reusable_target(state, state.snapshot(), memo_for(state)):
+        card_hit("C-979", "无靶材且附近无已知标靶，提前拦截靶心技能")
+        return "缺标靶或其合成材料（红石和干草块/小麦），附近也没有已知标靶"
+    return ""
 
 
 def _withdraw_target(ex, state):
@@ -308,8 +326,8 @@ def _shoot_center(ex, state, pos, weapon):
             raise Replan("标靶射位缺少本次使用的弓弩")
         if _crossbow_has_rockets(state, weapon):
             raise Replan("弩同时有烟花，不能确保发射箭矢")
-        ammo = {name: state.count(name) for name in _AMMO}
-        kinds = sum(ammo[name] > 0 for name in _ARROWS)
+        ammo = {name: state.count(name) for name in AMMO}
+        kinds = sum(ammo[name] > 0 for name in ARROWS)
         if not kinds:
             break
         lane = verify_shot_lane(ex, state, aim, retreat_pos=retreat,
@@ -330,8 +348,8 @@ def _shoot_center(ex, state, pos, weapon):
         time.sleep(1.5)
         refresh_inventory(ex, state)
         debit = {name: count - state.count(name) for name, count in ammo.items() if count != state.count(name)}
-        spent = sum(debit.get(name, 0) for name in _ARROWS)
-        if spent not in (0, 1) or debit.get("firework_rocket", 0) > 0:
+        spent = sum(debit.get(name, 0) for name in ARROWS)
+        if spent not in (0, 1) or debit.get(ROCKET, 0) > 0:
             raise Replan("标靶射击实扣与所声明的单箭物资不一致")
         if kinds > 1:
             card_hit("C-614", "混合箭矢仍可射标靶，按总箭量对账")
@@ -356,26 +374,23 @@ class HitBullseye(Skill):
 
     @classmethod
     def blocked(cls, state):
-        if _crossbow_has_rockets(state, _weapon(state)):
-            return "无法确认弓弩和箭矢的唯一扣减，请移除弩的烟花"
-        if not _craft_plan(state, _requirements(state, target=True), _CRAFTABLE).missing:
-            return ""
-        if _craft_plan(state, _requirements(state, target=False), _CRAFTABLE).missing:
-            return "缺可用弓弩和箭矢，或缺制作它们的材料"
-        if not _reusable_target(state, state.snapshot(), memo_for(state)):
-            card_hit("C-979", "无靶材且附近无已知标靶，提前拦截靶心技能")
-            return "缺标靶或其合成材料（红石和干草块/小麦），附近也没有已知标靶"
-        return ""
+        if _shooting_plan(state) is None:
+            return _missing_weapon(state)
+        return _missing_target(state) if _target_plan(state).missing else ""
 
     @classmethod
     def material_plan(cls, args, state) -> tuple[tuple[str, int, str], ...]:
-        if cls.blocked(state):
+        kit = _shooting_plan(state)
+        if kit is None:
             return ()
-        ready = _craft_plan(state, _requirements(state, target=False), _CRAFTABLE)
-        fallback = _craft_plan(state, _requirements(state, target=True), _CRAFTABLE)
-        used = ready if fallback.missing else fallback
-        return tuple((item, count, "borrow" if item in ("bow", "crossbow") else mode)
-                     for item, count, mode in used.consumed)
+        weapon, shooting = kit
+        target = _target_plan(state)
+        materials = shooting.consumed
+        if not target.missing:
+            materials += target.consumed
+        elif not _reusable_target(state, state.snapshot(), memo_for(state)):
+            return ()
+        return tuple((item, count, "borrow" if item == weapon else mode) for item, count, mode in materials)
 
     def run(self, ex, state):
         if _completed(ex, _ADVANCEMENT):
@@ -384,17 +399,24 @@ class HitBullseye(Skill):
             raise Replan("活板门落箭路线待实测，当前仅实现直接射击")
         state.invalidate_inventory()
         state.refresh_inventory(ex.client)
-        if reason := self.blocked(state):
-            raise Replan(reason)
-        weapon = _weapon(state)
-        plan = _craft_plan(state, _requirements(state, target=True), _CRAFTABLE)
-        if plan.missing and (yield from _withdraw_target(ex, state)):
-            plan = _craft_plan(state, _requirements(state, target=True), _CRAFTABLE)
-        pos, route, place = _prepare_lane(ex, state, allow_place=not plan.missing)
-        if not place:
-            plan = _craft_plan(state, _requirements(state, target=False), _CRAFTABLE)
-        yield from plan.run(ex, state)
-        if plan.steps:
+        kit = _shooting_plan(state)
+        if kit is None:
+            raise Replan(_missing_weapon(state))
+        weapon, shooting = kit
+        target = _target_plan(state)
+        if target.missing:
+            if reason := _missing_target(state):
+                raise Replan(reason)
+            if (yield from _withdraw_target(ex, state)):
+                target = _target_plan(state)
+        pos, route, place = _prepare_lane(ex, state, allow_place=not target.missing)
+        yield from shooting.run(ex, state)
+        if (any(item in ("stick", "crossbow") for item, _ in shooting.steps)
+                or (state.count("crossbow") and state.count(ROCKET) and ("bow", 1) in shooting.steps)):
+            card_hit("C-1227", "按完整靶心配方就地补木、合弩或改用新合的弓")
+        if place:
+            yield from target.run(ex, state)
+        if shooting.steps or (place and target.steps):
             pos, route, place = _prepare_lane(ex, state, allow_place=bool(state.count(_TARGET)))
         if place:
             yield from _place_checked(ex, state, _TARGET, pos)

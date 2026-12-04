@@ -26,6 +26,7 @@ from ..skills import escape, nav, nav_control
 from ..skills.batch_dig import DIG_TARGET_ERRORS, FAST_DIG_REACH, _STONE_DROPS, batch_dig_and_collect
 from ..skills.base import REQUIRED, Param, Skill, failure, rec
 from ..skills.camp_plan import empty_slot_count, full_without_pickup_stack
+from ..skills.combat_materials import arrow_craft_blocker, arrow_craft_plan, prepare_arrows
 from ..skills.copper_mining import COPPER_DIG_BUDGET, COPPER_ORE_FAMILY, collect_bonus_copper
 from ..skills.declutter import DropUnconfirmed, drop_junk_in_place
 from ..skills.field import _drop_name, collect_drops, settle_local_status
@@ -4507,9 +4508,9 @@ class CraftGear(Skill):
     params = {
         "item": Param(
             str,
-            "stick 限不足两根且有2木板/2竹子（原木可拆）；石镐缺棍缺木先 gather_wood",
+            "stick 限不足两根且有2木板/2竹子（原木可拆）；石镐缺棍缺木先 gather_wood；arrow 限缺箭且有一批原料",
             choices=("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "stone_axe", "stone_sword", "furnace", "stick",
-                     "crafting_table"),
+                     "crafting_table", "arrow"),
             default="wooden_pickaxe",
         ),
     }
@@ -4600,6 +4601,8 @@ class CraftGear(Skill):
 
     @classmethod
     def _item_blocker(cls, state: "State", target: str) -> str:
+        if target == "arrow":
+            return arrow_craft_blocker(state)
         if target == "iron_pickaxe":
             if not permits_iron_pick_replacement(state):
                 return cls._OWNED_REASON
@@ -4637,6 +4640,9 @@ class CraftGear(Skill):
 
     @classmethod
     def material_plan(cls, args: dict, state: "State") -> tuple[tuple[str, int, str], ...]:
+        if args["item"] == "arrow":
+            plan = arrow_craft_plan(state)
+            return plan[1] if plan is not None else ()
         if args["item"] != "iron_pickaxe":
             return ()
         plan = (("iron_ingot", IRON_PICK_INGOTS, "consume"),)
@@ -4646,6 +4652,9 @@ class CraftGear(Skill):
         return plan
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
+        if self.args["item"] == "arrow":
+            yield from prepare_arrows(ex, state)
+            return
         if self._mining_pick_restock:
             pick = self.args["item"]
             craft = try_craft_spare_iron_pick if pick == "iron_pickaxe" else try_craft_spare_stone_pick

@@ -20,7 +20,7 @@ from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.combat import _HUNT_DISTANCE
-from ..skills.combat_materials import AMMO, craftable_arrow_ready, crossbow_shot_ready, crossbow_wood_ready
+from ..skills.combat_materials import AMMO, ARROWS, craftable_arrow_ready, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, DIAMOND_MAX_ATTEMPT_S, _already_has_gear, diamond_mining_supplied
 from ..skills.enchant import known_enchanting_table
@@ -54,7 +54,7 @@ from ..skills.survival_food import cooked_food_count, inventory_food_restore, wo
 from ..skills.surface_return import is_underground
 from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, fishing_bucket_ready
 from ..skills.t3_biomes import SpyglassObserve
-from ..skills.target import bullseye_target_ready
+from ..skills.target import bullseye_kit_ready
 from ..skills.village_run import village_escort_ready, village_plan_ready, village_run_anchor
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
@@ -371,7 +371,7 @@ _STRING_GOAL_STOCK = {
     "fishy_business": _FISHING_STOCK[0], "shoot_arrow": _BOW_STOCK[0],
     "ol_betsy": _CROSSBOW_STOCK[0], "whos_the_pillager_now": _CROSSBOW_STOCK[0],
 }
-_ARROW_STOCK = ("arrow|spectral_arrow|tipped_arrow>=1", "hunt_mob",
+_ARROW_STOCK = (f"{'|'.join(ARROWS)}>=1", "hunt_mob",
                 (("target", "skeleton"), ("drop", "arrow"), ("count", 1)))
 
 
@@ -730,7 +730,8 @@ GOALS: tuple[GoalSpec, ...] = (
         gather_when_blocked=True,
         gather_fallbacks=(
             _BOW_STOCK,
-            (f"{'|'.join(AMMO)}>=1", _ARROW_STOCK[1], _ARROW_STOCK[2]),
+            (_ARROW_STOCK[0], "craft_gear", (("item", "arrow"),)),
+            _ARROW_STOCK,
             *_stick_fallbacks(3, ranged_weapon_ok=True),
         ),
         budget_s=150.0,
@@ -3178,7 +3179,7 @@ def effective_goal_cost(
     funded = state is not None and _craft_materials_ready(goal, state)
     estimate = goal.est_cost_s
     if goal.id == "bullseye":
-        if state is None or state.inventory_dirty or not bullseye_target_ready(state, state.snapshot(), memo_for(state)):
+        if state is None or not bullseye_kit_ready(state, state.snapshot(), memo_for(state)):
             # A previous shot doesn't estimate the time to source missing materials.
             return goal.est_cost_without_items_s or estimate
     elif not funded and goal.est_cost_without_items_s is not None:
@@ -3202,7 +3203,7 @@ def effective_goal_cost(
         cost = max(cost, estimate)
         card_hit("C-760", "弩射尚未备妥，采用至少 150 秒的备料成本")
     if goal.id == "bullseye" and using_estimate:
-        card_hit("C-812", "标靶可直接使用或合成，使用已备料成本")
+        card_hit("C-812", "标靶与弓箭齐备或可就地合成，使用已备料成本")
     return min(cost, 15.0) if funded else cost
 
 

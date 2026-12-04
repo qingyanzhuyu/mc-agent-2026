@@ -32,7 +32,7 @@ from ..skills.t2_overworld import (
     TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, CatchAquaticMob, SniperDuel, _FISH_SPECIES,
     _can_craft_campfire, _can_craft_sticks, _count_logs, _count_planks, _has_campfire, observed_taming_target,
 )
-from ..skills.target import HitBullseye, bullseye_target_ready
+from ..skills.target import bullseye_kit_ready
 from ..skills.t4_quick_exploits import CrafterChain
 from ..skills.voxel_cache import voxel_cache_for
 from .diamond_push import (
@@ -73,12 +73,7 @@ _SNIPER_MAX_HEIGHT_GAP = 8.0
 
 
 def bullseye_opportunity_ready(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
-    return (
-        not state.inventory_dirty
-        and bool(iron_pick_count(state))
-        and not HitBullseye.blocked(state)
-        and bullseye_target_ready(state, status, memo)
-    )
+    return bool(iron_pick_count(state)) and bullseye_kit_ready(state, status, memo)
 
 
 def sniper_opportunity_ready(
