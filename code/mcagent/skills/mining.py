@@ -1040,6 +1040,7 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
 
     The per-cut after_dig guard can still stop before descent with (None, evidence).
     Otherwise return the landing waypoint and the optional after_step observation.
+    Safety preemption records a grounded landing via after_step before interrupting.
     Spare-pick recovery is opt-in; supplied columns must stay open for travel.
     With a target list, only those ores request collection during the cuts.
     before_dig(cell) may yield; only False vetoes with MineStepUnsafe("budget").
@@ -1650,6 +1651,11 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
                 column = _mine_column(ex, pos, max_age_s=MINING_PROBE_MAX_AGE_S)
                 check_column(current, column, "下阶回正后", cleared=True, stage="landed", expected=landing)
                 wait_reason = landing_hazard(state.st)
+    if wait_reason == "preempted":
+        card_hit("C-1007", "下阶落地确认遇安全抢占，交还安全调度而不报落点失败")
+        if after_step is not None and grounded_at(current, landing):
+            after_step(current)
+        raise Replan("interrupted: 探矿阶梯落地期间被安全调度抢占") from ApiError("interrupted")
     if wait_reason is None and grounded_at(current, landing) and not grounded_at(state.st, landing):
         wait_reason = "landing_changed"
     if wait_reason is not None or not grounded_at(current, landing):

@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
+from mcagent.skills.base import failure
 from mcagent.skills.mining import MineStepUnsafe, mine_step
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
@@ -29,6 +30,29 @@ class MineStepRecoveryTests(unittest.TestCase):
 
     def run_step(self, **kwargs):
         return drive(mine_step(self.ex, self.state, self.landing, before_dig=self.allow_cut, **kwargs), self.ex)
+
+    def interrupt_landing(self, *, grounded):
+        landings = []
+
+        def arrive_with_threat(world, *, pos, **_):
+            world.st.update(pos=list(pos), on_ground=grounded)
+            self.state.safety_intent = {"severity": "urgent"}
+            return {"pos": list(pos)}
+
+        self.world.queue("move_to", arrive_with_threat)
+        with self.assertRaisesRegex(Replan, r"^interrupted: 探矿阶梯落地期间被安全调度抢占") as caught:
+            self.run_step(after_step=landings.append)
+
+        self.assertEqual(failure(caught.exception)[0], "interrupted")
+        self.assertEqual(self.ex.acts.count("move_to"), 1)
+        self.assertEqual(self.ex.acts[-1], "move_to")
+        return [(s["pos"], s["on_ground"]) for s in landings]
+
+    def test_urgent_safety_intent_records_grounded_landing_then_interrupts(self):
+        self.assertEqual(self.interrupt_landing(grounded=True), [([1.5, 63.0, 0.5], True)])
+
+    def test_urgent_safety_intent_does_not_record_airborne_landing(self):
+        self.assertEqual(self.interrupt_landing(grounded=False), [])
 
     def test_supported_edge_recenters_before_cutting(self):
         self.world.st["pos"] = [0.5, 64.0, 0.95]
