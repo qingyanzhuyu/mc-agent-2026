@@ -177,8 +177,8 @@ def mine_work_safe(state, st, info):
             and safe_for_night_work(state, st, clear_dist=12.0))
 
 
-def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS, *, retry_exhausted=False):
-    return ((retry_exhausted or not info.get('mining_exhausted')) and mine_work_safe(state, st, info)
+def mine_work_ready(state, st, info, picks=STONE_OR_BETTER_PICKS):
+    return (not info.get('mining_exhausted') and mine_work_safe(state, st, info)
             and state.count(_BUILDING_BLOCK) > 0
             and bool(_picks(state, info['exit_pick_uses'] + 1, picks)))
 
@@ -475,7 +475,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
     allowed = _picks(state, reserve, picks)
 
     def ready(st):
-        return mine_work_ready(state, st, info, picks, retry_exhausted=level_only)
+        return mine_work_ready(state, st, info, picks)
 
     def check_budget():
         if deadline is not None and monotonic() >= deadline:
@@ -654,9 +654,7 @@ def mine_enclosed_branch(ex, state, info, *, ores, picks, deadline=None, level_o
             and len(info['mine_cells']) == size_before):
         mined = yield from mine_branch()  # A blocked stair can still leave horizontal work.
     progress = mined or len(info['mine_cells']) > size_before or len(info['breach_plugs']) > repairs_before
-    if progress and info.pop('mining_exhausted', False):
-        state.set_sealed_shelter(info)
-    elif not progress and not level_only:
+    if not progress and not level_only:
         info['mining_exhausted'] = True
         state.set_sealed_shelter(info)
     return bool(progress)

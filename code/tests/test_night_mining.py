@@ -62,6 +62,52 @@ class NightMiningTests(unittest.TestCase):
         self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in info['exit_plan']['seal_cells']))
         self.assertTrue(all(p[1] == world.y for p in info['mine_cells']))
 
+    def enclosed_dead_end(self):
+        world, ex, state, rules = self.session(
+            'crafters_crafting_crafters', 'use_lodestone', 'shiny_gear', tick=16000, y=12,
+        )
+        for y in (world.y, world.y + 1):
+            world.blocks[1, y, 0] = 'stone'  # Only the rear needs sealing on entry.
+        self.seal(rules, ex, state)
+        info = state.get_sealed_shelter()
+        plugs = tuple((x, y, z) for x, z in ((0, -1), (0, 1), (1, 0))
+                      for y in (world.y, world.y + 1))
+        world.blocks.update(dict.fromkeys(plugs, 'cobblestone'))
+        info['breach_plugs'] = plugs
+        state.set_sealed_shelter(info)
+        return ex, state, rules
+
+    def test_sealed_dead_end_blocks_all_branch_requests_after_first_attempt(self):
+        ex, state, rules = self.enclosed_dead_end()
+        requests = [make('night_mine_branch', {'item': item})
+                    for item in ('redstone', 'raw_iron', 'prospect')]
+        for request in requests:
+            self.assertTrue(request.can_start(state))
+        choice = rules._choose_mine_supply(state, state.get_sealed_shelter())
+        self.assertEqual(choice.skill.args['item'], 'redstone')
+
+        before = len(ex.acts)
+        with self.assertRaises(EnvBlocked) as missing:
+            drive(choice.skill, ex, state)
+        self.assertEqual(len(ex.acts), before)
+        self.assertEqual(missing.exception.missing_predicate, 'nearby_branch_ore')
+        self.assertTrue(state.get_sealed_shelter()['mining_exhausted'])
+        rules.record_environment_block(choice.skill, missing.exception, state)
+
+        for request in requests:
+            with self.subTest(item=request.args['item']):
+                self.assertIs(rules.environment_block(request.cooldown_key(state)), missing.exception)
+                self.assertFalse(request.can_start(state))
+        self.assertIsNone(rules._choose_mine_supply(state, state.get_sealed_shelter()))
+
+    def test_prior_diamond_exhaustion_prevents_first_branch_dispatch(self):
+        ex, state, rules = self.enclosed_dead_end()
+        diamond = make('mine_diamond', {'count': 5})
+        self.assertTrue(diamond.can_start(state))
+        drive(diamond, ex, state)
+        self.assertTrue(state.get_sealed_shelter()['mining_exhausted'])
+        self.assertIsNone(rules._choose_mine_supply(state, state.get_sealed_shelter()))
+
     def test_elapsed_branch_budget_prevents_further_cuts(self):
         world, ex, state, rules = self.session()
         self.seal(rules, ex, state)

@@ -79,7 +79,10 @@ def _supplies_ready(state, st, info, drops, picks):
         return False
     if info is st:
         return bool(_picks(state, 4, picks))
-    return mine_work_ready(state, st, info, picks, retry_exhausted=True)
+    if info.get('mining_exhausted'):
+        card_hit('C-1130', '封口矿段已确认耗尽，跳过支道派发')
+        return False
+    return mine_work_ready(state, st, info, picks)
 
 
 @register
@@ -99,8 +102,9 @@ class NightMineBranch(Skill):
     def failure_scope(cls, goal, state):
         st = state.st
         if goal.startswith(f'{cls.name}:') and '@' not in goal and (pos := st.get('pos')):
-            # Daytime work has one stance cooldown; sealed excavation keeps its per-item scope.
-            key = f'{cls.name}:day_ore' if _source(state, st) is st else goal
+            if (info := _source(state, st)) is None:
+                return goal
+            key = f"{cls.name}:{'day_ore' if info is st else 'sealed'}"
             return f'{key}@{state.world_scope()}:{block_cell(pos)}'
         return goal
 
@@ -178,9 +182,24 @@ class NightMineBranch(Skill):
                 dig_guard=safe_face, skip_ore=lambda cell: not safe_face(cell, ''), max_mine=4,
             )
         else:
+            origin = block_cell(st['pos'])
+            actions_before = ex.n_actions
             changed = yield from mine_enclosed_branch(
                 ex, state, info, ores=ores, picks=picks, deadline=deadline, level_only=True,
             )
+            # A batch that moved or cut may have stopped for a transient reason.
+            if (not changed and ex.n_actions == actions_before
+                    and state.world_scope() == info['scope'] and state.is_in_sealed_shelter()
+                    and block_cell(state.pos) == origin):
+                info['mining_exhausted'] = True
+                state.set_sealed_shelter(info)
+                card_hit('C-1130', '封口内原地无可开支道，按脚格共享挂起所有矿种')
+                raise EnvBlocked(
+                    '封口矿段原地无所需矿面或可安全开挖的同层支道',
+                    missing_predicate=NEARBY_BRANCH_ORE,
+                    searched_volume='当前封口脚格的同层支道与半径 5 格内的矿面',
+                    wake_on='cell_or_inventory_changed',
+                )
         state.refresh_inventory(ex.client)
         if not changed or (item != 'prospect' and state.count(item) <= before):
             # Cool the actual end stance, without transferring a daytime block to sealed work.
