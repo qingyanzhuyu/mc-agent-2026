@@ -1,0 +1,238 @@
+"""Post-diamond landmark trips through the live strategic menu and rule dispatch."""
+import unittest
+from dataclasses import replace
+
+from mcagent.loop import CampaignPlanner, reset_world_memo
+from mcagent.loop.engine import LoopConfig, MainLoop
+from mcagent.loop.goals import GOAL_MAP
+from mcagent.planner.objective import resolve_objective
+from mcagent.runtime import State
+from mcagent.skills import base as skill_base
+from mcagent.skills.base import rec
+from mcagent.skills.nether import MineObsidian
+from mcagent.skills.t2_overworld import HarvestHoneyAndWax
+from mcagent.skills.testing import CountingExecutor, drive
+from mcagent.skills.world_memo import memo_for
+from test_deep_dark import MiningWorld, Y
+from test_loop_soak import RichGridWorld
+
+
+HONEY = "safely_harvest_honey"
+OBSIDIAN = "form_obsidian"
+ARMOR = "full_diamond_armor"
+DIAMOND = "minecraft:story/mine_diamond"
+
+
+class SideQuestTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+        skill_base._COOLDOWN.clear()
+        self.addCleanup(skill_base._COOLDOWN.clear)
+        self.now = 100.0
+        self.state = State()
+        self.state.set_status(dict(ready=True, alive=True, dimension="overworld", pos=[0.5, 64, 0.5],
+                                   health=20, food=20, armor_points=9, on_ground=True, is_day=True))
+        self.stock(diamond_pickaxe=1, diamond=8)
+        self.advs = {DIAMOND, "minecraft:story/iron_tools", "minecraft:story/smelt_iron",
+                     "minecraft:story/shiny_gear"}
+        memo = memo_for(self.state)
+        memo.record_landmark("bee_nest", (120, 64, 0))
+        memo.record_seen("obsidian", "obsidian", (8, 64, 0))
+
+    def stock(self, **items):
+        inventory = dict(iron_pickaxe=1, glass_bottle=1, campfire=1, water_bucket=1, shield=1,
+                         cooked_beef=12, crafting_table=1, oak_log=8, stick=16)
+        self.state.set_inventory({
+            "items": [{"name": k, "count": v} for k, v in (inventory | items).items() if v],
+            "armor": {"feet": {"name": "diamond_boots", "count": 1}},
+        })
+
+    def planner(self, *goals, match_seconds=0):
+        ledger = tuple(GOAL_MAP[g] if isinstance(g, str) else g for g in goals)
+        planner = CampaignPlanner(ledger=ledger, max_seconds=match_seconds, clock=lambda: self.now)
+        planner.rules.completed_advancements.update(self.advs)
+        return planner
+
+    def cool_obsidian(self, planner):
+        for key in planner.rules._goal_cooldown_keys(OBSIDIAN, self.state):
+            skill_base._COOLDOWN[key] = float("inf")
+
+    def test_far_honey_enters_menu_and_is_dispatched_while_obsidian_cools(self):
+        planner = self.planner(OBSIDIAN, HONEY)
+        self.cool_obsidian(planner)
+        menu = planner._strategy.build_context(self.state).eligible_goals
+        honey, = (c for c in menu if c.goal_id == HONEY)
+        self.assertAlmostEqual(honey.marginal_roi, 15 * 0.75 / (140 + 120 / 4), places=6)
+        decision = planner.select(self.state, [])
+        self.assertEqual(decision.objective.goal_id, HONEY)
+        self.assertEqual(decision.skill.name, "harvest_honey_wax")
+        self.assertEqual(decision.objective.budget_s, GOAL_MAP[HONEY].budget_s)
+
+    def test_faster_core_step_keeps_honey_out_of_menu_and_model_choice(self):
+        planner = self.planner(OBSIDIAN, HONEY)
+        self.assertNotIn(HONEY, {c.goal_id for c in planner._strategy.build_context(self.state).eligible_goals})
+        self.assertEqual(planner.rule_objective(self.state).goal_id, OBSIDIAN)
+        choice, _ = resolve_objective({"goal_id": HONEY}, self.state, ledger=planner.rules.ledger,
+                                      completed_advs=self.advs)
+        self.assertIsNone(choice)
+
+    def test_two_failures_cool_trip_even_after_moving_then_allow_retry(self):
+        planner = self.planner(OBSIDIAN, HONEY)
+        self.cool_obsidian(planner)
+        for _ in range(2):
+            decision = planner.select(self.state, [])
+            self.assertEqual(decision.skill.name, "harvest_honey_wax")
+            planner.record_skill_outcome(decision.skill.name, ok=False, elapsed_s=2)
+        skill_base._COOLDOWN.clear()
+        self.assertEqual(planner.select(self.state, []).objective.goal_id, OBSIDIAN)
+        self.cool_obsidian(planner)
+        self.state.set_status({**self.state.st, "pos": [70.5, 64, 0.5]})
+        self.now += 1799
+        self.assertIsNone(planner.rule_objective(self.state))
+        self.now += 1
+        self.assertEqual(planner.rule_objective(self.state).goal_id, HONEY)
+
+    def test_remaining_match_time_filters_long_trips(self):
+        long_honey = replace(GOAL_MAP[HONEY], est_cost_s=580.0, budget_s=600.0)
+        snow = "walk_on_powder_snow_with_leather_boots"
+        self.stock(diamond_pickaxe=1, diamond=8, leather_boots=1)
+        memo_for(self.state).record_landmark("powder_snow", (100, 64, 0))
+        planner = self.planner(long_honey, snow, match_seconds=7200)
+        self.now += 4800
+        ids = {c.goal_id for c in planner._strategy.build_context(self.state).eligible_goals}
+        self.assertEqual(ids, {snow})
+        self.assertEqual(planner.rule_objective(self.state).goal_id, snow)
+
+    def test_positive_side_quest_beats_funded_zero_score_armor(self):
+        self.stock(diamond_pickaxe=1, diamond=8, netherite_upgrade_smithing_template=1)
+        planner = self.planner(ARMOR, HONEY)
+        self.assertEqual(planner.select(self.state, []).skill.name, "harvest_honey_wax")
+
+    def test_pre_diamond_keeps_near_field_gate(self):
+        self.advs.difference_update({DIAMOND, "minecraft:story/shiny_gear"})
+        self.stock()
+        planner = self.planner(HONEY)
+        self.assertIsNone(planner.rule_objective(self.state))
+        memo_for(self.state).record_landmark("bee_nest", (16, 64, 0))
+        self.assertEqual(planner.rule_objective(self.state).goal_id, HONEY)
+
+    def test_timeout_uses_wall_clock_and_faster_core_resumes_without_cooling_side(self):
+        planner = self.planner(OBSIDIAN, HONEY)
+        self.cool_obsidian(planner)
+        self.assertEqual(planner.select(self.state, []).objective.goal_id, HONEY)
+        skill_base._COOLDOWN.clear()
+        self.now += 5
+        self.assertEqual(planner.select(self.state, []).objective.goal_id, OBSIDIAN)
+        self.cool_obsidian(planner)
+        planner.set_objective(None)
+        trip = planner.select(self.state, []).objective
+        self.assertEqual(trip.goal_id, HONEY)
+        self.now += trip.budget_s
+        self.assertIsNone(planner.select(self.state, []).objective)
+        self.assertIsNone(planner.rule_objective(self.state))
+
+    def test_admission_margin_does_not_recall_unchanged_core(self):
+        core = replace(GOAL_MAP[OBSIDIAN], est_cost_s=205.0)
+        planner = self.planner(core, HONEY)
+        self.assertEqual(planner.select(self.state, []).objective.goal_id, HONEY)
+        self.now += 5
+        self.assertEqual(planner.select(self.state, []).objective.goal_id, HONEY)
+
+    def test_sealed_mine_at_night_dispatches_local_deep_dark_not_surface_honey(self):
+        gid = "avoid_vibration"
+        self.state.set_status({**self.state.st, "pos": [0.5, -40, 0.5], "is_day": False, "time_of_day": 18000})
+        self.state.set_sealed_shelter({
+            "pos": (0, -40, 0), "kind": "mine", "cap": (0, -38, 0),
+            "scope": self.state.world_scope(), "mine_cells": ((0, -40, 0),),
+        })
+        memo = memo_for(self.state)
+        memo.set_mine_shaft((0, 64, 0), lowest_pos=(0, -40, 0))
+        memo.record_landmark("deep_dark", (8, -40, 0))
+        planner = self.planner(HONEY, gid)
+        decision = planner.select(self.state, [])
+        self.assertEqual(decision.objective.goal_id, gid)
+        self.assertEqual(decision.skill.name, "biome_quick_action")
+        self.assertEqual(decision.skill.args["action"], gid)
+
+    def test_existing_core_objective_yields_when_its_step_enters_cooldown(self):
+        planner = self.planner(OBSIDIAN, HONEY)
+        self.assertEqual(planner.select(self.state, []).objective.goal_id, OBSIDIAN)
+        self.cool_obsidian(planner)
+        self.now += 5
+        decision = planner.select(self.state, [])
+        self.assertEqual(decision.objective.goal_id, HONEY)
+        self.assertEqual(decision.skill.name, "harvest_honey_wax")
+
+    def test_covered_deep_dark_skill_retraces_without_breaking_plugs(self):
+        cap = (0, Y + 2, 0)
+        world = MiningWorld(blocks={(6, Y, 0): "sculk_sensor", cap: "cobblestone"})
+        world.st.update(dimension="overworld", is_day=False, time_of_day=18000)
+        ex, state = world.session()
+        state.completed_advancements.add(DIAMOND)
+        state.set_sealed_shelter({
+            "pos": (0, Y, 0), "kind": "mine", "cap": cap, "scope": state.world_scope(),
+            "mine_cells": ((0, Y, 0),),
+        })
+        memo_for(state).record_landmark("deep_dark", (6, Y, 0))
+        decision = self.planner("avoid_vibration").select(state, [])
+        drive(decision.skill, ex, state)
+        self.assertEqual(state.pos, [0.5, Y, 0.5])
+        self.assertEqual(world.blocks[cap], "cobblestone")
+        self.assertTrue(any(pos[0] > 0.5 and sneaking for pos, sneaking in world.moves))
+
+    def test_known_geode_allows_local_spyglass_prep_in_sealed_mine(self):
+        self.stock(copper_ingot=2, diamond_pickaxe=1)
+        self.state.set_status({**self.state.st, "pos": [0.5, 32, 0.5], "is_day": False, "time_of_day": 18000})
+        self.state.set_sealed_shelter({
+            "pos": (0, 32, 0), "kind": "mine", "cap": (0, 34, 0),
+            "scope": self.state.world_scope(), "mine_cells": ((0, 32, 0),),
+        })
+        memo_for(self.state).record_landmark("amethyst_geode", (10, 28, 0))
+        decision = self.planner("prep_spyglass").select(self.state, [])
+        self.assertEqual(decision.skill.name, "spyglass_observe")
+        self.assertEqual(decision.objective.goal_id, "prep_spyglass")
+
+    def test_stalled_scoring_prefers_one_daylight_survey_before_armor(self):
+        planner = self.planner(OBSIDIAN, ARMOR)
+        self.cool_obsidian(planner)
+        survey = planner.select(self.state, [])
+        self.assertEqual(survey.skill.name, "survey_island")
+        self.assertEqual((survey.skill.args["sectors"], survey.skill.args["radius"]), (4, 64))
+        self.assertEqual(planner.select(self.state, []).skill.args["item"], "diamond_chestplate")
+
+    def test_main_loop_stops_long_side_skill_before_its_next_action(self):
+        outer = self
+        events = []
+
+        class LongHoney(HarvestHoneyAndWax):
+            def run(self, ex, state):
+                try:
+                    receipt = ex.move_to(pos=[1.5, 64, 0.5], rng=0)
+                    outer.now += GOAL_MAP[HONEY].budget_s
+                    yield rec("move_to", receipt)
+                    events.append("second side action")
+                    yield rec("move_to", ex.move_to(pos=[2.5, 64, 0.5], rng=0))
+                finally:
+                    events.append("aborted")
+                    skill_base._COOLDOWN.clear()
+
+        class CoreStep(MineObsidian):
+            def run(self, ex, state):
+                events.append("resumed core")
+                yield rec("move_to", ex.move_to(pos=[3.5, 64, 0.5], rng=0))
+
+        world = RichGridWorld(items={item["name"]: item["count"] for item in self.state.inventory["items"]},
+                              blocks={(x, 63, 0): "stone" for x in range(10)})
+        world.st.update(self.state.st)
+        world.completed_advancements[:] = list(self.advs)
+        planner = self.planner(OBSIDIAN, HONEY)
+        planner.registry = planner.rules.registry = {LongHoney.name: LongHoney, CoreStep.name: CoreStep}
+        self.cool_obsidian(planner)
+        loop = MainLoop(world, self.state, CountingExecutor(world, self.state), planner,
+                        config=LoopConfig(max_steps=2, max_seconds=2, enable_monitor=False, idle_sleep_s=0),
+                        clock=lambda: self.now, log=lambda *_: None)
+        loop.run()
+        self.assertEqual(events, ["aborted", "resumed core"])
+        self.assertEqual(planner.current_objective.goal_id, OBSIDIAN)
+        self.assertEqual(planner.recent_objectives[-1].outcome, "budget_exceeded")

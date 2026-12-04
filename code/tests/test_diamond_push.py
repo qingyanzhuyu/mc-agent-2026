@@ -283,11 +283,8 @@ class DiamondPushTests(unittest.TestCase):
                 planner.rules.completed_advancements.update(completed)
 
                 decision = planner.select(state, [])
-                if template:
-                    self.assertEqual((decision.skill.name, decision.skill.args), ("mine_diamond", {"count": 8}))
-                else:
-                    self.assertEqual(decision.objective.goal_id, "trade")
-                    self.assertEqual(decision.idle_wake_on, "day", decision.reason)
+                self.assertEqual(decision.objective.goal_id, "trade")
+                self.assertEqual(decision.idle_wake_on, "day", decision.reason)
 
     def test_core_upgrade_leaves_diamonds_for_scoring_unless_template_is_held(self):
         completed = {"minecraft:story/shiny_gear"}

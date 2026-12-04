@@ -36,6 +36,7 @@ from ..skills.voxel_cache import voxel_cache_for
 from .diamond_push import (
     HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, NATURAL_OPPORTUNITY_GOALS, READY_SCORE_OPPORTUNITY_GOALS, _surface_blocked,
     hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
+    diamond_milestone_reached, side_landmark_travel,
 )
 from .goal_environment import record_goal_env_failure
 
@@ -354,6 +355,11 @@ def local_opportunity_reason(
     record_env_miss: bool = False,
 ) -> str:
     if goal.id in HIVE_GOALS and not _has_hive_opportunity(goal, state, status, memo):
+        if (diamond_milestone_reached(state, completed_advs)
+                and status.get("alive") is not False and state.world_scope()[0] == "overworld"
+                and side_landmark_travel(goal, state, status, memo) is not None):
+            card_hit("C-1082", f"{goal.id} 按记忆蜂巢展开长距离导航")
+            return ""
         card_hit("C-387", f"{goal.id} 缺少近场可达蜂巢，暂不派发")
         return "未观测到可用蜂巢（距离、高差、不可达冷却或身处地下矿道/封口洞）"
     if goal.id == "lava_bucket" and goal.skill == FillLavaBucket.name:

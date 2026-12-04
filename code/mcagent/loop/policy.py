@@ -134,6 +134,7 @@ from .bed_dispatch import (
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, REINFORCE_IRON_ARMOR, SMALL_GOALS,
+    POST_IRON_CORE_GOALS, diamond_milestone_reached, underground_side_work,
     deep_descent_restock_needed, diamond_departure_supply,
     diamond_push_ready, diamond_survival_ready, iron_armor_earned, iron_armor_upgrade, is_protection_upgrade,
     next_core_gear_upgrade,
@@ -305,6 +306,7 @@ class PlanDecision:
     brake_safety_return: bool = False
     brake_relocation: tuple[brake_ledger.Response, brake_ledger.Relocation] | None = None
     filler: bool = False
+    work_budget_s: Optional[float] = None
 
     @property
     def mine_recovery(self) -> bool:
@@ -1262,6 +1264,8 @@ class RulePlanner:
         self.completed_advancements: set[str] = set()
         self.ep_goal_fails: dict[str, int] = {}
         self._side_stopped_meta: dict[str, tuple[float, _ChunkPosition | None]] = {}
+        self._side_trip_holds: dict[str, float] = {}
+        self._strategic_landmark_work = False
         self.ep_goal_elapsed: dict[str, float] = {}
         self._last_selected_goal_id: Optional[str] = None
         self._nether_backup_attempt: tuple[State, tuple[str, int, int]] | None = None
@@ -2978,7 +2982,9 @@ class RulePlanner:
             return PlanDecision(skill, "rule", "夜死重生无甲无镐，优先紧急避险", objective_deferred=True)
         return PlanDecision(None, "idle", "夜死重生等待可用避险条件，不派露天作业", objective_deferred=True)
 
-    def choose_urgent_survival_or_safe_mode(self, state: State) -> Optional[PlanDecision]:
+    def choose_urgent_survival_or_safe_mode(
+        self, state: State, *, defer_mine_work: bool = False,
+    ) -> Optional[PlanDecision]:
         """在一切目标之上的致命抢占脱险、生存补给、`safe_mode` 避险与软安全意图处理。"""
         self._last_selected_goal_id = None
         st = state.snapshot()
@@ -3049,6 +3055,8 @@ class RulePlanner:
                     card_hit("C-285", "夜间中低血且周边安全，先吃食回血")
                 return PlanDecision(eat, "rule", f"生存补给 hp={hp} food={food}")
         if shelter is not None:
+            if mine and defer_mine_work and not state.in_safe_mode and not state.safety_intent:
+                return None  # After food, let strategic work use the covered work slot.
             return self._choose_shelter_work(state, st, shelter)
         if not urgent and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state)):
             if (not any(state.count(s) for s in _SURVIVAL_SWORDS)
@@ -3251,6 +3259,10 @@ class RulePlanner:
         )
 
     def _defer_local_full_diamond_armor(self, state: State) -> bool:
+        if (self._strategic_landmark_work and not self.target_goal
+                and diamond_milestone_reached(state, self.completed_advancements)):
+            card_hit("C-1082", "封口及就地直推不抢派全套钻甲，交给战略排序")
+            return True
         if (self.target_goal or state.world_scope()[0] != "overworld" or not obsidian_pick_ready(state)
                 or not any(goal.id in PORTAL_CHAIN_GOALS and goal.id not in self._hub_suspensions
                            and goal.id not in self._abandoned_goals
@@ -3390,10 +3402,11 @@ class RulePlanner:
         return None
 
     def choose_proactive_survival(
-        self, state: State, *, shelter_fallback: Optional[list[PlanDecision]] = None,
+        self, state: State, *, shelter_fallback: Optional[list[PlanDecision]] = None, prefer_side_work: bool = False,
     ) -> Optional[PlanDecision]:
         postponed: list[PlanDecision] = []
-        choice = self._choose_proactive_survival(state, postponed)
+        choice = (self._choose_proactive_survival(state, postponed, prefer_side_work=True)
+                  if prefer_side_work else self._choose_proactive_survival(state, postponed))
         if not postponed:
             return choice
         shelter = postponed[0]
@@ -3407,13 +3420,17 @@ class RulePlanner:
         )
         return record_shelter_yield(choice)
 
-    def _choose_proactive_survival(self, state: State, postponed: list[PlanDecision]) -> Optional[PlanDecision]:
+    def _choose_proactive_survival(
+        self, state: State, postponed: list[PlanDecision], *, prefer_side_work: bool = False,
+    ) -> Optional[PlanDecision]:
         """Sprint 1.4 主动生存策略层（营地存取、受控捡尸、食物底仓、夜宿跳过、铁盾补齐）。"""
         if not self.target_goal and (bunker := self._choose_nether_landing_bunker(state)) is not None:
             return bunker
 
         st = state.snapshot()
         if (shelter := shelter_at_stance(state, st)) is not None:
+            if prefer_side_work and shelter.get("kind") == MINE_SHELTER:
+                return None
             return self._choose_shelter_work(state, st, shelter)
         night = is_night_shelter_window(st)
         if not night:
@@ -3522,7 +3539,7 @@ class RulePlanner:
             self, state, st, collect_food_first=lease_hp_ok, first_iron=iron_rush,
         )) is not None:
             return bed_work
-        diamond = self._priority_diamond_work(state)
+        diamond = None if prefer_side_work else self._priority_diamond_work(state)
         restore_pick = (
             (pick_goal := self.ledger_map.get("iron_tools")) is not None and pick_goal in self.active_goals
             and iron_pick_restore_needed(state, self.active_goals, self.completed_advancements, memo=memo)
@@ -3678,6 +3695,7 @@ class RulePlanner:
         if (
             diamond is None and day is True and not night and safe_for_night_work(state, st, clear_dist=12)
             and trade_goal in self.active_goals and "trade" not in self._abandoned_goals
+            and not (self._strategic_landmark_work and diamond_milestone_reached(state, self.completed_advancements))
             and not is_goal_achieved(trade_goal, state, self.completed_advancements, memo=memo)
             and not is_goal_stopped_out(trade_goal, self.ep_goal_fails, self.ep_goal_elapsed)
             and (village := village_lead(state, st, memo)) is not None
@@ -3744,7 +3762,9 @@ class RulePlanner:
         elif mine_window and (night_safe or safe_for_night_work(state, st, clear_dist=12.0)):
             if night and diamond is None and _exposed_mine_stance(state):
                 card_hit("C-843", "夜间露天跳过采矿优先分支，交给地表避险")
-            elif (mining := self._choose_night_mining_skill(state, diamond=diamond)) is not None:
+            elif not (prefer_side_work and is_underground(state, recorded_only=True)) and (
+                mining := self._choose_night_mining_skill(state, diamond=diamond)
+            ) is not None:
                 if not (late_dusk_surface and mining.skill is not None
                         and mining.skill.name in (MineStone.name, SmeltIron.name)):
                     return mining
@@ -3808,10 +3828,10 @@ class RulePlanner:
             card_hit("C-305", "安全地表顺路派发未搜刮的近场结构")
             return PlanDecision(loot, "rule", "顺路搜刮村庄或废弃传送门")
 
-        far_village = self._far_village_to_trade(state, st, memo)
+        far_village = not prefer_side_work and self._far_village_to_trade(state, st, memo)
         # 11. 周期勘探沿用同一调度优先级；铁后优先远征，其他情况仍可近场体检。
         if (
-            self.recon_interval_s > 0.0
+            not prefer_side_work and self.recon_interval_s > 0.0
             and dim == "overworld"
             and day is True
             and safe_gt_12
@@ -3869,9 +3889,11 @@ class RulePlanner:
         )
 
     def _choose_proactive_dispatch(
-        self, state: State, *, shelter_fallback: Optional[list[PlanDecision]] = None,
+        self, state: State, *, shelter_fallback: Optional[list[PlanDecision]] = None, prefer_side_work: bool = False,
     ) -> Optional[PlanDecision]:
-        if (choice := self.choose_proactive_survival(state, shelter_fallback=shelter_fallback)) is None:
+        choice = (self.choose_proactive_survival(state, shelter_fallback=shelter_fallback, prefer_side_work=True)
+                  if prefer_side_work else self.choose_proactive_survival(state, shelter_fallback=shelter_fallback))
+        if choice is None:
             return None
         gated = self._gate_surface_dispatch(state, choice)
         # A deferred exit must not let a proactive surface proposal mask local objectives.
@@ -3884,15 +3906,25 @@ class RulePlanner:
         return (self.choose_urgent_survival_or_safe_mode(state) or self._required_surface_return(state)
                 or self._choose_brake_response(state) or self._choose_proactive_dispatch(state))
 
-    def choose_for_objective(self, state: State) -> PlanDecision:
+    def choose_for_objective(self, state: State, *, side_trip: bool = False) -> PlanDecision:
         """战术层入口：先处理生存补给与 `safe_mode`，再针对 `target_goal` 展开下一技能。"""
         self._last_selected_goal_id = None
         self.refresh_environment_blocks(state)
-        urgent = self.choose_survival_or_safe_mode(state)
+        urgent = (self.choose_urgent_survival_or_safe_mode(state, defer_mine_work=True)
+                  or self._required_surface_return(state) or self._choose_brake_response(state)
+                  or self._choose_proactive_dispatch(state, prefer_side_work=True)) if side_trip else (
+                      self.choose_survival_or_safe_mode(state)
+                  )
         if urgent is not None:
             return replace(urgent, objective_deferred=True) if urgent.skill is None else urgent
         inst, reason = self.expand_objective_skill(state, record_env_miss=True)
         if inst is not None:
+            if side_trip and self._last_selected_goal_id and (shelter := shelter_at_stance(state, state.st)) is not None:
+                step = self.ledger_map[self._last_selected_goal_id]
+                if not underground_side_work(self.ledger_map[self.target_goal], step, state, state.st, memo_for(state)):
+                    self._last_selected_goal_id = None
+                    return replace(self._choose_shelter_work(state, state.st, shelter), objective_deferred=True)
+                card_hit("C-1082", f"封口矿道工作位派发地下支线步骤 {step.id}")
             if inst.name == ReturnToOverworld.name:
                 card_hit("C-609", "主世界战役目标先执行返门，保留原目标")
             if (inst.name == "mine_diamond"
@@ -3951,6 +3983,7 @@ class RulePlanner:
         tactical._environment_blocks = self._environment_blocks
         tactical._night_furnace_failures = self._night_furnace_failures
         tactical._abandoned_goals = self._abandoned_goals
+        tactical._side_trip_holds = self._side_trip_holds
         tactical._hub_suspensions = self._hub_suspensions
         tactical._hub_restart_counts = self._hub_restart_counts
         tactical._on_goal_unavailable = self._on_goal_unavailable
@@ -3987,10 +4020,13 @@ class RulePlanner:
             excluded = campaign_tier_exclusions(state, self.ledger_map, self.completed_advancements)
             if excluded:
                 active_goals = tuple(g for g in active_goals if g.id not in excluded)
+        strategic_landmarks = self._strategic_landmark_work and not self.target_goal and diamond_milestone_reached(
+            state, self.completed_advancements,
+        )
         held_hubs = set(self._hub_suspensions)
         if ignore_mainline_suspensions:
             held_hubs.difference_update(CORE_MAINLINE_GOALS)
-        suspended = self._abandoned_goals | held_hubs
+        suspended = self._abandoned_goals | held_hubs | self._side_trip_holds.keys()
         if self._environment_blocks:
             checked = {g.id for g in active_goals}
             checked.update(pid for g in active_goals if g.requires_landmarks for pid in g.prereq_goals)
@@ -3999,10 +4035,15 @@ class RulePlanner:
                 if (goal := self.ledger_map.get(gid)) is not None and self._block_for_goal(goal, state)
             )
         chain_available = None
-        if opportunity_reasons is not None:
+        if opportunity_reasons is not None or strategic_landmarks:
             status, memo = state.snapshot(), memo_for(state)
 
             def chain_available(chain):
+                root = chain[-1]
+                if strategic_landmarks and root.score > 0 and root.requires_landmarks and root.id not in POST_IRON_CORE_GOALS:
+                    return False  # The strategic menu owns these trips and their budgets.
+                if opportunity_reasons is None:
+                    return True
                 if miss := chain_opportunity_reason(
                     chain, state, status, memo, completed_advs=self.completed_advancements,
                     record_env_miss=record_env_miss,
@@ -5474,6 +5515,9 @@ class CampaignPlanner:
         self._last_selected_goal_id: Optional[str] = None
         self._strategy: StrategyOrchestrator = StrategyOrchestrator(self, clock=self._clock)
         self.rules._campaign_copper_targets = lambda: (obj.goal_id,) if (obj := self.current_objective) else ()
+        self.rules._strategic_landmark_work = mode == "campaign" and not target_goal and (
+            resolved_strategy == "llm" or (resolved_strategy == "rule" and not self.use_llm)
+        )
 
     @property
     def scheduler(self) -> Optional[DecisionScheduler]: return self._strategy.scheduler
@@ -5592,6 +5636,9 @@ class CampaignPlanner:
         self, skill: Skill, error: EnvBlocked, state: State, *, elapsed_s: Optional[float] = None,
     ) -> None:
         self.release_skill_materials()
+        if (self._strategy.records_side_attempt(skill.name)
+                and not brake_ledger.temporary_worksite_failure(str(error), error)):
+            self._strategy.on_skill_outcome(skill.name, ok=False, elapsed_s=elapsed_s or 0.0)
         self.rules.record_environment_block(skill, error, state, elapsed_s=elapsed_s)
         self._last_selected_goal_id = None
         if skill is self._pre_mine_wood:
@@ -5625,15 +5672,19 @@ class CampaignPlanner:
             return
         if self._last_selected_goal_id and self.rules._last_selected_goal_id is None:
             self.rules._last_selected_goal_id = self._last_selected_goal_id
+        side_attempt = self._strategy.records_side_attempt(skill_name)
         self.rules.record_skill_outcome(
             skill_name, ok=ok, elapsed_s=elapsed_s, completed_advs=completed_advs,
-            count_for_stop_loss=count_for_stop_loss,
+            count_for_stop_loss=count_for_stop_loss and not side_attempt,
         )
         if self.strategy != "legacy":
             self._strategy.on_skill_outcome(
                 skill_name, ok=ok, elapsed_s=elapsed_s, count_for_stop_loss=count_for_stop_loss,
             )
         self._last_selected_goal_id = None
+
+    def side_trip_interrupt(self, state: State, decision: PlanDecision) -> Optional[str]:
+        return self._strategy.side_trip_interrupt(state, decision)
 
     def _select_legacy_skill_llm(self, state: State, recent_failures: list[str]) -> PlanDecision:
         from .strategy_async import select_legacy_skill_llm

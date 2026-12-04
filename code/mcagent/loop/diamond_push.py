@@ -5,7 +5,7 @@ from itertools import chain
 import math
 
 from ..cardhit import card_hit
-from ..runtime import Replan
+from ..runtime import Replan, is_night_shelter_window
 from ..skills.axolotl_hunt import axolotl_hunt_blocked
 from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_armor_equipped, diamond_gear_inputs_ready, diamond_night_site,
@@ -13,7 +13,7 @@ from ..skills.diamond import (
 from ..skills.iron_gear import EARLY_IRON_GEAR, _affordable, next_early_iron_gear, next_iron_armor
 from ..skills.items import bare
 from ..skills.mine_return import is_in_known_mine
-from ..skills.night_shelter import is_night_pickaxe_window
+from ..skills.night_shelter import covered_landmark_mine, is_night_pickaxe_window, safe_for_night_work
 from ..skills.pick_budget import (
     IRON_ARMOR_ORDER, IRON_PICK_INGOTS, deep_descent_pick_deficit, iron_pick_count, iron_pick_reserve,
     iron_pick_status, total_iron_pick_durability,
@@ -87,6 +87,97 @@ _SURFACE_LANDMARKS = frozenset({
     "savanna", "badlands", "swamp", "mangrove_swamp", "jungle", "goat", "jagged_peaks",
     "frozen_peaks", "snowy_slopes", "pale_garden", "warm_ocean", "warm_ocean_ruins",
 })
+_UNDERGROUND_LANDMARKS = frozenset({
+    "deep_dark", "ancient_city", "lush_caves", "axolotl", "trial_chambers",
+    "trial_chambers_entrance", "trial_vault_ominous", "amethyst_geode", "mineshaft",
+})
+SIDE_TRIP_MAX_S = 600.0
+SIDE_TRIP_COOLDOWN_S = 1800.0
+SIDE_TRIP_SURVEY_BUDGET_S = 120.0
+
+
+def diamond_milestone_reached(state, completed_advs):
+    return ("minecraft:story/mine_diamond" in completed_advs
+            or "minecraft:story/mine_diamond" in state.completed_advancements
+            or (not state.inventory_dirty and state.count("diamond") > 0))
+
+
+def side_landmark_travel(goal, state, status, memo):
+    """Return estimated travel seconds and whether the route needs surface work."""
+    from ..skills.landmark_nav import available_landmark_anchors
+
+    requirements = goal.requires_landmarks
+    if goal.id == "prep_spyglass" and not state.count("amethyst_shard") and not state.count("spyglass"):
+        requirements = ("amethyst_geode",)
+    if not requirements or (goal.id == "wax_on" and state.count("honeycomb")):
+        return None  # The existing immediate-opportunity path handles in-hand wax.
+    dim = state.world_scope()[0]
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return None
+    underground = dim == "overworld" and (covered_landmark_mine(state, status) or is_underground(state))
+    travel, needs_surface = 0.0, False
+    for req in requirements:
+        best = None
+        nearest = math.inf
+        for tag in req.split("|"):
+            buried = dim == "overworld" and tag in _UNDERGROUND_LANDMARKS
+            for pos in available_landmark_anchors(
+                memo, memo.biome_or_landmark_positions(tag, dimension=dim), dimension=dim,
+            ):
+                if tag == "bee_nest" and memo.is_region_blocked(f"nest_campfire:{dim}", pos):
+                    continue
+                distance = math.dist(origin, block_center(pos))
+                if distance < nearest:
+                    nearest, best = distance, (pos, buried)
+        if best is None:
+            return None
+        pos, buried = best
+        surface = not buried or not underground
+        needs_surface |= surface
+        if buried and underground:
+            travel += nearest * 2.0
+        elif dim == "overworld" and (buried or underground):
+            # A mixed trip walks horizontally and cuts (or retraces) the height change.
+            travel += math.hypot(origin[0] - pos[0] - 0.5, origin[2] - pos[2] - 0.5) / 4.0
+            travel += 2.0 * abs(origin[1] - pos[1] - 0.5)
+        else:
+            travel += nearest / 4.0
+    return travel, needs_surface
+
+
+def side_trip_roi(goal, state, status, memo, *, prereqs_met, failed):
+    if (goal.score <= 0 and goal.id != "prep_spyglass") or goal.id in POST_IRON_CORE_GOALS:
+        return None
+    if (route := side_landmark_travel(goal, state, status, memo)) is None:
+        return None
+    travel, surface = route
+    if goal.id == "prep_spyglass" and surface:
+        return None  # Zero-score geode prep only takes the local underground work slot.
+    confidence = 0.5 * (0.5 if failed else 1.0) * (1.5 if prereqs_met else 1.0)
+    if surface and state.world_scope()[0] == "overworld" and (
+        status.get("is_day") is False or is_night_shelter_window(status)
+    ):
+        confidence *= 0.5
+    return goal.score * confidence / max(1.0, travel + goal.est_cost_s), travel
+
+
+def underground_side_work(goal, step, state, status, memo):
+    """Only a covered, local tactical step may take the mine-work slot at night."""
+    if not (state.world_scope()[0] == "overworld"
+            and (covered_landmark_mine(state, status) or is_underground(state, recorded_only=True))
+            and status.get("on_ground") is True and safe_for_night_work(state, status, clear_dist=12.0)):
+        return False
+    if step.id == "prep_spyglass":
+        if state.count("amethyst_shard"):
+            return True  # Finish the local craft after collecting the shard.
+        route = side_landmark_travel(step, state, status, memo)
+        return route is not None and not route[1]
+    if step.id != goal.id and not step.requires_landmarks:
+        return False
+    route = side_landmark_travel(step, state, status, memo)
+    return route is not None and not route[1]
 
 
 def _golem_diamond_ready(state, completed_advs):

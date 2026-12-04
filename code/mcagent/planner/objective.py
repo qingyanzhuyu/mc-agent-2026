@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional, Sequence
@@ -83,6 +83,7 @@ class Objective:
     source: str = "rule"          # "rule" | "llm"
     started_at: float = field(default_factory=time.monotonic)
     route_branch: str = ""
+    side_trip_core_floor: Optional[float] = None  # None for ordinary objectives.
 
     def __post_init__(self) -> None:
         if not isinstance(self.goal_id, str) or not self.goal_id.strip():
@@ -118,6 +119,10 @@ class ObjectiveCandidate:
     progression_priority: int = 0
     sleep_now: bool = False
     env_retry: bool = False
+    side_trip: bool = False
+    step_id: str = ""
+    core_step_roi: Optional[float] = None
+    side_trip_core_floor: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -245,10 +250,15 @@ def _local_opportunity_suspension(
 
 
 def _side_target_suspension(goal, chain, state, status, memo, *, completed_advs) -> Optional[SuspendedGoalInfo]:
-    from ..loop.diamond_push import side_target_confirmed_reachable
+    from ..loop.diamond_push import diamond_milestone_reached, side_landmark_travel, side_target_confirmed_reachable
+
+    post_diamond = diamond_milestone_reached(state, completed_advs)
 
     for node in reversed(chain):
         if reason := side_target_confirmed_reachable(node, state, status, memo, completed_advs=completed_advs):
+            if post_diamond and side_landmark_travel(node, state, status, memo) is not None:
+                card_hit("C-1082", f"{node.id} 记忆地标替代近场门槛")
+                continue
             card_hit("C-387", f"战略菜单暂缓无近场目标证据的 {node.id}")
             if node.id != goal.id:
                 reason = f"前置「{node.title}」：{reason}"
@@ -257,11 +267,18 @@ def _side_target_suspension(goal, chain, state, status, memo, *, completed_advs)
     return None
 
 
-def _defer_until_core_stage(candidate, state, status, memo, priority, core_priority, diamond_active) -> tuple[str, str] | None:
+def _defer_until_core_stage(
+    candidate, state, status, memo, priority, core_priority, diamond_active, *, core_roi: float,
+) -> tuple[str, str] | None:
     from ..loop.diamond_push import (
         NATURAL_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, READY_SCORE_OPPORTUNITY_GOALS,
     )
     from ..loop.objective_opportunities import immediate_opportunity_ready
+
+    if candidate.side_trip:
+        if candidate.marginal_roi >= core_roi * 0.8:
+            return None
+        return "core_roi_changed", "支线性价比未达当前主线一步的 80%"
 
     if candidate.sleep_now or priority == core_priority:
         return None
@@ -414,6 +431,17 @@ def campaign_tier_exclusions(
     return {gid: reason for gid, reason in blocked.items() if not end_goal_bypasses_iron(gid, state)}
 
 
+def current_core_roi(candidates: Sequence[ObjectiveCandidate]) -> float:
+    from ..loop.diamond_push import post_iron_core_priority
+
+    best = max(
+        (c for c in candidates if c.core_step_roi is not None and not c.env_retry),
+        key=lambda c: (c.progression_priority or post_iron_core_priority(c.goal_id), c.core_step_roi),
+        default=None,
+    )
+    return best.core_step_roi if best is not None else 0.0
+
+
 def collect_objective_candidates(
     state: State, *, ledger: Optional[Sequence["GoalSpec"]] = None, registry: Optional[dict] = None,
     min_verified: str = "offline", include_stages: Optional[Collection[str]] = None,
@@ -424,12 +452,16 @@ def collect_objective_candidates(
     hub_suspensions: Optional[Mapping[str, Any]] = None,
     abandoned_goals: Collection[str] = (),
     exclude_goals: Collection[str] = (),
+    remaining_match_s: float = math.inf,
+    side_trip_fails: Optional[Mapping[str, int]] = None,
+    core_only: bool = False,
 ) -> tuple[list[ObjectiveCandidate], list[SuspendedGoalInfo]]:
     """收集可展开的目标，按当前可行动的核心阶段挂起支线。"""
     from ..loop.context import is_daytime
     from ..loop.diamond_push import (
-        FULL_DIAMOND_ARMOR, QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY, diamond_armor_is_optional,
-        diamond_goal_priority, diamond_push_ready, post_iron_core_active, post_iron_core_priority,
+        FULL_DIAMOND_ARMOR, POST_IRON_CORE_GOALS, QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY,
+        SIDE_TRIP_MAX_S, diamond_armor_is_optional, diamond_goal_priority, diamond_milestone_reached,
+        diamond_push_ready, post_iron_core_active, post_iron_core_priority, side_trip_roi, underground_side_work,
     )
     from ..loop.goal_environment import goal_env_rank, goal_env_scope
     from ..loop.objective_opportunities import immediate_opportunity_ready
@@ -456,6 +488,9 @@ def collect_objective_candidates(
     focused = set(goals_mod.normalize_goal_ids(focus_goals))
     status = state.snapshot()
     diamond_ready = focus_ids is None and diamond_push_ready(state, is_daytime(state))
+    post_diamond = focus_ids is None and diamond_milestone_reached(state, completed_advs)
+    if core_only:
+        active_pool = tuple(g for g in active_pool if g.id in POST_IRON_CORE_GOALS)
     direct_end_entry = goals_mod.end_entry_priority(state, memo)
     probe = _make_probe_planner(
         state, ledger=all_goals, registry=registry, min_verified=min_verified,
@@ -519,31 +554,59 @@ def collect_objective_candidates(
         if direct_end_entry and g.id == "enter_the_end" and prereqs_met:
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
             card_hit("C-1078", "战略菜单提前开放活动门或满眼门框的直接进末地目标")
+        side_trip = post_diamond and (estimate := side_trip_roi(
+            g, state, status, memo, prereqs_met=prereqs_met,
+            failed=(side_trip_fails or {}).get(g.id, 0) or (ep_goal_fails or {}).get(g.id, 0),
+        )) is not None
+        budget_s = g.budget_s
+        if side_trip:
+            step = ledger_map[probe._last_selected_goal_id].for_state(state)
+            if (state.is_in_sealed_shelter() and is_daytime(state) is False
+                    and not underground_side_work(g, step, state, status, memo)):
+                suspended.append(SuspendedGoalInfo(
+                    g.id, g.title, g.score, "day", "covered_side_work", "当前封口矿道不能安全派发该支线步骤",
+                ))
+                continue
+            roi, travel_s = estimate
+            rem_cost += travel_s  # Endgame cutoff includes unmet dependencies, not just the scoring leaf.
+            budget_s = min(budget_s, SIDE_TRIP_MAX_S)
+            if remaining_match_s < 3600.0 and rem_cost > min(SIDE_TRIP_MAX_S, remaining_match_s):
+                card_hit("C-1082", f"赛末过滤预计耗时过长的支线 {g.id}")
+                continue
+        core_step_roi = None
+        if post_diamond and g.id in POST_IRON_CORE_GOALS:
+            step = ledger_map[probe._last_selected_goal_id].for_state(state)
+            score = 0 if goals_mod.is_goal_achieved(step, state, completed_advs, memo=memo) else step.score
+            core_step_roi = score / goals_mod.effective_goal_cost(step, telemetry, state=state)
         eligible.append(ObjectiveCandidate(
             g.id, g.title, g.score, round(rem_cost, 1), prereqs_met, missing,
-            clamp_budget(g.budget_s), marginal_roi=roi, sleep_now=sleep_now,
+            clamp_budget(budget_s), marginal_roi=roi, sleep_now=sleep_now,
             progression_priority=progression_priority,
             env_retry=any(goal_env_rank(memo, scope, node.id, state) == GoalEnvRank.RETRY_LAST for node in chain),
+            side_trip=side_trip, core_step_roi=core_step_roi, step_id=probe._last_selected_goal_id,
         ))
     core_candidates = [
         c for c in eligible if c.goal_id not in QUICK_OPPORTUNITY_GOALS and not c.env_retry
         and not (direct_end_entry and c.goal_id == "enter_the_end")
     ]
+    core_roi = current_core_roi(core_candidates) if post_diamond else 0.0
     diamond_active = diamond_ready and any(c.progression_priority for c in core_candidates)
     core_active = focus_ids is None and post_iron_core_active(state, completed_advs)
-    if diamond_active or core_active or restore_pick:
+    if diamond_active or core_active or restore_pick or post_diamond:
         def priority(candidate):
             return candidate.progression_priority or (post_iron_core_priority(candidate.goal_id) if core_active else 0)
 
         core_priority = max((priority(c) for c in core_candidates
                              if c.progression_priority != PICK_RESTORE_PRIORITY), default=0)
-        if core_priority:
+        if core_priority or core_roi:
             allowed = []
             for c in eligible:
                 if c.progression_priority == PICK_RESTORE_PRIORITY:
                     allowed.append(c)
                     continue
-                if hold := _defer_until_core_stage(c, state, status, memo, priority(c), core_priority, diamond_active):
+                if hold := _defer_until_core_stage(
+                    c, state, status, memo, priority(c), core_priority, diamond_active, core_roi=core_roi,
+                ):
                     if diamond_active and (c.goal_id == "obtain_armor" or not post_iron_core_priority(c.goal_id)):
                         card_hit("C-475", f"钻石阶段可推进，战略菜单暂缓 {c.goal_id}")
                     else:
@@ -557,8 +620,17 @@ def collect_objective_candidates(
             eligible = allowed
         if core_priority or restore_pick:
             eligible.sort(key=lambda c: (c.sleep_now, priority(c)), reverse=True)
-    if focus_ids is None and diamond_armor_is_optional(state, completed_advs) and any(
-        c.score > 0 for c in eligible
+    has_side_trip = post_diamond and any(c.side_trip and c.score > 0 for c in eligible)
+    if post_diamond:
+        # Preserve the admission margin without immediately recalling the same trip.
+        eligible = [
+            replace(c, side_trip_core_floor=core_roi if core_roi > c.marginal_roi else 0.0)
+            if c.side_trip else c for c in eligible
+            if not (has_side_trip and c.step_id == FULL_DIAMOND_ARMOR and c.goal_id != FULL_DIAMOND_ARMOR)
+        ]
+    if focus_ids is None and (
+        has_side_trip
+        or (diamond_armor_is_optional(state, completed_advs) and any(c.score > 0 for c in eligible))
     ):
         for idx, candidate in enumerate(eligible):
             if candidate.goal_id == FULL_DIAMOND_ARMOR:
@@ -568,6 +640,8 @@ def collect_objective_candidates(
                     "scoring_goal_available", "仍有可推进的正分目标，暂缓全套钻甲",
                 ))
                 card_hit("C-943", "仍有可展开的正分目标，战略菜单不选全套钻甲")
+                if post_diamond:
+                    card_hit("C-1082", "正收益目标可推进，全套钻甲不进入目标菜单")
                 break
     if any(c.env_retry for c in eligible):
         eligible.sort(key=lambda c: c.env_retry)
@@ -638,6 +712,8 @@ def resolve_objective(
     hub_suspensions: Optional[Mapping[str, Any]] = None,
     abandoned_goals: Collection[str] = (),
     exclude_goals: Collection[str] = (),
+    remaining_match_s: float = math.inf,
+    side_trip_fails: Optional[Mapping[str, int]] = None,
     source: str = "llm", now: Optional[float] = None,
     check_night_risk: bool = False,
     record_env_miss: bool = False,
@@ -645,7 +721,8 @@ def resolve_objective(
     """校验候选字典并构造 `Objective`；不合法返回 `(None, 错误原文列表)`。"""
     from ..loop.context import is_daytime
     from ..loop.diamond_push import (
-        FULL_DIAMOND_ARMOR, diamond_armor_is_optional, diamond_push_ready, post_iron_core_active,
+        FULL_DIAMOND_ARMOR, diamond_armor_is_optional, diamond_milestone_reached, diamond_push_ready,
+        post_iron_core_active,
     )
     from ..loop.pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 
@@ -725,21 +802,31 @@ def resolve_objective(
         state, status, probe._last_selected_goal_id or goal_id, goal_id,
     ):
         return None, [f"目标 {goal_id} 当前夜间行动风险过高"]
+    side_candidate = None
     if not focus_goals and (
         post_iron_core_active(state, completed_advs) or diamond_push_ready(state, is_daytime(state))
+        or diamond_milestone_reached(state, completed_advs)
         or (goal_id == FULL_DIAMOND_ARMOR and diamond_armor_is_optional(state, completed_advs))
     ):
         # Revalidate the live menu: observations and the best core stage may change
         # while an asynchronous model decision is in flight.
         eligible, suspended = collect_objective_candidates(
-            state, exclude_goals=exclude_goals, **common_kw,
+            state, exclude_goals=exclude_goals, remaining_match_s=remaining_match_s,
+            side_trip_fails=side_trip_fails, **common_kw,
         )
-        if not any(c.goal_id == goal_id for c in eligible):
+        candidate = next((c for c in eligible if c.goal_id == goal_id), None)
+        if candidate is None:
             info = next((s for s in suspended if s.goal_id == goal_id), None)
             reason = info.message if info is not None else "目标未进入当前可选列表"
             return None, [f"目标 {goal_id} 当前不可选：{reason}"]
+        if candidate.side_trip:
+            side_candidate = candidate
 
-    return _build_objective(obj, goal_id, goal.budget_s, source=source, now=now), []
+    resolved = _build_objective(obj, goal_id, goal.budget_s, source=source, now=now)
+    if side_candidate is not None:
+        resolved = replace(resolved, budget_s=min(resolved.budget_s, side_candidate.default_budget_s),
+                           side_trip_core_floor=side_candidate.side_trip_core_floor)
+    return resolved, []
 
 
 def _choice_shape_errors(obj: Any) -> list[str]:

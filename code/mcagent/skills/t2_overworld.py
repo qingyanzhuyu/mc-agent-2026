@@ -11,7 +11,7 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .buried_landmark import filter_buried_hits
 from .combat_control import entity_dead, world_stamp
-from .deep_dark import AVOID_GOAL, SENSORS, entry_block as deep_dark_entry_block, underground_trip
+from .deep_dark import AVOID_GOAL, SENSORS, covered_avoid_ready, entry_block as deep_dark_entry_block, underground_trip
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .entity_search import WIDE_ENTITY_RADIUS, search_entities
 from .field import (
@@ -1636,7 +1636,7 @@ class BiomeQuickAction(_OverworldSkill):
     def can_start(self, state) -> bool:
         a = self.args["action"]
         if a == "avoid_vibration":
-            return not deep_dark_entry_block(state)
+            return not deep_dark_entry_block(state, allow_covered=True)
         if a == "powder_snow":
             return _can_get_leather_boots(state)
         if a == "brush_armadillo":
@@ -1656,9 +1656,9 @@ class BiomeQuickAction(_OverworldSkill):
         return False
 
     def _avoid_vibration(self, ex, state, radius: int):
-        if reason := deep_dark_entry_block(state):
+        if reason := deep_dark_entry_block(state, allow_covered=True):
             raise Replan(reason)
-        if is_underground(state):
+        if is_underground(state) or covered_avoid_ready(state):
             yield from underground_trip(ex, state, AVOID_GOAL, radius=48)
             return
         yield from _scan_req_or_landmark(

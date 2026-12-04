@@ -2245,6 +2245,8 @@ class MainLoop:
                         not self.state.in_safe_mode
                         and not night_hold
                         and wake not in ("day", MINE_RETURN_WAKE) and wake not in HEALTH_RECOVERY_WAKES
+                        and not (decision.objective_deferred and decision.objective is not None
+                                 and decision.objective.side_trip_core_floor is not None)
                         and (
                             getattr(decision, "cooldown_blocked", False)
                             or env_stalled
@@ -2477,6 +2479,26 @@ class MainLoop:
                             raise Replan("动作被方块窒息安全意图抢占")
 
                         if steps > steps_at_skill_start and self._maybe_relog_clear_hostiles(active_skill):
+                            active_skill = None
+                            force_observation = True
+                            break
+
+                        review = None
+                        if decision.work_budget_s is not None and self._clock() >= skill_t0 + decision.work_budget_s:
+                            review = "work_budget_exceeded"
+                        elif (decision.objective is not None and decision.objective.side_trip_core_floor is not None
+                              and isinstance(self.planner, CampaignPlanner)):
+                            review = self.planner.side_trip_interrupt(self.state, decision)
+                        if review is not None:
+                            if self.observer is not None and self.observer.tape is not None:
+                                self.observer.tape.end_skill_slice()
+                            active_skill.abort()
+                            self.planner.release_skill_materials()
+                            last_work_end = self._clock()
+                            if self.observer is not None:
+                                self.observer.on_skill_end(active_skill, "budget_stopped", self.state,
+                                                           error_code=review, died_or_disconnected=False)
+                            card_hit("C-1082", f"动作边界停止战略作业：{review}")
                             active_skill = None
                             force_observation = True
                             break

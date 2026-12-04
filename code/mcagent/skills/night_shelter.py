@@ -626,14 +626,15 @@ def _covered_night_stance(state: "State", st: Mapping[str, Any], client) -> bool
     return any(bare(roof.get("name")) in _NATURAL_MINE_CEILING for roof in roofs.values())
 
 
+def covered_landmark_mine(state: "State", st: Mapping[str, Any]) -> bool:
+    return (st.get("on_ground") is True and is_mine_night_window(st) and state.is_in_sealed_shelter()
+            and (shelter := shelter_at_stance(state, st)) is not None
+            and shelter.get("kind") == "mine" and bool(shelter.get("cap")))
+
+
 def deep_sealed_mine(state: "State", st: Mapping[str, Any]) -> bool:
     pos = st.get("pos")
-    return (
-        _move_position(pos) and pos[1] < DEEP_MINE_WORK_MAX_Y
-        and st.get("on_ground") is True and is_mine_night_window(st)
-        and (info := shelter_at_stance(state, st)) is not None and info.get("kind") == "mine"
-        and bool(info.get("cap")) and state.is_in_sealed_shelter()
-    )
+    return _move_position(pos) and pos[1] < DEEP_MINE_WORK_MAX_Y and covered_landmark_mine(state, st)
 
 
 def night_work_safety(
@@ -714,6 +715,14 @@ def shelter_at_stance(state: "State", st: Mapping[str, Any]) -> Optional[dict]:
         if here in info.get("exit_cells", ()) or (info.get("kind") != "alcove" and here == (x, y + 1, z)):
             return info
     return None
+
+
+def mine_side_trip_seals(state, st: Mapping[str, Any]) -> tuple:
+    """Keep these plugs protected after a side trip walks out of its starting stance."""
+    info = shelter_at_stance(state, st)
+    if info is None or info.get("kind") != "mine" or not info.get("cap"):
+        return ()
+    return (tuple(info["cap"]), *info.get("exit_plan", {}).get("seal_cells", ()), *info.get("breach_plugs", ()))
 
 
 def shelter_hazard(state: "State", st: Mapping[str, Any]) -> bool:

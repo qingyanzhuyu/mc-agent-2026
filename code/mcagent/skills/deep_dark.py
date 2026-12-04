@@ -16,6 +16,7 @@ from .mine_return import recorded_workings
 from .mine_shaft import CARDINALS, horizontal_step, safe_horizontal_cell
 from .mining import MineStepUnsafe, dry_footing
 from .mining_terrain import mining_blocks
+from .night_shelter import covered_landmark_mine, mine_side_trip_seals, safe_for_night_work
 from .observations import observe_block
 from .sightline import block_cell, block_center, eye_pos, eye_to_point_dist, feet_pos, ray_clear_to_point
 from .surface_return import is_underground, return_pending
@@ -66,12 +67,22 @@ def _neighbors(cell, dy=0):
     return ((x + dx, y + dy, z + dz) for dx, dz in CARDINALS)
 
 
-def entry_block(state):
+def covered_avoid_ready(state):
+    st = state.st
+    return (("minecraft:story/mine_diamond" in state.completed_advancements
+             or (not state.inventory_dirty and state.count("diamond") > 0))
+            and covered_landmark_mine(state, st) and not state.safety_intent
+            and safe_for_night_work(state, st, clear_dist=12.0))
+
+
+def entry_block(state, *, allow_covered=False):
     if state in _ALARMED:
         return "本段深暗之域已因监守者迹象封锁"
     if state.hp < DEFAULT_BURIED_MIN_HP:
         return f"深暗之域需要至少 {DEFAULT_BURIED_MIN_HP:g} 点生命"
-    if state.in_safe_mode or state.is_in_sealed_shelter() or return_pending(state):
+    if state.in_safe_mode or return_pending(state) or (
+        state.is_in_sealed_shelter() and not (allow_covered and covered_avoid_ready(state))
+    ):
         return "避难或返表期间不进入深暗之域"
     return ""
 
@@ -418,7 +429,7 @@ def underground_catalyst_ready(state, radius):
 def underground_trip(ex, state, mode, *, radius, protected=(), cut_allowed=None, scanned=False,
                      deadline=math.inf):
     state.refresh_status(ex.client, max_age_s=0)
-    if reason := entry_block(state):
+    if reason := entry_block(state, allow_covered=mode == AVOID_GOAL):
         raise Replan(reason)
     if state.hp < 14:
         card_hit("C-1079", "深暗之域支线按十血门槛从当前站位出发")
@@ -430,6 +441,7 @@ def underground_trip(ex, state, mode, *, radius, protected=(), cut_allowed=None,
         raise EnvBlocked("附近无已观察的深暗之域目标", missing_predicate="deep_dark_near_mine",
                          searched_volume=f"水平 {radius} 格、上下 16 格", wake_on="chunk_moved")
     exit_cells = (_offset(cell, dy) for cell in recorded_workings(state, state.pos) for dy in (-1, 0, 1, 2))
+    protected = (*protected, *mine_side_trip_seals(state, state.st))
     trip = _Trip(ex, state, mode=mode, protected=(*protected, *exit_cells), cut_allowed=cut_allowed,
                  deadline=deadline)
     memo = memo_for(state)

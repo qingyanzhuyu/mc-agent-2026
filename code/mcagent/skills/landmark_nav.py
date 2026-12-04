@@ -26,7 +26,7 @@ from .buried_landmark import (
 from .items import STONE_OR_BETTER_PICKS, bare, norm_dim
 from .mine_return import is_underground_in_mine
 from .mining import dry_footing
-from .night_shelter import hostile_clear, is_night_shelter_window, safe_for_night_work
+from .night_shelter import covered_landmark_mine, hostile_clear, is_night_shelter_window, safe_for_night_work
 from .reach_check import move_or_fallback
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, feet_pos
 from .world_memo import WorldResourceMemo, memo_for
@@ -712,7 +712,8 @@ def approach_buried_structure(
         excavate and kind == "amethyst_geode" and target[1] < current[1] < GEODE_UNDERGROUND_Y
         and _horizontal_distance(current, target) <= _GEODE_DESCENT_RADIUS
     )
-    cave_underground = kind in CAVE_LANDMARK_FINGERPRINTS and is_underground_in_mine(ex, state)
+    covered = covered_landmark_mine(state, st)
+    cave_underground = kind in CAVE_LANDMARK_FINGERPRINTS and (covered or is_underground_in_mine(ex, state))
     local_start = excavate and not (access and current in access[1]) and (
         (cave_underground and target[1] <= current[1] and _horizontal_distance(current, target) <= 128)
         or underground_start(ex, current, target)
@@ -817,6 +818,8 @@ def approach_buried_structure(
                 card_hit("C-1079", f"{kind} 井下无已知衔接，在目标同层开路")
             card_hit("C-705", f"{kind} 从低处有顶板的干燥站位就地开挖")
         else:
+            if covered:
+                raise travel.blocked("封口矿道无地下接线，不为地标返表", route_failed=False)
             card_hit("C-415", f"{kind} 深埋地标改走地表入口")
             try:
                 yield from walk_to_landmark_anchor(

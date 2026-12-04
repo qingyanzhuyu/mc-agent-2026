@@ -21,7 +21,7 @@ from .mining import (
 )
 from .mining_terrain import mining_blocks
 from .nav import NavRouteBlocked
-from .night_shelter import _night_work_blocker
+from .night_shelter import _night_work_blocker, mine_side_trip_seals
 from .observations import observe_block
 from .pick_budget import iron_pick_count
 from .reach_check import _protected
@@ -315,6 +315,7 @@ class BuriedTravel:
         self.solid = _CAVE_SOLID if kind in CAVE_LANDMARK_FINGERPRINTS else _SOLID
         if kind == "ancient_city":
             self.solid = SOLID_SUPPORT | _ROOM_SHELL[kind]
+        self.protected_seals = frozenset(mine_side_trip_seals(state, st))
         self.scope, self.epoch = state.world_scope(), ex._preempt_epoch
         self.target = target
         self._retry_key = (self.scope[0], kind, target)
@@ -550,7 +551,7 @@ class BuriedTravel:
                 raise self.blocked("开凿站位已偏离")
             if st.get("health", 20.0) < self.min_hp or _buried_hostile(st):
                 raise _WorksitePressure("地下开凿动作前出现近敌或血量不足")
-            if cut is not None and (cut in supports or _protected(state, cut)
+            if cut is not None and (cut in supports or cut in self.protected_seals or _protected(state, cut)
                                     or not can_reach_block(ex, st, cut, reject_waterlogged=True,
                                                            passable=_CLEAR_WITH_COVER if surface else AIR)):
                 raise MineStepUnsafe("cut", "开凿会破坏既有台阶承重，或切点受保护、不可达")
