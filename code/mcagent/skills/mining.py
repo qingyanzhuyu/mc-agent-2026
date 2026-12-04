@@ -1286,13 +1286,16 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         cut_name = planned or observed
         # §4.2 auto tool selection suffices for clearing snow, unless a cut or retry needs held-pick evidence.
         clear_snow_without_pick = (
-            cut_name == "snow" and cut_name in cover_names
+            cut_name in ("snow", "snow_block") and cut_name in cover_names
             and not restricted and dig_resync_stances is None
             and (collect_ores is None or cut_name not in collect_ores)
         )
         if clear_snow_without_pick:
             tool, receipt_pick = None, ""
-            card_hit("C-876", "薄雪不拾取，跳过预装备镐并由挖掘自动选工具")
+            if cut_name == "snow_block":
+                card_hit("C-1094", "清除雪块不拾取，跳过预装备镐并由挖掘自动选工具")
+            else:
+                card_hit("C-876", "薄雪不拾取，跳过预装备镐并由挖掘自动选工具")
         else:
             tool, receipt_pick = yield from _prepare_cut_pick(ex, state, cut_name, picks, guarded=restricted)
             if explicit_pick and tool is None:

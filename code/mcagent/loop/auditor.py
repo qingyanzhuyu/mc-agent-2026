@@ -648,9 +648,12 @@ class SoakObserver:
             if (
                 warning == "no proper tool: block drops nothing"
                 and rec_obj.get("collect") is False
-                and bare(res.get("dug")) == "snow"
+                and (dug := bare(res.get("dug"))) in ("snow", "snow_block")
             ):
-                card_hit("C-876", "清雪不拾取，免报无掉落的工具告警")
+                if dug == "snow_block":
+                    card_hit("C-1094", "清除雪块不拾取，免报无掉落的工具告警")
+                else:
+                    card_hit("C-876", "清雪不拾取，免报无掉落的工具告警")
             else:
                 self._report_incident(
                     code="DIG_TOOL_WARNING",

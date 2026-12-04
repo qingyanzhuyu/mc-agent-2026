@@ -1694,21 +1694,28 @@ class SmeltIronTests(unittest.TestCase):
         def reserve_pick(_cell):
             return iter(())
 
-        for collect, before_dig in ((False, None), (True, None), (False, reserve_pick)):
-            with self.subTest(collect=collect, guarded=before_dig is not None):
+        for collect_ores, before_dig, expected_prefix in (
+            ((), None, ["dig", "dig"]),
+            ({"snow"}, None, ["equip", "dig", "dig"]),
+            ({"snow_block"}, None, ["dig", "equip", "dig"]),
+            ((), reserve_pick, ["equip", "dig"]),
+        ):
+            with self.subTest(collect_ores=collect_ores, guarded=before_dig is not None):
                 world = SnowProspectingWorld()
                 ex, state = world.session()
                 landing = (1, 67, 0)
                 steps = drive(mine_step(
                     ex, state, landing, surface=True, plug_caves=False,
-                    collect_ores={"snow"} if collect else (), before_dig=before_dig,
+                    collect_ores=collect_ores, before_dig=before_dig,
                 ), ex)
 
                 snow, snow_block = (step for step in steps if step["op"] == "dig")
-                self.assertEqual((snow["result"]["dug"], snow["collect"]), ("snow", collect))
-                self.assertEqual(snow_block["result"]["dug"], "snow_block")
-                expected_prefix = ["equip", "dig"] if collect or before_dig else ["dig", "equip"]
-                self.assertEqual(ex.acts[:2], expected_prefix)
+                self.assertEqual((snow["result"]["dug"], snow["collect"]), ("snow", "snow" in collect_ores))
+                self.assertEqual((snow_block["result"]["dug"], snow_block["collect"]),
+                                 ("snow_block", "snow_block" in collect_ores))
+                self.assertEqual(ex.acts[:len(expected_prefix)], expected_prefix)
+                dig_tools = [args.get("tool") for op, args in world.calls if op == "dig"]
+                self.assertEqual(dig_tools, ["stone_pickaxe"] * 2 if before_dig else [None, None])
                 self.assertEqual(block_cell(state.pos), landing)
 
     def test_long_trip_starts_on_snowpack_and_confirms_the_return_entrance(self):
