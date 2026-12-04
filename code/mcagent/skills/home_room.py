@@ -10,7 +10,7 @@ from .base import rec
 from .field import place_block, settle_local_status
 from .items import AIR, bare
 from .mining import SOLID_SUPPORT, dry_footing
-from .nav import move_segmented
+from .nav import NavRouteBlocked, move_segmented
 from .night_shelter import safe_for_night_work, shelter_hazard
 from .observations import observe_block
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, foot_center
@@ -24,6 +24,9 @@ ROOM_RADIUS = 200
 FIXTURES = ('crafting_table', 'furnace', 'chest')
 _OPEN = AIR - {'void_air'}
 _SEALED = WeakKeyDictionary()
+_HOME_APPROACH_COOLDOWN_S = 300.0
+_HOME_APPROACH_CATEGORY = 'home_approach'
+_HOME_APPROACH_BLOCKED = 'home_route_blocked'
 
 
 @dataclass(frozen=True)
@@ -69,16 +72,25 @@ class HomeRoom:
 
 
 def active_home(state, status=None):
+    from .mine_shaft import shaft_entry_cooling
+
     st = state.snapshot() if status is None else status
     if bare(st.get('dimension')) != 'overworld' or st.get('pos') is None:
         return None
-    raw = memo_for(state).get_home_room()
-    if raw is not None:
-        room = HomeRoom(tuple(raw['entry']), tuple(raw['door']), tuple(raw['forward']),
-                        tuple(map(tuple, raw.get('route', ()))))
-        if hypot(st['pos'][0] - room.entry[0], st['pos'][2] - room.entry[2]) <= ROOM_RADIUS:
-            return room
-    return None
+    memo = memo_for(state)
+    raw = memo.get_home_room()
+    if raw is None:
+        return None
+    entry = tuple(raw['entry'])
+    if hypot(st['pos'][0] - entry[0], st['pos'][2] - entry[2]) > ROOM_RADIUS:
+        return None
+    if shaft_entry_cooling(state, entry, dimension='overworld'):
+        card_hit('C-1335', '井口仍在矿井退避期，跳过室内据点')
+        return None
+    if memo.is_blocked(entry, category=_HOME_APPROACH_CATEGORY, error_code=_HOME_APPROACH_BLOCKED):
+        card_hit('C-1335', '返家线路仍在退避期，改用非据点路径')
+        return None
+    return HomeRoom(entry, tuple(raw['door']), tuple(raw['forward']), tuple(map(tuple, raw.get('route', ()))))
 
 
 def check_home_work(state, st):
@@ -215,7 +227,8 @@ def home_approach(ex, state, entry, anchor, check, *, prefix=()):
     here = block_cell(st['pos'])
     if here == anchor:
         return
-    shaft = memo_for(state).get_mine_shaft()
+    memo = memo_for(state)
+    shaft = memo.get_mine_shaft()
     route = saved_shaft_route(shaft) if shaft and block_cell(shaft['entry']) == entry else []
     if anchor not in route:
         route = list(prefix)
@@ -228,15 +241,13 @@ def home_approach(ex, state, entry, anchor, check, *, prefix=()):
             st = check()
             here = block_cell(st['pos'])
         if here not in route:
+            scope, epoch = state.world_scope(), ex._preempt_epoch
             entry_pos = foot_center(entry)
             entry_checked = dist(st['pos'], entry_pos) <= 24
 
             def check_entry():
                 if not dry_footing(ex, entry, SOLID_SUPPORT, force=True, allow_cover=True):
-                    raise Replan('返家前未确认井口落脚')
-
-            if entry_checked:
-                check_entry()
+                    raise NavRouteBlocked('返家前未确认井口落脚', waypoint=entry_pos)
 
             def on_hop(st):
                 nonlocal entry_checked
@@ -248,8 +259,19 @@ def home_approach(ex, state, entry, anchor, check, *, prefix=()):
                     entry_checked = True
                 return False
 
-            yield from move_segmented(ex, state, entry_pos, rng=0, max_hops=18,
-                                      shore_on_wet=False, reached=on_hop)
+            try:
+                if entry_checked:
+                    check_entry()
+                yield from move_segmented(ex, state, entry_pos, rng=0, max_hops=18,
+                                          shore_on_wet=False, reached=on_hop)
+            except NavRouteBlocked:
+                # Plain Replan from safety/session guards is not evidence of a blocked route.
+                if (state.world_scope() == scope and ex._preempt_epoch == epoch
+                        and not shelter_hazard(state, state.snapshot())):
+                    memo.mark_unreachable(entry, dimension=scope[0], category=_HOME_APPROACH_CATEGORY,
+                                          error_code=_HOME_APPROACH_BLOCKED, cooldown_s=_HOME_APPROACH_COOLDOWN_S)
+                    card_hit('C-1335', '返家分段线路受阻，按井口记录300秒退避')
+                raise
             here = block_cell(check()['pos'])
     if here not in route:
         raise Replan('返家未抵达旧矿梯')

@@ -13,6 +13,7 @@ from mcagent.skills.home_room import HomeRoom, active_home, ensure_home_fixture,
 from mcagent.skills.home_room_build import BuildHomeRoom, excavate_home
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.mine_return import record_mine_trail
+from mcagent.skills.nav import NoObservedWaypoint
 from mcagent.skills.sightline import foot_center
 from mcagent.skills.spawn_bed import BindSpawnBed
 from mcagent.skills.survival_camp import SleepInBed
@@ -242,6 +243,20 @@ class HomeRoomTests(unittest.TestCase):
         self.assertEqual(active_home(state, {**state.st, 'pos': [200, -40, -2]}), room)
         self.assertIsNone(active_home(state, {**state.st, 'pos': [201, 64, -2]}))
 
+    def test_active_home_skips_blocked_shaft_entry_until_its_cooldown_expires(self):
+        world = HomeWorld()
+        _, state = world.session()
+        room = world.room
+        memo = memo_for(state)
+        memo.set_home_room(room.entry, room.door, room.forward)
+        with patch.object(memo, '_clock', return_value=100.0) as clock:
+            for _ in range(2):
+                memo.mark_unreachable(room.entry, category='mine_shaft_entry', error_code='shaft_entry_blocked')
+            clock.return_value = 1899.0
+            self.assertIsNone(active_home(state))
+            clock.return_value = 1900.0
+            self.assertEqual(active_home(state), room)
+
 
 class HomeApproachWorld(RichGridWorld):
     def __init__(self, start_distance, *, sound_entry=True):
@@ -317,6 +332,32 @@ class HomeApproachTests(unittest.TestCase):
         self.assertGreater(world.entry_reads[0], 0)
         self.assertLessEqual(world.entry_reads[0], 16)
         self.assertNotEqual(tuple(state.pos), foot_center(world.room.entry))
+        self.assertIsNone(active_home(state))
+
+    def test_smelt_iron_falls_back_to_local_furnace_after_blocked_home_approach(self):
+        approach = HomeApproachWorld(20)
+        room = approach.room
+        world = FurnaceWorld([_station_view(), _station_view(input_count=5)], completed=True,
+                             pos=tuple(approach.st['pos']))
+        # Leave a local worksite and a valid entry, but no landing in the first-hop corridor.
+        world.blocks = {cell: kind for cell, kind in approach.blocks.items() if cell[0] <= -16 or cell[0] >= 0}
+        local_furnace = (-19, 66, -3)
+        world.blocks[local_furnace] = 'furnace'
+        world.st.update(dimension='overworld', is_day=True, time_of_day=6000)
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.set_home_room(room.entry, room.door, room.forward, route=room.route)
+        with patch.object(memo, '_clock', return_value=100.0) as clock:
+            with self.assertRaises(NoObservedWaypoint):
+                drive(SmeltIron(count=5), ex, state)
+            clock.return_value = 399.0
+            self.assertIsNone(active_home(state))
+            drive(SmeltIron(count=5), ex, state)
+            lease, = lease_book_for(state).active_leases()
+            self.assertEqual((lease.pos, lease.count), (local_furnace, 5))
+            self.assertNotIn('move_to', ex.acts)
+            clock.return_value = 400.0
+            self.assertEqual(active_home(state), room)
 
     def test_craft_gear_places_local_table_when_home_is_too_far(self):
         world = HomeApproachWorld(100)
@@ -374,6 +415,7 @@ class HomeApproachTests(unittest.TestCase):
             drive(CraftGear(item='furnace'), ex, state)
         self.assertNotIn('place', ex.acts)
         self.assertEqual(state.count('furnace'), 0)
+        self.assertEqual(active_home(state), world.room)
 
     def assert_crafts_at_temporary_table(self, world, ex, state):
         start = tuple(state.pos)
