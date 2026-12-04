@@ -230,7 +230,6 @@ class EmergencyEscape(Skill):
     goal = "safety:{intent}"
     cooldown_s = 1.0
     verified = "live"
-    stalled_flee = False  # Internal dispatch flag, not a model or replay argument.
 
     _start_pos: Optional[tuple[float, float, float]] = None
     _start_hostile_dist: Optional[float] = None
@@ -350,16 +349,6 @@ class EmergencyEscape(Skill):
             self._contact_fire = (
                 intent == "douse" and isinstance(state, State) and state.has_contact_fire(st) and not st.get("in_lava")
             )
-            if intent == "flee" and self.stalled_flee:
-                from .stalled_defense import stalled_flee_defense
-
-                attempted, self._sealed_corridor = yield from stalled_flee_defense(ex, state)
-                if attempted:
-                    self._flee_step_ok = True
-                    state.refresh_status(ex.client, max_age_s=0)
-                    if reason := self.verify_done(state):
-                        raise Replan(reason)
-                    return True
             if escape_step is not None:
                 if intent == "surface":
                     from ..loop.context import is_daytime
