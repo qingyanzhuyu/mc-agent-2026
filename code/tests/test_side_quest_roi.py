@@ -1,6 +1,7 @@
 """Post-diamond landmark trips through the live strategic menu and rule dispatch."""
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 from mcagent.loop import CampaignPlanner, reset_world_memo
 from mcagent.loop.engine import LoopConfig, MainLoop
@@ -9,6 +10,7 @@ from mcagent.planner.objective import resolve_objective
 from mcagent.runtime import State
 from mcagent.skills import base as skill_base
 from mcagent.skills.base import rec
+from mcagent.skills.landmark_nav import _cool_landmark_route
 from mcagent.skills.nether import MineObsidian
 from mcagent.skills.t2_overworld import HarvestHoneyAndWax
 from mcagent.skills.testing import CountingExecutor, drive
@@ -77,6 +79,72 @@ class SideQuestTests(unittest.TestCase):
                                       completed_advs=self.advs)
         self.assertIsNone(choice)
 
+    def test_silk_nest_does_not_start_enchant_chain_without_silk_tool(self):
+        # Holding the materials for a generic enchant is not holding Silk Touch.
+        self.stock(diamond_pickaxe=1, diamond=3, obsidian=4, lapis_lazuli=3, book=1, enchanting_table=1)
+        planner = self.planner("silk_touch_nest", "enchant_item", HONEY)
+        ctx = planner._strategy.build_context(self.state)
+        self.assertNotIn("silk_touch_nest", {c.goal_id for c in ctx.eligible_goals})
+        self.assertTrue(any(s.goal_id == "silk_touch_nest" and "精准采集" in s.message
+                            for s in ctx.suspended_goals))
+
+    def test_landmark_trip_does_not_expand_missing_diamond_pick(self):
+        self.stock(diamond=3, leather_boots=1)
+        snow = replace(GOAL_MAP["walk_on_powder_snow_with_leather_boots"], prereq_goals=("prep_diamond_pickaxe",))
+        memo_for(self.state).record_landmark("powder_snow", (16, 64, 0))
+        planner = self.planner(snow, "prep_diamond_pickaxe", HONEY)
+        ctx = planner._strategy.build_context(self.state)
+        self.assertNotIn(snow.id, {c.goal_id for c in ctx.eligible_goals})
+        self.assertEqual(planner.rule_objective(self.state).goal_id, HONEY)
+
+    def test_warm_ruin_route_cooldown_blocks_all_brush_objectives(self):
+        self.stock(diamond_pickaxe=1, brush=1, shears=1)
+        st = {**self.state.st, "effects": [{"name": "water_breathing", "duration_s": 180}]}
+        memo = memo_for(self.state)
+        ruin = (40, 50, 0)
+        for kind in ("archaeology", "warm_ocean_ruins"):
+            memo.record_landmark(kind, ruin)
+        memo.record_landmark("warm_ocean", (32, 64, 0))
+        brush_goals = {"salvage_sherd", "obtain_sniffer_egg", "feed_snifflet",
+                       "craft_decorated_pot_using_only_sherds"}
+        planner = self.planner(OBSIDIAN, HONEY, *sorted(brush_goals))
+        self.cool_obsidian(planner)
+
+        def menu():
+            return {c.goal_id for c in planner._strategy.build_context(self.state).eligible_goals}
+
+        self.assertFalse(menu() & brush_goals)  # Underwater travel is not ready without breathing.
+        self.state.set_status(st)
+        with patch.object(memo, "_clock", lambda: self.now):
+            self.assertIn("obtain_sniffer_egg", menu())
+            decision = planner.select(self.state, [])
+            self.assertIn(decision.objective.goal_id, brush_goals)
+            err = _cool_landmark_route(self.state, st, ruin, "overworld", "archaeology|warm_ocean_ruins")
+            planner.record_environment_block(decision.skill, err, self.state)
+            self.assertFalse(menu() & brush_goals)
+            self.assertEqual(planner.select(self.state, []).objective.goal_id, HONEY)
+            self.state.set_status({**st, "pos": [16.5, 64, 0.5]})
+            self.assertFalse(menu() & brush_goals)  # The cooled anchor still vetoes a different origin chunk.
+            self.state.set_status(st)
+            self.now += 119
+            self.assertFalse(menu() & brush_goals)
+            self.now += 1
+            self.assertIn("obtain_sniffer_egg", menu())
+
+    def test_dry_suspicious_sand_fingerprint_does_not_require_water_breathing(self):
+        self.stock(diamond_pickaxe=1, brush=1)
+        for kind in ("archaeology", "warm_ocean_ruins"):
+            memo_for(self.state).record_landmark(kind, (60, 65, 0))
+        planner = self.planner("salvage_sherd")
+        self.assertEqual(planner.select(self.state, []).skill.name, "brush_archaeology")
+
+    def test_wax_off_roi_counts_unfinished_wax_on_once(self):
+        self.stock(diamond_pickaxe=1, copper_block=1, shears=1, iron_axe=1)
+        planner = self.planner("wax_off", "wax_on")
+        ctx = planner._strategy.build_context(self.state)
+        wax_off, = (c for c in ctx.eligible_goals if c.goal_id == "wax_off")
+        self.assertAlmostEqual(wax_off.marginal_roi, 5 * 0.5 / (100 + 140 + 120 / 4), places=6)
+
     def test_two_failures_cool_trip_even_after_moving_then_allow_retry(self):
         planner = self.planner(OBSIDIAN, HONEY)
         self.cool_obsidian(planner)
@@ -131,6 +199,9 @@ class SideQuestTests(unittest.TestCase):
         self.now += trip.budget_s
         self.assertIsNone(planner.select(self.state, []).objective)
         self.assertIsNone(planner.rule_objective(self.state))
+        self.now += 1800
+        honey, = (c for c in planner._strategy.build_context(self.state).eligible_goals if c.goal_id == HONEY)
+        self.assertAlmostEqual(honey.marginal_roi, 15 * 0.75 * 0.25 / (140 + 120 / 4), places=6)
 
     def test_admission_margin_does_not_recall_unchanged_core(self):
         core = replace(GOAL_MAP[OBSIDIAN], est_cost_s=205.0)

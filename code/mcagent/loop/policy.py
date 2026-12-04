@@ -47,7 +47,9 @@ from ..skills.furnace_lease import FurnaceLease, best_fuel_for
 from ..skills.iron import SmeltIron, departure_iron_lease, has_active_iron_lease, has_ready_iron_lease
 from ..skills.iron_gear import EARLY_IRON_GEAR, IRON_ARMOR, CraftIronGear
 from ..skills.items import AIR, PICKAXE_ORDER, PLACEABLE_BLOCKS, bare, best_axe, best_pickaxe
-from ..skills.landmark_nav import SURFACE_LAVA_MIN_Y, landmark_travel_ready
+from ..skills.landmark_nav import (
+    SURFACE_LAVA_MIN_Y, LandmarkRouteBlocked, landmark_route_cooling, landmark_travel_ready,
+)
 from ..skills.mine_return import (
     is_in_known_mine, mine_exit_pick_backoff_remaining, mine_exit_pick_recovery_cooling,
     mine_exit_pick_request, mine_exit_recovery_active, remember_mine_exit_block,
@@ -5689,6 +5691,13 @@ class CampaignPlanner:
         if (self._strategy.records_side_attempt(skill.name)
                 and not brake_ledger.temporary_worksite_failure(str(error), error)):
             self._strategy.on_skill_outcome(skill.name, ok=False, elapsed_s=elapsed_s or 0.0)
+            if isinstance(error, LandmarkRouteBlocked) and landmark_route_cooling(
+                state, state.st, error.label, memo_for(state),
+            ):
+                # The shared anchor/region TTL applies to all goals on this route, even without movement.
+                card_hit("C-1082", f"{error.label} 地标失败只用共享路线冷却，不再要求换区块")
+                self._last_selected_goal_id = self.rules._last_selected_goal_id = None
+                return
         self.rules.record_environment_block(skill, error, state, elapsed_s=elapsed_s)
         self._last_selected_goal_id = None
         if skill is self._pre_mine_wood:

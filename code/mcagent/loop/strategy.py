@@ -28,11 +28,11 @@ from .context import (
 from .diamond_push import (
     DIAMOND_DEFERRED_GOALS, FULL_DIAMOND_ARMOR, POST_IRON_CORE_GOALS, diamond_armor_is_optional,
     post_iron_core_active, post_iron_core_priority,
-    SIDE_TRIP_COOLDOWN_S, SIDE_TRIP_SURVEY_BUDGET_S, diamond_milestone_reached, side_trip_roi,
+    SIDE_TRIP_COOLDOWN_S, SIDE_TRIP_SURVEY_BUDGET_S, diamond_milestone_reached, side_trip_estimate,
 )
 from .goals import (
     CORE_MAINLINE_GOALS,
-    GoalSpec, _locality_bonus_multiplier, check_item_expr, end_entry_priority, goal_landmarks_satisfied,
+    GoalSpec, _locality_bonus_multiplier, end_entry_priority, goal_landmarks_satisfied,
     has_taming_items, is_goal_achieved, is_prereq_satisfied, normalize_goal_ids, survival_readiness_multiplier,
 )
 from .mine_cooldown import MINE_RETRY_WAKE, in_mine_retry_location
@@ -56,7 +56,7 @@ _EXPANSION_RETRY_S = 30.0
 _POST_IRON_SIDE_RETRY_S = 300.0
 _SIDE_TRIP_CORE_REVIEW_S = 5.0
 _SIDE_TRIP_SURVEY_RETRY_S = 240.0
-_SIDE_TRIP_EXITS = frozenset({"side_trip_timeout", "side_trip_failed", "side_trip_core_resumed"})
+_SIDE_TRIP_EXITS = frozenset({"side_trip_timeout", "side_trip_failed", "side_trip_core_resumed", "side_trip_unavailable"})
 _POST_IRON_SIDE_RETRY_DIST = 32.0
 _EXPANSION_STATUS_KEYS = ("ready", "alive", "on_ground", "in_water", "submerged", "in_lava",
                           "on_fire", "is_sleeping", "health", "food")
@@ -121,6 +121,7 @@ class StrategyOrchestrator:
         self._side_retry_holds: dict[str, tuple[float, str, Optional[tuple[float, ...]]]] = {}
         self._side_trip_fails: dict[str, int] = {}
         self._side_trip_failed_once: dict[str, int] = {}
+        self.side_trip_timeouts: set[str] = set()
         self._last_side_core_check = float("-inf")
         self._last_post_diamond = False
         self._last_side_survey_at = float("-inf")
@@ -266,11 +267,13 @@ class StrategyOrchestrator:
         spec = rules.ledger_map[trip.goal_id]
         memo = memo_for(state)
         chain = objective._remaining_chain(spec, state, rules.ledger_map, rules.completed_advancements, memo)
-        estimate = side_trip_roi(
-            spec, state, state.st, memo,
-            prereqs_met=len(chain) == 1 and all(check_item_expr(state, expr) for expr in spec.prereq_items),
+        estimate = side_trip_estimate(
+            spec, chain, state, state.st, memo, telemetry=rules.telemetry,
             failed=trip.goal_id in self._side_trip_failed_once or rules.ep_goal_fails.get(trip.goal_id, 0),
+            timed_out=trip.goal_id in self.side_trip_timeouts,
         )
+        if isinstance(estimate, str):
+            return "side_trip_unavailable"
         core_roi = objective.current_core_roi(self._rule_candidates(state, now, (), core_only=True))
         if core_roi > max(trip.side_trip_core_floor, estimate[0] if estimate else 0.0):
             return "side_trip_core_resumed"
@@ -384,6 +387,7 @@ class StrategyOrchestrator:
             hub_suspensions=rules._hub_suspensions, abandoned_goals=rules._abandoned_goals | self.side_trip_holds(now),
             exclude_goals=set(exclude_goals) | self.active_expansion_holds(state, now) | rules.first_iron_exclusions(state),
             remaining_match_s=self.remaining_match_s(now), side_trip_fails=self.side_trip_fail_history(),
+            side_trip_timeouts=self.side_trip_timeouts,
             core_only=core_only,
         )[0]
 
@@ -499,6 +503,7 @@ class StrategyOrchestrator:
             current_objective_elapsed_s=obj_elapsed, recent_objectives=tuple(self.recent_objectives),
             elapsed_match_s=max(0.0, t_now - p._started_mono), max_match_seconds=p.max_seconds,
             side_trip_fails=self.side_trip_fail_history(),
+            side_trip_timeouts=self.side_trip_timeouts,
             subgoal_predicates=p.subgoal_provider(state) if p.subgoal_provider is not None else None,
             reservations=p.reserve_provider(state) if p.reserve_provider is not None else None,
             reservation_book=p.reservations,
@@ -639,6 +644,8 @@ class StrategyOrchestrator:
                 return trip_status, "max_fails", self._last_failure_kind.get(spec.id, "other_replan")
             if trip_status == "side_trip_core_resumed":
                 return trip_status, "switched", "none"
+            if trip_status == "side_trip_unavailable":
+                return trip_status, "env_blocked", "env_blocked"
             if p.rules.blocked_targets(state, spec.id, refresh=False):
                 return "env_blocked", "env_blocked", "env_blocked"
             return None  # Landmark/periodic reviews must not restart the trip or extend its cap.
@@ -749,6 +756,9 @@ class StrategyOrchestrator:
             self.record_objective_history(prev_obj, outcome=old_outcome, failure_kind=failure_kind, now=now, detail=detail)
             spec = p.rules.ledger_map.get(prev_obj.goal_id)
             if trigger in ("side_trip_timeout", "side_trip_failed"):
+                if trigger == "side_trip_timeout":
+                    self.side_trip_timeouts.add(replaced_gid)
+                    card_hit("C-1082", f"{replaced_gid} 超时：本局后续支线收益按四分之一计算")
                 p.rules._side_trip_holds[replaced_gid] = now + SIDE_TRIP_COOLDOWN_S
                 self._side_trip_fails.pop(replaced_gid, None)
                 excluded.add(replaced_gid)
@@ -757,6 +767,9 @@ class StrategyOrchestrator:
                 self._side_trip_fails.pop(replaced_gid, None)
                 excluded.add(replaced_gid)
                 card_hit("C-1082", f"{replaced_gid} 收工，恢复更高收益的主线一步")
+            elif trigger == "side_trip_unavailable":
+                excluded.add(replaced_gid)
+                card_hit("C-1082", f"{replaced_gid} 地标路线或前置已不可用，交回主线选择")
             elif trigger in ("max_fails_reached", "goal_abandoned") and spec is not None:
                 if p.rules.is_hub_goal(spec.id):
                     p.rules.suspend_hub_goal(spec.id, state=state, reason=trigger)

@@ -460,6 +460,7 @@ def collect_objective_candidates(
     exclude_goals: Collection[str] = (),
     remaining_match_s: float = math.inf,
     side_trip_fails: Optional[Mapping[str, int]] = None,
+    side_trip_timeouts: Collection[str] = (),
     core_only: bool = False,
 ) -> tuple[list[ObjectiveCandidate], list[SuspendedGoalInfo]]:
     """收集可展开的目标，按当前可行动的核心阶段挂起支线。"""
@@ -467,7 +468,7 @@ def collect_objective_candidates(
     from ..loop.diamond_push import (
         FULL_DIAMOND_ARMOR, POST_IRON_CORE_GOALS, QUICK_OPPORTUNITY_GOALS, QUICK_OPPORTUNITY_PRIORITY,
         SIDE_TRIP_MAX_S, diamond_armor_is_optional, diamond_goal_priority, diamond_milestone_reached,
-        diamond_push_ready, post_iron_core_active, post_iron_core_priority, side_trip_roi, underground_side_work,
+        diamond_push_ready, post_iron_core_active, post_iron_core_priority, side_trip_estimate, underground_side_work,
     )
     from ..loop.goal_environment import goal_env_rank, goal_env_scope
     from ..loop.objective_opportunities import immediate_opportunity_ready
@@ -524,6 +525,15 @@ def collect_objective_candidates(
         if g.id not in focused and goals_mod.goal_defers_to_smelting(g, state, completed_advs):
             continue
         chain = _remaining_chain(g, state, ledger_map, completed_advs, memo)
+        estimate = side_trip_estimate(
+            g, chain, state, status, memo, telemetry=telemetry,
+            failed=(side_trip_fails or {}).get(g.id, 0) or (ep_goal_fails or {}).get(g.id, 0),
+            timed_out=g.id in side_trip_timeouts,
+        ) if post_diamond else None
+        if isinstance(estimate, str):
+            card_hit("C-1082", f"{g.id} 不进入支线菜单：{estimate}")
+            suspended.append(SuspendedGoalInfo(g.id, g.title, g.score, "", "side_trip_not_ready", estimate))
+            continue
         if info := _side_target_suspension(g, chain, state, status, memo, completed_advs=completed_advs):
             suspended.append(info)
             continue
@@ -545,7 +555,10 @@ def collect_objective_candidates(
             suspended.append(info)
             continue
 
-        rem_cost, roi = _discounted_chain_roi(chain, state, completed_advs, memo, telemetry)
+        if estimate is None:
+            rem_cost, roi = _discounted_chain_roi(chain, state, completed_advs, memo, telemetry)
+        else:
+            roi, rem_cost = estimate
         missing = tuple(node.id for node in chain[:-1])
         prereqs_met = not missing and all(goals_mod.check_item_expr(state, expr) for expr in chain[-1].prereq_items)
         sleep_now = g.id == "sleep_in_bed" and prereqs_met and immediate_opportunity_ready(g.id, state, status, memo)
@@ -560,10 +573,7 @@ def collect_objective_candidates(
         if direct_end_entry and g.id == "enter_the_end" and prereqs_met:
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
             card_hit("C-1078", "战略菜单提前开放活动门或满眼门框的直接进末地目标")
-        side_trip = post_diamond and (estimate := side_trip_roi(
-            g, state, status, memo, prereqs_met=prereqs_met,
-            failed=(side_trip_fails or {}).get(g.id, 0) or (ep_goal_fails or {}).get(g.id, 0),
-        )) is not None
+        side_trip = estimate is not None
         budget_s = g.budget_s
         if side_trip:
             step = ledger_map[probe._last_selected_goal_id].for_state(state)
@@ -573,8 +583,6 @@ def collect_objective_candidates(
                     g.id, g.title, g.score, "day", "covered_side_work", "当前封口矿道不能安全派发该支线步骤",
                 ))
                 continue
-            roi, travel_s = estimate
-            rem_cost += travel_s  # Endgame cutoff includes unmet dependencies, not just the scoring leaf.
             budget_s = min(budget_s, SIDE_TRIP_MAX_S)
             if remaining_match_s < 3600.0 and rem_cost > min(SIDE_TRIP_MAX_S, remaining_match_s):
                 card_hit("C-1082", f"赛末过滤预计耗时过长的支线 {g.id}")
@@ -732,6 +740,7 @@ def resolve_objective(
     exclude_goals: Collection[str] = (),
     remaining_match_s: float = math.inf,
     side_trip_fails: Optional[Mapping[str, int]] = None,
+    side_trip_timeouts: Collection[str] = (),
     source: str = "llm", now: Optional[float] = None,
     check_night_risk: bool = False,
     record_env_miss: bool = False,
@@ -830,7 +839,7 @@ def resolve_objective(
         # while an asynchronous model decision is in flight.
         eligible, suspended = collect_objective_candidates(
             state, exclude_goals=exclude_goals, remaining_match_s=remaining_match_s,
-            side_trip_fails=side_trip_fails, **common_kw,
+            side_trip_fails=side_trip_fails, side_trip_timeouts=side_trip_timeouts, **common_kw,
         )
         candidate = next((c for c in eligible if c.goal_id == goal_id), None)
         if candidate is None:

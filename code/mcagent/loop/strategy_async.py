@@ -450,6 +450,7 @@ def poll_async_scheduler(orch: "StrategyOrchestrator", state: State, now: float)
                 abandoned_goals=p.rules._abandoned_goals | orch.side_trip_holds(now),
                 exclude_goals=orch.side_trip_holds(now), remaining_match_s=orch.remaining_match_s(now),
                 side_trip_fails=orch.side_trip_fail_history(),
+                side_trip_timeouts=orch.side_trip_timeouts,
                 source="llm", now=now,
                 check_night_risk=bool(revalidated_for),
                 record_env_miss=True,

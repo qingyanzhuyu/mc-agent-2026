@@ -6,6 +6,7 @@ import math
 
 from ..cardhit import card_hit
 from ..runtime import Replan, is_night_shelter_window
+from ..skills.archaeology_sniffer import ARCHAEOLOGY_LANDMARKS
 from ..skills.axolotl_hunt import axolotl_hunt_blocked
 from ..skills.diamond import (
     DIAMOND_ARMOR_ORDER, _already_has_gear, diamond_armor_equipped, diamond_gear_inputs_ready, diamond_night_site,
@@ -27,6 +28,7 @@ from ..skills.survival_food import cooked_food_count, inventory_food_restore
 from ..skills.t2_overworld import (
     TACTICAL_FISHING_RADIUS, SummonIronGolem, fishing_bucket_ready, fishing_stance_safe, live_fish,
 )
+from ..skills.t3_biomes import SilkTouchBeeNest
 from .subgoals import tool_ready
 
 DIAMOND_DEFERRED_GOALS = frozenset({
@@ -91,6 +93,7 @@ _UNDERGROUND_LANDMARKS = frozenset({
     "deep_dark", "ancient_city", "lush_caves", "axolotl", "trial_chambers",
     "trial_chambers_entrance", "trial_vault_ominous", "amethyst_geode", "mineshaft",
 })
+_OCEAN_SURFACE_Y = 63
 SIDE_TRIP_MAX_S = 600.0
 SIDE_TRIP_COOLDOWN_S = 1800.0
 SIDE_TRIP_SURVEY_BUDGET_S = 120.0
@@ -102,26 +105,58 @@ def diamond_milestone_reached(state, completed_advs):
             or (not state.inventory_dirty and state.count("diamond") > 0))
 
 
-def side_landmark_travel(goal, state, status, memo):
-    """Return estimated travel seconds and whether the route needs surface work."""
-    from ..skills.landmark_nav import available_landmark_anchors
-
-    requirements = goal.requires_landmarks
+def _side_landmark_requirements(goal, state):
     if goal.id == "prep_spyglass" and not state.count("amethyst_shard") and not state.count("spyglass"):
-        requirements = ("amethyst_geode",)
-    if not requirements or (goal.id == "wax_on" and state.count("honeycomb")):
-        return None  # The existing immediate-opportunity path handles in-hand wax.
-    dim = state.world_scope()[0]
+        return ("amethyst_geode",)
+    if goal.id == "wax_on" and state.count("honeycomb"):
+        return ()  # In-hand wax is handled by the immediate-opportunity path.
+    return goal.requires_landmarks
+
+
+def _water_breathing_ready(status):
+    return any(
+        bare(effect.get("name")) == "water_breathing"
+        and type(duration := effect.get("duration_s")) in (int, float) and duration > 0
+        for effect in status.get("effects") or () if isinstance(effect, dict)
+    )
+
+
+def side_landmark_travel(goal, state, status, memo):
+    """Estimate travel on an available route; memory evidence alone does not clear a route veto."""
+    from ..skills.landmark_nav import available_landmark_anchors, landmark_route_cooling
+
+    requirements = _side_landmark_requirements(goal, state)
+    if not requirements:
+        return None
     try:
         origin = feet_pos(status)
     except Replan:
         return None
+    dim = state.world_scope()[0]
     underground = dim == "overworld" and (covered_landmark_mine(state, status) or is_underground(state))
     travel, needs_surface = 0.0, False
     for req in requirements:
+        if landmark_route_cooling(state, status, req, memo):
+            return None
         best = None
         nearest = math.inf
-        for tag in req.split("|"):
+        tags = req.split("|")
+        archaeology = "archaeology" in tags
+        arch_cooling = archaeology and landmark_route_cooling(state, status, ARCHAEOLOGY_LANDMARKS, memo)
+        # The brush skill tries actual ruins before falling back to the biome.
+        known_ruins = archaeology and "warm_ocean" in tags and memo.biome_or_landmark_positions(
+            ARCHAEOLOGY_LANDMARKS, dimension=dim,
+        )
+        needs_breath = archaeology and not _water_breathing_ready(status)
+        wet_cells = (
+            {pos for pos in memo.biome_or_landmark_positions("warm_ocean_ruins", dimension=dim)
+             if pos[1] < _OCEAN_SURFACE_Y} if needs_breath else ()
+        )
+        for tag in tags:
+            if (arch_cooling and tag in ("archaeology", "warm_ocean_ruins", "warm_ocean")
+                    or tag == "warm_ocean" and known_ruins
+                    or ("|" in req and landmark_route_cooling(state, status, tag, memo))):
+                continue
             buried = dim == "overworld" and tag in _UNDERGROUND_LANDMARKS
             for pos in available_landmark_anchors(
                 memo, memo.biome_or_landmark_positions(tag, dimension=dim), dimension=dim,
@@ -130,10 +165,14 @@ def side_landmark_travel(goal, state, status, memo):
                     continue
                 distance = math.dist(origin, block_center(pos))
                 if distance < nearest:
-                    nearest, best = distance, (pos, buried)
+                    wet = tag == "warm_ocean" or (tag in ("archaeology", "warm_ocean_ruins") and pos in wet_cells)
+                    nearest, best = distance, (pos, buried, wet)
         if best is None:
             return None
-        pos, buried = best
+        pos, buried, wet = best
+        # Do not price a dry fallback when the brush skill would head to the nearer wet anchor.
+        if needs_breath and wet:
+            return None
         surface = not buried or not underground
         needs_surface |= surface
         if buried and underground:
@@ -147,20 +186,39 @@ def side_landmark_travel(goal, state, status, memo):
     return travel, needs_surface
 
 
-def side_trip_roi(goal, state, status, memo, *, prereqs_met, failed):
+def side_trip_estimate(goal, chain, state, status, memo, *, telemetry, failed, timed_out):
+    """Return (ROI, full ETA), a reason to suspend, or None for a non-trip objective."""
+    from .goals import check_item_expr, effective_goal_cost
+
     if (goal.score <= 0 and goal.id != "prep_spyglass") or goal.id in POST_IRON_CORE_GOALS:
         return None
-    if (route := side_landmark_travel(goal, state, status, memo)) is None:
+    requirements = _side_landmark_requirements(goal, state)
+    if not requirements:
         return None
+    route = side_landmark_travel(goal, state, status, memo)
+    if route is None:
+        if any(memo.biome_or_landmark_positions(req, dimension=state.world_scope()[0]) for req in requirements):
+            return "已知地标无可用路线（冷却或水下呼吸未就绪）"
+        return None  # No remembered route; ordinary local-opportunity gates still apply.
     travel, surface = route
     if goal.id == "prep_spyglass" and surface:
         return None  # Zero-score geode prep only takes the local underground work slot.
+    for node in chain:
+        if node.skill == SilkTouchBeeNest.name and (state.inventory_dirty or SilkTouchBeeNest.blocked(state)):
+            return "精准采集工具未就绪，不为支线展开随机附魔链"
+        if node.id in ("prep_diamond_pickaxe", FULL_DIAMOND_ARMOR):
+            return "钻石镐或全套钻甲未就绪，不为支线展开采钻链"
+    # Count each outstanding dependency once, including work already identified by the ledger.
+    eta = travel + sum(max(node.est_cost_s, effective_goal_cost(node, telemetry, state=state)) for node in chain)
+    prereqs_met = len(chain) == 1 and all(check_item_expr(state, expr) for expr in chain[0].prereq_items)
     confidence = 0.5 * (0.5 if failed else 1.0) * (1.5 if prereqs_met else 1.0)
+    if timed_out:
+        confidence *= 0.25
     if surface and state.world_scope()[0] == "overworld" and (
         status.get("is_day") is False or is_night_shelter_window(status)
     ):
         confidence *= 0.5
-    return goal.score * confidence / max(1.0, travel + goal.est_cost_s), travel
+    return goal.score * confidence / max(1.0, eta), eta
 
 
 def underground_side_work(goal, step, state, status, memo):

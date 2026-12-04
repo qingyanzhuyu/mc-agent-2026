@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from time import monotonic, sleep
 
@@ -88,6 +88,7 @@ def pending_landmark_route(
 
 class LandmarkRouteBlocked(EnvBlocked):
     def __init__(self, label: str, *, cooling: bool = False) -> None:
+        self.label = label
         super().__init__(
             f"地标 {label} 本区块路线冷却中" if cooling else f"地标 {label} 位于地下或地形阻隔，地表暂不可达",
             missing_predicate=f"reachable_landmark:{label}",
@@ -341,10 +342,14 @@ def _check_landmark_travel(
             card_hit("C-1080", "按放宽后的血量或敌距门槛允许地标出行")
 
 
-def _landmark_region(state: State, st: dict, label: str) -> tuple[str, tuple[int, ...]]:
+def _landmark_region(state: State, st: Mapping, label: str) -> tuple[str, tuple[int, ...]]:
     dimension, death_epoch, dimension_epoch = state.world_scope()
     x, _, z = block_cell(feet_pos(st))
     return f"landmark_route:{dimension}:{label}", (death_epoch, dimension_epoch, x // 16, z // 16)
+
+
+def landmark_route_cooling(state: State, st: Mapping, label: str, memo: WorldResourceMemo) -> bool:
+    return bool(st.get("pos")) and memo.is_region_blocked(*_landmark_region(state, st, label))
 
 
 def _cool_landmark_route(
@@ -948,11 +953,9 @@ def goto_known_landmark_or_biome(
                 passive_geode=allow_excavate and label_check == "amethyst_geode" and dim == "overworld",
                 resume_key=resume_key,
             ))
-    if respect_region_cooldown and st.get("pos"):
-        key, chunk = _landmark_region(state, st, label_check)
-        if memo_for(state).is_region_blocked(key, chunk):
-            card_hit("C-546", f"本区块仍在冷却，跳过 {label_check} 地标重试")
-            raise LandmarkRouteBlocked(label_check, cooling=True)
+    if respect_region_cooldown and landmark_route_cooling(state, st, label_check, memo_for(state)):
+        card_hit("C-546", f"本区块仍在冷却，跳过 {label_check} 地标重试")
+        raise LandmarkRouteBlocked(label_check, cooling=True)
     tried: set[Cell] = set()
     blocked = None
     failed_clusters = 0

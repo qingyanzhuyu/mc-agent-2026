@@ -569,6 +569,7 @@ def build_decision_context(
     abandoned_goals: Collection[str] = (),
     exclude_goals: Collection[str] = (),
     side_trip_fails: Optional[Mapping[str, int]] = None,
+    side_trip_timeouts: Collection[str] = (),
 ) -> DecisionContext:
     """由 harness 客观组装战略决策上下文（不含 current_goal_hint、科技硬编码、坐标与实体 id）。"""
     total_budget_s = float(max_match_seconds) if max_match_seconds > 0.0 else DEFAULT_MATCH_SECONDS
@@ -593,6 +594,7 @@ def build_decision_context(
         exclude_goals=exclude_goals,
         remaining_match_s=remaining_s,
         side_trip_fails=side_trip_fails,
+        side_trip_timeouts=side_trip_timeouts,
     )
 
     cleaned_suspended = tuple(
