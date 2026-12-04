@@ -317,11 +317,10 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         memo2.record_seen("station", "crafting_table", [30, 64, 0], dist=30.0)
 
         steps2 = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex2, state2)
-        self.assertEqual([s["op"] for s in steps2], ["craft", "place", "craft", "dig"])
-        self.assertFalse(memo2.is_blocked((30, 64, 0), category="station"))
+        self.assertEqual([s["op"] for s in steps2], ["craft", "place", "craft"])
+        self.assertTrue(memo2.is_blocked((30, 64, 0), category="station"))
         self.assertEqual(state2.count("stone_pickaxe"), 1)
-        self.assertFalse(memo2.stations("crafting_table"))
-        self.assertEqual(state2.count("crafting_table"), 1)
+        self.assertEqual(memo2.stations("crafting_table"), [tuple(steps2[1]["result"]["pos"])])
 
         # 3) 寻路失败的工作台标记 unreachable 后，下一次重入不再重复尝试撞该工作台
         reset_world_memo()
@@ -338,15 +337,15 @@ class WorldMemoSkillsIntegrationTests(unittest.TestCase):
         ex3, state3 = world3.session()
         memo_for(state3).set_camp(state3.pos, mine_entry=(1, 64, 0))
         steps3 = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex3, state3)
-        self.assertEqual([s["op"] for s in steps3], ["craft", "place", "craft", "dig"])
-        self.assertEqual(world3.blocks[(6, 66, 0)], "crafting_table")
+        self.assertEqual([s["op"] for s in steps3], ["move_to", "craft", "place", "craft"])
+        self.assertTrue(memo_for(state3).is_blocked((6, 66, 0), category="station"))
 
         world3.items.update({"stick": 1, "cobblestone": 2})
         state3.invalidate_inventory()
         ex3.acts.clear()
         steps3_retry = drive(make("craft_gear", {"item": "stone_sword"}), ex3, state3)
-        self.assertEqual([s["op"] for s in steps3_retry], ["place", "craft", "dig"])
-        self.assertEqual(state3.count("crafting_table"), 1)
+        # 无斧保留的临时台应原地复用，不再尝试走向失败的旧台。
+        self.assertEqual([s["op"] for s in steps3_retry], ["craft"])
         self.assertEqual(state3.count("stone_sword"), 1)
         self.assertNotIn("move_to", ex3.acts)
 

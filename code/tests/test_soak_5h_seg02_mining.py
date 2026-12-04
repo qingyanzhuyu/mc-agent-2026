@@ -62,7 +62,7 @@ class _UncollectedMidVeinWorld(_ReachIronWorld):
         self.st["held"] = {"name": "stone_pickaxe"}
         self._iron_digs = 0
 
-    def dig(self, pos, collect=True, *, stop_on=None, tool=None):
+    def dig(self, pos, collect=True, *, stop_on=None):
         target = tuple(pos)
         if self.blocks.get(target) == "iron_ore":
             self._iron_digs += 1
@@ -71,7 +71,7 @@ class _UncollectedMidVeinWorld(_ReachIronWorld):
                 self.calls.append(("dig", {"pos": list(pos), "collect": collect}))
                 self.blocks.pop(target, None)
                 return {"dug": "iron_ore", "tool": "stone_pickaxe", "gained": {}}
-        return super().dig(pos, collect=collect, stop_on=stop_on, tool=tool)
+        return super().dig(pos, collect=collect, stop_on=stop_on)
 
 
 class _FloodedCaveWorld(_ReachIronWorld):

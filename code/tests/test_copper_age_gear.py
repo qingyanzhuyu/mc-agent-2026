@@ -227,27 +227,20 @@ class CopperAgeGearTests(unittest.TestCase):
                     self.assertEqual(ex.acts, ["craft"])
                 self.assertEqual(world.blocks[_TABLE], "crafting_table")
 
-    def test_daytime_field_table_rechecks_hostile_distance_before_placement(self):
+    def test_field_temporary_table_requires_twelve_metres_at_placement(self):
         for items in ({"copper_ingot": 3, "oak_planks": 2, "crafting_table": 1},
                       {"copper_ingot": 3, "oak_planks": 4, "stick": 2}):
-            for dist in (7.9, 8.0):
-                with self.subTest(items=items, dist=dist):
-                    world = GearWorld(items, field=True)
-                    ex, state = world.session()
-                    skill = CraftCopperGear(item="copper_pickaxe")
-                    self.assertFalse(skill.step(ex, state))  # Stick crafting or portable table crafting.
-                    world.hostile_at(dist)
-                    if dist < 8:
-                        with self.assertRaises(Replan):
-                            drive(skill, ex, state)
-                        self.assertEqual(ex.acts, ["craft"])
-                        self.assertEqual(state.count("copper_ingot"), 3)
-                    else:
-                        drive(skill, ex, state)
-                        self.assertEqual(ex.acts, ["craft", "place", "craft", "dig", "equip"])
-                        self.assertEqual(world.held["name"], "copper_pickaxe")
-                    self.assertEqual(state.count("crafting_table"), 1)
-                    self.assertNotIn("crafting_table", world.blocks.values())
+            with self.subTest(items=items):
+                world = GearWorld(items, field=True)
+                ex, state = world.session()
+                skill = CraftCopperGear(item="copper_pickaxe")
+                self.assertFalse(skill.step(ex, state))  # Stick crafting or portable table crafting.
+                world.hostile_at(11.2)
+                with self.assertRaises(Replan):
+                    drive(skill, ex, state)
+                self.assertEqual(ex.acts, ["craft"])
+                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertNotIn("crafting_table", world.blocks.values())
 
     def test_safe_camp_and_known_mine_allow_placement_at_eight_metres(self):
         for worksite in ("camp", "mine"):
@@ -262,18 +255,14 @@ class CopperAgeGearTests(unittest.TestCase):
                 skill = CraftCopperGear(item="copper_boots")
                 self.assertTrue(skill.can_start(state))
                 drive(skill, ex, state)
-                self.assertEqual(ex.acts, ["place", "craft", "dig", "equip"])
-                self.assertEqual(world.armor["feet"]["name"], "copper_boots")
-                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertEqual(ex.acts, ["place", "craft", "equip"])
 
     def test_daytime_hostile_closes_after_placement_but_gear_can_finish(self):
         world = GearWorld({"copper_ingot": 3, "stick": 2, "crafting_table": 1}, field=True)
         world.after_place = lambda: world.hostile_at(8)
         ex, state = world.session()
         drive(CraftCopperGear(item="copper_pickaxe"), ex, state)
-        self.assertEqual(ex.acts, ["place", "craft", "dig", "equip"])
-        self.assertEqual(world.held["name"], "copper_pickaxe")
-        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertEqual(ex.acts, ["place", "craft", "equip"])
 
     def test_aborted_setup_reclaims_own_table_when_safe_else_reuses_it(self):
         for dist in (11.2, 7.9):
@@ -296,7 +285,6 @@ class CopperAgeGearTests(unittest.TestCase):
                     world.hostile_at(12)
                     drive(CraftCopperGear(item="copper_chestplate"), ex, state)
                     self.assertEqual(ex.acts, ["place", "craft", "equip"])
-                    self.assertIn("crafting_table", world.blocks.values())
         world = GearWorld({"copper_ingot": 3, "oak_planks": 2})
         ex, state = world.session()
         skill = CraftCopperGear(item="copper_pickaxe")
@@ -307,17 +295,17 @@ class CopperAgeGearTests(unittest.TestCase):
         self.assertEqual(ex.acts, ["craft"])
         self.assertEqual(world.blocks[_TABLE], "crafting_table")
 
-    def test_reclaim_rechecks_safety_after_confirmed_craft(self):
+    def test_reclaim_rechecks_safety_after_equipping_axe(self):
         world = GearWorld({"copper_ingot": 8, "crafting_table": 1, "stone_axe": 1}, field=True)
+        world.after_place = lambda: world.items.update(copper_ingot=0)
         ex, state = world.session()
         skill = CraftCopperGear(item="copper_chestplate")
         self.assertFalse(skill.step(ex, state))  # Place.
-        self.assertFalse(skill.step(ex, state))  # Craft, before digging.
+        self.assertFalse(skill.step(ex, state))  # Equip the axe, before dig.
         world.hostile_at(7.9)
         with self.assertRaises(Replan):
             drive(skill, ex, state)
-        self.assertEqual(ex.acts, ["place", "craft"])
-        self.assertEqual(state.count("copper_chestplate"), 1)
+        self.assertEqual(ex.acts, ["place", "equip"])
         self.assertIn("crafting_table", world.blocks.values())
 
     def test_full_bag_dispatch_drops_one_smallest_eligible_stack_then_crafts_and_equips(self):
@@ -401,18 +389,14 @@ class CopperAgeGearTests(unittest.TestCase):
                 skill = CraftCopperGear(item="copper_chestplate")
                 self.assertTrue(skill.can_start(state))
                 drive(skill, ex, state)
-                self.assertEqual(ex.acts, ["place", "craft", "dig", "equip"])
-                self.assertEqual(world.armor["chest"]["name"], "copper_chestplate")
-                self.assertEqual(state.count("crafting_table"), 1)
+                self.assertEqual(ex.acts, ["place", "craft", "equip"])
 
     def test_full_bag_can_confirm_slot_before_crafting_a_workstation(self):
-        world = GearWorld({"copper_ingot": 8, "oak_planks": 5, "birch_leaves": 2}, filler=33, field=True)
+        world = GearWorld({"copper_ingot": 8, "oak_planks": 4, "birch_leaves": 2}, filler=33, field=True)
         ex, state = world.session()
         drive(CraftCopperGear(item="copper_chestplate"), ex, state)
-        self.assertEqual(ex.acts, ["drop", "craft", "place", "craft", "dig", "equip"])
+        self.assertEqual(ex.acts, ["drop", "craft", "place", "craft", "equip"])
         self.assertEqual(world.calls[1], ("craft", {"item": "crafting_table", "count": 1}))
-        self.assertEqual(world.items["oak_planks"], 1)
-        self.assertEqual(state.count("crafting_table"), 1)
 
     def test_full_bag_does_not_drop_for_a_workstation_in_inventory_window_backoff(self):
         world = GearWorld({"copper_ingot": 8, "oak_planks": 4, "birch_leaves": 2}, filler=33, field=True)

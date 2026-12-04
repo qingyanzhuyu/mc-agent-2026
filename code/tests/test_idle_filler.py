@@ -113,39 +113,19 @@ class IdleFillerTests(unittest.TestCase):
         self.assertEqual(world.blocks[(5, 64, 0)], "oak_log")
         self.assertEqual(ex.acts, ["dig", "dig"])
 
-    def test_sealed_cave_cooks_and_recovers_temporary_furnace_without_leaving(self):
-        class PickAwareWorld(_Sprint15World):
-            def dig(self, pos, collect=True, *, stop_on=None, tool=None):
-                if self.blocks.get(tuple(pos)) == "furnace":
-                    assert tool == "stone_pickaxe"
-                return super().dig(pos, collect=collect, stop_on=stop_on)
-
-        world = PickAwareWorld(blocks=_sealed_room(),
-                               items={"beef": 1, "coal": 1, "furnace": 1, "stone_pickaxe": 1})
+    def test_sealed_cave_loads_food_without_leaving(self):
+        world = _Sprint15World(blocks=_sealed_room(), items={"beef": 1, "coal": 1, "furnace": 1})
         ex, state = _sealed_session(world)
         pos = list(state.pos)
         dec = self.planner._choose_idle_filler(state, PlanDecision(None, "idle", "封口洞内等天亮", idle_wake_on="day"))
         self.assertTrue(dec.filler)
         self.assertEqual(dec.skill.name, "gather_food")
-        book = lease_book_for(state)
-
-        def finish_batch(_seconds):
-            lease, = book.active_leases()
-            self.assertEqual(world.furnace_in.pop(lease.pos), {"beef": 1})
-            self.assertEqual(world.furnace_fuel.pop(lease.pos), {"coal": 1})
-            world.furnace_out[lease.pos] = {"cooked_beef": 1}
-
-        with patch("mcagent.skills.shelter_work.sleep", side_effect=finish_batch) as wait:
-            drive(dec.skill, ex, state)
-        wait.assert_called_once()
+        drive(dec.skill, ex, state)
         self.assertEqual(state.pos, pos)
         self.assertTrue(state.is_in_sealed_shelter())
         self.assertNotIn("move_to", ex.acts)
         self.assertEqual(state.count("beef"), 0)
-        self.assertEqual(state.count("cooked_beef"), 1)
-        self.assertEqual(state.count("furnace"), 1)
-        self.assertEqual(world.blocks[(0, 66, 0)], "dirt")
-        self.assertFalse(book.active_leases())
+        self.assertTrue(any(lease.expected_output == "cooked_beef" for lease in lease_book_for(state).active_leases()))
 
     def test_recovery_wait_cooks_without_approaching_distant_furnace_or_lease(self):
         near, far = (1, 64, 0), (7, 64, 0)

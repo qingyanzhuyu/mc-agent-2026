@@ -55,16 +55,14 @@ class NightLocalCraftTests(unittest.TestCase):
         reset_world_memo()
         self.addCleanup(reset_world_memo)
 
-    def session(self, *, items, table=_TABLE, trail=True, side_slot=False, enclosed=False):
+    def session(self, *, items, table=_TABLE, trail=True, side_slot=False, only_exit=False):
         blocks = {(0, 27, 0): "stone", (1, 28, 0): "stone", (-1, 27, 0): "stone"}
-        if enclosed:
-            blocks.update({(x, y, z): "stone"
-                           for x in range(-4, 5) for y in range(24, 34) for z in range(-4, 5)})
-            del blocks[0, 28, 0], blocks[0, 29, 0]
         for x, z in ((-1, 0), (0, 1), (0, -1)):
             blocks[x, 28, z] = blocks[x, 29, z] = "stone"
         if side_slot:
             del blocks[_SIDE], blocks[-1, 29, 0]
+        if only_exit:
+            blocks[1, 29, 0] = "stone"
         if table is not None:
             blocks[table] = "crafting_table"
         world = RichGridWorld(pos=_FEET, blocks=blocks, items=items)
@@ -104,7 +102,7 @@ class NightLocalCraftTests(unittest.TestCase):
                 self.assertEqual(state.count("stone_pickaxe"), 2 if broken == "stone_pickaxe" else 1)
                 self.assertEqual(ex.acts, ["craft"])
 
-    def test_pick_makes_and_reclaims_its_own_workbench(self):
+    def test_pick_can_make_and_reclaim_its_own_table_without_blocking_retreat(self):
         world, ex, state = self.session(
             items={**_PICK_STOCK, "oak_log": 1, "stone_axe": 1}, table=None, side_slot=True,
         )
@@ -112,10 +110,9 @@ class NightLocalCraftTests(unittest.TestCase):
         before = world.blocks.copy()
         drive(CraftGear.for_night_mine_pick(), ex, state)
         self.assertEqual(state.count("stone_pickaxe"), 1)
-        self.assertEqual(ex.acts, ["craft", "craft", "place", "craft", "dig"])
-        placed, reclaimed = [call["pos"] for op, call in world.calls if op in ("place", "dig")]
-        self.assertEqual(placed, reclaimed)
-        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertEqual(ex.acts, ["craft", "craft", "place", "craft", "equip", "dig"])
+        self.assertEqual([call["pos"] for op, call in world.calls if op in ("place", "dig")],
+                         [list(_SIDE), list(_SIDE)])
         self.assertEqual(world.blocks, before)
         self.assertEqual(tuple(world.st["pos"]), _FEET)
 
@@ -165,19 +162,16 @@ class NightLocalCraftTests(unittest.TestCase):
                     self.assertNotIsInstance(stopped.exception, EnvBlocked)
                 self.assertEqual(ex.acts, [])
 
-    def test_pick_can_use_the_only_retreat_cell_without_digging_a_new_site(self):
+    def test_pick_does_not_cut_wall_or_block_only_exit_to_place_table(self):
         world, ex, state = self.session(
-            items={**_PICK_STOCK, "crafting_table": 1}, table=None, side_slot=True, enclosed=True,
+            items={**_PICK_STOCK, "oak_log": 1}, table=(0, 29, 2), side_slot=True, only_exit=True,
         )
         before = world.blocks.copy()
-        drive(CraftGear.for_night_mine_pick(), ex, state)
-        self.assertEqual(ex.acts, ["place", "craft", "dig"])
-        placed, reclaimed = [tuple(call["pos"]) for op, call in world.calls if op in ("place", "dig")]
-        self.assertIn(placed, {_SIDE, (-1, 29, 0)})
-        self.assertEqual(placed, reclaimed)
-        self.assertEqual(state.count("stone_pickaxe"), 1)
-        self.assertEqual(state.count("crafting_table"), 1)
-        self.assertEqual(tuple(world.st["pos"]), _FEET)
+        with self.assertRaises(EnvBlocked) as stopped:
+            drive(CraftGear.for_night_mine_pick(), ex, state)
+        self.assertEqual(stopped.exception.missing_predicate, NIGHT_LOCAL_PICK_WORKSITE)
+        self.assertEqual(stopped.exception.wake_on, "cell_or_inventory_changed")
+        self.assertEqual(ex.acts, [])
         self.assertEqual(world.blocks, before)
 
     def test_night_idle_dispatches_both_entries_and_holds_after_worksite_miss(self):
@@ -185,7 +179,7 @@ class NightLocalCraftTests(unittest.TestCase):
         self.assertEqual(RulePlanner().choose_urgent_survival_or_safe_mode(ready).skill.goal,
                          CraftGear.night_pick_scope)
         self.assertEqual(RulePlanner().choose_proactive_survival(ready).skill.goal, CraftGear.night_pick_scope)
-        world, ex, blocked = self.session(items=_PICK_STOCK, table=None, enclosed=True)
+        world, ex, blocked = self.session(items=_PICK_STOCK, table=None, only_exit=True)
         rules = RulePlanner()
         skill = rules.choose(blocked).skill
         self.assertEqual(skill.goal, CraftGear.night_pick_scope)
@@ -269,37 +263,17 @@ class NightLocalCraftTests(unittest.TestCase):
                 self.assertEqual(state.count("cobblestone"), 8)
                 self.assertEqual(state.count("furnace"), 0)
 
-    def test_furnace_returns_held_workbench_after_crafting(self):
+    def test_furnace_can_use_held_table_in_safe_side_slot(self):
         world, ex, state = self.session(
             items={**_FURNACE_STOCK, "crafting_table": 1}, table=None, side_slot=True,
         )
-        before = world.blocks.copy()
         drive(CraftGear.for_night_furnace(read_block=world.get_block), ex, state)
         self.assertEqual(state.count("furnace"), 1)
-        self.assertEqual(state.count("crafting_table"), 1)
-        self.assertEqual(ex.acts, ["place", "craft", "dig"])
-        self.assertEqual(world.blocks, before)
-
-    def test_furnace_never_clears_a_slot_to_make_the_temporary_workbench(self):
-        world, ex, state = self.session(
-            items={**_FURNACE_STOCK, "oak_planks": 5, "granite": 64}, table=None, side_slot=True,
-        )
-        inventory = world.inventory
-
-        def full_inventory(*args, **kwargs):
-            return {**inventory(*args, **kwargs), "empty_slots": 0}
-
-        with patch.object(world, "inventory", side_effect=full_inventory), self.assertRaises(Replan):
-            drive(CraftGear.for_night_furnace(read_block=world.get_block), ex, state)
-        self.assertEqual(ex.acts, [])
-        self.assertEqual(state.count("oak_planks"), 5)
-        self.assertEqual(state.count("granite"), 64)
+        self.assertEqual(ex.acts, ["place", "craft"])
+        self.assertEqual(world.blocks[_SIDE], "crafting_table")
 
     def test_furnace_without_safe_slot_suspends_before_consuming_wood(self):
-        world, ex, state = self.session(
-            items={**_FURNACE_STOCK, "oak_log": 1}, table=None, trail=False, enclosed=True,
-        )
-        world.blocks[-1, 29, 0] = "grass"
+        world, ex, state = self.session(items={**_FURNACE_STOCK, "oak_log": 1}, table=None, trail=False)
         before = world.blocks.copy()
         with self.assertRaises(EnvBlocked) as stopped:
             drive(CraftGear.for_night_furnace(read_block=world.get_block), ex, state)
@@ -332,8 +306,7 @@ class NightLocalCraftTests(unittest.TestCase):
         drive(CraftGear.for_night_furnace(read_block=world.get_block), ex, state)
         self.assertEqual([call["item"] for op, call in world.calls if op == "craft"],
                          ["oak_planks", "crafting_table", "furnace"])
-        self.assertEqual(ex.acts, ["craft", "craft", "place", "craft", "dig"])
-        self.assertEqual(state.count("crafting_table"), 1)
+        self.assertEqual(ex.acts, ["craft", "craft", "place", "craft"])
         self.assertEqual(state.count("furnace"), 1)
         self.assertEqual(state.count("oak_log"), 1)
         self.assertEqual(state.count("stick"), 0)

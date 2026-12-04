@@ -47,19 +47,19 @@ class TableRecoveryTests(unittest.TestCase):
         reset_world_memo()
         _COOLDOWN.clear()
 
-    def test_portable_worksite_beats_unreachable_table_one_action_per_step(self):
+    def test_unreachable_table_falls_back_to_new_table_one_action_per_step(self):
         world = TableFailureWorld(items={"oak_planks": 4, "stick": 2, "cobblestone": 3})
         world.blocks[(0, 63, 0)] = "grass_block"
         ex, state = world.session()
         KNOWN_TABLES.append((6, 66, 0))
-        # A temporary station may briefly use space along a mine route.
+        # The mine route reserves the adjacent spot until reuse has failed.
         memo_for(state).set_camp(state.pos, mine_entry=(1, 64, 0))
         steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
-        self.assertEqual([s["op"] for s in steps], ["craft", "place", "craft", "dig"])
-        self.assertEqual(steps[-1]["pos"], steps[1]["pos"])
+        self.assertEqual([s["op"] for s in steps], ["move_to", "craft", "place", "craft"])
+        self.assertEqual(steps[0]["error_code"], "path_not_found")
         self.assertEqual(state.count("stone_pickaxe"), 1)
-        self.assertEqual(state.count("crafting_table"), 1)
-        self.assertEqual(world.blocks[6, 66, 0], "crafting_table")
+        self.assertNotIn((6, 66, 0), KNOWN_TABLES)
+        self.assertEqual(world.blocks[tuple(steps[2]["result"]["pos"])], "crafting_table")
 
     def test_unreachable_table_blocks_all_table_dependent_recipes_without_blocking_wood_supply(self):
         world = TableFailureWorld(items={"oak_planks": 3, "stick": 2, "cobblestone": 7})
@@ -144,7 +144,7 @@ class TableRecoveryTests(unittest.TestCase):
         self.assertEqual(KNOWN_TABLES, [(9.0, 64.0, 0.0)])
 
     def test_other_failures_propagate_without_crafting_fallback(self):
-        world = TableFailureWorld(items={"stick": 2, "cobblestone": 3},
+        world = TableFailureWorld(items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
                                   error="protected_region")
         ex, state = world.session()
         with self.assertRaisesRegex(Replan, "protected_region"):
@@ -179,15 +179,15 @@ class TableRecoveryTests(unittest.TestCase):
                 # 故障注入：返回成功但并未实际走近目标，不模拟服务端物理。
                 return {"pos": list(self.st["pos"])}
 
-        world = ShortMoveWorld(items={"stick": 2, "cobblestone": 3})
+        world = ShortMoveWorld(items={"oak_planks": 4, "stick": 2, "cobblestone": 3})
         world.blocks[(0, 63, 0)] = "grass_block"
         ex, state = world.session()
         KNOWN_TABLES.append((6, 66, 0))
-        with self.assertRaises(EnvBlocked):
-            drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
-        self.assertEqual(ex.acts, ["move_to"])
+        memo_for(state).set_camp(state.pos, mine_entry=(1, 64, 0))
+        steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
+        self.assertEqual([s["op"] for s in steps], ["move_to", "craft", "place", "craft"])
         self.assertNotIn((6, 66, 0), KNOWN_TABLES)
-        self.assertEqual(state.count("stone_pickaxe"), 0)
+        self.assertEqual(state.count("stone_pickaxe"), 1)
 
     def test_nearby_table_is_reused_without_replacement_materials(self):
         world = TableFailureWorld(items={"stick": 2, "cobblestone": 3},
@@ -197,8 +197,8 @@ class TableRecoveryTests(unittest.TestCase):
         self.assertEqual([s["op"] for s in steps], ["craft"])
         self.assertEqual(KNOWN_TABLES, [(3.0, 64.0, 0.0)])
 
-    def test_abort_after_failed_move_preserves_inventory_and_forgets_failed_route(self):
-        materials = {"stick": 2, "cobblestone": 3}
+    def test_abort_after_failed_move_never_starts_replacement_actions(self):
+        materials = {"oak_planks": 4, "stick": 2, "cobblestone": 3}
         world = TableFailureWorld(items=materials)
         ex, state = world.session()
         KNOWN_TABLES.append((6, 66, 0))
@@ -211,24 +211,6 @@ class TableRecoveryTests(unittest.TestCase):
         self.assertEqual(world.items, materials)
         self.assertEqual(world.blocks[6, 66, 0], "crafting_table")
         self.assertFalse(has_known_table(state.pos))
-
-    def test_abort_after_temporary_placement_never_crafts_or_digs(self):
-        world = TableFailureWorld(
-            items={"crafting_table": 1, "stick": 2, "cobblestone": 3},
-            blocks={(x, 63, 0): "grass_block" for x in (0, 1)},
-        )
-        ex, state = world.session()
-        skill = make("craft_gear", {"item": "stone_pickaxe"})
-
-        self.assertFalse(skill.step(ex, state))
-        self.assertEqual(skill.last["op"], "place")
-        table = tuple(skill.last["pos"])
-        skill.abort()
-
-        self.assertEqual(ex.acts, ["place"])
-        self.assertEqual(world.blocks[table], "crafting_table")
-        self.assertIn(table, memo_for(state).stations("crafting_table"))
-        self.assertEqual(state.count("stone_pickaxe"), 0)
 
 
 if __name__ == "__main__":

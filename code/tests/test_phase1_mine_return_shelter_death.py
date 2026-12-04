@@ -216,7 +216,7 @@ class IronTableRouteTests(unittest.TestCase):
         self.assertNotIn("craft", ex.acts)
         self.assertIn(table, memo.stations("crafting_table"))
 
-    def test_recorded_table_handoff_crafts_at_the_verified_station(self):
+    def test_recorded_table_handoff_crafts_without_another_search(self):
         table = (20, 64, 0)
         world = _TableRouteWorld([table], lambda *_: (18.5, 64, 0.5))
         ex, state = world.session()
@@ -224,6 +224,7 @@ class IronTableRouteTests(unittest.TestCase):
         steps = drive(CraftIronGear(item="iron_pickaxe"), ex, state)
         self.assertEqual([s["op"] for s in steps], ["move_to", "craft"])
         self.assertEqual(world.move_targets, [list(table)])
+        self.assertEqual([op for op, _ in world.calls if op == "find_blocks"], ["find_blocks"])
         self.assertEqual(state.count("iron_pickaxe"), 1)
 
 

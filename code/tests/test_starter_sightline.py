@@ -12,6 +12,7 @@ from mcagent.skills import make
 from mcagent.skills import sightline as sightline_mod
 from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -164,7 +165,8 @@ class CraftGearSightlineTests(unittest.TestCase):
         self.assertEqual(state.count("stone_pickaxe"), 1)
         self.assertEqual(KNOWN_TABLES, [(-3.0, 64.0, 0.0)])
 
-    def test_wall_occluded_table_is_not_used_after_an_unconfirmed_approach(self):
+    def test_wall_occluded_table_attempts_move_and_falls_back_when_sightline_remains_blocked(self):
+        # 2 格实心墙 (1, 64, 0) + (1, 65, 0) 挡住 (2, 64, 0) 工作台：先尝试 move_to，仍看不见则放弃并放新台
         for mode in ("stuck_before_wall", "path_not_found"):
             with self.subTest(mode=mode):
                 reset_world_memo()
@@ -178,17 +180,19 @@ class CraftGearSightlineTests(unittest.TestCase):
                         (1, 65, 0): "stone",
                         (2, 64, 0): "crafting_table",
                     },
-                    items={"stick": 2, "cobblestone": 3},
+                    items={"oak_planks": 4, "stick": 2, "cobblestone": 3},
                     move_failures={(2, 64, 0): "path_not_found"} if mode == "path_not_found" else None,
                     stuck_moves={(2, 64, 0): [0.5, 64.0, 0.5]} if mode == "stuck_before_wall" else None,
                 )
                 ex, state = world.session()
-                with self.assertRaises(Replan):
-                    drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
-                self.assertEqual(ex.acts, ["move_to"])
-                self.assertIn(("move_to", {"pos": [2, 64, 0]}), world.calls)
+                # 先保留身后出路，确认墙后的旧台无法复用才在背后放台。
+                memo_for(state).set_camp(state.pos, mine_entry=(-1, 64, 0))
+                steps = drive(make("craft_gear", {"item": "stone_pickaxe"}), ex, state)
+                self.assertEqual([s["op"] for s in steps], ["move_to", "craft", "place", "craft"])
+                self.assertEqual(world.blocks[tuple(steps[2]["result"]["pos"])], "crafting_table")
+                self.assertEqual(steps[0]["pos"], [2, 64, 0])
                 self.assertNotIn((2.0, 64.0, 0.0), KNOWN_TABLES)
-                self.assertEqual(state.count("stone_pickaxe"), 0)
+                self.assertEqual(state.count("stone_pickaxe"), 1)
                 self.assertEqual(world.blocks[(1, 64, 0)], "stone")
 
 

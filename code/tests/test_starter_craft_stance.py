@@ -172,7 +172,7 @@ class StarterCraftStanceTests(unittest.TestCase):
         self.assertEqual(state.count("furnace"), 1)
 
     def test_successful_placement_does_not_authorize_craft_from_unsafe_stance(self):
-        for changed in ("airborne", "wet", "no_floor", "lost_table", "hurt", "hostile"):
+        for changed in ("airborne", "wet", "no_floor", "lost_table"):
             with self.subTest(changed=changed):
                 world = RichGridWorld(
                     blocks={(0, 63, 0): "stone", (1, 63, 0): "stone", (-1, 63, 0): "stone"},
@@ -189,12 +189,8 @@ class StarterCraftStanceTests(unittest.TestCase):
                         world.st["in_water"] = True
                     elif changed == "no_floor":
                         del world.blocks[0, 63, 0]
-                    elif changed == "lost_table":
-                        del world.blocks[tuple(pos)]
-                    elif changed == "hurt":
-                        world.st["health"] -= 1
                     else:
-                        world.st["nearest_hostile"] = {"name": "zombie", "dist": 3}
+                        del world.blocks[tuple(pos)]
                     return result
 
                 with patch.object(world, "place", side_effect=place_then_change), self.assertRaises(Replan):

@@ -23,7 +23,6 @@ from mcagent.skills.survival_food import (
 )
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
-from mcagent.skills.workstations import TempStationUnavailable
 from mcagent.skills.world_memo import memo_for
 from test_food_fallback_sources import ProvisionWorld
 from test_sprint1_survival_food import FoodWorld, _animal
@@ -108,11 +107,12 @@ class TestFurnacePlacement(unittest.TestCase):
 
         with patch.object(voxel_cache_for(state), "_clock", new=lambda: now):
             with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
-                with self.assertRaises(TempStationUnavailable):
+                with self.assertRaises(FoodSourceBlocked) as blocked:
                     drive(skill, ex, state)
             self.assertEqual(state.count("chicken"), 1)
             self.assertEqual(state.count("cooked_chicken"), 0)
-            self.assertIsInstance(hunt.select(state, []).skill, GatherFood)
+            hunt.record_environment_block(skill, blocked.exception, state)
+            self.assertIsNone(hunt.select(state, []).skill)
             self.assertIsNone(cook.select(state, []).skill)
 
             world.blocks[(2, 64, 0)] = "furnace"
@@ -133,7 +133,7 @@ class TestFurnacePlacement(unittest.TestCase):
         self.assertTrue(skill.can_start(state))
 
         with patch.object(world, "place", side_effect=ApiError("blocked_by_self")):
-            with self.assertRaises(TempStationUnavailable):
+            with self.assertRaises(FoodSourceBlocked):
                 drive(skill, ex, state)
 
         self.assertEqual(state.count("beef"), 2)
@@ -787,7 +787,7 @@ class TestHuntSafety(unittest.TestCase):
 
 
 class TestNightCooking(unittest.TestCase):
-    def test_furnace_collision_after_dusk_does_not_hunt_or_block_the_goal(self):
+    def test_furnace_collision_after_dusk_suspends_hunt_at_same_stance(self):
         world = FoodWorld(items={"mutton": 3, "coal": 1, "furnace": 1, "stone_sword": 1},
                           entities=[_animal("cow", 1, (2.5, 64, 0.5))])
         ex, state = world.session()
@@ -802,19 +802,26 @@ class TestNightCooking(unittest.TestCase):
         # The dispatch was legal in daylight; the night window opens before execution.
         world.st["time_of_day"] = 13000
         with patch.object(world, "place", side_effect=ApiError("blocked_by_self")) as place:
-            with self.assertRaises(TempStationUnavailable):
+            with self.assertRaisesRegex(EnvBlocked, "blocked_by_self") as blocked:
                 drive(skill, ex, state)
             self.assertTrue(any(call.args[0] == "furnace" for call in place.call_args_list))
 
+        self.assertEqual(blocked.exception.missing_predicate, "station_ready:furnace")
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
+        self.assertEqual(blocked.exception.retry_after_s, skill.cooldown_s)
         self.assertNotIn("window_act", ex.acts)
         self.assertNotIn("attack", ex.acts)
         self.assertNotEqual(skill.verify_done(state), "")
-        state.set_status(world.status())
-        self.assertIsNone(planner.select(state, []).skill)
+        planner.record_environment_block(skill, blocked.exception, state)
+        for offset in (0.005, 0.010, 0.015, 0.020, 0.025, 0.030):
+            now = 100.0 + offset
+            self.assertIsNone(planner.select(state, []).skill)
 
-        # The local placement miss does not block hunting once daylight returns.
+        # Even if daylight permits hunting again, the same-site failure is still recorded.
         world.st["time_of_day"] = 1000
         state.set_status(world.status())
+        self.assertIsNone(planner.select(state, []).skill)
+        now = 100.0 + skill.cooldown_s
         self.assertIsInstance(planner.select(state, []).skill, GatherFood)
 
     def test_night_dispatch_rejects_mixed_mode_but_leaves_cook_only_available(self):

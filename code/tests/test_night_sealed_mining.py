@@ -606,11 +606,10 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                     with self.assertRaises(CraftTableStanceBlocked) as blocked:
                         drive(craft, ex, state)
                     planner.record_environment_block(craft, blocked.exception, state)
-                    self.assertEqual(ex.acts, ["place", "craft", "dig"])
+                    self.assertEqual(ex.acts, ["place", "craft"])
                     info = state.get_sealed_shelter()
                     self.assertTrue(info["craft_worksite_blocked"])
-                    self.assertEqual(state.count("crafting_table"), 1)
-                    self.assertNotIn("crafting_table", world.blocks.values())
+                    self.assertEqual(info["work_stations"]["crafting_table"], table)
 
                     wait = planner.choose(state).skill
                     self.assertIsInstance(wait, NightShelter)
@@ -620,7 +619,7 @@ class NightCheckMiningPolicyTests(unittest.TestCase):
                         self.assertFalse(wait._wake_for_work(ex, state, state.snapshot(), info, now))
                         self.assertIsInstance(planner.choose(state).skill, NightShelter)
                     self.assertIsNone(planner.environment_block(craft.attempted_scope))
-                    self.assertEqual(ex.acts, ["place", "craft", "dig"])
+                    self.assertEqual(ex.acts, ["place", "craft"])
 
                     # Finish the old shelter lifecycle and register a fresh seal.
                     state.set_sealed_shelter(None)
