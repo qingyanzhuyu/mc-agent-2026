@@ -9,8 +9,7 @@ from .camp_plan import full_without_pickup_stack
 from .items import STONE_OR_BETTER_PICKS, bare
 from .mine_return import _dry_reentry_cells, is_in_known_mine
 from .mine_shelter import (
-    _boundary_open, _picks, _up, mine_enclosed_branch, mine_shelter_at_stance,
-    mine_work_ready,
+    _boundary_open, _picks, _up, mine_enclosed_branch, mine_shelter_at_stance, mine_work_ready,
 )
 from .mining import CARDINALS, SOLID_SUPPORT, dry_footing
 from .mining_terrain import mining_blocks
@@ -133,7 +132,7 @@ def _eligible_ores(drops):
     return frozenset().union(*(_ORES[drop] for drop in drops))
 
 
-def _supplies_ready(state, st, info, drops, picks):
+def _supplies_ready(state, st, info, drops, picks, *, client=None):
     if full_without_pickup_stack(state, drops):
         return False
     if info is st:
@@ -141,7 +140,7 @@ def _supplies_ready(state, st, info, drops, picks):
     if info.get('mining_exhausted'):
         card_hit('C-1130', '封口矿段已确认耗尽，跳过支道派发')
         return False
-    return mine_work_ready(state, st, info, picks)
+    return mine_work_ready(state, st, info, picks, client=client, branch=True)
 
 
 @register
@@ -208,7 +207,7 @@ class NightMineBranch(Skill):
             raise Replan('矿道不再满足安全作业条件')
         item = self.args['item']
         drops, picks = self._supplies(state, info, item)
-        if not _supplies_ready(state, st, info, drops, picks):
+        if not _supplies_ready(state, st, info, drops, picks, client=ex.client):
             raise Replan('矿道不再满足安全作业条件')
         ores = _eligible_ores(drops)
         before = state.count(item)
@@ -263,6 +262,8 @@ class NightMineBranch(Skill):
             changed = yield from mine_enclosed_branch(
                 ex, state, info, ores=ores, picks=picks, deadline=deadline, level_only=True,
             )
+            if changed:
+                card_hit('C-1338', '按剩余封口料及镐耐久确认封口同层支道有进展')
             # A batch that moved or cut may have stopped for a transient reason.
             if (not changed and ex.n_actions == actions_before
                     and state.world_scope() == info['scope'] and state.is_in_sealed_shelter()

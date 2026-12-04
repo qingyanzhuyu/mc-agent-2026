@@ -35,10 +35,10 @@ _RECESS_ROCK = frozenset({'stone', 'deepslate', 'cobblestone', 'cobbled_deepslat
 _SEARCHED_VOLUME = '与当前封闭矿段净空相邻、原地眼距 3.5 格内的材料面或安全凹槽'
 
 
-def _ready(state, st, info, item=None):
+def _ready(state, st, info, item=None, *, client=None):
     # Exhausting a fishbone branch says nothing about work at the current stance.
     reserve = info['exit_pick_uses']
-    if not (info['exit_plan']['seal_cells'] and mine_work_safe(state, st, info)
+    if not (info['exit_plan']['seal_cells'] and mine_work_safe(state, st, info, client=client)
             and state.count('cobblestone') and _picks(state, reserve)):
         return False
     if item in ('lava_bucket', 'obsidian') and st.get('health', 0) < 12:
@@ -55,7 +55,7 @@ def _ready(state, st, info, item=None):
 
 def _protected(info):
     route = (*info['mine_cells'], *info['exit_cells'])
-    return (set(info['exit_plan']['seal_cells']) | set(info['breach_plugs'])
+    return (set(info['exit_plan']['seal_cells']) | set(info['breach_plugs']) | set(info.get('stair_reserved', ()))
             | {p for cell in route for p in (_up(cell, -1), cell, _up(cell))})
 
 
@@ -185,7 +185,7 @@ class _Worksite:
         if (ex._preempt_epoch != self.epoch or info is None or info['scope'] != self.scope
                 or info['pos'] != self.root or block_cell(st['pos']) != self.here
                 or (state.safety_intent or {}).get('severity') == 'urgent'
-                or not _ready(state, st, info, item)):
+                or not _ready(state, st, info, item, client=ex.client)):
             raise Replan('封口矿段站位、物料、出口耐久或安全条件变化')
         if not check_mine_seals(ex, state, info):
             raise Replan('封口矿段的原封口不再完好')
@@ -419,13 +419,13 @@ class NightMineMaterials(Skill):
         self._mine_scope = _stance_scope(self.goal, info, st) if info is not None else None
         if info is None:
             raise Replan('没有仍在其中的已封闭矿段')
-        if not _ready(state, st, info, item):
+        if not _ready(state, st, info, item, client=ex.client):
             raise Replan('封口矿段安全条件或材料前置已变化')
         work = _Worksite(ex, state, st, info)
         material = {'lava_bucket': 'lava', 'obsidian': 'obsidian', 'flint': 'gravel'}[item]
         for _ in range(_GRAVEL_TRIES if item == 'flint' else count - state.count(item)):
             st, info = work.live()
-            if not _ready(state, st, info, item):
+            if not _ready(state, st, info, item, client=ex.client):
                 break
             cells = work.targets(st, pickup=item != 'lava_bucket')
             snap = voxel_cache_for(state).get_blocks_batch(

@@ -574,6 +574,7 @@ def _room(info):
     # The route needs intact stair supports, including the first support at stance height.
     if info.get("kind") == MINE_SHELTER:
         reserved.update(info.get("breach_plugs", ()))
+        reserved.update(info.get("stair_reserved", ()))
         reserved.update((x, y + dy, z) for x, y, z in info["mine_cells"] for dy in (0, 1, 2))
     reserved.update((x, y + dy, z) for x, y, z in info.get("exit_cells", ()) for dy in (-1, 0, 1, 2))
     reserved.update(info.get("work_stations", {}).values())

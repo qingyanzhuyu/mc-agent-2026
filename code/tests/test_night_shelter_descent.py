@@ -1,0 +1,193 @@
+"""Night work starts from the actual seal, not from a previously recorded shaft."""
+import unittest
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from mcagent.loop.policy import RulePlanner
+from mcagent.runtime import EnvBlocked
+from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.sightline import block_cell
+from mcagent.skills.testing import drive
+from mcagent.skills.world_memo import memo_for
+import test_night_sealed_mining as sealed_mining
+from test_underground_night import MineWorld
+
+
+class NightShelterDescentTests(unittest.TestCase):
+    def setUp(self):
+        cooldowns = patch.dict(_COOLDOWN, clear=True)
+        cooldowns.start()
+        self.addCleanup(cooldowns.stop)
+
+    def room(self, **kwargs):
+        return sealed_mining.NightCheckMiningPolicyTests._sealed_room(self, **kwargs)
+
+    def test_batches_reach_y16_and_reopen_original_exit_at_dawn(self):
+        world = MineWorld(y=26, cobble=2)
+        world.blocks.update({
+            (x, y, z): 'stone' for x in range(-3, 14) for z in range(-14, 14) for y in range(14, 30)
+        })
+        for x in (-2, 0):
+            for y in (26, 27):
+                del world.blocks[x, y, 0]
+        world.items.update(stone_sword=1)
+        world.st.update(is_day=False, time_of_day=15000)
+        ex, state = world.session()
+        plugs = ((-1, 26, 0), (-1, 27, 0))
+        world.blocks.update(dict.fromkeys(plugs, 'cobblestone'))
+        state.set_sealed_shelter({
+            'kind': 'alcove', 'dim': 'overworld', 'pos': state.pos, 'cap': plugs[-1], 'entrance': (-2, 26, 0),
+            'exit_cells': ((-2, 26, 0),), 'exit_plan': {'mode': 'alcove', 'seal_cells': plugs},
+            'entered_at': float('inf'),
+        })
+        planner = RulePlanner()
+        for expected_y in (18, 16):
+            skill = planner.choose(state).skill
+            self.assertEqual(skill.name, 'night_shelter_descent')
+            drive(skill, ex, state)
+            self.assertEqual(state.pos[1], expected_y)
+            self.assertTrue(all(world.blocks.get(p) == 'cobblestone' for p in plugs))
+        self.assertEqual(planner.choose(state).skill.name, 'smelt_iron')
+
+        world.st.update(is_day=True, time_of_day=0)
+        state.set_status(world.status())
+        drive(planner.choose(state).skill, ex, state)
+        self.assertEqual(block_cell(state.pos), (-2, 26, 0))
+        self.assertIsNone(state.get_sealed_shelter())
+        self.assertEqual([row[0] for row in world.dug_with[-2:]], list(reversed(plugs)))
+
+    def test_safe_pit_without_shaft_or_furnace_lowers_covered_stair(self):
+        world, ex, state = self.room(items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2})
+        info = state.get_sealed_shelter()
+        state.set_sealed_shelter({**info, 'entered_at': float('inf')})  # Fresh seal; stone stock work is delayed.
+        self.assertIsNone(memo_for(state).get_mine_shaft())
+        planner = RulePlanner()
+        work = planner.choose(state).skill
+        self.assertEqual(work.name, 'night_shelter_descent')
+        drive(work, ex, state)
+        here = block_cell(state.pos)
+        seal = state.get_sealed_shelter()
+        self.assertLess(here[1], 64)
+        self.assertIn(here, seal['mine_cells'])
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertEqual(planner.choose(state).skill.name, work.name)
+        self.assertTrue(all(world.get_block(p)['name'] == 'cobblestone' for p in info['exit_plan']['seal_cells']))
+
+    def test_wait_rechecks_at_fifteen_seconds_when_health_recovers(self):
+        world, ex, state = self.room(
+            items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2}, health=12,
+        )
+        started = now = monotonic()
+        state.set_sealed_shelter({**state.get_sealed_shelter(), 'entered_at': now})
+        planner = RulePlanner()
+        wait = planner.choose(state).skill
+        self.assertEqual(wait.name, 'night_shelter')
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+            if now >= started + 10:
+                world.st['health'] = 20
+
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+        with patch('mcagent.skills.night_shelter.time', clock):
+            records = drive(wait, ex, state, max_steps=20)
+        self.assertAlmostEqual(now, started + 15)
+        self.assertTrue(all(row['op'] == 'shelter_wait' for row in records))
+        self.assertEqual(planner.choose(state).skill.name, 'night_shelter_descent')
+        self.assertEqual(ex.acts, [])
+
+    def test_no_safe_downward_cell_keeps_original_seal(self):
+        world, ex, state = self.room(items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2})
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            world.overrides[dx, 62, dz] = 'water' if dx else 'cave_air'
+        info = {**state.get_sealed_shelter(), 'entered_at': float('inf')}
+        state.set_sealed_shelter(info)
+        work = RulePlanner().choose(state).skill
+        with self.assertRaises(EnvBlocked):
+            drive(work, ex, state)
+        self.assertEqual(world.dug, [])
+        self.assertEqual(state.get_sealed_shelter(), info)
+
+    def test_stair_cut_reseals_a_new_opening_before_stepping(self):
+        world, ex, state = self.room(items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': 2})
+        info = {**state.get_sealed_shelter(), 'entered_at': monotonic()}
+        state.set_sealed_shelter(info)
+        original_dig = world.dig
+
+        def roof_breaks(pos, **kwargs):
+            result = original_dig(pos, **kwargs)
+            x, y, z = pos
+            world.overrides[x, y + 1, z] = 'cave_air'
+            return result
+
+        with patch.object(world, 'dig', side_effect=roof_breaks):
+            drive(RulePlanner().choose(state).skill, ex, state)
+        cut, = world.dug
+        self.assertEqual(world.placed, [('cobblestone', cut)])
+        self.assertNotIn('move_to', ex.acts)
+        self.assertEqual(state.count('cobblestone'), 1)
+        self.assertTrue(all(world.get_block(p)['name'] == 'cobblestone' for p in info['exit_plan']['seal_cells']))
+
+    def test_pit_waits_if_health_hostile_or_seal_stock_blocks_work(self):
+        for health, hostile, blocks in ((8, None, 2), (20, {'name': 'zombie', 'dist': 2}, 2), (20, None, 1)):
+            with self.subTest(health=health, hostile=hostile, blocks=blocks):
+                _, _, state = self.room(
+                    items={'stone_pickaxe': 1, 'stone_sword': 1, 'cobblestone': blocks},
+                    health=health, nearest_hostile=hostile,
+                )
+                state.set_sealed_shelter({**state.get_sealed_shelter(), 'entered_at': float('inf')})
+                self.assertEqual(RulePlanner().choose(state).skill.name, 'night_shelter')
+
+    def test_sealed_mine_can_branch_with_two_spare_plugs(self):
+        world = MineWorld(y=16, cobble=8)
+        world.items.update(stone_sword=1)
+        ex, state = world.underground_session()
+        planner = RulePlanner(ledger=())
+        drive(planner.choose(state).skill, ex, state)
+        info = state.get_sealed_shelter()
+        plugs = info['exit_plan']['seal_cells']
+        world.items.update(cobblestone=2, raw_iron=8)
+        world.items.pop('bread')
+        world.pick_uses['stone_pickaxe'] = info['exit_pick_uses'] + 1
+        ore = (0, 16, -1)
+        world.blocks[ore] = 'iron_ore'
+        world.st['food'] = 16  # Below the travel reserve, within the existing deep-work gate.
+        state.set_status(world.status())
+        state.set_inventory(world.inventory())
+        skill = planner.choose(state).skill
+        self.assertEqual(skill.name, 'night_mine_branch')
+        drive(skill, ex, state)
+        self.assertGreater(state.count('raw_iron'), 8)
+        self.assertEqual(world.pick_uses['stone_pickaxe'], info['exit_pick_uses'])
+        self.assertTrue(all(world.blocks.get(cell) == 'cobblestone' for cell in plugs))
+
+    def test_mine_without_working_pick_uses_iron_at_existing_table(self):
+        world = MineWorld(y=16, cobble=8)
+        ex, state = world.underground_session()
+        planner = RulePlanner()
+        drive(planner.choose(state).skill, ex, state)
+        info = state.get_sealed_shelter()
+        world.items.pop('stone_pickaxe')
+        world.items.update(iron_ingot=3, stick=2)
+        state.set_inventory(world.inventory())
+        table = (0, 17, -1)
+        world.blocks[table] = 'crafting_table'
+        state.set_sealed_shelter({**info, 'work_stations': {'crafting_table': table}})
+
+        def craft(world, *, item, count, **_):
+            self.assertEqual((item, count), ('iron_pickaxe', 1))
+            world.items['iron_ingot'] -= 3
+            world.items['stick'] -= 2
+            world.items[item] = 1
+            return {'crafted': item, 'gained': 1, 'used_table': True}
+
+        world.queue('craft', craft)
+        work = planner.choose(state).skill
+        self.assertEqual((work.name, work.args['item']), ('craft_iron_gear', 'iron_pickaxe'))
+        origin = state.pos
+        drive(work, ex, state)
+        self.assertEqual(state.count('iron_pickaxe'), 1)
+        self.assertEqual(state.pos, origin)
+        self.assertTrue(state.is_in_sealed_shelter())

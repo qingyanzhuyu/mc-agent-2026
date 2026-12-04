@@ -1,6 +1,7 @@
 """Reach a sealable own mine from the surface, or cut a bounded dry staircase."""
 from itertools import pairwise
 from math import dist, isfinite
+from time import monotonic
 
 from ..cardhit import card_hit
 from ..client import ApiError
@@ -8,20 +9,26 @@ from ..runtime import EnvBlocked, Replan, is_mine_night_window
 from .base import Skill, failure, rec
 from .camp_plan import is_protected_cell
 from .field import settle_local_status
-from .items import AIR, bare
+from .items import AIR, STONE_OR_BETTER_PICKS, bare
 from .mine_return import (
     _blocks_open_ceiling, _ceiling_cells, _dry_reentry_cells, _stair_edge, has_open_mine_ceiling, is_in_known_mine,
     record_mine_trail, recorded_mine_waypoints,
 )
 from .mine_shaft import saved_shaft_route, shaft_entry_cooling
-from .mine_shelter import _picks, _seal_plan, can_seal_mine, mine_shelter_retreat, seal_mine
+from .mine_shelter import (
+    BRANCH_PLUG_RESERVE, KIND as MINE_SHELTER, MINE_WORK_MIN_FOOD, SHELTER_DESCENT_Y,
+    _picks, _seal_plan, can_seal_mine, mine_enclosed_branch, mine_shelter_retreat, mine_work_ready, seal_mine,
+)
 from .mining import (
     CARDINALS, SOLID_SUPPORT, MineStepUnsafe, _CLEAR_WITH_COVER, cuttable_ground_cover, dry_footing,
     matches_fluid, mine_step,
 )
+from .ore_tunnel import SHORT_IRON_ORES
 from .mining_terrain import mining_blocks
 from .nav import move_segmented
-from .night_shelter import _is_solid_stable, safe_for_night_work, shelter_hazard
+from .night_shelter import (
+    BURY_MODE, _is_solid_stable, safe_for_night_work, shelter_at_stance, shelter_hazard, shelter_static_allowed,
+)
 from .ore_ledger import required_picks_for_ore
 from .registry import register
 from .shelter_site import camp_refuge_apron_footings
@@ -392,3 +399,88 @@ class NightMineEntry(Skill):
             card_hit('C-1229', '不足八格但已确认干燥可拆封口，留在浅矿继续作业')
             yield rec('night_mine_short_entry', pos=list(route[-1]), depth=entry[1] - route[-1][1])
         card_hit('C-986', '黄昏开凿并逐阶记录干燥新矿梯，封口过夜')
+
+
+@register
+class NightShelterDescent(Skill):
+    name = 'night_shelter_descent'
+    goal = 'night_shelter_descent'
+    description = '从已封口的洞底沿核验干燥的封闭阶梯下探至 Y16'
+
+    @classmethod
+    def failure_scope(cls, goal, state):
+        if (pos := state.st.get('pos')) and goal == cls.goal:
+            return f'{goal}@{state.world_scope()}:{block_cell(pos)}'
+        return goal
+
+    @property
+    def attempted_scope(self):
+        return getattr(self, '_attempted_scope', self.goal)
+
+    @staticmethod
+    def _ready(state, st, info, *, client=None):
+        from .shelter_work import _shelter_leases, shelter_mining_safety_pause
+
+        if (not info or not st.get('pos') or block_cell(st['pos'])[1] <= SHELTER_DESCENT_Y
+                or not info.get('exit_plan') or not info.get('cap') or next(_shelter_leases(state, info), None)):
+            return False
+        if info['kind'] == MINE_SHELTER:
+            return bool(info.get('surface_shelter')
+                        and mine_work_ready(state, st, info, client=client, branch=True))
+        return (info.get('entrance') is not None and info['kind'] not in (BURY_MODE, 'surface_box', 'spawn_shelter')
+                and st.get('on_ground') is True and state.is_in_sealed_shelter()
+                and shelter_static_allowed(state, st, info) and not shelter_mining_safety_pause(state, info)
+                and st.get('food', 0) >= MINE_WORK_MIN_FOOD
+                and state.count('cobblestone') >= BRANCH_PLUG_RESERVE
+                and bool(_picks(state, (info.get('exit_pick_uses') or 0) + 1))
+                and safe_for_night_work(state, st, clear_dist=12, client=client, verify_isolation=True))
+
+    @classmethod
+    def blocked(cls, state):
+        st = state.st
+        return '' if cls._ready(state, st, shelter_at_stance(state, st)) else '没有可安全下探的原地封口洞'
+
+    def run(self, ex, state):
+        from .shelter_work import _room, _seal_cells, require_shelter_worksite
+
+        st = state.refresh_status(ex.client, max_age_s=0)
+        state.refresh_inventory(ex.client)
+        info = shelter_at_stance(state, st)
+        if not self._ready(state, st, info, client=ex.client):
+            raise Replan('下探前未确认封口、耐久、补给或安全站位')
+        self._attempted_scope = self.failure_scope(self.goal, state)
+        original = None
+        if info['kind'] != MINE_SHELTER:
+            st, original = require_shelter_worksite(ex, state, excavating=True)
+            if not self._ready(state, st, original, client=ex.client):
+                raise Replan('封口洞下探前站位已变化')
+            root = block_cell(st['pos'])
+            seals = tuple(cell for cell in _seal_cells(original) if cell not in original.get('bed_recess_air', ()))
+            air, reserved = _room(original)
+            info = {
+                'kind': MINE_SHELTER, 'dim': original['dim'], 'pos': root, 'scope': state.world_scope(),
+                'cap': original['cap'], 'surface_shelter': original,
+                'exit_plan': {'seal_cells': seals + tuple(original.get('bed_recess_shell', ()))},
+                'exit_cells': original.get('exit_cells', ()), 'exit_pick_uses': original.get('exit_pick_uses') or 0,
+                'entered_at': original.get('entered_at'), 'mine_cells': {root: None}, 'work_air': tuple(air),
+                'breach_plugs': (), 'heading': CARDINALS[0],
+                'stair_reserved': frozenset(reserved | {_up(root, -1)}),
+                'work_stations': original.get('work_stations', {}),
+            }
+            original_air = info['work_air']
+            state.set_sealed_shelter(info)
+        try:
+            progressed = yield from mine_enclosed_branch(
+                ex, state, info, ores=SHORT_IRON_ORES, picks=STONE_OR_BETTER_PICKS,
+                deadline=monotonic() + 90.0, descent_only=True,
+            )
+        finally:
+            if (original is not None and state.world_scope() == info['scope'] and state.st.get('pos')
+                    and block_cell(state.pos) == info['pos'] and len(info['mine_cells']) == 1
+                    and info['work_air'] == original_air
+                    and not any(info.get(key) for key in ('pending_cut', 'breach_plugs', 'opening', 'retreat'))
+                    and not (state.get_sealed_shelter() or {}).get('opening')):
+                state.set_sealed_shelter(original)
+        if not progressed:
+            raise EnvBlocked('洞底四向未找到可安全下探的封闭阶梯', missing_predicate=self.name,
+                             searched_volume='当前脚格的四向下阶', wake_on='cooldown', retry_after_s=60)

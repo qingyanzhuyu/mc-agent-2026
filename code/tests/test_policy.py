@@ -209,15 +209,15 @@ class DeferredMinePolicyTests(unittest.TestCase):
         self.assertEqual(clock.total_slept, 2)
         return planner, world, state
 
-    def test_stalled_sealed_mine_does_not_redispatch_wait_before_dawn(self):
+    def test_stalled_sealed_mine_rechecks_work_instead_of_parking_until_dawn(self):
         for exhausted in (True, False):
             with self.subTest(exhausted=exhausted):
                 planner, world, state = self._wait_in_stalled_mine(exhausted=exhausted)
                 for tod in range(14200, 23401, 1000):
                     state.set_status({**world.st, "time_of_day": tod})
                     choice = planner.choose(state)
-                    self.assertIsNone(choice.skill, choice.reason)
-                    self.assertEqual(choice.idle_wake_on, "day")
+                    self.assertIsInstance(choice.skill, NightShelter, choice.reason)
+                    self.assertIsNone(choice.idle_wake_on)
                 self.assertTrue(state.is_in_sealed_shelter())
 
                 state.set_status({**world.st, "time_of_day": 23500})

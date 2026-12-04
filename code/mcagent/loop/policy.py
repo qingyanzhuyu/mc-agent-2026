@@ -76,7 +76,7 @@ from ..skills.nether_portal import (
 from ..skills.nether_return import ReturnToOverworld, overworld_resupply_needed, overworld_return_needed
 from ..skills.night_furnace import NightFurnaceFailure, held_iron_furnaces, local_iron_furnaces
 from ..skills.night_mine_branch import COVERED_MINE_STAIR, NEARBY_BRANCH_ORE, NightMineBranch
-from ..skills.night_mine_entry import SURFACE_MINE_ENTRY_DIRECTION
+from ..skills.night_mine_entry import SURFACE_MINE_ENTRY_DIRECTION, NightShelterDescent
 from ..skills.barren_migration import RelocateBarrenArea
 from ..skills.night_shelter import (
     BURY_MODE, NightShelter, NightShelterLandingBlocked, NightShelterSiteBlocked, hostile_clear,
@@ -4718,12 +4718,11 @@ class RulePlanner:
     def _select_shelter_work(
         self, state: State, st: Mapping[str, Any], info: dict, *, now: Optional[float] = None,
     ) -> Optional[tuple[Skill, Optional[str]]]:
-        if state.is_in_sealed_shelter() and not info.get("pending_cut"):
-            if (storage := self._choose_inventory_storage(state)) is not None:
-                return storage.skill, None
         if info.get("kind") == MINE_SHELTER:
             choice = self._choose_night_mining_skill(state, covered=True, shelter=info)
-            return (choice.skill, choice.goal_work_for) if choice is not None else None
+            if choice is not None:
+                return choice.skill, choice.goal_work_for
+            return self._shelter_declutter(state, st, info)
 
         upgrade = next_core_gear_upgrade(state, self.completed_advancements, first_armor=self._first_armor_pending(state))
         protection = (upgrade[:2],) if is_protection_upgrade(upgrade) else ()
@@ -4760,7 +4759,16 @@ class RulePlanner:
         for name, args in self._copper_candidates(state, st):
             if (skill := self._try_make(name, args, state)) is not None:
                 return skill, None
-        return None
+        if (descent := self._try_make(NightShelterDescent.name, {}, state)) is not None:
+            return descent, None
+        return self._shelter_declutter(state, st, info)
+
+    def _shelter_declutter(self, state: State, st: Mapping[str, Any], info: dict) -> Optional[tuple[Skill, None]]:
+        if (state.is_in_sealed_shelter() and not info.get("pending_cut")
+                and inventory_pressure(state) and safe_for_night_work(state, st, clear_dist=12.0)
+                and (junk := self._try_make("drop_junk", {}, state)) is not None):
+            card_hit("C-1338", "封口内背包将满，保持站位就地清包")
+            return junk, None
 
     def _shelter_work_ready(self, state: State, info: dict, now: float) -> Optional[str]:
         if self._environment_blocks:
@@ -4821,6 +4829,8 @@ class RulePlanner:
                             and (skill.name == "smelt_shelter_iron" or state.hp < 14.0
                                  or st.get("food", 20) < MINE_WORK_MIN_FOOD or not hostile_clear(st, 12.0))):
                         card_hit("C-967", f"深层封口矿道优先派发 {skill.name} 而不等天亮")
+                    if skill.name in ("craft_iron_gear", "craft_gear", "gather_food", "smelt_shelter_iron"):
+                        card_hit("C-1338", f"封口矿道内派发室内作业 {skill.name}")
                 if goal_id in (REINFORCE_IRON_ARMOR, "obtain_armor"):
                     self._last_selected_goal_id = goal_id
                     return self._goal_decision(skill, "封口内先就地补甲，再继续夜间作业")
@@ -4849,12 +4859,6 @@ class RulePlanner:
                         None, "idle", "保留矿梯封口，短等复核近敌与掩体", safety_escape=True,
                     )
                 stalled = best_pickaxe(state) is None or info.get("mining_exhausted")
-                if (stalled and info.get("waited_in_sealed_mine") and state.is_in_sealed_shelter()
-                        and st.get("on_ground") is True and is_night_pickaxe_window(st)
-                        and not state.in_safe_mode and not shelter_hunger_critical(st)):
-                    card_hit("C-1268", "封口矿道已等待一次且无安全作业，改为驻留至天亮")
-                    return PlanDecision(None, "idle", "封口内无可用镐或矿面，驻留至天亮或作业就绪",
-                                        idle_wake_on="day")
                 if (wait := self._try_make(NightShelter.name, {}, state, ignore_cooldown=True,
                                            ignore_environment=True)) is not None:
                     if shallow_mine_exit_ready(state, st, info):
