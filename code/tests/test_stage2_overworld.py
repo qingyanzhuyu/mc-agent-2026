@@ -828,6 +828,93 @@ class HarvestHoneyAndWaxTests(unittest.TestCase):
         self.assertEqual(world.blocks[log], "birch_log")
         self.assertEqual(world.blocks[copper], "waxed_copper_block")
 
+    def test_campfire_replaces_shallow_dirt_directly_beneath_nest(self):
+        nest, fire, floor = (0, 72, 0), (0, 71, 0), (0, 70, 0)
+        world = OverworldTestWorld(
+            pos=(1.5, 71.0, 0.5),
+            blocks=_flat_floor(y=70) | {nest: "bee_nest", fire: "dirt"},
+            items={"campfire": 1},
+        )
+        ex, state = world.session()
+
+        drive(t2._ensure_campfire_under_nest(ex, state, nest), ex, state)
+
+        self.assertEqual([(op, args["pos"]) for op, args in world.calls if op in ("dig", "place")],
+                         [("dig", list(fire)), ("place", list(fire))])
+        self.assertEqual(world.blocks[floor], "stone")
+        self.assertEqual(world.blocks[fire], "campfire")
+
+    def test_honey_clears_leaves_and_two_soil_layers_before_harvest(self):
+        nest, leaves, upper, fire = (0, 72, 0), (0, 71, 0), (0, 70, 0), (0, 69, 0)
+        world = OverworldTestWorld(
+            pos=(1.5, 70.0, 0.5),
+            blocks=_flat_floor(y=69) | {
+                nest: "bee_nest", leaves: "birch_leaves", upper: "gravel",
+                fire: "dirt", (0, 68, 0): "stone",
+            },
+            items={"campfire": 1, "glass_bottle": 1}, honey_levels={nest: 5},
+        )
+        ex, state = world.session()
+
+        drive(HarvestHoneyAndWax(mode="honey"), ex, state)
+
+        actions = [(op, tuple(args["pos"])) for op, args in world.calls if op in ("dig", "place", "interact")]
+        dug = [pos for act, pos in actions if act == "dig"]
+        self.assertCountEqual(dug, [leaves, upper, fire])
+        self.assertLess(dug.index(upper), dug.index(fire))  # Don't undermine gravel.
+        self.assertEqual(actions[-2:], [("place", fire), ("interact", nest)])
+        self.assertNotIn(leaves, world.blocks)
+        self.assertNotIn(upper, world.blocks)
+        self.assertEqual(state.count("honey_bottle"), 1)
+
+    def test_campfire_raises_one_or_two_blocks_for_high_nest(self):
+        nest, fire = (0, 75, 0), (0, 70, 0)
+        for ground_y, materials, pad_item in (
+            (68, {"cobblestone": 2}, "cobblestone"),
+            (67, {"cobblestone": 2}, "cobblestone"),
+            (68, {"bamboo_planks": 2}, "bamboo_planks"),
+        ):
+            with self.subTest(ground_y=ground_y, materials=materials):
+                blocks = _flat_floor(y=69)
+                del blocks[(0, 69, 0)]
+                blocks.update({nest: "bee_nest", (0, ground_y, 0): "grass_block"})
+                world = OverworldTestWorld(
+                    pos=(1.5, 70.0, 0.5), blocks=blocks, items={"campfire": 1, **materials},
+                )
+                ex, state = world.session()
+
+                drive(t2._ensure_campfire_under_nest(ex, state, nest), ex, state)
+
+                pads = [(0, y, 0) for y in range(ground_y + 1, fire[1])]
+                self.assertEqual([(args["item"], tuple(args["pos"])) for op, args in world.calls if op == "place"],
+                                 [(pad_item, pos) for pos in pads] + [("campfire", fire)])
+                self.assertEqual(world.blocks[(0, ground_y, 0)], "grass_block")
+                self.assertTrue(all((0, y, 0) not in world.blocks for y in range(fire[1] + 1, nest[1])))
+
+    def test_campfire_rejects_unsafe_excavation_and_short_pillar_supplies(self):
+        nest = (0, 75, 0)
+        for column, items in (
+            ({74: "dirt", 73: "water"}, {}),
+            ({74: "dirt", 73: "mud", 72: "dirt", 71: "stone"}, {}),
+            ({68: "grass_block"}, {"cobblestone": 1}),
+            ({69: "birch_leaves", 67: "grass_block"}, {"cobblestone": 1, "gravel": 16}),
+            ({68: "grass_block"}, {"sand": 16}),
+        ):
+            with self.subTest(column=column, items=items):
+                blocks = {(x, 69, z): "stone" for x, z in ((1, 0), (1, 1))}
+                blocks.update({(0, y, 0): block for y, block in column.items()})
+                blocks[nest] = "bee_nest"
+                world = OverworldTestWorld(
+                    pos=(1.5, 70.0, 0.5), blocks=blocks, items={"campfire": 1, **items},
+                )
+                ex, state = world.session()
+
+                with self.assertRaises(EnvBlocked) as blocked:
+                    drive(t2._ensure_campfire_under_nest(ex, state, nest), ex, state)
+                self.assertEqual(blocked.exception.wake_on, "cooldown")
+
+                self.assertFalse(any(op in ("dig", "place") for op, _ in world.calls))
+
     def test_honey_cools_only_the_blocked_nest_and_retries_after_600s(self):
         blocked, other, sideways = (2, 67, 0), (3, 66, 1), (3, 64, 0)
         logs = {(2, y, 0): "oak_log" for y in (64, 65, 66)}

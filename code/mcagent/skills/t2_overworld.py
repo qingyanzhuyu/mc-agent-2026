@@ -21,7 +21,7 @@ from .field import (
 from .furnace import collect_furnace, load_furnace
 from .furnace_lease import ensure_plank_fuel, lease_book_for
 from .interaction import _clear_posture, use_item_on
-from .items import AIR, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
+from .items import AIR, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
 from .landmark_nav import goto_known_landmark_or_biome
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .nav import overlaps_player_aabb
@@ -58,6 +58,12 @@ _LOG_ITEMS = tuple(_LOG_TO_PLANK.keys())
 _PLANK_ITEMS = tuple(dict.fromkeys((*_LOG_TO_PLANK.values(), "bamboo_planks")))
 _SIGN_RADIUS = 8
 _CAMPFIRES = ("campfire", "soul_campfire")
+_NEST_SMOKE_DEPTH = 5
+_NEST_SURFACE_COVER = frozenset({
+    "dirt", "grass_block", "podzol", "coarse_dirt", "moss_block", "mud", "sand", "gravel",
+})
+_NEST_PAD_ITEMS = tuple(dict.fromkeys((*PLACEABLE_BLOCKS, *_PLANK_ITEMS)))
+_NEST_PAD_BUDGET = 2
 _NEST_FIRE_COOLDOWN_S = 600.0
 _NEST_RESCAN_S = 60.0
 _UNWAXED_COPPER = ("copper_block", "exposed_copper", "weathered_copper", "oxidized_copper", "cut_copper",
@@ -567,26 +573,65 @@ def _lit_campfire(block: dict) -> bool:
             and (block.get("properties") or {}).get("lit") in (True, "true"))
 
 
+def _nest_fire_support(name):
+    return _is_safe_support(name) or name in _LOG_TO_PLANK or name in _PLANK_ITEMS or name == "moss_block"
+
+
+def _dry_nest_fire_support(block):
+    return (_nest_fire_support(bare(block.get("name")))
+            and (block.get("properties") or {}).get("waterlogged") not in (True, "true"))
+
+
+def _clearable_nest_cover(block, *, soil):
+    name = bare(block.get("name"))
+    return ((name in _NEST_SURFACE_COVER if soil else name.endswith("_leaves"))
+            and block.get("diggable") is not False
+            and (block.get("properties") or {}).get("waterlogged") not in (True, "true"))
+
+
 def _nest_fire_site(ex, npos):
-    # Java checks the vertical column of the nest; an adjacent fire cannot pacify it.
+    # Java checks only the nest's vertical column. Read at most two cells past
+    # the normal floor to allow a short pedestal.
     nx, ny, nz = npos
-    column = [(nx, ny - depth, nz) for depth in range(1, 7)]
+    depth = _NEST_SMOKE_DEPTH
+    column = [(nx, ny - dy, nz) for dy in range(1, depth + _NEST_PAD_BUDGET + 2)]
     terrain = SkillTerrain(ex, column)
     leaves = []
-    for i, pos in enumerate(column[:-1]):
+    for i, pos in enumerate(column):
         name = terrain.name(pos)
-        if name in _CAMPFIRES and _lit_campfire(terrain.block(pos)):
-            return pos, leaves, True
+        if name in AIR:
+            continue
         if name.endswith("_leaves"):
-            leaves.append(pos)
-        elif name not in AIR:
+            leaves.append((pos, False))
+            continue
+        if i < depth and name in _CAMPFIRES and _lit_campfire(terrain.block(pos)):
+            return pos, leaves[::-1], [], True
+        if i < 2 and name in _NEST_SURFACE_COVER:
+            for j in range(i + 1, i + 3):
+                if terrain.name(column[j]) in _NEST_SURFACE_COVER:
+                    continue
+                if (_dry_nest_fire_support(terrain.block(column[j]))
+                        and all(_clearable_nest_cover(terrain.block(p), soil=True) for p in column[i:j])):
+                    # Dig soil top-down so a sand/gravel layer can't fall into the next target.
+                    clear = [(p, True) for p in column[i:j]] + leaves[::-1]
+                    return column[j - 1], clear, [], False
+                break
+        if i == 0 or not _nest_fire_support(name):
             break
-        floor = terrain.name(column[i + 1])
-        if _is_safe_support(floor) or floor in _LOG_TO_PLANK:
-            if terrain.used_section:
-                card_hit("C-489", "蜂巢下使用分节地形筛选营火放置点")
-            return pos, leaves, False
+        if terrain.used_section:
+            card_hit("C-489", "蜂巢下使用分节地形筛选营火放置点")
+        return column[min(i, depth) - 1], leaves[::-1], column[depth:i][::-1], False
     return None
+
+
+def _nest_pad_supplies(ex, state, npos):
+    refresh_inventory(ex, state)
+    supplies = []
+    for item in _NEST_PAD_ITEMS:
+        supplies.extend([item] * min(state.count(item), _NEST_PAD_BUDGET - len(supplies)))
+        if len(supplies) == _NEST_PAD_BUDGET:
+            return supplies
+    raise _nest_fire_blocked(state, npos, "高挂蜂巢需要至少 2 块不受重力影响的垫块")
 
 
 def _nest_fire_blocked(state, npos, reason):
@@ -621,31 +666,53 @@ def _ensure_campfire_under_nest(ex, state, npos: tuple[int, int, int]):
     site = _nest_fire_site(ex, npos)
     if site is None:
         raise _nest_fire_blocked(state, npos, "蜂巢正下方缺少安全营火位置")
-    cpos, leaves, existing = site
+    cpos, clear, pads, existing = site
+    excavate = any(soil for _, soil in clear)
+    base = pads[0] if pads else cpos
+    floor = (base[0], base[1] - 1, base[2])
     if not existing:
         campfire_item = yield from _ensure_campfire(ex, state)
-    for pos in reversed(leaves):
+    pad_items = _nest_pad_supplies(ex, state, npos) if pads else ()
+    for pos, soil in clear:
         st = yield from _approach_nest_fire(ex, state, npos, pos)
         block = observe_block(ex, pos, force=True)
-        if bare(block.get("name")) in AIR:
+        name = bare(block.get("name"))
+        if name in AIR:
             continue
-        if (not bare(block.get("name")).endswith("_leaves") or block.get("diggable") is False
-                or (block.get("properties") or {}).get("waterlogged") in (True, "true")
-                or pos in _support_cells(st["pos"])):
-            raise _nest_fire_blocked(state, npos, "营火烟路树叶不可安全清理")
+        if (not _clearable_nest_cover(block, soil=soil)
+                or pos in _support_cells(st["pos"])
+                or (soil and not _dry_nest_fire_support(observe_block(ex, floor, force=True)))):
+            raise _nest_fire_blocked(state, npos, "营火烟路覆土或树叶不可安全清理")
         receipt = ex.dig(list(pos), collect=False, stop_on=("hurt", "death"))
         voxel_cache_for(state).invalidate(pos, dimension=_dim(state))
-        card_hit("C-785", f"为蜂巢 {npos} 清理营火烟路树叶 {pos}")
+        if not soil:
+            card_hit("C-785", f"为蜂巢 {npos} 清理营火烟路树叶 {pos}")
         yield rec("dig", receipt, pos=list(pos))
         if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
             raise Replan("清理营火烟路中断")
         if bare(observe_block(ex, pos, force=True).get("name")) not in AIR:
-            raise _nest_fire_blocked(state, npos, "清理树叶后未确认营火烟路净空")
+            raise _nest_fire_blocked(state, npos, "清理后未确认营火烟路净空")
+        if soil:
+            card_hit("C-955", f"清除蜂巢 {npos} 下方浅层覆土 {pos}")
+    for pos, item in zip(pads, pad_items):
+        yield from _approach_nest_fire(ex, state, npos, pos)
+        if not _dry_nest_fire_support(observe_block(ex, (pos[0], pos[1] - 1, pos[2]), force=True)):
+            raise _nest_fire_blocked(state, npos, "营火垫块下方缺少干燥实心支撑")
+        yield from place_block(ex, state, item, pos)
+        card_hit("C-955", f"为高悬蜂巢 {npos} 放置营火底座 {pos}")
     if not existing:
         yield from _approach_nest_fire(ex, state, npos, cpos)
+        if (pads or excavate) and not _dry_nest_fire_support(
+                observe_block(ex, (cpos[0], cpos[1] - 1, cpos[2]), force=True)):
+            raise _nest_fire_blocked(state, npos, "营火下方缺少干燥实心支撑")
         fire = yield from place_block(ex, state, campfire_item, cpos)
         if not _lit_campfire(fire):
             raise _nest_fire_blocked(state, npos, "放置后未确认营火点燃")
+    if pads or excavate:
+        smoke_cells = [(npos[0], y, npos[2]) for y in range(cpos[1] + 1, npos[1])]
+        terrain = SkillTerrain(ex, smoke_cells, fresh=True)
+        if any(terrain.name(pos) not in AIR for pos in smoke_cells):
+            raise _nest_fire_blocked(state, npos, "营火点燃后烟路未确认净空")
     if npos[1] - cpos[1] >= 4:
         card_hit("C-785", f"使用蜂巢正下方第 {npos[1] - cpos[1]} 格的营火")
 
