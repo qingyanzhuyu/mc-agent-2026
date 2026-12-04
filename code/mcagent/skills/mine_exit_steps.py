@@ -17,14 +17,14 @@ from .items import (
     AIR, MINE_WORKSTATION_FLOORS, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
     bare, is_clear_space, is_safe_solid_floor, pick_placeable, total_placeable,
 )
-from .mining import CARDINALS, SOLID_SUPPORT, matches_fluid, prepare_mining_pick, recenter_for_dig
+from .mining import CARDINALS, SOLID_SUPPORT, WATER_BLOCKS, matches_fluid, prepare_mining_pick, recenter_for_dig
 from .mining_terrain import has_mining_view, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
 from .night_shelter import _hostile_dist, hostile_clear
 from .ore_ledger import required_picks_for_ore
 from .shelter_terrain import needs_dry_state
 from .sightline import DIG_EYE_REACH, Cell, block_cell, can_reach_block, feet_pos
-from .terrain_scan import WATERLOGGABLE_OR_SNOW_PROPS
+from .terrain_scan import OCCLUDED, WATERLOGGABLE_OR_SNOW_PROPS
 from .voxel_cache import get_block_snapshot
 
 STOP_ON = ("hurt", "death")
@@ -44,7 +44,8 @@ _STATIC_HARVESTABLE = _SOFT | mine_return._TABLE_RECESS_ROCK | {
 }
 _MINEABLE = _SOFT | SOLID_SUPPORT
 _UNSAFE = mine_return._FALLING_ROOF | {"void_air", "powder_snow", "fire", "soul_fire", "magma_block", "cactus",
-                                      "campfire", "soul_campfire", "pointed_dripstone", "suspicious_sand", "suspicious_gravel"}
+                                      "campfire", "soul_campfire", "pointed_dripstone", "suspicious_sand",
+                                      "suspicious_gravel", "kelp", "kelp_plant", "seagrass", "tall_seagrass"}
 _FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | MINE_WORKSTATION_FLOORS | {"bedrock", "obsidian"}
 PICK_RESERVE = 6
 PILLAR_RESERVE = 2
@@ -56,6 +57,8 @@ _PILLAR_READ_LAYERS = 4
 _MIN_ASCENT_RUN = 3
 _MAX_ASCENT_RUN = 4
 LEVEL_BYPASS_HOPS = 8
+RIVER_BYPASS_HOPS = 24
+_RIVER_BYPASS_MIN_Y = 36
 _BYPASS_PICK_BUDGET = 20
 _LEVEL_ESCAPE_HOPS = 4
 _LEVEL_ESCAPE_PICK = 16
@@ -109,10 +112,10 @@ def _needs_section_props(kind):
     return kind not in _STATIC_HARVESTABLE or needs_dry_state(kind)
 
 
-def _section_blocks(ex, cells, *, force=False):
+def _section_blocks(ex, cells, *, force=False, solid_only=()):
     blocks = ex.client.terrain_view.blocks(
         cells, dimension=ex.state.st.get("dimension"), need_props=_needs_section_props,
-        need_harvest=False, max_age_s=0 if force else None,
+        need_harvest=False, max_age_s=0 if force else None, solid_only=solid_only,
     )
     for block in blocks.values():
         # The view's synthesized reach field is not a live harvest observation.
@@ -308,9 +311,10 @@ def _cut_faces_dry(blocks, cell, rim):
                for p in faces(cell))
 
 
-def _can_cut(cell, block, *, cap=False):
+def _can_cut(cell, block, *, cap=False, geometry=False):
+    n = name(block)
     return (not is_protected_cell(cell) and block.get("diggable") is not False
-            and (name(block) in _MINEABLE or (cap and _dry_gravity(block))))
+            and (n in _MINEABLE or (cap and _dry_gravity(block)) or (geometry and n == OCCLUDED)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,9 +332,26 @@ def _level_clearance(dest):
             *((x + dx, y + dy, z + dz) for dx, dz in CARDINALS for dy in (0, 1)))
 
 
-def _safe_level(cells, blocks):
+def _safe_level(cells, blocks, *, geometry=False):
     base, roof, *walls = cells
-    return floor(blocks[base]) and _stable_roof(blocks[roof]) and all(dry(blocks[p]) for p in walls)
+    return ((floor(blocks[base]) or geometry and name(blocks[base]) == OCCLUDED)
+            and (_stable_roof(blocks[roof]) or geometry and name(blocks[roof]) == OCCLUDED)
+            and all(dry(blocks[p]) for p in walls))
+
+
+def _bypass_probes(start, dx, dz, limit, *, bank=False):
+    x, y, z = start
+    for dist in range(1, limit + 1):
+        cell = (x + dist * dx, y, z + dist * dz)
+        for dy in range(4):
+            yield from faces(above(cell, dy))
+        for a, b in CARDINALS:
+            dest = cell[0] + a, y + 1, cell[2] + b
+            yield above(dest, -2)
+            yield from faces(dest)
+            yield from faces(above(dest, 1))
+            if bank:
+                yield above(dest, 3)
 
 
 def _transition(origin, dest):
@@ -404,8 +425,7 @@ def _pillar_dry(block, *, cap=False):
     n = name(block)
     if cap and n in _GRAVITY_CAP:
         return _dry_gravity(block)
-    return (dry(block) and n not in {"occluded", "unknown", "anvil", "dragon_egg", "scaffolding",
-                                    "kelp", "kelp_plant", "seagrass", "tall_seagrass"}
+    return (dry(block) and n not in {OCCLUDED, "unknown", "anvil", "dragon_egg", "scaffolding"}
             and not n.endswith(("_concrete_powder", "_anvil")))
 
 
@@ -691,12 +711,13 @@ def _step_blocked(state, step):
 class StepSearch:
     """One read snapshot for planning; movement revalidates each individual edge."""
 
-    def __init__(self, ex, known, walked, failed, reserved, pad_count, *, state=None, sky_open=None):
+    def __init__(self, ex, known, walked, failed, reserved, pad_count, *, state=None, sky_open=None, section_only=None):
         self.state = state
         self.ex, self.known, self.walked = ex, known, walked
         self.failed, self.reserved, self.pad_count = failed, reserved, pad_count
         self.blocks = {}
-        self._bypass_snapshot = None
+        self._section_only = section_only is not None
+        self._bypass_snapshot = section_only
         self.failed_open: set[tuple[Cell, Cell]] = set()
         sky = {}
 
@@ -710,6 +731,10 @@ class StepSearch:
     def read(self, cells, *, snapshot=None):
         missing = sorted(set(cells) - self.blocks.keys())
         if missing:
+            if self._section_only:
+                # Missing sections/state stay unknown, never trigger a remote point sweep.
+                self.blocks.update((p, self._bypass_snapshot.get(p) or {}) for p in missing)
+                return self.blocks
             if snapshot is None:
                 snapshot = self._bypass_snapshot
             self.blocks.update(read(self.ex, missing, snapshot=snapshot))
@@ -721,6 +746,8 @@ class StepSearch:
         edge = origin, step.dest
         if edge not in self.failed:
             return True
+        if self._section_only:
+            return False  # A speculative snapshot cannot invalidate a witnessed failure.
         old = self.failed[edge]
         blocks = self.read(old)
         if not complete(old, blocks) or all(value == fingerprint(blocks[p]) for p, value in old.items()):
@@ -733,11 +760,11 @@ class StepSearch:
                 and _surface_gravity_floor(self.read, cell, self.sky_open))
 
     def _cuttable(self, origin, p, *, snapshot=None):
-        if not _can_cut(p, self.blocks[p], cap=self.sky_open is not None):
+        if not _can_cut(p, self.blocks[p], cap=self.sky_open is not None, geometry=self._section_only):
             return False
         blocks = self.read(faces(p), snapshot=snapshot)
         rim = _cut_rim(self.read, p, self.sky_open)
-        return (rim is not False and _can_cut(p, blocks[p], cap=rim is not None)
+        return (rim is not False and _can_cut(p, blocks[p], cap=rim is not None, geometry=self._section_only)
                 and (rim is None or p[::2] != origin[::2] or rim == p[1] + 1)
                 and _cut_faces_dry(blocks, p, rim))
 
@@ -819,30 +846,19 @@ class StepSearch:
                     return (*path, step)
         return ()
 
-    def bypass_for_stairs(self, start, stock, tried, *, entries=()):
-        """Prefer a short cut to a stair; otherwise advance one verified level segment."""
+    def bypass_for_stairs(self, start, stock, tried, *, entries=(), extended_hops=RIVER_BYPASS_HOPS):
+        """Prefer a short stair, then a riverbank stair, then one dry level segment."""
         x, y, z = start
         if has_mining_view(self.ex):
             # Prefetch each section once for the corridors and their possible exit treads.
             # Unrepresented cells are read on demand, not treated as safe solid blocks.
-            probes = set()
-            for dx, dz in CARDINALS:
-                for dist in range(1, LEVEL_BYPASS_HOPS + 1):
-                    cell = x + dist * dx, y, z + dist * dz
-                    probes.update(faces(cell))
-                    probes.update(faces(above(cell, 1)))
-                    probes.update(faces(above(cell, 2)))
-                    probes.update(faces(above(cell, 3)))
-                    for a, b in CARDINALS:
-                        dest = cell[0] + a, y + 1, cell[2] + b
-                        probes.add(above(dest, -2))
-                        probes.update(faces(dest))
-                        probes.update(faces(above(dest, 1)))
+            probes = {p for dx, dz in CARDINALS for p in _bypass_probes(start, dx, dz, LEVEL_BYPASS_HOPS)}
             self._bypass_snapshot = _section_blocks(self.ex, sorted(probes - self.blocks.keys()))
         sturdy = tuple((kind, left) for kind, left in stock
                        if kind in STONE_OR_BETTER_PICKS and left is not None and left >= _LEVEL_ESCAPE_PICK)
         best = ()
         escapes = []
+        long_directions = []
         for dx, dz in CARDINALS:
             approach = []
             hard = ()
@@ -860,6 +876,8 @@ class StepSearch:
                 if hard and not capable_picks(stock, hard):
                     break
                 origin = cell
+                if dist == LEVEL_BYPASS_HOPS:
+                    long_directions.append((dx, dz))
                 if cell in tried or not cutting:
                     continue
                 if (not best and dist == _LEVEL_ESCAPE_HOPS and cell not in self.walked
@@ -879,10 +897,55 @@ class StepSearch:
                 break
         if best:
             return best
+        if (long_directions and extended_hops > LEVEL_BYPASS_HOPS and y >= _RIVER_BYPASS_MIN_Y and sturdy
+                and self._bypass_snapshot is not None
+                and any(p[1] >= y + 2 and matches_fluid(block, WATER_BLOCKS) for p, block in self.blocks.items())):
+            route = self._river_bypass(start, sturdy, tried, entries, long_directions,
+                                       min(extended_hops, RIVER_BYPASS_HOPS))
+            if route:
+                card_hit("C-888", "八格内无安全升阶，沿区块段核验的河底平巷换至干燥升阶点")
+                return route
         for _, segment in sorted(escapes, key=lambda candidate: candidate[0]):
             clearance = (_level_clearance(hop.dest) for hop in segment)
             if all(_safe_level(cells, self.read(cells)) for cells in clearance):
                 return tuple(Step(hop.dest, hop.cuts, hard=hop.hard, level_escape=True) for hop in segment)
+        return ()
+
+    def _river_bypass(self, start, stock, tried, entries, directions, limit):
+        x, y, z = start
+        if entries:
+            entry_x, entry_z = min(entries, key=lambda p: (abs(p[0] - x) + abs(p[1] - z), p))
+            directions.sort(key=lambda d: d[0] * (x - entry_x) + d[1] * (z - entry_z))
+        for dx, dz in directions:
+            probes = set(_bypass_probes(start, dx, dz, limit, bank=True))
+            seen = {p: block for p in probes if (block := self.blocks.get(p) or self._bypass_snapshot.get(p))}
+            snapshot = _section_blocks(self.ex, sorted(probes - seen.keys()), solid_only=probes)
+            snapshot.update(seen)
+            search = StepSearch(self.ex, self.known, self.walked, self.failed, self.reserved, self.pad_count,
+                                state=self.state, section_only=snapshot)
+            origin, approach, hard = start, [], ()
+            visited = {start}
+            for dist in range(1, limit + 1):
+                cell = (x + dx * dist, y, z + dz * dist)
+                hop = search._level_step(origin, cell)
+                if hop is None:
+                    break
+                hard += hop.hard
+                if hard and not capable_picks(stock, hard):
+                    break
+                approach.append(hop)
+                visited.add(cell)
+                origin = cell
+                if dist <= LEVEL_BYPASS_HOPS or cell in tried:
+                    continue
+                for stair in search.new_stairs(cell, stock):
+                    if above(stair.dest, -1) in visited or not capable_picks(stock, (*hard, *stair.hard)):
+                        continue
+                    # An opaque marker can guide a tunnel, but is not evidence of a dry bank.
+                    cap = (above(cell, 3), above(cell, 4), above(stair.dest, 2), above(stair.dest, 3))
+                    blocks = search.read(cap)
+                    if all(_stable_roof(blocks[p]) for p in cap):
+                        return (*approach, stair)
         return ()
 
     def surface_breach(self, origin, stock):
@@ -897,7 +960,7 @@ class StepSearch:
     def _level_step(self, origin, dest, *, breach=False):
         base, feet, head = stance_cells(dest)
         blocks = self.read((base, feet, head))
-        if not floor(blocks[base]):
+        if not (floor(blocks[base]) or self._section_only and name(blocks[base]) == OCCLUDED):
             return None
         cuts = tuple(p for p in (feet, head) if not clear(blocks[p]))
         if breach:
@@ -907,11 +970,16 @@ class StepSearch:
             if clear(blocks[roof]) or rim is None or rim is False:
                 return None
             cuts += (roof,)
-        if any(not self._cuttable(origin, p) or not _stable_roof(
-                blocks[above(p, 1)], cap=True) for p in cuts):
+        if any(not self._cuttable(origin, p) or (
+                not self._section_only and not _stable_roof(blocks[above(p, 1)], cap=True)) for p in cuts):
             return None
+        if self._section_only:
+            # Opaque rock only predicts geometry. execute_step checks actual support, roof and walls.
+            clearance = _level_clearance(dest)
+            if not _safe_level(clearance, self.read(clearance), geometry=True):
+                return None
         hard = tuple(name(blocks[p]) for p in cuts if name(blocks[p]) not in _NO_PICK)
-        step = Step(dest, cuts, hard=hard)
+        step = Step(dest, cuts, hard=hard, level_escape=self._section_only)
         return step if self.allows(origin, step) else None
 
     def with_takeoff_roof(self, origin, step, stock):

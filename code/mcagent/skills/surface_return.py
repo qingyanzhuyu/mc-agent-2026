@@ -99,7 +99,8 @@ class _Hold:
 
     def error(self) -> EnvBlocked:
         return EnvBlocked(self.reason, missing_predicate="mine_exit_route", wake_on="cell_or_inventory_changed",
-                          searched_volume=f"原路与 12 跳/32 站位内干燥通路、可达工位及最多 {steps.LEVEL_BYPASS_HOPS} 格换柱")
+                          searched_volume=f"原路与 12 跳/32 站位内干燥通路、可达工位及 {steps.LEVEL_BYPASS_HOPS} 格换柱"
+                                          f"（满足水底条件时最多 {steps.RIVER_BYPASS_HOPS} 格）")
 
 
 @dataclass(slots=True)
@@ -1099,8 +1100,11 @@ class ReturnToSurface(Skill):
                         if route:
                             card_hit("C-105", "死角沿干燥短路换柱后开新阶")
                         elif not need_pick or steps.has_exit_pick(stock, ()):
-                            route = search.bypass_for_stairs(cell, stock, relocated, entries=mine.entries)
-                            if route and route[0].level_escape:
+                            route = search.bypass_for_stairs(
+                                cell, stock, relocated, entries=mine.entries,
+                                extended_hops=0 if state.inventory_dirty else steps_left() - 1,
+                            )
+                            if route and route[-1].level_escape:
                                 if breach := search.surface_breach(cell, stock):
                                     route = breach
                                 else:
@@ -1110,7 +1114,7 @@ class ReturnToSurface(Skill):
                                 if len(route) > 4:
                                     card_hit("C-616", "平绕超过原三格探测范围后接上新阶")
                         if len(route) > 1:
-                            endpoint = route[-1] if route[0].level_escape else route[-2]
+                            endpoint = route[-1] if route[-1].level_escape else route[-2]
                             relocated.add(endpoint.dest)
                             if len(relocated) == 4:
                                 card_hit("C-616", "继续第四次干燥换柱")
