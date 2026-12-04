@@ -274,7 +274,7 @@ def _find_merchant(ex, state, eid, scope, radius):
     return status, entity
 
 
-def _approach_merchant(ex, state, entity, radius, scope, *, guard, segmented=False):
+def _approach_merchant(ex, state, entity, radius, scope, *, guard, segmented=False, max_distance=None):
     def check(status):
         _check_merchant_stance(state, status, scope)
         guard(status)
@@ -285,19 +285,23 @@ def _approach_merchant(ex, state, entity, radius, scope, *, guard, segmented=Fal
 
     status = state.refresh_status(ex.client, max_age_s=0)
     check(status)
-    stand = stand_for(status, entity, radius)
+    stand_limit = radius if max_distance is None else max_distance
+    stand = stand_for(status, entity, stand_limit)
     if stand is None:
         raise TradeUnavailable("未确认村民身边安全、可见的交互站位")
-    if stand != tuple(status["pos"]) and segmented:
+    across_village = math.dist(feet_pos(status), stand) > radius
+    if stand != tuple(status["pos"]) and (segmented or across_village):
         def reached(st):
             check(st)
             return _merchant_visible(ex, st, entity)
 
         departure = state.refresh_status(ex.client, max_age_s=0)
         check(departure)
-        if math.dist(feet_pos(departure), stand) > approach_move_limit(radius, cap=radius + 4):
+        if math.dist(feet_pos(departure), stand) > approach_move_limit(stand_limit, cap=stand_limit + 4):
             raise LocalMoveMiss("远距商人站位已超出搜索范围")
         try:
+            if across_village:
+                card_hit("C-1096", "分段接近超出原扫描半径的已知村民站位")
             yield from move_segmented(ex, state, stand, rng=0.5, max_hops=16, hop_timeout=8,
                                       shore_on_wet=False, reached=reached)
         except UnsafeSegmentedRoute:
@@ -471,7 +475,9 @@ class TradeVillager(Skill):
                     raise TradeUnavailable("商人已离开可见的交互距离")
 
             try:
-                approach = _approach_merchant(ex, state, entity, scan_radius, scope, guard=guard, segmented=wide)
+                stand_limit = max(scan_radius, 2 * VillageRun.radius) if run is not None or wide else scan_radius
+                approach = _approach_merchant(ex, state, entity, scan_radius, scope, guard=guard,
+                                              segmented=wide, max_distance=stand_limit)
                 landed = yield from (run.within_budget(approach) if run is not None else approach)
                 if landed is None:
                     break
