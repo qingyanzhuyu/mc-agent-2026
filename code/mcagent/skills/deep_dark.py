@@ -11,14 +11,16 @@ from .base import rec
 from .buried_landmark import DEFAULT_BURIED_MIN_HP
 from .field import place_block, scan_blocks, scan_entities
 from .interaction import _clear_posture
-from .items import AIR, SOLID_SUPPORT, bare, standing_cells
+from .items import AIR, SOLID_SUPPORT, STONE_OR_BETTER_PICKS, bare, standing_cells
 from .mine_return import recorded_workings
-from .mine_shaft import CARDINALS, horizontal_step, safe_horizontal_cell
-from .mining import MineStepUnsafe, dry_footing
+from .mine_shaft import CARDINALS, _dig_and_record, horizontal_step, safe_horizontal_cell
+from .mining import (
+    MineStepUnsafe, _cut_allowed_picks, _prepare_cut_pick, dry_footing, matches_fluid, mine_step, safe_mine_column,
+)
 from .mining_terrain import mining_blocks
 from .night_shelter import covered_landmark_mine, mine_side_trip_seals, safe_for_night_work
 from .observations import observe_block
-from .sightline import block_cell, block_center, eye_pos, eye_to_point_dist, feet_pos, ray_clear_to_point
+from .sightline import block_cell, block_center, can_reach_block, eye_pos, eye_to_point_dist, feet_pos, ray_clear_to_point
 from .surface_return import is_underground, return_pending
 from .t_common import pick_melee
 from .world_memo import SCULK_LANDMARKS, memo_for
@@ -215,18 +217,23 @@ class _Trip:
             self.pending = cell
             if self.walkable(here, cell):
                 yield from self.walk(cell)
-            elif cell[1] == here[1] and self.cut(st, cell):
-                if self.mouth is None:
-                    self.mouth = cell
+            else:
                 try:
-                    yield from horizontal_step(self.ex, self.state, cell, solid=_ROCK, avoid_caves=False,
-                                               plug_caves=False, before_action=self.before_cut)
+                    if cell[1] != here[1]:
+                        if not (yield from self.step_vertical(st, cell)):
+                            continue
+                        card_hit("C-1072", f"切出可逆{'下' if cell[1] < here[1] else '上'}阶并走到目标脚格")
+                    elif self.cut(st, cell):
+                        if self.mouth is None:
+                            self.mouth = cell
+                        yield from horizontal_step(self.ex, self.state, cell, solid=_ROCK, avoid_caves=False,
+                                                   plug_caves=False, before_action=self.before_cut)
+                    else:
+                        continue
                 except MineStepUnsafe as exc:
                     if exc.stage != "cut" or block_cell(self.status()["pos"]) != here:
                         raise
                     continue
-            else:
-                continue
             self.route.append(cell)
             self.pending = None
             if self.entry is None:
@@ -250,6 +257,61 @@ class _Trip:
                 and sum(self.state.count(b) for b in _SEAL) >= 2
                 and safe_horizontal_cell(self.ex, cell, solid=_ROCK, force=True, require_observed=True))
 
+    def step_vertical(self, st, cell):
+        here = block_cell(st["pos"])
+        down = cell[1] < here[1]
+        if abs(cell[1] - here[1]) != 1 or abs(cell[0] - here[0]) + abs(cell[2] - here[2]) != 1:
+            return False
+        # The lower tread needs three clear cells, and the upper tread needs two.
+        cuts = ((_offset(cell, 2), _offset(cell, 1), cell) if down else
+                (_offset(here, 2), cell, _offset(cell, 1)))
+        if (not self.may_cut(st) or any(c in self.protected for c in (*cuts, _offset(cell, -1)))
+                or self.quiet(feet_pos(st), _stand(cell), *(block_center(c) for c in cuts))
+                or (self.cut_allowed is not None and not self.cut_allowed())
+                or not dry_footing(self.ex, here, _FLOOR)):
+            return False
+        if down:
+            if not safe_mine_column(self.ex, cell, solid=_ROCK, force=True):
+                return False
+            yield from mine_step(self.ex, self.state, cell, solid=_ROCK, collect_ores=(),
+                                 plug_caves=False, before_action=self.before_cut, strict=True)
+            if not self.walkable(cell, here):
+                raise _NoRoute("深暗之域下阶后原路不再可逆")
+            return True
+
+        def safe_ascent():
+            # Check the roof and wet faces around both the lower arch and the upper tread.
+            return (safe_mine_column(self.ex, here, solid=_FLOOR, force=True)
+                    and safe_horizontal_cell(self.ex, cell, solid=_ROCK, force=True, require_observed=True))
+
+        if not safe_ascent():
+            return False
+        for target in cuts:
+            name = bare(observe_block(self.ex, target, force=True).get("name"))
+            if name in AIR:
+                continue
+            if name not in _ROCK:
+                return False
+            self.state.refresh_inventory(self.ex.client)
+            picks = _cut_allowed_picks(self.state, name, target, STONE_OR_BETTER_PICKS, st)
+            tool, _ = yield from _prepare_cut_pick(self.ex, self.state, name, picks, guarded=True)
+            st = self.before_cut(st, target)
+            block = observe_block(self.ex, target, force=True)
+            if (bare(block.get("name")) != name or block.get("diggable") is False
+                    or matches_fluid(block) or not safe_ascent()
+                    or not can_reach_block(self.ex, st, target, reject_waterlogged=True)):
+                return False
+            error = yield from _dig_and_record(self.ex, self.state, list(target), collect=False,
+                                               dim=self.scope[0], tool=tool, guarded_picks=picks)
+            if error is not None or bare(observe_block(self.ex, target, force=True).get("name")) not in AIR:
+                raise MineStepUnsafe("cut", f"深暗之域上阶开凿 {target} 后未确认净空")
+
+        self.before_cut(st, None)
+        if not safe_ascent() or not self.walkable(cell, here):
+            return False
+        yield from self.walk(cell)
+        return True
+
     def needs_sneak(self, point):
         return any(_distance(point, s) <= _CROUCH for s in self.sensors | self.shriekers)
 
@@ -262,10 +324,11 @@ class _Trip:
         if cell is None:
             if not self.sneaking and self.needs_sneak(_stand(self.pending)):
                 raise _NoRoute("新露出的幽匿已进入潜行范围，停止开凿")
-            return
+            return st
         if (not self.may_cut(st, mobs) or self.quiet(feet_pos(st), block_center(cell), _stand(self.pending))
                 or (self.cut_allowed is not None and not self.cut_allowed())):
             raise _NoRoute("贴近幽匿或需要保留原矿道耐久，停止开凿")
+        return st
 
     def sensor_steps(self, st, target):
         here = block_cell(st["pos"])
