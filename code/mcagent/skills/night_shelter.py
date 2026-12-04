@@ -2554,6 +2554,10 @@ class NightShelterSiteBlocked(EnvBlocked):
         )
 
 
+class _CapStanceBlocked(Replan):
+    """The current stance cannot reach a seal cell even with local adjustment."""
+
+
 class NightShelterLandingBlocked(EnvBlocked):
     """No confirmed footing at ordinary entry; a fall has no usable column."""
 
@@ -2812,6 +2816,37 @@ class NightShelter(Skill):
             ex, st, cell, reach=PLACE_REACH, sneaking=True, passable=_CAP_SIGHT_PASSABLE,
         )
 
+    def _clear_box_foot_snow(self, ex: "Executor", state: "State", stand: Cell, target: Cell, dim: str):
+        x, y, z = stand
+        if (target[1] != y or abs(target[0] - x) + abs(target[2] - z) != 1
+                or is_protected_cell(stand) or _in_spawn_column(stand, memo_for(state).get_spawn(dimension=dim))):
+            return False
+        floor, feet, head = _landing_cells(stand)
+        snap = _terrain(ex.client, (floor, feet, head), dimension=dim, force=True,
+                        reason="围盒低墙受阻时鲜读脚下雪层、承重与净空")
+        snow = snap[feet]
+        if (_block_name(snow) != "snow" or str((snow.get("properties") or {}).get("layers")) != "1"
+                or not _can_dig_cell(snow, has_pick=False)[0] or not _known_box_solid(snap[floor])
+                or not _has_dry_clearance(snow, snap[head])):
+            return False
+        st = self._cap_status(ex, state, stand, dim)
+        if not state.ready or shelter_hazard(state, st):
+            raise Replan("围盒清雪前站位已不安全")
+        guard = _entry_scope(state, st), st.get("health"), ex._preempt_epoch
+        # Thin snow is walkable, but the low wall's sightline crosses the feet voxel.
+        card_hit("C-1174", "围盒低墙视线被脚格薄雪占用，确认实底后先清一层雪")
+        try:
+            yield from self._dig_at(ex, state, feet, target_name="snow", collect=False, dim=dim)
+        except Replan as exc:
+            code, _ = failure(exc)
+            if (code in ("dig_unconfirmed", "protected_region") and "抢占" not in str(exc)
+                    and not _entry_unsafe(ex, state, state.st, *guard)):
+                raise _CapStanceBlocked(f"围盒脚格 {feet} 清雪失败：{code}") from exc
+            raise
+        if _block_name(point_block(ex.client, feet, force=True)) not in AIR:
+            raise _CapStanceBlocked(f"围盒脚格 {feet} 清雪后仍未净空")
+        return True
+
     def _adjust_cap_stance(self, ex: "Executor", st: dict, stand_cell: tuple[int, int, int], *, retry: bool = False):
         x, y, z = stand_cell
         px, _, pz = feet_pos(st)
@@ -2823,7 +2858,7 @@ class NightShelter(Skill):
                 key=lambda p: math.hypot(px - p[0], pz - p[1]),
             )
         if math.hypot(px - cx, pz - cz) <= 0.15:
-            raise Replan("封口格不可原地触达，且无安全微调站位")
+            raise _CapStanceBlocked("封口格不可原地触达，且无安全微调站位")
         floor, feet, head = _landing_cells(stand_cell)
         snap = section_blocks(ex.client, (floor, feet, head), dimension=st.get("dimension"),
                               needs_state=needs_dry_state, reason="封口微调同时确认承重与净空")
@@ -2832,7 +2867,7 @@ class NightShelter(Skill):
             return snap[cell] if cell in snap else point_block(ex.client, cell)
 
         if not _is_solid_stable(read(floor)) or not all(is_clear_space(read(cell)) for cell in (feet, head)):
-            raise Replan("封口格不可原地触达，且无安全微调站位")
+            raise _CapStanceBlocked("封口格不可原地触达，且无安全微调站位")
         if not (yield from self._try_shelter_move(ex, [cx, float(y), cz], rng=0, timeout=2.0)):
             raise self._route_blocked("封口站位", (stand_cell,))
 
@@ -2849,13 +2884,17 @@ class NightShelter(Skill):
         if check_status is not None:
             check_status(st)
         if not self._can_place_cap(ex, st, cell):
-            yield from self._adjust_cap_stance(ex, st, stand_cell)
-            st = self._cap_status(ex, state, stand_cell, dim)
-            if not self._can_place_cap(ex, st, cell):
-                why = "entity_overlap" if overlaps_player_aabb(feet_pos(st), cell) else "reach"
-                mode = "box" if box_items is not None else "alcove" if shelter and shelter["kind"] == "alcove" else "pit"
-                yield rec("shelter_reject", {"mode": mode, "why": why})
-                raise Replan(f"封口格 {cell} 仍与自身重叠或不可原地触达")
+            cleared = box_items is not None and (yield from self._clear_box_foot_snow(ex, state, stand_cell, cell, dim))
+            if cleared:
+                st = self._cap_status(ex, state, stand_cell, dim)
+            if not cleared or not self._can_place_cap(ex, st, cell):
+                yield from self._adjust_cap_stance(ex, st, stand_cell)
+                st = self._cap_status(ex, state, stand_cell, dim)
+                if not self._can_place_cap(ex, st, cell):
+                    why = "entity_overlap" if overlaps_player_aabb(feet_pos(st), cell) else "reach"
+                    mode = "box" if box_items is not None else "alcove" if shelter and shelter["kind"] == "alcove" else "pit"
+                    yield rec("shelter_reject", {"mode": mode, "why": why})
+                    raise _CapStanceBlocked(f"封口格 {cell} 仍与自身重叠或不可原地触达")
 
         pos = list(cell)
         blk = section_blocks(ex.client, (cell,), dimension=dim, force=True,
@@ -5612,7 +5651,18 @@ class NightShelter(Skill):
                     actual = point_block(ex.client, sc, force=True)
                     info["exit_pick_uses"] += int(_can_dig_cell(actual, has_pick=True)[1])
         elif mode == "surface_box":
-            yield from self._build_box(ex, state, info, plan["items"])
+            try:
+                yield from self._build_box(ex, state, info, plan["items"])
+            except _CapStanceBlocked as exc:
+                st = self._settle(ex, state)
+                stand = self._ground_cell(ex, st)
+                if stand is None or state_dim(state) != dim or state.is_in_sealed_shelter():
+                    raise
+                floor = point_block(ex.client, _landing_cells(stand)[0], force=True)
+                card_hit("C-1174", "围盒封口站位仍不可用，交夜间策略尝试换址")
+                raise NightShelterSiteBlocked(
+                    str(exc), floor=_block_name(floor), searched_volume="围盒当前脚格及同格封口微调",
+                ) from exc
         else:
             # 垂直下挖前若脚底偏移格心过多，先居中防卡边导致 blocked_by_self
             if abs(float(px) - (fx + 0.5)) > 0.2 or abs(float(pz) - (fz + 0.5)) > 0.2:
