@@ -18,7 +18,7 @@ from .interaction import use_item, use_item_on
 from .items import AIR, PASSABLE_COVER, bare, first_armor_trim_template
 from .landmark_nav import goto_known_landmark_or_biome
 from .observations import refresh_inventory
-from .reach_check import move_or_fallback
+from .reach_check import move_or_fallback, within_dry_segment_retry
 from .recipes import RECIPES, craft_bag_counts, craft_item_verified, craft_recipe, has_craft_materials
 from .registry import register
 from .sightline import (
@@ -68,6 +68,9 @@ def _approach_station(ex, state, status, station, pos, *, dim, max_distance):
         moved = yield from move_or_fallback(
             ex, state, target, purpose=f"station:{station}", rng=1 if stand is not None else 2,
             allow_edits=False, reached=lambda st: can_reach_block(ex, st, pos, reach=STATION_EYE_REACH),
+            allow_direct_after_segments=within_dry_segment_retry(status, target),
+            near_direct_only=True,
+            on_near_retry=lambda: card_hit("C-960", "接近 T2 工作站时分段受阻，尝试近距干地直达"),
         )
         status = state.st
         if moved["ok"] and (stand is None or _grounded(ex, status)) and (
@@ -180,6 +183,9 @@ def _approach_entity(ex, state, entity: dict, *, reach: float = ENTITY_EYE_REACH
         ex, state, target, purpose="workstation_entity", rng=1 if stand is not None else 2,
         allow_edits=False, move_fields={"entity_id": entity["id"]},
         reached=lambda st: eye_to_point_dist(st, pos) <= reach,
+        allow_direct_after_segments=within_dry_segment_retry(status, target),
+        near_direct_only=True,
+        on_near_retry=lambda: card_hit("C-960", "接近 T2 交互实体时分段受阻，尝试近距干地直达"),
     )
     if moved["ok"] and (stand is None or _grounded(ex, state.st)) and eye_to_point_dist(state.st, pos) <= reach + 1.5:
         return True

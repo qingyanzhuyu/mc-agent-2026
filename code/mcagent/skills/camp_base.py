@@ -42,7 +42,7 @@ from .items import AIR, NAV_FAIL_CODES, PICKAXE_ORDER, STONE_OR_BETTER_PICKS, ba
 from .mine_return import is_in_known_mine, is_underground_in_mine
 from .nav import overlaps_player_aabb
 from .observations import refresh_inventory
-from .reach_check import move_or_fallback
+from .reach_check import allow_near_dry_segment_retry, move_or_fallback
 from .recipes import _table_position, craft_bag_counts, craft_once, craft_recipe
 from .registry import register
 from .sightline import Cell, Point3, block_cell, can_reach_block, eye_to_block_dist, feet_pos, point3
@@ -217,13 +217,19 @@ def _place_with_protection_retry(
                     raise
                 ring_origin = spot
                 break
+        status = state.refresh_status(ex.client, max_age_s=0)
         if ring_origin is None:
-            ring_origin = block_cell(state.refresh_status(ex.client, max_age_s=0).get("pos"))
+            ring_origin = block_cell(status.get("pos"))
         px, py, pz = ring_origin
         dx, dz = _RING_SHIFTS[ring_idx]
         dest = [px + dx + 0.5, float(py), pz + dz + 0.5]
         # A route miss may still leave a new stance. Reobserve it before trying the next ring.
-        moved = yield from move_or_fallback(ex, state, dest, purpose=ManageCampChest.name, rng=2, timeout=30.0)
+        moved = yield from move_or_fallback(
+            ex, state, dest, purpose=ManageCampChest.name, rng=2, timeout=30.0,
+            allow_direct_after_segments=allow_near_dry_segment_retry(ex, state, status, dest),
+            near_direct_only=True,
+            on_near_retry=lambda: card_hit("C-960", "搜索营地设施落点时分段受阻，尝试近距干地直达"),
+        )
         if (moved.get("interrupted_by") or moved.get("dimension_changed")
                 or state.world_scope() != scope or ex._preempt_epoch != epoch):
             raise Replan("搜索营地设施落点的移动被中断")
@@ -370,6 +376,9 @@ def _reach_chest_for_withdraw(ex: "Executor", state: "State", status: dict, ches
             moved = yield from move_or_fallback(
                 ex, state, dest, purpose=ManageCampChest.name, rng=0.4,
                 timeout=12.0, allow_edits=False,
+                allow_direct_after_segments=allow_near_dry_segment_retry(ex, state, status, dest),
+                near_direct_only=True,
+                on_near_retry=lambda: card_hit("C-960", "接近营地箱开窗站位时分段受阻，尝试近距干地直达"),
             )
             err = moved.get("error")
             if (moved.get("ok") is False and err is not None

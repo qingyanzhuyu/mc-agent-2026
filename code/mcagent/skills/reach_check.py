@@ -39,6 +39,27 @@ _WOOD_STANCE_SUPPORT = nav._HOP_SUPPORT | _MANGROVE_ROOTS
 _WOOD_STANCE_OFFSETS = tuple((dx, dz) for dx in range(-2, 3) for dz in range(-2, 3) if dx or dz)
 
 
+def within_dry_segment_retry(st, dest):
+    """Cheap grounded, dry starting pose and three-dimensional range check."""
+    origin = st.get("pos")
+    return (st.get("on_ground") is True and not nav._wet(st) and origin is not None
+            and abs(dest[1] - origin[1]) <= 6 and math.dist(origin, dest) <= DIRECT_SEGMENT_RETRY_RANGE)
+
+
+def _dry_retry_corridor(ex, state, st, dest):
+    if not hasattr(ex.client, "find_blocks"):
+        return False
+    from ..loop.wood_migration import Waterline
+
+    dim = str(st.get("dimension") or "overworld")
+    return Waterline(ex, state, dim, radius=math.ceil(DIRECT_SEGMENT_RETRY_RANGE) + 1).toward(st["pos"], dest) is None
+
+
+def allow_near_dry_segment_retry(ex, state, st, dest):
+    """Opt in only from dry ground and without observed open water between the endpoints."""
+    return within_dry_segment_retry(st, dest) and _dry_retry_corridor(ex, state, st, dest)
+
+
 def reach_hint(state, target, *, target_block=None, known_stairs=None) -> Literal["ok", "too_high", "too_low", "wet"]:
     """Cheap target-foot-cell hint. Callers may pass the block they already observed."""
     if nav._wet(state.st):
@@ -799,10 +820,11 @@ def move_or_fallback(
     ex, state, target, *, purpose, rng=1, timeout=None, allow_edits=True, reached=None, move_fields=None,
     allow_direct_after_segments=False, prefer_segmented_ascent=False, shore_on_wet=True, track_move_cells=False,
     deadline: float | None = None, max_direct_dy: float | None = None,
-    on_near_retry=None,
+    on_near_retry=None, near_direct_only=False,
 ):
     """One bounded approach; an explicit deadline is shared by all recovery stages.
 
+    near_direct_only limits the opt-in and checks for open water before the retry.
     on_near_retry reports an attempted bounded direct move, not eligibility for one.
     """
     cell = block_cell(target)
@@ -911,6 +933,8 @@ def move_or_fallback(
     long_move = distance > 12
     dy = dest[1] - st["pos"][1]
     steep_segment = not long_move and ((hint == "too_low" and dy < -6) or (hint == "too_high" and dy > 6))
+    if near_direct_only and allow_direct_after_segments:
+        allow_direct_after_segments = within_dry_segment_retry(st, dest)
     step_rise = cell[1] - block_cell(st["pos"])[1]
     manual_ascent = (not steep_segment and hint == "too_high" and step_rise <= 6
                      and nav_control.available(ex))
@@ -966,11 +990,9 @@ def move_or_fallback(
                     if nav._wet(retry_st) or not direct_grade_ok(retry_st):
                         raise
                     if near_retry:
-                        retry_pos = retry_st["pos"]
-                        if (steep_segment or retry_st.get("on_ground") is not True
-                                or abs(dest[1] - retry_pos[1]) > 6
-                                or math.dist(retry_pos, dest) > DIRECT_SEGMENT_RETRY_RANGE
-                                or nav.is_hop_cluster_blocked(state, cell, dimension=dim)):
+                        if (steep_segment or not within_dry_segment_retry(retry_st, dest)
+                                or nav.is_hop_cluster_blocked(state, cell, dimension=dim)
+                                or (near_direct_only and not _dry_retry_corridor(ex, state, retry_st, dest))):
                             raise
                         blocks = terrain_blocks(
                             ex.client, nav._hop_stance(cell), cache=voxel_cache_for(state), dimension=dim,
