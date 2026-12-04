@@ -13,6 +13,7 @@ from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
 from tests.test_cooldown_state_machine import _FakeClock
 from tests.test_loop_soak import RichGridWorld
+from tests.test_t1_recipes import CraftWorld
 from tests.test_underground_night import MineWorld
 
 
@@ -115,6 +116,60 @@ class DeferredMinePolicyTests(unittest.TestCase):
         self.assertEqual(state.count("coal_ore"), 1)
 
 
+class IronBucketPriorityTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+
+    def test_funded_iron_spending_order(self):
+        for pick, wear, other, stock, expected in (
+            ("diamond_pickaxe", 150, None, {}, "bucket"),
+            ("iron_pickaxe", 63, None, {}, "bucket"),
+            ("iron_pickaxe", 200, None, {"bucket": 1}, "bucket"),
+            ("diamond_pickaxe", 150, None, {"water_bucket": 1}, "bucket"),
+            ("diamond_pickaxe", 150, None, {"water_bucket": 1, "lava_bucket": 1}, "shield"),
+            ("iron_pickaxe", 25, None, {}, "iron_pickaxe"),
+            ("iron_pickaxe", 62, "stone_pickaxe", {}, "bucket"),
+            ("iron_pickaxe", 62, "stone_pickaxe", {"bucket": 2}, "shield"),
+            ("iron_pickaxe", 62, "stone_pickaxe", {"bucket": 2, "shield": 1}, "iron_pickaxe"),
+            (None, 0, "stone_pickaxe", {}, "iron_pickaxe"),
+        ):
+            with self.subTest(pick=pick, wear=wear, other=other, stock=stock):
+                state = State()
+                state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "alive": True,
+                                  "on_ground": True, "is_day": True, "health": 20, "food": 20})
+                items = {"iron_ingot": 3, "stick": 2, "oak_planks": 6, "cooked_beef": 4,
+                         "crafting_table": 1, **stock}
+                if other:
+                    items[other] = 1
+                state.set_inventory({"items": [
+                    *({"name": name, "count": qty} for name, qty in items.items()),
+                    *([{"name": pick, "count": 1, "durability": [wear, 250 if pick == "iron_pickaxe" else 1561]}]
+                      if pick else []),
+                ]})
+                planner = CampaignPlanner(strategy="rule")
+                planner.rules.completed_advancements.add("minecraft:story/smelt_iron")
+                decision = planner.select(state, [])
+                self.assertIsNotNone(decision.skill, decision.reason)
+                self.assertEqual(decision.skill.args.get("item"), expected, decision.reason)
+
+    def test_second_empty_bucket_is_actually_crafted_with_an_existing_stack(self):
+        world = CraftWorld(items={"iron_pickaxe": 1, "iron_ingot": 6, "cooked_beef": 4}, tables=((1, 64, 0),),
+                           crafts=[({"crafted": "bucket", "gained": 1}, {"iron_ingot": -3, "bucket": 1})] * 2)
+        world.blocks[(0, 63, 0)] = "stone"
+        world.st.update(is_day=True, dimension="overworld")
+        ex, state = world.session()
+        memo_for(state).record_station("crafting_table", (1, 64, 0))
+        planner = CampaignPlanner(strategy="rule")
+        for expected_count in (1, 2):
+            decision = planner.select(state, [])
+            self.assertEqual((decision.skill.name, decision.skill.args.get("item")),
+                             ("craft_iron_gear", "bucket"), decision.reason)
+            drive(decision.skill, ex, state)
+            self.assertEqual(state.count("bucket"), expected_count)
+        self.assertEqual(state.count("iron_ingot"), 0)
+        self.assertEqual([args["item"] for op, args in world.calls if op == "craft"], ["bucket", "bucket"])
+
+
 class ObsidianSupplyPolicyTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(_COOLDOWN, clear=True))
@@ -141,6 +196,10 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
         self.assertEqual((craft.name, craft.args["item"]), ("craft_iron_gear", "bucket"))
         fill = self.select(bucket=1)
         self.assertEqual((fill.name, fill.args.get("fill_bucket")), ("mine_obsidian", True))
+        second = self.select(water_bucket=1, iron_ingot=3)
+        self.assertEqual((second.name, second.args.get("item")), ("craft_iron_gear", "bucket"))
+        mine = self.select(water_bucket=1, lava_bucket=1, iron_ingot=3)
+        self.assertEqual((mine.name, mine.args.get("fill_bucket")), ("mine_obsidian", False))
 
     def test_form_obsidian_can_mine_existing_sources_without_a_water_bucket(self):
         for evidence in ("obsidian", "ruined_portal"):
@@ -148,3 +207,22 @@ class ObsidianSupplyPolicyTests(unittest.TestCase):
                 mine = self.select(bucket=1, evidence=evidence)
                 self.assertEqual(mine.name, "mine_obsidian")
                 self.assertFalse(mine.args["fill_bucket"])
+
+    def test_lava_goal_keeps_water_bucket_and_requires_an_empty_one(self):
+        state = State()
+        state.set_status({"pos": [0.5, 64, 0.5], "ready": True, "on_ground": True, "is_day": True,
+                          "alive": True, "health": 20, "food": 20, "dimension": "overworld"})
+        memo_for(state).record_seen("lava_source", "lava", (3, 64, 0))
+        planner = RulePlanner(ledger=(GOAL_MAP["lava_bucket"],), target_goal="lava_bucket")
+        for empty, want in ((0, "craft_iron_gear"), (1, "fill_lava_bucket")):
+            with self.subTest(empty=empty):
+                state.set_inventory({"items": [
+                    {"name": name, "count": qty} for name, qty in {
+                        "iron_pickaxe": 1, "water_bucket": 1, "bucket": empty, "iron_ingot": 3,
+                    }.items() if qty
+                ]})
+                skill, reason = planner.expand_objective_skill(state)
+                self.assertIsNotNone(skill, reason)
+                self.assertEqual(skill.name, want)
+                if not empty:
+                    self.assertEqual(skill.args["item"], "bucket")

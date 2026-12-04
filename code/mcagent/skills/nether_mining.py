@@ -67,11 +67,14 @@ def obsidian_water_prep_needed(state):
     st = state.st
     if (_dimension(st) != "overworld" or not st.get("pos")
             or state.count(OBSIDIAN) or state.count("water_bucket")
-            or not (state.count("bucket") or state.count("iron_ingot") >= RECIPES["bucket"].ingredients[0][1])
             or ruined_portal_site(state) is not None):
         return False
+    memo = memo_for(state)
+    if not (state.count("bucket") or state.count("iron_ingot") >= RECIPES["bucket"].ingredients[0][1]
+            or memo.query("lava_source", dimension="overworld")):
+        return False
     return not any(entry.block == OBSIDIAN and _near(st, entry.pos, radius=_OBSIDIAN_RADIUS)
-                   for entry in memo_for(state).query(OBSIDIAN))
+                   for entry in memo.query(OBSIDIAN))
 
 
 def _stance_cells(pos):

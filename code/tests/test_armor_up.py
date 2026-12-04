@@ -19,7 +19,7 @@ class ArmorWorld(GridWorld):
     def __init__(self, ingots, *, diamonds=0, night=False):
         super().__init__(blocks={(0, 63, 0): "stone", (1, 64, 0): "crafting_table"}, items={
             "iron_ingot": ingots, "diamond": diamonds, "iron_pickaxe": 1, "stone_pickaxe": 1,
-            "shield": 1, "bucket": 1, "stick": 2, "cooked_beef": 4, "oak_log": 10,
+            "shield": 1, "bucket": 2, "stick": 2, "cooked_beef": 4, "oak_log": 10,
         })
         self.worn = {"feet": "iron_boots"}
         self.st.update(dimension="overworld", is_day=not night, time_of_day=16000 if night else 1000)
@@ -119,14 +119,14 @@ class ArmorUpTests(unittest.TestCase):
         self.assertEqual(state.inventory["armor"]["chest"]["name"], "iron_chestplate")
 
     def test_remaining_pieces_follow_chest_head_legs_order(self):
-        world = ArmorWorld(23)
+        world = ArmorWorld(20)
         planner, ex, state = self.ready(world)
         for slot, item in (("chest", "iron_chestplate"), ("head", "iron_helmet"), ("legs", "iron_leggings")):
             decision = planner.select(state, [])
             self.assertEqual(decision.skill.args.get("item"), item, decision.reason)
             drive(decision.skill, ex, state)
             self.assertEqual(world.worn[slot], item)
-        self.assertEqual(state.count("iron_ingot"), 3)
+        self.assertEqual(state.count("iron_ingot"), 0)
 
     def test_ready_furnace_output_is_collected_before_reinforcement(self):
         planner, _, state = self.ready(ArmorWorld(5))
@@ -137,11 +137,11 @@ class ArmorUpTests(unittest.TestCase):
         self.assertEqual(decision.skill.name, "smelt_iron", decision.reason)
         self.assertTrue(decision.skill.args["collect_only"])
 
-    def test_execution_rechecks_spare_iron_before_crafting(self):
+    def test_execution_rechecks_bucket_kit_before_crafting(self):
         world = ArmorWorld(12)
         planner, ex, state = self.ready(world)
         decision = planner.select(state, [])
-        world.items["iron_ingot"] = 10
+        world.items["bucket"] = 1
         with self.assertRaises(Replan):
             drive(decision.skill, ex, state)
         self.assertEqual(ex.acts, [])

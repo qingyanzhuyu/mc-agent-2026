@@ -272,9 +272,9 @@ class MineStoneGridWorld(RichGridWorld):
             raise ApiError("place_failed", "block is still air")
         return super().place(item, pos, stop_on=stop_on)
 
-    def dig(self, pos, collect=True, *, stop_on=None):
+    def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         cell = tuple(pos)
-        tool = self.st["held"].get("name", "hand")
+        tool = tool or self.st["held"].get("name", "hand")
         name = self.blocks.get(cell)
         warning = name in ("coal_ore", "terracotta") and tool == "dirt"
         warning |= name == "redstone_ore" and tool != "iron_pickaxe"
@@ -304,15 +304,21 @@ class MineStoneStairToolTests(unittest.TestCase):
         reset_world_memo()
 
     def test_surface_stone_prefers_either_durable_cheap_pick_to_held_iron(self):
-        for cheap in ("stone_pickaxe", "copper_pickaxe"):
+        class AutoPickWorld(MineStoneGridWorld):
+            def dig(self, pos, collect=True, *, tool=None, stop_on=None):
+                return super().dig(pos, collect, tool=tool or "iron_pickaxe", stop_on=stop_on)
+
+        for cheap, expected in (({"stone_pickaxe": 8}, "stone_pickaxe"),
+                                ({"copper_pickaxe": 8}, "copper_pickaxe"),
+                                ({"copper_pickaxe": 8, "stone_pickaxe": 8}, "stone_pickaxe")):
             with self.subTest(cheap=cheap):
-                world = MineStoneGridWorld({(1, 65, 0): "stone"}, pick_uses={"iron_pickaxe": 16, cheap: 8})
+                world = AutoPickWorld({(1, 65, 0): "stone"}, pick_uses={"iron_pickaxe": 16, **cheap})
                 ex, state = world.session()
 
                 steps = drive(make("mine_stone", {"count": 1}), ex, state)
 
                 cut = next(s["result"] for s in steps if s["op"] == "dig")
-                self.assertEqual((cut["dug"], cut["tool"]), ("stone", cheap))
+                self.assertEqual((cut["dug"], cut["tool"]), ("stone", expected))
                 self.assertEqual(state.count("cobblestone"), 1)
                 self.assertEqual(world.pick_uses["iron_pickaxe"], 16)
 

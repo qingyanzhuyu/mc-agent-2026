@@ -20,6 +20,7 @@ from ..runtime import EnvBlocked, Executor, Replan, State
 from .base import failure, rec
 from .items import bare, block_name
 from .observations import refresh_inventory
+from .pick_budget import BUCKET_KIT_SIZE, bucket_kit_count, iron_pick_replacement_urgent
 from .sightline import Cell, TEMP_STATION_REACH, block_cell, can_reach_block, eye_to_block_dist
 from .voxel_cache import voxel_cache_for
 from .world_memo import memo_for
@@ -1044,6 +1045,13 @@ def craft_recipe(
         confirm_craft_window(state, item, scope)
         batches += 1
         gained += after - current
+        if item == "bucket" and after > current and not iron_pick_replacement_urgent(state):
+            kit_after = bucket_kit_count(state)
+            kit_before = kit_after - (after - current)
+            if kit_before == 0:
+                card_hit("C-1084", "有主镐后铁先做桶")
+            if kit_before < BUCKET_KIT_SIZE <= kit_after:
+                card_hit("C-1084", "凑齐两只桶")
         _record_craft_consumption(consumed, bag_before, state)
         current = after
         slot_clear_rounds = 0

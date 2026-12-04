@@ -346,14 +346,6 @@ def _can_spare_diamond_tool(inventory) -> bool:
                    for entry in inventory.get("items") or ())
 
 
-def has_sufficient_iron_pick_wear(state) -> bool:
-    # A worn pick can still dig, but must not suppress the iron-pick replacement recipe.
-    wear = _terrain_pick_stock(state, names=("iron_pickaxe",), assume_full=True)[1]
-    return wear >= _PROSPECT_PICK_USES and not _known_diamond_needs_pick(
-        state, bare(state.st.get("dimension")), wear,
-    )
-
-
 def _hand_pick(ex, state, minimum: int):
     inv = _fresh_inventory(ex, state)
     pick = _pick(inv, _IRON_PICKS, minimum)
@@ -481,7 +473,7 @@ def _rejoin_path_tip(ex, state, path, *, scope, epoch) -> Generator[dict, None, 
 def _use_prospect_lava(ex, state, status, sources):
     completed = {bare(adv) for adv in state.completed_advancements}
     if "story/lava_bucket" not in completed:
-        collected = yield from try_fill_mine_lava(ex, state, status, sources=sources)
+        collected = yield from try_fill_mine_lava(ex, state, status, sources=sources, reserve_for_water=True)
         if collected is not None and collected[1] < SURFACE_LAVA_MIN_Y:
             card_hit("C-982", "挖钻途中就地装岩浆桶")
     if "story/form_obsidian" not in completed and not state.count("obsidian"):

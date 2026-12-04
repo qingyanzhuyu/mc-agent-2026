@@ -191,10 +191,14 @@ def _descent_target(state, info, y):
 
 def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8):
     if mine_work_safe(state, st, info):
+        from .iron_gear import _can_craft
+        from .pick_budget import bucket_kit_priority
         from .shelter_work import SmeltShelterIron
 
         if state.count('raw_iron') or info.get('work_stations'):
             yield SmeltShelterIron.name, {}
+        if bucket_kit_priority(state) and _can_craft("bucket", state, info):
+            yield "craft_iron_gear", {"item": "bucket"}
     if mine_work_ready(state, st, info):
         y = block_cell(st['pos'])[1]
         if state.count('diamond') < diamond_count and (

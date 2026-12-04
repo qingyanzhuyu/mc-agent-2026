@@ -15,20 +15,23 @@ from test_ore_ledger_long_mine import TripWorld
 
 
 class IronOrderAndReserveTests(unittest.TestCase):
-    def test_one_iron_ingot_after_the_first_pick_funds_shield(self):
+    def test_one_iron_ingot_funds_shield_only_after_two_buckets(self):
         for uses in (99, 200):
             with self.subTest(uses=uses):
                 state = state_with(("iron_pickaxe", uses), iron_ingot=1, oak_planks=6)
+                self.assertIsNone(next_core_gear_upgrade(state, set()))
+                state.set_inventory({"items": [*state.inventory["items"], {"name": "bucket", "count": 2}]})
                 plan = next_core_gear_upgrade(state, set())
                 self.assertEqual(plan[:2], ("craft_iron_gear", {"item": "shield"}))
                 self.assertTrue(RulePlanner()._materials_ready(make(*plan[:2]), state))
 
-    def test_initial_shield_and_bucket_do_not_spend_reinforcement_budget(self):
+    def test_both_buckets_precede_reinforcement(self):
         for ingots, gear, expected in (
             (3, {}, "bucket"),
-            (4, {"bucket": 1}, None),
-            (5, {"bucket": 1}, "iron_helmet"),
-            (4, {"lava_bucket": 1, "armor": {"head": "iron_helmet"}}, None),
+            (4, {"bucket": 1}, "bucket"),
+            (5, {"bucket": 1}, "bucket"),
+            (5, {"bucket": 1, "water_bucket": 1}, "iron_helmet"),
+            (4, {"lava_bucket": 1, "armor": {"head": "iron_helmet"}}, "bucket"),
         ):
             with self.subTest(ingots=ingots, gear=gear):
                 state = state_with(("iron_pickaxe", 200), iron_ingot=ingots, shield=1, **gear)
@@ -130,3 +133,12 @@ class IronOrderAndReserveTests(unittest.TestCase):
                 drive(try_fill_mine_lava(ex, state, state.st), ex)
                 self.assertEqual(state.count("lava_bucket"), int(expected))
                 self.assertEqual(ex.acts, ["interact"] if expected else [])
+
+    def test_opportunistic_lava_leaves_the_only_empty_bucket_for_water(self):
+        world = LavaFixture(level=0, support=False)
+        world.items["iron_pickaxe"] = 1
+        ex, state = world.session()
+        drive(try_fill_mine_lava(ex, state, state.st, sources=(world.source,), reserve_for_water=True), ex)
+        self.assertEqual(state.count("bucket"), 1)
+        self.assertEqual(world.blocks[world.source], "lava")
+        self.assertNotIn("interact", ex.acts)

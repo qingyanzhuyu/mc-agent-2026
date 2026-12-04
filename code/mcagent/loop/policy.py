@@ -77,7 +77,8 @@ from ..skills.night_shelter import (
 )
 from ..skills.ocean_departure import DepartOceanSpawn
 from ..skills.pick_budget import (
-    IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, iron_pick_count, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
+    IRON_PICK_INGOTS, PRE_MINE_LOG_EQUIV, bucket_kit_priority, iron_pick_count, iron_pick_replacement_due,
+    iron_pick_replacement_urgent, iron_pick_restock, iron_pick_status, pre_mine_wood_equivalent,
 )
 from ..skills.safety_escape import BlockReader, EmergencyEscape, surface_escape_required
 from ..skills.recipes import RECIPES
@@ -134,7 +135,7 @@ from .bed_dispatch import (
 from .context import DecisionContext, ObjectiveRecord, count_pending_landmark_goals, is_daytime
 from .diamond_push import (
     DIAMOND_GEAR_PHASES, FULL_DIAMOND_ARMOR, REINFORCE_IRON_ARMOR, SMALL_GOALS,
-    deep_descent_restock_needed, diamond_departure_supply,
+    diamond_departure_supply,
     diamond_push_ready, diamond_survival_ready, iron_armor_earned, iron_armor_upgrade, is_protection_upgrade,
     next_core_gear_upgrade,
 )
@@ -656,8 +657,8 @@ def _supplies(goal: GoalSpec, state: State, *, completed_advs=()):
                 card_hit("C-226", f"{goal.id} 缺钻且无可用镐，进入回补候选 {name}")
             supply_args = dict(args)
             if (goal.id == "lava_bucket" and name == SmeltIron.name
-                    and is_night_pickaxe_window(state.st) and state.count("iron_pickaxe")
-                    and has_equipped_armor(state) and (shortfall := 3 - state.count("iron_ingot")) > 0):
+                    and is_night_pickaxe_window(state.st) and iron_pick_count(state)
+                    and has_equipped_armor(state) and (shortfall := _BUCKET_INGOTS - state.count("iron_ingot")) > 0):
                 supply_args["count"] = shortfall
                 card_hit("C-846", f"岩浆桶夜间补铁候选仅补缺少的 {shortfall} 锭")
             yield requirement, name, supply_args
@@ -2425,7 +2426,7 @@ class RulePlanner:
             and state.count("stick") < 2
             and total_planks(state) < 2
             and not total_logs(state)
-            and iron_pick_count(state) < 2
+            and iron_pick_replacement_due(state)
             and safe_for_night_work(state, st, clear_dist=12.0)
             and _at_overworld_mine_surface(state, st)
         ):
@@ -3296,7 +3297,7 @@ class RulePlanner:
         self, state: State, *, local_table: bool, night_mining: bool = False, diamond: Optional[Skill] = None,
         restore_pick: bool = False, armor_only: bool = False,
     ) -> Optional[PlanDecision]:
-        """优先用铁兑现护具和空桶；没有可用采矿镐时才优先补镐。"""
+        """先补紧急用镐；其它铁料按两只桶、盾、补镐和护甲分配。"""
         if restore_pick:
             tactical = self.for_objective("iron_tools")
             skill, reason = tactical.expand_objective_skill(state)
@@ -3309,12 +3310,13 @@ class RulePlanner:
             card_hit("C-1077", "暂停就地合成零分全套钻甲，先走黑曜石与下界门")
             upgrade = None
         armor_upgrade = is_protection_upgrade(upgrade)
-        has_worktable = local_table or night_mining
+        has_worktable = local_table or night_mining or (
+            upgrade is not None and upgrade[1].get("item") == "bucket"
+            and can_afford_gear(state, "crafting_table")
+        )
         if (armor_only and not armor_upgrade) or (not has_worktable and not armor_upgrade):
             upgrade = None
-        pick_first = upgrade is not None and upgrade[0] == "craft_iron_gear" and (
-            not iron_pick_count(state) or iron_pick_restock(state, self.completed_advancements)
-        )
+        pick_first = iron_pick_replacement_urgent(state)
         if not armor_only and pick_first and (pick := self._choose_funded_iron_pick(state, local_table, night_mining)) is not None:
             return pick
         if upgrade is not None and self.first_iron_rush(state):
@@ -3348,9 +3350,7 @@ class RulePlanner:
         return None if pick_first or armor_only else self._choose_funded_iron_pick(state, local_table, night_mining)
 
     def _choose_funded_iron_pick(self, state: State, local_table: bool, night_mining: bool) -> Optional[PlanDecision]:
-        restock = iron_pick_restock(state, self.completed_advancements) or deep_descent_restock_needed(
-            state, is_daytime(state), self.completed_advancements,
-        )
+        restock = iron_pick_restock(state, self.completed_advancements)
         if night_mining:
             if (wood := self._choose_iron_pick_wood(state, state.snapshot())) is not None:
                 return PlanDecision(wood, "rule", "夜间挖矿前先短程补木制作铁镐")
@@ -3790,7 +3790,7 @@ class RulePlanner:
         if (wood := self._choose_iron_pick_wood(state, st)) is not None:
             return PlanDecision(wood, "rule", "铁锭已够铁镐，先补木料制作木棍")
 
-        # 10. 盾牌只用铁镐预留之外的库存。
+        # 10. 盾牌只用桶及紧急补镐之外的库存。
         if (
             state.count("shield") < 1
             and state.count("iron_ingot") >= _IRON_RESERVE_COSTS["shield"]
@@ -4564,7 +4564,9 @@ class RulePlanner:
 
     @staticmethod
     def _night_iron_need(state: State) -> tuple[bool, int]:
-        needs_gear = not state.count("iron_pickaxe") or not has_equipped_armor(state)
+        needs_gear = not iron_pick_count(state) or not has_equipped_armor(state)
+        if bucket_kit_priority(state):
+            return needs_gear, 0  # Bucket supply comes from the goal chain or the next regular iron batch.
         if not state.count("shield") and total_planks(state) + 4 * total_logs(state) >= 6:
             return needs_gear, max(0, _IRON_RESERVE_COSTS["shield"] - state.count("iron_ingot"))
         return needs_gear, 0

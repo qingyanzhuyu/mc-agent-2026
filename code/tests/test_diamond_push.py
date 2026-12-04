@@ -49,11 +49,12 @@ class DiamondPushTests(unittest.TestCase):
 
     def test_first_iron_gear_then_funded_reinforcement(self):
         items, worn = {"iron_ingot": 14, "oak_planks": 6}, {}
-        for piece, cost, slot in (("shield", 1, None), ("bucket", 3, None), ("iron_helmet", 5, "head"),
-                                  ("iron_chestplate", 8, "chest"), ("iron_leggings", 7, "legs")):
+        for piece, cost, slot in (("bucket", 3, None), ("bucket", 3, None), ("shield", 1, None),
+                                  ("iron_helmet", 5, "head"), ("iron_chestplate", 8, "chest"),
+                                  ("iron_leggings", 7, "legs")):
             with self.subTest(piece=piece):
                 reinforce = bool(worn)
-                items["iron_ingot"] = max(items["iron_ingot"], cost + (3 if reinforce else 0))
+                items["iron_ingot"] = max(items["iron_ingot"], cost)
                 state = state_with(("iron_pickaxe", 200), armor=worn, **items)
                 upgrade = next_core_gear_upgrade(state, set())
                 args = {"item": piece, "reinforce": True} if reinforce else {"item": piece}
@@ -62,13 +63,13 @@ class DiamondPushTests(unittest.TestCase):
                 if slot:
                     worn[slot] = piece
                 else:
-                    items[piece] = 1
+                    items[piece] = items.get(piece, 0) + 1
                 items["iron_ingot"] -= cost
 
     def test_core_iron_reserve_and_per_slot_replacement(self):
         state = state_with(iron_ingot=5, oak_planks=6, shield=1)
         self.assertIsNone(next_core_gear_upgrade(state, set()))
-        state = state_with(("iron_pickaxe", 200), iron_ingot=10, shield=1, bucket=1,
+        state = state_with(("iron_pickaxe", 200), iron_ingot=10, shield=1, bucket=2,
                            armor={"chest": "diamond_chestplate", "head": "iron_helmet", "feet": "iron_boots"})
         upgrade = next_core_gear_upgrade(state, set())
         self.assertIsNotNone(upgrade)
@@ -77,7 +78,7 @@ class DiamondPushTests(unittest.TestCase):
     def test_day_and_night_dispatch_funded_upgrades_before_spare_pick_or_mining(self):
         for day in (True, False):
             for items, want in (
-                ({"iron_ingot": 1, "oak_planks": 6}, "shield"),
+                ({"iron_ingot": 1, "oak_planks": 6, "bucket": 2}, "shield"),
                 ({"iron_ingot": 9, "diamond": 3, "stick": 2}, "diamond_pickaxe"),
                 ({"diamond": 3, "oak_planks": 2}, "diamond_pickaxe"),
                 ({"diamond": 4, "diamond_pickaxe": 1}, "diamond_boots"),
@@ -117,7 +118,7 @@ class DiamondPushTests(unittest.TestCase):
         for day in (True, False):
             with self.subTest(day=day):
                 state = state_with(("iron_pickaxe", 200), day=day, hp=17, cooked=0, crafting_table=1,
-                                   iron_ingot=11, shield=1, bucket=1, armor={
+                                   iron_ingot=11, shield=1, bucket=2, armor={
                                        "feet": "iron_boots", "head": "iron_helmet",
                                    })
                 if not day:
@@ -182,7 +183,7 @@ class DiamondPushTests(unittest.TestCase):
             ("iron_pickaxe", 80, False, False),
         ):
             with self.subTest(material=material, uses=uses, day=day, in_shaft=in_shaft):
-                state = state_with((material, uses), day=day, bucket=1, honeycomb=1, oak_log=10)
+                state = state_with((material, uses), day=day, bucket=2, honeycomb=1, oak_log=10)
                 memo = memo_for(state)
                 memo.record_landmark("bee_nest", [8, 64, 4])
                 see_lava(state)
@@ -355,14 +356,21 @@ class DiamondPushTests(unittest.TestCase):
             })
             for strategy in ("legacy", "rule"):
                 with self.subTest(gear=gear, strategy=strategy):
+                    state = state_with(*picks, **gear)
+                    see_fish(state)
+                    see_lava(state)
                     planner = CampaignPlanner(strategy=strategy, ledger=ledger)
                     planner.rules.completed_advancements.update(completed)
                     self.assertEqual(planner.rule_objective(state).goal_id, "tactical_fishing")
                     skill, reason = planner.rules.for_objective("tactical_fishing").expand_objective_skill(state)
                     self.assertIsNotNone(skill, reason)
                     self.assertEqual((skill.name, skill.args), ("catch_aquatic_mob", {"target": "fish", "radius": 20}))
-                    if "bucket" in gear or len(picks) == 2:
-                        self.assertEqual(planner.select(state, []).skill.name, "catch_aquatic_mob")
+                    decision = planner.select(state, [])
+                    if "bucket" in gear:
+                        self.assertEqual(decision.skill.name, "catch_aquatic_mob")
+                    else:
+                        self.assertEqual((decision.skill.name, decision.skill.args["item"]),
+                                         ("craft_iron_gear", "bucket"))
 
     def test_shore_fishing_waits_for_live_nearby_fish_safe_stance_and_pick_budget(self):
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", "mine_diamond", "tactical_fishing"))
@@ -459,7 +467,7 @@ class DiamondPushTests(unittest.TestCase):
             def wait_ready(self, timeout=120):
                 return self.status()
 
-        world = World(items={"bucket": 1, "iron_pickaxe": 1}, pos=(0.5, 64, 0.5),
+        world = World(items={"bucket": 2, "iron_pickaxe": 1}, pos=(0.5, 64, 0.5),
                       blocks={(0, 63, 0): "stone"})
         world.st["dimension"] = "overworld"
         state = State()
