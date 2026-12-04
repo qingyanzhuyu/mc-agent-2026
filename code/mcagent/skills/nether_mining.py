@@ -21,8 +21,8 @@ from .landmark_nav import (
     _ANCHOR_CLUSTER_HEIGHT, _ANCHOR_CLUSTER_RADIUS, _MAX_ANCHOR_CLUSTERS, _MAX_LEG, _ROUTE_COOLDOWN_S, SURFACE_LAVA_MIN_Y,
     LandmarkRouteBlocked, available_landmark_anchors, goto_known_landmark_or_biome, walk_to_landmark_anchor,
 )
-from .lava_expedition import can_depart_for_memo_lava, expedition_cooling, visit_memo_lava
-from .lava_mine_route import walk_recorded_lava_route
+from .lava_expedition import bypass_memo_lava_edge, can_depart_for_memo_lava, expedition_cooling, visit_memo_lava
+from .lava_mine_route import LavaTreadBlocked, walk_recorded_lava_route
 from .lava_tunnel import LAVA_SCAN_RADIUS, LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
 from .mine_return import ensure_crafting_table_ready
 from .mining_terrain import has_mining_view, mining_block, mining_name, section_mining_blocks
@@ -776,6 +776,18 @@ def _wait_cast_drain(ex, pos):
         time.sleep(0.15)
 
 
+def _reach_obsidian_route(ex, state, source, sweep, *, join_cache=None):
+    try:
+        return (yield from walk_recorded_lava_route(
+            ex, state, source, join_cache=join_cache, report_stall=True,
+            on_waypoint=lambda pose: sweep.collect(ex, state, pose, excluded=(source,)),
+        ))
+    except LavaTreadBlocked as err:
+        if join_cache is not None:
+            join_cache.clear()  # Bypass excavation can change the join geometry.
+        return (yield from bypass_memo_lava_edge(ex, state, source, err))
+
+
 def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried=None):
     if tried is None:
         tried = set()
@@ -787,8 +799,10 @@ def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried
     status = state.st
     if status.get("ready") is not True or _dimension(status) != "overworld":
         raise Replan("地下岩浆扫描期间区块未就绪或维度变化")
+    memo = memo_for(state)
     positions = [p for p in underground_lava_sources(ex, state, status, observed)
-                 if p not in tried and _stable_block(mining_block(ex, _ground(p), force=True))]
+                 if p not in tried and not expedition_cooling(memo, p)
+                 and _stable_block(mining_block(ex, _ground(p), force=True))]
     if not positions:
         return
     yield from _ensure_cast_kit(ex, state)
@@ -796,9 +810,7 @@ def _cast_underground_obsidian(ex, state, goal_qty, sweep, *, source=None, tried
     lead = source if source in positions else positions[0]
     if (here != _cell(_pos(status))
             and (not _obsidian_underground(ex, state) or not lava_tunnel_range(here, lead))):
-        if not (yield from walk_recorded_lava_route(
-            ex, state, lead, on_waypoint=lambda pose: sweep.collect(ex, state, pose, excluded=(lead,)),
-        )):
+        if not (yield from _reach_obsidian_route(ex, state, lead, sweep)):
             return
         card_hit("C-1077", "装好水后沿旧矿道返回地下浇铸区")
     tunnel = LavaTunnel(ex, state, state.st)
@@ -1072,10 +1084,7 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
             if not state.count("water_bucket") and state.count("bucket") and not _obsidian_underground(ex, state):
                 yield from _require_cast_water(ex, state)
                 card_hit("C-1219", "沿已登记矿道下矿前已装好浇铸水桶")
-            if not (yield from walk_recorded_lava_route(
-                ex, state, pos, join_cache=join_cache,
-                on_waypoint=lambda pose: sweep.collect(ex, state, pose, excluded=(pos,)),
-            )):
+            if not (yield from _reach_obsidian_route(ex, state, pos, sweep, join_cache=join_cache)):
                 continue
             card_hit("C-1077", "近处不够，沿矿道到台账地下岩浆点复核")
             yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension, underground=True)
@@ -1103,6 +1112,10 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
             if state.count(OBSIDIAN) >= goal_qty:
                 return
         searched += f"，{_LAVA_RADIUS} 格露面岩浆源、台账和已记录矿道"
+        if any(p[1] < SURFACE_LAVA_MIN_Y and expedition_cooling(memo, p) for p in anchors):
+            raise EnvBlocked(f"地下岩浆路线暂在冷却，黑曜石实持 {state.count(OBSIDIAN)}/{goal_qty}",
+                             missing_predicate="safe_obsidian_source", searched_volume=searched,
+                             wake_on="cooldown", retry_after_s=30.0)
     raise EnvBlocked(f"安全来源耗尽，黑曜石实持 {state.count(OBSIDIAN)}/{goal_qty}",
                      missing_predicate="safe_obsidian_source",
                      searched_volume=searched,
