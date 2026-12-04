@@ -54,17 +54,6 @@ def _chest_counts(view):
     return counts
 
 
-class VillageDeparturePaused(EnvBlocked):
-    """A known route is temporarily unsafe, not a failed trade attempt."""
-
-    def __init__(self, st, message=VILLAGE_RUN_BLOCKED):
-        # Wait for observed daylight even in the gap after the shelter window.
-        needs_daylight = st.get("is_day") is False
-        super().__init__(message, missing_predicate="safe_village_departure",
-                         searched_volume="当前赴村落脚点和日照", wake_on="day" if needs_daylight else "cooldown",
-                         retry_after_s=0.0 if needs_daylight else 15.0)
-
-
 def safe_village_run(state, st):
     return (st.get("pos") and st.get("health") is not None and st["pos"][1] >= 58
             and st.get("is_day") is not False and _can_sleep_now(st) is False
