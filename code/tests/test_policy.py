@@ -8,6 +8,7 @@ from mcagent.loop.policy import MINE_RETURN_WAKE, PlanDecision, RulePlanner
 from mcagent.runtime import Replan, State
 from mcagent.skills import surface_return
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.camp_access import withdraw_targets
 from mcagent.skills.iron import SmeltIron
 from mcagent.skills.mine_shelter import mine_night_site, mine_shelter_retreat
 from mcagent.skills.testing import drive
@@ -82,6 +83,48 @@ class FieldStashPolicyTests(unittest.TestCase):
         self.assertIsNotNone(choice, why)
         self.assertEqual(choice.name, "manage_camp_chest")
         self.assertEqual(choice.args, {"mode": "withdraw", "item": "lapis_lazuli", "count": 1})
+
+    def test_focused_enchant_fetches_lapis_from_valid_camp_stock_32_blocks_away(self):
+        state = self._site(slots=8)
+        memo = memo_for(state)
+        removed, vault, field, too_far = (2, 64, 0), (32, 64, 0), (40, 64, 0), (65, 64, 0)
+        for cell in (removed, field, too_far):
+            memo.record_field_chest(cell)
+            memo.update_field_chest(cell, {"lapis_lazuli": 6})
+        memo.remove_station("chest", removed, exact=True)
+        memo.set_camp(vault, chests={"vault": vault})
+        memo.update_camp_stored({"lapis_lazuli": 6}, role="vault")
+
+        decision = RulePlanner(target_goal="enchant_item").choose_for_objective(state)
+
+        self.assertIsNotNone(decision.skill, decision.reason)
+        self.assertEqual(decision.skill.name, "manage_camp_chest")
+        self.assertEqual(decision.skill.args, {"mode": "withdraw", "item": "lapis_lazuli", "count": 1})
+        self.assertEqual(decision.goal_work_for, "enchant_item")
+        self.assertEqual(withdraw_targets(state, item="lapis_lazuli"), [("vault", vault), ("field", field)])
+        self.assertEqual(state.count("lapis_lazuli"), 0)
+
+    def test_focused_supply_prefers_stored_repair_wood_and_furnace_fuel(self):
+        for target, carried, stocked, wanted in (
+            ("iron_tools", {"iron_ingot": 3}, {"spruce_planks": 4}, {"item": "spruce_planks", "count": 2}),
+            ("smelt_iron", {"stone_pickaxe": 1, "furnace": 1, "raw_iron": 3},
+             {"charcoal": 4}, {"item": "charcoal", "count": 1}),
+        ):
+            with self.subTest(target=target):
+                state = self._site(slots=8)
+                state.set_inventory({
+                    "items": [{"name": name, "count": qty, "slot": slot}
+                              for slot, (name, qty) in enumerate({"bread": 16, **carried}.items())],
+                    "empty_slots": 8,
+                })
+                memo = memo_for(state)
+                vault = (32, 64, 0)
+                memo.set_camp(vault, chests={"vault": vault})
+                memo.update_camp_stored(stocked, role="vault")
+                choice, reason = RulePlanner(target_goal=target).expand_objective_skill(state)
+                self.assertIsNotNone(choice, reason)
+                self.assertEqual((choice.name, choice.args), ("manage_camp_chest", {"mode": "withdraw", **wanted}))
+                self.assertEqual(state.count(wanted["item"]), 0)
 
 
 class DeferredMinePolicyTests(unittest.TestCase):

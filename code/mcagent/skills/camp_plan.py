@@ -615,16 +615,11 @@ def aggregate_container(view: Mapping[str, Any]) -> dict[str, int]:
 
 
 def sync_camp_memo(
-    memo: Any, dim: str, chest_cell: tuple[int, int, int], stored_items: Optional[dict[str, int]] = None,
-    *, role: Optional[str] = None, shelter_tier: Optional[int] = None, kit_depleted: Optional[bool] = None,
+    memo: Any, dim: str, chest_cell: Cell, *, role: str, shelter_tier: Optional[int] = None,
 ) -> None:
-    memo.record_station("chest", chest_cell, dimension=dim)
     camp = memo.get_camp(dimension=dim)
     camp_pos = list(camp["pos"]) if isinstance(camp, Mapping) and camp.get("pos") else list(chest_cell)
     stations = {k: list(min(near, key=lambda c: math.dist(chest_cell, c)))
                 for k in ("bed", "furnace", "crafting_table")
                 if (near := [c for c in memo.stations(k, dimension=dim) if math.dist(chest_cell, c) <= 16.0])}
-    memo.set_camp(camp_pos, dimension=dim, chest=list(chest_cell), stored_items=stored_items,
-                  chest_role=role, shelter_tier=shelter_tier, kit_depleted=kit_depleted, **stations)
-    if stored_items is not None:
-        memo.update_camp_stored(stored_items, dimension=dim, role=role)
+    memo.set_camp(camp_pos, dimension=dim, chest=list(chest_cell), chest_role=role, shelter_tier=shelter_tier, **stations)

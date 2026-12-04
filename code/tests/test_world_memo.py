@@ -588,5 +588,57 @@ class DeathLedgerTests(unittest.TestCase):
         self.assertTrue(death["lost_pickaxe"])
 
 
+class ChestLedgerTests(unittest.TestCase):
+    def test_checkpoint_preserves_chest_stock_location_and_invalid_history(self):
+        memo = WorldResourceMemo()
+        missing, left, right = (2, 61, 0), (7, 61, 0), (8, 61, 0)
+        memo.record_chest(missing, items={"lapis_lazuli": 5}, role="field")
+        memo.record_chest(right, partner=left, items={"lapis_lazuli": 33, "raw_gold": 14},
+                          role="field", stand=(8, 61, 1), underground=True,
+                          mine_entry=(2, 64, 0), sealed_shelter=True, source="withdraw")
+        memo.remove_station("chest", missing, exact=True)
+        memo.record_death((0, 64, 0), cause="fall")
+        origin = (0.5, 61.5, 0.5)
+        before = memo.chest_records(origin=origin, include_invalid=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            memo.save_checkpoint(path)
+            loaded = WorldResourceMemo()
+            self.assertTrue(loaded.load_checkpoint(path))
+        self.assertEqual(loaded.chest_records(origin=origin, include_invalid=True), before)
+        self.assertFalse(loaded.chest_record(missing)["valid"])
+        self.assertEqual(loaded.chest_record(right), loaded.chest_record(left))
+        self.assertEqual(loaded.chest_has("minecraft:lapis_lazuli", origin=origin), [(left, 33, 7.0)])
+        self.assertEqual(loaded.chest_total("raw_gold", origin=origin), 14)
+        self.assertEqual(loaded.chest_total("lapis_lazuli", origin=origin, max_dist=6), 0)
+        self.assertEqual(loaded.chest_has("lapis_lazuli", dimension="the_nether", origin=origin), [])
+
+    def test_legacy_field_and_exact_camp_stock_are_available_after_resume(self):
+        camp, field = [12, 64, 0], [16, 64, 0]
+        legacy = {
+            "schema_version": 1, "landmark_version": 0,
+            "stations": {"overworld": {"chest": [camp, field]}},
+            "station_meta": [{"dimension": "overworld", "kind": "chest", "pos": field, "scope": "field"}],
+            "landmarks": {}, "portals": {}, "resources": [],
+            "camps": {"overworld": {"pos": camp, "chest": camp, "stored_items": {"iron_ingot": 3}}},
+            "field_chests": [{"dimension": "overworld", "pos": field, "placed_at_wall": 900,
+                              "stock": {"iron_ingot": 2}}],
+        }
+        memo = WorldResourceMemo()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memo.json"
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            with patch("mcagent.skills.world_memo.time.time", return_value=1000):
+                self.assertTrue(memo.load_checkpoint(path))
+                self.assertTrue(memo.recent_field_chest(field))
+        self.assertEqual(memo.chest_has("iron_ingot", origin=(0.5, 64.5, 0.5)),
+                         [(tuple(camp), 3, 12.0), (tuple(field), 2, 16.0)])
+        self.assertTrue(memo.remove_station("chest", camp, exact=True))
+        self.assertEqual(memo.get_camp()["stored_items"], {})
+        self.assertIsNone(memo.get_camp()["chest"])
+        self.assertEqual(memo.chest_total("iron_ingot"), 2)
+        self.assertEqual(memo.chest_record(camp)["items"], {"iron_ingot": 3})
+
+
 if __name__ == "__main__":
     unittest.main()

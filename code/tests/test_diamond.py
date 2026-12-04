@@ -5735,7 +5735,7 @@ class DiamondGoalRecoveryTests(unittest.TestCase):
                 self.assert_dispatch(planner, state, "mine_diamond", count=4)
                 world.assert_exhausted()
 
-    def test_post_diamond_goals_use_known_stock_instead_of_rebuilding_pick(self):
+    def test_post_diamond_goals_withdraw_known_stock_before_mining_again(self):
         for goal, count in (("prep_diamond_pickaxe", 3), ("shiny_gear", 4)):
             with self.subTest(goal=goal):
                 _, state = DiamondWorld(items={"diamond": 1, "iron_ingot": 3, "stick": 2}).session()
@@ -5745,7 +5745,8 @@ class DiamondGoalRecoveryTests(unittest.TestCase):
                     planner.completed_advancements.add("minecraft:story/shiny_gear")
                 skill, why = planner.expand_objective_skill(state)
                 self.assertIsNotNone(skill, why)
-                self.assertEqual((skill.name, skill.args["count"]), ("mine_diamond", count), why)
+                self.assertEqual(skill.name, "manage_camp_chest", why)
+                self.assertEqual(skill.args, {"mode": "withdraw", "item": "diamond", "count": count})
 
     def _craft_iron_pick(self, world, *, item, count, **kwargs):
         self.assertEqual((item, count), (IRON, 1))

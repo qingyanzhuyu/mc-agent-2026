@@ -8,9 +8,9 @@ from itertools import pairwise
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
-from .base import Skill, rec
+from .base import Skill, failure, rec
 from .camp_access import camp_chests, chest_in_opening_reach, observe_chest_geometry, withdraw_safe
-from .camp_plan import aggregate_container
+from .chest_observation import record_opened_chest, save_chest_view
 from .combat_control import world_stamp
 from .enchant import _ADJACENT, _craft_plan, _placement_sites, _place_checked, _site_state
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
@@ -68,11 +68,13 @@ def _stored_targets(state, status, memo):
     chests = camp_chests(camp)
     by_role = camp.get("chest_items") or {}
     for role, cell in chests.items():
+        if (row := memo.chest_record(cell, dimension=dim)) and not row["valid"]:
+            continue
         stock = by_role.get(role)
         if stock is None and len(chests) == 1:
             stock = camp.get("stored_items")
         if stock and stock.get(_TARGET) and eye_to_block_dist(status, cell) <= STATION_EYE_REACH:
-            yield role if camp.get("chests") else None, cell
+            yield cell
 
 
 def _reusable_target(state, status, memo):
@@ -97,31 +99,40 @@ def bullseye_target_ready(state, status, memo) -> bool:
 
 def _withdraw_target(ex, state):
     memo = memo_for(state)
-    scope = state.world_scope()
-    for role, cell in _stored_targets(state, state.st, memo):
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    for cell in _stored_targets(state, state.st, memo):
         st = _site_state(ex, state)
         if state.world_scope() != scope or not withdraw_safe(state, st):
             raise Replan("取标靶前站位或安全条件已变化")
         if eye_to_block_dist(st, cell) > STATION_EYE_REACH:
             continue
         geometry = observe_chest_geometry(ex, cell)
+        if geometry and geometry.body not in ("chest", "trapped_chest", "barrel"):
+            memo.remove_station("chest", cell, dimension=scope[0], exact=True)
         if not (geometry and geometry.openable and chest_in_opening_reach(ex, st, cell)):
             continue
         target = {"pos": list(cell)}
-        view = yield from window_view(ex, target, retries=0)
+        try:
+            view = yield from window_view(ex, target, retries=0)
+        except Replan as exc:
+            if state.world_scope() == scope and ex._preempt_epoch == epoch:
+                if (code := failure(exc)[0]) in ("window_timeout", "no_window"):
+                    memo.invalidate_chest(cell, dimension=scope[0], reason=code)
+            raise
         current = _site_state(ex, state)
         if (state.world_scope() != scope or _cell(current["pos"]) != _cell(st["pos"])
                 or not withdraw_safe(state, current)):
             raise Replan("取标靶时站位或安全条件已变化")
         if not is_storage_window(view, geometry.body):
+            memo.invalidate_chest(cell, dimension=scope[0], reason="not_storage_window")
             continue
-        memo.update_camp_stored(aggregate_container(view), dimension=scope[0], role=role)
+        record_opened_chest(ex, state, cell, view, geometry, scope, epoch)
         if not window_amount(view, "container", _TARGET):
             continue
         taken = yield from take_container_item(ex, state, target, "container", _TARGET, 1, view=view, view_retries=0)
         if state.world_scope() != scope:
             raise Replan("取出标靶时世界已变化")
-        memo.update_camp_stored(aggregate_container(taken["view"]), dimension=scope[0], role=role)
+        save_chest_view(state, scope[0], cell, taken["view"], "withdraw")
         card_hit("C-812", "取出近身已观测营地箱内的标靶")
         return True
     return False

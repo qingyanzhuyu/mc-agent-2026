@@ -1,7 +1,7 @@
 """Camp container geometry, local deposit opportunities, and withdraw backoffs."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import product
 import math
@@ -53,6 +53,7 @@ class ChestGeometry(NamedTuple):
 class _AccessBackoff:
     routes: dict[Point3, float] = field(default_factory=dict)
     window_until: float = 0.0
+    reopen: tuple[tuple[str, int, int], float] | None = None
     geometry: ChestGeometry | None = None
     check_after: float = 0.0
 
@@ -98,66 +99,126 @@ def withdraw_on_backoff(state: State, dim: str, cell: Cell, origin: Point3) -> b
     return False
 
 
-def withdraw_targets(
-    state: State, *, max_eye_dist: float = _MAX_TRIP, item: str = "", count: int = 1,
-) -> list[tuple[str, Cell]]:
+def _withdraw_options(
+    state: State, max_eye_dist: float, requests: Mapping[str, int] | None = None,
+) -> Iterator[tuple[str, Cell, tuple[tuple[str, int, int], ...]]]:
+    """Yield eligible boxes in trip order, with named requests limited to confirmed unreserved stock."""
     status = state_snap(state)
     if not withdraw_safe(state, status):
-        return []
+        return
     try:
         origin = point3(status.get("pos"))
     except Replan:
-        return []
-    dim = state.world_scope()[0]
+        return
+    scope = state.world_scope()
+    dim = scope[0]
     memo = memo_for(state)
-    fields = memo.field_chests(dimension=dim)
-    field_targets = []
-    if fields:
-        from .camp_field import field_work_blocker
+    local_only = state.is_in_sealed_shelter()
+    needs = {}
+    if requests is not None:
+        for item, count in requests.items():
+            if (missing := count - state.count(item)) > 0 and not full_without_pickup_stack(state, (item,)):
+                needs[item] = missing
+        if not needs:
+            return
 
-        item = bare(item)
-        if not field_work_blocker(state, status):
-            local_only = state.is_in_sealed_shelter()
-            for cell, stored in fields.items():
-                if item:
-                    wanted = stored.get(item, 0) > 0 and state.count(item) < count
-                else:
-                    wanted = bool(compute_withdraw_plan(state, stored, allow_restart=False))
-                if (wanted and (not item or not full_without_pickup_stack(state, (item,)))
-                        and (not local_only or eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH)
-                        and withdraw_route_allowed(state, status, dim, cell, origin, max_eye_dist=max_eye_dist)
-                        and not withdraw_on_backoff(state, dim, cell, origin)):
-                    field_targets.append(("field", cell))
-    if item:
-        return sorted(field_targets, key=lambda target: eye_to_block_dist(status, target[1]))
+    def route_ready(cell: Cell) -> bool:
+        return ((not local_only or eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH)
+                and withdraw_route_allowed(state, status, dim, cell, origin, max_eye_dist=max_eye_dist)
+                and not withdraw_on_backoff(state, dim, cell, origin))
+
     camp = memo.get_camp(dimension=dim) or {}
-    chests, by_role = camp.get("chests") or {}, camp.get("chest_items") or {}
-    stock = camp.get("stored_items") or {}
-    preferred = ("kit", "vault", "bulk")
-    candidates = [(r, block_cell(chests[r])) for r in preferred if r in chests]
-    candidates.extend((r, block_cell(pos)) for r, pos in chests.items() if r not in preferred)
-    if not candidates:
-        candidates = [(None, block_cell(camp["chest"]))] if camp.get("chest") else [
-            (None, cell) for cell in memo.stations("chest", dimension=dim) if cell not in fields
-        ]
-    split = len(chests) >= 2
-    bare_respawn = not stock and state.death_epoch > 0 and not best_pickaxe(state) and not any(state.count(s) for s in SWORD_ORDER)
     kit = restart_kit_for(camp)
-    routine_needed = bool(stock and compute_withdraw_plan(state, stock, restart_kit=kit, allow_restart=False))
-    targets = {}
-    for role, cell in candidates:
-        local_kit = restart_kit_for(camp, cell)
-        if split and role in by_role:
-            wanted = bool(compute_withdraw_plan(state, by_role[role], restart_kit=local_kit))
+    options = []
+    field_allowed = None
+    backoffs = _BACKOFFS.get(state, {})
+
+    def recent_opening_proof(cell: Cell) -> bool:
+        backoff = backoffs.get((dim, cell))
+        proof = backoff.reopen if backoff else None
+        return bool(proof and proof[0] == scope and proof[1] > monotonic()
+                    and eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH)
+
+    for row in memo.chest_records(dimension=dim, origin=origin, max_dist=max_eye_dist,
+                                 include_invalid=requests is None and bool(backoffs)):
+        role = row["role"]
+        cells = [block_cell(cell) for cell in row["cells"]]
+        if not row["valid"]:
+            if row["invalid_reason"] not in ("window_timeout", "no_window"):
+                continue
+            cells = [cell for cell in cells if recent_opening_proof(cell)]
+            if not cells:
+                continue
+        if not row.get("items_known", True) or not (stock := row["items"]):
+            continue
+        local_kit = kit if kit and kit["cell"] in row["cells"] else None
+        if requests is None:
+            matches = ()
+            if not compute_withdraw_plan(state, stock, restart_kit=local_kit, allow_restart=role != "field"):
+                continue
         else:
-            # Aggregate stock can suggest a routine source, but only the tagged box can supply the restart kit.
-            wanted = (routine_needed
-                      or bool(local_kit and compute_withdraw_plan(state, stock, restart_kit=local_kit))
-                      or (bare_respawn and role not in by_role and eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH))
-        if (wanted and withdraw_route_allowed(state, status, dim, cell, origin, max_eye_dist=max_eye_dist)
-                and not withdraw_on_backoff(state, dim, cell, origin)):
-            targets.setdefault(cell, role or "kit")
-    return [(role, cell) for cell, role in targets.items()] + field_targets
+            reserved = local_kit["items"] if local_kit else {}
+            matches = tuple((item, requests[item], min(missing, available))
+                            for item, missing in needs.items()
+                            if (available := stock.get(item, 0) - reserved.get(item, 0)) > 0)
+            if not matches:
+                continue
+        if role == "field":
+            if field_allowed is None:
+                from .camp_field import field_work_blocker
+
+                field_allowed = not field_work_blocker(state, status)
+            if not field_allowed:
+                continue
+        for cell in sorted(cells, key=lambda pos: math.dist(origin, block_center(pos))):
+            if math.dist(origin, block_center(cell)) <= max_eye_dist and route_ready(cell):
+                options.append((role, cell, matches))
+                break
+
+    if requests is None:
+        # Older checkpoints may have only a station or undifferentiated camp stock.
+        # An invalid ledger entry or its other half must never become a legacy candidate.
+        locations = camp_chests(camp)
+        candidates = (locations.items() if locations else
+                      (("kit", cell) for cell in memo.stations("chest", dimension=dim)))
+        stock = camp.get("stored_items") or {}
+        bare_respawn = (not stock and state.death_epoch > 0 and not best_pickaxe(state)
+                        and not any(state.count(s) for s in SWORD_ORDER))
+        routine_needed = bool(stock and compute_withdraw_plan(state, stock, restart_kit=kit, allow_restart=False))
+        seen = {cell for _, cell, _ in options}
+        for role, cell in candidates:
+            if cell in seen:
+                continue
+            row = memo.chest_record(cell, dimension=dim)
+            if row is not None and (not row["valid"] or row.get("items_known", True)
+                                    or block_cell(row["pos"]) != cell or row["role"] == "field"):
+                continue
+            local_kit = restart_kit_for(camp, cell)
+            if ((routine_needed or (local_kit and compute_withdraw_plan(state, stock, restart_kit=local_kit))
+                 or (bare_respawn and eye_to_block_dist(status, cell) <= INTERACT_EYE_REACH))
+                    and route_ready(cell)):
+                options.append((role, cell, ()))
+                seen.add(cell)
+    # Emergency resupply still checks the kit before the other camp roles and field caches.
+    order = {"kit": 0, "camp": 0, "vault": 1, "bulk": 2, "field": 4} if requests is None else {}
+    yield from sorted(options, key=lambda target: (
+        order.get(target[0], 3), math.dist(origin, block_center(target[1])), target[1],
+    ))
+
+
+def withdraw_targets(
+    state: State, *, max_eye_dist: float = _MAX_TRIP, item: str = "", count: int = 1,
+) -> list[tuple[str, Cell]]:
+    requests = {item: count} if (item := bare(item)) else None
+    return [(role, cell) for role, cell, _ in _withdraw_options(state, max_eye_dist, requests)]
+
+
+def withdraw_requests(state: State, requests: Mapping[str, int]) -> Iterator[tuple[str, int, Cell, int]]:
+    """Yield concrete item, desired bag count, source cell and available shortfall, nearest first."""
+    if requests:
+        for _, cell, matches in _withdraw_options(state, _MAX_TRIP, requests):
+            for item, count, available in matches:
+                yield item, count, cell, available
 
 
 def observe_chest_geometry(ex: Executor, cell: Cell) -> ChestGeometry | None:
@@ -170,6 +231,17 @@ def observe_chest_geometry(ex: Executor, cell: Cell) -> ChestGeometry | None:
         return None
     props = chest.get("properties") or {}
     return ChestGeometry(body_name, lid_name, props.get("type"), props.get("facing"))
+
+
+def _observe_chest_access_geometry(
+    ex: Executor, state: State, scope: tuple[str, int, int], cell: Cell,
+) -> ChestGeometry | None:
+    geometry = observe_chest_geometry(ex, cell)
+    if geometry is None or state.world_scope() != scope:
+        return None
+    if geometry.body not in CONTAINERS:
+        memo_for(state).remove_station("chest", cell, dimension=scope[0], exact=True)
+    return geometry
 
 
 def camp_chests(camp: Mapping) -> dict[str, Cell]:
@@ -302,7 +374,7 @@ def _observe_deposit_opportunity(ex: Executor, state: State, status: Mapping) ->
         for cell in cells:
             if not allow_short and eye_to_block_dist(status, cell) > INTERACT_EYE_REACH:
                 continue
-            geometry = observe_chest_geometry(ex, cell)
+            geometry = _observe_chest_access_geometry(ex, state, scope, cell)
             if geometry is None or not geometry.openable:
                 continue
             if chest_in_opening_reach(ex, status, cell):
@@ -387,7 +459,7 @@ def _observe_restart_site(ex: Executor, state: State) -> None:
         return
     scope, _, _, cell = stance
     try:
-        geometry = observe_chest_geometry(ex, cell)
+        geometry = _observe_chest_access_geometry(ex, state, scope, cell)
         openable = bool(geometry and geometry.openable and _grounded(ex, st, force=True)
                         and fresh_chest_sightline(ex, st, cell) and not is_underground_in_mine(ex, state))
         table = local_restart_table(ex, state) if openable and not possible[0][0].endswith("_pickaxe") else None
@@ -397,14 +469,17 @@ def _observe_restart_site(ex: Executor, state: State) -> None:
         _RESTART_SITES[state] = _RestartSite(*stance, now + _RECHECK_S, openable, table)
 
 
-def chest_approach_cells(ex: Executor, status: Mapping, cell: Cell, *, short_step: bool = False):
+def chest_approach_cells(
+    ex: Executor, status: Mapping, cell: Cell, *, short_step: bool = False, preferred: Cell | None = None,
+):
     x, y, z = cell
     origin = point3(status.get("pos"))
+    preferred_stand = (preferred[0] + 0.5, preferred[1], preferred[2] + 0.5) if preferred is not None else None
     stands = sorted(
         ((x + dx + 0.5, y + dy, z + dz + 0.5)
          for dx, dy, dz in product(range(-2, 3), repeat=3)
          if (dx, dy, dz) != (0, 1, 0)),  # Do not path onto the container we intend to open.
-        key=lambda pos: math.dist(origin, pos),
+        key=lambda pos: (pos != preferred_stand, math.dist(origin, pos)),
     )
     cache = {}
     for pos in stands:
@@ -435,6 +510,7 @@ def record_withdraw_backoff(state: State, dim: str, cell: Cell, *, origin: Point
     if key not in records:
         records[key] = _AccessBackoff()
     record = records[key]
+    record.reopen = None
     if origin is not None:
         for start, until in tuple(record.routes.items()):
             if until <= now:
@@ -460,7 +536,7 @@ def observe_camp_deposit_access(ex: Executor, state: State) -> None:
             continue
         record.check_after = now + _RECHECK_S
         try:
-            geometry = observe_chest_geometry(ex, cell)
+            geometry = _observe_chest_access_geometry(ex, state, scope, cell)
         except ApiError:
             continue
         if geometry is not None and state.world_scope() == scope:
@@ -481,7 +557,7 @@ def observe_camp_withdraw_access(ex: Executor, state: State) -> None:
     for (dim, cell), record in tuple(records.items()):
         active_route = any(until > now for until in record.routes.values())
         active_window = record.window_until > now
-        if not (active_route or active_window):
+        if not (active_route or active_window or (record.reopen and record.reopen[1] > now)):
             del records[dim, cell]
             continue
         if dim != scope[0]:
@@ -497,7 +573,7 @@ def observe_camp_withdraw_access(ex: Executor, state: State) -> None:
             continue
         record.check_after = now + _RECHECK_S
         try:
-            geometry = observe_chest_geometry(ex, cell)
+            geometry = _observe_chest_access_geometry(ex, state, scope, cell)
             if geometry is None or state.world_scope() != scope:
                 continue
             if not geometry.openable:
@@ -518,4 +594,5 @@ def observe_camp_withdraw_access(ex: Executor, state: State) -> None:
             card_hit("C-228", "已在眼距内观测到可交互箱子，解除寻路退避")
         if window_wake:
             record.window_until = 0.0
+            record.reopen = scope, now + _RECHECK_S
             card_hit("C-228", "箱体或箱顶变化且已核实可交互，解除开窗退避")

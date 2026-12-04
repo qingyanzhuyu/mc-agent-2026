@@ -600,7 +600,7 @@ def _place_structural(
             return False
     before = _shelter_block(ex, cell, reason="shelter_place_target", force=check is not None)
     cur_name = bare(before.get("name"))
-    if cur_name == bare(item) or cur_name in _BLAST_BLOCKS:
+    if cur_name == bare(item) or (item != "chest" and cur_name in _BLAST_BLOCKS):
         if probe:
             return False
         if confirm and not confirmed_shell_block(before):
@@ -632,7 +632,12 @@ def _place_structural(
             raise Replan(f"避难所放置 {cell} 前站位已变化") from ApiError(code)
 
     try:
-        observed = yield from place_block(ex, state, item, cell, check_status=guard if check else None, on_confirmed=confirm)
+        def placed_chest(pos, _block):
+            memo.record_chest(pos, dimension=dim, role="camp", items={}, placed=True,
+                              stand=block_cell(state.pos), underground=False)
+
+        observed = yield from place_block(ex, state, item, cell, check_status=guard if check else None,
+                                          on_confirmed=placed_chest if item == "chest" else confirm)
         return confirm is None or confirmed_shell_block(observed)
     except Replan as exc:
         code = _cell_failure_code(exc)

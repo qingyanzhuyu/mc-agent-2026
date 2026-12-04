@@ -29,6 +29,7 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, State, _inv_fingerprint
 from ..skills.furnace_lease import SMELTING_STATIONS
 from ..skills.items import AIR, bare
+from ..skills.world_memo import memo_for
 from .draft_scores import ADVANCEMENT_SCORES_V2
 from .goals import GOALS, GoalSpec, diagnose_goal_gap, is_goal_achieved, normalize_goal_ids
 from .tape import TapeRecorder
@@ -503,6 +504,13 @@ class SoakObserver:
         arg_entry = self._ensure_skill_arg_entry(skill.name, args_dict)
         arg_entry["started"] += 1
         self.decision_sources[plan_source] = self.decision_sources.get(plan_source, 0) + 1
+        chest_context = {}
+        if skill.name == "manage_camp_chest" and st.get("pos"):
+            chests = memo_for(state).chest_records(dimension=state.world_scope()[0], origin=st["pos"], max_dist=64.0)
+            chest_context["nearby_chests"] = [
+                {key: row[key] for key in ("pos", "cells", "dimension", "role", "distance", "items")}
+                for row in chests
+            ]
         self._append_jsonl(self.timeline_path, {
             "event": "skill_start",
             "elapsed_s": self._elapsed_s(),
@@ -511,6 +519,7 @@ class SoakObserver:
             "source": plan_source,
             "reason": reason,
             "pos": state.pos,
+            **chest_context,
         })
         return fp
 
