@@ -4136,7 +4136,7 @@ class CraftIronGearTests(unittest.TestCase):
             drive(CraftIronGear(item="iron_boots"), ex, state)
         self.assertEqual(caught.exception.missing_predicate, "station_ready:crafting_table")
         self.assertIn("16", caught.exception.searched_volume)
-        self.assertEqual(caught.exception.wake_on, "chunk_moved")
+        self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
         self.assertEqual(ex.acts, [])
         self.assertEqual([req["radius"] for op, req in world.calls if op == "find_blocks"], [6, 16])
         world.assert_exhausted()

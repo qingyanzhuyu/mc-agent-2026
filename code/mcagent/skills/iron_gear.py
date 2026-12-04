@@ -452,7 +452,9 @@ class CraftIronGear(_ExactGear):
                     )
                     if table is None:
                         if exc.missing_supplies:
-                            raise crafting_table_unavailable(supplies_can_wake=item == "iron_pickaxe") from exc
+                            if item != "iron_pickaxe":
+                                card_hit("C-1196", f"{item} 缺造台材料，挂起但允许原地补木解封")
+                            raise crafting_table_unavailable(supplies_can_wake=True) from exc
                         raise
                     crafted = yield from craft_at(table)
             else:
