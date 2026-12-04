@@ -52,7 +52,7 @@ _TRIM_TERRAIN: frozenset[str] = frozenset({
     "andesite", "diorite", "granite", "tuff", "deepslate", "snow_block", "moss_block",
 })
 _PAD_BLOCKS: tuple[str, ...] = ("dirt", "cobblestone", "cobbled_deepslate", "stone_bricks", "blackstone")
-_RING_RADII = (10, 14, 18, 22, 26, 32)
+_RING_RADII = (4, 7, 10, 14, 18, 22, 26, 32)
 _RING_DIRS: tuple[tuple[float, float], ...] = (
     (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
     (0.707, 0.707), (-0.707, 0.707), (0.707, -0.707), (-0.707, -0.707),
@@ -60,8 +60,7 @@ _RING_DIRS: tuple[tuple[float, float], ...] = (
 _SITE_RADIUS = 2
 _MAX_CANDIDATES = 25
 _SCAN_SECONDS = 15.0
-# Count decision reads, independent of how the evidence was fetched.
-_MAX_SELECTION_READS = 499
+_MAX_FALLBACK_READS = 180
 _MAX_COLD_UNLOADED_CHUNKS = 3
 _TERRAIN_RETRY_S = 180.0
 _NO_SITE = "选址预算内未找到平坦或可轻量整平的干燥 5×5 避难所地基"
@@ -349,7 +348,8 @@ def select_shelter_site(
     anchor = block_cell(spawn) if spawn is not None else cur
     client = ex.client
     voxels = None if issubclass(type(client), Client) else voxel_cache_for(state)
-    remaining_reads = _MAX_SELECTION_READS
+    remaining_fallback_reads = _MAX_FALLBACK_READS
+    prefetched_reads = 0
     observed: dict[Cell, dict] = {}
     unloaded_chunks: set[tuple[int, int]] = set()
     read_succeeded = False
@@ -371,19 +371,22 @@ def select_shelter_site(
         )
 
     def read(cell: Cell) -> dict:
-        nonlocal remaining_reads, read_succeeded
+        nonlocal remaining_fallback_reads, prefetched_reads, read_succeeded
         check_deadline()
-        if remaining_reads == 0:
-            raise _SiteScanLimit
-        remaining_reads -= 1
         # API §3.4: not_loaded applies to the entire chunk. Do not probe it again this scan.
         chunk = (cell[0] // 16, cell[2] // 16)
         if chunk in unloaded_chunks:
             card_hit("C-419", "跳过本轮已确认未加载区块的重复查块")
             return {}
         if (block := observed.get(cell)) is not None:
+            prefetched_reads += 1
+            if prefetched_reads == 500:  # The old combined read cap was 499.
+                card_hit("C-1246", "使用区块段预取证据继续扫描，超过旧查块上限")
             read_succeeded = True
             return block
+        if remaining_fallback_reads == 0:
+            raise _SiteScanLimit
+        remaining_fallback_reads -= 1
         try:
             if voxels is None:
                 block = point_block(client, cell)
@@ -435,6 +438,8 @@ def select_shelter_site(
             ]
             ring = [pt for pt in ring if not is_protected_cell(pt)]
             observed = prefetch(ring, max_delta=4, reason="shelter_site_ring")
+            if ring and r < 10:
+                card_hit("C-1246", "检查 4 或 7 格近场环线的避难所地基")
             for pt in ring:
                 if scan_column(*pt, max_delta=4):
                     return best

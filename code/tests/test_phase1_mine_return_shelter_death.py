@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -33,6 +34,7 @@ from mcagent.skills.survival_food import GatherFood, has_ready_food_lease
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import reset_all_voxel_caches
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
+from tests.test_spawn_shelter import prefetch_grid
 from tests.test_sprint15_shelter_and_fixes import _Sprint15World
 
 
@@ -754,7 +756,8 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         self.assertFalse(_site_is_valid(ex, -10, 64, 0, radius=2))
         self.assertTrue(_site_is_valid(ex, 10, 67, 0, radius=2))
 
-        drive(BuildSpawnShelter(mode="tier1_shelter"), ex, state)
+        with patch("mcagent.skills.shelter_site.section_blocks", new=prefetch_grid):
+            drive(BuildSpawnShelter(mode="tier1_shelter"), ex, state)
         camp = memo_for(state).get_camp(dimension="overworld")
         self.assertEqual(camp["pos"], [10, 67, 0])
         self.assertGreaterEqual(int(camp["shelter_tier"]), 1)
@@ -763,27 +766,28 @@ class Phase1MineReturnShelterDeathTests(unittest.TestCase):
         blocks = {(x, y, z): "dirt" for x in range(-2, 3) for z in range(-2, 3) for y in (62, 63)}
         del blocks[(-2, 63, -2)]  # pad at a sampled corner
         blocks[(0, 64, 1)] = "dirt"  # trim outside the coarse sample
-        blocks.update({(x, 63, z): "grass_block" for x in range(8, 13) for z in range(-2, 3)})
-        blocks[10, 63, 3] = "grass_block"  # supported exit beyond the new shelter wall
+        blocks.update({(x, 63, z): "grass_block" for x in range(2, 7) for z in range(-2, 3)})
+        blocks[4, 63, 3] = "grass_block"  # supported exit beyond the new shelter wall
         world = _HillyShelterWorld(blocks=blocks)
         ex, state = world.session()
 
-        center = select_shelter_center(ex, state, "overworld")
+        scanned = set()
+        with patch("mcagent.skills.shelter_site.section_blocks", new=partial(prefetch_grid, scanned=scanned)):
+            center = select_shelter_center(ex, state, "overworld")
 
-        self.assertEqual(center, (10, 64, 0))
-        self.assertNotIn((18, 63, 0), world.block_reads)
+        self.assertEqual(center, (4, 64, 0))
+        self.assertNotIn((18, 63, 0), scanned)
         self.assertEqual(evaluate_shelter_site(ex, *center)["edit_cost"], 0)
 
     def test_shelter_site_rejects_fluid_in_sampled_and_unsampled_columns(self) -> None:
         for water_pos in ((-2, 64, -2), (1, 64, 1)):
             with self.subTest(water_pos=water_pos):
-                blocks = {(x, 63, z): "grass_block" for x in range(-2, 13) for z in range(-2, 3)}
+                blocks = {(x, 63, z): "grass_block" for x in range(-2, 7) for z in range(-2, 3)}
                 blocks[water_pos] = "water"
-                blocks[(10, 64, 0)] = "dirt"  # raised center: prefer trimming to raising the entire base
                 world = _HillyShelterWorld(blocks=blocks)
                 ex, state = world.session()
 
-                self.assertEqual(select_shelter_center(ex, state, "overworld"), (10, 64, 0))
+                self.assertEqual(select_shelter_center(ex, state, "overworld"), (4, 64, 0))
                 if water_pos == (-2, 64, -2):
                     self.assertNotIn((1, 63, 1), world.block_reads)
 

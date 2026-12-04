@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from functools import partial
 from unittest.mock import patch
 
 from mcagent.client import ApiError
@@ -11,6 +12,7 @@ from mcagent.skills.shelter_site import evaluate_shelter_site, select_shelter_ce
 from mcagent.skills.spawn_shelter import BuildSpawnShelter
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for
+from tests.test_spawn_shelter import prefetch_grid
 
 
 def _floor(cx, cz=0):
@@ -99,24 +101,24 @@ class ShelterFastScanTests(unittest.TestCase):
             self.assertEqual(decision.skill.args["mode"], "tier1_shelter")
 
     def test_hill_with_two_edits_stops_after_the_near_rings_and_reuses_reads(self):
-        blocks = _floor(10)
-        blocks[(10, 64, 0)] = "dirt"
-        del blocks[(10, 63, 1)]
-        blocks[(10, 62, 1)] = "dirt"
+        blocks = _floor(4)
+        blocks[(4, 64, 0)] = "dirt"
+        del blocks[(4, 63, 1)]
+        blocks[(4, 62, 1)] = "dirt"
         world = _CountedWorld(blocks=blocks)
         ex, state = world.session()
 
         center = select_shelter_center(ex, state, "overworld")
-        self.assertEqual(center, (10, 64, 0))
+        self.assertEqual(center, (4, 64, 0))
         self.assertLess(len(world.reads), 250)
         self.assertNotIn((18, 63, 0), world.reads)
         queries = len(world.reads)
         site = evaluate_shelter_site(ex, *center)
         self.assertEqual(site["edit_cost"], 2)
-        self.assertEqual(site["trim_cells"], [(10, 64, 0)])
-        self.assertEqual(site["pad_cells"], [(10, 63, 1)])
+        self.assertEqual(site["trim_cells"], [(4, 64, 0)])
+        self.assertEqual(site["pad_cells"], [(4, 63, 1)])
         self.assertEqual(len(world.reads), queries)
-        self.assertNotIn((10, 62, 2), world.reads)  # No lower support read for a solid floor.
+        self.assertNotIn((4, 62, 2), world.reads)  # No lower support read for a solid floor.
 
     def test_center_vetoes_water_bedrock_and_cliff_before_scanning_footprint(self):
         for below in ("water", "bedrock", "air"):
@@ -137,13 +139,15 @@ class ShelterFastScanTests(unittest.TestCase):
         for edits in (4, 5):
             with self.subTest(edits=edits):
                 blocks = _floor(0) | _floor(22) | {(x, 64, 1): "dirt" for x in range(-2, -2 + edits)}
-                world = _CountedWorld(blocks=blocks)
+                world = GridWorld(blocks=blocks)
                 ex, state = world.session()
-                center = select_shelter_center(ex, state, "overworld")
-                self.assertIn((18, 63, 0), world.reads)
+                scanned = set()
+                with patch("mcagent.skills.shelter_site.section_blocks", new=partial(prefetch_grid, scanned=scanned)):
+                    center = select_shelter_center(ex, state, "overworld")
+                self.assertIn((18, 63, 0), scanned)
                 if edits == 4:
                     self.assertEqual(center, (0, 64, 0))
-                    self.assertNotIn((22, 63, 0), world.reads)
+                    self.assertNotIn((22, 63, 0), scanned)
                 else:
                     self.assertEqual(center, (22, 64, 0))
 
@@ -156,7 +160,7 @@ class ShelterFastScanTests(unittest.TestCase):
         self.assertNotIn((10, 63, 0), world.reads)
 
     def test_deadline_does_not_start_more_reads_inside_slow_candidate(self):
-        blocks = _floor(0) | _floor(10) | {(1, 64, z): "dirt" for z in range(-2, 3)}
+        blocks = _floor(0) | _floor(4) | {(1, 64, z): "dirt" for z in range(-2, 3)}
         world = _CountedWorld(blocks=blocks)
         ex, state = world.session()
         get_block = world.get_block
@@ -165,7 +169,7 @@ class ShelterFastScanTests(unittest.TestCase):
         def read(pos):
             nonlocal now
             self.assertLess(now, 15)
-            if pos[0] >= 8:
+            if pos[0] >= 4:
                 now += 5
             return get_block(pos)
 
@@ -175,9 +179,10 @@ class ShelterFastScanTests(unittest.TestCase):
         ):
             self.assertEqual(select_shelter_center(ex, state, "overworld"), (0, 64, 0))
         self.assertEqual(now, 15)
-        self.assertNotIn((-10, 63, 0), world.reads)
+        self.assertNotIn((-4, 63, 0), world.reads)
 
     def test_three_failed_sites_are_not_retried_until_the_approach_changes(self):
+        self.enterContext(patch("mcagent.skills.shelter_site.section_blocks", new=prefetch_grid))
         for wake in ("vertical_move", "horizontal_move", "expiry", "world_scope"):
             with self.subTest(wake=wake):
                 blocks = _floor(10) | _floor(-10) | _floor(0, 10) | {(0, 69, 0): "stone"}
@@ -244,7 +249,10 @@ class ShelterFastScanTests(unittest.TestCase):
         world.reachable.update((10.5, -9.5))
         ex, state = world.session()
         memo_for(state).set_spawn([0, 64, 0], dimension="overworld")
-        with patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]):
+        with (
+            patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]),
+            patch("mcagent.skills.shelter_site.section_blocks", new=prefetch_grid),
+        ):
             steps = drive(BuildSpawnShelter(), ex, state)
 
         skipped = next(step for step in steps if step["op"] == "protected_region_skip")

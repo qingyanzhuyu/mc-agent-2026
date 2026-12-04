@@ -17,6 +17,7 @@ from mcagent.skills.spawn_shelter import BuildSpawnShelter, EnterSpawnShelter, _
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import ShelterWork, memo_for
 from tests.test_shelter_site_fast_scan import _floor, _ShelterRouteWorld
+from tests.test_spawn_shelter import prefetch_grid
 from tests.test_spawn_shelter_exit import _ExitWorld
 
 
@@ -315,6 +316,7 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
         self.enterContext(patch("mcagent.skills.spawn_shelter.monotonic", new=lambda: self.now))
         self.enterContext(patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]))
         self.enterContext(patch("mcagent.skills.base._COOLDOWN", new={}))
+        self.enterContext(patch("mcagent.skills.shelter_site.section_blocks", new=prefetch_grid))
         self.select = self.enterContext(patch(
             "mcagent.skills.spawn_shelter.select_shelter_site", wraps=select_shelter_site,
         ))
@@ -422,7 +424,10 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
         self.cannot_build(ex, state)
         self.now = 1060.0
         world.invalidate_block_cache(full=True)
-        with patch.object(world, "get_block", side_effect=ApiError("not_ready", "loading blocks")):
+        with (
+            patch("mcagent.skills.shelter_site.section_blocks", return_value={}),
+            patch.object(world, "get_block", side_effect=ApiError("not_ready", "loading blocks")),
+        ):
             with self.assertRaises(ApiError) as raised:
                 drive(BuildSpawnShelter(), ex, state)
         self.assertEqual(raised.exception.code, "not_ready")
@@ -431,7 +436,10 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
     def test_unloaded_chunks_stop_selection_and_allow_building_after_load(self):
         world = GridWorld(blocks=_floor(0), items={"cobblestone": 64})
         ex, state = self.session(world)
-        with patch.object(world, "get_block", side_effect=ApiError("not_loaded", "loading chunk")) as read:
+        with (
+            patch("mcagent.skills.shelter_site.section_blocks", return_value={}),
+            patch.object(world, "get_block", side_effect=ApiError("not_loaded", "loading chunk")) as read,
+        ):
             with self.assertRaisesRegex(Replan, "not_loaded") as raised:
                 drive(BuildSpawnShelter(), ex, state)
         self.assertNotIsInstance(raised.exception, EnvBlocked)
@@ -458,7 +466,13 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
                         raise ApiError("not_loaded", "western chunks not loaded")
                     return get_block(pos)
 
-                with patch.object(world, "get_block", new=read):
+                def prefetch(client, cells, **kwargs):
+                    return prefetch_grid(client, (cell for cell in cells if cell[0] >= 0))
+
+                with (
+                    patch("mcagent.skills.shelter_site.section_blocks", new=prefetch),
+                    patch.object(world, "get_block", new=read),
+                ):
                     if has_site:
                         site = select_shelter_site(ex, state, "overworld")
                         self.assertEqual(site["center"], (8, 64, 10))
@@ -523,7 +537,10 @@ class Tier1SiteSearchPauseTests(unittest.TestCase):
                 raise ApiError("not_loaded", "current chunk still loading")
             return get_block(pos)
 
-        with patch.object(world, "get_block", new=read):
+        with (
+            patch("mcagent.skills.shelter_site.section_blocks", return_value={}),
+            patch.object(world, "get_block", new=read),
+        ):
             with self.assertRaisesRegex(Replan, "not_loaded") as raised:
                 drive(BuildSpawnShelter(), ex, state)
         self.assertNotIsInstance(raised.exception, EnvBlocked)
