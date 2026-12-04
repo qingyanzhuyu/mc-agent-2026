@@ -2988,6 +2988,27 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(state.count("diamond"), 1)
         world.assert_exhausted()
 
+    def test_off_layer_memo_ore_does_not_divert_descent(self):
+        start_y = -48
+        landings = [(x, start_y - x, 0) for x in range(1, 11)]
+        bottom = landings[-1]
+        ore = (bottom[0], -57, 1)
+        old_ore = (-12, -62, 0)
+        blocks = {(x, y + dy, z): "deepslate" for x, y, z in landings for dy in (-1, 0, 1, 2)}
+        blocks.update({(0, start_y - 1, 0): "deepslate", ore: "deepslate_diamond_ore"})
+        world = ProspectWorld(
+            start=(0.5, start_y, 0.5), blocks=blocks, exposures={bottom: (ore,)},
+        )
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_seen("diamond_ore", "deepslate_diamond_ore", old_ore)
+
+        steps = drive(MineDiamond(count=1), ex, state, max_steps=260)
+
+        self.assertEqual([tuple(map(floor, s["pos"])) for s in steps if s["op"] == "move_to"], landings)
+        self.assertEqual(state.count("diamond"), 1)
+        self.assertFalse(memo.is_blocked(old_ore, category="diamond_ore"))
+
     def test_descent_keeps_its_staircase_when_memo_ore_is_unreachable_or_gone(self):
         for chase in ("filtered", "timeout", "depleted", "return_missed"):
             with self.subTest(chase=chase):

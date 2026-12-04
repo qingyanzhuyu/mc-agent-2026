@@ -791,6 +791,33 @@ class IronMineResumeTests(unittest.TestCase):
         self.assertEqual(steps, [])
         self.assertFalse(any(op == "move_to" for op, _ in world.calls))
 
+    def test_iron_route_accepts_the_checked_entrance_without_exact_centering(self):
+        off_center = (0.7, ENTRY[1], 0.3)
+        for already_there in (False, True):
+            with self.subTest(already_there=already_there):
+                world = ResumeWorld()
+                ex, state = world.return_and_restock()
+                if already_there:
+                    world.st["pos"] = list(off_center)
+                status = state.refresh_status(world, max_age_s=0)
+                move_to = world.move_to
+
+                def move(*args, pos, **kwargs):
+                    if tuple(pos) == ENTRY:
+                        world.st["pos"] = list(off_center)
+                        return {"pos": list(off_center), "dist": 0.28}
+                    return move_to(*args, pos=pos, **kwargs)
+
+                with patch.object(world, "move_to", side_effect=move):
+                    steps = drive(resume_iron_mine_trail(
+                        ex, state, status, excluded=(), flooded_chunks=(), exhausted_shafts=(),
+                    ), ex)
+
+                moves = [tuple(s["pos"]) for s in steps if s["op"] == "move_to"]
+                self.assertEqual(ENTRY in moves, not already_there)
+                self.assertEqual(moves[-1], TAIL)
+                self.assertEqual(tuple(state.pos), TAIL)
+
     def test_prospect_continues_from_walked_branch_instead_of_climbing_to_main_entrance(self):
         main = [(x, 40 - x, 0) for x in range(15)]
         branch = main[:6] + [(5, 35 - z, z) for z in range(1, 8)]

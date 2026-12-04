@@ -1063,12 +1063,22 @@ def _follow_iron_mine_trail(
         return True
 
     def approach(index: int, *, short: bool = False) -> Generator[dict, None, dict | None]:
+        def at_entry(st: dict) -> bool:
+            if not iron_reentry_stance_safe(st) or block_cell(st["pos"]) != route[0]:
+                return False
+            if math.dist(st["pos"], trail.waypoints[0]) > 0.16:
+                card_hit("C-1118", "已站稳在核验井口格内，不因偏离格心否决入井")
+            return True
+
         wp = trail.waypoints[index]
         if short:
             move = move_segmented(ex, state, wp, rng=0, max_hop=_IRON_BOTTOM_APPROACH_RADIUS,
                                   hop_timeout=_TRAIL_MOVE_TIMEOUT_S, max_hops=1, grade=(-1, 1), shore_on_wet=False)
         else:
-            move = move_segmented(ex, state, wp, rng=0.4, shore_on_wet=shaft is None)
+            if at_entry(state.st):
+                after = checked_status()
+                return after if block_cell(after["pos"]) == route[0] else route_miss(after, route[0])
+            move = move_segmented(ex, state, wp, rng=0.4, shore_on_wet=shaft is None, reached=at_entry)
         try:
             for step in move:
                 yield step

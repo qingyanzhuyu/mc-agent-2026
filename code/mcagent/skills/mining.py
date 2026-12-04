@@ -1650,58 +1650,59 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
     if before_action is not None:
         before_action(current, None)
     move_error = None
-    if strict:
-        try:
-            result = ex.move_to(pos=dest, rng=0.35, timeout=4.0, retries=0, stop_on=("hurt", "death"))
-        except Replan as err:
-            yield rec("move_to", pos=dest, reason="covered_mining_stair", error_code=failure(err)[0])
-            raise
-        yield rec("move_to", result, pos=dest, reason="covered_mining_stair")
-        if result.get("interrupted_by") or result.get("dimension_changed"):
-            raise Replan("覆盖阶梯下行中断或切换维度")
-        current = state.refresh_status(ex.client, max_age_s=0)
-    else:
-        try:
-            # The column and its faces are checked. A wet landing must stop, not auto-route to shore.
-            current = yield from move_segmented(ex, state, dest, rng=1, avoid_water=False)
-        except NavRouteBlocked as err:
-            move_error = err
+    with state.checked_mine_landing(None if surface else landing):
+        if strict:
+            try:
+                result = ex.move_to(pos=dest, rng=0.35, timeout=4.0, retries=0, stop_on=("hurt", "death"))
+            except Replan as err:
+                yield rec("move_to", pos=dest, reason="covered_mining_stair", error_code=failure(err)[0])
+                raise
+            yield rec("move_to", result, pos=dest, reason="covered_mining_stair")
+            if result.get("interrupted_by") or result.get("dimension_changed"):
+                raise Replan("覆盖阶梯下行中断或切换维度")
             current = state.refresh_status(ex.client, max_age_s=0)
-    began = monotonic()
-    deadline = began + 0.8
-    airborne = current.get("on_ground") is False
-    # Only the feet band [y, y+1) of the verified column gets the longer wait.
-    # At y+1 the old one-shot recenter is still the recovery path.
-    in_band_on_receipt = cell_at(current) == landing
+        else:
+            try:
+                # The column and its faces are checked. A wet landing must stop, not auto-route to shore.
+                current = yield from move_segmented(ex, state, dest, rng=1, avoid_water=False)
+            except NavRouteBlocked as err:
+                move_error = err
+                current = state.refresh_status(ex.client, max_age_s=0)
+        began = monotonic()
+        deadline = began + 0.8
+        airborne = current.get("on_ground") is False
+        # Only the feet band [y, y+1) of the verified column gets the longer wait.
+        # At y+1 the old one-shot recenter is still the recovery path.
+        in_band_on_receipt = cell_at(current) == landing
 
-    def stop_fast(status: dict) -> bool:
-        return (landing_hazard(status) is not None
-                or (in_band_on_receipt and cell_at(status) != landing))
+        def stop_fast(status: dict) -> bool:
+            return (landing_hazard(status) is not None
+                    or (in_band_on_receipt and cell_at(status) != landing))
 
-    current = await_ground(current, started_at=began, stop=stop_fast)
-    wait_reason = landing_hazard(current)
-    if wait_reason is None and airborne and in_band_on_receipt and monotonic() > deadline:
-        wait_reason = "deadline"
-    tail_polled = False
-    while (wait_reason is None and in_band_on_receipt and cell_at(current) == landing
-           and current.get("on_ground") is False):
-        remaining = deadline - monotonic()
-        if remaining < 0.08:
-            wait_reason = "deadline"
-            break
-        time.sleep(min(0.1, remaining))
-        if (wait_reason := landing_hazard(state.st)) is not None:
-            break
-        if monotonic() > deadline:
-            wait_reason = "deadline"
-            break
-        if not tail_polled:
-            card_hit("C-275", "短窗后在已核验目标脚格内继续确认落地")
-            tail_polled = True
-        current = state.refresh_status(ex.client, max_age_s=0)
+        current = await_ground(current, started_at=began, stop=stop_fast)
         wait_reason = landing_hazard(current)
-        if wait_reason is None and monotonic() > deadline:
+        if wait_reason is None and airborne and in_band_on_receipt and monotonic() > deadline:
             wait_reason = "deadline"
+        tail_polled = False
+        while (wait_reason is None and in_band_on_receipt and cell_at(current) == landing
+               and current.get("on_ground") is False):
+            remaining = deadline - monotonic()
+            if remaining < 0.08:
+                wait_reason = "deadline"
+                break
+            time.sleep(min(0.1, remaining))
+            if (wait_reason := landing_hazard(state.st)) is not None:
+                break
+            if monotonic() > deadline:
+                wait_reason = "deadline"
+                break
+            if not tail_polled:
+                card_hit("C-275", "短窗后在已核验目标脚格内继续确认落地")
+                tail_polled = True
+            current = state.refresh_status(ex.client, max_age_s=0)
+            wait_reason = landing_hazard(current)
+            if wait_reason is None and monotonic() > deadline:
+                wait_reason = "deadline"
 
     wait_ms = round((monotonic() - began) * 1000)
     landing_delay_ms = wait_ms

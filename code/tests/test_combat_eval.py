@@ -10,6 +10,7 @@ from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan, Safety, SafetyMonitor
 from mcagent.skills.combat_eval import observe_active_relog_hostiles, should_relog_clear_hostiles
+from mcagent.skills.mining import mine_step
 from mcagent.skills.safety_escape import EmergencyEscape
 from mcagent.skills.testing import GridWorld, drive
 
@@ -155,6 +156,49 @@ class CombatVerticalThreatTests(unittest.TestCase):
                     clock.return_value += 0.75
                     monitor.tick(force_status=True)
                 self.assertIn("stop", [op for op, _ in world.calls])
+
+    def test_mine_step_uses_fresh_hostile_geometry_at_the_checked_landing(self):
+        origin, landing = [0.5, 40, 0.5], [1.5, 39, 0.5]
+        for kind in ("below", "grounded", "same_level", "unknown", "ranged"):
+            with self.subTest(kind=kind):
+                creeper = {"id": 1, "name": "creeper", "type": "hostile", "pos": [3.5, 34, 0.5]}
+
+                def sightings(pos, *mobs):
+                    return [{**mob, "dist": math.dist(pos, mob["pos"])} for mob in mobs]
+
+                world = CanopyWorld(*sightings(origin, creeper), health=20, pos=origin)
+                world.blocks.update({(0, 39, 0): "stone", (1, 38, 0): "stone"})
+                ex, state = world.session()
+                monitor = SafetyMonitor(world, state, ex)
+                move_to = world.move_to
+
+                def move_over_tread(*args, **kwargs):
+                    monitor.tick(force_status=True)  # Previous tread used the scan budget.
+                    grounded = kind == "grounded"
+                    pos = [1.5, 39 if grounded else 39.9, 0.5]
+                    world.st.update(pos=pos, on_ground=grounded, velocity=[0, 0 if grounded else -1.568, 0])
+                    mob = {**creeper, "pos": [7.5, 39, 0.5]} if kind == "same_level" else creeper
+                    others = ({"id": 2, "name": "skeleton", "type": "hostile", "pos": [8.5, 40, 0.5]},)
+                    world.set_mobs(*sightings(pos, mob, *(others if kind == "ranged" else ())))
+                    if kind == "unknown":
+                        world.mobs = ()
+                    hazard = monitor.tick(force_status=True)
+                    if kind == "ranged":
+                        self.assertEqual(hazard and hazard.get("hostile"), "skeleton")
+                    world.st.update(pos=landing, on_ground=True, velocity=[0, 0, 0])
+                    return move_to(*args, **kwargs)
+
+                should_stop = kind in ("same_level", "unknown")
+                with (patch.object(world, "move_to", side_effect=move_over_tread),
+                      patch("mcagent.runtime.time.monotonic", return_value=time.monotonic())):
+                    flow = mine_step(ex, state, (1, 39, 0))
+                    if should_stop:
+                        with self.assertRaisesRegex(Replan, "抢占|interrupt"):
+                            drive(flow, ex)
+                    else:
+                        drive(flow, ex)
+                        self.assertEqual(state.pos, landing)
+                self.assertEqual(any(op == "stop" for op, _ in world.calls), should_stop)
 
 
 class RelogRockCoverTests(unittest.TestCase):
