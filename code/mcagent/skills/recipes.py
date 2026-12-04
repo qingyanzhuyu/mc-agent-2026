@@ -116,7 +116,6 @@ RECIPES: dict[str, Recipe] = {
     "diamond_helmet": Recipe((("diamond", 5),)),
     "diamond_pickaxe": Recipe((("diamond", 3), ("stick", 2))),
     "wooden_hoe": Recipe((("#planks", 2), ("stick", 2))),
-    "white_wool": Recipe((("string", 4),), requires_table=False),
     **{f"{color}_bed": Recipe(((f"{color}_wool", 3), ("#planks", 3))) for color in _BED_COLORS},
     "fishing_rod": Recipe((("stick", 3), ("string", 2))),
     "saddle": Recipe((("leather", 3), ("iron_ingot", 1))),
@@ -220,7 +219,7 @@ _STACKABLE_CRAFT_OUTPUTS = frozenset({
     "chest", "stonecutter", "dropper", "hopper", "crafter", "lever", "redstone_torch", "stone_button",
     "gold_ingot", "campfire", "glass_bottle", "copper_block",
     "smithing_table", "brewing_stand", "blaze_powder", "ender_eye",
-    "resin_block", "creaking_heart", "white_wool",
+    "resin_block", "creaking_heart",
     "comparator", "chiseled_bookshelf", *WOODEN_SLAB_PLANKS,
 })
 

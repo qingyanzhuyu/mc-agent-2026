@@ -46,9 +46,7 @@ from .surface_return import is_underground
 from .survival import _on_ground, _stand_for
 from .survival_farm import SeedWorkInterrupted, farm_food_wheat
 from .survival_fish import FishFoodUnavailable, can_fish_for_food, fish_for_food
-from .survival_camp import (
-    _WOOLS, _held_bed, bed_preparation_source, craft_string_wool, needs_wool_for_bed, string_wool_reservation,
-)
+from .survival_camp import _WOOLS, needs_wool_for_bed
 from .voxel_cache import voxel_cache_for
 from .windows import _put, put_window_item, take_container_item, window_amount, window_section, window_view
 from .wool_hunt import bed_shears_funded, gather_bed_wool, nearby_wool_top_up, sheep_priority, wool_pickup, wool_total
@@ -869,7 +867,6 @@ class GatherFood(Skill):
         "hunt": Param(bool, "是否外出狩猎或采食；仅烹煮/取炉时设为 false 并保持 cook=true", default=True),
         "shelter_only": Param(bool, "只允许在封口避难所原地烹煮或取炉", default=False, internal=True),
         "for_wool": Param(bool, "专程狩猎以凑齐三块同色羊毛", default=False),
-        "bed_source": Param(str, "已知床料来源", default="sheep", choices=("sheep", "string", "village"), internal=True),
         "hay_only": Param(bool, "只收已观测的近场干草，不外出觅食", default=False, internal=True),
     }
     goal = "survival:gather_food"
@@ -884,10 +881,6 @@ class GatherFood(Skill):
 
     @classmethod
     def bound_args_error(cls, args: dict) -> str:
-        if args.get("bed_source", cls.params["bed_source"].default) != "sheep" and (
-            not args["for_wool"] or args["hay_only"] or args["shelter_only"]
-        ):
-            return "线制羊毛及村庄床只用于专门备床"
         if not (args["cook"] or args["hunt"] or args.get("hay_only")):
             card_hit("C-1172", "拒绝既不烹煮也不采食的补粮参数，给出替代取值")
             return f"{cls._COOK_OR_HUNT}；仅烹煮或取炉请设 cook=true，外出采食或狩猎请设 hunt=true"
@@ -900,10 +893,7 @@ class GatherFood(Skill):
             self.goal = self.hay_scope
         elif self.args["for_wool"]:
             self.goal = WOOL_GATHER_GOAL
-            if self.args["bed_source"] != "sheep":
-                self.goal = f"survival:prepare_bed:{self.args['bed_source']}"
         self._before_wool = 0
-        self._before_white_wool = 0
         self._before_restore, self._before_cooked, self._loaded_furnace = 0, 0, False
         self._planted_wheat = False
         self._before_hay_restore = 0
@@ -928,10 +918,6 @@ class GatherFood(Skill):
     def attempted_scope(self) -> str:
         return self.goal if self.args["hunt"] or self.args["for_wool"] or self.args["hay_only"] else COOK_ONLY_COOLDOWN_KEY
 
-    @classmethod
-    def material_plan(cls, args, state):
-        return string_wool_reservation(state) if args.get("bed_source") == "string" else ()
-
     def _food_stock(self, state) -> int:
         if self.args["target_cooked"]:
             return cooked_food_count(state)
@@ -953,11 +939,6 @@ class GatherFood(Skill):
 
     def can_start(self, state) -> bool:
         st = state.snapshot()
-        source = self.args["bed_source"]
-        if source != "sheep":
-            return bed_preparation_source(state, st) == source
-        if bed_preparation_source(state, st) is not None and self._food_blocker(state, st):
-            return False  # A safe alternate bed source must not relax the normal food gates.
         if self.args["hay_only"]:
             return not self.args["shelter_only"] and not self.args["for_wool"] and _nearby_hay_seen(state, st)
         if self.args["for_wool"]:
@@ -1028,10 +1009,6 @@ class GatherFood(Skill):
     @classmethod
     def blocked(cls, state) -> str:
         st = state.snapshot()
-        return "" if bed_preparation_source(state, st) is not None else cls._food_blocker(state, st)
-
-    @classmethod
-    def _food_blocker(cls, state, st) -> str:
         if st.get("ready") is False:
             return "世界正在加载区块和实体（ready=false），请稍候"
         if st.get("alive") is False:
@@ -2455,7 +2432,6 @@ class GatherFood(Skill):
     def run(self, ex, state):
         dedicated = self.args["for_wool"]
         wide = self.wide_search
-        scope = state.world_scope()
         deadline = monotonic() + (_WOOL_BUDGET_S if dedicated else _WIDE_FOOD_BUDGET_S if wide else _FOOD_BUDGET_S)
         st = state.refresh_status(ex.client, max_age_s=0)
         if st.get("ready") is False or st.get("alive") is False:
@@ -2481,18 +2457,6 @@ class GatherFood(Skill):
             return
         self._before_wool = wool_total(state)
         if dedicated:
-            source = self.args["bed_source"]
-            if source != "sheep":
-                if state.world_scope() != scope or bed_preparation_source(state, st) != source:
-                    raise Replan("床料来源已变化，按当前世界重新规划")
-                if source == "string":
-                    self._before_white_wool = state.count("white_wool")
-                    yield from craft_string_wool(ex, state, st)
-                else:
-                    from .village_run import collect_village_bed
-
-                    yield from collect_village_bed(ex, state, st)
-                return
             weapon = wool_weapon(state, allow_shears=False)
             if not self.args["hunt"] or self.args["shelter_only"] or not (weapon or state.count("shears")):
                 raise Replan("专程备羊毛需要启用狩猎、携带武器或剪刀且不在避难所内")
@@ -2814,10 +2778,6 @@ class GatherFood(Skill):
         if self.args["hay_only"]:
             return "" if _hay_restore(state) > self._before_hay_restore else "未确认干草入包"
         if self.args["for_wool"]:
-            if self.args["bed_source"] == "village":
-                return "" if _held_bed(state) else "未确认村庄床入包"
-            if self.args["bed_source"] == "string":
-                return "" if state.count("white_wool") > self._before_white_wool else "未确认线制羊毛入包"
             return "" if (not needs_wool_for_bed(state)
                           or wool_total(state) > self._before_wool) else "未拾到羊毛"
         if (self.args["target_cooked"] or self.args["hunt"] or not self.args["cook"]) and self._target_reached(state):

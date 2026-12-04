@@ -112,7 +112,6 @@ if TYPE_CHECKING:
 
 _IRON_VEIN_ORES = SHORT_IRON_ORES
 IRON_ORES = (*_IRON_VEIN_ORES, "raw_iron_block")
-IRON_SMELTING_INPUTS = ("raw_iron", *_IRON_VEIN_ORES)
 _COAL_ORES = ("coal_ore", "deepslate_coal_ore")
 _IRON_TRIP_SIDE_ORES = DESCENT_SIDE_ORES | DIAMOND_ORES
 _BATCH_VEIN_ORES = (*_IRON_VEIN_ORES, *_COAL_ORES)
@@ -1607,10 +1606,6 @@ def _first_pick_batch(state: State) -> int:
     return 0
 
 
-def carried_iron_input_count(state: State) -> int:
-    return sum(map(state.count, IRON_SMELTING_INPUTS)) + 9 * state.count("raw_iron_block")
-
-
 @register
 class SmeltIron(Skill):
     name = "smelt_iron"
@@ -1619,7 +1614,6 @@ class SmeltIron(Skill):
         "count": Param(int, "期望新增铁锭数（粗铁用完即止）", default=3, min=1, max=16),
         "async_lease": Param(bool, "多锭批次首锭快取，其余异步；关闭则等待整批", default=True),
         "collect_only": Param(bool, "只领取附近到期的铁锭租约，不采矿或投料", default=False, internal=True),
-        "stock_only": Param(bool, "仅冶炼已携带的铁料，不探矿", default=False, internal=True),
     }
     goal = "acq:iron_ingot"
     verified = "live"
@@ -1633,8 +1627,6 @@ class SmeltIron(Skill):
     _copper_budget = COPPER_DIG_BUDGET
 
     def _handoff_to_copper(self, ex, state, pos, kind, **kwargs):
-        if self.args["stock_only"]:
-            return None
         if not self.allow_copper_handoff:
             if not state.inventory_dirty and state.count("raw_copper"):
                 card_hit("C-473", "主目标推进中，收铁后不转装铜炉")
@@ -1643,7 +1635,7 @@ class SmeltIron(Skill):
 
     @staticmethod
     def has_iron_input(state: "State") -> bool:
-        return carried_iron_input_count(state) > 0
+        return state.count("raw_iron") >= 1 or state.count("raw_iron_block") >= 1
 
     @classmethod
     def has_furnace_work(cls, state: "State") -> bool:
@@ -1713,20 +1705,13 @@ class SmeltIron(Skill):
         if args.get("collect_only") or mine_shelter_at_stance(state) is not None:
             return ()
         count = args.get("count", 3)
-        if not args.get("stock_only"):
-            count = min(count, _iron_pick_deficit(state) or count)
-        materials = {}
-        remaining = count
-        for item in sorted(IRON_SMELTING_INPUTS, key=state.count, reverse=True):
-            if (take := min(remaining, state.count(item))) > 0:
-                materials[item] = take
-                remaining -= take
-        blocks = min(state.count("raw_iron_block"), math.ceil(remaining / 9))
-        if blocks:
-            materials["raw_iron_block"] = blocks
+        count = min(count, _iron_pick_deficit(state) or count)
+        raw = min(count, state.count("raw_iron"))
+        blocks = min(state.count("raw_iron_block"), math.ceil((count - raw) / 9))
         fuels = _fuels_for(state)
         stock = {item: state.count(item) for item, _ in fuels}
-        batch = min(count, count - remaining + 9 * blocks) or count
+        materials = {"raw_iron": raw, "raw_iron_block": blocks}
+        batch = min(count, raw + 9 * blocks) or count
         for _ in range(batch):
             wood = _log_for_fuel(stock.__getitem__, fuels, batch)
             if wood is None:
@@ -1775,11 +1760,6 @@ class SmeltIron(Skill):
     def can_start(self, state: "State") -> bool:
         if self.args["collect_only"]:
             return mine_shelter_at_stance(state) is None and has_ready_iron_lease(state)
-        if self.args["stock_only"] and (
-            mine_shelter_at_stance(state) is not None
-            or (not self.has_iron_input(state) and not has_ready_iron_lease(state))
-        ):
-            return False
         return super().can_start(state)
 
     @property
@@ -1789,9 +1769,7 @@ class SmeltIron(Skill):
 
     def _trip_target_count(self, state):
         count = self.args["count"]
-        return count if self.args["collect_only"] or self.args["stock_only"] else min(
-            count, _iron_pick_deficit(state) or count,
-        )
+        return count if self.args["collect_only"] else min(count, _iron_pick_deficit(state) or count)
 
     @property
     def _trip_restoring_pick(self):
@@ -5527,7 +5505,7 @@ class SmeltIron(Skill):
             )
             if view is None:
                 continue
-            in_raw = sum(window_amount(view, "input", item) for item in IRON_SMELTING_INPUTS)
+            in_raw = window_amount(view, "input", "raw_iron")
             out_ingot = window_amount(view, "output", "iron_ingot")
             if in_raw > 0:
                 self._furnace_phase = True
@@ -5611,8 +5589,8 @@ class SmeltIron(Skill):
         self._sealed_at_nightfall = False
         if (shelter := mine_shelter_at_stance(state)) is not None:
             self._mine_scope = mine_work_scope(self.goal, shelter)
-            if self.args["collect_only"] or self.args["stock_only"]:
-                raise Replan("封口矿道的现有铁料须交由封口炉务处理")
+            if self.args["collect_only"]:
+                raise Replan("封口矿道不能去外部熔炉取铁")
             self._sealed_mine_work = yield from mine_enclosed_branch(
                 ex, state, shelter, ores=_IRON_VEIN_ORES, picks=STONE_OR_BETTER_PICKS,
             )
@@ -5630,8 +5608,7 @@ class SmeltIron(Skill):
         self._furnace_phase = self.has_furnace_work(state)
         start_ingots = state.count("iron_ingot")
         target_count = self._trip_target_count(state)
-        stock_only = self.args["stock_only"]
-        restoring_pick = not (self.args["collect_only"] or stock_only) and _iron_pick_deficit(state) > 0
+        restoring_pick = not self.args["collect_only"] and _iron_pick_deficit(state) > 0
         stationary = self.night_furnace or self.covered_mining
         if (not stationary or self.args["collect_only"]) and (
             ready := _nearby_iron_lease(state, lead_s=IRON_LEASE_PICKUP_LEAD_S, ex=ex, stationary=stationary)
@@ -5663,8 +5640,6 @@ class SmeltIron(Skill):
             return
         if self.args["collect_only"]:
             raise Replan("附近没有到期的铁锭熔炉租约")
-        if stock_only and not self.has_iron_input(state):
-            raise Replan("首件铁甲仅使用现有粗铁或铁矿，不展开探矿")
         nearby = None
         if (not stationary and not self.has_iron_input(state)
                 and not any(state.count(s) >= 1 for s in stations_for_item("raw_iron"))):
@@ -5727,9 +5702,8 @@ class SmeltIron(Skill):
         local_only = self.has_iron_input(state) and (
             self.prospecting_cooling() or best_pickaxe(state) not in STONE_OR_BETTER_PICKS
         )
-        long_trip = (not stock_only and self._long_trip and not surface_only and not local_only
-                     and not state.is_in_sealed_shelter() and state.world_scope()[0] == "overworld"
-                     and not any(state.count(item) for item in _IRON_VEIN_ORES))
+        long_trip = (self._long_trip and not surface_only and not local_only and not state.is_in_sealed_shelter()
+                     and state.world_scope()[0] == "overworld")
         if long_trip:
             _require_prospect_furnace(ex, state, nearby)
             try:
@@ -5751,13 +5725,10 @@ class SmeltIron(Skill):
         if has_input:
             if self.prospecting_cooling():
                 card_hit("C-148", "探矿冷却中，直接冶炼已有粗铁")
-            unpack_target = pick_target
-            if stock_only:
-                unpack_target = max(0, remaining_goal - sum(map(state.count, _IRON_VEIN_ORES)))
-            yield from self._unpack_raw_iron_blocks(ex, state, target=unpack_target)
+            yield from self._unpack_raw_iron_blocks(ex, state, target=pick_target)
         if not has_input or (
             not stationary and restoring_pick and not surface_only and not local_only and not long_trip
-            and sum(map(state.count, IRON_SMELTING_INPUTS)) < remaining_goal and not _iron_work_block(state, state.st)
+            and state.count("raw_iron") < remaining_goal and not _iron_work_block(state, state.st)
         ):
             if not (stationary or long_trip or surface_only):
                 _require_prospect_furnace(ex, state, nearby, use_home=True)
@@ -5770,10 +5741,7 @@ class SmeltIron(Skill):
                 searched_shafts = yield from self._collect(ex, state, pick_target=pick_target)
                 if not stationary and not restoring_pick and self.has_iron_input(state):
                     yield from self._bonus_copper(ex, state, excluded=_session_excluded_for(ex.client, state).points)
-        # A single furnace input slot holds one item type. Leave other stacks
-        # available for a fresh bounded dispatch after collecting this batch.
-        input_item = max(IRON_SMELTING_INPUTS, key=state.count)
-        count = min(remaining_goal, state.count(input_item))
+        count = min(remaining_goal, state.count("raw_iron"))
         if count <= 0:
             card_hit("C-586", "采集后无粗铁，跳过燃料规划和放炉")
             lease = self._phase_lease
@@ -5806,7 +5774,7 @@ class SmeltIron(Skill):
             card_hit("C-196", "背包已有足量替代燃料，跳过冶炼寻煤")
         yield from self._prepare_fuel(ex, state, count)
         plan, remaining = _fuel_batches(state.count, _fuels_for(state), count)
-        if input_item == "raw_iron" and not stationary and remaining and count and any(
+        if not stationary and remaining and count and any(
             lease.consumer == COPPER_BATCH for lease in lease_book_for(state).active_leases(dimension=state.world_scope()[0])
         ):
             if (yield from self._recover_copper_fuel(ex, state)):
@@ -5897,8 +5865,7 @@ class SmeltIron(Skill):
                         raise Replan(f"熔炉 {pos} 租约已变化，停止接续旧料")
 
                 check_old_batch()
-                old_iron = bare(input_slots[0].get("name"))
-                raw_count = window_amount(view, "input", old_iron) if old_iron in IRON_SMELTING_INPUTS else 0
+                raw_count = window_amount(view, "input", "raw_iron")
                 output = window_section(view, "output")
                 if (len(input_slots) == 1 and raw_count
                         and all(bare(slot.get("name")) == "iron_ingot" for slot in output)):
@@ -5925,7 +5892,7 @@ class SmeltIron(Skill):
                         if fuel in _FALLBACK_FUEL_NAMES:
                             card_hit("C-1250", f"接续以兜底燃料 {fuel} 供热的旧铁批")
                         lease = book.register_lease(
-                            pos, dimension=dim, station_kind=station_kind, input_item=old_iron,
+                            pos, dimension=dim, station_kind=station_kind, input_item="raw_iron",
                             count=raw_count + window_amount(view, "output", "iron_ingot"),
                             ready_at=time.monotonic() + raw_count * smelt_seconds_per_item(station_kind),
                             consumer=self.name, returns_empty_bucket=fuel in ("bucket", "lava_bucket"),
@@ -5979,7 +5946,7 @@ class SmeltIron(Skill):
                     )
                     since = _smelt_event_cursor(ex, state) if temporary or wait_first else None
                     lease = yield from load_and_lease(
-                        ex, state, pos, input_item=input_item, count=batch, fuel_item=fuel,
+                        ex, state, pos, input_item="raw_iron", count=batch, fuel_item=fuel,
                         fuel_count=fuel_count, station_kind=station_kind, consumer=self.name,
                         view=view, replace_fuel=True, burn_fuel=burn_fuel, check_safety=worksite_check,
                     )
@@ -6020,7 +5987,7 @@ class SmeltIron(Skill):
                     return True
                 since = _smelt_event_cursor(ex, state)
                 yield from load_furnace(
-                    ex, state, target, raw_item=input_item, raw_count=batch, fuel_item=fuel,
+                    ex, state, target, raw_item="raw_iron", raw_count=batch, fuel_item=fuel,
                     fuel_count=fuel_count, view=view, replace_fuel=True, output_item="iron_ingot",
                     check_safety=worksite_check,
                 )
@@ -6038,34 +6005,6 @@ class SmeltIron(Skill):
                     )
                     reuse_view = None  # Fuel slot changed; reobserve before reusing.
                     view = bucket_res["view"] or bucket_res["receipt"].get("window")
-                if stock_only and input_item != "raw_iron":
-                    card_hit("C-1298", f"为首件铁甲冶炼随身携带的 {input_item}")
-            if stock_only or any(state.count(item) for item in _IRON_VEIN_ORES):
-                for other_input in IRON_SMELTING_INPUTS:
-                    if other_input == input_item or not state.count(other_input):
-                        continue
-                    deficit = target_count - (state.count("iron_ingot") - start_ingots)
-                    if deficit <= 0:
-                        break
-                    if worksite_check is not None:
-                        worksite_check()
-                    view = yield from _inspect_station(ex, state, target, station_kind=station_kind)
-                    batch = min(deficit, state.count(other_input), burn_capacity(view, burn_fuel))
-                    if batch <= 0 or window_section(view, "input") or window_section(view, "output"):
-                        break
-                    since = _smelt_event_cursor(ex, state)
-                    _check_ore_context(ex, state, epoch, scope)
-                    if worksite_check is not None:
-                        worksite_check()
-                    with checked_smelting_station(ex, state, pos, dimension=dim, expected_kind=station_kind):
-                        yield from _put(ex, state, target, {
-                            "op": "put", "item": other_input, "count": batch, "to": "input",
-                        })
-                    reuse_view = view = yield from self._poll_and_take(
-                        ex, state, pos, target, batch, since=since, station_kind=station_kind,
-                        worksite_check=worksite_check,
-                    )
-                    card_hit("C-1298", f"复用已核验余热，熔炼下一种随身铁料 {other_input}")
             if stationary or temporary:
                 return True
             action_epoch = state._action_epoch

@@ -20,8 +20,7 @@ WOOL_RADIUS = 24
 WOOL_CLEARANCE = 12
 WOOL_SCAN_RADIUS = WOOL_RADIUS + WOOL_CLEARANCE
 WOOL_SIGHTING_S = 10.0
-WOOL_DIRECT_LANDMARK_RADIUS = 64
-WOOL_LANDMARK_RADIUS = 96
+_FLOCK_RADIUS = 64
 _FLOCK_RETRY_S = 50.0
 _FLOCK_EMPTY_RETRY_S = 600.0
 _FLOCK_KINDS = ("sheep", "sheep_flock")
@@ -70,8 +69,6 @@ def nearby_shearable_sheep(state, st, *, radius):
 def wool_hunt_blocker(state, st, *, dedicated, require_ground=True):
     if st.get("ready") is not True or st.get("alive") is not True:
         return "not_ready_or_alive"
-    if state.safety_intent or state.active_escape_intent or state.get_in_wall() or state.has_contact_fire(st):
-        return "safety_intent"
     if (bare(st.get("dimension")) != "overworld" or st.get("is_day") is False
             or is_night_shelter_window(st) or _can_sleep_now(st) is not False):
         return "not_daylight"
@@ -102,17 +99,12 @@ def wool_landmark_window(state, st):
                 or state.count("shears") or same_color_wool_count(state))
 
 
-def wool_landmark_min_distance(state, st):
-    # Keep ordinary short detours in their existing window; a far visit needs the earlier daylight.
-    return None if wool_landmark_window(state, st) else WOOL_DIRECT_LANDMARK_RADIUS
-
-
 def flock_stance(cell: Cell) -> Point3:
     x, y, z = cell
     return x + 0.5, y, z + 0.5
 
 
-def nearest_wool_landmark(state, here: Point3, *, tried: Collection[Cell] = (), beyond=None) -> Cell | None:
+def nearest_wool_landmark(state, here: Point3, *, tried: Collection[Cell] = ()) -> Cell | None:
     """Pick the closest first, then penalize elevation changes when looking for a backup."""
     memo, cache = memo_for(state), voxel_cache_for(state)
     best, best_cost = None, inf
@@ -120,8 +112,7 @@ def nearest_wool_landmark(state, here: Point3, *, tried: Collection[Cell] = (), 
         for cell in memo.landmarks(kind, dimension="overworld"):
             distance = dist(here, flock_stance(cell))
             cost = distance + abs(here[1] - cell[1]) if tried else distance
-            if (distance > WOOL_LANDMARK_RADIUS or cost >= best_cost or cell in tried
-                    or (beyond is not None and distance <= beyond)
+            if (distance > _FLOCK_RADIUS or cost >= best_cost or cell in tried
                     or memo.is_blocked(cell, dimension="overworld")
                     or cache.is_unreachable(_FLOCK_KEY, cell, dimension="overworld")):
                 continue
@@ -158,10 +149,9 @@ def wool_opportunity(state, st, *, radius=WOOL_RADIUS, dedicated=True, allow_lan
     if not is_in_known_mine(state, here):
         if any(dist(here, pos) <= radius for pos in sheep):
             return WoolOpportunity()
-        if dedicated and allow_landmark:
-            beyond = None if allow_early_landmark else wool_landmark_min_distance(state, st)
-            if (flock := nearest_wool_landmark(state, here, beyond=beyond)) is not None:
-                return WoolOpportunity(flock=flock)
+        if (dedicated and allow_landmark and (allow_early_landmark or wool_landmark_window(state, st))
+                and (flock := nearest_wool_landmark(state, here)) is not None):
+            return WoolOpportunity(flock=flock)
         return None
     if not dedicated or not sheep:
         return None

@@ -68,7 +68,6 @@ class DiamondPushTests(unittest.TestCase):
 
     def test_core_iron_reserve_and_per_slot_replacement(self):
         state = state_with(iron_ingot=5, oak_planks=6, shield=1)
-        state.completed_advancements.add(IRON_TOOLS)
         self.assertIsNone(next_core_gear_upgrade(state, set()))
         state = state_with(("iron_pickaxe", 200), iron_ingot=10, shield=1, bucket=2,
                            armor={"chest": "diamond_chestplate", "head": "iron_helmet", "feet": "iron_boots"})
