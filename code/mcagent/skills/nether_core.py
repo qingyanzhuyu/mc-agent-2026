@@ -394,7 +394,12 @@ def _piglin_offering_stance(ex, state, check, radius):
         if not (level_lane_clear(ex, st, dest) and level_lane_clear(ex, projected, piglin["pos"])
                 and ray_clear_to_point(ex, eye_pos(projected), aim)):
             continue
-        _barter_safe(check, state, piglin["id"])
+        # A close piglin may be the one whose loot we just picked up. Only
+        # waive its distance limit for this verified move away from it.
+        retreating = norm < 2.5
+        _barter_safe(ex, state, check, piglin["id"], retreating=retreating)
+        if retreating:
+            card_hit("C-608", "近身时沿已查干地拉开与交易猪灵的距离")
         yield from move_local(ex, state, dest, rng=0, max_distance=24, retries=0, stop_on=("hurt", "death"))
         # Movement may let a piglin wander out of range or into melee distance.
         st = check()
@@ -410,22 +415,32 @@ def _piglin_offering_stance(ex, state, check, radius):
     raise Replan("没有同层干燥且可安全投金的猪灵站位")
 
 
-def _barter_safe(check, state, target_id):
+def _barter_safe(ex, state, check, target_id, *, retreating=False):
     st = check()
     hostile = st.get("nearest_hostile") or {}
     name, dist = bare(hostile.get("name")), hostile.get("dist")
-    if name in ("enderman", "zombified_piglin"):
+    if not name or (dist is not None and dist >= 8.0):
         return st
-    if name == "piglin" and wearing_gold_armor(state):
-        return st
-    if name == "piglin" and hostile.get("id") == target_id and dist is not None and dist >= 2.5:
-        return st
-    if name and (dist is None or dist < 8.0):
+    armored = wearing_gold_armor(state)
+
+    def tolerated(name, entity_id, dist):
+        return (name in ("enderman", "zombified_piglin")
+                or name == "piglin" and (armored or entity_id == target_id and (retreating or dist >= 2.5)))
+
+    if not tolerated(name, hostile.get("id"), dist if dist is not None else 0):
         raise Replan(f"{name} 逼近，停止猪灵交易")
+    # /status only reports one hostile. A tolerated piglin can hide a brute.
+    nearby = _ready(scan_entities(ex, state, "hostile", radius=8))["entities"]
+    for entity in nearby:
+        name = bare(entity.get("name"))
+        dist = math.dist(st["pos"], entity["pos"])
+        if dist < 8.0 and not entity_dead(entity) and not tolerated(name, entity["id"], dist):
+            card_hit("C-608", "最近的猪灵掩盖了另一只近敌，停止投金或等待")
+            raise Replan(f"{name} 逼近，停止猪灵交易")
     return st
 
 
-def _wait_for_barter(ex, state, check, target, previous, *, barter, pending_armor):
+def _wait_for_barter(ex, state, check, target, previous, *, barter):
     began = time.monotonic()
     deadline = began + _BARTER_MAX_S
     if barter:
@@ -435,13 +450,9 @@ def _wait_for_barter(ex, state, check, target, previous, *, barter, pending_armo
         if remaining > 0:
             time.sleep(min(_BARTER_POLL_S, remaining))
             yield rec("wait_piglin", entity_id=target["id"])
-        st = _barter_safe(check, state, target["id"])
-        if (not barter or pending_armor) and _PIGLIN_PROGRESS in completed_advancements(ex):
-            if not barter:
-                return True
-            yield from ensure_gold_armor(ex, state)
-            pending_armor = False
-            st = _barter_safe(check, state, target["id"])
+        st = _barter_safe(ex, state, check, target["id"])
+        if not barter and _PIGLIN_PROGRESS in completed_advancements(ex):
+            return True
         if barter and time.monotonic() - began >= _BARTER_MIN_S:
             drops = _ready(scan_entities(ex, state, "item", radius=8))["entities"]
             observed = [e for e in drops if _drop_name(e) in _BARTER_ITEMS
@@ -452,7 +463,7 @@ def _wait_for_barter(ex, state, check, target, previous, *, barter, pending_armo
                 card_hit("C-608", "交付后观察到新的高价值交易掉落物")
                 for item in _BARTER_ITEMS:
                     if any(_drop_name(e) == item for e in observed):
-                        st = _barter_safe(check, state, target["id"])
+                        st = _barter_safe(ex, state, check, target["id"])
                         reachable = [e for e in observed if _drop_name(e) == item and level_lane_clear(ex, st, e["pos"])]
                         yield from collect_drops(ex, state, item, radius=8, observed=reachable)
                 return False
@@ -480,15 +491,19 @@ class DistractPiglin(Skill):
         self._crying_before = state.count("crying_obsidian")
         state.refresh_status(ex.client, max_age_s=0)
         check = nether_work_guard(ex, state)
-        yield from prepare_nether_gold(ex, state, check=check, wear=False)
-        pending_armor = not wearing_gold_armor(state) and any(state.count(item) for item, _ in GOLD_ARMOR)
-        # Java 1.21 advancement requires an adult piglin to pick up gold while we wear no gold armor.
-        if not barter or pending_armor:
+        already_armored = wearing_gold_armor(state)
+        yield from prepare_nether_gold(ex, state, check=check, wear=barter)
+        if barter and not already_armored and wearing_gold_armor(state):
+            card_hit("C-608", "先穿金甲再进入普通猪灵交易")
+        # The distract advancement requires an adult piglin to pick up gold while we wear no gold armor.
+        pending_armor = False
+        if not barter:
             self._distracted = _PIGLIN_PROGRESS in completed_advancements(ex)
-        if pending_armor and (self._distracted or not state.count("gold_ingot")):
-            check()
-            yield from ensure_gold_armor(ex, state)
-            pending_armor = False
+            pending_armor = not wearing_gold_armor(state) and any(state.count(item) for item, _ in GOLD_ARMOR)
+            if pending_armor and (self._distracted or not state.count("gold_ingot")):
+                check()
+                yield from ensure_gold_armor(ex, state)
+                pending_armor = False
         if not barter and self._distracted:
             return
         if not barter and wearing_gold_armor(state):
@@ -503,20 +518,17 @@ class DistractPiglin(Skill):
             target = yield from _piglin_offering_stance(ex, state, check, self.args["radius"])
             previous = ({e["id"]: e.get("item") for e in _ready(scan_entities(ex, state, "item", radius=8))["entities"]}
                         if barter else {})
-            _barter_safe(check, state, target["id"])
+            _barter_safe(ex, state, check, target["id"])
             yield rec("look", ex.look(entity_id=target["id"]), entity_id=target["id"])
-            _barter_safe(check, state, target["id"])
+            _barter_safe(ex, state, check, target["id"])
             if attempt:
                 card_hit("C-608", "前一锭未换到哭泣黑曜石，继续下一次交易")
             yield from drop_item(ex, state, "gold_ingot", 1)
-            if (yield from _wait_for_barter(ex, state, check, target, previous, barter=barter,
-                                           pending_armor=pending_armor)):
+            if (yield from _wait_for_barter(ex, state, check, target, previous, barter=barter)):
                 self._distracted = True
             if pending_armor:
-                if not wearing_gold_armor(state):
-                    check()
-                    yield from ensure_gold_armor(ex, state)
-                pending_armor = False
+                check()
+                yield from ensure_gold_armor(ex, state)
             check()
             _fresh_bag(ex, state)
             if (barter and state.count("crying_obsidian") > self._crying_before) or (not barter and self._distracted):

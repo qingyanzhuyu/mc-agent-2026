@@ -258,10 +258,24 @@ def _gold_table(ex, state, check):
         if not state.count("crafting_table"):
             return None, False
     x, y, z = _cell(st["pos"])
-    for dx, dz in _CARDINALS:
+    offsets = _CARDINALS
+    hostile = st.get("nearest_hostile") or {}
+    if bare(hostile.get("name")) == "piglin":
+        scan = scan_entities(ex, state, "piglin", radius=8)
+        if not scan["ready"]:
+            raise Replan("加载中，暂不能选下界工作台站位")
+        target = next((e for e in scan["entities"] if e["id"] == hostile.get("id")), None)
+        if target is not None:
+            px, _, pz = target["pos"]
+            # A nearby piglin prevents station recovery. Don't leave the table
+            # between the player and the piglin when they still need to trade.
+            offsets = sorted(offsets, key=lambda d: d[0] * (px - x - 0.5) + d[1] * (pz - z - 0.5))
+    for dx, dz in offsets:
         pos = (x + dx, y, z + dz)
         if (_standable_cell(ex, pos) and bare(_observed_block(ex, pos).get("name")) in AIR
                 and can_reach_block(ex, st, pos, reach=STATION_EYE_REACH)):
+            if offsets is not _CARDINALS and (dx, dz) == offsets[0] and (dx, dz) != _CARDINALS[0]:
+                card_hit("C-608", "便携工作台优先放在背离交易猪灵的一侧")
             yield from place_block(ex, state, "crafting_table", pos, check_status=lambda _: _check_work(check))
             return pos, True
     return None, False
