@@ -1976,7 +1976,7 @@ class MineDiamond(Skill):
                     or (night_work and column_touches_natural_cave(ex, (ore,), prev_cell=origin,
                                                                   known_air=known_work_air())))
 
-        def sweep_side(origin, protected=(), blocks=None):
+        def sweep_side(origin, protected=(), blocks=None, *, previous_tread=None):
             def side_budget(_):
                 check_budget()
                 check_worksite()
@@ -1998,6 +1998,7 @@ class MineDiamond(Skill):
                 target_ores=DIAMOND_ORES, eligible_ores=_DESCENT_NON_REDSTONE_ORES,
                 allowed_picks=STONE_OR_BETTER_PICKS,
                 blocks=blocks, min_high_uses=max(15, exit_reserve), before_dig=side_budget,
+                previous_tread=previous_tread,
                 skip_ore=lambda cell: ore_preserved(cell, origin),
             )
             check_budget()
@@ -3224,20 +3225,24 @@ class MineDiamond(Skill):
                         yield rec("diamond_pick_budget", {"y": path[-1][1], "remaining_durability": wear},
                                   pos=list(path[-1]))
                     if path[-1][1] < origin[1]:
+                        previous, tip = path[-2], path[-1]
+                        previous_tread = previous if _stair_edge(previous, tip) else None
                         if stairs % 4 == 0:
                             observed = scan_blocks(ex, state, OVERWORLD_ALL_ORES, radius=8, limit=12, verify=False)
                             if bare(observed["dimension"]) != "overworld":
                                 raise Replan("阶梯扫矿期间切换维度")
-                            yield from within_budget(sweep_side(path[-1], blocks=observed["blocks"]),
-                                                     preserve_prospect=True)
+                            yield from within_budget(
+                                sweep_side(tip, blocks=observed["blocks"], previous_tread=previous_tread),
+                                preserve_prospect=True,
+                            )
                             if observed["blocks"]:
                                 yield rec("diamond_prospect", observed)
                         else:
-                            yield from within_budget(sweep_side(path[-1]), preserve_prospect=True)
+                            yield from within_budget(sweep_side(tip, previous_tread=previous_tread),
+                                                     preserve_prospect=True)
                         # The sweeper can stop one dry tread back. Rejoin the tip
                         # before the next pass applies its off-staircase stop.
-                        previous, tip = path[-2], path[-1]
-                        if _cell(state.pos) == previous and _stair_edge(previous, tip):
+                        if previous_tread is not None and _cell(state.pos) == previous_tread:
                             rejoined = yield from within_budget(_walk_edge(
                                 ex, state, tuple(state.pos), _center(tip), dim="overworld",
                                 scope=trail_scope, epoch=prospect_epoch, single_step=True,
