@@ -66,7 +66,9 @@ def _norm_dim(state: State) -> str:
     return dim
 
 
-def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension: str) -> list[tuple[int, int, int]]:
+def _collect_anchor_cells(
+    state: State, kinds: str | Sequence[str], *, dimension: str, underground_lava: bool = False,
+) -> list[Cell]:
     memo = memo_for(state)
     reqs = (kinds,) if isinstance(kinds, str) else tuple(kinds)
     cells: list[tuple[int, int, int]] = []
@@ -83,7 +85,7 @@ def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension
         if req == "lava_source":
             # Confirmed sources are resource entries, not passive surface landmarks.
             found.extend(entry.pos for entry in memo.query(req, dimension=dimension))
-        if dimension == "overworld" and req in ("lava_source", "surface_lava"):
+        if not underground_lava and dimension == "overworld" and req in ("lava_source", "surface_lava"):
             # Older memo files can contain low cells tagged as surface lava as well.
             found = [cell for cell in found if cell[1] >= SURFACE_LAVA_MIN_Y]
         for cell in found:
@@ -94,10 +96,10 @@ def _collect_anchor_cells(state: State, kinds: str | Sequence[str], *, dimension
 
 
 def _nearby_landmark_anchors(
-    state: State, kinds: str | Sequence[str], cell: Cell, *, dimension: str,
+    state: State, kinds: str | Sequence[str], cell: Cell, *, dimension: str, underground_lava: bool = False,
 ) -> Iterator[Cell]:
     x, y, z = cell
-    for neighbor in _collect_anchor_cells(state, kinds, dimension=dimension):
+    for neighbor in _collect_anchor_cells(state, kinds, dimension=dimension, underground_lava=underground_lava):
         nx, ny, nz = neighbor
         if (neighbor != cell and abs(ny - y) <= _ANCHOR_CLUSTER_HEIGHT
                 and max(abs(nx - x), abs(nz - z)) <= _ANCHOR_CLUSTER_RADIUS):
@@ -254,12 +256,16 @@ def _landmark_region(state: State, st: dict, label: str) -> tuple[str, tuple[int
     return f"landmark_route:{dimension}:{label}", (death_epoch, dimension_epoch, x // 16, z // 16)
 
 
-def _cool_landmark_route(state: State, st: dict, cell: Cell, dimension: str, label: str) -> LandmarkRouteBlocked:
+def _cool_landmark_route(
+    state: State, st: dict, cell: Cell, dimension: str, label: str, *, underground_lava: bool = False,
+) -> LandmarkRouteBlocked:
     memo = memo_for(state)
     memo.mark_unreachable(cell, dimension=dimension, category="landmark",
                           error_code="route_blocked", cooldown_s=_ROUTE_COOLDOWN_S)
     cooled_neighbors = 0
-    for neighbor in _nearby_landmark_anchors(state, label.split(","), cell, dimension=dimension):
+    for neighbor in _nearby_landmark_anchors(
+        state, label.split(","), cell, dimension=dimension, underground_lava=underground_lava,
+    ):
         if memo.is_blocked(neighbor, dimension=dimension, category="landmark"):
             continue
         memo.mark_unreachable(neighbor, dimension=dimension, category="landmark",
@@ -278,9 +284,10 @@ def walk_to_landmark_anchor(
     surface: bool = False, surface_support: frozenset[str] = _LANDMARK_SUPPORT,
     before_leg: Callable[[], None] | None = None, passive_geode: bool = False,
     check_status: Callable[[dict], None] | None = None,
+    final_stands: Callable[[Point3], list[Cell]] | None = None,
 ) -> Generator[dict, None, None]:
     # Some callers select a stand cell beside the landmark; cooldown still belongs to the anchor.
-    pinned_approach = approach is not None and not surface
+    pinned_approach = (approach is not None and not surface) or final_stands is not None
     approach = cell if approach is None else approach
     cx, _, cz = block_center(approach)
     dest = (cx, float(approach[1]), cz)
@@ -290,6 +297,10 @@ def walk_to_landmark_anchor(
     attempted: set[Cell] = set()
     stalled_hops = 0
     failed_final: Cell | None = None
+
+    def cool(status):
+        return _cool_landmark_route(state, status, cell, scope[0], label, underground_lava=final_stands is not None)
+
     for leg in range(_MAX_LEGS):
         _check_landmark_interruption(ex, state, scope, epoch)
         if field_travel and st.get("on_ground") is False:
@@ -304,7 +315,7 @@ def walk_to_landmark_anchor(
         distance = _horizontal_distance(cur, dest)
         final = distance <= _MAX_LEG
         direct = leg == 0 and final and not surface
-        arrival_rng = 0 if surface else (2 if failed_final is not None else rng)
+        arrival_rng = 0 if surface or final_stands is not None else (2 if failed_final is not None else rng)
         exact = arrival_rng == 0
         deep_final = final and abs(cur[1] - dest[1]) >= _DEEP_VERTICAL_GAP
         # A nearby shelter allows retreat; a segmented trip still needs safe departure.
@@ -314,8 +325,11 @@ def walk_to_landmark_anchor(
             check_status(st)
         if final:
             # Surface travel aims for a dry stand cell, not the buried block.
-            target = (_surface_waypoint(ex, state, scope[0], cur, approach, label=label, excluded=failed_final,
-                                        surface_support=surface_support) if surface else dest)
+            if final_stands is not None:
+                target = nav._stand_waypoint(ex, state, scope[0], final_stands(cur), support=surface_support)
+            else:
+                target = (_surface_waypoint(ex, state, scope[0], cur, approach, label=label, excluded=failed_final,
+                                            surface_support=surface_support) if surface else dest)
         else:
             candidates = _toward_landmark(cur, dest, distance, attempted)
             target = nav._stand_waypoint(ex, state, scope[0], candidates, support=_LANDMARK_SUPPORT)
@@ -328,7 +342,7 @@ def walk_to_landmark_anchor(
             if check_status is not None:
                 check_status(after)
             card_hit("C-518", f"地标 {label} 分段无已观察到的干燥航点，冷却锚点 {cell}")
-            raise _cool_landmark_route(state, after, cell, scope[0], label)
+            raise cool(after)
         if final and exact and st.get("on_ground") is not False and block_cell(cur) == block_cell(target):
             return
         if leg == 0 and not final:
@@ -345,7 +359,7 @@ def walk_to_landmark_anchor(
                 raise
             code, extra = failure(err)
             timed_out = code in ("timeout", "read_timeout")
-            if extra.get("target_unloaded") or not (
+            if (extra.get("target_unloaded") and final_stands is None) or not (
                 isinstance(err, nav.NavRouteBlocked) or code in ("stalled", "path_not_found") or timed_out
             ):
                 raise
@@ -376,7 +390,7 @@ def walk_to_landmark_anchor(
                 card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
             if not deep_final or failed_final is not None:
                 card_hit("C-695", f"地标 {label} 航段受阻，冷却锚点 {cell}")
-            raise _cool_landmark_route(state, after, cell, scope[0], label) from err
+            raise cool(after) from err
         after = state.refresh_status(ex.client, max_age_s=0)
         _check_landmark_interruption(ex, state, scope, epoch)
         _check_landmark_damage(st, after)
@@ -395,13 +409,15 @@ def walk_to_landmark_anchor(
             if failed_final is not None:
                 _check_landmark_travel(state, st, passive_geode=passive_geode)
                 card_hit("C-695", f"地标 {label} 补试末段仍未到达，冷却锚点 {cell}")
-                raise _cool_landmark_route(state, st, cell, scope[0], label)
+                raise cool(st)
             if surface:
                 raise nav.NavRouteBlocked("未到达深埋地标上方的开工站位")
             if deep_final:
                 _check_landmark_travel(state, st, passive_geode=passive_geode)
                 card_hit("C-414", f"地标 {label} 高差末段受阻，冷却锚点 {cell}")
-                raise _cool_landmark_route(state, st, cell, scope[0], label)
+                raise cool(st)
+            if final_stands is not None:
+                raise cool(st)
             raise nav.NavRouteBlocked("地标末段未到达接近范围")
         if distance - _horizontal_distance(cur, dest) < 1.0:
             attempted.add(block_cell(target))

@@ -6,10 +6,12 @@ from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, rec
 from .gravel import craft_igniter, has_ignition_material
 from .interaction import use_item_on
-from .nether_cast import cast_supplied
+from .mine_return import ensure_crafting_table_ready
+from .nether_cast import _blocked, cast_supplied
+from .nether_cast_access import approach_lava_pool
 from .nether_core import ensure_gold_armor
 from .nether_mining import (
-    _durable_pick, _gather_flint, _harvest_obsidian, _harvest_ruined_portal, _recover_work_standing,
+    _durable_pick, _fetch_water, _gather_flint, _harvest_obsidian, _harvest_ruined_portal, _recover_work_standing,
     _take_available, _work_standing,
 )
 from .nether_portal import (
@@ -23,6 +25,7 @@ from .nether_site import (
 )
 from .observations import completed_advancements
 from .observations import refresh_inventory as _inventory
+from .recipes import craft_recipe
 from .registry import register
 from .ruined_portal import ruined_portal_site
 from .spawn_shelter import _blast_block_count, build_nether_bunker_flow
@@ -243,6 +246,18 @@ class BuildAndEnterPortal(Skill):
                 raise Replan("点火需要火焰弹或打火石，打火石配方需 1 铁锭与 1 燧石")
             start = _cell(_pos(state.st))
         if cast:
+            if (state.count("iron_ingot") >= 3
+                    and sum(state.count(i) for i in ("bucket", "water_bucket", "lava_bucket")) == 1):
+                table = yield from ensure_crafting_table_ready(ex, state, local_only=True)
+                if table is not None:
+                    yield from craft_recipe(ex, state, "bucket", goal_qty=1, table_pos=table, allow_slot_clear=False)
+                    card_hit("C-984", "就地合成第二个桶，水与岩浆分桶")
+            # Fill the water bucket before leaving its known near-field source.
+            if not state.count("water_bucket"):
+                if not (yield from _fetch_water(ex, state, "overworld")):
+                    raise _blocked("空桶没有可安全舀取的近场水源", "portal_cast_water")
+                card_hit("C-908", "从近场水源装好铸门水桶")
+            start = yield from approach_lava_pool(ex, state, _cell(_pos(state.st)))
             foot, stand = yield from _cast_portal_frame_from_lava(ex, state, start)
         else:
             plan = _choose_build_plan(ex, state, start)
@@ -262,4 +277,6 @@ class BuildAndEnterPortal(Skill):
             raise Replan("点火回执未产生可观察的 nether_portal，停止进门")
         if igniter == "fire_charge":
             card_hit("C-989", "火焰弹点燃下界门")
+        if cast:
+            card_hit("C-984", "铸门后点火进入下界")
         return Entry(foot, ())

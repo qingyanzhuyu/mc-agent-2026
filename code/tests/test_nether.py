@@ -105,8 +105,8 @@ def _place(world, *, item, pos, **kwargs):
 def _gateway_pour_target(world, pos):
     """Official session.js useBucket: air over a full block or the eye-selected face."""
     x, y, z = pos
-    if world.get_block(pos)["name"] == "air" and world.blocks.get((x, y - 1, z)) in {
-        "stone", "obsidian", "cobblestone", "dirt",
+    if world.get_block(pos)["name"] in {"air", "lava"} and world.blocks.get((x, y - 1, z)) in {
+        "stone", "deepslate", "obsidian", "cobblestone", "dirt",
     }:
         return pos
     px, py, pz = world.st["pos"]
@@ -1263,7 +1263,9 @@ class PortalTests(unittest.TestCase):
     def _cast_and_enter(self, *, pool=False, hurt=False, scoop_fails=False, positive_entry=False):
         existing = _FRAME.ring[:2] if positive_entry else ()
         missing = set(_FRAME.ring) - set(existing)
-        sources = {(x, 63, z) for x in range(-2, 3) for z in (5, 6)} if pool else set()
+        # Separate sources exercise the original single-bucket molds, not the new direct sill.
+        sources = ({(x, 63, z) for x in range(-4, 5, 2) for z in (5, 7)} - {(0, 63, 5)}
+                   | {(3, 63, 0)}) if pool else set()
         water = (-2, 63, 1)
         world = NetherWorld(items=_departure_supplies(obsidian=0, water_bucket=0 if pool else 1,
                                                        bucket=int(pool), lava_bucket=0 if pool else len(missing), dirt=32),
@@ -1364,7 +1366,7 @@ class PortalTests(unittest.TestCase):
             {"id": "minecraft:story/enter_the_nether", "status": "completed"}]})
         ex, state = world.session()
         if pool:
-            memo_for(state).record_landmark("lava_source", (0, 63, 5))
+            memo_for(state).record_landmark("lava_source", (3, 63, 0))
             memo_for(state).record_landmark("water_source", water)
         if hurt:
             with self.assertRaisesRegex(Replan, "已受伤"):
@@ -1860,3 +1862,233 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(caught.exception.missing_predicate, "accessible_flint")
         self.assertEqual(caught.exception.wake_on, "cell_or_inventory_changed")
         self.assertIn("32 格内最多 16 处", caught.exception.searched_volume)
+
+
+class PoolPortalTests(unittest.TestCase):
+    def test_far_underground_pool_is_dispatched_and_navigation_precedes_casting(self):
+        frame = Frame((30, -53, 1), "x")
+        sills = frame.ring[:2]
+        left = sills[0]
+        floor_blocks = {(x, -53, z): "deepslate" for x in range(35) for z in (-2, -1, 0, 1)}
+        floor_blocks.update({(x, -52, -1): "deepslate" for x in (31, 32)})
+        world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1},
+                            extra={**floor_blocks, **dict.fromkeys(sills, "lava"),
+                                   **dict.fromkeys(frame.ring[2:], "obsidian")},
+                            observed=frame.ring)
+        world.st.update(pos=[0.5, -52, 0.5], is_day=True)
+        world.properties.update(dict.fromkeys(sills, {"level": 0}))
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_seen("lava_source", "lava", left, dimension="the_nether")
+        self.assertTrue(BuildAndEnterPortal.blocked(state))
+        memo.record_seen("lava_source", "lava", left, dimension="overworld")
+        self.assertFalse(BuildAndEnterPortal.blocked(state))
+
+        def move(x=None, z=None, *, pos, **kwargs):
+            if world.blocks.get(tuple(map(floor, pos))) == "nether_portal":
+                return _arrive()(world, pos=pos)
+            self.assertNotIn(tuple(map(floor, pos)), sills)
+            return _move(world, x=x, z=z, pos=pos, **kwargs)
+
+        world.move_to = move
+        self._script_sill_water(world, sills, then=(_activate(frame),))
+        world.queue("advancements", {"advancements": [
+            {"id": "minecraft:story/enter_the_nether", "status": "completed"}]})
+        steps = drive(BuildAndEnterPortal(), ex, state)
+        first_pour = next(i for i, step in enumerate(steps) if step["op"] == "interact")
+        banks = [step["pos"] for step in steps[:first_pour]
+                 if step.get("landmark") == "lava_source" and step["op"] == "move_to"]
+        self.assertLessEqual(dist(banks[-1], (31.5, -52.5, 1.5)), 4)
+        self.assertTrue(steps[-1]["advancement_confirmed"])
+        self.assertEqual(state.count("water_bucket"), 1)
+        world.assert_exhausted()
+
+    def test_blocked_underground_route_cools_the_pool_cluster(self):
+        from mcagent.skills.nether_cast_access import approach_lava_pool
+
+        start = (0, -52, 0)
+        sills = ((20, -53, 0), (21, -53, 0), (-20, -53, 0))
+        ground = {(x, -53, z): "deepslate" for x in range(-23, 24) for z in (-1, 0, 1)}
+        world = NetherWorld(extra={**ground, **dict.fromkeys(sills, "lava")})
+        world.st.update(pos=[0.5, -52, 0.5], is_day=True)
+        world.properties.update(dict.fromkeys(sills, {"level": 0}))
+        ex, state = world.session()
+        memo = memo_for(state)
+        for sill in sills:
+            memo.record_seen("lava_source", "lava", sill)
+        with patch.object(world, "move_to", side_effect=ApiError("path_not_found")) as move:
+            with self.assertRaises(LandmarkRouteBlocked):
+                drive(approach_lava_pool(ex, state, start), ex)
+            self.assertEqual(move.call_count, 2)
+            self.assertTrue(all(memo.is_blocked(sill, category="landmark") for sill in sills))
+            with self.assertRaises(LandmarkRouteBlocked):
+                drive(approach_lava_pool(ex, state, start), ex)
+            self.assertEqual(move.call_count, 2)
+
+    def test_existing_sill_sources_only_need_water(self):
+        from mcagent.skills.nether_cast_pool import cast_pool_bottom, plan_pool_bottom
+
+        start = (0, 64, 0)
+        sills = ((0, 63, 1), (1, 63, 1))
+        world = NetherWorld(items={"water_bucket": 1, "dirt": 1}, extra=dict.fromkeys(sills, "lava"))
+        world.properties.update(dict.fromkeys(sills, {"level": 0}))
+        ex, state = world.session()
+        plan = plan_pool_bottom(ex, state, start, sills, "dirt")
+        self.assertIsNotNone(plan)
+        world.move_to = lambda x=None, z=None, **kwargs: _move(world, x=x, z=z, **kwargs)
+        world.place = lambda item, pos, **kwargs: _place(world, item=item, pos=pos, **kwargs)
+        world.dig = lambda pos, **kwargs: _dig(world, pos=pos, **kwargs)
+        self._script_sill_water(world, sills)
+        drive(cast_pool_bottom(ex, state, start, plan, "dirt"), ex)
+        self.assertEqual([world.blocks[p] for p in sills], ["obsidian", "obsidian"])
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(state.count("lava_bucket"), 0)
+        world.assert_exhausted()
+
+    def _script_sill_water(self, world, sills, *, then=()):
+        def use_bucket(w, *, pos, item, **kwargs):
+            x, y, z = p = tuple(pos)
+            if item == "water_bucket":
+                self.assertEqual(_gateway_pour_target(w, p), p)
+                self.assertGreater(w.st["pos"][1], y)
+                for sill in sills:
+                    if sill[1] == y - 1 and abs(sill[0] - x) + abs(sill[2] - z) == 1:
+                        w.blocks[sill] = "obsidian"
+                        w.properties.pop(sill)
+                w.blocks[p], w.properties[p] = "water", {"level": 0}
+                w.items.update(water_bucket=0, bucket=1)
+            else:
+                self.assertEqual(item, "bucket")
+                self.assertEqual(w.blocks.pop(p), "water")
+                w.properties.pop(p)
+                w.items.update(water_bucket=1, bucket=0)
+            return {"target": pos, "changed": True}
+
+        world.queue("interact", *([use_bucket] * 4), *then)
+
+    def _wall(self, **items):
+        from mcagent.skills.surface_return import remember_underground
+
+        extra = {(x, 63, z): "stone" for x in range(-10, 11) for z in range(-10, 11)}
+        extra.update({(x, y, z): "stone" for x in range(-1, 3) for y in range(64, 69) for z in (1, 2)})
+        world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1, "iron_pickaxe": 1,
+                                   "cobblestone": 16, **items}, extra=extra)
+        ex, state = world.session()
+        remember_underground(state)
+        return world, ex, state
+
+    def test_stone_wall_casts_before_clearing_interior_and_enters_without_full_mold(self):
+        for craft_second in (False, True):
+            with self.subTest(craft_second=craft_second):
+                self._cast_wall_and_enter(craft_second)
+
+    def _cast_wall_and_enter(self, craft_second):
+        world, ex, state = self._wall(iron_ingot=3 if craft_second else 0)
+        sources = {(3, 63, 0), *((x, 63, -7) for x in range(-5, 4))}
+        world.blocks.update(dict.fromkeys(sources, "lava"))
+        world.properties.update(dict.fromkeys(sources, {"level": 0}))
+        world.observed = tuple(sorted(sources))
+        memo_for(state).record_seen("lava_source", "lava", (3, 63, 0))
+        if craft_second:
+            table = (-2, 64, 0)
+            world.blocks[table] = "crafting_table"
+            world.observed += (table,)
+
+            def craft(w, *, item, count, **kwargs):
+                self.assertEqual((item, count), ("bucket", 1))
+                w.items.update(iron_ingot=0, bucket=1)
+                return {"crafted": item, "gained": {"bucket": 1}, "used": {"iron_ingot": 3}}
+
+            world.queue("craft", craft)
+
+        cast, cleared, fetched, stored = set(), set(), set(), []
+
+        def dig(w, *, pos, collect, **kwargs):
+            cell = tuple(pos)
+            if cell in _FRAME.ring:
+                self.assertEqual(w.held, "iron_pickaxe")
+                self.assertFalse(collect)
+                self.assertTrue(all(w.blocks[p] == "stone" for p in _FRAME.inside))
+            elif cell in _FRAME.inside:
+                self.assertEqual(cast, set(_FRAME.ring))
+                cleared.add(cell)
+            return _dig(w, pos=pos, collect=collect, **kwargs)
+
+        def bucket(w, *, pos, item, **kwargs):
+            x, y, z = p = tuple(pos)
+            if item == "lava_bucket":
+                self.assertIn(p, _FRAME.ring)
+                self.assertNotIn(p, w.blocks)
+                self.assertEqual(w.blocks[x, y, z + 1], "stone")
+                self.assertTrue(all(w.blocks.get(cell) in {"stone", "obsidian", "cobblestone"}
+                                    for cell in ((x, y - 1, z), (x, y - 1, z - 1),
+                                                 (x - 1, y, z), (x + 1, y, z),
+                                                 (x - 1, y, z - 1), (x + 1, y, z - 1), (x, y, z - 2))))
+                self.assertEqual(_gateway_pour_target(w, p), p)
+                old, new, block = item, "bucket", "lava"
+            elif item == "water_bucket":
+                lava = (x, y, z + 1)
+                if lava in _FRAME.ring:
+                    self.assertEqual(w.blocks[lava], "lava")
+                    self.assertGreater(w.st["pos"][1], y)
+                    w.blocks[lava] = "obsidian"
+                    w.properties.pop(lava)
+                    cast.add(lava)
+                else:
+                    stored.append(p)
+                self.assertEqual(_gateway_pour_target(w, p), p)
+                old, new, block = item, "bucket", "water"
+            else:
+                expected = "lava" if p in sources else "water"
+                self.assertEqual(w.blocks.pop(p), expected)
+                w.properties.pop(p)
+                if p in sources:
+                    fetched.add(p)
+                old, new, block = item, expected + "_bucket", None
+            if block:
+                w.blocks[p], w.properties[p] = block, {"level": 0}
+            w.items[old] -= 1
+            w.items[new] = w.items.get(new, 0) + 1
+            w.held = new
+            return {"target": pos, "changed": True}
+
+        def cross(w, *, pos, **kwargs):
+            if w.blocks.get(tuple(map(floor, pos))) == "nether_portal":
+                self.assertEqual(cleared, set(_FRAME.inside))
+                self.assertNotIn("cobblestone", w.blocks.values())
+                return _arrive()(w, pos=pos)
+            return _move(w, pos=pos, **kwargs)
+
+        world.dig = lambda pos, **kwargs: dig(world, pos=pos, **kwargs)
+        world.move_to = lambda x=None, z=None, **kwargs: cross(world, x=x, z=z, **kwargs)
+        world.equip = lambda item, slot="hand", **kwargs: _equip(world, item=item, slot=slot, **kwargs)
+        world.place = lambda item, pos, **kwargs: _place(world, item=item, pos=pos, **kwargs)
+        world.queue("interact", *([bucket] * (40 if craft_second else 60)), _activate(_FRAME))
+        world.queue("advancements", {"advancements": [
+            {"id": "minecraft:story/enter_the_nether", "status": "completed"}]})
+        steps = drive(BuildAndEnterPortal(), ex, state, max_steps=1200)
+        self.assertTrue(steps[-1]["advancement_confirmed"])
+        self.assertEqual(fetched, sources)
+        self.assertEqual(state.count("water_bucket"), 1)
+        self.assertEqual(state.count("cobblestone"), 16)
+        self.assertEqual(len(stored), 0 if craft_second else 10)
+        self.assertEqual(state.count("bucket"), int(craft_second))
+        world.assert_exhausted()
+
+    def test_wall_backing_must_be_solid_before_any_excavation(self):
+        for name in ("air", "water", "lava"):
+            with self.subTest(name=name):
+                world, ex, state = self._wall(lava_bucket=10)
+                world.blocks[0, 67, 2] = name
+                with self.assertRaises(EnvBlocked) as error:
+                    drive(BuildAndEnterPortal(), ex, state)
+                self.assertEqual(error.exception.missing_predicate, "safe_portal_site")
+                self.assertNotIn("dig", ex.acts)
+
+    def test_no_cast_actions_when_standing_over_lava(self):
+        world = NetherWorld(items={"water_bucket": 1, "flint_and_steel": 1}, extra={(0, 63, 0): "lava"})
+        ex, state = world.session()
+        memo_for(state).record_seen("lava_source", "lava", (0, 63, 0))
+        with self.assertRaisesRegex(Replan, "安全站位"):
+            drive(BuildAndEnterPortal(), ex, state)
+        self.assertEqual(ex.acts, [])

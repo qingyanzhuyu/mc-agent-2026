@@ -35,6 +35,7 @@ from ..skills.pick_budget import IRON_PICK_INGOTS, iron_pick_count
 from ..skills.recipes import RECIPES
 from ..skills.ruined_portal import ruined_portal_site
 from ..skills.sightline import block_cell, block_center, feet_pos
+from ..skills.surface_return import is_underground
 from ..skills.string_gather import string_source_observed
 from ..skills.strider_supply import strider_rod_supplied, strider_saddle_supplied
 from ..skills.survival_camp import (
@@ -3778,7 +3779,8 @@ def rank_actionable_goals(
             )
             diamond_priority = diamond_goal_priority(root_id, step_id, state) if diamond_ready else 0
             if (root_id == step_id == "enter_the_nether" and state.count("obsidian") < 10
-                    and cast_supplied(state) and cast_scaffold(state) and nether_preflight_ready(state)):
+                    and cast_supplied(state) and nether_preflight_ready(state)
+                    and (cast_scaffold(state) or (is_underground(state) and best_pickaxe(state)))):
                 diamond_priority = QUICK_OPPORTUNITY_PRIORITY
                 card_hit("C-908", "铸门与行前物资齐备，优先于再挖钻石")
             if (
