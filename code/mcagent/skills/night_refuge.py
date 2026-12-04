@@ -1,12 +1,14 @@
-"""Re-enter the covered prefix of a known dry mineshaft; never dig a new route."""
+"""Retreat along a known dry mineshaft and seal the ascent without digging a new route."""
 from __future__ import annotations
 
 import math
+from time import monotonic
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import Replan
+from ..runtime import Replan, is_mine_night_window
 from .base import failure, rec
+from .camp_plan import is_protected_cell
 from .items import bare
 from .mine_return import _dry_reentry_cells, checkpoint_iron_route, iron_reentry_stance_safe
 from .mine_shaft import shaft_entry_cooling
@@ -15,6 +17,41 @@ from .mining_terrain import mining_blocks
 from .sightline import block_cell
 from .surface_return import remember_underground
 from .world_memo import memo_for
+
+
+def _seal_refuge_stair(ex, state, st, landing, rear, live_stance):
+    from .mine_shelter import (
+        KIND, _REFUGE_PICKS, _air, _building_seal, _can_place_from, _picks, _place, _read, _up,
+    )
+    from .night_shelter import _is_solid_stable
+
+    cobble = min(2, state.count("cobblestone"))
+    if cobble + state.count("dirt") < 2 or not _picks(state, 2, _REFUGE_PICKS):
+        return
+    floor, head = _up(rear, -1), _up(rear)
+    plugs = (rear, head)
+    snap = _read(ex, (floor, *plugs))
+    if not _is_solid_stable(snap[floor]) or any(
+        not _air(snap[p]) or is_protected_cell(p) or not _can_place_from(ex, st, p, cache=snap)
+        for p in plugs
+    ):
+        return
+
+    materials = {p: "cobblestone" if i < cobble else "dirt" for i, p in enumerate(plugs)}
+    info = {
+        "kind": KIND, "scope": state.world_scope(), "dim": "overworld", "pos": landing, "cap": head,
+        "mine_cells": {landing: None}, "exit_cells": (rear,), "exit_pick_uses": 2, "breach_plugs": (),
+        "exit_plan": {"seal_cells": plugs, "materials": materials}, "refuge_only": True,
+        "entered_at": monotonic(),
+    }
+    # The lower plug provides support for the upper one. The common exit opens them in reverse.
+    with _building_seal(state, info, plugs):
+        for cell in plugs:
+            live = live_stance()
+            if not is_mine_night_window(live) or not _air(_read(ex, (cell,))[cell]):
+                raise Replan("封堵避险台阶的时段或开口已变化")
+            yield from _place(ex, state, live, cell, materials[cell])
+    card_hit("C-996", "矿梯避险落脚后只封堵上行台阶脚高与头高，保留已登记出口")
 
 
 def mine_refuge_route(state, st):
@@ -88,4 +125,30 @@ def retreat_to_mine(ex, state, st):
         raise Replan("抵达已知矿道，但未重新确认顶板")
     remember_underground(state, refuge_entry_y=entry[1])
     card_hit("C-615", "围盒无解后已沿复核干燥的旧矿梯退入有顶板的矿道")
+    state.refresh_inventory(ex.client)
+    if state.in_safe_mode or not is_mine_night_window(state.snapshot()):
+        return True
+
+    from .mine_shelter import MineSealUnavailable, can_seal_mine, seal_mine
+
+    def live_stance():
+        live = state.refresh_status(ex.client, max_age_s=0)
+        check_stance(live, here)
+        if state.in_safe_mode or (state.safety_intent or {}).get("severity") == "urgent":
+            raise Replan("矿梯避险封口期间已交回安全层")
+        return live
+
+    st = live_stance()
+    if not is_mine_night_window(st):
+        return True
+    if can_seal_mine(state, st):
+        try:
+            yield from seal_mine(ex, state, st)
+        except MineSealUnavailable:
+            st = live_stance()
+        else:
+            card_hit("C-996", "矿梯避险落脚后转入已确认的完整矿道封口")
+            return True
+    if is_mine_night_window(st):
+        yield from _seal_refuge_stair(ex, state, st, here, route[end - 1], live_stance)
     return True

@@ -4590,15 +4590,28 @@ class NightShelter(Skill):
         self._completed_safely = True
 
     def _finish_mine_refuge(self, ex, state):
+        st = state_snap(state)
+        if (info := shelter_at_stance(state, st)) is not None and info.get("kind") == "mine":
+            yield from self._finish_mine_shelter(ex, state, st, info)
+        else:
+            yield from self._wait_mine_refuge(ex, state)
+
+    def _wait_mine_refuge(self, ex, state, *, sealed=None):
+        from .mine_shelter import check_mine_seals
+
         # A safe miner can continue on the existing night work path. Without
         # tools or with low HP, stay covered rather than immediately returning up.
         deadline = time.monotonic() + self.args["max_wait_s"]
         hungry_until = None
-        scope, landing = state.world_scope(), self._ground_cell(ex, state_snap(state))
+        scope = state.world_scope()
+        landing = sealed["pos"] if sealed else self._ground_cell(ex, state_snap(state))
         while True:
             st = state.refresh_status(ex.client, max_age_s=0)
             unsafe = (state.world_scope() != scope or not st.get("ready") or not st.get("alive")
                       or landing is None or self._ground_cell(ex, st) != landing or shelter_hazard(state, st))
+            if sealed is not None and shelter_at_stance(state, st) is not None:
+                if should_open_shelter(state, st) or not check_mine_seals(ex, state, sealed):
+                    return True
             close_hostile = not hostile_clear(st, _MINE_REFUGE_HOSTILE_RADIUS)
             if not unsafe and close_hostile and _mine_refuge_hostiles_isolated(ex, state, st, landing):
                 card_hit("C-729", "近敌隔层且掩体完好，留在矿道避险")
@@ -4606,7 +4619,8 @@ class NightShelter(Skill):
                 _guard_shelter_excavation(state, st)
                 if unsafe or close_hostile:
                     raise Replan("矿道避险处境已变，交回安全层")
-            if _dawn_reached(st) or (best_pickaxe(state) and safe_for_night_work(state, st, clear_dist=12.0)):
+            if _dawn_reached(st) or (sealed is None and best_pickaxe(state)
+                                     and safe_for_night_work(state, st, clear_dist=12.0)):
                 break
             hp, food = state.hp, float(st.get("food", 20))
             hungry = shelter_hunger_critical(st)
@@ -4629,8 +4643,10 @@ class NightShelter(Skill):
             if remaining <= 0:
                 break
             time.sleep(min(self.args["poll_interval_s"], remaining))
-            yield rec("shelter_wait", {"mode": "mine_refuge", "tod": st.get("time_of_day"), "hp": hp})
+            mode = "sealed_mine_refuge" if sealed else "mine_refuge"
+            yield rec("shelter_wait", {"mode": mode, "tod": st.get("time_of_day"), "hp": hp})
         self._completed_safely = True
+        return False
 
     def _bury_stand(self, ex, state, cell, dim, scope):
         st = self._cap_status(ex, state, cell, dim)
@@ -4962,7 +4978,6 @@ class NightShelter(Skill):
         if self.args["mine_refuge_only"]:
             if not is_night_shelter_window(st) or not (yield from retreat_to_mine(ex, state, st)):
                 raise Replan("附近没有可复核干燥和顶板的已知矿梯")
-            state.refresh_inventory(ex.client)
             yield from self._finish_mine_refuge(ex, state)
             return
         state.refresh_inventory(ex.client)
@@ -5340,7 +5355,12 @@ class NightShelter(Skill):
 
         retreat = retreat or bool(info.get("building") or info.get("retreat"))
         if not (retreat or info.get("opening") or (not state.in_safe_mode and not is_mine_night_window(st))):
-            if not check_mine_seals(ex, state, info):
+            if info.get("refuge_only"):
+                if not (yield from self._wait_mine_refuge(ex, state, sealed=info)):
+                    return
+                st = state_snap(state)
+                retreat = shelter_hazard(state, st) or mine_shelter_hazard(state, st, info)
+            elif not check_mine_seals(ex, state, info):
                 retreat = True
             else:
                 if self.work_ready is not None and (ready := self.work_ready(state, info, time.monotonic())) is not None:

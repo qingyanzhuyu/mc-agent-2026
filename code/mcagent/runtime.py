@@ -1079,7 +1079,7 @@ class State:
         if info.get("kind") == "mine":
             cur_pos = st.get("pos")
             return (
-                not any(info.get(flag) for flag in ("building", "pending_cut", "retreat"))
+                not any(info.get(flag) for flag in ("building", "pending_cut", "retreat", "refuge_only"))
                 and info.get("scope") == self.world_scope()
                 and _move_position(cur_pos)
                 and tuple(map(math.floor, cur_pos)) in info.get("mine_cells", ())
