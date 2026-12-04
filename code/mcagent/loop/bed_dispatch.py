@@ -13,10 +13,9 @@ from ..skills.sightline import STATION_EYE_REACH, Point3, block_center, can_reac
 from ..skills.sleep_safety import WakeTimedOutSleeper
 from ..skills.spawn_bed import BindSpawnBed
 from ..skills.survival_camp import (
-    BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BED_RADIUS, _BEDS, _CAMP_BED_RADIUS, _can_sleep_now, _held_bed,
-    _local_sleep_beds_only, _sleep_window, bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, defer_sleep_skip,
-    dusk_bed_target, known_bed_for_sleep, nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance,
-    sleep_skip_deferred,
+    BED_DUSK_TICK, BED_NIGHT_START, SleepInBed, _BEDS, _can_sleep_now, _held_bed, _nearby_known_bed, _sleep_window,
+    bed_day_tick, bed_reclaim_ready, daytime_sleep_denial, defer_sleep_skip, dusk_bed_target, has_existing_bed,
+    nearby_village_bed, plan_wool_dyeing, same_color_wool_count, sleep_clearance, sleep_skip_deferred,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
 from ..skills.voxel_cache import voxel_cache_for
@@ -234,19 +233,13 @@ def choose_sleep_priority(
     repeat = is_goal_achieved(goal, state, rules.completed_advancements)
     if not repeat and is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed):
         return None
-    memo = memo_for(state)
-    bound = memo.get_respawn_bed()
+    bound = memo_for(state).get_respawn_bed()
     sheltered = sealed_stance or state.is_in_sealed_shelter()
-    held = _held_bed(state)
-    local_only = held is None and (sheltered or _local_sleep_beds_only(state, st.get("pos")))
     if bound is not None:
-        if not st.get("pos") or (bound_dist := math.dist(st["pos"], block_center(bound["pos"]))) > _CAMP_BED_RADIUS:
+        if not st.get("pos") or (bound_dist := math.dist(st["pos"], block_center(bound["pos"]))) > 48:
             return None
         if sealed_stance and bound_dist > 6:
             card_hit("C-865", "封口洞内跳过 6 格外的已绑定重生床")
-            return None
-        if local_only and (bound_dist > _BED_RADIUS or memo.is_blocked(bound["pos"], category="station")):
-            card_hit("C-974", "矿道或封口不为超距或被阻断的绑定床派睡眠")
             return None
     if sheltered and bound is not None:
         if not _sheltered_bed_reachable(rules, state, st, bound["pos"]):
@@ -254,7 +247,7 @@ def choose_sleep_priority(
             return None
         existing = True
     else:
-        existing = held is not None or known_bed_for_sleep(state, memo=memo, local_only=local_only)
+        existing = (_held_bed(state) or _nearby_known_bed(state, st)) if sheltered else has_existing_bed(state)
     ready = (
         first_iron_can_sleep(state) if first_iron and not sheltered else existing or (
             check_item_expr(state, "@bed_wood>=3")
