@@ -146,12 +146,31 @@ def ranged_plan(state, *, crossbow_only, allow_bow_prep=False):
     return plans[0] if plans else None
 
 
+def craftable_arrow_ready(state) -> bool:
+    """无现成弹药时，快照库存能否备出一批普通箭。"""
+    if (state.inventory_dirty or not state.count("flint") or not state.count("feather")
+            or any(state.count(item) for item in AMMO)):
+        return False
+    if state.count("stick"):
+        return True
+    required = Counter(stick=1)
+    _crossbow_wood_prep(state, required)
+    return all(state.count(item) >= count for item, count in required.items())
+
+
 def crossbow_shot_ready(state) -> bool:
-    """只给随身已有可唯一声明的弹药提权，不把现场合箭算作现成。"""
-    if state.inventory_dirty or not any(state.count(item) for item in AMMO):
+    """有唯一弹药或可就地合箭时，仍须验证整套弩备料。"""
+    if state.inventory_dirty:
+        return False
+    has_ammo = any(state.count(item) for item in AMMO)
+    if not has_ammo and not craftable_arrow_ready(state):
         return False
     plan = ranged_plan(state, crossbow_only=True)
-    return plan is not None and not _shortages(state, plan)
+    if plan is None or _shortages(state, plan):
+        return False
+    if not has_ammo:
+        card_hit("C-949", "现场合箭和弩共用材料校验通过，按可射击排序")
+    return True
 
 
 def crossbow_wood_ready(state) -> bool:
