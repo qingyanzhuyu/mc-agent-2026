@@ -10,9 +10,6 @@ from .ore_ledger import _walk_edge
 from .world_memo import memo_for
 
 
-SHAFT_TREAD_JOIN_RADIUS = 7
-
-
 def primary_diamond_spine(shaft):
     if shaft is None or shaft["lowest_y"] > DIAMOND_LAYER_Y:
         return []
@@ -40,13 +37,8 @@ def spine_rejoin(state, here, spine, working_path=(), saved_face=()):
 def nearby_shaft_tread(here, route):
     """Bound the dry same-level join; never seek a route via the surface."""
     x, y, z = here
-    tread = min((cell for cell in route if cell[1] == y),
-                key=lambda cell: abs(x - cell[0]) + abs(z - cell[2]), default=None)
-    if tread is None or (distance := abs(x - tread[0]) + abs(z - tread[2])) > SHAFT_TREAD_JOIN_RADIUS:
-        return None
-    if distance == SHAFT_TREAD_JOIN_RADIUS:
-        card_hit("C-1005", "七格内找到同层主井踏格，纳入干路核验")
-    return tread
+    return min((cell for cell in route if cell[1] == y and abs(x - cell[0]) + abs(z - cell[2]) <= 6),
+               key=lambda cell: abs(x - cell[0]) + abs(z - cell[2]), default=None)
 
 
 def can_resume_primary_diamond_branch(state):

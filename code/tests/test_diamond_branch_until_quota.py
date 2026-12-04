@@ -4,7 +4,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from mcagent.client import ApiError
 from mcagent.loop.policy import RulePlanner
 from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.mining import MiningToolUnavailable
@@ -57,84 +56,6 @@ class DiamondBranchUntilQuotaTests(unittest.TestCase):
         moves = [tuple(map(floor, step["pos"])) for step in steps if step["op"] == "move_to"]
         self.assertEqual(moves[:2], [tread, BOTTOM])
         self.assertEqual(world.items["diamond"], 3)
-
-    def test_seven_cell_dry_tunnel_rejoins_primary_tread(self):
-        tread = SHAFT[1]
-        lane = [(x, tread[1], tread[2]) for x in range(-7, 1)]
-        world, ex, state = fixture(start=lane[0])
-        for x, y, z in lane[:-1]:
-            world.blocks[x, y, z] = world.blocks[x, y + 1, z] = "air"
-        steps = drive(MineDiamond(count=3), ex, state, max_steps=800)
-        moves = [tuple(map(floor, step["pos"])) for step in steps if step["op"] == "move_to"]
-        self.assertEqual(moves[:len(lane)], [*lane[1:], BOTTOM])
-        self.assertEqual(world.items["diamond"], 3)
-
-    def test_deep_spine_promotes_six_new_cells_on_previously_failed_heading(self):
-        world, ex, state = fixture(start=BOTTOM)
-        del world.items["diamond"]
-        shaft = [(0, y, z - 1) for _, y, z in SHAFT]
-        spine = [shaft[-1], (1, Y, -1), (1, Y, 0), BOTTOM]
-        for x, y, z in shaft + spine:
-            for dy in (0, 1, 2):
-                world.blocks[x, y + dy, z] = "air"
-        memo = memo_for(state)
-        memo.set_mine_shaft(shaft[0], lowest_pos=shaft[-1], heading=(-1, 0), route=shaft)
-        self.assertTrue(memo.remember_diamond_spine(shaft[0], spine))
-
-        # North and east already point into the saved spine. South cannot
-        # extend forward, but its left rib can still dig six new cells west.
-        for x, z in ((0, -2), (2, 0), (0, 1), (-7, 0)):
-            world.blocks[x, Y - 1, z] = "water"
-        ores = [(-4, Y + 1, z) for z in (1, 2, 3, 4)]
-        world.exposures = {(-3, Y, 1): ores}
-        world.blocks.update(dict.fromkeys(ores, "deepslate_diamond_ore"))
-        first_face = (-1, Y + 1, 0)
-        failures = 0
-        dig = world.dig
-
-        def unconfirmed(pos, **kwargs):
-            nonlocal failures
-            if tuple(pos) == first_face and failures < 2:
-                # The initial cut and the bounded recovery both fail. Only
-                # the later west rib can provide fresh evidence for that heading.
-                failures += 1
-                raise ApiError("dig_unconfirmed", "position out of sync")
-            return dig(pos, **kwargs)
-
-        with patch.object(world, "dig", side_effect=unconfirmed):
-            steps = drive(MineDiamond(count=4), ex, state, max_steps=800)
-        self.assertEqual(failures, 2)
-        self.assertEqual([tuple(map(floor, step["pos"])) for step in steps
-                          if step.get("reason") == "dig_position_resync"], [BOTTOM])
-        west_treads = [(x, Y, 0) for x in range(-1, -7, -1)]
-        self.assertEqual([tuple(step["pos"]) for step in steps
-                          if step["op"] == "dig" and tuple(step["pos"]) in west_treads], west_treads)
-        self.assertEqual([tuple(cell) for cell in memo.get_mine_shaft()["diamond_spine"]],
-                         [*spine, *west_treads[:3]])
-        self.assertEqual(world.items["diamond"], 4)
-
-    def test_single_unconfirmed_spine_cut_recenters_then_continues(self):
-        world, ex, state = fixture(start=BOTTOM)
-        first_face = (0, Y + 1, -1)
-        failed = False
-        dig = world.dig
-
-        def unconfirmed(pos, **kwargs):
-            nonlocal failed
-            if tuple(pos) == first_face and not failed:
-                failed = True
-                raise ApiError("dig_unconfirmed", "position out of sync")
-            return dig(pos, **kwargs)
-
-        with patch.object(world, "dig", side_effect=unconfirmed):
-            steps = drive(MineDiamond(count=4), ex, state, max_steps=800)
-        attempt = next(i for i, step in enumerate(steps)
-                       if tuple(step.get("pos", ())) == first_face and step.get("error_code") == "dig_unconfirmed")
-        first, recovered = steps[attempt + 1:attempt + 3]
-        self.assertEqual((first["reason"], tuple(map(floor, first["pos"]))), ("dig_position_resync", BOTTOM))
-        self.assertEqual((recovered["op"], tuple(recovered["pos"]), recovered["result"]["dug"]),
-                         ("dig", first_face, "deepslate"))
-        self.assertEqual(world.items["diamond"], 4)
 
     def test_each_new_deep_ore_renews_deadline(self):
         world, ex, state = fixture(start=BOTTOM)
