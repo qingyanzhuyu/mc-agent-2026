@@ -1,6 +1,7 @@
 # 密钥与本地环境
 .env
 **/.env
+code/mcagent/.env.match
 .token.json
 **/.token.json
 *.key

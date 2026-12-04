@@ -12,6 +12,7 @@ from .landmark_nav import (
     available_landmark_anchors, walk_to_landmark_anchor,
 )
 from .lava_mine_route import walk_recorded_lava_route
+from .lava_source_trace import trace_lava_source
 from .nav import NavRouteBlocked
 from .nether_mining import _work_standing
 from .nether_site import _center, _hazard
@@ -69,15 +70,26 @@ def approach_lava_pool(ex, state, start):
         if _hazard(status) or state.last_hurt_at > hurt_at:
             raise Replan("岩浆池接近时进入危险状态或已受伤，交由避险")
 
-    def confirm_bank(status, here, anchor, *, route=()):
+    def confirm_bank(status, here, anchor, *, route=(), source=None):
         if not _work_standing(ex, status, force=True):
             raise Replan("岩浆池边施工位未确认干燥实底，停止浇铸")
         # A failed saved-bank approach and its fallback are one pool attempt.
         misses.pop(pool_keys.get(anchor, anchor), None)
-        for source in misses.values():
-            memo.record_lava_failure(source, dimension=dim)
-        remember_lava_stance(ex, state, status, anchor, route=route)
+        for missed in misses.values():
+            memo.record_lava_failure(missed, dimension=dim)
+        remember_lava_stance(ex, state, status, source or anchor, route=route)
         return here
+
+    def surface_bank(status, here, anchor):
+        if not _at_pool(status, here, anchor):
+            return None
+        if observe_lava_source(ex, state, anchor):
+            return confirm_bank(status, here, anchor)
+        if (source := trace_lava_source(ex, state, anchor)) is not None:
+            # This is a dry arrival by the pool, not an assertion that the new source
+            # is scoopable from here. The source-route planner verifies that separately.
+            return confirm_bank(status, here, anchor, source=source)
+        return None
 
     for pool in pools[:4]:
         if pool.stance is None:
@@ -109,9 +121,9 @@ def approach_lava_pool(ex, state, start):
         ):
             (underground if p in covered or p[1] < SURFACE_LAVA_MIN_Y else surface).append(p)
         here = block_cell(feet_pos(st))
-        if (source := next((p for p in surface if _at_pool(st, here, p)
-                            and observe_lava_source(ex, state, p)), None)) is not None:
-            return confirm_bank(st, here, source)
+        for anchor in surface:
+            if (bank := surface_bank(st, here, anchor)) is not None:
+                return bank
         # Reserve the last cluster attempt for the mine if surface alternatives keep failing.
         buried = bool(underground and (cooling or not surface or attempt == _MAX_ANCHOR_CLUSTERS - 1))
         if buried:
@@ -154,8 +166,11 @@ def approach_lava_pool(ex, state, start):
                 st = state.st
                 check_hazard(st)
                 here = block_cell(feet_pos(st))
-                if _at_pool(st, here, anchor) and observe_lava_source(ex, state, anchor):
-                    return confirm_bank(st, here, anchor)
+                if buried:
+                    if _at_pool(st, here, anchor) and observe_lava_source(ex, state, anchor):
+                        return confirm_bank(st, here, anchor)
+                elif (bank := surface_bank(st, here, anchor)) is not None:
+                    return bank
             blocked = _cool_landmark_route(state, st, anchor, dim, _LAVA, underground_lava=buried)
             cooling = False  # A new cooldown suppresses the next trip, not in-trip alternates.
         else:

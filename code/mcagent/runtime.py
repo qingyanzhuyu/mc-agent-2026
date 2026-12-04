@@ -2865,6 +2865,8 @@ def _same_escape_kind(active_escape: Optional[str], hazard_kind: str) -> bool:
         return True
     if a == h:
         return True
+    if a == "fight" and h == "flee":
+        return True  # Counterattack handles the hostile, but must not mask a fall.
     douse_group = {"douse", "escape_lava"}
     surface_group = {"surface", "escape_water"}
     flee_group = {"flee", "void_risk"}

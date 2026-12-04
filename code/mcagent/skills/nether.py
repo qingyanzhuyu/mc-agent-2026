@@ -285,7 +285,11 @@ class BuildAndEnterPortal(Skill):
         if not _standing(ex, status, through_portal=True):
             status = yield from _recover_portal_start(ex, state, status)
             if status is None:
-                raise Replan("未确认主世界的安全站位，请先离开流体或危险边缘")
+                card_hit("C-1324", "恢复后仍无安全建门站位，挂起至离开当前区域")
+                raise EnvBlocked("未确认主世界的安全站位，请先离开流体或危险边缘",
+                                 missing_predicate="safe_portal_start",
+                                 searched_volume="当前站位及适用时的同层四向邻格",
+                                 wake_on="chunk_moved")
         if not build_only and self.args["strict_preflight"]:
             missing = nether_preflight_missing(state)
             if missing:
@@ -355,6 +359,14 @@ class BuildAndEnterPortal(Skill):
                 if err.missing_predicate != "portal_lava_sources":
                     raise
                 prepared = None
+            if prepared is None:
+                start = _cell(_pos(state.st))
+                try:
+                    prepared = yield from _cast_portal_frame_from_lava(ex, state, start, pool_only=True)
+                except EnvBlocked as err:
+                    if err.missing_predicate != "portal_lava_sources":
+                        raise
+                    prepared = None
                 start = _cell(_pos(state.st))
         else:
             prepared = None

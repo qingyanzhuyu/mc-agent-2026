@@ -279,6 +279,29 @@ class HomeApproachTests(unittest.TestCase):
         reset_world_memo()
         self.addCleanup(reset_world_memo)
 
+    def test_enter_home_waits_for_dry_landing_before_returning(self):
+        world = HomeApproachWorld(20)
+        landing_pos = list(world.st['pos'])
+        world.st.update(on_ground=False, pos=[landing_pos[0], landing_pos[1] + 0.5, landing_pos[2]])
+        ex, state = world.session()
+
+        def land(_delay):
+            world.st.update(on_ground=True, pos=landing_pos)
+
+        with patch('mcagent.skills.field.time.sleep', side_effect=land):
+            drive(enter_home(ex, state, world.room), ex)
+        self.assertEqual(tuple(state.pos), foot_center(world.room.stand))
+
+    def test_enter_home_rejects_stance_if_bot_does_not_land(self):
+        world = HomeApproachWorld(20)
+        world.st['on_ground'] = False
+        ex, state = world.session()
+        with patch('mcagent.skills.field.time.sleep'), self.assertRaisesRegex(
+            Replan, '室内据点作业须确认主世界干燥安全站位'
+        ):
+            drive(enter_home(ex, state, world.room), ex)
+        self.assertEqual(ex.acts, [])
+
     def test_far_return_checks_entry_only_after_approaching(self):
         world = HomeApproachWorld(100)
         ex, state = world.session()
@@ -315,6 +338,24 @@ class HomeApproachTests(unittest.TestCase):
         world.blocks[world.room.crafting_table] = 'crafting_table'
         ex, state = world.session()
         drive(CraftGear(item='furnace'), ex, state)
+        self.assertEqual(state.count('furnace'), 1)
+        self.assertEqual(tuple(state.pos), foot_center(world.room.stand))
+        self.assertNotIn('place', ex.acts)
+
+    def test_craft_gear_uses_fixed_table_after_landing(self):
+        world = HomeApproachWorld(20)
+        world.blocks[world.room.crafting_table] = 'crafting_table'
+        landing_pos = list(world.st['pos'])
+        world.st.update(on_ground=False, pos=[landing_pos[0], landing_pos[1] + 0.5, landing_pos[2]])
+        ex, state = world.session()
+
+        def land(_delay):
+            if not world.st['on_ground']:
+                self.assertEqual(ex.acts, [])
+                world.st.update(on_ground=True, pos=landing_pos)
+
+        with patch('mcagent.skills.field.time.sleep', side_effect=land):
+            drive(CraftGear(item='furnace'), ex, state)
         self.assertEqual(state.count('furnace'), 1)
         self.assertEqual(tuple(state.pos), foot_center(world.room.stand))
         self.assertNotIn('place', ex.acts)

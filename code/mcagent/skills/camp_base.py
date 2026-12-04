@@ -20,8 +20,8 @@ from .camp_access import (
     record_withdraw_backoff, withdraw_on_backoff, withdraw_route_allowed, withdraw_safe, withdraw_targets,
 )
 from .camp_field import (
-    FIELD_STASH_MODE, field_plank_goal, field_stash_blocker, field_stash_unavailable, field_work_blocker,
-    inventory_pressure, open_craft_slot, place_field_fixture, pressure_chests, require_field_work,
+    FIELD_STASH_MODE, field_plank_goal, field_stash_blocker, field_stash_site_available, field_stash_unavailable,
+    field_work_blocker, inventory_pressure, open_craft_slot, place_field_fixture, pressure_chests, require_field_work,
 )
 from .camp_plan import (
     ARMOR_BY_SLOT as _ARMOR_BY_SLOT, ARMOR_SLOTS, COOKED_FOOD_ORDER, EDIBLE_FOODS as _EDIBLE_FOODS,
@@ -1103,7 +1103,10 @@ class ManageCampChest(Skill):
         if room is None:
             if active_home(state, status) is not None:
                 raise Replan("返家条件已改变，不另放野外箱")
-            _require_camp_chest_stance(ex, state, status)
+            status = _require_camp_chest_stance(ex, state, status)
+            if state.count("chest") == 0 and not field_stash_site_available(ex, state, status):
+                card_hit("C-1327", "造箱前确认无野外箱落点，跳过清槽与合成")
+                raise field_stash_unavailable(state, status)
         yield from open_craft_slot(ex, state, room=room)
         if room is None:
             try:

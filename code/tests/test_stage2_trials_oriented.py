@@ -13,7 +13,7 @@ from mcagent.loop.goals import GOAL_MAP, GoalSpec, check_item_expr, rank_actiona
 from mcagent.loop.policy import RulePlanner
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills.buried_landmark import nearby_shaft_route
-from mcagent.skills.landmark_nav import approach_buried_structure
+from mcagent.skills.landmark_nav import approach_buried_structure, walk_or_excavate_landmark
 from mcagent.skills.mine_return import record_mine_trail
 from mcagent.skills.recipes import RECIPES, has_craft_materials
 from mcagent.skills.registry import REGISTRY, contract_errors
@@ -167,6 +167,40 @@ class UndergroundTrialAccessTests(unittest.TestCase):
             with self.assertRaisesRegex(EnvBlocked, "地标正上方"):
                 drive(self._excavate(ex, state, target), ex)
         self.assertTrue(approach.call_args.kwargs["surface"])
+        self.assertEqual(ex.acts, [])
+
+    def test_underground_trial_approach_never_uses_surface_walk_for_unconnected_anchor(self):
+        for target in ((180, -31, 0), (12, -31, 0), (180, -53, 0)):
+            for use_walk_wrapper in (False, True):
+                with self.subTest(target=target, use_walk_wrapper=use_walk_wrapper):
+                    world = GridWorld(pos=(0.5, -40.0, 0.5), items={"iron_pickaxe": 1},
+                                      blocks={(0, -41, 0): "deepslate", (0, -38, 0): "deepslate"})
+                    ex, state = self._start(world, target)
+                    attempt = (walk_or_excavate_landmark(
+                        ex, state, state.st, target, label=self.kind, rng=2, dig_kind=self.kind,
+                    ) if use_walk_wrapper else self._excavate(ex, state, target))
+                    with (patch("mcagent.skills.landmark_nav.walk_to_landmark_anchor",
+                                side_effect=AssertionError("井下不得直走地表航段")),
+                          self.assertRaises(EnvBlocked) as blocked):
+                        drive(attempt, ex)
+                    self.assertEqual(blocked.exception.missing_predicate, f"buried_access:{self.kind}")
+                    self.assertEqual(blocked.exception.wake_on, "cooldown")
+                    self.assertEqual(ex.acts, [])
+
+    def test_isolated_dry_stance_does_not_open_a_long_underground_hop(self):
+        target = (20, -39, 0)
+        world = GridWorld(
+            pos=(0.5, -40.0, 0.5), items={"iron_pickaxe": 1},
+            blocks={(0, -41, 0): "deepslate", (0, -38, 0): "deepslate",
+                    (1, -40, 0): "deepslate", (-1, -40, 0): "deepslate",
+                    (0, -40, -1): "deepslate", (0, -40, 1): "deepslate",
+                    (20, -41, 1): "deepslate", target: "vault"},
+        )
+        ex, state = self._start(world, target)
+        with self.assertRaises(EnvBlocked) as blocked:
+            drive(self._excavate(ex, state, target), ex)
+        self.assertEqual(blocked.exception.missing_predicate, f"buried_access:{self.kind}")
+        self.assertEqual(blocked.exception.wake_on, "cooldown")
         self.assertEqual(ex.acts, [])
 
     def test_segment_saves_partial_and_new_session_follows_it_before_digging(self):

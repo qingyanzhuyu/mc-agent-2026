@@ -26,6 +26,7 @@ DEFAULT_ENV = os.path.join(HERE, ".env")
 DEFAULT_MATCH = os.path.join(HERE, ".env.match")
 
 OFFICIAL_HOSTS = ("apiin.nmo.net.cn", "mc-api.windywindie.top")
+OFFICIAL_LLM_BASE = "https://api.nju-aia.com/v1"
 CAMPUS_DIRECT_HOSTS = ("apiin.nmo.net.cn",)
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 #: 群里发过的公共压测 key 前缀，正式 key 不应以它开头

@@ -41,6 +41,8 @@ _HOSTILE_DIST = 10.0
 _SURFACE_SPEED = 4.0
 _STAIR_SPEED = 2.5
 _CUT_S_PER_TREAD = 8.0
+_RECHECK_SITE_DIST = 48.0
+_RESTART_LOOT = frozenset({"diamond_pickaxe", "bucket", "water_bucket", "lava_bucket", "iron_ingot"})
 
 _APPROACH_FAILURES: WeakKeyDictionary[State, tuple[tuple[str, int, int], dict[int, float]]] = WeakKeyDictionary()
 
@@ -121,29 +123,44 @@ def defer_corpse_for_safety(state, status, reason=None) -> None:
             memo.defer_corpse_recovery(dim, death["id"], reason, now=now)
 
 
-def _surface_landing(state, dim, cell, origin, night, client) -> Cell | None:
+def _corpse_terrain(state, dim, cell, origin, client, cells):
     cache = voxel_cache_for(state)
-    if client is None and state.terrain_view is not None:
-        client = state.terrain_view._client
+    if client is None or not corpse_loaded(origin, cell):
+        return {p: cache.peek_block(p, dimension=dim) for p in cells}
+    return terrain_blocks(client, cells, dimension=dim, cache=cache, opaque=False,
+                          need_props=WATERLOGGABLE_OR_SNOW_PROPS, reason="捡尸前复核死亡点和近岸落脚格")
 
-    def observed(cells):
-        if client is None or not corpse_loaded(origin, cell):
-            return {p: cache.peek_block(p, dimension=dim) for p in cells}
-        return terrain_blocks(client, cells, dimension=dim, cache=cache, opaque=False,
-                              need_props=WATERLOGGABLE_OR_SNOW_PROPS, reason="捡尸前复核死亡点和近岸落脚格")
 
+def _death_site(state, dim, cell, origin, client):
     x, y, z = cell
-    if not any(_wet_block(b) for b in observed((cell, (x, y - 1, z))).values()):
+    cells = (*_hop_stance(cell), (x, y - 2, z))
+    blocks = _corpse_terrain(state, dim, cell, origin, client, cells)
+    feet, head, floor, below = (blocks.get(p, {}) for p in cells)
+    if any(bare(b.get("name")) in ("lava", "flowing_lava") for b in (feet, head, floor)):
+        card_hit("C-1305", "实测死亡点为岩浆，拒绝回收")
+        return "死亡点有岩浆", False
+    wet_feet, wet_head, wet_floor, wet_below = map(_wet_block, (feet, head, floor, below))
+    if (wet_feet and (wet_head or wet_floor)) or (wet_floor and wet_below):
+        card_hit("C-1305", "实测死亡点在深水，拒绝回收")
+        return "死亡点在深水", True
+    return "", wet_feet or wet_head or wet_floor
+
+
+def _surface_landing(state, dim, cell, origin, night, client, wet) -> Cell | None:
+    if not wet:
         return cell  # Unknown is not water evidence; segmented travel still validates the endpoint.
     if night:
         card_hit("C-1032", "夜间水中死亡点不派发回收")
         return None
 
+    x, y, z = cell
+
     def horizontal_steps(p):
         return abs(p[0] - x) + abs(p[2] - z)
 
     candidates = [p for p in _nearby_cells(cell) if horizontal_steps(p)]
-    blocks = observed(p for candidate in candidates for p in _hop_stance(candidate))
+    blocks = _corpse_terrain(state, dim, cell, origin, client,
+                            (p for candidate in candidates for p in _hop_stance(candidate)))
     landing = min((p for p in candidates if _dry_stance(blocks, p, shore=True)),
                   key=lambda p: (horizontal_steps(p) != 1, abs(p[1] - y), math.dist(origin, _foot_center(p))),
                   default=None)
@@ -250,6 +267,8 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
             continue
         rejection = corpse_rejection(death, origin, now, _MAX_LEDGER_DIST)
         if rejection:
+            if rejection == "unrecoverable_cause" and "lava" in death["cause"]:
+                card_hit("C-1305", "死亡台账确认为岩浆死亡，拒绝回收")
             if rejection == "too_far":
                 memo.defer_corpse_recovery(dim, ident, "超出台账回收400格", now=now)
             continue
@@ -261,6 +280,13 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
         target = _foot_center(cell)
         distance = math.dist(origin, target)
         delayed = index > 0 or bool(death.get("deferred_reason")) or distance > _MAX_IMMEDIATE_DIST
+        # Wall age affects the one-shot respawn priority, not the loaded despawn budget.
+        if (state.respawn_corpse == (state.death_epoch, dim, ident)
+                and now > death["recorded_at"] + CORPSE_DESPAWN_S):
+            card_hit("C-1305", "重生时尸点已超过五分钟，改走原台账延后回收")
+            if not death.get("deferred_reason"):
+                defer("死亡已超过五分钟，等待延后回收")
+            delayed = True
         if not healthy or not clear:
             defer("血量或落脚不安全" if not healthy else "10格内有敌怪")
             continue
@@ -272,6 +298,10 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
                 defer("等待安全白天和镐、剑或随身补粮")
             continue
 
+        hazard, wet = _death_site(state, dim, cell, origin, client)
+        if hazard:
+            defer(hazard)
+            continue
         route = _mine_path(death, saved)
         landing, excavate, probe_column = cell, False, False
         if not route:
@@ -286,7 +316,7 @@ def plan_corpse_recovery(state, status, *, client=None, death_id=None) -> Corpse
                 # Missing column evidence does not classify a slope as underground.
                 # Navigation may probe it only by walking observed dry stances.
                 probe_column = dim == "overworld" and column is None
-                landing = _surface_landing(state, dim, cell, origin, night, client)
+                landing = _surface_landing(state, dim, cell, origin, night, client, wet)
                 if landing is None:
                     defer("死亡点附近未确认可用干岸")
                     continue
@@ -352,6 +382,8 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
     matched_loot = False
     late_on_dispatch = is_mine_night_window(status)
     probe_column = plan.probe_column
+    # The ledger's simulation radius is not proof the gateway can read this cell yet.
+    recheck_site = math.hypot(safe_pos[0] - plan.target[0], safe_pos[2] - plan.target[2]) > _RECHECK_SITE_DIST
 
     def check(st):
         if state.world_scope() != scope or ex._preempt_epoch != epoch:
@@ -371,7 +403,7 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
             raise _CorpseApproachHostile("下阶回收途中遇近敌，停止开凿")
 
     def guard():
-        nonlocal safe_pos, retreat, cooldown, probe_column
+        nonlocal safe_pos, retreat, cooldown, probe_column, recheck_site
         st = state.refresh_status(ex.client, max_age_s=0)
         check(st)
         if not hostile_clear(st, _HOSTILE_DIST):
@@ -393,10 +425,18 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
                 card_hit("C-1036", "途中遇近敌，停止接近死亡点")
             raise _CorpseApproachHostile("回收装备途中遇近敌，停止拾取")
         pos = feet_pos(st)
-        if probe_column and math.hypot(pos[0] - plan.target[0], pos[2] - plan.target[2]) <= 48:
-            probe_column = False
-            if _death_column(state, dim, block_cell(plan.target), pos, ex.client) == "underground":
-                raise Replan("接近后确认死亡点有顶板，等待按矿道回收")
+        if ((probe_column or recheck_site)
+                and math.hypot(pos[0] - plan.target[0], pos[2] - plan.target[2]) <= _RECHECK_SITE_DIST):
+            cell = block_cell(plan.target)
+            if recheck_site:
+                recheck_site = False
+                hazard, _ = _death_site(state, dim, cell, pos, ex.client)
+                if hazard:
+                    raise Replan(hazard)
+            if probe_column:
+                probe_column = False
+                if _death_column(state, dim, cell, pos, ex.client) == "underground":
+                    raise Replan("接近后确认死亡点有顶板，等待按矿道回收")
         if block_cell(pos) != block_cell(safe_pos):
             retreat, safe_pos = safe_pos, pos
         return pos
@@ -485,7 +525,11 @@ def recover_corpse(ex, state, status, dim, memo, *, death_id=None):
             raise Replan("掉落实体尚未加载")
         targets = [(item, ent) for ent in scan["entities"] if (item := _drop_name(ent))
                    and math.dist(point3(ent["pos"]), plan.target) <= 12]
-        targets.sort(key=lambda target: not _is_valuable_lost_item(target[0]))
+        targets.sort(key=lambda target: (
+            0 if target[0] in _RESTART_LOOT else 1 if _is_valuable_lost_item(target[0]) else 2
+        ))
+        if targets and targets[0][0] in _RESTART_LOOT:
+            card_hit("C-1305", "优先捡回钻石镐、桶和铁锭")
         for item, entity in targets:
             yield from guard()
             yield from guarded(collect_drops(ex, state, item, radius=12, max_targets=1, observed=[entity]))

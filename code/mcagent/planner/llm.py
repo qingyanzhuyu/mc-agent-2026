@@ -33,14 +33,16 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import requests
 
+from ..cardhit import card_hit
+from ..preflight import OFFICIAL_LLM_BASE as DEFAULT_BASE
 from .decision import ALLOWED_ACTIONS, Decision, from_dict, validate
 from .llm_fault import MIN_FAIR_TIMEOUT_S, MIN_FALLBACK_BUDGET_S, Breaker, LLMError
 
-DEFAULT_BASE = "https://api.nju-aia.com/v1"
 DEFAULT_MODEL = "default"
 DEFAULT_FAST_PROXY = "http://127.0.0.1:7897"
 
@@ -233,6 +235,35 @@ class LLMClient:
             "no_slot": 0, "thinking_field_dropped": 0, "budget_exceeded": 0,
             "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
         }
+        usage_file = env("LLM_TOKEN_USAGE_FILE")
+        self._usage_file = Path(usage_file) if usage_file and self.token_budget else None
+        self._prior_tokens = 0
+        if self._usage_file is not None:
+            try:
+                self._prior_tokens = int(self._usage_file.read_text(encoding="utf-8"))
+                if self._prior_tokens < 0:
+                    raise ValueError
+            except FileNotFoundError:
+                pass  # First campaign process.
+            except (OSError, ValueError):
+                self._prior_tokens = self.token_budget
+                self._log("[llm] 比赛用量台账不可读，本进程禁用模型")
+            else:
+                if self._prior_tokens:
+                    card_hit("C-1318", "续跑使用本场已记账的模型用量")
+
+    def _save_match_usage(self, total: int) -> None:
+        path = self._usage_file
+        if path is None:
+            return
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_text(str(self._prior_tokens + total), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            self._prior_tokens = self.token_budget
+            self._usage_file = None
+            self._log("[llm] 比赛用量台账无法写入，本进程禁用模型")
 
     # ---- 传输层（可注入，便于离线单测） ------------------------------
     def _session(self, proxy: Optional[str]) -> requests.Session:
@@ -339,6 +370,8 @@ class LLMClient:
                 cum_prompt = self.stats["prompt_tokens"]
                 cum_comp = self.stats["completion_tokens"]
                 cum_total = self.stats["total_tokens"]
+                if total_tok and self._usage_file is not None:
+                    self._save_match_usage(cum_total)
             if usage_out is not None:
                 usage_out["prompt_tokens"] = usage_out.get("prompt_tokens", 0) + prompt_tok
                 usage_out["completion_tokens"] = usage_out.get("completion_tokens", 0) + comp_tok
@@ -400,10 +433,11 @@ class LLMClient:
         if missing:
             raise LLMError(f"LLM_PROFILE={self.profile} 缺少 {', '.join(missing)}（见 .env.example）", kind="config")
         with self._lock:
-            if self.token_budget > 0 and self.stats["total_tokens"] >= self.token_budget:
+            total = self._prior_tokens + self.stats["total_tokens"]
+            if self.token_budget > 0 and total >= self.token_budget:
                 self.stats["budget_exceeded"] += 1
                 raise LLMError(
-                    f"已达 token 预算上限（{self.stats['total_tokens']}/{self.token_budget}）",
+                    f"已达 token 预算上限（{total}/{self.token_budget}）",
                     kind="budget_exceeded",
                 )
             if not self._endpoint_breaker.allow():

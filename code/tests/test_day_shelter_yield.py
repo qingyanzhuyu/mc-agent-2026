@@ -101,24 +101,44 @@ class DayShelterYieldTests(unittest.TestCase):
                     memo_for(self.state).set_camp((4, 64, 0), chest=(4, 64, 0), shelter_tier=0)
                 self.assertIsInstance(self.select(self.planner()), BuildSpawnShelter)
 
-    def test_daytime_equipped_camp_can_resume_but_not_replace_near_complete_shelter(self):
-        self.world.items.update(shield=1, white_bed=1)
-        self.state.set_inventory(self.world.inventory())
-        memo = memo_for(self.state)
-        memo.set_camp((4, 64, 0), chest=(4, 64, 0), shelter_tier=0)
-        center = (1, 64, 0)
-        bp = spawn_shelter.shelter_blueprint(*center)
-        confirmed = set(bp["wall_cells"] + bp["roof_cells"][1:])
-        scope = {"dimension": "overworld", "server": self.state.st.get("server")}
-        memo.record_shelter_work(ShelterWork(center, (0, 1), confirmed, center, foundation_ready=True), **scope)
-        with patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]):
-            resume = self.select(self.planner())
-            self.assertIsInstance(resume, BuildSpawnShelter)
-            # The remembered site can disappear between selection and execution.
-            memo.clear_shelter_work(center, **scope)
-            with patch.object(spawn_shelter, "select_shelter_site", side_effect=AssertionError("new site search")):
-                with self.assertRaisesRegex(Replan, "近完工避难所已不可续建"):
-                    drive(resume, self.ex, self.state)
+    def test_night_equipped_camp_does_not_start_new_shelter(self):
+        self.world.items["iron_chestplate"] = 1
+        self.set_status(time_of_day=18000, is_day=False, armor_points=6)
+        memo_for(self.state).set_camp((4, 64, 0), chest=(4, 64, 0), shelter_tier=0)
+        for held_bed in (True, False):
+            with self.subTest(held_bed=held_bed):
+                self.world.items["white_bed"] = int(held_bed)
+                self.state.set_inventory(self.world.inventory())
+                planner = self.planner(goals=False)
+                if not held_bed:
+                    planner.record_skill_outcome(
+                        "sleep_in_bed", ok=True, completed_advs={"minecraft:adventure/sleep_in_bed"},
+                    )
+                self.assertNotIsInstance(self.select(planner), BuildSpawnShelter)
+
+    def test_equipped_camp_can_resume_but_not_replace_near_complete_shelter(self):
+        for tick in (6000, 18000):
+            with self.subTest(tick=tick):
+                self.set_status(time_of_day=tick, is_day=tick < 12000)
+                self.world.items.update(shield=1, white_bed=1)
+                self.state.set_inventory(self.world.inventory())
+                memo = memo_for(self.state)
+                memo.set_camp((4, 64, 0), chest=(4, 64, 0), shelter_tier=0)
+                center = (1, 64, 0)
+                bp = spawn_shelter.shelter_blueprint(*center)
+                confirmed = set(bp["wall_cells"] + bp["roof_cells"][1:])
+                scope = {"dimension": "overworld", "server": self.state.st.get("server")}
+                memo.record_shelter_work(
+                    ShelterWork(center, (0, 1), confirmed, center, foundation_ready=True), **scope,
+                )
+                with patch("mcagent.loop.starter_skills.PROTECTED_ZONES", new=[]):
+                    resume = self.select(self.planner())
+                    self.assertIsInstance(resume, BuildSpawnShelter)
+                    # The remembered site can disappear between selection and execution.
+                    memo.clear_shelter_work(center, **scope)
+                    with patch.object(spawn_shelter, "select_shelter_site", side_effect=AssertionError("new site search")):
+                        with self.assertRaisesRegex(Replan, "近完工避难所已不可续建"):
+                            drive(resume, self.ex, self.state)
 
     def test_long_failure_yields_to_goal_until_240_seconds_even_after_move_and_reconnect(self):
         for strategy in ("legacy", "rule"):

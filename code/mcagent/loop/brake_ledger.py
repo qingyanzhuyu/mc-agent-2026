@@ -36,6 +36,10 @@ _INVENTORY_FULL_MESSAGES = ("背包已满", "物品栏已满", "无处拾取", "
 RELOCATION_DISTANCE = 24.0
 _ALWAYS_EXEMPT = frozenset({"emergency_escape", "night_shelter", "eat_food"})
 _UNCOUNTED = frozenset({"completed", "safety_preempted", "session_interrupted"})
+_PORTAL_SKILLS = frozenset({"build_and_enter_portal", "mine_obsidian"})
+_FOOD_HOME_FOOTING = "返家前未确认井口落脚"
+_SKILL_COOLDOWN_GROUPS = dict.fromkeys(_PORTAL_SKILLS, "nether_portal") | {"gather_food": "gather_food"}
+_SKILL_COOLDOWN_S = 600.0
 _NUMBER = r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
 _TRIPLE = rf"{_NUMBER}\s*,\s*{_NUMBER}\s*,\s*{_NUMBER}"
 _DYNAMIC_DETAIL = re.compile(rf"\(\s*{_TRIPLE}\s*\)|\[\s*{_TRIPLE}\s*\]|{_TRIPLE}|{_NUMBER}")
@@ -182,7 +186,7 @@ class Response:
     skill: str
     reason: str
     n: int
-    action: Literal["remedy", "area_ban", "relocate", "shaft_redirect"]
+    action: Literal["remedy", "area_ban", "relocate", "shaft_redirect", "skill_cooldown"]
     until: float
     center: Point
     remedy: Remedy | None = None
@@ -223,8 +227,66 @@ class _Ledger:
         self.scope = scope
         self.failures: dict[str, deque[_Failure]] = {}
         self.bans: dict[str, dict[tuple[str, str, Point], float]] = {}
+        self.streaks: dict[str, tuple[tuple[str, str], int]] = {}
+        self.skill_cooldowns: dict[str, float] = {}
         self.pending: dict[str, Response] = {}
         self.started_redirect: tuple[Response, Cell, int] | None = None
+
+
+def _normalize_reason(message: str) -> str:
+    return " ".join(_DYNAMIC_DETAIL.sub("", message).split())
+
+
+def _skill_cooldown_reason(name: str, outcome: str, message: str, error: BaseException | None) -> tuple[str, str] | None:
+    if name in _PORTAL_SKILLS and outcome == "env_blocked":
+        return getattr(error, "missing_predicate", ""), _normalize_reason(message)
+    if name == "gather_food" and outcome in ("replan", "env_blocked") and message.strip() == _FOOD_HOME_FOOTING:
+        return "", _FOOD_HOME_FOOTING
+    return None
+
+
+def _record_skill_cooldown(
+    state: State, name: str, group: str, reason: tuple[str, str] | None, *,
+    now: float, main_path: bool,
+) -> Response | None:
+    status = state.st
+    scope = _scope(state, status)
+    ledger = getattr(state, "_brake_ledger", None)
+    if ledger is None or ledger.scope != scope:
+        if reason is None:
+            return None
+        state._brake_ledger = ledger = _Ledger(scope)
+    if reason is None:
+        ledger.streaks.pop(name, None)
+        return None
+    if now < ledger.skill_cooldowns.get(group, 0.0):
+        return None
+
+    previous = ledger.streaks.get(name)
+    n = previous[1] + 1 if previous is not None and previous[0] == reason else 1
+    if n < 3:
+        ledger.streaks[name] = reason, n
+        return None
+
+    # One deadline for both portal skills. No pre-cooldown streak survives it.
+    cooldown_skills = _PORTAL_SKILLS if name in _PORTAL_SKILLS else (name,)
+    for skill in cooldown_skills:
+        ledger.streaks.pop(skill, None)
+    until = ledger.skill_cooldowns[group] = now + _SKILL_COOLDOWN_S
+    card_hit("C-1314", f"{group}: {name} 同因连续失败三次，启动跨区块 600 秒冷却")
+    if (pos := position(status)) is not None:
+        label = reason[1][:60]
+        if main_path:
+            ledger.pending["relocate"] = Response(name, label, n, "relocate", until, pos)
+        return Response(name, label, n, "skill_cooldown", until, pos)
+    return None
+
+
+def skill_cooling(name: str, state: State, *, now: float) -> bool:
+    group = _SKILL_COOLDOWN_GROUPS.get(name)
+    if group is None or (ledger := getattr(state, "_brake_ledger", None)) is None:
+        return False
+    return ledger.skill_cooldowns.get(group, 0.0) > now and ledger.scope == _scope(state, state.st)
 
 
 def record_failure(
@@ -233,6 +295,14 @@ def record_failure(
     args: dict[str, Any] | None = None, client: object | None = None,
     shaft_redirect: int = 0,
 ) -> Response | None:
+    if (group := _SKILL_COOLDOWN_GROUPS.get(name)) is not None and (
+        outcome not in _UNCOUNTED or outcome == "completed"
+    ):
+        reason = _skill_cooldown_reason(name, outcome, message, error)
+        response = _record_skill_cooldown(state, name, group, reason, now=now, main_path=main_path)
+        if reason is not None:
+            # A second area streak could immediately re-ban after the shared cooldown.
+            return response
     if outcome in _UNCOUNTED:
         return None
     if temporary_worksite_failure(message, error):
@@ -255,7 +325,7 @@ def record_failure(
         ledger.started_redirect = None
     else:
         started = None
-    reason = " ".join(_DYNAMIC_DETAIL.sub("", message).split())[:60]
+    reason = _normalize_reason(message)[:60]
     if any(term in message for term in _INVENTORY_FULL_MESSAGES):
         code = "inventory_full"
     if code != "inventory_full" and (pick := _pick_replacement(state, name, code, message)):

@@ -907,7 +907,9 @@ def _cave_connection(
                      key=lambda p: _horizontal_distance(current, p))
     if entries and (dest := nav._stand_waypoint(ex, state, dim, entries, support=travel.solid)) is not None:
         return dest, True
-    if abs(y - target[1]) > 2 or _horizontal_distance(current, target) > _MAX_LEG:
+    # A distant stand beside a buried structure does not establish a route through the mine.
+    near_anchor_limit = _MAX_LEG if travel.kind in CAVE_LANDMARK_FINGERPRINTS else _BURIED_ENTRY_RADIUS
+    if abs(y - target[1]) > 2 or _horizontal_distance(current, target) > near_anchor_limit:
         return None, False
     x, _, z = target
     stands = [(x + dx, y, z + dz) for dx, dz in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))]
@@ -930,14 +932,15 @@ def approach_buried_structure(
     )
     shallow = shallow_cave_anchor(kind, st, target)
     covered = covered_landmark_mine(state, st)
-    cave_underground = kind in CAVE_LANDMARK_FINGERPRINTS and (covered or is_underground_in_mine(ex, state))
-    local_start = excavate and not (access and current in access[1]) and (
-        (cave_underground and target[1] <= current[1] and _horizontal_distance(current, target) <= 128)
+    in_mine = covered or is_underground_in_mine(ex, state)
+    cave_underground = kind in CAVE_LANDMARK_FINGERPRINTS and in_mine
+    local_start = excavate and target[1] <= current[1] and not (access and current in access[1]) and (
+        (cave_underground and _horizontal_distance(current, target) <= 128)
         or underground_start(ex, current, target)
-        or (kind == "stronghold" and is_underground_in_mine(ex, state) and _horizontal_distance(current, target) <= 128)
+        or (kind == "stronghold" and in_mine and not covered and _horizontal_distance(current, target) <= 128)
     )
     buried = is_buried(kind, st, target) and (excavate or not shallow)
-    if not (cave_underground or local_geode_descent or local_start or access or buried
+    if not (in_mine or local_geode_descent or local_start or access or buried
             or (excavate and force_descent and target[1] < current[1])):
         return None
     strict_cave = strict_cave_entry and kind in ("deep_dark", "lush_caves")
@@ -950,11 +953,9 @@ def approach_buried_structure(
         min_hp=CAVE_ENTRY_MIN_HP if strict_cave else (PASSIVE_GEODE_MIN_HP if passive_geode else DEFAULT_BURIED_MIN_HP),
         budget_s=GEODE_APPROACH_BUDGET_S if passive_geode else None,
     )
-    if not access and not excavate and not cave_underground:
+    if not access and not excavate and not in_mine:
         card_hit("C-415", f"{kind} 未登记入口，后续技能不直走地下坐标")
         raise travel.blocked("地下地标尚未登记可安全通行的入口", route_failed=False)
-    current = yield from travel.ready(st)
-    st = state.st
     shaft = nearby_shaft_route(state, kind, target) if excavate and not access else ()
     path = access[1] if access else shaft
     if local_geode_descent and current not in path:
@@ -963,15 +964,20 @@ def approach_buried_structure(
     complete = access is not None and access[2]
     connection = None
     joins_path = False
-    if cave_underground and current not in path and not local_geode_descent:
+    if in_mine and current not in path and not local_geode_descent:
         connection, joins_path = _cave_connection(travel, current, target, path)
         if connection is None:
-            if local_start and target[1] <= current[1] and not complete:
+            if local_start and not complete:
                 # Preserve the existing covered descent without retreating to a shaft mouth.
                 path = ()
-            else:
+            elif cave_underground:
                 card_hit("C-940", f"{kind} 无同层衔接，井下挂起而不走地表路线")
                 raise travel.blocked(f"洞穴地标 {kind} 无同层安全通路", route_failed=False)
+            else:
+                card_hit("C-1300", f"{kind} 锚点 {target} 无同层或矿井接入，井下挂起并冷却")
+                raise travel.blocked(f"地下结构 {kind} 无同层或矿井接入，待出井后重试", route_failed=False)
+    current = yield from travel.ready(st)
+    st = state.st
     local_only = connection is not None and not joins_path
     if not (complete or local_only):
         state.refresh_inventory(ex.client)
@@ -995,7 +1001,10 @@ def approach_buried_structure(
             if joined:
                 travel.require_dry_entry(current)
                 travel.check_budget()
-                card_hit("C-940", f"{kind} 井下接入{'已知阶梯' if joins_path else '锚点附近'}的同层落脚格")
+                if cave_underground:
+                    card_hit("C-940", f"{kind} 井下接入{'已知阶梯' if joins_path else '锚点附近'}的同层落脚格")
+                else:
+                    card_hit("C-1300", f"{kind} 井下使用已核验同层落脚格，跳过地表路线")
                 result = yield from move_or_fallback(
                     ex, state, connection, purpose="cave_landmark_connection", rng=0, allow_edits=False,
                     max_direct_dy=2, deadline=monotonic() + _LEG_TIMEOUT,
@@ -1046,8 +1055,6 @@ def approach_buried_structure(
             route = [current]
             card_hit("C-1184", f"{kind} 从就近干燥站位 {current} 开挖可返程阶梯")
         else:
-            if covered:
-                raise travel.blocked("封口矿道无地下接线，不为地标返表", route_failed=False)
             card_hit("C-415", f"{kind} 深埋地标改走地表入口")
             try:
                 yield from walk_to_landmark_anchor(
@@ -1104,8 +1111,16 @@ def walk_or_excavate_landmark(
     anchor_cooldown_s: float = _ROUTE_COOLDOWN_S,
     wading_ready: Callable[[dict], bool] | None = None,
 ) -> Generator[dict, None, bool]:
-    """Try a normal route, but defer its cooldown while a downhill dig is possible."""
+    """Use buried routing in a mine; otherwise try walking before a downhill dig."""
     dim, scope, epoch = _landmark_dimension(state), state.world_scope(), ex._preempt_epoch
+    kind = dig_kind or label
+    if dim == "overworld" and kind in FINGERPRINTS and (
+        covered_landmark_mine(state, st) or is_underground_in_mine(ex, state)
+    ):
+        card_hit("C-1300", f"{kind} 井下地标导航先校验地下接入，不走地表航段")
+        return bool((yield from approach_buried_structure(
+            ex, state, st, kind, cell, excavate=dig_kind is not None, strict_cave_entry=strict_cave_entry,
+        )))
     may_dig = dig_kind in FINGERPRINTS and dim == "overworld" and feet_pos(st)[1] > cell[1]
     try:
         yield from walk_to_landmark_anchor(

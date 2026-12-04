@@ -213,7 +213,7 @@ class NightSurvivalTests(unittest.TestCase):
         self.assertTrue(all(wait["wake_on"] != "day" and wait["deadline_tod"] is None for wait in waits), waits)
 
     def test_engine_rechecks_exposed_night_hold_before_dispatching_recovery(self):
-        for scenario in ("build", "unsafe", "scout"):
+        for scenario in ("build", "unsafe", "scout", "equipped_camp"):
             with self.subTest(scenario=scenario), patch.dict(skill_base._COOLDOWN, clear=True):
                 self._check_timed_night_recovery(scenario)
 
@@ -224,6 +224,10 @@ class NightSurvivalTests(unittest.TestCase):
         if scenario == "build":
             world.set_dawn(18000, ("zombie", 7))
         ex, state = world.session()
+        if scenario == "equipped_camp":
+            world.items.update(white_bed=1, iron_chestplate=1)
+            state.set_inventory(world.inventory())
+            memo_for(state).set_camp((4, 64, 0), chest=(4, 64, 0), shelter_tier=0)
         planner = CampaignPlanner(ledger=(), registry={
             cls.name: cls for cls in (NightShelter, BuildSpawnShelter, ScoutIsland)
         })
@@ -274,6 +278,7 @@ class NightSurvivalTests(unittest.TestCase):
             ],
             "unsafe": [],
             "scout": [(10.0, "scout_island", {"radius": 12})],
+            "equipped_camp": [(10.0, "scout_island", {"radius": 12})],
         }
         self.assertEqual(dispatched, expected[scenario])
         if scenario == "unsafe":

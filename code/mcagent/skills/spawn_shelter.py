@@ -86,6 +86,8 @@ _SITE_SEARCH_ATTEMPTS = 3
 _SITE_SEARCH_PAUSE_S = 60.0
 _SITE_SEARCH_PAUSE_DIST = 12.0
 _SITE_SEARCH_PAUSE_REASON = "此接近区域的避难所地基选址暂挂"
+_NIGHT_FALLBACK_PAUSE_S = 600.0  # Covers a full shelter window at normal tick rate.
+_NIGHT_FALLBACK_PAUSE_REASON = "本夜已安全挖洞避险，暂缓建造出生点避难所"
 _TERRAIN_PAUSE_DIST = 24
 _TERRAIN_PAUSE_REASON = "此区域未找到可用避难所地基，暂缓重扫"
 _SITE_SEARCH_FAILED = "多个避难所地基不可达或无法试放"
@@ -164,6 +166,16 @@ def _pause_site_search(state: "State", scope: tuple, departure: Point3, failed_s
         default=math.inf,
     )
     state._shelter_site_search_pause = _SiteSearchPause(scope, departure, min(now + _SITE_SEARCH_PAUSE_S, expires_at))
+
+
+def _night_fallback_paused(state: "State", st: Mapping[str, Any]) -> bool:
+    pause = getattr(state, "_shelter_night_fallback_pause", None)
+    if pause is None or pause[0] != _shelter_scope(state, st):
+        return False
+    if monotonic() < pause[1] and is_night_shelter_window(st):
+        return True
+    state._shelter_night_fallback_pause = None
+    return False
 
 
 def _trial_site_blocked(failed_sites: list[_SiteFailure], excluded: set[Cell]) -> EnvBlocked | None:
@@ -1146,6 +1158,8 @@ class BuildSpawnShelter(Skill):
         if dim in ("the_nether", "nether") and stock < _MIN_BUNKER_COBBLE:
             return f"防爆建材不足（需至少 {_MIN_BUNKER_COBBLE} 块）"
         if dim == "overworld":
+            if _night_fallback_paused(state, st):
+                return _NIGHT_FALLBACK_PAUSE_REASON
             pos = st.get("pos")
             if isinstance(pos, Sequence) and len(pos) >= 2:
                 try:
@@ -1203,6 +1217,8 @@ class BuildSpawnShelter(Skill):
             raise
 
     def _run_tier1(self, ex, state, memo, dim, scope, st, check):
+        if _night_fallback_paused(state, st):
+            raise Replan(_NIGHT_FALLBACK_PAUSE_REASON)
         if shelter_resume_paused(state, observe=True):
             raise _resume_blocked("接近条件未变")
         state._spawn_shelter_pause = None
@@ -1277,6 +1293,8 @@ class BuildSpawnShelter(Skill):
                         check(current)
                         if (yield from dig_in_shelter_fallback(ex, state, max_wait_s=0)):
                             _pause_site_search(state, scope, departure, failed_sites)
+                            state._shelter_night_fallback_pause = (scope, monotonic() + _NIGHT_FALLBACK_PAUSE_S)
+                            card_hit("C-1319", "挖洞避险成功，同世界夜间即使换区也不重派出生点避难所")
                             card_hit("C-891", "临时避险后不等待天亮，挂起同区域选址并交回调度")
                             # Record the safety outcome without marking the permanent build as complete.
                             yield rec("shelter_dig_in_fallback", {"completed_safely": True})

@@ -1631,7 +1631,7 @@ class MineDiamond(Skill):
             return
         prospect_epoch = ex._preempt_epoch
         approached_shaft_tip = None
-        rewalked_upper_tread = False
+        rewalked_diamond_tread = False
         shallow_stalls = _SHALLOW_STALLS.get(vc) if vc is not None else None
 
         def shallow_chunk_cooling(entry):
@@ -1822,10 +1822,10 @@ class MineDiamond(Skill):
                         here = _cell(start["pos"])
                         if existing_shaft is not None and here != start_cell and here == _cell(existing_shaft["lowest_pos"]):
                             approached_shaft_tip = here
-                        elif (0 < here[1] <= _DIAMOND_MAX_GEN_Y and here[1] < start_cell[1]
+                        elif (_PARTIAL_BRANCH_Y < here[1] <= _DIAMOND_MAX_GEN_Y and here[1] < start_cell[1]
                               and here in primary_route):
                             # Navigation may settle on a verified tread just before an obstructed anchor.
-                            rewalked_upper_tread = True
+                            rewalked_diamond_tread = True
                         resume_shallow = (not night_work and existing_shaft is not None and here[1] > _MIN_Y
                                           and here == _cell(existing_shaft["lowest_pos"]))
                         if resume_shallow or (here[1] <= _MIN_Y and here in shaft_anchors):
@@ -1867,7 +1867,7 @@ class MineDiamond(Skill):
         branches_done = 0
         branch_level = branch_heading = None
         tried_upper_fishbone = False
-        blocked_upper_tip = None
+        blocked_diamond_tip = None
         branched = False
         marked_group = 0
         mark_extended_branch = False
@@ -3545,7 +3545,7 @@ class MineDiamond(Skill):
                             if (yield from prospect_branch(origin, partial_recovery=False)):
                                 continue
                             if descent_reasons and shelter is None:
-                                blocked_upper_tip = origin
+                                blocked_diamond_tip = origin
                         elif deferred_branch and shelter is None:
                             if origin[1] > _PARTIAL_BRANCH_Y:
                                 card_hit("C-841", f"Y={origin[1]} 绕洞和分叉不可用，浅于 {_PARTIAL_BRANCH_Y} 不开鱼骨")
@@ -3574,6 +3574,10 @@ class MineDiamond(Skill):
                         if (descent_reasons and not stop_descent and shelter is None
                                 and 0 < origin[1] <= _DIAMOND_MAX_GEN_Y and not tried_upper_fishbone):
                             card_hit("C-1235", "正 Y 钻石层下阶受阻，不按浅井保留重试")
+                        if (descent_reasons and not stop_descent and shelter is None
+                                and _PARTIAL_BRANCH_Y < origin[1] <= 0):
+                            # A rewalk adds no stairs; this band can stall without entering deferred_branch.
+                            blocked_diamond_tip = origin
                         continue
                     if step is False:
                         continue  # A fresh scan found a new reachable diamond face during the cut.
@@ -3695,13 +3699,16 @@ class MineDiamond(Skill):
 
         collected = state.count("diamond")
         # The terminal foothold can be past the recorded tip after a dry bypass fails to descend.
-        upper_entry_cooled = (
-            primary_entry is not None and same_prospect() and descent_stopped and collected == initial
-            and (approached_shaft_tip is not None or rewalked_upper_tread) and blocked_upper_tip == origin == path[-1]
+        diamond_entry_cooled = (
+            primary_entry is not None and not deep_spine and same_prospect() and descent_stopped
+            and collected == initial and (approached_shaft_tip is not None or rewalked_diamond_tread)
+            and blocked_diamond_tip == origin == path[-1]
         )
-        if upper_entry_cooled:
+        if diamond_entry_cooled:
             cool_shaft_entry(state, primary_entry, dimension="overworld", ttl_s=300.0)
-            if rewalked_upper_tread:
+            if origin[1] <= 0:
+                card_hit("C-1326", f"复走主井在 Y={origin[1]} 无安全延伸，冷却井口 300 秒")
+            elif rewalked_diamond_tread:
                 card_hit("C-1302", f"复走主井停在 Y={origin[1]} 的旧阶，下阶、绕洞与鱼骨均受阻，冷却井口")
             else:
                 card_hit("C-1269", f"复走主井末端后在 Y={origin[1]} 下阶、绕洞与鱼骨均受阻，冷却井口 300 秒")
@@ -3710,7 +3717,9 @@ class MineDiamond(Skill):
         descent_evidence = ("；下探否决 " + ", ".join(f"{d}={why}" for d, why in descent_reasons.items())
                             if descent_reasons else "")
         wait_for_retry = shallow_stopped and not shallow_entry_cooled
-        if upper_entry_cooled:
+        if diamond_entry_cooled and origin[1] <= 0:
+            next_step = "钻石层下阶与绕洞分叉未能延伸，井口已冷却，请换区块另开干燥井道"
+        elif diamond_entry_cooled:
             next_step = "正 Y 钻石层下阶、绕洞与鱼骨均受阻，井口已冷却，请换区块另开干燥井道"
         elif shallow_entry_cooled:
             next_step = "浅层下探受阻，井口已冷却，请换区块另开干燥井道"

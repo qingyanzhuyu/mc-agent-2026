@@ -218,6 +218,28 @@ class LLMTokenCollectionTests(unittest.TestCase):
             self.assertEqual(llm_cap.stats["endpoint_opened"], 0)  # 本地预算上限不怪远端端点
             sleep_mock.assert_not_called()
 
+    def test_match_budget_survives_client_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "llm-tokens"
+            with patch.dict(os.environ, {"LLM_TOKEN_BUDGET": "600", "LLM_TOKEN_USAGE_FILE": str(ledger)}):
+                calls = []
+
+                def poster(*_args):
+                    calls.append(None)
+                    return _reply_with_usage("ok", 300, 50)
+
+                def start():
+                    return LLMClient(key="k", fast_proxy="", poster=poster, log=None)
+
+                start().chat([])
+                resumed = start()
+                resumed.chat([])
+                self.assertEqual(resumed.health()["total_tokens"], 350)
+                with self.assertRaises(LLMError) as error:
+                    start().chat([])
+                self.assertEqual(error.exception.kind, "budget_exceeded")
+                self.assertEqual(len(calls), 2)
+
     def test_pipeline_observer_timeline_curve_summary_and_price_toggle(self):
         with tempfile.TemporaryDirectory() as tmp:
             world = GridWorld(blocks={(2, 64, 0): "oak_log"})

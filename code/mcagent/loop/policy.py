@@ -182,8 +182,9 @@ from .goals import (
 from .mine_cooldown import MINE_RETRY_WAKE, MineRetry, earlier_mine_retry, in_mine_retry_location
 from .night_mine_work import mine_supply_candidates
 from .night_prep import (
-    FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_prep,
-    choose_food_scout, choose_food_survey, choose_hungry_pit_handoff, critical_food_shortage, day_food_handoff_due,
+    FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_dawn_departure_scout,
+    choose_day_food, choose_food_prep, choose_food_scout, choose_food_survey, choose_hungry_pit_handoff,
+    critical_food_shortage, day_food_handoff_due,
     daytime_food_shortage, food_sensitive_departure, try_relocation_skill,
 )
 from .objective_opportunities import (
@@ -2223,6 +2224,8 @@ class RulePlanner:
         return None
 
     def _choose_brake_response(self, state: State, *, pick_only: bool = False) -> Optional[PlanDecision]:
+        if not pick_only and (scout := choose_dawn_departure_scout(self, state)) is not None:
+            return scout
         while (response := brake_ledger.take_response(state, now=self._clock(), pick_only=pick_only)) is not None:
             if response.remedy is not None:
                 name, args = response.remedy
@@ -2411,6 +2414,13 @@ class RulePlanner:
             if state.st.get("submerged"):
                 card_hit("C-852", "已核验海面净空与氧量，波浪下沉不抢占上浮")
             return PlanDecision(None, "idle", "开阔水域无可达干岸，浮面等待复查", safety_escape=True)
+        if intent == "flee" and not (physical_hazard or hostile_isolated or relog_reason):
+            from ..skills.combat_eval import equipped_counterattack
+
+            if (self.registry.get("emergency_escape") is EmergencyEscape
+                    and (counter := equipped_counterattack(self.station_client, state)) is not None
+                    and (esc := self._build_emergency_escape("fight", state)) is not None):
+                return PlanDecision(esc, "rule", counter.reason, safety_escape=True)
         if (intent == "flee" and relog_reason is None and not physical_hazard and not hostile_isolated
                 and self.registry.get(GatherString.name) is GatherString
                 and skill_choice.meets_verification(GatherString, self.min_verified)
@@ -2658,6 +2668,18 @@ class RulePlanner:
         elif isinstance(inst, SleepInBed):
             inst.ready_materials_only = self.first_iron_rush(state)
 
+    def _camp_shelter_resume_only(
+        self, state: State, camp: Mapping | None, *, has_bed: bool | None = None, night: bool = False,
+    ) -> bool:
+        return (
+            camp is not None and int(camp.get("shelter_tier", 0)) >= 0
+            and (state.count("shield") > 0 or _armor_points_of(state) >= 6
+                 or any(state.count(piece) for piece in IRON_ARMOR))
+            and ("minecraft:adventure/sleep_in_bed" in self.completed_advancements
+                 or (night and state.is_in_sealed_shelter())
+                 or (has_existing_bed(state) if has_bed is None else has_bed))
+        )
+
     def _try_make(
         self, name: str, args: Optional[dict], state: State, *, ignore_cooldown: bool = False,
         brake_remedy: bool = False,
@@ -2687,7 +2709,7 @@ class RulePlanner:
                 return None
         if self.brake_blocks(name, state):
             if on_blocked is not None:
-                on_blocked("brake", "同地同因区域禁用")
+                on_blocked("brake", "同因连撞退避")
             return None
         inst = cls(**(args or {}))
         block = None if ignore_environment else self.environment_block(inst.cooldown_key(state))
@@ -2704,6 +2726,16 @@ class RulePlanner:
         elif _night_open_mine_blocked(inst, state):
             reason = "night_open_mine"
         else:
+            # 夜间驻留超时也走 _try_make，不能绕过营地新建限制。
+            if (isinstance(inst, BuildSpawnShelter) and is_night_shelter_window(state.st)
+                    and self._camp_shelter_resume_only(state, memo_for(state).get_camp(), night=True)):
+                if not near_complete_shelter_ready(state):
+                    card_hit("C-1319", "营地、防具与床或避险洞齐备，夜间跳过新建 5×5 避难所")
+                    if on_blocked is not None:
+                        on_blocked("blocked", "夜间营地仅续建近完工避难所")
+                    return None
+                inst.near_complete_only = True
+                card_hit("C-1319", "夜间仅允许续建近完工避难所，不得另选地基")
             self.configure_dispatch(inst, state)
             return inst
         if on_blocked is not None:
@@ -2711,7 +2743,11 @@ class RulePlanner:
         return None
 
     def brake_blocks(self, name: str, state: State, *, safety_return: bool = False) -> bool:
-        if brake_ledger.area_banned(name, state, now=self._clock(), safety_return=safety_return):
+        now = self._clock()
+        if brake_ledger.skill_cooling(name, state, now=now):
+            card_hit("C-1314", f"{name} 同因冷却生效，不因换区块或短时复查重派")
+            return True
+        if brake_ledger.area_banned(name, state, now=now, safety_return=safety_return):
             card_hit("C-782", "区域禁用期内拦下同技能")
             return True
         return False
@@ -2808,7 +2844,8 @@ class RulePlanner:
         if not skill_choice.meets_verification(cls, self.min_verified):
             return None, f"技能 {name} 验证等级为 {cls.verified}，低于要求 {self.min_verified}", None
         if self.brake_blocks(name, state, safety_return=safety_return):
-            return None, f"技能 {name} 在当前区域因同因连撞暂不可用", None
+            # Do not feed a ledger brake into tactical cooldown clearing or stop-loss.
+            return None, f"技能 {name} 因同因连撞暂不可用", None
         pickaxe_prep = pickaxe_prep and issubclass(cls, CraftGear)
         local_prep = (pickaxe_prep or (stone_plus and issubclass(cls, CraftGear))) and mine_pick_prep_item(
             state, stone_plus=stone_plus,
@@ -3357,9 +3394,18 @@ class RulePlanner:
         underground = shelter is None and is_underground(state)
         # 真实近敌（含受击回执）与致命物理险情先于进食及 safe_mode 普通作业。
         hostile_isolated = flee_hostile_isolated(state, st, self.station_client) if shelter is None else False
+        respawn = state.respawn_corpse
+        respawn_recovery = None
         if shelter is None:
             urgent = _is_urgent_escape_hazard(state, read_block=read_block, hostile_isolated=hostile_isolated)
-            if (not urgent and not hostile_isolated and (not self.target_goal or self._autonomous_target)
+            if (respawn is not None and respawn[:2] == (state.death_epoch, state.world_scope()[0])
+                    and not urgent and not state.in_safe_mode
+                    and not return_pending(state) and not mine_exit_recovery_active(state)
+                    and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state))
+                    and corpse.corpse_plan.death_id == respawn[2] and not corpse.corpse_plan.delayed):
+                respawn_recovery = corpse
+            if (respawn_recovery is None and not urgent and not hostile_isolated
+                    and (not self.target_goal or self._autonomous_target)
                     and (hunt := choose_open_hunt_priority(self, state, st, night_only=True)) is not None):
                 return hunt
             urgent_escape = self._choose_safety_escape(
@@ -3396,7 +3442,7 @@ class RulePlanner:
         mine_meal_safe = not deep_mine or hostile_clear(st, DEEP_MINE_WORK_CLEARANCE)
 
         # 没有可派发的逃生技能时，也不能在残血近敌期退回进食。
-        if (mine_meal_safe and (mine or not low_night_hp or _night_recovery_allowed(state, st))
+        if (respawn_recovery is None and mine_meal_safe and (mine or not low_night_hp or _night_recovery_allowed(state, st))
                 and not eat_threat_reason(st) and (
                     food <= 14 or (hp < 18 and food < 20) or (intent_kind in ("heal", "eat") and food < 20)
                     or mine_needs_food)):
@@ -3448,18 +3494,16 @@ class RulePlanner:
                         or self._choose_mine_exit_pick_recovery(state))
             if recovery is not None:
                 return recovery
-        if (respawn := state.respawn_corpse) is not None:
+        if respawn is not None:
             state.respawn_corpse = None  # Ordinary ledger dispatch owns later retries.
-            if (respawn[:2] == (state.death_epoch, state.world_scope()[0])
-                    and not urgent and not return_pending(state) and not mine_exit_recovery_active(state)
-                    and (corpse := self._try_make("manage_camp_chest", {"mode": "recover_corpse"}, state))
-                    and corpse.corpse_plan.death_id == respawn[2] and not corpse.corpse_plan.delayed):
+            if respawn_recovery is not None:
                 if (escape := self._choose_safety_escape(
                     state, read_block=read_block, hostile_isolated=hostile_isolated,
                 )) is not None:
                     return escape
-                card_hit("C-1155", f"重生后先派失装回收#{respawn[2]}，{corpse.corpse_plan.dist:.0f}格")
-                return self._corpse_recovery_decision(state, corpse)
+                card_hit("C-1305", "安全重生后先派五分钟内的失装回收，再做普通作业")
+                card_hit("C-1155", f"重生后先派失装回收#{respawn[2]}，{respawn_recovery.corpse_plan.dist:.0f}格")
+                return self._corpse_recovery_decision(state, respawn_recovery)
         if respawn_refuge:
             defer_corpse_for_safety(state, st, "夜死重生先紧急避险")
             return self._choose_respawn_refuge(state)
@@ -4073,7 +4117,7 @@ class RulePlanner:
 
         has_existing_or_held_bed = dim == "overworld" and has_existing_bed(state)
 
-        # 6.6 白天优先炼铁；黄昏无床时允许提前建避难所，已入夜维持原策略。
+        # 6.6 白天优先炼铁；黄昏无床时可提前建，条件齐备的营地昼夜都只续建近完工原址。
         shelter_tier = int(camp.get("shelter_tier", 0)) if isinstance(camp, Mapping) else 0
         daytime_build = day is True and not night
         yielding = daytime_build and self._day_shelter.active(state, self.completed_advancements)
@@ -4106,12 +4150,8 @@ class RulePlanner:
             if iron_rush:
                 card_hit("C-372", "首镐前推迟 5x5 避难所，保留夜间挖洞")
             else:
-                resume_only = (
-                    daytime_build and camp is not None and shelter_tier >= 0
-                    and (has_existing_or_held_bed
-                         or "minecraft:adventure/sleep_in_bed" in self.completed_advancements)
-                    and (state.count("shield") > 0 or _armor_points_of(state) >= 6
-                         or any(state.count(piece) for piece in IRON_ARMOR))
+                resume_only = daytime_build and self._camp_shelter_resume_only(
+                    state, camp, has_bed=has_existing_or_held_bed,
                 )
                 if resume_only and not resume_ready:
                     card_hit("C-881", "营地、床和防具齐备，白天跳过新建 5×5 避难所")
@@ -6389,7 +6429,8 @@ class CampaignPlanner:
         self.rules.refresh_environment_blocks(state)
         st = state.snapshot()
         refuge = shelter_at_stance(state, st)
-        if night_respawn_eligible(state) or (refuge is not None and refuge.get("kind") == BURY_MODE):
+        if (state.respawn_corpse is not None or night_respawn_eligible(state)
+                or (refuge is not None and refuge.get("kind") == BURY_MODE)):
             if (survival := self.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
                 self._last_selected_goal_id = self.rules._last_selected_goal_id = None
                 return survival
@@ -6412,7 +6453,7 @@ class CampaignPlanner:
             self._last_selected_goal_id = self.rules._last_selected_goal_id = None
             return brake
         if self.rules.brake_blocks(self.focus_skill, state):
-            return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 在当前区域因连撞暂不可用")
+            return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 因同因连撞暂不可用")
         cls = self.registry.get(self.focus_skill)
         if cls is not None and not skill_choice.meets_verification(cls, self.min_verified):
             return PlanDecision(None, "idle", f"focus 技能 {self.focus_skill} 需要 verified={self.min_verified}，当前为 {cls.verified}")

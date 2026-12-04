@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from itertools import chain
+from itertools import chain, islice
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
@@ -25,6 +25,7 @@ from .landmark_nav import (
 )
 from .lava_expedition import bypass_memo_lava_edge, can_depart_for_memo_lava, expedition_cooling, visit_memo_lava
 from .lava_mine_route import LavaTreadBlocked, walk_recorded_lava_route
+from .lava_source_trace import trace_lava_source
 from .lava_tunnel import LAVA_SCAN_RADIUS, LavaTunnel, LavaTunnelMiss, lava_tunnel_range, lava_underground, underground_lava_sources
 from .mine_return import ensure_crafting_table_ready
 from .mining_terrain import has_mining_view, mining_block, mining_name, section_mining_blocks
@@ -36,6 +37,7 @@ from .nether_site import (
     portal_igniter,
 )
 from .observations import observe_block
+from .ore_ledger import verify_or_deplete_memo_ore
 from .reach import settle_dry_landing
 from .recipes import RECIPES, craft_recipe
 from .ruined_portal import ruined_portal_site, visit_ruined_portal
@@ -59,6 +61,9 @@ _PICKS = PICKAXE_ORDER[:2]
 _LAVA_RADIUS = 32
 _LAVA_LIMIT = 48
 _OBSIDIAN_RADIUS = 24
+_MEMO_OBSIDIAN_RADIUS = 192
+_MEMO_OBSIDIAN_HEIGHT = 16
+_LOCAL_OBSIDIAN_ROUTE = 12
 _WATER_PREP_RADIUS = 12
 _WATER_PREP_COOLDOWN_S = 90.0
 
@@ -77,6 +82,11 @@ def _durable_pick(state):
     return None
 
 
+def _surface_memo_obsidian_in_range(status, pos):
+    return (abs(_pos(status)[1] - pos[1]) <= _MEMO_OBSIDIAN_HEIGHT
+            and _near(status, pos, radius=_MEMO_OBSIDIAN_RADIUS))
+
+
 def obsidian_water_prep_needed(state):
     st = state.st
     if (_dimension(st) != "overworld" or not st.get("pos")
@@ -87,8 +97,10 @@ def obsidian_water_prep_needed(state):
     if not (state.count("bucket") or state.count("iron_ingot") >= RECIPES["bucket"].ingredients[0][1]
             or memo.query("lava_source", dimension="overworld")):
         return False
-    return not any(entry.block == OBSIDIAN and _near(st, entry.pos, radius=_OBSIDIAN_RADIUS)
-                   for entry in memo.query(OBSIDIAN))
+    return not any(entry.block == OBSIDIAN and (
+        _near(st, entry.pos, radius=_OBSIDIAN_RADIUS)
+        or _surface_memo_obsidian_in_range(st, entry.pos)
+    ) for entry in memo.query(OBSIDIAN, dimension="overworld"))
 
 
 def _stance_cells(pos):
@@ -1118,7 +1130,13 @@ def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None
     if remembered is None:
         found = scan_blocks(ex, state, "lava", radius=_LAVA_RADIUS, limit=_LAVA_LIMIT,
                             properties={"level": "0"}, verify=False)
-        positions = (tuple(block["pos"]) for block in found["blocks"])
+        positions = dict.fromkeys(tuple(block["pos"]) for block in found["blocks"])
+        memo = memo_for(state)
+        leads = (p for p in memo.lava_candidates(origin=state.st)
+                 if p not in positions and p[1] >= SURFACE_LAVA_MIN_Y and _near(state.st, p, radius=_LAVA_RADIUS))
+        for lead in islice(leads, 4):
+            if (source := trace_lava_source(ex, state, lead)) is not None:
+                positions[source] = None
     else:
         positions = remembered
     positions = [pos for pos in positions if pos[1] >= SURFACE_LAVA_MIN_Y]
@@ -1228,13 +1246,16 @@ def _cast_obsidian(ex, state, goal_qty, sweep, *, remembered=None, failures=None
             yield from _return_to_cast_level(ex, state, _cell(_pos(status))[1])
 
 
-def _mine_nearby_obsidian(ex, state, goal_qty, dimension, *, underground=False):
-    found = scan_blocks(ex, state, OBSIDIAN, radius=_OBSIDIAN_RADIUS, limit=16)
-    if _durable_pick(state) is None:
-        raise Replan("容器未补足黑曜石，采掘需要有可见剩余耐久的钻石镐或下界合金镐")
+def _mine_obsidian_cells(ex, state, goal_qty, dimension, cells, *, underground, remembered=False):
+    memo = memo_for(state)
     cooled = False
-    for block in found["blocks"]:
-        pos = tuple(block["pos"])
+    for pos in cells:
+        if not _durable_pick(state):
+            raise Replan("容器未补足黑曜石，采掘需要有可见剩余耐久的钻石镐或下界合金镐")
+        if remembered and not verify_or_deplete_memo_ore(
+            ex, state, pos, expected_names=(OBSIDIAN,), category=OBSIDIAN, dimension=dimension,
+        ):
+            continue
         condition = _ore_environment(ex, pos)
         if condition == "unsafe" or condition == "lava" and cooled:
             continue
@@ -1244,25 +1265,98 @@ def _mine_nearby_obsidian(ex, state, goal_qty, dimension, *, underground=False):
         if underground and (_dimension(status) != dimension or not _work_standing(ex, status, force=True)):
             return
         route = _work_route(ex, status, pos)
+        steps = False
+        if remembered and (route is None or not route and not _line_clear(ex, status, pos, wet=not underground)):
+            route = _memo_obsidian_route(ex, status, pos, wet=not underground)
+            steps = True
         if route is None:
             continue
-        yield from _walk(ex, state, route, dimension)
+        yield from _walk(ex, state, route, dimension, allow_steps=steps)
         if not _at_work_site(ex, state, dimension, pos, wet=not underground):
             continue
         condition = _ore_environment(ex, pos)
-        if underground:
-            if condition == "dry":
-                yield from _dig_obsidian(ex, state, pos, dimension, dry=True)
-                if state.count(OBSIDIAN) >= goal_qty:
-                    return
-            continue
-        if condition == "lava" and not cooled:
+        if condition == "lava" and not cooled and not underground:
             cooled = True
             if not (yield from _cool_ore(ex, state, pos, dimension)):
                 continue
-        elif condition not in {"dry", "wet"}:
+        elif condition not in (("dry",) if underground else ("dry", "wet")):
             continue
-        yield from _dig_obsidian(ex, state, pos, dimension)
+        if remembered:
+            card_hit("C-1314", "台账黑曜石已实读并核验采面与干燥站位，直接开挖")
+        if (yield from _dig_obsidian(ex, state, pos, dimension, dry=underground)) and remembered:
+            memo.mark_depleted(pos, category=OBSIDIAN, dimension=dimension)
+        if state.count(OBSIDIAN) >= goal_qty:
+            return
+
+
+def _obsidian_stands(ex, status, target, *, wet):
+    stands = ((a, y + dy, b)
+              for a, y, b in _neighbors(target) for dy in (0, 1, -1, 2, -2))
+    return [p for p in sorted(stands, key=lambda p: eye_to_block_dist(status, p))
+            if _near(_center(p), target, radius=3.75)
+            and _standable(ex, p, None)
+            and _line_clear(ex, {**status, "pos": _center(p)}, target, wet=wet)]
+
+
+def _memo_obsidian_route(ex, status, target, *, wet):
+    from .nether_cast import dry_bank_routes
+
+    start = _cell(_pos(status))
+    stands = _obsidian_stands(ex, status, target, wet=wet)
+    if not stands:
+        return None
+    found = next(dry_bank_routes(ex, start, stands, min_y=min(start[1], target[1] - 2),
+                                 max_y=max(start[1], target[1] + 2), max_steps=_LOCAL_OBSIDIAN_ROUTE,
+                                 reserved={target, _above(target)}), None)
+    return found[1] if found is not None else None
+
+
+def _mine_nearby_obsidian(ex, state, goal_qty, dimension, *, underground=False, excluded=()):
+    found = scan_blocks(ex, state, OBSIDIAN, radius=_OBSIDIAN_RADIUS, limit=16)
+    if not _durable_pick(state):
+        raise Replan("容器未补足黑曜石，采掘需要有可见剩余耐久的钻石镐或下界合金镐")
+    yield from _mine_obsidian_cells(ex, state, goal_qty, dimension, (
+        pos for block in found["blocks"] if (pos := tuple(block["pos"])) not in excluded
+    ), underground=underground)
+
+
+def _visit_memo_obsidian(ex, state, cells, goal_qty):
+    memo = memo_for(state)
+    scope, epoch, hp, hurt = state.world_scope(), ex._preempt_epoch, state.hp, state.last_hurt_at
+
+    def check(status):
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch or status.get("health", 20) < hp
+                or state.last_hurt_at > hurt or state.safety_intent or not _grounded_status(status)):
+            raise Replan("前往台账黑曜石途中未保持干燥落地或被打断")
+
+    trips_left = _MAX_ANCHOR_CLUSTERS
+
+    for pos in cells:
+        status = state.refresh_status(ex.client, max_age_s=0)
+        if not _durable_pick(state) or _obsidian_underground(ex, state):
+            return
+        if not _surface_memo_obsidian_in_range(status, pos):
+            continue
+        if not _near(status, pos, radius=_LOCAL_OBSIDIAN_ROUTE):
+            if not trips_left:
+                continue
+            trips_left -= 1
+
+            def final_stands(cur):
+                if abs(cur[1] - pos[1]) > 6:
+                    return []  # Follow the surface grade instead of a final hop across a cliff.
+                return _obsidian_stands(ex, {**status, "pos": cur}, pos, wet=True)
+
+            try:
+                yield from walk_to_landmark_anchor(
+                    ex, state, status, pos, label=OBSIDIAN, surface=True, follow_surface_grade=True,
+                    final_stands=final_stands, check_status=check, cool_on_failure=False,
+                )
+            except (LandmarkRouteBlocked, NavRouteBlocked):
+                memo.mark_unreachable(pos, category=OBSIDIAN, block=OBSIDIAN, reason="route_blocked")
+                continue
+        yield from _mine_obsidian_cells(ex, state, goal_qty, "overworld", (pos,),
+                                        underground=False, remembered=True)
         if state.count(OBSIDIAN) >= goal_qty:
             return
 
@@ -1324,15 +1418,33 @@ def _harvest_ruined_portal(ex, state, goal_qty):
 
 def _harvest_obsidian(ex, state, goal_qty, dimension):
     underground = _obsidian_underground(ex, state)
-    yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension, underground=underground)
+    memo = memo_for(state)
+    local, distant = [], []
+    if _durable_pick(state):
+        for entry in memo.query(OBSIDIAN, dimension=dimension, origin=_pos(state.st)):
+            if entry.block != OBSIDIAN:
+                continue
+            if _near(state.st, entry.pos, radius=_LOCAL_OBSIDIAN_ROUTE):
+                local.append(entry.pos)
+            elif not underground and dimension == "overworld" and _surface_memo_obsidian_in_range(state.st, entry.pos):
+                distant.append(entry.pos)
+    local = dict.fromkeys(local[:16])
+    yield from _mine_obsidian_cells(ex, state, goal_qty, dimension, local,
+                                    underground=underground, remembered=True)
     if state.count(OBSIDIAN) >= goal_qty:
         return
-    searched = f"{_OBSIDIAN_RADIUS} 格内最多 16 个露面矿点，8 格内最多 3 个容器"
+    yield from _mine_nearby_obsidian(ex, state, goal_qty, dimension, underground=underground, excluded=local)
+    if state.count(OBSIDIAN) >= goal_qty:
+        return
+    if distant:
+        yield from _visit_memo_obsidian(ex, state, distant[:16], goal_qty)
+        if state.count(OBSIDIAN) >= goal_qty:
+            return
+    searched = f"{_OBSIDIAN_RADIUS} 格露面矿点、同维度黑曜石台账，8 格内最多 3 个容器"
     if dimension == "overworld":
         sweep = GravelSweep(for_obsidian=True)
         tried = set()
         surface_failures = set()
-        memo = memo_for(state)
         missed_surface_banks = []
         for pool in memo.lava_pools(dimension=dimension, origin=state.st)[:4]:
             if pool.stance is None:
@@ -1366,6 +1478,8 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
             yield from _cast_underground_obsidian(ex, state, goal_qty, sweep, tried=tried)
         else:
             yield from _cast_obsidian(ex, state, goal_qty, sweep, failures=surface_failures)
+            if state.count(OBSIDIAN) < goal_qty:
+                yield from _cast_carried_obsidian(ex, state, goal_qty)
         if state.count(OBSIDIAN) >= goal_qty:
             return
 
@@ -1404,6 +1518,8 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
                     yield from _cast_underground_obsidian(ex, state, goal_qty, sweep, tried=tried)
                 else:
                     yield from _cast_obsidian(ex, state, goal_qty, sweep, failures=surface_failures)
+                    if state.count(OBSIDIAN) < goal_qty:
+                        yield from _cast_carried_obsidian(ex, state, goal_qty)
             if state.count(OBSIDIAN) >= goal_qty:
                 return
         for sources, source in missed_surface_banks:
@@ -1421,6 +1537,19 @@ def _harvest_obsidian(ex, state, goal_qty, dimension):
                      missing_predicate="safe_obsidian_source",
                      searched_volume=searched,
                      wake_on="chunk_moved")
+
+
+def _cast_carried_obsidian(ex, state, goal_qty):
+    if not state.count("cobblestone"):
+        return
+    if state.count("lava_bucket") or any(
+        _near(state.st, p, radius=12) for p in memo_for(state).lava_candidates(origin=state.st)
+    ):
+        from .nether_obsidian_cast import cast_obsidian_in_mold
+
+        if state.count("lava_bucket") and not state.count("water_bucket"):
+            yield from _ensure_cast_kit(ex, state)
+        yield from cast_obsidian_in_mold(ex, state, goal_qty)
 
 
 _GRAVEL_RADIUS = 32

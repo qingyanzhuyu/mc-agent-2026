@@ -273,6 +273,30 @@ def _field_sites(ex, state, st, item, origin, route, *, expanded=False, repair=F
         yield fix
 
 
+def _field_fixture_candidate(ex, state, status, item, origin, route):
+    """Return the first site, whether it took expansion, and any required approach."""
+    if (site := next(_field_sites(ex, state, status, item, origin, route), None)) is not None:
+        return site, False, None
+    if state.is_in_sealed_shelter() or item not in ("chest", "crafting_table"):
+        return None
+    if (site := next(_field_sites(ex, state, status, item, origin, route, expanded=True, repair=True), None)) is not None:
+        return site, True, None
+    for path in extended_fixture_paths(ex, status):
+        approach_route = route | {p for step in path for p in (step, raised(step, 1), raised(step, -1))}
+        preview = {**status, "pos": foot_center(path[-1]), "sneaking": False}
+        site = next(_field_sites(ex, state, preview, item, origin, approach_route, expanded=True), None)
+        if site is not None:
+            return site, True, (path, approach_route)
+    return None
+
+
+def field_stash_site_available(ex, state, status):
+    """Read-only check; placement searches again after crafting or clearing a slot."""
+    return _field_fixture_candidate(
+        ex, state, status, "chest", feet_pos(status), _shelter_route(state),
+    ) is not None
+
+
 def place_field_fixture(ex, state, item, *, on_confirmed=None):
     """Prefer an in-place dry spot, then a single terrain edit or a dry approach."""
     status = require_field_work(ex, state)
@@ -282,9 +306,7 @@ def place_field_fixture(ex, state, item, *, on_confirmed=None):
         raise Replan("在室内据点服务范围内只使用预留工位，不放置野外设施")
     scope, epoch, hp, hurt_at = state.world_scope(), ex._preempt_epoch, state.hp, state.last_hurt_at
     origin = feet_pos(status)
-    sealed = state.is_in_sealed_shelter()
     route = _shelter_route(state)
-    expand = not sealed and item in ("chest", "crafting_table")
     foot = block_cell(origin)
 
     def check_stance(now):
@@ -329,33 +351,28 @@ def place_field_fixture(ex, state, item, *, on_confirmed=None):
         return cell
 
     try:
-        site = next(_field_sites(ex, state, status, item, origin, route), None)
-        if site is None and expand:
-            site = next(_field_sites(ex, state, status, item, origin, route, expanded=True, repair=True), None)
-            if site is not None and site[1] is None:
-                card_hit("C-1231", "八邻格无位置，使用原地视线内的非相邻野外箱落点")
-        if site is not None:
-            return (yield from place(site))
-        if expand:
+        candidate = _field_fixture_candidate(ex, state, status, item, origin, route)
+        if candidate is not None:
+            site, expanded, approach = candidate
+            if approach is None:
+                if expanded and site[1] is None:
+                    card_hit("C-1231", "八邻格无位置，使用原地视线内的非相邻野外箱落点")
+                return (yield from place(site))
+
+            path, approach_route = approach
+
             def checked():
                 now = state.refresh_status(ex.client, max_age_s=0)
                 check_stance(now)
                 return now
 
-            for path in extended_fixture_paths(ex, status):
-                lane = {p for step in path for p in (step, raised(step, 1), raised(step, -1))}
-                preview = {**status, "pos": foot_center(path[-1]), "sneaking": False}
-                if not (site := next(_field_sites(ex, state, preview, item, origin, route | lane,
-                                                  expanded=True), None)):
-                    continue
-                arrived = yield from move_to_fixture_stance(ex, path, checked)
-                status = checked()
-                foot = block_cell(feet_pos(status))
-                if arrived and next(_field_sites(ex, state, status, item, origin, route | lane,
-                                                only=site[0]), None) == site:
-                    card_hit("C-1231", "野外箱扩到八格，走已核验干地后放置")
-                    return (yield from place(site))
-                break  # One short approach, even if the route or site changed.
+            arrived = yield from move_to_fixture_stance(ex, path, checked)
+            status = checked()
+            foot = block_cell(feet_pos(status))
+            if arrived and next(_field_sites(ex, state, status, item, origin, approach_route,
+                                            only=site[0]), None) == site:
+                card_hit("C-1231", "野外箱扩到八格，走已核验干地后放置")
+                return (yield from place(site))
     except Replan as exc:
         code, detail = failure(exc)
         if code not in _FIXTURE_MISSES or detail.get("cause") in ("hurt", "death", "stop") or "抢占" in str(exc):

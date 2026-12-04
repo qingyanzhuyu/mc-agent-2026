@@ -20,7 +20,7 @@ from .nether_cast_pool import plan_pool_bottom, pool_bases
 from .nether_cast_wall import clear_wall_inside, wall_backing
 from .nether_mining import _obsidian_underground
 from .nether_portal_site import (
-    cool_site, plan_worksite, prepare_worksite, record_site_failure, site_cooling, worksite_candidates,
+    plan_worksite, prepare_worksite, record_site_failure, site_cooling, worksite_candidates,
 )
 from .nether_site import (
     OBSIDIAN, PORTAL, SCAFFOLDS, _above, _approach, _cell, _center, _dimension, _ground,
@@ -289,7 +289,7 @@ def _surface_cast_cover(ex, ring, missing):
     return cover
 
 
-def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
+def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False, pool_only=False):
     """Prefer a pool sill; in caves, a backed stone face replaces the temporary mold."""
     underground = _obsidian_underground(ex, state)
     scaffold = cast_scaffold(state)
@@ -311,9 +311,13 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
             sources.update(scanned)
             pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
                                         if start[1] - 3 <= base[1] <= start[1] + 1)
-    observed = scan_blocks(ex, state, OBSIDIAN, radius=12, limit=12)["blocks"]
-    ruins = tuple(_frame_candidates(tuple(row["pos"]) for row in observed))
-    frames = ruins if ruins_only else (*ruins, *pool_frames, *_new_frames(start))
+    if pool_only:
+        ruins = ()
+        frames = pool_frames
+    else:
+        observed = scan_blocks(ex, state, OBSIDIAN, radius=12, limit=12)["blocks"]
+        ruins = tuple(_frame_candidates(tuple(row["pos"]) for row in observed))
+        frames = ruins if ruins_only else (*ruins, *pool_frames, *_new_frames(start))
     for frame in dict.fromkeys(frames):
         kind = "pool" if frame in pool_frames else "ruin" if frame in ruins else "nearby"
         if site_cooling(state, kind, frame) or (kind == "nearby" and site_cooling(state, "self", frame)):
@@ -374,14 +378,14 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
             if kind == "ruin" and ruins_only:
                 card_hit("C-1249", "优先补齐已有残框，不另开门位")
             return entry.foot, stand
-    if ruins_only:
+    if ruins_only or pool_only:
         return None
     raise EnvBlocked("未确认干燥净空且可进入的铸门位置", missing_predicate="safe_portal_site",
                      searched_volume="池边源格对、最多 16 处残框及 8 处邻近新门位", wake_on="chunk_moved")
 
 
 def build_shaped_portal(ex, state, start, *, cast):
-    """Use a local camp/mine-side or surface site before rerouting to the pool."""
+    """Prepare a witnessed local face when no existing ruin or dry pool sill works."""
     if not best_pickaxe(state) or (cast and (
             not state.count("water_bucket")
             or not (state.count("lava_bucket") or state.count("bucket")))):
@@ -391,17 +395,14 @@ def build_shaped_portal(ex, state, start, *, cast):
         if site is None:
             continue
         snap = state.world_scope(), ex._preempt_epoch, state.last_hurt_at, state.hp
-        missing = tuple(p for p in frame.ring if mining_name(ex, p) != OBSIDIAN)
-        apron = site.apron[site.first]
-        if cast:
-            access = plan_cast_access(ex, state, apron, front, missing, cut=site.cut) if missing else None
-            if missing and access is None:
-                cool_site(state, "self", frame, "门面前没有可施工的阶梯和干燥退路")
-                continue
+        missing = site.missing
+        if cast and missing:
+            card_hit("C-1314", f"采用自建 4×5 铸门位：永久填补 {len(site.fill)} 格，模具峰值 {site.mold_peak} 块")
         try:
             stand = yield from prepare_worksite(ex, state, site)
             if cast and missing:
-                yield from cast_frame_cells(ex, state, frame, stand, front, site.mold_item, missing, access, shaped=True)
+                yield from cast_frame_cells(ex, state, frame, stand, front, site.mold_item, missing, site.cast_access,
+                                            shaped=True, mold_peak=site.mold_peak)
             u = min((1, 2), key=lambda col: abs(col - site.first))
             goal = site.apron[u]
             route = _approach(ex, stand, goal)

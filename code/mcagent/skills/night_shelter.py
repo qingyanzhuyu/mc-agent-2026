@@ -2718,6 +2718,29 @@ class ShelterExitBlocked(EnvBlocked):
     """No safe exit confirmed; keep the shelter and pending route."""
 
 
+class DawnDepartureBlocked(EnvBlocked):
+    """The shelter is open; offer one scout from the stance where departure failed."""
+
+    def __init__(self, error: EnvBlocked, state: State) -> None:
+        super().__init__(str(error), missing_predicate=error.missing_predicate,
+                         searched_volume=error.searched_volume, wake_on=error.wake_on,
+                         retry_after_s=error.retry_after_s)
+        self.scope = state.world_scope()
+        pos = state_snap(state).get("pos")
+        self.cell = block_cell(pos) if _move_position(pos) else None
+        self.scout_dispatched = False
+
+    def can_scout(self, state: State, st: Mapping[str, Any]) -> bool:
+        pos = st.get("pos")
+        return (not self.scout_dispatched and self.scope[0] == "overworld" and state.world_scope() == self.scope
+                and _move_position(pos) and block_cell(pos) == self.cell
+                and st.get("on_ground") is True and not st.get("jumping") and not st.get("held_controls")
+                and _dawn_reached(st) and not state.is_in_sealed_shelter()
+                and not state.safety_intent and not state.active_escape_intent and state.get_in_wall() is None
+                and not state.has_contact_fire(st)
+                and not _night_work_blocker(state, st, min_hp=0, clear_dist=None))
+
+
 class _ShelterExitPickBlocked(ShelterExitBlocked):
     def __init__(self):
         super().__init__("避难所出口缺少挖掘硬方块的镐", missing_predicate="shelter_exit_pickaxe",
@@ -6078,26 +6101,31 @@ class NightShelter(Skill):
             return
         if outcome in ("exit", "emergency", "food_exit"):
             prepare = info["dawn_exit"] if info.get("opening") else outcome in ("exit", "food_exit")
+            # Mine exits, the respawn pillar, ice boxes and offshore pads have their own arrival checks.
+            dawn_surface = (outcome == "exit" and prepare and info.get("kind") not in ("spawn_shelter", BURY_MODE)
+                            and "water_box_footings" not in info["exit_plan"]
+                            and not info["exit_plan"].get("ice_box")
+                            and info["entrance"][1] > DEEP_MINE_WORK_MAX_Y)
             try:
                 yield from self._exit_shelter(ex, state, info, prepare=prepare)
             except ShelterExitBlocked:
                 # No exit confirmed; keep the shelter record for the next verified attempt.
                 raise
-            except EnvBlocked:
+            except EnvBlocked as error:
                 # 出口已打开，解除避难优先派发，交还常规安全/脱困策略。
                 state.set_sealed_shelter(None)
+                if dawn_surface and state_dim(state) == "overworld" and _dawn_reached(state_snap(state)):
+                    raise DawnDepartureBlocked(error, state) from error
                 raise
             state.set_sealed_shelter(None)
-            # Mine exits, the respawn pillar, ice boxes and offshore pads have their own arrival checks.
-            if (outcome == "exit" and prepare and info.get("kind") not in ("spawn_shelter", BURY_MODE)
-                    and "water_box_footings" not in info["exit_plan"]
-                    and not info["exit_plan"].get("ice_box")
-                    and info["entrance"][1] > DEEP_MINE_WORK_MAX_Y
-                    and state_dim(state) == "overworld" and _dawn_reached(state_snap(state))):
+            if dawn_surface and state_dim(state) == "overworld" and _dawn_reached(state_snap(state)):
                 from .surface_departure import recover_surface_departure
 
-                if (yield from recover_surface_departure(ex, state, shelter_exit=True)):
-                    card_hit("C-1139", "破晓拆封后再脱离局部坑口，确认露天干路")
+                try:
+                    if (yield from recover_surface_departure(ex, state, shelter_exit=True)):
+                        card_hit("C-1139", "破晓拆封后再脱离局部坑口，确认露天干路")
+                except EnvBlocked as error:
+                    raise DawnDepartureBlocked(error, state) from error
             if outcome == "food_exit":
                 from .food_forage import collect_visible_drops, forage_surface_stride
 

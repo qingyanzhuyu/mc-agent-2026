@@ -10,6 +10,7 @@ from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Param, Skill, failure, rec
 from .buried_landmark import FINGERPRINTS as BURIED_FINGERPRINTS
+from .buried_landmark import blocked_access, buried_access_retry_remaining
 from .field import scan_blocks
 from .items import AIR, NAV_FAIL_CODES, PASSABLE_COVER, SOLID_SUPPORT, bare, is_clear_space, is_safe_solid_floor
 from .landmark_nav import (
@@ -1092,7 +1093,14 @@ class DiscoverStructure(Skill):
         st = state.refresh_status(ex.client, max_age_s=0)
         available = available_landmark_anchors(memo, candidates, dimension=cur_dim)
         tried_blocked_route = False
+        retry_after = None
         for target_cell in sorted(available, key=lambda cell: eye_to_block_dist(st, cell)):
+            if structure in BURIED_FINGERPRINTS and (
+                remaining := buried_access_retry_remaining(state, cur_dim, structure, target_cell)
+            ) > 0:
+                card_hit("C-1300", f"{structure} 跳过仍在地下入口退避期的锚点 {target_cell}")
+                retry_after = remaining if retry_after is None else min(retry_after, remaining)
+                continue
             if tried_blocked_route:
                 card_hit("C-414", f"结构探索改试 {structure} 备选锚点")
             try:
@@ -1110,6 +1118,8 @@ class DiscoverStructure(Skill):
             memo.record_landmark(structure, target_cell, dimension=cur_dim, meta={"visited": True})
             self._done = True
             return
+        if retry_after is not None:
+            raise blocked_access(structure, "地下结构候选入口仍在冷却", route_failed=False, delay=retry_after)
         raise LandmarkRouteBlocked(structure)
 
     def verify_done(self, state, before_counts=None) -> str:
