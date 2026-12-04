@@ -24,6 +24,7 @@ from ..runtime import (
 )
 from . import nav, nav_control
 from .base import Skill, failure, rec
+from .block_table import BLOCK_TABLE
 from .camp_plan import is_protected_cell
 from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, bare, best_pickaxe, is_clear_space, is_safe_solid_floor,
@@ -6165,6 +6166,7 @@ _WALL_CUTTABLE = SOLID_SUPPORT | {"gravel", "sand", "red_sand"}
 _FALLING_ROOF = {"sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel",
                  "anvil", "chipped_anvil", "damaged_anvil", "pointed_dripstone"}
 _WALL_UNSAFE = _FLUID_OR_FIRE | {"void_air", "powder_snow"}
+_WALL_STALE_QUIET_S = 10.0
 
 
 def _wall_stance(st: dict) -> tuple[float, float, float] | None:
@@ -6174,17 +6176,17 @@ def _wall_stance(st: dict) -> tuple[float, float, float] | None:
     return _valid_vec3(st.get("pos"))
 
 
-def _wall_columns(start: Sequence[float], end: Sequence[float]) -> Iterator[tuple[int, int]]:
+def _wall_columns(start: Sequence[float], end: Sequence[float],
+                  w: float = _OBSERVED_HALF_WIDTH) -> Iterator[tuple[int, int]]:
     # Only used for a short one-column transition; a bounding rectangle safely overapproximates the sweep.
-    w = _OBSERVED_HALF_WIDTH
     for x in range(math.floor(min(start[0], end[0]) - w), math.floor(max(start[0], end[0]) + w) + 1):
         for z in range(math.floor(min(start[2], end[2]) - w), math.floor(max(start[2], end[2]) + w) + 1):
             yield x, z
 
 
-def _wall_body(pos: tuple[float, float, float]) -> tuple[Cell, ...]:
+def _wall_body(pos: tuple[float, float, float], w: float = _OBSERVED_HALF_WIDTH) -> tuple[Cell, ...]:
     y = pos[1]
-    return tuple((x, h, z) for x, z in _wall_columns(pos, pos)
+    return tuple((x, h, z) for x, z in _wall_columns(pos, pos, w)
                  for h in range(math.floor(y), math.ceil(y + nav.PLAYER_HEIGHT + 0.05)))
 
 
@@ -6239,6 +6241,49 @@ def _confirm_wall_clear(ex: "Executor", state: "State", hit: "InWallHurt") -> bo
     card_hit("C-202", "确认落地净空且无新增窒息，解除锁存")
     ex.log(f"  [safety] 窒息解除: first_hurt_seq={hit.first_seq} hurt_seq={hit.seq} pos={pos}")
     return True
+
+
+def review_in_wall_retry(client, state: "State", hit: "InWallHurt") -> bool | None:
+    """True: freshly confirmed collision. False: cleared. None: wait for proof or new hurt."""
+    st = state.snapshot()
+    pos = _wall_stance(st)
+    if client is None or pos is None or st.get("on_ground") is not True:
+        return None
+    # The outer 0.05m rounding band is appropriate for authorizing a move,
+    # but an adjacent block in that band alone is not evidence of suffocation.
+    cells = _wall_body(pos, w=0.25)  # 0.3m half-width minus §3.1 rounding margin
+    try:
+        blocks = terrain_blocks(client, cells, reason="窒息重复派发前复核头脚净空",
+                                dimension=st.get("dimension"), force=True,
+                                need_props=_wet_or_snow_props, opaque=False)
+        clear = True
+        for cell in cells:
+            name = _wall_name(blocks.get(cell, {}))
+            info = BLOCK_TABLE.get(name)
+            if name in _WALL_FLOORS or name in _WALL_CUTTABLE or (
+                info is not None and info.collision == "block" and not info.dynamic_state
+            ):
+                if state.get_in_wall() is hit and _wall_stance(state.snapshot()) == pos:
+                    return True
+                return None
+            clear &= (
+                name in _COVERED_AIR or (
+                    name not in _WALL_UNSAFE and info is not None
+                    and info.collision == "empty" and not info.fluid and not info.danger
+                )
+            )
+        if not clear or not state.in_wall_health_quiet(_WALL_STALE_QUIET_S):
+            return None
+        state.refresh_status(client, max_age_s=0, force_network=True)
+        state.drain(client)
+    except ApiError as err:
+        if err.kind == FATAL:
+            raise
+        return None  # Missing position, terrain or events cannot prove clearance.
+    if state.clear_in_wall(hit, pos, quiet_hp_s=_WALL_STALE_QUIET_S):
+        card_hit("C-1148", f"伤害安静 10 秒且实测头脚非实心，清除旧窒息 seq={hit.seq}")
+        return False
+    return None
 
 
 def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell,
@@ -6335,12 +6380,14 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
     hit = state.get_in_wall()
     if hit is None:
         return False
+    state.note_in_wall_attempt(hit)
     st = _refresh_status(ex, state)
     pos = _wall_stance(st)
     current = state.get_in_wall()
     if pos is None or st.get("on_ground") is not True or current is None or current.episode != hit.episode:
         return False
     hit = current
+    state.note_in_wall_attempt(hit)
 
     def recheck():
         latest = _refresh_status(ex, state)
@@ -6371,12 +6418,14 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
         if current is None or current is hit:
             return False
         hit = current
+        state.note_in_wall_attempt(hit)
         names = wall_evidence()
         body, blocks = _wall_observe(ex, pos, names)
     if not _wall_supported(pos, blocks) or any(
         not (name := _wall_name(blocks[cell])) or name in _WALL_UNSAFE for cell in body
     ):
-        return False
+        return (state.in_wall_health_quiet(_WALL_STALE_QUIET_S)
+                and review_in_wall_retry(ex.client, state, hit) is False)
 
     footings = state.recent_dry_footings()
     if nav_control.available(ex):
@@ -6389,6 +6438,7 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
             current, latest = recheck()
             if current is None or (keys["sneak"] is False and (latest.get("speed") or 0) > 0.8):
                 return False
+            state.note_in_wall_attempt(current)
             if target in footings:
                 reason = "in_wall_retreat"
                 card_hit("C-195", "窒息时短控退往已观测且重新验证的干燥落脚格")
@@ -6403,11 +6453,13 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
             return _confirm_wall_clear(ex, state, current)
     target = _wall_cut(ex, state, st, pos, footings, body, blocks, names)
     if target is None:
-        return False
+        return (state.in_wall_health_quiet(_WALL_STALE_QUIET_S)
+                and review_in_wall_retry(ex.client, state, hit) is False)
     current, latest = recheck()
     if (current is None or latest.get("held") != st.get("held") or latest.get("sneaking") != st.get("sneaking")
             or not state.claim_in_wall_cut(current)):
         return False
+    state.note_in_wall_attempt(current)
     card_hit("C-195", "没有安全退路，原地仅挖一格已实证的非承重阻塞")
     card_hit("C-202", "无安全退路，仅执行一次原地窒息清障")
     yield from _exec_step(

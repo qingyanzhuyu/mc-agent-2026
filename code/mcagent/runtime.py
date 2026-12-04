@@ -286,6 +286,8 @@ class State:
         self._fire_cells: dict[tuple[str, tuple[int, int, int]], float] = {}
         self._fire_exits_tried: set[tuple[int, int, int]] = set()
         self._in_wall: InWallHurt | None = None
+        self._in_wall_attempted: InWallHurt | None = None
+        self._in_wall_damage_at = -math.inf
         self._in_wall_episode = 0
         self._in_wall_cut_used = False
         self._events_have_more = False
@@ -442,6 +444,8 @@ class State:
 
     def _reset_in_wall(self) -> None:
         self._in_wall = None
+        self._in_wall_attempted = None
+        self._in_wall_damage_at = -math.inf
         self._in_wall_cut_used = False
         self._dry_footings.clear()
         if isinstance(self.safety_intent, dict) and self.safety_intent.get("kind") == "in_wall":
@@ -485,6 +489,8 @@ class State:
         hp = st.get("health", 20)
         prev_hp = self.st.get("health", 20)
         if _move_coordinate(hp) and _move_coordinate(prev_hp) and hp < prev_hp:
+            if self._in_wall is not None:
+                self._in_wall_damage_at = time.monotonic()
             self.bump_action_epoch()
             self._wake_safety()
         session_changed = was_booted and (st.get("server"), st.get("username")) != (
@@ -626,6 +632,8 @@ class State:
                         self._wake_safety()
                 elif key == "health" and _move_coordinate(result[key]) and result[key] < (previous if _move_coordinate(previous) else 20):
                     self._wake_safety()
+                    if self._in_wall is not None:
+                        self._in_wall_damage_at = time.monotonic()
 
     def refresh_status(
         self, client: Client, max_age_s: Optional[float] = None, *,
@@ -755,6 +763,19 @@ class State:
         return self._in_wall if self.st.get("alive", True) else None
 
     @_locked
+    def note_in_wall_attempt(self, hit: InWallHurt) -> None:
+        if self._in_wall is hit:
+            self._in_wall_attempted = hit
+
+    @_locked
+    def in_wall_attempted(self, hit: InWallHurt) -> bool:
+        return self._in_wall_attempted is hit
+
+    @_locked
+    def in_wall_health_quiet(self, seconds: float) -> bool:
+        return time.monotonic() >= self._in_wall_damage_at + seconds
+
+    @_locked
     def permits_in_wall_action(self) -> bool:
         if self._in_wall is None or not self.st.get("alive", True):
             return True
@@ -779,17 +800,23 @@ class State:
         return tuple(cell for cell, at in reversed(self._dry_footings) if at >= cutoff)
 
     @_locked
-    def clear_in_wall(self, hit: InWallHurt, pos: tuple[float, float, float]) -> bool:
+    def clear_in_wall(self, hit: InWallHurt, pos: tuple[float, float, float], *, quiet_hp_s: float = 0) -> bool:
         """A fresh clearance observation cannot consume a newer hurt or a changed stance."""
         if (
             self._in_wall is not hit or self._events_have_more
             or self.events_at < hit.observed_at + _IN_WALL_QUIET_S
+            or (quiet_hp_s > 0 and (
+                min(self.events_at, self.status_at) < self._in_wall_damage_at + quiet_hp_s
+                or not _move_coordinate(self.st.get("health"))
+            ))
             or not self.st.get("ready") or not self.st.get("alive", True) or self.st.get("on_ground") is not True
             or any(self.st.get(k) for k in ("in_water", "submerged", "in_lava", "in_vehicle"))
             or tuple(self.st.get("pos") or ()) != pos
         ):
             return False
         self._in_wall = None
+        self._in_wall_attempted = None
+        self._in_wall_damage_at = -math.inf
         self._in_wall_cut_used = False
         if _is_in_wall(self.last_hurt_info.get("source")):
             self.last_hurt_at = 0.0
@@ -996,6 +1023,9 @@ class State:
                     self._reset_in_wall()
                 elif etype == "hurt" and was_booted:
                     self.bump_action_epoch()
+                    if (self._in_wall is not None and seq is not None and seq > previous_seq
+                            and observed_scope == (self.world_scope(), self.connection_epoch)):
+                        self._in_wall_damage_at = now_mono
                     self.last_hurt_at = now_mono
                     self.last_hurt_seq = seq
                     self._wake_safety()
@@ -1038,6 +1068,7 @@ class State:
                             card_hit("C-202", "同会话首个窒息事件抢占普通动作")
                         first_seq = prior.first_seq if prior is not None else seq
                         self._in_wall = InWallHurt(seq, first_seq, now_mono, self._in_wall_episode)
+                        self._in_wall_damage_at = now_mono
                 elif etype in ("vehicle", "server_confirmed"):
                     self.bump_action_epoch()
                 elif etype == "death_loop":

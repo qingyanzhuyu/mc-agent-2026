@@ -40,7 +40,7 @@ from ..skills.diamond import (
 from ..skills.expedition import VILLAGE_HANDOFF, OverworldExpedition, village_lead
 from ..skills.escape import (
     CoveredWaterRetreat, covered_water_recovery_pending, open_water_shore_available, open_water_surface_cooling,
-    passive_douse_deferred, shore_flee_deferred,
+    passive_douse_deferred, review_in_wall_retry, shore_flee_deferred,
 )
 from ..skills.field import SOLID_SURFACE_STANCE
 from ..skills.furnace_lease import FurnaceLease, best_fuel_for
@@ -2250,7 +2250,15 @@ class RulePlanner:
         if extracted is None:
             return _wait_for_physical_escape("等待复核水或岩浆险情") if physical_hazard else None
         intent, why = extracted
-        if state.get_in_wall() is not None:
+        if (hit := state.get_in_wall()) is not None:
+            if intent == "in_wall" and state.in_wall_attempted(hit):
+                retry = review_in_wall_retry(self.station_client, state, hit)
+                if retry is False:
+                    return None
+                if retry is None:
+                    card_hit("C-1148", f"不按已处理的窒息 seq={hit.seq} 重派，等待新伤害或净空复核")
+                    return PlanDecision(None, "idle", "窒息未解除，等待新伤害或净空复核", safety_escape=True)
+                why = "脚或头格实测仍有实心阻挡"
             esc = self._build_emergency_escape(intent, state, confirmed=True)
             if esc is None or esc.is_cooling(state):
                 if physical_hazard:
@@ -3079,8 +3087,8 @@ class RulePlanner:
         if shelter is None:
             if (entry := self._choose_unsettled_shelter(state, st, read_block=read_block)) is not None:
                 return entry
-        if state.get_in_wall() is not None:
-            return self._choose_safety_escape(state)
+        if state.get_in_wall() is not None and (escape := self._choose_safety_escape(state)) is not None:
+            return escape
         if state.has_contact_fire(st):
             card_hit("C-227", "接触火焰期间拦截补粮补木等常规派发")
             return self._choose_safety_escape(state) or PlanDecision(None, "idle", "等待确认已脱离火格")
@@ -6119,7 +6127,10 @@ class CampaignPlanner:
 
     def _select_skill(self, state: State, recent_failures: list[str]) -> PlanDecision:
         if state.get_in_wall() is not None:
-            return self.rules.choose_urgent_survival_or_safe_mode(state) or PlanDecision(None, "idle", "复核窒息状态")
+            if (escape := self.rules.choose_urgent_survival_or_safe_mode(state)) is not None:
+                return escape
+            if state.get_in_wall() is not None:
+                return PlanDecision(None, "idle", "复核窒息状态", safety_escape=True)
         if state.has_contact_fire() or mine_exit_recovery_active(state):
             self._last_selected_goal_id = self.rules._last_selected_goal_id = None
             recovery = self.rules.choose_urgent_survival_or_safe_mode(state)
