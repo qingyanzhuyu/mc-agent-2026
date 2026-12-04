@@ -3809,7 +3809,11 @@ class SmeltIron(Skill):
                 else:
                     needs_approach = 3.0 < math.dist(start, anchor) <= 64.0
                 if needs_approach:
-                    approach_entry = entry_pos
+                    if (start_y < entry_pos[1] and is_in_known_mine(state, cur0, require_record=True)
+                            and start not in shaft_waypoints(state, existing_shaft, target_y=SHALLOW_IRON_Y)):
+                        card_hit("C-1013", "已在走过的井下支梯，跳过需先上行到井口的复走路线")
+                    else:
+                        approach_entry = entry_pos
         elif not anchored_lease and not resume_route and camp is not None and camp.get("mine_entry") is not None:
             me = tuple(camp["mine_entry"])
             me_chunk = (int(me[0]) // 16, int(me[2]) // 16)

@@ -791,6 +791,31 @@ class IronMineResumeTests(unittest.TestCase):
         self.assertEqual(steps, [])
         self.assertFalse(any(op == "move_to" for op, _ in world.calls))
 
+    def test_prospect_continues_from_walked_branch_instead_of_climbing_to_main_entrance(self):
+        main = [(x, 40 - x, 0) for x in range(15)]
+        branch = main[:6] + [(5, 35 - z, z) for z in range(1, 8)]
+        tail, landing, ore = branch[-1], (6, 27, 7), (6, 28, 8)
+        blocks = {(x, y - 1, z): "stone" for x, y, z in main + branch + [landing]}
+        blocks.update({(5, 30, 7): "stone", landing: "stone", ore: "iron_ore"})
+        world = ProspectingWorld(blocks=blocks, exposed_after={ore: landing}, items={"stone_pickaxe": 2})
+        world.st.update(pos=[tail[0] + 0.5, float(tail[1]), tail[2] + 0.5], dimension="overworld")
+        ex, state = world.session()
+        memo_for(state).set_mine_shaft(main[0], lowest_pos=main[-1], heading=(1, 0), route=main)
+        record_mine_trail(state, branch, scope=state.world_scope(), dry_descent=True, surface_entry=True)
+        move = world.move_to
+
+        def reject_uphill(*args, pos, **kwargs):
+            if block_cell(pos)[1] > tail[1]:
+                raise ApiError("path_not_found", "cannot climb back to the primary entrance")
+            return move(*args, pos=pos, **kwargs)
+
+        with patch.object(world, "move_to", side_effect=reject_uphill):
+            steps = drive(SmeltIron(count=1)._collect(ex, state), ex)
+
+        self.assertEqual([block_cell(step["pos"]) for step in steps if step["op"] == "move_to"], [landing])
+        self.assertEqual(state.count("raw_iron"), 1)
+        self.assertFalse(shaft_entry_cooling(state, main[0], dimension="overworld"))
+
     def test_failed_old_shaft_approach_reopens_at_actual_dry_landing(self):
         entry, landing, ore = (5, 64, 0), (3, 63, 0), (3, 63, 2)
         world = ProspectingWorld(blocks={(3, 62, 0): "stone", ore: "iron_ore"},
