@@ -323,16 +323,18 @@ def _note_cooling_resurface(
     return search.resurface_count, origin
 
 
-def _note_shoreless_surface(search: _OpenWaterSearch, pos: tuple[float, float, float]) -> None:
+def _note_shoreless_surface(search: _OpenWaterSearch, pos: tuple[float, float, float], *, immediate: bool) -> None:
     now = time.monotonic()
     delay = search.shoreless_delay_s
-    # A first miss expires in 30 s; a failed probe shortly after cooldown
+    # An ordinary first miss expires in 30 s; a failed probe shortly after cooldown
     # instead lengthens it. This bounds retries even over an entire soak segment.
     if (not _near_shoreless_origin(search, pos)
             or now >= search.shoreless_until + (_SHORELESS_WINDOW_S if delay else 0.0)):
         search.shoreless_origin = pos
-        search.shoreless_until = now + _SHORELESS_WINDOW_S
-        search.shoreless_delay_s = 0.0
+        search.shoreless_delay_s = _SHORELESS_COOLDOWN_S if immediate else 0.0
+        search.shoreless_until = now + (search.shoreless_delay_s or _SHORELESS_WINDOW_S)
+        if immediate:
+            card_hit("C-1033", "夜间上浮后已查无可达岸，直接进入开阔水域退避")
     elif not delay or now >= search.shoreless_until:
         delay = min(_SHORELESS_MAX_COOLDOWN_S, max(_SHORELESS_COOLDOWN_S, delay * 2))
         search.shoreless_origin = pos
@@ -1992,7 +1994,7 @@ def _board_emergency_boat(ex: "Executor", state: "State", st: dict, cache: Any, 
 def escape_water_to_shore(
     ex: "Executor", state: "State", *, max_steps: int = 10, stop_at_open_water: bool = False,
     night_surface: bool = False,
-    shore_only: bool = False,
+    shore_only: bool = False, surfaced_from_below: bool = False,
     cooling_resurface_from: tuple[float, float, float] | None = None,
 ) -> Generator[dict, None, bool]:
     """优先经可攀登干岸脱水；潜水时先上浮或走有顶水路，再考虑垫脚。"""
@@ -2000,6 +2002,7 @@ def escape_water_to_shore(
     # while still afloat. It uses the same shore/step choices, but a short swim budget.
     recovery_scope = state.world_scope() if cooling_resurface_from is not None else None
     st = _refresh_status(ex, state)
+    started_submerged = surfaced_from_below or st.get("submerged") is True
     dim = str(st.get("dimension") or "overworld")
 
     cache = voxel_cache_for(state)
@@ -2353,7 +2356,7 @@ def escape_water_to_shore(
                     if (not st.get("in_vehicle") and _breathing_at_surface(ex, st)
                             and (pos := _valid_vec3(st.get("pos"))) is not None
                             and math.dist(pos, p_cur) < 2):
-                        _note_shoreless_surface(search, pos)
+                        _note_shoreless_surface(search, pos, immediate=night_surface and started_submerged)
                         return False
                     continue  # A boat action changed the observed stance; rescan before doing anything else.
                 swim_ms = 600
@@ -6263,7 +6266,10 @@ def escape_hazard_step(
             return (yield from escape_water_to_shore(
                 ex, state, max_steps=3, stop_at_open_water=True, night_surface=night_surface, shore_only=True,
             ))
-    if intent == "surface" and state.st.get("submerged") and (yield from _surface_deep_ocean(ex, state)):
+    surfaced_from_below = (
+        intent == "surface" and state.st.get("submerged") is True and (yield from _surface_deep_ocean(ex, state))
+    )
+    if surfaced_from_below:
         st = state.snapshot()
         if (state.get_in_wall() is None and open_water_surface_cooling(state, st) and _breathing_at_surface(ex, st)
                 and (pos := _valid_vec3(st.get("pos"))) is not None):
@@ -6287,6 +6293,7 @@ def escape_hazard_step(
     if intent in ("surface", "escape_water"):
         return (yield from escape_water_to_shore(
             ex, state, stop_at_open_water=intent == "surface", night_surface=night_surface,
+            surfaced_from_below=surfaced_from_below,
         ))
     if intent in ("douse", "escape_lava"):
         return (yield from _douse_or_escape_lava(ex, state))

@@ -88,6 +88,22 @@ def ocean_swell(st: Mapping[str, Any], read_block: BlockReader | None) -> bool:
     return True
 
 
+def _open_air_above_head(st: Mapping[str, Any], read_block: BlockReader | None) -> bool:
+    if read_block is None or (pos := _valid_pos(st.get("pos"))) is None:
+        return False
+    x, y, z = block_cell((pos[0], pos[1] + 1.6, pos[2]))
+    try:
+        for h in range(y, y + 3):
+            block = read_block((x, h, z))
+            if not isinstance(block, Mapping) or bare(block.get("name")) not in ("air", "cave_air"):
+                return False
+    except ApiError as exc:
+        if exc.kind == FATAL:
+            raise
+        return False
+    return True
+
+
 def surface_escape_required(
     st: Mapping[str, Any], read_block: BlockReader | None, *, state: State | None = None,
 ) -> bool:
@@ -330,8 +346,10 @@ class EmergencyEscape(Skill):
             st = _state_dict(state)
             self._start_pos = _valid_pos(st.get("pos"))
             if intent == "surface":
+                from ..loop.context import is_daytime
                 from .escape import open_water_surface_cooling
 
+                night_surface = is_daytime(state) is False
                 self._surface_started_wet = bool(st.get("in_water") or st.get("submerged"))
                 self._surface_from_below = bool(st.get("submerged") or (
                     st.get("in_water") and head_in_water(st, self._read_surface_block) is True
@@ -372,11 +390,10 @@ class EmergencyEscape(Skill):
                     self._stalled_fight_done = defense == "fought"
                     card_hit("C-970", "已垫高、封道或完成有界反击，按自保证据验收而非水平撤退位移")
                     return True
+            cooling_resurfaces = 0
             if escape_step is not None:
                 if intent == "surface":
-                    from ..loop.context import is_daytime
-
-                    gen = escape_step(ex, state, intent, night_surface=is_daytime(state) is False)
+                    gen = escape_step(ex, state, intent, night_surface=night_surface)
                 else:
                     gen = (escape_step(ex, state, intent, landing_recovery=True) if self._landing_recovery
                            else escape_step(ex, state, intent))
@@ -384,7 +401,6 @@ class EmergencyEscape(Skill):
                 held_seal = False
                 cover_ok = False
                 pit_exit = None
-                cooling_resurfaces = 0
                 ok = False
                 try:
                     while True:
@@ -432,6 +448,19 @@ class EmergencyEscape(Skill):
                 if intent == "douse" and ok and isinstance(state, State):
                     state.refresh_status(ex.client, max_age_s=0)
             if intent == "surface":
+                st = _state_dict(state)
+                # Covered-air and horizontal recovery are explicit L2 successes.
+                # A first cooldown resurface only restores air; a fallback jump proves no landing.
+                if (night_surface and self._surface_from_below and not self._night_open_water
+                        and (st.get("in_water") is not False or st.get("on_ground") is not True)
+                        and (cooling_resurfaces == 1 or (
+                            (not ok or escape_step is None) and (
+                                open_water_surface_cooling(state, st)
+                                or _open_air_above_head(st, self._read_surface_block)
+                            )
+                        ))):
+                    self._night_open_water = True
+                    card_hit("C-1033", "夜间开阔水面只恢复呼吸，未证实登岸或水平脱险")
                 if not ok:
                     self._surface_boat_id = None
                 if reason := self.verify_done(state):
@@ -441,7 +470,6 @@ class EmergencyEscape(Skill):
                 if self._night_open_water and not ok:
                     raise Replan("登岸未完成：未确认干地支撑")
                 # C-515 can complete surfacing while the bot is still swimming.
-                st = _state_dict(state)
                 if isinstance(state, State) and st.get("in_water") is False and st.get("on_ground") is True:
                     from .escape import clear_pending_water_steps
 

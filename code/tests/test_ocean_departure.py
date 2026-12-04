@@ -702,7 +702,8 @@ class OceanDepartureTests(unittest.TestCase):
         with patch.object(world, "control", side_effect=control), patch.object(
             world, "get_block", side_effect=lambda pos, **_: {"name": world.view.name(tuple(pos))},
         ):
-            drive(choice.skill, ex, state)
+            with self.assertRaisesRegex(Replan, "登岸未完成"):
+                drive(choice.skill, ex, state)
         self.assertFalse(state.st["submerged"])
         self.assertTrue(state.st["in_water"])
         self.assertTrue(any(name == "move_to" or (keys.get("forward") and keys.get("jump"))

@@ -2215,8 +2215,19 @@ class RulePlanner:
             if (step := CoveredWaterRetreat.choose(state, read_block)) is not None:
                 return PlanDecision(step, "rule", "有顶水路冷却期间尝试已核验短步", safety_escape=True)
         can_scout = not mine_wait and allow_scout and (physical_hazard or not night_respawn_eligible(state))
+        wet_escape = intent in ("surface", "flee") and bool(state.st.get("in_water") or state.st.get("submerged"))
+        fast_flee_stalled = (
+            intent == "flee" and not (physical_hazard or defending)
+            and (can_scout or wet_escape) and take_fast_flee_stall(state)
+        )
+        if wet_escape and intent == "flee" and (esc is None or fast_flee_stalled):
+            if (shore := self._build_emergency_escape("surface", state)) is not None:
+                if fight is not None:
+                    fight.attempted_escape = True
+                card_hit("C-1033", "水中脱敌无可用撤退，改派上浮登岸而非探路")
+                return PlanDecision(shore, "rule", f"水中脱敌改试上浮登岸 ({why})", safety_escape=True)
         fast_scout = None
-        if can_scout and not (physical_hazard or defending) and intent == "flee" and take_fast_flee_stall(state):
+        if fast_flee_stalled and not wet_escape:
             fast_scout = self._try_make("scout_island", {"radius": 24}, state)
         if esc is not None and fast_scout is None:
             if floating:
@@ -2234,7 +2245,9 @@ class RulePlanner:
             if physical_hazard:
                 return _wait_for_physical_escape(why)
             return PlanDecision(None, "idle", "接触火焰未解除，等待安全短控")
-        if can_scout:  # Scout may recurse into the mine exit or edit blocks on an unverified stance.
+        if can_scout and wet_escape:
+            card_hit("C-1033", "仍在水中，禁止探路充当安全兜底")
+        if can_scout and not wet_escape:  # Scout may recurse into the mine exit or edit blocks on an unverified stance.
             # 应急技能不可用或在冷却：优先换 scout 的地形脱困路线。
             radius = 16 if intent in ("surface", "douse", "escape_lava") else 24
             sc = fast_scout or self._try_make("scout_island", {"radius": radius}, state)
@@ -2260,6 +2273,8 @@ class RulePlanner:
             return PlanDecision(None, "idle", "近敌仍在，等待下一拍复核退路", safety_escape=True)
         if stalled_flee:
             return PlanDecision(None, "idle", "脱敌无位移且无安全兜底，等待下一拍复核退路", safety_escape=True)
+        if wet_escape and not physical_hazard:
+            return PlanDecision(None, "idle", f"仍在水中，等待复核退路 ({why})", safety_escape=True)
         return _wait_for_physical_escape(why) if physical_hazard else None
 
     def _block_for_goal(self, goal: GoalSpec, state: State) -> Optional[EnvBlocked]:

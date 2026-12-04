@@ -2071,7 +2071,8 @@ class TestWaterSafetyDispatch(unittest.TestCase):
                         ), ex)[0])
                     self.assertTrue(open_water_surface_cooling(state, state.snapshot()))
                     resubmerge()
-                    drive(EmergencyEscape(intent="surface"), ex, state)
+                    with self.assertRaisesRegex(Replan, "登岸未完成"):
+                        drive(EmergencyEscape(intent="surface"), ex, state)
                     first, = world.control_requests
                     self.assertFalse(first.get("forward"))
 
@@ -2094,7 +2095,8 @@ class TestWaterSafetyDispatch(unittest.TestCase):
                     clock.return_value = 106.0 if swimmer_moves else 134.0
                     self.assertTrue(open_water_surface_cooling(state, state.snapshot()))
                     resubmerge()
-                    drive(EmergencyEscape(intent="surface"), ex, state)
+                    with self.assertRaisesRegex(Replan, "登岸未完成"):
+                        drive(EmergencyEscape(intent="surface"), ex, state)
                     first, = world.control_requests
                     self.assertFalse(first.get("forward"))  # A new location or an expired 30 s window.
 

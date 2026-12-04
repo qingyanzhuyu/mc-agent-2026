@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.flee_retry import mark_fast_flee_stall
 from mcagent.loop.floating_surface import FloatingSurfaceBudget
 from mcagent.loop.policy import CampaignPlanner
 from mcagent.runtime import Replan
@@ -60,6 +61,53 @@ class OpenWaterEmergencyEscapeTests(unittest.TestCase):
         self.assertEqual(decision.skill.args, {"intent": "surface"})
         return decision.skill
 
+    def test_night_resurface_without_known_shore_defers_the_next_shore_attempt(self):
+        world = OpenOceanWorld()
+        world.st.update(pos=[0.5, 61.0, 0.5], submerged=True, oxygen=5)
+        ex, state, planner = self.session(world)
+        world.on_control = lambda _: world.st.update(pos=[0.5, 62.2, 0.5], submerged=False, oxygen=20)
+        skill = self.surface(planner, state)
+
+        with self.assertRaisesRegex(Replan, "登岸未完成"):
+            drive(skill, ex, state)
+        pulse, = [req for req in world.control_requests if req.get("jump") or req.get("forward")]
+        self.assertTrue(pulse["jump"])
+        self.assertFalse(pulse.get("forward"))
+        self.assertTrue(state.st["in_water"])
+        self.assertFalse(state.st["submerged"])
+        self.assertIn("仍处于水中", skill.verify_done(state))
+
+        self.now += 0.1
+        decision = planner.select(state, [])
+        self.assertIsNone(decision.skill)
+        self.assertIn("开阔水域", decision.reason)
+
+    def test_near_enemy_in_water_uses_surface_instead_of_scout_after_failed_retreat(self):
+        for fast_stall in (False, True):
+            with self.subTest(fast_stall=fast_stall), patch.dict(_COOLDOWN, clear=True):
+                world = OpenOceanWorld()
+                world.st.update(health=1.48, nearest_hostile={
+                    "id": 7, "name": "drowned", "dist": 7.8, "pos": [-7.3, 62.2, 0.5],
+                })
+                _, state, planner = self.session(world)
+                state.set_safety_intent({"kind": "heal"})
+                flee = make("emergency_escape", {"intent": "flee"})
+                if fast_stall:
+                    mark_fast_flee_stall(state)
+                else:
+                    flee.mark_failed()
+
+                decision = planner.select(state, [])
+                self.assertTrue(decision.safety_escape)
+                self.assertEqual(decision.skill.name, "emergency_escape")
+                self.assertEqual(decision.skill.args, {"intent": "surface"})
+
+                flee.mark_failed()
+                decision.skill.mark_failed()
+                decision = planner.select(state, [])
+                self.assertTrue(decision.safety_escape)
+                self.assertIsNone(decision.skill)
+
     def test_two_shore_misses_survive_drift_and_resurfacing(self):
         for daytime in (False, True):
             with self.subTest(daytime=daytime):
@@ -87,7 +135,12 @@ class OpenWaterEmergencyEscapeTests(unittest.TestCase):
                 world.st.update(pos=[5.5, 61.0, 0.5], submerged=True, oxygen=5)
                 state.set_status(world.status())
                 world.on_control = lambda _: world.st.update(pos=[5.5, 62.2, 0.5], submerged=False)
-                drive(self.surface(planner, state), ex, state)
+                skill = self.surface(planner, state)
+                if daytime:
+                    drive(skill, ex, state)
+                else:
+                    with self.assertRaisesRegex(Replan, "登岸未完成"):
+                        drive(skill, ex, state)
                 pulses = [keys for keys in world.control_requests if keys.get("jump")]
                 self.assertEqual(len(pulses), 1)
                 self.assertFalse(any(keys.get("forward") for keys in world.control_requests))

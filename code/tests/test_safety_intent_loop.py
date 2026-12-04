@@ -298,12 +298,11 @@ class TestSafetyIntentConsumption(unittest.TestCase):
         reg_no_escape = _make_registry(escape_cls=None, scout_cls=_MockScoutIsland, gather_cls=_MockGatherWood)
         for raw_intent, expected_radius in (
             ({"kind": "flee", "why": "skeleton 4m", "severity": "soft"}, 24),
-            ({"kind": "surface", "why": "oxygen 6", "severity": "urgent"}, 16),
             ({"kind": "douse", "why": "on_fire", "severity": "soft"}, 16),
             ({"kind": "escape_lava", "why": "in_lava", "severity": "urgent"}, 16),
         ):
             with self.subTest(raw_intent=raw_intent):
-                state = _make_state(submerged=raw_intent["kind"] == "surface")
+                state = _make_state()
                 state.set_safety_intent(raw_intent)
                 rule_dec = RulePlanner(registry=reg_no_escape, min_verified="offline").choose(state)
                 self.assertIsNotNone(rule_dec.skill)
@@ -316,6 +315,16 @@ class TestSafetyIntentConsumption(unittest.TestCase):
                 self.assertEqual(camp_dec.skill.name, "scout_island")
                 self.assertEqual(camp_dec.skill.args["radius"], expected_radius)
                 self.assertTrue(camp_dec.safety_escape)
+
+    def test_submerged_without_emergency_escape_waits_instead_of_scouting(self) -> None:
+        registry = _make_registry(escape_cls=None, scout_cls=_MockScoutIsland, gather_cls=_MockGatherWood)
+        state = _make_state(in_water=True, submerged=True, oxygen=6)
+        rule = RulePlanner(registry=registry, min_verified="offline")
+        campaign = CampaignPlanner(mode="campaign", strategy="rule", min_verified="offline", registry=registry)
+        for decision in (rule.choose(state), campaign.select(state, [])):
+            self.assertIsNone(decision.skill)
+            self.assertTrue(decision.safety_escape)
+            self.assertIn("物理险情未解除", decision.reason)
 
 
 class TestDirectPhysicalHazards(unittest.TestCase):
