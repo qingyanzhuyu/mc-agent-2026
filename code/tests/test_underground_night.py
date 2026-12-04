@@ -12,6 +12,7 @@ from mcagent.skills.diamond import MineDiamond
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.iron import SmeltIron, SmeltSafetyInterrupted, _TripRetreat, has_ready_iron_lease
 from mcagent.skills.iron_trip import check_trip_worksite
+from mcagent.skills.mine_return import recorded_mine_waypoints, return_to_surface_from_mine
 from mcagent.skills.mine_shelter import can_seal_mine, mine_night_site, mine_shelter_retreat
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
@@ -56,7 +57,7 @@ class MineWorld(ScriptedWorld):
 
     def dig(self, pos, collect=True, *, tool=None, stop_on=None):
         name = self.blocks.get(tuple(pos))
-        drop = {'iron_ore': 'raw_iron', 'deepslate_diamond_ore': 'diamond'}.get(name)
+        drop = {'iron_ore': 'raw_iron', 'diamond_ore': 'diamond', 'deepslate_diamond_ore': 'diamond'}.get(name)
         # With no explicit /dig tool, the gateway takes the best suitable pick, not the hand.
         used = tool or max(self.pick_uses, key=self.PICK_MAX.__getitem__)
         if self.pick_uses.get(used, 0) <= 0:
@@ -124,6 +125,105 @@ class UndergroundNightTests(unittest.TestCase):
         self.assertEqual(shelter.name, 'night_shelter')
         drive(shelter, ex, state)
         self.assertTrue(state.is_in_sealed_shelter())
+
+    def shallow_shelter(self, *, level_steps=1):
+        world = MineWorld(y=72, pick='iron_pickaxe')
+        y = world.y
+        seals = ((-1, y, 0), (-1, y + 1, 0))
+        world.blocks.update(dict.fromkeys(seals, 'cobblestone'))
+        for x in (1, 2):
+            world.blocks[x, y, 0] = world.blocks[x, y + 1, 0] = 'stone'
+        del world.blocks[1, y + 3, 0]  # Only one layer of roof over the first horizontal tread.
+        for x in range(level_steps):
+            # The low flank opens to sky, and the forward stair would cut through a thin shelf.
+            del world.blocks[x, y + 2, -1], world.blocks[x, y + 2, 1]
+            del world.blocks[x + 1, y - 2, 0]
+        ex, state = world.session()
+        state.set_sealed_shelter({
+            'kind': 'alcove', 'dim': 'overworld', 'pos': (0.5, y, 0.5), 'cap': seals[-1],
+            'exit_cells': ((-2, y, 0),), 'exit_plan': {'seal_cells': seals},
+            'exit_pick_uses': 2, 'mining_exhausted': True,
+        })
+        skill = MineDiamond(count=1)
+        skill.covered_mining = skill.start_from_shelter = True
+        return world, ex, state, skill
+
+    def test_shallow_shelter_cuts_level_then_descends_and_records_return(self):
+        for level_steps in (1, 2):
+            with self.subTest(level_steps=level_steps):
+                world, ex, state, skill = self.shallow_shelter(level_steps=level_steps)
+                y = world.y
+                x = level_steps + 1
+                ore = (x, y - 1, 1)
+                world.blocks[ore] = 'diamond_ore'
+                root = (0.5, y, 0.5)
+                level = [(i + 0.5, y, 0.5) for i in range(1, x)]
+                stair = (x + 0.5, y - 1, 0.5)
+
+                drive(skill, ex, state)
+
+                cuts = [(i, h, 0) for i in range(1, x) for h in (y + 1, y)]
+                cuts.extend((x, h, 0) for h in (y + 1, y, y - 1))
+                self.assertEqual([pos for kind, pos in actions(world) if kind == 'dig'], [*cuts, ore])
+                self.assertEqual([pos for kind, pos in actions(world) if kind == 'move_to'], [*level, stair])
+                self.assertEqual(state.count('diamond'), 1)
+                self.assertEqual(list(recorded_mine_waypoints(state, shelter=True)), [[root, *level, stair]])
+                for i in range(1, x):
+                    self.assertEqual(world.blocks[i, y - 1, 0], 'stone')
+                    self.assertEqual(world.blocks[i, y + 2, 0], 'stone')
+
+                world.calls.clear()
+                world.st.update(is_day=True, time_of_day=0)
+                drive(return_to_surface_from_mine(ex, state, max_climb_steps=0), ex)
+                self.assertEqual(actions(world), [('move_to', pos) for pos in [*reversed(level), root]])
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertTrue(all(world.blocks[cell] == 'cobblestone'
+                                    for cell in state.get_sealed_shelter()['exit_plan']['seal_cells']))
+
+    def test_shallow_shelter_refuses_open_or_unstable_level_faces(self):
+        for failure, offset, block in (
+                ('floor', (1, -1, 0), 'air'), ('roof', (1, 2, 0), 'gravel'),
+                ('side', (1, 0, 1), 'air'), ('front', (2, 1, 0), 'water')):
+            with self.subTest(failure=failure):
+                world, ex, state, skill = self.shallow_shelter()
+                x, dy, z = offset
+                world.blocks[x, world.y + dy, z] = block
+
+                with self.assertRaises(EnvBlocked):
+                    drive(skill, ex, state)
+
+                self.assertEqual(actions(world), [])
+                self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_shallow_shelter_rechecks_level_enclosure_after_the_first_cut(self):
+        world, ex, state, skill = self.shallow_shelter()
+        y = world.y
+        original = world.dig
+
+        def dig(pos, **kwargs):
+            result = original(pos, **kwargs)
+            del world.blocks[2, y + 1, 0]
+            return result
+
+        with patch.object(world, 'dig', side_effect=dig), self.assertRaises(Replan):
+            drive(skill, ex, state)
+
+        self.assertEqual(actions(world), [('dig', (1, y + 1, 0))])
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertEqual(list(recorded_mine_waypoints(state, shelter=True)), [])
+
+    def test_shallow_shelter_does_not_cut_a_third_level_tread(self):
+        world, ex, state, skill = self.shallow_shelter(level_steps=3)
+        y = world.y
+        with self.assertRaises(EnvBlocked):
+            drive(skill, ex, state)
+
+        self.assertEqual(actions(world), [
+            ('dig', (1, y + 1, 0)), ('dig', (1, y, 0)), ('move_to', (1.5, y, 0.5)),
+            ('dig', (2, y + 1, 0)), ('dig', (2, y, 0)), ('move_to', (2.5, y, 0.5)),
+        ])
+        self.assertEqual(list(recorded_mine_waypoints(state, shelter=True)),
+                         [[(0.5, y, 0.5), (1.5, y, 0.5), (2.5, y, 0.5)]])
 
     def test_mine_site_requires_mapping_status(self):
         _, state = MineWorld().underground_session()
