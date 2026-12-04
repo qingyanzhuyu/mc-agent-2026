@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import time
+from functools import partial
 from itertools import chain, islice
 from math import dist
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
-from .field import place_block, scan_blocks
+from .field import clear_placement_cover, is_placement_space, place_block, scan_blocks
 from .interaction import use_item_on
-from .items import AIR, bare
+from .items import AIR, PASSABLE_COVER, bare
 from .nether_cast_access import lava_anchors
-from .mining_terrain import mining_block, mining_name
+from .mining_terrain import mining_block, mining_blocks, mining_name
 from .nether_mining import _work_corridor, _work_route_to, _work_standing
 from .nether_site import (
     OBSIDIAN, SOLID, _above, _cell, _center, _dimension, _flag, _ground, _near,
@@ -43,10 +44,17 @@ def cast_supplied(state) -> bool:
         return False
     if not (portal_igniter(state) or (state.count("flint") and state.count("iron_ingot"))):
         return False
-    if not (state.count("water_bucket") or (state.count("bucket") and _local(
-            state.st, _anchors(state, "water", "water_source")))):
+    if state.count("water_bucket"):
+        return bool(state.count("lava_bucket") or lava_anchors(state))
+    if not state.count("bucket"):
         return False
-    return bool(state.count("lava_bucket") or lava_anchors(state))
+    lava = bool(lava_anchors(state))
+    if _local(state.st, _anchors(state, "water", "water_source")):
+        return lava or bool(state.count("lava_bucket"))
+    if lava:
+        # _require_cast_water checks the ledger and scans from dry land before travelling to lava.
+        card_hit("C-1258", "已有空桶和岩浆源线索，交铸门流程实查水源")
+    return lava
 
 
 def _fresh(ex, cell):
@@ -54,7 +62,10 @@ def _fresh(ex, cell):
 
 
 def _solid(ex, cell):
-    block = _fresh(ex, cell)
+    return _solid_block(_fresh(ex, cell))
+
+
+def _solid_block(block):
     name = bare(block.get("name"))
     return (name in SOLID or name.endswith("_ore")) and not _flag(block, "waterlogged")
 
@@ -78,10 +89,17 @@ def _reach(ex, status, pos, *, passable=AIR):
                            read_block=lambda cell: _fresh(ex, cell))
 
 
-def _put(ex, state, pos, item, owned, check):
-    if _solid(ex, pos):
+def _put(ex, state, pos, item, owned, check, *, clear_cover=False):
+    block = _fresh(ex, pos)
+    if _solid_block(block):
         return
-    if (not item or mining_name(ex, pos, force=True) not in AIR or not _reach(ex, check(), pos)
+    stance = check()
+    if (clear_cover and bare(block.get("name")) not in AIR and is_placement_space(block)):
+        yield from clear_placement_cover(ex, state, pos, stance)
+        stance = check()
+        block = _fresh(ex, pos)
+    if (not item or bare(block.get("name")) not in AIR
+            or not _reach(ex, stance, pos, passable=AIR | PASSABLE_COVER if clear_cover else AIR)
             or not any(_solid(ex, p) for p in (*_neighbors(pos), _ground(pos), _above(pos)))):
         raise Replan("未确认铸门模具的干燥空格、贴面或触达")
     yield from place_block(ex, state, item, pos, check_status=lambda _: check(),
@@ -198,7 +216,7 @@ def _source_routes(ex, start, sources, status, reserved):
             break
 
 
-def _lava_routes(ex, state, start, needed, reserved):
+def _lava_routes(ex, state, start, needed, reserved, *, require_all=True):
     if state.count("lava_bucket") >= needed:
         return []
     status = state.refresh_status(ex.client, max_age_s=0)
@@ -209,7 +227,7 @@ def _lava_routes(ex, state, start, needed, reserved):
     sources = [p for p in islice((p for p in candidates if p not in reserved
                                  and _near(status, p, radius=_RADIUS)), _LIMIT) if _lava(_fresh(ex, p))]
     routes = list(islice(_source_routes(ex, start, sources, status, reserved), needed - state.count("lava_bucket")))
-    if len(routes) + state.count("lava_bucket") < needed:
+    if require_all and len(routes) + state.count("lava_bucket") < needed:
         raise _blocked("未确认足够可往返装桶的静止岩浆源", "portal_lava_sources")
     return routes
 
@@ -259,7 +277,7 @@ def _reservoir_bucket(ex, state, reservoir, home, health, *, store):
     yield from _walk(ex, state, (home,), "overworld")
 
 
-def _collect_lava(ex, state, home, rows, health):
+def _collect_lava(ex, state, home, rows, health, *, required=True):
     while rows:
         source, route = rows.pop(0)
         if not _lava(_fresh(ex, source)):
@@ -269,27 +287,32 @@ def _collect_lava(ex, state, home, rows, health):
         if not _interact_here(_guard(ex, state, stand, health), source):
             raise Replan("装岩浆前未确认不会触发自动寻路")
         yield from _fill(ex, state, source, "lava_bucket", lambda: _guard(ex, state, stand, health), _lava)
+        memo = memo_for(state)
+        memo.mark_depleted(source, category="lava_source")
+        memo.forget_landmarks(("lava_source",), {source})
         yield from _walk(ex, state, _reverse_route(home, route), "overworld")
-        return
-    raise _blocked("可往返的静止岩浆源已耗尽", "portal_lava_sources")
+        return True
+    if required:
+        raise _blocked("可往返的静止岩浆源已耗尽", "portal_lava_sources")
+    return False
 
 
-def _mold(ex, state, pos, front, item, owned, check):
+def _mold(ex, state, pos, front, item, owned, check, put):
     rear = _shift(pos, front, -1)
     front_wall = _shift(pos, front)
     sides = [p for p in _neighbors(pos) if p not in (front_wall, rear)]
-    yield from _put(ex, state, _ground(pos), item, owned, check)
+    yield from put(ex, state, _ground(pos), item, owned, check)
     for side in sides:
         if not _solid(ex, side) and not _solid(ex, _ground(side)):
-            yield from _put(ex, state, _shift(side, front), item, owned, check)
-        yield from _put(ex, state, side, item, owned, check)
+            yield from put(ex, state, _shift(side, front), item, owned, check)
+        yield from put(ex, state, side, item, owned, check)
     if not _solid(ex, rear) and not _solid(ex, _ground(rear)):
-        yield from _put(ex, state, _shift(sides[0], front, -1), item, owned, check)
-    yield from _put(ex, state, rear, item, owned, check)
+        yield from put(ex, state, _shift(sides[0], front, -1), item, owned, check)
+    yield from put(ex, state, rear, item, owned, check)
     for wall in (*sides, rear):
-        yield from _put(ex, state, _above(wall), item, owned, check)
+        yield from put(ex, state, _above(wall), item, owned, check)
     back = _above(_above(rear))
-    yield from _put(ex, state, back, item, owned, check)
+    yield from put(ex, state, back, item, owned, check)
     return back
 
 
@@ -385,21 +408,45 @@ def _work_steps(ex, pos, home, front):
     return None
 
 
-def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work):
+def _shaped_molds_clear(ex, state, front, missing, work, cut):
+    clear = set()
+    chute = set()
+    supports = set()
+    for pos, (stairs, _) in zip(missing, work):
+        clear.update((*stairs, *map(_above, stairs)))
+        chute.update((_above(pos), _above(_above(pos))))
+        supports.update(p for step in stairs[1:] for p in (_ground(step), _ground(_ground(step))))
+        rear = _shift(pos, front, -1)
+        sides = [p for p in _neighbors(pos) if p not in (rear, _shift(pos, front))]
+        supports.update((_ground(pos), rear, *sides, *map(_above, (rear, *sides)), _above(_above(rear))))
+        supports.update(_shift(p, front) for p in sides)
+        supports.add(_shift(sides[0], front, -1))
+    blocks = mining_blocks(ex, clear | chute | supports, state=state)
+    return (all(p in cut or bare(blocks.get(p, {}).get("name")) in AIR for p in chute)
+            and all(p in cut or is_placement_space(blocks.get(p, {})) for p in clear)
+            and all(p in cut or is_placement_space(blocks.get(p, {}))
+                    or _solid_block(blocks.get(p, {})) for p in supports))
+
+
+def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work, *, resupply=None):
     stairs, route = work
     stored = not state.count("lava_bucket") and not state.count("bucket")
     if stored:
         yield from _reservoir_bucket(ex, state, reservoir, home, health, store=True)
         card_hit("C-908", "单桶先存水，再往返取岩浆")
     if not state.count("lava_bucket"):
-        yield from _collect_lava(ex, state, home, rows, health)
+        if resupply is None:
+            yield from _collect_lava(ex, state, home, rows, health)
+        elif not (yield from _collect_lava(ex, state, home, rows, health, required=False)):
+            yield from resupply(ex, state, home, health)
     yield from _walk(ex, state, route, "overworld")
     treads = []
+    put = _put if resupply is None else partial(_put, clear_cover=True)
     for prev, step in zip(stairs, stairs[1:]):
         owned = []
         check = lambda: _guard(ex, state, prev, health)
-        yield from _put(ex, state, _ground(_ground(step)), item, owned, check)
-        yield from _put(ex, state, _ground(step), item, owned, check)
+        yield from put(ex, state, _ground(_ground(step)), item, owned, check)
+        yield from put(ex, state, _ground(step), item, owned, check)
         treads.append(owned)
         yield from _step(ex, state, prev, step, health)
 
@@ -411,7 +458,7 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work)
     aim[2] -= front[1] * 0.34
     yield from _step(ex, state, near, near, health, aim=aim)
     owned = []
-    back = yield from _mold(ex, state, pos, front, item, owned, near_check)
+    back = yield from _mold(ex, state, pos, front, item, owned, near_check, put)
     _water_face(ex, pos, back, front, {**near_check(), "pos": _center(lower)})
     yield from _pour_air(ex, state, pos, "lava_bucket", near_check)
     yield from _step(ex, state, near, lower, health)
@@ -423,7 +470,13 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work)
         yield from _walk(ex, state, route, "overworld")
         for a, b in zip(stairs, stairs[1:-1]):
             yield from _step(ex, state, a, b, health)
-    yield from _cool(ex, state, pos, back, front, lower_check)
+    if resupply is None:
+        yield from _cool(ex, state, pos, back, front, lower_check)
+    else:
+        water = _water_face(ex, pos, back, front, lower_check())
+        yield from _cool_at(ex, state, pos, back, water, lower_check)
+        yield from _wait_dry(ex, (water, _above(pos)), lower_check)
+        card_hit("C-1249", "自建门位的一格已浇成黑曜石、收水并确认退水")
     # Use the center on return so a missed scoop cannot wet us across the tread edge.
     yield from _step(ex, state, lower, near, health)
     floor = _ground(pos)
@@ -442,7 +495,7 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work)
     yield from _walk(ex, state, _reverse_route(home, route), "overworld")
 
 
-def plan_cast_access(ex, state, start, front, missing, *, wall_stand=None, item=None, direct=()):
+def plan_cast_access(ex, state, start, front, missing, *, wall_stand=None, item=None, direct=(), cut=None):
     if wall_stand is not None:
         from .nether_cast_wall import plan_wall_access
 
@@ -452,19 +505,27 @@ def plan_cast_access(ex, state, start, front, missing, *, wall_stand=None, item=
     # The lower step stays inside its 3.5-block no-walk radius on the negative
     # side; on the positive side the anchor's integer corner can be too far.
     cast_front = (-abs(front[0]), -abs(front[1]))
-    for distance in (3, -3):
-        approach = _work_route_to(ex, start, (_shift(start, side, distance),), max_steps=4)
+    if cut is not None and cast_front != front:
+        return None
+    staging = ((0, 3), (0, -3)) if cut is None else (
+        (depth, lateral) for depth in range(4) for lateral in (3, -3, 4, -4, 2, -2)
+    )
+    for depth, lateral in staging:
+        home = _shift(_shift(start, side, lateral), cast_front, depth)
+        approach = _work_route_to(ex, start, (home,), max_steps=7 if cut is not None else 4)
         if not approach:
             continue
         work = [_work_steps(ex, pos, approach[-1], cast_front) for pos in missing]
-        if all(step is not None for step in work):
+        if all(step is not None for step in work) and (
+                cut is None or _shaped_molds_clear(ex, state, front, missing, work, cut)):
             if cast_front != front:
                 card_hit("C-1012", "从负轴侧施工，避免倒水前网关自动寻路")
             return approach, work, cast_front
     return None
 
 
-def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, wall=False, pool_work=()):
+def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, wall=False, pool_work=(),
+                     shaped=False):
     health = state.refresh_status(ex.client, max_age_s=0).get("health", 20)
     if pool_work:
         from .nether_cast_pool import cast_pool_bottom
@@ -480,13 +541,24 @@ def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, w
         caster = cast_wall_cell
     home = approach[-1]
     yield from _walk(ex, state, approach, "overworld")
-    rows = _lava_routes(ex, state, home, len(missing), {*frame.ring, *map(_ground, frame.ring)})
+    reserved = {*frame.ring, *map(_ground, frame.ring)}
+    if shaped:
+        reserved.update(frame.inside)
+        reserved.update(_shift(p, front, -1) for p in (*frame.ring, *frame.inside))
+    rows = _lava_routes(ex, state, home, len(missing), reserved, require_all=not shaped)
     reservoir = None
     owned = []
     if rows and not (state.count("lava_bucket") or state.count("bucket")):
         reservoir = yield from _reservoir(ex, state, home, front, frame, rows, work, item, owned, health)
-    for pos, work_step in zip(missing, work):
-        yield from caster(ex, state, pos, home, cast_front, item, rows, health, reservoir, work_step)
+    if shaped:
+        from .nether_portal_supply import fetch_portal_lava
+
+        for pos, work_step in zip(missing, work):
+            yield from _cast_cell(ex, state, pos, home, cast_front, item, rows, health, reservoir,
+                                  work_step, resupply=fetch_portal_lava)
+    else:
+        for pos, work_step in zip(missing, work):
+            yield from caster(ex, state, pos, home, cast_front, item, rows, health, reservoir, work_step)
     if reservoir is not None:
         bank = reservoir[1]
         yield from _walk(ex, state, (bank,), "overworld")

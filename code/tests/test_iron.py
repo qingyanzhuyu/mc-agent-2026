@@ -3478,6 +3478,30 @@ class SmeltIronTests(unittest.TestCase):
         self.assertNotIn(other, world.blocks)
         self.assertTrue(all(world.blocks.get(pos) == "iron_ore" for pos in remaining))
 
+    def test_pick_recovery_keeps_same_vein_ore_with_a_verified_floor_after_drop_losses(self):
+        first, second = (2, 65, 0), (2, 65, 1)
+        supported, unsupported = (3, 65, 1), (3, 65, 0)
+        world = ProspectingWorld(
+            items={"stone_pickaxe": 1, "furnace": 1, "coal": 1, "iron_ingot": 2},
+            blocks=dict.fromkeys((first, second, supported, unsupported), "iron_ore")
+            | {(3, 64, 1): "coal_ore"},
+            exposed_after={supported: second, unsupported: second},
+            views=[view(), view(output=1), view()],
+        )
+        dig = world.dig
+
+        def dig_with_missing_drops(pos, **kwargs):
+            world.no_drop = tuple(pos) in (first, second, unsupported)
+            return dig(pos, **kwargs)
+
+        world.dig = dig_with_missing_drops
+        steps, _, state = self.run_skill(world, count=1)
+        self.assertEqual([tuple(s["pos"]) for s in steps
+                          if s["op"] == "dig" and s["result"]["dug"] == "iron_ore"],
+                         [first, second, supported])
+        self.assertEqual(world.blocks[unsupported], "iron_ore")
+        self.assertEqual(state.count("iron_ingot"), 3)
+
     def test_bonus_vein_sweep_stops_after_two_missing_drops(self):
         productive = [(1, 65, 0), (1, 65, -1)]
         missed = [(2, 65, 0), (2, 65, -1)]

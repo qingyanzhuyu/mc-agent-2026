@@ -3201,15 +3201,24 @@ class MineDiamond(Skill):
                                     tip, original_heading, prospect_lava,
                                 ), preserve_prospect=True)
                             origin = path[-1]
-                    if (step is None and not stop_descent and deferred_branch
+                    upper_stall = (step is None and not stop_descent and branch_room and not tried_upper_fishbone
+                                   and 0 < origin[1] <= _DIAMOND_MAX_GEN_Y)
+                    # Rewalking an existing shaft does not increment this run's excavation counter.
+                    resumed_drop = (upper_stall and stairs < _UPPER_FISHBONE_MIN_STAIRS and track_primary
+                                    and path[0] in primary_route
+                                    and primary_route[0][1] - origin[1] >= _UPPER_FISHBONE_MIN_STAIRS)
+                    upper_fishbone = upper_stall and (stairs >= _UPPER_FISHBONE_MIN_STAIRS or resumed_drop)
+                    if (step is None and not stop_descent and (deferred_branch or upper_fishbone)
                             and _cell(_safe_status(ex, state, "overworld")["pos"]) == path[-1] == origin):
-                        if (0 < origin[1] <= _DIAMOND_MAX_GEN_Y and stairs >= _UPPER_FISHBONE_MIN_STAIRS
-                                and not tried_upper_fishbone):
+                        if upper_fishbone:
                             tried_upper_fishbone = True
-                            card_hit("C-1235", f"Y={origin[1]} 下探 {stairs} 级后受阻，尝试一次同层鱼骨")
+                            if resumed_drop:
+                                card_hit("C-1255", f"Y={origin[1]} 复用已登记矿梯落差，下阶受阻后尝试一次同层鱼骨")
+                            else:
+                                card_hit("C-1235", f"Y={origin[1]} 下探 {stairs} 级后受阻，尝试一次同层鱼骨")
                             if (yield from prospect_branch(origin, partial_recovery=False)):
                                 continue
-                        elif shelter is None:
+                        elif deferred_branch and shelter is None:
                             if origin[1] > _PARTIAL_BRANCH_Y:
                                 card_hit("C-841", f"Y={origin[1]} 绕洞和分叉不可用，浅于 {_PARTIAL_BRANCH_Y} 不开鱼骨")
                             else:

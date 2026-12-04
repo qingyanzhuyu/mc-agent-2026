@@ -33,13 +33,13 @@ class IronOrderAndReserveTests(unittest.TestCase):
                 self.assertEqual(plan[:2], ("craft_iron_gear", {"item": "shield"}))
                 self.assertTrue(planner._materials_ready(shield, state))
 
-    def test_both_buckets_then_shield_precede_armor(self):
+    def test_funded_first_helmet_precedes_buckets_and_shield(self):
         for ingots, shield, gear, expected in (
             (3, 1, {}, "bucket"),
             (4, 1, {"bucket": 1}, "bucket"),
-            (5, 1, {"bucket": 1}, "bucket"),
+            (5, 1, {"bucket": 1}, "iron_helmet"),
             (4, 1, {"lava_bucket": 1, "armor": {"head": "iron_helmet"}}, "bucket"),
-            (8, 0, {"bucket": 1, "water_bucket": 1}, "shield"),
+            (8, 0, {"bucket": 1, "water_bucket": 1}, "iron_helmet"),
             (5, 1, {"bucket": 1, "water_bucket": 1}, "iron_helmet"),
         ):
             with self.subTest(ingots=ingots, shield=shield, gear=gear):

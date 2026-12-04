@@ -61,6 +61,29 @@ class ReachCheckTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(state.pos, list(trail[-1]))
 
+    def test_direct_move_caps_only_non_near_unknown_routes(self):
+        stair_trail = [(x + 0.5, 64 + min(x, 3), 0.5) for x in range(10, -1, -1)]
+        cases = (
+            ("unknown 10.5 blocks", (10.75, 64, 0.5), False, None, 10.0),
+            ("known stairs", stair_trail[0], True, None, 24.0),
+            ("exactly 6 blocks", (6.25, 64, 0.5), False, None, 24.0),
+            ("shorter deadline", (10.75, 64, 0.5), False, 107.0, 7.0),
+        )
+        for case, target, known, deadline, expected_timeout in cases:
+            with self.subTest(case=case):
+                ex, state = GridWorld(pos=(0.25, 64, 0.5)).session()
+                if known:
+                    record_mine_trail(state, stair_trail, scope=state.world_scope())
+                with (patch.object(nav, "move_segmented", wraps=nav.move_segmented) as segments,
+                      patch("mcagent.skills.reach_check.monotonic", return_value=100.0),
+                      patch.object(ex, "move_to", wraps=ex.move_to) as move):
+                    result, _ = self._approach(ex, state, target, timeout=24.0, deadline=deadline)
+
+                self.assertTrue(result["ok"], result)
+                segments.assert_not_called()
+                move.assert_called_once_with(pos=list(target), rng=0, timeout=expected_timeout,
+                                             retries=0, stop_on=("hurt", "death"), avoid_recent_stalls=True)
+
     def test_segment_route_failures_get_one_gateway_move_with_remaining_budget(self):
         target = (28.5, 64, 0.5)
         for error in (

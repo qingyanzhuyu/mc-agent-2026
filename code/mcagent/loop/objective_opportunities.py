@@ -9,12 +9,15 @@ from ..runtime import Replan, is_night_shelter_window
 from ..skills.archaeology_sniffer import _sherd_count
 from ..skills.camp_access import withdraw_requests
 from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
+from ..skills.combat_materials import SWORDS, carried_sword
 from ..skills.combat_scene import (
     MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
     _open_retreat, gate_reason, has_open_field_kit,
 )
 from ..skills.enchant import _enchant_crafts, _enchant_input, known_enchanting_table
 from ..skills.enchant_lapis import enchant_lapis_ores
+from ..skills.iron import SmeltIron
+from ..skills.iron_gear import FIRST_IRON_HELMET_INGOTS, first_iron_helmet_due
 from ..skills.iron_lava import FillLavaBucket
 from ..skills.items import AIR, bare
 from ..skills.lodestone import AttuneLodestone, lodestone_chest_supply, lodestone_inputs_ready
@@ -22,17 +25,18 @@ from ..skills.mine_return import _ceiling_cells, is_in_known_mine
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.observations import CachedTerrain
 from ..skills.ore_ledger import query_harvestable_memo_ores
-from ..skills.pick_budget import iron_pick_count
+from ..skills.pick_budget import iron_pick_count, iron_pick_reserve
 from ..skills.sightline import block_cell, block_center, feet_pos
+from ..skills.surface_return import is_underground
 from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target
 from ..skills.survival_farm import (
-    BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _available_feed, _baby, _live_parent, breeding_flock_anchor, can_feed_species,
+    BreedAnimal, PlantSeed, _ANIMAL_RADIUS, _FEEDS, _available_feed, _baby, _live_parent, breeding_flock_anchor, can_feed_species,
 )
 from ..skills.t2_overworld import (
     TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, CatchAquaticMob, SniperDuel, _FISH_SPECIES,
     _can_craft_campfire, _can_craft_sticks, _count_logs, _count_planks, _has_campfire, observed_taming_target,
 )
-from ..skills.target import HitBullseye, bullseye_target_ready
+from ..skills.target import bullseye_kit_ready
 from ..skills.t4_quick_exploits import CrafterChain
 from ..skills.voxel_cache import voxel_cache_for
 from .diamond_push import (
@@ -73,12 +77,7 @@ _SNIPER_MAX_HEIGHT_GAP = 8.0
 
 
 def bullseye_opportunity_ready(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
-    return (
-        not state.inventory_dirty
-        and bool(iron_pick_count(state))
-        and not HitBullseye.blocked(state)
-        and bullseye_target_ready(state, status, memo)
-    )
+    return bool(iron_pick_count(state)) and bullseye_kit_ready(state, status, memo)
 
 
 def sniper_opportunity_ready(
@@ -540,6 +539,36 @@ def local_opportunity_reason(
     if not rows and 2 <= dist <= 10 and allowed_name(bare(nearest.get("name"))):
         return ""
     return "附近没观察到落单的敌对生物"
+
+
+OPENING_SCORE_GOALS = frozenset({"obtain_armor", "kill_a_mob", "plant_seed", "sleep_in_bed", "deflect_arrow"})
+
+
+def opening_iron_nearby(state):
+    return SmeltIron.has_iron_input(state) or bool(query_harvestable_memo_ores(state, ("iron_ore",), max_dist=16))
+
+
+def opening_score_ready(goal, step, state, status, memo, completed_advs):
+    """Prefer a bounded, actionable scoring step over a first diamond trip, never wait for one."""
+    gid = goal.id
+    if (gid not in OPENING_SCORE_GOALS or step.id != gid or state.inventory_dirty
+            or not iron_pick_count(state) or diamond_milestone_reached(state, completed_advs)):
+        return False
+    if gid == "obtain_armor":
+        return (goal.skill == "craft_iron_gear" and first_iron_helmet_due(state, completed_advs)
+                and (state.count("iron_ingot") >= FIRST_IRON_HELMET_INGOTS + iron_pick_reserve(state, "iron_ingot")
+                     or opening_iron_nearby(state)))
+    if gid == "plant_seed":
+        return (bare(status.get("dimension")) == "overworld" and not is_underground(state)
+                and not is_night_shelter_window(status)
+                and safe_for_night_work(state, status, clear_dist=12) and not PlantSeed.blocked(state))
+    if gid == "kill_a_mob" and (
+        goal.skill != HuntMob.name or carried_sword(state) not in SWORDS[:-2] or HuntMob.blocked(state)
+    ):
+        return False
+    if gid == "deflect_arrow" and (goal.skill != DeflectSkeletonArrow.name or gate_reason(state, status)):
+        return False
+    return not local_opportunity_reason(goal, state, status, memo, completed_advs=completed_advs)
 
 
 def chain_opportunity_reason(

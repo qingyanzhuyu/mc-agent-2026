@@ -83,12 +83,16 @@ class BullseyeOpportunityTests(unittest.TestCase):
             {**ready, "redstone": 4, "wheat": 8},
             {"iron_pickaxe": 1, "target": 1, "bow": 1},
             {"iron_pickaxe": 1, "target": 1, "arrow": 1, "string": 3, "stick": 2},
+            {"iron_pickaxe": 1, "target": 1, "bow": 1, "firework_rocket": 1},
+            {"iron_pickaxe": 1, "target": 1, "string": 3, "stick": 3, "flint": 1, "feather": 1},
+            {"iron_pickaxe": 1, "target": 1, "string": 2, "stick": 3, "flint": 1, "feather": 1,
+             "iron_ingot": 2, "oak_planks": 2},  # The hook and extra sticks need three planks together.
         ):
             with self.subTest(stock=stock):
                 _, state = TargetWorld(items=stock, target=None).session()
                 self.assertEqual(self.offered(state), set())
                 self.assertEqual(rank_actionable_goals(state, (goal,)), [])
-                if "target" not in stock:
+                if "iron_pickaxe" in stock:
                     self.assertGreater(effective_goal_cost(goal, state=state), effective_goal_cost(goal, state=prepared))
 
     def test_confirmed_nearby_camp_stock_is_withdrawn_then_used(self):
@@ -188,6 +192,46 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(ex.acts.count("shoot"), 1)
         self.assertEqual(world.blocks[(1, 64, 0)], "target")
         world.assert_exhausted()
+
+    @patch("mcagent.skills.target.time.sleep")
+    def test_crafts_missing_weapon_ammo_and_target_from_one_kit(self, _sleep):
+        for weapon, stock, products in (
+            ("bow", {"string": 3, "crossbow": 1, "firework_rocket": 1, "oak_planks": 2, "wheat": 9},
+             ("stick", "bow", "arrow", "hay_block", "target")),
+            ("crossbow", {"string": 2, "iron_ingot": 2, "stick": 3, "oak_planks": 3, "hay_block": 1},
+             ("stick", "tripwire_hook", "crossbow", "arrow", "target")),
+        ):
+            with self.subTest(weapon=weapon):
+                world = TargetWorld(items={**stock, "flint": 1, "feather": 1, "redstone": 4, "iron_pickaxe": 1},
+                                    target=None)
+                world.blocks[_TABLE] = "crafting_table"
+                world.queue("advancements", _progress(), _progress(), _progress(True))
+                table_reads = sum(RECIPES[item].requires_table for item in products)
+                world.queue("find_blocks", _find(), *[_find(("crafting_table", _TABLE))] * table_reads, _find())
+
+                def craft(world, item, count, **_):
+                    recipe = RECIPES[item]
+                    for ingredient, need in recipe.ingredients:
+                        name = "oak_planks" if ingredient == "#planks" else ingredient
+                        self.assertGreaterEqual(world.items.get(name, 0), count * need)
+                        world.items[name] -= count * need
+                    world.items[item] = world.items.get(item, 0) + count * recipe.output
+                    return {"crafted": item}
+
+                world.queue("craft", *[craft] * len(products))
+                world.queue("shoot", _fire)
+                ex, state = world.session()
+                self.assertEqual(BullseyeOpportunityTests.offered(state), {"bullseye"})
+                steps = drive(HitBullseye(), ex, state)
+
+                self.assertEqual(tuple(args["item"] for method, args in world.calls if method == "craft"), products)
+                self.assertEqual(ex.acts[:len(products) + 1], ["craft"] * len(products) + ["place"])
+                self.assertEqual(world.blocks[(1, 64, 0)], "target")
+                actual, = [args for method, args in world.calls if method == "shoot"]
+                self.assertEqual(actual["weapon"], weapon)
+                self.assertEqual((state.count("arrow"), state.count("firework_rocket")), (3, stock.get("firework_rocket", 0)))
+                self.assertTrue(steps[-1]["advancement_confirmed"])
+                world.assert_exhausted()
 
     @patch("mcagent.skills.target.time.sleep")
     def test_places_target_and_shoots_from_five_block_slope_with_grass(self, sleep):

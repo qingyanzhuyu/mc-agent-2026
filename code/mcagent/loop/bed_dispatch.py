@@ -18,6 +18,7 @@ from ..skills.survival_camp import (
     shelter_sleep_ready, sleep_clearance, sleep_skip_deferred,
 )
 from ..skills.survival_food import TWO_DAY_FOOD_RESTORE, has_ready_food_lease
+from ..skills.wool_surface import nearby_shearable_sheep
 from ..skills.world_memo import memo_for
 from .diamond_push import IMMEDIATE_OPPORTUNITY_GOALS
 from .goals import check_item_expr, first_iron_can_sleep, is_goal_achieved, is_goal_stopped_out, is_prereq_satisfied
@@ -237,8 +238,15 @@ def choose_sleep_priority(
         if local_only and (bound_dist > _BED_RADIUS or memo.is_blocked(bound["pos"], category="station")):
             card_hit("C-974", "矿道或封口不为超距或被阻断的绑定床派睡眠")
             return None
+    info = state.get_sealed_shelter() if sheltered else None
+    mine = info is not None and info.get("kind") == "mine"
+    if mine and repeat:
+        return None
     if sheltered:
-        ready = shelter_sleep_ready(state, st, read_block=rules._read_block)
+        ready = shelter_sleep_ready(
+            state, st, read_block=rules._read_block,
+            existing_only=mine and not info.get("exit_plan", {}).get("bed_cells"),
+        )
         if not ready and bound is not None:
             card_hit("C-860", "封口内绑定床超出交互眼距或无法确认无遮挡，留在避难所")
     else:
@@ -264,6 +272,8 @@ def choose_sleep_priority(
                 rules._last_selected_goal_id = None if repeat else goal.id
                 if _can_sleep_now(st) is False:
                     return PlanDecision(skill, "rule", "按路程在黄昏提前前往已登记床位")
+                if mine:
+                    card_hit("C-1234", "封口矿道观察到可用床位，先尝试睡眠计分")
                 if sheltered or not safe_for_night_work(state, st, clear_dist=12.0):
                     card_hit("C-510", "封口内或床边敌距放宽，改为优先入睡跳夜")
                 card_hit("C-023", "原版睡眠窗口开启，优先派发已有床或床料齐全的睡眠")
@@ -317,11 +327,14 @@ def choose_bed_priority(rules, state, st, *, collect_food_first, first_iron=Fals
             or is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed)):
         return None
     for requirement, name, args in _supplies(goal, state, completed_advs=rules.completed_advancements):
-        if first_iron:
+        nearby_wool = args.get("for_wool") and nearby_shearable_sheep(state, st, radius=12)
+        if first_iron and not nearby_wool:
             card_hit("C-372", f"首镐前跳过备床料 {requirement}")
             return None
         if (skill := rules._try_make(name, args, state)) is not None:
             rules._last_selected_goal_id = goal.id
+            if first_iron and nearby_wool:
+                card_hit("C-1234", "首夜前有近场活羊，先收同色床料再推进首镐")
             card_hit("C-023", f"站位安全且有备料机会，优先处理床料 {requirement}")
-            return PlanDecision(skill, "rule", f"白天优先备床料（{requirement}）")
+            return PlanDecision(skill, "rule", f"白天优先备床料（{requirement}）", goal_work_for=goal.id)
     return None

@@ -482,7 +482,7 @@ def collect_objective_candidates(
     )
     from ..loop.gear_rebuild import focus_gear_prerequisite
     from ..loop.goal_environment import goal_env_rank, goal_env_scope
-    from ..loop.objective_opportunities import immediate_opportunity_ready
+    from ..loop.objective_opportunities import immediate_opportunity_ready, opening_score_ready
     from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
 
     goals_mod, _ = _loop_modules()
@@ -590,6 +590,9 @@ def collect_objective_candidates(
             g.id, state, status, memo, animal=g.args_dict.get("animal", "auto"),
         ):
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
+        if focus_ids is None and opening_score_ready(g, chain[0], state, status, memo, completed_advs):
+            progression_priority = QUICK_OPPORTUNITY_PRIORITY
+            card_hit("C-1234", f"战略菜单保留首钻前可做的 {g.id} 及其就地补料")
         if direct_end_entry and g.id == "enter_the_end" and prereqs_met:
             progression_priority = QUICK_OPPORTUNITY_PRIORITY
             card_hit("C-1078", "战略菜单提前开放活动门或满眼门框的直接进末地目标")
@@ -632,7 +635,7 @@ def collect_objective_candidates(
                 ))
                 card_hit("C-1077", why)
     core_candidates = [
-        c for c in eligible if c.goal_id not in QUICK_OPPORTUNITY_GOALS and not c.env_retry
+        c for c in eligible if c.progression_priority != QUICK_OPPORTUNITY_PRIORITY and not c.env_retry
         and not (direct_end_entry and c.goal_id == "enter_the_end")
     ]
     core_roi = current_core_roi(core_candidates) if post_diamond else 0.0
@@ -664,7 +667,7 @@ def collect_objective_candidates(
                 else:
                     allowed.append(c)
             eligible = allowed
-        if core_priority or restore_pick:
+        if core_priority or restore_pick or any(c.progression_priority == QUICK_OPPORTUNITY_PRIORITY for c in eligible):
             eligible.sort(key=lambda c: (c.sleep_now, priority(c)), reverse=True)
     has_side_trip = post_diamond and any(c.side_trip and c.score > 0 for c in eligible)
     if post_diamond:

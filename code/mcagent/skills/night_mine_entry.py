@@ -24,6 +24,7 @@ from .nav import move_segmented
 from .night_shelter import _is_solid_stable, safe_for_night_work, shelter_hazard
 from .ore_ledger import required_picks_for_ore
 from .registry import register
+from .shelter_site import camp_refuge_apron_footings
 from .sightline import block_cell, foot_center
 from .surface_return import confirmed_surface, remember_underground
 from .voxel_cache import voxel_cache_for
@@ -235,6 +236,7 @@ class _Descent:
 
     def excavate(self, entry):
         ex, state = self.ex, self.state
+        apron = camp_refuge_apron_footings(state, dimension=state.world_scope()[0])
         route = [entry]
         known_air = {entry, _up(entry)}
         visited = {(entry[0], entry[2])}
@@ -248,6 +250,9 @@ class _Descent:
                 if col in visited:
                     continue
                 cuts = (landing, _up(landing), _up(landing, 2))
+                if any(cell in apron for cell in cuts):
+                    card_hit('C-1257', '新夜矿梯跳过既有营地门外踏格的开凿方向')
+                    continue
                 remaining = _cut_envelope(ex, state, cuts, known_air, entry[1])
                 if not remaining:
                     continue

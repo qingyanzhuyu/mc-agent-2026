@@ -251,7 +251,7 @@ class ScoutRecoveryTests(unittest.TestCase):
             steps = drive(make("scout_island"), ex, state)
             self.assertEqual([s["pos"] for s in steps], [[11.5, 64, 0.5], [6.5, 64, 0.5]])
             self.assertEqual(steps[0]["error_code"], "timeout")
-            self.assertEqual([c.kwargs["timeout"] for c in move.call_args_list], [12.0, 12.0])
+            self.assertEqual([c.kwargs["timeout"] for c in move.call_args_list], [10.0, 12.0])
 
             world.st["pos"] = [0.5, 64.0, 0.5]
             clock.return_value = 119.9

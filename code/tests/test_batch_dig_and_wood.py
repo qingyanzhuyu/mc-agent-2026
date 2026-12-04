@@ -245,7 +245,7 @@ class BatchDigAndWoodTests(unittest.TestCase):
         world.blocks[low] = "oak_log"
         world.st["pos"] = [7.5, 64.0, 2.5]
         drive(GatherWood(count=1), ex, state)
-        self.assertEqual(world.moves, [(stance, 12.0)])
+        self.assertEqual(world.moves, [(stance, 10.0)])
         self.assertEqual(world.digs, [(low, True)])
 
     def test_wood_cools_single_dig_and_its_upper_trunk_even_after_finding_wood(self):

@@ -207,6 +207,11 @@ def covered_water_recovery_pending(state: State) -> bool:
     if recovery is None:
         return False
     st = state.st
+    from .aquatic_swim import fishing_surface_override
+
+    if fishing_surface_override(state, st) is False:
+        card_hit("C-1252", "主动捞鱼接管当前水路，不接续旧的有顶登岸任务")
+        return False
     pos = _valid_vec3(st.get("pos"))
     if (pos is not None and recovery.scope == state.world_scope()
             and (st.get("in_water") or st.get("submerged"))
@@ -298,6 +303,11 @@ def open_water_surface_cooling(
         return False
     if (search.shoreless_delay_s <= 0 or time.monotonic() >= search.shoreless_until
             or st.get("in_water") is not True or (pos := _valid_vec3(st.get("pos"))) is None):
+        return False
+    from .aquatic_swim import fishing_surface_override
+
+    if fishing_surface_override(state, st) is False:
+        card_hit("C-1252", "主动捞鱼期间不重派旧的开阔水域登岸任务")
         return False
     if st.get("submerged") is True:
         from .safety_escape import ocean_swell

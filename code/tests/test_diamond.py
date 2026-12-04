@@ -4782,6 +4782,47 @@ class DiamondTests(unittest.TestCase):
                 self.assertEqual(state.count("diamond"), int(expected_landing))
                 self.assertEqual(blocked.exception.wake_on, "cooldown" if y > 16 else "chunk_moved")
 
+    def test_upper_fishbone_counts_a_saved_shaft_after_restart(self):
+        def no_bypass(*args, **kwargs):
+            yield from ()
+
+        y = 3
+        for drop, on_route in ((60, True), (25, True), (24, True), (60, False)):
+            with self.subTest(drop=drop, on_route=on_route):
+                route = [(x, y + drop - x, 0) for x in range(drop + 1)]
+                x, _, z = route[-1]
+                if not on_route:
+                    z += 4
+                branch, ore = (x, y, z + 1), (x, y, z + 2)
+                blocks = {(bx, by + dy, bz): "stone" for bx, by, bz in route for dy in (-1, 2)}
+                blocks.update({(bx, by, bz): "stone" for bx in range(x - 1, x + 2)
+                               for by in range(y - 1, y + 3) for bz in range(z + 1, z + 4)})
+                # The rib has solid same-level support, but no floor for a downward step.
+                blocks[x, y - 1, z] = "stone"
+                blocks[ore] = "deepslate_diamond_ore"
+                world = ProspectWorld(start=(x + 0.5, y, z + 0.5), blocks=blocks,
+                                      exposures={branch: (ore,)})
+                _, old_state = world.session()
+                memo = memo_for(old_state)
+                memo.set_mine_shaft(route[0], lowest_pos=route[-1], heading=(1, 0), route=route)
+                ex, state = world.session()
+                with TemporaryDirectory() as tmp:
+                    checkpoint = Path(tmp) / "memo.json"
+                    memo.save_checkpoint(checkpoint)
+                    self.assertTrue(memo_for(state).load_checkpoint(checkpoint))
+
+                # Isolate fallback selection; the fishbone cuts and ore pickup are real.
+                with (patch.object(MineDiamond, "_detour_around_hollow", no_bypass),
+                      patch.object(MineDiamond, "_fork_after_hollow", no_bypass)):
+                    if on_route and drop >= 25:
+                        drive(MineDiamond(count=1), ex, state)
+                        self.assertEqual(state.count("diamond"), 1)
+                    else:
+                        with self.assertRaises(EnvBlocked) as blocked:
+                            drive(MineDiamond(count=1), ex, state)
+                        self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+                        self.assertEqual(world.blocks[ore], "deepslate_diamond_ore")
+
     def test_prospect_budget_stops_before_second_cut(self):
         for branch in (False, True):
             with self.subTest(branch=branch):

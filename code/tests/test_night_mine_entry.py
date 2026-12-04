@@ -102,6 +102,18 @@ class NightMineEntryTests(unittest.TestCase):
         self.assertIn(expected, _recorded(state))
         self.assertTrue(all(world.get_block(pos)['name'] == 'air' for pos in ((7, 57, 0), (7, 58, 0))))
 
+    def test_new_night_mine_takes_another_direction_to_preserve_camp_apron(self):
+        world = _SurfaceWorld()
+        apron = (1, 63, 0)
+        ex, state = world.session()
+        memo_for(state).set_camp((4, 64, 0), shelter_tier=1)
+
+        drive(NightMineEntry(), ex, state)
+
+        self.assertEqual(world.get_block(apron)["name"], "grass_block")
+        self.assertTrue(state.is_in_sealed_shelter())
+        self.assertEqual(state.get_sealed_shelter()["kind"], "mine")
+
     def test_far_saved_shaft_does_not_stop_local_excavation_or_get_overwritten(self):
         world = _SurfaceWorld()
         ex, state = world.session()

@@ -7,6 +7,7 @@ import time
 
 from ..cardhit import card_hit
 from ..skills.combat import hunt_encounter_seen, solo_hunt_seen
+from ..skills.items import bare
 from ..skills.observations import CachedTerrain
 from ..skills.survival_farm import animal_pair_seen, pair_observation_types, planting_opportunity_seen
 from ..skills.survival_fish import cast_water_seen
@@ -20,20 +21,37 @@ from .goals import is_goal_achieved, is_goal_stopped_out
 OBSERVATION_WAKES = ("entity_seen", "site_seen")
 
 
-def choose_open_hunt_priority(rules, state, status):
+def choose_open_hunt_priority(rules, state, status, *, night_only=False):
     from .policy import PlanDecision
 
-    goal = rules.ledger_map.get("kill_a_mob")
-    if (goal is None or goal not in rules.active_goals or goal.id in rules._abandoned_goals
-            or state.inventory_dirty or status.get("food", 20) <= 14 or state.get_recent_hurt(max_age_s=3.0)
-            or is_goal_achieved(goal, state, rules.completed_advancements)
-            or is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed)
-            or not solo_hunt_seen(state, status)):
+    if (state.inventory_dirty or status.get("food", 20) <= 14 or state.get_recent_hurt(max_age_s=3.0)
+            or not solo_hunt_seen(state, status, night_only=night_only)):
         return None
-    if (skill := rules._try_make(goal.skill, {**goal.args_dict, "solo_only": True}, state)) is not None:
-        rules._last_selected_goal_id = goal.id
-        card_hit("C-510", "新鲜实体观测提示落单近战怪，先验证安全迎击再考虑夜间避险")
-        return PlanDecision(skill, "rule", "就地复核首次猎怪机会，不追击群怪")
+    target = bare((status.get("nearest_hostile") or {}).get("name"))
+    goals = ("deflect_arrow", "kill_a_mob") if night_only and target == "skeleton" and state.count("shield") else (
+        "kill_a_mob",
+    )
+    for gid in goals:
+        goal = rules.ledger_map.get(gid)
+        if (goal is None or goal not in rules.active_goals or gid in rules._abandoned_goals
+                or gid in rules._hub_suspensions or rules._block_for_goal(goal, state)
+                or is_goal_achieved(goal, state, rules.completed_advancements)
+                or is_goal_stopped_out(goal, rules.ep_goal_fails, rules.ep_goal_elapsed)):
+            continue
+        args = goal.args_dict
+        if gid == "kill_a_mob":
+            args["solo_only"] = True
+            if night_only:
+                if bare(args.get("target", "any")) not in ("any", target):
+                    continue
+                args["target"] = target
+        if skill := rules._try_make(goal.skill, args, state):
+            rules._last_selected_goal_id = gid
+            if night_only:
+                card_hit("C-1234", f"安全层未判紧急，先复核夜间近场 {gid}")
+            else:
+                card_hit("C-510", "新鲜实体观测提示落单近战怪，先验证安全迎击再考虑夜间避险")
+            return PlanDecision(skill, "rule", "就地复核首次战斗机会，不追击群怪", goal_work_for=gid)
     return None
 
 

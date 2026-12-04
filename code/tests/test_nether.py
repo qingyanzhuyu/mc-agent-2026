@@ -246,6 +246,42 @@ class NetherContractTests(unittest.TestCase):
         self.assertFalse(state.count(_PICK))
         self.assertFalse(state.count("obsidian"))
 
+    def test_focused_portal_prepares_casting_bucket_before_mining_diamonds(self):
+        world = NetherWorld(items=_departure_supplies(
+            obsidian=0, flint_and_steel=0, flint=1, iron_ingot=2, iron_pickaxe=1, furnace=1,
+        ))
+        world.st["is_day"] = True
+        _, state = world.session()
+        planner = RulePlanner().for_objective("enter_the_nether")
+        planner.completed_advancements.update({"minecraft:story/smelt_iron", "minecraft:story/iron_tools"})
+        # Without a same-world lava lead the existing diamond/obsidian chain stays in place.
+        memo = memo_for(state)
+        memo.record_landmark("lava_source", (12, 63, 0), dimension="the_nether")
+        self.assertIn("form_obsidian", diagnose_goal_gap(GOAL_MAP["enter_the_nether"], state)["missing_prereqs"])
+        memo.record_landmark("lava_source", (12, 63, 0), dimension="overworld")
+
+        smelt, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(smelt, reason)
+        self.assertEqual((smelt.name, smelt.args["count"]), ("smelt_iron", 2))
+
+        world.items["iron_ingot"] = 4
+        state.set_inventory(world.inventory())
+        bucket, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(bucket, reason)
+        self.assertEqual((bucket.name, bucket.args["item"]), ("craft_iron_gear", "bucket"))
+
+        world.items.update(iron_ingot=1, bucket=1)
+        state.set_inventory(world.inventory())
+        igniter, reason = planner.expand_objective_skill(state)
+        self.assertIsNotNone(igniter, reason)
+        self.assertEqual((igniter.name, igniter.args["item"]), ("craft_iron_gear", "flint_and_steel"))
+
+        world.items.update(iron_ingot=0, flint=0, flint_and_steel=1)
+        state.set_inventory(world.inventory())
+        build, reason = planner.expand_objective_skill(state)
+        self.assertIsInstance(build, BuildAndEnterPortal, reason)
+        self.assertTrue(build.args["strict_preflight"])
+
     def test_supplied_cast_ranks_before_new_diamond_chain(self):
         _, state = NetherWorld(items=_departure_supplies(obsidian=0, water_bucket=1, iron_pickaxe=1)).session()
         memo_for(state).record_landmark("lava_source", (3, 63, 1))
@@ -1551,7 +1587,9 @@ class PortalTests(unittest.TestCase):
         self._cast_and_enter()
 
     def test_casts_with_one_bucket_and_nearby_lava_pool(self):
-        self._cast_and_enter(pool=True)
+        for unmapped_water in (False, True):
+            with self.subTest(unmapped_water=unmapped_water):
+                self._cast_and_enter(pool=True, unmapped_water=unmapped_water)
 
     def test_casts_locally_when_the_only_recorded_pool_is_underground(self):
         for pool in (False, True):
@@ -1660,7 +1698,7 @@ class PortalTests(unittest.TestCase):
                 world.assert_exhausted()
 
     def _cast_and_enter(self, *, pool=False, hurt=False, scoop_fails=False, positive_entry=False, staged=False,
-                        unreachable_pool=False):
+                        unreachable_pool=False, unmapped_water=False):
         existing = _FRAME.ring[:2] if positive_entry else ()
         if unreachable_pool and not pool:
             existing = _FRAME.ring[:-1]  # With nine frame blocks, only one carried lava bucket is needed.
@@ -1778,7 +1816,8 @@ class PortalTests(unittest.TestCase):
         if pool:
             if not unreachable_pool:
                 memo_for(state).record_landmark("lava_source", (3, 63, 0))
-            memo_for(state).record_landmark("water_source", water)
+            if not unmapped_water:
+                memo_for(state).record_landmark("water_source", water)
         if hurt:
             with self.assertRaisesRegex(Replan, "已受伤"):
                 drive(BuildAndEnterPortal(), ex, state, max_steps=1200)
@@ -1819,6 +1858,12 @@ class PortalTests(unittest.TestCase):
             with patch("mcagent.skills.nether.build_nether_bunker_flow", return_value=iter(())):
                 steps = drive(enter, ex, state)
             self.assertEqual([step["op"] for step in steps], ["move_to", "stop", "portal_landing"])
+        elif unmapped_water:
+            planner = RulePlanner().for_objective("enter_the_nether")
+            build, reason = planner.expand_objective_skill(state)
+            self.assertIsInstance(build, BuildAndEnterPortal, reason)
+            with patch("mcagent.skills.nether.build_nether_bunker_flow", return_value=iter(())):
+                steps = drive(build, ex, state, max_steps=1200)
         else:
             steps = drive(BuildAndEnterPortal(), ex, state, max_steps=1200)
         self.assertEqual(fetched, sources)

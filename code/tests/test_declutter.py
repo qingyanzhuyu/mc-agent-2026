@@ -10,7 +10,6 @@ from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.loop.reserve import ReservationBook, bind_reservation_book
 from mcagent.loop.starter_skills import _ensure_wood_space
 from mcagent.runtime import EnvBlocked, Replan
-from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.camp_access import observe_camp_deposit_access
 from mcagent.skills.camp_base import ManageCampChest
 from mcagent.skills.declutter import DropJunk, drop_junk_in_place, select_junk
@@ -540,7 +539,12 @@ class PickupDispatchTests(unittest.TestCase):
     def test_full_bag_clears_before_iron_prospecting_then_resumes(self):
         for night in (False, True):
             with self.subTest(night=night):
-                ex, state = self.iron_world(night=night).session()
+                world = self.iron_world(night=night)
+                if not night:
+                    # No dry shelf, padding anchor in view, or one-cell recess in this pocket.
+                    world.blocks.update({(x, y, z): "bedrock" for x in range(-1, 2) for z in range(-1, 2)
+                                         if x or z for y in range(63, 67) if (x, y, z) != (1, 64, 0)})
+                ex, state = world.session()
                 if night:
                     memo_for(state).set_mine_shaft((-2, 66, 0), lowest_y=64, lowest_pos=(0, 64, 0), heading=(1, 0))
                 planner = RulePlanner(target_goal=None if night else "smelt_iron", gate_first_iron=night)
@@ -548,13 +552,11 @@ class PickupDispatchTests(unittest.TestCase):
                 if not night:
                     self.assertIsInstance(decision.skill, ManageCampChest)
                     self.assertEqual(decision.skill.args["mode"], "field_stash")
-                    # The current foot has support, but no adjacent safe shelf for a stash.
-                    with self.assertRaisesRegex(Replan, "野外箱落点"):
+                    with self.assertRaisesRegex(EnvBlocked, "野外箱落点") as failed:
                         drive(decision.skill, ex, state)
                     self.assertEqual(ex.acts, [])
-                    with patch.dict(_COOLDOWN):
-                        decision.skill.mark_failed()
-                        decision = planner.choose(state)
+                    planner.record_environment_block(decision.skill, failed.exception, state)
+                    decision = planner.choose(state)
                 self.assertEqual(decision.skill.name, "drop_junk", decision.reason)
                 drive(decision.skill, ex, state)
                 self.assertGreaterEqual(state.inventory["empty_slots"], 1)

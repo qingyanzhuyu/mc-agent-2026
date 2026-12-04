@@ -219,7 +219,9 @@ def _descent_target(state, info, y):
     return None
 
 
-def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8, bucket_prep_only=False, first_iron=False):
+def mine_work_candidates(
+    state, st, info, *, diamond_count=4, iron_count=8, bucket_prep_only=False, first_iron=False, armor_iron_count=None,
+):
     stations = info.get('work_stations') or {}
     static_safe = mine_work_safe(state, st, info, in_place=True)
     bucket = False
@@ -235,6 +237,8 @@ def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8, buck
                 and (table_ready or (st['food'] >= DEEP_MINE_NO_FOOD_MINE_FLOOR
                                      and _mine_station_slots(state, st, info)))):
             yield 'craft_iron_gear', {'item': 'iron_pickaxe'}
+        if armor_iron_count == 0 and not bucket_prep_only and _can_craft("iron_helmet", state, info):
+            yield "craft_iron_gear", {"item": "iron_helmet"}
         need_bucket = bucket_kit_priority(state)
         bucket = (st['food'] >= DEEP_MINE_NO_FOOD_MINE_FLOOR
                   and need_bucket and _can_craft("bucket", state, info))
@@ -244,14 +248,16 @@ def mine_work_candidates(state, st, info, *, diamond_count=4, iron_count=8, buck
                 and (state.count('raw_iron') or stations))
                 or SmeltShelterIron.ready_to_collect(state, info)):
             yield SmeltShelterIron.name, {}
-        if not bucket_prep_only and bucket:
+        if not bucket_prep_only and bucket and armor_iron_count is None:
             yield "craft_iron_gear", {"item": "bucket"}
     if mine_work_ready(state, st, info):
+        if not bucket_prep_only and armor_iron_count is not None and armor_iron_count > state.count("raw_iron"):
+            yield "smelt_iron", {"count": armor_iron_count}
         y = block_cell(st['pos'])[1]
         if state.count('diamond') < diamond_count and (
                 y <= _DIAMOND_DESCENT_START_Y or _descent_target(state, info, y) == _SEALED_DIAMOND_Y):
             yield 'mine_diamond', {'count': diamond_count}
-        if not bucket_prep_only and state.count('raw_iron') < iron_count:
+        if not bucket_prep_only and armor_iron_count is None and state.count('raw_iron') < iron_count:
             yield 'smelt_iron', {} if iron_count == 8 else {'count': iron_count}
     if (not bucket_prep_only and static_safe and st['food'] < DEEP_MINE_WORK_MIN_FOOD
             and not info.get('craft_worksite_blocked')

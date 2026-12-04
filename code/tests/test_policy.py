@@ -262,7 +262,7 @@ class IronBucketPriorityTests(unittest.TestCase):
                 self.assertEqual(decision.skill.args.get("item"), expected, decision.reason)
 
     def test_crafting_a_second_empty_bucket_increases_the_existing_stack(self):
-        world = CraftWorld(items={"iron_pickaxe": 1, "iron_ingot": 6, "cooked_beef": 4},
+        world = CraftWorld(items={"diamond_pickaxe": 1, "iron_ingot": 6, "cooked_beef": 4},
                            tables=((1, 64, 0),),
                            crafts=[({"crafted": "bucket", "gained": 1}, {"iron_ingot": -3, "bucket": 1})] * 2)
         world.blocks[(0, 63, 0)] = "stone"

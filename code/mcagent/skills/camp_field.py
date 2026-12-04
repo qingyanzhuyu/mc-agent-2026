@@ -1,34 +1,45 @@
 """Safety, inventory-pressure receipts and local placement for field storage."""
 from __future__ import annotations
 
+from itertools import chain, product
 from math import dist
 from time import monotonic
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
+from .base import failure, rec
+from .block_table import BLOCK_TABLE
 from .camp_access import camp_chests, withdraw_on_backoff, withdraw_route_allowed
 from .camp_plan import (
     INTERACT_EYE_REACH, PLANK_ITEMS, _reserved_item_counts, compute_field_deposit_plan,
     deposit_chest_fused, empty_slot_count, has_chest_or_materials, is_protected_cell, state_snap,
 )
 from .declutter import PRESSURE_SLOTS
-from .field import _observed_block, _standable_cell, place_block
-from .items import AIR, bare, is_safe_solid_floor
+from .field import _grounded, _observed_block, _standable_cell, _support_cells, place_block
+from .fixture_sites import (
+    CARDINAL, dry_fixture_floor, extended_fixture_paths, move_to_fixture_stance, raised,
+    waterlogged, within_fixture_radius,
+)
+from .items import OPEN_AIR, PLACEABLE_BLOCKS, SkillTerrain, bare, best_pickaxe
 from .nav import overlaps_player_aabb
 from .night_shelter import hostile_clear, is_night_shelter_window, safe_for_night_work
 from .recipes import RECIPES, _ingredient_items, craft_recipe
-from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos
+from .sightline import block_cell, can_reach_block, eye_to_block_dist, feet_pos, foot_center
 from .voxel_cache import voxel_cache_for
-from .world_memo import is_tree_support, memo_for
+from .world_memo import memo_for
 
 FIELD_STASH_MODE = "field_stash"
 FIELD_RADIUS = 32.0
 _FIELD_STASH_MISS_KEY = "field_stash_site"
-_CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_FIELD_STASH_RETRY_S = 120.0
 _DIAGONAL = ((1, 1), (1, -1), (-1, 1), (-1, -1))
 _SLOT_FIXTURES = ("crafting_table", "dirt", "cobblestone", "furnace")
 _FULL_RECEIPTS = WeakKeyDictionary()
+_FIXTURE_MISSES = frozenset({"blocked_by_self", "dig_unconfirmed", "no_support", "not_diggable",
+                             "occupied", "out_of_reach", "place_failed", "protected_region"})
+_RECESS_SOIL = frozenset({"dirt", "coarse_dirt", "grass_block", "podzol", "rooted_dirt"})
+_RECESS_ROCK = frozenset({"stone", "deepslate", "andesite", "diorite", "granite", "tuff", "sandstone"})
 
 
 def record_inventory_full(state):
@@ -124,7 +135,7 @@ def field_stash_blocker(state, status=None, *, full=()):
     dim, origin = state.world_scope()[0], feet_pos(status)
     foot = block_cell(origin)
     if voxel_cache_for(state).is_unreachable(_FIELD_STASH_MISS_KEY, foot, dimension=dim, stance_cell=foot):
-        card_hit("C-1203", "跳过刚确认无野外放箱格的站位")
+        card_hit("C-1231", "野外箱落点退避中，跳过重派并允许清包")
         return "当前站位附近无安全野外箱落点，暂缓重试"
     return (("缺箱子或 8 份木板等价木料" if not has_chest_or_materials(state) else "")
             or ("附近 32 格有已登记可用箱子" if pressure_chests(state, status, full=full) else "")
@@ -146,48 +157,180 @@ def _shelter_route(state):
     return cells
 
 
-def place_field_fixture(ex, state, item, *, on_confirmed=None):
-    """Only place beside the current stance, outside the recorded exit and sole walk lane."""
-    status = state.refresh_status(ex.client, max_age_s=0)
-    if reason := field_work_blocker(state, status):
-        raise Replan(reason)
-    origin = feet_pos(status)
-    x, y, z = foot = block_cell(origin)
-    dim = state.world_scope()[0]
-    route = _shelter_route(state)
-    directions = [(x + dx, y, z + dz) for dx, dz in (*_DIAGONAL, *_CARDINAL)]
-    exits = {cell for cell in directions[len(_DIAGONAL):] if _standable_cell(
-        ex, (cell[0] + .5, cell[1], cell[2] + .5))}
-    known = memo_for(state).stations("chest", dimension=dim) if item == "chest" else ()
-    for cell in directions:
-        bx, by, bz = cell
-        above, below = (bx, by + 1, bz), (bx, by - 1, bz)
-        if (cell in route or above in route or is_protected_cell(cell) or overlaps_player_aabb(origin, cell)
-                or (cell in exits and len(exits) == 1)
-                or any(cy == by and abs(cx - bx) + abs(cz - bz) <= 1 for cx, cy, cz in known)):
-            continue
-        floor = _observed_block(ex, below, force=True)
-        if (not is_safe_solid_floor(floor) or is_tree_support(bare(floor.get("name")))
-                or bare(_observed_block(ex, cell, force=True).get("name")) not in AIR
-                or bare(_observed_block(ex, above, force=True).get("name")) not in AIR
-                or not can_reach_block(ex, status, cell, reach=INTERACT_EYE_REACH, reject_waterlogged=True)):
-            continue
-
-        def check_stance(current):
-            if field_work_blocker(state, current) or block_cell(feet_pos(current)) != foot:
-                raise Replan("野外箱选址后安全站位已变化")
-
-        yield from place_block(ex, state, item, cell, check_status=check_stance, on_confirmed=on_confirmed)
-        return cell
+def field_stash_unavailable(state, status, message="附近无保留出口且有干燥实底的野外箱落点"):
+    foot = block_cell(feet_pos(status))
     voxel_cache_for(state).mark_unreachable(
-        _FIELD_STASH_MISS_KEY, foot, dimension=dim, stance_cell=foot, ttl_s=90.0,
+        _FIELD_STASH_MISS_KEY, foot, dimension=state.world_scope()[0], stance_cell=foot,
+        ttl_s=_FIELD_STASH_RETRY_S,
     )
-    card_hit("C-1203", "野外箱及其准备工位无安全邻格，当前站位退避 90 秒")
-    raise EnvBlocked(
-        "附近无保留出口且有干燥实底的野外箱落点",
-        missing_predicate="field_stash_spot", searched_volume="站位周边 8 邻格",
-        wake_on="cell_or_inventory_changed",
-    )
+    card_hit("C-1231", f"{message}；停派野外箱 120 秒，允许清包")
+    return EnvBlocked(message, missing_predicate="field_stash_spot", searched_volume="站位周边 8 格",
+                      wake_on="cooldown", retry_after_s=_FIELD_STASH_RETRY_S)
+
+
+def _field_sites(ex, state, st, item, origin, route, *, expanded=False, repair=False, only=None):
+    pos = feet_pos(st)
+    foot = block_cell(pos)
+    x, y, z = foot
+    adjacent = [(x + dx, y, z + dz) for dx, dz in (*_DIAGONAL, *CARDINAL)]
+    exits = []
+    for dx, dz in CARDINAL:
+        level = x + dx, y, z + dz
+        for dy in (0, -1, 1):
+            step = raised(level, dy)
+            sweep = raised(foot, 2) if dy > 0 else raised(level, 1) if dy < 0 else None
+            if (_standable_cell(ex, foot_center(step)) and (sweep is None
+                    or bare(_observed_block(ex, sweep, force=True).get("name")) in OPEN_AIR)):
+                exits.append((step, sweep))
+                break
+    if len(exits) == 1:
+        step, sweep = exits[0]
+        route = route | {step, raised(step, 1), raised(step, -1)}
+        if sweep is not None:
+            route.add(sweep)
+        # Don't plug the only approach farther down its lane, either.
+        dx, dz = step[0] - x, step[2] - z
+        route.update((x + dx * i, step[1] + dy, z + dz * i)
+                     for i in range(2, 5) for dy in (-1, 0, 1, 2))
+    if expanded:
+        nearby = (p for p in product(range(x - 4, x + 5), (y, y - 1, y + 1), range(z - 4, z + 5))
+                  if p not in adjacent)
+        candidates = sorted(nearby, key=lambda p: eye_to_block_dist(st, p))
+        if repair:
+            candidates = chain(adjacent, candidates)
+    else:
+        candidates = adjacent
+    if only is not None:
+        candidates = (only,)
+    known = memo_for(state).stations("chest", dimension=state.world_scope()[0]) if item == "chest" else ()
+    supports = set(_support_cells(pos))
+    cells = (p for p in candidates if p not in route and raised(p, 1) not in route
+             and not is_protected_cell(p) and p not in supports
+             and not overlaps_player_aabb(pos, p) and within_fixture_radius(origin, p)
+             and eye_to_block_dist(st, p) <= INTERACT_EYE_REACH
+             and not any(cy == p[1] and abs(cx - p[0]) + abs(cz - p[2]) <= 1 for cx, cy, cz in known))
+    cells = tuple(cells)
+    terrain = SkillTerrain(ex, (raised(p, dy) for p in cells for dy in (-1, 0, 1)), fresh=True)
+    fix = None
+    for cell in cells:
+        above, below = raised(cell, 1), raised(cell, -1)
+        name = terrain.geometry_name(cell)
+        if (terrain.geometry_name(above) not in OPEN_AIR
+                or not can_reach_block(ex, st, cell, reach=INTERACT_EYE_REACH, reject_waterlogged=True,
+                                       read_block=terrain.block)):
+            continue
+        floor = dry_fixture_floor(terrain.block(below))
+        if name in OPEN_AIR and floor:
+            yield cell, None
+        elif repair and fix is None and name in OPEN_AIR and below not in route and not is_protected_cell(below):
+            bx, by, bz = below
+            anchor = chain((raised(below, -1),), ((bx + dx, by, bz + dz) for dx, dz in CARDINAL))
+            if (terrain.geometry_name(below) in OPEN_AIR and not overlaps_player_aabb(pos, below)
+                    and can_reach_block(ex, st, below, reach=INTERACT_EYE_REACH, reject_waterlogged=True,
+                                        read_block=terrain.block)
+                    and any(dry_fixture_floor(terrain.block(p)) for p in anchor)):
+                reserved = _reserved_item_counts(state, None)
+                pad = max(PLACEABLE_BLOCKS, key=lambda p: state.count(p) - reserved.get(p, 0))
+                if state.count(pad) > reserved.get(pad, 0):
+                    fix = cell, ("pad", pad, below)
+        elif (repair and fix is None and floor
+              and (name in _RECESS_SOIL or (name in _RECESS_ROCK and best_pickaxe(state)))):
+            bx, by, bz = cell
+            # No unknown/fluid faces, waterlogged blocks or edits to a recorded shell.
+            faces = (terrain.block((bx + dx, by, bz + dz)) for dx, dz in CARDINAL)
+            if (not waterlogged(terrain.block(cell)) and terrain.block(cell).get("diggable") is not False
+                    and all((info := BLOCK_TABLE.get(bare(b.get("name")))) is not None and not info.fluid
+                            and not waterlogged(b) for b in faces)):
+                fix = cell, ("dig", name, cell)
+    if fix is not None:
+        yield fix
+
+
+def place_field_fixture(ex, state, item, *, on_confirmed=None):
+    """Prefer an in-place dry spot, then a single terrain edit or a dry approach."""
+    status = require_field_work(ex, state)
+    scope, epoch, hp, hurt_at = state.world_scope(), ex._preempt_epoch, state.hp, state.last_hurt_at
+    origin = feet_pos(status)
+    sealed = state.is_in_sealed_shelter()
+    route = _shelter_route(state)
+    expand = not sealed and item in ("chest", "crafting_table")
+    foot = block_cell(origin)
+
+    def check_stance(now):
+        if (state.world_scope() != scope or ex._preempt_epoch != epoch or state.hp < hp
+                or state.last_hurt_at > hurt_at or field_work_blocker(state, now)):
+            raise Replan("野外箱选址后安全条件已变化")
+
+    def check_here(now):
+        check_stance(now)
+        if block_cell(feet_pos(now)) != foot or not _grounded(ex, now, force=True):
+            raise Replan("野外箱选址后安全站位已变化")
+
+    def place(site):
+        cell, edit = site
+        if edit:
+            kind, material, target = edit
+            now = state.refresh_status(ex.client, max_age_s=0)
+            check_here(now)
+            # Revalidate the exact edit against current geometry, not the scan that selected it.
+            if next(_field_sites(ex, state, now, item, origin, route, repair=True, only=cell), None) != site:
+                raise field_stash_unavailable(state, now)
+            if kind == "pad":
+                yield from place_block(ex, state, material, target, check_status=check_here)
+                card_hit("C-1231", "野外箱用一块垫块补齐干燥实底")
+            else:
+                receipt = ex.dig(list(target), collect=False, retries=0, stop_on=("hurt", "death"))
+                yield rec("dig", receipt, pos=list(target), reason="field_fixture_recess")
+                if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
+                    raise Replan("野外箱开龛中断")
+                voxel_cache_for(state).invalidate(target, dimension=scope[0])
+                card_hit("C-1231", "野外箱开凿一格凹位")
+
+        def check_landing(now):
+            check_here(now)
+            if (not dry_fixture_floor(_observed_block(ex, raised(cell, -1), force=True))
+                    or bare(_observed_block(ex, raised(cell, 1), force=True).get("name")) not in OPEN_AIR
+                    or not can_reach_block(ex, now, cell, reach=INTERACT_EYE_REACH, reject_waterlogged=True,
+                                           read_block=lambda p: _observed_block(ex, p, force=True))):
+                raise field_stash_unavailable(state, now)
+
+        yield from place_block(ex, state, item, cell, check_status=check_landing, on_confirmed=on_confirmed)
+        return cell
+
+    try:
+        site = next(_field_sites(ex, state, status, item, origin, route), None)
+        if site is None and expand:
+            site = next(_field_sites(ex, state, status, item, origin, route, expanded=True, repair=True), None)
+            if site is not None and site[1] is None:
+                card_hit("C-1231", "八邻格无位置，使用原地视线内的非相邻野外箱落点")
+        if site is not None:
+            return (yield from place(site))
+        if expand:
+            def checked():
+                now = state.refresh_status(ex.client, max_age_s=0)
+                check_stance(now)
+                return now
+
+            for path in extended_fixture_paths(ex, status):
+                lane = {p for step in path for p in (step, raised(step, 1), raised(step, -1))}
+                preview = {**status, "pos": foot_center(path[-1]), "sneaking": False}
+                if not (site := next(_field_sites(ex, state, preview, item, origin, route | lane,
+                                                  expanded=True), None)):
+                    continue
+                arrived = yield from move_to_fixture_stance(ex, path, checked)
+                status = checked()
+                foot = block_cell(feet_pos(status))
+                if arrived and next(_field_sites(ex, state, status, item, origin, route | lane,
+                                                only=site[0]), None) == site:
+                    card_hit("C-1231", "野外箱扩到八格，走已核验干地后放置")
+                    return (yield from place(site))
+                break  # One short approach, even if the route or site changed.
+    except Replan as exc:
+        code, detail = failure(exc)
+        if code not in _FIXTURE_MISSES or detail.get("cause") in ("hurt", "death", "stop") or "抢占" in str(exc):
+            raise
+        raise field_stash_unavailable(state, state.st) from exc
+    raise field_stash_unavailable(state, status)
 
 
 def _mergeable_planks(state, reserved):

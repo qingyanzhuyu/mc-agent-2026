@@ -12,7 +12,7 @@ from .base import Skill, failure, rec
 from .batch_dig import FAST_DIG_REACH
 from .camp_plan import full_without_pickup_stack, is_protected_cell
 from .combat_control import check_interrupted, check_preempted, dry_combat_stance, entity_dead, hostile_near
-from .combat_materials import carried_sword
+from .combat_materials import _wood_prep, carried_sword
 from .encounter import _completed, _retreat_clear
 from .field import (
     LocalMoveMiss, _cell, _drop_landing, _grounded, _observed_block, _standable_cell, collect_drops,
@@ -75,12 +75,15 @@ class _CraftPlan:
             yield from craft_recipe(ex, state, item, goal_qty=quantity)
 
 
-def _craft_plan(state, product_counts, craftable):
-    """基于 P0 配方扣减已有中间件，只计划实际缺额。仅用于无标签的 P6 配方。"""
+def _craft_plan(state, product_counts, craftable, *, prepare_wood=False):
+    """基于 P0 配方扣减已有中间件；可选合并木棍与 #planks 的备料预算。"""
     consumed, missing, produced = Counter(), Counter(), Counter()
     steps = []
 
     def reserve(item, quantity):
+        if prepare_wood and item in ("stick", "#planks"):
+            consumed[item] += quantity
+            return
         from_recipe = min(quantity, produced[item])
         produced[item] -= from_recipe
         quantity -= from_recipe
@@ -101,6 +104,11 @@ def _craft_plan(state, product_counts, craftable):
 
     for item, quantity in product_counts.items():
         reserve(item, quantity)
+    if prepare_wood and ("#planks" in consumed or consumed.get("stick", 0) > state.count("stick")):
+        steps[:0] = _wood_prep(state, consumed)
+        for item, count in consumed.items():
+            if (short := count - state.count(item)) > 0:
+                missing[item] += short
     return _CraftPlan(tuple(steps), tuple((item, count, "consume") for item, count in consumed.items() if count),
                       tuple(missing.items()))
 

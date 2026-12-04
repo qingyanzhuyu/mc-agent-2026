@@ -1,6 +1,7 @@
 """Offline acceptance for Nether gold preparation and timed piglin bartering."""
 from __future__ import annotations
 
+import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,20 +22,34 @@ _RECIPES = {"gold_ingot": ("gold_nugget", 9), "golden_boots": ("gold_ingot", 4),
 
 
 class GoldWorld(NetherWorld):
-    def __init__(self, *, rewards=(), hurt_at=None, **kwargs):
+    def __init__(self, *, rewards=(), hurt_at=None, approaching_brute_at=None, **kwargs):
         super().__init__(**kwargs)
         self.rewards = tuple(rewards)
         self.hurt_at = hurt_at
+        self.approaching_brute_at = approaching_brute_at
         self.now = 0.0
         self.offers = []
         self.pending = None
         self.collected_at = []
         self.distracted = False
 
+    def status(self, timeout=10):
+        status = super().status(timeout)
+        hostiles = [e for e in self.entities if e["type"] == "hostile"
+                    and math.dist(status["pos"], e["pos"]) <= 24]
+        if hostiles:
+            nearest = min(hostiles, key=lambda e: math.dist(status["pos"], e["pos"]))
+            status["nearest_hostile"] = {"name": nearest["name"], "id": nearest["id"],
+                                         "dist": math.dist(status["pos"], nearest["pos"])}
+        return status
+
     def sleep(self, seconds):
         self.now += seconds
         if self.hurt_at is not None and self.now >= self.hurt_at:
             self.st["health"] = 19
+        if self.approaching_brute_at is not None and self.now >= self.approaching_brute_at:
+            self.entities.append({"id": 32, "type": "hostile", "name": "piglin_brute", "pos": [0.5, 64.0, 5.5]})
+            self.approaching_brute_at = None
         for _, sections in self.furnaces.values():
             if sections["input"] and sections["fuel"] and self.now >= 10:
                 raw, = sections["input"]
@@ -141,9 +156,17 @@ class NetherGoldBarterTests(unittest.TestCase):
     def test_barter_converts_nuggets_in_range_of_piglin(self):
         world = GoldWorld(blocks={(-1, 64, 0): "crafting_table"}, items={"gold_nugget": 9, "wooden_pickaxe": 1},
                           entities=[_PIGLIN], rewards=("crying_obsidian",))
-        world.st["nearest_hostile"] = {"name": "piglin", "id": _PIGLIN["id"], "dist": 4}
         state = self._drive_timed(world)
         self.assertEqual((state.count("gold_nugget"), state.count("crying_obsidian"), len(world.offers)), (0, 1, 1))
+
+    def test_barter_equips_crafted_boots_before_offering_near_multiple_piglins(self):
+        other = {**_PIGLIN, "id": 33, "pos": [0.5, 64.0, 4.5]}
+        world = GoldWorld(items={"gold_ingot": 5, "crafting_table": 1},
+                          entities=[_PIGLIN, other], rewards=("crying_obsidian",))
+        state = self._drive_timed(world)
+        self.assertEqual((world.armor["feet"]["name"], state.count("crying_obsidian")), ("golden_boots", 1))
+        self.assertEqual(len(world.offers), 1)
+        self.assertFalse(world.distracted)  # Already armored when the piglin took the gold.
 
     def _drive_timed(self, world, *, mode="barter_crying_obsidian"):
         ex, state = world.session()
@@ -170,6 +193,14 @@ class NetherGoldBarterTests(unittest.TestCase):
         world = GoldWorld(items={"gold_ingot": 2}, entities=[_PIGLIN], rewards=("crying_obsidian",), hurt_at=2.5)
         with self.assertRaisesRegex(Replan, "受伤"):
             self._drive_timed(world)
+        self.assertEqual((len(world.offers), world.items["gold_ingot"], world.collected_at), (1, 1, []))
+
+    def test_brute_behind_nearest_piglin_stops_current_wait(self):
+        world = GoldWorld(items={"gold_ingot": 2}, entities=[_PIGLIN], rewards=("crying_obsidian",),
+                          approaching_brute_at=2.5, armor={"feet": {"name": "golden_boots", "count": 1}})
+        with self.assertRaisesRegex(Replan, "piglin_brute"):
+            self._drive_timed(world)
+        self.assertLess(world.now, 6)
         self.assertEqual((len(world.offers), world.items["gold_ingot"], world.collected_at), (1, 1, []))
 
     def test_stops_after_eight_offers_when_no_trade_produces_obsidian(self):

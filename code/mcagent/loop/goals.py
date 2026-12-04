@@ -20,24 +20,27 @@ from ..cardhit import card_hit
 from ..runtime import Replan, State, has_equipped_armor
 from ..skills import REGISTRY, bind_args
 from ..skills.combat import _HUNT_DISTANCE
-from ..skills.combat_materials import AMMO, craftable_arrow_ready, crossbow_shot_ready, crossbow_wood_ready
+from ..skills.combat_materials import AMMO, ARROWS, craftable_arrow_ready, crossbow_shot_ready, crossbow_wood_ready
 from ..skills.combat_scene import SKELETONS
 from ..skills.diamond import DIAMOND_ARMOR_ORDER, DIAMOND_MAX_ATTEMPT_S, _already_has_gear, diamond_mining_supplied
 from ..skills.enchant import known_enchanting_table
 from ..skills.enchant_lapis import GatherEnchantLapis
 from ..skills.expedition import OverworldExpedition
 from ..skills.furnace_lease import lease_book_for
-from ..skills.iron_gear import IRON_ARMOR_REINFORCEMENT, iron_armor_slot_protected, next_iron_armor
+from ..skills.iron_gear import (
+    FIRST_IRON_HELMET_INGOTS, IRON_ARMOR_REINFORCEMENT, first_iron_helmet_due, iron_armor_slot_protected, next_iron_armor,
+)
 from ..skills.items import STONE_OR_BETTER_PICKS, bare, best_pickaxe, first_armor_trim_template
 from ..skills.mine_return import is_in_known_mine, mine_pick_prep_item
 from ..skills.nether_cast import cast_supplied
+from ..skills.nether_cast_access import lava_anchors
 from ..skills.nether_mining import _durable_pick, obsidian_water_prep_needed
 from ..skills.nether_portal import cast_scaffold, nether_preflight_ready
 from ..skills.nether_site import portal_igniter
 from ..skills.night_shelter import is_night_shelter_window, safe_for_night_work
 from ..skills.pick_budget import (
     BUCKET_KIT_ITEMS, BUCKET_KIT_SIZE, IRON_PICK_INGOTS, bucket_kit_priority, iron_pick_count,
-    iron_pick_replacement_urgent,
+    iron_pick_replacement_urgent, iron_pick_reserve,
 )
 from ..skills.recipes import RECIPES
 from ..skills.ruined_portal import ruined_portal_site
@@ -54,7 +57,7 @@ from ..skills.survival_food import cooked_food_count, inventory_food_restore, wo
 from ..skills.surface_return import is_underground
 from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, fishing_bucket_ready
 from ..skills.t3_biomes import SpyglassObserve
-from ..skills.target import bullseye_target_ready
+from ..skills.target import bullseye_kit_ready
 from ..skills.village_run import village_escort_ready, village_plan_ready, village_run_anchor
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
@@ -76,7 +79,7 @@ from .goal_environment import goal_env_rank, goal_env_scope
 from .objective_opportunities import (
     bullseye_opportunity_ready, enchant_goal_blocker, enchant_inputs_ready, has_ominous_bottle_source,
     immediate_opportunity_ready, lodestone_goal_blocker, lodestone_inputs_ready, nearby_hostile_observed,
-    sniper_opportunity_ready,
+    opening_score_ready, sniper_opportunity_ready,
 )
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .starter_skills import (
@@ -216,6 +219,8 @@ class GoalSpec:
             if memo_for(state).has_active_portal(dimension="overworld") or cast_supplied(state):
                 card_hit("C-908", "已知活动门或可铸门，跳过黑曜石和钻石镐前置")
                 return ()
+            if _portal_cast_prep_iron(state) is not None:
+                return ()  # Iron for the cast kit is a live material deficit, not a mining advancement.
             if bare(state.st.get("dimension") or "overworld") == "overworld" and obsidian_pick_ready(state):
                 # Held tools can pursue frame stock before acquiring iron for ignition.
                 return tuple(pid for pid in self.prereq_goals if pid != "smelt_iron")
@@ -235,9 +240,15 @@ class GoalSpec:
             return replace(self, skill_args=(("item", piece), ("reinforce", True)))
         if self.id == "spyglass_at_ghast" and state.count("spyglass"):
             return replace(self, gather_fallbacks=())  # Observation failures do not call for more copper.
+        if self.id == "obtain_armor" and self.skill == "craft_iron_gear" and first_iron_helmet_due(state):
+            ingots = FIRST_IRON_HELMET_INGOTS + iron_pick_reserve(state, "iron_ingot")
+            need = f"iron_ingot>={ingots}"
+            return replace(self, skill_args=(("item", "iron_helmet"),), prereq_items=(need,),
+                           gather_fallbacks=((need, "smelt_iron", (("count", max(1, ingots - state.count("iron_ingot"))),)),))
         spends_kit_iron = (self.id == "lava_bucket"
                            or (self.id == "obtain_armor" and self.skill == "craft_iron_gear")
-                           or (self.id == "deflect_arrow" and not state.count("shield")))
+                           or (self.id == "deflect_arrow" and not state.count("shield")
+                               and (not iron_pick_count(state) or first_iron_helmet_due(state))))
         if spends_kit_iron and bucket_kit_priority(state):
             if _BUCKET_KIT_INPUT in self.prereq_items:
                 return self
@@ -254,6 +265,18 @@ class GoalSpec:
             if water_inputs:
                 return replace(self, prereq_items=(water_inputs[-1][0],),
                                gather_fallbacks=(*self.gather_fallbacks, *water_inputs))
+        if self.id == "enter_the_nether" and not self.prereq_items:
+            iron = _portal_cast_prep_iron(state)
+            if iron is not None and not memo_for(state).has_active_portal(dimension="overworld"):
+                need = f"iron_ingot>={iron}"
+                shortfall = iron - state.count("iron_ingot")
+                if shortfall > 0:
+                    card_hit("C-1258", "已知岩浆源，先补铸门工具所缺的铁锭，不展开钻镐链")
+                    return replace(self, prereq_items=(need,),
+                                   gather_fallbacks=((need, "smelt_iron", (("count", shortfall),)),))
+                card_hit("C-1258", "铸门桶铁料齐备，不等钻石镐")
+                return replace(self, prereq_items=(_OBSIDIAN_BUCKET_SUPPLY[0],),
+                               gather_fallbacks=(_OBSIDIAN_BUCKET_SUPPLY,))
         if (self.id == "enter_the_nether" and not self.prereq_items
                 and state.count("obsidian") < PORTAL_OBSIDIAN_COUNT
                 and bare(state.st.get("dimension") or "overworld") == "overworld"
@@ -280,6 +303,23 @@ class GoalSpec:
             self, skill_args=args, prereq_items=(need,),
             gather_fallbacks=(*_diamond_pick_fallbacks(cost), (need, "mine_diamond", (("count", cost),))),
         )
+
+
+def _portal_cast_prep_iron(state: State) -> int | None:
+    """Iron needed to fund a witnessed cast route before investing in a diamond pick."""
+    if (not state.ready or state.inventory_dirty or state.world_scope()[0] != "overworld"
+            or state.count("obsidian") >= PORTAL_OBSIDIAN_COUNT or obsidian_pick_ready(state)
+            or not iron_pick_count(state)):
+        return None
+    igniter = portal_igniter(state)
+    if igniter is None and not state.count("flint"):
+        return None
+    bucket_iron = 0 if state.count("bucket") or state.count("water_bucket") else _BUCKET_INGOTS
+    ignition_iron = 0 if igniter else 1
+    iron = bucket_iron + ignition_iron
+    if not bucket_iron and state.count("iron_ingot") >= iron:
+        return None  # cast_supplied already covers the complete kit.
+    return iron if lava_anchors(state) else None
 
 
 def _obsidian_water_inputs(state: State):
@@ -371,7 +411,7 @@ _STRING_GOAL_STOCK = {
     "fishy_business": _FISHING_STOCK[0], "shoot_arrow": _BOW_STOCK[0],
     "ol_betsy": _CROSSBOW_STOCK[0], "whos_the_pillager_now": _CROSSBOW_STOCK[0],
 }
-_ARROW_STOCK = ("arrow|spectral_arrow|tipped_arrow>=1", "hunt_mob",
+_ARROW_STOCK = (f"{'|'.join(ARROWS)}>=1", "hunt_mob",
                 (("target", "skeleton"), ("drop", "arrow"), ("count", 1)))
 
 
@@ -730,7 +770,8 @@ GOALS: tuple[GoalSpec, ...] = (
         gather_when_blocked=True,
         gather_fallbacks=(
             _BOW_STOCK,
-            (f"{'|'.join(AMMO)}>=1", _ARROW_STOCK[1], _ARROW_STOCK[2]),
+            (_ARROW_STOCK[0], "craft_gear", (("item", "arrow"),)),
+            _ARROW_STOCK,
             *_stick_fallbacks(3, ranged_weapon_ok=True),
         ),
         budget_s=150.0,
@@ -3178,7 +3219,7 @@ def effective_goal_cost(
     funded = state is not None and _craft_materials_ready(goal, state)
     estimate = goal.est_cost_s
     if goal.id == "bullseye":
-        if state is None or state.inventory_dirty or not bullseye_target_ready(state, state.snapshot(), memo_for(state)):
+        if state is None or not bullseye_kit_ready(state, state.snapshot(), memo_for(state)):
             # A previous shot doesn't estimate the time to source missing materials.
             return goal.est_cost_without_items_s or estimate
     elif not funded and goal.est_cost_without_items_s is not None:
@@ -3202,7 +3243,7 @@ def effective_goal_cost(
         cost = max(cost, estimate)
         card_hit("C-760", "弩射尚未备妥，采用至少 150 秒的备料成本")
     if goal.id == "bullseye" and using_estimate:
-        card_hit("C-812", "标靶可直接使用或合成，使用已备料成本")
+        card_hit("C-812", "标靶与弓箭齐备或可就地合成，使用已备料成本")
     return min(cost, 15.0) if funded else cost
 
 
@@ -4044,14 +4085,20 @@ def rank_actionable_goals(
                     card_hit("C-937", f"{root_id} 白天地表近场已就绪，战术排序提前兑现")
                 elif root_id in READY_SCORE_OPPORTUNITY_GOALS:
                     card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
+            opening_score = opening_score_ready(step.root_goal, step.step_goal, state, status,
+                                                resolved_memo, completed_advs)
             return (direct_end_entry and prio[0] and root_id == step_id == "enter_the_end",
                     step.root_goal.id == rebuild_goal or step.root_goal is restore,
-                    not defer_armor(step), prio[0], sleep_now,
+                    not defer_armor(step), prio[0], sleep_now, opening_score,
                     diamond_priority or (post_iron_core_priority(root_id) if core_active else 0), prio)
 
         raw_candidates.sort(key=core_rank, reverse=True)
         if raw_candidates:
             first = raw_candidates[0][1]
+            if (any(step.step_goal.id == "mine_diamond" for _, step in raw_candidates)
+                    and opening_score_ready(first.root_goal, first.step_goal, state, status,
+                                            resolved_memo, completed_advs)):
+                card_hit("C-1234", f"先派 {first.root_goal.id}，后派首次采钻")
             if first.root_goal.id == first.step_goal.id == "tactical_fishing":
                 card_hit("C-780", "近岸捞鱼已就绪，战术排序优先兑现后再推进铁后主线")
             elif diamond_ready and diamond_goal_priority(first.root_goal.id, first.step_goal.id, state):

@@ -6,22 +6,23 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import CONTACT_FIRE_BLOCKS, EnvBlocked, Replan
+from ..runtime import EnvBlocked, Replan
 from .base import Skill, rec
-from .camp_plan import empty_slot_count, is_protected_cell
+from .bed_site import plan_open_bed_site, prepare_open_bed_site, require_open_bed_site
+from .camp_plan import empty_slot_count
 from .field import move_local
-from .items import AIR, SkillTerrain, bare, standing_cells
+from .items import bare
 from .mine_return import ensure_crafting_table_ready
-from .nav import move_segmented, overlaps_player_aabb
+from .nav import move_segmented
 from .night_shelter import safe_for_night_work
 from .observations import observe_block
 from .recipes import crafting_table_unavailable
 from .registry import register
 from .sightline import DIG_EYE_REACH, STATION_EYE_REACH, block_cell, can_reach_block, eye_to_block_dist, feet_pos, foot_center
 from .surface_return import is_underground
-from .survival import _SUPPORT, _above, _fresh_inventory, _neighbors, _on_ground, _plank_plan, _stand_for
+from .survival import _fresh_inventory, _on_ground, _plank_plan, _stand_for
 from .survival_camp import (
-    _BEDS, _BED_FACING, _BED_SITE_RETRY_S, _bed_craft_blocker, _bed_head, _bed_placement, _can_sleep_now, _craft_bed,
+    _BEDS, _BED_FACING, _BED_SITE_RETRY_S, _bed_craft_blocker, _can_sleep_now, _craft_bed,
     _craft_planks_from_log, _forget_missing_bed, _held_bed, _place_bed, _record_bed_memo, _remembered_bed_cells,
     _village_bed_pair, _village_bed_rows, _wool_bed, bed_planks_available, sleep_skip_deferred,
 )
@@ -34,7 +35,6 @@ _SITE_RADIUS = 6
 _RELOCATE_DISTANCE = 48
 _MOVE_LIMIT = 64
 _STOP = ("hurt", "death")
-_UNSAFE = CONTACT_FIRE_BLOCKS | {"water", "flowing_water", "lava", "flowing_lava", "bubble_column", "powder_snow"}
 _RELOCATING = WeakKeyDictionary()
 
 
@@ -76,25 +76,6 @@ def _known_sites(memo, work):
             continue
         sites.append(pos)
     return sites
-
-
-def _spawn_site(ex, memo, work, foot, head, *, fresh=False):
-    halves = (foot, head)
-    if any(math.dist(work, cell) > _SITE_RADIUS or is_protected_cell(cell) for cell in halves):
-        return False
-    for entry in _work_points(memo)[:2]:
-        if entry is not None and any((cell[0], cell[2]) == (entry[0], entry[2]) for cell in halves):
-            return False
-    ring = tuple(dict.fromkeys(cell for half in halves for cell in _neighbors(half) if cell not in halves))
-    terrain = SkillTerrain(ex, (*standing_cells((*halves, *ring)), *(_above(cell, 2) for cell in halves)), fresh=fresh)
-    if any(terrain.name(_above(cell, -1)) not in _SUPPORT for cell in (*halves, *ring)):
-        return False
-    for cell in ring:
-        for dy in (0, 1):
-            name = terrain.geometry_name(_above(cell, dy))
-            if not name or name in _UNSAFE:
-                return False
-    return all(terrain.is_air(_above(cell, dy)) for cell in halves for dy in (0, 1, 2))
 
 
 def _read_pair(ex, state, memo, work):
@@ -140,21 +121,24 @@ def _check_receipt(receipt):
 class BindSpawnBed(Skill):
     name = "bind_spawn_bed"
     goal = "goal:bind_spawn_bed"
-    description = "有床或足够床料时在营地或井口安放并设置重生点"
+    description = "有床或足够床料时在安全工作点安放并设置重生点"
     cooldown_s = 60.0
 
     @classmethod
     def blocked(cls, state):
         st = state.snapshot()
-        if not _safe(state, st) or state.inventory_dirty or state.is_in_sealed_shelter() or is_underground(state):
+        if not _safe(state, st) or state.inventory_dirty or state.is_in_sealed_shelter():
             return "需要安全干地的主世界站位和已确认背包"
         try:
             origin = feet_pos(st)
         except Replan:
             return "缺少站位"
         memo = memo_for(state)
-        work = _resume_move(state) or _work_point(memo, origin)
+        underground = is_underground(state)
+        work = block_cell(origin) if underground else _resume_move(state) or _work_point(memo, origin)
         if (old := memo.get_respawn_bed()) is not None:
+            if underground:
+                return "不从已绑定床搬入矿道"
             if work is None or math.dist(work, old["pos"]) <= _RELOCATE_DISTANCE:
                 return "工作点仍在已绑定床附近"
             if empty_slot_count(state) == 0:
@@ -169,7 +153,7 @@ class BindSpawnBed(Skill):
         memo = memo_for(state)
 
         def check(st):
-            if state.world_scope() != scope or not _safe(state, st):
+            if state.world_scope() != scope or state.is_in_sealed_shelter() or not _safe(state, st):
                 raise Replan("重生床作业需要同一次生命内的主世界安全站位")
 
         def status():
@@ -199,7 +183,10 @@ class BindSpawnBed(Skill):
         _fresh_inventory(ex, state)
         if reason := self.blocked(state):
             raise Replan(reason)
-        work = _resume_move(state) or _work_point(memo, feet_pos(st)) or block_cell(st["pos"])
+        work = block_cell(st["pos"])
+        underground = is_underground(state)
+        if not underground:
+            work = _resume_move(state) or _work_point(memo, feet_pos(st)) or work
         old = memo.get_respawn_bed()
         moved = bool(_resume_move(state) is not None and _RELOCATING[state][2])
         if math.dist(feet_pos(st), foot_center(work)) > 3.5:
@@ -209,12 +196,14 @@ class BindSpawnBed(Skill):
             st = yield from walk(st, stand, rng=0.5)
 
         def placement(st):
-            return _bed_placement(ex, st, accepts=lambda f, h: _spawn_site(ex, memo, work, f, h))
+            return plan_open_bed_site(ex, state, st, headroom=2,
+                                      accepts=lambda f, h: max(math.dist(work, f), math.dist(work, h)) <= _SITE_RADIUS)
 
         pair = None if old is not None else _read_pair(ex, state, memo, work)
         if old is not None:
-            # Verify the destination and return stance before destroying a working spawn point.
-            placement(st)
+            # Finish and verify the new site while the original spawn point still works.
+            yield from prepare_open_bed_site(ex, state, placement(st), check=check, headroom=2)
+            st = status()
             landing = tuple(st["pos"])
             bed, foot, head = old["bed"], old["foot"], old["pos"]
             stand = _stand_for(ex, st, block_pos=foot, max_distance=math.dist(st["pos"], foot) + 3)
@@ -277,15 +266,14 @@ class BindSpawnBed(Skill):
                     status()
                 yield from _craft_bed(ex, state, bed, table, shelter_only=False)
                 crafted = state.count(bed) > 0
-            foot, head = placement(status())
+            site = yield from prepare_open_bed_site(ex, state, placement(status()), check=check, headroom=2)
+            foot, head = site.pair
             _fresh_inventory(ex, state)
             before = state.count(bed)
 
-            def verify_site(st, foot, head):
+            def verify_site(st, _foot, _head):
                 check(st)
-                if (overlaps_player_aabb(st["pos"], head) or _bed_head(st, foot) != head
-                        or not _spawn_site(ex, memo, work, foot, head, fresh=True)):
-                    raise Replan("重生床落点不再具备实底及两格净空")
+                require_open_bed_site(ex, state, st, site, headroom=2)
 
             def confirmed(_pos, _block):
                 if _bed_names(ex, foot, head) != (bed, bed):
@@ -337,7 +325,9 @@ class BindSpawnBed(Skill):
                     or _bed_names(ex, foot, head) != (bed, bed)):
                 raise Replan("点床未确认重生点绑定，检查床位是否受阻")
             memo.set_respawn_bed(head, foot, bed)
-            if memo.get_camp() is None and (memo.get_mine_shaft() or {}).get("entry") is None:
+            if underground:
+                card_hit("C-1234", "在干燥矿道侧位确认两格重生床并完成绑定")
+            elif memo.get_camp() is None and (memo.get_mine_shaft() or {}).get("entry") is None:
                 memo.set_camp(work, bed=foot)
             _RELOCATING.pop(state, None)
             if day_click:

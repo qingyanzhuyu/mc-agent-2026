@@ -55,6 +55,7 @@ from .observations import WORKSITE_HOSTILE_Y_GAP, refresh_inventory, worksite_ho
 from .pick_budget import iron_pick_status
 from .recipes import EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS, RECIPES, _ingredient_items, craft_recipe
 from .registry import register
+from .shelter_site import camp_refuge_apron_footings
 from .shelter_terrain import needs_dry_state, point_block, point_blocks, section_blocks, shelter_block, shelter_blocks
 from .sightline import Cell, Point3, block_cell, can_reach_block, eye_pos, feet_pos, point3, voxel_line_cells
 from .voxel_cache import voxel_cache_for
@@ -1747,6 +1748,15 @@ def _probe_shelter(
 
     landing = _landing_cells(origin)
     snap = {} if landing_snapshot is None else {c: landing_snapshot[c] for c in landing}
+    apron = camp_refuge_apron_footings(state, dimension=dim)
+
+    def keep_apron(observed):
+        for cell in apron:
+            if (block := observed.get(cell)) and not is_clear_space(block) and block.get("diggable") is not False:
+                card_hit("C-1257", "避难所选址保留既有营地门外踏格承重")
+                observed[cell] = {**block, "diggable": False}
+
+    keep_apron(snap)
     force = fresh_landing or landing_snapshot is not None
     if deadline is not None and time.monotonic() >= deadline:
         decline_all("budget")
@@ -1775,6 +1785,7 @@ def _probe_shelter(
         if missing:
             fetched = read(missing)
             _protect_spawn_column(fetched, spawn)
+            keep_apron(fetched)
             snap.update(fetched)
         return deadline is None or time.monotonic() < deadline
 

@@ -343,6 +343,7 @@ class SurvivalTests(unittest.TestCase):
         world.queue("advancements", progress(), progress(PLANT))
         world.queue("find_blocks", blocks(), blocks((g1, "short_grass"), (g2, "short_grass")),
                     blocks((FIELD, "farmland")))
+        world.queue("get_entities", entities())
 
         def dig_grass(w, *, pos, **_):
             w.blocks.pop(tuple(pos))
@@ -369,7 +370,7 @@ class SurvivalTests(unittest.TestCase):
 
         world.queue("dig", cut_grass)
         self.assert_blocked(world, "plant_seed", "reachable_wheat_seeds",
-                            "半径 20 格内最多 32 个候选", "site_seen")
+                            "半径 32 格内最多 32 个候选", "site_seen")
         world.assert_exhausted()
         self.assertEqual(world.blocks[carved], "carved_pumpkin")
 
@@ -428,7 +429,7 @@ class SurvivalTests(unittest.TestCase):
         def cut_and_get_seed(w, *, pos, **kw):
             self.assertTrue(w.st["on_ground"])
             self.assertEqual(tuple(pos), grass)
-            w.items["wheat_seeds"] = 1
+            w.items["wheat_seeds"] = 3
             return cut_grass(w, pos=pos, **kw)
 
         world.queue("move_to", move_timeout)

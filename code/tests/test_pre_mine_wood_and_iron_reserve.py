@@ -83,15 +83,16 @@ class PreMineWoodTests(unittest.TestCase):
                 planner = self.planner(ex, "mine_diamond", target_goal="mine_diamond")
 
                 wood = planner.select(state, []).skill
-                self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", 1))
-                world.items["oak_log"] = world.items.get("oak_log", 0) + 1
+                missing = 1 if "oak_log" in supply else 4
+                self.assertEqual((wood.name, wood.args["count"]), ("gather_wood", missing))
+                world.items["oak_log"] = world.items.get("oak_log", 0) + missing
                 state.set_inventory(world.inventory())
                 planner.record_skill_outcome(wood.name, ok=True)
                 table = planner.select(state, []).skill
                 self.assertEqual((table.name, table.args["item"]), ("craft_gear", "crafting_table"))
                 drive(table, ex, state)
                 self.assertEqual(state.count("crafting_table"), 1)
-                self.assertEqual(4 * state.count("oak_log") + state.count("oak_planks"), 16)
+                self.assertEqual(4 * state.count("oak_log") + state.count("oak_planks"), 16 + 4 * missing - 4)
                 self.assertNotIn("place", ex.acts)
                 self.assertEqual(planner.select(state, []).skill.name, "mine_diamond")
 
@@ -469,7 +470,8 @@ class IronReserveTests(unittest.TestCase):
                                 for row in inv["items"]
                             ]})
                         skill = planner.select(state, []).skill
-                        self.assertEqual(skill.args["item"] if skill else None, item if allowed else None)
+                        first_helmet = item == "iron_helmet" and uses is not None and uses >= 63
+                        self.assertEqual(skill.args["item"] if skill else None, item if allowed or first_helmet else None)
 
     def test_shield_spends_only_surplus_even_at_low_health(self):
         for iron, hp, expected in ((1, 20, None), (3, 12, None), (3, 11, None), (4, 20, "shield")):

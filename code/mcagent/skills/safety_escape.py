@@ -107,6 +107,13 @@ def _open_air_above_head(st: Mapping[str, Any], read_block: BlockReader | None) 
 def surface_escape_required(
     st: Mapping[str, Any], read_block: BlockReader | None, *, state: State | None = None,
 ) -> bool:
+    if state is not None and getattr(state, "_aquatic_swim", None) is not None:
+        from .aquatic_swim import fishing_surface_override
+
+        if (required := fishing_surface_override(state, st)) is not None:
+            if not required and st.get("submerged"):
+                card_hit("C-1252", "安全捞鱼短潜不触发普通沉水抢占")
+            return required
     if st.get("submerged"):
         if state is None:
             return True

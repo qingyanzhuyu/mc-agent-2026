@@ -262,12 +262,16 @@ class _StoneFuel:
     materials: tuple[tuple[str, int], ...]
 
 
-def _stone_fuel(state, count, *, min_logs=2):
+def _can_split_logs(state):
+    return sum(state.count(log) for log in LOG_TO_PLANK_FUEL) >= 2
+
+
+def _stone_fuel(state, count, *, split_logs):
     if owned := best_fuel_for(state, count, allow_lava_bucket=False, allow_logs=False):
         return _StoneFuel(*owned, (owned,))
 
     best = None
-    if sum(state.count(log) for log in LOG_TO_PLANK_FUEL) >= min_logs:
+    if split_logs:
         for plank in _FUEL_PLANKS:
             needed = math.ceil(count / EXTENDED_FUEL_BURNS[plank])
             present = state.count(plank)
@@ -295,7 +299,7 @@ def _can_make_furnace(state, count):
     return state.count("cobblestone") >= count + _FURNACE_COBBLE
 
 
-def _stone_supply(state, fallback, *, nearby_cutter=False, after_table=None, min_logs=2):
+def _stone_supply(state, fallback, *, nearby_cutter=False, after_table=None, split_logs=None):
     """Return (cobblestone to fire, fuel, cutter route, craft cutter), or no feasible route."""
     if not fallback.missing:
         return None
@@ -321,7 +325,10 @@ def _stone_supply(state, fallback, *, nearby_cutter=False, after_table=None, min
         if count == 0:
             return count, None, cut, make_cutter
         if state.count("cobblestone") >= count:
-            fuel = _stone_fuel(after_table or state, count, min_logs=min_logs)
+            # Qualify against starting logs, but size the burn from wood left after making the table.
+            if split_logs is None:
+                split_logs = _can_split_logs(state)
+            fuel = _stone_fuel(after_table or state, count, split_logs=split_logs)
             if fuel is not None:
                 return count, fuel, cut, make_cutter
     return None
@@ -661,7 +668,8 @@ class AttuneLodestone(Skill):
             candidates = ()
             if not state.count(_STONECUTTER) and _remaining_iron_for_lodestone(state) >= 1 and state.count("cobblestone"):
                 candidates = _nearby_blocks(ex, state, (_STONECUTTER,))
-            if _stone_supply(state, fallback, nearby_cutter=bool(candidates)) is not None:
+            split_logs = _can_split_logs(state)
+            if _stone_supply(state, fallback, nearby_cutter=bool(candidates), split_logs=split_logs) is not None:
                 try:
                     _, niche = yield from _require_placement_sites(ex, state, preferred=niche)
                 except EnvBlocked:
@@ -670,13 +678,14 @@ class AttuneLodestone(Skill):
                 wood = _table_wood(state) if not state.count(_TABLE) else None
                 existing_only = wood is not None and _stone_supply(
                     state, fallback, nearby_cutter=bool(candidates), after_table=_AfterTable(state, wood),
+                    split_logs=split_logs,
                 ) is None
                 table_pos = yield from _ready_table(ex, state, niche, existing_only=existing_only)
                 if table_pos is None and not existing_only:
                     raise crafting_table_unavailable(supplies_can_wake=True)
                 # Replan the fuel against the actual inventory after local table setup.
                 supply = None if table_pos is None else _stone_supply(
-                    state, fallback, nearby_cutter=bool(candidates), min_logs=1,
+                    state, fallback, nearby_cutter=bool(candidates), split_logs=split_logs,
                 )
                 if supply is None:
                     if table_pos is None:
@@ -690,8 +699,10 @@ class AttuneLodestone(Skill):
                 count, fuel, cut, make_cutter = supply
                 if count:
                     if state.count(fuel.item) < fuel.count:
+                        last_log_after_table = not _can_split_logs(state)
                         yield from craft_recipe(ex, state, fuel.item, goal_qty=fuel.count)
-                        card_hit("C-909", "将原木拆成足量木板供临时烧石")
+                        card_hit("C-909", "用造台后剩下的唯一原木拆木板烧石" if last_log_after_table
+                                 else "将原木拆成足量木板烧石")
                     yield from _fire_stone(ex, state, count, fuel, table_pos=table_pos, niche=niche)
                 if make_cutter:
                     card_hit("C-1228", "按切石机配方启用六铁路线")

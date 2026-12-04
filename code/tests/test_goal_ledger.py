@@ -467,14 +467,14 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 for ordered in ([c.goal_id for c in candidates], [s.step_goal.id for s in ranked]):
                     self.assertLess(ordered.index(expected_first), ordered.index("enchant_item"))
 
-    def test_iron_stage_ranks_pickaxe_then_diamonds_ahead_of_armor_and_lava(self):
+    def test_iron_stage_ranks_pickaxe_then_funded_armor_before_diamond(self):
         completed = {"minecraft:story/smelt_iron"}
         state = self._empty_state()
         state.set_status({**state.st, "is_day": True})
         memo_for(state).record_seen("lava_source", "lava", [5, 64, 0])
         for stock, first in (
             ({"iron_ingot": 10}, "iron_tools"),
-            ({"iron_pickaxe": 1, "iron_ingot": 7}, "mine_diamond"),
+            ({"iron_pickaxe": 1, "iron_ingot": 7}, "obtain_armor"),
             ({"iron_pickaxe": 1, "iron_boots": 1, "iron_ingot": 3}, "mine_diamond"),
         ):
             with self.subTest(stock=stock):
@@ -489,7 +489,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 self.assertEqual(ids[0], first)
                 self.assertEqual(ranked[0].root_goal.id, first)
                 if stock.get("iron_pickaxe") and not stock.get("iron_boots"):
-                    self.assertLess(ids.index("mine_diamond"), ids.index("obtain_armor"))
+                    self.assertLess(ids.index("obtain_armor"), ids.index("mine_diamond"))
                 self.assertIn("lava_bucket", ids)
 
     def test_campaign_crafts_the_full_loadout_before_optional_work(self):
@@ -529,11 +529,13 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
 
                 for stock, expected in (
                     ({"iron_ingot": 10}, ("craft_iron_gear", "iron_pickaxe")),
-                    ({"iron_ingot": 7, "iron_pickaxe": 1}, ("craft_iron_gear", "bucket")),
-                    ({"iron_ingot": 4, "iron_pickaxe": 1, "bucket": 1}, ("craft_iron_gear", "bucket")),
-                    ({"iron_ingot": 1, "iron_pickaxe": 1, "bucket": 2}, ("craft_iron_gear", "shield")),
-                    ({"iron_ingot": 5, "iron_pickaxe": 1, "shield": 1, "bucket": 2},
-                     ("craft_iron_gear", "iron_helmet")),
+                    ({"iron_ingot": 7, "iron_pickaxe": 1}, ("craft_iron_gear", "iron_helmet")),
+                    ({"iron_ingot": 4, "iron_pickaxe": 1, "armor": {"head": "iron_helmet"}},
+                     ("craft_iron_gear", "bucket")),
+                    ({"iron_ingot": 4, "iron_pickaxe": 1, "armor": {"head": "iron_helmet"}, "bucket": 1},
+                     ("craft_iron_gear", "bucket")),
+                    ({"iron_ingot": 1, "iron_pickaxe": 1, "armor": {"head": "iron_helmet"}, "bucket": 2},
+                     ("craft_iron_gear", "shield")),
                     ({"iron_ingot": 11, "iron_pickaxe": 1, "shield": 1, "bucket": 2,
                       "armor": {"head": "iron_helmet"}},
                      ("craft_iron_gear", "iron_chestplate")),

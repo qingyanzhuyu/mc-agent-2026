@@ -669,6 +669,22 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertEqual(w.blocks.get((0, 63, 0)), None if partial else "grass_block")
                 self.assertIsNone(state.get_sealed_shelter())
 
+    def test_night_shelter_does_not_dig_away_the_recorded_camp_apron(self):
+        center, apron = (-3, 64, 0), (0, 63, 0)
+        shell = shelter_blueprint(*center)
+        blocks = _flat_terrain()
+        blocks.update(dict.fromkeys((*shell["wall_cells"], *shell["roof_cells"]), "cobblestone"))
+        world = _ShelterGridWorld(blocks=blocks, items={"dirt": 24}, tod_seq=[18000])
+        ex, state = world.session()
+        memo_for(state).set_camp(center, shelter_tier=1)
+
+        skill = NightShelter(max_wait_s=0)
+        skill.prefer_pit = True
+        drive(skill, ex, state)
+
+        self.assertEqual(world.get_block(apron)["name"], "grass_block")
+        self.assertTrue(state.is_in_sealed_shelter())
+
     def test_unconfirmed_first_pit_cut_still_seals_shelter(self) -> None:
         first = (0, 63, 0)
         for broke_late in (False, True):

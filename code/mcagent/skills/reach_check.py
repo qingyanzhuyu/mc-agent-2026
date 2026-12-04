@@ -1013,6 +1013,9 @@ def move_or_fallback(
                     if not legacy_direct and not bounded_retry:
                         card_hit("C-409", "干地分段受阻且尚有时间，改走一次网关直达")
                     segmented = False
+            elif not known and distance > 6.0 and remaining > 10.0:
+                remaining = 10.0
+                card_hit("C-1247", "六格外无已知阶梯的非分段直达超时缩至十秒")
             if not segmented:
                 def move():
                     return ex.move_to(pos=list(target), rng=rng, timeout=remaining, retries=0,

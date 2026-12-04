@@ -373,7 +373,7 @@ class FieldStashTests(unittest.TestCase):
         self.assertTrue(ManageCampChest(mode="field_stash").can_start(state))
         self.assertEqual(ex.acts, [])
 
-    def test_blocked_mine_stash_falls_back_to_drop_junk_until_stance_changes(self):
+    def test_blocked_mine_stash_preserves_exit_and_falls_back_to_drop_junk(self):
         items = {**self.BAG, "chest": 1}
         del items["dirt"]
         world, ex, state, _ = self.scene(items=items)
@@ -395,7 +395,7 @@ class FieldStashTests(unittest.TestCase):
             drive(stash, ex, state)
         error = blocked.exception
         self.assertEqual(error.missing_predicate, "field_stash_spot")
-        self.assertEqual(error.wake_on, "cell_or_inventory_changed")
+        self.assertEqual((error.wake_on, error.retry_after_s), ("cooldown", 120.0))
         self.assertEqual(ex.acts, [])
         self.assertTrue(voxel_cache_for(state).is_unreachable(
             "field_stash_site", foot, dimension=self.DIM, stance_cell=foot,
@@ -405,13 +405,6 @@ class FieldStashTests(unittest.TestCase):
 
         planner.record_environment_block(stash, error, state)
         self.assertEqual(planner._choose_inventory_storage(state).skill.name, "drop_junk")
-
-        world.st["pos"] = [-0.5, 64.0, 0.5]
-        state.set_status(world.status())
-        planner.refresh_environment_blocks(state)
-        self.assertTrue(ManageCampChest(mode="field_stash").can_start(state))
-        retry = planner._choose_inventory_storage(state).skill
-        self.assertEqual((retry.name, retry.args["mode"]), ("manage_camp_chest", "field_stash"))
 
 
 class DoubleChestWorld(FieldStashWorld):

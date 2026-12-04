@@ -18,9 +18,10 @@ from .nether_mining import (
 )
 from .nether_portal import (
     Entry, _cast_portal_frame_from_lava, _choose_build_plan, _find_activated_portal, _material_scaffold,
-    build_pattern, cast_scaffold,
-    nether_preflight_missing, nether_preflight_ready, traverse_portal, verify_portal_landing,
+    build_pattern, build_shaped_portal, cast_scaffold,
+    nether_blast_block_shortfall, nether_preflight_missing, nether_preflight_ready, traverse_portal, verify_portal_landing,
 )
+from .nether_portal_site import record_site_failure
 from .nether_site import (
     FLUID, OBSIDIAN, PORTAL, _cell, _dimension, _ground, _hazard, _name, _near, _pos, _standing, _walk,
     portal_igniter,
@@ -291,13 +292,16 @@ class BuildAndEnterPortal(Skill):
                 raise Replan(f"下界远征行前检查未通过，缺少：{', '.join(missing)}")
         start = _cell(_pos(status))
         entry = _find_activated_portal(ex, state, start)
-        if entry is None:
+        constructed = entry is None
+        if constructed:
             entry = yield from self._prepare_portal(ex, state, start)
         memo = memo_for(state)
         memo.record_active_portal(entry.foot, dimension="overworld")
         if build_only:
             card_hit("C-1117", "主世界活动门已确认并登记，不穿门")
             return
+        if constructed and self.args["strict_preflight"] and nether_blast_block_shortfall(state):
+            raise Replan("主世界活动门已登记；施工后请先补齐下界远征防爆建材，再穿门")
         yield from ensure_gold_armor(ex, state, optional=True)
         landing = yield from traverse_portal(ex, state, entry)
         if isinstance(landing, dict) and landing.get("pos"):
@@ -330,17 +334,41 @@ class BuildAndEnterPortal(Skill):
                     _ignite_with_lava(ex, state, plan.entry.foot)
                 raise Replan("点火需要火焰弹或打火石，打火石配方需 1 铁锭与 1 燧石")
             start = _cell(_pos(state.st))
-        if cast:
+        plan = _choose_build_plan(ex, state, start, ruins_only=True)
+        if plan is not None:
+            snap = state.world_scope(), ex._preempt_epoch, state.last_hurt_at, state.hp
+            try:
+                prepared = yield from self._place_portal_plan(ex, state, start, plan)
+            except Replan as err:
+                record_site_failure(ex, state, snap, "ruin", plan.frame, err)
+                raise
+            card_hit("C-1249", "用库存优先补齐已有残框")
+            cast = False
+        elif cast:
+            if not state.count("water_bucket"):
+                yield from _require_cast_water(ex, state)
+                card_hit("C-908", "前往岩浆池之前装好铸门水桶")
+            start = _cell(_pos(state.st))
+            try:
+                prepared = yield from _cast_portal_frame_from_lava(ex, state, start, ruins_only=True)
+            except EnvBlocked as err:
+                if err.missing_predicate != "portal_lava_sources":
+                    raise
+                prepared = None
+                start = _cell(_pos(state.st))
+        else:
+            prepared = None
+        if prepared is None and (cast or state.count(OBSIDIAN) >= 10):
+            prepared = yield from build_shaped_portal(ex, state, start, cast=cast)
+        if prepared is not None:
+            foot, stand = prepared
+        elif cast:
             if (state.count("iron_ingot") >= 3
                     and sum(state.count(i) for i in ("bucket", "water_bucket", "lava_bucket")) == 1):
                 table = yield from ensure_crafting_table_ready(ex, state, local_only=True)
                 if table is not None:
                     yield from craft_recipe(ex, state, "bucket", goal_qty=1, table_pos=table, allow_slot_clear=False)
                     card_hit("C-984", "就地合成第二个桶，水与岩浆分桶")
-            # Confirm a water bucket before leaving for the lava pool.
-            if not state.count("water_bucket"):
-                yield from _require_cast_water(ex, state)
-                card_hit("C-908", "前往岩浆池之前装好铸门水桶")
             scope, epoch = state.world_scope(), ex._preempt_epoch
             hurt_at, health = state.last_hurt_at, state.hp
             route_blocked = None
@@ -369,10 +397,7 @@ class BuildAndEnterPortal(Skill):
                 ) from err
         else:
             plan = _choose_build_plan(ex, state, start)
-            foot = plan.entry.foot
-            yield from _walk(ex, state, plan.entry.route, "overworld")
-            stand = plan.entry.route[-1] if plan.entry.route else start
-            yield from build_pattern(ex, state, plan.frame, stand=stand)
+            foot, stand = yield from self._place_portal_plan(ex, state, start, plan)
         status = state.refresh_status(ex.client, max_age_s=0)
         sill = _ground(foot)
         if (_dimension(status) != "overworld" or not _standing(ex, status)
@@ -390,3 +415,10 @@ class BuildAndEnterPortal(Skill):
         if cast:
             card_hit("C-984", "铸门后点火确认活动门")
         return Entry(foot, ())
+
+    @staticmethod
+    def _place_portal_plan(ex, state, start, plan):
+        yield from _walk(ex, state, plan.entry.route, "overworld")
+        stand = plan.entry.route[-1] if plan.entry.route else start
+        yield from build_pattern(ex, state, plan.frame, stand=stand)
+        return plan.entry.foot, stand

@@ -110,8 +110,8 @@ class PickRestoreDeadlockTests(unittest.TestCase):
 
                 _set_items(state, dict(stocked, iron_pickaxe=1, iron_ingot=0))
                 next_choice = planner.select(state, [])
-                self.assertEqual(next_choice.objective.goal_id, "mine_diamond")
-                self.assertEqual(next_choice.skill.name, "mine_diamond")
+                self.assertEqual(next_choice.objective.goal_id, "plant_seed")
+                self.assertEqual(next_choice.skill.name, "plant_seed")
 
     def test_armor_gate_does_not_block_independent_pick_restore(self):
         state = _state()

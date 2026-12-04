@@ -13,6 +13,7 @@ ARROWS = ("arrow", "spectral_arrow", "tipped_arrow")
 ROCKET = "firework_rocket"
 AMMO = (*ARROWS, ROCKET)
 _PLANKS = _ingredient_items("#planks")
+_ARROW_INPUTS = tuple((item, count, "consume") for item, count in RECIPES["arrow"].ingredients)
 MaterialPlan = tuple[tuple[str, int, str], ...]
 
 
@@ -49,10 +50,10 @@ def _reserve_recipe(state, item, crafting, requirements):
                 requirements[variants[0]] += remaining
 
 
-def _crossbow_wood_prep(state, requirements):
-    # 木板既供绊线钩又供木棍；先合计，不能让两步分别花掉同一份库存。
+def _wood_prep(state, requirements):
+    # 木板既可供绊线钩又可供木棍；先合计，不能分别花掉同一份库存。
     sticks = requirements.pop("stick", 0)
-    planks = sum(requirements.pop(item, 0) for item in _PLANKS)
+    planks = requirements.pop("#planks", 0) + sum(requirements.pop(item, 0) for item in _PLANKS)
     missing_sticks = _reserve_stock(state, ("stick",), sticks, requirements)
     stick_recipe = RECIPES["stick"]
     planks += (missing_sticks + stick_recipe.output - 1) // stick_recipe.output * stick_recipe.ingredients[0][1]
@@ -94,7 +95,7 @@ def _loadout(state, weapon, ammo):
             crafts.append("arrow")
     for item in crafts:
         _reserve_recipe(state, item, crafts, required)
-    prep = _crossbow_wood_prep(state, required) if weapon == "crossbow" and crafts else []
+    prep = _wood_prep(state, required) if weapon == "crossbow" and crafts else []
     materials = tuple((item, amount, "consume") for item, amount in required.items())
     return Loadout(weapon, ammo, (*prep, *((item, 1) for item in crafts)), (*borrowed, *materials))
 
@@ -146,16 +147,46 @@ def ranged_plan(state, *, crossbow_only, allow_bow_prep=False):
     return plans[0] if plans else None
 
 
-def craftable_arrow_ready(state) -> bool:
-    """无现成弹药时，快照库存能否备出一批普通箭。"""
+def arrow_craft_plan(state):
+    """一批普通箭的实际原料与步骤；烟花不能替代箭。"""
     if (state.inventory_dirty or not state.count("flint") or not state.count("feather")
-            or any(state.count(item) for item in AMMO)):
-        return False
+            or any(state.count(item) for item in ARROWS)):
+        return None
     if state.count("stick"):
-        return True
+        return (("arrow", 1),), _ARROW_INPUTS
     required = Counter(stick=1)
-    _crossbow_wood_prep(state, required)
-    return all(state.count(item) >= count for item, count in required.items())
+    wood = _wood_prep(state, required)
+    if any(state.count(item) < count for item, count in required.items()):
+        return None
+    materials = tuple((item, count, "consume") for item, count in required.items())
+    return (*wood, ("arrow", 1)), (*materials, *(row for row in _ARROW_INPUTS if row[0] != "stick"))
+
+
+def craftable_arrow_ready(state) -> bool:
+    """无现成箭时，快照库存能否备出一批普通箭。"""
+    return arrow_craft_plan(state) is not None
+
+
+def arrow_craft_blocker(state):
+    from .combat_scene import gate_reason
+
+    return gate_reason(state, state.snapshot()) or (
+        "" if craftable_arrow_ready(state) else "已有箭矢或缺少一批箭的原料"
+    )
+
+
+def prepare_arrows(ex, state):
+    from .combat_scene import _safe_status
+
+    state.invalidate_inventory()
+    state.refresh_inventory(ex.client)
+    if (plan := arrow_craft_plan(state)) is None:
+        raise Replan("箭矢库存或原料已变化，请重新规划")
+    _safe_status(ex, state)
+    for item, qty in plan[0]:
+        result = yield from craft_recipe(ex, state, item, goal_qty=qty)
+        if item == "arrow" and result["gained"]:
+            card_hit("C-1227", "射箭前缺真箭，消耗随身原料完成一批箭矢")
 
 
 def crossbow_shot_ready(state) -> bool:
