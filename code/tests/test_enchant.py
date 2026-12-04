@@ -62,13 +62,6 @@ class EnchantWorld(ScriptedWorld):
         self.enchanted = set()
         self.empty_slots = empty_slots
 
-    def make_narrow_shelter(self):
-        self.blocks.update({(x, y, z): "dirt" for x in range(-2, 3) for y in range(63, 67) for z in range(-2, 3)})
-        for cell in ((0, 64, 0), (0, 65, 0), (1, 64, 0), (1, 65, 0)):
-            del self.blocks[cell]
-        self.blocks[-1, 64, 0] = "bedrock"
-        self.st["is_day"] = False
-
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
         if self.empty_slots is not None:
@@ -153,53 +146,6 @@ def _arrange_table_crafts(test, world, *products):
 
 
 class EnchantTests(unittest.TestCase):
-    def test_carves_shelter_worksite_without_touching_sealed_exit(self):
-        world = EnchantWorld(items={_ITEM: 1, "lapis_lazuli": 2, "enchanting_table": 1}, at_table=False)
-        world.make_narrow_shelter()
-        world.queue("advancements", _progress())
-        world.queue("find_blocks", _find())
-        _arrange_exchange(world)
-        ex, state = world.session()
-        seal = (0, 64, 1)
-        state.set_sealed_shelter({"pos": (0, 64, 0), "kind": "alcove", "cap": list(seal), "exit_cells": (seal,)})
-
-        steps = drive(EnchantItem(), ex, state)
-
-        self.assertTrue(next(step for step in steps if step["op"] == "enchantment_evidence")["advancement_confirmed"])
-        first_two_digs = [tuple(args["pos"]) for method, args in world.calls if method == "dig"][:2]
-        self.assertEqual(first_two_digs, [(0, 65, -1), (0, 64, -1)])
-        self.assertEqual([tuple(args["pos"]) for method, args in world.calls if method == "place"], [(0, 64, -1)])
-        self.assertEqual(world.blocks[seal], "dirt")
-        self.assertNotIn((1, 64, 0), world.blocks)
-        self.assertEqual(world.st["pos"], [0.5, 64.0, 0.5])
-        world.assert_exhausted()
-
-    def test_no_dry_worksite_after_crafting_hangs_with_table_in_bag(self):
-        world = EnchantWorld(items={_ITEM: 1, "lapis_lazuli": 2, "book": 1, "diamond": 2, "obsidian": 4},
-                             at_table=False)
-        world.blocks[_TABLE] = "crafting_table"
-        world.queue("advancements", _progress())
-        world.queue("find_blocks", _find(), _find(("crafting_table", _TABLE)))
-
-        def craft_then_block_site(w, **_):
-            w.make_narrow_shelter()
-            w.blocks[_TABLE] = "water"
-            w.blocks[0, 66, -1] = "gravel"
-            w.invalidate_block_cache(full=True)
-            w.items.update(book=0, diamond=0, obsidian=0, enchanting_table=1)
-            return {"crafted": "enchanting_table", "gained": 1}
-
-        world.queue("craft", craft_then_block_site)
-        ex, state = world.session()
-        with self.assertRaises(EnvBlocked) as caught:
-            drive(EnchantItem(), ex, state)
-
-        self.assertEqual(caught.exception.missing_predicate, "placement_sites:2")
-        self.assertEqual(caught.exception.wake_on, "chunk_moved")
-        self.assertEqual(ex.acts, ["craft"])
-        self.assertEqual(state.count("enchanting_table"), 1)
-        world.assert_exhausted()
-
     def test_single_batch_enchantment_succeeds_on_first_act(self):
         world = EnchantWorld()
         world.queue("advancements", _progress())

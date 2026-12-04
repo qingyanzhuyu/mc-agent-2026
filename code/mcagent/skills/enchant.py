@@ -10,22 +10,19 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, failure, rec
 from .batch_dig import FAST_DIG_REACH
-from .camp_plan import is_protected_cell
 from .encounter import _completed, _retreat_clear
 from .field import (
     LocalMoveMiss, _cell, _drop_landing, _grounded, _observed_block, _standable_cell, collect_drops,
     equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
 from .food_forage import _dig_forage
-from .items import AIR, STONE_OR_BETTER_PICKS, bare
+from .items import bare
 from .landmark_nav import LandmarkRouteBlocked, goto_known_landmark_or_biome
-from .mine_return import _table_route_columns, is_underground_in_mine
-from .nav import NavRouteBlocked, overlaps_player_aabb
-from .night_shelter import _bury_full, _can_dig_cell, _dry_shore_route, safe_for_night_work, shelter_at_stance
+from .nav import NavRouteBlocked
+from .night_shelter import _dry_shore_route
 from .recipes import RECIPES, craft_recipe
 from .registry import register
 from .sightline import STATION_EYE_REACH, can_reach_block
-from .voxel_cache import track_local_mutation
 from .windows import (
     _receipt_inventory_full, apply_window_ops, take_container_item, window_amount, window_section, window_view,
 )
@@ -140,115 +137,10 @@ def _approach_block(ex, state, candidate):
 
 
 def _placement_sites(ex, state):
-    sites = _adjacent_stands(ex, _site_state(ex, state))
-    return sites if len(sites) >= 2 else []
-
-
-def _adjacent_stands(ex, status):
-    x, y, z = _cell(status["pos"])
-    return [(x + dx, y, z + dz) for dx, dz in _ADJACENT if _standable_cell(ex, (x + dx, y, z + dz))]
-
-
-def _carve_placement_niche(ex, state, status):
-    """Carve one backed side column, without moving or touching a mine/shelter exit."""
-    shelter = shelter_at_stance(state, status)
-    if shelter is not None:
-        if not shelter.get("cap") or not state.is_in_sealed_shelter():
-            return None
-    elif not is_underground_in_mine(ex, state):
-        return None
-    if (status.get("is_sleeping") or state.safety_intent
-            or not safe_for_night_work(state, status, clear_dist=8.0, client=ex.client)):
-        return None
-
-    x, y, z = origin = _cell(status["pos"])
-    dim, *_ = scope = state.world_scope()
-    epoch = ex._preempt_epoch
-    reserved = _table_route_columns(state)
-    if shelter:
-        cap = _cell(shelter["cap"])
-        reserved.add((cap[0], cap[2]))
-        reserved.update((bx, bz) for bx, _, bz in (shelter.get("exit_plan") or {}).get("seal_cells", ()))
-    state.refresh_inventory(ex.client)
-    has_pick = any(state.count(pick) for pick in STONE_OR_BETTER_PICKS)
-
-    for dx, dz in _ADJACENT:
-        bx, bz = x + dx, z + dz
-        feet, head = (bx, y, bz), (bx, y + 1, bz)
-        cells = (head, feet)
-        if (bx, bz) in reserved or any(is_protected_cell(cell) for cell in cells):
-            continue
-        # Only the face toward the current corridor may open. Keep floor, roof and
-        # the three outer faces of each new air cell intact.
-        backing = ((bx, y - 1, bz), (bx, y + 2, bz), *(
-            (bx + ox, h, bz + oz) for h in (y, y + 1) for ox, oz in _ADJACENT if (ox, oz) != (-dx, -dz)
-        ))
-        blocks = {cell: _observed_block(ex, cell, force=True) for cell in cells + backing}
-        if not all(_bury_full(blocks[cell]) and _can_dig_cell(blocks[cell], has_pick=has_pick)[0] for cell in cells):
-            continue
-        if not all(_bury_full(blocks[cell]) for cell in backing):
-            continue
-
-        for index, cell in enumerate(cells):
-            now = _site_state(ex, state)
-            if (state.world_scope() != scope or ex._preempt_epoch != epoch or _cell(now["pos"]) != origin
-                    or now.get("is_sleeping") or state.safety_intent
-                    or not safe_for_night_work(state, now, clear_dist=8.0, client=ex.client)):
-                raise Replan("工作位横扩期间站位或安全状态变化")
-            if index:
-                blocks = {p: _observed_block(ex, p, force=True) for p in cells + backing}
-                if (bare(blocks[head].get("name")) not in AIR - {"void_air"}
-                        or not _bury_full(blocks[feet]) or not _can_dig_cell(blocks[feet], has_pick=has_pick)[0]
-                        or not all(_bury_full(blocks[p]) for p in backing)):
-                    return None
-            if (overlaps_player_aabb(now["pos"], cell)
-                    or not can_reach_block(ex, now, cell, reject_waterlogged=True, cache=blocks)):
-                if index:
-                    return None
-                break
-            if index == 0:
-                card_hit("C-993", "无双站位时原地横扩一格两高的封闭工作位")
-            try:
-                with track_local_mutation(ex, state, cell, dimension=dim):
-                    dug = ex.dig(list(cell), collect=False, stop_on=("hurt", "death"), retries=0)
-            except Replan as exc:
-                code, detail = failure(exc)
-                if (code not in {"protected_region", "dig_unconfirmed", "nothing_to_dig", "out_of_reach", "undiggable"}
-                        or detail.get("interrupted_by") or detail.get("dimension_changed") or "抢占" in str(exc)):
-                    raise
-                yield rec("dig", pos=list(cell), reason="station_niche", error_code=code)
-                return None
-            yield rec("dig", dug, pos=list(cell), reason="station_niche")
-            if dug.get("interrupted_by") or dug.get("dimension_changed") or ex._preempt_epoch != epoch:
-                raise Replan("工作位横扩被安全抢占或切维中断")
-        else:
-            now = _site_state(ex, state)
-            if state.world_scope() != scope or _cell(now["pos"]) != origin:
-                raise Replan("工作位横扩后原站位已变化")
-            return feet
-    return None
-
-
-def _require_placement_sites(ex, state, *, preferred=None):
     status = _site_state(ex, state)
-    sites = _adjacent_stands(ex, status)
-    if len(sites) == 1:
-        # With zero stands, one new column cannot leave both a worksite and a retreat.
-        preferred = yield from _carve_placement_niche(ex, state, status)
-        if preferred is not None:
-            sites = _placement_sites(ex, state)
-    if len(sites) < 2:
-        card_hit("C-993", "缺少双站位的工作站挂起至换区块")
-        raise EnvBlocked("工作站需要两个相邻承重站位以保留退路",
-                         missing_predicate="placement_sites:2", searched_volume="脚层水平四邻及一格侧壁",
-                         wake_on="chunk_moved")
-    if preferred in sites:
-        # Place in the new dead end, not in the one previously open tread.
-        sites.remove(preferred)
-        sites.insert(0, preferred)
-    else:
-        preferred = None
-    return sites, preferred
+    x, y, z = _cell(status["pos"])
+    sites = [(x + dx, y, z + dz) for dx, dz in _ADJACENT if _standable_cell(ex, (x + dx, y, z + dz))]
+    return sites if len(sites) >= 2 else []
 
 
 def _place_checked(ex, state, item, pos):
@@ -791,7 +683,6 @@ class EnchantItem(Skill):
                             break
                     if pos is not None:
                         break
-        preferred = None
         craft = _enchant_crafts(state, item, make_station=pos is None)
         if pos is None:
             # Farm materials already in the bag take precedence over field book sources.
@@ -801,11 +692,10 @@ class EnchantItem(Skill):
                 inventory = state.refresh_inventory(ex.client)
                 item = _enchantable(inventory) or item
                 craft = _enchant_crafts(state, item)
-            if craft.missing:
+            if craft.missing or not _placement_sites(ex, state):
                 raise EnvBlocked("8 格内未确认可达附魔台，需安全落点和足够配方材料",
                                  missing_predicate="station_ready:enchanting_table",
                                  searched_volume="半径 8 格 5 个附魔台候选及四邻落点", wake_on="chunk_moved")
-            _, preferred = yield from _require_placement_sites(ex, state)
         if craft.steps or craft.missing:
             if not craft.missing and any(product == "book" for product, _ in craft.steps):
                 card_hit("C-623", "用背包纸或甘蔗和皮革合成附魔用书")
@@ -817,7 +707,9 @@ class EnchantItem(Skill):
                 pos = yield from _approach_block(ex, state, (pos, _STATION, None))
         if pos is None:
             # 合成可能走向工作台，放置候选须重新观察。
-            sites, _ = yield from _require_placement_sites(ex, state, preferred=preferred)
+            sites = _placement_sites(ex, state)
+            if not sites:
+                raise Replan("附魔台制作后需找到承重和可撤的落点")
             pos = yield from _place_checked(ex, state, _STATION, sites[0])
             newly_placed_table = True
         yield from _enchant_once(ex, state, pos, item)
