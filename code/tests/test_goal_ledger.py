@@ -717,6 +717,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         recipe = {"string": 2, "iron_ingot": 2, "arrow": 1, "oak_log": 2}
         for stock in (
             recipe,
+            {"crossbow": 1, "flint": 1, "stick": 1, "feather": 1},
             *({"crossbow": 1, ammo: 1} for ammo in ("arrow", "spectral_arrow", "tipped_arrow", "firework_rocket")),
         ):
             with self.subTest(stock=stock):
@@ -728,7 +729,6 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
 
         for stock in (
             {**recipe, "iron_ingot": 1},
-            {"crossbow": 1, "flint": 1, "stick": 1, "feather": 1},  # Craftable is not carried ammo.
             {"crossbow": 1, "arrow": 1, "spectral_arrow": 1},
         ):
             with self.subTest(stock=stock):

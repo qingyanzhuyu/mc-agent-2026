@@ -2536,6 +2536,8 @@ class RulePlanner:
                     return None, reason, remaining, prep.id
                 card_hit("C-191", f"{goal.id} 无可交互铁炉或就地合炉方案，推迟补铁")
                 return None, "补铁前未确认可用熔炉，且无法就地合炉", None, goal.id
+        if goal.id == "shoot_arrow" and name == "hunt_mob" and args.get("drop") == "arrow":
+            card_hit("C-949", "瞄准目标缺弹药，派发骷髅补箭")
         return inst, f"为目标 {goal.id} 补齐前置材料（{requirement}）", None, goal.id
 
     def _recover_blocked_skill_prereq(
