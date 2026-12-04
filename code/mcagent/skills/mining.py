@@ -717,6 +717,8 @@ def _try_craft_spare_pick(
                 recess = yield from carve_crafting_table_recess(
                     ex, state, st, check_safety=check_safety, preserve_route=True, excluded=excluded,
                 )
+                if replace_worn and recess is not None:
+                    card_hit("C-923", f"矿道原地补造 {pick} 时开出安全侧壁工作台凹位")
             else:
                 # After a break, don't try to dig a hard-rock recess by hand.
                 recess = _soft_table_cell(ex, state, st)
