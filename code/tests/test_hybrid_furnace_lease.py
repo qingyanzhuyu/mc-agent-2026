@@ -607,7 +607,7 @@ class HybridFurnaceTests(unittest.TestCase):
                 self.assertEqual(world.ops(), [])
                 self.assertEqual(lease.pickup_failures, 1)
 
-    def test_same_layer_lease_gateway_retry_only_spends_remaining_budget(self):
+    def test_same_layer_lease_gateway_retry_respects_deadline_and_timeout_cap(self):
         for elapsed in (6.0, 18.0):
             with self.subTest(elapsed=elapsed):
                 world = FurnaceWorld([_station_view(output=4)], pos=(20.5, 64, 0.5))
@@ -633,7 +633,7 @@ class HybridFurnaceTests(unittest.TestCase):
                     else:
                         drive(SmeltIron(collect_only=True), ex, state)
                         move.assert_called_once()
-                        self.assertEqual(move.call_args.kwargs["timeout"], 18.0 - elapsed)
+                        self.assertEqual(move.call_args.kwargs["timeout"], 10.0)
                         self.assertEqual(state.count("iron_ingot"), 4)
 
     def test_cached_pickup_route_miss_does_not_spend_lease_failure_budget(self):

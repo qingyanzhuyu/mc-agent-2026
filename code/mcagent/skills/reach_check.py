@@ -984,6 +984,12 @@ def move_or_fallback(
                     remaining = path_deadline - monotonic()
                     if remaining <= 0:
                         raise
+                    if long_retry and (steep_segment or abs(dest[1] - retry_st["pos"][1]) > 6):
+                        card_hit("C-927", "远距分段受阻且高差超限，保留分段失败，不直达")
+                        raise
+                    if remaining > 10.0:
+                        remaining = 10.0
+                        card_hit("C-927", "分段受阻后的网关直达超时缩至十秒")
                     bounded_retry = near_retry
                     if not legacy_direct and not bounded_retry:
                         card_hit("C-409", "干地分段受阻且尚有时间，改走一次网关直达")

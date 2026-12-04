@@ -62,7 +62,7 @@ class ReachCheckTests(unittest.TestCase):
         self.assertEqual(state.pos, list(trail[-1]))
 
     def test_segment_route_failures_get_one_gateway_move_with_remaining_budget(self):
-        target = (0.5, 36, 0.5)
+        target = (28.5, 64, 0.5)
         for error in (
             nav.SegmentedRouteLimit("分段移动耗尽路点或时间预算"),
             nav.SegmentedRouteLimit("分段目标格簇暂不可达"),
@@ -80,9 +80,9 @@ class ReachCheckTests(unittest.TestCase):
                 with (patch.object(nav, "move_segmented", side_effect=blocked),
                       patch("mcagent.skills.reach_check.monotonic", side_effect=lambda: now),
                       patch.object(ex, "move_to", wraps=ex.move_to) as move):
-                    result, _ = self._approach(ex, state, target, rng=2)
+                    result, _ = self._approach(ex, state, target, rng=2, timeout=12.0)
                 self.assertTrue(result["ok"])
-                move.assert_called_once_with(pos=list(target), rng=2, timeout=4 + 28 / 1.8 - 3,
+                move.assert_called_once_with(pos=list(target), rng=2, timeout=9.0,
                                              retries=0, stop_on=("hurt", "death"), avoid_recent_stalls=True)
 
     def test_distant_uphill_furnace_tries_long_segments_then_gateway(self):

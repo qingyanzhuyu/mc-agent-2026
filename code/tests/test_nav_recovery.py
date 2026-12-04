@@ -22,9 +22,11 @@ from __future__ import annotations
 import math
 import unittest
 from typing import Any, Callable, Iterator, Optional, Sequence
+from unittest.mock import patch
 
 from mcagent.client import ApiError
 from mcagent.runtime import Replan, State
+from mcagent.skills import nav
 from mcagent.skills.escape import _flee_hostile
 from mcagent.skills.items import (
     AIR,
@@ -35,6 +37,7 @@ from mcagent.skills.items import (
 )
 from mcagent.skills.mining import MiningToolUnavailable
 from mcagent.skills.nav import breach_1x2
+from mcagent.skills.reach_check import move_or_fallback
 from mcagent.skills.testing import CountingExecutor, GridWorld, drive
 
 try:
@@ -1236,6 +1239,48 @@ class MeleeEscapeRecoveryTests(unittest.TestCase):
         completed, calls = self.run_escape(world)
         self.assertFalse(completed)
         self.assertEqual([op for op, _ in calls], ["control"])
+
+
+class ReachSegmentRetryTests(unittest.TestCase):
+    def _approach(self, ex, state, target):
+        result = {}
+
+        def approach():
+            result.update((yield from move_or_fallback(ex, state, target, purpose="test", timeout=24.0)))
+
+        drive(approach(), ex)
+        return result
+
+    def test_segment_limit_with_large_height_gap_preserves_original_blockage(self):
+        target = (24.5, 76, 0.5)
+        for start_y, retry_y in ((64, 64), (82, 88)):
+            with self.subTest(start_y=start_y, retry_y=retry_y):
+                world = GridWorld(pos=(0.5, start_y, 0.5))
+                ex, state = world.session()
+                error = nav.SegmentedRouteLimit("分段移动耗尽路点")
+
+                def blocked(*args, **kwargs):
+                    world.st["pos"] = [0.5, retry_y, 0.5]
+                    raise error
+
+                with patch.object(nav, "move_segmented", side_effect=blocked):
+                    result = self._approach(ex, state, target)
+
+                self.assertFalse(result["ok"])
+                self.assertIs(result["error"], error)
+                self.assertNotIn("move_to", ex.acts)
+
+    def test_segment_limit_at_six_block_gap_caps_gateway_timeout(self):
+        target = (24.5, 70, 0.5)
+        ex, state = GridWorld().session()
+        with (patch.object(nav, "move_segmented", side_effect=nav.SegmentedRouteLimit("分段移动耗尽路点")),
+              patch("mcagent.skills.reach_check.monotonic", return_value=10.0),
+              patch.object(ex, "move_to", wraps=ex.move_to) as move):
+            result = self._approach(ex, state, target)
+
+        self.assertTrue(result["ok"], result)
+        move.assert_called_once_with(pos=list(target), rng=1, timeout=10.0, retries=0,
+                                     stop_on=("hurt", "death"), avoid_recent_stalls=True)
 
 
 if __name__ == "__main__":
