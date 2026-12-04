@@ -406,6 +406,56 @@ class FieldStashTests(unittest.TestCase):
         planner.record_environment_block(stash, error, state)
         self.assertEqual(planner._choose_inventory_storage(state).skill.name, "drop_junk")
 
+    def test_no_field_stash_site_preserves_logs_before_any_craft(self):
+        for free_slots in (0, 1):
+            with self.subTest(free_slots=free_slots):
+                items = {**self.BAG, "birch_log": 4}
+                del items["oak_log"], items["dirt"]
+                if free_slots == 0:
+                    items["birch_planks"] = 4  # A full bag can merge logs to open a slot.
+                world, ex, state, _ = self.scene(items=items)
+                world.blocks.update({
+                    (x, y, z): "stone"
+                    for x in range(-5, 6) for z in range(-5, 6) for y in range(63, 67)
+                    if y in (63, 66) or (x, z) not in ((0, 0), (-1, 0))
+                })
+                planner = RulePlanner(ledger=())
+                self.assertEqual(world.inventory()["empty_slots"], free_slots)
+                stash = planner._choose_inventory_storage(state).skill
+                self.assertEqual((stash.name, stash.args["mode"]), ("manage_camp_chest", "field_stash"))
+
+                with self.assertRaisesRegex(EnvBlocked, "附近无保留出口") as blocked:
+                    drive(stash, ex, state)
+
+                error = blocked.exception
+                self.assertEqual(error.missing_predicate, "field_stash_spot")
+                self.assertEqual((error.wake_on, error.retry_after_s), ("cooldown", 120.0))
+                self.assertEqual(ex.acts, [])
+                self.assertEqual(world.items, items)
+                self.assertFalse(stash.can_start(state))
+                planner.record_environment_block(stash, error, state)
+                self.assertEqual(planner._choose_inventory_storage(state).skill.name, "drop_junk")
+
+    def test_unmade_field_stash_chest_can_use_a_short_dry_approach(self):
+        items = dict(self.BAG)
+        del items["dirt"]
+        world, ex, state, memo = self.scene(items=items)
+        world.blocks = {
+            **{(x, 63, 0): "stone" for x in range(7)},
+            **{(x, y, z): "bedrock" for x in range(-5, 7) for y in range(63, 67) for z in (-1, 1)},
+            **{(x, y, 0): "bedrock" for x in range(-5, 0) for y in range(63, 67)},
+            (-1, 64, 0): "crafting_table",  # Usable from the end of the lane, with no room above.
+            self.MAIN_CHEST: "chest",
+        }
+
+        cell, stored = self.place_stash(ex, state, memo)
+
+        self.assertGreaterEqual(cell[0], 5)
+        self.assertEqual(world.blocks[cell], "chest")
+        self.assertEqual(world.containers[cell], stored)
+        actions = [action for action, _ in world.calls if action in ("craft", "move_to", "place")]
+        self.assertEqual(actions[-3:], ["craft", "move_to", "place"])
+
 
 class DoubleChestWorld(FieldStashWorld):
     """Two east-west blocks with one north-facing 54-slot inventory."""
