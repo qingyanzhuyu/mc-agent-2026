@@ -31,6 +31,7 @@ class CorpseWorld(GridWorld):
         if entity_id is not None:
             _, _, pos = next(drop for drop in self.drops if drop[0] == entity_id)
         receipt = super().move_to(pos=pos, rng=rng, timeout=timeout, stop_on=stop_on)
+        self.calls[-1][1]["rng"] = rng
         for drop in self.drops[:]:
             if math.dist(drop[2], pos) <= 0.6:
                 self.items[drop[1]] = self.items.get(drop[1], 0) + 1
@@ -68,13 +69,11 @@ class CorpseRecoveryTests(unittest.TestCase):
         self.assertFalse(decision.skill and decision.skill.name == "manage_camp_chest"
                          and decision.skill.args["mode"] == "recover_corpse")
 
-    def assert_recovery_deferred(self, state, failed_at):
-        memo = memo_for(state)
+    def assert_recovery_deferred(self, state, failed_at, duration):
         with patch("mcagent.skills.corpse_recovery.monotonic") as now:
-            for elapsed, allowed in ((0, False), (59.9, False), (60, True)):
+            for elapsed, allowed in ((0, False), (duration - 0.1, False), (duration, True)):
                 with self.subTest(elapsed=elapsed):
                     now.return_value = failed_at + elapsed
-                    self.assertEqual(memo.should_attempt_corpse_recovery(state.pos, now=now.return_value)[0], allowed)
                     self.assertEqual(plan_corpse_recovery(state, state.snapshot()) is not None, allowed)
 
     def test_empty_respawn_prioritizes_recovery_even_with_focused_goal(self):
@@ -120,15 +119,16 @@ class CorpseRecoveryTests(unittest.TestCase):
 
     def test_daytime_water_recovery_requires_dry_bank_and_does_not_step_into_water(self):
         death = (5, 64, 0)
-        bank = (4.5, 64, 0.5)
-        for dry_bank in (False, True):
-            with self.subTest(dry_bank=dry_bank):
-                world = CorpseWorld(floor=[(4, 64, 0)] if dry_bank else (),
-                                    drops=[(1, "iron_pickaxe", bank), (2, "diamond_sword", (5.5, 64, 0.5))])
+        for bank_x in (4, 3, None):
+            with self.subTest(bank_x=bank_x):
+                bank = (bank_x + 0.5, 64, 0.5) if bank_x is not None else None
+                drops = [(1, "iron_pickaxe", bank)] if bank else []
+                world = CorpseWorld(floor=[(bank_x, 64, 0)] if bank else (),
+                                    drops=[*drops, (2, "diamond_sword", (5.5, 64, 0.5))])
                 world.blocks[death] = "water"
                 ex, state = world.session()
                 record_loss(state, death)
-                if dry_bank:
+                if bank:
                     steps = drive(ManageCampChest(mode="recover_corpse"), ex, state)
                     self.assertEqual(steps[-1]["result"]["recovered"], ["iron_pickaxe"])
                     self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "move_to"], [bank])
@@ -138,6 +138,25 @@ class CorpseRecoveryTests(unittest.TestCase):
                         drive(ManageCampChest(mode="recover_corpse"), ex, state)
                     self.assertFalse(any(op == "move_to" for op, _ in world.calls))
 
+    def test_nondry_surface_death_falls_back_to_dry_ground_and_collects_nearby_drop(self):
+        death = (6, 64, 0)
+        drop = (5.5, 64, 1.5)
+        world = CorpseWorld(floor=[*((x, 64, 0) for x in range(6)), (5, 64, 1)],
+                            drops=[(1, "iron_pickaxe", drop)])
+        world.blocks[death] = "oak_leaves"
+        ex, state = world.session()
+        record_loss(state, death)
+
+        steps = drive(ManageCampChest(mode="recover_corpse"), ex, state)
+
+        moves = [(tuple(args["pos"]), args["rng"]) for op, args in world.calls if op == "move_to"]
+        landing, rng = moves[0]
+        self.assertEqual(rng, 2)
+        self.assertLessEqual(math.dist(landing, (6.5, 64, 0.5)), 2)
+        self.assertNotEqual(landing, (6.5, 64, 0.5))
+        self.assertEqual(moves[-1][0], drop)
+        self.assertEqual(steps[-1]["result"]["recovered"], ["iron_pickaxe"])
+
     def test_blocked_route_defers_this_death_but_not_a_new_death(self):
         # No dry intermediate stance to a known dry destination beyond the short-hop range.
         world = CorpseWorld(floor=[(24, 64, 0)])
@@ -145,13 +164,35 @@ class CorpseRecoveryTests(unittest.TestCase):
         record_loss(state, (24, 64, 0))
         memo = memo_for(state)
         failed_at = time.monotonic()
-        with patch.object(memo, "_clock", return_value=failed_at):
+        with patch("mcagent.skills.corpse_recovery.monotonic", return_value=failed_at):
             with self.assertRaisesRegex(Replan, "无已观察到的安全短跳落点"):
                 drive(ManageCampChest(mode="recover_corpse"), ex, state)
-        self.assert_recovery_deferred(state, failed_at)
+        self.assert_recovery_deferred(state, failed_at, 60)
         self.assert_skips(recovery_chosen(state))
         memo.record_death((24, 64, 0), now=failed_at + 5, lost_items={"iron_pickaxe": 1})
-        self.assertTrue(memo.should_attempt_corpse_recovery(state.pos, now=failed_at + 5)[0])
+        with patch("mcagent.skills.corpse_recovery.monotonic", return_value=failed_at + 5):
+            self.assertIsNotNone(plan_corpse_recovery(state, state.snapshot()))
+
+    def test_blocked_mine_route_stops_after_three_attempts_before_death_expires(self):
+        route = ((0, 64, 0), (1, 63, 0))
+        world = CorpseWorld(floor=route)
+        world.blocks[route[-1]] = "stone"
+        ex, state = world.session()
+        memo = memo_for(state)
+        failed_at = time.monotonic()
+        memo.record_death(route[-1], now=failed_at - 30, mine_route=route, lost_items={"iron_pickaxe": 1})
+        with patch("mcagent.skills.corpse_recovery.monotonic") as now:
+            for elapsed in (0, 60, 120):
+                now.return_value = failed_at + elapsed
+                self.assertIsNotNone(plan_corpse_recovery(state, state.snapshot()))
+                with self.assertRaisesRegex(Replan, "旧矿道有阻塞"):
+                    drive(ManageCampChest(mode="recover_corpse"), ex, state)
+                now.return_value += 59.9
+                self.assertIsNone(plan_corpse_recovery(state, state.snapshot()))
+            now.return_value = failed_at + 180
+            self.assertIsNone(plan_corpse_recovery(state, state.snapshot()))
+            memo.record_death(route[-1], now=now.return_value, mine_route=route, lost_items={"iron_pickaxe": 1})
+            self.assertIsNotNone(plan_corpse_recovery(state, state.snapshot()))
 
     def test_deep_death_requires_route_and_walks_recorded_steps(self):
         # Turn before heading down: this death cannot be reached using a straight shaft guess.
@@ -207,7 +248,7 @@ class CorpseRecoveryTests(unittest.TestCase):
         ex, state = world.session()
         record_loss(state, (5, 64, 0))
         failed_at = time.monotonic()
-        with patch.object(memo_for(state), "_clock", return_value=failed_at):
+        with patch("mcagent.skills.corpse_recovery.monotonic", return_value=failed_at):
             with self.assertRaisesRegex(Replan, "回收装备途中遇近敌"):
                 drive(ManageCampChest(mode="recover_corpse"), ex, state)
         self.assertEqual(state.count("iron_pickaxe"), 0)
@@ -216,5 +257,5 @@ class CorpseRecoveryTests(unittest.TestCase):
         self.assertIsNotNone(memo_for(state).get_last_death())
         world.st.pop("nearest_hostile")
         state.set_status(world.status())
-        self.assert_recovery_deferred(state, failed_at)
+        self.assert_recovery_deferred(state, failed_at, 30)
         self.assert_skips(recovery_chosen(state))

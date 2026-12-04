@@ -5,16 +5,17 @@ import math
 from dataclasses import dataclass
 from itertools import pairwise
 from time import monotonic
+from weakref import WeakKeyDictionary
 
 from ..cardhit import card_hit
-from ..runtime import Replan, _inv_fingerprint, is_night_shelter_window
+from ..runtime import Replan, State, _inv_fingerprint, is_night_shelter_window
 from .base import rec
 from .camp_plan import ARMOR_BY_SLOT, SWORD_ORDER, armor_equip_slot_for
 from .field import LocalMoveMiss, _drop_name, collect_drops, move_local, scan_entities
 from .items import PICKAXE_ORDER, bare
 from .mine_return import _dry_reentry_cells, _iron_stair_runs, _stair_edge, death_mine_route
 from .mine_shaft import saved_shaft_route
-from .nav import NavRouteBlocked, _CARDINAL_DIRS, _dry_stance, _hop_stance, _wet_block, move_segmented
+from .nav import NavRouteBlocked, _dry_stance, _hop_stance, _stand_waypoint, _wet_block, move_segmented
 from .night_shelter import hostile_clear
 from .observations import refresh_inventory
 from .sightline import Cell, Point3, block_cell, feet_pos, point3
@@ -24,14 +25,39 @@ from .world_memo import _is_valuable_lost_item, memo_for
 
 _ARRIVE_S = 240.0
 _DESPAWN_S = 300.0
-_RETRY_S = 60.0
+_HOSTILE_RETRY_S = 30.0
+_ROUTE_RETRY_S = 60.0
+_MAX_ROUTE_MISSES = 3
+_NEAR_RNG = 2
 _NIGHT_DIST = 40.0
 _HOSTILE_DIST = 10.0
+
+_CorpseKey = tuple[tuple[str, int, int], float]
+
+
+@dataclass(frozen=True, slots=True)
+class _CorpseCooldown:
+    key: _CorpseKey
+    retry_at: float
+    route_misses: int
+
+
+# One slot per session: a new world scope or death does not inherit the last attempt.
+_CORPSE_COOLDOWNS: WeakKeyDictionary[State, _CorpseCooldown] = WeakKeyDictionary()
 
 
 def _foot_center(cell: Cell) -> Point3:
     x, y, z = cell
     return x + 0.5, y, z + 0.5
+
+
+def _nearby_cells(cell: Cell):
+    x, y, z = cell
+    for dx in range(-_NEAR_RNG, _NEAR_RNG + 1):
+        for dz in range(-_NEAR_RNG, _NEAR_RNG + 1):
+            for dy in (0, 1, -1):
+                if dx * dx + dz * dz + dy * dy <= _NEAR_RNG ** 2:
+                    yield x + dx, y + dy, z + dz
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,12 +108,18 @@ def _surface_landing(state, dim, cell, origin, night, client) -> Cell | None:
         card_hit("C-1032", "夜间水中死亡点不派发回收")
         return None
 
-    candidates = [(x + dx, y + dy, z + dz) for dx, dz in _CARDINAL_DIRS for dy in (0, 1, -1)]
+    def horizontal_steps(p):
+        return abs(p[0] - x) + abs(p[2] - z)
+
+    candidates = [p for p in _nearby_cells(cell) if horizontal_steps(p)]
     blocks = observed(p for candidate in candidates for p in _hop_stance(candidate))
     landing = min((p for p in candidates if _dry_stance(blocks, p, shore=True)),
-                  key=lambda p: (abs(p[1] - y), math.dist(origin, _foot_center(p))), default=None)
+                  key=lambda p: (horizontal_steps(p) != 1, abs(p[1] - y), math.dist(origin, _foot_center(p))),
+                  default=None)
     if landing is None:
         card_hit("C-1032", "水中死亡点没有已确认的近岸干地，不派发回收")
+    elif horizontal_steps(landing) > 1:
+        card_hit("C-1036", "白天水中死亡点使用两格内已确认干岸")
     return landing
 
 
@@ -106,6 +138,9 @@ def plan_corpse_recovery(state, status, *, client=None) -> CorpseRoute | None:
         return None
     death = memo.get_last_death(dimension=dim)
     if death is None:
+        return None
+    cooldown = _CORPSE_COOLDOWNS.get(state)
+    if cooldown is not None and cooldown.key == (scope, death["recorded_at"]) and now < cooldown.retry_at:
         return None
     cell = tuple(death["pos"])
     distance = math.dist(origin, cell)
@@ -165,10 +200,28 @@ def recover_corpse(ex, state, status, dim, memo):
         card_hit("C-987", "160格内按路程估时回收")
     deadline = plan.recorded_at + _ARRIVE_S
     scope, epoch = state.world_scope(), ex._preempt_epoch
+    key = scope, plan.recorded_at
     safe_pos, retreat = feet_pos(status), None
     initial = _inv_fingerprint(refresh_inventory(ex, state)) or {}
     inventory = initial
     equipped = {}
+
+    def defer(reason, *, route_blocked):
+        if state.world_scope() != scope:
+            return
+        now = monotonic()
+        if not route_blocked:
+            _CORPSE_COOLDOWNS[state] = _CorpseCooldown(key, now + _HOSTILE_RETRY_S, 0)
+            card_hit("C-1036", "途中遇近敌，死亡点退避30秒")
+            return
+        previous = _CORPSE_COOLDOWNS.get(state)
+        misses = 1 + (previous.route_misses if previous is not None and previous.key == key else 0)
+        if misses >= _MAX_ROUTE_MISSES:
+            _CORPSE_COOLDOWNS[state] = _CorpseCooldown(key, plan.recorded_at + _DESPAWN_S, misses)
+            card_hit("C-1036", f"{reason}连续三次，放弃本次死亡点")
+        else:
+            _CORPSE_COOLDOWNS[state] = _CorpseCooldown(key, now + _ROUTE_RETRY_S, misses)
+            card_hit("C-1036", f"{reason}，死亡点退避60秒")
 
     def guard():
         nonlocal safe_pos, retreat
@@ -191,8 +244,7 @@ def recover_corpse(ex, state, status, dim, memo):
 
                     yield from escape_hazard_step(ex, state, "flee")
             finally:
-                if memo.defer_corpse_recovery(dimension=dim, recorded_at=plan.recorded_at, cooldown_s=_RETRY_S):
-                    card_hit("C-1032", "途中遇近敌，死亡点退避60秒")
+                defer("途中遇近敌", route_blocked=False)
             raise Replan("回收装备途中遇近敌，停止拾取")
         if (not _dry_and_healthy(state, st) or monotonic() >= deadline
                 or (is_night_shelter_window(st) and (plan.dist > _NIGHT_DIST or plan.landing != plan.target))):
@@ -200,18 +252,45 @@ def recover_corpse(ex, state, status, dim, memo):
         pos = feet_pos(st)
         if block_cell(pos) != block_cell(safe_pos):
             retreat, safe_pos = safe_pos, pos
+        return pos
 
     def guarded(steps):
         for step in steps:
             yield step
             yield from guard()
 
-    def travel(dest):
+    def approach_near(origin, anchor):
+        origin_cell = block_cell(origin)
+        if (math.dist(origin, anchor) <= _NEAR_RNG
+                and _stand_waypoint(ex, state, dim, [origin_cell], shore=True) is not None):
+            card_hit("C-1036", "精确落点受阻，已在两格内干地")
+            return True
+        candidates = sorted(_nearby_cells(block_cell(anchor)),
+                            key=lambda p: (math.dist(anchor, _foot_center(p)), math.dist(origin, _foot_center(p))))
+        landing = _stand_waypoint(ex, state, dim, candidates, shore=True, reason="捡尸复核两格内干地")
+        if landing is None:
+            return False
+        card_hit("C-1036", "精确落点受阻，改从附近干地接近")
+        st = yield from move_segmented(ex, state, landing, rng=_NEAR_RNG, deadline=deadline, shore_on_wet=True)
+        pos = feet_pos(st)
+        # The loose goal may stop short of the selected cell. Check the actual stance.
+        if (math.dist(pos, anchor) > _NEAR_RNG + 1
+                or _stand_waypoint(ex, state, dim, [block_cell(pos)], shore=True) is None):
+            raise NavRouteBlocked("分段近接未到达死亡点或矿井入口的干地")
+        return True
+
+    def travel(dest, *, near=None):
         try:
-            yield from move_segmented(ex, state, dest, rng=0, deadline=deadline, shore_on_wet=False)
+            try:
+                yield from move_segmented(ex, state, dest, rng=0, deadline=deadline, shore_on_wet=False)
+            except NavRouteBlocked:
+                if near is None:
+                    raise
+                origin = yield from guard()
+                if not (yield from approach_near(origin, near)):
+                    raise
         except NavRouteBlocked as exc:
-            if memo.defer_corpse_recovery(dimension=dim, recorded_at=plan.recorded_at, cooldown_s=_RETRY_S):
-                card_hit("C-1032", "分段路线不可达，死亡点退避60秒")
+            defer("捡尸路线不可达", route_blocked=True)
             raise Replan(str(exc)) from exc
 
     def confirm_pickup(inv):
@@ -224,9 +303,10 @@ def recover_corpse(ex, state, status, dim, memo):
 
     if plan.stairs:
         entry = _foot_center(plan.stairs[0])
-        yield from guarded(travel(entry))
+        yield from guarded(travel(entry, near=entry))
         for begin, end in _iron_stair_runs(plan.stairs, 0, len(plan.stairs) - 1):
             if not _dry_reentry_cells(ex, plan.stairs[begin], plan.stairs[begin + 1:end + 1]):
+                defer("旧矿道受阻", route_blocked=True)
                 raise Replan("旧矿道有阻塞、流体或缺少承重，停止地下回收")
             yield from guard()
             dest = _foot_center(plan.stairs[end])
@@ -236,7 +316,7 @@ def recover_corpse(ex, state, status, dim, memo):
     else:
         if plan.landing != plan.target:
             card_hit("C-1032", "白天水中死亡点仅从已确认干岸回收")
-        yield from guarded(travel(plan.landing))
+        yield from guarded(travel(plan.landing, near=plan.target))
 
     deadline = plan.recorded_at + _DESPAWN_S
     yield from guard()
@@ -261,6 +341,7 @@ def recover_corpse(ex, state, status, dim, memo):
             yield from guarded(_equip_hand(ex, sword))
     recovered = sorted(name for name, count in inventory.items() if count > initial.get(name, 0))
     memo.clear_last_death(dimension=dim)
+    _CORPSE_COOLDOWNS.pop(state, None)
     yield rec("corpse_recovery", {"dist": plan.dist, "age_s": plan.assigned_at - plan.recorded_at, "recovered": recovered})
     return {"mode": "recover_corpse", "death_pos": list(block_cell(plan.target))}
 
