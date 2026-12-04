@@ -178,14 +178,34 @@ def day_food_handoff_due(rules, state, st) -> bool:
     )
 
 
+def _choose_food_water_surface(rules, state, st):
+    from .policy import PlanDecision
+
+    if (not (st.get("in_water") or st.get("submerged")) or food_hunt_stance_ready(st)
+            or state.world_scope()[0] != "overworld" or is_night_shelter_window(st)
+            or state.in_safe_mode or state.is_in_sealed_shelter() or is_underground(state)):
+        return None
+    if (ocean := rules._choose_ocean_departure(state, allow_islet_recovery=True)) is not None:
+        return ocean
+    if (not rules.brake_blocks("emergency_escape", state)
+            and (surf := rules._try_make("emergency_escape", {"intent": "surface"}, state)) is not None):
+        card_hit("C-992", "白天湿态阻断寻粮，派发上岸")
+        return PlanDecision(surf, "rule", "浅水阻断寻粮，先上岸站稳再补给",
+                            objective_deferred=True, environment_recovery=True)
+    return None
+
+
 def choose_day_food(rules, state, st):
     from .policy import PlanDecision, _is_urgent_escape_hazard
 
     force_wide = rules._food_search.needs_wide_search(state)
     if (not daytime_food_shortage(state, st, force_wide=force_wide) or state.inventory_dirty
             or state.is_in_sealed_shelter() or is_underground(state) or state.active_escape_intent
-            or not food_hunt_stance_ready(st) or state.get_in_wall() is not None
-            or _is_urgent_escape_hazard(state)):
+            or state.get_in_wall() is not None):
+        return None
+    if not food_hunt_stance_ready(st):
+        return _choose_food_water_surface(rules, state, st)
+    if _is_urgent_escape_hazard(state):
         return None
     if (eat := rules._try_make("eat_food", {}, state)) is not None:
         card_hit("C-969", "白天饱食不足 18，先吃随身食物")
@@ -306,6 +326,8 @@ def choose_critical_food(rules, state):
             if night.skill is not None:
                 card_hit("C-701", "残血无粮，沿夜间避险顺序派发避难")
             return replace(night, objective_deferred=True)
+    if (surface := _choose_food_water_surface(rules, state, st)) is not None:
+        return surface
     if (scout := choose_food_scout(rules, state, st)) is not None:
         return PlanDecision(scout, "rule", "残血无近场食源，短程外迁寻粮",
                             objective_deferred=True, environment_recovery=True)
