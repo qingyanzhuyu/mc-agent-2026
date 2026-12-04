@@ -6,9 +6,53 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.runtime import Replan
 from mcagent.skills.base import failure
-from mcagent.skills.mining import MineStepUnsafe, mine_step
+from mcagent.skills.diamond_site import _DescentRejection, _observe_excavation
+from mcagent.skills.items import PASSABLE_COVER, SOLID_SUPPORT
+from mcagent.skills.mining import MineStepUnsafe, mine_step, safe_mine_column
 from mcagent.skills.scripted_world import ScriptedWorld
-from mcagent.skills.testing import drive
+from mcagent.skills.testing import GridWorld, drive
+
+
+class MossStairTests(unittest.TestCase):
+    origin = (0, 81, 0)
+    landing = (1, 80, 0)
+    support = (1, 79, 0)
+    cuts = ((1, 80, 0), (1, 81, 0), (1, 82, 0))
+
+    def test_moss_block_stair_can_be_cut_and_supports_landing(self):
+        world = GridWorld(
+            pos=(0.5, 81.0, 0.5),
+            blocks={
+                (0, 80, 0): "stone", self.support: "moss_block", (1, 83, 0): "moss_block",
+                **dict.fromkeys(self.cuts, "moss_block"),
+            },
+            items={"stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        rejected = _DescentRejection()
+        observed = _observe_excavation(ex, self.origin, self.cuts, (), landing=self.landing, rejected=rejected)
+        self.assertIsNotNone(observed, rejected.reason)
+        self.assertIn("moss_block", SOLID_SUPPORT)
+        self.assertTrue(safe_mine_column(ex, self.landing))
+
+        drive(mine_step(ex, state, self.landing, plug_caves=False), ex)
+
+        self.assertEqual(state.pos, [1.5, 80.0, 0.5])
+        self.assertEqual(world.blocks, {
+            (0, 80, 0): "stone", self.support: "moss_block", (1, 83, 0): "moss_block",
+        })
+
+    def test_moss_carpet_cannot_support_stair_landing(self):
+        world = GridWorld(
+            pos=(0.5, 81.0, 0.5), blocks={(0, 80, 0): "stone", self.support: "moss_carpet"},
+        )
+        ex, _ = world.session()
+        rejected = _DescentRejection()
+        self.assertIn("moss_carpet", PASSABLE_COVER)
+        self.assertNotIn("moss_carpet", SOLID_SUPPORT)
+        self.assertFalse(safe_mine_column(ex, self.landing, ground_cover=True))
+        self.assertIsNone(_observe_excavation(ex, self.origin, self.cuts, (), landing=self.landing, rejected=rejected))
+        self.assertEqual(rejected.reason, "support")
 
 
 class MineStepRecoveryTests(unittest.TestCase):

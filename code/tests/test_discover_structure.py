@@ -64,7 +64,7 @@ class TrialWorld(GridWorld):
         x, y, z = dest
         support, cover = {"stone", "grass_block", "tuff_bricks"}, {None}
         if y == self.start[1]:
-            support.update(("sand", "gravel", "moss_block"))
+            support.update(("sand", "gravel", "oak_planks"))
             cover.add("short_grass")
         assert self.blocks.get((x, y - 1, z)) in support
         assert self.blocks.get(dest) in cover and not self.blocks.get((x, y + 1, z))
@@ -154,7 +154,7 @@ class BuriedStructureTests(unittest.TestCase):
         world = TrialWorld()
         world.blocks.update({
             (14, 69, 0): "sand", (13, 69, 0): "gravel",
-            (14, 69, -1): "moss_block", (14, 69, 1): "stone",
+            (14, 69, -1): "oak_planks", (14, 69, 1): "stone",
         })
         ex, state = self.session(world)
 
@@ -197,7 +197,7 @@ class BuriedStructureTests(unittest.TestCase):
                 for dx in range(-3, 4):
                     for dz in range(-3, 4):
                         if dx * dx + dz * dz <= 9:
-                            world.blocks[(14 + dx, 69, dz)] = "moss_block"
+                            world.blocks[(14 + dx, 69, dz)] = "oak_planks"
             return result
 
         with patch.object(world, "move_to", side_effect=change_entry):

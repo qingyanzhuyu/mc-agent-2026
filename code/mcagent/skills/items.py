@@ -23,6 +23,7 @@ SOLID_SUPPORT = frozenset({
     "stone", "cobblestone", "deepslate", "cobbled_deepslate",
     "dirt", "coarse_dirt", "grass_block", "andesite", "diorite", "granite", "tuff",
     "calcite", "dripstone_block", "clay", "smooth_basalt", "amethyst_block",
+    "moss_block",
     "sandstone", "red_sandstone", "terracotta", "mossy_cobblestone", "stone_bricks",
     "coal_ore", "deepslate_coal_ore", "copper_ore", "deepslate_copper_ore",
     "lapis_ore", "deepslate_lapis_ore", "gold_ore", "deepslate_gold_ore",

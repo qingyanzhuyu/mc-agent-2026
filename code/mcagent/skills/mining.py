@@ -1307,6 +1307,8 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         for dy, name in zip((2, 1, 0), column[0][2:]):
             _cut_allowed_picks(state, name, (x, y + dy, z), allowed_picks, start)
     check_column(start, column, "前置")
+    if "moss_block" in column[0]:
+        card_hit("C-921", "苔藓块作为承重、顶板或待挖格通过矿梯开工检查")
     if surface and not _safe_column(column, solid, pos):
         card_hit("C-741", "确认干燥表层雪被或整块雪可用于开凿地表阶梯")
 
