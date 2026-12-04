@@ -13,7 +13,7 @@ from .base import failure, rec
 from .field import clear_placement_cover, is_placement_space, place_block, scan_blocks
 from .interaction import use_item_on
 from .iron_lava import observe_lava_source, plug_lava_flows, remember_lava_stance
-from .items import AIR, PASSABLE_COVER, bare
+from .items import AIR, PASSABLE_COVER, bare, is_clear_space
 from .nether_cast_access import lava_anchors
 from .mining_terrain import mining_block, mining_blocks, mining_name
 from .nether_mining import _work_corridor, _work_route_to, _work_standing
@@ -29,6 +29,7 @@ _RADIUS = 12
 _LIMIT = 32
 _STOP = ("hurt", "death")
 _REACH = 4.25
+_CAST_CLEAR = AIR | PASSABLE_COVER
 
 
 def _local(pos, sites):
@@ -90,6 +91,26 @@ def _reach(ex, status, pos, *, passable=AIR):
     return can_reach_block(ex, status, pos, reach=_REACH, passable=passable, reject_waterlogged=True,
                            read_block=lambda cell: _fresh(ex, cell))
 
+
+
+def cast_space(block):
+    """Accept only air or diggable, dry cover (including thin snow) in the casting chute."""
+    return is_placement_space(block) or (bare(block.get("name")) == "snow" and is_clear_space(block)
+                                        and block.get("diggable") is not False and not _flag(block, "waterlogged"))
+
+
+def _clear_cast_cover(ex, cell, check):
+    stance = check()
+    block = _fresh(ex, cell)
+    if bare(block.get("name")) in AIR:
+        return
+    if not cast_space(block) or not _reach(ex, stance, cell, passable=_CAST_CLEAR):
+        raise Replan("铸门前未确认干燥地被仍可从施工踏格安全清除")
+    yield rec("dig", ex.dig(list(cell), collect=False, stop_on=_STOP), pos=list(cell), purpose="portal_cast_cover")
+    check()
+    if mining_name(ex, cell, force=True) not in AIR:
+        raise Replan("铸门前未确认清除地被后的净空")
+    card_hit("C-1288", "浇铸前从干燥踏格清理门框及水道地被")
 
 def _put(ex, state, pos, item, owned, check, *, clear_cover=False):
     block = _fresh(ex, pos)
@@ -531,7 +552,7 @@ def _shaped_molds_clear(ex, state, front, missing, work, cut):
                     or _solid_block(blocks.get(p, {})) for p in supports))
 
 
-def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work, *, resupply=None):
+def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work, *, resupply=None, cover=()):
     stairs, route = work
     stored = not state.count("lava_bucket") and not state.count("bucket")
     if stored:
@@ -560,6 +581,10 @@ def _cast_cell(ex, state, pos, home, front, item, rows, health, reservoir, work,
     aim[0] -= front[0] * 0.34
     aim[2] -= front[1] * 0.34
     yield from _step(ex, state, near, near, health, aim=aim)
+    if cover:
+        for cell in (pos, _above(pos), _above(_above(pos))):
+            if cell in cover:
+                yield from _clear_cast_cover(ex, cell, near_check)
     owned = []
     back = yield from _mold(ex, state, pos, front, item, owned, near_check, put)
     _water_face(ex, pos, back, front, {**near_check(), "pos": _center(lower)})
@@ -628,7 +653,7 @@ def plan_cast_access(ex, state, start, front, missing, *, wall_stand=None, item=
 
 
 def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, wall=False, pool_work=(),
-                     shaped=False):
+                     shaped=False, cover=()):
     health = state.refresh_status(ex.client, max_age_s=0).get("health", 20)
     if pool_work:
         from .nether_cast_pool import cast_pool_bottom
@@ -637,7 +662,7 @@ def cast_frame_cells(ex, state, frame, start, front, item, missing, access, *, w
     if not missing:
         return
     approach, work, cast_front = access
-    caster = _cast_cell
+    caster = partial(_cast_cell, cover=cover) if cover else _cast_cell
     if wall:
         from .nether_cast_wall import cast_wall_cell
 

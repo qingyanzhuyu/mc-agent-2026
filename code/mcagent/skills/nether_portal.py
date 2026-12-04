@@ -6,14 +6,15 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import islice
+from math import dist
 
 from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Replan
 from .base import failure, rec
 from .field import equip_item, place_block, scan_blocks
 from .items import AIR, PLACEABLE_BLOCKS, bare, best_pickaxe
-from .mining_terrain import mining_name
-from .nether_cast import cast_frame_cells, dry_bank_routes, plan_cast_access
+from .mining_terrain import mining_block, mining_name
+from .nether_cast import cast_frame_cells, cast_space, dry_bank_routes, plan_cast_access
 from .nether_cast_access import lava_anchors
 from .nether_cast_pool import plan_pool_bottom, pool_bases
 from .nether_cast_wall import clear_wall_inside, wall_backing
@@ -26,6 +27,7 @@ from .nether_site import (
     _hazard, _name, _near, _neighbors, _pos, _stable, _standable, _standing, _step_head, _walk, portal_igniter,
 )
 from .shelter_repair import BLAST_BLOCKS
+from .sightline import block_center
 from .survival_food import cooked_food_count, raw_meat_count
 from .world_memo import memo_for
 
@@ -33,6 +35,7 @@ _HAND_SCAFFOLDS = frozenset({"dirt", *(b for b in PLACEABLE_BLOCKS if b.endswith
 
 _RING = ((1, 0), (2, 0), (0, 1), (3, 1), (0, 2), (3, 2), (0, 3), (3, 3), (1, 4), (2, 4))
 _FRAME_LIMIT = 16
+_POOL_RADIUS = 12
 _POLL_LIMIT = 12
 _PROTECTION_ARMOR = frozenset(
     f"{t}_{s}" for t in ("iron", "diamond", "netherite") for s in ("helmet", "chestplate", "leggings", "boots")
@@ -265,7 +268,7 @@ def _cast_entries(ex, start, frame, ring, *, pool):
                 continue
             for level in (y + 1, y):
                 stand = (x, level, z)
-                if level == start[1]:
+                if level == start[1] and level != y + 1:
                     continue
                 if (head := _step_head(stand, foot)) is None or _name(ex, head) in AIR:
                     goals[stand] = foot
@@ -275,6 +278,17 @@ def _cast_entries(ex, start, frame, ring, *, pool):
         yield stand, route, Entry(goals[stand], ())
 
 
+def _surface_cast_cover(ex, ring, missing):
+    cover = set()
+    for p in dict.fromkeys((*missing, *map(_above, missing))):
+        block = ring[p] if p in ring else mining_block(ex, p, force=True)
+        if not cast_space(block):
+            return None
+        if bare(block.get("name")) not in AIR:
+            cover.add(p)
+    return cover
+
+
 def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
     """Prefer a pool sill; in caves, a backed stone face replaces the temporary mold."""
     underground = _obsidian_underground(ex, state)
@@ -282,13 +296,19 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
     wall_item = max((p for p in PLACEABLE_BLOCKS if p in SCAFFOLDS and not p.endswith("_planks")
                      and state.count(p)), key=state.count, default=None) if underground else None
     pool_frames = {}
+    expanded_sources = set()
     if not ruins_only:
-        sources = dict.fromkeys(p for p in lava_anchors(state) if _near(state.st, p, radius=8))
+        sources = dict.fromkeys(p for p in lava_anchors(state) if _near(state.st, p, radius=_POOL_RADIUS))
+        expanded_sources.update(p for p in sources if not _near(state.st, p, radius=8))
         pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
                                     if start[1] - 3 <= base[1] <= start[1] + 1)
         if not pool_frames:
-            lava = scan_blocks(ex, state, "lava", radius=8, limit=32, properties={"level": "0"}, verify=False)
-            sources.update(dict.fromkeys(tuple(row["pos"]) for row in lava["blocks"]))
+            lava = scan_blocks(ex, state, "lava", radius=_POOL_RADIUS, limit=32, properties={"level": "0"}, verify=False)
+            scanned = dict.fromkeys(tuple(row["pos"]) for row in lava["blocks"])
+            origin = _pos(state.st)
+            expanded_sources.difference_update(scanned)
+            expanded_sources.update(p for p in scanned if dist(origin, block_center(p)) > 8)
+            sources.update(scanned)
             pool_frames = dict.fromkeys(Frame(base, axis) for base, axis in pool_bases(ex, sources)
                                         if start[1] - 3 <= base[1] <= start[1] + 1)
     observed = scan_blocks(ex, state, OBSIDIAN, radius=12, limit=12)["blocks"]
@@ -301,15 +321,17 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
         direct = frame.ring[:2] if frame in pool_frames else ()
         if not direct and start[1] not in (frame.base[1], frame.base[1] + 1):
             continue
-        ring = {p: mining_name(ex, p, force=True) for p in frame.ring}
-        missing = [p for p, name in ring.items() if name != OBSIDIAN and p not in direct]
-        if not underground and (
-            (missing and not scaffold) or any(ring[p] not in AIR for p in missing)
-            or any(mining_name(ex, p, force=True) not in AIR for p in frame.inside)
-            or any(not _stable(ex, _ground(p)) for p in frame.ring[:2] if p not in direct)
-            or any(mining_name(ex, _above(p), force=True) not in AIR for p in missing)
-        ):
-            continue
+        ring = {p: mining_block(ex, p, force=True) for p in frame.ring}
+        missing = [p for p, block in ring.items() if bare(block.get("name")) != OBSIDIAN and p not in direct]
+        cover = ()
+        if not underground:
+            if ((missing and not scaffold)
+                    or any(mining_name(ex, p, force=True) not in AIR for p in frame.inside)
+                    or any(not _stable(ex, _ground(p)) for p in frame.ring[:2] if p not in direct)):
+                continue
+            cover = _surface_cast_cover(ex, ring, missing)
+            if cover is None:
+                continue
         for home, bank_route, entry in _cast_entries(ex, start, frame, ring, pool=bool(direct)):
             stand = entry.route[-1] if entry.route else home
             front = (stand[0] - entry.foot[0], stand[2] - entry.foot[2])
@@ -328,12 +350,16 @@ def _cast_portal_frame_from_lava(ex, state, start, *, ruins_only=False):
             health = state.st.get("health", 20)
             snap = state.world_scope(), ex._preempt_epoch, state.last_hurt_at, health
             try:
+                if expanded_sources.intersection(direct):
+                    card_hit("C-1288", "采用原铸门扫描半径之外的已确认门底岩浆源")
                 if bank_route:
                     card_hit("C-1243", "沿干燥台阶到落差池岸的铸门站位")
                     yield from _walk(ex, state, bank_route, "overworld", allow_steps=True)
+                    if home[1] == start[1] == frame.base[1] + 1:
+                        card_hit("C-1288", "沿干岸到与起点同高、比岩浆高一格的门口")
                 if missing or pool_work:
                     yield from cast_frame_cells(ex, state, frame, home, front, item, missing, access,
-                                                wall=underground, pool_work=pool_work)
+                                                wall=underground, pool_work=pool_work, cover=cover)
                 if any(mining_name(ex, p, force=True) != OBSIDIAN for p in frame.ring):
                     raise Replan("铸门后未确认十格黑曜石框架")
                 yield from _walk(ex, state, entry.route, "overworld")

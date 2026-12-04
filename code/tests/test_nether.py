@@ -103,7 +103,7 @@ def _place(world, *, item, pos, **kwargs):
     x, y, z = pos
     adjacent = ((x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z),
                 (x, y, z + 1), (x, y, z - 1))
-    if not any(world.blocks.get(p) in {"stone", "obsidian", "cobblestone"} for p in adjacent):
+    if not any(world.blocks.get(p) in {"stone", "obsidian", "cobblestone", "dirt"} for p in adjacent):
         raise AssertionError(f"fixture 未安排 {pos} 的放置贴面")
     return GridWorld.place(world, item, pos, **kwargs)
 
@@ -2625,33 +2625,49 @@ class PortalTests(unittest.TestCase):
 
 class PoolPortalTests(unittest.TestCase):
     def test_casts_ten_block_frame_below_a_high_pool_bank(self):
-        start = (4, 64, 3)
+        self._cast_high_bank_portal(64)
+
+    def test_casts_and_enters_from_one_block_above_a_deep_lava_pool(self):
+        self._cast_high_bank_portal(63)
+
+    def _cast_high_bank_portal(self, height):
+        start = (4, height, 3)
         frame = Frame((-1, 62, 3), "x")
         sills = frame.ring[:2]
-        for blocked in (False, True):
+        for blocked in (False, True) if height == 64 else (False,):
             with self.subTest(blocked=blocked):
                 pool = {(x, 62, z) for x in range(2) for z in range(3, 7)}
                 floor_blocks = {(x, 62, z): "stone" for x in range(-9, 10) for z in range(-6, 9)}
                 floor_blocks.update({(4, 63, 3): "stone"})
                 floor_blocks.update({(x, y, z): "stone" for x, z in ((3, 3), (5, 3), (4, 4))
-                                     for y in (63, 64, 65)})
-                world = NetherWorld(items={"water_bucket": 1, "lava_bucket": 8,
-                                           "cobblestone": 32, "iron_pickaxe": 1},
-                                    observed=(*sills, *sorted(pool - set(sills))))
-                world.blocks = {**floor_blocks, **dict.fromkeys(pool, "lava")}
+                                     for y in range(height, 66)})
+                cover = {}
+                if height == 63:
+                    del floor_blocks[4, 63, 3]
+                    floor_blocks.update(dict.fromkeys(((x, 61, z) for x, _, z in pool), "lava"))
+                    cover = {frame.at(0, 1): "tall_grass", frame.at(0, 2): "tall_grass",
+                             frame.at(3, 1): "snow"}
+                items = (_departure_supplies(obsidian=0, water_bucket=1, lava_bucket=8, dirt=32)
+                         if height == 63 else {"water_bucket": 1, "lava_bucket": 8,
+                                               "cobblestone": 32, "iron_pickaxe": 1})
+                world = NetherWorld(items=items, observed=(*sills, *sorted(pool - set(sills))))
+                world.blocks = {**floor_blocks, **dict.fromkeys(pool, "lava"), **cover}
                 world.properties.update(dict.fromkeys(pool, {"level": 0}))
-                world.st.update(pos=[4.5, 64, 3.5], is_day=True)
+                world.st.update(pos=[4.5, height, 3.5], is_day=True)
                 if blocked:
                     world.blocks[4, 65, 2] = "stone"  # Leaves two clear cells on the lower tread only.
                 ex, state = world.session()
 
                 def move(x=None, z=None, *, pos, **kwargs):
                     before, dest = (tuple(map(floor, p)) for p in (world.st["pos"], pos))
+                    if world.blocks.get(dest) == "nether_portal":
+                        self.assertTrue(all(world.blocks.get(p) == "obsidian" for p in frame.ring))
+                        return _arrive()(world, pos=pos)
                     self.assertEqual(abs(before[0] - dest[0]) + abs(before[2] - dest[2]),
                                      int(before != dest))
                     self.assertLessEqual(abs(before[1] - dest[1]), 1)
                     px, py, pz = dest
-                    self.assertIn(world.blocks.get((px, py - 1, pz)), ("stone", "cobblestone", "obsidian"))
+                    self.assertIn(world.blocks.get((px, py - 1, pz)), ("stone", "cobblestone", "obsidian", "dirt"))
                     self.assertNotIn(dest, world.blocks)
                     self.assertNotIn((px, py + 1, pz), world.blocks)
                     return _move(world, pos=pos, **kwargs)
@@ -2662,6 +2678,9 @@ class PoolPortalTests(unittest.TestCase):
                         self.assertIn(cell, frame.ring[2:])
                         self.assertEqual(_gateway_pour_target(w, cell), cell)
                         self.assertNotIn(cell, w.blocks)
+                        above = cell[0], cell[1] + 1, cell[2]
+                        if above in cover:
+                            self.assertNotIn(above, w.blocks)
                         old, new, target = item, "bucket", cell
                         w.blocks[cell], w.properties[cell] = "lava", {"level": 0}
                     elif item == "water_bucket":
@@ -2686,16 +2705,27 @@ class PoolPortalTests(unittest.TestCase):
                 world.move_to = move
                 world.place = lambda item, pos, **kw: _place(world, item=item, pos=pos, **kw)
                 world.dig = lambda pos, **kw: _dig(world, pos=pos, **kw)
-                self._script_sill_water(world, sills, then=(mold_bucket,) * 24)
-                flow = _cast_portal_frame_from_lava(ex, state, start)
+                after_mold = (_activate(frame),) if height == 63 else ()
+                self._script_sill_water(world, sills, then=(*(mold_bucket,) * 24, *after_mold))
+                if height == 63:
+                    world.queue("advancements", {"advancements": [
+                        {"id": "minecraft:story/enter_the_nether", "status": "completed"}]})
+                    flow = BuildAndEnterPortal()
+                else:
+                    flow = _cast_portal_frame_from_lava(ex, state, start)
                 if blocked:
                     with self.assertRaisesRegex(EnvBlocked, "铸门位置"):
                         drive(flow, ex)
                     self.assertEqual(ex.acts, [])
                     continue
-                steps = drive(flow, ex, max_steps=600)
+                steps = drive(flow, ex, state, max_steps=600)
                 self.assertEqual(steps[0]["pos"], [4, 63, 2])
-                self.assertEqual({p for p, name in world.blocks.items() if name == "obsidian"}, set(frame.ring))
+                if height == 63:
+                    self.assertTrue(steps[-1]["advancement_confirmed"])
+                    self.assertTrue(cover.keys() <= {tuple(step["pos"]) for step in steps if step["op"] == "dig"})
+                    self.assertEqual(world.items["dirt"], 32)
+                else:
+                    self.assertEqual({p for p, name in world.blocks.items() if name == "obsidian"}, set(frame.ring))
                 self.assertEqual(state.count("water_bucket"), 1)
                 self.assertEqual(world.items["cobblestone"], 32)
                 world.assert_exhausted()
@@ -2872,6 +2902,49 @@ class PoolPortalTests(unittest.TestCase):
         self.assertEqual(state.count("water_bucket"), 1)
         self.assertEqual(state.count("lava_bucket"), 0)
         world.assert_exhausted()
+
+    def test_pool_sill_water_uses_a_dry_upper_bank_and_returns(self):
+        from mcagent.skills.nether_cast_pool import cast_pool_bottom, plan_pool_bottom
+
+        start, tread, bank = (-2, 63, -1), (-1, 63, -1), (0, 64, -1)
+        sill, water = (0, 62, 1), (0, 63, 0)
+        for ceiling in ("air", "stone"):
+            with self.subTest(ceiling=ceiling):
+                world = NetherWorld(items={"water_bucket": 1})
+                world.st["pos"] = [-1.5, 63, -0.5]
+                world.blocks = {sill: "lava", (0, 61, 1): "lava", (0, 62, 0): "stone",
+                                (-2, 62, -1): "stone", (-1, 62, -1): "stone",
+                                (0, 62, -1): "stone", (0, 63, -1): "stone", (-1, 65, -1): ceiling}
+                world.properties[sill] = {"level": 0}
+                ex, state = world.session()
+                plan = plan_pool_bottom(ex, state, start, (sill,), None)
+                if ceiling == "stone":
+                    self.assertIsNone(plan)
+                    continue
+                self.assertIsNotNone(plan)
+
+                def use_bucket(w, *, pos, item, **kwargs):
+                    self.assertEqual(tuple(pos), water)
+                    self.assertEqual(tuple(map(floor, w.st["pos"])), bank)
+                    if item == "water_bucket":
+                        self.assertEqual(_gateway_pour_target(w, water), water)
+                        w.blocks.update({sill: "obsidian", water: "water"})
+                        w.properties.update({sill: {}, water: {"level": 0}})
+                        w.items.update(water_bucket=0, bucket=1)
+                    else:
+                        self.assertEqual(item, "bucket")
+                        del w.blocks[water], w.properties[water]
+                        w.items.update(water_bucket=1, bucket=0)
+                    return {"target": pos, "changed": True}
+
+                world.queue("move_to", *([_move] * 4))
+                world.queue("interact", use_bucket, use_bucket)
+                steps = drive(cast_pool_bottom(ex, state, start, plan, None), ex)
+                self.assertEqual([tuple(step["pos"]) for step in steps if step["op"] == "move_to"],
+                                 [tread, bank, tread, start])
+                self.assertEqual(world.blocks[sill], "obsidian")
+                self.assertEqual(state.count("water_bucket"), 1)
+                world.assert_exhausted()
 
     def _script_sill_water(self, world, sills, *, then=()):
         def use_bucket(w, *, pos, item, **kwargs):

@@ -8,8 +8,9 @@ from .items import AIR, bare
 from .mining_terrain import mining_name
 from .nether_cast import (
     _cool_at, _fresh, _guard, _lava, _put, _remove, _reverse_route, _solid, _step, _top_visible, _wait_dry,
+    dry_bank_routes,
 )
-from .nether_site import OBSIDIAN, _above, _approach, _center, _ground, _neighbors, _standable, _walk
+from .nether_site import OBSIDIAN, _above, _center, _ground, _neighbors, _standable, _walk
 from .world_memo import memo_for
 
 
@@ -39,29 +40,30 @@ def _dry_above(ex, stand, water, sill):
 
 
 def plan_pool_bottom(ex, state, start, bottom, item):
+    low, high = start[1] - 1, start[1] + 1
     result = []
     for sill in bottom:
         for lip in _neighbors(sill):
             water = _above(lip)
             if not _solid(ex, lip) or mining_name(ex, water, force=True) not in AIR:
                 continue
-            for bank in dict.fromkeys((start, *_neighbors(water), *(_ground(p) for p in _neighbors(water)))):
-                route = _approach(ex, start, bank)
-                if route is None:
-                    continue
-                options = [(bank, None)]
-                for pad in _neighbors(bank):
-                    top = _above(pad)
-                    if _standable(ex, top):
-                        options.append((top, None))
-                    elif (item and _solid(ex, _ground(pad)) and all(
-                        mining_name(ex, p, force=True) in AIR for p in (pad, top, _above(top))
-                    )):
-                        options.append((top, pad))
-                for stand, pad in options:
-                    if (_dry_above(ex, stand, water, sill)
-                            and _top_visible(ex, {**state.st, "pos": _center(stand)}, water)):
-                        result.append((sill, water, bank, stand, pad, route))
+            adjacent = _neighbors(water)
+            banks = (p for p in (start, *adjacent, *map(_above, adjacent))
+                     if max(low, water[1]) <= p[1] <= high)
+            for bank, route in dry_bank_routes(ex, start, banks, min_y=low, max_y=high,
+                                               max_steps=6, reserved=()):
+                for pad in (None, *_neighbors(bank)):
+                    stand = bank if pad is None else _above(pad)
+                    if not _dry_above(ex, stand, water, sill):
+                        continue
+                    if pad is not None and mining_name(ex, _above(_above(bank))) not in AIR:
+                        continue
+                    place_pad = pad is not None and not _standable(ex, stand)
+                    if place_pad and (not item or any(
+                            mining_name(ex, p, force=True) not in AIR for p in (pad, stand, _above(stand)))):
+                        continue
+                    if _top_visible(ex, {**state.st, "pos": _center(stand)}, water):
+                        result.append((sill, water, bank, stand, pad if place_pad else None, route))
                         break
                 else:
                     continue
@@ -79,7 +81,10 @@ def cast_pool_bottom(ex, state, start, plan, item):
     for sill, water, bank, stand, pad, route in plan:
         if mining_name(ex, sill, force=True) == OBSIDIAN:
             continue  # A preceding pour may have reached both sill cells.
-        yield from _walk(ex, state, route, "overworld")
+        steps = any(p[1] != start[1] for p in route)
+        yield from _walk(ex, state, route, "overworld", allow_steps=steps)
+        if steps:
+            card_hit("C-1288", "门底取水站位改走已核验的干燥单格台阶")
         owned = []
         if pad is not None:
             yield from _put(ex, state, pad, item, owned, lambda: _guard(ex, state, bank, health))
@@ -107,4 +112,4 @@ def cast_pool_bottom(ex, state, start, plan, item):
             yield from _step(ex, state, stand, bank, health)
         for p in owned:
             yield from _remove(ex, state, p, item, lambda: _guard(ex, state, bank, health))
-        yield from _walk(ex, state, retreat, "overworld")
+        yield from _walk(ex, state, retreat, "overworld", allow_steps=steps)
