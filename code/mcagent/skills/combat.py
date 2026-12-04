@@ -598,7 +598,7 @@ def _arrow_hit_encounter(ex, state, hostile_target):
 
 
 def _shot_encounter(ex, state, *, crossbow_only, rockets):
-    if not rockets:
+    if not rockets and not (crossbow_only and overworld_day(state.snapshot())):
         allowed = _allowed_vanilla_hostiles()
 
         def hostile_target(entity):
@@ -661,6 +661,8 @@ def _fire(ex, state, *, crossbow_only):
             raise Replan("射击前兼容弹药或武器与已声明物资不一致")
         try:
             target = {"entity": scene.target} if scene.target is not None else {"pos": scene.aim}
+            if crossbow_only and plan.ammo != ROCKET and scene.target is None and overworld_day(state.snapshot()):
+                card_hit("C-1390", "白天对已核验的挡板发射弩箭，不主动交战")
             evidence = yield from shoot_projectile(ex, state, **target, weapon=plan.weapon,
                                                    retreat_pos=scene.retreat, max_distance=scene.max_distance)
         finally:

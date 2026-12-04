@@ -9,6 +9,8 @@ from unittest.mock import patch
 from mcagent.client import ApiError
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
+from mcagent.loop.objective_opportunities import immediate_opportunity_ready
+from mcagent.loop.side_goal_prep import golem_iron_supply
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan, State
 from mcagent.skills import REGISTRY, contract_errors
@@ -405,6 +407,98 @@ class RegistryContractTests(unittest.TestCase):
             self.assertEqual(contract_errors(cls), [], name)
             self.assertEqual(cls.verified, "offline" if cls is TameAnimal else "live", name)
         self.assertIsNotNone(t2)
+
+
+class ReadyOverworldScoreTests(unittest.TestCase):
+    def test_funded_golem_is_immediate_without_diamond_progress(self):
+        world = OverworldTestWorld(blocks=_flat_floor(), items={
+            "carved_pumpkin": 1, "iron_block": 4, "stone_pickaxe": 1,
+        })
+        world.st["is_day"] = True
+        _, state = world.session()
+        self.assertTrue(immediate_opportunity_ready("summon_iron_golem", state, state.st, memo_for(state)))
+        ranked = rank_actionable_goals(state, (GOAL_MAP["summon_iron_golem"],))
+        self.assertEqual([step.step_goal.id for step in ranked], ["summon_iron_golem"])
+        self.assertFalse(immediate_opportunity_ready(
+            "summon_iron_golem", state, {**state.st, "in_water": True}, memo_for(state),
+        ))
+        world.items["stone_pickaxe"] = 0
+        state.set_inventory(world.inventory())
+        self.assertFalse(immediate_opportunity_ready("summon_iron_golem", state, state.st, memo_for(state)))
+
+    def test_shiny_gear_does_not_reserve_early_iron_again(self):
+        _, state = OverworldTestWorld(items={"pumpkin": 1, "iron_ingot": 38, "iron_pickaxe": 1}).session()
+        self.assertTrue(SummonIronGolem.blocked(state))
+        state.completed_advancements.add("minecraft:story/shiny_gear")
+        self.assertEqual(SummonIronGolem.blocked(state), "")
+
+    def test_distant_pumpkin_opens_stocked_iron_preparation(self):
+        world = OverworldTestWorld(blocks=_flat_floor(), items={
+            "iron_ingot": 24, "raw_iron": 14, "iron_pickaxe": 1, "crafting_table": 1, "furnace": 1, "coal": 2,
+        })
+        world.st["is_day"] = True
+        _, state = world.session()
+        state.completed_advancements.add("minecraft:story/shiny_gear")
+        memo = memo_for(state)
+        memo.record_seen("pumpkin", "pumpkin", (50, 64, 0))
+        requirement, skill, args = golem_iron_supply(state, memo)[0]
+        self.assertEqual((requirement, skill, dict(args)), (
+            "iron_ingot>=38", "smelt_iron", {"count": 14, "stock_only": True, "async_lease": False},
+        ))
+        self.assertTrue(REGISTRY[skill](**dict(args)).can_start(state))
+
+    def test_walks_to_a_known_distant_carved_pumpkin_then_builds(self):
+        pumpkin = (50, 64, 0)
+        world = OverworldTestWorld(blocks={**_flat_floor(-5, 55), pumpkin: "carved_pumpkin"}, items={
+            "iron_block": 4, "stone_pickaxe": 1,
+        })
+        world.st["is_day"] = True
+        world.instant_golem = True
+        ex, state = world.session()
+        memo_for(state).record_seen("pumpkin", "carved_pumpkin", pumpkin)
+        skill = SummonIronGolem()
+        drive(skill, ex, state)
+        self.assertEqual([tuple(args["pos"]) for op, args in world.calls if op == "dig"], [pumpkin])
+        self.assertEqual(ex.acts[0], "move_to")
+        self.assertEqual(state.count("iron_block"), 0)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_breeding_accepts_hay_or_one_seed_for_observed_adult_pairs(self):
+        for species, distance, items in (
+            ("cow", 12, {"hay_block": 1}),
+            ("chicken", 11, {"wheat_seeds": 1}),
+        ):
+            with self.subTest(species=species):
+                world = OverworldTestWorld(blocks=_flat_floor(), items=items)
+                world.st["is_day"] = True
+                _, state = world.session()
+                memo = WorldResourceMemo()
+                first = {"id": 1, "type": "animal", "name": species, "pos": [distance, 64, 0.5], "health": 4}
+                memo.record_objective_entities(state.world_scope(), [first, first])
+                self.assertFalse(immediate_opportunity_ready("breed_an_animal", state, state.st, memo))
+                second = {**first, "id": 2, "pos": [distance + 1, 64, 0.5]}
+                memo.record_objective_entities(state.world_scope(), [first, second])
+                self.assertTrue(immediate_opportunity_ready("breed_an_animal", state, state.st, memo))
+
+    def test_crossbow_opportunity_needs_safe_daylight_and_funded_recipe(self):
+        world = OverworldTestWorld(blocks={**_flat_floor(), (2, 64, 0): "crafting_table"}, items={
+            "string": 2, "iron_ingot": 4, "flint": 1, "feather": 1,
+            "oak_planks": 4, "stick": 1, "iron_pickaxe": 1,
+        })
+        world.st["is_day"] = True
+        _, state = world.session()
+        memo = memo_for(state)
+        self.assertTrue(immediate_opportunity_ready("ol_betsy", state, state.st, memo))
+        self.assertFalse(immediate_opportunity_ready("ol_betsy", state, {**state.st, "is_day": False}, memo))
+        ranked = rank_actionable_goals(state, (GOAL_MAP["mine_diamond"], GOAL_MAP["ol_betsy"]))
+        self.assertEqual(ranked[0].step_goal.id, "ol_betsy")
+        inv = world.inventory()
+        next(row for row in inv["items"] if row["name"] == "iron_pickaxe")["durability"] = [3, 250]
+        state.set_inventory(inv)
+        self.assertFalse(immediate_opportunity_ready("ol_betsy", state, state.st, memo))
+        world.items["stick"] = 0
+        state.set_inventory(world.inventory())
+        self.assertFalse(immediate_opportunity_ready("ol_betsy", state, state.st, memo))
 
 
 class SummonIronGolemTests(unittest.TestCase):

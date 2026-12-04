@@ -3,8 +3,11 @@ from ..cardhit import card_hit
 from ..skills.combat import _HUNT_DISTANCE
 from ..skills.combat_materials import ARROWS, craftable_arrow_ready
 from ..skills.copper_smelt import SmeltCopper
-from ..skills.iron import SmeltIron, departure_iron_lease
+from ..skills.furnace_lease import IRON_LEASE_PICKUP_LEAD_S
+from ..skills.iron import SmeltIron, carried_iron_input_count, departure_iron_lease
 from ..skills.lodestone import lodestone_missing_only_redstone
+from ..skills.night_shelter import safe_for_night_work
+from ..skills.ore_ledger import query_harvestable_memo_ores
 from ..skills.pick_budget import iron_pick_count
 from ..skills.side_glass import GatherSand, SmeltGlass, glass_fuel_capacity, glass_lease_state, sand_stock
 from ..skills.side_materials import GatherCoal, GatherLeather, GatherRawCopper, GatherRedstone
@@ -106,25 +109,54 @@ def _pending_honey(state):
     return tuple(steps)
 
 
-def _stocked_iron_step(state, amount, *, partial=False):
+def _stocked_iron_step(state, amount, *, partial=False, stock_only=False):
     if amount < 1 or state.inventory_dirty:
         return None
     ingots = state.count("iron_ingot")
-    if (lease := departure_iron_lease(state, max_eta_s=30)) is not None and (partial or lease.count >= amount):
+    pickup_eta = IRON_LEASE_PICKUP_LEAD_S if stock_only else 30
+    if (lease := departure_iron_lease(state, max_eta_s=pickup_eta)) is not None and (partial or lease.count >= amount):
         count = min(lease.count, amount)
         return _step(f"iron_ingot>={ingots + count}", SmeltIron.name, count=count, collect_only=True)
-    raw = state.count("raw_iron") + state.count("raw_iron_block") * 9
+    raw = (carried_iron_input_count(state) if stock_only
+           else state.count("raw_iron") + state.count("raw_iron_block") * 9)
     if raw >= amount or (partial and raw):
         count = min(raw, amount)
+        if stock_only:
+            if SmeltIron.blocked(state):
+                return None
+            return _step(f"iron_ingot>={ingots + count}", SmeltIron.name, count=count,
+                         stock_only=True, async_lease=False)
         return _step(f"iron_ingot>={ingots + count}", SmeltIron.name, count=count)
     return None
 
 
 def golem_iron_supply(state, memo=None):
-    short = SummonIronGolem.carving_iron_shortfall(state, memo)
-    if step := _stocked_iron_step(state, short):
+    golem = SummonIronGolem
+    if state.inventory_dirty or golem.site_blocker(state):
+        return ()
+    if (head := golem.pumpkin_material(state, memo)) is None:
+        return ()
+    block_short = golem.iron_shortfall(state)
+    short = golem.iron_shortfall(state, carve=True) if head == "pumpkin" else block_short
+    if not short:
+        return ()
+    # Preserve the legacy in-stock shears step, even below the wider supply threshold.
+    if not block_short and (step := _stocked_iron_step(state, short)):
         return (step,)
-    return ()
+    ingots = state.count("iron_ingot")
+    if ingots + state.count("raw_iron") + 9 * state.count("iron_block") < 18:
+        return ()
+    count = min(short, SmeltIron.params["count"].max)
+    if step := _stocked_iron_step(state, count, partial=True, stock_only=True):
+        card_hit("C-1390", "铁傀儡南瓜路线就绪，分批收取或熔炼现有铁料")
+        return (step,)
+    st = state.st
+    if (SmeltIron.has_furnace_work(state) or SmeltIron.prospecting_cooling()
+            or st.get("on_ground") is not True or not safe_for_night_work(state, st, clear_dist=8.0)
+            or SmeltIron.blocked(state) or not query_harvestable_memo_ores(state, ("iron_ore",), max_dist=16)):
+        return ()
+    card_hit("C-1390", "铁傀儡已备过半铁料且近场有已观察铁矿，派有界补采")
+    return (_step(f"iron_ingot>={ingots + count}", SmeltIron.name, count=count, async_lease=False),)
 
 
 def _pending_crafter(state):

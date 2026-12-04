@@ -9,7 +9,7 @@ import time
 
 from ..cardhit import card_hit
 from ..client import ApiError
-from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist, safety_proximity_hostile
+from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist, is_night_shelter_window, safety_proximity_hostile
 from .aquatic_swim import catch_from_water, shore_reachable, swim_site
 from .axolotl_hunt import AXOLOTL_LANDMARKS, axolotl_capture_blocked, live_axolotl
 from .base import Param, Skill, failure, rec
@@ -34,11 +34,12 @@ from .furnace_lease import ensure_plank_fuel, lease_book_for, smelt_seconds_per_
 from .interaction import _clear_posture, use_item_on
 from .items import AIR, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS, SkillTerrain, bare, best_pickaxe, standing_cells
 from .landmark_nav import (
-    goto_known_landmark_or_biome, pending_landmark_route, select_landmark_anchor, walk_to_landmark_anchor,
+    LandmarkRouteBlocked, goto_known_landmark_or_biome, landmark_travel_ready, pending_landmark_route,
+    select_landmark_anchor, walk_to_landmark_anchor,
 )
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .mining import CARDINALS
-from .nav import PLACE_REACH, overlaps_player_aabb
+from .nav import PLACE_REACH, NavRouteBlocked, overlaps_player_aabb
 from .night_shelter import hostile_clear, is_night_pickaxe_window, safe_for_night_work, shelter_at_stance
 from .observations import completed_advancements, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_reserve, iron_pick_status, iron_pick_stock_covered
@@ -114,7 +115,8 @@ _SMELT_FUELS: tuple[tuple[str, float], ...] = (
     ("stick", 0.5),
     *((lg, 1.5) for lg in _BURNABLE_LOG_ITEMS),
 )
-_GOLEM_PUMPKIN_RADIUS = 32
+_GOLEM_LOCAL_PUMPKIN_RADIUS = 32
+_GOLEM_PUMPKIN_RADIUS = 64
 _GOLEM_STOP_ON = ("hurt", "death")
 _GOLEM_IRON_RESERVES = tuple(
     (dict(RECIPES[item].ingredients)["iron_ingot"], names) for item, names in (
@@ -122,6 +124,11 @@ _GOLEM_IRON_RESERVES = tuple(
         ("bucket", ("bucket", "water_bucket", "lava_bucket")),
         ("iron_helmet", ("iron_helmet", "diamond_helmet", "netherite_helmet")),
     )
+)
+_GOLEM_CORE_GEAR = (
+    "diamond_pickaxe", "netherite_pickaxe",
+    "iron_chestplate", "diamond_chestplate", "netherite_chestplate",
+    "iron_leggings", "diamond_leggings", "netherite_leggings",
 )
 
 
@@ -1230,55 +1237,81 @@ class SummonIronGolem(_OverworldSkill):
 
     @staticmethod
     def _pumpkin_targets(state, memo=None):
-        if not state.st.get("pos"):
-            return ()
+        st = state.st
+        if not st.get("pos"):
+            return
         memo = memo_for(state) if memo is None else memo
-        return (row for row in memo.query("pumpkin", origin=state.st["pos"])
-                if eye_to_block_dist(state.st, row.pos) <= _GOLEM_PUMPKIN_RADIUS)
+        travel_ready = None
+        for row in memo.query("pumpkin", origin=st["pos"]):
+            distance = eye_to_block_dist(st, row.pos)
+            if distance <= _GOLEM_LOCAL_PUMPKIN_RADIUS:
+                yield row
+            elif distance <= _GOLEM_PUMPKIN_RADIUS:
+                if travel_ready is None:
+                    travel_ready = landmark_travel_ready(state, st, night=is_night_shelter_window(st))
+                if travel_ready:
+                    yield row
+
+    @classmethod
+    def pumpkin_material(cls, state, memo=None):
+        if state.count("carved_pumpkin"):
+            return "carved_pumpkin"
+        plain = bool(state.count("pumpkin"))
+        for row in cls._pumpkin_targets(state, memo):
+            if row.block == "carved_pumpkin":
+                return row.block
+            plain |= row.block == "pumpkin"
+        return "pumpkin" if plain else None
 
     @staticmethod
-    def _surplus_ingots(state):
+    def _legacy_iron_reserve(state):
         pick_reserve = 0 if iron_pick_status(state) == "ok" else IRON_PICK_INGOTS
-        reserve = pick_reserve + sum(
+        return pick_reserve + sum(
             cost for cost, names in _GOLEM_IRON_RESERVES if not any(state.count(name) for name in names)
         )
-        spendable = max(0, state.count("iron_ingot") - reserve)
-        return spendable - 9 * max(0, 4 - state.count("iron_block"))
+
+    @classmethod
+    def iron_shortfall(cls, state, *, carve=False):
+        cost = 9 * max(0, 4 - state.count("iron_block"))
+        if carve and not state.count("shears"):
+            cost += _SHEARS_INGOTS
+        if not cost:
+            return 0  # Finished materials need no additional iron spend or reserve funding.
+        ingots = state.count("iron_ingot")
+        if ("minecraft:story/shiny_gear" in state.completed_advancements
+                or any(map(state.count, _GOLEM_CORE_GEAR))):
+            reserve = iron_pick_reserve(state, "iron_ingot")
+            if (cost + reserve <= ingots and os.getenv("MCAGENT_CARD_HITS")
+                    and ingots < cost + cls._legacy_iron_reserve(state)):
+                card_hit("C-1390", "铁傀儡成熟装备只保留补镐铁锭，解锁合成")
+        else:
+            reserve = cls._legacy_iron_reserve(state)
+        return max(0, cost + reserve - ingots)
 
     @classmethod
     def _can_carve(cls, state):
-        return state.count("shears") > 0 or cls._surplus_ingots(state) >= 2
+        return not cls.iron_shortfall(state, carve=True)
 
-    @classmethod
-    def carving_iron_shortfall(cls, state, memo=None):
-        if (state.count("shears") or state.count("carved_pumpkin") or cls._surplus_ingots(state) < 0
-                or _dim(state) != "overworld" or state.is_in_sealed_shelter()
-                or best_pickaxe(state) not in STONE_OR_BETTER_PICKS):
-            return 0
-        pumpkin = bool(state.count("pumpkin"))
-        for row in cls._pumpkin_targets(state, memo):
-            if row.block == "carved_pumpkin":
-                return 0
-            pumpkin |= row.block == "pumpkin"
-        return max(0, 2 - cls._surplus_ingots(state)) if pumpkin else 0
+    @staticmethod
+    def site_blocker(state) -> str:
+        if _dim(state) != "overworld" or state.is_in_sealed_shelter():
+            return "铁傀儡需要主世界开阔站位"
+        if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
+            return "缺少失败时能回收铁块的镐"
+        return ""
 
     @classmethod
     def blocked(cls, state, *, memo=None) -> str:
-        if _dim(state) != "overworld" or state.is_in_sealed_shelter():
-            return "铁傀儡需要主世界开阔站位"
-        if cls._surplus_ingots(state) < 0:
+        if reason := cls.site_blocker(state):
+            return reason
+        if cls.iron_shortfall(state):
             return "缺少 4 个铁块或其等量铁锭"
-        if best_pickaxe(state) not in STONE_OR_BETTER_PICKS:
-            return "缺少失败时能回收铁块的镐"
-        if state.count("carved_pumpkin"):
-            return ""
-        can_carve = cls._can_carve(state)
-        if can_carve and state.count("pumpkin"):
-            return ""
-        if any(row.block == "carved_pumpkin" or can_carve for row in cls._pumpkin_targets(state, memo)):
-            return ""
-        return ("未持有或观测到近场南瓜" if can_carve else
-                "需雕刻南瓜，或普通南瓜加剪刀／合成铁块后富余的 2 个铁锭")
+        head = cls.pumpkin_material(state, memo)
+        if not head:
+            return "未持有或观测到可安全接近的南瓜"
+        if head == "pumpkin" and not cls._can_carve(state):
+            return "需雕刻南瓜，或普通南瓜加剪刀／合成铁块后富余的 2 个铁锭"
+        return ""
 
     def _collect_known_pumpkin(self, ex, state):
         memo = memo_for(state)
@@ -1287,9 +1320,17 @@ class SummonIronGolem(_OverworldSkill):
             if row.block == "pumpkin" and not can_carve:
                 continue
             pos = row.pos
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if eye_to_block_dist(st, pos) > _GOLEM_LOCAL_PUMPKIN_RADIUS:
+                card_hit("C-1390", "铁傀儡已观测南瓜超过近场，沿分段地标路线采集")
+                try:
+                    yield from walk_to_landmark_anchor(ex, state, st, pos, label="pumpkin", cool_on_failure=False)
+                except (LandmarkRouteBlocked, NavRouteBlocked):
+                    memo.mark_unreachable(pos, category="pumpkin", block=row.block, reason="unreachable")
+                    continue
             try:
                 yield from _approach(ex, state, pos, reach=DIG_EYE_REACH,
-                                     max_distance=_GOLEM_PUMPKIN_RADIUS, is_block=True)
+                                     max_distance=_GOLEM_LOCAL_PUMPKIN_RADIUS, is_block=True)
             except (EnvBlocked, LocalMoveMiss):
                 memo.mark_unreachable(pos, category="pumpkin", block=row.block, reason="unreachable")
                 continue
@@ -1398,6 +1439,8 @@ class SummonIronGolem(_OverworldSkill):
                     or st.get("on_ground") is not True or state.safety_intent
                     or any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire"))):
                 raise Replan("铁傀儡施工站位或安全条件已变化")
+            if reason := self.site_blocker(state):
+                raise Replan(reason)
 
         carve = state.count("carved_pumpkin") < 1
         if state.count("iron_block") < 4:

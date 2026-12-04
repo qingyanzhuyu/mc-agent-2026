@@ -69,6 +69,27 @@ class Pasture(SurvivalWorld):
 
 
 class BreedAnimalTests(unittest.TestCase):
+    def test_one_seed_for_nearby_chickens_uses_local_grass_before_feeding(self):
+        grass = (0, 64, 2)
+        parents = [_animal("chicken", i, (x, 64, 0.5)) for i, x in ((11, 1.5), (12, 2.5))]
+        world = Pasture(parents, {"wheat_seeds": 1}, extra={grass: "short_grass"})
+
+        def cut(w, *, pos, collect, **_):
+            self.assertEqual((tuple(pos), collect), (grass, False))
+            w.items["wheat_seeds"] += 1  # A seed drops at the player's feet and is picked up.
+            return {"dug": w.blocks.pop(grass)}
+
+        world.queue("dig", cut)
+        ex, state = world.session()
+        with patch.object(world, "find_blocks", wraps=world.find_blocks) as scan:
+            steps = drive(make("breed_animal", {}), ex, state)
+        grass_scans = [call.kwargs["radius"] for call in scan.call_args_list
+                       if "short_grass" in call.kwargs.get("types", ())]
+        self.assertEqual(grass_scans, [12])
+        self.assertEqual(world.feeds, [(11, "wheat_seeds"), (12, "wheat_seeds")])
+        self.assertEqual(state.count("wheat_seeds"), 0)
+        self.assertTrue(steps[-1]["result"]["advancement_confirmed"])
+
     def test_lures_chickens_fifteen_blocks_apart_before_feeding(self):
         for follows in (True, False):
             with self.subTest(follows=follows):

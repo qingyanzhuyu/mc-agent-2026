@@ -3838,9 +3838,9 @@ class RulePlanner:
             deferred.discard("obtain_armor")
         if portal_frame_supplied(state):
             deferred.discard("enter_the_nether")  # A looted frame and igniter do not require a first pick.
-        if "summon_iron_golem" in deferred and golem_opportunity_ready(state, self.completed_advancements):
+        if "summon_iron_golem" in deferred and golem_opportunity_ready(state):
             deferred.remove("summon_iron_golem")
-            card_hit("C-644", "已有钻石证据且材料齐备，首镐门不拦铁傀儡")
+            card_hit("C-1390", "铁傀儡物资齐备且站位安全，不等首把铁镐")
         return deferred
 
     def _has_first_iron(self, state: State) -> bool:

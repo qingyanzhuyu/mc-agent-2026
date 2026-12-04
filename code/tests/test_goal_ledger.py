@@ -584,6 +584,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
 
     def test_opportunity_roots_require_a_trim_template_or_pumpkin(self):
         state = self._empty_state()
+        state.set_status({**state.st, "on_ground": True})
         trim, golem = "trim_with_any_armor_pattern", "summon_iron_golem"
         ledger = tuple(GOAL_MAP[gid] for gid in ("smelt_iron", trim, golem))
         post_diamond = ("minecraft:story/smelt_iron", "minecraft:story/mine_diamond")
@@ -598,7 +599,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
             ranked = rank(completed, netherite_upgrade_smithing_template=1, iron_boots=1, iron_block=4, stone_pickaxe=1)
             self.assertNotIn(trim, ranked)
             self.assertNotIn(golem, ranked)
-        self.assertIn(trim, rank(**{"minecraft:coast_armor_trim_smithing_template": 1}, iron_boots=1))
+        self.assertEqual(rank(**{"minecraft:coast_armor_trim_smithing_template": 1}, iron_boots=1)[trim], 60)
         for head in ("pumpkin", "carved_pumpkin"):
             self.assertEqual(rank(post_diamond, **{head: 1}, iron_block=4, shears=1, stone_pickaxe=1)[golem], 110)
 

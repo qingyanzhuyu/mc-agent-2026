@@ -189,7 +189,7 @@ def prepare_arrows(ex, state):
             card_hit("C-1227", "射箭前缺真箭，消耗随身原料完成一批箭矢")
 
 
-def crossbow_shot_ready(state) -> bool:
+def crossbow_shot_ready(state, *, reserve_iron=0) -> bool:
     """有唯一弹药或可就地合箭时，仍须验证整套弩备料。"""
     if state.inventory_dirty:
         return False
@@ -198,6 +198,11 @@ def crossbow_shot_ready(state) -> bool:
         return False
     plan = ranged_plan(state, crossbow_only=True)
     if plan is None or _shortages(state, plan):
+        return False
+    if reserve_iron and any(
+        item == "iron_ingot" and amount + reserve_iron > state.count(item)
+        for item, amount, _ in plan.materials
+    ):
         return False
     if not has_ammo:
         card_hit("C-949", "现场合箭和弩共用材料校验通过，按可射击排序")

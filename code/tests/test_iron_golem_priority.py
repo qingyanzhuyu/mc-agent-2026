@@ -95,10 +95,9 @@ class IronGolemPriorityTests(unittest.TestCase):
         self.assertEqual(memo_for(state).query('pumpkin'), [])
         self.assertEqual(state.count('iron_block'), 0)
 
-    def test_no_golem_or_smelting_chain_when_short_or_pre_diamond(self):
+    def test_no_golem_or_smelting_chain_when_materials_are_short(self):
         for items, completed in (
             ({'iron_ingot': 20, 'pumpkin': 1}, {_DIAMOND}),
-            ({'iron_ingot': 36, 'carved_pumpkin': 1}, _DONE),
             ({'iron_ingot': 36, 'pumpkin': 1}, _DONE | {_DIAMOND}),  # Not enough for shears.
             ({'iron_ingot': 36}, _DONE | {_DIAMOND}),
             ({'iron_ingot': 36, 'carved_pumpkin': 1, 'bucket': 0}, _DONE | {_DIAMOND}),

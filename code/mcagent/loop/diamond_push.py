@@ -75,6 +75,7 @@ HIVE_GOALS = frozenset({"wax_on", "safely_harvest_honey"})
 NATURAL_OPPORTUNITY_GOALS = HIVE_GOALS | {"tadpole_in_a_bucket"}
 READY_SCORE_OPPORTUNITY_GOALS = frozenset({
     "use_lodestone", "crafters_crafting_crafters", "enchant_item", "make_sign_glow", "wax_off",
+    "summon_iron_golem", "ol_betsy", "trim_with_any_armor_pattern",
 })
 LAVA_FOLLOWUP_GOALS = frozenset({"form_obsidian", "enter_the_nether"})
 QUICK_OPPORTUNITY_GOALS = NATURAL_OPPORTUNITY_GOALS | READY_SCORE_OPPORTUNITY_GOALS | LAVA_FOLLOWUP_GOALS | {
@@ -285,22 +286,15 @@ def underground_side_work(goal, step, state, status, memo):
     return route is not None and not route[1]
 
 
-def _golem_diamond_ready(state, completed_advs):
-    return (diamond_milestone_reached(state, completed_advs)
-            or "minecraft:story/shiny_gear" in completed_advs
-            or "minecraft:story/shiny_gear" in state.completed_advancements
-            or any(_already_has_gear(item, state) for item in (
-                *DIAMOND_ARMOR_ORDER, "diamond_pickaxe", "diamond_sword",
-                "diamond_axe", "diamond_shovel", "diamond_hoe",
-            )))
+def golem_opportunity_ready(state, *, memo=None, allow_iron_prep=False):
+    from .objective_opportunities import immediate_opportunity_ready
 
-
-def golem_opportunity_ready(state, completed_advs, *, memo=None, allow_carving_prep=False):
-    if state.inventory_dirty or not _golem_diamond_ready(state, completed_advs):
+    if state.inventory_dirty:
         return False
-    if not SummonIronGolem.blocked(state, memo=memo):
+    memo = memo_for(state) if memo is None else memo
+    if immediate_opportunity_ready("summon_iron_golem", state, state.st, memo):
         return True
-    if allow_carving_prep:
+    if allow_iron_prep:
         from .side_goal_prep import golem_iron_supply
 
         return bool(golem_iron_supply(state, memo))
@@ -312,7 +306,7 @@ def post_iron_core_active(state, completed_advs):
         "minecraft:story/smelt_iron" in completed_advs
         or state.count("iron_ingot") > 0 or state.count("iron_pickaxe") > 0
         or ("minecraft:adventure/summon_iron_golem" not in completed_advs
-            and golem_opportunity_ready(state, completed_advs))
+            and golem_opportunity_ready(state))
     )
 
 

@@ -10,7 +10,7 @@ from ..skills.animal_husbandry import ANIMAL_RADIUS as _ANIMAL_RADIUS, FEEDS as 
 from ..skills.archaeology_sniffer import _sherd_count
 from ..skills.camp_access import withdraw_requests
 from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
-from ..skills.combat_materials import SWORDS, carried_sword
+from ..skills.combat_materials import SWORDS, carried_sword, crossbow_shot_ready
 from ..skills.combat_scene import (
     MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
     _open_retreat, gate_reason, has_open_field_kit,
@@ -31,18 +31,19 @@ from ..skills.nether_site import portal_igniter
 from ..skills.night_shelter import safe_for_night_work
 from ..skills.observations import CachedTerrain
 from ..skills.ore_ledger import query_harvestable_memo_ores
-from ..skills.pick_budget import iron_pick_count
+from ..skills.pick_budget import iron_pick_count, iron_pick_reserve
 from ..skills.sightline import block_cell, block_center, feet_pos
 from ..skills.surface_return import is_underground
 from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target, nearby_village_bed
 from ..skills.survival_farm import (
-    BreedAnimal, PlantSeed, breeding_flock_anchor, can_feed_species,
+    BreedAnimal, PlantSeed, breeding_flock_anchor, can_feed_species, local_breeding_supply_radius,
 )
 from ..skills.t2_overworld import (
     HIVE_OPPORTUNITY_RADIUS, TACTICAL_FISHING_RADIUS, TAMING_ENTITY_TYPES, CatchAquaticMob, HarvestHoneyAndWax,
-    MakeSignGlow, SniperDuel, _FISH_SPECIES, _can_craft_campfire, _can_craft_glass_bottle, _can_craft_sticks,
-    _count_logs, _count_planks, _has_campfire, observed_taming_target, waxed_copper_nearby,
+    MakeSignGlow, SniperDuel, SummonIronGolem, _FISH_SPECIES, _can_craft_campfire, _can_craft_glass_bottle,
+    _can_craft_sticks, _count_logs, _count_planks, _has_campfire, observed_taming_target, waxed_copper_nearby,
 )
+from ..skills.t2_workstations import TrimArmor
 from ..skills.t3_biomes import tadpole_source_ready
 from ..skills.target import bullseye_kit_ready
 from ..skills.t4_quick_exploits import CrafterChain
@@ -173,13 +174,13 @@ def nearby_hostile_observed(
                and math.dist(origin, row["pos"]) <= radius for row in rows)
 
 
-def _observed_breeding_species(rows, origin, requested, radius):
+def _observed_breeding_species(rows, origin, requested, radius, *, species_radius=None):
     """Yield species with two distinct adult observations within the player's scan radius."""
     peers: dict[str, set[int]] = {}
     for row in rows:
         name = bare(row.get("name"))
         if ((requested != "auto" and name != requested) or not breedable_parent(row)
-                or math.dist(origin, row["pos"]) > radius):
+                or math.dist(origin, row["pos"]) > (species_radius(name) if species_radius else radius)):
             continue
         group = peers.setdefault(name, set())
         if len(group) < 2 and row["id"] not in group:
@@ -202,6 +203,14 @@ def _breeding_opportunity_ready(state, status, memo, animal):
     if _surface_blocked(state, scope[0], origin):
         return False
     rows = memo.recent_objective_entities(scope, max_age_s=30)
+
+    def local_radius(species):
+        return local_breeding_supply_radius(state, species)
+
+    for species in _observed_breeding_species(rows, origin, animal, _ANIMAL_RADIUS, species_radius=local_radius):
+        card_hit("C-1390", f"实见近场成对 {species}，用随身干草或补一份种子兑现繁殖")
+        return True
+
     if any(can_feed_species(state, status, species)
            for species in _observed_breeding_species(rows, origin, animal, _ANIMAL_RADIUS)):
         if not memo.recent_objective_entities(scope, max_age_s=12):
@@ -456,6 +465,20 @@ def immediate_opportunity_ready(
             return bool(state.count("glow_ink_sac")) and not MakeSignGlow.blocked(state)
         if goal_id == "wax_off":
             return HarvestHoneyAndWax._can_wax_off(state) and waxed_copper_nearby(state, status, memo)
+        if goal_id == "summon_iron_golem":
+            try:
+                origin = feet_pos(status)
+            except Replan:
+                return False
+            return not _surface_blocked(state, state.world_scope()[0], origin) and not SummonIronGolem.blocked(
+                state, memo=memo,
+            )
+        if goal_id == "ol_betsy":
+            return (state.world_scope()[0] == "overworld" and status.get("is_day") is True
+                    and not gate_reason(state, status) and not state.count("firework_rocket")
+                    and crossbow_shot_ready(state, reserve_iron=iron_pick_reserve(state, "iron_ingot")))
+        if goal_id == "trim_with_any_armor_pattern":
+            return TrimArmor.opportunity_ready(state)
         return enchant_inputs_ready(state, status)
     if goal_id == "deflect_arrow":
         return bool(state.count("shield") and nearby_hostile_observed(

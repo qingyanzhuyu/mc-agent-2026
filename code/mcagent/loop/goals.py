@@ -228,6 +228,8 @@ class GoalSpec:
         if (self.id == "upgrade_tools" and check_item_expr(state, _STONE_PICK_INPUT)
                 and mine_pick_prep_item(state) is None):
             return ()  # Existing stone stock can replace a lost pick without first crafting a wooden one.
+        if self.id == "ol_betsy" and state.count("crossbow") and crossbow_shot_ready(state):
+            return ()  # A looted crossbow with usable ammo needs no smelting prerequisite.
         if self.id == "enchant_item" and not state.inventory_dirty and (
             state.count("enchanting_table") or known_enchanting_table(state)
             or (state.count("diamond") >= 2 and (state.count("obsidian") >= 4 or diamond_pick_available(state)))
@@ -1207,7 +1209,7 @@ GOALS: tuple[GoalSpec, ...] = (
         budget_s=360.0,
         max_fails_per_ep=2,
         stop_loss=True,
-        est_cost_s=210.0,
+        est_cost_s=60.0,  # card_hit: 无（静态估时；合成盔甲路径独立打点）
         stage="graduated",
     ),
     GoalSpec(
@@ -2840,11 +2842,7 @@ def goal_opportunity_available(
             return False
         return True
     if goal.id == "summon_iron_golem":
-        if not golem_opportunity_ready(state, completed_advs, memo=memo, allow_carving_prep=True):
-            return False
-        if check_item_expr(state, "@golem_ready"):
-            card_hit("C-644", "钻石阶段已达且铁傀儡材料齐备，开放铁后优先目标")
-        return True
+        return golem_opportunity_ready(state, memo=memo, allow_iron_prep=True)
     if goal.id == "adventuring_time":
         return not OverworldExpedition.blocked(state, destination="frontier")
     if goal.id == "prep_spyglass":
@@ -3986,7 +3984,7 @@ def rank_actionable_goals(
                     or (node.id == "enter_the_nether" and frame_ready)
                     or end_goal_bypasses_iron(node.id, state)):
                 return allow_node(node)
-            # Chains have already passed the diamond and surplus-material opportunity gate.
+            # Golem chains already passed the safety and surplus-material opportunity gate.
             if node.id == "summon_iron_golem":
                 return allow_node(node)
             if (node.id == "enchant_item" and not node.active_prereqs(state)
@@ -4227,6 +4225,8 @@ def rank_actionable_goals(
                     card_hit("C-937", f"{root_id} 白天地表近场已就绪，战术排序提前兑现")
                 elif root_id in READY_SCORE_OPPORTUNITY_GOALS:
                     card_hit("C-907", f"齐料且安全，战术将 {root_id} 排在铁后核心线前")
+                    if root_id in ("summon_iron_golem", "ol_betsy", "trim_with_any_armor_pattern"):
+                        card_hit("C-1390", f"{root_id} 齐料且站位安全，战术排序立即兑现")
                 elif root_id == "lava_bucket":
                     card_hit("C-1359", "有空桶和近场可用岩浆源，战术排序提前兑现岩浆桶")
                 elif root_id in LAVA_FOLLOWUP_GOALS:
