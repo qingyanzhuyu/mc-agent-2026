@@ -77,14 +77,23 @@ class SniperOpportunityTests(unittest.TestCase):
             now += 13.0
             self.assertEqual(self.offered(state), set())
 
-    def test_no_sniper_without_a_bow_or_enough_arrows(self):
-        for weapon, arrows in (("stick", 8), ("crossbow", 8), ("bow", 0), ("bow", 3)):
+    def test_no_sniper_without_a_weapon_route_or_enough_arrows(self):
+        for weapon, arrows in (("stick", 8), ("bow", 0), ("bow", 3)):
             with self.subTest(weapon=weapon, arrows=arrows):
                 world = SniperWorld(weapon=weapon, arrows=arrows)
                 _, state = world.session()
                 memo_for(state).record_objective_entities(state.world_scope(), [world.target])
                 self.assertEqual(self.offered(state), set())
                 self.assertEqual(rank_actionable_goals(state, (GOAL_MAP["sniper_duel"],)), [])
+
+    def test_crossbow_or_bow_ingredients_can_open_sniper_with_a_witnessed_target(self):
+        for kit in ({"crossbow": 1}, {"string": 3, "stick": 3, "crafting_table": 1}):
+            with self.subTest(kit=kit):
+                world = SniperWorld(weapon="stick")
+                world.items.update(kit)
+                _, state = world.session()
+                memo_for(state).record_objective_entities(state.world_scope(), [world.target])
+                self.assertEqual(self.offered(state), {"sniper_duel"})
 
     def test_sighting_does_not_open_sniper_in_a_recorded_mine(self):
         world = SniperWorld()

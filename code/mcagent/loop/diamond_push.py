@@ -212,13 +212,15 @@ def side_landmark_travel(goal, state, status, memo):
 def side_trip_estimate(goal, chain, state, status, memo, *, telemetry, failed, timed_out):
     """Return (ROI, full ETA), a reason to suspend, or None for a non-trip objective."""
     from .goals import check_item_expr, effective_goal_cost
+    from .side_goal_prep import PREPARABLE_SIDE_GOALS
 
     if (goal.score <= 0 and goal.id != "prep_spyglass") or goal.id in POST_IRON_CORE_GOALS:
         return None
     requirements = _side_landmark_requirements(goal, state)
-    if not requirements:
+    local_prep = not requirements and goal.id in PREPARABLE_SIDE_GOALS
+    if not requirements and not local_prep:
         return None
-    route = side_landmark_travel(goal, state, status, memo)
+    route = (0.0, False) if local_prep else side_landmark_travel(goal, state, status, memo)
     if route is None:
         if any(memo.biome_or_landmark_positions(req, dimension=state.world_scope()[0]) for req in requirements):
             return "已知地标无可用路线（冷却或水下呼吸未就绪）"
@@ -232,9 +234,16 @@ def side_trip_estimate(goal, chain, state, status, memo, *, telemetry, failed, t
         if node.id in ("prep_diamond_pickaxe", FULL_DIAMOND_ARMOR):
             return "钻石镐或全套钻甲未就绪，不为支线展开采钻链"
     # Count each outstanding dependency once, including work already identified by the ledger.
+    # A parrot trip can also include a separate trip through a nearby amethyst route.
+    if goal.id == "spyglass_at_parrot":
+        for node in chain[:-1]:
+            if node.id == "prep_spyglass" and not state.count("amethyst_shard"):
+                geode_route = side_landmark_travel(node, state, status, memo)
+                if geode_route is not None:
+                    travel += geode_route[0]
     eta = travel + sum(max(node.est_cost_s, effective_goal_cost(node, telemetry, state=state)) for node in chain)
     prereqs_met = len(chain) == 1 and all(check_item_expr(state, expr) for expr in chain[0].prereq_items)
-    confidence = 0.5 * (0.5 if failed else 1.0) * (1.5 if prereqs_met else 1.0)
+    confidence = (1.0 if local_prep else 0.75 if prereqs_met else 0.5) * (0.5 if failed else 1.0)
     if timed_out:
         confidence *= 0.25
     if surface and state.world_scope()[0] == "overworld" and (
@@ -271,9 +280,16 @@ def _golem_diamond_ready(state, completed_advs):
             )))
 
 
-def golem_opportunity_ready(state, completed_advs, *, memo=None):
-    return (not state.inventory_dirty and _golem_diamond_ready(state, completed_advs)
-            and not SummonIronGolem.blocked(state, memo=memo))
+def golem_opportunity_ready(state, completed_advs, *, memo=None, allow_carving_prep=False):
+    if state.inventory_dirty or not _golem_diamond_ready(state, completed_advs):
+        return False
+    if not SummonIronGolem.blocked(state, memo=memo):
+        return True
+    if allow_carving_prep:
+        from .side_goal_prep import golem_iron_supply
+
+        return bool(golem_iron_supply(state, memo))
+    return False
 
 
 def post_iron_core_active(state, completed_advs):

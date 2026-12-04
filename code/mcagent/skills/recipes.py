@@ -115,6 +115,7 @@ RECIPES: dict[str, Recipe] = {
     **{f"{color}_bed": Recipe(((f"{color}_wool", 3), ("#planks", 3))) for color in _BED_COLORS},
     "fishing_rod": Recipe((("stick", 3), ("string", 2))),
     "saddle": Recipe((("leather", 3), ("iron_ingot", 1))),
+    "leather_boots": Recipe((("leather", 4),)),
     "warped_fungus_on_a_stick": Recipe((("fishing_rod", 1), ("warped_fungus", 1)), requires_table=False),
     "bow": Recipe((("stick", 3), ("string", 3))),
     "arrow": Recipe((("flint", 1), ("stick", 1), ("feather", 1)), output=4),

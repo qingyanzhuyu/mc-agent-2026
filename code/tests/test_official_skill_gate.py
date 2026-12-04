@@ -26,6 +26,12 @@ NOT_READY_FOR_OFFICIAL: dict[str, str] = {
     "night_mine_materials": "C-986 仅离线验证；隔离凹槽桶交互及原地掉落拾取待真机验收。",
     "gather_enchant_book_material": "C-1021 仅离线验证；成年牛干地接近及甘蔗掉落需真机验收。",
     "gather_enchant_lapis": "C-1236 仅离线验证；待确认真机记忆矿点短距干路、采集及原路返回。",
+    "gather_sand": "C-1254 仅离线验证；需验收可达露面沙、干路与掉落。",
+    "smelt_glass": "C-1254 仅离线验证；需验收普通炉装料、续租与回收。",
+    "gather_leather": "C-1254 仅离线验证；需验收已知牛群重观测及干地狩猎。",
+    "gather_redstone": "C-1254 仅离线验证；需验收近场干路和红石掉落。",
+    "gather_coal": "C-1254 仅离线验证；需验收近场干路和煤炭掉落。",
+    "gather_raw_copper": "C-1254 仅离线验证；需验收近场干路和粗铜掉落。",
 }
 
 
