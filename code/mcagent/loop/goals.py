@@ -77,7 +77,7 @@ from .diamond_push import (
 from .gear_rebuild import (
     campaign_rebuild_goal, focus_gear_prerequisite, rebuild_armor_spec, recovery_stock_ready, trial_gear_gated,
 )
-from .goal_environment import goal_env_rank, goal_env_scope
+from .goal_environment import goal_env_scope
 from .objective_opportunities import (
     bullseye_opportunity_ready, enchant_goal_blocker, enchant_inputs_ready, has_ominous_bottle_source,
     immediate_opportunity_ready, lodestone_goal_blocker, lodestone_inputs_ready, nearby_hostile_observed,
@@ -3870,7 +3870,7 @@ def rank_actionable_goals(
         if defer_armor_to_recovery and node.id == FULL_DIAMOND_ARMOR:
             return False  # Only the deterministic post-diamond fallback can spend surplus diamonds.
         if node.id not in env_ranks:
-            env_ranks[node.id] = goal_env_rank(backoff_memo, scope, node.id, state)
+            env_ranks[node.id] = backoff_memo.goal_env_rank(scope, node.id)
         return env_ranks[node.id] != GoalEnvRank.BLOCKED
 
     node_available = allow_node

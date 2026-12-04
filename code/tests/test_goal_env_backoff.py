@@ -1,17 +1,18 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
-from threading import Event, Thread
 from unittest.mock import patch
 
-from mcagent.loop.goal_environment import record_goal_env_failure
+from mcagent.loop.goal_environment import goal_env_scope
 from mcagent.loop.goals import GoalSpec, rank_actionable_goals
+from mcagent.loop.objective_opportunities import local_opportunity_reason
 from mcagent.loop.policy import RulePlanner
 from mcagent.planner.objective import collect_objective_candidates, resolve_objective
 from mcagent.runtime import EnvBlocked, State
 from mcagent.skills.base import Skill
 from mcagent.skills.t4_quick_exploits import CrafterChain
-from mcagent.skills.world_memo import memo_for
+from mcagent.skills.world_memo import GoalEnvRank, memo_for
 
 
 class NestWork(Skill):
@@ -139,7 +140,9 @@ class GoalEnvBackoffTest(unittest.TestCase):
     def test_crafter_preflight_does_not_record_missing_inventory_as_environment_failure(self):
         crafter = GoalSpec("crafters_crafting_crafters", "合成器链", "T1", 30, CrafterChain.name, stage="graduated")
         rules = self.make_rules(crafter, target=crafter.id)
+        memo = memo_for(self.state)
         for _ in range(3):
+            self.assertTrue(local_opportunity_reason(crafter, self.state, self.state.st, memo))
             self.assertIsNone(rules.expand_objective_skill(self.state)[0])
             collect_objective_candidates(self.state, ledger=(crafter,), registry=REGISTRY, focus_goals=(crafter.id,))
         self.assertFalse(rules.blocked_targets(self.state, crafter.id))
@@ -149,6 +152,11 @@ class GoalEnvBackoffTest(unittest.TestCase):
                                       ledger=(crafter,), registry=REGISTRY)
         self.assertIsNone(chosen)
         self.assertFalse(rules.blocked_targets(self.state, crafter.id))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "world.json"
+            memo.save_checkpoint(path)
+            self.assertNotIn("goal_env_misses", json.loads(path.read_text(encoding="utf-8")))
+        self.assertEqual(memo.goal_env_rank(goal_env_scope(self.state), crafter.id), GoalEnvRank.NORMAL)
         self.state.set_inventory({"items": [{"name": item, "count": count} for item, count in (
             ("crafter", 1), ("hopper", 1), ("iron_ingot", 8), ("crafting_table", 1),
             ("redstone", 2), ("dropper", 1), ("lever", 1),
@@ -156,37 +164,33 @@ class GoalEnvBackoffTest(unittest.TestCase):
         skill, reason = rules.expand_objective_skill(self.state)
         self.assertIsInstance(skill, CrafterChain, reason)
 
-    def test_crafter_hold_does_not_stall_status_refresh_or_other_objectives(self):
-        crafter = GoalSpec("crafters_crafting_crafters", "合成器链", "T1", 30, CrafterChain.name, stage="graduated")
-        state = self.state
-        blocked = CrafterChain.blocked
-        miss = CrafterChain.missing_environment(state, blocked(state))
-        for _ in range(2):
-            record_goal_env_failure(crafter.id, state, miss)
+    def test_crafter_legacy_checkpoint_clears_only_inventory_misses(self):
+        crafter_id = "crafters_crafting_crafters"
+        scope = goal_env_scope(self.state)
+        other_scope = ("world-b", *scope[1:])
+        for kinds in (["#planks", "iron_ingot"], ["crafter_parts:#planks|iron_ingot"]):
+            with self.subTest(kinds=kinds), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "world.json"
+                memo_for(self.state).save_checkpoint(path)
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                legacy = {"scope": scope, "goal": crafter_id, "kinds": kinds, "parts": True,
+                          "failures": 3, "retry_at": 0.0, "evidence": []}
+                env_miss = {**legacy, "kinds": ["bee_nest"], "parts": False}
+                payload["goal_env_misses"] = [
+                    legacy, {**env_miss, "scope": other_scope}, {**env_miss, "goal": NEST.id},
+                ]
+                path.write_text(json.dumps(payload), encoding="utf-8")
 
-        checking_parts, published = Event(), Event()
-        next_status = {**state.st, "pos": [1.5, 64, 0.5]}
+                resumed = self.make_state()
+                restored = memo_for(resumed)
+                self.assertTrue(restored.load_checkpoint(path))
+                self.assertEqual(restored.goal_env_rank(scope, crafter_id), GoalEnvRank.NORMAL)
+                self.assertEqual(restored.goal_env_rank(other_scope, crafter_id), GoalEnvRank.BLOCKED)
+                self.assertEqual(restored.goal_env_rank(scope, NEST.id), GoalEnvRank.BLOCKED)
 
-        def publish_status():
-            checking_parts.wait()
-            state.set_status(next_status)
-            published.set()
-
-        def check_parts(current):
-            checking_parts.set()
-            self.assertTrue(published.wait(5), "材料复核阻止了状态线程发布观测")
-            return blocked(current)
-
-        monitor = Thread(target=publish_status, daemon=True)
-        monitor.start()
-        try:
-            with patch.object(CrafterChain, "blocked", side_effect=check_parts):
-                eligible, suspended = collect_objective_candidates(
-                    state, ledger=(crafter, OTHER), registry=REGISTRY, focus_goals=(crafter.id, OTHER.id),
+                restored.save_checkpoint(path)
+                remaining = json.loads(path.read_text(encoding="utf-8"))["goal_env_misses"]
+                self.assertCountEqual(
+                    [(tuple(row["scope"]), row["goal"]) for row in remaining],
+                    [(other_scope, crafter_id), (scope, NEST.id)],
                 )
-        finally:
-            checking_parts.set()
-            monitor.join(timeout=5)
-        self.assertEqual(state.pos, next_status["pos"])
-        self.assertEqual([goal.goal_id for goal in eligible], [OTHER.id])
-        self.assertIn((crafter.id, "goal_env_backoff"), [(goal.goal_id, goal.missing_predicate) for goal in suspended])

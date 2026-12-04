@@ -479,7 +479,7 @@ def collect_objective_candidates(
         diamond_push_ready, post_iron_core_active, post_iron_core_priority, side_trip_estimate, underground_side_work,
     )
     from ..loop.gear_rebuild import focus_gear_prerequisite
-    from ..loop.goal_environment import goal_env_rank, goal_env_scope
+    from ..loop.goal_environment import goal_env_scope
     from ..loop.objective_opportunities import immediate_opportunity_ready, opening_score_ready
     from ..loop.pick_restore import PICK_RESTORE_PRIORITY, iron_pick_restore_needed, iron_pick_restore_spec
 
@@ -619,7 +619,7 @@ def collect_objective_candidates(
             g.id, g.title, g.score, round(rem_cost, 1), prereqs_met, missing,
             clamp_budget(budget_s), marginal_roi=roi, sleep_now=sleep_now,
             progression_priority=progression_priority,
-            env_retry=any(goal_env_rank(memo, scope, node.id, state) == GoalEnvRank.RETRY_LAST for node in chain),
+            env_retry=any(memo.goal_env_rank(scope, node.id) == GoalEnvRank.RETRY_LAST for node in chain),
             side_trip=side_trip, core_step_roi=core_step_roi, step_id=probe._last_selected_goal_id,
         ))
     if focus_ids is None and state.world_scope()[0] == "overworld" and goals_mod.obsidian_pick_ready(state):
