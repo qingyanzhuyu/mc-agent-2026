@@ -1990,6 +1990,8 @@ class MineDiamond(Skill):
         blocked_descent_origins: set[Cell] = set()
         shallow_stopped = False
         descent_reasons = {}
+        descent_reason_origin: Cell | None = None
+        visited_bridge_levels: set[int] = set()
         hollow_detours = 0
         fork_shelter = None
         branch_progress = BranchProgress()
@@ -2334,7 +2336,7 @@ class MineDiamond(Skill):
         def down_step(
             origin, heading, *, recover_water=True, mark_water_recovery=False, ore_hint=None, directions=None,
         ):
-            nonlocal mark_shaft_air
+            nonlocal descent_reason_origin, mark_shaft_air
             if origin in blocked_descent_origins:
                 card_hit("C-1373", "保留同层续挖，跳过当前站位已否决的四向下阶")
                 return None
@@ -2357,6 +2359,7 @@ class MineDiamond(Skill):
                         guard_ore_wear(ore_hint)
 
             descent_reasons.clear()
+            descent_reason_origin = origin
             patch_allowed = shelter is None and not night_work and origin[1] > -54
             patch_air = ({_above(cell, dy) for cell in chain(path, shaft_route if resume_shallow else ())
                           for dy in (0, 1, 2)} if patch_allowed else None)
@@ -3669,12 +3672,14 @@ class MineDiamond(Skill):
                     if step is None and not stop_descent and shelter is None:
                         status = _safe_status(ex, state, "overworld")
                         origin = _cell(status["pos"])
-                        if origin == path[-1] and origin[1] > _DEEP_BRANCH_Y:
+                        middle_descent = origin[1] > _DEEP_BRANCH_Y
+                        if origin == path[-1] and (middle_descent or not night_work):
                             tip, original_heading = len(path) - 1, heading
                             adopted_covered_route = False
                             if deferred_branch:
                                 card_hit("C-841", f"Y={origin[1]} 下阶受阻，先核查绕洞及回退分叉")
-                            if hollow_detours < _MAX_HOLLOW_DETOURS:
+                            can_detour = middle_descent and hollow_detours < _MAX_HOLLOW_DETOURS
+                            if can_detour:
                                 hollow_detours += 1
                                 if hollow_detours == _MAX_HOLLOW_DETOURS:
                                     card_hit("C-531", "启用原上限之外的第 4 次中层绕洞")
@@ -3684,11 +3689,26 @@ class MineDiamond(Skill):
                                     before_dig=guard_night_cut if night_shaft else None, before_action=before_action,
                                     exit_reserve=exit_reserve if night_shaft else None,
                                 ))
-                                if step is None and origin[1] > 0 and not night_work and path[-1] == origin:
-                                    step = yield from within_budget(self._restart_shallow_descent(
-                                        ex, state, path, visited_columns, heading, record_advance, down_step,
-                                        guard=guard_day_patch,
-                                    ), descending=True, preserve_prospect=True)
+                            recovery_origin = path[-1]
+                            visited_veto = (not night_work and descent_reason_origin == recovery_origin
+                                            and "visited" in descent_reasons.values())
+                            x, recovery_y, z = recovery_origin
+                            # A failed cut can reserve a column after its initial veto was recorded.
+                            visited_dead_end = visited_veto and all(
+                                (x + dx, z + dz) in visited_columns for dx, dz in CARDINALS
+                            )
+                            if (step is None and not night_work
+                                    and ((can_detour and origin[1] > 0 and recovery_origin == origin) or visited_veto)):
+                                allow_visited_bridge = visited_dead_end and recovery_y not in visited_bridge_levels
+                                if allow_visited_bridge:
+                                    visited_bridge_levels.add(recovery_y)
+                                step = yield from within_budget(self._restart_shallow_descent(
+                                    ex, state, path, visited_columns, heading, record_advance, down_step,
+                                    guard=guard_day_patch, allow_visited_bridge=allow_visited_bridge,
+                                ), descending=True, preserve_prospect=True)
+                                if (visited_veto and not allow_visited_bridge and recovery_y <= 0
+                                        and path[-1] != recovery_origin):
+                                    card_hit("C-1393", "钻石层下阶遇已访列否决后确认干燥横移")
                             if (step is None and not night_work and origin[1] > 0
                                     and len(path) == 1 and _cell(state.pos) == origin and descent_reasons):
                                 covered_shelter, covered_route, _ = _shelter_trail(state, status)
@@ -3703,10 +3723,14 @@ class MineDiamond(Skill):
                                     tip = len(path) - 1
                                     fork_shelter = covered_shelter
                                     adopted_covered_route = True
-                            if step is None and tip >= (1 if origin[1] > 0 else 3) and not night_work:
+                            if visited_dead_end:
+                                tip = len(path) - 1
+                            if (step is None and not night_work and (middle_descent or visited_dead_end)
+                                    and tip >= (1 if origin[1] > 0 else 3)):
                                 step = yield from within_budget(self._fork_after_hollow(
                                     ex, state, path, waypoints, dry_waypoints, visited_columns,
                                     tip, original_heading, prospect_lava, first_tread=1 if fork_shelter else 0,
+                                    visited_dead_end=visited_dead_end,
                                 ), preserve_prospect=True)
                                 if adopted_covered_route and len(path) - 1 < tip:
                                     card_hit("C-1302", "白天在受阻井底沿已走过的覆盖矿梯回退，另选干燥分叉")
@@ -4026,8 +4050,9 @@ class MineDiamond(Skill):
 
     def _restart_shallow_descent(
         self, ex, state, path, visited_columns, heading, record_advance, down_step, *, guard, directions=None,
+        allow_visited_bridge=False,
     ):
-        """Cross two or three already-open, supported treads when cutting a bypass is unsafe."""
+        """Walk supported, already-open treads; never dig to cross an old column."""
         origin = path[-1]
         x, y, z = origin
         hx, hz = heading
@@ -4038,13 +4063,19 @@ class MineDiamond(Skill):
 
         for dx, dz in directions or ((-hz, hx), (hz, -hx), heading, (-hx, -hz)):
             route = []
+            reached_unvisited = False
             for gap in (1, 2, 3):
                 target = (x + gap * dx, y, z + gap * dz)
-                if (target[0], target[2]) in visited_columns or not safe_tread(target):
+                visited = (target[0], target[2]) in visited_columns
+                if (visited and (not allow_visited_bridge or gap == 3)) or not safe_tread(target):
                     break
                 route.append(target)
-            if len(route) < 2:
+                if allow_visited_bridge and not visited:
+                    reached_unvisited = True
+                    break
+            if len(route) < 2 or (allow_visited_bridge and not reached_unvisited):
                 continue
+            reason = "diamond_visited_bridge" if allow_visited_bridge else "diamond_shallow_restart"
             for target in route:
                 status = _safe_status(ex, state, "overworld")
                 if not guard(status):
@@ -4054,38 +4085,51 @@ class MineDiamond(Skill):
                     return None
                 pos = list(_center(target))
                 receipt = _bounded_move_to(ex, pos, rng=0, timeout=5.0)
-                yield rec("move_to", receipt, pos=pos, reason="diamond_shallow_restart")
+                yield rec("move_to", receipt, pos=pos, reason=reason)
                 if receipt.get("interrupted_by") or receipt.get("dimension_changed"):
                     raise Replan("浅层续挖横移中断或切换维度")
                 status = _safe_status(ex, state, "overworld")
                 if _cell(status["pos"]) != target or not _standing(ex, target, force=True):
                     raise Replan("浅层续挖横移未确认落脚")
                 record_advance(status["pos"], hollow_detour=True)
-                if target != route[0]:
-                    step = yield from down_step(target, (dx, dz), recover_water=False)
-                    if step is not None:
-                        if step is not False:
-                            card_hit("C-775", "浅层受阻改为井底横移续挖")
-                        return step
+                if target == route[0] or (allow_visited_bridge and target != route[-1]):
+                    continue
+                if allow_visited_bridge:
+                    card_hit("C-1393", f"Y={y} 横跨 {len(route) - 1} 格已访干燥踏格，抵达首个未访列")
+                    if not guard(status):
+                        return None
+                    return (yield from down_step(target, (dx, dz), recover_water=False))
+                step = yield from down_step(target, (dx, dz), recover_water=False)
+                if step is not None:
+                    if step is not False:
+                        card_hit("C-775", "浅层受阻改为井底横移续挖")
+                    return step
             break  # A confirmed displacement is now the new tip; don't route from the old one.
         return None
 
     def _fork_after_hollow(
-        self, ex, state, path, waypoints, dry_waypoints, visited_columns, tip, heading, prospect_lava, *, first_tread=0,
+        self, ex, state, path, waypoints, dry_waypoints, visited_columns, tip, heading, prospect_lava, *,
+        first_tread=0, visited_dead_end=False,
     ):
-        """Backtrack to one of the three earlier treads at the blocked descent."""
+        """Find a dry side descent from the proven trail behind the blocked tip."""
         hx, hz = heading
         sides = ((-hz, hx), (hz, -hx))
         dry_cells = list(map(_cell, dry_waypoints))
         known_air = {_above(cell, dy) for cell in dry_cells for dy in (0, 1)}
         known_air.update(_above(b, 2) for a, b in zip(dry_cells, dry_cells[1:]) if a[1] > b[1])
-        for i in range(tip - 1, max(first_tread - 1, tip - 4), -1):
+        retreat_window = 10 if visited_dead_end else 4
+        for i in range(tip - 1, max(first_tread - 1, tip - retreat_window), -1):
             tail = path[i:]
             n = len(tail)
+            # _stair_edge includes level treads; the dry trail must corroborate every edge.
             if (list(map(_cell, dry_waypoints[-n:])) != tail or list(map(_cell, waypoints[-n:])) != tail
                     or not all(_stair_edge(a, b) for a, b in zip(tail, tail[1:]))):
                 break
             x, y, z = origin = tail[0]
+            if visited_dead_end:
+                next_x, _, next_z = tail[1]
+                dx, dz = next_x - x, next_z - z
+                sides = ((-dz, dx), (dz, -dx))
             options = []
             for dx, dz in sides:
                 landing = (x + dx, y - 1, z + dz)
@@ -4124,6 +4168,8 @@ class MineDiamond(Skill):
                 path.pop()
                 waypoints.pop()
                 dry_waypoints.pop()
+                if visited_dead_end and len(path) == tip - 3:
+                    card_hit("C-1393", "四向均为已访列，沿已核验矿梯回退超过原三格窗口")
 
             for landing in options:
                 try:

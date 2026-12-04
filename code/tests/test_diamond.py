@@ -4230,6 +4230,81 @@ class DiamondTests(unittest.TestCase):
                 self.assertFalse(any(op == "find_blocks" and args["y"] == tip_y and args["radius"] == 6
                                      and DIAMOND_ORES.intersection(args["types"]) for op, args in world.calls))
 
+    def test_midlevel_visited_dead_end_crosses_dry_treads_before_resuming_descent(self):
+        for prefix, flooded, detour in ((1, False, False), (2, False, False), (2, True, False), (2, False, True)):
+            with self.subTest(prefix=prefix, flooded=flooded, detour=detour):
+                tip_y = -16
+                columns = [(0, -2), (0, -1), (-1, -1), (-1, 0), (-1, 1),
+                           (0, 1), (1, 1), (1, 0), (0, 0)][2 - prefix:]
+                upper = [(x, tip_y + max(0, len(columns) - i - 1 - detour), z)
+                         for i, (x, z) in enumerate(columns)]
+                bridge = [(0, tip_y, -n) for n in range(1, prefix + 2)]
+                lower, ore = (0, tip_y - 1, -prefix - 2), (1, tip_y, -prefix - 2)
+                blocks = {(x, y, z): "bedrock" for x in range(-3, 4) for y in range(-21, -2)
+                          for z in range(-7, 4)}
+                for x, y, z in (*upper, lower):
+                    blocks.update({(x, y + dy, z): "stone" for dy in (-1, 0, 1, 2, 3)})
+                x, y, z = upper[0]
+                blocks[x, y, z] = blocks[x, y + 1, z] = "air"
+                openings = {}
+                for x, y, z in bridge:
+                    blocks[x, y - 1, z] = "stone"
+                    blocks[x, y + 2, z] = "stone"
+                    blocks[x, y, z] = blocks[x, y + 1, z] = "air"
+                if detour:
+                    # Expose the passage only after the ordinary detour reaches the new tip.
+                    # Otherwise its open entrance is vetoed as a cave breach before the detour.
+                    entrance = (bridge[0], diamond._above(bridge[0], 1))
+                    blocks.update(dict.fromkeys(entrance, "stone"))
+                    openings[upper[-1]] = entrance
+                if flooded:
+                    # Head and feet are clear, but the crossing is no longer supported.
+                    blocks[0, -17, -1] = "water"
+                blocks[ore] = "deepslate_diamond_ore"
+                world = ProspectWorld(start=diamond._center(upper[0]), blocks=blocks, exposures={lower: (ore,)},
+                                      openings=openings)
+                ex, state = world.session()
+
+                if flooded:
+                    with self.assertRaises(EnvBlocked) as blocked:
+                        drive(MineDiamond(count=1), ex, state)
+                    for side in ("east", "west", "south", "north"):
+                        self.assertIn(f"{side}=visited", blocked.exception.searched_volume)
+                else:
+                    drive(MineDiamond(count=1), ex, state)
+                moves = [tuple(map(floor, req["pos"])) for op, req in world.calls if op == "move_to"]
+                self.assertEqual(moves, upper[1:] + ([] if flooded else [*bridge, lower]))
+                self.assertEqual(state.count("diamond"), 0 if flooded else 1)
+
+    def test_visited_dead_end_forks_six_treads_back_across_a_flat_tail(self):
+        path = [(x, -10 - x, 0) for x in range(7)] + [(6, -16, 1), (6, -16, 2)]
+        fork = path[2]
+        retreat = path[2:-1][::-1]
+        landing = (fork[0], fork[1] - 1, -1)
+        blocks = {(x, y, z): "bedrock" for x in range(-2, 11) for y in range(-19, -6) for z in range(-3, 5)}
+        for x, y, z in path:
+            blocks[x, y - 1, z] = "stone"
+            for dy in (0, 1, 2):
+                blocks[x, y + dy, z] = "air"
+        x, y, z = landing
+        blocks.update({(x, y + dy, z): "stone" for dy in (-1, 0, 1, 2, 3)})
+        waypoints = [diamond._center(cell) for cell in path]
+        dry_waypoints = waypoints.copy()
+        world = ProspectWorld(start=waypoints[-1], blocks=blocks, exposures={})
+        ex, state = world.session()
+
+        steps = drive(MineDiamond(count=1)._fork_after_hollow(
+            ex, state, path, waypoints, dry_waypoints, {(x, z) for x, _, z in path},
+            len(path) - 1, (0, 1), lambda *_args, **_kwargs: None, visited_dead_end=True,
+        ), ex)
+
+        moves = [tuple(map(floor, row["pos"])) for row in steps if row["op"] == "move_to"]
+        self.assertEqual(moves, [*retreat, landing])
+        self.assertEqual(tuple(map(floor, state.pos)), landing)
+        self.assertEqual(path[-1], fork)
+        self.assertEqual(waypoints, dry_waypoints)
+        self.assertEqual(list(map(diamond._cell, dry_waypoints)), path)
+
     def _midlevel_fork_world(self):
         upper = [(x, 24 - x, 0) for x in range(6)]
         fork = upper[3]
