@@ -10,6 +10,7 @@ import time
 from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan, effective_hostile_flee_dist, safety_proximity_hostile
+from .aquatic_swim import catch_from_water, shore_reachable, swim_site
 from .axolotl_hunt import AXOLOTL_LANDMARKS, axolotl_capture_blocked, live_axolotl
 from .base import Param, Skill, failure, rec
 from .block_table import BLOCK_TABLE
@@ -1576,13 +1577,26 @@ class CatchAquaticMob(_OverworldSkill):
         buckets = _FISH_BUCKETS if self.args["target"] == "fish" else ("axolotl_bucket",)
         return sum(state.count(b) for b in buckets) > sum(before.get(b, 0) for b in buckets)
 
+    @staticmethod
+    def _select_aquatic(ex, state, rows, radius, live, *, buried_kind=None):
+        st = state.st
+        targets = sorted((row for row in rows if live(row)), key=lambda row: eye_to_point_dist(st, row["pos"]))
+        if not (st.get("in_water") or st.get("submerged")) and st.get("on_ground") is True:
+            if ent := next((row for row in targets if shore_reachable(ex, st, row)), None):
+                return ent
+        if ent := next((row for row in targets if swim_site(ex, state, st, row) is not None), None):
+            return ent
+        if buried_kind is not None:
+            targets = filter_cave_targets(ex, st, buried_kind, targets, entity=True)
+        return _select_entity(ex, st, targets, radius, reach=ENTITY_EYE_REACH, filt=None)
+
     def _find_fish(self, ex, state, radius, msg, *, for_crafting=False):
         def select(rows, scan_radius):
-            ent = _select_entity(
-                ex, state.st, rows, min(radius, scan_radius) if for_crafting else scan_radius,
-                reach=ENTITY_EYE_REACH, filt=live_fish,
-                entity_passable=_WATER_PASSABLE if for_crafting else None,
-            )
+            if for_crafting:
+                ent = _select_entity(ex, state.st, rows, min(radius, scan_radius),
+                                     reach=ENTITY_EYE_REACH, filt=live_fish, entity_passable=_WATER_PASSABLE)
+            else:
+                ent = self._select_aquatic(ex, state, rows, scan_radius, live_fish)
             return [ent] if ent is not None else []
 
         def check_shore(status):
@@ -1605,6 +1619,8 @@ class CatchAquaticMob(_OverworldSkill):
         if not fish and not (state.count("water_bucket") or state.count("bucket")):
             raise Replan("捕捉美西螈需要已备好的水桶或空桶")
         buckets = _FISH_BUCKETS if fish else ("axolotl_bucket",)
+        species = _FISH_SPECIES if fish else ("axolotl",)
+        live = live_fish if fish else live_axolotl
         msg = f"未找到可达的 {target}"
         water_wake = "site_seen" if fish else "chunk_moved"
         fill_radius = radius
@@ -1612,11 +1628,14 @@ class CatchAquaticMob(_OverworldSkill):
         def find_target():
             if fish:
                 return (yield from self._find_fish(ex, state, radius, msg))
-            return (yield from _scan_req_or_landmark(
-                ex, state, ("axolotl",), radius, msg, "visible_entity:axolotl", entity=True,
-                landmark=AXOLOTL_LANDMARKS, filt=live_axolotl,
-                buried_kind="lush_caves", allow_excavate=True,
-            ))
+            hits = yield from search_entities(
+                ex, state, species, radius, msg, "visible_entity:axolotl",
+                landmarks="|".join(AXOLOTL_LANDMARKS),
+                select=lambda rows, distance: [ent] if (ent := self._select_aquatic(
+                    ex, state, rows, distance, live_axolotl, buried_kind="lush_caves")) is not None else [],
+                strict_cave_entry=True, allow_excavate=True,
+            )
+            return hits[0]
 
         if fish and not (state.count("bucket") or state.count("water_bucket")):
             # Do not spend iron on a landmark alone; require a fresh local fish even after travel.
@@ -1625,6 +1644,15 @@ class CatchAquaticMob(_OverworldSkill):
             yield from self._craft_fishing_bucket(ex, state)
 
         ent = yield from find_target()
+        st = state.refresh_status(ex.client, max_age_s=0)
+        shore_catch = (st.get("on_ground") is True and not (st.get("in_water") or st.get("submerged"))
+                       and shore_reachable(ex, st, ent))
+        if not shore_catch and (site := swim_site(ex, state, st, ent)) is not None:
+            yield from catch_from_water(ex, state, site, ent, species, live, buckets)
+            self._done = True
+            return
+        if st.get("in_water") or st.get("submerged"):
+            raise Replan("没有已核验的安全捞鱼水路，请先回干岸")
         if state.count("water_bucket") < 1:
             try:
                 yield from _fill_water_bucket(ex, state, fill_radius, wake_on=water_wake)
@@ -1637,6 +1665,10 @@ class CatchAquaticMob(_OverworldSkill):
                 yield from _fill_water_bucket(ex, state, fill_radius, wake_on=water_wake)
             ent = yield from find_target()
         yield from _approach(ex, state, ent["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if (st.get("on_ground") is not True or st.get("in_water") or st.get("submerged")
+                or eye_to_point_dist(st, ent["pos"]) > ENTITY_EYE_REACH):
+            raise Replan("干岸上未能安全触及水生生物")
         before_b = sum(state.count(b) for b in buckets)
         yield from _use_check(ex, state, ent["id"], "water_bucket", lambda _: sum(state.count(b) for b in buckets) > before_b, "捕捉水生生物后未确认获得对应生物桶")
         self._done = True

@@ -24,6 +24,7 @@ from ..runtime import (
 from ..skills import REGISTRY, Skill, bind_args, make
 from ..skills import base as skill_base
 from ..skills import camp_plan as _camp_plan
+from ..skills.aquatic_swim import fishing_surface_override
 from ..skills.brake_remedies import RemedyCondition
 from ..skills.camp_access import restart_deposit_site, withdraw_requests, withdraw_targets
 from ..skills.camp_base import NETHER_BACKUP_MODE
@@ -541,6 +542,9 @@ def _extract_escape_intent(
     if surface_escape_required(st, read_block, state=state):
         if st.get("submerged"):
             return "surface", "submerged"
+        if fishing_surface_override(state, st) is True:
+            card_hit("C-1252", "水面捞鱼已失去安全许可，交给登岸脱险")
+            return "surface", "主动捞取已停止，未确认干岸"
         card_hit("C-367", "氧气≤6且观察到头格为水，立即上浮")
         return "surface", f"in_water oxygen={st['oxygen']:g}"
     if kind == "surface" or _low_oxygen(st, 10.0 if st.get("in_water") else 6.0):
@@ -583,6 +587,9 @@ def _extract_escape_intent(
             except (TypeError, ValueError):
                 hdist_w = 99.0
             if math.isfinite(hdist_w) and hdist_w <= 18.0:
+                if fishing_surface_override(state, st) is False:
+                    card_hit("C-1252", "水面捞鱼时 16–18 格外圈警戒不强制登岸")
+                    return None
                 return "surface", f"in_water_hostile({hdist_w:g})"
     # A real hit can still require evasive action without any confirmed close mob.
     raw_hostile = st.get("nearest_hostile")
