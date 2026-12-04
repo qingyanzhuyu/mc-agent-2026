@@ -30,7 +30,6 @@ from .mining import dry_footing
 from .night_shelter import covered_landmark_mine, hostile_clear, is_night_shelter_window, safe_for_night_work
 from .reach_check import move_or_fallback
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, feet_pos
-from .surface_departure import recover_surface_departure
 from .world_memo import WorldResourceMemo, memo_for
 
 
@@ -485,9 +484,6 @@ def walk_to_landmark_anchor(
     pending = saved.pending if saved else None
     minor_hurt = False
     max_legs = 16 if follow_surface_grade else _MAX_LEGS
-    # A second waypoint can still be testing the same trapped departure, not a later leg.
-    first_cell = None
-    check_departure = field_travel and scope[0] == "overworld" and (buried is None or surface)
     repair_surface = (scope[0] == "overworld" and buried is None and final_stands is None
                       and bool(_SURFACE_REPAIR_LANDMARKS.intersection(label.split(","))))
     repairs_left = 2
@@ -531,22 +527,6 @@ def walk_to_landmark_anchor(
             return state.st
         _check_landmark_travel(state, status, passive_geode=passive_geode, ignore_recent_hurt=minor_hurt)
         return status
-
-    def recover_departure(status):
-        nonlocal check_departure, repair_reason
-        pos = feet_pos(status)
-        if (not check_departure or block_cell(pos) != first_cell
-                or _horizontal_distance(pos, cell) <= 24):
-            return False
-        check_departure = False
-        if before_leg is not None:
-            before_leg()
-        moved = yield from recover_surface_departure(ex, state)
-        check_interruption()
-        if moved:
-            repair_reason = ""
-            attempted.clear()
-        return moved
 
     def repair(status: dict, guide: Point3) -> Generator[dict, None, dict | None]:
         nonlocal repairs_left, repair_reason
@@ -599,10 +579,6 @@ def walk_to_landmark_anchor(
         if field_travel or leg or surface or _horizontal_distance(feet_pos(st), dest) > _MAX_LEG:
             st = yield from guard(st)
         cur = feet_pos(st)
-        if leg == 0:
-            first_cell = block_cell(cur)
-        elif block_cell(cur) != first_cell:
-            check_departure = False
         if surface:
             dest = (cx, cur[1], cz)
         distance = _horizontal_distance(cur, dest)
@@ -709,10 +685,6 @@ def walk_to_landmark_anchor(
                 after = state.st
             if check_status is not None:
                 check_status(after)
-            if (yield from recover_departure(after)):
-                card_hit("C-1139", "无首段航点时先脱离起脚陷坑，再重算地标路线")
-                st, stalled_hops, failed_final = state.st, 0, None
-                continue
             card_hit("C-518", f"地标 {label} 分段无已观察到的干燥航点，冷却锚点 {cell}")
             if follow_surface_grade:
                 raise cool(after) from nav.NoObservedWaypoint("常规走廊与短距偏移均无干燥航点")
@@ -746,8 +718,7 @@ def walk_to_landmark_anchor(
                     st = after
                     continue  # A bounded leg retry, retaining the actual target.
             # For allay delivery preserve the early-watchdog/mine-exit path.
-            outpost = label == "pillager_outpost" and not deep_final
-            if outpost and extra.get("cause") == "stop":
+            if label == "pillager_outpost" and not deep_final and extra.get("cause") == "stop":
                 raise
             timed_out = code in ("timeout", "read_timeout")
             if (extra.get("target_unloaded") and final_stands is None) or not (
@@ -766,8 +737,6 @@ def walk_to_landmark_anchor(
                 check_status(after)
             after = yield from guard(after)
             pending = None
-            if code != "path_not_found" or block_cell(feet_pos(after)) != first_cell:
-                check_departure = False
             if not timed_out and (repaired := (yield from repair(after, target))) is not None:
                 st = repaired
                 attempted.clear()
@@ -775,12 +744,7 @@ def walk_to_landmark_anchor(
                 continue
             if repair_reason:
                 after = state.st
-            if (outpost or final or stalled_hops >= 1) and code == "path_not_found":
-                if (yield from recover_departure(after)):
-                    card_hit("C-1139", "首段原地寻路失败时先脱困，再重算地标路线")
-                    st, stalled_hops, failed_final = state.st, 0, None
-                    continue
-            if outpost and not cool_on_failure:
+            if label == "pillager_outpost" and not deep_final and not cool_on_failure:
                 raise cool(after) from err
             if not final:
                 attempted.add(block_cell(target))
@@ -814,8 +778,6 @@ def walk_to_landmark_anchor(
         check_interruption()
         check_damage(st, after)
         pending = None
-        if block_cell(feet_pos(after)) != first_cell:
-            check_departure = False
         if buried is not None:
             after = yield from guard(after)
         if check_status is not None:

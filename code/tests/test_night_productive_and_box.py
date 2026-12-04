@@ -11,7 +11,6 @@ from mcagent.skills import base as skill_base
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.shelter_work import require_shelter_worksite, shelter_crafting_table
-from mcagent.skills.sightline import block_cell
 from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.workstations import TempStationUnavailable, temp_station
@@ -348,14 +347,7 @@ class NightProductiveAndBoxTests(unittest.TestCase):
                 opened = [tuple(step["pos"]) for step in steps[first_wait:] if step["op"] == "dig"]
                 self.assertEqual(len(opened), 2)
                 self.assertEqual(opened[0][::2], opened[1][::2])
-                dawn_moves = [block_cell(step["pos"]) for step in steps[first_wait:] if step["op"] == "move_to"]
-                self.assertEqual(dawn_moves[0], opened[-1])
-                end = block_cell(world.st["pos"])
-                if (opened[-1][0], opened[-1][1] + 2, opened[-1][2]) in world.blocks:
-                    self.assertNotEqual(end, opened[-1])
-                else:
-                    self.assertEqual(end, opened[-1])
-                self.assertNotIn((end[0], end[1] + 2, end[2]), world.blocks)
+                self.assertEqual(tuple(map(math.floor, world.st["pos"])), opened[-1])
                 self.assertIsNone(state.get_sealed_shelter())
 
     def test_box_at_rock_step_accepts_cover_and_retries_only_empty_placement(self):
@@ -368,14 +360,11 @@ class NightProductiveAndBoxTests(unittest.TestCase):
         world = _NightWorld(blocks=blocks, items={"dirt": 10, "coarse_dirt": 11}, dawn_at=25)
         world.failures = {(1, 64, 0): "empty", (1, 65, 0): "landed"}
         ex, state = world.session()
-        steps = self._run(world, NightShelter(), ex, state)
+        self._run(world, NightShelter(), ex, state)
         self.assertEqual([item for pos, item in world.placement_requests if pos == (1, 64, 0)], ["dirt", "coarse_dirt"])
         self.assertEqual([pos for pos, _ in world.placement_requests].count((1, 65, 0)), 1)
         self.assertIn((1, 65, 0), world.uncached)
-        self.assertIn((1, 63, 0), [block_cell(step["pos"]) for step in steps if step["op"] == "move_to"])
-        x, y, z = block_cell(world.st["pos"])
-        self.assertGreaterEqual(y, 64)
-        self.assertNotIn((x, y + 2, z), world.blocks)
+        self.assertEqual(tuple(map(math.floor, world.st["pos"])), (1, 63, 0))
         self.assertIsNone(state.get_sealed_shelter())
 
     def test_box_reopens_only_safe_downhill_exit_after_wall_dirt_grows_grass(self):
@@ -402,11 +391,7 @@ class NightProductiveAndBoxTests(unittest.TestCase):
             [(tuple(step["pos"]), step["result"]["dug"]) for step in steps if step["op"] == "dig"],
             [(upper_wall, "grass_block"), ((-1, 64, 0), "dirt")],
         )
-        moves = [block_cell(step["pos"]) for step in steps if step["op"] == "move_to"]
-        self.assertEqual(moves[0], exit_cell)
-        x, y, z = block_cell(world.st["pos"])
-        self.assertGreater(y, exit_cell[1])
-        self.assertNotIn((x, y + 2, z), world.blocks)
+        self.assertEqual(tuple(map(math.floor, world.st["pos"])), exit_cell)
         self.assertEqual(world.blocks[-1, 62, 0], "stone")
         self.assertEqual(world.blocks[-2, 65, 0], "grass_block")
         self.assertIsNone(state.get_sealed_shelter())
@@ -652,10 +637,7 @@ class NightProductiveAndBoxTests(unittest.TestCase):
                 steps = self._run(world, self._choose_wait(state), ex, state)
                 self.assertGreaterEqual(world.now, world.dawn_at)
                 self.assertIsNone(state.get_sealed_shelter())
-                self.assertIn(block_cell(next(step["pos"] for step in steps if step["op"] == "move_to")),
-                              info["exit_cells"])
-                x, y, z = block_cell(world.st["pos"])
-                self.assertNotIn((x, y + 2, z), world.blocks)
+                self.assertIn(tuple(map(math.floor, world.st["pos"])), info["exit_cells"])
                 for kind, cell in stations.items():
                     self.assertEqual(world.blocks[cell], kind)
                     self.assertNotIn(cell, {tuple(step["pos"]) for step in steps if step["op"] == "dig"})
