@@ -11,7 +11,7 @@ from .base import failure, rec
 from .field import is_placement_space
 from .items import AIR, PASSABLE_COVER, PLACEABLE_BLOCKS, bare, best_pickaxe
 from .mining_terrain import mining_blocks
-from .nether_cast import _STOP, _fresh, _guard, _put, _reach, _shift, plan_shaped_cast
+from .nether_cast import _STOP, _fresh, _guard, _put, _reach, _shift, dry_bank_routes, plan_shaped_cast
 from .nether_site import (
     OBSIDIAN, SCAFFOLDS, _above, _approach, _cell, _flag, _ground, _grounded_status,
     _hazard, _neighbors, _pos, _stable_block, _standable, _walk,
@@ -23,9 +23,11 @@ from .world_memo import memo_for
 if TYPE_CHECKING:
     from .nether_portal import Frame
 
+_BIOME_CUT = frozenset({"snow_block", "sandstone", "red_sandstone", "terracotta", "mud",
+                        "clay", "netherrack", "blackstone"})
 # Do not excavate camp fixtures, masonry, ores, gravity blocks or unrecognized blocks.
 _CUT = frozenset({"stone", "deepslate", "tuff", "andesite", "diorite", "granite", "calcite",
-                  "dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "moss_block"})
+                  "dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "moss_block"}) | _BIOME_CUT
 _cast_failures = WeakKeyDictionary()
 
 
@@ -113,20 +115,22 @@ def worksite_candidates(state, start, *, cast):
 
     local = local_portal_anchors(state, start)
     seen = set()
-    for origin in dict.fromkeys((*local, start)):
-        for depth in (1, 2, 3, 4):
-            for front in ((0, -1), (-1, 0), (0, 1), (1, 0)):
-                if cast and max(front) > 0:
-                    continue  # §4.4: use the side from which the water click never auto-walks.
-                x, y, z = _shift(origin, front, -depth)
-                axis = "x" if front[1] else "z"
-                for u in (1, 2):
-                    frame = Frame((x - (u if axis == "x" else 0), y, z - (u if axis == "z" else 0)), axis)
-                    key = frame, front
-                    if (key not in seen and not site_cooling(state, "self", frame)
-                            and not (cast and site_cooling(state, "cast", frame))):
-                        seen.add(key)
-                        yield frame, front, local
+    origins = dict.fromkeys((*local, start))
+    for dy in (0, -1, 1):
+        for ox, oy, oz in origins:
+            for depth in (1, 2, 3, 4):
+                for front in ((0, -1), (-1, 0), (0, 1), (1, 0)):
+                    if cast and max(front) > 0:
+                        continue  # §4.4: use the side from which the water click never auto-walks.
+                    x, y, z = _shift((ox, oy + dy, oz), front, -depth)
+                    axis = "x" if front[1] else "z"
+                    for u in (1, 2):
+                        frame = Frame((x - (u if axis == "x" else 0), y, z - (u if axis == "z" else 0)), axis)
+                        key = frame, front
+                        if (key not in seen and not site_cooling(state, "self", frame)
+                                and not (cast and site_cooling(state, "cast", frame))):
+                            seen.add(key)
+                            yield frame, front, local
 
 
 def _dry_full(block):
@@ -157,7 +161,8 @@ def plan_worksite(ex, state, start, frame, front, anchors, *, cast, open_rear=Fa
     occupied = set(face) | set(backing)
     blocks = mining_blocks(ex, (*clearance, *support), state=state)
     # Neither the live position nor the recorded home/entry may be excavated or walled in.
-    if occupied.intersection((*anchors, start)):
+    protected = {cell for p in (*anchors, start) for cell in (p, _above(p), _ground(p))}
+    if occupied & protected:
         return None
     cut, fill = set(), set()
     for p in clearance:
@@ -175,16 +180,19 @@ def plan_worksite(ex, state, start, frame, front, anchors, *, cast, open_rear=Fa
         if not is_placement_space(block):
             return None
         fill.add(p)
+    if (cut | fill) & protected:
+        return None
     # A one-block low spot can be filled from its witnessed solid foundation.
     if any(not _dry_full(_fresh(ex, _ground(p))) for p in floor if p in fill):
         return None
     if cut and not best_pickaxe(state):
         return None
     envelope = {p for cell in cut for p in _dig_neighbors(cell)}
+    # A dry, cuttable neighbor need not be a full block that can support the mold.
     blocks.update(mining_blocks(ex, envelope.difference(blocks), state=state))
     for p in envelope:
         block = blocks.get(p, {})
-        if not (_dry_full(block) or is_placement_space(block)):
+        if not (_dry_full(block) or _can_cut(block)):
             return None
     stock = {p: state.count(p) for p in PLACEABLE_BLOCKS
              if p in SCAFFOLDS and (not cast or not p.endswith("_planks"))}
@@ -193,9 +201,16 @@ def plan_worksite(ex, state, start, frame, front, anchors, *, cast, open_rear=Fa
         return None
     backfill.sort(key=lambda p: p in BLAST_BLOCKS)
     missing = tuple(p for p in frame.ring if bare(blocks[p].get("name")) != OBSIDIAN)
-    options = [(u, _approach(ex, start, apron[u])) for u in (1, 2, 0, 3)
-               if _standable(ex, apron[u]) and not cut.intersection((apron[u], _above(apron[u])))]
-    options = [(u, route) for u, route in options if route is not None and occupied.isdisjoint(route)]
+    goals = {apron[u]: u for u in (1, 2, 0, 3)
+             if _standable(ex, apron[u]) and not cut.intersection((apron[u], _above(apron[u])))}
+    if start[1] == frame.base[1]:
+        options = [(u, route) for p, u in goals.items() if (route := _approach(ex, start, p)) is not None
+                   and occupied.isdisjoint(route)]
+    else:
+        low, high = sorted((start[1], frame.base[1]))
+        options = [(goals[p], route) for p, route in dry_bank_routes(
+            ex, start, goals, min_y=low, max_y=high, max_steps=6, reserved=occupied | cut | fill,
+        )]
     for first, route in sorted(options, key=lambda pair: len(pair[1])):
         plan = plan_shaped_cast(ex, state, apron[first], front, missing, cut=cut, fill=fill) if cast else (None, 0)
         if plan is None:
@@ -216,11 +231,13 @@ def _dig(ex, state, cell, check):
     if bare(closed.get(cell, {}).get("name")) in AIR:
         return
     if (not _can_cut(closed.get(cell, {})) or not _reach(ex, st, cell, passable=AIR | PASSABLE_COVER)
-            or any(not _dry_full(block) and not is_placement_space(block) for block in closed.values())
+            or any(not _dry_full(block) and not _can_cut(block) for block in closed.values())
             or len(closed) != 7):
         raise Replan(f"挡流没确认：门位挖掘前未确认 {cell} 的视线或无重力块、流体和未知邻格")
     yield rec("dig", ex.dig(list(cell), collect=False, stop_on=_STOP), pos=list(cell),
               collect=False, purpose="portal_site")
+    if (name := bare(closed[cell].get("name"))) in _BIOME_CUT:
+        card_hit("C-1350", f"整平门位时清除地形方块 {name}")
     check()
     if bare(_fresh(ex, cell).get("name")) not in AIR:
         raise Replan(f"门位挖掘后未确认 {cell} 净空")
@@ -230,6 +247,8 @@ def prepare_worksite(ex, state, site):
     frame, front = site.frame, site.front
     health = state.st.get("health", 20)
     origin = _cell(_pos(state.st))
+    if frame.base[1] != origin[1]:
+        card_hit("C-1350", "沿已核验干燥台阶到高低一格的门位")
     yield from _walk(ex, state, site.route, "overworld", allow_steps=True)
     stand = site.apron[site.first]
 

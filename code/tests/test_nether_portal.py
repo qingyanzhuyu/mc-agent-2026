@@ -1,9 +1,9 @@
-"""C-1322: prepare a dry portal site when the natural shore cannot be used."""
+"""Dry portal recovery and bucket hauling when the natural shore cannot be used."""
 import unittest
 from math import dist, floor
 from unittest.mock import patch
 
-from mcagent.runtime import EnvBlocked, Replan
+from mcagent.runtime import Replan
 from mcagent.skills import nether_portal
 from mcagent.skills.nether import BuildAndEnterPortal
 from mcagent.skills.testing import drive
@@ -22,7 +22,31 @@ class PortalRecoveryTests(unittest.TestCase):
             memo_for(state).record_seen("lava_source", "lava", pos)
         return world, ex, state
 
-    def test_two_selection_misses_then_excavates_levels_casts_and_enters_near_pool(self):
+    def _cast_and_enter(self, world, ex, state, actions, *, scoops):
+        overworld = {}
+
+        def ignite(w, **kwargs):
+            result = _CampWorld.ignite(w, **kwargs)
+            overworld.update(w.blocks)
+            return result
+
+        def move(x=None, z=None, *, pos, **kwargs):
+            if world.blocks.get(tuple(map(floor, pos))) == "nether_portal":
+                return _arrive()(world, pos=pos)
+            return _move(world, x=x, z=z, pos=pos, **kwargs)
+
+        world.move_to = move
+        world.queue("interact", *([actions] * (30 + scoops)), ignite)
+        world.queue("advancements", {"advancements": [
+            {"id": "minecraft:story/enter_the_nether", "status": "completed"},
+        ]})
+        steps = drive(BuildAndEnterPortal(), ex, state, max_steps=2400)
+        self.assertEqual(steps[-1]["op"], "portal_landing")
+        self.assertTrue(steps[-1]["advancement_confirmed"])
+        world.assert_exhausted()
+        return overworld, steps
+
+    def test_first_attempt_excavates_levels_casts_and_enters_near_pool(self):
         sources = {(x, 63, 6) for x in range(-10, 13, 2)}
         stone = {(x, y, 0): "stone" for x in range(-4, 5) for y in range(64, 69)}
         gap = (0, 63, 1)
@@ -30,45 +54,11 @@ class PortalRecoveryTests(unittest.TestCase):
                                       extra={**stone, (0, 62, 1): "stone"}, sources=sources)
         del world.blocks[gap]
         memo = memo_for(state)
-        miss = EnvBlocked("未确认干燥净空且可进入的铸门位置", missing_predicate="safe_portal_site",
-                          searched_volume="fixture", wake_on="chunk_moved")
+        actions = _BucketActions(self, sources)
 
-        def miss_natural_site(executor, current, start, **mode):
-            if mode.get("ruins_only") or mode.get("pool_only"):
-                return nether_portal._cast_portal_frame_from_lava(executor, current, start, **mode)
-            raise miss
-
-        # No camp: the third attempt must build a source-backed site, not a camp portal.
+        # No camp: the first attempt must use the observed pool without requiring a back wall.
         with patch.object(memo, "get_camp", return_value=None):
-            with patch("mcagent.skills.nether_portal_recovery._cast_portal_frame_from_lava",
-                       side_effect=miss_natural_site) as select:
-                for _ in range(2):
-                    with self.assertRaisesRegex(EnvBlocked, "没找到平地") as blocked:
-                        drive(BuildAndEnterPortal(build_only=True), ex, state)
-                    self.assertEqual(blocked.exception.missing_predicate, "safe_portal_site")
-                self.assertEqual(sum(not (call.kwargs.get("ruins_only") or call.kwargs.get("pool_only"))
-                                     for call in select.call_args_list), 2)
-            self.assertTrue({"dig", "place", "interact"}.isdisjoint(ex.acts))
-            actions = _BucketActions(self, sources)
-            world.queue("advancements", {"advancements": [
-                {"id": "minecraft:story/enter_the_nether", "status": "completed"},
-            ]})
-
-            def move(x=None, z=None, *, pos, **kwargs):
-                if world.blocks.get(tuple(map(floor, pos))) == "nether_portal":
-                    return _arrive()(world, pos=pos)
-                return _move(world, x=x, z=z, pos=pos, **kwargs)
-
-            world.move_to = move
-            overworld = {}
-
-            def ignite(w, **kwargs):
-                result = _CampWorld.ignite(w, **kwargs)
-                overworld.update(w.blocks)
-                return result
-
-            world.queue("interact", *([actions] * 39), ignite)
-            steps = drive(BuildAndEnterPortal(), ex, state, max_steps=2400)
+            overworld, _ = self._cast_and_enter(world, ex, state, actions, scoops=9)
 
         frame = world.frame
         face = _face(frame)
@@ -82,15 +72,61 @@ class PortalRecoveryTests(unittest.TestCase):
         for direction in ((0, -1), (0, 1)):
             for x, y, z in _apron(frame, direction):
                 self.assertIn(overworld.get((x, y - 1, z)), {"stone", "cobblestone"})
-        self.assertEqual(steps[-1]["op"], "portal_landing")
-        self.assertTrue(steps[-1]["advancement_confirmed"])
         self.assertEqual(memo.active_portals(dimension="the_nether"), ((80, 50, -31),))
-        world.assert_exhausted()
+
+    def test_high_pool_arrival_builds_on_the_lower_dry_terrace(self):
+        start = (0, 64, -1)
+        bank = (16, 68, 0)
+        # The main pool is four blocks below the landing. A dry set of steps to
+        # the west reaches its rim; the east side has a broad lower terrace.
+        sources = {(9, 64, z) for z in range(-8, 8)}
+        terrace = {(x, 66, z): "stone" for x in range(12, 24) for z in range(-10, 10)}
+        rim = {(10, 64, z): "stone" for z in range(-9, 9)}
+        ledge = {(11, 65, z): "stone" for z in range(-9, 9)}
+        obstruction = {(12, 67, -2): "oak_log", (12, 67, -1): "leaf_litter"}
+        cuts = {(x, 67, 2): "clay" for x in range(13, 23)}
+        world, ex, state = self._world(items={"water_bucket": 1, "bucket": 1},
+                                      extra={**terrace, **rim, **ledge, **obstruction, **cuts,
+                                             (16, 67, 0): "stone"}, sources=sources)
+        world.blocks = {cell: name for cell, name in world.blocks.items()
+                        if cell in sources or cell[1] != 63 or cell == (0, 63, -1)}
+
+        # Isolate the gateway's arrival receipt from landmark navigation. The
+        # natural caster, terrain planner, bucket actions and entry all run.
+        def arrive_at_bank(executor, current, departure):
+            self.assertEqual(departure, start)
+            pos = [bank[0] + 0.5, bank[1], bank[2] + 0.5]
+            yield {"op": "move_to", "result": executor.move_to(pos=pos, rng=0)}
+            current.refresh_status(executor.client, max_age_s=0)
+            return bank
+
+        actions = _BucketActions(self, sources)
+
+        with patch("mcagent.skills.nether_portal_recovery.approach_lava_pool", side_effect=arrive_at_bank):
+            overworld, steps = self._cast_and_enter(world, ex, state, actions, scoops=10)
+
+        frame = world.frame
+        self.assertEqual(frame.base[1], bank[1] - 1)
+        self.assertTrue(any(s.get("from_cell") == list(bank) and s["pos"][1] == bank[1] - 1 for s in steps))
+        self.assertTrue(any(max(dist(frame.at(u, 0), pos) for u in (1, 2)) <= 8 for pos in sources))
+        dug = {tuple(call["pos"]) for op, call in world.calls if op == "dig"}
+        self.assertTrue(cuts.keys() & _face(frame) & dug)
+        self.assertEqual(overworld[12, 67, -2], "oak_log")
+        front = (0, -1) if frame.axis == "x" else (-1, 0)
+        self.assertTrue(_backing(frame, front).isdisjoint(overworld))
+        self.assertEqual(actions.poured, set(frame.ring))
+        self.assertEqual(actions.recovered, set(frame.ring))
 
     def test_unstable_shore_start_casts_at_camp_after_crafting_buckets_for_multi_load(self):
+        self._cast_at_camp_with_bucket_load(empty=0, expected=2)
+
+    def test_existing_two_bucket_set_crafts_two_more_and_hauls_three_lava_at_once(self):
+        self._cast_at_camp_with_bucket_load(empty=1, expected=3)
+
+    def _cast_at_camp_with_bucket_load(self, *, empty, expected):
         sources = {(x, 63, -12) for x in range(-11, 12, 2)}
         near_source = (1, 63, -3)
-        world, ex, state = self._world(items={"water_bucket": 1, "iron_ingot": 6}, extra={
+        world, ex, state = self._world(items={"water_bucket": 1, "bucket": empty, "iron_ingot": 6}, extra={
             (0, 63, -1): "stone_slab", (1, 64, -2): "crafting_table",
         }, sources={near_source, *sources})
         world.observed += ((1, 64, -2),)
@@ -122,10 +158,10 @@ class PortalRecoveryTests(unittest.TestCase):
         self.assertTrue(_backing(world.frame, _front(world, world.frame)).isdisjoint(world.blocks))
         self.assertEqual(actions.recovered, set(world.frame.ring))
         self.assertEqual(len(actions.fetched), 10)
-        self.assertIn(2, loads)
+        self.assertEqual(max(loads), expected)
         interactions = [tuple(call["pos"]) for op, call in world.calls if op == "interact"]
         self.assertTrue(any(a in sources and b in sources for a, b in zip(interactions, interactions[1:])))
-        self.assertEqual(state.count("bucket"), 2)
+        self.assertEqual(state.count("bucket"), expected)
         self.assertEqual(state.count("water_bucket"), 1)
         world.assert_exhausted()
 
