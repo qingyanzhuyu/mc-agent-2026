@@ -9,13 +9,17 @@ from ..cardhit import card_hit
 from ..client import ApiError
 from ..runtime import EnvBlocked, Replan
 from .base import Skill, rec
+from .camp_access import camp_chests, chest_in_opening_reach, observe_chest_geometry, withdraw_safe
+from .camp_plan import aggregate_container
 from .combat_control import world_stamp
 from .enchant import _ADJACENT, _craft_plan, _placement_sites, _place_checked, _site_state
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .field import _cell, _observed_block, _standable_cell, move_local, scan_blocks
 from .items import AIR, bare
 from .registry import register
-from .sightline import eye_pos, feet_pos, ray_clear_to_point
+from .sightline import STATION_EYE_REACH, eye_pos, eye_to_block_dist, feet_pos, ray_clear_to_point
+from .windows import is_storage_window, take_container_item, window_amount, window_view
+from .world_memo import memo_for
 
 
 _ADVANCEMENT = "minecraft:adventure/bullseye"
@@ -47,6 +51,65 @@ def _requirements(state, *, target):
     if target:
         req[_TARGET] = 1
     return req
+
+
+def _stored_targets(state, status, memo):
+    """Only consider recorded stock in chests within opening distance."""
+    dim = state.world_scope()[0]
+    camp = memo.get_camp(dimension=dim)
+    if not camp or not withdraw_safe(state, status):
+        return
+    try:
+        feet_pos(status)
+    except Replan:
+        return
+    chests = camp_chests(camp)
+    by_role = camp.get("chest_items") or {}
+    for role, cell in chests.items():
+        stock = by_role.get(role)
+        if stock is None and len(chests) == 1:
+            stock = camp.get("stored_items")
+        if stock and stock.get(_TARGET) and eye_to_block_dist(status, cell) <= STATION_EYE_REACH:
+            yield role if camp.get("chests") else None, cell
+
+
+def bullseye_target_ready(state, status, memo) -> bool:
+    if state.count(_TARGET):
+        return True
+    return (not _craft_plan(state, {_TARGET: 1}, _CRAFTABLE).missing
+            or next(_stored_targets(state, status, memo), None) is not None)
+
+
+def _withdraw_target(ex, state):
+    memo = memo_for(state)
+    scope = state.world_scope()
+    for role, cell in _stored_targets(state, state.st, memo):
+        st = _site_state(ex, state)
+        if state.world_scope() != scope or not withdraw_safe(state, st):
+            raise Replan("取标靶前站位或安全条件已变化")
+        if eye_to_block_dist(st, cell) > STATION_EYE_REACH:
+            continue
+        geometry = observe_chest_geometry(ex, cell)
+        if not (geometry and geometry.openable and chest_in_opening_reach(ex, st, cell)):
+            continue
+        target = {"pos": list(cell)}
+        view = yield from window_view(ex, target, retries=0)
+        current = _site_state(ex, state)
+        if (state.world_scope() != scope or _cell(current["pos"]) != _cell(st["pos"])
+                or not withdraw_safe(state, current)):
+            raise Replan("取标靶时站位或安全条件已变化")
+        if not is_storage_window(view, geometry.body):
+            continue
+        memo.update_camp_stored(aggregate_container(view), dimension=scope[0], role=role)
+        if not window_amount(view, "container", _TARGET):
+            continue
+        taken = yield from take_container_item(ex, state, target, "container", _TARGET, 1, view=view, view_retries=0)
+        if state.world_scope() != scope:
+            raise Replan("取出标靶时世界已变化")
+        memo.update_camp_stored(aggregate_container(taken["view"]), dimension=scope[0], role=role)
+        card_hit("C-812", "取出近身已观测营地箱内的标靶")
+        return True
+    return False
 
 
 def _face_center(feet, target):
@@ -274,6 +337,8 @@ class HitBullseye(Skill):
             raise Replan(reason)
         weapon = _weapon(state)
         plan = _craft_plan(state, _requirements(state, target=True), _CRAFTABLE)
+        if plan.missing and (yield from _withdraw_target(ex, state)):
+            plan = _craft_plan(state, _requirements(state, target=True), _CRAFTABLE)
         pos, route, place = _prepare_lane(ex, state, allow_place=not plan.missing)
         if not place:
             plan = _craft_plan(state, _requirements(state, target=False), _CRAFTABLE)

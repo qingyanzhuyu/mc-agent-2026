@@ -10,23 +10,29 @@ from ..skills.archaeology_sniffer import _sherd_count
 from ..skills.combat import DeflectSkeletonArrow, HuntMob, _allowed_vanilla_hostiles
 from ..skills.combat_scene import (
     MIN_COMBAT_HEALTH, SKELETONS, _aim, _hostile_pack_size, _hostiles_near, _hostiles_near_target, _live_hostile,
+    _open_retreat, gate_reason, has_open_field_kit,
 )
 from ..skills.enchant import _enchant_crafts, _enchant_input
 from ..skills.iron_lava import FillLavaBucket
-from ..skills.items import bare
+from ..skills.items import AIR, bare
 from ..skills.lodestone import AttuneLodestone
+from ..skills.mine_return import _ceiling_cells, is_in_known_mine
 from ..skills.night_shelter import safe_for_night_work
+from ..skills.observations import CachedTerrain
 from ..skills.ore_ledger import query_harvestable_memo_ores
-from ..skills.sightline import block_center, feet_pos
+from ..skills.pick_budget import iron_pick_count
+from ..skills.sightline import block_cell, block_center, feet_pos
 from ..skills.survival_camp import SleepInBed, _held_bed, _sleep_window, _wool_bed, dusk_bed_target
 from ..skills.survival_farm import (
     BreedAnimal, _ANIMAL_RADIUS, _FEEDS, _available_feed, _baby, _live_parent, breeding_flock_anchor, can_feed_species,
 )
 from ..skills.t2_overworld import (
-    TACTICAL_FISHING_RADIUS, CatchAquaticMob, _FISH_SPECIES, _can_craft_campfire, _can_craft_sticks,
+    TACTICAL_FISHING_RADIUS, CatchAquaticMob, SniperDuel, _FISH_SPECIES, _can_craft_campfire, _can_craft_sticks,
     _count_logs, _count_planks, _has_campfire,
 )
+from ..skills.target import HitBullseye, bullseye_target_ready
 from ..skills.t4_quick_exploits import CrafterChain
+from ..skills.voxel_cache import voxel_cache_for
 from .diamond_push import (
     HIVE_GOALS, IMMEDIATE_OPPORTUNITY_GOALS, NATURAL_OPPORTUNITY_GOALS, READY_SCORE_OPPORTUNITY_GOALS, _surface_blocked,
     hive_opportunity_reason, side_target_confirmed_reachable, tactical_fishing_opportunity_reason,
@@ -57,6 +63,65 @@ _BOTTLE_SOURCE_MOBS = frozenset({"pillager", "vindicator"})
 _BOTTLE_MOB_RADIUS = 32  # SweepOutpostCaptain's initial entity scan.
 _BOTTLE_MOB_MAX_AGE_S = 20
 _OUTPOST_RADIUS = 48
+_SNIPER_SIGHTING_MAX_AGE_S = 12.0
+_SNIPER_CLEARANCE = 13.0  # SniperDuel stops on any hostile within 12 blocks.
+_SNIPER_MIN_TARGET_DIST = 16.0  # Leave room to establish the firing stance before the skeleton closes in.
+_SNIPER_MAX_HEIGHT_GAP = 8.0
+
+
+def bullseye_opportunity_ready(state: State, status: Mapping[str, Any], memo: WorldResourceMemo) -> bool:
+    return (
+        not state.inventory_dirty
+        and bool(iron_pick_count(state))
+        and not HitBullseye.blocked(state)
+        and bullseye_target_ready(state, status, memo)
+    )
+
+
+def sniper_opportunity_ready(
+    goal: GoalSpec, state: State, status: Mapping[str, Any], memo: WorldResourceMemo,
+) -> bool:
+    if (state.inventory_dirty or not state.count("bow") or SniperDuel.blocked(state)
+            or state.world_scope()[0] != "overworld"
+            or state.safety_intent or state.active_escape_intent
+            or gate_reason(state, status)
+            or not safe_for_night_work(state, status, clear_dist=_SNIPER_CLEARANCE)):
+        return False
+    try:
+        origin = feet_pos(status)
+    except Replan:
+        return False
+    if state.is_in_sealed_shelter() or is_in_known_mine(state, origin, recorded_only=True):
+        return False
+
+    radius = goal.args_dict.get("radius", SniperDuel.params["radius"].default)
+    rows = memo.recent_objective_entities(state.world_scope(), max_age_s=_SNIPER_SIGHTING_MAX_AGE_S)
+    seen = False
+    for row in rows:
+        if not _live_hostile(row):
+            continue
+        dist = math.dist(origin, row["pos"])
+        if dist < _SNIPER_CLEARANCE:
+            return False
+        if (bare(row.get("name")) == "skeleton"
+                and _SNIPER_MIN_TARGET_DIST <= dist <= radius
+                and abs(row["pos"][1] - origin[1]) <= _SNIPER_MAX_HEIGHT_GAP
+                and math.hypot(row["pos"][0] - origin[0], row["pos"][2] - origin[2]) <= SniperDuel._max_range):
+            seen = True
+    if seen:
+        # Entity observations don't prove a projectile lane; SniperDuel verifies that live.
+        card_hit("C-812", "近场近期实见活骷髅且无近敌，放行狙击")
+        return True
+    if not (is_night_shelter_window(status) and has_open_field_kit(state)):
+        return False
+    cache = voxel_cache_for(state)
+    terrain = CachedTerrain(cache, "overworld")
+    if (all(bare(cache.peek_block(cell, dimension=terrain.dimension).get("name")) in AIR
+            for cell in _ceiling_cells(*block_cell(origin)))
+            and _open_retreat(terrain, status, origin) is not None):
+        card_hit("C-812", "夜间已观察到开阔站位和有承重的短退路，放行就地狙击扫描")
+        return True
+    return False
 
 
 def objective_opportunity_reason(goal: GoalSpec, status: Mapping[str, Any]) -> str:

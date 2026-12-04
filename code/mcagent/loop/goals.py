@@ -42,6 +42,7 @@ from ..skills.survival_food import cooked_food_count, inventory_food_restore, wo
 from ..skills.surface_return import is_underground
 from ..skills.t2_overworld import HarvestHoneyAndWax, TACTICAL_FISHING_RADIUS, fishing_bucket_ready
 from ..skills.t3_biomes import SpyglassObserve
+from ..skills.target import bullseye_target_ready
 from ..skills.wool_surface import WOOL_RADIUS, wool_hunt_blocker, wool_landmark_window, wool_opportunity
 from ..skills.world_memo import GoalEnvRank, WorldResourceMemo, memo_for
 from . import subgoals
@@ -55,7 +56,8 @@ from .diamond_push import (
 )
 from .goal_environment import goal_env_rank, goal_env_scope
 from .objective_opportunities import (
-    enchant_inputs_ready, has_ominous_bottle_source, immediate_opportunity_ready, nearby_hostile_observed,
+    bullseye_opportunity_ready, enchant_inputs_ready, has_ominous_bottle_source, immediate_opportunity_ready,
+    nearby_hostile_observed, sniper_opportunity_ready,
 )
 from .pick_restore import iron_pick_restore_needed, iron_pick_restore_spec
 from .starter_skills import (
@@ -849,14 +851,12 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T1",
         score=15,
         skill="hit_bullseye",
-        prereq_goals=("shoot_arrow",),
         done_advancements=("minecraft:adventure/bullseye",),
-        gather_when_blocked=True,
-        gather_fallbacks=(_ARROW_STOCK,),
         budget_s=300.0,
         max_fails_per_ep=2,
         stop_loss=True,
-        est_cost_s=135.0,
+        est_cost_s=75.0,
+        est_cost_without_items_s=220.0,
         stage="graduated",
         editable_files=("code/mcagent/skills/target.py", "code/tests/test_target.py"),
     ),
@@ -1159,7 +1159,6 @@ GOALS: tuple[GoalSpec, ...] = (
         tier="T2",
         score=30,
         skill="sniper_duel",
-        prereq_goals=("shoot_arrow",),
         done_advancements=("minecraft:adventure/sniper_duel",),
         budget_s=300.0,
         max_fails_per_ep=2,
@@ -2539,6 +2538,14 @@ def goal_opportunity_available(
                 if goal_landmarks_satisfied(goal, known, state=state):
                     card_hit("C-638", f"暂缓已有地标的 {goal.id}：等待当前护甲值 ≥6 和铁级镐")
                 return False
+    if goal.id == "bullseye":
+        if not bullseye_opportunity_ready(state, state.snapshot(), memo if memo is not None else memo_for(state)):
+            return False
+        if "minecraft:adventure/shoot_arrow" not in completed_advs:
+            card_hit("C-812", "铁阶与标靶射击物资齐备，未完成 shoot_arrow 也放行靶心")
+        return True
+    if goal.id == "sniper_duel":
+        return sniper_opportunity_ready(goal, state, state.snapshot(), memo if memo is not None else memo_for(state))
     if goal.id == "summon_iron_golem":
         if not golem_opportunity_ready(state, completed_advs, memo=memo):
             return False  # This opportunity never expands into a mining/smelting prerequisite.
@@ -2999,7 +3006,11 @@ def effective_goal_cost(
             return 28.0
     funded = state is not None and _craft_materials_ready(goal, state)
     estimate = goal.est_cost_s
-    if not funded and goal.est_cost_without_items_s is not None:
+    if goal.id == "bullseye":
+        if state is None or state.inventory_dirty or not bullseye_target_ready(state, state.snapshot(), memo_for(state)):
+            # A previous shot doesn't estimate the time to source missing materials.
+            return goal.est_cost_without_items_s or estimate
+    elif not funded and goal.est_cost_without_items_s is not None:
         estimate = goal.est_cost_without_items_s
     cost = max(1.0, estimate)
     using_estimate = True
@@ -3019,6 +3030,8 @@ def effective_goal_cost(
         # Fast historical shots don't estimate the time to restock.
         cost = max(cost, estimate)
         card_hit("C-760", "弩射尚未备妥，采用至少 150 秒的备料成本")
+    if goal.id == "bullseye" and using_estimate:
+        card_hit("C-812", "标靶可直接使用或合成，使用已备料成本")
     return min(cost, 15.0) if funded else cost
 
 
@@ -3473,7 +3486,7 @@ def survival_readiness_multiplier(
             if step_goal.id == "kill_a_mob" and not st.get("nearest_hostile") and state.count("string") < 2:
                 mult *= 0.15
 
-    # 工序或根目标缺线都要降权；下游狙击等不能跳过当前工序的采线成本。
+    # 工序或根目标缺线都要降权；下游目标不能跳过前置工序的采线成本。
     string_weight = string_goal_weight(step_goal.id, state, resolved_memo, is_day=resolved_day)
     if step_goal.id != root_goal.id:
         string_weight = min(string_weight, string_goal_weight(root_goal.id, state, resolved_memo, is_day=resolved_day))

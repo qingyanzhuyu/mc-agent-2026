@@ -3,9 +3,13 @@ import math
 import unittest
 from unittest.mock import patch
 
+from mcagent.loop.goals import GOAL_MAP, rank_actionable_goals
+from mcagent.planner.objective import collect_objective_candidates
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills.t2_overworld import SniperDuel
 from mcagent.skills.testing import drive
+from mcagent.skills.voxel_cache import voxel_cache_for
+from mcagent.skills.world_memo import memo_for
 from test_stage2_overworld import OverworldTestWorld, _flat_floor
 
 _ADV = "minecraft:adventure/sniper_duel"
@@ -40,6 +44,73 @@ class SniperWorld(OverworldTestWorld):
     def execute(self, skill, ex, state):
         with patch("mcagent.skills.t2_overworld.time.sleep", side_effect=self.advance_flight):
             return drive(skill, ex, state)
+
+
+class SniperOpportunityTests(unittest.TestCase):
+    @staticmethod
+    def offered(state):
+        menu, _ = collect_objective_candidates(state, focus_goals=("sniper_duel",))
+        return {candidate.goal_id for candidate in menu}
+
+    def test_recent_live_skeleton_opens_direct_step_without_shoot_arrow(self):
+        world = SniperWorld()
+        world.st["is_day"] = True
+        _, state = world.session()
+        memo = memo_for(state)
+        now = 10.0
+        with patch.object(memo, "_clock", side_effect=lambda: now):
+            for mob in (
+                {**world.target, "name": "stray"},
+                {**world.target, "health": 0},
+                {**world.target, "pos": [61, 64, 0.5]},
+            ):
+                memo.record_objective_entities(state.world_scope(), [mob])
+                self.assertEqual(self.offered(state), set())
+            memo.record_objective_entities(state.world_scope(), [world.target])
+            self.assertEqual(self.offered(state), {"sniper_duel"})
+            steps = rank_actionable_goals(state, (GOAL_MAP["sniper_duel"], GOAL_MAP["shoot_arrow"]))
+            sniper = next(step for step in steps if step.root_goal.id == "sniper_duel")
+            self.assertEqual(sniper.step_goal.id, sniper.root_goal.id)
+            state.set_status({**state.st, "nearest_hostile": {"name": "zombie", "dist": 5}})
+            self.assertEqual(self.offered(state), set())
+            state.set_status({**state.st, "nearest_hostile": None})
+            now += 13.0
+            self.assertEqual(self.offered(state), set())
+
+    def test_no_sniper_without_a_bow_or_enough_arrows(self):
+        for weapon, arrows in (("stick", 8), ("crossbow", 8), ("bow", 0), ("bow", 3)):
+            with self.subTest(weapon=weapon, arrows=arrows):
+                world = SniperWorld(weapon=weapon, arrows=arrows)
+                _, state = world.session()
+                memo_for(state).record_objective_entities(state.world_scope(), [world.target])
+                self.assertEqual(self.offered(state), set())
+                self.assertEqual(rank_actionable_goals(state, (GOAL_MAP["sniper_duel"],)), [])
+
+    def test_sighting_does_not_open_sniper_in_a_recorded_mine(self):
+        world = SniperWorld()
+        world.st["is_day"] = True
+        _, state = world.session()
+        memo = memo_for(state)
+        memo.record_objective_entities(state.world_scope(), [world.target])
+        self.assertEqual(self.offered(state), {"sniper_duel"})
+        memo.set_mine_shaft((-1, 65, 0), lowest_pos=(0, 64, 0), route=((-1, 65, 0), (0, 64, 0)))
+        self.assertEqual(self.offered(state), set())
+
+    def test_night_without_skeleton_requires_observed_open_ground(self):
+        world = SniperWorld()
+        world.st.update(is_day=False, time_of_day=14000, nearest_hostile=None)
+        world.items.update(iron_sword=1, shield=1)
+        _, state = world.session()
+        self.assertEqual(self.offered(state), set())
+        cache = voxel_cache_for(state)
+        dim = "overworld"
+        for cell in [(0, y, 0) for y in range(66, 85)] + [(x, y, 0) for x in range(3) for y in range(63, 66)]:
+            cache.get_block(world, cell, dimension=dim)
+        self.assertEqual(self.offered(state), {"sniper_duel"})
+        world.blocks[(0, 66, 0)] = "stone"
+        cache.invalidate((0, 66, 0), dimension=dim)
+        cache.get_block(world, (0, 66, 0), dimension=dim)
+        self.assertEqual(self.offered(state), set())
 
 
 class SniperDuelTests(unittest.TestCase):

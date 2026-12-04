@@ -758,7 +758,7 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
         ranked = rank_actionable_goals(state, ledger, completed_advs={"minecraft:story/smelt_iron"}, memo=memo)
         self.assertIn("ol_betsy", {step.root_goal.id for step in ranked})
 
-    def test_sniper_chain_waits_for_a_string_source_day_and_night(self):
+    def test_shoot_arrow_waits_for_a_string_source_day_and_night(self):
         for is_day in (True, False):
             with self.subTest(is_day=is_day):
                 state = self._empty_state()
@@ -766,24 +766,24 @@ class RankingTelemetryStopLossAndLlmHintTests(unittest.TestCase):
                 state.set_inventory({"items": [{"name": k, "count": v} for k, v in {
                     "stone_sword": 1, "stone_pickaxe": 1, "string": 1, "stick": 3, "arrow": 1, "cooked_beef": 6,
                 }.items()]})
-                side, shoot, sniper = (GOAL_MAP[gid] for gid in ("plant_seed", "shoot_arrow", "sniper_duel"))
-                ledger = (side, shoot, sniper)
+                side, shoot = (GOAL_MAP[gid] for gid in ("plant_seed", "shoot_arrow"))
+                ledger = (side, shoot)
                 memo = memo_for(state)
 
                 def ranked():
                     return rank_actionable_goals(state, ledger, memo=memo)
 
                 def candidate():
-                    menu, _ = collect_objective_candidates(state, ledger=ledger, focus_goals=(sniper.id,))
-                    return next((item for item in menu if item.goal_id == sniper.id), None)
+                    menu, _ = collect_objective_candidates(state, ledger=ledger, focus_goals=(shoot.id,))
+                    return next((item for item in menu if item.goal_id == shoot.id), None)
 
                 self.assertIsNone(candidate())
                 before = ranked()
-                self.assertTrue({shoot.id, sniper.id}.isdisjoint(step.root_goal.id for step in before))
+                self.assertNotIn(shoot.id, {step.root_goal.id for step in before})
                 self.assertEqual(before[0].root_goal.id, side.id)
                 memo.record_landmark("mineshaft", (7, 64, 0))
                 self.assertIsNotNone(candidate())
-                self.assertEqual((ranked()[0].root_goal.id, ranked()[0].step_goal.id), (sniper.id, shoot.id))
+                self.assertIn(shoot.id, {step.root_goal.id for step in ranked()})
 
     def test_night_betsy_needs_less_priority_without_a_local_mineshaft(self):
         state = self._empty_state()
