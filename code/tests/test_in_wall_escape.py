@@ -252,8 +252,55 @@ class InWallEscapeTests(unittest.TestCase):
         self.assertEqual(skill.verify_done(state), "")
         self.assertIsNone(Safety().check(state))
 
+    @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
+    def test_partial_retreat_slides_clear_or_cuts_from_resulting_stance(self):
+        for clears_on_second_step in (True, False):
+            with self.subTest(clears_on_second_step=clears_on_second_step):
+                world, ex, state = self.setup_tunnel()
+                world.st["pos"] = [1.5, 24, 0.5]
+                state.set_status(world.status())
+                world.hurt()
+                state.drain(world)
+                positions = iter((0.8, 0.5 if clears_on_second_step else 0.8))
+
+                def control(**keys):
+                    world.calls.append(("control", keys))
+                    world.st["pos"][0] = next(positions)
+                    return {"pos": world.st["pos"]}
+
+                with patch.object(world, "control", side_effect=control):
+                    skill = self.choose(state)
+                    steps = drive(skill, ex, state)
+                self.assertEqual([s["op"] for s in steps],
+                                 ["control", "control"] if clears_on_second_step else ["control", "control", "dig"])
+                first, second = (keys for op, keys in world.calls if op == "control")
+                self.assertAlmostEqual(first["yaw"], second["yaw"])
+                self.assertTrue(second["sneak"])
+                self.assertLess(second["ms"], first["ms"])
+                if not clears_on_second_step:
+                    self.assertEqual(steps[-1]["pos"], [1, 25, 0])
+                self.assertIsNone(Safety().check(state))
+
+    @patch("mcagent.runtime._IN_WALL_QUIET_S", 0)
+    def test_partial_retreat_does_not_continue_into_new_fluid(self):
+        world, ex, state = self.setup_tunnel()
+        world.hurt()
+        state.drain(world)
+        skill = self.choose(state)
+
+        def control(**keys):
+            world.st["pos"][0] = 0.8
+            world.blocks[0, 24, 0] = "lava"
+            return {"pos": world.st["pos"]}
+
+        with patch.object(world, "control", side_effect=control) as move:
+            with self.assertRaisesRegex(Replan, "窒息未解除"):
+                drive(skill, ex, state)
+        self.assertEqual(move.call_count, 1)
+        self.assertEqual(ex.acts, ["control"])
+
     def test_missing_support_and_fake_control_receipt_keep_normal_mining_blocked(self):
-        for safe_floor, expected_ops in ((False, []), (True, ["control"])):
+        for safe_floor, expected_ops in ((False, []), (True, ["control", "control"])):
             with self.subTest(safe_floor=safe_floor):
                 world, ex, state = self.setup_tunnel(safe_floor=safe_floor, lands=False, obstruction="bedrock")
                 world.hurt()

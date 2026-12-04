@@ -5,14 +5,16 @@ from math import cos, dist, sin
 from time import monotonic, sleep
 
 from ..cardhit import card_hit
+from ..client import _is_falling_block
 from ..runtime import Replan
 from .base import failure, rec
-from .camp_plan import empty_slot_count
+from .camp_plan import empty_slot_count, is_protected_cell
 from .combat_control import check_preempted
 from .field import _has_silk_touch, _slot_item, equip_item
 from .food_forage import collect_visible_drops
 from .items import AIR, bare
-from .mining_terrain import mining_block, section_mining_blocks
+from .mine_exit_steps import _falling_in_column
+from .mining_terrain import mining_block, mining_blocks, section_mining_blocks
 from .nav import overlaps_player_aabb
 from .nether_site import (
     FLUID, _above, _approach, _cell, _dimension, _flag, _ground, _grounded_status, _neighbors,
@@ -30,6 +32,9 @@ _WET = FLUID | {"flowing_water", "flowing_lava"}
 _REACH = 3.75
 _RESERVE = 16
 _ROLLS = 30
+_FALL_CLEARABLE = frozenset({"gravel", "sand", "red_sand"})
+_FALL_DELAYS = (0.15, 0.2, 0.25, 0.4)
+_FALL_CUT_LIMIT = 3
 
 
 def has_ignition_material(state):
@@ -76,30 +81,31 @@ def _safe_pose(ex, state, before, result=None):
 
 
 def gravel_face(ex, status, pos):
+    return _gravity_face(ex, status, pos, {"gravel"}) is not None
+
+
+def _gravity_face(ex, status, pos, materials):
     """Side/bottom of a stack is work, not footing; check the six flood faces."""
     if (_cell(_pos(status))[::2] == pos[::2]
             or eye_to_block_dist(status, pos) > _REACH):
-        return False
+        return None
     faces = (*_neighbors(pos), _ground(pos), _above(pos))
     evidence = section_mining_blocks(ex, (pos, *faces), force=True)
     target = mining_block(ex, pos, force=True, snapshot=evidence)
-    if bare(target.get("name")) != "gravel" or target.get("diggable") is False:
-        return False
+    if bare(target.get("name")) not in materials or target.get("diggable") is False:
+        return None
+    names = []
     for cell in faces:
         block = mining_block(ex, cell, force=True, snapshot=evidence)
         if not (name := bare(block.get("name"))) or name in _WET or _flag(block, "waterlogged"):
-            return False
-    return can_reach_block(ex, status, pos, reach=_REACH, reject_waterlogged=True, cache=evidence)
+            return None
+        names.append(name)
+    if not can_reach_block(ex, status, pos, reach=_REACH, reject_waterlogged=True, cache=evidence):
+        return None
+    return names[-2], names[-1]
 
 
-def dig_gravel(ex, state, status, pos, *, purpose, collect=True):
-    """Return whether the server confirmed a break; the caller checks actual drops."""
-    # Recheck both pose and terrain after any equipment step.
-    if not (yield from _prepare_hand(ex, state)):
-        return False
-    current = _safe_pose(ex, state, status)
-    if _cell(_pos(current)) != _cell(_pos(status)) or not gravel_face(ex, current, pos):
-        return False
+def _dig_gravity(ex, state, status, pos, *, purpose, collect):
     try:
         with track_local_mutation(ex, state, pos, dimension=_dimension(status)):
             # §4.2: hand means KEEP the observed main hand, never auto-equip a Silk Touch shovel.
@@ -110,11 +116,86 @@ def dig_gravel(ex, state, status, pos, *, purpose, collect=True):
             raise
         yield rec("dig", pos=list(pos), purpose=purpose, error_code=code, error=extra)
         _safe_pose(ex, state, status)
-        return False
+        return None
     yield rec("dig", result, pos=list(pos), purpose=purpose)
     _safe_pose(ex, state, status, result)
+    return result
+
+
+def _settled_gravity(ex, state, status, column, *, must_wait, epoch):
+    previous = None
+    for delay in (0, *_FALL_DELAYS):
+        if delay:
+            sleep(delay)
+        check_preempted(ex, state, epoch)
+        current = _safe_pose(ex, state, status)
+        if _cell(_pos(current)) != _cell(_pos(status)):
+            break
+        falling = _falling_in_column(ex, column[0])
+        blocks = mining_blocks(ex, column, state=state, force=True)
+        names = tuple(bare(blocks.get(cell, {}).get("name")) for cell in column)
+        gravity = tuple(map(_is_falling_block, names))
+        if must_wait or falling or any(gravity):
+            if not must_wait:
+                card_hit("C-1225", "砾石挖后发现坠落实体或落块回填，原地等落稳")
+            must_wait = True
+        if (not all(names) or falling
+                or any(lo in AIR and hi for hi, lo in zip(gravity, names[1:]))):
+            previous = None
+            continue
+        if not must_wait or names == previous:
+            return current, names
+        previous = names
+    raise Replan("砾石列未确认落稳，停止矿道推进")
+
+
+def _clear_gravel_fall(ex, state, status, pos, face, excluded, epoch):
+    below, above = face
+    # If the original cut was at head height, debris may settle in the open foot cell.
+    column = (_above(pos), pos, _ground(pos)) if below in AIR else (_above(pos), pos)
+    must_wait = _is_falling_block(above)
+    if must_wait:
+        card_hit("C-1225", "顺采砾石切开承重格后，等上方重力方块落稳")
+    for cuts in range(_FALL_CUT_LIMIT + 1):
+        current, names = _settled_gravity(ex, state, status, column, must_wait=must_wait, epoch=epoch)
+        target = next((cell for cell, name in zip(column, names) if _is_falling_block(name)), None)
+        if target is None and all(name in AIR for name in names[1:]):
+            return
+        py = _cell(_pos(current))[1]
+        if (target is None or cuts == _FALL_CUT_LIMIT or target in excluded or is_protected_cell(target)
+                or overlaps_player_aabb(_pos(current), (pos[0], py, pos[2]))
+                or _gravity_face(ex, current, target, _FALL_CLEARABLE) is None):
+            raise Replan("砾石列已落稳但无法从安全侧面清除，停止矿道推进")
+        check_preempted(ex, state, epoch)
+        card_hit("C-1225", "从原安全站位补挖已落稳的砂砾，清完前不进落块列")
+        result = yield from _dig_gravity(ex, state, status, target, purpose="gravel_settle", collect=False)
+        if result is None or bare(result.get("dug")) not in _FALL_CLEARABLE or result.get("warning"):
+            raise Replan("落稳砂砾补挖未确认，停止矿道推进")
+        must_wait = True
+
+
+def dig_gravel(ex, state, status, pos, *, purpose, collect=True, excluded=()):
+    """Return whether the server confirmed a break; the caller checks actual drops."""
+    # Recheck both pose and terrain after any equipment step.
+    if not (yield from _prepare_hand(ex, state)):
+        return False
+    current = _safe_pose(ex, state, status)
+    if (_cell(_pos(current)) != _cell(_pos(status))
+            or (face := _gravity_face(ex, current, pos, {"gravel"})) is None):
+        return False
+    epoch = ex._preempt_epoch
+    if not collect and _is_falling_block(face[1]) and overlaps_player_aabb(
+            _pos(current), (pos[0], _cell(_pos(current))[1], pos[2])):
+        card_hit("C-1225", "站位碰撞箱触及落块列，不挖承重砾石")
+        return False
+    result = yield from _dig_gravity(ex, state, status, pos, purpose=purpose, collect=collect)
+    if result is None:
+        return False
+    confirmed = bare(result.get("dug")) == "gravel" and not result.get("warning")
+    if confirmed and not collect:  # On-route pickup is a separate, guarded movement.
+        yield from _clear_gravel_fall(ex, state, status, pos, face, excluded, epoch)
     _fresh_inventory(ex, state)
-    return bare(result.get("dug")) == "gravel" and not result.get("warning")
+    return confirmed
 
 
 def _recycle_site(ex, status, cell):
@@ -255,7 +336,7 @@ class GravelSweep:
             self._remaining -= 1
             before = state.count("gravel"), state.count("flint")
             purpose = "obsidian_gravel" if self._for_obsidian else "mining_gravel"
-            if (yield from dig_gravel(ex, state, status, pos, purpose=purpose, collect=False)):
+            if (yield from dig_gravel(ex, state, status, pos, purpose=purpose, collect=False, excluded=excluded)):
                 if (state.count("gravel"), state.count("flint")) == before:
                     yield from _pick_up_on_route(ex, state, status, before)
                 if (state.count("gravel"), state.count("flint")) != before:

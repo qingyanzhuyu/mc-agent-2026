@@ -297,6 +297,7 @@ class LavaObsidianInPlaceTests(unittest.TestCase):
 
     def test_cast_trip_collects_flint_and_crafts_ignition_without_a_detour(self):
         world = self.cast_world(2, {"bucket": 1, "water_bucket": 1, "iron_ingot": 1}, gravel=(0, -50, 1))
+        world.queue("get_entities", {"entities": []})  # No falling block in the cut column.
         ex, state = world.session()
         drive(MineObsidian(), ex, state)
         self.assertEqual(ex.acts[:2], ["dig", "craft"])

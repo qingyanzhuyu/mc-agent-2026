@@ -2292,7 +2292,8 @@ class PortalTests(unittest.TestCase):
 
                     world.queue("dig", _gravel_drop(None, expected_pos=near))
                     world.queue("equip", _equip, _equip)
-                    world.queue("get_entities", {"entities": [{"id": 1, "name": "item", "item": "gravelx1", "pos": drop}]})
+                    world.queue("get_entities", {"entities": []},
+                                {"entities": [{"id": 1, "name": "item", "item": "gravelx1", "pos": drop}]})
                     world.queue("move_to", pick_up, pick_up, pick_up, pick_up)
                 world.queue("dig", dig_diamond)
                 ex, state = world.session()

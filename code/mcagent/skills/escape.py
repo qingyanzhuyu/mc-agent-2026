@@ -6732,6 +6732,20 @@ def _wall_retreat(ex: "Executor", pos: tuple[float, float, float], target: Cell,
                 yaw=math.atan2(-dx, -dz), ms=700 if height == 0 else (375 if height == 1 else 200))
 
 
+def _wall_slide_on_tread(pos: tuple[float, float, float], source: Cell, target: Cell,
+                         keys: dict, body: Sequence[Cell], blocks: dict[Cell, dict]) -> dict | None:
+    """The center reached the tread, but the trailing shoulder still overlaps the old column."""
+    x, y, z = pos
+    yaw = keys["yaw"]
+    end = (x - 0.35 * math.sin(yaw), y, z - 0.35 * math.cos(yaw))
+    if (_wall_name(blocks[target[0], target[1] - 1, target[2]]) not in _WALL_FLOORS
+            or any(col not in (source[::2], target[::2]) for col in _wall_columns(pos, end))
+            or any(_wall_name(blocks[cell]) not in _COVERED_AIR and cell[::2] != source[::2]
+                   for cell in body)):
+        return None
+    return dict(forward=True, sneak=True, jump=False, yaw=yaw, ms=200)
+
+
 def _wall_cut(ex: "Executor", state: "State", st: dict, pos: tuple[float, float, float],
               footings: Sequence[Cell], body: Sequence[Cell], blocks: dict[Cell, dict],
               names: Mapping[Cell, str]) -> Cell | None:
@@ -6801,6 +6815,7 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
     sx, sy, sz = block_cell(pos)
 
     def wall_evidence() -> dict[Cell, str]:
+        sx, sy, sz = block_cell(pos)
         # Include the short retreat's runout and every possible blocker neighbor.
         return section_names(
             ex.client, ((sx + dx, sy + h, sz + dz) for dx in range(-2, 3) for dz in range(-2, 3)
@@ -6829,6 +6844,7 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
                 and review_in_wall_retry(ex.client, state, hit) is False)
 
     footings = state.recent_dry_footings()
+    retreated = False
     if nav_control.available(ex):
         # Prefer the most recent other tread. Without usable history, try newly
         # observed same-level or one-block-down exits, never an exploratory jump.
@@ -6847,11 +6863,54 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
             else:
                 reason = "in_wall_side_step"
                 card_hit("C-202", "窒息短步走实测安全侧格")
-            yield from _control_step(ex, **keys, record_extra={
-                "reason": reason, "hurt_seq": current.seq, "first_hurt_seq": current.first_seq,
-                "start_pos": pos, "target": target,
-            })
-            return _confirm_wall_clear(ex, state, current)
+            source = (sx, sy, sz)
+            for pulse in range(2):
+                ok, _ = yield from _control_step(ex, **keys, record_extra={
+                    "reason": reason if pulse == 0 else "in_wall_slide",
+                    "hurt_seq": current.seq, "first_hurt_seq": current.first_seq,
+                    "start_pos": pos, "target": target,
+                })
+                retreated = True
+                if _confirm_wall_clear(ex, state, current):
+                    return True
+
+                # The receipt may report motion without AABB clearance. Both
+                # continuation and cutting must use the resulting stance.
+                st = _refresh_status(ex, state)
+                current = state.get_in_wall()
+                pos = _wall_stance(st)
+                if (current is None or current.episode != hit.episode or pos is None
+                        or st.get("on_ground") is not True):
+                    return False
+                hit = current
+                names = wall_evidence()
+                body, blocks = _wall_observe(ex, pos, names)
+                if not _wall_supported(pos, blocks) or any(
+                    not (name := _wall_name(blocks[cell])) or name in _WALL_UNSAFE for cell in body
+                ):
+                    return False
+                if all(_wall_name(blocks[cell]) in _COVERED_AIR for cell in body):
+                    return False  # A new hurt may have invalidated confirmation, not the geometry.
+                if pulse or not ok:
+                    break
+
+                cell = block_cell(pos)
+                if cell == target:
+                    keys = _wall_slide_on_tread(pos, source, target, keys, body, blocks)
+                elif cell == source:
+                    keys = _wall_retreat(ex, pos, target, blocks, names)
+                    if keys is not None and source[1] == target[1]:
+                        keys["ms"] = 250
+                else:
+                    keys = None
+                if keys is None:
+                    break
+                current, latest = recheck()
+                if current is None or (not keys["sneak"] and (latest.get("speed") or 0) > 0.8):
+                    return False
+                state.note_in_wall_attempt(current)
+                card_hit("C-1225", "首段短退后仍与墙重叠，沿实测退路补一段短控")
+            break
     target = _wall_cut(ex, state, st, pos, footings, body, blocks, names)
     if target is None:
         return (state.in_wall_health_quiet(_WALL_STALE_QUIET_S)
@@ -6861,6 +6920,8 @@ def _escape_in_wall(ex: "Executor", state: "State") -> Generator[dict, None, boo
             or not state.claim_in_wall_cut(current)):
         return False
     state.note_in_wall_attempt(current)
+    if retreated:
+        card_hit("C-1225", "短退未解除窒息，从最新落脚点补挖已核验的占墙格")
     card_hit("C-195", "没有安全退路，原地仅挖一格已实证的非承重阻塞")
     card_hit("C-202", "无安全退路，仅执行一次原地窒息清障")
     yield from _exec_step(

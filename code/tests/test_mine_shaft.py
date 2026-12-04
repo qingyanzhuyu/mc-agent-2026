@@ -10,6 +10,7 @@ from mcagent.client import ApiError
 from mcagent.runtime import Replan
 from mcagent.skills import mine_shaft
 from mcagent.skills.base import failure
+from mcagent.skills.gravel import GravelSweep
 from mcagent.skills.mine_shaft import BranchProgress, branch_mine_level, horizontal_step
 from mcagent.skills.mining import MineStepUnsafe
 from mcagent.skills.scripted_world import ScriptedWorld
@@ -443,6 +444,64 @@ class SavedShaftEntryTests(unittest.TestCase):
                 drive(mine_shaft.navigate_to_shaft(ex, state, target_y=self.route[-1][1]), ex)
         self.assertEqual(ex.acts, ["dig"])
         self.assertEqual(block_cell(world.st["pos"]), self.route[0])
+
+
+class GravelSweepTests(unittest.TestCase):
+    class FallingRoof(GridWorld):
+        target = (1, 64, 0)
+        roof = (1, 65, 0)
+
+        def __init__(self, material):
+            super().__init__(blocks={(0, 63, 0): "stone", (1, 63, 0): "stone",
+                                     self.target: "gravel", self.roof: material})
+            self.st["dimension"] = "overworld"
+            self.falling = None
+
+        def find_blocks(self, **kwargs):
+            return {"blocks": [{"name": "gravel", "pos": self.target}]}
+
+        def get_entities(self, radius, types=None):
+            if types == ["falling_block"]:
+                return {"entities": [{"name": "falling_block", "pos": [1.5, 64.8, 0.5]}] if self.falling else []}
+            return {"entities": [{"id": 1, "name": "item", "item": "gravel", "pos": [1.5, 64, 0.5]}]}
+
+        def dig(self, pos, *args, **kwargs):
+            result = super().dig(pos, *args, **kwargs)
+            if tuple(pos) == self.target and self.roof in self.blocks:
+                self.falling = self.blocks.pop(self.roof)
+            return result
+
+        def settle(self, _seconds):
+            if self.falling:
+                self.blocks[self.target], self.falling = self.falling, None
+
+        def move_to(self, *args, pos=None, **kwargs):
+            if block_cell(pos) == self.target:
+                if self.falling or self.target in self.blocks:
+                    raise AssertionError("pickup entered the column before it settled and was cleared")
+                self.items["gravel"] = 1
+            return super().move_to(*args, pos=pos, **kwargs)
+
+    def test_clears_refilled_gravel_or_sand_before_pickup(self):
+        for material in ("gravel", "sand"):
+            with self.subTest(material=material):
+                world = self.FallingRoof(material)
+                ex, state = world.session()
+                with patch("mcagent.skills.gravel.sleep", side_effect=world.settle):
+                    steps = drive(GravelSweep().collect(ex, state, state.st), ex)
+                self.assertEqual([step["op"] for step in steps], ["dig", "dig", "move_to", "move_to"])
+                self.assertEqual([tuple(step["pos"]) for step in steps[:2]], [world.target] * 2)
+                self.assertEqual(state.count("gravel"), 1)
+                self.assertEqual(block_cell(state.pos), (0, 64, 0))
+
+    def test_does_not_enter_column_while_roof_keeps_falling(self):
+        world = self.FallingRoof("sand")
+        ex, state = world.session()
+        with patch("mcagent.skills.gravel.sleep"):
+            with self.assertRaisesRegex(Replan, "落稳"):
+                drive(GravelSweep().collect(ex, state, state.st), ex)
+        self.assertEqual(ex.acts, ["dig"])
+        self.assertEqual(block_cell(state.pos), (0, 64, 0))
 
 
 class MineShaftTests(unittest.TestCase):
