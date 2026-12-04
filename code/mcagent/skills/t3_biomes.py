@@ -10,7 +10,10 @@ from ..cardhit import card_hit
 from ..runtime import EnvBlocked, Executor, Replan, State, has_equipped_armor
 from .allay_approach import ALLAY_RADIUS, allay_approach_blocked, approach_allay_outpost
 from .base import Param, Skill, rec
-from .buried_landmark import BuriedTravel, filter_buried_hits
+from .buried_landmark import (
+    GEODE_MAX_DESCENT, PASSIVE_GEODE_MIN_HP, BuriedTravel,
+    blocked_access, buried_access_retry_remaining, buried_work_ready, filter_buried_hits,
+)
 from .camp_plan import empty_slot_count
 from .declutter import drop_junk_in_place
 from .deep_dark import KILL_GOAL, entry_block as deep_dark_entry_block, underground_catalyst_ready, underground_trip
@@ -25,7 +28,7 @@ from .observations import refresh_inventory
 from .reach_check import _protected, move_or_fallback
 from .recipes import RECIPES, craft_item_verified, craft_recipe, crafting_table_unavailable
 from .registry import register
-from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, block_cell,
+from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, Cell, block_cell,
                         block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
 from .surface_return import is_underground
 from .t2_overworld import _find_level_retreat
@@ -80,9 +83,10 @@ _ALLAY_PREF = ("cobblestone", "dirt", "oak_planks", "stick", "apple", "cookie")
 _NON_KILLABLE = frozenset({"player", "item", "experience_orb", "boat", "chest_boat", "minecart", "armor_stand", "allay", "villager", "iron_golem", "wolf", "cat", "axolotl"})
 _GEODE = "amethyst_geode"
 _CLUSTER = "amethyst_cluster"
-_CLUSTER_RADIUS = 24
-_GEODE_PREP_MAX_Y = 40
-_GEODE_PREP_RADIUS = 64
+_CLUSTER_RADIUS = 16
+_CLUSTER_MAX_DY = 6
+_GEODE_PREP_MAX_Y = 62
+_GEODE_PREP_MAX_PATH = 40
 
 def _gate(state: State, ok: bool, msg: str) -> str:
     if not state.ready:
@@ -110,23 +114,16 @@ def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: s
         return _req_ents(ex, state, types, radius, msg, pred)
 def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: str, pred: str,
                           landmark: str, skill: str = "", *, allow_excavate: bool = False) -> Generator[dict, None, list[dict]]:
-    geode = allow_excavate and landmark == _GEODE and types == _CLUSTER
     buried_kind = landmark if allow_excavate else None
 
     def nearby() -> list[dict]:
-        hits = _req_blks(ex, state, types, radius, msg, pred, skill=skill, buried_kind=buried_kind)
-        if not geode:
-            return hits
-        harvestable = [hit for hit in hits if _cluster_candidate(state, block_cell(hit["pos"]))]
-        if not harvestable:
-            raise _env_blocked(msg, pred, f"半径 {radius} 格内可采的成熟簇")
-        return harvestable
+        return _req_blks(ex, state, types, radius, msg, pred, skill=skill, buried_kind=buried_kind)
 
     try:
         return nearby()
     except EnvBlocked:
         if not (yield from goto_known_landmark_or_biome(
-            ex, state, landmark, allow_excavate=allow_excavate, min_dist=0.0 if geode else 8.0,
+            ex, state, landmark, allow_excavate=allow_excavate,
         )):
             raise
         return nearby()
@@ -163,33 +160,82 @@ def _cluster_candidate(state: State, cell: tuple[int, int, int]) -> bool:
             and not _protected(state, cell))
 
 
-def _has_geode_opportunity(
-    state: State, *, memo: WorldResourceMemo | None = None, anchor_radius: int | None = None,
-) -> bool:
-    if normalized_skill_dim(state) != "overworld" or not (pos := state.st.get("pos")):
-        return False
-    memo = memo_for(state) if memo is None else memo
-    x, _, z = block_cell(pos)
-    if any(
-        (anchor_radius is None or (ax - x) ** 2 + (az - z) ** 2 <= anchor_radius ** 2)
-        and not memo.is_blocked((ax, ay, az), dimension="overworld", category="landmark")
-        for ax, ay, az in memo.landmarks(_GEODE, dimension="overworld")
-    ):
-        return True
-    return any(_cluster_candidate(state, cell) for cell in voxel_cache_for(state).observed_positions(
+def _near_cluster_candidate(state: State, cell: Cell) -> bool:
+    return abs(cell[1] - state.pos[1]) <= _CLUSTER_MAX_DY and _cluster_candidate(state, cell)
+
+
+def _geode_route(state: State, memo: WorldResourceMemo) -> tuple[Cell | None, float | None]:
+    st = state.st
+    x, y, z = block_cell(st["pos"])
+    target, nearest, retry = None, math.inf, None
+    for cell in memo.landmarks(_GEODE, dimension="overworld"):
+        ax, ay, az = cell
+        dy = abs(ay - y)
+        if dy > GEODE_MAX_DESCENT or abs(ax - x) + dy + abs(az - z) > _GEODE_PREP_MAX_PATH:
+            card_hit("C-947", "跳过高差超过 24 格或阶梯路程估计超过 40 格的晶洞锚点")
+            continue
+        remaining = buried_access_retry_remaining(state, "overworld", _GEODE, cell)
+        if remaining > 0:
+            retry = remaining if retry is None else min(retry, remaining)
+            continue
+        if not memo.is_blocked(cell, dimension="overworld", category="landmark"):
+            dist = eye_to_block_dist(st, cell)
+            if dist < nearest:
+                target, nearest = cell, dist
+    return target, retry
+
+
+def _geode_prep_blocked(state: State, memo: WorldResourceMemo | None = None) -> str:
+    st = state.st
+    if (normalized_skill_dim(state) != "overworld" or not (pos := st.get("pos"))
+            or pos[1] >= _GEODE_PREP_MAX_Y or not _geode_pick(state)):
+        return "需要在主世界低于 Y=62 的作业区持无精准采集的石级或更好的镐"
+    if not buried_work_ready(state, st, min_hp=PASSIVE_GEODE_MIN_HP):
+        card_hit("C-947", "晶洞备料前拦截不安全站位、血量或敌情")
+        return "晶洞备料站位、血量或敌情不安全"
+    if any(_near_cluster_candidate(state, cell) for cell in voxel_cache_for(state).observed_positions(
         {_CLUSTER}, dimension="overworld", origin=pos, radius=_CLUSTER_RADIUS, after=monotonic() - 15.0,
-    ))
+    )):
+        return ""
+    target, retry = _geode_route(state, memo_for(state) if memo is None else memo)
+    if target is not None:
+        return ""
+    if retry is not None:
+        card_hit("C-947", "派发前拦截仍在入口退避期的晶洞")
+        return "晶洞入口仍在冷却"
+    return "附近没有可短程尝试的晶洞或成熟紫水晶簇"
+
+
+def _scan_spyglass_clusters(ex: Executor, state: State) -> list[Cell]:
+    hits = _ready(scan_blocks(ex, state, _CLUSTER, radius=_CLUSTER_RADIUS, limit=8,
+                              skill_name="spyglass_observe"))["blocks"]
+    return sorted(
+        (cell for hit in hits if _near_cluster_candidate(state, cell := block_cell(hit["pos"]))),
+        key=lambda cell: eye_to_block_dist(state.st, cell),
+    )
 
 
 def _gather_spyglass_shard(ex: Executor, state: State) -> Generator[dict, None, None]:
-    travel = BuriedTravel(ex, state, _GEODE, state.st)
-    clusters = yield from _req_blks_or_landmark(
-        ex, state, _CLUSTER, _CLUSTER_RADIUS, "附近未发现成熟紫水晶簇",
-        f"visible_block:{_CLUSTER}", _GEODE, "spyglass_observe", allow_excavate=True,
-    )
-    st = state.refresh_status(ex.client, max_age_s=0)
+    start = state.st
+    cells = _scan_spyglass_clusters(ex, state)
+    st = state.st
+    travel = BuriedTravel(ex, state, _GEODE, start, min_hp=PASSIVE_GEODE_MIN_HP, check_now=False)
+    travel.check(st)
+    near = bool(cells)
+    if not near:
+        anchor, retry = _geode_route(state, memo_for(state))
+        if anchor is None:
+            if retry is not None:
+                raise blocked_access(_GEODE, "晶洞入口仍在冷却", route_failed=False, delay=retry)
+            raise _env_blocked("附近未发现成熟紫水晶簇", f"visible_block:{_CLUSTER}", "附近同层 16 格")
+        yield from goto_known_landmark_or_biome(
+            ex, state, _GEODE, only_anchor=anchor, allow_excavate=True, min_dist=0.0,
+        )
+        cells = _scan_spyglass_clusters(ex, state)
+        st = state.st
+        if not cells:
+            raise _env_blocked("附近未发现成熟紫水晶簇", f"visible_block:{_CLUSTER}", "晶洞入口附近 16 格")
     travel.require_dry_entry(travel.check(st))
-    cells = sorted((block_cell(hit["pos"]) for hit in clusters), key=lambda cell: eye_to_block_dist(st, cell))
 
     def reachable(cell) -> bool:
         return _cluster_candidate(state, cell) and can_reach_block(
@@ -197,6 +243,8 @@ def _gather_spyglass_shard(ex: Executor, state: State) -> Generator[dict, None, 
         )
 
     cell = next((cell for cell in cells if reachable(cell)), None)
+    if cell is not None and near:
+        card_hit("C-947", "原站位可达成熟紫水晶簇，跳过晶洞导航")
     if cell is None:
         for cell in cells:
             stands = _block_approach_cells(ex, cell, reach=DIG_EYE_REACH, section_hit="区块段筛选紫水晶簇接近站位")
@@ -720,16 +768,17 @@ class SpyglassObserve(_BiomeSkill):
     def preparation_opportunity(state: State, memo: WorldResourceMemo | None = None) -> bool:
         if state.count("spyglass") or state.count("amethyst_shard"):
             return True
-        return bool((pos := state.st.get("pos")) and pos[1] < _GEODE_PREP_MAX_Y and _geode_pick(state)
-                    and _has_geode_opportunity(state, memo=memo, anchor_radius=_GEODE_PREP_RADIUS))
+        return not (_gate(state, True, "") or _geode_prep_blocked(state, memo))
 
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _gate(
-            state, bool(state.count("spyglass") or _can_craft_spyglass(state)
-                        or (state.count("copper_ingot") >= 2 and _geode_pick(state) and _has_geode_opportunity(state))),
-            "背包缺少望远镜；需 2 铜锭和 1 紫水晶碎片，或持石级镐在主世界找到晶洞",
-        )
+        if reason := _gate(state, state.count("spyglass") > 0 or state.count("copper_ingot") >= 2,
+                           "背包缺少望远镜；需要 2 铜锭和 1 紫水晶碎片"):
+            return reason
+        if state.count("spyglass") or state.count("amethyst_shard"):
+            return ""
+        # All targets without shards reach the same passive acquisition path.
+        return _geode_prep_blocked(state)
     def _run(self, ex: Executor, state: State):
         st, target, radius = self._begin(ex, state), self.args["target"], self.args["radius"]
         if state.count("spyglass") < 1:

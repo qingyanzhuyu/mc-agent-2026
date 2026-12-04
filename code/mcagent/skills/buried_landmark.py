@@ -21,6 +21,7 @@ from .mining_terrain import mining_blocks
 from .nav import NavRouteBlocked
 from .night_shelter import safe_for_night_work
 from .observations import observe_block
+from .pick_budget import iron_pick_count
 from .reach_check import _protected
 from .sightline import Cell, block_cell, can_reach_block, can_see_block, feet_pos
 from .terrain_scan import OCCLUDED
@@ -63,6 +64,11 @@ _MIN_BURIED_DEPTH = 12
 _FINGERPRINT_SCAN_HEIGHT = 14
 _ACCESS_RETRY_S = (90.0, 300.0, 600.0)
 GEODE_UNDERGROUND_Y = 55
+GEODE_MAX_DESCENT = 24
+GEODE_ACCESS_BACKOFF_S = 600.0
+GEODE_APPROACH_BUDGET_S = 45.0
+DEFAULT_BURIED_MIN_HP = 14.0
+PASSIVE_GEODE_MIN_HP = 10.0
 _GEODE_CLUSTER = "amethyst_cluster"
 _GEODE_NO_CUT = frozenset({"budding_amethyst", _GEODE_CLUSTER})
 
@@ -90,6 +96,11 @@ def buried_access_retry_remaining(state: State, dim: str, kind: str, target: Cel
     history = getattr(state, "_buried_access_backoff", None)
     previous = history.get((dim, kind, target)) if history else None
     return max(0.0, previous[1] - time.monotonic()) if previous is not None else 0.0
+
+
+def buried_work_ready(state: State, st: dict, *, min_hp: float) -> bool:
+    return (not state.safety_intent and st.get("on_ground") is True
+            and safe_for_night_work(state, st, clear_dist=8, min_hp=min_hp))
 
 
 def is_buried(kind: str, st: dict, target: Cell) -> bool:
@@ -233,7 +244,8 @@ def _bypass_roof(
 class BuriedTravel:
     def __init__(
         self, ex: Executor, state: State, kind: str, st: dict, *,
-        target: Cell | None = None, check_now: bool = True,
+        target: Cell | None = None, check_now: bool = True, min_hp: float = DEFAULT_BURIED_MIN_HP,
+        budget_s: float | None = None,
     ) -> None:
         self.ex, self.state, self.kind = ex, state, kind
         self.solid = _CAVE_SOLID if kind in CAVE_LANDMARK_FINGERPRINTS else _SOLID
@@ -241,6 +253,8 @@ class BuriedTravel:
         self.target = target
         self._retry_key = (self.scope[0], kind, target)
         self.hp = st.get("health", 20.0)
+        self.min_hp = min_hp
+        self.deadline = None if budget_s is None else time.monotonic() + budget_s
         if target is not None and (remaining := buried_access_retry_remaining(state, self.scope[0], kind, target)) > 0:
             card_hit("C-638", f"{kind} 锚点 {target} 仍在入口退避期，跳过本次尝试")
             raise self._access_error("地下结构入口仍在冷却", remaining, route_failed=False)
@@ -250,15 +264,19 @@ class BuriedTravel:
     def _access_error(self, reason: str, delay: float, *, route_failed: bool = True) -> EnvBlocked:
         return blocked_access(self.kind, reason, route_failed=route_failed, target=self.target, delay=delay)
 
-    def blocked(self, reason: str, *, route_failed: bool = True) -> EnvBlocked:
-        delay = _ACCESS_RETRY_S[0]
+    def blocked(self, reason: str, *, route_failed: bool = True, min_delay: float = 0.0) -> EnvBlocked:
+        delay = max(min_delay, _ACCESS_RETRY_S[0])
         if self.target is not None:
             history = getattr(self.state, "_buried_access_backoff", None)
             if history is None:
                 history = self.state._buried_access_backoff = {}
             previous = history.get(self._retry_key)
             level = 0 if previous is None else min(previous[0] + 1, len(_ACCESS_RETRY_S) - 1)
-            delay = _ACCESS_RETRY_S[level]
+            if self.kind == "amethyst_geode" and level:
+                delay = max(delay, GEODE_ACCESS_BACKOFF_S)
+                card_hit("C-947", "同一晶洞入口再次受阻，退避 600 秒")
+            else:
+                delay = max(delay, _ACCESS_RETRY_S[level])
             history[self._retry_key] = (level, time.monotonic() + delay)
             if level:
                 card_hit("C-638", f"{self.kind} 锚点 {self.target} 再次受阻，入口退避 {delay:g}s")
@@ -269,13 +287,19 @@ class BuriedTravel:
         if history is not None:
             history.pop(self._retry_key, None)
 
+    def check_budget(self) -> None:
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            card_hit("C-947", "晶洞接近耗尽 45 秒预算，停止后续动作并冷却该锚点")
+            raise self.blocked("晶洞接近耗尽本次预算", route_failed=False, min_delay=GEODE_ACCESS_BACKOFF_S)
+
     def check(self, st: dict) -> Cell:
         if self.state.world_scope() != self.scope or self.ex._preempt_epoch != self.epoch:
             raise Replan("地下结构通路被抢占或世界已变化")
-        if (self.state.safety_intent or st.get("on_ground") is not True
-                or not safe_for_night_work(self.state, st, clear_dist=8, min_hp=14)
-                or st.get("health", 20.0) < self.hp):
+        hp = st.get("health", 20.0)
+        if not buried_work_ready(self.state, st, min_hp=self.min_hp) or hp < self.hp:
             raise self.blocked("地下结构通路站位、血量或敌情不安全", route_failed=False)
+        if self.kind == "amethyst_geode" and hp < DEFAULT_BURIED_MIN_HP:
+            card_hit("C-947", "安全晶洞站位以 10 点血量门槛继续作业")
         return block_cell(feet_pos(st))
 
     def has_dry_entry(self, cell: Cell) -> bool:
@@ -303,6 +327,7 @@ class BuriedTravel:
                     or not safe_horizontal_cell(ex, landing, solid=self.solid, force=True, require_observed=True)):
                 raise self.blocked(f"已记录通路净空、承重或流体变化: {landing}")
             self.check(state.st)
+            self.check_budget()
             if i == index + 1:
                 card_hit("C-415", f"{self.kind} 沿已记录的干燥入口逐格下行")
             dest = _center(landing)
@@ -323,6 +348,9 @@ class BuriedTravel:
             target = self.target
             if target is None:
                 raise TypeError("BuriedTravel.excavate requires a target")
+        if geode and route[-1][1] - target[1] > GEODE_MAX_DESCENT and not iron_pick_count(state):
+            card_hit("C-947", "实际晶洞开凿起点高差超过 24 格，无铁级镐不下挖")
+            raise self.blocked("下挖超过 24 格的晶洞通路需要铁级镐", route_failed=False)
         memo = memo_for(state)
         visited = set(route)
         supports = {(x, y - 1, z) for x, y, z in route}
@@ -356,6 +384,7 @@ class BuriedTravel:
                     raise MineStepUnsafe("cut", "晶洞开凿不能破坏紫水晶母岩或成熟簇")
                 if name not in self.solid and not (surface and name in SURFACE_MINE_COVER):
                     raise MineStepUnsafe("cut", "晶洞开凿切点不再是已确认的安全岩体")
+            self.check_budget()
 
         def trace_steps(steps: Generator[dict, None, object], *, surface_cut: bool = False) -> Generator[dict, None, None]:
             with closing(steps):

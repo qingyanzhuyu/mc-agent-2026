@@ -155,16 +155,17 @@ class Stage2LedgerContractTests(unittest.TestCase):
         prep, nether, ghast = (GOAL_MAP[gid] for gid in ("prep_spyglass", "enter_the_nether", "spyglass_at_ghast"))
         state = State()
         state.set_inventory({"items": [{"name": "iron_pickaxe", "count": 1}]})
-        memo_for(state).record_landmark("amethyst_geode", (64, -13, 0))
+        memo_for(state).record_landmark("amethyst_geode", (64, -4, 0))
 
         def next_step(x, y):
-            state.set_status({"ready": True, "alive": True, "pos": [x + 0.5, y, 0.5], "dimension": "overworld"})
+            state.set_status({"ready": True, "alive": True, "pos": [x + 0.5, y, 0.5],
+                              "dimension": "overworld", "on_ground": True, "health": 20})
             plans = rank_actionable_goals(state, (prep, nether, ghast), target_goal=ghast.id)
             return [plan.step_goal.id for plan in plans if plan.root_goal.id == ghast.id]
 
         self.assertEqual(next_step(0, 64), [])
-        self.assertEqual(next_step(-1, 16), [])
-        self.assertEqual(next_step(0, 16), [prep.id])
+        self.assertEqual(next_step(43, 16), [])
+        self.assertEqual(next_step(44, 16), [prep.id])
         state.set_inventory({"items": [{"name": "spyglass", "count": 1}]})
         self.assertEqual(next_step(0, 64), [nether.id])
         self.assertEqual(ghast.for_state(state).gather_fallbacks, ())

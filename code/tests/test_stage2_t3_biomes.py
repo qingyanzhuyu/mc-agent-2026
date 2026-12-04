@@ -584,7 +584,7 @@ class BuriedBiomeNavigationTests(unittest.TestCase):
                 blocks[(x, 52, z)] = "smooth_basalt"
                 blocks[(x, 50, z)] = blocks[(x, 51, z)] = "cave_air"
         blocks[target] = "amethyst_cluster"
-        world = BiomeWorld(blocks=blocks, items={"stone_pickaxe": 1, "cobblestone": 8})
+        world = BiomeWorld(blocks=blocks, items={"stone_pickaxe": 1, "cobblestone": 8}, hp=11.9, time_of_day=14000)
         ex, state = world.session()
         memo = memo_for(state)
         memo.record_landmark("amethyst_geode", target)
@@ -1428,6 +1428,106 @@ class SpyglassObserveTests(unittest.TestCase):
     def setUp(self):
         reset_all_voxel_caches()
         reset_all_world_memos()
+
+    def test_geode_health_floor_preserves_the_combat_floor_and_damage_guard(self):
+        ex, state = BiomeWorld(hp=11.9).session()
+        with self.assertRaisesRegex(EnvBlocked, "血量或敌情不安全"):
+            BuriedTravel(ex, state, "trial_chambers", state.st)
+        travel = BuriedTravel(ex, state, "amethyst_geode", state.st, min_hp=10.0)
+        self.assertEqual(travel.check(state.st), (0, 64, 0))
+        with self.assertRaisesRegex(EnvBlocked, "血量或敌情不安全"):
+            travel.check({**state.st, "health": 11.0})
+
+    def test_prepare_applies_geode_safety_and_anchor_backoff_before_dispatch(self):
+        anchor = (6, 35, 0)
+        world = BiomeWorld(pos=(0.5, 52, 0.5), items={"copper_ingot": 2, "stone_pickaxe": 1}, hp=8)
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", anchor)
+        for health, hostile_dist in ((8.0, 18.2), (9.9, 18.2), (11.9, 7.9)):
+            with self.subTest(health=health, hostile_dist=hostile_dist):
+                state.set_status({**world.status(), "health": health,
+                                  "nearest_hostile": {"name": "creeper", "dist": hostile_dist}})
+                self.assertTrue(SpyglassObserve.blocked(state))
+                self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+        state.set_status({**world.status(), "health": 11.9, "nearest_hostile": {"name": "creeper", "dist": 18.2}})
+        self.assertEqual(SpyglassObserve.blocked(state), "")
+        self.assertTrue(SpyglassObserve.preparation_opportunity(state))
+
+        with patch("mcagent.skills.buried_landmark.time") as clock:
+            clock.monotonic.return_value = 1000
+            travel = BuriedTravel(ex, state, "amethyst_geode", state.st, target=anchor, min_hp=10.0)
+            self.assertEqual(travel.blocked("入口受阻").retry_after_s, 90)
+            self.assertIn("冷却", SpyglassObserve.blocked(state))
+            self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+            clock.monotonic.return_value = 1090
+            self.assertEqual(SpyglassObserve.blocked(state), "")
+            self.assertEqual(travel.blocked("入口再度受阻").retry_after_s, 600)
+            clock.monotonic.return_value = 1689
+            self.assertIn("冷却", SpyglassObserve.blocked(state))
+            state.set_inventory({"items": [{"name": "copper_ingot", "count": 2},
+                                           {"name": "amethyst_shard", "count": 1}]})
+            self.assertEqual(SpyglassObserve.blocked(state), "")
+            state.set_inventory(world.inventory())
+            clock.monotonic.return_value = 1690
+            self.assertEqual(SpyglassObserve.blocked(state), "")
+
+    def test_prepare_rejects_excess_depth_and_combined_route_before_any_action(self):
+        for anchor in ((20, -1, 0), (0, 24, 0), (17, 25, 0)):
+            with self.subTest(anchor=anchor):
+                world = BiomeWorld(pos=(0.5, 49, 0.5), items={"copper_ingot": 2, "stone_pickaxe": 1}, hp=14.3)
+                ex, state = world.session()
+                memo_for(state).record_landmark("amethyst_geode", anchor)
+
+                self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+                self.assertTrue(SpyglassObserve.blocked(state))
+                with self.assertRaises(Replan):
+                    drive(SpyglassObserve(target="prepare"), ex, state)
+                self.assertEqual(ex.acts, [])
+
+    def test_prepare_at_y52_harvests_near_cluster_without_following_deep_anchor(self):
+        cluster = (1, 53, 0)
+        world = BiomeWorld(
+            pos=(0.5, 52, 0.5), hp=11.9,
+            blocks={**_flat_floor(y=51), cluster: "amethyst_cluster", (0, 52, 2): "crafting_table"},
+            items={"copper_ingot": 2, "stone_pickaxe": 1},
+        )
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", (6, -1, 0))
+        scan_blocks(ex, state, "amethyst_cluster", radius=4)
+
+        self.assertTrue(SpyglassObserve.preparation_opportunity(state))
+        steps = drive(SpyglassObserve(target="prepare"), ex, state)
+        self.assertEqual([s["pos"] for s in steps if s["op"] == "dig"], [list(cluster)])
+        self.assertNotIn("move_to", ex.acts)
+        self.assertEqual(state.count("spyglass"), 1)
+
+    def test_prepare_caps_excavation_time_and_cools_only_the_eligible_anchor(self):
+        anchor, too_deep = (17, 29, 0), (0, 26, 0)
+        blocks = {(x, y, z): "stone" for x in range(-2, 3) for y in range(49, 52) for z in range(-2, 3)}
+        world = BiomeWorld(pos=(0.5, 52, 0.5), blocks=blocks, items={"copper_ingot": 2, "stone_pickaxe": 1})
+        ex, state = world.session()
+        memo = memo_for(state)
+        memo.record_landmark("amethyst_geode", too_deep)
+        memo.record_landmark("amethyst_geode", anchor)
+        self.assertTrue(SpyglassObserve.preparation_opportunity(state))
+        with patch("mcagent.skills.buried_landmark.time") as clock:
+            clock.monotonic.side_effect = lambda: 1046 if "dig" in ex.acts else 1000
+            with self.assertRaises(EnvBlocked) as ctx:
+                drive(SpyglassObserve(target="prepare"), ex, state)
+            self.assertFalse(SpyglassObserve.preparation_opportunity(state))
+        self.assertEqual(ex.acts, ["equip", "dig"])
+        self.assertEqual(ctx.exception.missing_predicate, "buried_access:amethyst_geode")
+        self.assertIn(str(anchor), ctx.exception.searched_volume)
+        self.assertEqual(ctx.exception.retry_after_s, 600)
+
+    def test_deep_geode_excavation_cannot_start_with_stone_pick(self):
+        target = (0, 20, 0)
+        world = BiomeWorld(pos=(0.5, 52, 0.5), blocks=_flat_floor(y=51), items={"stone_pickaxe": 1})
+        ex, state = world.session()
+        memo_for(state).record_landmark("amethyst_geode", target)
+        with self.assertRaisesRegex(EnvBlocked, "铁级镐"):
+            drive(goto_known_landmark_or_biome(ex, state, "amethyst_geode", allow_excavate=True), ex)
+        self.assertEqual(ex.acts, [])
 
     def test_observe_parrot_and_ghast(self):
         for target in ("parrot", "ghast"):
