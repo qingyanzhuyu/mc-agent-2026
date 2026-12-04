@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from math import hypot
+from math import cos, hypot, sin
 from unittest.mock import patch
 
 from mcagent.client import ApiError
@@ -14,17 +14,21 @@ from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.goals import GOAL_MAP
 from mcagent.loop.night_prep import (
     FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_scout,
+    choose_food_survey,
 )
-from mcagent.loop.policy import CampaignPlanner, PlanDecision
+from mcagent.loop.policy import MINE_RETURN_WAKE, CampaignPlanner, PlanDecision
 from mcagent.loop.routine_explore import ROUTINE_EXPLORE_WAKE
 from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Skill, make, rec
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.breakout import BreakoutTerrain, BreakoutTravel
+from mcagent.skills.night_shelter import shelter_at_stance
 from mcagent.skills.survey import SurveyIsland
 from mcagent.skills.survival_food import FoodSourceBlocked, GatherFood
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import SPIRAL_RING_RADII, memo_for
+from tests.test_breakout_skills import TravelWorld, road
 from tests.test_idle_unstick import blocked_scout
 from tests.test_loop_soak import RichGridWorld
 from tests.test_night_respawn_bury import CAP, D1, D2, RespawnWorld, edits, shaft
@@ -38,6 +42,23 @@ class _Clock:
 
     def advance(self, seconds):
         self.now += seconds
+
+
+class _SpawnColumnWorld(RespawnWorld):
+    def __init__(self, *, blocked=False):
+        blocks = {(x + 2, y, z): name for (x, y, z), name in shaft(support=True).items()}
+        blocks.update({(x, 63, 0): "stone" for x in (0, 1)})
+        if blocked:
+            blocks[1, 64, 0] = "water"
+        super().__init__(blocks=blocks)
+
+    def control(self, **keys):
+        self.calls.append(("control", keys))
+        if keys.get("forward"):
+            yaw = keys["yaw"]
+            self.st["pos"][0] -= 1.8 * sin(yaw)
+            self.st["pos"][2] -= 1.8 * cos(yaw)
+        return {"pos": self.st["pos"].copy(), "on_ground": True}
 
 
 class _MineExit(Skill):
@@ -199,6 +220,68 @@ class DispatchIdleTests(unittest.TestCase):
         self.assertTrue(skill.shelter_only)
         self.assertEqual(edits(self.world), [("dig", D1), ("dig", D2), ("place", CAP)])
         self.assertTrue(self.state.is_in_sealed_shelter())
+
+    def test_sealed_hold_has_timed_recheck_for_opening_pending_cut_and_critical_hunger(self):
+        rules = CampaignPlanner(registry={}, ledger=(), clock=self.clock).rules
+        for update, hp, expected in (
+            ({"opening": True}, 20, ("cooldown", 10.0)),
+            ({"pending_cut": True}, 20, ("cooldown", 10.0)),
+            ({}, 7.7, ("cooldown", 10.0)),
+            ({}, 20, ("day", None)),
+        ):
+            with self.subTest(update=update, hp=hp):
+                self.world.st.update(is_day=False, time_of_day=18000, health=hp, food=9)
+                self.state.set_status(self.world.status())
+                info = {"kind": "alcove", "dim": "overworld", "pos": self.state.pos, **update}
+                self.state.set_sealed_shelter(info)
+                idle = rules._choose_shelter_work(self.state, self.state.snapshot(), info)
+                self.assertIsNone(idle.skill)
+                self.assertEqual((idle.idle_wake_on, idle.cooldown_remaining_s), expected)
+
+    def test_surface_return_hold_without_route_deadline_rechecks_in_ten_seconds(self):
+        self.world.items["stone_pickaxe"] = 1
+        self.state.set_status(self.world.status())
+        self.state.set_inventory(self.world.inventory())
+        rules = self._mine_planner().rules
+        with patch("mcagent.loop.policy.return_deferred", return_value=True):
+            idle = rules._choose_surface_return(self.state, "地下路不通")
+        self.assertIsNone(idle.skill)
+        self.assertTrue(idle.objective_deferred)
+        self.assertEqual((idle.idle_wake_on, idle.cooldown_remaining_s), (MINE_RETURN_WAKE, 10.0))
+
+    def test_spawn_column_after_three_night_rechecks_walks_before_sealing(self):
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+        self.enterContext(patch("mcagent.loop.starter_skills.PROTECTED_ZONES", []))
+        self.world = _SpawnColumnWorld()
+        planner = CampaignPlanner(registry={}, ledger=(), clock=self.clock)
+        idle = PlanDecision(None, "idle", "普通封洞和探路均挂起", idle_wake_on="day", cooldown_remaining_s=4.0)
+        with (patch.object(self.world, "wait_ready", self.world.status, create=True),
+              patch.object(planner, "select", return_value=idle),
+              patch.object(self.observer, "on_skill_start", wraps=self.observer.on_skill_start) as start):
+            result = self._run(planner, max_seconds=15, max_steps=0)
+        self.assertEqual(result.skills_completed, 1)
+        rows = [json.loads(line) for line in self.observer.timeline_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row["elapsed_s"] for row in rows if row["event"] == "skill_start"], [12.0])
+        skill = start.call_args.args[0]
+        self.assertTrue(skill.shelter_only and skill.leave_spawn_column)
+        first_op, keys = next((op, args) for op, args in self.world.calls if op in ("control", "dig", "place"))
+        self.assertEqual(first_op, "control")
+        self.assertTrue(keys["forward"])
+        self.assertFalse(keys.get("jump"))
+        self.assertEqual(edits(self.world), [("dig", (2, 63, 0)), ("dig", (2, 62, 0)), ("place", (2, 64, 0))])
+        self.assertEqual(shelter_at_stance(self.state, self.state.st)["cap"], (2, 64, 0))
+
+    def test_spawn_column_exit_does_not_cross_water_or_edit_spawn(self):
+        self.world = _SpawnColumnWorld(blocked=True)
+        ex, state = self.world.session()
+        memo_for(state).set_spawn(state.pos)
+        planner = CampaignPlanner(registry={}, ledger=(), clock=self.clock)
+        loop = MainLoop(self.world, state, ex, planner, clock=self.clock, log=lambda *_: None)
+        self.assertIsNone(loop._night_hold_pit(planner.rules, loop._night_hold_site(state.st)))
+        with self.assertRaises(EnvBlocked):
+            drive(BreakoutTerrain(shelter_only=True, leave_spawn_column=True), ex, state)
+        self.assertEqual(ex.acts, [])
+        self.assertEqual(state.pos, [0.5, 64.0, 0.5])
 
     def test_post_diamond_survey_backoff_allows_same_cell_unstick_before_stall(self):
         self.enterContext(patch.dict(_COOLDOWN, clear=True))
@@ -462,7 +545,6 @@ class CriticalFoodDispatchTests(unittest.TestCase):
 
         with patch("mcagent.skills.survey.survey_sector", side_effect=sample):
             miss(self.planner.make_relocate_skill(self.state))
-            first_failure = self.clock.now
             self.assertEqual(bearings, [5, 6, 7, 0])
             self.assertTrue(memo.is_island_survey_exhausted())
             self.assertFalse(SurveyIsland().can_start(self.state))
@@ -488,14 +570,44 @@ class CriticalFoodDispatchTests(unittest.TestCase):
                 self.assertEqual(bearings[0], expected_sector)
                 self.assertFalse(SurveyIsland().can_start(self.state))
 
-            self.clock.advance(155)
-            self.assertIsNotNone(self._scout())
-            self.clock.advance(25)
-            self.assertIsNone(self.planner.make_relocate_skill(self.state))
-            self.clock.advance(first_failure + 599 - self.clock.now)
-            self.assertIsNone(self.planner.make_relocate_skill(self.state))
+            self.clock.advance(59)
+            self.assertIsNone(choose_food_survey(self.rules, self.state, self.state.snapshot()))
             self.clock.advance(1)
-            self.assertIsInstance(self.planner.make_relocate_skill(self.state), SurveyIsland)
+            survey = choose_food_survey(self.rules, self.state, self.state.snapshot())
+            self.assertIsInstance(survey, SurveyIsland)
+            self.assertNotEqual(survey.retry_sector, 5)
+            self.assertIsNone(choose_food_survey(self.rules, self.state, self.state.snapshot()))
+
+    def test_tier3_food_stall_relocates_once_while_both_food_paths_are_cooling(self):
+        self.world.st.update(health=7.7, food=9)
+        self.state.set_status(self.world.status())
+        travel_world = TravelWorld(road())
+        travel_world.st.update(self.world.status(), pos=list(self.state.pos))
+        budget = self.rules._food_search
+        budget.scout_retry = budget.survey_retry = ("overworld", self.clock() + 180)
+        for t in (self.clock() - 5, self.clock() - 3, self.clock() - 1):
+            budget.record_survey_result(t, 4)
+        self.assertIsNone(self.planner.make_relocate_skill(self.state))
+        loop = MainLoop(self.world, self.state, self.ex, self.planner, clock=self.clock, log=lambda *_: None)
+        idle = PlanDecision(None, "idle", "残血短迁受阻", env_stalled=True,
+                            blocked_goal_id="gather_food", idle_wake_on=FOOD_RECHECK_WAKE)
+        loop._try_abandon_tier3_goal("gather_food", tuple(self.state.pos), "环境挂起", env_stalled=True)
+        skill = loop._retry_tier3_relocation(idle).skill
+        self.assertIsInstance(skill, BreakoutTravel)
+        self.assertIsNone(self.rules.make_relocate_skill(self.state, minimum_distance=32))
+        self.enterContext(patch("mcagent.loop.starter_skills.PROTECTED_ZONES", []))
+        start_x = self.state.pos[0]
+        drive(skill, CountingExecutor(travel_world, self.state), self.state)
+        self.assertGreaterEqual(abs(self.state.pos[0] - start_x), 32)
+        self.assertNotEqual(int(self.state.pos[0] // 32), int(start_x // 32))
+
+    def test_food_cooldown_override_does_not_replace_near_hostile_response(self):
+        self.world.st.update(health=7.7, food=9, nearest_hostile={"name": "zombie", "dist": 9})
+        self.state.set_status(self.world.status())
+        budget = self.rules._food_search
+        budget.scout_retry = budget.survey_retry = ("overworld", self.clock() + 180)
+        skill = self.rules.make_relocate_skill(self.state, minimum_distance=32)
+        self.assertNotIsInstance(skill, BreakoutTravel)
 
     def test_factory_records_scout_backoff_and_survey_exhaustion(self):
         with tempfile.TemporaryDirectory() as log_dir:

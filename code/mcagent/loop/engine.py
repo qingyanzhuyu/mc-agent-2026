@@ -29,7 +29,7 @@ from ..runtime import (
 from ..skills import mine_exit_steps
 from ..skills.allay_approach import AllayApproachDeferred, observe_allay_approach
 from ..skills.base import Skill, failure, rec
-from ..skills.breakout import BreakoutTerrain, _dry_at
+from ..skills.breakout import BreakoutTerrain, _dry_at, spawn_column_exit_ready
 from ..skills.camp_access import observe_camp_deposit_access, observe_camp_withdraw_access
 from ..skills.canopy_escape import DescendCanopy
 from ..skills.combat_eval import (
@@ -86,7 +86,7 @@ from .goals import GOAL_MAP, GoalSpec, is_goal_achieved, normalize_goal_ids
 from .handoff import HandoffComplete, checkpoint_for_handoff, complete_handoff, handoff_between_skills, handoff_request
 from .heartbeat import LoopHeartbeat
 from .mine_cooldown import MINE_RETRY_WAKE
-from .night_prep import FOOD_RECHECK_S, FOOD_RECHECK_WAKE
+from .night_prep import FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FOOD_RELOCATION_DISTANCE
 from .objective_opportunities import OBJECTIVE_ENTITY_TYPES
 from .policy import (
     MINE_RETURN_WAKE, CampaignPlanner, PlanDecision, RulePlanner, _is_urgent_escape_hazard, _requires_physical_escape,
@@ -869,7 +869,10 @@ class MainLoop:
         card_hit("C-471", f"{reason}：复核外迁候选，停滞 {now - self._tier3_env_idle_since:.1f} 秒")
         make_relocate = getattr(self.planner, "make_relocate_skill", None)
         # The factory owns the safety guards and relocation cooldown policy.
-        skill = make_relocate(self.state) if callable(make_relocate) else None
+        if food_recheck and isinstance(self.planner, CampaignPlanner):
+            skill = self.planner.make_relocate_skill(self.state, minimum_distance=FOOD_RELOCATION_DISTANCE)
+        else:
+            skill = make_relocate(self.state) if callable(make_relocate) else None
         self.log(f"[loop] {reason}: {skill if skill is not None else '仍无可用外迁'}")
         if skill is None:
             return decision
@@ -1001,14 +1004,17 @@ class MainLoop:
 
     def _night_hold_pit(self, rules: RulePlanner, site: tuple[_WorldScope, Cell]) -> Optional[BreakoutTerrain]:
         state = self.state
-        if _in_spawn_column(site[1], memo_for(state).get_spawn(dimension="overworld")):
-            return None
-        skill = BreakoutTerrain(shelter_only=True)
+        spawn = memo_for(state).get_spawn(dimension="overworld")
+        leave_spawn = _in_spawn_column(site[1], spawn)
+        skill = BreakoutTerrain(shelter_only=True, leave_spawn_column=leave_spawn)
         if (skill.is_cooling(state) or rules.environment_block(skill.cooldown_key(state)) is not None
                 or self._breakout.skill_held(skill.name, chunk_of(state), self._clock())):
             return None
         try:
             dry = _dry_at(self.executor, state, site[1])
+            if dry and leave_spawn:
+                st = state.st
+                dry = self._night_hold_site(st) == site and spawn_column_exit_ready(self.executor, state, st, spawn)
         except ApiError as exc:
             if exc.kind == FATAL:
                 raise
@@ -1017,6 +1023,8 @@ class MainLoop:
         if (dry and self._night_hold_site(st) == site and self._night_route_safe(st)
                 and is_night_shelter_window(st) and not (st.get("is_sleeping") or state.in_safe_mode
                      or state.safety_intent or shelter_at_stance(state, st) is not None)):
+            if leave_spawn:
+                card_hit("C-1406", "C-1400：出生柱三次夜间复核后允许旁移封坑")
             return skill
         return None
 
@@ -1070,7 +1078,8 @@ class MainLoop:
                                 due = now + _NIGHT_RECHECK_S
                                 if count == 3 and (pit := self._night_hold_pit(rules, site)) is not None:
                                     card_hit("C-1352", "同一露天干地三次复核仍无避难路线，派发两格速埋")
-                                    return PlanDecision(pit, "rule", "连续夜间复核无可用避难路线，尝试就地速埋",
+                                    where = "旁移出出生柱后速埋" if pit.leave_spawn_column else "尝试就地速埋"
+                                    return PlanDecision(pit, "rule", f"连续夜间复核无可用避难路线，{where}",
                                                         objective_deferred=True)
                             self._night_hold_rechecks = site, due, count
                             recheck_s = due - now

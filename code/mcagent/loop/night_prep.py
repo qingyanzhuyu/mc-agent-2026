@@ -8,9 +8,10 @@ from time import monotonic
 from ..cardhit import card_hit
 from ..runtime import Replan, in_dusk_food_window
 from ..skills.base import rec
+from ..skills.breakout import BreakoutTravel
 from ..skills.field import _drop_name
 from ..skills.night_shelter import (
-    DawnDepartureBlocked, NightShelter, hungry_pit_surface_safe, is_night_shelter_window,
+    DawnDepartureBlocked, NightShelter, hostile_clear, hungry_pit_surface_safe, is_night_shelter_window,
     night_work_safety, recent_hungry_pit_exit, safe_for_night_work, shelter_hunger_critical,
 )
 from ..skills.recipes import EDIBLE_FOODS as ALL_ORDINARY_FOODS, EMERGENCY_HEAL_FOODS, LAST_RESORT_FOODS
@@ -25,6 +26,7 @@ from ..skills.survival_food import (
 )
 from ..skills.voxel_cache import voxel_cache_for
 from ..skills.world_memo import memo_for
+from .breakout_control import chunk_of
 from .context import is_daytime
 
 _CARRIED_FOODS = (*ALL_ORDINARY_FOODS, *EMERGENCY_HEAL_FOODS, *LAST_RESORT_FOODS)
@@ -38,9 +40,11 @@ _FOOD_SCOUT_REPEAT_BACKOFF_S = 180.0
 _FOOD_SURVEY_BACKOFF_S = 180.0
 _FOOD_SURVEY_FAILURE_WINDOW_S = 600.0
 _FOOD_SURVEY_FAILURE_LIMIT = 3
+_FOOD_SURVEY_STALLED_RETRY_S = 60.0
 _RELOCATE_NONE_LOG_INTERVAL_S = 15.0
 FOOD_RECHECK_S = 20.0
 FOOD_RECHECK_WAKE = "food_recheck"
+FOOD_RELOCATION_DISTANCE = 32
 
 
 def food_sensitive_departure(skill, state, *, critical=False) -> bool:
@@ -69,6 +73,7 @@ class FoodSearchBudget:
     survey_retry: tuple[str, float] | None = None
     survey_retry_sector: int | None = None
     survey_shortfalls: deque[float] = field(default_factory=deque)
+    long_relocation_used: bool = False
     on_relocate_none: Callable[[dict], None] | None = None
     ordinary_food_misses: tuple[tuple[str, int, int], int] | None = None
     preempted_wide_scope: tuple[str, int, int] | None = None
@@ -125,6 +130,7 @@ class FoodSearchBudget:
         if self.scout_attempts and has_food:
             self.scout_attempts = 0
             self.scout_retry = None
+            self.long_relocation_used = False
 
 
 def _food_search_blocker(state, st, dim) -> str:
@@ -329,6 +335,7 @@ def choose_food_scout(rules, state, st):
             backoff = _FOOD_SCOUT_REPEAT_BACKOFF_S
             card_hit("C-931", "连续短探无粮，寻粮退避升至 180 秒")
         budget.scout_retry = dim, now + backoff
+        budget.long_relocation_used = False
         if critical_food_shortage(state):
             card_hit("C-701", "残血无近场食源，白天派发 12 格寻粮短探")
     return scout
@@ -340,27 +347,56 @@ def choose_food_survey(rules, state, st):
     if blocker := _food_search_blocker(state, st, dim):
         return budget.record_none(SurveyIsland.name, "cant_search", blocker=blocker)
     now = rules._clock()
-    if (last := budget.survey_retry) is not None and dim == last[0] and now < last[1]:
-        return budget.record_none(SurveyIsland.name, "survey_retry", remaining_s=last[1] - now)
     critical = critical_food_shortage(state)
-    if critical:
-        shortfalls = budget.survey_shortfalls
-        while shortfalls and now - shortfalls[0] >= _FOOD_SURVEY_FAILURE_WINDOW_S:
-            shortfalls.popleft()
-        if len(shortfalls) >= _FOOD_SURVEY_FAILURE_LIMIT:
-            return budget.record_none(SurveyIsland.name, "survey_shortfall_limit",
-                                      remaining_s=shortfalls[0] + _FOOD_SURVEY_FAILURE_WINDOW_S - now)
+    shortfalls = budget.survey_shortfalls
+    while shortfalls and now - shortfalls[0] >= _FOOD_SURVEY_FAILURE_WINDOW_S:
+        shortfalls.popleft()
+    capped = critical and len(shortfalls) >= _FOOD_SURVEY_FAILURE_LIMIT
+    # Retry the next bearing, not the stalled one, and only after a full minute
+    # without another shortfall. Leave the rest of the failure history intact.
+    retry_bearing = capped and now - shortfalls[-1] >= _FOOD_SURVEY_STALLED_RETRY_S
+    if capped and not retry_bearing:
+        return budget.record_none(SurveyIsland.name, "survey_shortfall_limit",
+                                  remaining_s=shortfalls[-1] + _FOOD_SURVEY_STALLED_RETRY_S - now)
+    if not retry_bearing and (last := budget.survey_retry) is not None and dim == last[0] and now < last[1]:
+        return budget.record_none(SurveyIsland.name, "survey_retry", remaining_s=last[1] - now)
 
-    args = {"minimum_distance": 32}
+    args = {"minimum_distance": FOOD_RELOCATION_DISTANCE}
     if critical and budget.survey_retry_sector is not None:
         args["retry_sector"] = budget.survey_retry_sector
     survey = try_relocation_skill(rules, state, SurveyIsland.name, args)
     if survey is not None:
+        if retry_bearing:
+            shortfalls.popleft()
+            card_hit("C-1406", "C-1405：扇区连败停滞一分钟后，按下一方向重试寻粮")
+        budget.long_relocation_used = False
         budget.survey_retry = dim, now + _FOOD_SURVEY_BACKOFF_S
         if critical and isinstance(survey, SurveyIsland):
             survey.on_relocation_result = lambda sector: budget.record_survey_result(rules._clock(), sector)
         card_hit("C-931", "寻粮短探不可用，派发 32 格扇区外迁")
     return survey
+
+
+def choose_stalled_food_relocation(rules, state, minimum_distance: float):
+    """Permit one independent trip until the ordinary food search can dispatch again."""
+    budget = rules._food_search
+    dim, now = state.world_scope()[0], rules._clock()
+    scout, survey = budget.scout_retry, budget.survey_retry
+    if (budget.long_relocation_used or scout is None or scout[0] != dim or now >= scout[1]
+            or not ((survey is not None and survey[0] == dim and now < survey[1])
+                    or len(budget.survey_shortfalls) >= _FOOD_SURVEY_FAILURE_LIMIT)):
+        return None
+    st = state.snapshot()
+    if _food_search_blocker(state, st, dim) or not hostile_clear(st, 12.0):
+        return None
+    skill = BreakoutTravel(minimum=max(FOOD_RELOCATION_DISTANCE, minimum_distance))
+    if (skill.is_cooling(state) or rules.environment_block(skill.cooldown_key(state)) is not None
+            or rules.brake_blocks(skill.name, state)
+            or (rules.breakout is not None and rules.breakout.skill_held(skill.name, chunk_of(state), now))):
+        return None
+    budget.long_relocation_used = True
+    card_hit("C-1406", "C-1405：两条寻粮路线均在冷却，单次派发至少 32 格的干地外迁")
+    return skill
 
 
 def choose_critical_food(rules, state):

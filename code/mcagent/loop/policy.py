@@ -194,7 +194,7 @@ from .night_mine_work import mine_supply_candidates
 from .night_prep import (
     FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_dawn_departure_scout,
     choose_day_food, choose_food_prep, choose_food_scout, choose_food_survey, choose_hungry_pit_handoff,
-    critical_food_shortage, day_food_handoff_due, day_food_opportunistic,
+    choose_stalled_food_relocation, critical_food_shortage, day_food_handoff_due, day_food_opportunistic,
     daytime_food_shortage, food_sensitive_departure, try_relocation_skill,
 )
 from .objective_opportunities import (
@@ -2022,8 +2022,10 @@ class RulePlanner:
             retry_after = remaining or route_retry_remaining(state)
             if not safety_return and retry_after is None and has_usable_pick(state):
                 card_hit("C-1344", "返表缺少唤醒期限，标为环境受阻（C-886）")
+                card_hit("C-1406", "C-1400：无退避期限的返表挂起改为十秒复核")
                 return PlanDecision(None, "idle", f"当前矿道返表暂缓：{reason}",
-                                    objective_deferred=True, env_stalled=True)
+                                    objective_deferred=True, env_stalled=True, idle_wake_on=MINE_RETURN_WAKE,
+                                    cooldown_remaining_s=10.0)
             card_hit("C-1049", "返表暂缓时等待区域禁用到期或矿道证据变化")
             cooldown_blocked = retry_after is not None
             if not safety_return and (retry_after is None or recheck_mine_work):
@@ -2302,6 +2304,9 @@ class RulePlanner:
         if food_search and (survey := choose_food_survey(self, state, state.snapshot())) is not None:
             card_hit("C-931", "外迁工厂在寻粮短探不可用时放行扇区外迁")
             return survey
+        if food_search and minimum_distance:
+            if (relocation := choose_stalled_food_relocation(self, state, minimum_distance)) is not None:
+                return relocation
         if pit_blocked:
             card_hit("C-631", "同坑探路仍挂起且无新的近场外迁，不用逃敌技能填补 Tier 2/3")
             return budget.record_none("factory", "pit_blocked")
@@ -5175,11 +5180,14 @@ class RulePlanner:
                     card_hit("C-242", "封口洞内圆石已足，派发等待")
                     return PlanDecision(wait, "rule", "洞内圆石库存已足，封口等待可采矿石、室内作业或天亮")
                 return PlanDecision(wait, "rule", "封口等待安全作业或天亮")
-        if shelter_hunger_critical(st):
-            card_hit("C-969", "夜间残血饥饿且避难技能暂不可用，下一拍重新规划")
-            return PlanDecision(None, "idle", "原地暂停，复核夜间残血补给")
-        return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮",
-                            idle_wake_on="day" if not (opening or pending_cut) else None)
+        hungry = shelter_hunger_critical(st)
+        if hungry or opening or pending_cut:
+            if hungry:
+                card_hit("C-969", "夜间残血饥饿且避难技能暂不可用，下一拍重新规划")
+            card_hit("C-1406", "C-1400：封口开挖待确认或残血缺粮，十秒后复核")
+            reason = "原地暂停，复核夜间残血补给" if hungry else "封口避难所内驻留，复核开挖或出口"
+            return PlanDecision(None, "idle", reason, idle_wake_on="cooldown", cooldown_remaining_s=10.0)
+        return PlanDecision(None, "idle", "封口避难所内驻留，等待安全作业或天亮", idle_wake_on="day")
 
     def _choose_night_shelter_fallback(self, state: State, st: Mapping[str, Any]) -> Optional[PlanDecision]:
         wait_reason = "夜间险情，停止推进"
@@ -6734,8 +6742,8 @@ class CampaignPlanner:
     ) -> list[str]:
         return self.rules.clear_tactical_cooldowns(state, goal_id=goal_id, include_relocate=include_relocate)
 
-    def make_relocate_skill(self, state: State) -> Optional[Skill]:
-        return self.rules.make_relocate_skill(state)
+    def make_relocate_skill(self, state: State, *, minimum_distance: float = 0.0) -> Optional[Skill]:
+        return self.rules.make_relocate_skill(state, minimum_distance=minimum_distance)
 
     def plan_relog_cover(self, state: State) -> Optional[Skill]:
         return self.rules._choose_local_cover(state, before_relog=True)
