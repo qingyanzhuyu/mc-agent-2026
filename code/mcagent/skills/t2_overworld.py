@@ -29,7 +29,7 @@ from .night_shelter import is_night_pickaxe_window, safe_for_night_work
 from .observations import completed_advancements, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_status, iron_pick_stock_covered
 from .reach_check import move_or_fallback
-from .recipes import RECIPES, craft_item_verified, craft_recipe
+from .recipes import RECIPES, _craft_needs_empty_slot, craft_item_verified, craft_recipe
 from .registry import register
 from .sightline import (
     API_DIG_EYE_REACH, DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH,
@@ -409,15 +409,21 @@ def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
     raise _blocked(f"合成 {item} 附近缺少可用工作台", "station_ready:crafting_table", "半径 16 格")
 
 
-def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True, reserve_planks: int = 0):
+def _craft_with_table(ex, state, item: str, err_msg: str, *, require_table: bool = True, reserve_planks: int = 0,
+                      slot_clear_protected: Sequence[str] | None = None):
     table_pos = None
     if require_table:
         table_pos = yield from _ready_crafting_table(ex, state, item, reserve_planks=reserve_planks)
-    if not (yield from craft_item_verified(ex, state, item, table_pos=table_pos)):
+    if (slot_clear_protected is not None and os.getenv("MCAGENT_CARD_HITS")
+            and _craft_needs_empty_slot(item, state.refresh_inventory(ex.client))):
+        card_hit("C-1126", f"合成营火前置 {item} 需要空槽，走合成前腾槽")
+    if not (yield from craft_item_verified(ex, state, item, table_pos=table_pos,
+                                          slot_clear_protected=slot_clear_protected)):
         raise Replan(err_msg)
 
 
-def _ensure_planks(ex, state, need_planks: int, *, reserve_logs: int = 0):
+def _ensure_planks(ex, state, need_planks: int, *, reserve_logs: int = 0,
+                   slot_clear_protected: Sequence[str] | None = None):
     while _count_planks(state) < need_planks:
         if _count_logs(state) <= reserve_logs:
             raise Replan("木板不足且保留原木后无法继续分解木板")
@@ -425,14 +431,18 @@ def _ensure_planks(ex, state, need_planks: int, *, reserve_logs: int = 0):
         if log is None:
             raise Replan("背包缺少可分解的原木")
         plank = _LOG_TO_PLANK[log]
-        yield from _craft_with_table(ex, state, plank, f"合成 {plank} 未增加数量", require_table=False)
+        yield from _craft_with_table(ex, state, plank, f"合成 {plank} 未增加数量", require_table=False,
+                                     slot_clear_protected=slot_clear_protected)
 
 
-def _ensure_sticks(ex, state, need_sticks: int, *, reserve_logs: int = 0, reserve_planks: int = 0):
+def _ensure_sticks(ex, state, need_sticks: int, *, reserve_logs: int = 0, reserve_planks: int = 0,
+                   slot_clear_protected: Sequence[str] | None = None):
     while state.count("stick") < need_sticks:
         if state.count("bamboo") < 2 and _count_planks(state) < 2 + reserve_planks:
-            yield from _ensure_planks(ex, state, 2 + reserve_planks, reserve_logs=reserve_logs)
-        yield from _craft_with_table(ex, state, "stick", "合成木棍未增加数量", require_table=False)
+            yield from _ensure_planks(ex, state, 2 + reserve_planks, reserve_logs=reserve_logs,
+                                      slot_clear_protected=slot_clear_protected)
+        yield from _craft_with_table(ex, state, "stick", "合成木棍未增加数量", require_table=False,
+                                     slot_clear_protected=slot_clear_protected)
 
 
 def _clear_floor_site(ex, state, radius: int = 3):
@@ -571,7 +581,8 @@ def _ensure_campfire(ex, state) -> str:
         return "soul_campfire"
     if not _can_craft_campfire(state):
         raise Replan("背包缺少营火或合成材料（3原木+3木棍+1煤炭/木炭）")
-    yield from _ensure_sticks(ex, state, 3, reserve_logs=3)
+    # Keep the copper supply while making room for the intermediate planks and sticks.
+    yield from _ensure_sticks(ex, state, 3, reserve_logs=3, slot_clear_protected=("raw_copper",))
     table = yield from _ready_crafting_table(ex, state, "campfire", reserve_planks=12)
     result = yield from craft_recipe(ex, state, "campfire", table_pos=table)
     if result["gained"] > 0:
