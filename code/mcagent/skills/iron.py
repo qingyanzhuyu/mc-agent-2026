@@ -43,8 +43,8 @@ from .gravel import GravelSweep
 from .iron_gear import next_early_iron_gear
 from .iron_lava import try_fill_mine_lava
 from .iron_trip import (
-    MIN_EXIT_USES, SHALLOW_TRIP_DEPTH, SURFACE_RETRY_Y, _gear_bill, _local_station, check_trip_worksite,
-    craft_trip_gear, dry_trip_status, refresh_worksite, trip_furnace, trip_picks,
+    MIN_EXIT_USES, SHALLOW_TRIP_DEPTH, SURFACE_RETRY_Y, check_trip_worksite, craft_trip_gear, dry_trip_status,
+    refresh_worksite, trip_furnace, trip_picks,
 )
 from .items import (
     AIR, NAV_FAIL_CODES, PICKAXE_ORDER, PLACEABLE_BLOCKS, STONE_OR_BETTER_PICKS,
@@ -91,7 +91,7 @@ from .ore_ledger import (
 from .ore_tunnel import SHORT_IRON_ORES, SHORT_ORE_DY, SHORT_ORE_RADIUS, approach_short_ore
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_replacement_urgent
 from .reach_check import _protected, move_or_fallback
-from .recipes import craft_recipe, craft_table_cooling
+from .recipes import craft_recipe
 from .registry import register
 from .shelter_descent import CoveredMining
 from .sightline import (
@@ -120,8 +120,6 @@ _OPTIONAL_ORE_MISSES = frozenset({
 })
 WOODS = ("oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 _FURNACE_AIR = AIR - {"void_air"}
-_MINE_FURNACE_SEARCH_RADIUS = 12
-_MINE_FURNACE_SEARCH_DY = 6.0
 _LEASE_APPROACH_BUDGET_S = 18.0
 _LEASE_MAX_DIRECT_DY = 6.0
 _LEASE_APPROACH_TIMEOUTS = frozenset({"timeout", "read_timeout", "move_timeout"})
@@ -828,15 +826,11 @@ def _nearby_smelting_stations(ex: "Executor", kinds: tuple[str, ...], *, radius:
     return ex.client.find_blocks(types=list(kinds), radius=radius, limit=8).get("blocks") or []
 
 
-def _missing_iron_furnace(*, nearby_radius: int = 16, mine_local: bool = False) -> EnvBlocked:
-    volume = f"半径 {nearby_radius} 格内最多 8 个暴露炉位、半径 32 格内的工作站台账及背包"
-    if mine_local:
-        volume = (f"半径 {_MINE_FURNACE_SEARCH_RADIUS} 格且高差不超过 {_MINE_FURNACE_SEARCH_DY:g} 格的"
-                  "暴露炉位和工作站台账及背包")
+def _missing_iron_furnace(*, nearby_radius: int = 16) -> EnvBlocked:
     return EnvBlocked(
         "背包缺熔炉，附近及台账没有可用的熔炉",
         missing_predicate="station_ready:furnace",
-        searched_volume=volume,
+        searched_volume=f"半径 {nearby_radius} 格内最多 8 个暴露炉位、半径 32 格内的工作站台账及背包",
         wake_on="cell_or_inventory_changed",
     )
 
@@ -5037,46 +5031,18 @@ class SmeltIron(Skill):
             lease = book.get_lease(pos, dimension=dim)
             return lease is None or lease.expected_output != "iron_ingot"
 
-        feet = st.get("pos") or state.pos
-        stance = st if st.get("pos") is not None else feet
-        origin = block_cell(feet)
-        carried = any(state.count(kind) for kind in valid_stations)
-        has_cobble = "furnace" in valid_stations and state.count("cobblestone") >= 8
-        search_for_craft = not carried and has_cobble and is_underground_in_mine(ex, state)
-        mine_local: bool | None = None if carried else False
-        if carried and is_in_known_mine(state, feet, recorded_only=True):
-            mine_local = is_underground_in_mine(ex, state)
-        if search_for_craft:
-            has_table = state.count("crafting_table") > 0
-            mine_local = _gear_bill(state, "furnace", make_table=not has_table) is not None
-            if not mine_local and not has_table and _gear_bill(state, "furnace", make_table=False) is not None:
-                mine_local = _local_station(
-                    ex, state, stance, ("crafting_table",), lambda cell: not craft_table_cooling(state, cell),
-                ) is not None
-
-        def in_mine_search_band(pos: Sequence[float], y: float, dist: float) -> bool:
-            nonlocal mine_local
-            if mine_local is False or (
-                dist <= _MINE_FURNACE_SEARCH_RADIUS and abs(pos[1] - y) <= _MINE_FURNACE_SEARCH_DY
-            ):
-                return True
-            # With a carried furnace and no recorded mine, only probe the roof if it can change the choice.
-            if mine_local is None:
-                mine_local = is_underground_in_mine(ex, state)
-            if not mine_local:
-                return True
-            card_hit("C-1001", "井下可就地补炉，跳过远距或跨层旧炉")
-            return False
-
+        stance = st if st.get("pos") is not None else state.pos
+        origin = block_cell(st.get("pos") or state.pos)
+        # Look for an exposed furnace out to the ledger radius before making a duplicate underground.
+        search_for_craft = (
+            "furnace" in valid_stations and state.count("cobblestone") >= 8
+            and not any(state.count(kind) for kind in valid_stations) and is_underground_in_mine(ex, state)
+        )
         nearby_radius = 32 if search_for_craft else 16
-        if mine_local:
-            nearby_radius = _MINE_FURNACE_SEARCH_RADIUS
-            card_hit("C-1001", "井下自备熔炉或合炉条件，缩小暴露炉搜索")
         found = _nearby_smelting_stations(ex, valid_stations, radius=nearby_radius)
         valid_pos_list = [
             pos for b in found
             if isinstance(pos := b.get("pos"), list) and len(pos) == 3 and available(pos, origin)
-            and (mine_local is False or in_mine_search_band(pos, feet[1], math.dist(feet, block_center(pos))))
         ]
         names = (mining_names(ex, map(block_cell, valid_pos_list), state=state, dimension=dim)
                  if len(valid_pos_list) > 1 and has_batch_get_blocks(ex.client) else {})
@@ -5101,7 +5067,7 @@ class SmeltIron(Skill):
                 _record_station(state, kind, pos, dimension=dim)
                 return (yield from work(pos, kind))
 
-        # 台账中其余炉按距离逐个复核；矿道可补炉时使用相同的近场范围。接近失败不是销账证据。
+        # 台账中其余 32 格内的炉，按距离逐个复核。接近失败不是销账证据。
         origin = state.pos
         origin_cell = block_cell(origin)
         memo = memo_for(state)
@@ -5114,8 +5080,6 @@ class SmeltIron(Skill):
         for dist, cell in known:
             if dist > 32.0:
                 break
-            if not in_mine_search_band(cell, origin[1], dist):
-                continue
             pos = list(cell)
             kind = mining_name(ex, pos, dimension=dim, max_age_s=MINING_PROBE_MAX_AGE_S)
             if kind not in valid_stations:
@@ -5134,7 +5098,7 @@ class SmeltIron(Skill):
                 card_hit("C-930", "无可用熔炉时在矿道就地合成一座熔炉")
         if station_item is None:
             if "furnace" not in valid_stations or state.count("cobblestone") < 8:
-                raise _missing_iron_furnace(nearby_radius=nearby_radius, mine_local=mine_local is True)
+                raise _missing_iron_furnace(nearby_radius=nearby_radius)
             station_item = "furnace"
         st = _furnace_stance(ex, state, dim)
         origin = block_cell(st["pos"])
@@ -5159,7 +5123,7 @@ class SmeltIron(Skill):
             ))
         except TempStationUnavailable as exc:
             if exc.missing_supplies:
-                raise _missing_iron_furnace(nearby_radius=nearby_radius, mine_local=mine_local is True) from exc
+                raise _missing_iron_furnace(nearby_radius=nearby_radius) from exc
             raise
 
     def _poll_and_take(

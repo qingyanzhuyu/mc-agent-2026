@@ -3113,69 +3113,6 @@ class SmeltIronTests(unittest.TestCase):
                 if full:
                     self.assertEqual([s["item"] for s in steps if s["op"] == "drop"], ["leaf_litter"])
 
-    def test_mine_furnace_skips_distant_or_cross_layer_furnaces_when_supplied(self):
-        for old, supplies, local_table, expected_crafts in (
-            ((9, 58, 0), {"crafting_table": 1}, False, ["furnace"]),
-            ((5, 48, 0), {"oak_log": 1}, False, ["oak_planks", "crafting_table", "furnace"]),
-            ((14, 40, 0), {"furnace": 1}, False, []),
-            ((5, 48, 0), {}, True, ["furnace"]),
-        ):
-            with self.subTest(old=old, supplies=supplies, local_table=local_table):
-                world = MineFurnaceWorld({"cobblestone": 16, **supplies}, local_table=local_table)
-                world.blocks[old] = "furnace"
-                ex, state = world.session()
-                memo = memo_for(state)
-                memo.record_station("furnace", old)
-                used = []
-
-                def work(pos, kind, *, temporary=False, worksite_check=None):
-                    yield from ()
-                    used.append(tuple(pos))
-                    self.assertTrue(temporary)
-                    worksite_check()
-                    self.assertEqual(world.blocks[tuple(pos)], kind)
-
-                steps = drive(SmeltIron()._furnace(ex, state, work=work), ex)
-
-                self.assertNotIn("move_to", ex.acts)
-                self.assertEqual([s["item"] for s in steps if s["op"] == "craft"], expected_crafts)
-                placed, = [tuple(s["pos"]) for s in steps if s["op"] == "place" and s["item"] == "furnace"]
-                self.assertNotEqual(placed, old)
-                self.assertEqual(used, [placed])
-                self.assertIn(old, memo.stations("furnace"))
-
-    def test_mine_furnace_reuses_nearby_old_furnace_before_crafting(self):
-        world = MineFurnaceWorld({"raw_iron": 3, "coal": 1, "cobblestone": 16, "crafting_table": 1})
-        furnace = (1, 40, 0)
-        world.blocks[furnace] = "furnace"
-
-        _, ex, state = self.run_skill(world)
-
-        loaded = {tuple(args["target"]["pos"]) for op, args in world.calls if op == "window_act"
-                  and any(entry["op"] == "put" for entry in args["ops"])}
-        self.assertEqual(loaded, {furnace})
-        self.assertEqual(state.count("iron_ingot"), 3)
-        self.assertNotIn("craft", ex.acts)
-
-    def test_mine_furnace_still_approaches_distant_old_furnace_without_a_local_option(self):
-        world = MineFurnaceWorld({"cobblestone": 16, "oak_planks": 3})
-        furnace = (14, 40, 0)
-        world.blocks.update({(x, 39, z): "stone" for x in range(15) for z in (-1, 0, 1)})
-        world.blocks[furnace] = "furnace"
-        ex, state = world.session()
-        memo_for(state).record_station("furnace", furnace)
-        used = []
-
-        def work(pos, kind):
-            yield from ()
-            used.append((tuple(pos), kind))
-
-        drive(SmeltIron()._furnace(ex, state, work=work), ex)
-
-        self.assertIn("move_to", ex.acts)
-        self.assertNotIn("place", ex.acts)
-        self.assertEqual(used, [(furnace, "furnace")])
-
     def test_mine_furnace_craft_rechecks_fuel_spent_on_worktable(self):
         world = MineFurnaceWorld({"raw_iron": 3, "cobblestone": 16, "oak_log": 2})
         steps, ex, state = self.run_skill(world)
