@@ -25,6 +25,8 @@ class LootScene(GridWorld):
         self.fault = None
         self.fail_move_at = math.inf
         self.hits = 0
+        self.blocked_stances = set()
+        self.slot_limit = None
 
     def payloads(self, action):
         return [row for op, row in self.calls if op == action]
@@ -52,8 +54,28 @@ class LootScene(GridWorld):
 
     def inventory(self, timeout=10):
         inv = super().inventory(timeout)
+        if self.slot_limit is not None:
+            inv["items"] = [
+                {"name": name, "count": min(64, count - offset), "slot": i}
+                for i, (name, count, offset) in enumerate(
+                    (name, count, offset) for name, count in self.items.items() for offset in range(0, count, 64)
+                )
+            ]
+            inv["empty_slots"] = self.slot_limit - len(inv["items"])
         inv["held"] = next((row for row in inv["items"] if row["name"] == self.held), None)
         return inv
+
+    def drop(self, item, count, *, stop_on=None):
+        self.calls.append(("drop", (item, count)))
+        assert 0 < count <= self.items[item]
+        self.items[item] -= count
+        return {"dropped": item, "count": count}
+
+    def room_for(self, item):
+        inv = self.inventory()
+        return inv["empty_slots"] * 64 + sum(
+            64 - row["count"] for row in inv["items"] if row["name"] == item
+        )
 
     def equip(self, item, slot="hand", *, stop_on=None):
         receipt = super().equip(item, slot, stop_on=stop_on)
@@ -83,9 +105,16 @@ class LootScene(GridWorld):
             assert (op["op"], op["from"]) == ("take", "container")
             item, n = op["item"], op["count"]
             assert 0 < n <= self.chests[pos][item]
+            requested = n
+            if self.slot_limit is not None:
+                n = min(n, self.room_for(item))
+                if n == 0:
+                    raise ApiError("inventory_full", extra={"done": done, "failed_op": len(done)})
             self.chests[pos][item] -= n
             self.items[item] = self.items.get(item, 0) + n
             done.append({"op": "take", "from": "container", "took": {item: n}})
+            if n < requested:
+                done[-1]["inventory_full"] = True
         return {"done": done}
 
     def dig(self, pos, collect=True, *, stop_on=None):
@@ -107,7 +136,7 @@ class LootScene(GridWorld):
                              and math.dist(row["pos"], self.st["pos"]) <= radius]}
 
     def move_to(self, x=None, z=None, y=None, entity_id=None, rng=1, pos=None, timeout=None, *, stop_on=None):
-        if pos[0] >= self.fail_move_at:
+        if pos[0] >= self.fail_move_at or tuple(pos) in self.blocked_stances:
             self.calls.append(("move_failed", tuple(pos)))
             raise ApiError("path_not_found")
         receipt = super().move_to(pos=pos, rng=rng, stop_on=stop_on)
@@ -181,6 +210,61 @@ class StructureLootTest(unittest.TestCase):
         self.assertEqual(w.items, {"stone_pickaxe": 1, "diamond": 1, "iron_ingot": 4, "bread": 2,
                                    "red_bed": 1, "book": 3, "blast_furnace": 1})
 
+    def test_chest_tries_next_dry_stance_after_path_not_found(self):
+        w = LootScene()
+        chest = (7, 64, 0)
+        first, second = (5.5, 64, 0.5), (5.5, 64, -0.5)
+        w.chest(chest, obsidian=2)
+        w.blocked_stances.add(first)
+        ex, state = self.start(w)
+
+        skill = LootStructure()
+        drive(skill, ex, state)
+
+        self.assertEqual(w.payloads("move_failed"), [first])
+        self.assertEqual([tuple(move["pos"]) for move in w.payloads("move_to")], [second])
+        self.assertEqual(w.payloads("window_view"), [chest])
+        self.assertEqual(w.items, {"obsidian": 2})
+
+    def test_full_bag_drops_surplus_cobble_for_chest_treasure(self):
+        w = LootScene({"stone": 34 * 64, "cobblestone": 128})
+        w.slot_limit = 36
+        chest = (2, 64, 0)
+        w.chest(chest, iron_ingot=4, obsidian=2)
+        ex, state = self.start(w)
+
+        drive(LootStructure(), ex, state)
+
+        self.assertEqual([op for op, _ in w.calls], ["window_view", "drop", "window_view", "window_act"])
+        self.assertEqual(w.payloads("drop"), [("cobblestone", 64)])
+        self.assertEqual(w.items["obsidian"], 2)
+        self.assertEqual(w.chests[chest]["iron_ingot"], 4)
+
+    def test_partial_take_refreshes_chest_and_only_takes_remaining_treasure(self):
+        w = LootScene({"stone": 33 * 64, "cobblestone": 128, "obsidian": 63})
+        w.slot_limit = 36
+        chest = (2, 64, 0)
+        w.chest(chest, obsidian=3)
+        # A concurrent pickup fills the last slot during the initial take.
+        w.items["stone"] -= 64
+        ex, state = self.start(w)
+        window_act = w.window_act
+
+        def fill_during_first_take(target, ops, **kwargs):
+            if not w.payloads("window_act"):
+                w.items["stone"] += 64
+            return window_act(target, ops, **kwargs)
+
+        with patch.object(w, "window_act", side_effect=fill_during_first_take):
+            drive(LootStructure(), ex, state)
+
+        self.assertEqual(w.payloads("window_view"), [chest, chest])
+        self.assertEqual(w.payloads("drop"), [("cobblestone", 64)])
+        self.assertEqual([(op["item"], op["count"]) for _, ops in w.payloads("window_act") for op in ops],
+                         [("obsidian", 3), ("obsidian", 2)])
+        self.assertEqual(w.items["obsidian"], 66)
+        self.assertEqual(w.chests[chest]["obsidian"], 0)
+
     def test_skips_each_failed_chest_once_then_opens_next(self):
         w = LootScene()
         w.chest((2, 64, 0), diamond=1)
@@ -194,7 +278,9 @@ class StructureLootTest(unittest.TestCase):
 
         self.assertEqual(w.items, {"bread": 2})
         self.assertEqual(w.payloads("window_view"), [(2, 64, 0), (-14, 64, 0)])
-        self.assertEqual(len(w.payloads("move_failed")), 1)
+        misses = w.payloads("move_failed")
+        self.assertGreater(len(misses), 1)
+        self.assertEqual(len(misses), len(set(misses)))
 
     def test_partial_window_commit_counts_as_loot_without_replay_or_breaking_blocks(self):
         w = LootScene()
