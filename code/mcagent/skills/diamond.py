@@ -28,7 +28,7 @@ from .diamond_site import (
     _grounded_dry_status, _safe_excavation, _safe_status, _settled_status, _stance_hazard,
     _standing, _standing_with, cave_tread, ensure_stable_diamond_stance,
 )
-from .diamond_wall import cave_face, mine_wall_ore, wall_plan
+from .diamond_wall import cave_face, mine_wall_ore, wall_plan, wall_within_steps
 from .field import (
     DropNotCollected, LocalMoveMiss, _slot_item, equip_item, mine_block_batch, move_local, scan_blocks,
 )
@@ -132,7 +132,8 @@ _LEVEL_ORE_MAX_DY = 4
 _ORE_STEP_LIMIT = 6
 _ORE_REVISIT_LIMIT = 2
 _CAVE_APPROACH_DISTANCE = 9.0
-_RADAR_WALL_DISTANCE = 3
+_LOCAL_WALL_RADIUS = 3
+_RADAR_WALL_STEPS = 3
 _NIGHT_ORE_REACH = 8
 _NIGHT_DEFER_ORE_REACH = 6.0
 _KNOWN_DIAMOND = "diamond_ore_known"
@@ -2833,9 +2834,9 @@ class MineDiamond(Skill):
                 distance = math.dist(origin, ore)
                 if distance > GUIDANCE_RADIUS:
                     continue
-                if target is not None and (ore != target or distance > _RADAR_WALL_DISTANCE):
+                if target is not None and (ore != target or not wall_within_steps(origin, ore, _RADAR_WALL_STEPS)):
                     continue
-                if target is None and len(path) > 1 and distance > _RADAR_WALL_DISTANCE:
+                if target is None and len(path) > 1 and distance > _LOCAL_WALL_RADIUS:
                     continue
                 if (ore in tried_ores or ore in wall_deferred or ore in protected
                         or (origin, ore) in wall_misses or (ore[0], ore[2]) in shelter_columns
@@ -2853,7 +2854,7 @@ class MineDiamond(Skill):
                     continue
                 if not radar.lava_clear(ex, status, ore):
                     continue
-                routes = wall_plan(status, ore, max_steps=_RADAR_WALL_DISTANCE if target is not None else None)
+                routes = wall_plan(status, ore, max_steps=_RADAR_WALL_STEPS if target is not None else None)
                 if not routes:
                     continue
                 pick = _pick(state.inventory, _IRON_PICKS, 1 + 2 * len(routes[0]) + exit_reserve)
@@ -2874,6 +2875,8 @@ class MineDiamond(Skill):
 
                 if target is not None:
                     card_hit("C-1297", "定向矿道抵达三格内，交封闭短巷开采并封回")
+                    if distance > _LOCAL_WALL_RADIUS:
+                        card_hit("C-1357", "定向钻矿超出旧距离门槛，改按三步短巷核验侧面")
                 removed = yield from mine_wall_ore(
                     ex, state, ore, routes, known_air=air, protected=protected, pick=pick, guard=guard,
                 )
@@ -2925,14 +2928,16 @@ class MineDiamond(Skill):
                     ):
                         radar_misses.add(radar_target)
                         radar_target = None
-                    near_radar = radar_target is not None and math.dist(origin, radar_target) <= _RADAR_WALL_DISTANCE
+                    near_radar = radar_target is not None and wall_within_steps(
+                        origin, radar_target, _RADAR_WALL_STEPS,
+                    )
                     if (yield from wall_prospect(status, origin, target=radar_target)):
                         if near_radar:
                             radar_target = None
                         if state.count("diamond") >= goal_qty:
                             return
                         continue
-                    if near_radar and radar_target[1] in (origin[1], origin[1] + 1):
+                    if near_radar:
                         wall_deferred.add(radar_target)
                         radar_target = None
                     yield from try_deep_dark()
@@ -3029,9 +3034,7 @@ class MineDiamond(Skill):
                     if radar_target is not None:
                         descent_stopped = False
                         card_hit("C-1297", f"选中 64 格内避开岩浆的暴露钻矿 {radar_target}")
-                        if math.dist(origin, radar_target) <= _RADAR_WALL_DISTANCE and (
-                            radar_target[1] in (origin[1], origin[1] + 1)
-                        ):
+                        if wall_within_steps(origin, radar_target, _RADAR_WALL_STEPS):
                             continue  # The wall pass owns the last cut, never generic ore pickup.
                 # A directly harvestable face takes priority over a detour or a line-of-sight cut.
                 if len(ores) > 1:

@@ -70,10 +70,20 @@ def _route(start, end, axes):
     return tuple(path)
 
 
+def wall_within_steps(origin, ore, max_steps):
+    """A same-level gallery ends at a cardinal neighbor, not at the ore itself."""
+    if ore[1] not in (origin[1], origin[1] + 1):
+        return False
+    horizontal = abs(origin[0] - ore[0]) + abs(origin[2] - ore[2])
+    return (horizontal - 1 if horizontal else 1) <= max_steps
+
+
 def wall_plan(status, ore, *, max_steps=None):
     """Same-height cardinal routes to a side face, ending one cell short of the ore."""
     origin = block_cell(status["pos"])
     if ore[1] not in (origin[1], origin[1] + 1):
+        return ()
+    if max_steps is not None and not wall_within_steps(origin, ore, max_steps):
         return ()
     routes = {}
     for dx, dz in CARDINALS:

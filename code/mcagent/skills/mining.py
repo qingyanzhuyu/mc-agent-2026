@@ -1800,6 +1800,14 @@ def mine_step(ex: Executor, state: State, pos: Sequence[int], *,
         if after_step is not None and grounded_at(current, landing):
             after_step(current)
         raise Replan("interrupted: 探矿阶梯落地期间被安全调度抢占") from ApiError("interrupted")
+    if wait_reason == "hurt":
+        card_hit("C-1357", "下阶落地期间受击，交还受击调度而不报落点失败")
+        if after_step is not None and grounded_at(current, landing) and grounded_at(state.st, landing):
+            after_step(current)
+        raise Replan("interrupted: 探矿阶梯落地期间受击") from ApiError("interrupted", extra={
+            "cause": "hurt", "pos": current.get("pos"), "health": current.get("health"),
+            "nearest_hostile": current.get("nearest_hostile"),
+        })
     if wait_reason is None and grounded_at(current, landing) and not grounded_at(state.st, landing):
         wait_reason = "landing_changed"
     if wait_reason is not None or not grounded_at(current, landing):

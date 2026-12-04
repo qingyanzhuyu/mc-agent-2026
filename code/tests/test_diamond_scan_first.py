@@ -156,6 +156,24 @@ class DiamondWallTest(unittest.TestCase):
         self.assertEqual(world.blocks[ore], "cobblestone")
         self.assertEqual(state.count("diamond"), 1)
 
+    def test_guided_descent_hands_off_when_three_gallery_steps_reach_the_ore_face(self):
+        ore = (-5, -56, 0)
+        world = WallWorld(start_y=-55, equipped=False, ore=ore)
+        ex, state = world.session()
+        memo_for(state).record_exposed_ore("diamond_ore", "deepslate_diamond_ore", ore, cave_adjacent=True)
+        steps = drive(MineDiamond(count=1), ex, state)
+
+        moves = [row for row in steps if row["op"] == "move_to"]
+        self.assertEqual(moves[0]["pos"], [-0.5, -56.0, 0.5])
+        # From that tread the ore is four blocks away, but the gallery ends one short.
+        self.assertEqual(moves[1].get("reason"), "diamond_wall_gallery")
+        opened = next(i for i, row in enumerate(steps) if row.get("reason") == "diamond_wall_opening")
+        self.assertEqual(steps[opened]["pos"], list(ore))
+        self.assertEqual(steps[opened + 1]["reason"], "diamond_wall_seal")
+        self.assertEqual(world.st["pos"], [-0.5, -56.0, 0.5])
+        self.assertEqual(world.blocks[ore], "cobblestone")
+        self.assertEqual(state.count("diamond"), 1)
+
     def test_abort_after_opening_closes_the_wall_before_releasing_skill(self):
         world = WallWorld()
         ex, state = world.session()
