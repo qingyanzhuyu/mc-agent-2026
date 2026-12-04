@@ -476,6 +476,26 @@ class FleeRetryTests(unittest.TestCase):
                 state.set_status(world.status())
                 self.assertFalse(flee_oscillation_active(state))
 
+    def test_mixed_close_and_no_route_failures_count_at_ranged_distance(self):
+        world = RelogWorld()
+        world.set_mobs([mob("skeleton", 7, 9.6)])
+        _, state = world.session()
+        scope = flee_retry_scope(state)
+        close = "脱离未完成：敌对生物仍处于近战威胁距离，水平位移不足 0.35m"
+        no_route = "脱离未完成：未找到可确认的安全退路"
+        with patch("mcagent.loop.flee_retry.time") as clock:
+            clock.monotonic.side_effect = lambda: world.now
+            for reason in (close, no_route):
+                record_flee_result(state, scope, ORIGIN, reason)
+                self.assertFalse(flee_oscillation_active(state))
+                world.now += 3.0
+            record_flee_result(state, scope, ORIGIN, close)
+            self.assertTrue(flee_oscillation_active(state))
+            world.now += 14.75
+            self.assertTrue(flee_oscillation_active(state))
+            world.now += 0.25
+            self.assertFalse(flee_oscillation_active(state))
+
     def test_two_same_cell_far_stalls_activate_cell_backoff(self):
         world = RelogWorld()
         world.set_mobs([mob("zombie", 7, 8.5)])
@@ -683,16 +703,18 @@ class RelogLoopTests(unittest.TestCase):
         decision = self.planner.select(self.state, [])
         self.assertEqual(decision.skill.name, "emergency_escape")
 
-    def test_no_route_with_real_horizontal_progress_does_not_trigger_backoff(self):
+    def test_three_no_route_failures_with_horizontal_progress_hold_in_region(self):
         move_to = self.world.move_to
-        destinations = iter((ORIGIN[0] + 0.4, ORIGIN[0], ORIGIN[0] + 0.4))
+        destinations = iter((ORIGIN[0] + 0.4, ORIGIN[0]) * 2)
+        self.loop.config.max_steps = 4
 
         def sidestep(*args, pos, **kwargs):
             return move_to(*args, pos=[next(destinations), *pos[1:]], **kwargs)
 
         with patch.object(self.world, "move_to", side_effect=sidestep):
             result = self.run_stalled_flee(relog=False, error="脱离未完成：未找到可确认的安全退路")
-        self.assertEqual(result.stop_reason, "max_steps_reached")
+        self.assertEqual(result.steps, 3)
+        self.assertTrue(result.stop_reason.startswith("idle:"))
 
     def test_three_moving_flee_failures_hold_on_mine_stairs_then_allow_relog(self):
         self.world.st["pos"][1] = 38.0

@@ -22,7 +22,9 @@ _FLEE_REGION_RADIUS = 6.0
 _FLEE_REGION_FAILURES = 3
 _FAR_STALL_REASON = "远距撤退未产生"
 _PATH_STALL_REASON = "path_not_found"
-_STALL_REASONS = ("水平位移不足", "未找到可确认的安全退路", _FAR_STALL_REASON, _PATH_STALL_REASON)
+_NO_ROUTE_REASON = "未找到可确认的安全退路"
+_STALL_REASONS = ("水平位移不足", _NO_ROUTE_REASON, _FAR_STALL_REASON, _PATH_STALL_REASON)
+_NO_ROUTE_FAILURE = "脱离未完成：" + _NO_ROUTE_REASON
 _CLOSE_THREAT_FAILURE = "脱离未完成：敌对生物仍处于近战威胁距离"
 _EXTENDED_THREAT_FAILURES = (
     "脱离未完成：" + _FAR_STALL_REASON,
@@ -46,7 +48,7 @@ class _FleeOscillation:
     scope: _Scope
     threat: tuple[str, int]
     attempts: deque[tuple[float, _Point]]
-    extended_range: bool = False
+    saw_extended_failure: bool = False
     until: float = 0.0
     hurt_seq: int = 0
     hp: float = 0.0
@@ -152,7 +154,7 @@ def _recent_oscillation(state: State, scope: _Scope, now: float) -> _FleeOscilla
             history.attempts.popleft()
     if (history.scope != scope or not history.attempts or not _move_position(pos)
             or math.dist(pos, history.attempts[0][1]) > _FLEE_REGION_RADIUS
-            or history.threat != _uncleared_threat(state, st, extended_range=history.extended_range)
+            or history.threat != _uncleared_threat(state, st, extended_range=True)
             or (history.until and (now >= history.until or state.hp < history.hp
                                    or state.last_hurt_seq != history.hurt_seq))):
         _oscillations.pop(state, None)
@@ -168,10 +170,13 @@ def flee_oscillation_active(state: State) -> bool:
 
 
 def _record_flee_oscillation(state: State, scope: _Scope, start: _Point, reason: str, now: float) -> None:
-    extended_range = reason.startswith(_EXTENDED_THREAT_FAILURES)
-    threat = (_uncleared_threat(state, state.st, extended_range=extended_range)
-              if extended_range or reason.startswith(_CLOSE_THREAT_FAILURE) else None)
-    if threat is None or math.dist(start, state.st["pos"]) > _FLEE_REGION_RADIUS:
+    extended_failure = reason.startswith(_EXTENDED_THREAT_FAILURES)
+    close_failure = reason.startswith(_CLOSE_THREAT_FAILURE)
+    no_route = reason.startswith(_NO_ROUTE_FAILURE)
+    st = state.st
+    threat = (_uncleared_threat(state, st, extended_range=True)
+              if extended_failure or close_failure or no_route else None)
+    if threat is None or math.dist(start, st["pos"]) > _FLEE_REGION_RADIUS:
         _oscillations.pop(state, None)
         return
     history = _recent_oscillation(state, scope, now)
@@ -179,14 +184,16 @@ def _record_flee_oscillation(state: State, scope: _Scope, start: _Point, reason:
         history = _oscillations[state] = _FleeOscillation(scope, threat, deque())
     if history.until:
         return
-    history.extended_range |= extended_range
+    history.saw_extended_failure |= extended_failure
     history.attempts.append((now, start))
+    if no_route or (close_failure and _uncleared_threat(state, st, extended_range=False) is None):
+        card_hit("C-1048", "无安全退路或旧敌距外的撤退停滞计入区域退避")
     if len(history.attempts) >= _FLEE_REGION_FAILURES:
         history.until = now + _FLEE_BACKOFF_S
         history.hurt_seq = state.last_hurt_seq
         history.hp = state.hp
         card_hit("C-764", "同区域三次未拉开敌距，启动 15 秒逃生退避")
-        if history.extended_range:
+        if history.saw_extended_failure:
             card_hit("C-834", "远距撤退或远程敌距反复未通过验收，启动区域退避")
 
 
