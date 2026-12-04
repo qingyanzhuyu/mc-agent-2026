@@ -31,7 +31,7 @@ from .survival import _on_ground, _stand_for
 from .trade_smith_brew import TradeUnavailable, brew_batch, smith_once, trade_once
 from .village_run import (
     VILLAGE_RUN_BLOCKED, VILLAGE_RUN_DISTANCE, VILLAGE_RUN_HP_FLOOR,
-    VillageRun, safe_village_run, village_plan_ready, village_run_anchor,
+    VillageDeparturePaused, VillageRun, safe_village_run, village_plan_ready, village_run_anchor,
 )
 from .village_supplies import TRADE_HAY_RADIUS, VILLAGE_RADIUS, VILLAGE_WORK_MIN_HP, VillageSupplies, safe_village_work
 from .world_memo import memo_for
@@ -362,10 +362,14 @@ class TradeVillager(Skill):
             cooled_local = None
 
         def before_travel(st):
-            if state.world_scope() != scope or not safe_village_run(state, st):
-                raise Replan(VILLAGE_RUN_BLOCKED)
+            if state.world_scope() != scope:
+                raise Replan("赴村途中世界已变化")
+            if not safe_village_run(state, st):
+                card_hit("C-1214", "赴村安全条件暂未满足，挂起交易而非计失败")
+                raise VillageDeparturePaused(st)
             if not _grounded(ex, st, force=True):
-                raise Replan("赴村前未确认脚下干燥承重")
+                card_hit("C-1214", "赴村未确认干燥承重，挂起交易而非计失败")
+                raise VillageDeparturePaused(st, "赴村前未确认脚下干燥承重")
 
         marked_departure = False
 
