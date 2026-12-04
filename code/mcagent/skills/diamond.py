@@ -42,6 +42,10 @@ from .mine_shaft import (
     safe_horizontal_cell, saved_shaft_route, shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
     sweep_descent_side_ores,
 )
+from .mine_shelter import (
+    KIND as MINE_SHELTER, can_seal_mine, mine_enclosed_branch, mine_shelter_at_stance,
+    mine_work_ready, mine_work_scope, seal_mine,
+)
 from .mining import (
     CONSERVATION_BLOCKS, CONSERVATION_PICKS, SOLID_SUPPORT, MineStepUnsafe, MiningToolUnavailable,
     cuttable_ground_cover, dry_footing, low_conservation_pick_budget, mine_step, restock_conservation_pick,
@@ -861,7 +865,9 @@ def _leave_diamond_shelter(ex, state, shelter):
         raise Replan("尚未确认黎明出洞条件")
     yield from NightShelter().run(ex, state)
     status = _settled_status(ex, state, "overworld")
-    if state.get_sealed_shelter() is not None or _cell(status["pos"]) == _cell(shelter["pos"]):
+    # Mine plugs reopen the route from the same tread; a shelter pit still requires an exit move.
+    if (state.get_sealed_shelter() is not None
+            or (shelter.get("kind") != MINE_SHELTER and _cell(status["pos"]) == _cell(shelter["pos"]))):
         raise Replan("尚未确认离开避难坑")
     return status
 
@@ -938,6 +944,10 @@ def _stance_cooling(state) -> bool:
     return bool(records and records.get(_stance_key(state), 0.0) > monotonic())
 
 
+class _SealAtNightfall(Replan):
+    """Stop a daylight descent at a recorded tread before taking another step."""
+
+
 @register
 class MineDiamond(Skill):
     name = "mine_diamond"
@@ -948,10 +958,23 @@ class MineDiamond(Skill):
     cooldown_s = 30.0  # Stance misses have a separate local backoff.
     covered_mining = False
     start_from_shelter = False
+    _mine_scope: str | None = None
+
+    @classmethod
+    def failure_scope(cls, goal, state):
+        if (shelter := mine_shelter_at_stance(state)) is not None:
+            return mine_work_scope(cls.goal, shelter)
+        return goal
+
+    @property
+    def attempted_scope(self):
+        return self._mine_scope or self.goal
 
     @classmethod
     def blocked(cls, state, *, covered=False) -> str:
         st = state.snapshot()
+        if is_night_shelter_window(st) and (shelter := mine_shelter_at_stance(state, st)) is not None:
+            return "" if mine_work_ready(state, st, shelter, _IRON_PICKS) else "封口矿段暂无可安全采钻的支线"
         held = state.count("diamond")
         if _stance_cooling(state):
             return "同格采钻站位失败冷却，先出洞或换位"
@@ -965,6 +988,8 @@ class MineDiamond(Skill):
         return ""
 
     def can_start(self, state) -> bool:
+        if is_night_shelter_window(state.st) and (shelter := mine_shelter_at_stance(state)) is not None:
+            return state.count("diamond") < self.args["count"] and mine_work_ready(state, state.st, shelter, _IRON_PICKS)
         held = state.count("diamond")
         missing = self.args["count"] - held
         if missing <= 0:
@@ -980,6 +1005,8 @@ class MineDiamond(Skill):
 
     @classmethod
     def material_plan(cls, args: dict, state) -> tuple[tuple[str, int, str], ...]:
+        if mine_shelter_at_stance(state) is not None:
+            return ()  # The enclosed branch reserves its own exit durability.
         missing = args.get("count", 4) - state.count("diamond")
         dim = bare(state.st.get("dimension"))
         if missing <= 0 or (dim and _known_stored_diamonds(state, dim) >= missing):
@@ -992,13 +1019,23 @@ class MineDiamond(Skill):
         return ((pick, 1, "borrow"),)
 
     def run(self, ex, state):
+        self._mine_scope = None
         self._local_stance_failure = False
+        if is_night_shelter_window(state.st) and (shelter := mine_shelter_at_stance(state)) is not None:
+            self._mine_scope = mine_work_scope(self.goal, shelter)
+            if state.count("diamond") < self.args["count"]:
+                yield from mine_enclosed_branch(ex, state, shelter, ores=DIAMOND_ORES, picks=frozenset(_IRON_PICKS))
+            return
         if _stance_cooling(state) and state.count("diamond") < self.args["count"]:
             raise Replan("同格采钻站位失败冷却，先出洞或换位")
         previous = _LAST_STANCE_MISS.pop(state, None)
         scope, epoch = state.world_scope(), ex._preempt_epoch
         try:
-            yield from self._mine(ex, state)
+            try:
+                yield from self._mine(ex, state)
+            except _SealAtNightfall:
+                st = state.refresh_status(ex.client, max_age_s=0)
+                yield from seal_mine(ex, state, st)
         except (DiamondStanceUnconfirmed, DiamondStanceBlocked):
             if _same_descent_context(ex, state, scope, epoch) and (key := _stance_key(state)) is not None:
                 self._local_stance_failure = True
@@ -1013,7 +1050,8 @@ class MineDiamond(Skill):
             raise
 
     def is_cooling(self, state=None) -> bool:
-        return (state is not None and _stance_cooling(state)) or super().is_cooling(state)
+        return (state is not None and mine_shelter_at_stance(state) is None and _stance_cooling(state)
+                or super().is_cooling(state))
 
     def mark_failed(self, *, cooldown_s=None) -> None:
         if not getattr(self, "_local_stance_failure", False):
@@ -1088,6 +1126,9 @@ class MineDiamond(Skill):
                 stop_night_work(status)
             if night_work:
                 return
+            if can_seal_mine(state, status):
+                card_hit("C-646", "采钻遇入夜，在记录矿道停下封口而非继续下探")
+                raise _SealAtNightfall("已沿自家矿道下行至黄昏，先封口再续挖")
             if not diamond_night_site(state, status):
                 if (_world_block(status) or not status.get("pos") or status.get("on_ground") is not True
                         or not dry_waypoints):

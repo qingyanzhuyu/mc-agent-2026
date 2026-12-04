@@ -1,5 +1,7 @@
 """夜间/黄昏快速挖洞封口避险与天亮安全出坑 L3 技能（`NightShelter`）。
 
+已站在有记录的矿道内时，先尝试就地封堵；破晓沿原路拆除封口，受险时仅打开撤离侧。
+
 优先预检封闭避难所（按区块段读取地形，按原顺序验证各方案；
 铁镐预算紧张时优先选不需开凿岩层的方案）：
 1. `alcove`（1×2×2 侧坡壁龛）：向山坡/岩壁水平挖入两格并封堵入口 2 格；
@@ -553,6 +555,8 @@ def shelter_at_stance(state: "State", st: Mapping[str, Any]) -> Optional[dict]:
             or not st.get("pos") or not info.get("pos")):
         return None
     here = block_cell(st["pos"])
+    if info.get("kind") == "mine":
+        return info if info.get("scope") == state.world_scope() and here in info.get("mine_cells", ()) else None
     if st.get("on_ground") is True and (tread := _short_floor_tread(st["pos"], here)) in info.get("mud_treads", ()):
         here = tread
     x, y, z = block_cell(info["pos"])
@@ -582,7 +586,13 @@ def _dawn_reached(st: Mapping[str, Any]) -> bool:
 
 def should_open_shelter(state: "State", st: Mapping[str, Any]) -> bool:
     """派发出窖技能；黎明敌怪净空由技能在封口内轮询。"""
-    return shelter_hazard(state, st) or (not state.in_safe_mode and _dawn_reached(st))
+    if shelter_hazard(state, st) or (not state.in_safe_mode and _dawn_reached(st)):
+        return True
+    if (info := shelter_at_stance(state, st)) is not None and info.get("kind") == "mine":
+        from .mine_shelter import mine_shelter_hazard
+
+        return mine_shelter_hazard(state, st, info)
+    return False
 
 
 def shelter_static_allowed(state: "State", st: Mapping[str, Any], info: Mapping[str, Any]) -> bool:
@@ -2124,6 +2134,10 @@ class NightShelter(Skill):
         st = state_snap(state)
         if (hold := pending_shelter_entry(state, st)) is not None and hold.waiting(st):
             return "避难进场落脚未确认，同一台阶短期挂起"
+        from .mine_shelter import can_seal_mine
+
+        if can_seal_mine(state, st):
+            return ""
         reason = _shelter_precondition_reason(state)
         if reason:
             return reason
@@ -2922,6 +2936,12 @@ class NightShelter(Skill):
         raise self._route_blocked("避难所出口", failed)
 
     def _wake_for_work(self, ex: "Executor", state: "State", st, info, now: float) -> bool:
+        if info.get("kind") == "mine":
+            from .mine_shelter import check_mine_seals
+
+            return (check_mine_seals(ex, state, info) and self.work_ready is not None
+                    and self.work_ready(state, info, now) is not None)
+
         from .registry import make
         from .shelter_work import (
             clear_shelter_mining_safety_pause, observe_shelter_stations, refresh_shelter_mining_evidence,
@@ -3009,6 +3029,12 @@ class NightShelter(Skill):
                 raise Replan("未确认角色仍在避难站位")
             if shelter_hazard(state, st):
                 return "emergency"
+            mine = info.get("kind") == "mine"
+            if mine:
+                from .mine_shelter import mine_shelter_hazard
+
+                if info.get("opening") or mine_shelter_hazard(state, st, info):
+                    return "emergency"
             dawn = not state.in_safe_mode and _dawn_reached(st)
             if self._mining_safe_sample and (
                 dawn or not shelter_static_allowed(state, st, info) or not safe_for_shelter_work(state, st)
@@ -3017,7 +3043,7 @@ class NightShelter(Skill):
                 self._mining_safe_sample = None
             wake_deadline = deadline
             if dawn:
-                if not _dawn_should_wait(ex, st):
+                if mine or not _dawn_should_wait(ex, st):
                     return "exit"
                 now = time.monotonic()
                 if dawn_deadline is None:
@@ -3044,6 +3070,11 @@ class NightShelter(Skill):
                         card_hit("C-243", "本洞炉批到期早于例行拍，提前复核唤醒")
                     return "stay"
                 info = state.get_sealed_shelter()
+                if mine:
+                    if info is None:
+                        continue  # Recheck death and stance before the next wait action.
+                    if info.get("opening"):
+                        return "emergency"
                 now = time.monotonic()
             lease_due = next_shelter_lease_check(state, info, after=last_work_check) if not dawn else math.inf
             remaining = wake_deadline - now
@@ -4311,7 +4342,10 @@ class NightShelter(Skill):
         if (info := shelter_at_stance(state, st)) is not None:
             if not info.get("exit_plan"):
                 raise Replan("缺少当前避难所的安全出口")
-            yield from self._finish_inside(ex, state, info)
+            if info.get("kind") == "mine":
+                yield from self._finish_mine_shelter(ex, state, st, info)
+            else:
+                yield from self._finish_inside(ex, state, info)
             return
         if self.args["emergency_bury"]:
             yield from self._run_respawn_refuge(ex, state, st)
@@ -4335,6 +4369,12 @@ class NightShelter(Skill):
             entry_guard = (_entry_scope(state, st), st.get("health"), ex._preempt_epoch)
         if not is_night_shelter_window(st):
             raise Replan("当前非黄昏/夜间窗口，暂无需挖洞避险")
+        from .mine_shelter import can_seal_mine, seal_mine
+
+        if can_seal_mine(state, st):
+            yield from seal_mine(ex, state, st)
+            self._completed_safely = True
+            return
         reason = _shelter_precondition_reason(state)
         if reason:
             raise Replan(reason)
@@ -4620,6 +4660,42 @@ class NightShelter(Skill):
                 ex, state, cap_item, plan["cap_cell"], stand_cell=stand_cell, dim=dim, shelter=info,
             )
         yield from self._finish_inside(ex, state, state.get_sealed_shelter())
+
+    def _finish_mine_shelter(self, ex, state, st, info):
+        from .mine_shelter import check_mine_seals, mine_shelter_hazard, open_mine_shelter, repair_mine_cut
+
+        state.refresh_inventory(ex.client)
+        retreat = shelter_hazard(state, st) or mine_shelter_hazard(state, st, info)
+        if info.get("pending_cut") and not (info.get("opening") or info.get("retreat") or retreat):
+            # Resolve even at dawn; failed repair marks retreat before unwinding.
+            yield from repair_mine_cut(ex, state, info)
+            st = state.refresh_status(ex.client, max_age_s=0)
+            if st.get("alive") is False:
+                return
+            info = shelter_at_stance(state, st)
+            if info is None or info.get("kind") != "mine":
+                raise Replan("补封后未确认角色仍在矿道避难站位")
+            retreat = shelter_hazard(state, st) or mine_shelter_hazard(state, st, info)
+
+        retreat = retreat or bool(info.get("building") or info.get("retreat"))
+        if retreat or info.get("opening") or (not state.in_safe_mode and _dawn_reached(st)):
+            outcome = "emergency" if retreat else "exit"
+        elif not check_mine_seals(ex, state, info):
+            outcome = "emergency"
+        else:
+            outcome = yield from self._wait_inside(ex, state)
+
+        if outcome == "dead":
+            state.set_sealed_shelter(None)
+            return
+        if outcome in ("exit", "emergency"):
+            info = shelter_at_stance(state, state_snap(state))
+            if info is None or info.get("kind") != "mine":
+                raise Replan("矿道避难状态已失效，不能拆除旧封口")
+            if outcome == "emergency":
+                info["retreat"] = True
+            yield from open_mine_shelter(ex, state, info)
+        self._completed_safely = True
 
     def _finish_inside(self, ex, state, info):
         if info is None:

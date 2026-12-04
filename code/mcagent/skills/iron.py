@@ -64,6 +64,7 @@ from .mine_shaft import (
     shaft_entry_cooling, shaft_entry_recently_blocked, shaft_waypoints,
     sweep_descent_side_ores,
 )
+from .mine_shelter import can_seal_mine, mine_enclosed_branch, mine_shelter_at_stance, mine_work_ready, mine_work_scope
 from .mining import (
     CARDINALS, CONSERVATION_BLOCKS, MINE_FLUIDS, SOLID_SUPPORT, SURFACE_MINE_COVER, WATER_BLOCKS,
     MineStepRouteCooling, MineStepUnsafe, MiningToolUnavailable,
@@ -1848,6 +1849,7 @@ class SmeltIron(Skill):
     covered_mining = False
     start_from_shelter = False
     _furnace_phase = False
+    _mine_scope: str | None = None
     _copper_budget = COPPER_DIG_BUDGET
 
     def _handoff_to_copper(self, ex, state, pos, kind, **kwargs):
@@ -1867,10 +1869,14 @@ class SmeltIron(Skill):
 
     @classmethod
     def failure_scope(cls, goal: str, state: "State") -> str:
+        if (shelter := mine_shelter_at_stance(state)) is not None:
+            return mine_work_scope(cls.goal, shelter)
         return cls.furnace_scope if cls.has_furnace_work(state) else cls.goal
 
     @property
     def attempted_scope(self) -> str:
+        if self._mine_scope is not None:
+            return self._mine_scope
         return self.furnace_scope if self._furnace_phase or self.args["collect_only"] else self.goal
 
     @classmethod
@@ -1922,7 +1928,7 @@ class SmeltIron(Skill):
     @classmethod
     def material_plan(cls, args: dict, state: "State") -> tuple[tuple[str, int, str], ...]:
         """Declare the current stock the planned batch can use; mined inputs enter later."""
-        if args.get("collect_only"):
+        if args.get("collect_only") or mine_shelter_at_stance(state) is not None:
             return ()
         count = args.get("count", 3)
         count = min(count, _iron_pick_deficit(state) or count)
@@ -1946,6 +1952,8 @@ class SmeltIron(Skill):
 
     @classmethod
     def blocked(cls, state: "State") -> str:
+        if (shelter := mine_shelter_at_stance(state)) is not None:
+            return "" if mine_work_ready(state, state.st, shelter) else "封口矿段暂无可安全开凿的支线"
         return cls._start_check(state)[0]
 
     @classmethod
@@ -1977,7 +1985,7 @@ class SmeltIron(Skill):
 
     def can_start(self, state: "State") -> bool:
         if self.args["collect_only"]:
-            return has_ready_iron_lease(state)
+            return mine_shelter_at_stance(state) is None and has_ready_iron_lease(state)
         return super().can_start(state)
 
     @property
@@ -2173,6 +2181,9 @@ class SmeltIron(Skill):
             raise SmeltSafetyInterrupted("探铁工作站被安全层中断")
         if blocker:
             raise _TripRetreat(blocker)
+        if can_seal_mine(state, st):
+            card_hit("C-646", "长趟采铁遇入夜，交回就地封口后再续采")
+            raise SmeltSafetyInterrupted("自家矿道已入夜，先就地封口再续采铁")
         return st
 
     def _replace_trip_pick(self, ex, state, reserve, protected):
@@ -2638,7 +2649,10 @@ class SmeltIron(Skill):
                 and not keep_working
                 and (self._trip_underground or len(self._trip_walked) > 1)
                 and (self._trip_exit_y is None or state.pos[1] < self._trip_exit_y - 4)
-                and not self._trip_interrupted(ex, state) and refresh_worksite(ex, state) is not None):
+                and not self._trip_interrupted(ex, state) and (st := refresh_worksite(ex, state)) is not None):
+            if can_seal_mine(state, st):
+                card_hit("C-646", "长趟采铁触线且入夜，交回就地封口而非返表")
+                raise SmeltSafetyInterrupted("触线时自家矿道已入夜，交回就地封口而非返表")
             card_hit("C-237", "触线保存炉内进度后沿现有矿道返程")
             try:
                 if not (yield from return_to_surface_from_mine(ex, state, target_y=self._trip_exit_y)):
@@ -5509,6 +5523,18 @@ class SmeltIron(Skill):
         return False
 
     def run(self, ex: "Executor", state: "State") -> Iterator[dict]:
+        self._mine_scope = None
+        self._sealed_mine_work = False
+        if (shelter := mine_shelter_at_stance(state)) is not None:
+            self._mine_scope = mine_work_scope(self.goal, shelter)
+            if self.args["collect_only"]:
+                raise Replan("封口矿道不能去外部熔炉取铁")
+            self._sealed_mine_work = yield from mine_enclosed_branch(
+                ex, state, shelter, ores=_IRON_VEIN_ORES, picks=STONE_OR_BETTER_PICKS,
+            )
+            if not self._sealed_mine_work:
+                raise Replan("封口矿段暂无可安全开凿的支线")
+            return
         self._copper_budget = COPPER_DIG_BUDGET
         self._phase_lease: FurnaceLease | None = None
         self._picked_up_bucket = False
@@ -5823,6 +5849,8 @@ class SmeltIron(Skill):
         )
 
     def verify_done(self, state: "State", before_counts: dict[str, int]) -> str:
+        if getattr(self, "_sealed_mine_work", False):
+            return ""  # Enclosed mining produces ore or branch progress, not ingots.
         if getattr(self, "_trip_smelted", 0) or state.count("iron_ingot") > before_counts.get("iron_ingot", 0):
             return ""
         if getattr(self, "_picked_up_bucket", False):

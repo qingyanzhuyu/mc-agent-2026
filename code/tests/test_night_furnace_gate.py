@@ -26,8 +26,9 @@ class NightFurnaceGateTests(unittest.TestCase):
                 world.blocks[0, 66, z] = "stone"
         ex, state = world.session()
         if mine:
+            # Record the worksite, but no adjacent uphill tread for a mine seal.
             record_mine_trail(
-                state, [(0.5, 66, -1.5), (0.5, 65, -0.5), (0.5, 64, 0.5), (0.5, 64, 1.5)],
+                state, [(0.5, 66, -1.5), (0.5, 64, 0.5), (0.5, 64, 1.5)],
                 scope=state.world_scope(),
             )
         return ex, state

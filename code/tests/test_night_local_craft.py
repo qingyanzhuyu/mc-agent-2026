@@ -36,7 +36,8 @@ class _SnowWorksite(RichGridWorld):
 
     def session(self):
         ex, state = super().session()
-        record_mine_trail(state, [(0.5, 67, 3.5), (0.5, 66, 2.5), (0.5, 65, 1.5), state.pos],
+        # This is a recorded worksite, not a stair with a verified neighboring exit.
+        record_mine_trail(state, [(0.5, 67, 3.5), (0.5, 66, 2.5), state.pos],
                           scope=state.world_scope())
         return ex, state
 

@@ -743,13 +743,16 @@ def is_in_known_mine(
                 here == block_cell(shaft["lowest_pos"]) or any(block_cell(pt) == here for pt in shaft.get("route", ()))
             ):
                 return True
-        elif recorded_only and (route := shaft.get("route")):
-            if cy < sy and [cx, cy, cz] in route:
+        else:
+            route = shaft.get("route")
+            if route and cy < sy and [cx, cy, cz] in route:
+                if not recorded_only and (cx, cz) != (sx + depth * hx, sz + depth * hz) and [cx, cy, cz] != shaft["lowest_pos"]:
+                    card_hit("C-646", "通过走过的矿梯转折识别原判定未覆盖的自家矿道")
                 return True
-        elif shaft["lowest_y"] <= cy < sy and (
-            (cx, cz) == (sx + depth * hx, sz + depth * hz) or [cx, cy, cz] == shaft["lowest_pos"]
-        ):
-            return True
+            if (not recorded_only or not route) and shaft["lowest_y"] <= cy < sy and (
+                (cx, cz) == (sx + depth * hx, sz + depth * hz) or [cx, cy, cz] == shaft["lowest_pos"]
+            ):
+                return True
     if not (recorded_only or require_record):
         _local_mine_trails(state, pos)  # Retire out-of-range return trails without discarding dry reentry routes.
     if any((shelter or pos[1] < trail[0][1]) and any(block_cell(pt) == (cx, cy, cz) for pt in trail[1:])

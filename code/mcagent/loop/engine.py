@@ -36,6 +36,7 @@ from ..skills.furnace_lease import lease_book_for
 from ..skills.iron import SmeltIron, SmeltSafetyInterrupted
 from ..skills.items import bare, is_safe_solid_floor
 from ..skills.mine_return import _natural_mine_roof, is_in_known_mine, observe_mine_exit_recovery
+from ..skills.mine_shelter import mine_transition_relog_protected
 from ..skills.mining_terrain import mining_blocks
 from ..skills.night_shelter import (
     SHELTER_DAWN_TICK, NightShelter, is_night_pickaxe_window, is_night_shelter_window,
@@ -405,6 +406,9 @@ class MainLoop:
         if chunk is None or now < self._relog_chunk_after.get(chunk, -math.inf):
             return False
         if self.state.is_in_sealed_shelter():
+            return False
+        if mine_transition_relog_protected(self.state, st):
+            card_hit("C-646", "矿道拆封或待复核开凿时留在原矿段，跳过清怪重连")
             return False
         pos = self._pos_tuple(st)
         if pos is None:

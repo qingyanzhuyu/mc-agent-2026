@@ -1048,6 +1048,15 @@ class State:
         cur_dim = str(st.get("dimension") or "overworld").removeprefix("minecraft:").strip().lower()
         if s_dim and cur_dim and s_dim != cur_dim:
             return False
+        if info.get("kind") == "mine":
+            cur_pos = st.get("pos")
+            return (
+                not any(info.get(flag) for flag in ("building", "pending_cut", "retreat"))
+                and info.get("scope") == self.world_scope()
+                and _move_position(cur_pos)
+                and tuple(map(math.floor, cur_pos)) in info.get("mine_cells", ())
+                and not (0.0 < self.last_hurt_at and time.monotonic() - self.last_hurt_at <= 4.0)
+            )
         s_pos = info.get("pos")
         cur_pos = st.get("pos")
         if (

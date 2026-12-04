@@ -324,7 +324,7 @@ def _relog_is_day(state: "State") -> Optional[bool]:
     return None
 
 
-def _relog_hostile_blocked(ex: "Executor", st: Mapping, mob: Mapping) -> bool:
+def _relog_hostile_blocked(ex: "Executor", st: Mapping, mob: Mapping, *, reopened_mine: bool = False) -> bool:
     name = mob["name"]
     if name in _RELOG_THROUGH_COVER_MOBS:
         return False
@@ -332,7 +332,8 @@ def _relog_hostile_blocked(ex: "Executor", st: Mapping, mob: Mapping) -> bool:
         return False
     try:
         x, y, z = point3(mob.get("pos"))
-        if abs(y - feet_pos(st)[1]) < 4.0:
+        dy = y - feet_pos(st)[1]
+        if abs(dy) < 4.0 and not (reopened_mine and dy <= -3.0):
             return False
         eye = eye_pos(st)
     except Replan:
@@ -340,10 +341,15 @@ def _relog_hostile_blocked(ex: "Executor", st: Mapping, mob: Mapping) -> bool:
     # Only known whole-block cover counts. A missing block read is not cover.
     rays = [voxel_line_cells(eye, (x, y + offset, z))[1:-1] for offset in (0.5, 1.5)]
     terrain = SkillTerrain(ex, chain.from_iterable(rays))
-    return all(any(terrain.geometry_name(cell) in _RELOG_ROCK_COVER for cell in ray) for ray in rays)
+    blocked = all(any(terrain.geometry_name(cell) in _RELOG_ROCK_COVER for cell in ray) for ray in rays)
+    if blocked and abs(dy) < 4.0:
+        card_hit("C-646", "矿道拆封完成，双视线隔岩的下层敌怪不触发重连")
+    return blocked
 
 
-def observe_active_relog_hostiles(ex: "Executor", state: "State") -> list[dict[str, Any]]:
+def observe_active_relog_hostiles(
+    ex: "Executor", state: "State", *, reopened_mine: bool = False,
+) -> list[dict[str, Any]]:
     """清场前后都要求实体查询成功；nearest_hostile 和 likely_attacker 均不能证明中立怪已激怒。"""
     hostiles = observe_nearby_hostiles(ex, state, radius=RELOG_HOSTILE_RADIUS, require_entities=True)
     st = state.st
@@ -355,7 +361,7 @@ def observe_active_relog_hostiles(ex: "Executor", state: "State") -> list[dict[s
         if not (attacker and _same_hostile(mob, attacker)):
             if name in _RELOG_NEUTRAL_MOBS or (name == "spider" and is_day is not False):
                 continue
-            if _relog_hostile_blocked(ex, st, mob):
+            if _relog_hostile_blocked(ex, st, mob, reopened_mine=reopened_mine):
                 if name in NEVER_MELEE_MOBS:
                     card_hit("C-717", "异层高危怪被整块地形遮挡，不计入重连威胁")
                 else:
@@ -382,9 +388,11 @@ def should_relog_clear_hostiles(
     escape_failed: bool = False, stalled_flee: bool = False,
 ) -> Optional[HostileRelog]:
     """Only spend a reconnect to protect useful stock or avoid a close creeper."""
-    if state.is_in_sealed_shelter():
+    from .mine_shelter import mine_transition_relog_protected, on_reopened_mine_tread
+
+    if state.is_in_sealed_shelter() or mine_transition_relog_protected(state, state.st):
         return None
-    hostiles = observe_active_relog_hostiles(ex, state)
+    hostiles = observe_active_relog_hostiles(ex, state, reopened_mine=on_reopened_mine_tread(state, state.st))
     if any(mob["name"] == "phantom" for mob in hostiles):
         # 盘旋中的幻翼不参与任何重连门槛，包括合围和逃生失败。
         hurt = state.get_recent_hurt() or {}

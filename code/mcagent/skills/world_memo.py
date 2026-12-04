@@ -603,6 +603,7 @@ class WorldResourceMemo:
         self._camps: dict[str, dict[str, Any]] = {}
         self._shelter_work: dict[tuple[str, str | None, Cell], ShelterWork] = {}
         self._mine_shafts: dict[str, dict[str, Any]] = {}
+        self._mine_shelter_exit: tuple[tuple[str, int, int], Cell, tuple[Cell, ...]] | None = None
         self._last_deaths: dict[str, dict[str, Any]] = {}
         self._spawn_pos: dict[str, Cell] = {}
         self._respawn_beds: dict[str, dict[str, Any]] = {}
@@ -641,6 +642,7 @@ class WorldResourceMemo:
             self._camps.clear()
             self._shelter_work.clear()
             self._mine_shafts.clear()
+            self._mine_shelter_exit = None
             self._last_deaths.clear()
             self._spawn_pos.clear()
             self._respawn_beds.clear()
@@ -1747,6 +1749,25 @@ class WorldResourceMemo:
     def clear_shelter_work(self, center: Cell, *, dimension: str, server: str | None) -> None:
         with self._lock:
             self._shelter_work.pop((_norm_dim(dimension), server, center), None)
+
+    def record_mine_shelter_exit(
+        self, scope: tuple[str, int, int], center: Cell, plugs: tuple[Cell, ...], *, reopened: bool = False,
+    ) -> None:
+        """Keep the current shelter's removable uphill plugs scoped to this life and dimension."""
+        with self._lock:
+            if plugs or reopened:
+                self._mine_shelter_exit = scope, center, plugs
+            elif (saved := self._mine_shelter_exit) is not None and saved[:2] == (scope, center):
+                self._mine_shelter_exit = None
+
+    def mine_shelter_exit(self, scope: tuple[str, int, int], center: Cell) -> tuple[Cell, ...]:
+        with self._lock:
+            saved = self._mine_shelter_exit
+            return saved[2] if saved is not None and saved[:2] == (scope, center) else ()
+
+    def mine_shelter_reopened(self, scope: tuple[str, int, int], center: Cell) -> bool:
+        with self._lock:
+            return self._mine_shelter_exit == (scope, center, ())
 
     def set_camp(
         self,
@@ -2918,6 +2939,7 @@ class WorldResourceMemo:
                 self._camps = new_camps
                 self._shelter_work.clear()
                 self._mine_shafts = new_mine_shafts
+                self._mine_shelter_exit = None
                 self._last_deaths = new_last_deaths
                 self._spawn_pos = new_spawn_pos
                 self._respawn_beds = new_respawn_beds

@@ -1361,6 +1361,8 @@ def branch_mine_level(
     progress: BranchProgress | None = None,
     dig_resync_stances: set[Cell] | None = None,
     side_sweep: SideOreSweep | None = None,
+    interior_air: Collection[Cell] = (),
+    before_move: Callable[[dict, Cell], None] | None = None,
 ) -> Generator[dict, None, list[list[int]]]:
     """在固定 Y 矿层执行鱼骨挖矿法：左右支道各挖 `max_length`（默认 16）格，回主干道后沿脊柱推进 `rib_spacing`（默认 3）格。
 
@@ -1372,6 +1374,7 @@ def branch_mine_level(
     observe_stance 在确认步进/回到主干道后记录落脚点，不接受近似回程或换站重试。
     before_dig(cell) 返回 False 时抛 MineStepUnsafe("budget")，不另开支道。
     on_landing(origin, dest) 仅报告确认的向外步进（批量移动只报告实际抵达前的相邻边）。
+    before_move(status, dest) 逐步复核已开凿的前进或返回落点，不批量前进。
     独立备用矿道传 track_primary_shaft=False，不读写主井档案。
     progress 跨轮复用已核验的矿道空气；只有确实挖开且踏入的新格计入 cut_cells。
     advanced 记录本轮是否完成过水平步进，包括走过已开凿的格。
@@ -1388,6 +1391,7 @@ def branch_mine_level(
     _, spine_node = _cur_cell(ex, state)
     known_air_cells = progress.known_air if progress is not None else set()
     known_air_cells.update((spine_node, (spine_node[0], spine_node[1] + 1, spine_node[2])))
+    known_air_cells.update(interior_air)
     if progress is not None:
         progress.turn = None
         progress.cut_failed = False
@@ -1468,7 +1472,8 @@ def branch_mine_level(
                 break
             ahead_cells = (next_cell, (next_cell[0], next_cell[1] + 1, next_cell[2]))
             remaining = steps_budget - steps_done
-            if scanned_here and remaining >= 3 and start.get("alive") is not False and _grounded_dry(start):
+            if (before_move is None and scanned_here and remaining >= 3
+                    and start.get("alive") is not False and _grounded_dry(start)):
                 # Prove the whole segment after _scan, whose optional side work may move or dig.
                 scope, epoch = state.world_scope(), ex._preempt_epoch
                 prefix = _open_corridor_prefix(
@@ -1568,6 +1573,10 @@ def branch_mine_level(
                     ex, state, next_cell, allowed_picks=picks, solid=solid,
                     avoid_caves=True, plug_caves=before_dig is None, known_air=known_air_cells,
                     before_dig=before_dig, protected=protected_shaft if before_dig is not None else (),
+                    before_action=(
+                        (lambda st, cut: before_move(st, next_cell) if cut is None else None)
+                        if before_move is not None else None
+                    ),
                     spare_pick_reserved=corridor_visited if prepare_picks is None else None,
                     dig_resync_stances=dig_resync_stances,
                 ):
@@ -1619,6 +1628,8 @@ def branch_mine_level(
         strict = observe_stance is not None or guarded_return
         scope, epoch = state.world_scope(), ex._preempt_epoch
         try:
+            if before_move is not None:
+                before_move(start, node)
             res = _bounded_move_to(ex, dest, rng=0 if guarded_return else 0.5 if strict else 1, timeout=20.0)
             yield rec("move_to", res, pos=dest, reason="herringbone_return_spine")
         except Replan as err:
