@@ -53,7 +53,7 @@ from .surface_return import is_underground
 from .t_common import cell_point, find_level_retreat, find_retreat, section_standable_cell
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
-from .world_memo import PUMPKIN_BLOCKS, SIGN_BLOCKS, memo_for
+from .world_memo import PUMPKIN_BLOCKS, SIGN_BLOCKS, is_water_bucket_source, memo_for
 from .workstations import find_known_station, require_temp_station_clear, temp_station
 
 _OVERWORLD_WOODS = ("oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
@@ -96,6 +96,8 @@ _FISH_WATER_LANDMARKS = "water|river|ocean"
 _BUCKET_INGOTS = dict(RECIPES["bucket"].ingredients)["iron_ingot"]
 _WATER_PASSABLE = AIR | {"water", "flowing_water"}
 _FISH_BUCKET_EYE_REACH = 4.5
+_BUCKET_FILL_COOLDOWN_S = 15.0
+_BUCKET_FILL_PREDICATE = "bucket_fill:water"
 _BURNABLE_PLANK_ITEMS = tuple(f"{w}_planks" for w in _OVERWORLD_WOODS) + ("bamboo_planks",)
 _BURNABLE_LOG_ITEMS = tuple(
     n for w in _OVERWORLD_WOODS for n in (f"{w}_log", f"stripped_{w}_log", f"{w}_wood", f"stripped_{w}_wood")
@@ -521,16 +523,21 @@ def _use_check(ex, state, target, item: str, check, err_msg: str):
         raise Replan(err_msg)
 
 
-def _pick_water_cell(ex, state, hits: Sequence[dict]):
-    ox, oy, oz = _cell(state.refresh_status(ex.client, max_age_s=0)["pos"])
-    ordered = sorted(
-        hits,
-        key=lambda b: (
-            0 if (b.get("properties") or {}).get("level") in (None, 0, "0") else 1,
-            eye_to_block_dist(state.st, b["pos"]),
-        ),
-    )
-    return next((tuple(b["pos"]) for b in ordered if not (b["pos"][0] == ox and b["pos"][2] == oz and abs(b["pos"][1] - oy) <= 1)), None)
+def _water_cells(ex, state, hits: Sequence[dict], *, allow_non_source=False):
+    ox, oy, oz = _cell(state.st["pos"])
+    # _scan_req orders hits by eye distance; keep that order within each group.
+    cells = dict.fromkeys(tuple(hit["pos"]) for hit in hits)
+    ordered = sorted(cells, key=lambda p: p[0] == ox and p[2] == oz and abs(p[1] - oy) <= 1)
+    fallback = []
+    for pos in ordered:
+        block = observe_block(ex, pos)
+        if bare(block.get("name")) == "water" and is_water_bucket_source("water", block.get("properties")):
+            yield pos
+        elif allow_non_source:
+            fallback.append(pos)
+        else:
+            card_hit("C-1281", "装桶选址排除未确认 level=0 的水格")
+    yield from fallback
 
 
 def _fill_water_bucket(ex, state, radius: int, *, wake_on="chunk_moved", for_fishing=False):
@@ -538,21 +545,53 @@ def _fill_water_bucket(ex, state, radius: int, *, wake_on="chunk_moved", for_fis
         return
     if state.count("bucket") < 1:
         raise Replan("背包缺少水桶或空桶")
-    hits = _scan_req(ex, state, "water", min(radius, 32), "附近未找到水源，无法装水桶",
+    radius = min(radius, 32)
+    hits = _scan_req(ex, state, "water", radius, "附近未找到水源，无法装水桶",
                      "visible_block:water", wake_on=wake_on)
-    if for_fishing:
-        _require_fishing_stance(state, state.st)
-    wpos = _pick_water_cell(ex, state, hits) or tuple(hits[0]["pos"])
-    yield from _approach(ex, state, wpos, reach=STATION_EYE_REACH, max_distance=min(radius, 32), is_block=True, passable=_WATER_PASSABLE)
-    st = state.refresh_status(ex.client, max_age_s=0)
-    if for_fishing:
-        _require_fishing_stance(state, st)
-    if not can_reach_block(ex, st, wpos, reach=DIG_EYE_REACH, passable=_WATER_PASSABLE):
-        raise Replan("接近水源后仍超出眼距或视线受阻")
-    before_wb = state.count("water_bucket")
-    yield from _use_check(ex, state, wpos, "bucket", lambda ev: state.count("water_bucket") > before_wb or ev["receipt"].get("changed") is True, "装水后未确认获得水桶")
-    if state.count("water_bucket") < 1:
-        raise Replan("装水后背包仍无水桶")
+    scope, epoch = state.world_scope(), ex._preempt_epoch
+    cache = voxel_cache_for(state)
+    cooling = False
+    approach_block = None
+    for wpos in _water_cells(ex, state, hits):
+        if cache.is_unreachable(_BUCKET_FILL_PREDICATE, wpos, dimension=scope[0]):
+            cooling = True
+            continue
+        if for_fishing:
+            _require_fishing_stance(state, state.st)
+        try:
+            yield from _approach(ex, state, wpos, reach=STATION_EYE_REACH, max_distance=radius,
+                                 is_block=True, passable=_WATER_PASSABLE)
+        except EnvBlocked as err:
+            approach_block = err
+            continue
+        st = state.refresh_status(ex.client, max_age_s=0)
+        if state.world_scope() != scope or ex._preempt_epoch != epoch or not state.ready:
+            raise Replan("靠近水源时世界未就绪、已变化或被抢占")
+        if for_fishing:
+            _require_fishing_stance(state, st)
+        if not can_reach_block(ex, st, wpos, reach=DIG_EYE_REACH, passable=_WATER_PASSABLE):
+            approach_block = _blocked("接近水源后仍超出眼距或视线受阻", "standable_approach", "水源附近")
+            continue
+        ev = yield from use_item_on(ex, state, wpos, "bucket")
+        receipt = ev["receipt"]
+        if (receipt.get("interrupted_by") or receipt.get("dimension_changed") or not state.ready
+                or state.world_scope() != scope or ex._preempt_epoch != epoch):
+            raise Replan("装水交互已中断或世界已变化")
+        if state.count("water_bucket") >= 1:
+            return
+        cache.mark_unreachable(_BUCKET_FILL_PREDICATE, wpos, dimension=scope[0], ttl_s=_BUCKET_FILL_COOLDOWN_S)
+        card_hit("C-1281", "装水后背包无水桶，短冷却该水格并跳过")
+        cooling = True
+        if state.count("bucket") < 1:
+            break
+    if cooling:
+        raise EnvBlocked("装水后未确认获得水桶，可用水格已试尽或正在冷却",
+                         missing_predicate=_BUCKET_FILL_PREDICATE, searched_volume=f"半径 {radius} 格",
+                         wake_on="cooldown", retry_after_s=_BUCKET_FILL_COOLDOWN_S)
+    if approach_block is not None:
+        raise approach_block
+    raise EnvBlocked("附近未核验到静止水源，无法装水桶", missing_predicate="visible_block:water",
+                     searched_volume=f"半径 {radius} 格", wake_on=wake_on)
 
 
 def fish_observation_types():
@@ -2498,7 +2537,7 @@ class BiomeQuickAction(_OverworldSkill):
             yield from _craft_with_table(ex, state, "dried_ghast", "合成干涸恶魂块未增加数量")
         try:
             hits = _scan_req(ex, state, "water", radius, "附近未找到水源", "visible_block:water")
-            wpos = _pick_water_cell(ex, state, hits) or tuple(hits[0]["pos"])
+            wpos = next(_water_cells(ex, state, hits, allow_non_source=True))
         except EnvBlocked:
             if state.count("water_bucket") < 1 or (site := _clear_floor_site(ex, state, 3)) is None:
                 raise

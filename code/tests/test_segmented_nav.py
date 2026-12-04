@@ -54,6 +54,21 @@ class SegmentedNavTests(unittest.TestCase):
                             and timeout == 12 and ground.get((math.floor(end[0]), end[1] - 1, 0)) == 'stone'
                             for start, end, _, timeout in world.hops))
 
+    def test_deadline_budget_is_checked_after_waypoint_observation(self):
+        for budget in (1.99, 2.0):
+            with self.subTest(budget=budget):
+                world = RouteWorld(blocks={(6, 63, 0): 'stone'})
+                ex, state = world.session()
+                with patch.object(nav, "monotonic", side_effect=[99, 100]):
+                    route = nav.move_segmented(ex, state, (6, 64, 0), rng=0, deadline=100 + budget)
+                    if budget < 2:
+                        with self.assertRaises(nav.SegmentedRouteLimit):
+                            drive(route, ex)
+                        self.assertEqual(world.hops, [])
+                    else:
+                        drive(route, ex)
+                        self.assertEqual([hop[3] for hop in world.hops], [2.0])
+
     def test_no_supported_waypoint_means_no_long_request(self):
         world = RouteWorld(blocks={(24, 63, 0): 'stone'})
         ex, state = world.session()

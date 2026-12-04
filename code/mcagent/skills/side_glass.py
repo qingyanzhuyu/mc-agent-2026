@@ -6,7 +6,7 @@ import time
 
 from ..cardhit import card_hit
 from ..client import _is_falling_block
-from ..runtime import EnvBlocked, Replan, _dry_grounded
+from ..runtime import EnvBlocked, Replan, _dry_grounded, is_night_shelter_window
 from .base import Param, Skill, failure, rec
 from .camp_plan import is_protected_cell
 from .field import _fresh_block, _grounded, _support_cells, scan_blocks
@@ -14,6 +14,7 @@ from .furnace_lease import (
     EXTENDED_FUEL_BURNS, best_fuel_for, lease_book_for, queued_fuel_capacity,
 )
 from .items import OPEN_AIR, PASSABLE_COVER, bare, is_standable_top
+from .landmark_nav import landmark_travel_ready, select_landmark_anchor, walk_to_landmark_anchor
 from .mining import matches_fluid
 from .nav import overlaps_player_aabb
 from .nether_site import _approach, _walk
@@ -27,6 +28,9 @@ from .workstations import require_temp_station_clear, temp_station
 from .world_memo import memo_for
 
 _SAND = ("sand", "red_sand")
+_SAND_RADIUS = 16
+_SHORE = "river|ocean|beach"
+_SHORE_RADIUS = 24
 _FACES = ((0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
 _STOP = ("hurt", "death")
 _GLASS_BATCH = "smelt_glass"
@@ -148,10 +152,15 @@ def _sand_face(ex, st, cell, dim):
     raw = bare(block.get("name"))
     if raw not in _SAND or block.get("diggable") is False:
         return None
-    if any(bare(snapshot.get(p, {}).get("name")) in ("", "unknown", "void_air")
-           or matches_fluid(snapshot[p]) for p in (cell, *faces)):
+    top, base, *sides = faces
+    for pos in (cell, top, base):
+        neighbor = snapshot.get(pos, {})
+        if bare(neighbor.get("name")) in ("", "unknown", "void_air") or matches_fluid(neighbor):
+            return None
+    # Water beside the sand need not block a dry dig, but lava can flow into the pickup hole.
+    if any(bare(snapshot.get(pos, {}).get("name")) in ("lava", "flowing_lava") for pos in sides):
         return None
-    above, floor = (bare(snapshot[p].get("name")) for p in faces[:2])
+    above, floor = (bare(snapshot[pos].get("name")) for pos in (top, base))
     if (_is_falling_block(above)
             or not can_reach_block(ex, st, cell, reach=DIG_EYE_REACH, passable=OPEN_AIR | PASSABLE_COVER,
                                    reject_waterlogged=True, cache=snapshot)):
@@ -167,7 +176,7 @@ def _sand_face(ex, st, cell, dim):
         floor = bare(support.get("name"))
     if not is_standable_top(floor):
         return None
-    return raw
+    return raw, any(matches_fluid(snapshot.get(pos)) for pos in sides)
 
 
 def _local_route(ex, st, cell):
@@ -190,6 +199,19 @@ def _walk_checked(ex, state, route, dim, check):
         yield from _walk(ex, state, (dest,), dim)
 
 
+def _shore_anchor(state, st):
+    if landmark_travel_ready(state, st, night=is_night_shelter_window(st)):
+        return select_landmark_anchor(state, st, _SHORE, min_dist=0, max_distance=_SHORE_RADIUS)
+    return None
+
+
+def _scan_sand(ex, state, skill_name):
+    scan = scan_blocks(ex, state, _SAND, radius=_SAND_RADIUS, limit=24, skill_name=skill_name, verify=False)
+    if not scan["ready"]:
+        raise Replan("采沙扫描地形未就绪")
+    return {block_cell(row["pos"]) for row in scan["blocks"]}
+
+
 @register
 class GatherSand(Skill):
     name = "gather_sand"
@@ -203,11 +225,11 @@ class GatherSand(Skill):
         if not _ready_stance(st) or state.inventory_dirty:
             return "没有安全采沙站位"
         dim = state.world_scope()[0]
-        if memo_for(state).landmarks("bee_nest", dimension=dim) or voxel_cache_for(state).observed_positions(
-            _SAND, dimension=dim, origin=st["pos"], radius=8, after=0,
-        ):
+        if voxel_cache_for(state).observed_positions(
+            _SAND, dimension=dim, origin=st["pos"], radius=_SAND_RADIUS, after=0,
+        ) or _shore_anchor(state, st):
             return ""
-        return "没有已知蜂巢或近场沙面，不盲采沙"
+        return "16 格内没有沙面，也没有可短途接近的水岸地标"
 
     def can_start(self, state):
         return sand_stock(state) < self.args["count"]
@@ -221,28 +243,43 @@ class GatherSand(Skill):
         check = _work_guard(ex, state)
         check(state.st)
         dim = state.world_scope()[0]
-        radius = 8
-        scan = scan_blocks(ex, state, _SAND, radius=radius, limit=24, skill_name=self.name, verify=False)
+        cells = _scan_sand(ex, state, self.name)
         st = check()
+        if not cells and (shore := _shore_anchor(state, st)):
+            _, anchor = shore
+            card_hit("C-1292", f"近场无沙，短途前往水岸线索 {anchor}")
+            yield from walk_to_landmark_anchor(ex, state, st, anchor, label=_SHORE, surface=True, check_status=check)
+            cells = _scan_sand(ex, state, self.name)
+            st = check()
         memo = memo_for(state)
         moves = 2
-        for cell in sorted({block_cell(row["pos"]) for row in scan["blocks"] if row["name"] in _SAND},
-                           key=lambda p: (eye_to_block_dist(st, p), p)):
+        for cell in sorted(cells, key=lambda p: (eye_to_block_dist(st, p), p)):
             if is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim):
                 continue
-            raw = _sand_face(ex, st, cell, dim)
-            if raw is None and moves and eye_to_block_dist(st, cell) > DIG_EYE_REACH:
-                route = _local_route(ex, st, cell)
-                if route:
-                    moves -= 1
+            face = _sand_face(ex, st, cell, dim)
+            distance = eye_to_block_dist(st, cell)
+            if face is None and moves and distance > DIG_EYE_REACH:
+                if route := _local_route(ex, st, cell):
                     yield from _walk_checked(ex, state, route, dim, check)
-                    st = check()
-                    _refresh_bag(ex, state, force=True)
-                    if sand_stock(state) >= self.args["count"]:
-                        break
-                    raw = _sand_face(ex, st, cell, dim)
-            if raw is None or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim):
+                elif distance > 8 and (stand := _find_adjacent_stand(ex, cell)) is not None:
+                    card_hit("C-1292", f"扩大扫描后从干地接近远沙面 {cell}")
+                    yield from walk_to_landmark_anchor(
+                        ex, state, st, cell, label=self.name, final_stands=lambda _: [stand],
+                        check_status=check, cool_on_failure=False,
+                    )
+                else:
+                    continue
+                moves -= 1
+                st = check()
+                _refresh_bag(ex, state, force=True)
+                if sand_stock(state) >= self.args["count"]:
+                    break
+                face = _sand_face(ex, st, cell, dim)
+            if face is None or is_protected_cell(cell) or memo.is_blocked(cell, dimension=dim):
                 continue
+            raw, beside_water = face
+            if beside_water:
+                card_hit("C-1292", f"从干地挖掘侧邻水的沙面 {cell}")
             try:
                 with track_local_mutation(ex, state, cell, dimension=dim):
                     result = ex.dig(list(cell), collect=True, stop_on=_STOP, retries=0)
@@ -267,7 +304,7 @@ class GatherSand(Skill):
                 break
         if sand_stock(state) <= before:
             raise EnvBlocked("附近没有安全可采且成功拾取的沙子或红沙", missing_predicate="terrain:sand",
-                             searched_volume=f"半径 {radius} 格内的 24 个候选", wake_on="chunk_moved")
+                             searched_volume=f"每次扫描半径 {_SAND_RADIUS} 格、最多 24 个候选", wake_on="chunk_moved")
         card_hit("C-1254", f"近场干地补入 {sand_stock(state) - before} 块玻璃原料")
 
     def verify_done(self, state, before_counts):

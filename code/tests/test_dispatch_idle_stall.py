@@ -15,12 +15,15 @@ from mcagent.loop.night_prep import (
     FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_day_food, choose_food_scout,
 )
 from mcagent.loop.policy import CampaignPlanner, PlanDecision
+from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.runtime import EnvBlocked, Replan, RuntimeConfig, State
 from mcagent.skills import Skill, make, rec
+from mcagent.skills.base import _COOLDOWN
 from mcagent.skills.survey import SurveyIsland
 from mcagent.skills.survival_food import FoodSourceBlocked, GatherFood
 from mcagent.skills.testing import CountingExecutor, drive
 from mcagent.skills.world_memo import SPIRAL_RING_RADII, memo_for
+from tests.test_idle_unstick import blocked_scout
 from tests.test_loop_soak import RichGridWorld
 
 
@@ -115,6 +118,30 @@ class DispatchIdleTests(unittest.TestCase):
                           else PlanDecision(_MineExit(), "rule", "冷却结束")):
             result = self._run(planner, max_seconds=80)
         self.assertEqual(result.steps, 1)
+        self.assertEqual(self._incidents(), [])
+
+    def test_post_diamond_survey_backoff_allows_same_cell_unstick_before_stall(self):
+        self.enterContext(patch.dict(_COOLDOWN, clear=True))
+        self.world = RichGridWorld(
+            blocks={(x, 63, 0): "dirt" for x in (-1, 0, 1)},
+            items={"diamond_pickaxe": 1, "diamond": 5, "cooked_beef": 6},
+        )
+        self.world.st.update(is_day=True, time_of_day=400)
+        self.world.completed_advancements = [
+            "minecraft:story/iron_tools", "minecraft:story/smelt_iron",
+            "minecraft:story/mine_diamond", "minecraft:story/shiny_gear",
+        ]
+        self.state.set_status(self.world.status())
+        self.state.set_inventory(self.world.inventory())
+        planner = CampaignPlanner(registry={ScoutIsland.name: ScoutIsland}, ledger=(), clock=self.clock)
+        planner.rules.completed_advancements.update(self.world.completed_advancements)
+        planner.rules._post_diamond_survey_until = self.clock.now + 240
+        planner.rules.record_environment_block(ScoutIsland(), blocked_scout(), self.state)
+
+        result = self._run(planner, max_seconds=80)
+
+        self.assertEqual(result.steps, 1)
+        self.assertNotEqual(self.state.pos, [0.5, 64.0, 0.5])
         self.assertEqual(self._incidents(), [])
 
     def test_reconnect_time_is_not_part_of_either_idle_interval(self):

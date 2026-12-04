@@ -479,15 +479,16 @@ class PostDiamondPreparationTests(unittest.TestCase):
             {"name": "diamond", "count": 5}, {"name": "bucket", "count": 1},
             {"name": "water_bucket", "count": 1}, {"name": "crafting_table", "count": 1},
         ], "armor": state.inventory["armor"]})
-        waiting = rules._choose_goal_or_fallback(state, None)
-        self.assertIsNone(waiting.skill)
-        self.assertEqual(waiting.cooldown_remaining_s, 240)
+        fallback = rules._choose_goal_or_fallback(state, None)
+        self.assertIn(fallback.skill.name, ("scout_island", "survey_island", "overworld_expedition"))
+        if fallback.skill.name == "survey_island":
+            self.assertLess(fallback.skill.args["radius"], lava.skill.args["radius"])
         self.clock.advance(240)
         restarted = rules._choose_goal_or_fallback(state, None)
         self.assertEqual(restarted.reason, lava.reason)
 
 
-    def test_general_survey_waits_until_no_scoring_prep_and_is_daylight_only(self):
+    def test_large_survey_needs_field_readiness_but_daytime_can_scout_locally(self):
         state, rules = self.setup_plan("form_obsidian", diamond=5)
         for unsafe in ({"health": 13}, {"is_day": False, "time_of_day": 16000},
                        {"nearest_hostile": {"name": "zombie", "dist": 10}}):
@@ -495,12 +496,20 @@ class PostDiamondPreparationTests(unittest.TestCase):
                 safe = state.st.copy()
                 state.set_status({**safe, **unsafe})
                 work = rules._choose_goal_or_fallback(state, None)
-                self.assertNotIn(getattr(work.skill, "name", None), ("survey_island", "scout_island"))
+                if unsafe.get("is_day") is False:
+                    self.assertIsNone(work.skill)
+                    self.assertEqual(work.idle_wake_on, "day")
+                else:
+                    self.assertIn(work.skill.name, ("scout_island", "survey_island"))
+                    self.assertLess(work.skill.args["radius"], 64)
                 state.set_status(safe)
         general = rules._choose_goal_or_fallback(state, None)
         self.assertEqual(general.skill.name, "survey_island", general.reason)
         self.assertEqual((general.skill.args["sectors"], general.skill.args["radius"]), (4, 64))
-        self.assertIsNone(rules._choose_goal_or_fallback(state, None).skill)
+        fallback = rules._choose_goal_or_fallback(state, None)
+        self.assertIsNotNone(fallback.skill, fallback.reason)
+        if fallback.skill.name == "survey_island":
+            self.assertLess(fallback.skill.args["radius"], 64)
 
     def test_known_source_dispatches_obsidian_and_carried_farm_inputs_dispatch_enchant(self):
         from tests.test_diamond_push import see_lava

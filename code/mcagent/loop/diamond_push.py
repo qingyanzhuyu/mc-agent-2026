@@ -444,18 +444,23 @@ def side_target_confirmed_reachable(goal, state, status, memo, *, completed_advs
             return ""
         return "附近未实见可达嘎枝之心，仅有苍白之园线索不足"
     if species is not None:
-        if gid == "breed_an_animal" and (animal := goal.args_dict.get("animal", "auto")) != "auto":
-            species = (animal,)
+        if gid == "breed_an_animal":
+            animal = goal.args_dict.get("animal", "auto")
+            if animal != "auto":
+                species = (animal,)
         for row in memo.recent_objective_entities(scope, max_age_s=50):
             health = row.get("health")
             if bare(row.get("name")) not in species or (isinstance(health, (int, float)) and health <= 0):
                 continue
             if _near_unblocked(memo, dim, origin, row["pos"], 48):
                 return ""
-        if gid == "breed_an_animal" and breeding_flock_anchor(
-            state, status, goal.args_dict.get("animal", "auto"), memo, max_dist=48,
-        ):
-            return ""
+        if gid == "breed_an_animal":
+            from .objective_opportunities import immediate_opportunity_ready
+
+            # Keep the 48-block prefilter from dropping the ready-to-feed 64-block opportunity.
+            if (breeding_flock_anchor(state, status, animal, memo, max_dist=48)
+                    or immediate_opportunity_ready(gid, state, status, memo, animal=animal)):
+                return ""
         if any(_near_unblocked(memo, dim, origin, pos, 48, block=True)
                for pos in memo.entity_landmark_positions(species, dimension=dim)):
             return ""

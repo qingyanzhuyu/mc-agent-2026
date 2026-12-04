@@ -1,9 +1,12 @@
 import json
 import tempfile
 import unittest
+from math import dist
 from pathlib import Path
 from unittest.mock import patch
 
+from mcagent.client import ApiError
+from mcagent.loop.starter_skills import CraftGear, reset_world_memo
 from mcagent.runtime import Replan
 from mcagent.skills.furnace_lease import lease_book_for
 from mcagent.skills.home_room import HomeRoom, active_home, ensure_home_fixture, enter_home, open_home, seal_home
@@ -16,6 +19,7 @@ from mcagent.skills.survival_camp import SleepInBed
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import WorldResourceMemo, memo_for
 from test_hybrid_furnace_lease import FurnaceWorld
+from test_loop_soak import RichGridWorld
 from test_stage2_alt_routes import _station_view
 
 
@@ -237,3 +241,104 @@ class HomeRoomTests(unittest.TestCase):
         memo_for(state).set_home_room(room.entry, room.door, room.forward)
         self.assertEqual(active_home(state, {**state.st, 'pos': [200, -40, -2]}), room)
         self.assertIsNone(active_home(state, {**state.st, 'pos': [201, 64, -2]}))
+
+
+class HomeApproachWorld(RichGridWorld):
+    def __init__(self, start_distance, *, sound_entry=True):
+        self.room = HomeRoom((0, 66, -2), (0, 64, 1), (0, 1),
+                             ((0, 66, -2), (0, 65, -1), (0, 64, 0)))
+        self.entry_floor = (0, 65, -2)
+        self.entry_reads = []
+        super().__init__(pos=(0.5 - start_distance, 66, -1.5),
+                         items={'stone_pickaxe': 1, 'crafting_table': 1, 'cobblestone': 8},
+                         blocks={(x, 65, z): 'stone' for x in range(-start_distance - 2, 2)
+                                 for z in range(-4, -1)})
+        self.blocks.update({(0, 64, -1): 'stone', (0, 63, 0): 'stone',
+                            (0, 63, 1): 'stone', (0, 63, 2): 'stone'})
+        self.st.update(dimension='overworld', is_day=True, time_of_day=6000)
+        if not sound_entry:
+            del self.blocks[self.entry_floor]
+
+    def session(self):
+        ex, state = super().session()
+        room = self.room
+        memo_for(state).set_home_room(room.entry, room.door, room.forward, route=room.route)
+        return ex, state
+
+    def get_block(self, pos):
+        if tuple(pos) == self.entry_floor:
+            distance = dist(self.st['pos'], foot_center(self.room.entry))
+            self.entry_reads.append(distance)
+            if distance > 24:
+                raise ApiError('not_loaded', 'home entry chunk not loaded')
+        return super().get_block(pos)
+
+
+class HomeApproachTests(unittest.TestCase):
+    def setUp(self):
+        reset_world_memo()
+        self.addCleanup(reset_world_memo)
+
+    def test_far_return_checks_entry_only_after_approaching(self):
+        world = HomeApproachWorld(100)
+        ex, state = world.session()
+        drive(enter_home(ex, state, world.room), ex)
+        self.assertEqual(tuple(state.pos), foot_center(world.room.stand))
+        self.assertLessEqual(world.entry_reads[0], 16)
+
+    def test_far_return_stops_short_if_entry_has_no_support(self):
+        world = HomeApproachWorld(100, sound_entry=False)
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, '返家前未确认井口落脚'):
+            drive(enter_home(ex, state, world.room), ex)
+        self.assertGreater(world.entry_reads[0], 0)
+        self.assertLessEqual(world.entry_reads[0], 16)
+        self.assertNotEqual(tuple(state.pos), foot_center(world.room.entry))
+
+    def test_craft_gear_places_local_table_when_home_is_too_far(self):
+        world = HomeApproachWorld(100)
+        ex, state = world.session()
+        self.assert_crafts_at_temporary_table(world, ex, state)
+        self.assertEqual(world.entry_reads, [])
+
+    def test_craft_gear_prefers_reachable_table_to_returning_home(self):
+        world = HomeApproachWorld(20)
+        world.blocks[(-19, 66, -2)] = 'crafting_table'
+        ex, state = world.session()
+        drive(CraftGear(item='furnace'), ex, state)
+        self.assertEqual(state.count('furnace'), 1)
+        self.assertNotIn('move_to', ex.acts)
+        self.assertNotIn('place', ex.acts)
+
+    def test_craft_gear_uses_fixed_table_when_home_is_near(self):
+        world = HomeApproachWorld(20)
+        world.blocks[world.room.crafting_table] = 'crafting_table'
+        ex, state = world.session()
+        drive(CraftGear(item='furnace'), ex, state)
+        self.assertEqual(state.count('furnace'), 1)
+        self.assertEqual(tuple(state.pos), foot_center(world.room.stand))
+        self.assertNotIn('place', ex.acts)
+
+    def test_craft_gear_places_local_table_when_near_home_entry_is_unsafe(self):
+        world = HomeApproachWorld(20, sound_entry=False)
+        ex, state = world.session()
+        self.assert_crafts_at_temporary_table(world, ex, state)
+        self.assertEqual(world.entry_reads[0], 20)
+
+    def test_craft_gear_does_not_fall_back_after_return_is_interrupted(self):
+        world = HomeApproachWorld(20)
+        ex, state = world.session()
+        interrupted = ApiError('interrupted', 'movement stopped', {'interrupted_by': 'hurt'})
+        with patch.object(world, 'move_to', side_effect=interrupted), self.assertRaises(Replan):
+            drive(CraftGear(item='furnace'), ex, state)
+        self.assertNotIn('place', ex.acts)
+        self.assertEqual(state.count('furnace'), 0)
+
+    def assert_crafts_at_temporary_table(self, world, ex, state):
+        start = tuple(state.pos)
+        steps = drive(CraftGear(item='furnace'), ex, state)
+        table, = (step['pos'] for step in steps if step['op'] == 'place')
+        self.assertLessEqual(dist(start, foot_center(table)), 3)
+        self.assertNotEqual(tuple(table), world.room.crafting_table)
+        self.assertNotIn('move_to', ex.acts)
+        self.assertEqual(state.count('furnace'), 1)

@@ -396,6 +396,9 @@ def move_segmented(
             budget = min(budget, deadline - monotonic())
             if budget <= 0:
                 raise SegmentedRouteLimit("分段观察耗尽时间预算")
+        if budget < 2.0:
+            card_hit("C-1286", "分段寻路剩余预算不到两秒，未发移动请求")
+            raise SegmentedRouteLimit("分段移动剩余时间不足两秒")
         hops += 1
         st = yield from _move_hop(ex, state, st, target, dest=point, rng=rng if final else 0,
                                   timeout=budget, reason="segmented_move", track_move_cells=track_move_cells)

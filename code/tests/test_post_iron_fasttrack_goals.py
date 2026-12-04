@@ -9,8 +9,10 @@ from mcagent.loop.goals import (
     survival_readiness_multiplier,
 )
 from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.loop.post_diamond import choose_post_diamond_preparation
 from mcagent.planner.objective import Objective, collect_objective_candidates
 from mcagent.skills.base import _COOLDOWN
+from mcagent.skills.iron_gear import CraftIronGear
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
@@ -83,6 +85,34 @@ class PostIronFastTrackTests(unittest.TestCase):
         drive(skill, ex, state)
         world.assert_exhausted()
         return state
+
+    def test_only_a_short_preparation_cooldown_warrants_post_diamond_wait(self):
+        rules = self.planner("lava_bucket", completed=_NATURAL_COMPLETED)
+        _, state = self.world({
+            "diamond_pickaxe": 1, "diamond": 5, "iron_ingot": 3, "crafting_table": 1,
+        }).session()
+        rules._post_diamond_survey_until = rules._clock() + 240
+        key = CraftIronGear(item="bucket").cooldown_key(state)
+
+        with patch("time.time", return_value=1000.0):
+            _COOLDOWN[key] = 1020.0
+            prep = choose_post_diamond_preparation(rules, state, 5)
+            self.assertIsNone(prep.skill)
+            self.assertEqual(prep.cooldown_remaining_s, 20.0)
+
+            _COOLDOWN[key] = 1020.01
+            self.assertIsNone(choose_post_diamond_preparation(rules, state, 5))
+
+    def test_daytime_surface_fallback_has_recheck_even_without_short_work(self):
+        rules = RulePlanner(registry={}, ledger=())
+        rules.completed_advancements.update(_NATURAL_COMPLETED)
+        _, state = self.world({"diamond_pickaxe": 1, "diamond": 5}, on_ground=False).session()
+
+        decision = rules._choose_goal_or_fallback(state, None)
+
+        self.assertIsNone(decision.skill)
+        self.assertNotEqual(decision.idle_wake_on, "day")
+        self.assertTrue(0 < decision.cooldown_remaining_s <= 15.0, decision)
 
     def test_without_a_pickaxe_armor_cannot_start_its_own_iron_trip(self):
         planner = self.planner("iron_tools", "obtain_armor")

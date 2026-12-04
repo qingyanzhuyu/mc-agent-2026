@@ -6,9 +6,11 @@ from unittest.mock import Mock, patch
 
 from mcagent.loop.engine import LoopConfig, MainLoop
 from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
+from mcagent.loop.starter_skills import ScoutIsland
 from mcagent.runtime import Replan
 from mcagent.skills import base as skill_base
 from mcagent.skills.night_shelter import NightShelter, NightShelterSiteBlocked
+from mcagent.skills.spawn_shelter import BuildSpawnShelter
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.world_memo import memo_for, reset_all_world_memos
 from tests.test_night_shelter_and_speed import _ShelterGridWorld, _flat_terrain
@@ -209,3 +211,70 @@ class NightSurvivalTests(unittest.TestCase):
         waits = [call.kwargs for call in observer.on_dispatch_idle.call_args_list]
         self.assertTrue(waits)
         self.assertTrue(all(wait["wake_on"] != "day" and wait["deadline_tod"] is None for wait in waits), waits)
+
+    def test_engine_rechecks_exposed_night_hold_before_dispatching_recovery(self):
+        for scenario in ("build", "unsafe", "scout"):
+            with self.subTest(scenario=scenario), patch.dict(skill_base._COOLDOWN, clear=True):
+                self._check_timed_night_recovery(scenario)
+
+    def _check_timed_night_recovery(self, scenario):
+        world = _ShelterGridWorld(blocks=_flat_terrain(), items={
+            "cobblestone": 48 if scenario != "scout" else 0,
+        }, tod_seq=[18000])
+        if scenario == "build":
+            world.set_dawn(18000, ("zombie", 7))
+        ex, state = world.session()
+        planner = CampaignPlanner(ledger=(), registry={
+            cls.name: cls for cls in (NightShelter, BuildSpawnShelter, ScoutIsland)
+        })
+        idle = PlanDecision(None, "idle", "夜间露天开矿前先避险", idle_wake_on="day")
+        now = 1000.0
+        dispatched = []
+        refresh_status = state.refresh_status
+
+        def clock():
+            return now
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def refresh(client, *args, **kwargs):
+            if kwargs.get("force_network") and scenario != "scout":
+                # Only the forced observation sees the mob leave or enter the work radius.
+                world.set_dawn(18000, *((("zombie", 4),) if scenario == "unsafe" else ()))
+            return refresh_status(client, *args, **kwargs)
+
+        def attempt(skill, _ex, _state):
+            dispatched.append((clock() - 1000.0, skill.name, skill.args))
+            raise Replan("测试：当前恢复路线未能完成")
+
+        observer = Mock(server_advancements=(), target_goals=())
+        loop = MainLoop(world, state, ex, planner, observer=observer, log=lambda *_: None,
+                        sleep=sleep, clock=clock,
+                        config=LoopConfig(idle_sleep_s=3, max_seconds=26, enable_monitor=False,
+                                          enable_mob_relog=False, enable_roadside_scan=False))
+        with (
+            patch.object(world, "wait_ready", world.status, create=True),
+            patch.object(state, "refresh_status", side_effect=refresh),
+            patch.object(planner, "select", return_value=idle),
+            patch.object(BuildSpawnShelter, "run", attempt),
+            patch.object(ScoutIsland, "run", attempt),
+            patch("mcagent.loop.engine.time.monotonic", side_effect=clock),
+            patch("mcagent.skills.base.time.time", side_effect=clock),
+        ):
+            NightShelter().mark_failed(cooldown_s=120)
+            ScoutIsland(radius=12).mark_failed(cooldown_s=120)
+            loop.run()
+
+        expected = {
+            "build": [
+                (10.0, "build_spawn_shelter", {"mode": "tier1_shelter"}),
+                (20.0, "scout_island", {"radius": 12}),
+            ],
+            "unsafe": [],
+            "scout": [(10.0, "scout_island", {"radius": 12})],
+        }
+        self.assertEqual(dispatched, expected[scenario])
+        if scenario == "unsafe":
+            self.assertEqual((state.st.get("nearest_hostile") or {}).get("dist"), 4)

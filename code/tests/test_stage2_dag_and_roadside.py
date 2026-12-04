@@ -624,7 +624,7 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
         loop._radar_pending.result(timeout=2)
         loop._maybe_radar_scan()
 
-        rare, secondary, water = world.find_blocks_calls
+        rare, secondary, water, _lava = world.find_blocks_calls
         self.assertEqual([(call["radius"], call["limit"]) for call in (rare, secondary)],
                          [(128, 64), (128, 64)])
         self.assertIn("sculk_shrieker", rare["types"])
@@ -638,7 +638,7 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
 
     def test_water_radar_requires_an_empty_bucket_in_the_overworld(self):
         for dimension, item, expected_lanes in (
-            ("overworld", "water_bucket", 2),
+            ("overworld", "water_bucket", 3),
             ("the_nether", "bucket", 1),
         ):
             with self.subTest(dimension=dimension, item=item):
@@ -652,6 +652,76 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
 
                 self.assertEqual(len(world.find_blocks_calls), expected_lanes)
                 self.assertTrue(all("water" not in call["types"] for call in world.find_blocks_calls))
+
+    def test_unfocused_lava_radar_tracks_missing_server_advancements(self):
+        goals = {"lava_bucket", "form_obsidian", "enter_the_nether"}
+        for item, missing in (
+            ("bucket", {"lava_bucket"}),
+            ("water_bucket", {"form_obsidian"}),
+            ("water_bucket", {"enter_the_nether"}),
+            ("bucket", set()),
+            ("lava_bucket", goals),
+        ):
+            with self.subTest(item=item, missing=missing):
+                clock = _FakeClock()
+                world = _MockRoadsideWorld(clock=clock)
+                loop, state, _ = self._make_loop(world, clock=clock)
+                state.set_inventory({"items": [{"name": item, "count": 1}]})
+                loop._server_advancements.update(f"minecraft:story/{goal}" for goal in goals - missing)
+
+                loop._maybe_radar_scan()
+                loop._radar_pending.result(timeout=2)
+                loop._maybe_radar_scan()
+
+                lava_calls = [call for call in world.find_blocks_calls if "lava" in call["types"]]
+                expected = [{"types": ["lava", "lava_cauldron"], "radius": 128, "limit": 64}]
+                self.assertEqual(lava_calls, expected if missing and item != "lava_bucket" else [])
+
+    def test_lava_radar_reopens_when_the_last_usable_pool_cools(self):
+        clock = _FakeClock()
+        old, new = (24, 63, 10), (96, 63, 10)
+        lava = {"name": "lava", "properties": {"level": 0}}
+        world = _MockRoadsideWorld(clock=clock, blocks_resp={"blocks": [
+            {**lava, "pos": old},
+            {**lava, "pos": new},
+        ]})
+        loop, state, _ = self._make_loop(world, clock=clock)
+        state.set_inventory({"items": [{"name": "water_bucket", "count": 1}]})
+        memo = memo_for(state)
+        memo.observe_lava(old, lava, fresh=True)
+        memo.record_lava_stance(old, (23, 64, 10))
+
+        loop._maybe_radar_scan()
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan()
+        self.assertEqual([entry.pos for entry in memo.query("lava_source")], [old])
+        self.assertFalse(any("lava" in call["types"] for call in world.find_blocks_calls))
+
+        for _ in range(3):
+            memo.record_lava_failure(old)
+        clock.advance(31)
+        loop._maybe_radar_scan(idle=True)
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan(idle=True)
+        self.assertEqual([entry.pos for entry in memo.query("lava_source")], [new])
+
+    def test_empty_lava_scan_is_not_repeated_in_the_same_cell_when_bucket_changes(self):
+        clock = _FakeClock()
+        world = _MockRoadsideWorld(clock=clock)
+        loop, state, _ = self._make_loop(world, clock=clock)
+        state.set_inventory({"items": [{"name": "water_bucket", "count": 1}]})
+        loop._maybe_radar_scan()
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan()
+
+        clock.advance(31)
+        state.set_inventory({"items": [{"name": "bucket", "count": 1}]})
+        loop._maybe_radar_scan(idle=True)
+        loop._radar_pending.result(timeout=2)
+        loop._maybe_radar_scan(idle=True)
+        water_and_lava = [call["types"] for call in world.find_blocks_calls
+                          if "water" in call["types"] or "lava" in call["types"]]
+        self.assertEqual(water_and_lava, [["lava", "lava_cauldron"], ["water"]])
 
     def test_focused_lava_radar_unlocks_bucket_goal_beyond_roadside_range(self):
         clock = _FakeClock()
@@ -697,7 +767,8 @@ class RoadsideIncrementalScanTests(unittest.TestCase):
             loop._radar_pending.result(timeout=2)
             loop._maybe_radar_scan()
 
-        self.assertEqual(len(world.find_blocks_calls), 2)
+        self.assertEqual([call["types"] for call in world.find_blocks_calls[2:]],
+                         [["lava", "lava_cauldron"]])
         self.assertTrue(all("water" not in call["types"] for call in world.find_blocks_calls))
 
     def test_radar_rescans_the_same_column_at_mining_depths(self):

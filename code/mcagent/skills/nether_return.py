@@ -11,12 +11,15 @@ from . import nav
 from .base import Skill, rec
 from .camp_plan import EDIBLE_FOODS, compute_withdraw_plan, restart_kit_for
 from .field import scan_blocks
-from .items import AIR, STONE_OR_BETTER_PICKS, best_pickaxe
+from .items import AIR, STONE_OR_BETTER_PICKS, bare, best_pickaxe
+from .nether_cast import dry_bank_routes
 from .nether_debris import retrace_debris_exit
 from .nether_portal import _entry_options
 from .nether_site import (
-    PORTAL, SOLID, _above, _cell, _center, _dimension, _hazard, _name, _neighbors, _pos, _standable, _standing, _walk,
+    PORTAL, _cell, _center, _dimension, _grounded_status, _hazard, _name, _neighbors, _pos,
+    _standable, _standing, _step_head, _walk,
 )
+from .observations import observe_block
 from .registry import register
 from .sightline import eye_to_block_dist
 from .survival_food import inventory_food_restore
@@ -26,10 +29,9 @@ from .world_memo import memo_for
 
 _SCAN_RADIUS = 32
 _MAX_HOPS = 16
-_HOP_RANGE = 10.0
+_HOP_STEPS = 10
 _POLL_COUNT = 24
 _NETHER_KEYS = ("the_nether", "nether")
-_STOP_ON = ("hurt", "death")
 _OVERWORLD_STEPS = frozenset({
     "enchant_item", "trade_villager", "cure_zombie_villager", "brew_potion", "enter_the_end",
     "overworld_expedition", "mine_diamond", "gather_wood",
@@ -87,6 +89,26 @@ def _visible_portal_feet(ex, blocks):
     return feet
 
 
+def _dry_approach(ex, st, start, target, axis, *, visible, tried):
+    # The anchor only suggests a direction. Verify every tread, not just the end of a server A* hop.
+    cur, goal = _pos(st), _center(target)
+    stands = []
+    if visible:
+        for x, y, z in _neighbors(target):
+            if (axis == "x" and x != target[0]) or (axis == "z" and z != target[2]):
+                continue
+            stands.extend((x, y + dy, z) for dy in (0, -1, 1))
+    if dist(cur, goal) > 6:
+        stands.extend(nav._corridor_waypoints(cur, goal, _HOP_STEPS))
+    candidates = {
+        p for p in stands if p != start and p not in tried
+        and abs(p[0] - start[0]) + abs(p[2] - start[2]) <= _HOP_STEPS
+        and abs(p[1] - start[1]) <= _HOP_STEPS
+    }
+    return next(dry_bank_routes(ex, start, candidates, min_y=start[1] - _HOP_STEPS,
+                                max_y=start[1] + _HOP_STEPS, max_steps=_HOP_STEPS, reserved=()), None)
+
+
 def _approach_portal(ex, state):
     memo = memo_for(state)
     tried_stands = set()
@@ -106,46 +128,29 @@ def _approach_portal(ex, state):
         if not feet:
             anchors = tuple(pos for dim in _NETHER_KEYS for pos in memo.active_portals(dimension=dim))
             anchor = min(anchors, key=lambda cell: eye_to_block_dist(st, cell), default=None)
-            if anchor is not None and dist(cur, _center(anchor)) <= _HOP_RANGE:
+            if anchor is not None and dist(cur, _center(anchor)) <= _HOP_STEPS:
                 feet = _visible_portal_feet(ex, ({"pos": p} for p in (anchor, *_neighbors(anchor))))
         entry = min((entry for foot, axis in feet.items() for entry in _entry_options(ex, start, foot, axis)),
                     key=lambda entry: len(entry.route), default=None)
         if entry is not None:
-            yield from _walk(ex, state, entry.route, "nether")
+            yield from _walk(ex, state, entry.route, "nether", allow_steps=True)
             return entry.foot
         if not used_mine_trail:
-            used_mine_trail = yield from retrace_debris_exit(ex, state, tuple(feet) or anchors, radius=_SCAN_RADIUS)
-            if used_mine_trail:
+            used_mine_trail = True
+            if (yield from retrace_debris_exit(ex, state, tuple(feet) or anchors, radius=_SCAN_RADIUS)):
                 continue  # Re-scan from the known mine entrance before approaching the portal.
         if hop == _MAX_HOPS:
             break
 
-        # A remote remembered cell is only a direction. Exact movement targets are observed dry stands.
         closest = min(feet, key=lambda cell: eye_to_block_dist(st, cell), default=anchor)
-        if closest is None:
+        if closest is None or (approach := _dry_approach(
+            ex, st, start, closest, feet.get(closest), visible=bool(feet), tried=tried_stands,
+        )) is None:
             break
-        goal = _center(closest)
-        stands = []
-        if closest in feet:
-            axis = feet[closest]
-            stands.extend(side for side in _neighbors(closest) if dist(cur, _center(side)) <= _HOP_RANGE
-                          and (axis != "x" or side[0] == closest[0]) and (axis != "z" or side[2] == closest[2]))
-        if dist(cur, goal) > 6:
-            stands.extend(nav._corridor_waypoints(cur, goal, _HOP_RANGE))
-        candidates = [cell for cell in stands if cell != start and cell not in tried_stands]
-        waypoint = nav._stand_waypoint(ex, state, scan["dimension"], candidates, shore=True, support=SOLID)
-        if waypoint is None or not _standable(ex, _cell(waypoint)):
-            break
-        tried_stands.add(_cell(waypoint))
-        if not feet:
-            card_hit("C-609", "门未进入扫描范围，沿记忆锚点走已核验干地航点")
-        receipt = ex.move_to(pos=list(waypoint), rng=0, retries=0, stop_on=_STOP_ON)
-        yield rec("move_to", receipt, pos=list(waypoint), purpose="approach_return_portal")
-        after = state.refresh_status(ex.client, max_age_s=0)
-        if (receipt.get("interrupted_by") or _dimension(after) != "nether"
-                or _cell(_pos(after)) != _cell(waypoint) or _hazard(after)
-                or after.get("health", 20) < st.get("health", 20)):
-            raise Replan("返门航段未安全到达，停止继续寻路")
+        dest, route = approach
+        tried_stands.add(dest)
+        card_hit("C-609", "返门沿逐格核验的干燥路线接近活动门或记忆锚点")
+        yield from _walk(ex, state, route, "nether", allow_steps=True)
     raise Replan("未找到可安全步入的下界活动门或可达的返门航点")
 
 
@@ -153,10 +158,11 @@ def _await_overworld(ex, state, portal, before, death_epoch):
     for attempt in range(_POLL_COUNT):
         now = state.refresh_status(ex.client, max_age_s=0)
         dim = _dimension(now)
-        if dim == "overworld" and now.get("ready") is True:
-            return
-        if (state.death_epoch != death_epoch or _hazard(now) or now.get("health", 20) < before.get("health", 20)
-                or (now.get("ready") is True and (dim != "nether" or _cell(_pos(now)) != portal))):
+        if dim == "overworld":
+            if now.get("ready") is True:
+                return
+        elif (state.death_epoch != death_epoch or _hazard(now) or now.get("health", 20) < before.get("health", 20)
+              or (now.get("ready") is True and (dim != "nether" or _cell(_pos(now)) != portal))):
             raise Replan("返门等待中受伤、离开门格或进入意外维度")
         if attempt + 1 < _POLL_COUNT:
             sleep(0.25)
@@ -165,8 +171,13 @@ def _await_overworld(ex, state, portal, before, death_epoch):
     if (_dimension(now) == "nether" and _standing(ex, now, through_portal=True)
             and _cell(_pos(now)) == portal):
         if side := next((p for p in _neighbors(portal) if _standable(ex, p)), None):
-            yield from _walk(ex, state, (side,), "nether", through_portal=True)
+            yield from _walk(ex, state, (side,), "nether", through_portal=True, allow_steps=True)
     raise Replan("未在预算内确认主世界就绪，暂缓返门")
+
+
+def _fresh_portal_stance(ex, cell):
+    return (bare(observe_block(ex, cell, force=True).get("name")) == PORTAL
+            and _standable(ex, cell, through_portal=True, fresh=True))
 
 
 @register
@@ -195,11 +206,12 @@ class ReturnToOverworld(Skill):
         portal = yield from _approach_portal(ex, state)
         st = state.refresh_status(ex.client, max_age_s=0)
         start = _cell(_pos(st))
-        if (_dimension(st) != "nether" or not _standing(ex, st, through_portal=True)
-                or _name(ex, portal) != PORTAL or not _standable(ex, portal, through_portal=True)
+        head = _step_head(start, portal)
+        if (_dimension(st) != "nether" or not _grounded_status(st)
+                or not _standable(ex, start, through_portal=True, fresh=True) or not _fresh_portal_stance(ex, portal)
                 or (start != portal and (abs(start[0] - portal[0]) + abs(start[2] - portal[2]) != 1
                                          or abs(start[1] - portal[1]) > 1))
-                or (start[1] < portal[1] and _name(ex, _above(_above(start))) not in AIR)):
+                or (head is not None and bare(observe_block(ex, head, force=True).get("name")) not in AIR | {PORTAL})):
             raise Replan("步入下界门前未确认承重、净空和相邻站位")
         memo = memo_for(state)
         memo.record_active_portal(portal, dimension="the_nether")
@@ -208,7 +220,7 @@ class ReturnToOverworld(Skill):
         try:
             if start != portal:
                 card_hit("C-609", "从已验证的相邻干地步入下界返程门")
-                result = ex.move_to(pos=_center(portal), rng=0, retries=0, stop_on=_STOP_ON)
+                result = ex.move_to(pos=_center(portal), rng=0, retries=0, stop_on=("hurt", "death"))
                 yield rec("move_to", result, pos=list(portal), purpose="enter_return_portal")
                 if result.get("interrupted_by"):
                     raise Replan("返门进场移动被打断")
@@ -223,13 +235,14 @@ class ReturnToOverworld(Skill):
             if not stop_sent and state.ready:
                 ex.stop()
 
-        landing = state.refresh_status(ex.client, max_age_s=0)
+        landing = state.refresh_status(ex.client, force_network=True)
         if (_dimension(landing) != "overworld" or landing.get("busy") or state.death_epoch != death_epoch
-                or not _standing(ex, landing, through_portal=True)):
-            raise Replan("已停步，但未确认主世界落点干燥、承重与净空")
+                or landing.get("health", 20) < st.get("health", 20) or not _grounded_status(landing)):
+            raise Replan("已停步，但未确认主世界落点安全")
         cell = _cell(_pos(landing))
-        destination = next((p for p in (cell, *_neighbors(cell))
-                            if _name(ex, p) == PORTAL and _standable(ex, p, through_portal=True)), None)
+        if not _standable(ex, cell, through_portal=True, fresh=True):
+            raise Replan("已停步，但未确认主世界落点干燥、承重与净空")
+        destination = next((p for p in (cell, *_neighbors(cell)) if _fresh_portal_stance(ex, p)), None)
         if destination is None:
             raise Replan("主世界落点附近未确认活动门，不登记坐标")
         memo.record_active_portal(destination, dimension="overworld")

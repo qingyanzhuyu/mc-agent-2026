@@ -62,10 +62,7 @@ _COVER = _SOFT_DIG_BLOCKS | _HARD_DIG_BLOCKS | _DIAMOND_ORES | {
 }
 
 
-def _shelter_leases(state, info):
-    if not info:
-        return
-    book = lease_book_for(state)
+def _recorded_shelter_leases(state, info, book):
     stations = info.get("work_stations") or {}
     mine = info.get("kind") == MINE_SHELTER
     for kind in (*_FOOD_STATIONS, "blast_furnace"):
@@ -75,7 +72,27 @@ def _shelter_leases(state, info):
             lease = book.get_lease(pos, dimension=info["dim"])
             if lease and lease.station_kind == kind and lease.consumer in ("gather_food", "smelt_shelter_iron"):
                 yield lease
-    if mine and (pos := state.st.get("pos")):
+
+
+def _shelter_iron_load_deferred(state, info):
+    book = lease_book_for(state)
+    for lease in _recorded_shelter_leases(state, info, book):
+        if lease.consumer == SmeltShelterIron.name and book.iron_window_deferred(lease):
+            card_hit("C-1284", "封口铁炉批次开窗暂缓，不另派装炉")
+            return True
+    return False
+
+
+def _shelter_leases(state, info):
+    if not info:
+        return
+    book = lease_book_for(state)
+    for lease in _recorded_shelter_leases(state, info, book):
+        if book.iron_window_deferred(lease):
+            card_hit("C-1284", "跳过开窗暂缓的封口炉批次，不按到期成品唤醒")
+            continue
+        yield lease
+    if info.get("kind") == MINE_SHELTER and (pos := state.st.get("pos")):
         # Sealing a mine starts a new worksite, but does not transfer or discard
         # the field smelter's already-loaded batch.
         st = state.st
@@ -343,7 +360,8 @@ def shelter_work_candidates(
         food = False
     if food and not food_due and _can_load(state, st, info, _FOOD_STATIONS):
         yield "gather_food", cook
-    if iron and not iron_due and _can_load(state, st, info, _IRON_STATIONS):
+    if (iron and not iron_due and _can_load(state, st, info, _IRON_STATIONS)
+            and not _shelter_iron_load_deferred(state, info)):
         yield SmeltShelterIron.name, {}
     if furnace_first:
         yield from protection
@@ -1336,6 +1354,8 @@ class SmeltShelterIron(Skill):
             return "仅在安全的封闭避难所内冶炼"
         if cls.ready_to_collect(state, info):
             return ""
+        if _shelter_iron_load_deferred(state, info):
+            return "封口铁炉开窗暂缓，等待已有批次"
         mine = info.get("kind") == MINE_SHELTER
         if state.count("raw_iron") and (
             _can_load(state, st, info, _IRON_STATIONS,

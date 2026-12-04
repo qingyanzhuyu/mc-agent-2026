@@ -2054,6 +2054,90 @@ class DiamondTests(unittest.TestCase):
             clock.return_value = 732.0
             self.assertFalse(shaft_entry_cooling(state, entry, dimension="overworld"))
 
+    def test_shallow_stalls_share_a_chunk_across_new_entrances_two_blocks_apart(self):
+        first, second, third = (0, 55, 0), (2, 39, 0), (9, 45, 0)
+        world = self._blocked_stair_world(y=first[1])
+        other = self._blocked_stair_world(y=second[1])
+        world.blocks.update({(x + 2, y, z): name for (x, y, z), name in other.blocks.items()})
+        for x, y, z in (first, second):
+            world.blocks.update({
+                (x + 2, y + 1, z): "stone", (x + 1, y + 1, z): "stone",
+                (x + 2, y - 2, z): "bedrock", (x + 1, y - 2, z + 1): "bedrock",
+                (x + 1, y - 2, z - 1): "bedrock",
+            })
+        world.blocks.update({(9, 44, 0): "stone", (10, 43, 0): "stone", (10, 44, 0): "stone"})
+        ex, state = world.session()
+        memo = memo_for(state)
+
+        with (patch.object(memo, "_clock", return_value=100.0) as clock,
+              patch.object(diamond, "monotonic", clock)):
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(MineDiamond(count=1), ex, state)
+            self.assertEqual(blocked.exception.wake_on, "cooldown")
+            self.assertFalse(shaft_entry_cooling(state, first, dimension="overworld"))
+
+            world.st["pos"] = [second[0] + 0.5, second[1], 0.5]
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(MineDiamond(count=1), ex, state)
+            self.assertEqual(tuple(map(floor, state.pos)), (3, 38, 0))
+            self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+            self.assertTrue(shaft_entry_cooling(state, first, dimension="overworld"))
+            self.assertTrue(shaft_entry_cooling(state, second, dimension="overworld"))
+
+            world.st["pos"] = [third[0] + 0.5, third[1], 0.5]
+            world.calls.clear()
+            with self.assertRaises(EnvBlocked) as blocked:
+                drive(MineDiamond(count=1), ex, state)
+            self.assertEqual(blocked.exception.wake_on, "chunk_moved")
+            self.assertFalse(any(op in ("dig", "move_to") for op, _ in world.calls))
+            clock.return_value = 400.0
+            self.assertFalse(shaft_entry_cooling(state, second, dimension="overworld"))
+
+            def resume_after_cooldown():
+                with closing(MineDiamond(count=1).run(ex, state)) as flow:
+                    for step in flow:
+                        yield step
+                        if step["op"] == "move_to":
+                            return
+
+            drive(resume_after_cooldown(), ex)
+            self.assertEqual(tuple(map(floor, state.pos)), (10, 44, 0))
+
+    def test_new_shallow_stair_prefers_confirmed_radar_diamond_bearing(self):
+        ore = (20, 10, 45)
+        for depleted, expected in ((False, (20, 54, 1)), (True, (21, 54, 0))):
+            with self.subTest(depleted=depleted):
+                world = self._blocked_stair_world(y=36)
+                world.blocks.update({
+                    ore: "diamond_ore", (20, 54, 0): "stone",
+                    (21, 53, 0): "stone", (21, 54, 0): "stone",
+                    (20, 53, 1): "stone", (20, 54, 1): "stone",
+                })
+                scan = world.find_blocks
+
+                def find_blocks(types=None, radius=16, **kwargs):
+                    if radius == 128 and set(types or ()) == DIAMOND_ORES:
+                        return {"blocks": [{"name": "diamond_ore", "pos": list(ore)}]}
+                    return scan(types=types, radius=radius, **kwargs)
+
+                ex, state = world.session()
+                with patch.object(world, "find_blocks", side_effect=find_blocks):
+                    with self.assertRaises(EnvBlocked):
+                        drive(MineDiamond(count=1), ex, state)
+                if depleted:
+                    memo_for(state).mark_depleted(ore, category="diamond_ore")
+                world.st["pos"] = [20.5, 55, 0.5]
+
+                def first_landing():
+                    with closing(MineDiamond(count=1).run(ex, state)) as flow:
+                        for step in flow:
+                            yield step
+                            if step["op"] == "move_to":
+                                return
+
+                drive(first_landing(), ex)
+                self.assertEqual(tuple(map(floor, state.pos)), expected)
+
     def test_first_stall_after_following_shaft_cools_entry_for_five_minutes(self):
         world = self._blocked_stair_world(y=27)
         route = [(x, 27 - x, 0) for x in range(-9, 1)]
@@ -2443,6 +2527,77 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(digs[0][1], STONE)
         self.assertEqual(digs[-1], (ore, IRON))
         self.assertFalse(any(op == "craft" for op, _ in world.calls))
+
+    def test_worn_iron_pick_recovers_deferred_diamond_with_stone_pick(self):
+        origin, ore = (0, -20, 0), (0, -19, -9)
+        for wear in (3, 5):
+            with self.subTest(wear=wear):
+                blocks = {(x, y, z): "deepslate" for x in range(-2, 5)
+                          for y in range(-26, -16) for z in range(-15, 3)}
+                blocks.update({origin: "air", (0, -19, 0): "air", ore: "deepslate_diamond_ore",
+                               (1, -19, -9): "air"})
+                world = ProspectWorld(start=(0.5, -20, 0.5), blocks=blocks, exposures={})
+                world.items[STONE] = 1
+                world.picks.update({IRON: wear, STONE: 63})
+                ex, state = world.session()
+                memo = memo_for(state)
+                memo.record_seen("diamond_ore_known", "deepslate_diamond_ore", ore, tag="pick_uses:20")
+                skill = MineDiamond(count=1)
+
+                self.assertTrue(diamond.diamond_mining_supplied(state, 1, "overworld"))
+                self.assertTrue(check_item_expr(state, "@diamond_pick_ready:1>=1"))
+                self.assertTrue(skill.can_start(state))
+                steps = drive(skill, ex, state)
+
+                self.assertEqual(state.count("diamond"), 1)
+                digs = [(tuple(row["pos"]), row["result"]["tool"]) for row in steps if row["op"] == "dig"]
+                self.assertEqual(digs[-1], (ore, IRON))
+                self.assertTrue(digs[:-1])
+                self.assertEqual({tool for _, tool in digs[:-1]}, {STONE})
+                self.assertEqual(world.picks[IRON], wear - 1)
+                self.assertFalse(any(op == "craft" for op, _ in world.calls))
+
+    def test_worn_iron_pick_recovery_gate_requires_eligible_ore_and_budget(self):
+        skill = MineDiamond(count=1)
+        ore = (0, -19, -9)
+        for case, wear, stone, category, target, dimension, tag, expected in (
+            ("no ore", 5, 63, None, ore, "overworld", None, False),
+            ("too little iron", 2, 63, "diamond_ore_known", ore, "overworld", "pick_uses:20", False),
+            ("too little total", 5, 14, "diamond_ore_known", ore, "overworld", "pick_uses:20", False),
+            ("exact total", 5, 15, "diamond_ore_known", ore, "overworld", "pick_uses:20", True),
+            ("saved budget", 5, 63, "diamond_ore_known", ore, "overworld", "pick_uses:69", False),
+            ("other dimension", 5, 63, "diamond_ore_known", ore, "the_nether", "pick_uses:20", False),
+            ("out of range", 5, 63, "diamond_ore_known", (0, -19, -25), "overworld", None, False),
+            ("blocked", 5, 63, "diamond_ore_known", ore, "overworld", None, False),
+            ("untagged", 5, 63, "diamond_ore_known", ore, "overworld", None, True),
+            ("observed ore", 5, 63, "diamond_ore", ore, "overworld", None, True),
+        ):
+            with self.subTest(case=case):
+                world = ProspectWorld(start=(0.5, -20, 0.5), blocks={}, exposures={})
+                world.items[STONE] = 1
+                world.picks.update({IRON: wear, STONE: stone})
+                _, state = world.session()
+                memo = memo_for(state)
+                if category is not None:
+                    memo.record_seen(category, "deepslate_diamond_ore", target, dimension=dimension, tag=tag)
+                if case == "blocked":
+                    memo.mark_unreachable(ore, category="diamond_ore", error_code="path_not_found")
+                self.assertEqual(skill.can_start(state), expected)
+
+    def test_worn_iron_pick_does_not_prospect_after_a_deferred_diamond_disappears(self):
+        ore = (0, -19, -9)
+        world = ProspectWorld(start=(0.5, -20, 0.5), blocks={(0, -21, 0): "deepslate"}, exposures={})
+        world.items[STONE] = 1
+        world.picks.update({IRON: 5, STONE: 63})
+        ex, state = world.session()
+        memo_for(state).record_seen("diamond_ore_known", "deepslate_diamond_ore", ore, tag="pick_uses:20")
+        skill = MineDiamond(count=1)
+
+        self.assertTrue(skill.can_start(state))
+        with self.assertRaisesRegex(Replan, "矿.*消失"):
+            drive(skill, ex, state)
+        self.assertFalse(any(op in ("dig", "move_to") for op in ex.acts))
+        self.assertFalse(MineDiamond(count=1).can_start(state))
 
     def test_guided_cut_rechecks_reserve_after_first_dig(self):
         for ore in ((0, -19, -6), (0, -25, -2)):

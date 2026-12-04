@@ -192,7 +192,9 @@ from .objective_opportunities import (
 )
 from .opportunity import OBSERVATION_WAKES, OpportunityWait, choose_open_hunt_priority
 from .pick_restore import iron_pick_restore_needed
-from .post_diamond import choose_post_diamond_preparation, obsidian_work_evidence, post_diamond_field_ready
+from .post_diamond import (
+    choose_post_diamond_preparation, obsidian_work_evidence, post_diamond_daytime_recheck, post_diamond_field_ready,
+)
 from .side_goal_prep import DYNAMIC_SUPPLY_SKILLS
 from .reserve import ReservationBook, bind_reservation_book
 from .routine_explore import ROUTINE_EXPLORE_WAKE, RoutineExploreBudget
@@ -5302,6 +5304,7 @@ class RulePlanner:
         nearby_land_only: bool = False,
         iron_rush: bool = False,
         chunk_wake: bool = False,
+        defer_expedition: bool = False,
     ) -> PlanDecision:
         """常规交替探图；首镐前仅为活动的区域挂起选择跨区外迁。"""
         self._routine_explore_candidate = None
@@ -5408,7 +5411,7 @@ class RulePlanner:
             if survey_turn and not scout_preference
             else (("scout_island", {"radius": scout_radius}, scout_reason), ("survey_island", survey_args, survey_reason))
         )
-        if survey_dim == "overworld" and not self.target_goal:
+        if survey_dim == "overworld" and not self.target_goal and not defer_expedition:
             args = {"destination": "village"} if self._far_village_to_trade(state, st_snap, memo_for(state)) else {}
             order = ((OverworldExpedition.name, args, "近场推进受阻，沿未探方位远征"), *order)
         shortest_cooldown = None
@@ -5420,6 +5423,8 @@ class RulePlanner:
                     self._fallback_explore_turn += 1
                 else:
                     self._routine_explore_candidate = (inst, scout_preference if name == "scout_island" else "")
+                    if defer_expedition:
+                        card_hit("C-1222", "暂缓钻石后长途远征，保留常规近场探索")
                 return PlanDecision(inst, "rule", reason)
             if remaining is not None:
                 shortest_cooldown = min(shortest_cooldown or remaining, remaining)
@@ -5868,7 +5873,8 @@ class RulePlanner:
                             if owner == g.id:
                                 mine_retry = earlier_mine_retry(mine_retry, g.id, fb_skill, remaining, state=state)
 
-            if quota is not None and (prep := choose_post_diamond_preparation(self, state, quota)) is not None:
+            prep = choose_post_diamond_preparation(self, state, quota) if quota is not None else None
+            if prep is not None and prep.skill is not None:
                 return prep
 
             if (wait := self._choose_night_mine_wait(state)) is not None:
@@ -5877,11 +5883,23 @@ class RulePlanner:
             if shelter_fallback is not None:
                 return shelter_fallback
 
-            if (quota is not None and state.world_scope()[0] == "overworld" and not is_underground(state)
-                    and not post_diamond_field_ready(state)):
+            post_diamond_surface = (
+                quota is not None and state.world_scope()[0] == "overworld" and not is_underground(state)
+            )
+            post_diamond_day = (post_diamond_surface and is_daytime(state) is True
+                                and not is_night_shelter_window(state.st))
+            defer_expedition = post_diamond_surface and not post_diamond_field_ready(state)
+            if defer_expedition and not post_diamond_day:
                 card_hit("C-1021", "当前不是安全白天地表，不绕过计分准备派普通探索")
                 return PlanDecision(None, "idle", "白天安全落地后才继续钻石后的外迁或计分准备",
                                     idle_wake_on="day" if is_night_shelter_window(state.st) else ROUTINE_EXPLORE_WAKE)
+
+            if prep is not None:
+                if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
+                    card_hit("C-1222", "就绪倒计时不抢占同脚格物理脱困")
+                    return recovery
+                card_hit("C-1222", "无可派脱困，短等即将就绪的计分准备")
+                return post_diamond_daytime_recheck(prep)
 
             # 其他可执行目标已先尝试；冷却时只有确实有环境挂起的目标才值得外迁。
             top_goal_id = ranked[0].step_goal.id if ranked else None
@@ -5912,7 +5930,7 @@ class RulePlanner:
                     card_hit("C-318", f"井下采矿线仅短冷却，不因 {env_goal_id} 环境挂起返表外迁")
                 return wait
             if env_goal_id is None and not iron_cooling:
-                if SmeltIron.waiting_for_pick_replacement(state):
+                if not post_diamond_day and SmeltIron.waiting_for_pick_replacement(state):
                     return PlanDecision(None, "idle", "等待补齐石镐或更好的镐")
                 if cooling_goal_id is not None:
                     if is_underground(state) and (wait := self._wait_for_underground_cooldown(state)) is not None:
@@ -5921,13 +5939,14 @@ class RulePlanner:
                         return ocean
                     if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                         return recovery
-                    return PlanDecision(
+                    idle = PlanDecision(
                         None, "idle",
                         iron_pick_rejection if cooling_goal_id == "iron_tools" and iron_pick_rejection
                         else f"目标 {cooling_goal_id} 处于失败冷却期",
                         cooldown_blocked=True, blocked_goal_id=cooling_goal_id,
                         cooldown_remaining_s=shortest_cooldown,
                     )
+                    return post_diamond_daytime_recheck(idle) if post_diamond_day else idle
 
             sc_radius = 32 if best_pickaxe(state) not in STONE_OR_BETTER_PICKS else 36
             fallback = self._choose_explore_fallback(
@@ -5937,26 +5956,30 @@ class RulePlanner:
                 scout_reason=f"{explore_reason}，外迁探索",
                 iron_rush=iron_rush,
                 chunk_wake=chunk_wake,
+                defer_expedition=defer_expedition,
             )
             if fallback.mine_recovery or fallback.safety_escape or is_underground(state):
                 return fallback
             fb_cooling = fallback.cooldown_remaining_s
-            if (
-                decision := self._campaign_explore_decision(
-                    state, fallback.skill, fallback.reason, env_target, ranked_goal_id=top_goal_id,
-                    iron_rush=iron_rush, chunk_wake=chunk_wake, explore_cooldown=fb_cooling,
-                )
-            ) is not None:
+            decision = self._campaign_explore_decision(
+                state, fallback.skill, fallback.reason, env_target, ranked_goal_id=top_goal_id,
+                iron_rush=iron_rush, chunk_wake=chunk_wake, explore_cooldown=fb_cooling,
+            )
+            if decision is not None and (
+                decision.skill is not None or not post_diamond_day or decision.mine_recovery or decision.safety_escape
+            ):
                 return decision
             if fb_cooling is not None:
                 shortest_cooldown = min(shortest_cooldown or fb_cooling, fb_cooling)
             if (recovery := self._choose_idle_unstick(state, idle_since)) is not None:
                 return recovery
+            if decision is not None:
+                return post_diamond_daytime_recheck(decision)
             if shortest_cooldown is None and (
                 stall := self._environment_stall(state, env_target, ranked_goal_id=top_goal_id)
             ) is not None:
-                return stall
-            return PlanDecision(
+                return post_diamond_daytime_recheck(stall) if post_diamond_day else stall
+            idle = PlanDecision(
                 None,
                 "idle",
                 f"目标 {top_goal_id} 无符合 verified={self.min_verified} 且可启动的技能"
@@ -5965,6 +5988,7 @@ class RulePlanner:
                 blocked_goal_id=cooling_goal_id or env_goal_id or top_goal_id,
                 cooldown_remaining_s=shortest_cooldown,
             )
+            return post_diamond_daytime_recheck(idle) if post_diamond_day else idle
 
         if shelter_fallback is not None:
             return shelter_fallback

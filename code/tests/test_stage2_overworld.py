@@ -75,6 +75,8 @@ class OverworldTestWorld(GridWorld):
             block["properties"] = {"honey_level": self.honey_levels[tuple(pos)]}
         elif block["name"] in ("campfire", "soul_campfire"):
             block["properties"] = {"lit": True}
+        elif block["name"] == "water":
+            block["properties"] = {"level": 0}
         return block
 
     def find_blocks(self, types=None, radius=16, limit=20, properties=None, mature=None):

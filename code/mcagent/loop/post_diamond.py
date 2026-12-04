@@ -1,4 +1,6 @@
 """Deterministic recovery when no ranked scoring step can be dispatched."""
+from dataclasses import replace
+
 from ..cardhit import card_hit
 from ..skills.diamond import _already_has_gear
 from ..skills.enchant import known_enchanting_table
@@ -15,8 +17,9 @@ from .goals import (
     obsidian_pick_ready, portal_frame_supplied,
 )
 from .objective_opportunities import enchant_inputs_ready, enchant_preparation_ready
-from .routine_explore import ROUTINE_EXPLORE_WAKE
 
+_PREPARATION_WAIT_MAX_S = 20.0
+_DAYTIME_RECHECK_MAX_S = 15.0
 _SURVEY_RETRY_S = 240.0
 _SURVEY_BUDGET_S = 120.0
 _SURVEY_ARGS = {"sectors": 4, "radius": 64}
@@ -97,6 +100,14 @@ def post_diamond_field_ready(state):
             and hostile_clear(st, 12.0) and safe_for_night_work(state, st, clear_dist=12.0))
 
 
+def post_diamond_daytime_recheck(decision):
+    remaining = decision.cooldown_remaining_s
+    if remaining is not None and 0.0 < remaining <= _DAYTIME_RECHECK_MAX_S:
+        return decision
+    card_hit("C-1222", "钻石后白天地表无可派兜底，最迟 15 秒复查")
+    return replace(decision, cooldown_remaining_s=_DAYTIME_RECHECK_MAX_S)
+
+
 def choose_post_diamond_preparation(rules, state, quota):
     from .policy import PlanDecision
 
@@ -106,13 +117,14 @@ def choose_post_diamond_preparation(rules, state, quota):
     now = rules._clock()
     # A lava survey and a general survey use the same surface route and cooldown.
     lava_survey_ready = surface and now >= rules._post_diamond_survey_until
+    cooling = float("inf")
     for name, args, owner, reason in _preparation(rules, state, lava_survey_ready=lava_survey_ready):
         if name == SmeltIron.name:
-            skill, _, _, _ = rules._diagnose_supply(owner, f"iron_ingot>={_BUCKET_INGOTS}", name, args, state)
+            skill, _, remaining, _ = rules._diagnose_supply(owner, f"iron_ingot>={_BUCKET_INGOTS}", name, args, state)
         elif name == "build_and_enter_portal":
-            skill, _, _ = rules._diagnose_goal_skill(owner, args, state)
+            skill, _, remaining = rules._diagnose_goal_skill(owner, args, state)
         else:
-            skill, _, _ = rules._diagnose_skill(name, args, state)
+            skill, _, remaining = rules._diagnose_skill(name, args, state)
         if skill is not None:
             if name == "survey_island":
                 rules._post_diamond_survey_until = now + _SURVEY_RETRY_S
@@ -120,26 +132,26 @@ def choose_post_diamond_preparation(rules, state, quota):
             return PlanDecision(skill, "rule", reason, goal_work_for=owner.id,
                                 environment_recovery=name == "survey_island",
                                 work_budget_s=_SURVEY_BUDGET_S if name == "survey_island" else None)
+        if remaining is not None and name != "survey_island":
+            cooling = min(cooling, remaining)
 
     if state.count("diamond") < quota:
-        skill, _, _ = rules._diagnose_skill("mine_diamond", {"count": quota}, state)
+        skill, _, remaining = rules._diagnose_skill("mine_diamond", {"count": quota}, state)
         if skill is not None:
             card_hit("C-1021", f"钻石仅补到附魔台和备用镐预算 {quota}")
             return PlanDecision(skill, "rule", f"只补计分和备用镐所需的 {quota} 颗钻石")
+        if remaining is not None:
+            cooling = min(cooling, remaining)
 
     if not surface:
         return None  # Ordinary mine dispatch owns the walk back to the surface.
     if now >= rules._post_diamond_survey_until:
-        survey, _, cooling = rules._diagnose_skill("survey_island", _SURVEY_ARGS, state)
+        survey, _, _ = rules._diagnose_skill("survey_island", _SURVEY_ARGS, state)
         if survey is not None:
             rules._post_diamond_survey_until = now + _SURVEY_RETRY_S
             card_hit("C-1021", "准备链均受阻，白天四扇区跨区块探索")
             return PlanDecision(survey, "rule", "准备链均受阻，白天四扇区跨区块探索",
                                 environment_recovery=True, work_budget_s=_SURVEY_BUDGET_S)
-        if cooling is None:
-            return None  # Unsafe or exhausted terrain is not a survey cooldown.
-    else:
-        cooling = rules._post_diamond_survey_until - now
 
     armor = _pending(rules, state, FULL_DIAMOND_ARMOR)
     if (armor and armor.id not in rules._hub_suspensions and (piece := next_diamond_armor(state)) is not None
@@ -148,6 +160,10 @@ def choose_post_diamond_preparation(rules, state, quota):
         if skill is not None:
             rules._last_selected_goal_id = armor.id
             card_hit("C-1021", f"准备链和探索暂不可用，仅用预算外钻石或库存补 {piece}")
-            return rules._goal_decision(skill, "探索仍冷却，仅使用已有富余材料补甲")
-    return PlanDecision(None, "idle", "等待下一次可用的计分准备或扇区探索",
-                        cooldown_remaining_s=cooling, idle_wake_on=ROUTINE_EXPLORE_WAKE)
+            return rules._goal_decision(skill, "探索暂不可用，仅使用已有富余材料补甲")
+    if 0.0 < cooling <= _PREPARATION_WAIT_MAX_S:
+        return PlanDecision(None, "idle", "计分准备短暂退避，稍后复查",
+                            cooldown_remaining_s=min(cooling, _PREPARATION_WAIT_MAX_S))
+    if not lava_survey_ready:
+        card_hit("C-1222", "四扇区体检仍退避且无即将就绪的准备，交还常规调度")
+    return None

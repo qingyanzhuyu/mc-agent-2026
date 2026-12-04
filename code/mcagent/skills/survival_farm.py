@@ -72,6 +72,7 @@ _LURE_STEP = 2.5
 _LURE_STEPS = 22
 _LURE_WAIT_POLLS = 5
 _FLOCK_LOCAL_RESCAN_DIST = 8
+_FLOCK_WIDE_RESCAN_RADIUS = 48
 _FLOCK_RETRY_S = 90.0
 _FLOCK_MAX_CLUSTERS = 3
 _EMPTY_FLOCK_COOLDOWN_S = 600.0
@@ -1001,9 +1002,11 @@ def can_feed_species(state, status, species, *, terrain=None):
     )
 
 
-def breeding_flock_anchor(state, status, requested, memo, *, max_dist=math.inf, excluded=()):
+def breeding_flock_anchor(state, status, requested, memo, *, max_dist=math.inf, excluded=(), carried_feed_only=False):
     """Use the same available, feedable flock target for planning and execution."""
-    anchor = _breeding_flock(state, status, requested, memo, max_dist=max_dist, excluded=excluded)
+    anchor = _breeding_flock(
+        state, status, requested, memo, max_dist=max_dist, excluded=excluded, carried_feed_only=carried_feed_only,
+    )
     return anchor[:2] if anchor else None
 
 
@@ -1011,7 +1014,7 @@ def _flock_kinds(species):
     return FLOCK_TAGS[species], species
 
 
-def _breeding_flock(state, status, requested, memo, *, max_dist=math.inf, excluded=()):
+def _breeding_flock(state, status, requested, memo, *, max_dist=math.inf, excluded=(), carried_feed_only=False):
     if status.get("ready") is not True or status.get("alive") is False:
         return None
     try:
@@ -1024,13 +1027,15 @@ def _breeding_flock(state, status, requested, memo, *, max_dist=math.inf, exclud
     best = None
     for species in pair_observation_types(requested):
         cells = tuple(cell for kind in _flock_kinds(species) for cell in memo.landmarks(kind, dimension=dim))
-        if not cells or not can_feed_species(state, status, species):
+        if not cells:
+            continue
+        food = _available_feed(state, species)
+        if not food and (carried_feed_only or not can_feed_species(state, status, species)):
             continue
         label = ",".join(_flock_kinds(species))
         key, chunk = _landmark_region(state, status, label)
         if memo.is_region_blocked(key, chunk):
             continue
-        food = _available_feed(state, species)
         rank = 0 if species == "chicken" and food else 1 if food else 2
         for cell in available_landmark_anchors(memo, cells, dimension=dim):
             if cell in excluded or (species, cell) in excluded:
@@ -1082,12 +1087,16 @@ def _pair_missing(species):
                          f"reachable_pair:{species}", _ANIMAL_RADIUS, 40, wake="entity_seen")
 
 
-def _scan_animal_pairs(ex, state, requested):
+def _scan_animal_pairs(ex, state, requested, *, radius=_ANIMAL_RADIUS):
     allowed = pair_observation_types(requested)
-    animals = _scan_live_animals(ex, state, allowed, allowed)
+    animals = _scan_live_animals(ex, state, allowed, allowed, radius=radius)
+    return _select_animal_pair(ex, state, animals, radius=radius)
+
+
+def _select_animal_pair(ex, state, animals, *, radius=_ANIMAL_RADIUS):
     status = state.refresh_status(ex.client, max_age_s=0)
     _require_ready(status)
-    paired = _reachable_pairs(status, animals)
+    paired = _reachable_pairs(status, animals, radius=radius)
     if not paired:
         return None, None, None, ()
     if "chicken" in paired and (food := _available_feed(state, "chicken")):
@@ -1114,11 +1123,11 @@ def _scan_animal_pairs(ex, state, requested):
     return sp, paired[sp], None, ()
 
 
-def _reachable_pairs(status, animals):
+def _reachable_pairs(status, animals, *, radius=_ANIMAL_RADIUS):
     by_species: dict[str, dict[int, dict]] = {}
     origin = feet_pos(status)
     for entity in animals:
-        if breedable_parent(entity) and math.dist(origin, entity["pos"]) <= _ANIMAL_RADIUS:
+        if breedable_parent(entity) and math.dist(origin, entity["pos"]) <= radius:
             by_species.setdefault(bare(entity.get("name")), {})[entity["id"]] = entity
     return {
         sp: min(combinations(group.values(), 2), key=lambda p: math.dist(p[0]["pos"], p[1]["pos"]))
@@ -1190,6 +1199,7 @@ def _flock_scan_covers(origin, anchor, radius):
 def _find_breeding_flock(ex, state, requested, check, unfed_pair):
     memo = memo_for(state)
     tried = set()
+    allowed = pair_observation_types(requested)
     for attempt in range(_FLOCK_MAX_CLUSTERS):
         status = state.snapshot()
         anchor = _breeding_flock(state, status, requested, memo, excluded=tried)
@@ -1218,23 +1228,31 @@ def _find_breeding_flock(ex, state, requested, check, unfed_pair):
         check(current)
         near = _on_ground(current) and _flock_scan_covers(feet_pos(current), pos, _ANIMAL_RADIUS)
         if arrived or near:
-            pair = _scan_animal_pairs(ex, state, requested)
+            animals = _scan_live_animals(ex, state, allowed, allowed)
+            pair = _select_animal_pair(ex, state, animals)
             current = state.snapshot()
             check(current)
             if pair[2] is not None:
                 return pair
             if pair[1] is not None:
                 unfed_pair = pair
-            if _on_ground(current) and _flock_scan_covers(feet_pos(current), pos, _ANIMAL_RADIUS):
+            if _on_ground(current) and _flock_scan_covers(origin := feet_pos(current), pos, _ANIMAL_RADIUS):
+                single_parent = len({
+                    e["id"] for e in animals if bare(e.get("name")) == species and breedable_parent(e)
+                    and math.dist(origin, e["pos"]) <= _ANIMAL_RADIUS
+                }) == 1
                 yield rec("observe_breeding")
-                pair = _scan_animal_pairs(ex, state, requested)
+                radius = _FLOCK_WIDE_RESCAN_RADIUS if single_parent else _ANIMAL_RADIUS
+                if single_parent:
+                    card_hit("C-1295", f"{species} 群仅见一只可繁殖成体，扩大至四十八格复扫")
+                pair = _scan_animal_pairs(ex, state, requested, radius=radius)
                 check(state.snapshot())
                 if pair[2] is not None:
                     return pair
                 if pair[1] is not None:
                     unfed_pair = pair
                 # Only retire sightings whose neighborhood was actually covered by an uncapped scan.
-                types = frozenset(pair_observation_types(requested))
+                types = frozenset(allowed)
                 observed = next((scan for scan in state.recent_entity_observations(after=0) if scan.types == types), None)
                 empty = (observed is not None and len(observed.rows) < 40
                          and _flock_scan_covers(observed.origin, pos, observed.radius)
@@ -1254,7 +1272,8 @@ def _find_breeding_flock(ex, state, requested, check, unfed_pair):
     if tried and unfed_pair is None:
         raise EnvBlocked("没找到成对亲本：已知畜群无可喂双亲或路线受阻",
                          missing_predicate=f"reachable_pair:{requested}",
-                         searched_volume=f"最多 {_FLOCK_MAX_CLUSTERS} 簇地标及周围 {_ANIMAL_RADIUS} 格",
+                         searched_volume=(f"最多 {_FLOCK_MAX_CLUSTERS} 簇地标及周围 {_ANIMAL_RADIUS} 格"
+                                          f"（仅见单亲本时复扫至 {_FLOCK_WIDE_RESCAN_RADIUS} 格）"),
                          wake_on="cooldown", retry_after_s=_FLOCK_RETRY_S)
     return unfed_pair
 
@@ -1344,7 +1363,7 @@ def _visible_parent(ex, status, point):
     return ray_clear_to_point(ex, eye_pos(status), aim, passable=_PASSABLE, reject_waterlogged=True)
 
 
-def _lure_pair(ex, state, species, ids, food, check):
+def _lure_pair(ex, state, species, ids, food, check, *, radius=_ANIMAL_RADIUS):
     status = state.refresh_status(ex.client, max_age_s=0)
     check(status)
     card_hit("C-1251", f"两只 {species} 仍相隔超过三格，装备 {food} 引第二只靠拢")
@@ -1357,7 +1376,7 @@ def _lure_pair(ex, state, species, ids, food, check):
     for _ in range(_LURE_STEPS):
         if monotonic() >= deadline:
             break
-        pair, _ = _recheck_pair(ex, state, species, ids, radius=2 * _ANIMAL_RADIUS + 4)
+        pair, _ = _recheck_pair(ex, state, species, ids, radius=2 * radius + 4)
         status = state.refresh_status(ex.client, max_age_s=0)
         check(status)
         first, second = (pair[parent_id]["pos"] for parent_id in ids)
@@ -1365,12 +1384,12 @@ def _lure_pair(ex, state, species, ids, food, check):
             return
         here = feet_pos(status)
         if not engaged:
-            stand = _stand_for(ex, status, second, reach=ENTITY_EYE_REACH, max_distance=_ANIMAL_RADIUS + 2,
+            stand = _stand_for(ex, status, second, reach=ENTITY_EYE_REACH, max_distance=radius + 2,
                                clear=lambda pos: _visible_parent(ex, {**status, "pos": pos}, second))
             if stand is None:
                 break
             engaged = True
-            limit = _ANIMAL_RADIUS + 2
+            limit = radius + 2
         elif math.dist(here, second) <= 4.5:
             # Aim just past the first parent; followers stop a few blocks from the player.
             gap = math.hypot(first[0] - second[0], first[2] - second[2])
@@ -1473,9 +1492,14 @@ class BreedAnimal(Skill):
             raise _pair_missing(requested)
         if food is None:
             raise _feed_missing(species, _FEEDS[species][0])
-        check(state.snapshot())
+        status = state.snapshot()
+        check(status)
+        feeding_origin = feet_pos(status)
+        # Carry the wider observation through approach, without extending feeding reach.
+        pair_radius = (_FLOCK_WIDE_RESCAN_RADIUS
+                       if any(math.dist(feeding_origin, parent["pos"]) > _ANIMAL_RADIUS for parent in parents)
+                       else _ANIMAL_RADIUS)
         if state.count(food) < 2:
-            feeding_origin = feet_pos(state.snapshot())
             if food == "wheat":
                 if crops:
                     yield from _harvest_mature_wheat(ex, state, candidates=crops)
@@ -1495,7 +1519,7 @@ class BreedAnimal(Skill):
             check(status)
             here = feet_pos(status)
             if (math.dist(here, feeding_origin) > 16
-                    or any(math.dist(here, parent["pos"]) > _ANIMAL_RADIUS for parent in parents)):
+                    or any(math.dist(here, parent["pos"]) > pair_radius for parent in parents)):
                 try:
                     yield from walk_to_landmark_anchor(
                         ex, state, status, block_cell(feeding_origin), label="breeding_return",
@@ -1503,20 +1527,20 @@ class BreedAnimal(Skill):
                     )
                 except (LandmarkRouteBlocked, nav.NavRouteBlocked) as exc:
                     raise _lure_missing(species) from exc
-                _, parents, _, _ = _scan_animal_pairs(ex, state, species)
+                _, parents, _, _ = _scan_animal_pairs(ex, state, species, radius=pair_radius)
                 if parents is None:
                     raise _pair_missing(species)
         ids = tuple(parent["id"] for parent in parents)
         if not _parents_together(parents):
-            yield from _lure_pair(ex, state, species, ids, food, check)
+            yield from _lure_pair(ex, state, species, ids, food, check, radius=pair_radius)
         baseline = set(ids)
         for remaining, parent_id in zip((2, 1), ids):
-            pair, seen = _recheck_pair(ex, state, species, ids)
+            pair, seen = _recheck_pair(ex, state, species, ids, radius=pair_radius)
             baseline.update(row["id"] for row in seen)
             status = state.snapshot()
             check(status)
             target = pair[parent_id]["pos"]
-            stand = _stand_for(ex, status, target, reach=ENTITY_EYE_REACH, max_distance=_ANIMAL_RADIUS + 2,
+            stand = _stand_for(ex, status, target, reach=ENTITY_EYE_REACH, max_distance=pair_radius + 2,
                                clear=lambda pos: _visible_parent(ex, {**status, "pos": pos}, target))
             if stand is None:
                 raise _lure_missing(species)
@@ -1524,12 +1548,12 @@ class BreedAnimal(Skill):
                 if math.dist(stand, feet_pos(status)) > 16:
                     card_hit("C-1251", "已在同处的双亲距玩家超过十六格，走到安全喂食位置")
                 try:
-                    yield from move_local(ex, state, stand, max_distance=_ANIMAL_RADIUS + 2, rng=0.5,
+                    yield from move_local(ex, state, stand, max_distance=pair_radius + 2, rng=0.5,
                                           stop_on=_SEED_STOP_ON, check_start=check, retries=0,
                                           avoid_recent_stalls=True)
                 except LocalMoveMiss as exc:
                     raise _lure_missing(species) from exc
-            pair, seen = _recheck_pair(ex, state, species, ids)
+            pair, seen = _recheck_pair(ex, state, species, ids, radius=pair_radius)
             baseline.update(row["id"] for row in seen)
             status = state.snapshot()
             check(status)

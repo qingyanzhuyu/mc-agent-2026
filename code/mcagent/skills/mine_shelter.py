@@ -243,7 +243,7 @@ def mine_work_candidates(
     if static_safe:
         from .iron_gear import _can_craft
         from .pick_budget import bucket_kit_priority
-        from .shelter_work import SmeltShelterIron, _gear_candidates, _mine_station_slots
+        from .shelter_work import SmeltShelterIron, _gear_candidates, _mine_station_slots, _shelter_iron_load_deferred
 
         table = stations.get('crafting_table')
         table_ready = table is not None and eye_to_block_dist(st, table) <= STATION_EYE_REACH
@@ -260,7 +260,7 @@ def mine_work_candidates(
         if bucket_prep_only and bucket:
             yield "craft_iron_gear", {"item": "bucket"}
         if (((not bucket_prep_only or (need_bucket and state.count('iron_ingot') < 3))
-                and (state.count('raw_iron') or stations))
+                and (state.count('raw_iron') or stations) and not _shelter_iron_load_deferred(state, info))
                 or SmeltShelterIron.ready_to_collect(state, info)):
             yield SmeltShelterIron.name, {}
         if not bucket_prep_only and bucket and armor_iron_count is None:
