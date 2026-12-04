@@ -88,7 +88,10 @@ _UNSAFE_CLIMB: frozenset[str] = frozenset({
 _FALLING_ROOF = frozenset({"sand", "red_sand", "gravel"})
 _BLOCK_FACES: tuple[Cell, ...] = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 _ROUTE_ERRS: frozenset[str] = frozenset((*NAV_FAIL_CODES, "timeout"))
-_STEP_PLACE_ERRORS = frozenset({"place_failed", "no_support", "occupied", "blocked_by_self", "out_of_reach", "protected_region"})
+_STEP_PLACE_BLOCK_ON = frozenset({"ERR_ASSERTION", "use_window_api"})
+_STEP_PLACE_ERRORS = _STEP_PLACE_BLOCK_ON | {
+    "place_failed", "no_support", "occupied", "blocked_by_self", "out_of_reach", "protected_region",
+}
 _STEP_DIG_ERRORS = frozenset({
     "dig_unconfirmed", "nothing_to_dig", "undiggable", "out_of_reach", "out_of_range", "protected_region",
 })
@@ -1949,6 +1952,8 @@ def _climb_out_stairs(
                     code, _ = failure(err)
                     if _is_preemption(err) or code not in _STEP_PLACE_ERRORS:
                         raise
+                    if code in _STEP_PLACE_BLOCK_ON:
+                        card_hit("C-1050", f"返表旧阶梯垫块遭 {code} 拒斥，改选方向")
                 yield rec("place", item=blk, pos=step_cell, error_code=code, reason="mine_return_climb")
                 continue
             placed_floor = mining_blocks(ex, (step,), state=state, dimension=dim, force=True)[step]

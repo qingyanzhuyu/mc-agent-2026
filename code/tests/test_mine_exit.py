@@ -209,6 +209,36 @@ class PillarSupportTest(unittest.TestCase):
                 self.assertEqual(world.attempts, [origin])
 
 
+class ShortTreadPlacementTest(unittest.TestCase):
+    def test_rejected_pad_is_skipped_and_existing_stair_remains_usable(self):
+        origin = (0, 59, 0)
+        pad = (1, 59, 0)
+        alternate = (-1, 60, 0)
+        for code in ("ERR_ASSERTION", "use_window_api"):
+            with self.subTest(code=code):
+                world = ScriptedWorld(pos=START, items={"cobblestone": 4}, blocks={
+                    **ROOFED_START, (1, 58, 0): "stone", (-1, 59, 0): "stone",
+                })
+                world.supports = lambda name: False
+                world.queue("place", ApiError(code, "placement rejected"))
+                ex, state = world.session()
+                guard = surface_return._Guard(ex, state)
+                step = mine_exit_steps.Step((1, 60, 0), pad=pad)
+                outcomes = []
+
+                def climb():
+                    for candidate in (step, step, mine_exit_steps.Step(alternate)):
+                        outcomes.append((yield from mine_exit_steps.execute_step(guard, origin, candidate, set())))
+
+                records = drive(climb(), ex, state)
+                self.assertEqual([(r["pos"], r["error_code"]) for r in records if r["op"] == "place"],
+                                 [(list(pad), code)])
+                self.assertEqual(outcomes, [(origin, "垫脚未确认"), (origin, "短阶需要的挖放或移动格仍在退避"),
+                                            (alternate, None)])
+                self.assertEqual(tuple(world.st["pos"]), mine_exit_steps.center(alternate))
+                world.assert_exhausted()
+
+
 class _RiverGateway(_Gateway):
     def __init__(self, *, bank=15):
         super().__init__()

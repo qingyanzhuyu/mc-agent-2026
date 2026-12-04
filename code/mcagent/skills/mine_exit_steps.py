@@ -31,7 +31,8 @@ STOP_ON = ("hurt", "death")
 HURT_WINDOW_S = 2.0
 STARVATION_TICK_LIMIT = 1.5
 MOVE_ERRORS = mine_return._ROUTE_ERRS | {"target_solid", "target_unloaded"}
-_STEP_ERRORS = MOVE_ERRORS | mine_return._STEP_DIG_ERRORS | mine_return._STEP_PLACE_ERRORS
+_STEP_ERRORS = (MOVE_ERRORS | mine_return._STEP_DIG_ERRORS
+                | (mine_return._STEP_PLACE_ERRORS - mine_return._STEP_PLACE_BLOCK_ON))
 _SOFT = mine_return._SOFT_HAND_DIG - mine_return._FALLING_ROOF
 _GRAVITY_CAP = mine_return._FALLING_ROOF
 _NO_PICK = _SOFT | _GRAVITY_CAP
@@ -51,7 +52,6 @@ _FLOORS = SOLID_SUPPORT | _SOFT | frozenset(PLACEABLE_BLOCKS) | MINE_WORKSTATION
 _PILLAR_INTERACTIVE_SUPPORT = MINE_WORKSTATION_FLOORS | {
     "chest", "trapped_chest", "barrel", "ender_chest", "anvil", "chipped_anvil", "damaged_anvil",
 }
-_PILLAR_PLACE_BLOCK_ON = frozenset({"use_window_api", "ERR_ASSERTION"})
 PICK_RESERVE = 6
 PILLAR_RESERVE = 2
 MIN_PILLAR_RISE = 3
@@ -697,7 +697,7 @@ def _build_pillar(guard, origin, dest, *, cut_top):
                 card_hit("C-519", "已核验腾空与干燥承重，开始在脚下垫柱返表")
             if not (yield from action(
                     "place", lambda: ex.place(item, pos=list(cell), stop_on=exit_stop_on(state), retries=0),
-                    cell, state=state, reason="mine_pillar_up", block_on=_PILLAR_PLACE_BLOCK_ON)):
+                    cell, state=state, reason="mine_pillar_up")):
                 break
             # Past the last rock, hold jump and finish with C-519's open-column placement.
             if y < last_cut_takeoff:
@@ -1085,8 +1085,8 @@ class StepSearch:
                 yield step
 
 
-def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_drops=False, recover_unconfirmed=None,
-           block_on=()):
+def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_drops=False, recover_unconfirmed=None):
+    block_on = mine_return._STEP_PLACE_BLOCK_ON if op == "place" else ()
     try:
         result = call() if state is None else attempt_cell_action(state, op, pos, call, block_on=block_on)
     except (ApiError, Replan) as err:
@@ -1094,7 +1094,10 @@ def action(op, call, pos, *, state=None, reason="mine_surface_tread", allow_no_d
         if mine_return._is_preemption(err) or (code not in _STEP_ERRORS and code not in block_on):
             raise
         if code in block_on:
-            card_hit("C-1047", f"搭柱放置遇到 {code}，立即退避该格并交回返表规划")
+            if reason == "mine_pillar_up":
+                card_hit("C-1047", f"搭柱放置遇到 {code}，立即退避该格并交回返表规划")
+            else:
+                card_hit("C-1050", f"返表放置遇到 {code}，向调用方返回失败：{reason}")
         yield rec(op, pos=list(pos), error_code=code, reason=reason)
         if code == "dig_unconfirmed" and recover_unconfirmed is not None:
             return (yield from recover_unconfirmed())
