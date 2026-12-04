@@ -1503,6 +1503,48 @@ class NightShelterSkillTests(unittest.TestCase):
                 self.assertIsNone(state.get_sealed_shelter())
                 self.assertEqual(skill.verify_done(state), "")
 
+    def test_surface_box_records_actual_material_without_adding_a_pick_requirement(self):
+        roof, wall = (0, 66, 0), (1, 64, 0)
+        blocks = {(x, 63, z): "stone" for x in range(-2, 3) for z in range(-2, 3)}
+        blocks[roof] = blocks[wall] = "stone"
+        missing = {(dx, y, dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                   for y in (64, 65)} - {wall}
+
+        class SwappingWorld(_ShelterGridWorld):
+            def place(self, item, pos=None, *, stop_on=None):
+                self.requested.append(item)
+                return super().place("cobblestone", pos, stop_on=stop_on)
+
+        for dirt, cobble_planned in ((3, True), (10, False)):
+            with self.subTest(cobble_planned=cobble_planned):
+                # Fewer than four soft blocks selects the expanded box, which
+                # can already use rock without a pick (exit digs do not collect).
+                world = SwappingWorld(blocks=blocks.copy(), items={"dirt": dirt, "cobblestone": 7},
+                                      tod_seq=[18000])
+                world.requested = []
+                ex, state = world.session()
+                shelter = NightShelter(max_wait_s=0, poll_interval_s=0)
+                if not cobble_planned:
+                    with self.assertRaises(Replan):
+                        drive(shelter, ex, state)
+                    self.assertIsNone(state.get_sealed_shelter())
+                    self.assertEqual(world.requested, ["dirt"])
+                    continue
+
+                drive(shelter, ex, state)
+                info = state.get_sealed_shelter()
+                self.assertTrue(state.is_in_sealed_shelter())
+                self.assertEqual(info["kind"], "surface_box")
+                self.assertEqual(world.requested, ["dirt"] * len(missing))
+                self.assertEqual(info["exit_plan"]["placed"], dict.fromkeys(missing, "cobblestone"))
+                self.assertTrue(all(world.blocks[cell] == "cobblestone" for cell in missing))
+
+                world.set_dawn(23600)
+                drive(NightShelter(poll_interval_s=0), ex, state)
+                self.assertIsNone(state.get_sealed_shelter())
+                self.assertEqual(world.blocks[roof], "stone")
+                self.assertEqual(world.blocks[wall], "stone")
+
     def test_pickless_rock_cannot_box_below_hard_block_stock_floor(self):
         blocks = {(x, y, z): "stone" for x in range(-2, 3) for y in range(60, 64) for z in range(-2, 3)}
         w = _ShelterGridWorld(blocks=blocks, items={"cobblestone": 9})
