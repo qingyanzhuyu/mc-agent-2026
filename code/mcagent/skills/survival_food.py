@@ -164,6 +164,7 @@ _FOOD_SOURCE_WAKE_DISTANCE = 16.0
 _FOOD_SOURCE_NEAR_WAKE_RADIUS = 24.0
 _FOOD_SOURCE_FAR_WAKE_DELAY_S = 90.0
 _FOOD_SOURCE_LOW_HP_RETRY_S = 120.0
+_MISSING_LOCAL_FOOD_RETRY_S = 120.0
 _FOOD_SOURCE_STRIDE_BACKOFF_S = 120.0
 _FOOD_SOURCE_FAILURES: WeakKeyDictionary[State, tuple[tuple[str, int, int], float]] = WeakKeyDictionary()
 _HUNT_NEAR_RADIUS = 28
@@ -282,6 +283,7 @@ class FoodSourceWait:
     local_retry_at: float
     wide: bool = False
     cook_wait: _CookSiteWait | None = None
+    local_sources_missing: bool = False
 
     @classmethod
     def observe(cls, error: EnvBlocked, state: State, *, now: float, startup: bool) -> FoodSourceWait:
@@ -298,6 +300,7 @@ class FoodSourceWait:
             now + LOCAL_FOOD_RETRY_S if isinstance(error, FoodSourceBlocked) and error.retry_local else math.inf,
             wide=isinstance(error, FoodSourceBlocked) and error.wide,
             cook_wait=error.cook_wait if isinstance(error, FoodSourceBlocked) else None,
+            local_sources_missing=isinstance(error, FoodSourceBlocked) and error.local_sources_missing,
         )
 
     def wake_reason(self, state: State, status: dict, *, now: float, read_only: bool) -> str:
@@ -333,22 +336,25 @@ class FoodSourceWait:
             current and not old for old, current in zip(self.local_inputs, _food_fallback_inputs(state))
         ):
             return "背包新增备选食源所需材料，解除补粮挂起"
-        if now >= self.local_retry_at:
+        local_retry_due = now >= self.local_retry_at
+        if local_retry_due and (not self.local_sources_missing or elapsed >= _MISSING_LOCAL_FOOD_RETRY_S):
             return "近场备选食源退避已满，复查成熟度或可达性"
-        moved = self.origin is not None and (
-            math.hypot(feet[0] - self.origin[0], feet[2] - self.origin[2]) >= _FOOD_SOURCE_WAKE_DISTANCE
-        )
+        drift = 0.0 if self.origin is None else math.hypot(feet[0] - self.origin[0], feet[2] - self.origin[2])
+        wake_distance = FOOD_SOURCE_SCAN_RADIUS if self.wide else _FOOD_SOURCE_WAKE_DISTANCE
+        moved = drift >= wake_distance
         if self.local_retry_at == math.inf or self.wide:
             if moved:
                 if not read_only:
-                    card_hit("C-701", "寻粮横移至少 16 格，解除无食源挂起")
+                    card_hit("C-701", f"寻粮横移至少 {wake_distance:g} 格，解除无食源挂起")
                 return "已换寻粮站位，解除补粮挂起"
             if elapsed >= _FOOD_SOURCE_LOW_HP_RETRY_S and float(status.get("health", 20)) <= 12:
                 if not read_only:
                     card_hit("C-701", "残血无食源挂起满 120 秒，复查近场")
                 return "残血补粮挂起已满 120 秒，复查近场"
-            if local_food_seen(state, feet, after=self.after):
-                return "观察到新的近场备选食源，解除补粮挂起"
+        if (self.local_retry_at == math.inf or self.wide or self.local_sources_missing) and local_food_seen(
+            state, feet, after=self.after,
+        ):
+            return "观察到新的近场备选食源，解除补粮挂起"
         cooldowns = _hunt_prey_cooldowns(state)
         allow_far_prey = moved or elapsed >= _FOOD_SOURCE_FAR_WAKE_DELAY_S
         suppressed_far_prey = False
@@ -364,8 +370,13 @@ class FoodSourceWait:
                     if distance <= _FOOD_SOURCE_NEAR_WAKE_RADIUS or allow_far_prey:
                         return "发现距离合适的新猎物，解除补粮挂起"
                     suppressed_far_prey = True
-        if suppressed_far_prey and not self.retry_empty and not read_only:
-            card_hit("C-899", "未横移 16 格且未等满 90 秒，24 格外新猎物不唤醒补粮")
+        if not self.retry_empty and not read_only:
+            if self.wide and _FOOD_SOURCE_WAKE_DISTANCE <= drift < FOOD_SOURCE_SCAN_RADIUS:
+                card_hit("C-1380", "宽域寻粮横移不足 48 格且无新食源，继续挂起")
+            if local_retry_due and self.local_sources_missing:
+                card_hit("C-1380", "近场无食源，未满 120 秒且无新证据，不原地重扫")
+            if suppressed_far_prey:
+                card_hit("C-899", f"未横移 {wake_distance:g} 格且未等满 90 秒，24 格外新猎物不唤醒补粮")
         return "开段实体列表为空，五秒后复核一次" if self.retry_empty else ""
 
 
@@ -905,6 +916,7 @@ class GatherFood(Skill):
     idle_hunt_radius: int | None = None  # Rule-only short hunt; never follow old food landmarks.
     stationary_cook = False  # Recovery fill: no approaching or excavating a station.
     wide_search = False
+    local_search = False  # Opportunistic top-up; no landmark pursuit, rings or relocation on a miss.
     surface_stock = False
     allow_low_hp = False  # Internal handoff after two local misses or a hungry pit exit.
     resume_live_search = False
@@ -940,6 +952,12 @@ class GatherFood(Skill):
         self._window_deferred = False
         self._emergency_food_collected = False
         self._rabbit_deadline: float | None = None
+
+    @classmethod
+    def for_local_search(cls):
+        skill = cls(target_restore=8)
+        skill.local_search = True
+        return skill
 
     @classmethod
     def for_wide_search(cls, *, allow_low_hp=False, resume=False):
@@ -2866,6 +2884,9 @@ class GatherFood(Skill):
                                      wake_on="pit_exit_or_inventory_changed")
                 if wide or attempt == 1:
                     break
+                if self.local_search:
+                    card_hit("C-1380", "顺路补粮首轮近场空手，跳过地标和外迁")
+                    break
                 st = state.snapshot()
                 if not dry_combat_stance(st):
                     break
@@ -2927,7 +2948,7 @@ class GatherFood(Skill):
                 reason = f"本轮已播种小麦但未增加食物；{reason}"
             _FOOD_SOURCE_FAILURES[state] = state.world_scope(), monotonic()
             if wide:
-                card_hit("C-969", "宽域补粮失败，原地 60 秒内改试其他来源或换站")
+                card_hit("C-969", "宽域补粮失败，挂起至复查期限或新食源线索")
             raise FoodSourceBlocked(
                 reason, seen_prey=seen_prey, empty_scan=not wide and empty_scan is True,
                 retry_local=wide or local_food_seen(state, feet_pos(state.snapshot())),

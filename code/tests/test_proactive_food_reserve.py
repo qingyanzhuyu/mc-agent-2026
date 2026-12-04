@@ -481,7 +481,7 @@ class TestProactiveFoodReserve(unittest.TestCase):
             self.assertIsNone(planner.choose_proactive_survival(state))
 
             del world.items["beef"]
-            world.st["food"] = 12
+            world.st["food"] = 11
             state.set_inventory(world.inventory())
             state.set_status(world.status())
             hunt = planner.choose_proactive_survival(state).skill

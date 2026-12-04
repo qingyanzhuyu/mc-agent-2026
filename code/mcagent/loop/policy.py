@@ -193,7 +193,7 @@ from .night_mine_work import mine_supply_candidates
 from .night_prep import (
     FOOD_RECHECK_S, FOOD_RECHECK_WAKE, FoodSearchBudget, choose_critical_food, choose_dawn_departure_scout,
     choose_day_food, choose_food_prep, choose_food_scout, choose_food_survey, choose_hungry_pit_handoff,
-    critical_food_shortage, day_food_handoff_due,
+    critical_food_shortage, day_food_handoff_due, day_food_opportunistic,
     daytime_food_shortage, food_sensitive_departure, try_relocation_skill,
 )
 from .objective_opportunities import (
@@ -4429,6 +4429,7 @@ class RulePlanner:
                 and (food <= 17.0 or hp < 18.0 or (has_sword and not (self._hub_suspensions and not self._rank(state))))
             ))
             and not daytime_food_shortage(state, st, force_wide=self._food_search.needs_wide_search(state))
+            and not day_food_opportunistic(state, st)
             and (eff_restore := effective_food_restore(state)) < FOOD_RESERVE_LOW_WATER
         ):
             if defer_food:
@@ -4458,6 +4459,7 @@ class RulePlanner:
                     return PlanDecision(gf_cook, "rule", "有可用熔炉或就地造炉材料，仅烹煮食物(不狩猎)")
                 card_hit("C-584", "井下血量与饱食充足，推迟仅烹煮，不为生肉返表")
         if (not self.target_goal and "gather_food" in self.registry
+                and not day_food_opportunistic(state, st)
                 and (stock := self._ready_restricted_work(GatherFood.for_surface_stock(), state)) is not None):
             card_hit("C-1343", "原 C-1316：白天用可确认食源补足十份熟食")
             return PlanDecision(stock, "rule", "补齐十份随身熟食")
@@ -6835,6 +6837,9 @@ class CampaignPlanner:
             return choice
         st = self._pre_mine_surface_status(state, choice.skill)
         if st is None:
+            return choice
+        if day_food_opportunistic(state, st):
+            card_hit("C-1380", "白天血食足，保留原作业，不为行前食物底仓盲搜")
             return choice
         food = float(st.get("food", 20))
         hp = float(st.get("health", 20))

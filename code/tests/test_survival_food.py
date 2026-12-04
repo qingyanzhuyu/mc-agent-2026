@@ -11,7 +11,8 @@ from requests import ReadTimeout
 
 from mcagent.client import ApiError
 from mcagent.loop.goals import GOAL_MAP
-from mcagent.loop.policy import CampaignPlanner, RulePlanner
+from mcagent.loop.night_prep import choose_day_food, daytime_food_shortage
+from mcagent.loop.policy import CampaignPlanner, PlanDecision, RulePlanner
 from mcagent.runtime import EnvBlocked, Replan
 from mcagent.skills import make, nav
 from mcagent.skills.base import failure, rec
@@ -881,6 +882,41 @@ class TestOpportunisticRabbitHunting(unittest.TestCase):
 
 
 class TestFoodSourceWait(unittest.TestCase):
+    def test_wide_wait_requires_a_48_block_horizontal_move_or_a_two_minute_retry(self):
+        for moved, height, elapsed, wakes in (
+            (20, 0, 10, False), (47.99, 32, 10, False), (48, 0, 10, True),
+            (0, 0, 60, False), (20, 0, 119.99, False), (0, 0, 120, True),
+        ):
+            with self.subTest(moved=moved, height=height, elapsed=elapsed):
+                world = FoodWorld()
+                _, state = world.session()
+                error = FoodSourceBlocked(
+                    "无近场食源", seen_prey=set(), empty_scan=False, retry_local=True,
+                    wide=True, local_sources_missing=True,
+                )
+                wait = FoodSourceWait.observe(error, state, now=0.0, startup=False)
+                state.set_status({**world.status(), "pos": [0.5 + moved, 64 + height, 0.5]})
+                self.assertEqual(bool(wait.wake_reason(state, state.snapshot(), now=elapsed, read_only=True)), wakes)
+
+    def test_wide_wait_can_wake_early_on_new_nearby_prey_or_forage_materials(self):
+        for evidence in ("prey", "materials"):
+            with self.subTest(evidence=evidence):
+                world = FoodWorld()
+                _, state = world.session()
+                error = FoodSourceBlocked(
+                    "无近场食源", seen_prey=set(), empty_scan=False, retry_local=True,
+                    wide=True, local_sources_missing=True,
+                )
+                wait = FoodSourceWait.observe(error, state, now=0.0, startup=False)
+                if evidence == "prey":
+                    state.record_entity_observation(
+                        state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [_animal("cow", 1)],
+                    )
+                else:
+                    world.items["wheat_seeds"] = 1
+                    state.set_inventory(world.inventory())
+                self.assertTrue(wait.wake_reason(state, state.snapshot(), now=10.0, read_only=True))
+
     def test_wait_filters_new_distant_prey_until_moved_or_aged(self):
         chicken = _animal("chicken", 1, (35.5, 64, 0.5))
         for distance, moved, elapsed, retry_local, wakes in (
@@ -916,6 +952,49 @@ class TestFoodSourceWait(unittest.TestCase):
         chicken = _animal("chicken", 1, (67.5, 64, 0.5))
         state.record_entity_observation(state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [chicken])
         self.assertFalse(wait.wake_reason(state, status, now=10.0, read_only=True))
+
+
+class TestDaytimeFoodShortage(unittest.TestCase):
+    def test_no_food_lead_only_dispatches_wide_search_when_hungry_or_hurt(self):
+        for hp, food, needs_food in ((20, 15, False), (18, 12, False), (14, 15, True), (20, 10, True)):
+            with self.subTest(hp=hp, food=food):
+                _, state = FoodWorld(health=hp, food=food).session()
+                rules = CampaignPlanner().rules
+                st = state.snapshot()
+                self.assertEqual(daytime_food_shortage(state, st), needs_food)
+                self.assertEqual(daytime_food_shortage(state, st, force_wide=True), needs_food)
+                decision = choose_day_food(rules, state, st)
+                if needs_food:
+                    self.assertIsInstance(decision.skill, GatherFood)
+                    self.assertTrue(decision.skill.wide_search)
+                else:
+                    self.assertIsNone(decision)
+
+    def test_observed_prey_dispatches_local_top_up_even_if_prey_then_disappears(self):
+        world = FoodWorld(food=15, health=20, items={"stone_sword": 1})
+        ex, state = world.session()
+        rules = CampaignPlanner().rules
+        memo_for(state).record_landmark("cow", (10, 64, 0))
+        self.assertIsNone(choose_day_food(rules, state, state.snapshot()))
+        state.record_entity_observation(
+            state.world_scope(), time.monotonic(), state.pos, 48, ("animal",), [_animal("cow", 1)],
+        )
+        self.assertTrue(daytime_food_shortage(state, state.snapshot()))
+        choice = choose_day_food(rules, state, state.snapshot())
+        self.assertIsInstance(choice.skill, GatherFood)
+        with self.assertRaises(FoodSourceBlocked):
+            drive(choice.skill, ex, state)
+        self.assertFalse(any(op == "move_to" or (op in ("get_entities", "find_blocks") and req["radius"] > 48)
+                             for op, req in world.calls))
+
+    def test_healthy_without_food_leads_keeps_core_departure(self):
+        for skill in ("mine_diamond", "build_and_enter_portal"):
+            with self.subTest(skill=skill):
+                _, state = FoodWorld(health=20, food=15, items={"iron_pickaxe": 1, "stone_sword": 1}).session()
+                planner = CampaignPlanner()
+                planned = make(skill, {})
+                with patch.object(planner, "_select_skill", return_value=PlanDecision(planned, "llm", "主线")):
+                    self.assertIs(planner.select(state, []).skill, planned)
 
 
 class TestDenseForage(unittest.TestCase):
@@ -1597,7 +1676,7 @@ class TestCachedFoodRoutes(unittest.TestCase):
 class TestFirstIronFoodGate(unittest.TestCase):
     def test_first_iron_resumes_after_food_attempts_are_exhausted(self):
         items = {"stone_pickaxe": 1, "stone_sword": 1, "furnace": 1, "coal": 2}
-        for food, health in ((20, 20), (16, 18), (15, 16)):
+        for food, health in ((20, 20), (16, 17), (15, 16)):
             with self.subTest(food=food, health=health):
                 ex, state = FoodWorld(items=items, food=food, health=health).session()
                 planner = CampaignPlanner(ledger=(GOAL_MAP["smelt_iron"],), strategy="legacy")

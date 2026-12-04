@@ -46,7 +46,7 @@ class WideFoodTests(unittest.TestCase):
 
     def test_remembered_flock_at_ninety_blocks_beats_local_fishing(self):
         world = ProvisionWorld(
-            food=16, items={"stone_sword": 1, "fishing_rod": 1},
+            food=16, health=14, items={"stone_sword": 1, "fishing_rod": 1},
             blocks={(2, 63, 0): "water", **{(x, 63, 0): "stone" for x in range(13, 94)}},
             entities=[_animal("sheep", 1, (90.5, 64, 0.5))],
         )
@@ -167,7 +167,7 @@ class WideFoodTests(unittest.TestCase):
         self.assertGreater(state.count("mutton"), 0)
 
     def test_empty_rings_fall_through_to_fishing(self):
-        world = ProvisionWorld(food=16, items={"fishing_rod": 1}, blocks={(2, 63, 0): "water"})
+        world = ProvisionWorld(food=16, health=14, items={"fishing_rod": 1}, blocks={(2, 63, 0): "water"})
         ex, state = world.session()
         drive(CampaignPlanner().select(state, []).skill, ex, state)
         self.assertEqual(state.count("cod"), 1)
@@ -178,7 +178,7 @@ class WideFoodTests(unittest.TestCase):
     def test_fruit_in_outer_ring_without_memo(self):
         bush = (112, 64, 0)
         world = FoodWorld(
-            food=16, blocks={bush: "sweet_berry_bush", **{(x, 63, 0): "stone" for x in range(13, 115)}},
+            food=16, health=14, blocks={bush: "sweet_berry_bush", **{(x, 63, 0): "stone" for x in range(13, 115)}},
             block_props={bush: {"age": 3}},
         )
         ex, state = world.session()
@@ -186,7 +186,7 @@ class WideFoodTests(unittest.TestCase):
         self.assertEqual(state.count("sweet_berries"), 3)
 
     def test_no_wild_food_plants_wheat_instead_of_idling(self):
-        world = ProvisionWorld(food=16, completed=(PLANT,), items={"wheat_seeds": 1},
+        world = ProvisionWorld(food=16, health=14, completed=(PLANT,), items={"wheat_seeds": 1},
                                blocks={(1, 63, 0): "farmland"})
         ex, state = world.session()
         with self.assertRaises(FoodSourceBlocked):
@@ -199,7 +199,7 @@ class WideFoodTests(unittest.TestCase):
         world = CombatWorld(
             {"stone_sword": 1, "shield": 1}, entities=[zombie], held="stone_sword", offhand="shield",
         )
-        world.st.update(is_day=True, time_of_day=1000, food=16,
+        world.st.update(is_day=True, time_of_day=1000, food=16, health=14,
                         nearest_hostile={"id": zombie["id"], "name": "zombie", "dist": 7})
         world.attack_result(loot={"rotten_flesh": 1})
         ex, state = world.session()
@@ -215,8 +215,8 @@ class WideFoodTests(unittest.TestCase):
         drive(CampaignPlanner().select(state, []).skill, ex, state)
         self.assertEqual(eater.st["food"], 20)
 
-    def test_daytime_food_sixteen_interrupts_mining_and_long_travel(self):
-        world = FoodWorld(food=16, health=18, items={"iron_pickaxe": 1, "stone_sword": 1})
+    def test_daytime_food_sixteen_interrupts_mining_and_long_travel_while_hurt(self):
+        world = FoodWorld(food=16, health=14, items={"iron_pickaxe": 1, "stone_sword": 1})
         _, state = world.session()
         planner = CampaignPlanner()
         for name in ("mine_diamond", "survey_island"):
@@ -293,7 +293,7 @@ class WideFoodTests(unittest.TestCase):
             self.assertTrue(retry.is_cooling(state))
 
     def test_empty_search_cools_before_another_dispatch(self):
-        world = ProvisionWorld(food=16, items={"stone_sword": 1, "fishing_rod": 1})
+        world = ProvisionWorld(food=16, health=14, items={"stone_sword": 1, "fishing_rod": 1})
         ex, state = world.session()
         planner = CampaignPlanner()
         gather = planner.select(state, []).skill
