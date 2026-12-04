@@ -36,7 +36,7 @@ class CoveredMining:
         self.visited = set()
         if from_shelter:
             st, info = require_shelter_worksite(ex, state, excavating=True)
-            if not shelter_descent_ready(state, st, info):
+            if not shelter_descent_ready(state, st, info, client=ex.client):
                 raise Replan("当前封口避难所已不满足下矿条件")
             self._set_shelter(info)
         else:
@@ -73,7 +73,7 @@ class CoveredMining:
                 or not st.get("pos") or st.get("on_ground") is not True or not is_night_shelter_window(st)
                 or not safe_for_night_work(self.state, st, clear_dist=12.0,
                                            min_hp=14.0 if self.from_shelter else 10.0, client=self.ex.client,
-                                           verified_tread=verified_tread)):
+                                           verified_tread=verified_tread, verify_isolation=True)):
             raise Replan("夜间覆盖矿道站位不安全，停止作业")
         if not dry_footing(self.ex, block_cell(st["pos"]), _FOOTING):
             raise Replan("夜间覆盖矿道未确认脚下干燥承重与净空")
@@ -158,7 +158,9 @@ class CoveredMining:
             if block_cell(current["pos"]) != origin or block_cell(status["pos"]) != origin:
                 raise Replan("覆盖矿道站位变化，停止推进")
             active = shelter_at_stance(self.state, current) if first else None
-            if first and (active is None or not shelter_descent_ready(self.state, current, active)):
+            if first and (active is None or not shelter_descent_ready(
+                self.state, current, active, client=self.ex.client,
+            )):
                 raise Replan("封口下矿安全状态变化，停止交接")
             blocks = self._enclosure(cuts, origin, stair=not level, level=level)
             if blocks is None or (level and target is None

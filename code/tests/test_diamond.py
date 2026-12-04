@@ -36,6 +36,7 @@ from mcagent.skills.world_memo import memo_for
 from test_declutter import BagWorld
 from test_terrain_view import _Clock
 from test_terrain_view_area2 import _MiningGateway
+from tests.test_client_get_section import bind_sections
 
 
 START = (0.5, -53.0, 0.5)
@@ -3828,6 +3829,7 @@ class DiamondTests(unittest.TestCase):
                 mob = {"id": 42, "name": "zombie", "dist": 7.0}
                 world.st.update(is_day=False, time_of_day=14000, nearest_hostile=mob)
                 ex, state = world.session()
+                bind_sections(world, state)
                 memo_for(state).set_mine_shaft((0, 65, 0), lowest_y=-40, lowest_pos=(0, -40, 0))
                 if hurt:
                     state.last_hurt_at = monotonic()
@@ -3838,8 +3840,7 @@ class DiamondTests(unittest.TestCase):
                         # Same layer with a clear head ray must still stop.
                         for x in range(1, 4):
                             world.blocks.pop((x, -39, 0))
-                        world.queue("get_entities", {"entities": rows})
-                    world.queue("get_entities", {"entities": rows})
+                    world.get_entities = lambda **_: {"entities": rows}
                 if blocked:
                     with self.assertRaisesRegex(Replan, blocked):
                         drive(MineDiamond(count=1), ex, state)
@@ -3859,8 +3860,9 @@ class DiamondTests(unittest.TestCase):
         }, exposures={})
         zombie = {"id": 42, "name": "zombie", "pos": [7.5, 60.0, 0.5], "dist": 7.0}
         world.st.update(is_day=False, time_of_day=14000, nearest_hostile=zombie)
-        world.queue("get_entities", {"entities": [zombie]})
+        world.get_entities = lambda **_: {"entities": [zombie]}
         ex, state = world.session()
+        bind_sections(world, state)
         memo_for(state).set_mine_shaft(entry, lowest_pos=origin)
         with patch("mcagent.skills.diamond.monotonic", return_value=100.0) as clock:
             with self.assertRaisesRegex(EnvBlocked, "同层近敌或未确认隔层") as stopped:
@@ -3888,6 +3890,7 @@ class DiamondTests(unittest.TestCase):
                     world.st.update(is_day=False, time_of_day=14000)
                     world.queue("get_entities", {"entities": []})  # Initial seal surroundings check.
                     ex, state = world.session()
+                    bind_sections(world, state)
                     state.set_sealed_shelter({
                         "kind": "dig2", "dim": "overworld", "pos": root, "cap": (0, 63, 0),
                         "exit_cells": ((1, 62, 0), (2, 63, 0)), "exit_pick_uses": 5,

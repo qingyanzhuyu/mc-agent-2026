@@ -674,14 +674,14 @@ def _dry_edge(
                            allowed_lava_sources=allowed_lava_sources)
 
 
-def _status_hazard(st: Mapping[str, Any], *, hostile_clearance: float = 8.0) -> bool:
+def _status_hazard(st: Mapping[str, Any], *, hostile_clearance: float | None = 8.0) -> bool:
     hostile = st.get("nearest_hostile")
     dist = hostile.get("dist") if isinstance(hostile, Mapping) else None
     return (any(st.get(flag) for flag in ("in_water", "submerged", "in_lava", "on_fire", "in_vehicle"))
-            or (type(dist) in (int, float) and dist < hostile_clearance))
+            or (hostile_clearance is not None and type(dist) in (int, float) and dist < hostile_clearance))
 
 
-def _safe_status(st: Mapping[str, Any], dim: str, *, grounded: bool, hostile_clearance: float = 8.0) -> bool:
+def _safe_status(st: Mapping[str, Any], dim: str, *, grounded: bool, hostile_clearance: float | None = 8.0) -> bool:
     return (_cell(st.get("pos")) is not None and _status_dimension(st, dim) == dim
             and st.get("alive") is not False and st.get("ready") is not False
             and (st.get("on_ground") is True if grounded else st.get("on_ground") is not False)
@@ -1275,7 +1275,7 @@ def mine_reachable_ores_and_record(
     pickup_origin: Cell | None = None, pick_order: Callable[[str], Iterable[str]] | None = None,
     previous_tread: Cell | None = None,
     skip_ore: Callable[[Cell], bool] | None = None,
-    in_place_hostile_clearance: float = 8.0,
+    in_place_hostile_safe: Callable[[Mapping[str, Any]], bool] | None = None,
 ) -> Generator[dict, None, int]:
     """Return confirmed breaks, recording sightings even when mining is disallowed.
 
@@ -1300,16 +1300,16 @@ def mine_reachable_ores_and_record(
     ``dig_guard`` rechecks excavation after equipping. ``collect_on_dig`` requires
     a near pickup stance and confirms collection of that item in inventory.
     Each pickup cut checks space for the selected ore, including during a vein sweep.
-    ``in_place_hostile_clearance`` is for guarded digs from a verified enclosure;
+    ``in_place_hostile_safe`` supplies the enclosure-specific proximity guard;
     approaches, detours and anchored pickup keep the ordinary eight-block guard.
     """
     anchored = pickup_origin is not None
     allow_step = allow_step and not anchored
     grounded = allow_step or anchored
-    clearance = 8.0 if grounded else in_place_hostile_clearance
+    hostile_guard = None if grounded else in_place_hostile_safe
     if (not allow_step and not candidates and eligible_ores is None and allowed_picks is None
             and not anchored and pick_order is None and skip_ore is None
-            and before_dig is None and after_mine is None and dig_guard is None and clearance == 8.0
+            and before_dig is None and after_mine is None and dig_guard is None and hostile_guard is None
             and dig_reason == "opportunistic_ore" and collect_in_place and collect_on_dig is None):
         return (yield from _mine_reachable_in_place(
             ex, state, blocks=blocks, scan_radius=scan_radius, max_mine=max_mine, dimension=dimension,
@@ -1357,10 +1357,13 @@ def mine_reachable_ores_and_record(
 
     epoch = ex._preempt_epoch
     st = state.refresh_status(ex.client, max_age_s=0)
-    if not _safe_status(st, dim, grounded=grounded, hostile_clearance=clearance) or _preempted(ex, state, epoch):
+
+    def safe_ore_stance(status):
+        return (_safe_status(status, dim, grounded=grounded, hostile_clearance=8.0 if hostile_guard is None else None)
+                and (hostile_guard is None or hostile_guard(status)))
+
+    if not safe_ore_stance(st) or _preempted(ex, state, epoch):
         return 0
-    if clearance < 8.0 and _status_hazard(st):
-        card_hit("C-967", "封口矿道原地采矿不因三格外敌怪停挖")
     origin = feet_pos(st)
     origin_cell = block_cell(origin)
     if anchored and origin_cell != pickup_origin:
@@ -1419,7 +1422,7 @@ def mine_reachable_ores_and_record(
         if (state.world_scope() != scope or _preempted(ex, state, epoch) or _hurt(before, st)
                 or st.get("alive") is False or _status_dimension(st, dim) != dim):
             raise Replan("interrupted: 顺手采矿期间受伤、死亡、切换维度或被抢占")
-        safe = _safe_status(st, dim, grounded=grounded, hostile_clearance=clearance)
+        safe = safe_ore_stance(st)
         displaced = expected is not None and not _at(st, expected)
         if displaced:
             if after_dig is None:
@@ -1666,6 +1669,8 @@ def mine_reachable_ores_and_record(
                 break  # Retrace the already-verified detour before handing inventory pressure to the caller.
             if ready_stance is not st:
                 st, inv = ready_stance, state.inventory
+                if not safe_ore_stance(st):
+                    break
                 block, in_reach = inspect(cell, name)
                 if not in_reach:
                     continue

@@ -17,6 +17,7 @@ from mcagent.skills.testing import drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
 from mcagent.skills.workstations import temp_station
+from tests.test_client_get_section import bind_sections
 from tests.test_night_productive_and_box import _ProductiveWorld, _rock_floor
 from tests.test_sprint15_shelter_and_fixes import _Sprint15World
 from tests.test_underground_night import MineWorld, actions
@@ -172,21 +173,26 @@ class NightMineWorkTests(unittest.TestCase):
         self.assertEqual(actions(world), [])
 
     def test_low_health_mines_diamond_without_waiting(self):
-        world = MineWorld(y=-40, pick='iron_pickaxe')
-        ore = (0, -39, -2)
-        world.blocks[ore] = 'deepslate_diamond_ore'
-        ex, state, _ = self.seal(world)
-        planner = CampaignPlanner()
-        for health, food, hostile in ((10, 18, None), (8, 14, {'name': 'zombie', 'dist': 4})):
+        outside = {'id': 42, 'name': 'zombie', 'dist': 4.0}
+        for health, food, hostile in ((10, 18, None), (8, 14, outside)):
             with self.subTest(health=health, food=food):
+                world = MineWorld(y=-40, pick='iron_pickaxe')
+                world.blocks[0, -39, -2] = 'deepslate_diamond_ore'
+                ex, state, _ = self.seal(world)
+                planner = CampaignPlanner()
+                planner.rules.station_client = world
+                bind_sections(world, state)
+                for h in (-40, -39):
+                    world.blocks.pop((4, h, 0))
                 world.st.update(health=health, food=food, nearest_hostile=hostile)
+                world.hostiles = [{**outside, 'pos': [4.5, -40, 0.5]}] if hostile else []
                 state.set_status(world.status())
                 self.assertTrue(safe_for_night_work(state, state.st, clear_dist=12))
                 choice = planner.select(state, [])
                 self.assertIsInstance(choice.skill, MineDiamond, choice.reason)
-        drive(choice.skill, ex, state)
-        self.assertEqual(state.count('diamond'), 1)
-        self.assertTrue(state.is_in_sealed_shelter())
+                drive(choice.skill, ex, state)
+                self.assertEqual(state.count('diamond'), 1)
+                self.assertTrue(state.is_in_sealed_shelter())
 
     def test_mines_without_rations_down_to_food_eight(self):
         for food in (10, 8):

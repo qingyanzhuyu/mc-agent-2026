@@ -961,9 +961,9 @@ def diamond_mining_supplied(state, missing: int, dimension: str) -> bool:
 
 
 def diamond_night_site(state, st) -> bool:
-    """State-only gate; execution still verifies footing, enclosure and seals."""
+    """Use cached evidence only; execution still rechecks footing, enclosure and seals."""
     return (not _stance_cooling(state) and _diamond_night_enclosure(state, st)
-            and safe_for_night_work(state, st, clear_dist=12.0))
+            and safe_for_night_work(state, st, clear_dist=12.0, verify_isolation=True))
 
 
 def _diamond_night_enclosure(state, st) -> bool:
@@ -994,9 +994,10 @@ def _diamond_night_enclosure(state, st) -> bool:
 _NIGHT_HOSTILE_BLOCK = "夜间矿道作业有同层近敌或未确认隔层"
 
 
-def _diamond_night_work_blocker(ex, state, st, *, min_hp=14.0, verified_tread=None) -> str:
+def _diamond_night_work_blocker(ex, state, st, *, min_hp=14.0, verified_tread=None, verify_isolation=False) -> str:
     reason, waived = night_work_safety(
         state, st, clear_dist=12.0, min_hp=min_hp, client=ex.client, verified_tread=verified_tread,
+        verify_isolation=verify_isolation,
     )
     if reason == "hostile_clearance":
         return _NIGHT_HOSTILE_BLOCK
@@ -1116,7 +1117,7 @@ def _mining_safety_block(state, st, *, covered=False) -> str:
     if is_night_shelter_window(st):
         if not diamond_night_site(state, st):
             if (covered and shelter_at_stance(state, st) is None
-                    and safe_for_night_work(state, st, clear_dist=12.0, min_hp=10.0)
+                    and safe_for_night_work(state, st, clear_dist=12.0, min_hp=10.0, verify_isolation=True)
                     and is_in_known_mine(state, st["pos"], require_record=True)):
                 attached = _shelter_trail(state, st)[0]
                 if attached is not None and shelter_mining_safety_pause(state, attached):
@@ -1284,7 +1285,7 @@ class MineDiamond(Skill):
                     yield from seal_mine(ex, state, st)
                 st = state.refresh_status(ex.client, max_age_s=0)
                 if ((shelter := mine_shelter_at_stance(state, st)) is not None
-                        and mine_work_ready(state, st, shelter, _IRON_PICKS)
+                        and mine_work_ready(state, st, shelter, _IRON_PICKS, client=ex.client)
                         and state.count("diamond") < self.args["count"]):
                     card_hit("C-967", "入夜封口确认后同一采钻技能切入封闭矿段")
                     if not deep_sealed_mine(state, st):
@@ -1462,7 +1463,9 @@ class MineDiamond(Skill):
             verified_tread = here if night_work and (
                 here == move_target or (len(dry_waypoints) > 1 and here == _cell(dry_waypoints[-1]))
             ) else None
-            if reason := _diamond_night_work_blocker(ex, state, status, min_hp=min_hp, verified_tread=verified_tread):
+            if reason := _diamond_night_work_blocker(
+                ex, state, status, min_hp=min_hp, verified_tread=verified_tread, verify_isolation=True,
+            ):
                 stop_night_work(status, reason)
             if night_work:
                 return

@@ -19,6 +19,26 @@ def rle(names):
     return palette, data
 
 
+def bind_sections(world, state, *, unloaded=False):
+    from mcagent.skills.terrain_view import TerrainView
+
+    reads = []
+
+    def get_section(*, section):
+        reads.append(section)
+        if unloaded:
+            raise ApiError("not_loaded")
+        x, y, z = (i * 16 for i in section)
+        palette, data = rle(world.get_block((a, b, c))["name"]
+                            for b in range(y, y + 16) for c in range(z, z + 16) for a in range(x, x + 16))
+        return dict(origin=[x, y, z], order="yzx", encoding="rle", palette=palette, data=data)
+
+    world.get_section = get_section
+    world.supports = lambda _: True
+    state.terrain_view = TerrainView(world)
+    return reads
+
+
 class GetSectionBatchTests(unittest.TestCase):
     def setUp(self):
         self.blocks = {}

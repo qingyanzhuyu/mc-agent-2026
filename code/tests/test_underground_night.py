@@ -22,6 +22,7 @@ from mcagent.skills.night_shelter import NightShelter
 from mcagent.skills.scripted_world import ScriptedWorld
 from mcagent.skills.testing import drive
 from mcagent.skills.world_memo import memo_for
+from tests.test_client_get_section import bind_sections
 
 
 class MineWorld(ScriptedWorld):
@@ -134,6 +135,66 @@ class UndergroundNightTests(unittest.TestCase):
         self.assertEqual(shelter.name, 'night_shelter')
         drive(shelter, ex, state)
         self.assertTrue(state.is_in_sealed_shelter())
+
+    def test_sealed_mine_dispatches_and_mines_with_an_isolated_hostile(self):
+        for pick, skill_name, ore, drop in (
+            ('stone_pickaxe', 'smelt_iron', 'iron_ore', 'raw_iron'),
+            ('iron_pickaxe', 'mine_diamond', 'diamond_ore', 'diamond'),
+        ):
+            for opening in ('sealed', 'around_wall', 'head_ray', 'unloaded', 'opened_after_dispatch'):
+                with self.subTest(pick=pick, opening=opening):
+                    world = MineWorld(y=52, pick=pick)
+                    ex, state, _ = self.seal(world)
+                    y = world.y
+                    target = (0, y, -1)
+                    world.blocks[target] = ore
+                    world.items.update(furnace=1, coal=2)
+                    state.refresh_inventory(world)
+                    dy = 4 if opening == 'unloaded' else 0
+                    mob = {'id': 42, 'name': 'zombie', 'pos': [4.5, y + dy, 0.5], 'dist': (16 + dy ** 2) ** .5}
+                    world.hostiles = [mob]
+                    world.st['nearest_hostile'] = {k: v for k, v in mob.items() if k != 'pos'}
+                    for h in (y, y + 1):
+                        world.blocks.pop((4, h, 0))
+                    bypass = [(x, h, 1) for h in (y, y + 1) for x in range(5)]
+                    if opening == 'around_wall':
+                        for cell in bypass:
+                            world.blocks.pop(cell)
+                    elif opening == 'head_ray':
+                        for x in range(1, 4):
+                            world.blocks.pop((x, y + 1, 0), None)
+                    reads = bind_sections(world, state, unloaded=opening == 'unloaded')
+                    state.refresh_status(world, max_age_s=0)
+                    world.calls.clear()
+                    choice = RulePlanner(station_client=world).choose(state).skill
+                    dispatched = opening in ('sealed', 'opened_after_dispatch')
+                    self.assertEqual(choice.name, skill_name if dispatched else 'night_shelter')
+                    self.assertTrue(reads)
+                    self.assertEqual(len(reads), len(set(reads)))
+                    if opening == 'sealed':
+                        # Drive the selected skill until it has completed the first ore cut.
+                        def until_ore():
+                            while not choice.step(ex, state):
+                                yield choice.last
+                                if target not in world.blocks:
+                                    return
+
+                        try:
+                            drive(until_ore(), ex)
+                        finally:
+                            choice.abort()
+                        self.assertIn(('dig', target), actions(world))
+                        state.refresh_inventory(world)
+                        self.assertEqual(state.count(drop), 1)
+                    elif opening == 'opened_after_dispatch':
+                        for cell in bypass:
+                            world.blocks.pop(cell)
+                            state.terrain_view.invalidate(cell, radius=1)
+                        with self.assertRaisesRegex(Replan, '当前不宜继续开挖封口矿段'):
+                            drive(choice, ex, state)
+                        self.assertEqual(actions(world), [])
+                    else:
+                        self.assertEqual(actions(world), [])
 
     def shallow_shelter(self, *, level_steps=1):
         world = MineWorld(y=72, pick='iron_pickaxe')

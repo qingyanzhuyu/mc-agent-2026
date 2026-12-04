@@ -3682,8 +3682,11 @@ class RulePlanner:
 
     def _priority_diamond_work(self, state: State) -> Optional[tuple[Skill, Optional[str]]]:
         st = state.st
+        night = is_night_shelter_window(st)
         if (self._post_diamond_quota(state) is not None or st.get("on_ground") is not True
-                or not safe_for_night_work(state, st, clear_dist=12.0) or not diamond_push_ready(state, is_daytime(state))):
+                or not safe_for_night_work(state, st, clear_dist=12.0, client=self.station_client if night else None,
+                                           verify_isolation=night)
+                or not diamond_push_ready(state, is_daytime(state))):
             return None
         for gid in (*DIAMOND_GEAR_PHASES, "mine_diamond"):
             goal = self.ledger_map.get(gid)
@@ -4690,6 +4693,7 @@ class RulePlanner:
             state, info, now=now, extra_work=diamond_candidates(), first_iron=iron_rush,
             protection_work=protection, armor_earned=iron_armor_earned(state, self.completed_advancements),
             defer_food=iron_rush and not first_iron_needs_food(float(st.get("food", 20)), state.hp),
+            client=self.station_client,
         )
         for name, args in candidates:
             if diamond is not None and name == diamond[0].name:
@@ -4698,7 +4702,7 @@ class RulePlanner:
                 if name == "eat_food":
                     skill.shelter_only = True
                 return skill, upgrade[3] if (name, args) in protection else None
-        if shelter_descent_ready(state, st, info):
+        if shelter_descent_ready(state, st, info, client=self.station_client):
             choice = self._choose_night_mining_skill(state, covered=True, shelter=info, diamond=diamond)
             if choice is not None and choice.skill is not None:
                 return choice.skill, diamond[1] if diamond is not None and diamond[0] is choice.skill else None
@@ -5083,6 +5087,7 @@ class RulePlanner:
                 iron_count=8 if needs_gear else shield_iron, bucket_prep_only=quota is not None,
                 first_iron=self._first_iron_phase(state),
                 armor_iron_count=helmet_iron,
+                client=self.station_client,
             ):
                 if (skill := self._try_make(name, args, state)) is not None:
                     if name == CraftIronGear.name and args["item"] == "iron_pickaxe":
