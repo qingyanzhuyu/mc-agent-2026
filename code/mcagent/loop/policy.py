@@ -133,6 +133,7 @@ from ..skills.survival_food import (
     raw_meat_count,
 )
 from ..skills.t4_quick_exploits import DecoratedPotSherds
+from ..skills.village_run import VillageDeparturePaused, village_departure_hold
 from ..skills.wool_hunt import nearby_wool_top_up
 from ..skills.world_memo import ALL_LOG_BLOCKS, format_memo_summary, memo_for
 from . import subgoals as subgoals_mod
@@ -2540,6 +2541,10 @@ class RulePlanner:
                     and (prep := focus_gear_prerequisite(goal, state, memo_for(state), self.completed_advancements))
                     and (parent := self.ledger_map.get(prep)) is not None):
                 return blocked_branch(gear_preparation_view(parent, state, self.completed_advancements), seen)
+            if (goal.id == "trade" and goal.id in focused and goal.id not in self._abandoned_goals
+                    and not is_goal_stopped_out(goal, self.ep_goal_fails, self.ep_goal_elapsed)
+                    and (hold := village_departure_hold(state)) is not None):
+                return hold
             for key in goal.active_prereqs(state):
                 prereq = self.ledger_map.get(key)
                 if prereq and not is_prereq_satisfied(prereq, state, self.completed_advancements):
@@ -5873,6 +5878,11 @@ class RulePlanner:
                     return PlanDecision(None, "idle", "等待睡眠窗口开放", idle_wake_on=pause.wake_on)
                 if is_underground(state):
                     return self._choose_surface_return(state, "聚焦目标挂起，地下不能外迁探索")
+                if (len(blocked) == 1 and isinstance(trade_pause := blocked.get("trade"), VillageDeparturePaused)
+                        and trade_pause.wake_on == "day" and not is_night_shelter_window(state.st)):
+                    card_hit("C-1214", "避难窗口已过但天未亮，定向交易等待而不外迁")
+                    return PlanDecision(None, "idle", "等待白天再赴已知交易地点",
+                                        objective_deferred=True, idle_wake_on="day")
                 if (ocean := self._campaign_explore_decision(state, None, "", None)) is not None:
                     return ocean
                 cell = self._env_recovery_cell(state)
