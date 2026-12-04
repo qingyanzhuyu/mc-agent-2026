@@ -183,6 +183,40 @@ class TameMountTests(unittest.TestCase):
                 self.assertTrue(state.st["on_ground"])
                 self.assertEqual(skill.verify_done(state), "")
 
+    def test_mount_follows_fresh_position_but_bounds_the_chase(self):
+        class MovingMountWorld(MountWorld):
+            def __init__(self, drifts):
+                super().__init__()
+                self.mount["pos"] = [6.5, 64, 0.5]
+                self.drifts = drifts
+
+            def move_to(self, *args, **kwargs):
+                receipt = super().move_to(*args, **kwargs)
+                if self.drifts:
+                    x, y, z = self.mount["pos"]
+                    self.mount["pos"] = [x + 6, y, z]
+                    self.drifts -= 1
+                return receipt
+
+        world = MovingMountWorld(drifts=1)
+        ex, state = world.session()
+        skill = TameAnimal()
+        with patch.object(t2_overworld, "time", world.clock):
+            drive(skill, ex, state)
+        self.assertEqual(ex.acts[:3], ["move_to", "move_to", "interact"])
+        moves = [args["pos"] for name, args in world.calls if name == "move_to"]
+        self.assertLessEqual(abs(moves[0][0] - 6.5), 4)
+        self.assertLessEqual(abs(moves[1][0] - 12.5), 4)
+        self.assertTrue(world.mount["tamed"])
+        self.assertFalse(state.st["in_vehicle"])
+        self.assertEqual(skill.verify_done(state), "")
+
+        world = MovingMountWorld(drifts=3)
+        ex, state = world.session()
+        with patch.object(t2_overworld, "time", world.clock), self.assertRaises(Replan):
+            drive(TameAnimal(), ex, state)
+        self.assertEqual(ex.acts, ["move_to"] * 3)
+
     def test_held_tool_does_not_qualify_as_empty_hand(self):
         world = MountWorld(items={"stone_pickaxe": 1})
         world.held = {"name": "stone_pickaxe", "count": 1}
@@ -237,6 +271,37 @@ class TameMountTests(unittest.TestCase):
         self.assertEqual(world.attempts, 0)
         self.assertEqual(state.count("bone"), 0)
         self.assertTrue(skill.verify_done(state, {"bone": 1}))
+
+    def test_wolf_drift_between_feeds_and_fifth_bone_tame(self):
+        wolf = _animal("wolf", distance=3)
+
+        class MovingWolfWorld(OverworldTestWorld):
+            def interact(self, *args, **kwargs):
+                receipt = super().interact(*args, **kwargs)
+                if self._feeds.get(wolf["id"]) == 1:
+                    x, y, z = wolf["pos"]
+                    wolf["pos"] = [x + 6, y, z]
+                return receipt
+
+        world = MovingWolfWorld(blocks=_flat_floor(x1=20), entities=[wolf], items={"bone": 6})
+        world.tame_after_feeds = 5
+        ex, state = world.session()
+        skill = TameAnimal()
+        drive(skill, ex, state)
+        self.assertEqual(ex.acts, ["interact", "move_to", *(["interact"] * 4)])
+        self.assertTrue(wolf["tamed"])
+        self.assertEqual(state.count("bone"), 1)
+        self.assertEqual(skill.verify_done(state), "")
+
+    def test_feeding_stops_after_eight_tries_with_bones_remaining(self):
+        wolf = _animal("wolf")
+        world = OverworldTestWorld(blocks=_flat_floor(), entities=[wolf], items={"bone": 10})
+        world.tame_after_feeds = 9
+        ex, state = world.session()
+        with self.assertRaisesRegex(Replan, "投喂后未确认驯服"):
+            drive(TameAnimal(), ex, state)
+        self.assertEqual(state.count("bone"), 2)
+        self.assertFalse(wolf.get("tamed"))
 
     def test_cached_wolf_missing_from_live_scan_does_not_move(self):
         world = OverworldTestWorld(blocks=_flat_floor(), items={"bone": 1})

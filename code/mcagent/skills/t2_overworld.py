@@ -1609,26 +1609,54 @@ class TameAnimal(_OverworldSkill):
         else:
             yield from self._feed_animal(ex, state, ent, radius, advancement_was_done=advancement_was_done)
 
+    def _approach_live_taming_target(self, ex, state, entity, radius, verify_safe, *, rounds=3):
+        scan_radius = max(8, min(radius, 24))
+        target = entity
+        for step in range(rounds):
+            yield from _approach(ex, state, target["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
+            fresh = _current_taming_target(ex, entity, radius=scan_radius)
+            st = state.refresh_status(ex.client, max_age_s=0)
+            verify_safe(st)
+            if not fresh or not _untamed(fresh):
+                break
+            if self._in_entity_reach(ex, st, fresh):
+                return st, fresh
+            if step + 1 < rounds and fresh["pos"] != target["pos"]:
+                card_hit("C-1166", "同一只动物移出交互范围，追向复扫坐标")
+            target = fresh
+        raise Replan("未重见触手可及的同一只可驯服动物")
+
     def _feed_animal(self, ex, state, entity, radius, *, advancement_was_done):
         hp, hurt_at = state.hp, state.last_hurt_at
-        yield from _approach(ex, state, entity["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
         species = bare(entity["name"])
-        fresh = _current_taming_target(ex, entity)
-        for attempt in range(4):
-            if (food := _taming_food(state, species)) is None:
-                break
-            st = state.refresh_status(ex.client, max_age_s=0)
+        scan_radius = max(8, min(radius, 24))
+        food_count = sum(state.count(item) for item in _TAME_FOOD[species])
+
+        def verify_safe(st):
             if _taming_site(state, st) is None or state.hp < hp or state.last_hurt_at > hurt_at:
                 raise Replan("靠近狼猫时出现危险，停止投喂")
-            if not fresh or not _untamed(fresh) or not self._in_entity_reach(ex, st, fresh):
-                raise Replan("投喂前未重见触手可及的同一只狼猫")
-            if not attempt:
+
+        for attempt in range(min(8, max(4, food_count))):
+            if (food := _taming_food(state, species)) is None:
+                break
+            if attempt:
+                st = state.refresh_status(ex.client, max_age_s=0)
+                verify_safe(st)
+                if not fresh or not _untamed(fresh):
+                    raise Replan("投喂前未重见同一只可驯服狼猫")
+                if not self._in_entity_reach(ex, st, fresh):
+                    card_hit("C-1166", "投喂间动物移出交互范围，尝试追近一次")
+                    yield from self._approach_live_taming_target(ex, state, fresh, radius, verify_safe, rounds=1)
+            else:
+                yield from self._approach_live_taming_target(ex, state, entity, radius, verify_safe)
                 card_hit("C-613", f"安全近场实见 {species}，使用匹配食物驯服")
+            if attempt == 4:
+                card_hit("C-1166", "有剩余驯服食物，继续第五次投喂")
             ev = yield from use_item_on(ex, state, entity["id"], food)
             if ev["receipt"].get("tamed") is True:
                 self._done = True
                 return
-            fresh = _current_taming_target(ex, entity)
+            fresh = _current_taming_target(ex, entity, radius=scan_radius)
             if _taming_confirmed(ex, fresh, advancement_was_done=advancement_was_done):
                 self._done = True
                 return
@@ -1646,20 +1674,21 @@ class TameAnimal(_OverworldSkill):
         hp, hurt_at = state.hp, state.last_hurt_at
         engaged = False
         deadline = time.monotonic() + _MOUNT_BUDGET_S
+
+        def verify_safe(st):
+            if (_taming_site(state, st) is None or not _grounded(ex, st)
+                    or state.hp < hp or state.last_hurt_at > hurt_at):
+                raise Replan("试乘前未确认安全干地或已受击")
+            if not _empty_taming_hand(state, st):
+                raise Replan("主手未空，不能继续骑乘驯服")
+            if time.monotonic() >= deadline:
+                raise Replan("试乘预算耗尽或未成功上马，未确认驯服")
+
         try:
             for attempt in range(10):
                 if time.monotonic() >= deadline:
                     break
-                yield from _approach(ex, state, entity["pos"], reach=ENTITY_EYE_REACH, max_distance=radius)
-                st = state.refresh_status(ex.client, max_age_s=0)
-                if (_taming_site(state, st) is None or not _grounded(ex, st)
-                        or state.hp < hp or state.last_hurt_at > hurt_at):
-                    raise Replan("试乘前未确认安全干地或已受击")
-                if not _empty_taming_hand(state, st):
-                    raise Replan("主手未空，不能继续骑乘驯服")
-                fresh = _current_taming_target(ex, entity)
-                if not fresh or not _untamed(fresh) or not self._in_entity_reach(ex, st, fresh):
-                    raise Replan("试乘前未重见触手可及的同一坐骑")
+                st, fresh = yield from self._approach_live_taming_target(ex, state, entity, radius, verify_safe)
                 if time.monotonic() >= deadline:
                     break
                 if st.get("sneaking") or st.get("blocking"):
