@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math, sys
 from collections.abc import Generator, Mapping, Sequence
+from functools import partial
 from time import monotonic
 
 from ..client import ApiError
@@ -31,7 +32,6 @@ from .registry import register
 from .sightline import (DIG_EYE_REACH, ENTITY_EYE_REACH, STATION_EYE_REACH, Cell, block_cell,
                         block_center, can_reach_block, can_see_block, eye_to_block_dist, eye_to_point_dist, feet_pos)
 from .surface_return import is_underground
-from .t2_overworld import _find_level_retreat
 from .t_common import (
     _block_approach_cells,
     approach_entity,
@@ -40,8 +40,11 @@ from .t_common import (
     cell_point as _pt,
     chunk_env_blocked as _env_blocked,
     find_place_cell as _find_place_cell,
+    find_retreat,
+    gate_ready,
     inv_dict_entries as _inv_entries,
     normalized_skill_dim,
+    pick_melee,
     raw_skill_dim as _dim,
     require_scan_ready as _ready,
     standable_near as _standable_near,
@@ -75,7 +78,6 @@ def _approach_ent(
     return state.st
 
 
-_MELEE = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "netherite_axe", "diamond_axe", "iron_axe", "stone_axe", "mace", "wooden_sword")
 _AQUATIC_PREY = ("drowned", "guardian", "elder_guardian", "squid", "glow_squid", "cod", "salmon", "pufferfish", "tropical_fish", "tadpole")
 _BOAT_WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak")
 _BOATS = tuple(f"{w}_boat" for w in _BOAT_WOODS) + ("bamboo_raft",)
@@ -88,14 +90,17 @@ _CLUSTER_MAX_DY = 6
 _GEODE_PREP_MAX_Y = 62
 _GEODE_PREP_MAX_PATH = 40
 
-def _gate(state: State, ok: bool, msg: str) -> str:
-    if not state.ready:
-        return "世界尚未就绪（ready=false）"
+def _biome_health_blocked(state: State) -> str:
     hp = (state.st or {}).get("health")
     hp_crit = float(getattr(getattr(state, "config", None), "hp_crit", 6.0) or 6.0)
     if isinstance(hp, (int, float)) and not isinstance(hp, bool) and float(hp) <= hp_crit:
         return f"残血危急(hp={hp:g}<={hp_crit:g})，暂停高风险群系/结构探索优先回血"
-    return "" if ok else msg
+    return ""
+
+
+_biome_gate = partial(gate_ready, guard=_biome_health_blocked)
+
+
 def _req_ents(ex: Executor, state: State, types, radius: int, msg: str, pred: str) -> list[dict]:
     ents = _ready(scan_entities(ex, state, types, radius=radius))["entities"]
     if not ents: raise _env_blocked(msg, pred, f"半径 {radius} 格实体")
@@ -127,9 +132,6 @@ def _req_blks_or_landmark(ex: Executor, state: State, types, radius: int, msg: s
         )):
             raise
         return nearby()
-def _pick_melee(state: State, *, allow_trident: bool = False) -> str | None:
-    return next((w for w in (("trident", *_MELEE) if allow_trident else _MELEE) if state.count(w) >= 1), None) or next(
-        (n for r in _inv_entries(state) if (n := bare(r.get("name"))) and state.count(n) >= 1 and (n.endswith(("_sword", "_axe")) or n == "mace" or (allow_trident and n == "trident"))), None)
 def _has_bow(state: State) -> bool: return state.count("bow") >= 1 and any(state.count(a) >= 1 for a in _ARROWS)
 def _pick_boat(state: State) -> str | None:
     return next((b for b in _BOATS if state.count(b) >= 1), None) or next(
@@ -349,9 +351,6 @@ def _craft_item(ex: Executor, state: State, item: str, *, need_table: bool = Tru
         raise Replan(err_msg or f"合成 {item} 后背包数量未增加")
     if tpos is not None and newly_placed:
         yield from reclaim_field_station(ex, state, "crafting_table", tpos, newly_placed=newly_placed)
-def _find_retreat(ex: Executor, st: dict, away_from: Sequence[float]) -> list[float] | None:
-    dest = _find_level_retreat(ex, st["pos"], away_from)
-    return list(dest) if dest is not None else None
 def _check_hp(st: dict, min_hp: float = 10.0) -> None:
     if not st.get("alive", True) or float(st.get("health", 20)) < min_hp: raise Replan(f"血量低于 {min_hp:.0f}，触发止损")
 
@@ -409,8 +408,8 @@ class KillNearSculkCatalyst(_BiomeSkill):
     def blocked(cls, state: State) -> str:
         if reason := deep_dark_entry_block(state):
             return reason
-        return _gate(state, _pick_melee(state) is not None or (not is_underground(state) and _has_bow(state)),
-                     "缺少近战武器，或地表可用的弓箭")
+        return _biome_gate(state, pick_melee(state) is not None or (not is_underground(state) and _has_bow(state)),
+                           "缺少近战武器，或地表可用的弓箭")
 
     def can_start(self, state: State) -> bool:
         return not is_underground(state) or underground_catalyst_ready(state, self.args["radius"])
@@ -431,15 +430,15 @@ class KillNearSculkCatalyst(_BiomeSkill):
                 if e.get("type") in ("hostile", "animal", "other") and bare(e.get("name")) not in _NON_KILLABLE and math.dist(e["pos"], ccenter) <= 8.0]
         if not mobs: raise _env_blocked("幽匿催发体 8 格内未发现可击杀生物", "mob_near:sculk_catalyst", "催发体 8 格内")
         target = min(mobs, key=lambda e: (0 if e.get("type") == "hostile" else 1, math.dist(e["pos"], ccenter)))
-        if (weapon := _pick_melee(state)) is not None:
+        if (weapon := pick_melee(state)) is not None:
             yield from equip_item(ex, state, weapon, "hand")
             st = yield from _approach_ent(ex, state, target, reach=ENTITY_EYE_REACH); _check_hp(st)
             fresh = next((e for e in _ready(scan_entities(ex, state, bare(target["name"]), radius=radius))["entities"] if e["id"] == target["id"]), None)
             if fresh is None or math.dist(fresh["pos"], ccenter) > 8.0: raise Replan("目标生物已离开幽匿催发体 8 格范围")
-            if (retreat := _find_retreat(ex, st, fresh["pos"])) is None: raise Replan("催发体附近缺少同高安全退路")
+            if (retreat := find_retreat(ex, st, fresh["pos"])) is None: raise Replan("催发体附近缺少同高安全退路")
             yield from combat_melee(ex, state, fresh, retreat_pos=retreat, radius=min(16, radius))
         else:
-            if (retreat := _find_retreat(ex, st, target["pos"])) is None: raise Replan("远程击杀缺少同高安全退路")
+            if (retreat := find_retreat(ex, st, target["pos"])) is None: raise Replan("远程击杀缺少同高安全退路")
             yield from shoot_projectile(ex, state, entity=target, weapon="bow", retreat_pos=retreat, max_distance=min(32, radius))
         self._done = True
 
@@ -459,7 +458,7 @@ class AssistAxolotlHunt(_BiomeSkill):
         from .axolotl_hunt import axolotl_hunt_blocked
         from .world_memo import memo_for
 
-        if reason := _gate(state, _pick_melee(state, allow_trident=True) is not None, "缺少近战武器（剑/斧/三叉戟/重锤）"):
+        if reason := _biome_gate(state, pick_melee(state, allow_trident=True) is not None, "缺少近战武器（剑/斧/三叉戟/重锤）"):
             return reason
 
         if reason := axolotl_hunt_blocked(state, state.snapshot(), memo_for(state)):
@@ -502,10 +501,10 @@ class AssistAxolotlHunt(_BiomeSkill):
         if not preys:
             raise _env_blocked("美西螈 16 格内未发现同层水生猎物", "visible_entity:aquatic_prey", "美西螈 16 格内且玩家上下 6 格")
         prey = min(preys, key=lambda e: math.dist(e["pos"], axo["pos"]))
-        if (weapon := _pick_melee(state, allow_trident=True)) is None: raise Replan("背包缺少近战武器")
+        if (weapon := pick_melee(state, allow_trident=True)) is None: raise Replan("背包缺少近战武器")
         yield from equip_item(ex, state, weapon, "hand")
         st = yield from _approach_ent(ex, state, prey, reach=ENTITY_EYE_REACH); _check_hp(st)
-        if (retreat := _find_retreat(ex, st, prey["pos"])) is not None and _grounded(ex, st):
+        if (retreat := find_retreat(ex, st, prey["pos"])) is not None and _grounded(ex, st):
             yield from combat_melee(ex, state, prey, retreat_pos=retreat, radius=min(16, radius), land_control=False)
         else:
             receipt = ex.attack(prey["id"], timeout_ms=8000, stop_on=("hurt", "death"))
@@ -522,7 +521,7 @@ class ManageWolfArmor(_BiomeSkill):
     @classmethod
     def blocked(cls, state: State) -> str:
         ok = state.count("shears") >= 1 or _can_craft_shears(state) or state.count("armadillo_scute") >= 1
-        return _gate(state, ok, "背包缺少剪刀（或 2 个铁锭合成剪刀）或犰狳鳞甲")
+        return _biome_gate(state, ok, "背包缺少剪刀（或 2 个铁锭合成剪刀）或犰狳鳞甲")
     def can_start(self, state: State) -> bool:
         if self.blocked(state): return False
         return (state.count("shears") >= 1 or _can_craft_shears(state)) if self.args["mode"] == "remove" else state.count("armadillo_scute") >= 1
@@ -577,7 +576,7 @@ class AllayDeliverItem(_BiomeSkill):
 
     @classmethod
     def _requirements(cls, state: State) -> str:
-        base = _gate(state, _pick_allay_item(state) is not None, "背包缺少数量 >= 2 的可丢弃同类物品")
+        base = _biome_gate(state, _pick_allay_item(state) is not None, "背包缺少数量 >= 2 的可丢弃同类物品")
         if base:
             return base
         hp = (state.st or {}).get("health")
@@ -621,8 +620,8 @@ class BoatWithGoat(_BiomeSkill):
     _done_msg = "未确认与山羊同乘船并安全下船"
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _gate(state, _pick_boat(state) is not None or _boat_craft_plan(state) is not None,
-                     "背包缺少船/竹筏，且无足够同种木板（>=5）或原木（>=2）合成木船")
+        return _biome_gate(state, _pick_boat(state) is not None or _boat_craft_plan(state) is not None,
+                           "背包缺少船/竹筏，且无足够同种木板（>=5）或原木（>=2）合成木船")
     def _ensure_boat(self, ex: Executor, state: State) -> Generator[dict, None, str]:
         if (boat := _pick_boat(state)) is not None: return boat
         if (plan := _boat_craft_plan(state)) is None:
@@ -681,7 +680,7 @@ class SilkTouchBeeNest(_BiomeSkill):
     params = {"radius": Param(int, "搜索蜂巢半径", default=24, min=8, max=64)}
     _done_msg = "未确认精准采集获得蜂巢"
     @classmethod
-    def blocked(cls, state: State) -> str: return _gate(state, _find_silk_tool(state) is not None, "背包缺少带精准采集（silk_touch）附魔的工具")
+    def blocked(cls, state: State) -> str: return _biome_gate(state, _find_silk_tool(state) is not None, "背包缺少带精准采集（silk_touch）附魔的工具")
     def _delta_done(self, state: State, before: dict) -> bool: return state.count("bee_nest") > before.get("bee_nest", 0)
     def _is_night_or_rain(self, st: dict) -> bool:
         rain = bool(st.get("is_raining") or st.get("raining") or str(st.get("weather") or "").lower() in ("rain", "thunder"))
@@ -726,7 +725,7 @@ class CatchTadpole(_BiomeSkill):
     _done_msg = "未确认捕获蝌蚪装桶"
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _gate(state, state.count("water_bucket") >= 1 or state.count("bucket") >= 1, "背包缺少水桶（water_bucket）或空桶（bucket）")
+        return _biome_gate(state, state.count("water_bucket") >= 1 or state.count("bucket") >= 1, "背包缺少水桶（water_bucket）或空桶（bucket）")
     def _delta_done(self, state: State, before: dict) -> bool: return state.count("tadpole_bucket") > before.get("tadpole_bucket", 0)
     def _ensure_water_bucket(self, ex: Executor, state: State, radius: int) -> Generator[dict, None, None]:
         if state.count("water_bucket") >= 1: return
@@ -768,12 +767,12 @@ class SpyglassObserve(_BiomeSkill):
     def preparation_opportunity(state: State, memo: WorldResourceMemo | None = None) -> bool:
         if state.count("spyglass") or state.count("amethyst_shard"):
             return True
-        return not (_gate(state, True, "") or _geode_prep_blocked(state, memo))
+        return not (_biome_gate(state, True, "") or _geode_prep_blocked(state, memo))
 
     @classmethod
     def blocked(cls, state: State) -> str:
-        if reason := _gate(state, state.count("spyglass") > 0 or state.count("copper_ingot") >= 2,
-                           "背包缺少望远镜；需要 2 铜锭和 1 紫水晶碎片"):
+        if reason := _biome_gate(state, state.count("spyglass") > 0 or state.count("copper_ingot") >= 2,
+                                 "背包缺少望远镜；需要 2 铜锭和 1 紫水晶碎片"):
             return reason
         if state.count("spyglass") or state.count("amethyst_shard"):
             return ""

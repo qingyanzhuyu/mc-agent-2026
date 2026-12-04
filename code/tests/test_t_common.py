@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -8,6 +9,7 @@ from mcagent.skills import (
     archaeology_sniffer,
     end_rush,
     t2_trials_oriented,
+    t3_biomes,
     t4_arbalistic_and_height,
     t4_end_and_frogs,
     t4_nether_endgame,
@@ -15,6 +17,8 @@ from mcagent.skills import (
     t4_quick_exploits,
     t4_strider_and_trident,
 )
+from mcagent.skills.landmark_nav import select_landmark_anchor
+from mcagent.skills.ore_ledger import record_ore_observations
 from mcagent.skills.t_common import (
     approach_block_cell,
     approach_entity,
@@ -22,10 +26,12 @@ from mcagent.skills.t_common import (
     cell_point,
     chunk_env_blocked,
     equip_hand_if_needed,
+    find_retreat,
     inv_entries,
     inv_names,
     is_preemption,
     obs_call,
+    pick_melee,
     require_scan_ready,
     reset_posture,
     scan_blocks,
@@ -36,6 +42,7 @@ from mcagent.skills.t_common import (
 from mcagent.skills.testing import GridWorld, drive
 from mcagent.skills.voxel_cache import voxel_cache_for
 from mcagent.skills.world_memo import memo_for
+from mcagent.skills.workstations import record_placed_station
 
 
 class CommonSkillContracts(unittest.TestCase):
@@ -51,6 +58,63 @@ class CommonSkillContracts(unittest.TestCase):
         self.assertEqual(end_rush._dim({"dimension": "minecraft:end"}), "the_end")
         self.assertEqual(t4_end_and_frogs._dim(MappingProxyType({"dimension": "minecraft:end"})), "the_end")
         self.assertEqual(skill_dim({}), "overworld")
+
+    def test_dimension_keys_keep_memo_case_but_lowercase_station_and_ore_keys(self):
+        _, state = GridWorld().session()
+        state.set_status({**state.st, "dimension": "minecraft:NeThEr "})
+        memo = memo_for(state)
+        anchor = (12, 64, 0)
+        memo.record_landmark("fortress", anchor, dimension="minecraft:NeThEr ")
+        self.assertEqual(memo.landmarks("fortress", dimension="NeThEr"), [anchor])
+        self.assertEqual(memo.landmarks("fortress", dimension="nether"), [])
+        self.assertIsNone(select_landmark_anchor(state, state.st, "fortress"))
+        memo.record_landmark("fortress", anchor, dimension="the_nether")
+        self.assertEqual(select_landmark_anchor(state, state.st, "fortress"), ("the_nether", anchor))
+
+        self.assertTrue(record_placed_station(state, "crafting_table", (1, 64, 0)))
+        self.assertEqual(memo.stations("crafting_table", dimension="nether"), [(1, 64, 0)])
+        self.assertEqual(memo.stations("crafting_table", dimension="the_nether"), [])
+        record_ore_observations(state, [{"name": "coal_ore", "pos": (2, 64, 0)}], dimension=" ")
+        self.assertEqual([entry.pos for entry in memo.query("coal_ore", dimension="overworld")], [(2, 64, 0)])
+        self.assertEqual(memo.query("coal_ore", dimension="nether"), [])
+
+    def test_melee_preserves_priority_and_distinct_inventory_fallbacks(self):
+        _, state = GridWorld(items={"mace": 1, "stone_axe": 1, "trident": 1}).session()
+        self.assertEqual(pick_melee(state), "stone_axe")
+        self.assertEqual(pick_melee(state, allow_trident=True), "trident")
+
+        state.set_inventory({"items": [{"name": "minecraft:COPPER_AXE", "count": 1}],
+                             "offhand": {"name": "golden_sword", "count": 1}})
+        self.assertEqual(pick_melee(state), "golden_sword")
+        self.assertEqual(pick_melee(state, normalized_stacks=True), "copper_axe")
+
+    def test_combat_gate_preserves_readiness_then_skill_specific_stop_reasons(self):
+        _, state = GridWorld().session()
+        state.config = replace(state.config, hp_crit=7.0)
+        trial = t2_trials_oriented.UnlockTrialVault
+        biome = t3_biomes.CatchTadpole
+        ominous = t4_ominous_combat.UnlockOminousVault
+        state.set_status({**state.st, "ready": False, "alive": False, "health": 6})
+        for skill in (trial, biome, ominous):
+            self.assertEqual(skill.blocked(state), "世界尚未就绪（ready=false）")
+        state.set_status({**state.st, "ready": True})
+        self.assertEqual(biome.blocked(state), "残血危急(hp=6<=7)，暂停高风险群系/结构探索优先回血")
+        self.assertEqual(ominous.blocked(state), "角色当前未存活，无法执行不祥战斗技能")
+        state.set_status({**state.st, "alive": True, "health": 10})
+        self.assertEqual(biome.blocked(state), "背包缺少水桶（water_bucket）或空桶（bucket）")
+        self.assertEqual(ominous.blocked(state), "背包为空，缺少不祥试炼钥匙或不祥之瓶与武器")
+
+    def test_retreat_uses_given_snapshot_or_fresh_position_and_rejects_blocked_footing(self):
+        world = GridWorld(blocks={
+            (0, 63, 0): "stone", (-1, 63, 0): "stone", (-1, 65, 0): "stone",
+            (0, 63, -1): "stone", (1, 63, 0): "stone",
+            (8, 63, 0): "stone", (9, 63, 0): "stone", (10, 63, 0): "stone",
+        })
+        ex, state = world.session()
+        snapshot = state.snapshot()
+        world.st["pos"] = [9.5, 64.0, 0.5]
+        self.assertEqual(find_retreat(ex, snapshot, [3.5, 64.0, 0.5]), [0.5, 64.0, -0.5])
+        self.assertEqual(find_retreat(ex, state, [3.5, 64.0, 0.5]), (10.5, 64.0, 0.5))
 
     def test_cell_point_is_at_foot_height_and_overlap_floors_negative_coordinates(self):
         cell = (-2, 64, 3)

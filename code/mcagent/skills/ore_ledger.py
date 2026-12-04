@@ -33,7 +33,7 @@ from .sightline import (
 )
 from .terrain_scan import OCCLUDED, terrain_blocks
 from .voxel_cache import get_block_snapshot, track_local_mutation, voxel_cache_for
-from .world_memo import CATEGORY_BLOCKS, memo_for
+from .world_memo import CATEGORY_BLOCKS, ledger_dimension, memo_for
 
 if TYPE_CHECKING:
     from ..runtime import Executor, State
@@ -210,12 +210,6 @@ def _state_snap(state: Any) -> dict:
     return dict(st) if isinstance(st, Mapping) else {}
 
 
-def _norm_dim(state: Any, dimension: Optional[str]) -> str:
-    if dimension:
-        return bare(dimension).strip().lower() or "overworld"
-    return bare(_state_snap(state).get("dimension") or "overworld").strip().lower() or "overworld"
-
-
 def record_ore_observations(
     state: "State",
     blocks: Iterable[Mapping[str, Any]],
@@ -224,7 +218,7 @@ def record_ore_observations(
     origin: Any = None,
 ) -> int:
     """将扫描见到的所有矿石（含当前镐级挖不动的矿）统一写入 `WorldResourceMemo` 台账。"""
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     memo = memo_for(state)
     stance = origin if origin is not None else _state_snap(state)
     added = 0
@@ -261,7 +255,7 @@ def query_harvestable_memo_ores(
     origin: Any = None,
 ) -> list[tuple[str, Cell]]:
     """查询台账中此前记下、且当前镐级已足够开采的矿石坐标，按距离从近到远返回 `[(block_name, cell), ...]`。"""
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     memo = memo_for(state)
     stance = origin if origin is not None else _state_snap(state)
     raw_pos = stance.get("pos") if isinstance(stance, Mapping) else stance
@@ -306,7 +300,7 @@ def verify_or_deplete_memo_ore(
     dimension: Optional[str] = None,
 ) -> bool:
     """回访台账矿点时核验矿块是否仍在；若已被挖走或消失则立即标记 `depleted`。"""
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     cell = block_cell(pos)
     allowed = {bare(n).strip().lower() for n in expected_names}
     try:
@@ -366,7 +360,7 @@ def _mine_reachable_in_place(
     st = _state_snap(state)
     if st.get("alive") is False:
         return 0
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     cur_pos = st.get("pos") or getattr(state, "pos", None)
     stance = st if st.get("pos") is not None else cur_pos
 
@@ -1270,7 +1264,7 @@ def mine_reachable_ores_and_record(
     snapshot = _state_snap(state)
     if snapshot.get("alive") is False:
         return 0
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     cache = voxel_cache_for(state)
     if blocks is None and allow_scan:
         ore_types = sorted(eligible_ores) if anchored and eligible_ores is not None else ores_for_dimension(dim)

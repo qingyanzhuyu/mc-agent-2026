@@ -14,8 +14,7 @@ from .combat_control import entity_dead, world_stamp
 from .deep_dark import AVOID_GOAL, SENSORS, entry_block as deep_dark_entry_block, underground_trip
 from .encounter import _ARROWS, _completed, _hp_critical, _retreat_clear, shoot_projectile, verify_shot_lane
 from .field import (
-    LocalMoveMiss, _NEW_MINE_SUPPORT, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell,
-    _state_dim, _support_cells,
+    LocalMoveMiss, _PASSABLE, _cell, _grounded, _is_safe_support, _standable_cell, _support_cells,
     approach_move_limit, collect_drops, equip_item, move_local, place_block, scan_blocks, scan_entities,
 )
 from .furnace import collect_furnace, load_furnace
@@ -26,7 +25,7 @@ from .landmark_nav import goto_known_landmark_or_biome, pending_landmark_route
 from .mine_return import _local_crafting_table, ensure_crafting_table_ready, is_in_known_mine
 from .nav import overlaps_player_aabb
 from .night_shelter import is_night_pickaxe_window, safe_for_night_work
-from .observations import completed_advancements, observation_state, observe_block, refresh_inventory
+from .observations import completed_advancements, observe_block, refresh_inventory
 from .pick_budget import IRON_PICK_INGOTS, iron_pick_count, iron_pick_status, iron_pick_stock_covered
 from .reach_check import move_or_fallback
 from .recipes import RECIPES, craft_item_verified, craft_recipe
@@ -36,12 +35,12 @@ from .sightline import (
     block_center, can_reach_block, eye_pos, eye_to_block_dist, eye_to_point_dist, feet_pos, ray_clear_to_point,
 )
 from .surface_return import is_underground
+from .t_common import cell_point, find_level_retreat, find_retreat, section_standable_cell
 from .voxel_cache import voxel_cache_for
 from .windows import window_amount, window_section, window_view
 from .world_memo import PUMPKIN_BLOCKS, SIGN_BLOCKS, memo_for
 from .workstations import find_known_station, reclaim_field_station
 
-_CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _OVERWORLD_WOODS = ("oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "cherry", "mangrove", "pale_oak")
 _STEM_WOODS = ("crimson", "warped")
 _LOG_TO_PLANK = {
@@ -190,26 +189,6 @@ def _can_craft_crossbow(state) -> bool:
     return avail_planks >= 1 and _can_craft_sticks(state, 4, reserve_planks=1)
 
 
-def _centered_stance(cell):
-    x, y, z = cell
-    return x + 0.5, float(y), z + 0.5
-
-
-def _section_standable_cell(ex, terrain, cell):
-    x, y, z = cell
-    if (state := observation_state(ex)) is not None:
-        dim = _state_dim(state)
-        if state.is_known_fire_cell(cell, dim) or state.is_known_fire_cell((x, y + 1, z), dim):
-            # A remembered fire landing must be actively rechecked, not read from the section.
-            return _standable_cell(ex, cell)
-    floor = terrain.name((x, y - 1, z))
-    if not _is_safe_support(floor) or not all(terrain.geometry_name((x, y + dy, z)) in _PASSABLE for dy in (0, 1)):
-        return False
-    if floor in _NEW_MINE_SUPPORT:
-        card_hit("C-442", "局部站位通过新增地下岩石承重与净空检查")
-    return True
-
-
 def _stance_cells(pt, *, target_block=None):
     tx, ty, tz = _cell(target_block if target_block is not None else pt)
     return ((tx + dx, ty + dy, tz + dz) for dy in (0, -1, 1, 2) for dx in range(-3, 4) for dz in range(-3, 4)
@@ -223,9 +202,9 @@ def _standable_near(ex, pt, origin, reach: float = STATION_EYE_REACH, *,
         terrain = SkillTerrain(ex, standing_cells(cells))
     cands = []
     for cell in cells:
-        if not _section_standable_cell(ex, terrain, cell):
+        if not section_standable_cell(ex, terrain, cell):
             continue
-        cand = _centered_stance(cell)
+        cand = cell_point(cell)
         ok = (can_reach_block(ex, cand, target_block, reach=reach, passable=passable)
               if target_block is not None else eye_to_point_dist(cand, pt) <= reach)
         if ok:
@@ -350,25 +329,6 @@ def _scan_req_or_landmark(ex, state, types, radius: int, msg: str, pred: str, *,
         )):
             raise
         return nearby()
-
-
-def _find_level_retreat(ex, start, away_from):
-    ox, oy, oz = start_cell = _cell(start)
-    candidates = [(ox + dx, oy, oz + dz) for dx, dz in _CARDINAL]
-    candidates.sort(key=lambda c: math.dist(_centered_stance(c), away_from), reverse=True)
-    # A same-level cardinal step visits exactly the start and destination, with no corner cells.
-    terrain = SkillTerrain(ex, standing_cells((start_cell, *candidates)))
-    dest = None
-    if _section_standable_cell(ex, terrain, start_cell):
-        dest = next((_centered_stance(c) for c in candidates if _section_standable_cell(ex, terrain, c)), None)
-    if terrain.used_section:
-        card_hit("C-489", "同高撤离使用分节地形复核起点与相邻站位")
-    return dest
-
-
-def _find_retreat(ex, state, away_from):
-    st = state.refresh_status(ex.client, max_age_s=0)
-    return _find_level_retreat(ex, st["pos"], away_from)
 
 
 def _ready_crafting_table(ex, state, item: str, *, reserve_planks: int = 0):
@@ -1140,12 +1100,12 @@ class SniperDuel(_OverworldSkill):
                 rx, rz = ux * math.cos(rad) - uz * math.sin(rad), ux * math.sin(rad) + uz * math.cos(rad)
                 for dy in (0, 1, -1):
                     cell = (math.floor(target_pos[0] + rx * dist), math.floor(py) + dy, math.floor(target_pos[2] + rz * dist))
-                    dest = _centered_stance(cell)
+                    dest = cell_point(cell)
                     if (self._min_range <= _hdist(dest, target_pos) <= self._max_range
                             and math.dist(st["pos"], dest) <= (6 if short else 64)):
                         candidates.append((cell, dest))
         terrain = SkillTerrain(ex, standing_cells(c for c, _ in candidates))
-        dest = next((p for c, p in candidates if _section_standable_cell(ex, terrain, c)
+        dest = next((p for c, p in candidates if section_standable_cell(ex, terrain, c)
                      and (not short or _retreat_clear(ex, st["pos"], p))), None)
         if terrain.used_section:
             card_hit("C-489", "狙击后退使用分节地形筛选远距安全站位")
@@ -1212,7 +1172,7 @@ class SniperDuel(_OverworldSkill):
             refresh_inventory(ex, state)
             if not state.count(weapon) or not any(state.count(a) for a in _ARROWS):
                 raise Replan("狙击已没有可用弓弩或箭矢")
-            retreat = _find_level_retreat(ex, st["pos"], target["pos"])
+            retreat = find_level_retreat(ex, st["pos"], target["pos"])
             x, y, z = target["pos"]
             lane = verify_shot_lane(ex, state, (x, y + 0.5, z), retreat_pos=retreat,
                                     min_horizontal=self._min_range, max_distance=64)
@@ -1778,7 +1738,7 @@ class BiomeQuickAction(_OverworldSkill):
             yield from _craft_with_table(ex, state, "crossbow", "合成弩未增加数量")
         ent = yield from _scan_req_or_landmark(ex, state, "pillager", radius, "未找到可达掠夺者", "visible_entity:pillager", landmark="pillager_outpost", entity=True, reach=24.0)
         yield from _approach(ex, state, ent["pos"], reach=24.0, max_distance=radius)
-        if (retreat := _find_retreat(ex, state, ent["pos"])) is None: raise Replan("缺少同高水平撤离格")
+        if (retreat := find_retreat(ex, state, ent["pos"])) is None: raise Replan("缺少同高水平撤离格")
         yield from shoot_projectile(ex, state, entity=ent, weapon="crossbow", charge_ms=1300, retreat_pos=retreat, max_distance=32)
 
     def run(self, ex, state):

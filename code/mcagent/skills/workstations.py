@@ -28,11 +28,11 @@ from .camp_plan import _PLAIN_STACK_FIELDS, empty_slot_count
 from .furnace_lease import lease_book_for
 from .items import (
     AIR, PASSABLE_COVER, PICKAXE_ORDER, SOLID_SUPPORT, SkillTerrain, bare, best_axe, best_pickaxe,
-    norm_dim, stack_remaining_durability,
+    stack_remaining_durability,
 )
 from .sightline import DIG_EYE_REACH, TEMP_STATION_REACH, block_cell, can_reach_block, eye_pos, eye_to_block_dist, feet_pos
 from .voxel_cache import voxel_cache_for
-from .world_memo import BED_BLOCKS, CATEGORY_BLOCKS, memo_for
+from .world_memo import BED_BLOCKS, CATEGORY_BLOCKS, ledger_dimension, memo_for
 
 
 def _state_snap(state: Any) -> dict:
@@ -92,10 +92,6 @@ def is_station_block(name: Any) -> bool:
     return b in STATION_BLOCKS or (len(b) > 4 and b.endswith("_bed"))
 
 
-def _norm_dim(state: Any, dimension: Optional[str]) -> str:
-    return norm_dim(dimension or _state_snap(state).get("dimension")).lower()
-
-
 def record_placed_station(
     state: "State",
     item: Any,
@@ -108,7 +104,7 @@ def record_placed_station(
     kind = bare(item).strip().lower()
     if not is_station_block(kind):
         return False
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     try:
         cell = block_cell(pos)
         memo_for(state).record_station(kind, cell, dimension=dim, scope=scope)
@@ -127,7 +123,7 @@ def verify_or_prune_station(
     expected_names: Optional[Collection[str]] = None,
 ) -> bool:
     """现场核验台账工作站是否仍在原地；若已消失或被替换为其他方块则立即从台账销账。"""
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     try:
         cell = block_cell(pos)
     except Exception:
@@ -172,7 +168,7 @@ def find_known_station(
     verify: bool = True,
 ) -> Optional[tuple[int, int, int]]:
     """按距离从近到远查询 `WorldResourceMemo` 中同维度可用工作站；不可用旧记录自动销账。"""
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     memo = memo_for(state)
     cands = memo.stations(kind, dimension=dim)
     if not cands:
@@ -223,7 +219,7 @@ def can_reclaim_station(
         return False, "复用已有工作站不自动拆除", None
     if not k or k in NEVER_AUTO_RECLAIM or k.endswith("_bed") or k == "bed":
         return False, f"{k} 属于禁止自动拆除类型", None
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     try:
         cell = block_cell(pos)
     except Exception:
@@ -413,7 +409,7 @@ def reclaim_field_station(
     if not allowed:
         return False
 
-    dim = _norm_dim(state, dimension)
+    dim = ledger_dimension(state, dimension)
     k = bare(kind).strip().lower()
     cell = block_cell(pos)
     epoch = ex._preempt_epoch

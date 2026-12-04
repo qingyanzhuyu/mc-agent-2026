@@ -31,11 +31,14 @@ from .sightline import (
     eye_to_block_dist,
     eye_to_point_dist,
 )
-from .t2_overworld import _find_level_retreat
 from .t_common import (
     cell_overlaps as _overlaps_player,
     cell_point as _pt,
     chunk_env_blocked as _env_blocked,
+    find_retreat,
+    gate_ready,
+    inv_dict_entries,
+    pick_melee,
     place_station_cell,
     raw_skill_dim as _dim,
     require_scan_ready as _ready_scan,
@@ -51,7 +54,6 @@ _OFFSETS_6 = ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0
 _FACING_DELTA = {"north": (0, 0, -1), "south": (0, 0, 1), "east": (1, 0, 0), "west": (-1, 0, 0)}
 _DELTA_FACING = {v: k for k, v in _FACING_DELTA.items()}
 _TRIAL_HOSTILES = ("breeze", "bogged", "skeleton", "stray", "zombie", "husk", "spider", "cave_spider", "slime", "silverfish")
-_MELEE_WEAPONS = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "netherite_axe", "diamond_axe", "iron_axe", "stone_axe", "mace", "wooden_sword")
 _AXES = ("netherite_axe", "diamond_axe", "iron_axe", "copper_axe", "stone_axe", "golden_axe", "wooden_axe")
 _BOOKS = ("book", "enchanted_book", "writable_book", "written_book")
 _UNWAXED_OX_BULBS = ("exposed_copper_bulb", "weathered_copper_bulb", "oxidized_copper_bulb")
@@ -61,13 +63,7 @@ _TRIAL_CHAMBERS = "trial_chambers"
 _PALE_GARDEN = "pale_garden"
 
 def _is_lit(blk: dict) -> bool: return (blk.get("properties") or {}).get("lit") in (True, "true")
-def _inv_entries(state: State) -> list[dict]:
-    inv = state.inventory or {}
-    return [r for r in (inv.get("items") or ()) if isinstance(r, dict)] + [inv[k] for k in ("held", "offhand") if isinstance(inv.get(k), dict)]
 def _pick_axe(state: State) -> str | None: return next((a for a in _AXES if state.count(a) >= 1), None)
-def _pick_melee(state: State) -> str | None:
-    return next((w for w in _MELEE_WEAPONS if state.count(w) >= 1), None) or next(
-        (n for r in _inv_entries(state) if (n := bare(r.get("name"))) and state.count(n) >= 1 and (n.endswith(("_sword", "_axe")) or n == "mace")), None)
 def _has_silk_val(obj: object) -> bool:
     if isinstance(obj, str): return bare(obj) == "silk_touch"
     if isinstance(obj, Mapping):
@@ -78,7 +74,7 @@ def _has_silk_val(obj: object) -> bool:
                    or (bare(k) in ("enchantments", "levels") and _has_silk_val(v)) for k, v in obj.items())
     return isinstance(obj, Sequence) and not isinstance(obj, (bytes, bytearray)) and any(_has_silk_val(el) for el in obj)
 def _find_silk_tool(state: State) -> str | None:
-    return next((n for r in _inv_entries(state) if (n := bare(r.get("name"))) and n not in ("book", "enchanted_book")
+    return next((n for r in inv_dict_entries(state) if (n := bare(r.get("name"))) and n not in ("book", "enchanted_book")
                  and state.count(n) >= 1 and (_has_silk_val(r.get("enchantments")) or _has_silk_val(r.get("components")))), None)
 def _has_landmark_context(state: State, kind: str) -> bool:
     cur_biome = bare((state.st or {}).get("biome")).strip().lower()
@@ -91,11 +87,10 @@ def _has_landmark_context(state: State, kind: str) -> bool:
     if callable(pos_fn) and pos_fn(kind, dimension=dim):
         return True
     return any(memo.has_landmark(a, dimension=dim) for a in alts)
-def _gate(state: State, ok: bool, msg: str) -> str: return "世界尚未就绪（ready=false）" if not state.ready else ("" if ok else msg)
 
 
 def _has_trial_pick(state: State) -> bool:
-    for row in _inv_entries(state):
+    for row in inv_dict_entries(state):
         if row.get("count", 0) > 0 and bare(row.get("name")) in STONE_OR_BETTER_PICKS:
             left = stack_remaining_durability(row)
             if left is None or left > 0:
@@ -170,7 +165,7 @@ def _req_ents_or_landmark(ex: Executor, state: State, types, radius: int, msg: s
 def _pick_switch_craft(state: State) -> str | None:
     if state.count("stick") >= 1 and state.count("cobblestone") >= 1: return "lever"
     if state.count("stone") >= 1: return "stone_button"
-    for r in _inv_entries(state):
+    for r in inv_dict_entries(state):
         if (n := bare(r.get("name"))).endswith("_planks") and state.count(n) >= 1:
             return f"{n.removesuffix('_planks')}_button"
     return None
@@ -273,10 +268,6 @@ def _approach_block(ex: Executor, state: State, target: tuple[int, int, int], *,
     raise EnvBlocked(f"目标 {list(target)} 附近无安全可达站位", missing_predicate="standable_approach",
                      searched_volume="目标附近 3 格", wake_on="cooldown", retry_after_s=RECENT_MOVE_STALL_S)
 
-def _find_retreat(ex: Executor, st: dict, away_from: Sequence[float]) -> list[float] | None:
-    dest = _find_level_retreat(ex, st["pos"], away_from)
-    return list(dest) if dest is not None else None
-
 def _oriented_candidates(ex: Executor, cell: tuple[int, int, int], origin: Sequence[float], *, want_axis: str | None, max_sides: int) -> list[tuple[int, int, int]]:
     bx, by, bz = cell
     dy_order = (1, 0, -1, -2, 2) if want_axis == "y" else (0, -1, 1, -2, 2)
@@ -371,7 +362,7 @@ def clear_trial_wave(ex: Executor, state: State, radius: int = 24, max_kills: in
         if not hostiles: return cleared
         target = min(hostiles, key=lambda e: eye_to_point_dist(st, e["pos"]))
         refresh_inventory(ex, state)
-        if (weapon := _pick_melee(state)) is not None:
+        if (weapon := pick_melee(state)) is not None:
             yield from equip_item(ex, state, weapon, "hand")
         if eye_to_point_dist(st, target["pos"]) > 4.5:
             dest = [float(target["pos"][0]), float(target["pos"][1]), float(target["pos"][2])]
@@ -379,7 +370,7 @@ def clear_trial_wave(ex: Executor, state: State, radius: int = 24, max_kills: in
             st = state.refresh_status(ex.client, max_age_s=0)
             if not st.get("alive", True) or float(st.get("health", 20)) < min_hp:
                 raise Replan(f"接近敌对生物后血量低于 {min_hp:.1f}，中止清怪")
-        if (retreat := _find_retreat(ex, st, target["pos"])) is None: raise Replan("近战清怪缺少同高安全退路格")
+        if (retreat := find_retreat(ex, st, target["pos"])) is None: raise Replan("近战清怪缺少同高安全退路格")
         yield from combat_melee(ex, state, target, retreat_pos=retreat, radius=min(16, radius))
         cleared += 1
     return cleared
@@ -413,12 +404,12 @@ class UnlockTrialVault(_TrialSkill):
     @classmethod
     def blocked(cls, state: State) -> str:
         has_key = state.count("trial_key") >= 1 or state.count("ominous_trial_key") >= 1
-        can_farm = state.hp >= 10 and _pick_melee(state) is not None and _has_landmark_context(state, _TRIAL_CHAMBERS)
-        return (_gate(state, has_key or can_farm, "背包缺少试炼钥匙（trial_key / ominous_trial_key），且未具备试炼密室清笼条件")
+        can_farm = state.hp >= 10 and pick_melee(state) is not None and _has_landmark_context(state, _TRIAL_CHAMBERS)
+        return (gate_ready(state, has_key or can_farm, "背包缺少试炼钥匙（trial_key / ominous_trial_key），且未具备试炼密室清笼条件")
                 or _missing_trial_entry_pick(state))
     def _farm_trial_key(self, ex: Executor, state: State, radius: int) -> Generator[dict, None, None]:
         st = state.refresh_status(ex.client, max_age_s=0)
-        if not st.get("alive", True) or float(st.get("health", 20)) < 10.0 or _pick_melee(state) is None:
+        if not st.get("alive", True) or float(st.get("health", 20)) < 10.0 or pick_melee(state) is None:
             raise Replan("背包缺少试炼钥匙，且血量或近战武器不足以安全刷取试炼刷怪笼")
         spawners = yield from _req_blks_or_landmark(ex, state, "trial_spawner", radius, f"半径 {radius} 格内未发现试炼刷怪笼，无法刷取试炼钥匙", "visible_block:trial_spawner", _TRIAL_CHAMBERS, skill_name=self.name)
         st = state.refresh_status(ex.client, max_age_s=0)
@@ -467,13 +458,13 @@ class WindChargeBounce(_TrialSkill):
         if state.hp < 10: return f"生命值过低（{state.hp:.1f} < 10）"
         if state.count("wind_charge") >= 1 or state.count("breeze_rod") >= 1:
             return ""  # 能就地弹跳；只有实测净空不足才需要寻路。
-        if _pick_melee(state) is None or not _has_landmark_context(state, _TRIAL_CHAMBERS):
+        if pick_melee(state) is None or not _has_landmark_context(state, _TRIAL_CHAMBERS):
             return "背包缺少风弹（wind_charge）或旋风棒（breeze_rod），且未具备试炼密室击杀旋风人条件"
         return _missing_trial_entry_pick(state)
     def _ensure_wind_charge(self, ex: Executor, state: State) -> Generator[dict, None, None]:
         if state.count("wind_charge") >= 1: return
         if state.count("breeze_rod") < 1:
-            weapon = _pick_melee(state)
+            weapon = pick_melee(state)
             if weapon is None: raise Replan("背包缺少风弹/旋风棒且无近战武器击杀旋风人")
             breezes = yield from _req_ents_or_landmark(ex, state, "breeze", 32, "半径 32 格内未发现旋风人（breeze），无法获取旋风棒", "visible_entity:breeze", _TRIAL_CHAMBERS)
             st = state.refresh_status(ex.client, max_age_s=0)
@@ -485,7 +476,7 @@ class WindChargeBounce(_TrialSkill):
                 st = state.refresh_status(ex.client, max_age_s=0)
             if not st.get("alive", True) or float(st.get("health", 20)) < 10.0:
                 raise Replan("接近旋风人后血量低于 10.0，中止战斗")
-            if (retreat := _find_retreat(ex, st, breeze["pos"])) is None:
+            if (retreat := find_retreat(ex, st, breeze["pos"])) is None:
                 raise Replan("击杀旋风人缺少同高安全退路格")
             yield from combat_melee(ex, state, breeze, retreat_pos=retreat, radius=16)
             refresh_inventory(ex, state)
@@ -543,7 +534,7 @@ class ScrapeLitCopperBulb(_TrialSkill):
     _done_msg = "未确认点亮并刮除氧化铜灯"
     @classmethod
     def blocked(cls, state: State) -> str:
-        return _gate(state, _pick_axe(state) is not None, "背包缺少斧头") or _missing_trial_entry_pick(state)
+        return gate_ready(state, _pick_axe(state) is not None, "背包缺少斧头") or _missing_trial_entry_pick(state)
     def _run(self, ex: Executor, state: State):
         st, radius = self._begin(ex, state), self.args["radius"]
         blocks = yield from _req_blks_or_landmark(ex, state, _ALL_OX_BULBS, radius, f"半径 {radius} 格内未发现氧化铜灯", "visible_block:oxidized_copper_bulb", _TRIAL_CHAMBERS, skill_name=self.name)
@@ -745,8 +736,8 @@ class TransplantCreakingHeart(_TrialSkill):
     def blocked(cls, state: State) -> str:
         ready_bag = state.count("creaking_heart") >= 1 and state.count("pale_oak_log") >= 2
         craft_bag = (state.count("resin_block") >= 1 or state.count("resin_clump") >= 9) and state.count("pale_oak_log") >= 4
-        return _gate(state, ready_bag or craft_bag or _has_landmark_context(state, "pale_garden"),
-                     "背包缺少嘎枝之心与 2 个苍白橡木原木，且尚未探明苍白之园（pale_garden）")
+        return gate_ready(state, ready_bag or craft_bag or _has_landmark_context(state, "pale_garden"),
+                          "背包缺少嘎枝之心与 2 个苍白橡木原木，且尚未探明苍白之园（pale_garden）")
     def _harvest_pale_oak_logs(self, ex: Executor, state: State, target_count: int, radius: int) -> Generator[dict, None, None]:
         while state.count("pale_oak_log") < target_count:
             need = target_count - state.count("pale_oak_log")

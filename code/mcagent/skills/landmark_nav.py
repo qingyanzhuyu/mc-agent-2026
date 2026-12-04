@@ -96,11 +96,14 @@ class LandmarkRouteBlocked(EnvBlocked):
         )
 
 
-def _norm_dim(state: State) -> str:
+def _landmark_dimension(state: State) -> str:
+    """Fold short vanilla aliases only when matching navigable landmark anchors."""
     dim = norm_dim((state.st or {}).get("dimension")).lower()
-    if dim in ("nether", "the_nether"):
+    if dim == "nether":
+        card_hit("C-885", "地标路线保留下界短别名映射")
         return "the_nether"
-    if dim in ("end", "the_end"):
+    if dim == "end":
+        card_hit("C-885", "地标路线保留末地短别名映射")
         return "the_end"
     return dim
 
@@ -160,7 +163,7 @@ def select_landmark_anchor(
     max_distance: float = math.inf, excluded: Collection[Cell] = (), only_anchor: Cell | None = None,
 ) -> tuple[str, tuple[int, int, int]] | None:
     """Select the nearest available anchor in (min_dist, max_distance] without refreshing status."""
-    dim = _norm_dim(state)
+    dim = _landmark_dimension(state)
     best_dist = float("inf")
     best_cell = None
     cells = (cell for cell in _collect_anchor_cells(state, kinds, dimension=dim)
@@ -667,7 +670,7 @@ def approach_buried_structure(
     ex: Executor, state: State, st: dict, kind: str, target: Cell, *, excavate: bool,
 ) -> Generator[dict, None, bool | None]:
     """None leaves normal landmark navigation in charge; a bool means the recorded route handled it."""
-    dim = _norm_dim(state)
+    dim = _landmark_dimension(state)
     if kind not in FINGERPRINTS or dim != "overworld":
         return None
     current = block_cell(feet_pos(st))
@@ -918,7 +921,7 @@ def goto_known_landmark_or_biome(
             return True
     if blocked is not None:
         raise blocked
-    if allow_excavate and (dim := _norm_dim(state)) == "overworld":
+    if allow_excavate and (dim := _landmark_dimension(state)) == "overworld":
         tags = (bare(req).strip().lower() for req in label_check.replace("|", ",").split(","))
         kind = next(("lush_caves" if tag == "axolotl" else tag
                      for tag in tags if tag in FINGERPRINTS or tag == "axolotl"), None)

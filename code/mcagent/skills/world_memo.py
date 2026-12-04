@@ -28,6 +28,7 @@ import weakref
 from ..cardhit import card_hit
 from ..runtime import RECENT_MOVE_STALL_S, Replan
 from .items import bare
+from .items import norm_dim as _norm_dim
 from .scout_breakout import ScoutBreakout
 from .sightline import Cell, Point3, block_cell, block_center, eye_to_block_dist, point3
 
@@ -212,8 +213,18 @@ _CORPSE_VALUABLE_ITEMS: frozenset[str] = frozenset({
 })
 
 
-def _norm_dim(dimension: Optional[str]) -> str:
-    return bare(dimension).strip() or "overworld"
+def ledger_dimension(state: Any, dimension: str | None) -> str:
+    """Ore and station keys lowercase the override or observed dimension, without folding aliases."""
+    if not dimension:
+        snapshot = getattr(state, "snapshot", None)
+        st = snapshot() if callable(snapshot) else None
+        if not isinstance(st, Mapping):
+            st = getattr(state, "st", None)
+        dimension = st.get("dimension") if isinstance(st, Mapping) else None
+    key = _norm_dim(dimension).lower()
+    if key != dimension:
+        card_hit("C-885", "矿点与工作站台账共用原始维度键归一化")
+    return key
 
 
 def _finite_float(value: Any) -> Optional[float]:
@@ -485,6 +496,8 @@ def classify_block(name: str) -> Optional[str]:
 def structure_fingerprints_for(dimension: str) -> Mapping[str, tuple[str, ...]]:
     """Only fingerprints native to this dimension; unlisted tags are Overworld-only."""
     dim = _norm_dim(dimension).lower()
+    if dim != dimension:
+        card_hit("C-885", "世界台账的结构指纹筛选复用维度归一化")
     dim = {"nether": "the_nether", "end": "the_end"}.get(dim, dim)
     return {
         tag: blocks for tag, blocks in STRUCTURE_FINGERPRINTS.items()

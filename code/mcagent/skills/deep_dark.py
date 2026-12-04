@@ -18,6 +18,7 @@ from .mining_terrain import mining_blocks
 from .observations import observe_block
 from .sightline import block_cell, block_center, eye_pos, eye_to_point_dist, feet_pos, ray_clear_to_point
 from .surface_return import is_underground, return_pending
+from .t_common import pick_melee
 from .world_memo import SCULK_LANDMARKS, memo_for
 
 SENSOR, CATALYST, SHRIEKER = "sculk_sensor", "sculk_catalyst", "sculk_shrieker"
@@ -84,11 +85,6 @@ def _scan_sculk(ex, state, radius):
     if not scan["ready"]:
         raise Replan("深暗之域方块扫描未就绪")
     return scan["blocks"]
-
-
-def _melee(state):
-    from .t3_biomes import _pick_melee
-    return _pick_melee(state)
 
 
 class _Trip:
@@ -288,7 +284,7 @@ class _Trip:
                 and ray_clear_to_point(self.ex, eye_pos(st), aim))
 
     def explore(self, target, radius):
-        weapon = _melee(self.state) if self.mode == KILL_GOAL else None
+        weapon = pick_melee(self.state) if self.mode == KILL_GOAL else None
         if self.mode == KILL_GOAL and weapon is None:
             raise _NoRoute("顺手催发体击杀需要近战武器")
         strikes, waits = 0, 0
@@ -469,7 +465,7 @@ def diamond_opportunity(ex, state, goals, *, protected=(), cut_allowed=None, dea
         if (mode not in goals or f"minecraft:adventure/{mode}" in state.completed_advancements
                 or memo.is_region_blocked(mode, region) or _candidate(state, kind, radius) is None):
             continue
-        if mode == KILL_GOAL and (_melee(state) is None or not scan_entities(ex, state, _FOLLOWERS, radius=10)["entities"]):
+        if mode == KILL_GOAL and (pick_melee(state) is None or not scan_entities(ex, state, _FOLLOWERS, radius=10)["entities"]):
             continue
         memo.record_blocked_region(mode, region, ttl_s=180)
         try:
